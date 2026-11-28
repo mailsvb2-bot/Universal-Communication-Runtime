@@ -592,7 +592,15 @@ impl LiveWebRtcProvider {
     fn media_offer_id(&self, session_id: &SessionId) -> Result<String, WebRtcProviderError> {
         let key = session_key(session_id);
         cached_media_offer(&self.media_offer_cache, &key, || {
-            self.session_offer_id(session_id)
+            self.request_on_with_timeout(
+                |reply, deadline| LiveWebRtcCommand::GetOfferId {
+                    session_id: session_id.clone(),
+                    deadline,
+                    reply,
+                },
+                false,
+                Duration::from_millis(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS),
+            )
         })
     }
 
@@ -633,6 +641,23 @@ impl LiveWebRtcProvider {
         ) -> LiveWebRtcCommand,
         media: bool,
     ) -> Result<T, WebRtcProviderError> {
+        let timeout = if media {
+            Duration::from_millis(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS)
+        } else {
+            self.request_timeout
+        };
+        self.request_on_with_timeout(command, media, timeout)
+    }
+
+    fn request_on_with_timeout<T>(
+        &self,
+        command: impl FnOnce(
+            std_mpsc::Sender<Result<T, WebRtcProviderError>>,
+            Instant,
+        ) -> LiveWebRtcCommand,
+        media: bool,
+        timeout: Duration,
+    ) -> Result<T, WebRtcProviderError> {
         let sender = if media {
             &self.media_tx
         } else {
@@ -644,12 +669,7 @@ impl LiveWebRtcProvider {
             return Err(WebRtcProviderError::TemporarilyUnavailable);
         }
         // The SFU may hold a canonical authorization transaction across this
-        // handoff. Keep media acceptance bounded independently from signaling.
-        let timeout = if media {
-            Duration::from_millis(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS)
-        } else {
-            self.request_timeout
-        };
+        // handoff. Media offer lookup uses the same bounded budget as sending.
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(WebRtcProviderError::TemporarilyUnavailable)?;
