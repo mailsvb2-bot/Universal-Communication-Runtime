@@ -49,7 +49,8 @@ use ucr_realtime::{
     RealtimeJoinOutcome, RealtimeRegistryError, RealtimeSessionClaims, RealtimeSessionRegistry,
 };
 use ucr_sfu::{
-    PreparedSfuCapabilities, SfuForwardOutcome, SfuForwardSink, SfuForwardSinkError,
+    PreparedSfuCapabilities, PreparedSfuForward, SfuForwardOutcome, SfuForwardSink,
+    SfuForwardSinkError,
     SfuValidatedForwardBatch, SfuValidatedSourceFrame,
     dispatch_validated_forward_batch_at_revision,
 };
@@ -193,12 +194,8 @@ impl BandwidthQuotaSink<'_> {
     }
 }
 
-impl SfuForwardSink for BandwidthQuotaSink<'_> {
-    fn forward_encrypted(
-        &self,
-        target: &SfuForwardTarget,
-        envelope: &SfuForwardEnvelope,
-    ) -> Result<(), SfuForwardSinkError> {
+impl BandwidthQuotaSink<'_> {
+    fn charge(&self) -> Result<(), SfuForwardSinkError> {
         if let Err(error) = self.registry.charge_aggregate_bandwidth(
             &self.owner,
             self.max_aggregate_bandwidth_bps,
@@ -210,7 +207,30 @@ impl SfuForwardSink for BandwidthQuotaSink<'_> {
             }
             return Err(SfuForwardSinkError::Rejected);
         }
+        Ok(())
+    }
+}
+
+impl SfuForwardSink for BandwidthQuotaSink<'_> {
+    fn forward_encrypted(
+        &self,
+        target: &SfuForwardTarget,
+        envelope: &SfuForwardEnvelope,
+    ) -> Result<(), SfuForwardSinkError> {
+        self.charge()?;
         self.inner.forward_encrypted(target, envelope)
+    }
+
+    fn prepare_forward<'a>(
+        &'a self,
+        target: &'a SfuForwardTarget,
+        envelope: &'a SfuForwardEnvelope,
+    ) -> PreparedSfuForward<'a> {
+        let accept = self.inner.prepare_forward(target, envelope);
+        Box::new(move || {
+            self.charge()?;
+            accept()
+        })
     }
 }
 
