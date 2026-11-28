@@ -231,8 +231,20 @@ fn local_sfu_sink_acceptance_is_held_inside_revision_fence_before_media_ready() 
         .next()
         .expect("bounded dispatcher implementation");
     assert!(fence.contains(".with_authorization_revision_fence(expected_revision, &mut ||"));
-    assert!(fence.contains("sink.forward_encrypted(target, &batch.envelope)"));
-    assert!(fence.contains("sink_invoked"));
+    let prepare = fence
+        .find("sink.prepare_forward(target, &batch.envelope)")
+        .expect("side-effect-free transport preparation");
+    let revalidate = fence
+        .find("runtime.prepare_forward_selected(")
+        .expect("live authority revalidation after preparation");
+    let lock = fence
+        .find(".with_authorization_revision_fence(expected_revision, &mut ||")
+        .expect("authorization fence");
+    let take = fence
+        .find("prepared.take().ok_or(DurableStoreError::Internal)?")
+        .expect("single-use acceptance");
+    let accept = fence.find("sink_result = Some(accept());").expect("acceptance");
+    assert!(prepare < revalidate && revalidate < lock && lock < take && take < accept);
 }
 
 #[test]
