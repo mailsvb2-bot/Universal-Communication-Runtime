@@ -23,7 +23,7 @@ assert.match(engine,/fn media_offer_id\([\s\S]*?cached_media_offer\(&self\.media
   "media offer caching must read the original worker-owned offer fence");
 assert.match(engine,/let offer_id = self\.media_offer_id\(session_id\)\?;[\s\S]*?self\.send_e2ee_envelope_if_offer_matches/,
   "encrypted send must always use the worker-verified offer fence");
-assert.match(engine,/self\.invalidate_media_offer\(session_id, Some\(&offer_id\)\)/,
+assert.match(engine,/pub fn send_e2ee_envelope_if_offer_matches\([\s\S]*?let result = self\.request_media\([\s\S]*?Err\(WebRtcProviderError::SessionUnavailable \| WebRtcProviderError::Conflict\)[\s\S]*?self\.invalidate_media_offer\(session_id, Some\(offer_id\)\)/,
   "stale transport offers must be evicted on send rejection");
 // The registry delegates admission to the session-local lane. Verify both
 // rejection predicates before acquisition, and the actual send's use of that lane.
