@@ -3109,6 +3109,67 @@ impl SfuForwardSink for WebRtcE2eeForwardSink {
         target: &ucr_model::SfuForwardTarget,
         envelope: &SfuForwardEnvelope,
     ) -> Result<(), SfuForwardSinkError> {
+        self.prepare_forward(target, envelope)()
+    }
+
+    fn prepare_forward<'a>(
+        &'a self,
+        target: &'a ucr_model::SfuForwardTarget,
+        envelope: &'a SfuForwardEnvelope,
+    ) -> ucr_sfu::PreparedSfuForward<'a> {
+        // Preparation only obtains immutable offer IDs; it never sends media.
+        let prepared = (|| {
+            let sessions = self.recipient_sessions(target, envelope)?;
+            let mut offers = Vec::with_capacity(sessions.len());
+            for session_id in sessions {
+                let offer = self.provider.media_offer_id(&session_id);
+                offers.push((session_id, offer));
+            }
+            Ok(offers)
+        })();
+        Box::new(move || {
+            let offers = prepared?;
+            // Session expiry, Leave and recipient replacement must still be
+            // checked at actual acceptance; newly joined sessions are not part
+            // of this prepared frame.
+            let sessions = self.recipient_sessions(target, envelope)?;
+            let mut accepted = false;
+            let mut saw_backpressure = false;
+            for (session_id, offer) in offers {
+                if !sessions.contains(&session_id) {
+                    continue;
+                }
+                let result = offer.and_then(|offer_id| {
+                    self.provider.send_e2ee_envelope_if_offer_matches(
+                        &session_id,
+                        &offer_id,
+                        envelope,
+                    )
+                });
+                match result {
+                    Ok(()) => accepted = true,
+                    Err(WebRtcProviderError::SessionUnavailable) => {}
+                    Err(WebRtcProviderError::CapacityExceeded) => saw_backpressure = true,
+                    Err(error) => return Err(map_webrtc_sink_error(error)),
+                }
+            }
+            if accepted {
+                Ok(())
+            } else if saw_backpressure {
+                Err(SfuForwardSinkError::Backpressure)
+            } else {
+                Err(SfuForwardSinkError::Unavailable)
+            }
+        })
+    }
+}
+
+impl WebRtcE2eeForwardSink {
+    fn recipient_sessions(
+        &self,
+        target: &ucr_model::SfuForwardTarget,
+        envelope: &SfuForwardEnvelope,
+    ) -> Result<Vec<ucr_model::SessionId>, SfuForwardSinkError> {
         let now_unix_ms = runtime_now_unix_ms().map_err(|_| SfuForwardSinkError::Unavailable)?;
         let sessions = self
             .registry
@@ -3122,23 +3183,7 @@ impl SfuForwardSink for WebRtcE2eeForwardSink {
         if sessions.is_empty() {
             return Err(SfuForwardSinkError::Unavailable);
         }
-        let mut accepted = false;
-        let mut saw_backpressure = false;
-        for session_id in sessions {
-            match self.provider.send_e2ee_envelope(&session_id, envelope) {
-                Ok(()) => accepted = true,
-                Err(WebRtcProviderError::SessionUnavailable) => {}
-                Err(WebRtcProviderError::CapacityExceeded) => saw_backpressure = true,
-                Err(error) => return Err(map_webrtc_sink_error(error)),
-            }
-        }
-        if accepted {
-            Ok(())
-        } else if saw_backpressure {
-            Err(SfuForwardSinkError::Backpressure)
-        } else {
-            Err(SfuForwardSinkError::Unavailable)
-        }
+        Ok(sessions)
     }
 }
 

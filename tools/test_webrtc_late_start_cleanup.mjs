@@ -19,11 +19,11 @@ assert.match(engine,/async fn bounded_peer_close\(/);
 assert.match(engine,/session\.shutdown_pending = true;[\s\S]*?bounded_peer_close\(&session\.peer_connection\)\.await/);
 assert.match(engine,/close_rx: tokio::sync::broadcast::Receiver<LiveWebRtcCloseSignal>/);
 assert.match(engine,/SendE2ee \{\s*session_id: SessionId,\s*offer_id: String/);
-assert.match(engine,/fn media_offer_id\([\s\S]*?cached_media_offer\(&self\.media_offer_cache,[\s\S]*?self\.session_offer_id\(session_id\)/,
+assert.match(engine,/fn media_offer_id\([\s\S]*?cached_media_offer\(&self\.media_offer_cache,[\s\S]*?self\.request_on_with_timeout\([\s\S]*?LiveWebRtcCommand::GetOfferId[\s\S]*?false,\s*Duration::from_millis\(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS\)/,
   "media offer caching must read the original worker-owned offer fence");
 assert.match(engine,/let offer_id = self\.media_offer_id\(session_id\)\?;[\s\S]*?self\.send_e2ee_envelope_if_offer_matches/,
   "encrypted send must always use the worker-verified offer fence");
-assert.match(engine,/self\.invalidate_media_offer\(session_id, Some\(&offer_id\)\)/,
+assert.match(engine,/pub fn send_e2ee_envelope_if_offer_matches\([\s\S]*?let result = self\.request_media\([\s\S]*?Err\(WebRtcProviderError::SessionUnavailable \| WebRtcProviderError::Conflict\)[\s\S]*?self\.invalidate_media_offer\(session_id, Some\(offer_id\)\)/,
   "stale transport offers must be evicted on send rejection");
 // The registry delegates admission to the session-local lane. Verify both
 // rejection predicates before acquisition, and the actual send's use of that lane.

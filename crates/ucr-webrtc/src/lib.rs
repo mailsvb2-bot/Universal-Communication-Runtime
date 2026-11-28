@@ -589,10 +589,22 @@ impl LiveWebRtcProvider {
         }
     }
 
-    fn media_offer_id(&self, session_id: &SessionId) -> Result<String, WebRtcProviderError> {
+    /// Resolves the cached transport offer, without accepting any media.
+    ///
+    /// # Errors
+    /// Returns bounded lookup or worker failures. The result is not authorization.
+    pub fn media_offer_id(&self, session_id: &SessionId) -> Result<String, WebRtcProviderError> {
         let key = session_key(session_id);
         cached_media_offer(&self.media_offer_cache, &key, || {
-            self.session_offer_id(session_id)
+            self.request_on_with_timeout(
+                |reply, deadline| LiveWebRtcCommand::GetOfferId {
+                    session_id: session_id.clone(),
+                    deadline,
+                    reply,
+                },
+                false,
+                Duration::from_millis(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS),
+            )
         })
     }
 
@@ -633,6 +645,23 @@ impl LiveWebRtcProvider {
         ) -> LiveWebRtcCommand,
         media: bool,
     ) -> Result<T, WebRtcProviderError> {
+        let timeout = if media {
+            Duration::from_millis(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS)
+        } else {
+            self.request_timeout
+        };
+        self.request_on_with_timeout(command, media, timeout)
+    }
+
+    fn request_on_with_timeout<T>(
+        &self,
+        command: impl FnOnce(
+            std_mpsc::Sender<Result<T, WebRtcProviderError>>,
+            Instant,
+        ) -> LiveWebRtcCommand,
+        media: bool,
+        timeout: Duration,
+    ) -> Result<T, WebRtcProviderError> {
         let sender = if media {
             &self.media_tx
         } else {
@@ -644,12 +673,7 @@ impl LiveWebRtcProvider {
             return Err(WebRtcProviderError::TemporarilyUnavailable);
         }
         // The SFU may hold a canonical authorization transaction across this
-        // handoff. Keep media acceptance bounded independently from signaling.
-        let timeout = if media {
-            Duration::from_millis(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS)
-        } else {
-            self.request_timeout
-        };
+        // handoff. Media offer lookup uses the same bounded budget as sending.
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(WebRtcProviderError::TemporarilyUnavailable)?;
@@ -738,17 +762,7 @@ impl LiveWebRtcProvider {
         envelope: &SfuForwardEnvelope,
     ) -> Result<(), WebRtcProviderError> {
         let offer_id = self.media_offer_id(session_id)?;
-        // A transport rebuild changes the worker-owned SDP fence. Refuse the
-        // stale frame and evict that exact cached ID; the NEXT fresh frame
-        // reacquires the new fence. Never resend the old frame across restart.
-        let result = self.send_e2ee_envelope_if_offer_matches(session_id, &offer_id, envelope);
-        if matches!(
-            result,
-            Err(WebRtcProviderError::SessionUnavailable | WebRtcProviderError::Conflict)
-        ) {
-            self.invalidate_media_offer(session_id, Some(&offer_id));
-        }
-        result
+        self.send_e2ee_envelope_if_offer_matches(session_id, &offer_id, envelope)
     }
 
     /// Sends ciphertext only when it still belongs to the caller's captured peer offer.
@@ -769,14 +783,23 @@ impl LiveWebRtcProvider {
             return Err(WebRtcProviderError::SessionUnavailable);
         }
         let close_rx = self.close_tx.subscribe();
-        self.request_media(|reply, deadline| LiveWebRtcCommand::SendE2ee {
+        let result = self.request_media(|reply, deadline| LiveWebRtcCommand::SendE2ee {
             session_id: session_id.clone(),
             offer_id: offer_id.to_owned(),
             envelope: Box::new(envelope.clone()),
             close_rx,
             deadline,
             reply,
-        })
+        });
+        // Never retry an old frame across a transport rebuild. Evict only the
+        // exact stale cached offer, including for a prepared transport send.
+        if matches!(
+            result,
+            Err(WebRtcProviderError::SessionUnavailable | WebRtcProviderError::Conflict)
+        ) {
+            self.invalidate_media_offer(session_id, Some(offer_id));
+        }
+        result
     }
 }
 
