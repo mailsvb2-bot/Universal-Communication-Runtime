@@ -314,12 +314,10 @@ where
         () = wait_for_matching_close(close_rx, session_key, offer_id) => {
             Err(crate::WebRtcProviderError::SessionUnavailable)
         }
-        result = tokio::time::timeout(remaining, operation) => {
-            match result {
-                Ok(value) => map(value),
-                Err(_) => Err(crate::WebRtcProviderError::TemporarilyUnavailable),
-            }
+        () = tokio::time::sleep(remaining) => {
+            Err(crate::WebRtcProviderError::TemporarilyUnavailable)
         }
+        result = operation => map(result),
     }
 }
 
@@ -1065,6 +1063,29 @@ mod tests {
             .await,
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn expired_transport_deadline_does_not_poll_acceptance() {
+        let (close_tx, _) = broadcast::channel(4);
+        let mut close_rx = close_tx.subscribe();
+        let polled = std::cell::Cell::new(false);
+        let operation = async {
+            polled.set(true);
+        };
+        assert_eq!(
+            cancellable_transport_operation(
+                operation,
+                Instant::now() - Duration::from_millis(1),
+                &mut close_rx,
+                "session-a",
+                "offer-a",
+                Ok,
+            )
+            .await,
+            Err(crate::WebRtcProviderError::TemporarilyUnavailable)
+        );
+        assert!(!polled.get());
     }
 
     #[tokio::test]
