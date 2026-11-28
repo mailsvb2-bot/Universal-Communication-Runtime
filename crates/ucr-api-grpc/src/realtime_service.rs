@@ -50,8 +50,7 @@ use ucr_realtime::{
 };
 use ucr_sfu::{
     PreparedSfuCapabilities, PreparedSfuForward, SfuForwardOutcome, SfuForwardSink,
-    SfuForwardSinkError,
-    SfuValidatedForwardBatch, SfuValidatedSourceFrame,
+    SfuForwardSinkError, SfuValidatedForwardBatch, SfuValidatedSourceFrame,
     dispatch_validated_forward_batch_at_revision,
 };
 use ucr_webrtc::{
