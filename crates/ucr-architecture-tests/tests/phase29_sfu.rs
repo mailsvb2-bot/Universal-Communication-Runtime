@@ -23,7 +23,10 @@ fn phase29_reuses_group_call_device_crypto_and_permission_owners() {
     );
     assert!(runtime.contains("pub struct SfuValidatedForwardBatch"));
     assert!(runtime.contains("pub fn dispatch_validated_forward_batch"));
-    assert!(runtime.contains("sink.forward_encrypted(target, &batch.envelope)"));
+    assert!(runtime.contains("sink.prepare_forward(target, &batch.envelope)"));
+    assert!(runtime.contains("prepared.take().ok_or(DurableStoreError::Internal)?"));
+    assert!(runtime.contains("sink_result = Some(accept());"));
+    assert!(runtime.contains("Box::new(move || self.forward_encrypted(target, envelope))"));
     assert!(media.contains("verify_source_signature"));
     assert!(media.contains("PrincipalIdentityBindingStore"));
     assert!(mls.contains("openmls"));
