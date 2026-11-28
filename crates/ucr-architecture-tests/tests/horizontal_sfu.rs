@@ -243,7 +243,9 @@ fn local_sfu_sink_acceptance_is_held_inside_revision_fence_before_media_ready() 
     let take = fence
         .find("prepared.take().ok_or(DurableStoreError::Internal)?")
         .expect("single-use acceptance");
-    let accept = fence.find("sink_result = Some(accept());").expect("acceptance");
+    let accept = fence
+        .find("sink_result = Some(accept());")
+        .expect("acceptance");
     assert!(prepare < revalidate && revalidate < lock && lock < take && take < accept);
 }
 
