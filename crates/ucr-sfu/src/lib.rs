@@ -574,7 +574,21 @@ pub enum SfuForwardSinkError {
 /// evidence and does not create durable Conference/subscription state. The call runs while the
 /// canonical authorization revision fence is held, so implementations MUST be bounded and MUST
 /// NOT re-enter the canonical authorization store.
+/// Single-use transport acceptance operation. Preparation must not emit media or
+/// consume quota; only invocation under the authorization fence may do so.
+pub type PreparedSfuForward<'a> = Box<dyn FnOnce() -> Result<(), SfuForwardSinkError> + Send + 'a>;
+
 pub trait SfuForwardSink: fmt::Debug + Send + Sync {
+    /// Resolve transport metadata without emitting ciphertext. The returned operation
+    /// must recheck ephemeral transport authority at acceptance.
+    fn prepare_forward<'a>(
+        &'a self,
+        target: &'a SfuForwardTarget,
+        envelope: &'a SfuForwardEnvelope,
+    ) -> PreparedSfuForward<'a> {
+        Box::new(move || self.forward_encrypted(target, envelope))
+    }
+
     /// Forwards one canonical encrypted envelope without mutating authenticated frame fields.
     ///
     /// # Errors
@@ -1117,6 +1131,9 @@ where
     };
     let device_id = &batch.envelope.frame.header.source_device_id;
     for (accepted, target) in batch.targets.iter().enumerate() {
+        // Resolve transport metadata before live authorization revalidation and the
+        // database fence. No ciphertext may be accepted during preparation.
+        let mut prepared = Some(sink.prepare_forward(target, &batch.envelope));
         let current = runtime.prepare_forward_selected(
             &source,
             device_id,
@@ -1129,15 +1146,11 @@ where
             return Err(SfuError::SourceMismatch);
         }
         let mut sink_result = None;
-        let mut sink_invoked = false;
         runtime
             .authorization
             .with_authorization_revision_fence(expected_revision, &mut || {
-                if sink_invoked {
-                    return Err(DurableStoreError::Internal);
-                }
-                sink_invoked = true;
-                sink_result = Some(sink.forward_encrypted(target, &batch.envelope));
+                let accept = prepared.take().ok_or(DurableStoreError::Internal)?;
+                sink_result = Some(accept());
                 Ok(())
             })
             .map_err(|error| match error {
