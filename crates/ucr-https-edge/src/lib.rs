@@ -329,6 +329,13 @@ pub async fn proxy_connection(
     stream: TcpStream,
     upstream: SocketAddr,
 ) -> Result<(), String> {
+    // Interactive request/response proxying: each TLS record is forwarded as
+    // its own write. With Nagle enabled, a POST body (or a response body)
+    // written after its headers waits for the peer's delayed ACK: 40 ms on
+    // Linux, up to 200 ms on Windows, on EVERY call-setup round trip.
+    stream
+        .set_nodelay(true)
+        .map_err(|error| format!("disable Nagle on TLS client socket: {error}"))?;
     let mut tls = acceptor
         .accept(stream)
         .await
@@ -336,6 +343,9 @@ pub async fn proxy_connection(
     let mut upstream = TcpStream::connect(upstream)
         .await
         .map_err(|error| format!("connect loopback upstream: {error}"))?;
+    upstream
+        .set_nodelay(true)
+        .map_err(|error| format!("disable Nagle on loopback upstream: {error}"))?;
     copy_bidirectional(&mut tls, &mut upstream)
         .await
         .map(|_| ())
@@ -572,6 +582,79 @@ mod tests {
         tls.read_exact(&mut response).await.expect("client read");
         assert_eq!(&response[response.len() - 2..], b"ok");
         assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Call setup is ~100 sequential small HTTPS request/response exchanges.
+    /// A body written after its headers must not wait for a delayed ACK on
+    /// either proxied socket (40 ms on Linux, up to 200 ms on Windows).
+    #[tokio::test]
+    async fn https_edge_forwards_split_writes_without_nagle_delay() {
+        const ROUNDS: usize = 7;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("ucr-https-edge-nagle-{stamp}"));
+        std::fs::create_dir_all(&directory).expect("temp directory");
+        let (certificate, private_key) = mint_certificate(&directory);
+        let upstream = TcpListener::bind("127.0.0.1:0").await.expect("upstream");
+        let upstream_address = upstream.local_addr().expect("upstream address");
+        let edge = TcpListener::bind("127.0.0.1:0").await.expect("edge");
+        let edge_address = edge.local_addr().expect("edge address");
+        let acceptor = tls_acceptor(
+            certificate.to_str().expect("certificate path"),
+            private_key.to_str().expect("key path"),
+        )
+        .expect("acceptor");
+
+        tokio::spawn(async move {
+            let (mut stream, _) = upstream.accept().await.expect("upstream accept");
+            stream.set_nodelay(true).expect("upstream nodelay");
+            for _ in 0..ROUNDS {
+                let mut head = [0_u8; 8];
+                stream.read_exact(&mut head).await.expect("request head");
+                let mut body = [0_u8; 8];
+                stream.read_exact(&mut body).await.expect("request body");
+                assert_eq!(&head, b"HEAD/v1\n");
+                assert_eq!(&body, b"{\"x\":1}\n");
+                stream
+                    .write_all(b"200 OK\n\n")
+                    .await
+                    .expect("response head");
+                stream
+                    .write_all(b"{\"ok\":1}")
+                    .await
+                    .expect("response body");
+            }
+        });
+        tokio::spawn(async move {
+            let (stream, _) = edge.accept().await.expect("edge accept");
+            super::proxy_connection(acceptor, stream, upstream_address)
+                .await
+                .expect("proxy");
+        });
+
+        let mut tls = connect_edge(&certificate, edge_address).await;
+        tls.get_ref().0.set_nodelay(true).expect("client nodelay");
+        let mut elapsed = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let started = std::time::Instant::now();
+            tls.write_all(b"HEAD/v1\n").await.expect("client head");
+            tls.flush().await.expect("client head flush");
+            tls.write_all(b"{\"x\":1}\n").await.expect("client body");
+            tls.flush().await.expect("client body flush");
+            let mut response = [0_u8; 16];
+            tls.read_exact(&mut response).await.expect("client read");
+            assert_eq!(&response, b"200 OK\n\n{\"ok\":1}");
+            elapsed.push(started.elapsed());
+        }
+        elapsed.sort();
+        let median = elapsed[ROUNDS / 2];
+        assert!(
+            median < std::time::Duration::from_millis(30),
+            "split request/response stalled on the edge: median {median:?}"
+        );
         let _ = std::fs::remove_dir_all(directory);
     }
 
