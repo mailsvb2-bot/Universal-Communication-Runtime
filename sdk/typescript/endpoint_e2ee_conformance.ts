@@ -3535,6 +3535,42 @@ await assert.rejects(inbound.onEnvelope(inboundWire(1n, "alice", "audio")),
   /replayed endpoint media frame/);
 await inbound.stop();
 
+// A peer that just finished MLS/E2EE setup must not stay black until our
+// periodic startup keyframe: its first AUTHENTICATED frame offers it exactly
+// one fresh local reference frame. Replays and unauthorized frames never do.
+{
+  const offered: string[] = [];
+  let allowFrames = true;
+  const joiner = new UcrPortableEndpointMediaAdapter({
+    bridge: {seal_wire() {return Uint8Array.of(1);},
+      open_wire() {return Uint8Array.of(9);}, revoke() {}},
+    producer: {start() {}, stop() {},
+      requestAllVideoKeyframes() {offered.push("keyframe");}},
+    consumer: {play() {}, stop() {}},
+    trustedKeys: {resolve() {return new Uint8Array(32).fill(3);}},
+    binding: {tenantId: "tenant", namespaceId: null, callId: "call",
+      groupId: "group", cryptoEpoch: 3n, negotiationRef: "current",
+      negotiationGeneration: 1n},
+    authorizeFrame: () => allowFrames, authorizePublish: () => true,
+  });
+  await joiner.start({...src, sendEnvelope() {}});
+  allowFrames = false;
+  await assert.rejects(joiner.onEnvelope(inboundWire(1n, "mallory", "audio")),
+    /authorization revoked/);
+  assert.deepEqual(offered, [], "an unauthorized frame must not trigger our encoder");
+  allowFrames = true;
+  await joiner.onEnvelope(inboundWire(1n, "alice", "audio"));
+  assert.deepEqual(offered, ["keyframe"], "first authenticated peer frame offers one keyframe");
+  await joiner.onEnvelope(inboundWire(2n, "alice", "audio"));
+  await joiner.onEnvelope(inboundWire(1n, "alice", "video"));
+  await assert.rejects(joiner.onEnvelope(inboundWire(1n, "alice", "audio")),
+    /replayed endpoint media frame/);
+  assert.deepEqual(offered, ["keyframe"], "one offer per peer endpoint, never per frame or replay");
+  await joiner.onEnvelope(inboundWire(1n, "bob", "audio"));
+  assert.deepEqual(offered, ["keyframe", "keyframe"], "each newly verified peer endpoint gets one");
+  await joiner.stop();
+}
+
 assert.equal(UCR_MEDIA_REPLAY_WINDOW, 64n);
 assert.equal(ucrHoldPeak(0, 0.5), 0.5);
 assert.ok(ucrHoldPeak(0.5, 0) > 0.4);

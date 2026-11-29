@@ -193,6 +193,9 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
   /** Verified video stream lost a reference frame: never feed undecodable
    * deltas to WebCodecs, but still authenticate and advance replay state. */
   readonly #videoAwaitKeyframe = new Set<string>();
+  /** Peer endpoints (principal/device) already offered one fresh local
+   * reference frame after their first authenticated media arrived. */
+  readonly #peersOfferedKeyframe = new Set<string>();
   readonly #reserved = new Set<string>();
   // Auth/key lookups are asynchronous. Preserve ciphertext DataChannel arrival
   // order PER verified stream while allowing distinct speakers to progress in
@@ -401,6 +404,17 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       }
       ucrReplayCommit(this.#received, replayKey, header.sequence);
       ucrRecordLastRx(header.mediaKind, header.sequence);
+      // The first authenticated, replay-checked frame from a peer endpoint
+      // proves its E2EE receive pipeline is live now. Offer it ONE fresh local
+      // reference frame instead of leaving it black until the periodic startup
+      // keyframe (up to 400 ms). Only flips our own encoder's keyframe bit;
+      // nothing from the network is forwarded or trusted beyond this frame.
+      const peerEndpoint = header.source.principalId + "\u0000" + header.sourceDeviceId;
+      if (!this.#peersOfferedKeyframe.has(peerEndpoint) &&
+          this.#peersOfferedKeyframe.size < this.#maxReplayStreams) {
+        this.#peersOfferedKeyframe.add(peerEndpoint);
+        this.requestPublishedVideoKeyframes();
+      }
       // Authenticated late video is still valid for anti-replay bookkeeping,
       // but feeding it to a decoder after newer frames were committed would
       // rewind interframe reference order. Audio remains re-order tolerant.
@@ -470,6 +484,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
     this.#sequences.clear();
     this.#received.clear();
     this.#videoAwaitKeyframe.clear();
+    this.#peersOfferedKeyframe.clear();
     this.#reserved.clear();
     this.#receiveTails.clear();
     this.#verifiedVideoStreams.clear();
