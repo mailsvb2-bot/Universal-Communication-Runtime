@@ -13,38 +13,30 @@ function slice(from,to){
   return source.slice(begin,end);
 }
 
-// 1. MLS rendezvous: one fenced probe first; between sleeps only the cheap
-//    server-authorized progress read; the fenced probe again on progress or
-//    on a failed progress read; bounded window.
-const poll=slice("  const pollMlsPeer=async(","  // Unfenced progress reads;");
-async function rendezvous(progressPlan,{fencedResult=()=>null,now=null}={}){
+// 1. MLS rendezvous: each attempt is ONE probe (a single server-fenced
+//    request that returns the descriptor plus the next step's data); the
+//    first re-read follows 100 ms after the first probe; bounded window.
+const poll=slice("  const pollMlsPeer=async(","  const key=mlsStateKey(");
+assert.doesNotMatch(source,/describedProgress|progressed\(\)/,
+  "no second, unfenced progress read per attempt: the probe itself is one request");
+async function rendezvous({probeResult=()=>null,now=null}={}){
   const log=[];let clock=0;
   const ctx={log,authDiagnostic(){},message(){},
     setTimeout:(f)=>{f();return 0;},
     mlsPeerWait:async ms=>{log.push("sleep:"+ms);clock+=ms;},
-    Date:{now:()=>now?now(clock):clock},
-    plan:[...progressPlan],fencedResult};
+    Date:{now:()=>now?now(clock):clock},probeResult};
   runInNewContext(poll+`
-    this.run=()=>pollMlsPeer("wait_offer",async()=>{log.push("fenced");return fencedResult(log);},
-      async()=>{const next=plan.shift();log.push("progress");
-        if(next==="throw")throw Error("403");return next;});`,ctx);
+    this.run=()=>pollMlsPeer("wait_offer",async()=>{log.push("probe");return probeResult(log);});`,ctx);
   return {result:await ctx.run(),log};
 }
-let r=await rendezvous([false,false,true],{fencedResult:log=>
-  log.filter(x=>x==="fenced").length===2?"offer":null});
+let r=await rendezvous({probeResult:log=>log.filter(x=>x==="probe").length===3?"offer":null});
 assert.equal(r.result,"offer");
-assert.deepEqual(r.log.filter(x=>!x.startsWith("sleep")),
-  ["fenced","progress","progress","progress","fenced"],
-  "no fenced Device/Call re-check while the peer has not progressed");
-assert.equal(r.log[1],"sleep:100","first re-read after 100 ms, not 200+ ms");
-r=await rendezvous(["throw"],{fencedResult:log=>
-  log.filter(x=>x==="fenced").length===2?"canonical":null});
-assert.equal(r.result,"canonical","a failed progress read defers to the fenced probe");
-r=await rendezvous(Array(500).fill(false));
+assert.deepEqual(r.log,["probe","sleep:100","probe","sleep:125","probe"],
+  "one request per attempt, first re-read after 100 ms");
+r=await rendezvous();
 assert.equal(r.result,null,"bounded rendezvous window ends with no result");
 const waited=r.log.filter(x=>x.startsWith("sleep")).reduce((a,x)=>a+Number(x.slice(6)),0);
 assert.ok(waited>=8600&&waited<9000,"same ~8.6 s window: "+waited);
-assert.ok(r.log.filter(x=>x==="fenced").length===1,"one fenced probe without progress");
 
 // 2. Caller accept watch: one Call read per ~300 ms while OUR call rings;
 //    hand over to the fenced refresh() on any change; stop on error/leave.
@@ -68,4 +60,4 @@ c=await caller([],{inspectThrows:true});
 assert.equal(c.reads,1);assert.equal(c.refreshes,0,"errors leave periodic polling only");
 c=await caller(["active"]);
 assert.equal(c.refreshes,1,"ACCEPT is noticed on the first read");
-console.log("PASS: /start call-setup waits: cheap progress reads, fenced mutation probe, 300 ms accept watch");
+console.log("PASS: /start call-setup waits: one server-fenced read per rendezvous attempt, bounded window, 300 ms accept watch");

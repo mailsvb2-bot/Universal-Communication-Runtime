@@ -1070,6 +1070,32 @@ async fn first_party_direct_call_reaches_bob_over_live_webrtc_and_revokes_cleanl
     )
     .expect("identical creator publication retry");
     assert_eq!(exact_retry["cryptoStateRef"], first_ref);
+    assert!(
+        exact_retry.get("next").is_none(),
+        "next step only on request"
+    );
+    // Piggyback: the committed create acknowledgement can carry the NEXT
+    // step (fresh canonical descriptor + recipient offers), read through the
+    // same CAS-fenced admission as the dedicated routes.
+    let created_step = call(
+        &server,
+        &alice,
+        "/v1/first-party/call/mls-create",
+        &json!({
+            "binding": alice, "callId": call_id, "expectedRevision": revision,
+            "cryptoStateRef": first_ref,
+            "signatureBase64Url": URL_SAFE_NO_PAD.encode(create_signature.to_bytes()),
+            "includeNext": true,
+        }),
+    )
+    .expect("identical creator publication retry with next step");
+    assert_eq!(created_step["next"]["descriptor"]["cryptoEpoch"], 0);
+    assert_eq!(
+        created_step["next"]["descriptor"]["cryptoStateRef"],
+        first_ref
+    );
+    assert_eq!(created_step["next"]["offers"], json!([]));
+    assert!(created_step["next"]["bootstrap"].is_null());
     let conflicting_ref = "forged-epoch-zero-fingerprint";
     let conflicting_signature = alice_signer.sign(
         encoded_proof(
@@ -1153,6 +1179,24 @@ async fn first_party_direct_call_reaches_bob_over_live_webrtc_and_revokes_cleanl
         }),
     )
     .expect("Bob's trusted Device publishes public MLS package");
+    let offered_step = call(
+        &server,
+        &bob,
+        "/v1/first-party/call/mls-offer",
+        &json!({
+            "binding": bob, "callId": call_id, "expectedRevision": revision,
+            "recipientSignerKeyId": bob_session.signer_key_id,
+            "recipientKeyPackageBase64Url": URL_SAFE_NO_PAD.encode(&bob_package.bytes),
+            "recipientSignatureBase64Url": URL_SAFE_NO_PAD.encode(recipient_signature.to_bytes()),
+            "includeNext": true,
+        }),
+    )
+    .expect("idempotent offer with next step");
+    assert_eq!(offered_step["offerStored"], true);
+    assert_eq!(offered_step["next"]["descriptor"]["deviceId"], bob.device);
+    // The recipient never receives offers; no Welcome exists yet.
+    assert!(offered_step["next"]["offers"].is_null());
+    assert!(offered_step["next"]["bootstrap"].is_null());
     let offers = call(
         &server,
         &alice,
@@ -1164,6 +1208,39 @@ async fn first_party_direct_call_reaches_bob_over_live_webrtc_and_revokes_cleanl
     .expect("Alice may read only active Call's recipient offers");
     assert_eq!(offers["offers"].as_array().unwrap().len(), 1);
     assert_eq!(offers["offers"][0]["recipientDeviceId"], bob.device);
+    let creator_step = call(
+        &server,
+        &alice,
+        "/v1/first-party/call/mls-descriptor",
+        &json!({"binding": alice, "callId": call_id, "expectedRevision": revision, "includeNext": true}),
+    )
+    .expect("one read: descriptor + verified recipient offers");
+    assert_eq!(creator_step["descriptor"], created_descriptor);
+    assert_eq!(creator_step["offers"], offers["offers"]);
+    assert!(creator_step["bootstrap"].is_null());
+    // The piggybacked read keeps the Call-revision CAS and the participant fence.
+    for (binding, expected) in [(&alice, revision + 1), (&carol, revision)] {
+        assert_eq!(
+            call(
+                &server,
+                binding,
+                "/v1/first-party/call/mls-descriptor",
+                &json!({"binding": binding, "callId": call_id, "expectedRevision": expected, "includeNext": true}),
+            )
+            .err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+    }
+    // Routes without a next step still refuse unknown fields.
+    assert!(
+        call(
+            &server,
+            &alice,
+            "/v1/first-party/call/mls-offers",
+            &json!({"binding": alice, "callId": call_id, "expectedRevision": revision, "includeNext": true}),
+        )
+        .is_err()
+    );
 
     let artifacts = stage_transition(
         &alice_provider,
@@ -1237,6 +1314,26 @@ async fn first_party_direct_call_reaches_bob_over_live_webrtc_and_revokes_cleanl
     )
     .expect("identical signed Commit retries after canonical epoch advance");
     assert_eq!(retried, persisted);
+    let mut retried_with_next = add_peer_request.clone();
+    retried_with_next["includeNext"] = json!(true);
+    let committed_step = call(
+        &server,
+        &alice,
+        "/v1/first-party/call/mls-add-peer",
+        &retried_with_next,
+    )
+    .expect("identical signed Commit retry with next step");
+    assert_eq!(committed_step["welcomeStored"], true);
+    assert_eq!(
+        committed_step["next"]["descriptor"]["cryptoEpoch"],
+        artifacts.next_crypto_state.epoch
+    );
+    assert_eq!(
+        committed_step["next"]["descriptor"]["expectedPeerDeviceId"],
+        bob.device
+    );
+    assert!(committed_step["next"]["offers"].is_null());
+    assert!(committed_step["next"]["bootstrap"].is_null());
     // A different event ID with the old signature is NOT a retry. The
     // canonical Ed25519 verifier rejects the changed proof as UNAUTHORIZED,
     // before durable Group CAS or any other storage side effect.
@@ -1343,6 +1440,16 @@ async fn first_party_direct_call_reaches_bob_over_live_webrtc_and_revokes_cleanl
     )
     .expect("only Bob receives encrypted Welcome");
     assert_eq!(handoff["deviceId"], bob.device);
+    let recipient_step = call(
+        &server,
+        &bob,
+        "/v1/first-party/call/mls-descriptor",
+        &json!({"binding": bob, "callId": call_id, "expectedRevision": revision, "includeNext": true}),
+    )
+    .expect("one read: committed descriptor + Bob's own Welcome");
+    assert_eq!(recipient_step["descriptor"], recipient_descriptor);
+    assert_eq!(recipient_step["bootstrap"], handoff);
+    assert!(recipient_step["offers"].is_null());
     let delivered_welcome = URL_SAFE_NO_PAD
         .decode(handoff["welcomeBase64Url"].as_str().unwrap())
         .unwrap();

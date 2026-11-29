@@ -1187,14 +1187,26 @@ async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,
     return live;
   };
   const requestOf=()=>({callId,expectedRevision:live.call.revision});
+  // Piggyback: ONE canonical read returns the descriptor AND what the next
+  // step needs (initiator at epoch 0: verified recipient offers; recipient at
+  // epoch >= 1: its own Welcome), fenced by the same server CAS and the same
+  // post-response session check as the dedicated reads it replaces.
+  // `latest` is the newest server-read descriptor since the last mutation.
+  let step=null,latest=null;
+  const adopt=next=>{
+    const read=next.descriptor;
+    if(read.callId!==callId||read.deviceId!==live.user.deviceId||
+       read.requiresEndpointOwnedCommit!==true)
+      throw Error("Untrusted first-party MLS descriptor");
+    step=next;latest=read;
+    return read;
+  };
+  const stepOf=read=>step&&step.descriptor===read?step:null;
   const pullDescriptor=async()=>{
     live=await check();
-    const next=await host.describeAcceptedCallMls(live.user,requestOf());
+    const next=await host.describeAcceptedCallMlsStep(live.user,requestOf());
     live=await check();
-    if(next.callId!==callId||next.deviceId!==live.user.deviceId||
-       next.requiresEndpointOwnedCommit!==true)
-      throw Error("Untrusted first-party MLS descriptor");
-    return next;
+    return adopt(next);
   };
   let descriptor=await pullDescriptor();
   const creator=descriptor.creatorPrincipalId===live.user.participantId;
@@ -1203,14 +1215,11 @@ async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,
   // milliseconds. Returning immediately forced the caller to restart the whole
   // MLS prepare on the 800 ms page poll, which is the long "Ждём ключ" stall.
   // The isolated coordinator test has no timer: one probe, same false result.
-  // Waiting for the peer is a READ of canonical progress. Re-running the full
-  // Device+Call fence (about five sequential round trips) on every attempt
-  // made each MLS hand-off cost several network RTTs plus the sleep. Between
-  // attempts, read only the one already server-authorized MLS resource; run
-  // the complete fenced probe once it reports progress (or fails), so every
-  // mutation still follows a fresh check(). A canonical revision wake-up
-  // (call/wait, when enabled) ends the sleep early.
-  const pollMlsPeer=async(phase,probe,progressed=null)=>{
+  // Waiting for the peer is a READ of canonical progress. Each attempt is ONE
+  // server request (descriptor plus the next step's data, CAS-fenced by the
+  // server); the client Device+Call inspection is not repeated per attempt.
+  // A canonical revision wake-up (call/wait, when enabled) ends the sleep early.
+  const pollMlsPeer=async(phase,probe)=>{
     if(typeof message==="function"){
       message(phase==="wait_group"
         ?"Звонок принят. Ждём криптогруппу собеседника…"
@@ -1221,24 +1230,18 @@ async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,
     const timed=typeof setTimeout==="function";
     // Same bounded rendezvous window as before (~8.6 s of waits).
     const deadline=Date.now()+8600;
-    let delay=100,fenced=true;
+    let delay=100;
     for(;;){
-      if(fenced){
-        const found=await probe();
-        if(found)return found;
-      }
+      const found=await probe();
+      if(found)return found;
       authDiagnostic("mls_prepare","pending",null,{mlsPhase:phase});
       if(!timed||Date.now()>=deadline)break;
       await (typeof mlsPeerWait==="function"
         ?mlsPeerWait(delay):new Promise(resolve=>setTimeout(resolve,delay)));
       delay=Math.min(300,delay+25);
-      fenced=!progressed||await progressed().then(Boolean,()=>true);
     }
     return null;
   };
-  // Unfenced progress reads; a failure defers to the fenced probe's error.
-  const describedProgress=accept=>async()=>
-    accept(await host.describeAcceptedCallMls(live.user,requestOf()));
   const key=mlsStateKey(live.user,descriptor);
   rememberCallInfo({callState:live.call.state,
     role:callRoleOf({call:live.call,identity:live.user.participantId}),
@@ -1308,19 +1311,22 @@ async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,
               live.user.deviceId,wrapping,sealed);
           }
           live=await check();
-          await host.publishEndpointMlsGroup(live.user,{
-            ...requestOf(),cryptoStateRef:state.crypto_state_ref()
+          // The committed acknowledgement carries the canonical descriptor
+          // (and any recipient offer): no separate confirmation read.
+          const created=await host.publishEndpointMlsGroup(live.user,{
+            ...requestOf(),cryptoStateRef:state.crypto_state_ref(),
+            descriptor,includeNext:true
           });
           live=await check();
           // Stay in this prepare. Returning here used to wait for the 800 ms
           // page poll before the creator even looked for the recipient key,
           // which is the long "Ждём ключ собеседника" stall.
           authDiagnostic("mls_publish_group","ok",null,{mlsPhase:"published_group"});
-          const confirmed=await pullDescriptor();
+          const confirmed=created&&created.descriptor?adopt(created):await pullDescriptor();
           const published=confirmed.cryptoEpoch===0?confirmed:await pollMlsPeer("published_group",async()=>{
             const next=await pullDescriptor();
             return next.cryptoEpoch===0?next:null;
-          },describedProgress(next=>next.cryptoEpoch===0));
+          });
           if(!published)return false;
           descriptor=published;
           // Keep the Group that just published. Rebuilding it from IndexedDB
@@ -1369,15 +1375,16 @@ async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,
           }
         }
         if(descriptor.cryptoEpoch===0){
-          let offers=await host.listEndpointMlsOffers(live.user,requestOf());
-          live=await check();
-          if(offers.length===0){
+          // Offers arrive WITH the descriptor read; polling is one request.
+          const ready=read=>read&&read.offers&&read.offers.length?read.offers:null;
+          let offers=ready(stepOf(descriptor));
+          if(!offers){
             const found=await pollMlsPeer("wait_offer",async()=>{
-              live=await check();
-              const next=await host.listEndpointMlsOffers(live.user,requestOf());
-              live=await check();
-              return next.length?next:null;
-            },async()=>(await host.listEndpointMlsOffers(live.user,requestOf())).length>0);
+              const next=await pullDescriptor();
+              if(next.cryptoEpoch!==0)
+                throw Error("Canonical MLS epoch moved while waiting for the recipient KeyPackage");
+              return ready(step);
+            });
             if(!found)return false;
             offers=found;
           }
@@ -1409,16 +1416,18 @@ async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,
             commit:Array.from(journal.commit),welcome:Array.from(journal.welcome),
             sealed:Array.from(journal.sealed)});
           live=await check();
-          await host.addEndpointMlsPeer(live.user,{
+          const added=await host.addEndpointMlsPeer(live.user,{
             ...requestOf(),groupRevision:journal.groupRevision,
             eventId:journal.eventId,cryptoEpoch:journal.epoch,cryptoStateRef:journal.ref,
             recipientDeviceId:journal.recipientDeviceId,
             recipientSignerKeyId:journal.recipientSignerKeyId,
             recipientKeyPackageBase64Url:journal.recipientKeyPackageBase64Url,
             recipientSignatureBase64Url:journal.recipientSignatureBase64Url,
-            commit:journal.commit,welcome:journal.welcome
+            commit:journal.commit,welcome:journal.welcome,descriptor,includeNext:true
           });
-          const canonical=await host.describeAcceptedCallMls(live.user,requestOf());
+          // The committed acknowledgement carries the canonical descriptor.
+          const canonical=added&&added.descriptor?adopt(added):
+            (latest=await host.describeAcceptedCallMls(live.user,requestOf()));
           live=await check();
           if(canonical.cryptoEpoch!==epoch||canonical.cryptoStateRef!==stateRef||
              canonical.expectedPeerDeviceId!==offer.recipientDeviceId)
@@ -1435,7 +1444,7 @@ async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,
           const published=await pollMlsPeer("wait_group",async()=>{
             const next=await pullDescriptor();
             return next.cryptoEpoch===null?null:next;
-          },describedProgress(next=>next.cryptoEpoch!==null));
+          });
           if(!published)return false;
           descriptor=published;
         }
@@ -1455,14 +1464,14 @@ async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,
           // Idempotent retry of the EXACT SAME signed KeyPackage. A failed
           // first HTTP response must not strand a durable pending offer.
           await host.publishEndpointMlsOffer(live.user,{
-            ...requestOf(),keyPackage:new Uint8Array(state.key_package())
+            ...requestOf(),keyPackage:new Uint8Array(state.key_package()),descriptor
           });
           live=await check();
           authDiagnostic("mls_publish_offer","ok",null,{mlsPhase:"published_offer"});
           const admitted=await pollMlsPeer("wait_welcome",async()=>{
             const next=await pullDescriptor();
             return next.cryptoEpoch!==null&&next.cryptoEpoch>=1?next:null;
-          },describedProgress(next=>next.cryptoEpoch!==null&&next.cryptoEpoch>=1));
+          });
           if(!admitted)return false;
           descriptor=admitted;
         }
@@ -1474,7 +1483,9 @@ async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,
           state=module.EndpointMlsState.restore_unjoined_key_package(
             live.user.tenantId,live.user.namespaceId??undefined,descriptor.groupId,
             live.user.deviceId,wrapping,sealed);
-          const bootstrap=await host.fetchEndpointMlsBootstrap(live.user,requestOf());
+          // The Welcome normally arrived WITH the admitting descriptor read.
+          const bootstrap=stepOf(descriptor)?.bootstrap??
+            await host.fetchEndpointMlsBootstrap(live.user,{...requestOf(),descriptor});
           live=await check();
           if(bootstrap.groupId!==descriptor.groupId||
              bootstrap.cryptoEpoch!==descriptor.cryptoEpoch||
@@ -1492,7 +1503,9 @@ async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,
           authDiagnostic("mls_welcome","ok",null,{mlsPhase:"committed"});
         }
       }
-      const committed=await host.describeAcceptedCallMls(live.user,requestOf());
+      // The newest canonical read after the last mutation of this prepare
+      // already states the committed epoch; re-reading it proves nothing new.
+      const committed=latest??await host.describeAcceptedCallMls(live.user,requestOf());
       live=await check();
       if(committed.cryptoEpoch===null||committed.cryptoEpoch<1||
          !committed.expectedPeerDeviceId||

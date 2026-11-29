@@ -158,6 +158,9 @@ struct EndpointMlsOfferRequest {
     recipient_signer_key_id: String,
     recipient_key_package_base64_url: String,
     recipient_signature_base64_url: String,
+    /// Read-only: also return the next MLS step (see `endpoint_mls_step`).
+    #[serde(default)]
+    include_next: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,6 +180,9 @@ struct EndpointMlsAddPeerRequest {
     commit_base64_url: String,
     welcome_base64_url: String,
     signature_base64_url: String,
+    /// Read-only: also return the next MLS step (see `endpoint_mls_step`).
+    #[serde(default)]
+    include_next: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,6 +193,9 @@ struct EndpointMlsCreateRequest {
     expected_revision: u64,
     crypto_state_ref: String,
     signature_base64_url: String,
+    /// Read-only: also return the next MLS step (see `endpoint_mls_step`).
+    #[serde(default)]
+    include_next: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,6 +242,17 @@ struct JoinRequest {
     binding: Binding,
     call_id: String,
     expected_revision: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EndpointMlsDescriptorRequest {
+    binding: Binding,
+    call_id: String,
+    expected_revision: u64,
+    /// Read-only: return `{descriptor, offers, bootstrap}` in one response.
+    #[serde(default)]
+    include_next: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1429,6 +1449,64 @@ fn endpoint_mls_descriptor(
         "cryptoCapability": ucr_protocol::GROUP_MLS_CAPABILITY,
         "requiresEndpointOwnedCommit": true,
     }))
+}
+
+/// One read that carries what the caller's NEXT key-exchange step needs:
+/// the canonical descriptor plus, for the initiator at epoch 0, the verified
+/// recipient `KeyPackage` offers, or, for the recipient at epoch >= 1, its own
+/// device-bound Welcome bootstrap. Nothing new is exposed: each part is the
+/// output of the SAME canonical function behind its own route, and each runs
+/// the full session/Device/Call-revision admission (CAS) itself. An absent
+/// optional part (e.g. Welcome not yet stored) is `null`; the client then
+/// uses the dedicated route, which reports the precise refusal.
+fn endpoint_mls_step(
+    state: &State,
+    session: &Session,
+    req: &JoinRequest,
+) -> Result<Value, StatusCode> {
+    let descriptor = endpoint_mls_descriptor(state, session, req)?;
+    let creator =
+        descriptor["creatorPrincipalId"].as_str() == Some(session.binding.participant_id.as_str());
+    let epoch = descriptor["cryptoEpoch"].as_u64();
+    let offers = if creator && epoch == Some(0) {
+        load_endpoint_mls_offers(state, session, req)?["offers"].take()
+    } else {
+        Value::Null
+    };
+    let bootstrap = if !creator && epoch.is_some_and(|epoch| epoch >= 1) {
+        match endpoint_mls_bootstrap(state, session, req) {
+            Ok(bootstrap) => bootstrap,
+            Err(StatusCode::NOT_FOUND) => Value::Null,
+            Err(status) => return Err(status),
+        }
+    } else {
+        Value::Null
+    };
+    Ok(json!({"descriptor": descriptor, "offers": offers, "bootstrap": bootstrap}))
+}
+
+/// Attach the next MLS step to a COMMITTED mutation's acknowledgement when
+/// the client asked for it. The mutation already succeeded; a failure while
+/// reading the follow-up step must not turn its ACK into an error, so it is
+/// reported as `next: null` and the client falls back to a separate read.
+fn with_next_endpoint_mls_step(
+    state: &State,
+    session: &Session,
+    binding: &Binding,
+    call_id: &str,
+    expected_revision: u64,
+    include_next: bool,
+    mut result: Value,
+) -> Value {
+    if include_next {
+        let req = JoinRequest {
+            binding: binding.clone(),
+            call_id: call_id.to_owned(),
+            expected_revision,
+        };
+        result["next"] = endpoint_mls_step(state, session, &req).unwrap_or(Value::Null);
+    }
+    result
 }
 
 /// Accepts ONLY a signed endpoint-produced public MLS epoch-0 descriptor.
@@ -2876,6 +2954,87 @@ fn device_approve(state: &State, auth: &Session, body: &[u8]) -> Result<Value, S
     Ok(json!({"approved": true}))
 }
 
+/// Endpoint-owned MLS key-exchange routes of an accepted Direct Call. Every
+/// route re-runs the full session/Device/Call-revision admission itself.
+fn endpoint_mls_route(
+    state: &State,
+    auth: &Session,
+    path: &str,
+    body: &[u8],
+) -> Result<Value, StatusCode> {
+    let response = match path {
+        "/v1/first-party/call/mls-offer" => {
+            let input: EndpointMlsOfferRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let result = publish_endpoint_mls_offer(state, auth, &input)?;
+            with_next_endpoint_mls_step(
+                state,
+                auth,
+                &input.binding,
+                &input.call_id,
+                input.expected_revision,
+                input.include_next,
+                result,
+            )
+        }
+        "/v1/first-party/call/mls-offers" => {
+            let input: JoinRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            load_endpoint_mls_offers(state, auth, &input)?
+        }
+        "/v1/first-party/call/mls-add-peer" => {
+            let input: EndpointMlsAddPeerRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let result = publish_endpoint_mls_add_peer(state, auth, &input)?;
+            with_next_endpoint_mls_step(
+                state,
+                auth,
+                &input.binding,
+                &input.call_id,
+                input.expected_revision,
+                input.include_next,
+                result,
+            )
+        }
+        "/v1/first-party/call/mls-bootstrap" => {
+            let input: JoinRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            endpoint_mls_bootstrap(state, auth, &input)?
+        }
+        "/v1/first-party/call/mls-create" => {
+            let input: EndpointMlsCreateRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let result = publish_endpoint_mls_group(state, auth, &input)?;
+            with_next_endpoint_mls_step(
+                state,
+                auth,
+                &input.binding,
+                &input.call_id,
+                input.expected_revision,
+                input.include_next,
+                result,
+            )
+        }
+        "/v1/first-party/call/mls-descriptor" => {
+            let input: EndpointMlsDescriptorRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let include_next = input.include_next;
+            let input = JoinRequest {
+                binding: input.binding,
+                call_id: input.call_id,
+                expected_revision: input.expected_revision,
+            };
+            if include_next {
+                endpoint_mls_step(state, auth, &input)?
+            } else {
+                endpoint_mls_descriptor(state, auth, &input)?
+            }
+        }
+        _ => return Err(StatusCode::NOT_FOUND),
+    };
+    Ok(response)
+}
+
 fn call_route(state: &State, auth: &Session, path: &str, body: &[u8]) -> Result<Value, StatusCode> {
     let response = match path {
         "/v1/first-party/call/start" => {
@@ -2905,35 +3064,8 @@ fn call_route(state: &State, auth: &Session, path: &str, body: &[u8]) -> Result<
             ensure_binding(&input.binding, auth)?;
             signal_call(state, auth, &input)?
         }
-        "/v1/first-party/call/mls-offer" => {
-            let input: EndpointMlsOfferRequest = parse(body)?;
-            ensure_binding(&input.binding, auth)?;
-            publish_endpoint_mls_offer(state, auth, &input)?
-        }
-        "/v1/first-party/call/mls-offers" => {
-            let input: JoinRequest = parse(body)?;
-            ensure_binding(&input.binding, auth)?;
-            load_endpoint_mls_offers(state, auth, &input)?
-        }
-        "/v1/first-party/call/mls-add-peer" => {
-            let input: EndpointMlsAddPeerRequest = parse(body)?;
-            ensure_binding(&input.binding, auth)?;
-            publish_endpoint_mls_add_peer(state, auth, &input)?
-        }
-        "/v1/first-party/call/mls-bootstrap" => {
-            let input: JoinRequest = parse(body)?;
-            ensure_binding(&input.binding, auth)?;
-            endpoint_mls_bootstrap(state, auth, &input)?
-        }
-        "/v1/first-party/call/mls-create" => {
-            let input: EndpointMlsCreateRequest = parse(body)?;
-            ensure_binding(&input.binding, auth)?;
-            publish_endpoint_mls_group(state, auth, &input)?
-        }
-        "/v1/first-party/call/mls-descriptor" => {
-            let input: JoinRequest = parse(body)?;
-            ensure_binding(&input.binding, auth)?;
-            endpoint_mls_descriptor(state, auth, &input)?
+        mls if mls.starts_with("/v1/first-party/call/mls-") => {
+            endpoint_mls_route(state, auth, mls, body)?
         }
         "/v1/first-party/call/join-accepted" => {
             let input: JoinRequest = parse(body)?;

@@ -452,6 +452,84 @@ for (const invalid of [
     /HTTP 403/, "a rotated session is refused by the canonical owner");
 }
 
+// Piggyback: ONE request returns the descriptor plus the data the NEXT step
+// needs. Same post-response session fence; only the part allowed for this
+// role/epoch is accepted; a supplied descriptor removes the SDK's own re-read.
+{
+  const paths: string[] = [];
+  const bodies: Record<string, unknown>[] = [];
+  let stepReply: unknown = null;
+  let bootstrapReply: unknown = null;
+  const stepHost = createUcrFirstPartyHttpHost(first.vault, {
+    origin,
+    fetchImpl: async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      paths.push(path);
+      if (init?.body) bodies.push(JSON.parse(String(init.body)));
+      if (path === "/v1/first-party/session") return reply(binding);
+      if (path === "/v1/first-party/call/mls-descriptor") return reply(stepReply);
+      if (path === "/v1/first-party/call/mls-bootstrap") return reply(bootstrapReply);
+      throw new Error("unexpected step route: " + path);
+    },
+  });
+  const offer = {
+    recipientDeviceId: "peer-device", recipientSignerKeyId: "peer-key",
+    recipientKeyPackageBase64Url: encode(new Uint8Array([1, 2, 3])),
+    recipientSignatureBase64Url: encode(new Uint8Array(64).fill(9)),
+  };
+  const epochZero = {...acceptedMlsDescriptor, groupRevision: 0, cryptoEpoch: 0,
+    cryptoStateRef: "local-epoch-zero"};
+  stepReply = {descriptor: epochZero, offers: [offer], bootstrap: null};
+  const creatorStep = await stepHost.describeAcceptedCallMlsStep(binding, descriptorRequest);
+  assert.deepEqual(paths, ["/v1/first-party/call/mls-descriptor", "/v1/first-party/session"],
+    "step: one request, then the post-response session re-check");
+  assert.equal(bodies[0].includeNext, true);
+  assert.equal(creatorStep.descriptor.cryptoEpoch, 0);
+  assert.deepEqual(creatorStep.offers, [offer]);
+  assert.equal(creatorStep.bootstrap, null);
+  // Recipient view: the Call initiator is the peer.
+  const recipientDescriptor = {...acceptedMlsDescriptor, groupRevision: 1, cryptoEpoch: 1,
+    cryptoStateRef: "ref-1", expectedPeerDeviceId: "peer-device",
+    creatorPrincipalId: "peer-other", peerPrincipalId: "peer-other"};
+  const welcome = {
+    callId: direct.callId, groupId: acceptedMlsDescriptor.groupId, deviceId: binding.deviceId,
+    admissionEventId: "admission-1", welcomeBase64Url: "CA", welcomeEpoch: 1,
+    welcomeStateRef: "ref-1", commits: [], cryptoEpoch: 1, cryptoStateRef: "ref-1",
+  };
+  stepReply = {descriptor: recipientDescriptor, offers: null, bootstrap: welcome};
+  const recipientStep = await stepHost.describeAcceptedCallMlsStep(binding, descriptorRequest);
+  assert.equal(recipientStep.bootstrap?.welcomeEpoch, 1);
+  assert.equal(recipientStep.offers, null);
+  for (const [invalid, pattern] of [
+    [{descriptor: recipientDescriptor, offers: [offer], bootstrap: null}, /offers returned outside initiator epoch zero/],
+    [{descriptor: epochZero, offers: null, bootstrap: welcome}, /Welcome returned outside admitted recipient/],
+    [{descriptor: recipientDescriptor, offers: null,
+      bootstrap: {...welcome, cryptoStateRef: "other-ref"}}, /Welcome differs from canonical descriptor/],
+    [{descriptor: recipientDescriptor, offers: null,
+      bootstrap: {...welcome, deviceId: "someone-else"}}, /invalid recipient-bound MLS Welcome/],
+    [{descriptor: {...epochZero, expectedRevision: 8}, offers: [], bootstrap: null}, /not bound to the active Call/],
+    [{descriptor: epochZero, offers: [], bootstrap: null, extra: true}, /./],
+  ] as const) {
+    stepReply = invalid;
+    await assert.rejects(stepHost.describeAcceptedCallMlsStep(binding, descriptorRequest), pattern);
+  }
+  // A descriptor already read for this exact revision: no SDK re-read.
+  paths.length = 0;
+  bootstrapReply = welcome;
+  await stepHost.fetchEndpointMlsBootstrap(binding, {...descriptorRequest,
+    descriptor: recipientStep.descriptor});
+  assert.deepEqual(paths, ["/v1/first-party/call/mls-bootstrap", "/v1/first-party/session"],
+    "bootstrap with a known descriptor: one request plus the session re-check");
+  await assert.rejects(stepHost.fetchEndpointMlsBootstrap(binding, {
+    callId: direct.callId, expectedRevision: 8, descriptor: recipientStep.descriptor,
+  }), /not bound to the active Call/, "a descriptor of another revision is never reused");
+}
+await expectLateDeviceResponseRefused(
+  "/v1/first-party/call/mls-descriptor",
+  {descriptor: acceptedMlsDescriptor, offers: null, bootstrap: null},
+  host => host.describeAcceptedCallMlsStep(binding, {callId: direct.callId, expectedRevision: 7}),
+);
+
 await expectLateDeviceResponseRefused(
   "/v1/first-party/call/mls-descriptor", acceptedMlsDescriptor,
   host => host.describeAcceptedCallMls(binding, {callId: direct.callId, expectedRevision: 7}),
