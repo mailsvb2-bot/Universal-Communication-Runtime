@@ -1416,6 +1416,15 @@ async function bootstrapEndpointMlsForCurrentAdmission(generation,signal){
   if(!identity||!identity.device_id)throw new Error("Endpoint-owned MLS requires a Device-bound join grant");
   let state=null;
   try{
+    // Loading public code and reading the sealed local snapshot do not grant
+    // media authority. Overlap them with the canonical peer rendezvous.
+    // Observe rejection immediately; consume results only after admission.
+    const firstParty=identity.call_id.startsWith("fp-m-");
+    const persistenceKey=endpointPersistenceStorageKey(identity);
+    const preparation=firstParty&&persistenceKey
+      ?Promise.all([loadEndpointWasmModule(),loadEndpointState(persistenceKey)])
+        .then(value=>({value}),error=>({error}))
+      :null;
     const context=await fetchEndpointMlsContext(signal);
     requireCurrent();
     if(context.endpoint_state_mode==="legacy_server_owned"){
@@ -1431,11 +1440,18 @@ async function bootstrapEndpointMlsForCurrentAdmission(generation,signal){
       });
       return null;
     }
-    const module=await loadEndpointWasmModule();
-    requireCurrent();
-    const persistenceKey=endpointPersistenceStorageKey(identity);
     if(!persistenceKey)throw new Error("Endpoint MLS persistence requires a Device-bound identity");
-    const sealed=await loadEndpointState(persistenceKey);
+    let module,sealed;
+    if(preparation){
+      const prepared=await preparation;
+      requireCurrent();
+      if("error" in prepared)throw prepared.error;
+      [module,sealed]=prepared.value;
+    }else{
+      module=await loadEndpointWasmModule();
+      requireCurrent();
+      sealed=await loadEndpointState(persistenceKey);
+    }
     requireCurrent();
     let bootstrap;
     if(identity.call_id.startsWith("fp-m-")){
@@ -2617,6 +2633,7 @@ async function closeServerPeer(keepalive=false,retiredOfferId=null,retiredClaims
         startWebRtc.offerId=null;
         if(startWebRtc.offerOwner===owner)startWebRtc.offerOwner=null;
       }
+      if(denied)return "authorization_denied";
     }else{
       ucrRecordDiagnostic("WebRTC close failed: "+ucrDiagnosticReason(message),"webrtc");
     }
@@ -2998,7 +3015,13 @@ async function restartWebRtc(forceMedia){
   restarting=true;
   try{
     if(webrtcRetryTimer){clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;}
-    await closeServerPeer();
+    const closeResult=await closeServerPeer();
+    if(closeResult==="authorization_denied"){
+      if(generation!==sessionLifecycleGeneration||!sessionActive||!mediaActive)return;
+      if(claims?.call_id?.startsWith("fp-m-"))await retireRejectedFirstPartyMedia(generation);
+      else await endUnverifiedMedia(generation,"WebRTC authorization rejected; media capture stopped.");
+      return;
+    }
     // Leave or admission withdrawal during the network request must not
     // destroy a newer peer or resurrect a revoked call.
     if(generation!==sessionLifecycleGeneration||!sessionActive||!mediaActive)return;
