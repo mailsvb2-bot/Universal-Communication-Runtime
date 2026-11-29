@@ -1565,7 +1565,7 @@ async fn handle_live_restart(
                 let _ = reply.send(Err(WebRtcProviderError::TemporarilyUnavailable));
                 return;
             }
-            restart_live_peer_connection(&session.peer_connection, &config).await
+            restart_live_peer_connection(&session.peer_connection, &config, deadline).await
         }
         None => Err(WebRtcProviderError::SessionUnavailable),
     };
@@ -1955,15 +1955,27 @@ async fn create_live_peer_connection(
 async fn restart_live_peer_connection(
     peer_connection: &RTCPeerConnection,
     config: &WebRtcSessionConfig,
+    deadline: Instant,
 ) -> Result<WebRtcSessionDescription, WebRtcProviderError> {
     peer_connection
         .set_configuration(live_webrtc_ice_configuration(config))
         .await
         .map_err(|_| WebRtcProviderError::Conflict)?;
-    peer_connection
-        .restart_ice()
-        .await
-        .map_err(|_| WebRtcProviderError::TemporarilyUnavailable)?;
+    // webrtc-ice 0.17.2 publishes the end-of-candidates event before
+    // storing Complete in the agent. An immediate restart may see Gathering.
+    // Retry only that pre-mutation rejection, within the original request budget.
+    loop {
+        if command_expired(deadline) {
+            return Err(WebRtcProviderError::TemporarilyUnavailable);
+        }
+        match peer_connection.restart_ice().await {
+            Ok(()) => break,
+            Err(webrtc::Error::Ice(webrtc::ice::Error::ErrRestartWhenGathering)) => {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            Err(_) => return Err(WebRtcProviderError::TemporarilyUnavailable),
+        }
+    }
     let offer = peer_connection
         .create_offer(None)
         .await
@@ -1975,7 +1987,8 @@ async fn restart_live_peer_connection(
         .map_err(|_| WebRtcProviderError::Conflict)?;
     // ICE restart also needs the complete server-side candidate set.
     tokio::time::timeout(
-        Duration::from_secs(LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS),
+        Duration::from_secs(LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS)
+            .min(deadline.saturating_duration_since(Instant::now())),
         gathering_complete.recv(),
     )
     .await
