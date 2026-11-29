@@ -1083,6 +1083,55 @@ async function mlsWasm(){
   })().catch(error=>{mlsModulePromise=null;throw error;});
   return mlsModulePromise;
 }
+// Public, deterministic media identifiers of an accepted Direct Call; the
+// canonical owner is media_runtime_ids() in ucr-runtime first_party_media.rs
+// (shared test vectors keep both in step). Used ONLY to address local state.
+async function firstPartyMediaRuntimeDigest(tenantId,namespaceId,callId){
+  const encoder=new TextEncoder(),parts=[];
+  const prefixed=bytes=>{
+    const length=new Uint8Array(8);
+    new DataView(length.buffer).setBigUint64(0,BigInt(bytes.length));
+    parts.push(length,bytes);
+  };
+  parts.push(encoder.encode("ucr-first-party-direct-call-media-runtime.v1\u0000"));
+  prefixed(encoder.encode(tenantId));
+  if(namespaceId){parts.push(Uint8Array.of(1));prefixed(encoder.encode(namespaceId));}
+  else parts.push(Uint8Array.of(0));
+  prefixed(encoder.encode(callId));
+  const all=new Uint8Array(parts.reduce((n,part)=>n+part.length,0));
+  let offset=0;
+  for(const part of parts){all.set(part,offset);offset+=part.length;}
+  const digest=new Uint8Array(await crypto.subtle.digest("SHA-256",all));
+  return Array.from(digest,byte=>byte.toString(16).padStart(2,"0")).join("");
+}
+// Ringing-time local preparation, caller only. While the callee's phone
+// rings, mint and seal the caller's epoch-0 MLS Group locally. Nothing is
+// sent and no authority is created: publication, KeyPackage offers, add-peer
+// and Welcome still require the server's accepted-Call admission. After
+// accept, the normal prepare restores this exact sealed Group through its
+// existing lost-acknowledgement recovery path, and only when the canonical
+// descriptor names the same media Call (otherwise the record is never read).
+async function prestageCallerMls(user,callId){
+  if(!navigator.locks?.request||!globalThis.crypto?.subtle)return false;
+  const digest=await firstPartyMediaRuntimeDigest(user.tenantId,user.namespaceId??null,callId);
+  const key=mlsStateKey(user,{mediaCallId:"fp-m-"+digest});
+  return navigator.locks.request("ucr-first-party-mls:"+key,{mode:"exclusive"},async()=>{
+    if(await mlsSnapshot(key)!==null)return false;
+    const module=await mlsWasm();
+    const wrapping=await mlsWrappingKey(key);
+    let state=null;
+    try{
+      state=new module.EndpointMlsState(user.tenantId,user.namespaceId??undefined,
+        "fp-mg-"+digest,user.deviceId);
+      state.create_endpoint_group();
+      await mlsSave(key,state.seal_unpublished_group(wrapping),true);
+      return true;
+    }finally{
+      wrapping.fill(0);
+      if(state&&typeof state.free==="function")state.free();
+    }
+  });
+}
 async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
   // 403/409 from an MLS step: the Call left ACTIVE, the Device/session
   // changed, or the Call revision moved. Re-inspect the canonical owners
@@ -1601,6 +1650,8 @@ async function dial(contact,media) {
     document.querySelector?.("#pl-current-call")?.scrollIntoView?.({behavior:"smooth",block:"start"});
   message("Вызов создан. Ожидается реальное принятие другим участником.");
   watchOutgoingAnswer(call.callId);
+  void prestageCallerMls(session,call.callId).catch(error=>
+    authDiagnostic("mls_prestage","failed",error,{mlsPhase:"prestage"}));
 }
 // The caller learns the callee's ACCEPT only by reading the canonical Call.
 // The periodic refresh does so every 2.4 s, which alone delayed MLS setup by

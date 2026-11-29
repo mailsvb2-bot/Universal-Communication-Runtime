@@ -62,6 +62,8 @@ const context={
   mlsPreparation:null,
   // Public WASM prewarm is nonblocking and never owns Call authorization.
   mlsWasm:async()=>({}),
+  // Ringing-time local MLS prestage is local-only and never owns authority.
+  prestageCallerMls:async()=>false,
   // This isolated regression executes Call code without the page diagnostics.
   // Diagnostics are observation-only; they do not own media or grant authority.
   authDiagnostic(){},
@@ -497,6 +499,8 @@ const incomingContext={
   btn:(label,callback)=>{handlers.set(label,callback);return {label};},
   activeCallLocator:()=>incomingLocator,
   mlsWasm:async()=>({}),
+  // Ringing-time local MLS prestage is local-only and never owns authority.
+  prestageCallerMls:async()=>false,
   calls:{},
   host:{},
   principalScope:user=>JSON.stringify([user.tenantId,user.namespaceId,user.participantId,user.deviceId]),
