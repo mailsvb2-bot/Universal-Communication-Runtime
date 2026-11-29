@@ -324,6 +324,9 @@ struct State {
     /// `UCR_FIRST_PARTY_CALL_WAIT=1` enables the incoming-call long-poll
     /// wake-up endpoint. Default off: clients keep periodic polling only.
     call_wait_enabled: bool,
+    /// Wakes `call/wait` holders right after an in-process canonical write;
+    /// they re-read the revision instead of waiting for the next poll step.
+    call_wake: tokio::sync::Notify,
 }
 
 #[derive(Debug)]
@@ -394,6 +397,7 @@ pub(super) async fn serve(
         sessions: Mutex::new(SessionLedger::default()),
         protected_actions: Mutex::new(HashMap::new()),
         call_wait_enabled: call_wait_enabled_from_env(),
+        call_wake: tokio::sync::Notify::new(),
     });
     println!(
         "UCR_FIRST_PARTY_READY loopback={} https_edge=required",
@@ -2269,7 +2273,9 @@ fn require_post_headers(request: &Request<Incoming>, origin: &str) -> Result<(),
 /// Upper bound one wake-up request is held open; the browser re-issues it.
 /// Must stay below the realtime-web edge proxy timeout (`ROOM_PROXY_TIMEOUT`).
 const CALL_WAIT_MAX: Duration = Duration::from_secs(15);
-/// Server-side check period of the single-row revision (in-process read).
+/// Fallback check period of the single-row revision (in-process read). Writes
+/// through this BFF wake holders immediately (`State::call_wake`); the step
+/// still catches writes made by other owners or processes.
 const CALL_WAIT_STEP: Duration = Duration::from_millis(250);
 
 fn call_wait_enabled_from_env() -> bool {
@@ -2309,6 +2315,11 @@ async fn call_wait(
     };
     let deadline = Instant::now() + CALL_WAIT_MAX;
     loop {
+        // Register for the wake BEFORE reading, so a write that lands between
+        // the read and the sleep is never missed.
+        let woken = state.call_wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
         revalidate_session(state, auth)?;
         let revision = current()?;
         if revision != since {
@@ -2317,7 +2328,10 @@ async fn call_wait(
         if Instant::now() >= deadline {
             return Ok(json!({"revision": revision.to_string(), "changed": false}));
         }
-        tokio::time::sleep(CALL_WAIT_STEP).await;
+        tokio::select! {
+            () = &mut woken => {}
+            () = tokio::time::sleep(CALL_WAIT_STEP) => {}
+        }
     }
 }
 
@@ -2459,6 +2473,11 @@ async fn dispatch_post_with_provider_cleanup(
     session: Option<&Session>,
 ) -> Result<(Value, Option<String>), StatusCode> {
     let response = dispatch_post(state, path, body, session)?;
+    if state.call_wait_enabled {
+        // Any accepted write may have moved the authorization revision; the
+        // holders re-check it (still fully re-authorized) instead of sleeping.
+        state.call_wake.notify_waiters();
+    }
     if path == "/v1/first-party/call/signal" {
         let request: SignalRequest = parse(body)?;
         let auth = session.ok_or(StatusCode::UNAUTHORIZED)?;

@@ -78,6 +78,7 @@ fn state(path: &PathBuf) -> State {
         sessions: Mutex::new(SessionLedger::default()),
         protected_actions: Mutex::new(HashMap::new()),
         call_wait_enabled: true,
+        call_wake: tokio::sync::Notify::new(),
     }
 }
 
@@ -3221,5 +3222,47 @@ async fn incoming_call_wait_wakes_on_new_call_and_stops_after_logout() {
         super::call_wait(&server, &alice_session, None).await.err(),
         Some(StatusCode::NOT_FOUND),
         "default-off flag keeps the endpoint absent"
+    );
+}
+
+/// Instant connect: a canonical write through the BFF wakes a held
+/// `call/wait` at once instead of on the next 250 ms server poll step.
+#[tokio::test]
+async fn call_wait_wakes_immediately_after_bff_write() {
+    let db = TestDb::new();
+    let server = std::sync::Arc::new(state(&db.0));
+    let (alice, _, _) = signup(&server, 131);
+    let (bob, _, _) = signup(&server, 132);
+    let bob_session = session_of(&server, &bob);
+    let since = super::call_wait(&server, &bob_session, None).await.unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let waiter = {
+        let server = std::sync::Arc::clone(&server);
+        tokio::spawn(async move {
+            let woke = super::call_wait(&server, &bob_session, Some(since.as_str())).await;
+            (woke, std::time::Instant::now())
+        })
+    };
+    // Let the waiter observe the unchanged revision and park.
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let body = serde_json::to_vec(&json!({"binding": alice, "intent": {"peerIdentityId": bob.participant_id, "media": "audio", "idempotencyKey": "instant-wake"}})).unwrap();
+    let alice_session = session_of(&server, &alice);
+    let written = std::time::Instant::now();
+    super::dispatch_post_with_provider_cleanup(
+        &server,
+        "/v1/first-party/call/start",
+        &body,
+        Some(&alice_session),
+    )
+    .await
+    .expect("Alice dials Bob");
+    let (woke, at) = waiter.await.unwrap();
+    assert_eq!(woke.unwrap()["changed"], true);
+    let latency = at.saturating_duration_since(written);
+    assert!(
+        latency < std::time::Duration::from_millis(100),
+        "held call/wait must wake on the write, not the poll step: {latency:?}"
     );
 }
