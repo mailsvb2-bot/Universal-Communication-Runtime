@@ -628,6 +628,46 @@ export function createUcrFirstPartyHttpHost(
     return parseTrust(await request("POST", "/v1/first-party/device/inspect", {binding: user}));
   };
 
+  // Recipient KeyPackage proof over an already server-read descriptor.
+  const signKeyPackage = async (
+    auth: UcrAuthenticatedFirstEntry,
+    input: {callId: string; keyPackage: Uint8Array},
+    descriptor: UcrEndpointMlsCallDescriptor,
+  ) => {
+    if (descriptor.creatorPrincipalId === auth.participantId) {
+      throw new Error("MLS recipient KeyPackage must be signed by its own Device");
+    }
+    const scope: UcrDeviceVaultScope = {
+      tenantId: auth.tenantId, namespaceId: auth.namespaceId, deviceId: auth.deviceId,
+    };
+    const signer = await vault.load(scope);
+    if (!signer || typeof signer.keyId !== "string" ||
+        !(signer.publicKey instanceof Uint8Array) || signer.publicKey.length !== 32 ||
+        !(input.keyPackage instanceof Uint8Array) || input.keyPackage.length < 1 ||
+        input.keyPackage.length > 8192) {
+      throw new Error("protected recipient MLS signer or KeyPackage unavailable");
+    }
+    const hash = new Uint8Array(await globalThis.crypto.subtle.digest(
+      "SHA-256", input.keyPackage as Uint8Array<ArrayBuffer>,
+    ));
+    const proof = new TextEncoder().encode(
+      "ucr-first-party-endpoint-mls-key-package.v1\u0000" + JSON.stringify([
+        auth.tenantId, auth.namespaceId, auth.participantId, auth.deviceId,
+        signer.keyId, input.callId, descriptor.groupId, encodeBase64Url(hash),
+      ]),
+    );
+    const signature = await vault.signChallenge(scope, proof);
+    if (!(signature instanceof Uint8Array) || signature.length !== 64) {
+      throw new Error("MLS KeyPackage signer failed");
+    }
+    return {
+      recipientDeviceId: auth.deviceId,
+      recipientSignerKeyId: signer.keyId,
+      recipientKeyPackageBase64Url: encodeBase64Url(input.keyPackage),
+      recipientSignatureBase64Url: encodeBase64Url(signature),
+    };
+  };
+
   return {
     resumeAuthenticatedDevice: session,
     inspect,
@@ -780,8 +820,8 @@ export function createUcrFirstPartyHttpHost(
         ])
       );
       const signature = await vault.signChallenge(scope, proof);
-      if (!(signature instanceof Uint8Array) || signature.length !== 64 ||
-          !sameBinding(auth, await session())) {
+      // Session binding is enforced by the server on the POST below.
+      if (!(signature instanceof Uint8Array) || signature.length !== 64) {
         throw new Error("endpoint MLS group creator signing failed");
       }
       const result = await request("POST", "/v1/first-party/call/mls-create", {
@@ -802,40 +842,7 @@ export function createUcrFirstPartyHttpHost(
     async prepareEndpointMlsKeyPackage(binding, input) {
       const auth = snapshotBinding(binding);
       // describeAcceptedCallMls is server-bound to this session and re-checks it.
-      const descriptor = await this.describeAcceptedCallMls(auth, input);
-      if (descriptor.creatorPrincipalId === auth.participantId) {
-        throw new Error("MLS recipient KeyPackage must be signed by its own Device");
-      }
-      const scope: UcrDeviceVaultScope = {
-        tenantId: auth.tenantId, namespaceId: auth.namespaceId, deviceId: auth.deviceId,
-      };
-      const signer = await vault.load(scope);
-      if (!signer || typeof signer.keyId !== "string" ||
-          !(signer.publicKey instanceof Uint8Array) || signer.publicKey.length !== 32 ||
-          !(input.keyPackage instanceof Uint8Array) || input.keyPackage.length < 1 ||
-          input.keyPackage.length > 8192) {
-        throw new Error("protected recipient MLS signer or KeyPackage unavailable");
-      }
-      const hash = new Uint8Array(await globalThis.crypto.subtle.digest(
-        "SHA-256", input.keyPackage as Uint8Array<ArrayBuffer>,
-      ));
-      const proof = new TextEncoder().encode(
-        "ucr-first-party-endpoint-mls-key-package.v1\u0000" + JSON.stringify([
-          auth.tenantId, auth.namespaceId, auth.participantId, auth.deviceId,
-          signer.keyId, input.callId, descriptor.groupId, encodeBase64Url(hash),
-        ]),
-      );
-      const signature = await vault.signChallenge(scope, proof);
-      if (!(signature instanceof Uint8Array) || signature.length !== 64 ||
-          !sameBinding(auth, await session())) {
-        throw new Error("MLS KeyPackage signer failed or session rotated");
-      }
-      return {
-        recipientDeviceId: auth.deviceId,
-        recipientSignerKeyId: signer.keyId,
-        recipientKeyPackageBase64Url: encodeBase64Url(input.keyPackage),
-        recipientSignatureBase64Url: encodeBase64Url(signature),
-      };
+      return await signKeyPackage(auth, input, await this.describeAcceptedCallMls(auth, input));
     },
     async publishEndpointMlsOffer(binding, input) {
       const auth = snapshotBinding(binding);
@@ -843,7 +850,9 @@ export function createUcrFirstPartyHttpHost(
       if (descriptor.creatorPrincipalId === auth.participantId) {
         throw new Error("initiator cannot publish peer MLS offer");
       }
-      const offer = await this.prepareEndpointMlsKeyPackage(auth, input);
+      // Reuse the descriptor just read: a second identical read added a
+      // serial round trip and proved nothing new before the server-bound POST.
+      const offer = await signKeyPackage(auth, input, descriptor);
       const result = await request("POST", "/v1/first-party/call/mls-offer", {
         binding: auth, callId: input.callId, expectedRevision: input.expectedRevision,
         recipientSignerKeyId: offer.recipientSignerKeyId,
@@ -894,7 +903,6 @@ export function createUcrFirstPartyHttpHost(
     },
     async addEndpointMlsPeer(binding, input) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) throw new Error("first-party account changed");
       const descriptor = await this.describeAcceptedCallMls(auth, input);
       if (descriptor.creatorPrincipalId !== auth.participantId ||
           descriptor.groupRevision === null ||
@@ -931,8 +939,7 @@ export function createUcrFirstPartyHttpHost(
         ]),
       );
       const signature = await vault.signChallenge(scope, proof);
-      if (!(signature instanceof Uint8Array) || signature.length !== 64 ||
-          !sameBinding(auth, await session())) {
+      if (!(signature instanceof Uint8Array) || signature.length !== 64) {
         throw new Error("endpoint MLS Commit signing failed");
       }
       const result = await request("POST", "/v1/first-party/call/mls-add-peer", {
@@ -959,7 +966,6 @@ export function createUcrFirstPartyHttpHost(
     },
     async fetchEndpointMlsBootstrap(binding, input) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) throw new Error("first-party account changed");
       const descriptor = await this.describeAcceptedCallMls(auth, input);
       const value = await request("POST", "/v1/first-party/call/mls-bootstrap", {
         binding: auth, callId: input.callId, expectedRevision: input.expectedRevision,
@@ -1007,9 +1013,7 @@ export function createUcrFirstPartyHttpHost(
       callId: string; expectedRevision: number
     }) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) {
-        throw new Error("first-party account changed before accepted Call Join");
-      }
+      // Server-bound: join-accepted rejects a binding other than the session's.
       const issued = parseIssuance(await request(
         "POST", "/v1/first-party/call/join-accepted", {
           binding: auth, callId: requiredId(input.callId,"Call"),

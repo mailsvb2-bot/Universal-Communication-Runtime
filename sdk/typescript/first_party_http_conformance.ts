@@ -415,12 +415,14 @@ for (const invalid of [
 {
   const paths: string[] = [];
   let serverSession = binding;
+  let bootstrapReply: unknown = null;
   const countingHost = createUcrFirstPartyHttpHost(first.vault, {
     origin,
     fetchImpl: async (url, init) => {
       const path = new URL(String(url)).pathname;
       paths.push(path);
       if (path === "/v1/first-party/session") return reply(serverSession);
+      if (path === "/v1/first-party/call/mls-bootstrap") return reply(bootstrapReply);
       if (path === "/v1/first-party/call/mls-descriptor") {
         const body = JSON.parse(String((init as RequestInit | undefined)?.body ?? "{}"));
         if (body.binding?.deviceId !== serverSession.deviceId) return reply({error: "403"}, 403);
@@ -432,6 +434,19 @@ for (const invalid of [
   await countingHost.describeAcceptedCallMls(binding, descriptorRequest);
   assert.deepEqual(paths, ["/v1/first-party/call/mls-descriptor", "/v1/first-party/session"],
     "descriptor: one request, then the post-response session re-check");
+  // Recipient Welcome fetch: descriptor + bootstrap, each followed only by
+  // the post-response session re-check (no pre-reads the server enforces).
+  paths.length = 0;
+  bootstrapReply = {
+    callId: direct.callId, groupId: acceptedMlsDescriptor.groupId, deviceId: binding.deviceId,
+    admissionEventId: "admission-1", welcomeBase64Url: "CA", welcomeEpoch: 1,
+    welcomeStateRef: "ref-1", commits: [], cryptoEpoch: 1, cryptoStateRef: "ref-1",
+  };
+  await countingHost.fetchEndpointMlsBootstrap(binding, descriptorRequest);
+  assert.deepEqual(paths, [
+    "/v1/first-party/call/mls-descriptor", "/v1/first-party/session",
+    "/v1/first-party/call/mls-bootstrap", "/v1/first-party/session",
+  ], "bootstrap: no redundant session pre-read or second descriptor");
   serverSession = second;
   await assert.rejects(countingHost.describeAcceptedCallMls(binding, descriptorRequest),
     /HTTP 403/, "a rotated session is refused by the canonical owner");

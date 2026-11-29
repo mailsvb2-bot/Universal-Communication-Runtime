@@ -1084,16 +1084,33 @@ async function mlsWasm(){
   return mlsModulePromise;
 }
 async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
+  // 403/409 from an MLS step: the Call left ACTIVE, the Device/session
+  // changed, or the Call revision moved. Re-inspect the canonical owners
+  // once: withdrawal or a Device change throws "cancelled by"; a moved
+  // revision re-runs this journaled, idempotent prepare once at the new
+  // revision; an unchanged revision fails closed with the server's refusal.
+  const seen={revision:null};
+  try{
+    return await prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,null);
+  }catch(error){
+    if(seen.revision===null||
+       !/HTTP 40[39]\b/.test(String(error instanceof Error?error.message:error)))throw error;
+    return await prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,error);
+  }
+}
+async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,refusal){
   const selected=active;
-  const check=async()=>{
+  // Synchronous local fence: this page must still own the same selected Call.
+  const fence=()=>{
     if(navigating||accountScope!==selectedScope||!active||
        active.terminating||active.call.callId!==callId||
        active.call.state!=="active"||activeCallLocator()!==locator)
       throw Error("MLS preparation cancelled by Call withdrawal");
-    // Both are independent, read-only inspections against the canonical
-    // Device and Call owners. They must BOTH succeed and match the selected
-    // scope/revision before any MLS mutation or signed Join is authorized.
-    // Sequential HTTP round-trips here multiply across several MLS phases.
+  };
+  // ONE canonical Device+Call inspection establishes the selected scope and
+  // the accepted Call revision. Both reads must succeed and match.
+  const inspect=async()=>{
+    fence();
     const [user,call]=await Promise.all([
       host.resumeAuthenticatedDevice(),calls.inspect(callId)
     ]);
@@ -1103,7 +1120,23 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
       throw Error("MLS preparation cancelled by canonical Call");
     return {user,call};
   };
+  // Every MLS step below is ONE server request that atomically re-validates
+  // the durable session, live signer key, body binding, current Device and
+  // the accepted Call at EXACTLY live.call.revision (compare-and-swap in
+  // first_party_call_join_admission) before reading or mutating anything.
+  // Re-running the client inspection before and after each step proved
+  // nothing more and cost two to five serial round trips per step. Between
+  // steps only the local fence runs; a server refusal is classified below.
   let live=null;
+  const check=async()=>{
+    fence();
+    if(!live){
+      live=await inspect();
+      if(refusal&&live.call.revision===seen.revision)throw refusal;
+      seen.revision=live.call.revision;
+    }
+    return live;
+  };
   const requestOf=()=>({callId,expectedRevision:live.call.revision});
   const pullDescriptor=async()=>{
     live=await check();

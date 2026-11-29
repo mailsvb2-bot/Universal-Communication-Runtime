@@ -239,4 +239,40 @@ assert.equal(creatorGenerations,1,"same-prepare commit must not mint a second Gr
 assert.deepEqual(order,["create","commit"]);
 bob.context.active.terminating=true;
 await assert.rejects(bob.prepare(),/Call withdrawal/);
+bob.context.active.terminating=false;
+// Instant connect: ONE canonical Device+Call inspection per prepare. Each MLS
+// step is a single server request fenced atomically by session, binding,
+// Device and Call-revision compare-and-swap; no client re-inspection around it.
+{
+  let inspections=0;
+  const resume=alice.context.host.resumeAuthenticatedDevice;
+  const inspectCall=alice.context.calls.inspect;
+  alice.context.host.resumeAuthenticatedDevice=async()=>{inspections++;return resume();};
+  alice.context.calls.inspect=async id=>inspectCall(id);
+  assert.equal(await alice.prepare(),true);
+  assert.equal(inspections,1,"one canonical inspection per prepare, not one per MLS step");
+  // A step refused because the Call revision moved retries ONCE at the new revision.
+  const describe=alice.context.host.describeAcceptedCallMls;
+  let refused=0;
+  alice.context.host.describeAcceptedCallMls=async(b,input)=>{
+    if(input.expectedRevision===2){refused++;throw Error("first-party canonical authority rejected request: HTTP 403");}
+    return describe(b,input);
+  };
+  let callReads=0;
+  alice.context.calls.inspect=async()=>({...directCall,revision:callReads++===0?2:3});
+  inspections=0;
+  assert.equal(await alice.prepare(),true,"moved revision: re-inspect and retry once");
+  assert.equal(refused,1);assert.equal(inspections,2);
+  // Same revision refused again: fail closed, no retry loop.
+  alice.context.host.describeAcceptedCallMls=async()=>{refused++;throw Error("first-party canonical authority rejected request: HTTP 403");};
+  refused=0;
+  await assert.rejects(alice.prepare(),/HTTP 403/);
+  assert.equal(refused,1,"unchanged revision must not retry");
+  // The Call left ACTIVE server-side: classified as cancellation.
+  alice.context.calls.inspect=async()=>({...directCall,revision:3,state:"terminated"});
+  await assert.rejects(alice.prepare(),/cancelled by canonical Call/);
+  alice.context.host.describeAcceptedCallMls=describe;
+  alice.context.calls.inspect=inspectCall;
+  alice.context.host.resumeAuthenticatedDevice=resume;
+}
 console.log("PASS: first-party pre-Join MLS coordinator: recover uncertain epoch-zero Group publication -> same sealed KeyPackage retry -> signed Commit -> recipient Welcome -> two-device roster -> revoke fence (MOCK, NOT live media)");
