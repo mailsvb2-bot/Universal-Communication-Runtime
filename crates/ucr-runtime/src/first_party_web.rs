@@ -404,6 +404,8 @@ pub(super) async fn serve(
             .accept()
             .await
             .map_err(|e| format!("BFF accept: {e}"))?;
+        // Interactive request/response hop: never wait for a delayed ACK.
+        let _ = stream.set_nodelay(true);
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             let io = TokioIo::new(stream);

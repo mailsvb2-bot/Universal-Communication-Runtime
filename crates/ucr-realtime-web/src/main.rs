@@ -500,6 +500,10 @@ async fn run() -> Result<(), String> {
             .accept()
             .await
             .map_err(|error| format!("accept browser gateway connection: {error}"))?;
+        // The HTTPS edge speaks HTTP/2 here: concurrent call-setup responses
+        // are separate frame writes. Nagle would hold every second write for
+        // the edge's delayed ACK (~40 ms Linux, up to 200 ms Windows).
+        let _ = stream.set_nodelay(true);
         let io = TokioIo::new(stream);
         let connection_state = state.clone();
         tokio::spawn(async move {
@@ -619,6 +623,8 @@ async fn forward_first_party(
         }
     };
     let stream = TcpStream::connect(upstream).await.map_err(|_| ())?;
+    // Interactive request/response hop: never wait for a delayed ACK.
+    let _ = stream.set_nodelay(true);
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| ())?;
