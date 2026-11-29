@@ -733,9 +733,11 @@ export function createUcrFirstPartyHttpHost(
     },
     async describeAcceptedCallMls(binding, input) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) {
-        throw new Error("first-party account changed before endpoint MLS bootstrap");
-      }
+      // No session read BEFORE the request: the canonical server rejects any
+      // body binding that differs from the cookie session (ensure_binding ->
+      // 403), so a pre-read only adds a serial round-trip per MLS step. The
+      // post-response check below still refuses a response consumed after an
+      // account/Device change.
       const descriptor = parseEndpointMlsCallDescriptor(await request(
         "POST", "/v1/first-party/call/mls-descriptor", {
           binding: auth, callId: requiredId(input.callId, "Call"),
@@ -756,9 +758,7 @@ export function createUcrFirstPartyHttpHost(
     },
     async publishEndpointMlsGroup(binding, input) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) {
-        throw new Error("first-party account changed before signed MLS creation");
-      }
+      // describeAcceptedCallMls is server-bound to this session and re-checks it.
       const descriptor = await this.describeAcceptedCallMls(auth, input);
       if (descriptor.creatorPrincipalId !== auth.participantId) {
         throw new Error("only the authorized Call initiator may create endpoint MLS");
@@ -801,9 +801,7 @@ export function createUcrFirstPartyHttpHost(
 
     async prepareEndpointMlsKeyPackage(binding, input) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) {
-        throw new Error("first-party session changed before MLS KeyPackage proof");
-      }
+      // describeAcceptedCallMls is server-bound to this session and re-checks it.
       const descriptor = await this.describeAcceptedCallMls(auth, input);
       if (descriptor.creatorPrincipalId === auth.participantId) {
         throw new Error("MLS recipient KeyPackage must be signed by its own Device");

@@ -408,6 +408,35 @@ for (const invalid of [
   );
 }
 
+// Every MLS rendezvous step is round-trip bound on a real network. The server
+// already rejects a body binding that differs from the cookie session, so the
+// descriptor read is ONE request plus the post-response session re-check;
+// a mismatched session still fails closed (403 from the canonical owner).
+{
+  const paths: string[] = [];
+  let serverSession = binding;
+  const countingHost = createUcrFirstPartyHttpHost(first.vault, {
+    origin,
+    fetchImpl: async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      paths.push(path);
+      if (path === "/v1/first-party/session") return reply(serverSession);
+      if (path === "/v1/first-party/call/mls-descriptor") {
+        const body = JSON.parse(String((init as RequestInit | undefined)?.body ?? "{}"));
+        if (body.binding?.deviceId !== serverSession.deviceId) return reply({error: "403"}, 403);
+        return reply(acceptedMlsDescriptor);
+      }
+      throw new Error("unexpected descriptor route: " + path);
+    },
+  });
+  await countingHost.describeAcceptedCallMls(binding, descriptorRequest);
+  assert.deepEqual(paths, ["/v1/first-party/call/mls-descriptor", "/v1/first-party/session"],
+    "descriptor: one request, then the post-response session re-check");
+  serverSession = second;
+  await assert.rejects(countingHost.describeAcceptedCallMls(binding, descriptorRequest),
+    /HTTP 403/, "a rotated session is refused by the canonical owner");
+}
+
 await expectLateDeviceResponseRefused(
   "/v1/first-party/call/mls-descriptor", acceptedMlsDescriptor,
   host => host.describeAcceptedCallMls(binding, {callId: direct.callId, expectedRevision: 7}),
