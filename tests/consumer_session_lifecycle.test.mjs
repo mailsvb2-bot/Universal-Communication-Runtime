@@ -30,6 +30,7 @@ test("logout during contact load cannot restore old account widgets or start pol
       tenantId:"tenant",namespaceId:null,participantId:"alice",deviceId:"device",
     }),
     rememberBinding(){},forgetActiveCall(){},plSetSignedIn(){},showActive(){},
+    sweepStaleMlsPrestages:async()=>0,
     renderIncoming(){},renderContacts(){contactsRendered++},
     el:id=>elements[id]||{replaceChildren(){}},
     principalScope:u=>JSON.stringify([u.tenantId,u.namespaceId,u.participantId,u.deviceId]),
