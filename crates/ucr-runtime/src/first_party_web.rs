@@ -341,8 +341,9 @@ struct State {
     // One in-process serialization gate per canonical Device. Weak entries are
     // pruned so anonymous/retired Devices cannot grow this map without bound.
     protected_actions: Mutex<HashMap<Binding, Weak<Mutex<()>>>>,
-    /// `UCR_FIRST_PARTY_CALL_WAIT=1` enables the incoming-call long-poll
-    /// wake-up endpoint. Default off: clients keep periodic polling only.
+    /// Incoming-call / rendezvous long-poll wake-up endpoint (`call/wait`).
+    /// Default ON; `UCR_FIRST_PARTY_CALL_WAIT=0` opts out (404), and the
+    /// browser then keeps its periodic polling as the only path.
     call_wait_enabled: bool,
     /// Wakes `call/wait` holders right after an in-process canonical write;
     /// they re-read the revision instead of waiting for the next poll step.
@@ -2357,10 +2358,18 @@ const CALL_WAIT_MAX: Duration = Duration::from_secs(15);
 const CALL_WAIT_STEP: Duration = Duration::from_millis(250);
 
 fn call_wait_enabled_from_env() -> bool {
-    std::env::var("UCR_FIRST_PARTY_CALL_WAIT").is_ok_and(|value| {
+    call_wait_enabled_from(std::env::var("UCR_FIRST_PARTY_CALL_WAIT").ok().as_deref())
+}
+
+/// Default ON: the wake-up carries no Call data and every step is fully
+/// re-authorized, so enabling it changes latency only, never authority.
+/// Only an explicit `0`/`false`/`off`/`no` opts out; an unrecognized value
+/// keeps the default instead of silently disabling instant connect.
+fn call_wait_enabled_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on"
+            "0" | "false" | "off" | "no"
         )
     })
 }

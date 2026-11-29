@@ -3328,8 +3328,21 @@ async fn incoming_call_wait_wakes_on_new_call_and_stops_after_logout() {
     assert_eq!(
         super::call_wait(&server, &alice_session, None).await.err(),
         Some(StatusCode::NOT_FOUND),
-        "default-off flag keeps the endpoint absent"
+        "explicit opt-out (UCR_FIRST_PARTY_CALL_WAIT=0) keeps the endpoint absent"
     );
+}
+
+/// `call/wait` is on by default; only an explicit opt-out disables it.
+#[test]
+fn call_wait_is_default_on_with_explicit_opt_out() {
+    use super::call_wait_enabled_from as enabled;
+    assert!(enabled(None), "unset => on");
+    for on in ["1", "true", "ON", " yes ", "", "garbage"] {
+        assert!(enabled(Some(on)), "{on:?} keeps the default (on)");
+    }
+    for off in ["0", "false", "OFF", " no ", "Off"] {
+        assert!(!enabled(Some(off)), "{off:?} opts out");
+    }
 }
 
 /// Instant connect: a canonical write through the BFF wakes a held

@@ -2035,12 +2035,16 @@ async function initialize() {
   },800);
   startIncomingCallWake();
 }
-// Item C6: optional incoming-call wake-up (server flag
-// UCR_FIRST_PARTY_CALL_WAIT, default off). The long-poll response carries no
-// Call data; it only triggers the same authorized refresh() the periodic
-// poller runs. 404 (flag off) or repeated errors stop it and leave the
-// periodic polling above as the only path. No third-party push service.
+// Item C6: incoming-call / rendezvous wake-up (server flag
+// UCR_FIRST_PARTY_CALL_WAIT, default on, `=0` opts out). The long-poll
+// response carries no Call data; it only triggers the same authorized
+// refresh() the periodic poller runs and ends an MLS rendezvous sleep early.
+// The periodic polling above always keeps running, so it is the automatic
+// fallback: 404 (opted out) or a malformed answer stops the wake-up for this
+// page; three failures in a row pause it for CALL_WAIT_RETRY_MS, then it
+// re-probes. No third-party push service.
 let incomingWakeGeneration = 0, incomingWakeController = null;
+const CALL_WAIT_RETRY_MS = 60000;
 // A pending MLS rendezvous sleep; a canonical revision change ends it early.
 let mlsPeerWake = null;
 function mlsPeerWait(ms) {
@@ -2087,8 +2091,9 @@ function startIncomingCallWake() {
       if (response && response.status === 404) return;
       if (!response || !response.ok) {
         failures += 1;
-        if (failures >= 3) return;
-        await new Promise(resolve => setTimeout(resolve, 2500 * failures));
+        const pause = failures >= 3 ? CALL_WAIT_RETRY_MS : 2500 * failures;
+        if (failures >= 3) failures = 0;
+        await new Promise(resolve => setTimeout(resolve, pause));
         continue;
       }
       failures = 0;
