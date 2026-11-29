@@ -1121,7 +1121,14 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
   // milliseconds. Returning immediately forced the caller to restart the whole
   // MLS prepare on the 800 ms page poll, which is the long "Ждём ключ" stall.
   // The isolated coordinator test has no timer: one probe, same false result.
-  const pollMlsPeer=async(phase,probe)=>{
+  // Waiting for the peer is a READ of canonical progress. Re-running the full
+  // Device+Call fence (about five sequential round trips) on every attempt
+  // made each MLS hand-off cost several network RTTs plus the sleep. Between
+  // attempts, read only the one already server-authorized MLS resource; run
+  // the complete fenced probe once it reports progress (or fails), so every
+  // mutation still follows a fresh check(). A canonical revision wake-up
+  // (call/wait, when enabled) ends the sleep early.
+  const pollMlsPeer=async(phase,probe,progressed=null)=>{
     if(typeof message==="function"){
       message(phase==="wait_group"
         ?"Звонок принят. Ждём криптогруппу собеседника…"
@@ -1130,18 +1137,26 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
           :"Ключ отправлен. Ждём подтверждение собеседника…");
     }
     const timed=typeof setTimeout==="function";
-    const attempts=timed?24:1;
-    let delay=200;
-    for(let attempt=0;attempt<attempts;attempt++){
-      const found=await probe();
-      if(found)return found;
+    // Same bounded rendezvous window as before (~8.6 s of waits).
+    const deadline=Date.now()+8600;
+    let delay=100,fenced=true;
+    for(;;){
+      if(fenced){
+        const found=await probe();
+        if(found)return found;
+      }
       authDiagnostic("mls_prepare","pending",null,{mlsPhase:phase});
-      if(!timed||attempt+1===attempts)break;
-      await new Promise(resolve=>setTimeout(resolve,delay));
-      delay=Math.min(400,delay+40);
+      if(!timed||Date.now()>=deadline)break;
+      await (typeof mlsPeerWait==="function"
+        ?mlsPeerWait(delay):new Promise(resolve=>setTimeout(resolve,delay)));
+      delay=Math.min(300,delay+25);
+      fenced=!progressed||await progressed().then(Boolean,()=>true);
     }
     return null;
   };
+  // Unfenced progress reads; a failure defers to the fenced probe's error.
+  const describedProgress=accept=>async()=>
+    accept(await host.describeAcceptedCallMls(live.user,requestOf()));
   const key=mlsStateKey(live.user,descriptor);
   rememberCallInfo({callState:live.call.state,
     role:callRoleOf({call:live.call,identity:live.user.participantId}),
@@ -1223,7 +1238,7 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
           const published=confirmed.cryptoEpoch===0?confirmed:await pollMlsPeer("published_group",async()=>{
             const next=await pullDescriptor();
             return next.cryptoEpoch===0?next:null;
-          });
+          },describedProgress(next=>next.cryptoEpoch===0));
           if(!published)return false;
           descriptor=published;
           // Keep the Group that just published. Rebuilding it from IndexedDB
@@ -1280,7 +1295,7 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
               const next=await host.listEndpointMlsOffers(live.user,requestOf());
               live=await check();
               return next.length?next:null;
-            });
+            },async()=>(await host.listEndpointMlsOffers(live.user,requestOf())).length>0);
             if(!found)return false;
             offers=found;
           }
@@ -1338,7 +1353,7 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
           const published=await pollMlsPeer("wait_group",async()=>{
             const next=await pullDescriptor();
             return next.cryptoEpoch===null?null:next;
-          });
+          },describedProgress(next=>next.cryptoEpoch!==null));
           if(!published)return false;
           descriptor=published;
         }
@@ -1365,7 +1380,7 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
           const admitted=await pollMlsPeer("wait_welcome",async()=>{
             const next=await pullDescriptor();
             return next.cryptoEpoch!==null&&next.cryptoEpoch>=1?next:null;
-          });
+          },describedProgress(next=>next.cryptoEpoch!==null&&next.cryptoEpoch>=1));
           if(!admitted)return false;
           descriptor=admitted;
         }
@@ -1552,6 +1567,33 @@ async function dial(contact,media) {
   if(typeof document!=="undefined")
     document.querySelector?.("#pl-current-call")?.scrollIntoView?.({behavior:"smooth",block:"start"});
   message("Вызов создан. Ожидается реальное принятие другим участником.");
+  watchOutgoingAnswer(call.callId);
+}
+// The caller learns the callee's ACCEPT only by reading the canonical Call.
+// The periodic refresh does so every 2.4 s, which alone delayed MLS setup by
+// up to 2.4 s after every accepted call. While OUR outgoing Call rings, read
+// just that Call (one server-authorized request) every ~300 ms, bounded to
+// one minute; any change hands over to the normal fully fenced refresh().
+// Errors stop the watch and leave periodic polling as the only path.
+async function watchOutgoingAnswer(callId) {
+  if (typeof setTimeout !== "function") return;
+  const scope = accountScope, generation = uiAuthGeneration;
+  const until = Date.now() + 60000;
+  const ringing = () => !navigating && scope === accountScope &&
+    generation === uiAuthGeneration && active?.call?.callId === callId &&
+    ["inviting","ringing"].includes(active.call.state);
+  while (ringing() && Date.now() < until) {
+    await new Promise(resolve => setTimeout(resolve, 300));
+    if (!ringing()) return;
+    const known = active.call.state;
+    let fresh;
+    try { fresh = await calls.inspect(callId); } catch (error) { return; }
+    if (!ringing()) return;
+    if (fresh?.callId === callId && fresh.state !== known) {
+      void refresh().catch(err => authDiagnostic("periodic_refresh","failed",err));
+      return;
+    }
+  }
 }
 // Incoming alerts reflect only the authenticated Call owner's verified list.
 // A tab title remains visible without prompting for browser notification grants.
@@ -1800,6 +1842,19 @@ async function initialize() {
 // poller runs. 404 (flag off) or repeated errors stop it and leave the
 // periodic polling above as the only path. No third-party push service.
 let incomingWakeGeneration = 0, incomingWakeController = null;
+// A pending MLS rendezvous sleep; a canonical revision change ends it early.
+let mlsPeerWake = null;
+function mlsPeerWait(ms) {
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timeout);
+      if (mlsPeerWake === done) mlsPeerWake = null;
+      resolve();
+    };
+    const timeout = setTimeout(done, ms);
+    mlsPeerWake = done;
+  });
+}
 function stopIncomingCallWake() {
   // A previous Device's outstanding 15-second wait is actual server work,
   // even if its delayed result cannot repaint the UI. Cancel it promptly
@@ -1843,6 +1898,7 @@ function startIncomingCallWake() {
       if (!result || typeof result.revision !== "string" || !/^[0-9]{1,20}$/.test(result.revision)) return;
       const changed = since !== null && result.changed === true;
       since = result.revision;
+      if (changed && mlsPeerWake) mlsPeerWake();
       if (changed && !busy && !navigating) {
         void refresh().catch(err => {
           if(generation===incomingWakeGeneration &&

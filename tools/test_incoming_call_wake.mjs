@@ -15,18 +15,21 @@ const code=source.slice(start,end);
 assert.doesNotMatch(code,/\?since=/,"no query strings through the edge proxy");
 assert.match(source,/startIncomingCallWake\(\);\n\}/,"started after periodic poller");
 
-async function run(responses,{logoutAfter=Infinity}={}){
+async function run(responses,{logoutAfter=Infinity,mlsWait=false}={}){
   const urls=[];let refreshes=0;
-  const ctx={uiAuthGeneration:1,busy:false,navigating:false,encodeURIComponent,
-    setTimeout:(f)=>f(),authDiagnostic(){},
+  const ctx={uiAuthGeneration:1,accountScope:"tenant:device",busy:false,navigating:false,
+    encodeURIComponent,AbortController,woke:false,
+    // A rendezvous sleep (60 s here) must only end through the wake-up.
+    setTimeout:(f,ms)=>ms>=60000?0:f(),clearTimeout(){},authDiagnostic(){},
     refresh:async()=>{refreshes+=1;},
     fetch:async(url)=>{urls.push(url);if(urls.length>=logoutAfter)ctx.uiAuthGeneration+=1;
       const r=responses.shift();if(!r)return {status:404,ok:false};
       if(r==="throw")throw new Error("net");
       return {status:r.status??200,ok:(r.status??200)===200,json:async()=>r.body};}};
-  runInNewContext(code+";startIncomingCallWake();",ctx);
+  runInNewContext(code+(mlsWait?";mlsPeerWait(60000).then(()=>{woke=true;});":"")+
+    ";startIncomingCallWake();",ctx);
   for(let i=0;i<50;i+=1)await new Promise(r=>setImmediate(r));
-  return {urls,refreshes};
+  return {urls,refreshes,woke:ctx.woke};
 }
 
 let r=await run([{status:404}]);
@@ -44,4 +47,8 @@ assert.equal(r.urls.length,1,"rejects malformed revision");
 
 r=await run([{body:{revision:"1",changed:false}},{body:{revision:"2",changed:true}}],{logoutAfter:1});
 assert.equal(r.urls.length,1);assert.equal(r.refreshes,0,"logout stops loop");
+r=await run([{body:{revision:"1",changed:false}},{body:{revision:"1",changed:false}}],{mlsWait:true});
+assert.equal(r.woke,false,"an unchanged revision never ends an MLS rendezvous sleep");
+r=await run([{body:{revision:"1",changed:false}},{body:{revision:"2",changed:true}}],{mlsWait:true});
+assert.equal(r.woke,true,"a canonical revision change ends the MLS rendezvous sleep");
 console.log("incoming-call wake loop: ok");
