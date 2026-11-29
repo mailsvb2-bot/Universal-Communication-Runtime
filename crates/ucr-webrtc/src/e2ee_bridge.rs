@@ -1076,7 +1076,9 @@ mod tests {
         assert_eq!(
             cancellable_transport_operation(
                 operation,
-                Instant::now() - Duration::from_millis(1),
+                Instant::now()
+                    .checked_sub(Duration::from_millis(1))
+                    .expect("past deadline"),
                 &mut close_rx,
                 "session-a",
                 "offer-a",
