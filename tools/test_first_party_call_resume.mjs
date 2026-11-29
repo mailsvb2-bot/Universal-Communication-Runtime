@@ -64,6 +64,8 @@ const context={
   mlsWasm:async()=>({}),
   // Ringing-time local MLS prestage is local-only and never owns authority.
   prestageCallerMls:async()=>false,
+  discardCallerPrestage:async()=>false,
+  sweepStaleMlsPrestages:async()=>0,
   // This isolated regression executes Call code without the page diagnostics.
   // Diagnostics are observation-only; they do not own media or grant authority.
   authDiagnostic(){},
@@ -501,6 +503,8 @@ const incomingContext={
   mlsWasm:async()=>({}),
   // Ringing-time local MLS prestage is local-only and never owns authority.
   prestageCallerMls:async()=>false,
+  discardCallerPrestage:async()=>false,
+  sweepStaleMlsPrestages:async()=>0,
   calls:{},
   host:{},
   principalScope:user=>JSON.stringify([user.tenantId,user.namespaceId,user.participantId,user.deviceId]),

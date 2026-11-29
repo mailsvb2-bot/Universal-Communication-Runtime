@@ -425,10 +425,10 @@ const SESSION_STAGES=new Set([
   "list_devices","list_contacts","incoming_calls","inspect_call",
   "initialization","periodic_refresh","visibility_refresh",
   "mls_prepare","mls_publish_group","mls_publish_offer","mls_commit",
-  "mls_welcome","join_grant","begin_media"
+  "mls_welcome","join_grant","begin_media","mls_prestage"
 ]);
 const MLS_PHASES=new Set(["prepare","wait_group","published_group","wait_offer","published_offer",
-  "committed","wait_welcome","ready","cancelled","failed","lock_unavailable"]);
+  "committed","wait_welcome","ready","cancelled","failed","lock_unavailable","prestage"]);
 const CALL_STATES=new Set(["inviting","ringing","active","reconnecting","terminated"]);
 const CALL_ROLES=new Set(["caller","callee"]);
 let sessionCallInfo={callState:null,role:null,mlsPhase:null,grantPresent:false};
@@ -669,7 +669,12 @@ async function restoreActiveCall(user) {
     }
     // A new Call (or a newer locator) wins over this in-flight inspection.
     if (active || activeCallLocator()!==locator) return;
-    if (call.state==="terminated") {forgetActiveCall(locator);return;}
+    if (call.state==="terminated") {
+      forgetActiveCall(locator);
+      void discardCallerPrestage(scope,call).catch(error=>
+        authDiagnostic("mls_prestage","failed",error,{mlsPhase:"prestage"}));
+      return;
+    }
     if(hint.acceptPending===true){
       // A prior Accept HTTP response was ambiguous. Only the canonical
       // Call owner may confirm ACTIVE. While still ringing, keep the hint
@@ -983,6 +988,30 @@ async function mlsRecord(store,key,write,record,insertOnly=false){
     });
   }finally{db.close();}
 }
+// Delete records atomically across the snapshot and wrapping-key stores.
+async function mlsDelete(entries){
+  const db=await mlsDb();
+  try{
+    await new Promise((resolve,reject)=>{
+      const tx=db.transaction([MLS_SNAPSHOTS,MLS_WRAPPING],"readwrite");
+      for(const [store,key] of entries)tx.objectStore(store).delete(key);
+      tx.oncomplete=()=>resolve();
+      tx.onerror=()=>reject(tx.error||Error("MLS IndexedDB delete failed"));
+      tx.onabort=()=>reject(tx.error||Error("MLS IndexedDB delete aborted"));
+    });
+  }finally{db.close();}
+}
+// Keys only: never load (up to 4 MiB) sealed snapshots to find markers.
+async function mlsSnapshotKeys(){
+  const db=await mlsDb();
+  try{
+    return await new Promise((resolve,reject)=>{
+      const req=db.transaction(MLS_SNAPSHOTS,"readonly").objectStore(MLS_SNAPSHOTS).getAllKeys();
+      req.onsuccess=()=>resolve(req.result.filter(key=>typeof key==="string"));
+      req.onerror=()=>reject(req.error||Error("MLS IndexedDB key scan failed"));
+    });
+  }finally{db.close();}
+}
 function mlsBytes(bytes){
   const value=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes);
   if(!value.length||value.length>MLS_MAX_SNAPSHOT)throw new MlsIntegrityError("Invalid sealed MLS snapshot");
@@ -1125,12 +1154,81 @@ async function prestageCallerMls(user,callId){
         "fp-mg-"+digest,user.deviceId);
       state.create_endpoint_group();
       await mlsSave(key,state.seal_unpublished_group(wrapping),true);
+      // Public bookkeeping only (no key material): lets an unanswered Call's
+      // Group be found and removed later. See discardPrestagedMls.
+      await mlsRecord(MLS_SNAPSHOTS,key+MLS_PRESTAGE_MARK,true,{
+        version:1,createdAt:Date.now(),tenantId:user.tenantId,
+        namespaceId:user.namespaceId??null,deviceId:user.deviceId,groupId:"fp-mg-"+digest
+      });
       return true;
     }finally{
       wrapping.fill(0);
       if(state&&typeof state.free==="function")state.free();
     }
   });
+}
+// Cleanup of ringing-time Groups. Removes a snapshot ONLY when it opens in
+// the separate UNPUBLISHED-Group AAD domain with its own wrapping key and no
+// pending Commit journal exists: such a Group was never admitted to any
+// Call's media. A published, joined or KeyPackage snapshot (any active or
+// past Call's keys) fails that check and is never touched; only its public
+// marker is retired. Same cross-tab lock as prestage and prepare.
+const MLS_PRESTAGE_MARK=":prestage-v1",MLS_PRESTAGE_MAX_AGE_MS=24*60*60*1000;
+async function discardPrestagedMls(key,scope,{wait=true}={}){
+  if(!navigator.locks?.request)return "unavailable";
+  return navigator.locks.request("ucr-first-party-mls:"+key,
+    wait?{mode:"exclusive"}:{mode:"exclusive",ifAvailable:true},async lock=>{
+    if(lock===null)return "busy";
+    const marker=[MLS_SNAPSHOTS,key+MLS_PRESTAGE_MARK];
+    const sealed=await mlsSnapshot(key);
+    if(sealed===null){await mlsDelete([marker]);return "absent";}
+    if(await mlsTransition(key)!==null){await mlsDelete([marker]);return "kept";}
+    const module=await mlsWasm();
+    let wrapping=null,state=null;
+    try{
+      wrapping=await mlsWrappingKey(key,{requireExisting:true});
+      state=module.EndpointMlsState.restore_unpublished_group(scope.tenantId,
+        scope.namespaceId??undefined,scope.groupId,scope.deviceId,wrapping,sealed);
+    }catch{
+      await mlsDelete([marker]);
+      return "kept";
+    }finally{
+      if(wrapping)wrapping.fill(0);
+      if(state&&typeof state.free==="function")state.free();
+    }
+    await mlsDelete([[MLS_SNAPSHOTS,key],[MLS_WRAPPING,key],marker]);
+    return "deleted";
+  });
+}
+// The caller's Call ended without media (rejected, cancelled or timed out):
+// its ringing-time Group can never be used. Terminated Calls only.
+async function discardCallerPrestage(scope,call){
+  if(!navigator.locks?.request||!globalThis.crypto?.subtle||
+     !call||call.state!=="terminated"||typeof scope!=="string")return false;
+  const [tenantId,namespaceId,participantId,deviceId]=JSON.parse(scope);
+  if(participantId!==call.callerIdentityId)return false;
+  const digest=await firstPartyMediaRuntimeDigest(tenantId,namespaceId??null,call.callId);
+  const user={tenantId,namespaceId,participantId,deviceId};
+  const key=mlsStateKey(user,{mediaCallId:"fp-m-"+digest});
+  return await discardPrestagedMls(key,{tenantId,namespaceId,deviceId,
+    groupId:"fp-mg-"+digest})==="deleted";
+}
+// App start: retire ringing-time Groups older than 24 h (e.g. the tab was
+// closed while ringing). Never waits for, or races, a live MLS operation.
+async function sweepStaleMlsPrestages(now=Date.now()){
+  if(!navigator.locks?.request||typeof indexedDB==="undefined")return 0;
+  let removed=0;
+  for(const markKey of await mlsSnapshotKeys()){
+    if(!markKey.endsWith(MLS_PRESTAGE_MARK))continue;
+    const key=markKey.slice(0,-MLS_PRESTAGE_MARK.length);
+    const mark=await mlsRecord(MLS_SNAPSHOTS,markKey,false);
+    const valid=mark&&mark.version===1&&Number.isFinite(mark.createdAt)&&
+      ["tenantId","deviceId","groupId"].every(name=>typeof mark[name]==="string");
+    if(valid&&now-mark.createdAt<MLS_PRESTAGE_MAX_AGE_MS)continue;
+    if(!valid){await mlsDelete([[MLS_SNAPSHOTS,markKey]]);continue;}
+    if(await discardPrestagedMls(key,mark,{wait:false})==="deleted")removed++;
+  }
+  return removed;
 }
 async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
   // 403/409 from an MLS step: the Call left ACTIVE, the Device/session
@@ -1827,6 +1925,8 @@ async function refresh() {
       if (fresh.state === "terminated") {
         forgetActiveCall(inspectedLocator);
         if (active.identity === fresh.callerIdentityId) clearRetryKey(fresh);
+        void discardCallerPrestage(inspectedScope,fresh).catch(error=>
+          authDiagnostic("mls_prestage","failed",error,{mlsPhase:"prestage"}));
         message("Вызов завершён сервером. Старая сессия больше не используется.");
       }
     }
@@ -1838,6 +1938,8 @@ async function initialize() {
   message("Проверяем защищённый вход…");
   const user = await restoreSession();
   rememberBinding(user);
+  void sweepStaleMlsPrestages().catch(error=>
+    authDiagnostic("mls_prestage","failed",error,{mlsPhase:"prestage"}));
   const currentScope = principalScope(user);
   if (accountScope !== currentScope) {
     if (accountScope !== null) forgetActiveCall();
@@ -2098,6 +2200,8 @@ async function terminateActiveCall() {
     if (result.state === "terminated") {
       forgetActiveCall(locator);
       if (active.identity === result.callerIdentityId) clearRetryKey(result);
+      void discardCallerPrestage(scope,result).catch(error=>
+        authDiagnostic("mls_prestage","failed",error,{mlsPhase:"prestage"}));
     }
     showActive();
     message(result.state === "terminated"
