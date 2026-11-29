@@ -110,7 +110,7 @@ def main() -> int:
     args = parser.parse_args()
 
     handler = functools.partial(ProbeHandler, directory=str(CLIENT_ROOT))
-    server = ProbeServer(("0.0.0.0", args.port), handler, args.browser)
+    server = ProbeServer(("127.0.0.1" if args.browser == "ios-safari" else "0.0.0.0", args.port), handler, args.browser)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 

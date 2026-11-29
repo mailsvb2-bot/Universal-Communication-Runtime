@@ -201,13 +201,13 @@ def wait_for_listener(process: subprocess.Popen[str], port: int) -> None:
     """Prove the actual HTTP service is answering, not just an open socket."""
     import http.client
 
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 60
     last_error = "no HTTP response"
     while time.monotonic() < deadline:
         if process.poll() is not None:
             stdout = process.communicate(timeout=5)[0]
             raise RuntimeError("mobile probe terminated before HTTP readiness: " + stdout[-4000:])
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
             conn.request("GET", "/__mobile_probe_ready")
             response = conn.getresponse()

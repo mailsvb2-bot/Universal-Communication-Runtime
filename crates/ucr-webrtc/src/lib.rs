@@ -1831,11 +1831,38 @@ fn command_expired(deadline: Instant) -> bool {
 // handle ONLY if close completes successfully. A timeout is NOT a success.
 const LIVE_WEBRTC_CLOSE_WAIT: Duration = Duration::from_secs(3);
 
+// The upstream close collects errors from every layer. A remotely closed
+// SCTP association cannot send a stream reset, but the subsequent SCTP,
+// DTLS and ICE shutdowns can still complete. Accept only that exact error
+// with all transport states closed; never accept an arbitrary close failure.
+fn remote_reset_after_close(error: &str) -> bool {
+    !error.is_empty()
+        && error
+            .lines()
+            .all(|line| line == "data_channels: sending reset packet in non-Established state")
+}
+
 async fn bounded_peer_close(peer: &RTCPeerConnection) -> Result<(), WebRtcProviderError> {
-    tokio::time::timeout(LIVE_WEBRTC_CLOSE_WAIT, peer.close())
+    use webrtc::{
+        dtls_transport::dtls_transport_state::RTCDtlsTransportState,
+        ice_transport::ice_transport_state::RTCIceTransportState,
+        peer_connection::peer_connection_state::RTCPeerConnectionState,
+        sctp_transport::sctp_transport_state::RTCSctpTransportState,
+    };
+    let result = tokio::time::timeout(LIVE_WEBRTC_CLOSE_WAIT, peer.close())
         .await
-        .map_err(|_| WebRtcProviderError::TemporarilyUnavailable)?
-        .map_err(|_| WebRtcProviderError::Internal)
+        .map_err(|_| WebRtcProviderError::TemporarilyUnavailable)?;
+    let sctp = peer.sctp();
+    let dtls = sctp.transport();
+    let closed = peer.connection_state() == RTCPeerConnectionState::Closed
+        && sctp.state() == RTCSctpTransportState::Closed
+        && dtls.state() == RTCDtlsTransportState::Closed
+        && dtls.ice_transport().state() == RTCIceTransportState::Closed;
+    match result {
+        Ok(()) if closed => Ok(()),
+        Err(error) if closed && remote_reset_after_close(&error.to_string()) => Ok(()),
+        _ => Err(WebRtcProviderError::Internal),
+    }
 }
 
 /// ICE nomination timing for the browser-facing peer (this server is the
@@ -2336,6 +2363,17 @@ mod tests {
         InMemorySecretProvider, SecretHandle, SecretMaterial, SecretProvider, SecretPurpose,
         SecretVersion,
     };
+
+    #[test]
+    fn only_remote_closed_sctp_reset_is_benign() {
+        let reset = "data_channels: sending reset packet in non-Established state";
+        assert!(remote_reset_after_close(reset));
+        assert!(remote_reset_after_close(&format!("{reset}\n{reset}")));
+        assert!(!remote_reset_after_close(&format!(
+            "{reset}\nice_transport: failed"
+        )));
+        assert!(!remote_reset_after_close(""));
+    }
 
     #[tokio::test]
     async fn in_flight_create_close_and_offer_lookup_keep_one_session_fence() {
