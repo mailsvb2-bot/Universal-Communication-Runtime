@@ -124,6 +124,31 @@ assert.match(reconnect,/else await endUnverifiedMedia\(generation,/);
 assert.match(reconnect,/await retireRejectedFirstPartyMedia\(generation\)/);
 assert.match(reconnect,/return scheduleWebRtcRetryAfterRestart\(\)/,
   "retry must remain for transient non-authorization transport failures");
+// Exercise the real replacement owner: a denied Close must never allocate
+// another offer with the same rejected grant, even if the UI is still active.
+async function exerciseDeniedClose(firstParty,changeGeneration=false){
+  const events=[];
+  const ctx={restarting:false,sessionActive:true,mediaActive:true,
+    claims:{call_id:firstParty?"fp-m-test":"conference",expires:Date.now()+60000},
+    sessionLifecycleGeneration:9,webrtcRetryTimer:null,Date,
+    closeServerPeer:async()=>{
+      events.push("close");
+      if(changeGeneration)ctx.sessionLifecycleGeneration++;
+      return "authorization_denied";
+    },
+    teardownPeer:()=>events.push("teardown"),
+    startWebRtc:async()=>events.push("start"),
+    retireRejectedFirstPartyMedia:async()=>events.push("retire"),
+    endUnverifiedMedia:async()=>events.push("end")};
+  vm.runInNewContext(reconnect+"\nthis.run=restartWebRtc;",ctx);
+  await ctx.run(false);
+  assert.equal(ctx.restarting,false);
+  return events;
+}
+assert.deepEqual(await exerciseDeniedClose(true),["close","retire"]);
+assert.deepEqual(await exerciseDeniedClose(false),["close","end"]);
+assert.deepEqual(await exerciseDeniedClose(true,true),["close"]);
+console.log("PASS: denied Close stops replacement offer and cannot retire a newer Join");
 // ICE restart authorization rejection must never reuse an already-consumed
 // signed grant to allocate a replacement WebRTC offer. Transient failures
 // retain the canonical restart path only while the Join remains valid.
