@@ -311,6 +311,15 @@ export function ucrTransportCongestionDelta(
   if (current! < previous) return {pressure: false, baseline: current!};
   return {pressure: current! > previous, baseline: current!};
 }
+/** A finite non-negative `bufferedAmount`, or null when the channel is closed
+ * or the probe threw. `Infinity` (channel not open) must not be rewritten into
+ * the 1_048_577 conservative ceiling: that ceiling is a real overuse sample
+ * and collapsed a reconnecting sender to 178 kbit/s with a fake 20 s queue.
+ */
+export function ucrVideoMeasuredBuffer(measured: number): number | null {
+  if (!Number.isFinite(measured) || measured < 0) return null;
+  return measured;
+}
 /** Do not encode fresh video into an already saturated encrypted DataChannel.
  * The v1/v2 sender still owns authoritative admission and ciphertext; this
  * pre-encode throttle avoids burning codec/MLS work on frames that cannot be
@@ -847,9 +856,10 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
       // Fail toward the most conservative publish stage until real measurements return.
       if (typeof probe !== "function") return 1_048_577;
       try {
-        const measured = Number(probe());
-        return Number.isFinite(measured) && measured >= 0 ? measured : 1_048_577;
-      } catch { return 1_048_577; }
+        const measured = ucrVideoMeasuredBuffer(Number(probe()));
+        // -1: channel closed or probe failed. Not a backlog measurement.
+        return measured === null ? -1 : measured;
+      } catch { return -1; }
     };
     let bweState: UcrBweState = {minRttMs: Number.POSITIVE_INFINITY, smoothedRttMs: 0};
     const readLossRtt = (): {pressure: boolean; hold: boolean} => {
@@ -906,7 +916,6 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
             lastMediaSample = frame.timestamp;
           }
           if (kind === "video" && frame.timestamp - lastQualitySample >= 1_000_000) {
-            lastQualitySample = frame.timestamp;
             // Delayed encoder work and elevated queue pressure indicate local
             // CPU/GPU contention even when the network DataChannel is empty.
             // Recover only after sustained healthy samples.
@@ -919,50 +928,56 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
             const full = ucrVideoEncodingTarget(width, height);
             const buffered = readBuffered();
             const wall = performance.now();
-            if (!rateState) rateState = ucrVideoRateInitial(full.bitrate, buffered, ucrEncodedBytesTotal);
-            const lossFeedback = keyframeDemand > 0 || bwe.hold;
-            if (keyframeDemand > 0) ucrVideoAdaptation.lossFeedback++;
-            keyframeDemand = 0;
-            const next = ucrVideoRateStep(rateState, {
-              bufferedBytes: buffered, encodedBytes: ucrEncodedBytesTotal,
-              elapsedMs: Math.max(1, wall - lastQualityWall),
-              congested: transportPressure || bwe.pressure,
-              lossFeedback, devicePressure: devicePressure || encoder.encodeQueueSize >= 2,
-            }, full.bitrate);
-            lastQualityWall = wall;
-            rateState = next.state;
-            videoPressureSamples = 0;
-            ucrVideoAdaptation.bufferedBytes = buffered;
-            ucrVideoAdaptation.encoderQueued = encoder.encodeQueueSize;
-            ucrVideoAdaptation.targetBps = next.bitrate;
-            ucrVideoAdaptation.drainBps = Math.round(next.state.drainBps);
-            ucrVideoAdaptation.queueDelayMs = Math.round(
-              ucrVideoQueueDelayMs(buffered, next.state.drainBps));
-            const stageChanged = next.stage !== qualityStage;
-            // Reconfigure on a stage change or a >15 % bitrate move; a
-            // bitrate-only change keeps the size, so no keyframe is forced.
-            if (stageChanged || appliedBitrate === 0 ||
-                Math.abs(next.bitrate - appliedBitrate) > appliedBitrate * 0.15) {
-              if (stageChanged) {
-                ucrVideoAdaptation.changes++;
-                ucrVideoAdaptation.stage = next.stage;
-                qualityStage = next.stage;
-                nextVideoEncodeTimestamp = lastVideoEncodeTimestamp +
-                  1_000_000 / captureFrameRate(qualityStage);
+            // A closed channel is not congestion. Leave the last real target
+            // in place and do not consume the sample slot, so the first live
+            // measurement after reconnect applies immediately.
+            if (buffered >= 0) {
+              lastQualitySample = frame.timestamp;
+              if (!rateState) rateState = ucrVideoRateInitial(full.bitrate, buffered, ucrEncodedBytesTotal);
+              const lossFeedback = keyframeDemand > 0 || bwe.hold;
+              if (keyframeDemand > 0) ucrVideoAdaptation.lossFeedback++;
+              keyframeDemand = 0;
+              const next = ucrVideoRateStep(rateState, {
+                bufferedBytes: buffered, encodedBytes: ucrEncodedBytesTotal,
+                elapsedMs: Math.max(1, wall - lastQualityWall),
+                congested: transportPressure || bwe.pressure,
+                lossFeedback, devicePressure: devicePressure || encoder.encodeQueueSize >= 2,
+              }, full.bitrate);
+              lastQualityWall = wall;
+              rateState = next.state;
+              videoPressureSamples = 0;
+              ucrVideoAdaptation.bufferedBytes = buffered;
+              ucrVideoAdaptation.encoderQueued = encoder.encodeQueueSize;
+              ucrVideoAdaptation.targetBps = next.bitrate;
+              ucrVideoAdaptation.drainBps = Math.round(next.state.drainBps);
+              ucrVideoAdaptation.queueDelayMs = Math.round(
+                ucrVideoQueueDelayMs(buffered, next.state.drainBps));
+              const stageChanged = next.stage !== qualityStage;
+              // Reconfigure on a stage change or a >15 % bitrate move; a
+              // bitrate-only change keeps the size, so no keyframe is forced.
+              if (stageChanged || appliedBitrate === 0 ||
+                  Math.abs(next.bitrate - appliedBitrate) > appliedBitrate * 0.15) {
+                if (stageChanged) {
+                  ucrVideoAdaptation.changes++;
+                  ucrVideoAdaptation.stage = next.stage;
+                  qualityStage = next.stage;
+                  nextVideoEncodeTimestamp = lastVideoEncodeTimestamp +
+                    1_000_000 / captureFrameRate(qualityStage);
+                }
+                appliedBitrate = next.bitrate;
+                const profile = ucrVideoStageProfile(qualityStage);
+                const software = !ucrVideoUsesH264();
+                const size = ucrVideoEncodeSize(width, height, profile.scale, software);
+                const config = {...ucrVideoCodecConfig(), width: size.width, height: size.height,
+                  framerate: captureFrameRate(qualityStage),
+                  bitrate: next.bitrate, bitrateMode: "variable", latencyMode: "realtime"};
+                try {
+                  encoder.configure({...config, hardwareAcceleration: ucrVideoHw()});
+                } catch {
+                  encoder.configure(config);
+                }
+                if (stageChanged) forceKeyframe = true;
               }
-              appliedBitrate = next.bitrate;
-              const profile = ucrVideoStageProfile(qualityStage);
-              const software = !ucrVideoUsesH264();
-              const size = ucrVideoEncodeSize(width, height, profile.scale, software);
-              const config = {...ucrVideoCodecConfig(), width: size.width, height: size.height,
-                framerate: captureFrameRate(qualityStage),
-                bitrate: next.bitrate, bitrateMode: "variable", latencyMode: "realtime"};
-              try {
-                encoder.configure({...config, hardwareAcceleration: ucrVideoHw()});
-              } catch {
-                encoder.configure(config);
-              }
-              if (stageChanged) forceKeyframe = true;
             }
           }
           // After source-owned quality adaptation, shed video BEFORE encode
@@ -972,20 +987,25 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
           // that were deliberately skipped. No second publishing path.
           if (kind === "video" && typeof (globalThis as unknown as {
             ucrEncryptedTransportBufferedAmount?: () => number;
-          }).ucrEncryptedTransportBufferedAmount === "function" &&
-              !ucrVideoTransportMayEncode(readBuffered(), rateState?.drainBps ?? 0)) {
-            ucrVideoAdaptation.transportPressureSkipped++;
-            // A frame that was never encoded is not a reference, so a skip
-            // forced only by queue DELAY keeps the delta chain (no costly
-            // keyframe on a slow link). Near the hard byte ceiling, already
-            // encoded frames may be rejected: then recover with a keyframe.
-            if (!ucrVideoTransportMayEncode(readBuffered())) {
-              forceKeyframe = true;
-              forceLowKeyframe = true;
+          }).ucrEncryptedTransportBufferedAmount === "function") {
+            const bufferedNow = readBuffered();
+            const channelClosed = bufferedNow < 0;
+            if (channelClosed || !ucrVideoTransportMayEncode(bufferedNow, rateState?.drainBps ?? 0)) {
+              if (!channelClosed) ucrVideoAdaptation.transportPressureSkipped++;
+              // A frame that was never encoded is not a reference, so a skip
+              // forced only by queue DELAY keeps the delta chain (no costly
+              // keyframe on a slow link). Near the hard byte ceiling, or when
+              // the channel is closed, already encoded frames may be lost:
+              // then recover with a keyframe. A closed channel does not lower
+              // the publish rate.
+              if (channelClosed || !ucrVideoTransportMayEncode(bufferedNow)) {
+                forceKeyframe = true;
+                forceLowKeyframe = true;
+              }
+              nextVideoEncodeTimestamp = Number.NEGATIVE_INFINITY;
+              nextLowEncodeTimestamp = Number.NEGATIVE_INFINITY;
+              continue;
             }
-            nextVideoEncodeTimestamp = Number.NEGATIVE_INFINITY;
-            nextLowEncodeTimestamp = Number.NEGATIVE_INFINITY;
-            continue;
           }
           if (kind === "video" && frame.timestamp < lastVideoEncodeTimestamp)
             nextVideoEncodeTimestamp = Number.NEGATIVE_INFINITY;
