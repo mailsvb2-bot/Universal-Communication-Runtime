@@ -396,6 +396,11 @@ pub const LIVE_WEBRTC_MAX_SESSIONS: usize = 1_024;
 pub const LIVE_WEBRTC_REQUEST_TIMEOUT_SECONDS: u64 = 20;
 pub const LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS: u64 = 2_000;
 pub const LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS: u64 = 12;
+/// Budget for completing server-side ICE gathering before the offer is
+/// returned with the candidates gathered so far. webrtc-ice waits up to 5 s
+/// (`STUN_GATHER_TIMEOUT`) for every unanswered STUN/TURN server and address
+/// family, so one unreachable server delayed every real call offer by ~5 s.
+pub const LIVE_WEBRTC_OFFER_GATHER_BUDGET_MILLIS: u64 = 1_000;
 
 pub(crate) type LiveWebRtcCloseSignal = (String, Option<String>);
 
@@ -1910,6 +1915,70 @@ fn live_webrtc_setting_engine(config: &WebRtcSessionConfig) -> SettingEngine {
     engine
 }
 
+/// Whether a server offer may be returned before ICE gathering completes.
+///
+/// The offer is not trickled, but candidates gathered later are still used:
+/// the controlling agent runs connectivity checks from them, and the browser
+/// learns those addresses as peer-reflexive (STUN integrity unchanged).
+/// - relay-only: a relay candidate is the only usable type, return on the first;
+/// - all: a relay candidate already guarantees reachability through TURN; after
+///   the budget, any candidate is enough.
+#[must_use]
+pub fn live_webrtc_offer_candidates_ready(
+    sdp: &str,
+    policy: IceTransportPolicy,
+    elapsed: Duration,
+    budget: Duration,
+) -> bool {
+    let mut any = false;
+    let mut relay = false;
+    for line in sdp.lines() {
+        let Some(candidate) = line.trim_end().strip_prefix("a=candidate:") else {
+            continue;
+        };
+        any = true;
+        let tokens: Vec<&str> = candidate.split_ascii_whitespace().collect();
+        if tokens.windows(2).any(|w| w[0] == "typ" && w[1] == "relay") {
+            relay = true;
+        }
+    }
+    match policy {
+        IceTransportPolicy::RelayOnly => relay,
+        IceTransportPolicy::All => relay || (any && elapsed >= budget),
+    }
+}
+
+/// Wait for complete gathering, or for a usable candidate set within the
+/// offer budget; bounded by `hard_limit` either way.
+async fn await_offer_candidates(
+    peer_connection: &RTCPeerConnection,
+    gathering_complete: &mut tokio::sync::mpsc::Receiver<()>,
+    policy: IceTransportPolicy,
+    hard_limit: Duration,
+) -> Result<(), WebRtcProviderError> {
+    let started = Instant::now();
+    let budget = Duration::from_millis(LIVE_WEBRTC_OFFER_GATHER_BUDGET_MILLIS);
+    loop {
+        let elapsed = started.elapsed();
+        if elapsed >= hard_limit {
+            return Err(WebRtcProviderError::TemporarilyUnavailable);
+        }
+        let tick = Duration::from_millis(25).min(hard_limit.saturating_sub(elapsed));
+        // `None` (closed channel) also means gathering ended.
+        if tokio::time::timeout(tick, gathering_complete.recv())
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if let Some(local) = peer_connection.local_description().await
+            && live_webrtc_offer_candidates_ready(&local.sdp, policy, started.elapsed(), budget)
+        {
+            return Ok(());
+        }
+    }
+}
+
 fn live_webrtc_ice_configuration(config: &WebRtcSessionConfig) -> RTCConfiguration {
     RTCConfiguration {
         ice_servers: config
@@ -1983,15 +2052,16 @@ async fn create_live_peer_connection(
             .set_local_description(offer)
             .await
             .map_err(|_| WebRtcProviderError::Internal)?;
-        // The answer is delivered as a complete SDP; no server-to-browser trickle
-        // ICE channel exists. Do not return at the first host candidate:
-        // STUN/TURN candidates must be present for cross-NAT callers.
-        tokio::time::timeout(
+        // No server-to-browser trickle channel exists. Return at complete
+        // gathering, at the first relay candidate, or after a short budget;
+        // never wait for an unreachable STUN/TURN server's 5 s timeout.
+        await_offer_candidates(
+            &peer_connection,
+            &mut gathering_complete,
+            config.ice_transport_policy,
             Duration::from_secs(LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS),
-            gathering_complete.recv(),
         )
-        .await
-        .map_err(|_| WebRtcProviderError::TemporarilyUnavailable)?;
+        .await?;
         let local = peer_connection
             .local_description()
             .await
@@ -2059,14 +2129,15 @@ async fn restart_live_peer_connection(
         .set_local_description(offer)
         .await
         .map_err(|_| WebRtcProviderError::Conflict)?;
-    // ICE restart also needs the complete server-side candidate set.
-    tokio::time::timeout(
+    // ICE restart uses the same bounded candidate policy as the first offer.
+    await_offer_candidates(
+        peer_connection,
+        &mut gathering_complete,
+        config.ice_transport_policy,
         Duration::from_secs(LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS)
             .min(deadline.saturating_duration_since(Instant::now())),
-        gathering_complete.recv(),
     )
-    .await
-    .map_err(|_| WebRtcProviderError::TemporarilyUnavailable)?;
+    .await?;
     let local = peer_connection
         .local_description()
         .await
@@ -2364,6 +2435,65 @@ mod tests {
         InMemorySecretProvider, SecretHandle, SecretMaterial, SecretProvider, SecretPurpose,
         SecretVersion,
     };
+
+    #[test]
+    fn server_offer_does_not_wait_for_unreachable_stun() {
+        let budget = Duration::from_millis(LIVE_WEBRTC_OFFER_GATHER_BUDGET_MILLIS);
+        let host = "v=0\r\na=candidate:1 1 udp 2130706431 10.0.0.2 50000 typ host\r\n";
+        let relay =
+            "a=candidate:2 1 udp 16777215 203.0.113.9 40000 typ relay raddr 0.0.0.0 rport 0\r\n";
+        let early = Duration::from_millis(10);
+        // All: host only waits for the budget, a relay candidate is enough at once.
+        assert!(!live_webrtc_offer_candidates_ready(
+            host,
+            IceTransportPolicy::All,
+            early,
+            budget
+        ));
+        assert!(live_webrtc_offer_candidates_ready(
+            host,
+            IceTransportPolicy::All,
+            budget,
+            budget
+        ));
+        assert!(live_webrtc_offer_candidates_ready(
+            &format!("{host}{relay}"),
+            IceTransportPolicy::All,
+            early,
+            budget
+        ));
+        // No candidate at all never returns early.
+        assert!(!live_webrtc_offer_candidates_ready(
+            "v=0\r\n",
+            IceTransportPolicy::All,
+            budget * 10,
+            budget
+        ));
+        // Relay-only never returns without a relay candidate.
+        assert!(!live_webrtc_offer_candidates_ready(
+            host,
+            IceTransportPolicy::RelayOnly,
+            budget * 10,
+            budget
+        ));
+        assert!(live_webrtc_offer_candidates_ready(
+            relay,
+            IceTransportPolicy::RelayOnly,
+            early,
+            budget
+        ));
+        // "relay" outside the type field is not a relay candidate.
+        let tricky = "a=candidate:3 1 udp 1 10.0.0.3 5 typ host generation relay\r\n";
+        assert!(!live_webrtc_offer_candidates_ready(
+            tricky,
+            IceTransportPolicy::RelayOnly,
+            budget,
+            budget
+        ));
+        assert!(
+            Duration::from_millis(LIVE_WEBRTC_OFFER_GATHER_BUDGET_MILLIS) < Duration::from_secs(5)
+        );
+    }
 
     #[test]
     fn only_remote_closed_sctp_reset_is_benign() {
