@@ -905,7 +905,10 @@ assert.ok(devicePrepareCode.includes('if(authority&&(!beforeJoin||typeof prepare
 const joinScript = browser.slice(browser.indexOf("async function join(){"),
   browser.indexOf("function scheduleEntryRetry(){"));
 const preJoinIndex = joinScript.indexOf("await prepareCanonicalDeviceAfterJoin(generation,true);");
-const serverJoinIndex = joinScript.indexOf('api("/v1/realtime/join"');
+// The Join request goes through its single bounded transient-retry owner.
+const serverJoinIndex = joinScript.indexOf("await ucrJoinRealtime(generation)");
+assert.ok(browser.includes('try{return await api("/v1/realtime/join",body());}'),
+  "ucrJoinRealtime is the only Join sender");
 const postJoinIndex = joinScript.indexOf("await prepareCanonicalDeviceAfterJoin(generation);");
 assert.ok(preJoinIndex >= 0 && serverJoinIndex > preJoinIndex && postJoinIndex > serverJoinIndex,
   "canonical Device is prepared before redeeming the join grant and rechecked afterwards");
