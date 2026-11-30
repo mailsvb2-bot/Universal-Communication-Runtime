@@ -18,8 +18,8 @@ const constants={
   E2EE_V2_PAYLOAD_BYTES:15975,E2EE_V2_PENDING_LIMIT:32,E2EE_V2_COMPLETED_MEMORY:64,
   e2eeV2Pending:new Map(),e2eeV2ForgetThrough:null,e2eeV2Completed:new Set(),e2eePending:null,
   e2eeChannelV2:null,e2eeChannel:null,
-  e2eeV2LossCounters:{pendingEvictions:0,keyframeEvictions:0,pressureRejectedDeltas:0,staleFragments:0,duplicateFragments:0,pendingPeak:0},
-  Uint8Array,TextEncoder,DataView,BigInt,Map,Set,Math,Number,
+  e2eeV2LossCounters:{pendingEvictions:0,keyframeEvictions:0,pressureRejectedDeltas:0,staleFragments:0,duplicateFragments:0,pendingPeak:0,keyframeRequestsSent:0,keyframeRequestsReceived:0},
+  Uint8Array,TextEncoder,DataView,BigInt,Map,Set,Math,Number,Date,window:{},
 };
 const receiveCtx={...constants};
 vm.runInNewContext(receiver+"\nthis.receiveV2=receiveE2eeChunkV2;this.receiveV1=receiveE2eeChunk;this.isKeyframeRequest=isE2eeKeyframeRequest;",receiveCtx);
@@ -163,3 +163,25 @@ assert.equal(bindCtx.e2eeChannel,reliable);
 assert.equal(bindCtx.e2eeChannelV2,earlyV2,
   "server may announce v2 before v1; order must not discard optional channel");
 console.log("PASS: v2 loss/reorder/replay bounds, keyframe metadata, v1 fallback and one E2EE owner");
+
+// Receiver-driven keyframe request (PLI analogue): exact 8 public bytes on
+// v2 only, throttled to one per 250 ms, never on a closed/absent channel.
+{
+  const sent=[];let now=10_000;
+  const ctx={...constants,window:{},Date:{now:()=>now},
+    e2eeV2LossCounters:{...constants.e2eeV2LossCounters},e2eeChannelV2:null};
+  vm.runInNewContext(receiver,ctx);
+  const request=ctx.window.ucrRequestRemoteVideoKeyframe;
+  assert.equal(typeof request,"function","SDK hook must be installed by the transport owner");
+  request();
+  assert.equal(sent.length,0,"no channel: no request, no throw");
+  ctx.e2eeChannelV2={readyState:"open",send:b=>sent.push(new TextDecoder().decode(b))};
+  request();request();
+  assert.deepEqual(sent,["UCRKFRQ1"],"burst collapses to one request");
+  now+=249;request();assert.equal(sent.length,1,"still throttled");
+  now+=1;request();assert.equal(sent.length,2,"next interval may ask again");
+  assert.equal(ctx.e2eeV2LossCounters.keyframeRequestsSent,2);
+  ctx.e2eeChannelV2.readyState="closing";now+=1000;request();
+  assert.equal(sent.length,2,"closing channel is never used");
+}
+console.log("ok keyframe feedback");
