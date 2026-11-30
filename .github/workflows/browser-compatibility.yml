@@ -282,103 +282,21 @@ jobs:
         shell: bash
         run: adb emu kill >/dev/null 2>&1 || true
 
-  ios-safari-attempts:
-    # macos-15 ARM was repeatedly cancelled by GitHub *before acquiring a
-    # runner* (empty runner name, zero steps, ~15 minutes). Even a separate
-    # successful Intel evidence attempt leaves the matrix workflow failed
-    # because GitHub marks the unallocated ARM job cancelled. Use the verified
-    # Intel runner for real iOS Simulator + Desktop Safari WebDriver instead.
-    # Never convert a missing/failed Safari result to a green release: both
-    # this probe and the downstream artifact evidence gate remain mandatory.
-    name: mobile-ios-safari-attempt-${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15-intel]
-    runs-on: ${{ matrix.runner }}
-    # iOS Safari is release-critical; do not hide failures as successes.
-    timeout-minutes: 45
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+  desktop-safari:
+    name: desktop-safari
+    runs-on: macos-15-intel
+    needs: desktop-browser-smoke
+    timeout-minutes: 20
     steps:
-      - name: Verify pinned Xcode
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -d "$DEVELOPER_DIR"
-          xcodebuild -version
-          xcrun --find simctl
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
-      - name: Install pinned Rust toolchain
-        run: rustup show
-      - name: Install browser WASM target
-        run: rustup target add wasm32-unknown-unknown
-      - name: Install pinned wasm-bindgen CLI
-        shell: bash
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            if CARGO_NET_RETRY=5 cargo install wasm-bindgen-cli --version 0.2.128 --locked; then
-              exit 0
-            fi
-            if [ "$attempt" -eq 5 ]; then
-              exit 1
-            fi
-            sleep $((attempt * 5))
-          done
-      - name: Build endpoint WASM browser package
-        shell: bash
-        run: |
-          set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/ucr-endpoint-wasm-target"
-          # Retry transient registry/DNS failures; each attempt still builds
-          # the exact pinned WASM from source, never substitutes fake evidence.
-          built=false
-          for attempt in 1 2 3 4; do
-            if CARGO_NET_RETRY=8 cargo build \
-              --locked \
-              --manifest-path crates/ucr-endpoint-wasm/Cargo.toml \
-              --target wasm32-unknown-unknown \
-              --release; then
-              built=true
-              break
-            fi
-            if [ "$attempt" -lt 4 ]; then sleep $((attempt * 15)); fi
-          done
-          if [ "$built" != true ]; then
-            echo "iOS WASM build failed after real retries" >&2
-            exit 1
-          fi
-          mkdir -p crates/ucr-realtime-web/static/endpoint-wasm
-          wasm-bindgen \
-            "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/ucr_endpoint_wasm.wasm" \
-            --target web \
-            --out-dir crates/ucr-realtime-web/static/endpoint-wasm \
-            --out-name ucr_endpoint_wasm
-          test -s crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm.js
-          test -s crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm_bg.wasm
-      # The real Desktop Safari WebDriver probe imports the canonical ESM
-      # installer. Build it here as on Linux; a missing bundle is a hard
-      # module-import failure, not Safari compatibility evidence.
-      - name: Bundle canonical browser endpoint media installer for Safari
+      - name: Download exact revision browser media
         id: safari_assets
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p crates/ucr-realtime-web/static/endpoint-media
-          npm exec --yes --package=esbuild@0.25.5 -- \
-            esbuild sdk/typescript/src/reference_browser_media_installer.ts \
-            --bundle --format=esm --platform=browser --target=es2022 \
-            --outfile=crates/ucr-realtime-web/static/endpoint-media/reference_browser_media_installer.js
-          test -s crates/ucr-realtime-web/static/endpoint-media/reference_browser_media_installer.js
-          grep -F 'createUcrFirstPartyHttpHost' sdk/typescript/src/reference_browser_media_installer.ts
-      - name: Verify iOS Safari evidence and runner regressions
-        id: safari_runner_tests
-        run: python3 -m unittest tools.test_ios_safari_probe_runner
-      # Do not require a SECOND scarce macOS runner for Desktop Safari.
-      # Test Desktop Safari before the simulator consumes host resources.
-      # Both independent probes must publish their own real evidence.
-      # A failed/missing desktop probe is NOT considered successful evidence.
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ucr-browser-media-${{ github.sha }}
+          path: crates/ucr-realtime-web/static
+      - name: Verify browser media checksums
+        run: (cd crates/ucr-realtime-web/static && shasum -a 256 -c SHA256SUMS)
       - name: Enable Desktop Safari WebDriver
         shell: bash
         run: sudo safaridriver --enable
@@ -389,7 +307,7 @@ jobs:
           for attempt in 1 2; do
             if python3 tools/browser_compatibility_probe.py \
               --browser safari \
-              --output "dist/browser-compatibility/safari-${{ matrix.runner }}.json"; then
+              --output "dist/browser-compatibility/safari-macos-15-intel.json"; then
               break
             fi
             if [ "$attempt" -eq 2 ]; then
@@ -401,14 +319,44 @@ jobs:
       - name: Upload real Desktop Safari evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ucr-browser-compatibility-safari-attempt-${{ matrix.runner }}-${{ github.sha }}
-          path: dist/browser-compatibility/safari-${{ matrix.runner }}.json
+          name: ucr-browser-compatibility-safari-attempt-macos-15-intel-${{ github.sha }}
+          path: dist/browser-compatibility/safari-macos-15-intel.json
           if-no-files-found: error
           retention-days: 14
 
+  ios-safari-attempts:
+    # Isolate CoreSimulator from compilation and desktop WebDriver.
+    name: mobile-ios-safari-attempt-${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    needs: desktop-browser-smoke
+    timeout-minutes: 40
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Verify pinned Xcode
+        run: |
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcrun --find simctl
+      - name: Download exact revision browser media
+        id: safari_assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ucr-browser-media-${{ github.sha }}
+          path: crates/ucr-realtime-web/static
+      - name: Verify browser media checksums
+        run: (cd crates/ucr-realtime-web/static && shasum -a 256 -c SHA256SUMS)
+      - name: Verify iOS Safari runner regressions
+        id: safari_runner_tests
+        run: python3 -m unittest tools.test_ios_safari_probe_runner
       - name: Probe iOS Safari on Simulator
         id: ios_probe
-        if: ${{ !cancelled() && steps.safari_assets.outcome == 'success' && steps.safari_runner_tests.outcome == 'success' }}
+        if: success()
         shell: bash
         run: |
           set -euo pipefail
@@ -434,7 +382,7 @@ jobs:
 
   ios-safari:
     name: mobile-ios-safari
-    needs: ios-safari-attempts
+    needs: [ios-safari-attempts, desktop-safari]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
