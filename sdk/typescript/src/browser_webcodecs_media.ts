@@ -1153,10 +1153,13 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
     if (!ucrWebCodecsSupported()) throw new Error("WebCodecs playback unavailable");
     let decoder = this.#decoders.get(key);
     // A newly selected encrypted video layer must start from its keyframe.
-    if (frame.mediaKind === "video" && !frame.keyframe &&
-        (this.#awaitVideoKeyframe.has(key) || !decoder)) {
-      // No decodable reference yet: ask the publisher now instead of waiting
-      // for its periodic keyframe (throttled by the transport hook).
+    // No decodable reference yet: ask the publisher now instead of waiting
+    // for its periodic keyframe (throttled by the transport hook).
+    if (frame.mediaKind === "video" && this.#awaitVideoKeyframe.has(key) && !frame.keyframe) {
+      ucrRequestRemoteVideoKeyframe();
+      return;
+    }
+    if (frame.mediaKind === "video" && !decoder && !frame.keyframe) {
       ucrRequestRemoteVideoKeyframe();
       return;
     }
