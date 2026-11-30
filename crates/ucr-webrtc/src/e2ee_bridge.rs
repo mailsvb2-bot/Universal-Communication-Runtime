@@ -1,7 +1,8 @@
 use std::{
+    collections::HashMap,
     future::Future,
     sync::{
-        Arc,
+        Arc, LazyLock, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -11,7 +12,7 @@ use bytes::Bytes;
 use tokio::sync::{broadcast, mpsc};
 use webrtc::{data_channel::RTCDataChannel, peer_connection::RTCPeerConnection};
 
-use ucr_model::{MediaKind, SessionId, SfuForwardEnvelope};
+use ucr_model::{GroupMediaFrameHeader, MediaKind, SessionId, SfuForwardEnvelope};
 use ucr_protocol::{
     MAX_SFU_FORWARD_WIRE_BYTES, SfuForwardWireError, SfuProtocolError, decode_sfu_forward_envelope,
     encode_sfu_forward_envelope,
@@ -38,6 +39,113 @@ pub fn egress_congestion_counters() -> WebRtcE2eeEgressCongestion {
         audio_frames: E2EE_EGRESS_AUDIO_CONGESTED.load(Ordering::Relaxed),
         video_frames: E2EE_EGRESS_VIDEO_CONGESTED.load(Ordering::Relaxed),
     }
+}
+
+// Receiver-driven keyframe feedback (RTCP PLI equivalent for E2EE frames).
+static E2EE_RECEIVER_KEYFRAME_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static E2EE_PUBLISHER_KEYFRAME_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebRtcE2eeKeyframeFeedback {
+    /// `UCRKFRQ1` hints received from subscribing browsers.
+    pub receiver_requests: u64,
+    /// Throttled `UCRKFRQ1` hints relayed to the publishing browser.
+    pub publisher_requests: u64,
+}
+
+#[must_use]
+pub fn keyframe_feedback_counters() -> WebRtcE2eeKeyframeFeedback {
+    WebRtcE2eeKeyframeFeedback {
+        receiver_requests: E2EE_RECEIVER_KEYFRAME_REQUESTS.load(Ordering::Relaxed),
+        publisher_requests: E2EE_PUBLISHER_KEYFRAME_REQUESTS.load(Ordering::Relaxed),
+    }
+}
+
+/// One keyframe request per publisher at most every 250 ms: a receiver loss
+/// burst (or several receivers) cannot turn into a keyframe storm, which
+/// would cost the publisher CPU and every receiver bandwidth.
+const PUBLISHER_KEYFRAME_REQUEST_INTERVAL_MS: u64 = 250;
+const MAX_PUBLISHER_FEEDBACK_ENTRIES: usize = 4096;
+
+struct PublisherFeedback {
+    channel: Weak<RTCDataChannel>,
+    last_request_ms: AtomicU64,
+}
+
+/// Where to send a keyframe hint for a given encrypted video source. Keys are
+/// public routing metadata only (tenant, call, group, device, stream); holds
+/// weak channel handles, so it never keeps a closed peer alive.
+static PUBLISHER_FEEDBACK: LazyLock<Mutex<HashMap<String, Arc<PublisherFeedback>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static FEEDBACK_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn feedback_now_ms() -> u64 {
+    u64::try_from(FEEDBACK_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn publisher_feedback_key(header: &GroupMediaFrameHeader) -> String {
+    format!(
+        "{:?}\u{0}{:?}\u{0}{:?}\u{0}{:?}\u{0}{:?}",
+        header.scope, header.call_id, header.group_id, header.source_device_id, header.stream_id
+    )
+}
+
+/// Remember the v2 channel that delivered a complete video envelope for this
+/// source. Only a hint target: a wrong entry can at worst delay recovery to
+/// the periodic keyframe; it never affects keys, signatures or forwarding.
+fn register_publisher_feedback(header: &GroupMediaFrameHeader, channel: &Arc<RTCDataChannel>) {
+    if header.media_kind != MediaKind::Video {
+        return;
+    }
+    let key = publisher_feedback_key(header);
+    let Ok(mut map) = PUBLISHER_FEEDBACK.lock() else {
+        return;
+    };
+    if let Some(existing) = map.get(&key)
+        && existing
+            .channel
+            .upgrade()
+            .is_some_and(|current| Arc::ptr_eq(&current, channel))
+    {
+        return;
+    }
+    if map.len() >= MAX_PUBLISHER_FEEDBACK_ENTRIES {
+        map.retain(|_, entry| entry.channel.strong_count() > 0);
+        if map.len() >= MAX_PUBLISHER_FEEDBACK_ENTRIES {
+            return;
+        }
+    }
+    map.insert(
+        key,
+        Arc::new(PublisherFeedback {
+            channel: Arc::downgrade(channel),
+            last_request_ms: AtomicU64::new(0),
+        }),
+    );
+}
+
+/// Throttled decision for one publisher; returns the channel to notify.
+fn publisher_feedback_target(
+    header: &GroupMediaFrameHeader,
+    now_ms: u64,
+) -> Option<Arc<RTCDataChannel>> {
+    let entry = PUBLISHER_FEEDBACK
+        .lock()
+        .ok()?
+        .get(&publisher_feedback_key(header))
+        .cloned()?;
+    let channel = entry.channel.upgrade()?;
+    claim_feedback_slot(&entry.last_request_ms, now_ms).then_some(channel)
+}
+
+fn claim_feedback_slot(last_request_ms: &AtomicU64, now_ms: u64) -> bool {
+    let last = last_request_ms.load(Ordering::Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < PUBLISHER_KEYFRAME_REQUEST_INTERVAL_MS {
+        return false;
+    }
+    last_request_ms
+        .compare_exchange(last, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +364,8 @@ struct UnorderedE2eeChannel {
     channel: Arc<RTCDataChannel>,
     peer_speaks_v2: Arc<AtomicBool>,
     keyframe_wanted: Arc<AtomicBool>,
+    /// This subscriber lost a video frame and asked for a fresh keyframe.
+    subscriber_wants_keyframe: Arc<AtomicBool>,
 }
 
 impl LiveWebRtcE2eeChannel {
@@ -367,6 +477,21 @@ impl LiveWebRtcE2eeChannel {
             .next_message_id
             .checked_add(1)
             .ok_or(crate::WebRtcProviderError::CapacityExceeded)?;
+        // Receiver-driven recovery: the next video frame forwarded to a
+        // subscriber that reported loss identifies the publisher to ask.
+        if envelope.frame.header.media_kind == MediaKind::Video
+            && let Some(unordered) = &self.unordered
+            && unordered.subscriber_wants_keyframe.swap(false, Ordering::SeqCst)
+            && let Some(publisher) =
+                publisher_feedback_target(&envelope.frame.header, feedback_now_ms())
+        {
+            E2EE_PUBLISHER_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let _ = publisher
+                    .send(&Bytes::from_static(WEBRTC_E2EE_KEYFRAME_REQUEST))
+                    .await;
+            });
+        }
         let (channel, chunks) = match &self.unordered {
             Some(unordered) if unordered.peer_speaks_v2.load(Ordering::SeqCst) => (
                 &unordered.channel,
@@ -522,27 +647,68 @@ fn unordered_e2ee_enabled(value: Option<&str>) -> bool {
     }
 }
 
+/// Real paths (TURN relay, 1-5% loss, 50-300 ms RTT) lose a WHOLE
+/// fragmented frame when any one SCTP packet of it is lost and the channel
+/// never retransmits: a 40-packet keyframe survives 4% loss only ~20% of the
+/// time, so receivers sit in sequence-gap/keyframe-resync loops. Real-time
+/// media stacks recover with deadline-bounded retransmission (RTP NACK/RTX).
+/// The SCTP equivalent is RFC 3758 timed partial reliability: a lost packet is
+/// retransmitted, but abandoned once it is older than the media deadline, so
+/// latency stays bounded. The stream is ordered so a retransmitted frame can
+/// never arrive after a newer one and trip the receiver's gap fence.
+///
+/// `UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS` (50..=1000) enables it; unset keeps the
+/// established unordered, no-retransmit v2 channel. Ciphertext, MLS keys,
+/// signatures and anti-replay are untouched: this changes only how SCTP
+/// carries already-sealed fragments.
+#[must_use]
+pub fn media_retransmit_deadline_from_env() -> Option<u16> {
+    media_retransmit_deadline(std::env::var("UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS").ok().as_deref())
+}
+
+fn media_retransmit_deadline(value: Option<&str>) -> Option<u16> {
+    let parsed = value?.trim().parse::<u16>().ok()?;
+    // Below one relay RTT nothing can be repaired; above one second the
+    // retransmission would freeze audio sharing the stream.
+    (50..=1000).contains(&parsed).then_some(parsed)
+}
+
+fn v2_channel_init(
+    deadline_ms: Option<u16>,
+) -> webrtc::data_channel::data_channel_init::RTCDataChannelInit {
+    match deadline_ms {
+        Some(ms) => webrtc::data_channel::data_channel_init::RTCDataChannelInit {
+            ordered: Some(true),
+            max_packet_life_time: Some(ms),
+            ..Default::default()
+        },
+        None => webrtc::data_channel::data_channel_init::RTCDataChannelInit {
+            ordered: Some(false),
+            max_retransmits: Some(0),
+            ..Default::default()
+        },
+    }
+}
+
 async fn create_unordered_channel(
     peer_connection: &RTCPeerConnection,
     session_id: &SessionId,
     ingress_tx: mpsc::Sender<WebRtcE2eeIngressFrame>,
 ) -> Result<UnorderedE2eeChannel, crate::WebRtcProviderError> {
-    let init = webrtc::data_channel::data_channel_init::RTCDataChannelInit {
-        ordered: Some(false),
-        max_retransmits: Some(0),
-        ..Default::default()
-    };
+    let init = v2_channel_init(media_retransmit_deadline_from_env());
     let channel = peer_connection
         .create_data_channel(WEBRTC_E2EE_UNORDERED_DATA_CHANNEL_LABEL, Some(init))
         .await
         .map_err(|_| crate::WebRtcProviderError::Internal)?;
     let peer_speaks_v2 = Arc::new(AtomicBool::new(false));
     let keyframe_wanted = Arc::new(AtomicBool::new(false));
+    let subscriber_wants_keyframe = Arc::new(AtomicBool::new(false));
     let reassembler = Arc::new(tokio::sync::Mutex::new(WebRtcE2eeLossyReassembler::new()));
     let feedback = Arc::downgrade(&channel);
-    let (cb_v2, cb_key, cb_session) = (
+    let (cb_v2, cb_key, cb_sub, cb_session) = (
         Arc::clone(&peer_speaks_v2),
         Arc::clone(&keyframe_wanted),
+        Arc::clone(&subscriber_wants_keyframe),
         session_id.clone(),
     );
     channel.on_message(Box::new(move |message| {
@@ -550,9 +716,17 @@ async fn create_unordered_channel(
         let ingress_tx = ingress_tx.clone();
         let session_id = cb_session.clone();
         let feedback = feedback.clone();
-        let (peer_speaks_v2, keyframe_wanted) = (Arc::clone(&cb_v2), Arc::clone(&cb_key));
+        let (peer_speaks_v2, keyframe_wanted, subscriber_wants_keyframe) =
+            (Arc::clone(&cb_v2), Arc::clone(&cb_key), Arc::clone(&cb_sub));
         Box::pin(async move {
             if message.is_string {
+                return;
+            }
+            // Exactly the 8-byte hint, never a prefix of a media chunk: a v2
+            // chunk is always longer than its 25-byte header.
+            if message.data.as_ref() == WEBRTC_E2EE_KEYFRAME_REQUEST.as_slice() {
+                E2EE_RECEIVER_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
+                subscriber_wants_keyframe.store(true, Ordering::SeqCst);
                 return;
             }
             let (decoded, wants_keyframe) = {
@@ -565,6 +739,7 @@ async fn create_unordered_channel(
                 // Ask the publisher for one fresh keyframe. A lost request
                 // still falls back to the periodic encoder interval. Spawned
                 // so this receive callback cannot block on the send lock.
+                let feedback = feedback.clone();
                 tokio::spawn(async move {
                     if let Some(channel) = feedback.upgrade() {
                         let _ = channel
@@ -578,6 +753,9 @@ async fn create_unordered_channel(
             // complete message arrives keep the outbound v1 fallback.
             if let Ok(Some(envelope)) = decoded {
                 peer_speaks_v2.store(true, Ordering::SeqCst);
+                if let Some(channel) = feedback.upgrade() {
+                    register_publisher_feedback(&envelope.frame.header, &channel);
+                }
                 enqueue_ingress_with_audio_reserve(
                     &ingress_tx,
                     WebRtcE2eeIngressFrame {
@@ -592,6 +770,7 @@ async fn create_unordered_channel(
         channel,
         peer_speaks_v2,
         keyframe_wanted,
+        subscriber_wants_keyframe,
     })
 }
 
@@ -1282,6 +1461,37 @@ mod tests {
                 },
             },
         }
+    }
+
+    #[test]
+    fn publisher_keyframe_feedback_is_throttled_per_publisher() {
+        let slot = AtomicU64::new(0);
+        assert!(claim_feedback_slot(&slot, 1_000));
+        assert!(!claim_feedback_slot(&slot, 1_100));
+        assert!(!claim_feedback_slot(&slot, 1_249));
+        assert!(claim_feedback_slot(&slot, 1_250));
+        // A clock at 0 still records a non-zero claim.
+        let zero = AtomicU64::new(0);
+        assert!(claim_feedback_slot(&zero, 0));
+        assert!(!claim_feedback_slot(&zero, 100));
+        assert_eq!(WEBRTC_E2EE_KEYFRAME_REQUEST.len(), 8);
+        assert!(WEBRTC_E2EE_KEYFRAME_REQUEST.len() < WEBRTC_E2EE_CHUNK_HEADER_BYTES_V2);
+    }
+
+    #[test]
+    fn media_deadline_is_opt_in_bounded_and_keeps_default_v2_semantics() {
+        for value in [None, Some(""), Some("0"), Some("49"), Some("1001"), Some("x")] {
+            assert_eq!(media_retransmit_deadline(value), None, "{value:?}");
+        }
+        assert_eq!(media_retransmit_deadline(Some(" 250 ")), Some(250));
+        let default = v2_channel_init(None);
+        assert_eq!(default.ordered, Some(false));
+        assert_eq!(default.max_retransmits, Some(0));
+        assert_eq!(default.max_packet_life_time, None);
+        let timed = v2_channel_init(Some(250));
+        assert_eq!(timed.ordered, Some(true));
+        assert_eq!(timed.max_packet_life_time, Some(250));
+        assert_eq!(timed.max_retransmits, None);
     }
 
     #[test]
