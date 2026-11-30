@@ -481,7 +481,9 @@ impl LiveWebRtcE2eeChannel {
         // subscriber that reported loss identifies the publisher to ask.
         if envelope.frame.header.media_kind == MediaKind::Video
             && let Some(unordered) = &self.unordered
-            && unordered.subscriber_wants_keyframe.swap(false, Ordering::SeqCst)
+            && unordered
+                .subscriber_wants_keyframe
+                .swap(false, Ordering::SeqCst)
             && let Some(publisher) =
                 publisher_feedback_target(&envelope.frame.header, feedback_now_ms())
         {
@@ -663,7 +665,11 @@ fn unordered_e2ee_enabled(value: Option<&str>) -> bool {
 /// carries already-sealed fragments.
 #[must_use]
 pub fn media_retransmit_deadline_from_env() -> Option<u16> {
-    media_retransmit_deadline(std::env::var("UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS").ok().as_deref())
+    media_retransmit_deadline(
+        std::env::var("UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS")
+            .ok()
+            .as_deref(),
+    )
 }
 
 fn media_retransmit_deadline(value: Option<&str>) -> Option<u16> {
@@ -1480,7 +1486,14 @@ mod tests {
 
     #[test]
     fn media_deadline_is_opt_in_bounded_and_keeps_default_v2_semantics() {
-        for value in [None, Some(""), Some("0"), Some("49"), Some("1001"), Some("x")] {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("49"),
+            Some("1001"),
+            Some("x"),
+        ] {
             assert_eq!(media_retransmit_deadline(value), None, "{value:?}");
         }
         assert_eq!(media_retransmit_deadline(Some(" 250 ")), Some(250));
