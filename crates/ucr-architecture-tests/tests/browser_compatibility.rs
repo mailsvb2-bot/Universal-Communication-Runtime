@@ -33,9 +33,15 @@ fn assert_browser_workflow(workflow: &str) {
     );
     // Each macOS job must consume verified assets from the exact revision;
     // never run the simulator after desktop WebDriver or Rust compilation.
-    let (_, safari_jobs) = workflow.split_once("  desktop-safari:\n").expect("desktop Safari job");
-    let (desktop, remaining) = safari_jobs.split_once("  ios-safari-attempts:\n").expect("isolated simulator job");
-    let (ios, _) = remaining.split_once("  ios-safari:\n").expect("evidence gate");
+    let (_, safari_jobs) = workflow
+        .split_once("  desktop-safari:\n")
+        .expect("desktop Safari job");
+    let (desktop, remaining) = safari_jobs
+        .split_once("  ios-safari-attempts:\n")
+        .expect("isolated simulator job");
+    let (ios, _) = remaining
+        .split_once("  ios-safari:\n")
+        .expect("evidence gate");
     for job in [desktop, ios] {
         assert!(job.contains("needs: desktop-browser-smoke"));
         assert!(job.contains("name: ucr-browser-media-${{ github.sha }}"));
