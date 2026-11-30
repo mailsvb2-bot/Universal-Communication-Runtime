@@ -659,10 +659,19 @@ fn unordered_e2ee_enabled(value: Option<&str>) -> bool {
 /// latency stays bounded. The stream is ordered so a retransmitted frame can
 /// never arrive after a newer one and trip the receiver's gap fence.
 ///
-/// `UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS` (50..=1000) enables it; unset keeps the
-/// established unordered, no-retransmit v2 channel. Ciphertext, MLS keys,
-/// signatures and anti-replay are untouched: this changes only how SCTP
-/// carries already-sealed fragments.
+/// Default ON at [`DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS`] (250 ms). Measured on
+/// a TURN relay-only stand with 2 % loss: the no-retransmit channel gives
+/// 0-2.7 fps with 5-10 s of freezes per 14 s, the 250 ms deadline 18.7-20.1
+/// fps with no freezes and no clean-link regression. 250 ms keeps the worst
+/// added latency below a quarter second (one relay RTT plus a retransmit).
+///
+/// `UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS` tunes it (50..=1000). Only an explicit
+/// `0`/`false`/`off`/`no` opts out to the legacy unordered, no-retransmit v2
+/// channel. An unrecognized or out-of-range value keeps the default instead
+/// of silently freezing video (same opt-out semantics as
+/// `UCR_FIRST_PARTY_CALL_WAIT`). Ciphertext, MLS keys, signatures and
+/// anti-replay are untouched: this changes only how SCTP carries
+/// already-sealed fragments.
 #[must_use]
 pub fn media_retransmit_deadline_from_env() -> Option<u16> {
     media_retransmit_deadline(
@@ -672,11 +681,28 @@ pub fn media_retransmit_deadline_from_env() -> Option<u16> {
     )
 }
 
+/// Default SCTP lifetime of an encrypted media fragment (RFC 3758).
+pub const DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS: u16 = 250;
+
 fn media_retransmit_deadline(value: Option<&str>) -> Option<u16> {
-    let parsed = value?.trim().parse::<u16>().ok()?;
+    let Some(value) = value.map(str::trim) else {
+        return Some(DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS);
+    };
+    if matches!(
+        value.to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    ) {
+        return None;
+    }
     // Below one relay RTT nothing can be repaired; above one second the
     // retransmission would freeze audio sharing the stream.
-    (50..=1000).contains(&parsed).then_some(parsed)
+    Some(
+        value
+            .parse::<u16>()
+            .ok()
+            .filter(|ms| (50..=1000).contains(ms))
+            .unwrap_or(DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS),
+    )
 }
 
 fn v2_channel_init(
@@ -1485,18 +1511,30 @@ mod tests {
     }
 
     #[test]
-    fn media_deadline_is_opt_in_bounded_and_keeps_default_v2_semantics() {
+    fn media_deadline_is_default_on_bounded_and_explicitly_opt_out() {
+        // Default ON: unset, empty, typos and out-of-range keep 250 ms.
         for value in [
             None,
             Some(""),
-            Some("0"),
             Some("49"),
             Some("1001"),
             Some("x"),
+            Some("yes"),
         ] {
-            assert_eq!(media_retransmit_deadline(value), None, "{value:?}");
+            assert_eq!(
+                media_retransmit_deadline(value),
+                Some(DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS),
+                "{value:?}"
+            );
+        }
+        assert_eq!(DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS, 250);
+        // Only an explicit opt-out restores the legacy no-retransmit channel.
+        for value in ["0", "false", "OFF", " no "] {
+            assert_eq!(media_retransmit_deadline(Some(value)), None, "{value:?}");
         }
         assert_eq!(media_retransmit_deadline(Some(" 250 ")), Some(250));
+        assert_eq!(media_retransmit_deadline(Some("50")), Some(50));
+        assert_eq!(media_retransmit_deadline(Some("1000")), Some(1000));
         let default = v2_channel_init(None);
         assert_eq!(default.ordered, Some(false));
         assert_eq!(default.max_retransmits, Some(0));

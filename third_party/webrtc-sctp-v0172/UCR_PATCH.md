@@ -9,5 +9,5 @@ Only change to upstream crate files: src/timer/rtx_timer.rs
 Why: measured on the relay+loss stand, ICE_CONNECTED->data channel open took
 3025-3027 ms whenever one SCTP/DCEP packet was lost (RTO.Initial), and a 1 s
 RTO floor made timer-driven retransmission useless for deadline-bounded media
-(UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS). No protocol, crypto, or wire-format change.
+(UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS, default 250 ms since patch 0013; =0/off opts out). No protocol, crypto, or wire-format change.
 Revisit when upstream exposes RTO configuration.
