@@ -3347,10 +3347,15 @@ fn call_wait_is_default_on_with_explicit_opt_out() {
 
 /// Instant connect: a canonical write through the BFF wakes a held
 /// `call/wait` at once instead of on the next 250 ms server poll step.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn call_wait_wakes_immediately_after_bff_write() {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
     let db = TestDb::new();
-    let server = std::sync::Arc::new(state(&db.0));
+    let server = state(&db.0);
     let (alice, _, _) = signup(&server, 131);
     let (bob, _, _) = signup(&server, 132);
     let bob_session = session_of(&server, &bob);
@@ -3358,18 +3363,13 @@ async fn call_wait_wakes_immediately_after_bff_write() {
         .as_str()
         .unwrap()
         .to_owned();
-    let waiter = {
-        let server = std::sync::Arc::clone(&server);
-        tokio::spawn(async move {
-            let woke = super::call_wait(&server, &bob_session, Some(since.as_str())).await;
-            (woke, std::time::Instant::now())
-        })
-    };
-    // Let the waiter observe the unchanged revision and park.
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let mut waiter = std::pin::pin!(super::call_wait(&server, &bob_session, Some(&since)));
+    let mut cx = Context::from_waker(Waker::noop());
+    // Poll explicitly to register the notification before the canonical write.
+    assert!(waiter.as_mut().poll(&mut cx).is_pending());
     let body = serde_json::to_vec(&json!({"binding": alice, "intent": {"peerIdentityId": bob.participant_id, "media": "audio", "idempotencyKey": "instant-wake"}})).unwrap();
     let alice_session = session_of(&server, &alice);
-    let written = std::time::Instant::now();
+    let before = tokio::time::Instant::now();
     super::dispatch_post_with_provider_cleanup(
         &server,
         "/v1/first-party/call/start",
@@ -3378,11 +3378,10 @@ async fn call_wait_wakes_immediately_after_bff_write() {
     )
     .await
     .expect("Alice dials Bob");
-    let (woke, at) = waiter.await.unwrap();
+    // No virtual time has passed: the 250 ms fallback cannot have fired.
+    assert_eq!(tokio::time::Instant::now(), before);
+    let Poll::Ready(woke) = waiter.as_mut().poll(&mut cx) else {
+        panic!("held call/wait must wake on the write without advancing the poll timer");
+    };
     assert_eq!(woke.unwrap()["changed"], true);
-    let latency = at.saturating_duration_since(written);
-    assert!(
-        latency < std::time::Duration::from_millis(100),
-        "held call/wait must wake on the write, not the poll step: {latency:?}"
-    );
 }
