@@ -85,6 +85,7 @@ class MockEndpointMlsState {
   }
   join_from_welcome(bytes,epoch,ref){
     assert.equal(bytes[0],8);assert.equal(Number(epoch),1);
+    order.push("welcome");
     this.epoch=1;this.ref=ref;this.peer="device-a";
   }
   process_commit(){throw Error("unexpected mock commit");}
@@ -94,8 +95,36 @@ class MockEndpointMlsState {
   free(){}
 }
 const module={EndpointMlsState:MockEndpointMlsState};
+const requests=[];
 function createEndpoint(user){
   const scope=JSON.stringify([user.tenantId,user.namespaceId,user.participantId,user.deviceId]);
+  const describe=input=>{
+    assert.equal(input.callId,directCall.callId);
+    return {
+      callId:input.callId,expectedRevision:input.expectedRevision,
+      deviceId:user.deviceId,groupId:"fp-mg-1",mediaCallId:"fp-m-1",
+      creatorPrincipalId:"alice",peerPrincipalId:user.participantId==="alice"?"bob":"alice",
+      groupRevision:canonical.revision,cryptoEpoch:canonical.epoch,
+      cryptoStateRef:wrongCanonicalCreatorRef&&user.deviceId==="device-a"
+        ?"wrong-epoch-zero-ref":canonical.ref,
+      expectedPeerDeviceId:canonical.epoch===1
+        ?(user.deviceId==="device-a"?canonical.peerDevice:"device-a"):null,
+      requiresEndpointOwnedCommit:true
+    };
+  };
+  const welcome=()=>({
+    groupId:"fp-mg-1",cryptoEpoch:1,cryptoStateRef:"ref-1",
+    welcome:Uint8Array.of(8),welcomeEpoch:1,welcomeStateRef:"ref-1",commits:[]
+  });
+  // Mirrors the server's piggybacked step: descriptor + the next step's data.
+  const stepFor=input=>{
+    const descriptor=describe(input);
+    const creator=descriptor.creatorPrincipalId===user.participantId;
+    return {descriptor,
+      offers:creator&&descriptor.cryptoEpoch===0?canonical.offers.slice():null,
+      bootstrap:!creator&&descriptor.cryptoEpoch>=1&&canonical.peerDevice===user.deviceId?welcome():null};
+  };
+  const next=input=>input.includeNext===true?stepFor(input):undefined;
   const context={
     atob:globalThis.atob,
     // The coordinator runs in isolation: stage diagnostics do not own trust.
@@ -131,20 +160,8 @@ function createEndpoint(user){
     calls:{inspect:async()=>({...directCall})},
     host:{
       resumeAuthenticatedDevice:async()=>user,
-      describeAcceptedCallMls:async(_binding,input)=>{
-        assert.equal(input.callId,directCall.callId);
-        return {
-          callId:input.callId,expectedRevision:input.expectedRevision,
-          deviceId:user.deviceId,groupId:"fp-mg-1",mediaCallId:"fp-m-1",
-          creatorPrincipalId:"alice",peerPrincipalId:user.participantId==="alice"?"bob":"alice",
-          groupRevision:canonical.revision,cryptoEpoch:canonical.epoch,
-          cryptoStateRef:wrongCanonicalCreatorRef&&user.deviceId==="device-a"
-            ?"wrong-epoch-zero-ref":canonical.ref,
-          expectedPeerDeviceId:canonical.epoch===1
-            ?(user.deviceId==="device-a"?canonical.peerDevice:"device-a"):null,
-          requiresEndpointOwnedCommit:true
-        };
-      },
+      describeAcceptedCallMls:async(_binding,input)=>{requests.push("describe");return describe(input);},
+      describeAcceptedCallMlsStep:async(_binding,input)=>{requests.push("step");return stepFor(input);},
       publishEndpointMlsGroup:async(_binding,input)=>{
         assert.equal(user.participantId,"alice");
         assert.equal(input.cryptoStateRef,"ref-0");
@@ -153,10 +170,11 @@ function createEndpoint(user){
           rejectGroupBeforeCommit=false;throw Error("HTTP 503: create not committed");
         }
         canonical.epoch=0;canonical.revision=0;canonical.ref="ref-0";
-        order.push("create");
+        order.push("create");requests.push("create");
         if(rejectGroupAfterCommit){
           rejectGroupAfterCommit=false;throw Error("HTTP 503: committed create reply lost");
         }
+        return next(input);
       },
       publishEndpointMlsOffer:async(_binding,input)=>{
         assert.equal(user.participantId,"bob");
@@ -170,28 +188,27 @@ function createEndpoint(user){
           recipientKeyPackageBase64Url:"Ag",
           recipientSignatureBase64Url:"signed-by-b"
         }];
-        order.push("offer");
+        order.push("offer");requests.push("offer");
+        return next(input);
       },
-      listEndpointMlsOffers:async()=>canonical.offers,
+      listEndpointMlsOffers:async()=>{requests.push("offers");return canonical.offers;},
       addEndpointMlsPeer:async(_binding,input)=>{
         assert.equal(user.participantId,"alice");
         assert.equal(input.groupRevision,0);
         assert.equal(input.recipientDeviceId,"device-b");
         assert.equal(input.commit[0],7);assert.equal(input.welcome[0],8);
         canonical.epoch=1;canonical.revision=1;canonical.ref="ref-1";
-        canonical.peerDevice="device-b";order.push("commit");
+        canonical.peerDevice="device-b";order.push("commit");requests.push("add-peer");
         if(loseCommitAcknowledgement){
           loseCommitAcknowledgement=false;
           throw Error("HTTP 503: canonical Commit accepted but acknowledgement lost");
         }
+        return next(input);
       },
       fetchEndpointMlsBootstrap:async()=>{
         assert.equal(user.participantId,"bob");
-        order.push("welcome");
-        return {
-          groupId:"fp-mg-1",cryptoEpoch:1,cryptoStateRef:"ref-1",
-          welcome:Uint8Array.of(8),welcomeEpoch:1,welcomeStateRef:"ref-1",commits:[]
-        };
+        requests.push("bootstrap");
+        return welcome();
       }
     }
   };
@@ -223,7 +240,11 @@ assert.equal(decode(snapshots.get("fp-mg-1:device-a")).epoch,0,
   "unconfirmed transition must not overwrite the last committed MLS snapshot");
 assert.equal(await alice.prepare(),true,"restart must reconcile exact canonical epoch and promote sealed Commit");
 assert.equal(transitions.size,0,"confirmed Commit journal must clear after promotion");
+requests.length=0;
 assert.equal(await bob.prepare(),true,"recipient must consume durable Welcome before Join");
+// Piggyback: the Welcome arrives WITH the admitting descriptor read, and that
+// read already states the committed epoch (no bootstrap or re-read requests).
+assert.deepEqual(requests,["step","step"],"no separate bootstrap or committed re-read");
 assert.deepEqual(order,["create","offer","commit","welcome"]);
 assert.equal(decode(snapshots.get("fp-mg-1:device-a")).epoch,1);
 assert.equal(decode(snapshots.get("fp-mg-1:device-b")).epoch,1);
@@ -233,10 +254,52 @@ canonical.offers=[{
   recipientKeyPackageBase64Url:"Ag",recipientSignatureBase64Url:"signed-by-b"
 }];
 snapshots.clear();transitions.clear();order.length=0;creatorGenerations=0;
+requests.length=0;
 assert.equal(await alice.prepare(),true,
   "creator must commit the already published recipient key in the same prepare");
+// Piggyback: every follow-up read rides on the previous response. Before:
+// create, describe, offers, add-peer, describe, describe (plus each step's
+// own descriptor re-read inside the SDK). Now: two reads, two mutations.
+assert.deepEqual(requests,["step","step","create","add-peer"],
+  "offers and the committed descriptor arrive with the previous response");
 assert.equal(creatorGenerations,1,"same-prepare commit must not mint a second Group");
 assert.deepEqual(order,["create","commit"]);
 bob.context.active.terminating=true;
 await assert.rejects(bob.prepare(),/Call withdrawal/);
+bob.context.active.terminating=false;
+// Instant connect: ONE canonical Device+Call inspection per prepare. Each MLS
+// step is a single server request fenced atomically by session, binding,
+// Device and Call-revision compare-and-swap; no client re-inspection around it.
+{
+  let inspections=0;
+  const resume=alice.context.host.resumeAuthenticatedDevice;
+  const inspectCall=alice.context.calls.inspect;
+  alice.context.host.resumeAuthenticatedDevice=async()=>{inspections++;return resume();};
+  alice.context.calls.inspect=async id=>inspectCall(id);
+  assert.equal(await alice.prepare(),true);
+  assert.equal(inspections,1,"one canonical inspection per prepare, not one per MLS step");
+  // A step refused because the Call revision moved retries ONCE at the new revision.
+  const describe=alice.context.host.describeAcceptedCallMlsStep;
+  let refused=0;
+  alice.context.host.describeAcceptedCallMlsStep=async(b,input)=>{
+    if(input.expectedRevision===2){refused++;throw Error("first-party canonical authority rejected request: HTTP 403");}
+    return describe(b,input);
+  };
+  let callReads=0;
+  alice.context.calls.inspect=async()=>({...directCall,revision:callReads++===0?2:3});
+  inspections=0;
+  assert.equal(await alice.prepare(),true,"moved revision: re-inspect and retry once");
+  assert.equal(refused,1);assert.equal(inspections,2);
+  // Same revision refused again: fail closed, no retry loop.
+  alice.context.host.describeAcceptedCallMlsStep=async()=>{refused++;throw Error("first-party canonical authority rejected request: HTTP 403");};
+  refused=0;
+  await assert.rejects(alice.prepare(),/HTTP 403/);
+  assert.equal(refused,1,"unchanged revision must not retry");
+  // The Call left ACTIVE server-side: classified as cancellation.
+  alice.context.calls.inspect=async()=>({...directCall,revision:3,state:"terminated"});
+  await assert.rejects(alice.prepare(),/cancelled by canonical Call/);
+  alice.context.host.describeAcceptedCallMlsStep=describe;
+  alice.context.calls.inspect=inspectCall;
+  alice.context.host.resumeAuthenticatedDevice=resume;
+}
 console.log("PASS: first-party pre-Join MLS coordinator: recover uncertain epoch-zero Group publication -> same sealed KeyPackage retry -> signed Commit -> recipient Welcome -> two-device roster -> revoke fence (MOCK, NOT live media)");

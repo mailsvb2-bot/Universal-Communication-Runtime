@@ -68,6 +68,23 @@ const backoff=await runScenario({responses:Array(400).fill(503),advanceByDelay:t
 assert.equal(backoff.error?.status,503);
 assert.ok(backoff.requests<=140,"sub-second MLS poll must still stop at 60s; requests="+backoff.requests);
 assert.ok(backoff.elapsedMs<=60000&&backoff.elapsedMs>=59000,"keep 60s deadline");
+// Both peers navigate from the same accepted /start rendezvous, so the peer's
+// Join usually lands ~100-200 ms later: the first re-check must not idle 250 ms.
+{
+ const delays=[];
+ const context={
+  claims:{call_id:"fp-m-test-call",expires:Date.now()+120000},
+  sessionStorage:{getItem:()=>"fp-v-test-call"},ui:{status:{textContent:""}},
+  Date,Math,DOMException,Error,body:()=>({}),
+  setTimeout:(fn,ms)=>{delays.push(ms);return setTimeout(fn,0);},
+  async api(){throw Object.assign(new Error("pending"),{status:delays.length<12?503:401});}
+ };
+ runInNewContext(implementation+"\nthis.fetchContext=fetchEndpointMlsContext;",context);
+ await assert.rejects(context.fetchContext({aborted:false}));
+ assert.equal(delays[0],100,"first pending-peer re-check after 100 ms");
+ assert.ok(delays.every((ms,i)=>i===0||ms>=delays[i-1]),"delays never shrink");
+ assert.equal(Math.max(...delays),450,"backoff keeps the 450 ms cap");
+}
 const lateRecipient=await runScenario({responses:[...Array(30).fill(503),200],advanceByDelay:true});
 assert.equal(lateRecipient.error,null,"late recipient must still join");
 assert.ok(lateRecipient.elapsedMs<60000);

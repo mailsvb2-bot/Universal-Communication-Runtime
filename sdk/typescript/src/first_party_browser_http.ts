@@ -40,6 +40,50 @@ export interface UcrEndpointMlsCallDescriptor {
   readonly requiresEndpointOwnedCommit: true;
 }
 
+/** A verified recipient KeyPackage offer, as read by the Call initiator. */
+export interface UcrEndpointMlsOffer {
+  readonly recipientDeviceId: string;
+  readonly recipientSignerKeyId: string;
+  readonly recipientKeyPackageBase64Url: string;
+  readonly recipientSignatureBase64Url: string;
+}
+
+/** The recipient Device's own encrypted Welcome plus subsequent Commits. */
+export interface UcrEndpointMlsBootstrap {
+  readonly groupId: string;
+  readonly admissionEventId: string;
+  readonly welcome: Uint8Array;
+  readonly welcomeEpoch: number;
+  readonly welcomeStateRef: string;
+  readonly commits: readonly {commit: Uint8Array; cryptoEpoch: number; cryptoStateRef: string}[];
+  readonly cryptoEpoch: number;
+  readonly cryptoStateRef: string;
+}
+
+/**
+ * ONE server response carrying what the NEXT key-exchange step needs: the
+ * canonical descriptor plus (initiator, epoch 0) recipient offers or
+ * (recipient, epoch >= 1) its own Welcome. Every part is produced by the same
+ * server route logic and CAS admission as its dedicated request; `null` means
+ * "not available in this response", never "refused".
+ */
+export interface UcrEndpointMlsStep {
+  readonly descriptor: UcrEndpointMlsCallDescriptor;
+  readonly offers: readonly UcrEndpointMlsOffer[] | null;
+  readonly bootstrap: UcrEndpointMlsBootstrap | null;
+}
+
+/**
+ * Optional inputs of an MLS mutation. `descriptor`: the descriptor this same
+ * session already read for EXACTLY this Call revision (the server re-checks
+ * everything on the mutation itself). `includeNext`: return the next step in
+ * the committed acknowledgement instead of a separate read.
+ */
+export interface UcrEndpointMlsStepOptions {
+  readonly descriptor?: UcrEndpointMlsCallDescriptor;
+  readonly includeNext?: boolean;
+}
+
 function parseEndpointMlsCallDescriptor(value: unknown): UcrEndpointMlsCallDescriptor {
   if (!isObject(value)) throw new Error("missing endpoint MLS descriptor");
   exactKeys(value, [
@@ -88,16 +132,14 @@ function parseEndpointMlsCallDescriptor(value: unknown): UcrEndpointMlsCallDescr
 
 export interface UcrManagedFirstPartyHost extends UcrDirectCallHost {
   describeAcceptedCallMls(binding: UcrAuthenticatedFirstEntry, input: {callId: string; expectedRevision: number}): Promise<UcrEndpointMlsCallDescriptor>;
-  publishEndpointMlsGroup(binding: UcrAuthenticatedFirstEntry, input: {callId: string; expectedRevision: number; cryptoStateRef: string}): Promise<void>;
+  describeAcceptedCallMlsStep(binding: UcrAuthenticatedFirstEntry, input: {callId: string; expectedRevision: number}): Promise<UcrEndpointMlsStep>;
+  publishEndpointMlsGroup(binding: UcrAuthenticatedFirstEntry, input: {callId: string; expectedRevision: number; cryptoStateRef: string} & UcrEndpointMlsStepOptions): Promise<UcrEndpointMlsStep | void>;
   publishEndpointMlsOffer(binding: UcrAuthenticatedFirstEntry, input: {
     callId: string; expectedRevision: number; keyPackage: Uint8Array;
-  }): Promise<void>;
+  } & UcrEndpointMlsStepOptions): Promise<UcrEndpointMlsStep | void>;
   listEndpointMlsOffers(binding: UcrAuthenticatedFirstEntry, input: {
     callId: string; expectedRevision: number;
-  }): Promise<readonly {
-    recipientDeviceId: string; recipientSignerKeyId: string;
-    recipientKeyPackageBase64Url: string; recipientSignatureBase64Url: string;
-  }[]>;
+  } & UcrEndpointMlsStepOptions): Promise<readonly UcrEndpointMlsOffer[]>;
   prepareEndpointMlsKeyPackage(binding: UcrAuthenticatedFirstEntry, input: {callId: string; expectedRevision: number; keyPackage: Uint8Array}): Promise<{
     recipientDeviceId: string;
     recipientSignerKeyId: string;
@@ -110,15 +152,10 @@ export interface UcrManagedFirstPartyHost extends UcrDirectCallHost {
     recipientDeviceId: string; recipientSignerKeyId: string;
     recipientKeyPackageBase64Url: string; recipientSignatureBase64Url: string;
     commit: Uint8Array; welcome: Uint8Array;
-  }): Promise<void>;
+  } & UcrEndpointMlsStepOptions): Promise<UcrEndpointMlsStep | void>;
   fetchEndpointMlsBootstrap(binding: UcrAuthenticatedFirstEntry, input: {
     callId: string; expectedRevision: number;
-  }): Promise<{
-    groupId: string; admissionEventId: string; welcome: Uint8Array;
-    welcomeEpoch: number; welcomeStateRef: string;
-    commits: readonly {commit: Uint8Array; cryptoEpoch: number; cryptoStateRef: string}[];
-    cryptoEpoch: number; cryptoStateRef: string;
-  }>;
+  } & UcrEndpointMlsStepOptions): Promise<UcrEndpointMlsBootstrap>;
   listDevices(): Promise<readonly {deviceId:string;state:string}[]>;
   revokeDevice(deviceId:string): Promise<void>;
   rotateRecoveryCode(): Promise<string>;
@@ -628,6 +665,176 @@ export function createUcrFirstPartyHttpHost(
     return parseTrust(await request("POST", "/v1/first-party/device/inspect", {binding: user}));
   };
 
+  // A descriptor is usable only for EXACTLY the requested Call revision and
+  // this session's Device; the server applies the same fence to every step.
+  const boundDescriptor = (
+    descriptor: UcrEndpointMlsCallDescriptor,
+    input: {callId: string; expectedRevision: number},
+    auth: UcrAuthenticatedFirstEntry,
+  ): UcrEndpointMlsCallDescriptor => {
+    if (descriptor.callId !== input.callId ||
+        descriptor.expectedRevision !== input.expectedRevision ||
+        descriptor.deviceId !== auth.deviceId ||
+        descriptor.peerPrincipalId === auth.participantId ||
+        !descriptor.mediaCallId.startsWith("fp-m-") ||
+        !descriptor.groupId.startsWith("fp-mg-") ||
+        !descriptor.conversationId.startsWith("fp-mc-")) {
+      throw new Error("endpoint MLS descriptor is not bound to the active Call/Device");
+    }
+    return descriptor;
+  };
+  const parseOffers = (offers: unknown): readonly UcrEndpointMlsOffer[] => {
+    if (!Array.isArray(offers) || offers.length > 8) {
+      throw new Error("untrusted endpoint MLS KeyPackage offer list");
+    }
+    return offers.map(offer => {
+      if (!isObject(offer)) throw new Error("invalid MLS offer");
+      exactKeys(offer, [
+        "recipientDeviceId", "recipientSignerKeyId",
+        "recipientKeyPackageBase64Url", "recipientSignatureBase64Url",
+      ]);
+      const recipientDeviceId = requiredId(offer.recipientDeviceId, "recipient Device");
+      const recipientSignerKeyId = requiredId(offer.recipientSignerKeyId, "recipient signer");
+      const recipientKeyPackageBase64Url = String(offer.recipientKeyPackageBase64Url);
+      const recipientSignatureBase64Url = String(offer.recipientSignatureBase64Url);
+      decodeBase64Url(recipientKeyPackageBase64Url, null, 8192);
+      if (decodeBase64Url(recipientSignatureBase64Url, 64).length !== 64) {
+        throw new Error("invalid recipient MLS offer signature");
+      }
+      return Object.freeze({
+        recipientDeviceId, recipientSignerKeyId,
+        recipientKeyPackageBase64Url, recipientSignatureBase64Url,
+      });
+    });
+  };
+  const parseBootstrap = (
+    value: unknown,
+    input: {callId: string},
+    auth: UcrAuthenticatedFirstEntry,
+    descriptor: UcrEndpointMlsCallDescriptor,
+  ): UcrEndpointMlsBootstrap => {
+    if (!isObject(value) || value.callId !== input.callId ||
+        value.groupId !== descriptor.groupId || value.deviceId !== auth.deviceId ||
+        !Array.isArray(value.commits) || value.commits.length > 128) {
+      throw new Error("invalid recipient-bound MLS Welcome");
+    }
+    const epoch = (value: unknown): number => {
+      if (!Number.isSafeInteger(value) || Number(value) < 0) {
+        throw new Error("invalid MLS epoch");
+      }
+      return Number(value);
+    };
+    const commits = value.commits.map(item => {
+      if (!isObject(item)) throw new Error("invalid MLS commit");
+      return {
+        commit: decodeBase64Url(String(item.commitBase64Url), null, 8192),
+        cryptoEpoch: epoch(item.cryptoEpoch),
+        cryptoStateRef: requiredId(item.cryptoStateRef, "MLS state ref"),
+      };
+    });
+    const welcomeEpoch = epoch(value.welcomeEpoch);
+    const cryptoEpoch = epoch(value.cryptoEpoch);
+    let lastEpoch = welcomeEpoch;
+    for (const item of commits) {
+      if (item.cryptoEpoch !== lastEpoch + 1) throw new Error("MLS commit chain gap/replay");
+      lastEpoch = item.cryptoEpoch;
+    }
+    if (lastEpoch !== cryptoEpoch) throw new Error("incomplete endpoint MLS chain");
+    return {
+      groupId: descriptor.groupId,
+      admissionEventId: requiredId(value.admissionEventId, "MLS admission"),
+      welcome: decodeBase64Url(String(value.welcomeBase64Url), null, 8192),
+      welcomeEpoch,
+      welcomeStateRef: requiredId(value.welcomeStateRef, "MLS state ref"),
+      commits,
+      cryptoEpoch,
+      cryptoStateRef: requiredId(value.cryptoStateRef, "MLS state ref"),
+    };
+  };
+  // The piggybacked next step is parsed exactly like its dedicated routes,
+  // and only the part the server may return for this role/epoch is accepted.
+  const parseStep = (
+    value: unknown,
+    input: {callId: string; expectedRevision: number},
+    auth: UcrAuthenticatedFirstEntry,
+  ): UcrEndpointMlsStep => {
+    if (!isObject(value)) throw new Error("missing endpoint MLS step");
+    exactKeys(value, ["descriptor", "offers", "bootstrap"]);
+    const descriptor = boundDescriptor(parseEndpointMlsCallDescriptor(value.descriptor), input, auth);
+    const creator = descriptor.creatorPrincipalId === auth.participantId;
+    let offers: readonly UcrEndpointMlsOffer[] | null = null;
+    let bootstrap: UcrEndpointMlsBootstrap | null = null;
+    if (value.offers !== null) {
+      if (!creator || descriptor.cryptoEpoch !== 0) {
+        throw new Error("endpoint MLS offers returned outside initiator epoch zero");
+      }
+      offers = Object.freeze(parseOffers(value.offers));
+    }
+    if (value.bootstrap !== null) {
+      if (creator || descriptor.cryptoEpoch === null || descriptor.cryptoEpoch < 1) {
+        throw new Error("endpoint MLS Welcome returned outside admitted recipient");
+      }
+      bootstrap = parseBootstrap(value.bootstrap, input, auth, descriptor);
+      if (bootstrap.cryptoEpoch !== descriptor.cryptoEpoch ||
+          bootstrap.cryptoStateRef !== descriptor.cryptoStateRef) {
+        throw new Error("endpoint MLS Welcome differs from canonical descriptor");
+      }
+    }
+    return Object.freeze({descriptor, offers, bootstrap});
+  };
+  // A committed mutation's acknowledgement may carry the next step.
+  const nextStep = (
+    result: unknown,
+    input: {callId: string; expectedRevision: number; includeNext?: boolean},
+    auth: UcrAuthenticatedFirstEntry,
+  ): UcrEndpointMlsStep | undefined => {
+    if (input.includeNext !== true || !isObject(result) ||
+        result.next === undefined || result.next === null) return undefined;
+    return parseStep(result.next, input, auth);
+  };
+  const nextFlag = (input: {includeNext?: boolean}) =>
+    input.includeNext === true ? {includeNext: true} : {};
+
+  // Recipient KeyPackage proof over an already server-read descriptor.
+  const signKeyPackage = async (
+    auth: UcrAuthenticatedFirstEntry,
+    input: {callId: string; keyPackage: Uint8Array},
+    descriptor: UcrEndpointMlsCallDescriptor,
+  ) => {
+    if (descriptor.creatorPrincipalId === auth.participantId) {
+      throw new Error("MLS recipient KeyPackage must be signed by its own Device");
+    }
+    const scope: UcrDeviceVaultScope = {
+      tenantId: auth.tenantId, namespaceId: auth.namespaceId, deviceId: auth.deviceId,
+    };
+    const signer = await vault.load(scope);
+    if (!signer || typeof signer.keyId !== "string" ||
+        !(signer.publicKey instanceof Uint8Array) || signer.publicKey.length !== 32 ||
+        !(input.keyPackage instanceof Uint8Array) || input.keyPackage.length < 1 ||
+        input.keyPackage.length > 8192) {
+      throw new Error("protected recipient MLS signer or KeyPackage unavailable");
+    }
+    const hash = new Uint8Array(await globalThis.crypto.subtle.digest(
+      "SHA-256", input.keyPackage as Uint8Array<ArrayBuffer>,
+    ));
+    const proof = new TextEncoder().encode(
+      "ucr-first-party-endpoint-mls-key-package.v1\u0000" + JSON.stringify([
+        auth.tenantId, auth.namespaceId, auth.participantId, auth.deviceId,
+        signer.keyId, input.callId, descriptor.groupId, encodeBase64Url(hash),
+      ]),
+    );
+    const signature = await vault.signChallenge(scope, proof);
+    if (!(signature instanceof Uint8Array) || signature.length !== 64) {
+      throw new Error("MLS KeyPackage signer failed");
+    }
+    return {
+      recipientDeviceId: auth.deviceId,
+      recipientSignerKeyId: signer.keyId,
+      recipientKeyPackageBase64Url: encodeBase64Url(input.keyPackage),
+      recipientSignatureBase64Url: encodeBase64Url(signature),
+    };
+  };
+
   return {
     resumeAuthenticatedDevice: session,
     inspect,
@@ -733,9 +940,11 @@ export function createUcrFirstPartyHttpHost(
     },
     async describeAcceptedCallMls(binding, input) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) {
-        throw new Error("first-party account changed before endpoint MLS bootstrap");
-      }
+      // No session read BEFORE the request: the canonical server rejects any
+      // body binding that differs from the cookie session (ensure_binding ->
+      // 403), so a pre-read only adds a serial round-trip per MLS step. The
+      // post-response check below still refuses a response consumed after an
+      // account/Device change.
       const descriptor = parseEndpointMlsCallDescriptor(await request(
         "POST", "/v1/first-party/call/mls-descriptor", {
           binding: auth, callId: requiredId(input.callId, "Call"),
@@ -743,23 +952,23 @@ export function createUcrFirstPartyHttpHost(
         },
       ));
       await requireSameSession(auth);
-      if (descriptor.callId !== input.callId ||
-          descriptor.expectedRevision !== input.expectedRevision ||
-          descriptor.deviceId !== auth.deviceId ||
-          descriptor.peerPrincipalId === auth.participantId ||
-          !descriptor.mediaCallId.startsWith("fp-m-") ||
-          !descriptor.groupId.startsWith("fp-mg-") ||
-          !descriptor.conversationId.startsWith("fp-mc-")) {
-        throw new Error("endpoint MLS descriptor is not bound to the active Call/Device");
-      }
-      return descriptor;
+      return boundDescriptor(descriptor, input, auth);
+    },
+    async describeAcceptedCallMlsStep(binding, input) {
+      const auth = snapshotBinding(binding);
+      const value = await request("POST", "/v1/first-party/call/mls-descriptor", {
+        binding: auth, callId: requiredId(input.callId, "Call"),
+        expectedRevision: input.expectedRevision, includeNext: true,
+      });
+      // Same post-response session fence as every MLS step.
+      await requireSameSession(auth);
+      return parseStep(value, input, auth);
     },
     async publishEndpointMlsGroup(binding, input) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) {
-        throw new Error("first-party account changed before signed MLS creation");
-      }
-      const descriptor = await this.describeAcceptedCallMls(auth, input);
+      // describeAcceptedCallMls is server-bound to this session and re-checks it.
+      const descriptor = input.descriptor ? boundDescriptor(input.descriptor, input, auth)
+        : await this.describeAcceptedCallMls(auth, input);
       if (descriptor.creatorPrincipalId !== auth.participantId) {
         throw new Error("only the authorized Call initiator may create endpoint MLS");
       }
@@ -780,14 +989,14 @@ export function createUcrFirstPartyHttpHost(
         ])
       );
       const signature = await vault.signChallenge(scope, proof);
-      if (!(signature instanceof Uint8Array) || signature.length !== 64 ||
-          !sameBinding(auth, await session())) {
+      // Session binding is enforced by the server on the POST below.
+      if (!(signature instanceof Uint8Array) || signature.length !== 64) {
         throw new Error("endpoint MLS group creator signing failed");
       }
       const result = await request("POST", "/v1/first-party/call/mls-create", {
         binding: auth, callId: input.callId,
         expectedRevision: input.expectedRevision, cryptoStateRef,
-        signatureBase64Url: encodeBase64Url(signature),
+        signatureBase64Url: encodeBase64Url(signature), ...nextFlag(input),
       });
       await requireSameSession(auth);
       if (!isObject(result) || result.callId !== input.callId ||
@@ -797,60 +1006,29 @@ export function createUcrFirstPartyHttpHost(
           result.requiresEndpointOwnedCommit !== true) {
         throw new Error("server did not persist authorized endpoint MLS epoch zero");
       }
+      return nextStep(result, input, auth);
     },
 
     async prepareEndpointMlsKeyPackage(binding, input) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) {
-        throw new Error("first-party session changed before MLS KeyPackage proof");
-      }
-      const descriptor = await this.describeAcceptedCallMls(auth, input);
-      if (descriptor.creatorPrincipalId === auth.participantId) {
-        throw new Error("MLS recipient KeyPackage must be signed by its own Device");
-      }
-      const scope: UcrDeviceVaultScope = {
-        tenantId: auth.tenantId, namespaceId: auth.namespaceId, deviceId: auth.deviceId,
-      };
-      const signer = await vault.load(scope);
-      if (!signer || typeof signer.keyId !== "string" ||
-          !(signer.publicKey instanceof Uint8Array) || signer.publicKey.length !== 32 ||
-          !(input.keyPackage instanceof Uint8Array) || input.keyPackage.length < 1 ||
-          input.keyPackage.length > 8192) {
-        throw new Error("protected recipient MLS signer or KeyPackage unavailable");
-      }
-      const hash = new Uint8Array(await globalThis.crypto.subtle.digest(
-        "SHA-256", input.keyPackage as Uint8Array<ArrayBuffer>,
-      ));
-      const proof = new TextEncoder().encode(
-        "ucr-first-party-endpoint-mls-key-package.v1\u0000" + JSON.stringify([
-          auth.tenantId, auth.namespaceId, auth.participantId, auth.deviceId,
-          signer.keyId, input.callId, descriptor.groupId, encodeBase64Url(hash),
-        ]),
-      );
-      const signature = await vault.signChallenge(scope, proof);
-      if (!(signature instanceof Uint8Array) || signature.length !== 64 ||
-          !sameBinding(auth, await session())) {
-        throw new Error("MLS KeyPackage signer failed or session rotated");
-      }
-      return {
-        recipientDeviceId: auth.deviceId,
-        recipientSignerKeyId: signer.keyId,
-        recipientKeyPackageBase64Url: encodeBase64Url(input.keyPackage),
-        recipientSignatureBase64Url: encodeBase64Url(signature),
-      };
+      // describeAcceptedCallMls is server-bound to this session and re-checks it.
+      return await signKeyPackage(auth, input, await this.describeAcceptedCallMls(auth, input));
     },
     async publishEndpointMlsOffer(binding, input) {
       const auth = snapshotBinding(binding);
-      const descriptor = await this.describeAcceptedCallMls(auth, input);
+      const descriptor = input.descriptor ? boundDescriptor(input.descriptor, input, auth)
+        : await this.describeAcceptedCallMls(auth, input);
       if (descriptor.creatorPrincipalId === auth.participantId) {
         throw new Error("initiator cannot publish peer MLS offer");
       }
-      const offer = await this.prepareEndpointMlsKeyPackage(auth, input);
+      // Reuse the descriptor just read: a second identical read added a
+      // serial round trip and proved nothing new before the server-bound POST.
+      const offer = await signKeyPackage(auth, input, descriptor);
       const result = await request("POST", "/v1/first-party/call/mls-offer", {
         binding: auth, callId: input.callId, expectedRevision: input.expectedRevision,
         recipientSignerKeyId: offer.recipientSignerKeyId,
         recipientKeyPackageBase64Url: offer.recipientKeyPackageBase64Url,
-        recipientSignatureBase64Url: offer.recipientSignatureBase64Url,
+        recipientSignatureBase64Url: offer.recipientSignatureBase64Url, ...nextFlag(input),
       });
       await requireSameSession(auth);
       if (!isObject(result) || result.callId !== input.callId ||
@@ -858,10 +1036,12 @@ export function createUcrFirstPartyHttpHost(
           result.offerStored !== true) {
         throw new Error("recipient MLS KeyPackage was not durably published");
       }
+      return nextStep(result, input, auth);
     },
     async listEndpointMlsOffers(binding, input) {
       const auth = snapshotBinding(binding);
-      const descriptor = await this.describeAcceptedCallMls(auth, input);
+      const descriptor = input.descriptor ? boundDescriptor(input.descriptor, input, auth)
+        : await this.describeAcceptedCallMls(auth, input);
       if (descriptor.creatorPrincipalId !== auth.participantId) {
         throw new Error("only Call initiator can read recipient MLS offers");
       }
@@ -870,34 +1050,15 @@ export function createUcrFirstPartyHttpHost(
       });
       await requireSameSession(auth);
       if (!isObject(value) || value.callId !== input.callId ||
-          value.groupId !== descriptor.groupId || !Array.isArray(value.offers) ||
-          value.offers.length > 8) {
+          value.groupId !== descriptor.groupId) {
         throw new Error("untrusted endpoint MLS KeyPackage offer list");
       }
-      return value.offers.map(offer => {
-        if (!isObject(offer)) throw new Error("invalid MLS offer");
-        exactKeys(offer, [
-          "recipientDeviceId", "recipientSignerKeyId",
-          "recipientKeyPackageBase64Url", "recipientSignatureBase64Url",
-        ]);
-        const recipientDeviceId = requiredId(offer.recipientDeviceId, "recipient Device");
-        const recipientSignerKeyId = requiredId(offer.recipientSignerKeyId, "recipient signer");
-        const recipientKeyPackageBase64Url = String(offer.recipientKeyPackageBase64Url);
-        const recipientSignatureBase64Url = String(offer.recipientSignatureBase64Url);
-        decodeBase64Url(recipientKeyPackageBase64Url, null, 8192);
-        if (decodeBase64Url(recipientSignatureBase64Url, 64).length !== 64) {
-          throw new Error("invalid recipient MLS offer signature");
-        }
-        return Object.freeze({
-          recipientDeviceId, recipientSignerKeyId,
-          recipientKeyPackageBase64Url, recipientSignatureBase64Url,
-        });
-      });
+      return parseOffers(value.offers);
     },
     async addEndpointMlsPeer(binding, input) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) throw new Error("first-party account changed");
-      const descriptor = await this.describeAcceptedCallMls(auth, input);
+      const descriptor = input.descriptor ? boundDescriptor(input.descriptor, input, auth)
+        : await this.describeAcceptedCallMls(auth, input);
       if (descriptor.creatorPrincipalId !== auth.participantId ||
           descriptor.groupRevision === null ||
           input.groupRevision !== descriptor.groupRevision ||
@@ -933,8 +1094,7 @@ export function createUcrFirstPartyHttpHost(
         ]),
       );
       const signature = await vault.signChallenge(scope, proof);
-      if (!(signature instanceof Uint8Array) || signature.length !== 64 ||
-          !sameBinding(auth, await session())) {
+      if (!(signature instanceof Uint8Array) || signature.length !== 64) {
         throw new Error("endpoint MLS Commit signing failed");
       }
       const result = await request("POST", "/v1/first-party/call/mls-add-peer", {
@@ -947,7 +1107,7 @@ export function createUcrFirstPartyHttpHost(
         recipientSignatureBase64Url: input.recipientSignatureBase64Url,
         commitBase64Url: encodeBase64Url(input.commit),
         welcomeBase64Url: encodeBase64Url(input.welcome),
-        signatureBase64Url: encodeBase64Url(signature),
+        signatureBase64Url: encodeBase64Url(signature), ...nextFlag(input),
       });
       await requireSameSession(auth);
       if (!isObject(result) || result.callId !== input.callId ||
@@ -958,60 +1118,23 @@ export function createUcrFirstPartyHttpHost(
           result.welcomeStored !== true) {
         throw new Error("endpoint MLS Commit was not durably accepted");
       }
+      return nextStep(result, input, auth);
     },
     async fetchEndpointMlsBootstrap(binding, input) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) throw new Error("first-party account changed");
-      const descriptor = await this.describeAcceptedCallMls(auth, input);
+      const descriptor = input.descriptor ? boundDescriptor(input.descriptor, input, auth)
+        : await this.describeAcceptedCallMls(auth, input);
       const value = await request("POST", "/v1/first-party/call/mls-bootstrap", {
         binding: auth, callId: input.callId, expectedRevision: input.expectedRevision,
       });
       await requireSameSession(auth);
-      if (!isObject(value) || value.callId !== input.callId ||
-          value.groupId !== descriptor.groupId || value.deviceId !== auth.deviceId ||
-          !Array.isArray(value.commits) || value.commits.length > 128) {
-        throw new Error("invalid recipient-bound MLS Welcome");
-      }
-      const epoch = (value: unknown): number => {
-        if (!Number.isSafeInteger(value) || Number(value) < 0) {
-          throw new Error("invalid MLS epoch");
-        }
-        return Number(value);
-      };
-      const commits = value.commits.map(item => {
-        if (!isObject(item)) throw new Error("invalid MLS commit");
-        return {
-          commit: decodeBase64Url(String(item.commitBase64Url), null, 8192),
-          cryptoEpoch: epoch(item.cryptoEpoch),
-          cryptoStateRef: requiredId(item.cryptoStateRef, "MLS state ref"),
-        };
-      });
-      const welcomeEpoch = epoch(value.welcomeEpoch);
-      const cryptoEpoch = epoch(value.cryptoEpoch);
-      let lastEpoch = welcomeEpoch;
-      for (const item of commits) {
-        if (item.cryptoEpoch !== lastEpoch + 1) throw new Error("MLS commit chain gap/replay");
-        lastEpoch = item.cryptoEpoch;
-      }
-      if (lastEpoch !== cryptoEpoch) throw new Error("incomplete endpoint MLS chain");
-      return {
-        groupId: descriptor.groupId,
-        admissionEventId: requiredId(value.admissionEventId, "MLS admission"),
-        welcome: decodeBase64Url(String(value.welcomeBase64Url), null, 8192),
-        welcomeEpoch,
-        welcomeStateRef: requiredId(value.welcomeStateRef, "MLS state ref"),
-        commits,
-        cryptoEpoch,
-        cryptoStateRef: requiredId(value.cryptoStateRef, "MLS state ref"),
-      };
+      return parseBootstrap(value, input, auth, descriptor);
     },
     async issueSignedJoinForAcceptedCall(binding, input: {
       callId: string; expectedRevision: number
     }) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) {
-        throw new Error("first-party account changed before accepted Call Join");
-      }
+      // Server-bound: join-accepted rejects a binding other than the session's.
       const issued = parseIssuance(await request(
         "POST", "/v1/first-party/call/join-accepted", {
           binding: auth, callId: requiredId(input.callId,"Call"),

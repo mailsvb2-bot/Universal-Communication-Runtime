@@ -197,6 +197,31 @@ def validated_safari_evidence(output: Path) -> bool:
     )
 
 
+def wait_for_listener(process: subprocess.Popen[str], port: int) -> None:
+    """Prove the actual HTTP service is answering, not just an open socket."""
+    import http.client
+
+    deadline = time.monotonic() + 60
+    last_error = "no HTTP response"
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            stdout = process.communicate(timeout=5)[0]
+            raise RuntimeError("mobile probe terminated before HTTP readiness: " + stdout[-4000:])
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/__mobile_probe_ready")
+            response = conn.getresponse()
+            if response.status == 200 and response.read(64) == b"ucr-mobile-probe-ready":
+                return
+            last_error = f"HTTP {response.status}: unexpected readiness response"
+        except (OSError, http.client.HTTPException) as error:
+            last_error = str(error)
+        finally:
+            conn.close()
+        time.sleep(0.5)
+    raise RuntimeError("mobile probe HTTP listener did not become ready: " + last_error)
+
+
 def probe_device(
     *,
     udid: str,
@@ -209,8 +234,7 @@ def probe_device(
 ) -> bool:
     output.unlink(missing_ok=True)
     simulator_cleanup(udid)
-    boot_simulator(udid)
-
+    # Establish the host listener before the resource-intensive simulator boot.
     command = [
         sys.executable,
         str(PROBE),
@@ -219,7 +243,7 @@ def probe_device(
         "--port",
         str(port),
         "--timeout-seconds",
-        str(probe_timeout),
+        str(probe_timeout + 360),  # includes bounded simulator boot and readiness
         "--output",
         str(output),
     ]
@@ -236,28 +260,9 @@ def probe_device(
             stdout = process.communicate(timeout=5)[0]
             raise RuntimeError(f"mobile probe failed to start: {stdout[-4000:]}")
 
-        # Do not ask CoreSimulator to open Safari until the real host probe
-        # serves HTTP. This distinguishes probe startup failure from a
-        # simulator hang and prevents wasted openurl attempts.
-        import socket
-        ready = False
-        for _ in range(60):
-            if process.poll() is not None:
-                stdout = process.communicate(timeout=5)[0]
-                raise RuntimeError(
-                    "mobile probe terminated before HTTP readiness: " + stdout[-4000:]
-                )
-            try:
-                # TCP readiness avoids transferring the whole client.html before
-                # Safari starts. The simulator can be heavily CPU constrained.
-                with socket.create_connection(("127.0.0.1", port), timeout=2):
-                    ready = True
-            except OSError:
-                time.sleep(0.5)
-            if ready:
-                break
-        if not ready:
-            raise RuntimeError("mobile probe HTTP listener did not become ready")
+        wait_for_listener(process, port)
+        boot_simulator(udid)
+        wait_for_listener(process, port)
         url = f"http://127.0.0.1:{port}/client.html?ucr_mobile_probe=ios-safari"
         # CoreSimulator's openurl return value is not proof that WebKit has
         # executed the page. Treat Safari's authenticated self-probe envelope

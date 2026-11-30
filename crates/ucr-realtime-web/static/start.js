@@ -425,10 +425,10 @@ const SESSION_STAGES=new Set([
   "list_devices","list_contacts","incoming_calls","inspect_call",
   "initialization","periodic_refresh","visibility_refresh",
   "mls_prepare","mls_publish_group","mls_publish_offer","mls_commit",
-  "mls_welcome","join_grant","begin_media"
+  "mls_welcome","join_grant","begin_media","mls_prestage"
 ]);
 const MLS_PHASES=new Set(["prepare","wait_group","published_group","wait_offer","published_offer",
-  "committed","wait_welcome","ready","cancelled","failed","lock_unavailable"]);
+  "committed","wait_welcome","ready","cancelled","failed","lock_unavailable","prestage"]);
 const CALL_STATES=new Set(["inviting","ringing","active","reconnecting","terminated"]);
 const CALL_ROLES=new Set(["caller","callee"]);
 let sessionCallInfo={callState:null,role:null,mlsPhase:null,grantPresent:false};
@@ -669,7 +669,12 @@ async function restoreActiveCall(user) {
     }
     // A new Call (or a newer locator) wins over this in-flight inspection.
     if (active || activeCallLocator()!==locator) return;
-    if (call.state==="terminated") {forgetActiveCall(locator);return;}
+    if (call.state==="terminated") {
+      forgetActiveCall(locator);
+      void discardCallerPrestage(scope,call).catch(error=>
+        authDiagnostic("mls_prestage","failed",error,{mlsPhase:"prestage"}));
+      return;
+    }
     if(hint.acceptPending===true){
       // A prior Accept HTTP response was ambiguous. Only the canonical
       // Call owner may confirm ACTIVE. While still ringing, keep the hint
@@ -983,6 +988,30 @@ async function mlsRecord(store,key,write,record,insertOnly=false){
     });
   }finally{db.close();}
 }
+// Delete records atomically across the snapshot and wrapping-key stores.
+async function mlsDelete(entries){
+  const db=await mlsDb();
+  try{
+    await new Promise((resolve,reject)=>{
+      const tx=db.transaction([MLS_SNAPSHOTS,MLS_WRAPPING],"readwrite");
+      for(const [store,key] of entries)tx.objectStore(store).delete(key);
+      tx.oncomplete=()=>resolve();
+      tx.onerror=()=>reject(tx.error||Error("MLS IndexedDB delete failed"));
+      tx.onabort=()=>reject(tx.error||Error("MLS IndexedDB delete aborted"));
+    });
+  }finally{db.close();}
+}
+// Keys only: never load (up to 4 MiB) sealed snapshots to find markers.
+async function mlsSnapshotKeys(){
+  const db=await mlsDb();
+  try{
+    return await new Promise((resolve,reject)=>{
+      const req=db.transaction(MLS_SNAPSHOTS,"readonly").objectStore(MLS_SNAPSHOTS).getAllKeys();
+      req.onsuccess=()=>resolve(req.result.filter(key=>typeof key==="string"));
+      req.onerror=()=>reject(req.error||Error("MLS IndexedDB key scan failed"));
+    });
+  }finally{db.close();}
+}
 function mlsBytes(bytes){
   const value=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes);
   if(!value.length||value.length>MLS_MAX_SNAPSHOT)throw new MlsIntegrityError("Invalid sealed MLS snapshot");
@@ -1083,17 +1112,152 @@ async function mlsWasm(){
   })().catch(error=>{mlsModulePromise=null;throw error;});
   return mlsModulePromise;
 }
+// Public, deterministic media identifiers of an accepted Direct Call; the
+// canonical owner is media_runtime_ids() in ucr-runtime first_party_media.rs
+// (shared test vectors keep both in step). Used ONLY to address local state.
+async function firstPartyMediaRuntimeDigest(tenantId,namespaceId,callId){
+  const encoder=new TextEncoder(),parts=[];
+  const prefixed=bytes=>{
+    const length=new Uint8Array(8);
+    new DataView(length.buffer).setBigUint64(0,BigInt(bytes.length));
+    parts.push(length,bytes);
+  };
+  parts.push(encoder.encode("ucr-first-party-direct-call-media-runtime.v1\u0000"));
+  prefixed(encoder.encode(tenantId));
+  if(namespaceId){parts.push(Uint8Array.of(1));prefixed(encoder.encode(namespaceId));}
+  else parts.push(Uint8Array.of(0));
+  prefixed(encoder.encode(callId));
+  const all=new Uint8Array(parts.reduce((n,part)=>n+part.length,0));
+  let offset=0;
+  for(const part of parts){all.set(part,offset);offset+=part.length;}
+  const digest=new Uint8Array(await crypto.subtle.digest("SHA-256",all));
+  return Array.from(digest,byte=>byte.toString(16).padStart(2,"0")).join("");
+}
+// Ringing-time local preparation, caller only. While the callee's phone
+// rings, mint and seal the caller's epoch-0 MLS Group locally. Nothing is
+// sent and no authority is created: publication, KeyPackage offers, add-peer
+// and Welcome still require the server's accepted-Call admission. After
+// accept, the normal prepare restores this exact sealed Group through its
+// existing lost-acknowledgement recovery path, and only when the canonical
+// descriptor names the same media Call (otherwise the record is never read).
+async function prestageCallerMls(user,callId){
+  if(!navigator.locks?.request||!globalThis.crypto?.subtle)return false;
+  const digest=await firstPartyMediaRuntimeDigest(user.tenantId,user.namespaceId??null,callId);
+  const key=mlsStateKey(user,{mediaCallId:"fp-m-"+digest});
+  return navigator.locks.request("ucr-first-party-mls:"+key,{mode:"exclusive"},async()=>{
+    if(await mlsSnapshot(key)!==null)return false;
+    const module=await mlsWasm();
+    const wrapping=await mlsWrappingKey(key);
+    let state=null;
+    try{
+      state=new module.EndpointMlsState(user.tenantId,user.namespaceId??undefined,
+        "fp-mg-"+digest,user.deviceId);
+      state.create_endpoint_group();
+      await mlsSave(key,state.seal_unpublished_group(wrapping),true);
+      // Public bookkeeping only (no key material): lets an unanswered Call's
+      // Group be found and removed later. See discardPrestagedMls.
+      await mlsRecord(MLS_SNAPSHOTS,key+MLS_PRESTAGE_MARK,true,{
+        version:1,createdAt:Date.now(),tenantId:user.tenantId,
+        namespaceId:user.namespaceId??null,deviceId:user.deviceId,groupId:"fp-mg-"+digest
+      });
+      return true;
+    }finally{
+      wrapping.fill(0);
+      if(state&&typeof state.free==="function")state.free();
+    }
+  });
+}
+// Cleanup of ringing-time Groups. Removes a snapshot ONLY when it opens in
+// the separate UNPUBLISHED-Group AAD domain with its own wrapping key and no
+// pending Commit journal exists: such a Group was never admitted to any
+// Call's media. A published, joined or KeyPackage snapshot (any active or
+// past Call's keys) fails that check and is never touched; only its public
+// marker is retired. Same cross-tab lock as prestage and prepare.
+const MLS_PRESTAGE_MARK=":prestage-v1",MLS_PRESTAGE_MAX_AGE_MS=24*60*60*1000;
+async function discardPrestagedMls(key,scope,{wait=true}={}){
+  if(!navigator.locks?.request)return "unavailable";
+  return navigator.locks.request("ucr-first-party-mls:"+key,
+    wait?{mode:"exclusive"}:{mode:"exclusive",ifAvailable:true},async lock=>{
+    if(lock===null)return "busy";
+    const marker=[MLS_SNAPSHOTS,key+MLS_PRESTAGE_MARK];
+    const sealed=await mlsSnapshot(key);
+    if(sealed===null){await mlsDelete([marker]);return "absent";}
+    if(await mlsTransition(key)!==null){await mlsDelete([marker]);return "kept";}
+    const module=await mlsWasm();
+    let wrapping=null,state=null;
+    try{
+      wrapping=await mlsWrappingKey(key,{requireExisting:true});
+      state=module.EndpointMlsState.restore_unpublished_group(scope.tenantId,
+        scope.namespaceId??undefined,scope.groupId,scope.deviceId,wrapping,sealed);
+    }catch{
+      await mlsDelete([marker]);
+      return "kept";
+    }finally{
+      if(wrapping)wrapping.fill(0);
+      if(state&&typeof state.free==="function")state.free();
+    }
+    await mlsDelete([[MLS_SNAPSHOTS,key],[MLS_WRAPPING,key],marker]);
+    return "deleted";
+  });
+}
+// The caller's Call ended without media (rejected, cancelled or timed out):
+// its ringing-time Group can never be used. Terminated Calls only.
+async function discardCallerPrestage(scope,call){
+  if(!navigator.locks?.request||!globalThis.crypto?.subtle||
+     !call||call.state!=="terminated"||typeof scope!=="string")return false;
+  const [tenantId,namespaceId,participantId,deviceId]=JSON.parse(scope);
+  if(participantId!==call.callerIdentityId)return false;
+  const digest=await firstPartyMediaRuntimeDigest(tenantId,namespaceId??null,call.callId);
+  const user={tenantId,namespaceId,participantId,deviceId};
+  const key=mlsStateKey(user,{mediaCallId:"fp-m-"+digest});
+  return await discardPrestagedMls(key,{tenantId,namespaceId,deviceId,
+    groupId:"fp-mg-"+digest})==="deleted";
+}
+// App start: retire ringing-time Groups older than 24 h (e.g. the tab was
+// closed while ringing). Never waits for, or races, a live MLS operation.
+async function sweepStaleMlsPrestages(now=Date.now()){
+  if(!navigator.locks?.request||typeof indexedDB==="undefined")return 0;
+  let removed=0;
+  for(const markKey of await mlsSnapshotKeys()){
+    if(!markKey.endsWith(MLS_PRESTAGE_MARK))continue;
+    const key=markKey.slice(0,-MLS_PRESTAGE_MARK.length);
+    const mark=await mlsRecord(MLS_SNAPSHOTS,markKey,false);
+    const valid=mark&&mark.version===1&&Number.isFinite(mark.createdAt)&&
+      ["tenantId","deviceId","groupId"].every(name=>typeof mark[name]==="string");
+    if(valid&&now-mark.createdAt<MLS_PRESTAGE_MAX_AGE_MS)continue;
+    if(!valid){await mlsDelete([[MLS_SNAPSHOTS,markKey]]);continue;}
+    if(await discardPrestagedMls(key,mark,{wait:false})==="deleted")removed++;
+  }
+  return removed;
+}
 async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
+  // 403/409 from an MLS step: the Call left ACTIVE, the Device/session
+  // changed, or the Call revision moved. Re-inspect the canonical owners
+  // once: withdrawal or a Device change throws "cancelled by"; a moved
+  // revision re-runs this journaled, idempotent prepare once at the new
+  // revision; an unchanged revision fails closed with the server's refusal.
+  const seen={revision:null};
+  try{
+    return await prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,null);
+  }catch(error){
+    if(seen.revision===null||
+       !/HTTP 40[39]\b/.test(String(error instanceof Error?error.message:error)))throw error;
+    return await prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,error);
+  }
+}
+async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,refusal){
   const selected=active;
-  const check=async()=>{
+  // Synchronous local fence: this page must still own the same selected Call.
+  const fence=()=>{
     if(navigating||accountScope!==selectedScope||!active||
        active.terminating||active.call.callId!==callId||
        active.call.state!=="active"||activeCallLocator()!==locator)
       throw Error("MLS preparation cancelled by Call withdrawal");
-    // Both are independent, read-only inspections against the canonical
-    // Device and Call owners. They must BOTH succeed and match the selected
-    // scope/revision before any MLS mutation or signed Join is authorized.
-    // Sequential HTTP round-trips here multiply across several MLS phases.
+  };
+  // ONE canonical Device+Call inspection establishes the selected scope and
+  // the accepted Call revision. Both reads must succeed and match.
+  const inspect=async()=>{
+    fence();
     const [user,call]=await Promise.all([
       host.resumeAuthenticatedDevice(),calls.inspect(callId)
     ]);
@@ -1103,16 +1267,44 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
       throw Error("MLS preparation cancelled by canonical Call");
     return {user,call};
   };
+  // Every MLS step below is ONE server request that atomically re-validates
+  // the durable session, live signer key, body binding, current Device and
+  // the accepted Call at EXACTLY live.call.revision (compare-and-swap in
+  // first_party_call_join_admission) before reading or mutating anything.
+  // Re-running the client inspection before and after each step proved
+  // nothing more and cost two to five serial round trips per step. Between
+  // steps only the local fence runs; a server refusal is classified below.
   let live=null;
+  const check=async()=>{
+    fence();
+    if(!live){
+      live=await inspect();
+      if(refusal&&live.call.revision===seen.revision)throw refusal;
+      seen.revision=live.call.revision;
+    }
+    return live;
+  };
   const requestOf=()=>({callId,expectedRevision:live.call.revision});
+  // Piggyback: ONE canonical read returns the descriptor AND what the next
+  // step needs (initiator at epoch 0: verified recipient offers; recipient at
+  // epoch >= 1: its own Welcome), fenced by the same server CAS and the same
+  // post-response session check as the dedicated reads it replaces.
+  // `latest` is the newest server-read descriptor since the last mutation.
+  let step=null,latest=null;
+  const adopt=next=>{
+    const read=next.descriptor;
+    if(read.callId!==callId||read.deviceId!==live.user.deviceId||
+       read.requiresEndpointOwnedCommit!==true)
+      throw Error("Untrusted first-party MLS descriptor");
+    step=next;latest=read;
+    return read;
+  };
+  const stepOf=read=>step&&step.descriptor===read?step:null;
   const pullDescriptor=async()=>{
     live=await check();
-    const next=await host.describeAcceptedCallMls(live.user,requestOf());
+    const next=await host.describeAcceptedCallMlsStep(live.user,requestOf());
     live=await check();
-    if(next.callId!==callId||next.deviceId!==live.user.deviceId||
-       next.requiresEndpointOwnedCommit!==true)
-      throw Error("Untrusted first-party MLS descriptor");
-    return next;
+    return adopt(next);
   };
   let descriptor=await pullDescriptor();
   const creator=descriptor.creatorPrincipalId===live.user.participantId;
@@ -1121,6 +1313,10 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
   // milliseconds. Returning immediately forced the caller to restart the whole
   // MLS prepare on the 800 ms page poll, which is the long "Ждём ключ" stall.
   // The isolated coordinator test has no timer: one probe, same false result.
+  // Waiting for the peer is a READ of canonical progress. Each attempt is ONE
+  // server request (descriptor plus the next step's data, CAS-fenced by the
+  // server); the client Device+Call inspection is not repeated per attempt.
+  // A canonical revision wake-up (call/wait, when enabled) ends the sleep early.
   const pollMlsPeer=async(phase,probe)=>{
     if(typeof message==="function"){
       message(phase==="wait_group"
@@ -1130,15 +1326,17 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
           :"Ключ отправлен. Ждём подтверждение собеседника…");
     }
     const timed=typeof setTimeout==="function";
-    const attempts=timed?24:1;
-    let delay=200;
-    for(let attempt=0;attempt<attempts;attempt++){
+    // Same bounded rendezvous window as before (~8.6 s of waits).
+    const deadline=Date.now()+8600;
+    let delay=100;
+    for(;;){
       const found=await probe();
       if(found)return found;
       authDiagnostic("mls_prepare","pending",null,{mlsPhase:phase});
-      if(!timed||attempt+1===attempts)break;
-      await new Promise(resolve=>setTimeout(resolve,delay));
-      delay=Math.min(400,delay+40);
+      if(!timed||Date.now()>=deadline)break;
+      await (typeof mlsPeerWait==="function"
+        ?mlsPeerWait(delay):new Promise(resolve=>setTimeout(resolve,delay)));
+      delay=Math.min(300,delay+25);
     }
     return null;
   };
@@ -1211,15 +1409,18 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
               live.user.deviceId,wrapping,sealed);
           }
           live=await check();
-          await host.publishEndpointMlsGroup(live.user,{
-            ...requestOf(),cryptoStateRef:state.crypto_state_ref()
+          // The committed acknowledgement carries the canonical descriptor
+          // (and any recipient offer): no separate confirmation read.
+          const created=await host.publishEndpointMlsGroup(live.user,{
+            ...requestOf(),cryptoStateRef:state.crypto_state_ref(),
+            descriptor,includeNext:true
           });
           live=await check();
           // Stay in this prepare. Returning here used to wait for the 800 ms
           // page poll before the creator even looked for the recipient key,
           // which is the long "Ждём ключ собеседника" stall.
           authDiagnostic("mls_publish_group","ok",null,{mlsPhase:"published_group"});
-          const confirmed=await pullDescriptor();
+          const confirmed=created&&created.descriptor?adopt(created):await pullDescriptor();
           const published=confirmed.cryptoEpoch===0?confirmed:await pollMlsPeer("published_group",async()=>{
             const next=await pullDescriptor();
             return next.cryptoEpoch===0?next:null;
@@ -1272,14 +1473,15 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
           }
         }
         if(descriptor.cryptoEpoch===0){
-          let offers=await host.listEndpointMlsOffers(live.user,requestOf());
-          live=await check();
-          if(offers.length===0){
+          // Offers arrive WITH the descriptor read; polling is one request.
+          const ready=read=>read&&read.offers&&read.offers.length?read.offers:null;
+          let offers=ready(stepOf(descriptor));
+          if(!offers){
             const found=await pollMlsPeer("wait_offer",async()=>{
-              live=await check();
-              const next=await host.listEndpointMlsOffers(live.user,requestOf());
-              live=await check();
-              return next.length?next:null;
+              const next=await pullDescriptor();
+              if(next.cryptoEpoch!==0)
+                throw Error("Canonical MLS epoch moved while waiting for the recipient KeyPackage");
+              return ready(step);
             });
             if(!found)return false;
             offers=found;
@@ -1312,16 +1514,18 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
             commit:Array.from(journal.commit),welcome:Array.from(journal.welcome),
             sealed:Array.from(journal.sealed)});
           live=await check();
-          await host.addEndpointMlsPeer(live.user,{
+          const added=await host.addEndpointMlsPeer(live.user,{
             ...requestOf(),groupRevision:journal.groupRevision,
             eventId:journal.eventId,cryptoEpoch:journal.epoch,cryptoStateRef:journal.ref,
             recipientDeviceId:journal.recipientDeviceId,
             recipientSignerKeyId:journal.recipientSignerKeyId,
             recipientKeyPackageBase64Url:journal.recipientKeyPackageBase64Url,
             recipientSignatureBase64Url:journal.recipientSignatureBase64Url,
-            commit:journal.commit,welcome:journal.welcome
+            commit:journal.commit,welcome:journal.welcome,descriptor,includeNext:true
           });
-          const canonical=await host.describeAcceptedCallMls(live.user,requestOf());
+          // The committed acknowledgement carries the canonical descriptor.
+          const canonical=added&&added.descriptor?adopt(added):
+            (latest=await host.describeAcceptedCallMls(live.user,requestOf()));
           live=await check();
           if(canonical.cryptoEpoch!==epoch||canonical.cryptoStateRef!==stateRef||
              canonical.expectedPeerDeviceId!==offer.recipientDeviceId)
@@ -1358,7 +1562,7 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
           // Idempotent retry of the EXACT SAME signed KeyPackage. A failed
           // first HTTP response must not strand a durable pending offer.
           await host.publishEndpointMlsOffer(live.user,{
-            ...requestOf(),keyPackage:new Uint8Array(state.key_package())
+            ...requestOf(),keyPackage:new Uint8Array(state.key_package()),descriptor
           });
           live=await check();
           authDiagnostic("mls_publish_offer","ok",null,{mlsPhase:"published_offer"});
@@ -1377,7 +1581,9 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
           state=module.EndpointMlsState.restore_unjoined_key_package(
             live.user.tenantId,live.user.namespaceId??undefined,descriptor.groupId,
             live.user.deviceId,wrapping,sealed);
-          const bootstrap=await host.fetchEndpointMlsBootstrap(live.user,requestOf());
+          // The Welcome normally arrived WITH the admitting descriptor read.
+          const bootstrap=stepOf(descriptor)?.bootstrap??
+            await host.fetchEndpointMlsBootstrap(live.user,{...requestOf(),descriptor});
           live=await check();
           if(bootstrap.groupId!==descriptor.groupId||
              bootstrap.cryptoEpoch!==descriptor.cryptoEpoch||
@@ -1395,7 +1601,9 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
           authDiagnostic("mls_welcome","ok",null,{mlsPhase:"committed"});
         }
       }
-      const committed=await host.describeAcceptedCallMls(live.user,requestOf());
+      // The newest canonical read after the last mutation of this prepare
+      // already states the committed epoch; re-reading it proves nothing new.
+      const committed=latest??await host.describeAcceptedCallMls(live.user,requestOf());
       live=await check();
       if(committed.cryptoEpoch===null||committed.cryptoEpoch<1||
          !committed.expectedPeerDeviceId||
@@ -1552,6 +1760,35 @@ async function dial(contact,media) {
   if(typeof document!=="undefined")
     document.querySelector?.("#pl-current-call")?.scrollIntoView?.({behavior:"smooth",block:"start"});
   message("Вызов создан. Ожидается реальное принятие другим участником.");
+  watchOutgoingAnswer(call.callId);
+  void prestageCallerMls(session,call.callId).catch(error=>
+    authDiagnostic("mls_prestage","failed",error,{mlsPhase:"prestage"}));
+}
+// The caller learns the callee's ACCEPT only by reading the canonical Call.
+// The periodic refresh does so every 2.4 s, which alone delayed MLS setup by
+// up to 2.4 s after every accepted call. While OUR outgoing Call rings, read
+// just that Call (one server-authorized request) every ~300 ms, bounded to
+// one minute; any change hands over to the normal fully fenced refresh().
+// Errors stop the watch and leave periodic polling as the only path.
+async function watchOutgoingAnswer(callId) {
+  if (typeof setTimeout !== "function") return;
+  const scope = accountScope, generation = uiAuthGeneration;
+  const until = Date.now() + 60000;
+  const ringing = () => !navigating && scope === accountScope &&
+    generation === uiAuthGeneration && active?.call?.callId === callId &&
+    ["inviting","ringing"].includes(active.call.state);
+  while (ringing() && Date.now() < until) {
+    await new Promise(resolve => setTimeout(resolve, 300));
+    if (!ringing()) return;
+    const known = active.call.state;
+    let fresh;
+    try { fresh = await calls.inspect(callId); } catch (error) { return; }
+    if (!ringing()) return;
+    if (fresh?.callId === callId && fresh.state !== known) {
+      void refresh().catch(err => authDiagnostic("periodic_refresh","failed",err));
+      return;
+    }
+  }
 }
 // Incoming alerts reflect only the authenticated Call owner's verified list.
 // A tab title remains visible without prompting for browser notification grants.
@@ -1688,6 +1925,8 @@ async function refresh() {
       if (fresh.state === "terminated") {
         forgetActiveCall(inspectedLocator);
         if (active.identity === fresh.callerIdentityId) clearRetryKey(fresh);
+        void discardCallerPrestage(inspectedScope,fresh).catch(error=>
+          authDiagnostic("mls_prestage","failed",error,{mlsPhase:"prestage"}));
         message("Вызов завершён сервером. Старая сессия больше не используется.");
       }
     }
@@ -1699,6 +1938,8 @@ async function initialize() {
   message("Проверяем защищённый вход…");
   const user = await restoreSession();
   rememberBinding(user);
+  void sweepStaleMlsPrestages().catch(error=>
+    authDiagnostic("mls_prestage","failed",error,{mlsPhase:"prestage"}));
   const currentScope = principalScope(user);
   if (accountScope !== currentScope) {
     if (accountScope !== null) forgetActiveCall();
@@ -1794,12 +2035,29 @@ async function initialize() {
   },800);
   startIncomingCallWake();
 }
-// Item C6: optional incoming-call wake-up (server flag
-// UCR_FIRST_PARTY_CALL_WAIT, default off). The long-poll response carries no
-// Call data; it only triggers the same authorized refresh() the periodic
-// poller runs. 404 (flag off) or repeated errors stop it and leave the
-// periodic polling above as the only path. No third-party push service.
+// Item C6: incoming-call / rendezvous wake-up (server flag
+// UCR_FIRST_PARTY_CALL_WAIT, default on, `=0` opts out). The long-poll
+// response carries no Call data; it only triggers the same authorized
+// refresh() the periodic poller runs and ends an MLS rendezvous sleep early.
+// The periodic polling above always keeps running, so it is the automatic
+// fallback: 404 (opted out) or a malformed answer stops the wake-up for this
+// page; three failures in a row pause it for CALL_WAIT_RETRY_MS, then it
+// re-probes. No third-party push service.
 let incomingWakeGeneration = 0, incomingWakeController = null;
+const CALL_WAIT_RETRY_MS = 60000;
+// A pending MLS rendezvous sleep; a canonical revision change ends it early.
+let mlsPeerWake = null;
+function mlsPeerWait(ms) {
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timeout);
+      if (mlsPeerWake === done) mlsPeerWake = null;
+      resolve();
+    };
+    const timeout = setTimeout(done, ms);
+    mlsPeerWake = done;
+  });
+}
 function stopIncomingCallWake() {
   // A previous Device's outstanding 15-second wait is actual server work,
   // even if its delayed result cannot repaint the UI. Cancel it promptly
@@ -1833,8 +2091,9 @@ function startIncomingCallWake() {
       if (response && response.status === 404) return;
       if (!response || !response.ok) {
         failures += 1;
-        if (failures >= 3) return;
-        await new Promise(resolve => setTimeout(resolve, 2500 * failures));
+        const pause = failures >= 3 ? CALL_WAIT_RETRY_MS : 2500 * failures;
+        if (failures >= 3) failures = 0;
+        await new Promise(resolve => setTimeout(resolve, pause));
         continue;
       }
       failures = 0;
@@ -1843,6 +2102,7 @@ function startIncomingCallWake() {
       if (!result || typeof result.revision !== "string" || !/^[0-9]{1,20}$/.test(result.revision)) return;
       const changed = since !== null && result.changed === true;
       since = result.revision;
+      if (changed && mlsPeerWake) mlsPeerWake();
       if (changed && !busy && !navigating) {
         void refresh().catch(err => {
           if(generation===incomingWakeGeneration &&
@@ -1945,6 +2205,8 @@ async function terminateActiveCall() {
     if (result.state === "terminated") {
       forgetActiveCall(locator);
       if (active.identity === result.callerIdentityId) clearRetryKey(result);
+      void discardCallerPrestage(scope,result).catch(error=>
+        authDiagnostic("mls_prestage","failed",error,{mlsPhase:"prestage"}));
     }
     showActive();
     message(result.state === "terminated"

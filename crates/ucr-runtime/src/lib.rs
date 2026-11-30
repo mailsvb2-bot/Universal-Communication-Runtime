@@ -20,8 +20,11 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
 };
-use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
-use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig, server::Connected};
+use tokio_stream::StreamExt as _;
+use tonic::transport::{
+    Certificate, Identity, Server, ServerTlsConfig,
+    server::{Connected, TcpIncoming},
+};
 use ucr_api_grpc::{
     GrpcAttachmentService, GrpcCallService, GrpcConferenceService, GrpcDeviceService,
     GrpcEventService, GrpcGroupService, GrpcIntegrationService, GrpcMachineAuthService,
@@ -2185,7 +2188,7 @@ impl ProductionRuntime {
         println!("UCR_RUNTIME_READY endpoint=http://{address}");
         println!("UCR_RUNTIME_MODE={RUNTIME_MODE} storage=sqlite auth=required test_mode=false");
 
-        let incoming = TcpListenerStream::new(listener);
+        let incoming = grpc_incoming(listener);
         let operator_incoming = match operator_bind {
             Some(operator_bind) => Some(
                 bind_private_operator_listener(bind, operator_bind, "api")
@@ -2277,7 +2280,7 @@ impl ProductionRuntime {
         println!("UCR_MACHINE_AUTH_READY endpoint=http://{address} tls_edge=required");
         println!("UCR_RUNTIME_MODE={RUNTIME_MODE} machine_auth=true test_mode=false");
 
-        let incoming = TcpListenerStream::new(listener);
+        let incoming = grpc_incoming(listener);
         let operator_incoming = match operator_bind {
             Some(operator_bind) => Some(
                 bind_private_operator_listener(bind, operator_bind, "machine-auth")
@@ -2610,7 +2613,7 @@ impl ProductionRuntime {
         bind: SocketAddr,
         operator_bind: Option<SocketAddr>,
         sfu_placement_lifecycle: bool,
-    ) -> Result<(TcpListenerStream, Option<(TcpListenerStream, SocketAddr)>), String> {
+    ) -> Result<(TcpIncoming, Option<(TcpIncoming, SocketAddr)>), String> {
         validate_local_bind(bind)?;
         if sfu_placement_lifecycle && operator_bind.is_none() {
             return Err(
@@ -2629,7 +2632,7 @@ impl ProductionRuntime {
             .map_err(|error| format!("resolve local realtime API: {error}"))?;
         println!("UCR_REALTIME_READY endpoint=http://{address}");
         println!("UCR_RUNTIME_MODE={RUNTIME_MODE} realtime=true tls_edge=required test_mode=false");
-        let incoming = TcpListenerStream::new(listener);
+        let incoming = grpc_incoming(listener);
         let operator_incoming = bind_realtime_operator_listener(bind, operator_bind).await?;
         Ok((incoming, operator_incoming))
     }
@@ -2638,7 +2641,7 @@ impl ProductionRuntime {
 async fn bind_realtime_operator_listener(
     public_bind: SocketAddr,
     operator_bind: Option<SocketAddr>,
-) -> Result<Option<(TcpListenerStream, SocketAddr)>, String> {
+) -> Result<Option<(TcpIncoming, SocketAddr)>, String> {
     let Some(operator_bind) = operator_bind else {
         return Ok(None);
     };
@@ -2654,7 +2657,7 @@ async fn serve_api_public_services(
     authorization: Arc<SqliteLocalStore>,
     conference_state: Arc<ConferenceRuntimeState>,
     machine_bearer: Option<MachineBearerRuntimeConfig>,
-    incoming: TcpListenerStream,
+    incoming: TcpIncoming,
 ) -> Result<(), tonic::transport::Error> {
     let mut universal_service = GrpcUniversalConferenceService::with_state(
         Arc::clone(&clock),
@@ -2743,7 +2746,7 @@ struct RealtimeServerServices {
 
 async fn serve_realtime_services(
     services: RealtimeServerServices,
-    incoming: TcpListenerStream,
+    incoming: TcpIncoming,
 ) -> Result<(), tonic::transport::Error> {
     let RealtimeServerServices {
         clock,
@@ -2833,11 +2836,19 @@ async fn serve_realtime_services(
         .await
 }
 
+/// The one way runtime gRPC listeners accept connections. `serve_with_incoming`
+/// ignores the builder's `tcp_nodelay`, so it is set here: gRPC responses are
+/// several HTTP/2 frame writes and Nagle would hold them for the peer's delayed
+/// ACK (~40 ms on Linux, up to 200 ms on Windows) on every call-setup request.
+fn grpc_incoming(listener: TcpListener) -> TcpIncoming {
+    TcpIncoming::from(listener).with_nodelay(Some(true))
+}
+
 async fn bind_private_operator_listener(
     public_bind: SocketAddr,
     operator_bind: SocketAddr,
     mode: &str,
-) -> Result<(TcpListenerStream, SocketAddr), String> {
+) -> Result<(TcpIncoming, SocketAddr), String> {
     validate_local_bind(operator_bind)?;
     if public_bind == operator_bind && public_bind.port() != 0 {
         return Err("operator bind must be different from the public runtime bind".to_owned());
@@ -2849,7 +2860,7 @@ async fn bind_private_operator_listener(
         .local_addr()
         .map_err(|error| format!("resolve private operator API: {error}"))?;
     println!("UCR_OPERATOR_READY endpoint=http://{address} mode={mode} private=true");
-    Ok((TcpListenerStream::new(listener), address))
+    Ok((grpc_incoming(listener), address))
 }
 
 async fn serve_sfu_node_media_services(
@@ -2971,7 +2982,7 @@ async fn serve_sfu_node_media_listener(
 
 async fn serve_basic_operator_services(
     operator_health: Arc<ProductionOperatorHealthSource>,
-    incoming: TcpListenerStream,
+    incoming: TcpIncoming,
 ) -> Result<(), tonic::transport::Error> {
     Server::builder()
         .add_service(operator_runtime_service_server(
@@ -2984,7 +2995,7 @@ async fn serve_basic_operator_services(
 async fn serve_realtime_operator_services(
     operator_health: Arc<ProductionOperatorHealthSource>,
     sfu_placement_service: GrpcSfuPlacementService<SystemServiceQuotaClock>,
-    incoming: TcpListenerStream,
+    incoming: TcpIncoming,
 ) -> Result<(), tonic::transport::Error> {
     Server::builder()
         .add_service(operator_runtime_service_server(
@@ -3949,6 +3960,25 @@ const fn health_label(health: StorageHealth) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn grpc_incoming_accepts_with_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let mut incoming = grpc_incoming(listener);
+        let _client = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        let accepted = incoming
+            .next()
+            .await
+            .expect("connection")
+            .expect("accepted");
+        assert!(
+            accepted.nodelay().expect("nodelay"),
+            "gRPC responses must not wait for the peer's delayed ACK"
+        );
+    }
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
         KeyUsagePurpose,
@@ -4201,7 +4231,7 @@ mod tests {
         let server_task = tokio::spawn(async move {
             server
                 .add_service(sfu_node_media_service_server(service))
-                .serve_with_incoming(TcpListenerStream::new(listener))
+                .serve_with_incoming(grpc_incoming(listener))
                 .await
         });
 

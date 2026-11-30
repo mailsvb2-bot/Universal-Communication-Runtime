@@ -516,6 +516,30 @@ mod tests {
         }
     }
 
+    /// The /start page derives the SAME public identifiers to prepare the
+    /// caller's local MLS Group while ringing (`firstPartyMediaRuntimeDigest`
+    /// in `start.js`, vector checked in `tools/test_first_party_mls_prestage.mjs`).
+    #[test]
+    fn media_runtime_ids_match_the_browser_prestage_vectors() {
+        let ids = media_runtime_ids(
+            &scope("public-self-service", None),
+            &CallId::from_opaque(OpaqueId::new("fp-v-vector-call").unwrap()),
+        )
+        .unwrap();
+        let digest = "6d3b8293f60b5c2b1f1555a72a7a22a17725390eec00104bb2916e491583bb0d";
+        assert_eq!(ids.call_id.as_opaque().as_str(), format!("fp-m-{digest}"));
+        assert_eq!(ids.group_id.as_opaque().as_str(), format!("fp-mg-{digest}"));
+        let namespaced = media_runtime_ids(
+            &scope("tenant-x", Some("ns-y")),
+            &CallId::from_opaque(OpaqueId::new("fp-a-1").unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            namespaced.digest,
+            "e207757fe4f770aa6e725551f58c6c98f37bb7a010ff94cafb68304e77363b08"
+        );
+    }
+
     fn person(id: &str) -> PrincipalRef {
         PrincipalRef {
             principal_id: PrincipalId::from_opaque(OpaqueId::new(id).unwrap()),

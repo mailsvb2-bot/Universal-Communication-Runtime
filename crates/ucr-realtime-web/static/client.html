@@ -1192,7 +1192,9 @@ async function fetchEndpointMlsContext(signal){
   // 503 retry re-enters the canonical server's session/Device/MLS admission.
   const deadline=Date.now()+Math.min(60000,Math.max(0,claims.expires-Date.now()));
   // Limit canonical admission checks for a waiting phone; retain the signed deadline.
-  let retryDelayMs=250;
+  // Both pages usually navigate from the same accepted rendezvous, so the peer's
+  // Join lands within ~100-200 ms: start short, then back off to the same cap.
+  let retryDelayMs=100;
   for(;;){
     if(signal?.aborted)throw new DOMException("MLS admission cancelled","AbortError");
     try{

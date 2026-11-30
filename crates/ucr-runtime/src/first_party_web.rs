@@ -158,6 +158,9 @@ struct EndpointMlsOfferRequest {
     recipient_signer_key_id: String,
     recipient_key_package_base64_url: String,
     recipient_signature_base64_url: String,
+    /// Read-only: also return the next MLS step (see `endpoint_mls_step`).
+    #[serde(default)]
+    include_next: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,6 +180,9 @@ struct EndpointMlsAddPeerRequest {
     commit_base64_url: String,
     welcome_base64_url: String,
     signature_base64_url: String,
+    /// Read-only: also return the next MLS step (see `endpoint_mls_step`).
+    #[serde(default)]
+    include_next: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,6 +193,9 @@ struct EndpointMlsCreateRequest {
     expected_revision: u64,
     crypto_state_ref: String,
     signature_base64_url: String,
+    /// Read-only: also return the next MLS step (see `endpoint_mls_step`).
+    #[serde(default)]
+    include_next: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,6 +242,17 @@ struct JoinRequest {
     binding: Binding,
     call_id: String,
     expected_revision: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EndpointMlsDescriptorRequest {
+    binding: Binding,
+    call_id: String,
+    expected_revision: u64,
+    /// Read-only: return `{descriptor, offers, bootstrap}` in one response.
+    #[serde(default)]
+    include_next: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -321,9 +341,13 @@ struct State {
     // One in-process serialization gate per canonical Device. Weak entries are
     // pruned so anonymous/retired Devices cannot grow this map without bound.
     protected_actions: Mutex<HashMap<Binding, Weak<Mutex<()>>>>,
-    /// `UCR_FIRST_PARTY_CALL_WAIT=1` enables the incoming-call long-poll
-    /// wake-up endpoint. Default off: clients keep periodic polling only.
+    /// Incoming-call / rendezvous long-poll wake-up endpoint (`call/wait`).
+    /// Default ON; `UCR_FIRST_PARTY_CALL_WAIT=0` opts out (404), and the
+    /// browser then keeps its periodic polling as the only path.
     call_wait_enabled: bool,
+    /// Wakes `call/wait` holders right after an in-process canonical write;
+    /// they re-read the revision instead of waiting for the next poll step.
+    call_wake: tokio::sync::Notify,
 }
 
 #[derive(Debug)]
@@ -394,6 +418,7 @@ pub(super) async fn serve(
         sessions: Mutex::new(SessionLedger::default()),
         protected_actions: Mutex::new(HashMap::new()),
         call_wait_enabled: call_wait_enabled_from_env(),
+        call_wake: tokio::sync::Notify::new(),
     });
     println!(
         "UCR_FIRST_PARTY_READY loopback={} https_edge=required",
@@ -404,6 +429,8 @@ pub(super) async fn serve(
             .accept()
             .await
             .map_err(|e| format!("BFF accept: {e}"))?;
+        // Interactive request/response hop: never wait for a delayed ACK.
+        let _ = stream.set_nodelay(true);
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             let io = TokioIo::new(stream);
@@ -1425,6 +1452,64 @@ fn endpoint_mls_descriptor(
     }))
 }
 
+/// One read that carries what the caller's NEXT key-exchange step needs:
+/// the canonical descriptor plus, for the initiator at epoch 0, the verified
+/// recipient `KeyPackage` offers, or, for the recipient at epoch >= 1, its own
+/// device-bound Welcome bootstrap. Nothing new is exposed: each part is the
+/// output of the SAME canonical function behind its own route, and each runs
+/// the full session/Device/Call-revision admission (CAS) itself. An absent
+/// optional part (e.g. Welcome not yet stored) is `null`; the client then
+/// uses the dedicated route, which reports the precise refusal.
+fn endpoint_mls_step(
+    state: &State,
+    session: &Session,
+    req: &JoinRequest,
+) -> Result<Value, StatusCode> {
+    let descriptor = endpoint_mls_descriptor(state, session, req)?;
+    let creator =
+        descriptor["creatorPrincipalId"].as_str() == Some(session.binding.participant_id.as_str());
+    let epoch = descriptor["cryptoEpoch"].as_u64();
+    let offers = if creator && epoch == Some(0) {
+        load_endpoint_mls_offers(state, session, req)?["offers"].take()
+    } else {
+        Value::Null
+    };
+    let bootstrap = if !creator && epoch.is_some_and(|epoch| epoch >= 1) {
+        match endpoint_mls_bootstrap(state, session, req) {
+            Ok(bootstrap) => bootstrap,
+            Err(StatusCode::NOT_FOUND) => Value::Null,
+            Err(status) => return Err(status),
+        }
+    } else {
+        Value::Null
+    };
+    Ok(json!({"descriptor": descriptor, "offers": offers, "bootstrap": bootstrap}))
+}
+
+/// Attach the next MLS step to a COMMITTED mutation's acknowledgement when
+/// the client asked for it. The mutation already succeeded; a failure while
+/// reading the follow-up step must not turn its ACK into an error, so it is
+/// reported as `next: null` and the client falls back to a separate read.
+fn with_next_endpoint_mls_step(
+    state: &State,
+    session: &Session,
+    binding: &Binding,
+    call_id: &str,
+    expected_revision: u64,
+    include_next: bool,
+    mut result: Value,
+) -> Value {
+    if include_next {
+        let req = JoinRequest {
+            binding: binding.clone(),
+            call_id: call_id.to_owned(),
+            expected_revision,
+        };
+        result["next"] = endpoint_mls_step(state, session, &req).unwrap_or(Value::Null);
+    }
+    result
+}
+
 /// Accepts ONLY a signed endpoint-produced public MLS epoch-0 descriptor.
 /// A server-hosted `OpenMLS` key, `KeyPackage` or exporter is never generated.
 fn publish_endpoint_mls_group(
@@ -2267,14 +2352,24 @@ fn require_post_headers(request: &Request<Incoming>, origin: &str) -> Result<(),
 /// Upper bound one wake-up request is held open; the browser re-issues it.
 /// Must stay below the realtime-web edge proxy timeout (`ROOM_PROXY_TIMEOUT`).
 const CALL_WAIT_MAX: Duration = Duration::from_secs(15);
-/// Server-side check period of the single-row revision (in-process read).
+/// Fallback check period of the single-row revision (in-process read). Writes
+/// through this BFF wake holders immediately (`State::call_wake`); the step
+/// still catches writes made by other owners or processes.
 const CALL_WAIT_STEP: Duration = Duration::from_millis(250);
 
 fn call_wait_enabled_from_env() -> bool {
-    std::env::var("UCR_FIRST_PARTY_CALL_WAIT").is_ok_and(|value| {
+    call_wait_enabled_from(std::env::var("UCR_FIRST_PARTY_CALL_WAIT").ok().as_deref())
+}
+
+/// Default ON: the wake-up carries no Call data and every step is fully
+/// re-authorized, so enabling it changes latency only, never authority.
+/// Only an explicit `0`/`false`/`off`/`no` opts out; an unrecognized value
+/// keeps the default instead of silently disabling instant connect.
+fn call_wait_enabled_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on"
+            "0" | "false" | "off" | "no"
         )
     })
 }
@@ -2307,6 +2402,11 @@ async fn call_wait(
     };
     let deadline = Instant::now() + CALL_WAIT_MAX;
     loop {
+        // Register for the wake BEFORE reading, so a write that lands between
+        // the read and the sleep is never missed.
+        let woken = state.call_wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
         revalidate_session(state, auth)?;
         let revision = current()?;
         if revision != since {
@@ -2315,7 +2415,10 @@ async fn call_wait(
         if Instant::now() >= deadline {
             return Ok(json!({"revision": revision.to_string(), "changed": false}));
         }
-        tokio::time::sleep(CALL_WAIT_STEP).await;
+        tokio::select! {
+            () = &mut woken => {}
+            () = tokio::time::sleep(CALL_WAIT_STEP) => {}
+        }
     }
 }
 
@@ -2457,6 +2560,11 @@ async fn dispatch_post_with_provider_cleanup(
     session: Option<&Session>,
 ) -> Result<(Value, Option<String>), StatusCode> {
     let response = dispatch_post(state, path, body, session)?;
+    if state.call_wait_enabled {
+        // Any accepted write may have moved the authorization revision; the
+        // holders re-check it (still fully re-authorized) instead of sleeping.
+        state.call_wake.notify_waiters();
+    }
     if path == "/v1/first-party/call/signal" {
         let request: SignalRequest = parse(body)?;
         let auth = session.ok_or(StatusCode::UNAUTHORIZED)?;
@@ -2855,6 +2963,87 @@ fn device_approve(state: &State, auth: &Session, body: &[u8]) -> Result<Value, S
     Ok(json!({"approved": true}))
 }
 
+/// Endpoint-owned MLS key-exchange routes of an accepted Direct Call. Every
+/// route re-runs the full session/Device/Call-revision admission itself.
+fn endpoint_mls_route(
+    state: &State,
+    auth: &Session,
+    path: &str,
+    body: &[u8],
+) -> Result<Value, StatusCode> {
+    let response = match path {
+        "/v1/first-party/call/mls-offer" => {
+            let input: EndpointMlsOfferRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let result = publish_endpoint_mls_offer(state, auth, &input)?;
+            with_next_endpoint_mls_step(
+                state,
+                auth,
+                &input.binding,
+                &input.call_id,
+                input.expected_revision,
+                input.include_next,
+                result,
+            )
+        }
+        "/v1/first-party/call/mls-offers" => {
+            let input: JoinRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            load_endpoint_mls_offers(state, auth, &input)?
+        }
+        "/v1/first-party/call/mls-add-peer" => {
+            let input: EndpointMlsAddPeerRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let result = publish_endpoint_mls_add_peer(state, auth, &input)?;
+            with_next_endpoint_mls_step(
+                state,
+                auth,
+                &input.binding,
+                &input.call_id,
+                input.expected_revision,
+                input.include_next,
+                result,
+            )
+        }
+        "/v1/first-party/call/mls-bootstrap" => {
+            let input: JoinRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            endpoint_mls_bootstrap(state, auth, &input)?
+        }
+        "/v1/first-party/call/mls-create" => {
+            let input: EndpointMlsCreateRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let result = publish_endpoint_mls_group(state, auth, &input)?;
+            with_next_endpoint_mls_step(
+                state,
+                auth,
+                &input.binding,
+                &input.call_id,
+                input.expected_revision,
+                input.include_next,
+                result,
+            )
+        }
+        "/v1/first-party/call/mls-descriptor" => {
+            let input: EndpointMlsDescriptorRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let include_next = input.include_next;
+            let input = JoinRequest {
+                binding: input.binding,
+                call_id: input.call_id,
+                expected_revision: input.expected_revision,
+            };
+            if include_next {
+                endpoint_mls_step(state, auth, &input)?
+            } else {
+                endpoint_mls_descriptor(state, auth, &input)?
+            }
+        }
+        _ => return Err(StatusCode::NOT_FOUND),
+    };
+    Ok(response)
+}
+
 fn call_route(state: &State, auth: &Session, path: &str, body: &[u8]) -> Result<Value, StatusCode> {
     let response = match path {
         "/v1/first-party/call/start" => {
@@ -2884,35 +3073,8 @@ fn call_route(state: &State, auth: &Session, path: &str, body: &[u8]) -> Result<
             ensure_binding(&input.binding, auth)?;
             signal_call(state, auth, &input)?
         }
-        "/v1/first-party/call/mls-offer" => {
-            let input: EndpointMlsOfferRequest = parse(body)?;
-            ensure_binding(&input.binding, auth)?;
-            publish_endpoint_mls_offer(state, auth, &input)?
-        }
-        "/v1/first-party/call/mls-offers" => {
-            let input: JoinRequest = parse(body)?;
-            ensure_binding(&input.binding, auth)?;
-            load_endpoint_mls_offers(state, auth, &input)?
-        }
-        "/v1/first-party/call/mls-add-peer" => {
-            let input: EndpointMlsAddPeerRequest = parse(body)?;
-            ensure_binding(&input.binding, auth)?;
-            publish_endpoint_mls_add_peer(state, auth, &input)?
-        }
-        "/v1/first-party/call/mls-bootstrap" => {
-            let input: JoinRequest = parse(body)?;
-            ensure_binding(&input.binding, auth)?;
-            endpoint_mls_bootstrap(state, auth, &input)?
-        }
-        "/v1/first-party/call/mls-create" => {
-            let input: EndpointMlsCreateRequest = parse(body)?;
-            ensure_binding(&input.binding, auth)?;
-            publish_endpoint_mls_group(state, auth, &input)?
-        }
-        "/v1/first-party/call/mls-descriptor" => {
-            let input: JoinRequest = parse(body)?;
-            ensure_binding(&input.binding, auth)?;
-            endpoint_mls_descriptor(state, auth, &input)?
+        mls if mls.starts_with("/v1/first-party/call/mls-") => {
+            endpoint_mls_route(state, auth, mls, body)?
         }
         "/v1/first-party/call/join-accepted" => {
             let input: JoinRequest = parse(body)?;

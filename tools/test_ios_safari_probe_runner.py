@@ -2,12 +2,35 @@
 import json
 import tempfile
 import unittest
+import subprocess
+import sys
+import socket
 from pathlib import Path
 
-from tools.ios_safari_probe_runner import validated_safari_evidence
+from tools.ios_safari_probe_runner import validated_safari_evidence, wait_for_listener, ROOT, PROBE
 
 
 class SafariEvidenceTests(unittest.TestCase):
+    def test_real_host_readiness_does_not_create_browser_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "safari.json"
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            process = subprocess.Popen(
+                [sys.executable, str(PROBE), "--browser", "ios-safari",
+                 "--port", str(port), "--output", str(output), "--timeout-seconds", "20"],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            try:
+                wait_for_listener(process, port)
+                self.assertIsNone(process.poll())
+                self.assertFalse(output.exists())
+                self.assertFalse(validated_safari_evidence(output))
+            finally:
+                process.terminate()
+                process.communicate(timeout=10)
+
     def test_only_completed_real_safari_evidence_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "safari.json"

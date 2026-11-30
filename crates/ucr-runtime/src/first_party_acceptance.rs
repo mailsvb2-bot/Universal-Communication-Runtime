@@ -78,6 +78,7 @@ fn state(path: &PathBuf) -> State {
         sessions: Mutex::new(SessionLedger::default()),
         protected_actions: Mutex::new(HashMap::new()),
         call_wait_enabled: true,
+        call_wake: tokio::sync::Notify::new(),
     }
 }
 
@@ -1069,6 +1070,32 @@ async fn first_party_direct_call_reaches_bob_over_live_webrtc_and_revokes_cleanl
     )
     .expect("identical creator publication retry");
     assert_eq!(exact_retry["cryptoStateRef"], first_ref);
+    assert!(
+        exact_retry.get("next").is_none(),
+        "next step only on request"
+    );
+    // Piggyback: the committed create acknowledgement can carry the NEXT
+    // step (fresh canonical descriptor + recipient offers), read through the
+    // same CAS-fenced admission as the dedicated routes.
+    let created_step = call(
+        &server,
+        &alice,
+        "/v1/first-party/call/mls-create",
+        &json!({
+            "binding": alice, "callId": call_id, "expectedRevision": revision,
+            "cryptoStateRef": first_ref,
+            "signatureBase64Url": URL_SAFE_NO_PAD.encode(create_signature.to_bytes()),
+            "includeNext": true,
+        }),
+    )
+    .expect("identical creator publication retry with next step");
+    assert_eq!(created_step["next"]["descriptor"]["cryptoEpoch"], 0);
+    assert_eq!(
+        created_step["next"]["descriptor"]["cryptoStateRef"],
+        first_ref
+    );
+    assert_eq!(created_step["next"]["offers"], json!([]));
+    assert!(created_step["next"]["bootstrap"].is_null());
     let conflicting_ref = "forged-epoch-zero-fingerprint";
     let conflicting_signature = alice_signer.sign(
         encoded_proof(
@@ -1152,6 +1179,24 @@ async fn first_party_direct_call_reaches_bob_over_live_webrtc_and_revokes_cleanl
         }),
     )
     .expect("Bob's trusted Device publishes public MLS package");
+    let offered_step = call(
+        &server,
+        &bob,
+        "/v1/first-party/call/mls-offer",
+        &json!({
+            "binding": bob, "callId": call_id, "expectedRevision": revision,
+            "recipientSignerKeyId": bob_session.signer_key_id,
+            "recipientKeyPackageBase64Url": URL_SAFE_NO_PAD.encode(&bob_package.bytes),
+            "recipientSignatureBase64Url": URL_SAFE_NO_PAD.encode(recipient_signature.to_bytes()),
+            "includeNext": true,
+        }),
+    )
+    .expect("idempotent offer with next step");
+    assert_eq!(offered_step["offerStored"], true);
+    assert_eq!(offered_step["next"]["descriptor"]["deviceId"], bob.device);
+    // The recipient never receives offers; no Welcome exists yet.
+    assert!(offered_step["next"]["offers"].is_null());
+    assert!(offered_step["next"]["bootstrap"].is_null());
     let offers = call(
         &server,
         &alice,
@@ -1163,6 +1208,39 @@ async fn first_party_direct_call_reaches_bob_over_live_webrtc_and_revokes_cleanl
     .expect("Alice may read only active Call's recipient offers");
     assert_eq!(offers["offers"].as_array().unwrap().len(), 1);
     assert_eq!(offers["offers"][0]["recipientDeviceId"], bob.device);
+    let creator_step = call(
+        &server,
+        &alice,
+        "/v1/first-party/call/mls-descriptor",
+        &json!({"binding": alice, "callId": call_id, "expectedRevision": revision, "includeNext": true}),
+    )
+    .expect("one read: descriptor + verified recipient offers");
+    assert_eq!(creator_step["descriptor"], created_descriptor);
+    assert_eq!(creator_step["offers"], offers["offers"]);
+    assert!(creator_step["bootstrap"].is_null());
+    // The piggybacked read keeps the Call-revision CAS and the participant fence.
+    for (binding, expected) in [(&alice, revision + 1), (&carol, revision)] {
+        assert_eq!(
+            call(
+                &server,
+                binding,
+                "/v1/first-party/call/mls-descriptor",
+                &json!({"binding": binding, "callId": call_id, "expectedRevision": expected, "includeNext": true}),
+            )
+            .err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+    }
+    // Routes without a next step still refuse unknown fields.
+    assert!(
+        call(
+            &server,
+            &alice,
+            "/v1/first-party/call/mls-offers",
+            &json!({"binding": alice, "callId": call_id, "expectedRevision": revision, "includeNext": true}),
+        )
+        .is_err()
+    );
 
     let artifacts = stage_transition(
         &alice_provider,
@@ -1236,6 +1314,26 @@ async fn first_party_direct_call_reaches_bob_over_live_webrtc_and_revokes_cleanl
     )
     .expect("identical signed Commit retries after canonical epoch advance");
     assert_eq!(retried, persisted);
+    let mut retried_with_next = add_peer_request.clone();
+    retried_with_next["includeNext"] = json!(true);
+    let committed_step = call(
+        &server,
+        &alice,
+        "/v1/first-party/call/mls-add-peer",
+        &retried_with_next,
+    )
+    .expect("identical signed Commit retry with next step");
+    assert_eq!(committed_step["welcomeStored"], true);
+    assert_eq!(
+        committed_step["next"]["descriptor"]["cryptoEpoch"],
+        artifacts.next_crypto_state.epoch
+    );
+    assert_eq!(
+        committed_step["next"]["descriptor"]["expectedPeerDeviceId"],
+        bob.device
+    );
+    assert!(committed_step["next"]["offers"].is_null());
+    assert!(committed_step["next"]["bootstrap"].is_null());
     // A different event ID with the old signature is NOT a retry. The
     // canonical Ed25519 verifier rejects the changed proof as UNAUTHORIZED,
     // before durable Group CAS or any other storage side effect.
@@ -1342,6 +1440,16 @@ async fn first_party_direct_call_reaches_bob_over_live_webrtc_and_revokes_cleanl
     )
     .expect("only Bob receives encrypted Welcome");
     assert_eq!(handoff["deviceId"], bob.device);
+    let recipient_step = call(
+        &server,
+        &bob,
+        "/v1/first-party/call/mls-descriptor",
+        &json!({"binding": bob, "callId": call_id, "expectedRevision": revision, "includeNext": true}),
+    )
+    .expect("one read: committed descriptor + Bob's own Welcome");
+    assert_eq!(recipient_step["descriptor"], recipient_descriptor);
+    assert_eq!(recipient_step["bootstrap"], handoff);
+    assert!(recipient_step["offers"].is_null());
     let delivered_welcome = URL_SAFE_NO_PAD
         .decode(handoff["welcomeBase64Url"].as_str().unwrap())
         .unwrap();
@@ -3220,6 +3328,61 @@ async fn incoming_call_wait_wakes_on_new_call_and_stops_after_logout() {
     assert_eq!(
         super::call_wait(&server, &alice_session, None).await.err(),
         Some(StatusCode::NOT_FOUND),
-        "default-off flag keeps the endpoint absent"
+        "explicit opt-out (UCR_FIRST_PARTY_CALL_WAIT=0) keeps the endpoint absent"
+    );
+}
+
+/// `call/wait` is on by default; only an explicit opt-out disables it.
+#[test]
+fn call_wait_is_default_on_with_explicit_opt_out() {
+    use super::call_wait_enabled_from as enabled;
+    assert!(enabled(None), "unset => on");
+    for on in ["1", "true", "ON", " yes ", "", "garbage"] {
+        assert!(enabled(Some(on)), "{on:?} keeps the default (on)");
+    }
+    for off in ["0", "false", "OFF", " no ", "Off"] {
+        assert!(!enabled(Some(off)), "{off:?} opts out");
+    }
+}
+
+/// Instant connect: a canonical write through the BFF wakes a held
+/// `call/wait` at once instead of on the next 250 ms server poll step.
+#[tokio::test]
+async fn call_wait_wakes_immediately_after_bff_write() {
+    let db = TestDb::new();
+    let server = std::sync::Arc::new(state(&db.0));
+    let (alice, _, _) = signup(&server, 131);
+    let (bob, _, _) = signup(&server, 132);
+    let bob_session = session_of(&server, &bob);
+    let since = super::call_wait(&server, &bob_session, None).await.unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let waiter = {
+        let server = std::sync::Arc::clone(&server);
+        tokio::spawn(async move {
+            let woke = super::call_wait(&server, &bob_session, Some(since.as_str())).await;
+            (woke, std::time::Instant::now())
+        })
+    };
+    // Let the waiter observe the unchanged revision and park.
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let body = serde_json::to_vec(&json!({"binding": alice, "intent": {"peerIdentityId": bob.participant_id, "media": "audio", "idempotencyKey": "instant-wake"}})).unwrap();
+    let alice_session = session_of(&server, &alice);
+    let written = std::time::Instant::now();
+    super::dispatch_post_with_provider_cleanup(
+        &server,
+        "/v1/first-party/call/start",
+        &body,
+        Some(&alice_session),
+    )
+    .await
+    .expect("Alice dials Bob");
+    let (woke, at) = waiter.await.unwrap();
+    assert_eq!(woke.unwrap()["changed"], true);
+    let latency = at.saturating_duration_since(written);
+    assert!(
+        latency < std::time::Duration::from_millis(100),
+        "held call/wait must wake on the write, not the poll step: {latency:?}"
     );
 }

@@ -361,6 +361,7 @@ jobs:
       # installer. Build it here as on Linux; a missing bundle is a hard
       # module-import failure, not Safari compatibility evidence.
       - name: Bundle canonical browser endpoint media installer for Safari
+        id: safari_assets
         shell: bash
         run: |
           set -euo pipefail
@@ -372,32 +373,11 @@ jobs:
           test -s crates/ucr-realtime-web/static/endpoint-media/reference_browser_media_installer.js
           grep -F 'createUcrFirstPartyHttpHost' sdk/typescript/src/reference_browser_media_installer.ts
       - name: Verify iOS Safari evidence and runner regressions
+        id: safari_runner_tests
         run: python3 -m unittest tools.test_ios_safari_probe_runner
-      - name: Probe iOS Safari on Simulator
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 tools/ios_safari_probe_runner.py \
-            --port 8765 \
-            --output dist/browser-compatibility/ios-safari-${{ matrix.runner }}.json \
-            --probe-timeout-seconds 210 \
-            --openurl-timeout-seconds 15 \
-            --open-attempts 4 \
-            --max-simulators 2
-      - name: Upload iOS Safari attempt evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ucr-browser-compatibility-ios-safari-attempt-${{ matrix.runner }}-${{ github.sha }}
-          path: dist/browser-compatibility/ios-safari-${{ matrix.runner }}.json
-          if-no-files-found: error
-          retention-days: 14
-      - name: Stop iOS Simulators
-        if: always()
-        shell: bash
-        run: xcrun simctl shutdown all >/dev/null 2>&1 || true
       # Do not require a SECOND scarce macOS runner for Desktop Safari.
-      # After authentic iOS Safari evidence, test real Desktop Safari using
-      # this SAME macOS runner and publish its own distinct WebDriver proof.
+      # Test Desktop Safari before the simulator consumes host resources.
+      # Both independent probes must publish their own real evidence.
       # A failed/missing desktop probe is NOT considered successful evidence.
       - name: Enable Desktop Safari WebDriver
         shell: bash
@@ -425,6 +405,32 @@ jobs:
           path: dist/browser-compatibility/safari-${{ matrix.runner }}.json
           if-no-files-found: error
           retention-days: 14
+
+      - name: Probe iOS Safari on Simulator
+        id: ios_probe
+        if: ${{ !cancelled() && steps.safari_assets.outcome == 'success' && steps.safari_runner_tests.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/ios_safari_probe_runner.py \
+            --port 8765 \
+            --output dist/browser-compatibility/ios-safari-${{ matrix.runner }}.json \
+            --probe-timeout-seconds 210 \
+            --openurl-timeout-seconds 15 \
+            --open-attempts 4 \
+            --max-simulators 2
+      - name: Upload iOS Safari attempt evidence
+        if: ${{ !cancelled() && steps.ios_probe.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ucr-browser-compatibility-ios-safari-attempt-${{ matrix.runner }}-${{ github.sha }}
+          path: dist/browser-compatibility/ios-safari-${{ matrix.runner }}.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Stop iOS Simulators
+        if: always()
+        shell: bash
+        run: xcrun simctl shutdown all >/dev/null 2>&1 || true
 
   ios-safari:
     name: mobile-ios-safari

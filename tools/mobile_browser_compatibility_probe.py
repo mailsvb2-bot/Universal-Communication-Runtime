@@ -40,6 +40,18 @@ class ProbeHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, _format: str, *_args: object) -> None:
         pass
 
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path != "/__mobile_probe_ready":
+            super().do_GET()
+            return
+        body = b"ucr-mobile-probe-ready"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self) -> None:  # noqa: N802 - stdlib HTTP handler contract
         if self.path != "/__mobile_probe_result":
             self.send_error(404)
@@ -98,7 +110,7 @@ def main() -> int:
     args = parser.parse_args()
 
     handler = functools.partial(ProbeHandler, directory=str(CLIENT_ROOT))
-    server = ProbeServer(("0.0.0.0", args.port), handler, args.browser)
+    server = ProbeServer(("127.0.0.1" if args.browser == "ios-safari" else "0.0.0.0", args.port), handler, args.browser)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 

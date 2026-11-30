@@ -183,6 +183,24 @@ with two-way encrypted audio/video are still required before calling this
 server-blind production E2EE. Track #328 and #274; never use the historic
 media-host committer topology as a deployment shortcut.
 
+## Call wake-up (`call/wait`, default on)
+
+`GET /v1/first-party/call/wait[/<revision>]` holds one request per signed-in
+page for up to 15 s and answers as soon as the canonical authorization revision
+moves (in-process BFF writes wake holders at once; a 250 ms in-process re-check
+catches writes by other owners). The answer carries **no** Call data: the
+browser then runs its normal, fully authorized `call/incoming` / Call reads,
+and the session is revalidated on every step (Logout or Device revoke → 401).
+It replaces poll-phase waiting for an incoming Call, the callee's answer and
+each MLS rendezvous step.
+
+It is **on by default**. `UCR_FIRST_PARTY_CALL_WAIT=0` (also `false`, `off`,
+`no`) opts out; the endpoint then answers 404. Any other value, or no value,
+keeps it on. The browser's periodic polling always keeps running and is the
+automatic fallback: on 404 or a malformed answer the page stops the wake-up;
+after three consecutive failures it pauses 60 s and re-probes. The edge
+(`ROOM_PROXY_TIMEOUT`, nginx `proxy_read_timeout`) must stay above 15 s.
+
 ## Anonymous challenge flood
 
 Sign-up, login, recovery and device-enrollment challenges are stateless

@@ -35,6 +35,7 @@ use ucr_secrets::{ActiveSecretSet, SecretHandle, SecretProvider, SecretPurpose};
 use webrtc::{
     api::{
         APIBuilder, interceptor_registry::register_default_interceptors, media_engine::MediaEngine,
+        setting_engine::SettingEngine,
     },
     ice_transport::{ice_candidate::RTCIceCandidateInit, ice_server::RTCIceServer},
     interceptor::registry::Registry,
@@ -1830,11 +1831,82 @@ fn command_expired(deadline: Instant) -> bool {
 // handle ONLY if close completes successfully. A timeout is NOT a success.
 const LIVE_WEBRTC_CLOSE_WAIT: Duration = Duration::from_secs(3);
 
+// The upstream close collects errors from every layer. A remotely closed
+// SCTP association cannot send a stream reset, but the subsequent SCTP,
+// DTLS and ICE shutdowns can still complete. Accept only that exact error
+// with all transport states closed; never accept an arbitrary close failure.
+fn remote_reset_after_close(error: &str) -> bool {
+    !error.is_empty()
+        && error
+            .lines()
+            .all(|line| line == "data_channels: sending reset packet in non-Established state")
+}
+
 async fn bounded_peer_close(peer: &RTCPeerConnection) -> Result<(), WebRtcProviderError> {
-    tokio::time::timeout(LIVE_WEBRTC_CLOSE_WAIT, peer.close())
+    use webrtc::{
+        dtls_transport::dtls_transport_state::RTCDtlsTransportState,
+        ice_transport::ice_transport_state::RTCIceTransportState,
+        peer_connection::peer_connection_state::RTCPeerConnectionState,
+        sctp_transport::sctp_transport_state::RTCSctpTransportState,
+    };
+    let result = tokio::time::timeout(LIVE_WEBRTC_CLOSE_WAIT, peer.close())
         .await
-        .map_err(|_| WebRtcProviderError::TemporarilyUnavailable)?
-        .map_err(|_| WebRtcProviderError::Internal)
+        .map_err(|_| WebRtcProviderError::TemporarilyUnavailable)?;
+    let sctp = peer.sctp();
+    let dtls = sctp.transport();
+    let closed = peer.connection_state() == RTCPeerConnectionState::Closed
+        && sctp.state() == RTCSctpTransportState::Closed
+        && dtls.state() == RTCDtlsTransportState::Closed
+        && dtls.ice_transport().state() == RTCIceTransportState::Closed;
+    match result {
+        Ok(()) if closed => Ok(()),
+        Err(error) if closed && remote_reset_after_close(&error.to_string()) => Ok(()),
+        _ => Err(WebRtcProviderError::Internal),
+    }
+}
+
+/// ICE nomination timing for the browser-facing peer (this server is the
+/// controlling agent). webrtc-ice 0.17.2 refuses to nominate an already
+/// SUCCEEDED pair until a per-type wait has elapsed: 1 s for a peer-reflexive
+/// remote candidate and 2 s for a relayed one. A browser's first check
+/// always arrives before its trickled candidates are posted (and real
+/// browsers hide host addresses behind mDNS), so the remote side of the first
+/// valid pair is peer-reflexive and every call waited a fixed ~1 s; under the
+/// relay-only policy every pair is relayed and waited ~2 s. The waits only
+/// rank path types; they are not an authentication step. STUN message
+/// integrity, the DTLS fingerprint and endpoint E2EE are unchanged.
+#[must_use]
+pub fn live_webrtc_acceptance_waits(policy: IceTransportPolicy) -> LiveWebRtcAcceptanceWaits {
+    LiveWebRtcAcceptanceWaits {
+        // A browser-originated, integrity-checked check IS the browser's real
+        // address on this path (host, NAT mapping or its own relay).
+        prflx: Duration::ZERO,
+        // With relay-only policy no better candidate type can ever appear;
+        // under All, keep the engine default so a direct path is preferred.
+        relay: match policy {
+            IceTransportPolicy::RelayOnly => Some(Duration::ZERO),
+            IceTransportPolicy::All => None,
+        },
+    }
+}
+
+/// Nomination waits applied to the browser-facing ICE agent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LiveWebRtcAcceptanceWaits {
+    /// Peer-reflexive remote candidate wait.
+    pub prflx: Duration,
+    /// Relayed candidate wait; `None` keeps the engine default.
+    pub relay: Option<Duration>,
+}
+
+fn live_webrtc_setting_engine(config: &WebRtcSessionConfig) -> SettingEngine {
+    let waits = live_webrtc_acceptance_waits(config.ice_transport_policy);
+    let mut engine = SettingEngine::default();
+    engine.set_prflx_acceptance_min_wait(Some(waits.prflx));
+    if let Some(relay) = waits.relay {
+        engine.set_relay_acceptance_min_wait(Some(relay));
+    }
+    engine
 }
 
 fn live_webrtc_ice_configuration(config: &WebRtcSessionConfig) -> RTCConfiguration {
@@ -1865,6 +1937,7 @@ async fn create_live_peer_connection(
     let api = APIBuilder::new()
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
+        .with_setting_engine(live_webrtc_setting_engine(config))
         .build();
     let engine_config = live_webrtc_ice_configuration(config);
     let peer_connection = Arc::new(api.new_peer_connection(engine_config).await.map_err(|_| {
@@ -2290,6 +2363,17 @@ mod tests {
         InMemorySecretProvider, SecretHandle, SecretMaterial, SecretProvider, SecretPurpose,
         SecretVersion,
     };
+
+    #[test]
+    fn only_remote_closed_sctp_reset_is_benign() {
+        let reset = "data_channels: sending reset packet in non-Established state";
+        assert!(remote_reset_after_close(reset));
+        assert!(remote_reset_after_close(&format!("{reset}\n{reset}")));
+        assert!(!remote_reset_after_close(&format!(
+            "{reset}\nice_transport: failed"
+        )));
+        assert!(!remote_reset_after_close(""));
+    }
 
     #[tokio::test]
     async fn in_flight_create_close_and_offer_lookup_keep_one_session_fence() {
