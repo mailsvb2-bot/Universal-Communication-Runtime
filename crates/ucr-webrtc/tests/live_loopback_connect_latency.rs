@@ -47,7 +47,11 @@ async fn browser_like_peer() -> Arc<RTCPeerConnection> {
 fn nomination_waits_rank_paths_without_delaying_an_authenticated_pair() {
     let all = live_webrtc_acceptance_waits(IceTransportPolicy::All);
     assert_eq!(all.prflx, Duration::ZERO);
-    assert_eq!(all.relay, None, "direct paths stay preferred under All");
+    assert_eq!(
+        all.relay,
+        Some(Duration::from_millis(200)),
+        "a succeeded relay pair is not held for the engine's 2 s default"
+    );
     let relay = live_webrtc_acceptance_waits(IceTransportPolicy::RelayOnly);
     assert_eq!(relay.prflx, Duration::ZERO);
     assert_eq!(
