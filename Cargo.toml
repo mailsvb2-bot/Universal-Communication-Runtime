@@ -110,3 +110,6 @@ openmls_memory_storage = { git = "https://github.com/openmls/openmls", rev = "be
 
 # RUSTSEC-2026-0387 DTLS migration. Upstream 0.17.2 SHA256 verified above.
 dtls = { path = "third_party/dtls" }
+# Realnet: RFC 9260 RTO.Initial (1 s) and browser-aligned RTO.Min (400 ms).
+# See third_party/webrtc-sctp-v0172/UCR_PATCH.md.
+webrtc-sctp = { path = "third_party/webrtc-sctp-v0172" }
