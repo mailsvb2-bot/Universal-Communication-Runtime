@@ -82,10 +82,11 @@ assert 'Math.min(10_000, 250 * 2 ** Math.min(this.#codecRecoveryAttempts++, 6))'
 assert 'void this.updateSources(this.#currentSources).catch(this.#onError)' in webcodecs
 assert 'if (this.#codecRecoveryTimer !== null) clearTimeout(this.#codecRecoveryTimer)' in webcodecs
 assert 'this.#awaitVideoKeyframe.add(key)' in webcodecs
-assert ('if (frame.mediaKind === "video" && !frame.keyframe &&'
-        ' (this.#awaitVideoKeyframe.has(key) || !decoder)) {'
-        ' ucrRequestRemoteVideoKeyframe(); return; }') in " ".join(
+normalized = " ".join(
     line.strip() for line in webcodecs.splitlines() if not line.strip().startswith("//"))
+for guard in ('this.#awaitVideoKeyframe.has(key)', '!decoder'):
+    assert (f'if (frame.mediaKind === "video" && {guard} && !frame.keyframe) {{'
+            ' ucrRequestRemoteVideoKeyframe(); return; }') in normalized
 assert 'framePeak = Math.max(framePeak, peak)' in webcodecs
 assert 'ucrFreezePreLeaveSnapshot()' in client
 assert 'playoutQueuedMs' in webcodecs
