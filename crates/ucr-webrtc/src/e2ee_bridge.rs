@@ -659,7 +659,7 @@ fn unordered_e2ee_enabled(value: Option<&str>) -> bool {
 /// latency stays bounded. The stream is ordered so a retransmitted frame can
 /// never arrive after a newer one and trip the receiver's gap fence.
 ///
-/// Default ON at [`DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS`] (250 ms). Measured on
+/// Default ON at `DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS` (250 ms). Measured on
 /// a TURN relay-only stand with 2 % loss: the no-retransmit channel gives
 /// 0-2.7 fps with 5-10 s of freezes per 14 s, the 250 ms deadline 18.7-20.1
 /// fps with no freezes and no clean-link regression. 250 ms keeps the worst
