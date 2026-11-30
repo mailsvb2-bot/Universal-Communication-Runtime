@@ -2006,7 +2006,7 @@ function sendE2eeEnvelope(wire,mediaKind,keyframe=false){
   if(count>65535)throw ucrTransportError("UCR_TRANSPORT_INVALID_ENVELOPE","Encrypted media envelope requires too many chunks");
   const messageId=BigInt(e2eeMessageId++);
   if(v2){e2eeV2Selected=true;e2eeLastActiveMode="unordered-v2";} // Server may see even the first valid fragment.
-  else if(!e2eeV2Selected)e2eeLastActiveMode="ordered-v1";
+  else if(typeof e2eeV2Selected==="undefined"||!e2eeV2Selected)e2eeLastActiveMode="ordered-v1";
   for(let index=0;index<count;index++){
     const start=index*payloadSize,end=Math.min(bytes.length,start+payloadSize);
     const chunk=new Uint8Array(header+(end-start));
@@ -2173,6 +2173,26 @@ function prewarmAuthorizedMediaRuntime(){
     // loader retries and reports any real failure when the user joins.
   });
 }
+// One activation at a time. Two concurrent activations (channel open racing a
+// membership refresh or a transport replacement) both passed the "no adapter
+// yet" check across their MLS/HTTP awaits; the installer then rejected the
+// second with "installation already active" and the onopen handler ended the
+// whole call, burning its single-use grant. This was measured on a lossy TURN
+// path with 100 ms RTT. Serialize, never skip: a queued activation re-reads
+// the current channel and returns via the fast path if one already succeeded.
+let e2eeActivationTail=Promise.resolve();
+function activateE2eeAdapterSerialized(){
+  const run=e2eeActivationTail.catch(()=>{}).then(()=>activateE2eeAdapter());
+  e2eeActivationTail=run;
+  return run;
+}
+// Activation races are transport-lifecycle conditions, not authorization
+// failures: recover by rebuilding the peer (bounded by the WebRTC retry
+// backoff). Denied grants, untrusted keys and malformed state still end media.
+function isRecoverableE2eeActivationRace(error){
+  const message=String(error?.message||error||"");
+  return /installation already active|installed during asynchronous setup|epoch differs from the canonical conference epoch|no longer active|retired before installer load|changed during (?:adapter installation|restore|startup)/.test(message);
+}
 async function activateE2eeAdapter(){
   const generation=e2eeActivationGeneration;
   const sessionGeneration=sessionLifecycleGeneration,sessionToken=token;
@@ -2316,8 +2336,22 @@ function attachE2eeDataChannel(channel){
   // A replacement v1 must still retire the previous full transport pair.
   if(typeof e2eeChannel!=="undefined"&&e2eeChannel)detachE2eeChannel();
   e2eeChannel=channel;e2eeChannel.binaryType="arraybuffer";
-  channel.onopen=()=>{activateE2eeAdapter().catch(e=>{
+  channel.onopen=()=>{activateE2eeAdapterSerialized().catch(e=>{
     if(e2eeChannel!==channel)return;
+    if(isRecoverableE2eeActivationRace(e)&&sessionActive&&mediaActive&&
+       webrtcRecoveryAttempt<WEBRTC_RETRY_DELAYS_MS.length-1){
+      // Same recovery as a failed membership refresh: no media flows until a
+      // fresh activation completes on a rebuilt peer; nothing is weakened.
+      ucrRecordDiagnostic("E2EE activation race; rebuilding protected transport: "+
+        ucrDiagnosticReason(e?.message),"crypto");
+      ucrLastActivationError={at:new Date().toISOString(),recovered:true,
+        message:String(e?.message||e||"").replace(/[^A-Za-z _:.-]/g,"").slice(0,120)};
+      startWebRtc.retireEndpointMls=true;
+      webrtcNeedsPeerRebuild=true;
+      ui.status.textContent="Encrypted media setup raced a transport change. Reconnecting the protected transport…";
+      scheduleWebRtcRetry();
+      return;
+    }
     closeE2eeTransport();ui.webrtcState.textContent="E2EE unavailable";
     ui.state.textContent="Protected media unavailable";
     ui.status.textContent="Endpoint E2EE adapter failed; encrypted transport closed: "+e.message;
@@ -4188,7 +4222,7 @@ async function refreshLocalRoomEndpointAuthority(){
     }
     ui.status.textContent="A participant joined. Refreshing encrypted media for the new conference epoch.";
     try{
-      await activateE2eeAdapter();
+      await activateE2eeAdapterSerialized();
     }catch(error){
       if(generation!==sessionLifecycleGeneration||!sessionActive||!mediaActive)return;
       // The DataChannel stays open, so nothing else will reconnect encryption.
