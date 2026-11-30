@@ -126,16 +126,42 @@ fn register_publisher_feedback(header: &GroupMediaFrameHeader, channel: &Arc<RTC
 
 /// Throttled decision for one publisher; returns the channel to notify.
 fn publisher_feedback_target(
-    header: &GroupMediaFrameHeader,
+    key: &str,
     now_ms: u64,
 ) -> Option<Arc<RTCDataChannel>> {
     let entry = PUBLISHER_FEEDBACK
         .lock()
         .ok()?
-        .get(&publisher_feedback_key(header))
+        .get(key)
         .cloned()?;
     let channel = entry.channel.upgrade()?;
     claim_feedback_slot(&entry.last_request_ms, now_ms).then_some(channel)
+}
+
+// The source-free wire hint applies to recently forwarded video sources only.
+// Retain a bounded, short-lived set per subscriber, never a global broadcast.
+const MAX_RECENT_VIDEO_SOURCES: usize = 64;
+const RECENT_VIDEO_SOURCE_MS: u64 = 2_000;
+
+#[derive(Default)]
+struct RecentVideoSources {
+    sources: HashMap<String, u64>,
+}
+
+impl RecentVideoSources {
+    fn observe(&mut self, key: String, now_ms: u64) {
+        self.sources
+            .retain(|_, seen| now_ms.saturating_sub(*seen) <= RECENT_VIDEO_SOURCE_MS);
+        if self.sources.len() < MAX_RECENT_VIDEO_SOURCES || self.sources.contains_key(&key) {
+            self.sources.insert(key, now_ms);
+        }
+    }
+
+    fn eligible(&self, now_ms: u64) -> impl Iterator<Item = &String> {
+        self.sources.iter().filter_map(move |(key, seen)| {
+            (now_ms.saturating_sub(*seen) <= RECENT_VIDEO_SOURCE_MS).then_some(key)
+        })
+    }
 }
 
 fn claim_feedback_slot(last_request_ms: &AtomicU64, now_ms: u64) -> bool {
@@ -366,6 +392,7 @@ struct UnorderedE2eeChannel {
     keyframe_wanted: Arc<AtomicBool>,
     /// This subscriber lost a video frame and asked for a fresh keyframe.
     subscriber_wants_keyframe: Arc<AtomicBool>,
+    recent_video_sources: RecentVideoSources,
 }
 
 impl LiveWebRtcE2eeChannel {
@@ -477,23 +504,6 @@ impl LiveWebRtcE2eeChannel {
             .next_message_id
             .checked_add(1)
             .ok_or(crate::WebRtcProviderError::CapacityExceeded)?;
-        // Receiver-driven recovery: the next video frame forwarded to a
-        // subscriber that reported loss identifies the publisher to ask.
-        if envelope.frame.header.media_kind == MediaKind::Video
-            && let Some(unordered) = &self.unordered
-            && unordered
-                .subscriber_wants_keyframe
-                .swap(false, Ordering::SeqCst)
-            && let Some(publisher) =
-                publisher_feedback_target(&envelope.frame.header, feedback_now_ms())
-        {
-            E2EE_PUBLISHER_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
-            tokio::spawn(async move {
-                let _ = publisher
-                    .send(&Bytes::from_static(WEBRTC_E2EE_KEYFRAME_REQUEST))
-                    .await;
-            });
-        }
         let (channel, chunks) = match &self.unordered {
             Some(unordered) if unordered.peer_speaks_v2.load(Ordering::SeqCst) => (
                 &unordered.channel,
@@ -544,6 +554,29 @@ impl LiveWebRtcE2eeChannel {
                 |result| result.map_err(|_| crate::WebRtcProviderError::TemporarilyUnavailable),
             )
             .await?;
+        }
+        // Only remember video that passed the existing authorized forwarding
+        // path and was accepted by the transport. A hint is source-free, so
+        // fan out to all recently forwarded sources, not just the next one.
+        if envelope.frame.header.media_kind == MediaKind::Video
+            && let Some(unordered) = &mut self.unordered
+        {
+            let now_ms = feedback_now_ms();
+            unordered
+                .recent_video_sources
+                .observe(publisher_feedback_key(&envelope.frame.header), now_ms);
+            if unordered.subscriber_wants_keyframe.swap(false, Ordering::SeqCst) {
+                for key in unordered.recent_video_sources.eligible(now_ms) {
+                    if let Some(publisher) = publisher_feedback_target(key, now_ms) {
+                        E2EE_PUBLISHER_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
+                        tokio::spawn(async move {
+                            let _ = publisher
+                                .send(&Bytes::from_static(WEBRTC_E2EE_KEYFRAME_REQUEST))
+                                .await;
+                        });
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -803,6 +836,7 @@ async fn create_unordered_channel(
         peer_speaks_v2,
         keyframe_wanted,
         subscriber_wants_keyframe,
+        recent_video_sources: RecentVideoSources::default(),
     })
 }
 
@@ -1493,6 +1527,21 @@ mod tests {
                 },
             },
         }
+    }
+
+    #[test]
+    fn source_free_feedback_retains_both_recent_publishers_and_expires_old_sources() {
+        let mut sources = RecentVideoSources::default();
+        sources.observe("publisher-b".to_owned(), 100);
+        sources.observe("publisher-a".to_owned(), 200);
+        let mut eligible: Vec<_> = sources.eligible(200).map(String::as_str).collect();
+        eligible.sort_unstable();
+        assert_eq!(eligible, ["publisher-a", "publisher-b"]);
+        assert_eq!(sources.eligible(2_101).count(), 1);
+        for n in 0..100 {
+            sources.observe(format!("source-{n}"), 3_000);
+        }
+        assert_eq!(sources.eligible(3_000).count(), MAX_RECENT_VIDEO_SOURCES);
     }
 
     #[test]
