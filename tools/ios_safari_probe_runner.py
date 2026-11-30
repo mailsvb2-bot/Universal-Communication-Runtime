@@ -272,12 +272,16 @@ def probe_device(
         for attempt in range(1, open_attempts + 1):
             if validated_safari_evidence(output):
                 return True
+            if time.monotonic() >= deadline:
+                break
+            navigation_accepted = False
             try:
                 opened = run(
                     ["xcrun", "simctl", "openurl", udid, url],
                     timeout=openurl_timeout,
                     check=False,
                 )
+                navigation_accepted = opened.returncode == 0
                 print(
                     f"Safari openurl attempt {attempt}/{open_attempts} "
                     f"on {name} ({udid}): rc={opened.returncode} "
@@ -291,16 +295,18 @@ def probe_device(
                     flush=True,
                 )
 
-            # Give real WebKit enough time to execute WASM and IndexedDB.
-            # Do not terminate a running Safari process between attempts.
+            # Successful openurl means navigation was dispatched, not that
+            # WebKit is done. Reopening the URL can abort pending WASM fetches
+            # and IndexedDB transactions on a slow Intel simulator.
             remaining = deadline - time.monotonic()
             if remaining > 0 and wait_for_probe(
-                process, output, min(45, int(remaining) + 1)
+                process, output,
+                int(remaining) + 1 if navigation_accepted else min(45, int(remaining) + 1),
             ):
                 if not validated_safari_evidence(output):
                     raise RuntimeError("Safari returned invalid or failed evidence")
                 return True
-            if remaining <= 0 or process.poll() is not None:
+            if navigation_accepted or remaining <= 0 or process.poll() is not None:
                 break
 
         # The browser can finish shortly after the final openurl wait. Honor
