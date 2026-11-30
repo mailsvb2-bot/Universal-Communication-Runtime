@@ -147,7 +147,10 @@ def recover_coresimulator() -> None:
 
 
 def boot_simulator(udid: str) -> None:
-    run(["xcrun", "simctl", "boot", udid], timeout=30, check=False)
+    """Require both a booted OS and responsive launch services."""
+    boot = run(["xcrun", "simctl", "boot", udid], timeout=60, check=False)
+    if boot.returncode != 0:
+        raise RuntimeError(f"simctl boot failed: {boot.stdout[-2000:]}")
     status = run(
         ["xcrun", "simctl", "bootstatus", udid, "-b"],
         timeout=300,
@@ -155,6 +158,17 @@ def boot_simulator(udid: str) -> None:
     )
     if status.returncode != 0:
         raise RuntimeError(f"bootstatus failed: {status.stdout[-4000:]}")
+    # Boot completion alone does not guarantee SpringBoard and its app
+    # launch service are ready. Verify the actual Safari launch path before
+    # asking it to navigate to the evidence page.
+    launch = run(
+        ["xcrun", "simctl", "launch", udid, SAFARI_BUNDLE_ID],
+        timeout=90,
+        check=False,
+    )
+    if launch.returncode != 0:
+        raise RuntimeError(f"Mobile Safari launch failed: {launch.stdout[-2000:]}")
+    print(f"Mobile Safari launch confirmed on {udid}: {launch.stdout[-500:]}", flush=True)
 
 
 def wait_for_probe(
@@ -233,7 +247,8 @@ def probe_device(
     open_attempts: int,
 ) -> bool:
     output.unlink(missing_ok=True)
-    simulator_cleanup(udid)
+    # The dedicated CI job owns its simulator. Cleanup belongs to the
+    # previous attempt, not to the start of a fresh device boot.
     # Establish the host listener before the resource-intensive simulator boot.
     command = [
         sys.executable,
@@ -243,7 +258,7 @@ def probe_device(
         "--port",
         str(port),
         "--timeout-seconds",
-        str(probe_timeout + 360),  # includes bounded simulator boot and readiness
+        str(probe_timeout + 540),  # includes bounded simulator boot and readiness
         "--output",
         str(output),
     ]
@@ -272,12 +287,16 @@ def probe_device(
         for attempt in range(1, open_attempts + 1):
             if validated_safari_evidence(output):
                 return True
+            if time.monotonic() >= deadline:
+                break
+            navigation_accepted = False
             try:
                 opened = run(
                     ["xcrun", "simctl", "openurl", udid, url],
                     timeout=openurl_timeout,
                     check=False,
                 )
+                navigation_accepted = opened.returncode == 0
                 print(
                     f"Safari openurl attempt {attempt}/{open_attempts} "
                     f"on {name} ({udid}): rc={opened.returncode} "
@@ -291,16 +310,18 @@ def probe_device(
                     flush=True,
                 )
 
-            # Give real WebKit enough time to execute WASM and IndexedDB.
-            # Do not terminate a running Safari process between attempts.
+            # Successful openurl means navigation was dispatched, not that
+            # WebKit is done. Reopening the URL can abort pending WASM fetches
+            # and IndexedDB transactions on a slow Intel simulator.
             remaining = deadline - time.monotonic()
             if remaining > 0 and wait_for_probe(
-                process, output, min(45, int(remaining) + 1)
+                process, output,
+                int(remaining) + 1 if navigation_accepted else min(45, int(remaining) + 1),
             ):
                 if not validated_safari_evidence(output):
                     raise RuntimeError("Safari returned invalid or failed evidence")
                 return True
-            if remaining <= 0 or process.poll() is not None:
+            if navigation_accepted or remaining <= 0 or process.poll() is not None:
                 break
 
         # The browser can finish shortly after the final openurl wait. Honor

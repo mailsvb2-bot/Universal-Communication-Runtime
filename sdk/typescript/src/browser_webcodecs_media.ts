@@ -3,6 +3,7 @@ import type {
   UcrMediaConsumer,
   UcrMediaProducer,
 } from "./portable_endpoint_media.ts";
+import { ucrRequestRemoteVideoKeyframe } from "./portable_endpoint_media.ts";
 import type { SfuForwardEnvelopeWire } from "./sfu_forward_wire.ts";
 import type { UcrEndpointMediaSources, UcrEndpointAdaptiveQualityV1, UcrVerifiedReceiveVideoStream } from "./endpoint_e2ee.ts";
 
@@ -236,10 +237,17 @@ export function ucrVideoEncodeSize(width: number, height: number, scale: number,
   const even = (v: number) => Math.max(2, Math.round(v * f / 2) * 2);
   return {width: even(width), height: even(height)};
 }
+export const UCR_VIDEO_MAX_STAGE = 4;
+/** Resolution/frame-rate ladder of the single source-owned rate controller.
+ * `bitrateFactor` is the lowest share of the full source bitrate that a
+ * stage is used for; the encoder bitrate itself follows the measured
+ * encrypted-transport drain rate (see ucrVideoRateStep). */
 export function ucrVideoStageProfile(stage: number): {scale: number; bitrateFactor: number; frameRate: number} {
-  if (stage <= 0) return {scale: 1, bitrateFactor: 1, frameRate: 30};
-  if (stage === 1) return {scale: 0.75, bitrateFactor: 0.6, frameRate: 30};
-  return {scale: 0.5, bitrateFactor: 0.35, frameRate: 24};
+  if (stage <= 0) return {scale: 1, bitrateFactor: 0.55, frameRate: 30};
+  if (stage === 1) return {scale: 0.75, bitrateFactor: 0.3, frameRate: 30};
+  if (stage === 2) return {scale: 0.5, bitrateFactor: 0.15, frameRate: 24};
+  if (stage === 3) return {scale: 0.375, bitrateFactor: 0.08, frameRate: 15};
+  return {scale: 0.25, bitrateFactor: 0, frameRate: 10};
 }
 let ucrVideoForceSoftware = false;
 /** Conservative video frame rate when hardware H.264 encoding is unavailable. */
@@ -308,32 +316,117 @@ export function ucrTransportCongestionDelta(
  * pre-encode throttle avoids burning codec/MLS work on frames that cannot be
  * queued. Audio is never throttled here. An unknown buffer is not healthy.
  */
-export function ucrVideoTransportMayEncode(bufferedBytes: number): boolean {
-  return Number.isFinite(bufferedBytes) && bufferedBytes >= 0 &&
-    bufferedBytes < 128 * 1024;
+export function ucrVideoTransportMayEncode(bufferedBytes: number, drainBps = 0): boolean {
+  if (!Number.isFinite(bufferedBytes) || bufferedBytes < 0 || bufferedBytes >= 128 * 1024) return false;
+  // On a slow link a byte ceiling alone means seconds of queue: also bound the
+  // queue DELAY once a drain rate has been measured. Small queues always pass.
+  return !(Number.isFinite(drainBps) && drainBps > 0 && bufferedBytes >= 16 * 1024 &&
+    ucrVideoQueueDelayMs(bufferedBytes, drainBps) > UCR_VIDEO_MAX_QUEUE_MS);
 }
 
-/** Source-owned congestion adaptation. Use thresholds below the canonical
- * 256 KiB video send ceiling so adaptation can react BEFORE hard rejection.
- * Only verified encrypted transport queue depth and local encoder pressure influence publish quality. Never change MLS
- * keys, Device authority, or a different participant's receive policy.
+/** Source-owned video rate control: the ONE owner of publish quality.
+ *
+ * Delay-based like GCC (draft-ietf-rmcat-gcc), but measured on the actual
+ * encrypted DataChannel: the drain rate is what the transport really
+ * delivered (bytes queued by the encoders minus bufferedAmount growth). The
+ * encoder bitrate follows that rate so the send queue stays short; resolution
+ * and frame rate step down only when the bitrate needs it. Receiver loss
+ * feedback (authenticated keyframe requests) and rejected sends hold or lower
+ * the rate. Recovery is multiplicative (+8 %/s) only on an empty queue.
+ * Never reads media contents and never changes MLS, keys, or admission.
  */
-export function ucrAdaptiveVideoStep(
-  stage: number, bufferedBytes: number, encoderQueued: number,
-  healthySamples: number, devicePressure = false,
-): {stage: number; healthySamples: number} {
-  if (![stage, bufferedBytes, encoderQueued, healthySamples].every(Number.isFinite) ||
-      stage < 0 || stage > 2 || bufferedBytes < 0 || encoderQueued < 0) {
+export interface UcrVideoRateState {
+  targetBps: number; drainBps: number; healthy: number;
+  lastBuffered: number; lastEncodedBytes: number; stage: number;
+}
+export interface UcrVideoRateSample {
+  bufferedBytes: number; encodedBytes: number; elapsedMs: number;
+  congested: boolean; lossFeedback: boolean; devicePressure: boolean;
+}
+export const UCR_VIDEO_MIN_BPS = 50_000;
+/** Queue delay above which video is not encoded at all (audio keeps flowing). */
+export const UCR_VIDEO_MAX_QUEUE_MS = 400;
+export function ucrVideoRateInitial(fullBps: number, bufferedBytes = 0, encodedBytes = 0): UcrVideoRateState {
+  return {targetBps: fullBps, drainBps: 0, healthy: 0, stage: 0,
+    lastBuffered: Math.max(0, bufferedBytes), lastEncodedBytes: Math.max(0, encodedBytes)};
+}
+/** Queue delay of the encrypted send buffer at the measured drain rate. */
+export function ucrVideoQueueDelayMs(bufferedBytes: number, drainBps: number): number {
+  return bufferedBytes * 8000 / Math.max(drainBps, 64_000);
+}
+export function ucrVideoStageForBitrate(targetBps: number, fullBps: number): number {
+  const ratio = targetBps / Math.max(1, fullBps);
+  for (let stage = 0; stage < UCR_VIDEO_MAX_STAGE; stage++) {
+    if (ratio >= ucrVideoStageProfile(stage).bitrateFactor) return stage;
+  }
+  return UCR_VIDEO_MAX_STAGE;
+}
+export function ucrVideoRateStep(
+  state: UcrVideoRateState, sample: UcrVideoRateSample, fullBps: number,
+): {state: UcrVideoRateState; stage: number; bitrate: number} {
+  if (![sample.bufferedBytes, sample.encodedBytes, sample.elapsedMs, fullBps].every(Number.isFinite) ||
+      sample.bufferedBytes < 0 || sample.encodedBytes < 0 || sample.elapsedMs <= 0 || fullBps <= 0) {
     throw new Error("invalid video congestion sample");
   }
-  if (devicePressure || bufferedBytes >= 192 * 1024 || encoderQueued >= 2)
-    return {stage: Math.min(2, stage + 1), healthySamples: 0};
-  if (bufferedBytes >= 64 * 1024 || encoderQueued >= 1)
-    return {stage, healthySamples: 0};
-  const next = healthySamples + 1;
-  return next >= 5 && stage > 0 ?
-    {stage: stage - 1, healthySamples: 0} :
-    {stage, healthySamples: Math.min(5, next)};
+  const minBps = Math.min(UCR_VIDEO_MIN_BPS, fullBps);
+  // A counter reset (new transport/encoder generation) is not a measurement.
+  const queued = sample.encodedBytes >= state.lastEncodedBytes ?
+    sample.encodedBytes - state.lastEncodedBytes : 0;
+  const offered = state.lastBuffered + queued;
+  const drained = Math.max(0, offered - sample.bufferedBytes);
+  let drainBps = state.drainBps;
+  const measured = drained * 8000 / sample.elapsedMs;
+  if (sample.bufferedBytes > 0 && offered > 0) {
+    // A backlogged interval measures the capacity.
+    drainBps = drainBps > 0 ? drainBps * 0.6 + measured * 0.4 : measured;
+  } else if (drainBps > 0) {
+    // An emptied queue proves at least the offered rate got through.
+    drainBps = Math.max(drainBps, measured);
+  }
+  const queueMs = ucrVideoQueueDelayMs(sample.bufferedBytes, drainBps);
+  const growing = sample.bufferedBytes > state.lastBuffered && sample.bufferedBytes >= 4 * 1024;
+  const overuse = sample.congested || sample.devicePressure ||
+    sample.bufferedBytes >= 192 * 1024 || (sample.bufferedBytes >= 8 * 1024 && queueMs > 250);
+  let targetBps = state.targetBps;
+  let healthy = state.healthy;
+  if (overuse) {
+    // Leave headroom for audio and for draining the existing backlog.
+    const bound = drainBps > 0 ? drainBps * 0.7 : targetBps * 0.5;
+    targetBps = Math.min(targetBps * 0.85, bound);
+    healthy = 0;
+  } else if (sample.lossFeedback) {
+    targetBps *= 0.95;
+    healthy = 0;
+  } else if (!growing && sample.bufferedBytes < 16 * 1024 && queueMs < 100) {
+    healthy = Math.min(10, healthy + 1);
+    if (healthy >= 2) {
+      // Probe fast up to the proven capacity, slowly (+5 %/s) beyond it.
+      const proven = drainBps > 0 ? drainBps * 0.9 : Number.POSITIVE_INFINITY;
+      targetBps = Math.max(targetBps * 1.05 + 4_000,
+        Math.min(proven, targetBps * 1.08 + 16_000));
+    }
+  } else {
+    healthy = 0;
+  }
+  targetBps = Math.round(Math.min(fullBps, Math.max(minBps, targetBps)) / 1000) * 1000;
+  // Step down at once; step up only with 25 % margin, so the AIMD sawtooth
+  // around the capacity does not flip resolution (each flip costs a keyframe).
+  let stage = ucrVideoStageForBitrate(targetBps, fullBps);
+  if (stage < state.stage) {
+    stage = Math.max(stage, ucrVideoStageForBitrate(targetBps / 1.25, fullBps));
+    stage = Math.min(stage, state.stage);
+  }
+  return {
+    state: {targetBps, drainBps, healthy, stage, lastBuffered: sample.bufferedBytes,
+      lastEncodedBytes: sample.encodedBytes},
+    stage,
+    bitrate: targetBps,
+  };
+}
+/** Minimum spacing of keyframes requested by receivers or send failures.
+ * On a constrained link every extra keyframe costs several delta frames. */
+export function ucrVideoRequestedKeyframeGapUs(stage: number): number {
+  return stage >= 2 ? 1_000_000 : 300_000;
 }
 /**
  * Item C5: optional loss/RTT signal for the existing stage controller.
@@ -368,7 +461,11 @@ export function ucrLossRttPressure(
 }
 // Aggregate quality telemetry exposed to privacy-safe call diagnostics.
 const ucrVideoAdaptation = {stage: 0, changes: 0, bufferedBytes: 0, encoderQueued: 0,
-  encodeLatencyMs: 0, encodeLatencyMaxMs: 0, transportPressureSkipped: 0};
+  encodeLatencyMs: 0, encodeLatencyMaxMs: 0, transportPressureSkipped: 0,
+  targetBps: 0, drainBps: 0, queueDelayMs: 0, lossFeedback: 0, requestedKeyframesDeferred: 0};
+/** Bytes produced by all local encoders (audio + video) for the shared
+ * encrypted transport; the rate controller derives the drain rate from it. */
+let ucrEncodedBytesTotal = 0;
 (globalThis as unknown as {__ucrVideoAdaptation?: typeof ucrVideoAdaptation})
   .__ucrVideoAdaptation = ucrVideoAdaptation;
 const MAX_VIDEO_ENCODER_QUEUE = 2;
@@ -590,6 +687,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
       }
       const bytes = new Uint8Array(chunk.byteLength);
       chunk.copyTo(bytes);
+      ucrEncodedBytesTotal += chunk.byteLength;
       try {
         if (kind === "audio") ucrAudioCounters.encoded++;
         else {
@@ -627,7 +725,14 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     };
     const encodedStreamId = kind === "video" && source === "camera" &&
       this.#layeredCamera ? ucrCameraLayerStreamId(streamId, "full") : streamId;
-    if (kind === "video") this.#keyframeRequests.set(encodedStreamId, () => { forceKeyframe = true; });
+    // Receiver/transport keyframe demand is honoured at a stage-dependent
+    // spacing and also counts as loss feedback for the rate controller.
+    let keyframeWanted = false;
+    let keyframeDemand = 0;
+    if (kind === "video") this.#keyframeRequests.set(encodedStreamId, () => {
+      keyframeWanted = true;
+      keyframeDemand++;
+    });
     const onError = (error: Error) => {
       if (generation !== this.#generation || !this.#emit) return;
       if (kind === "video") ucrVideoForceSoftware = true;
@@ -702,7 +807,11 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     }
     // A transport-pressure probe is installed by the first-party encrypted
     // DataChannel owner; absence is treated as no observed network congestion.
-    let qualityStage = 0, healthySamples = 0, lastQualitySample = 0;
+    let qualityStage = 0, lastQualitySample = 0, lastQualityWall = performance.now();
+    // Matches the initial encoder configuration above (full source target).
+    let appliedBitrate = kind === "video" ? ucrVideoEncodingTarget(
+      track.getSettings().width ?? VIDEO_WIDTH, track.getSettings().height ?? VIDEO_HEIGHT).bitrate : 0;
+    let rateState: UcrVideoRateState | null = null;
     // Transport publishes aggregate congestion counters from the SAME
     // authenticated ordered E2EE DataChannel. A short send() pressure spike
     // can clear before the once-per-second bufferedAmount sample; without
@@ -804,36 +913,56 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
             const devicePressure = videoPressureSamples >= 3;
             const transportPressure = readTransportCongestion();
             const bwe = readLossRtt();
-            const next = ucrAdaptiveVideoStep(qualityStage, readBuffered(),
-              encoder.encodeQueueSize, healthySamples,
-              devicePressure || transportPressure || bwe.pressure);
+            const settings = track.getSettings();
+            const width = settings.width ?? VIDEO_WIDTH;
+            const height = settings.height ?? VIDEO_HEIGHT;
+            const full = ucrVideoEncodingTarget(width, height);
+            const buffered = readBuffered();
+            const wall = performance.now();
+            if (!rateState) rateState = ucrVideoRateInitial(full.bitrate, buffered, ucrEncodedBytesTotal);
+            const lossFeedback = keyframeDemand > 0 || bwe.hold;
+            if (keyframeDemand > 0) ucrVideoAdaptation.lossFeedback++;
+            keyframeDemand = 0;
+            const next = ucrVideoRateStep(rateState, {
+              bufferedBytes: buffered, encodedBytes: ucrEncodedBytesTotal,
+              elapsedMs: Math.max(1, wall - lastQualityWall),
+              congested: transportPressure || bwe.pressure,
+              lossFeedback, devicePressure: devicePressure || encoder.encodeQueueSize >= 2,
+            }, full.bitrate);
+            lastQualityWall = wall;
+            rateState = next.state;
             videoPressureSamples = 0;
-            healthySamples = bwe.hold ? 0 : next.healthySamples;
-            ucrVideoAdaptation.bufferedBytes = readBuffered();
+            ucrVideoAdaptation.bufferedBytes = buffered;
             ucrVideoAdaptation.encoderQueued = encoder.encodeQueueSize;
-            if (next.stage !== qualityStage) {
-              ucrVideoAdaptation.changes++;
-              ucrVideoAdaptation.stage = next.stage;
-              qualityStage = next.stage;
-              nextVideoEncodeTimestamp = lastVideoEncodeTimestamp +
-                1_000_000 / captureFrameRate(qualityStage);
-              const settings = track.getSettings();
-              const width = settings.width ?? VIDEO_WIDTH;
-              const height = settings.height ?? VIDEO_HEIGHT;
-              const full = ucrVideoEncodingTarget(width, height);
+            ucrVideoAdaptation.targetBps = next.bitrate;
+            ucrVideoAdaptation.drainBps = Math.round(next.state.drainBps);
+            ucrVideoAdaptation.queueDelayMs = Math.round(
+              ucrVideoQueueDelayMs(buffered, next.state.drainBps));
+            const stageChanged = next.stage !== qualityStage;
+            // Reconfigure on a stage change or a >15 % bitrate move; a
+            // bitrate-only change keeps the size, so no keyframe is forced.
+            if (stageChanged || appliedBitrate === 0 ||
+                Math.abs(next.bitrate - appliedBitrate) > appliedBitrate * 0.15) {
+              if (stageChanged) {
+                ucrVideoAdaptation.changes++;
+                ucrVideoAdaptation.stage = next.stage;
+                qualityStage = next.stage;
+                nextVideoEncodeTimestamp = lastVideoEncodeTimestamp +
+                  1_000_000 / captureFrameRate(qualityStage);
+              }
+              appliedBitrate = next.bitrate;
               const profile = ucrVideoStageProfile(qualityStage);
               const software = !ucrVideoUsesH264();
               const size = ucrVideoEncodeSize(width, height, profile.scale, software);
               const config = {...ucrVideoCodecConfig(), width: size.width, height: size.height,
                 framerate: captureFrameRate(qualityStage),
-                bitrate: Math.max(250_000, Math.round(full.bitrate * profile.bitrateFactor)),
-                bitrateMode: "variable", latencyMode: "realtime"};
+                bitrate: next.bitrate, bitrateMode: "variable", latencyMode: "realtime"};
               try {
                 encoder.configure({...config, hardwareAcceleration: ucrVideoHw()});
               } catch {
                 encoder.configure(config);
               }
-              forceKeyframe = true;
+              if (stageChanged) forceKeyframe = true;
             }
           }
           // After source-owned quality adaptation, shed video BEFORE encode
@@ -844,10 +973,16 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
           if (kind === "video" && typeof (globalThis as unknown as {
             ucrEncryptedTransportBufferedAmount?: () => number;
           }).ucrEncryptedTransportBufferedAmount === "function" &&
-              !ucrVideoTransportMayEncode(readBuffered())) {
+              !ucrVideoTransportMayEncode(readBuffered(), rateState?.drainBps ?? 0)) {
             ucrVideoAdaptation.transportPressureSkipped++;
-            forceKeyframe = true;
-            forceLowKeyframe = true;
+            // A frame that was never encoded is not a reference, so a skip
+            // forced only by queue DELAY keeps the delta chain (no costly
+            // keyframe on a slow link). Near the hard byte ceiling, already
+            // encoded frames may be rejected: then recover with a keyframe.
+            if (!ucrVideoTransportMayEncode(readBuffered())) {
+              forceKeyframe = true;
+              forceLowKeyframe = true;
+            }
             nextVideoEncodeTimestamp = Number.NEGATIVE_INFINITY;
             nextLowEncodeTimestamp = Number.NEGATIVE_INFINITY;
             continue;
@@ -861,8 +996,12 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
               captureFrameRate(qualityStage)) : null;
           const videoPacingOk = videoPacing?.publish ?? true;
           if (videoPacingOk && ucrCodecCanEnqueue(kind, encoder.encodeQueueSize)) {
+            const requestedKeyframe = kind === "video" && keyframeWanted;
+            const requestDue = requestedKeyframe && (!Number.isFinite(frame.timestamp) ||
+              frame.timestamp - lastKeyframeTimestamp >= ucrVideoRequestedKeyframeGapUs(qualityStage));
+            if (requestedKeyframe && !requestDue) ucrVideoAdaptation.requestedKeyframesDeferred++;
             const keyframe = kind === "video" &&
-              (forceKeyframe || due(frame.timestamp, lastKeyframeTimestamp, framesSinceKeyframe));
+              (forceKeyframe || requestDue || due(frame.timestamp, lastKeyframeTimestamp, framesSinceKeyframe));
             if (kind === "audio") {
               ucrAudioCounters.captured++;
               const pcm = ucrNormalizeOpusAudio(frame as AudioData);
@@ -889,6 +1028,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
               lastVideoEncodeTimestamp = frame.timestamp;
               nextVideoEncodeTimestamp = videoPacing!.nextDueUs;
               forceKeyframe = false;
+              if (keyframe) keyframeWanted = false;
             }
             if (kind === "video") {
               if (keyframe) {
@@ -1152,8 +1292,16 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
     if (!ucrWebCodecsSupported()) throw new Error("WebCodecs playback unavailable");
     let decoder = this.#decoders.get(key);
     // A newly selected encrypted video layer must start from its keyframe.
-    if (frame.mediaKind === "video" && this.#awaitVideoKeyframe.has(key) && !frame.keyframe) return;
-    if (frame.mediaKind === "video" && !decoder && !frame.keyframe) return;
+    // No decodable reference yet: ask the publisher now instead of waiting
+    // for its periodic keyframe (throttled by the transport hook).
+    if (frame.mediaKind === "video" && this.#awaitVideoKeyframe.has(key) && !frame.keyframe) {
+      ucrRequestRemoteVideoKeyframe();
+      return;
+    }
+    if (frame.mediaKind === "video" && !decoder && !frame.keyframe) {
+      ucrRequestRemoteVideoKeyframe();
+      return;
+    }
     if (frame.mediaKind === "video" && frame.keyframe) this.#awaitVideoKeyframe.delete(key);
     if (frame.mediaKind === "video" && key !== this.#visibleVideoDecoderKey &&
         this.#pendingVisibleVideoDecoderKey !== key) {

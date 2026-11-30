@@ -39,6 +39,7 @@ use crate::signature_hash_algorithm::parse_signature_schemes;
 use crate::state::*;
 
 pub(crate) const INITIAL_TICKER_INTERVAL: Duration = Duration::from_secs(1);
+const LAST_FLIGHT_RESEND_MIN_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) const COOKIE_LENGTH: usize = 20;
 pub(crate) const DEFAULT_NAMED_CURVE: NamedCurve = NamedCurve::X25519;
 pub(crate) const INBOUND_BUFFER_SIZE: usize = 8192;
@@ -68,6 +69,11 @@ struct ConnReaderContext {
     handshake_tx: mpsc::Sender<(oneshot::Sender<()>, mpsc::Sender<()>)>,
     handshake_done_rx: mpsc::Receiver<()>,
     packet_tx: Arc<mpsc::Sender<PacketSendRequest>>,
+    // RFC 6347 4.2.4: the side that sent the final flight must answer a
+    // retransmitted peer flight by retransmitting its own final flight. The
+    // handshake FSM has exited by then, so the reader keeps a copy.
+    last_flight: Arc<std::sync::Mutex<Option<Vec<Packet>>>>,
+    last_flight_resent_at: Option<tokio::time::Instant>,
 }
 
 // Conn represents a DTLS connection
@@ -95,6 +101,7 @@ pub struct DTLSConn {
     */
     pub(crate) current_flight: Box<dyn Flight + Send + Sync>,
     pub(crate) flights: Option<Vec<Packet>>,
+    pub(crate) last_flight: Arc<std::sync::Mutex<Option<Vec<Packet>>>>,
     pub(crate) cfg: HandshakeConfig,
     pub(crate) retransmit: bool,
     // use additional oneshot sender to mimic rendezvous channel behavior
@@ -304,6 +311,8 @@ impl DTLSConn {
         let cache2 = cache.clone();
         let handshake_completed_successfully = Arc::new(AtomicBool::new(false));
         let handshake_completed_successfully2 = Arc::clone(&handshake_completed_successfully);
+        let last_flight = Arc::new(std::sync::Mutex::new(None));
+        let last_flight2 = Arc::clone(&last_flight);
 
         let mut c = DTLSConn {
             conn: Arc::clone(&conn),
@@ -316,6 +325,7 @@ impl DTLSConn {
 
             current_flight: flight,
             flights: None,
+            last_flight,
             cfg,
             retransmit: false,
             handshake_rx,
@@ -374,6 +384,8 @@ impl DTLSConn {
                 handshake_tx,
                 handshake_done_rx,
                 packet_tx: packet_tx2,
+                last_flight: last_flight2,
+                last_flight_resent_at: None,
             };
 
             //trace!("before enter read_and_buffer: {}] ", srv_cli_str(is_client));
@@ -835,6 +847,23 @@ impl DTLSConn {
             if hs {
                 has_handshake = true
             }
+        }
+
+        if has_handshake && handshake_completed_successfully.load(Ordering::SeqCst) {
+            // The peer did not receive our final flight (e.g. a lost
+            // ChangeCipherSpec/Finished datagram) and is retransmitting its
+            // own. Without an answer it stays in "connecting" forever.
+            // Bounded: at most one resend per 100 ms of peer retransmissions.
+            let pkts = ctx.last_flight.lock().ok().and_then(|g| g.clone());
+            let now = tokio::time::Instant::now();
+            let due = ctx
+                .last_flight_resent_at
+                .is_none_or(|at| now.duration_since(at) >= LAST_FLIGHT_RESEND_MIN_INTERVAL);
+            if let (Some(pkts), true) = (pkts, due) {
+                ctx.last_flight_resent_at = Some(now);
+                let _ = ctx.packet_tx.send((pkts, None)).await;
+            }
+            return Ok(());
         }
 
         if has_handshake {

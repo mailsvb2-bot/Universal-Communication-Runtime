@@ -82,7 +82,11 @@ assert 'Math.min(10_000, 250 * 2 ** Math.min(this.#codecRecoveryAttempts++, 6))'
 assert 'void this.updateSources(this.#currentSources).catch(this.#onError)' in webcodecs
 assert 'if (this.#codecRecoveryTimer !== null) clearTimeout(this.#codecRecoveryTimer)' in webcodecs
 assert 'this.#awaitVideoKeyframe.add(key)' in webcodecs
-assert 'this.#awaitVideoKeyframe.has(key) && !frame.keyframe' in webcodecs
+normalized = " ".join(
+    line.strip() for line in webcodecs.splitlines() if not line.strip().startswith("//"))
+for guard in ('this.#awaitVideoKeyframe.has(key)', '!decoder'):
+    assert (f'if (frame.mediaKind === "video" && {guard} && !frame.keyframe) {{'
+            ' ucrRequestRemoteVideoKeyframe(); return; }') in normalized
 assert 'framePeak = Math.max(framePeak, peak)' in webcodecs
 assert 'ucrFreezePreLeaveSnapshot()' in client
 assert 'playoutQueuedMs' in webcodecs
@@ -123,7 +127,7 @@ assert 'encodeLatencyMaxMs:window.__ucrVideoAdaptation.encodeLatencyMaxMs' in cl
 assert 'state.next = now + cushion;' in webcodecs
 assert 'const start = Math.max(now + 0.012, state.next)' in webcodecs
 assert 'const start = pending - now > 0.35 ? now' not in webcodecs
-assert 'export function ucrAdaptiveVideoStep(' in webcodecs
+assert 'export function ucrVideoRateStep(' in webcodecs
 assert 'ucrVideoAdaptation.stage = next.stage' in webcodecs
 assert 'ucrEncryptedTransportBufferedAmount' in client
 assert 'window.ucrEncryptedTransportPathStats=' in client

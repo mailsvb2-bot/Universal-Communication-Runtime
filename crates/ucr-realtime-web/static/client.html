@@ -232,7 +232,7 @@ function ucrIceServerKinds(servers){
 // "pending" means WebRTC start has not supplied iceServers yet.
 // "none" means a real offer/configuration returned no ICE servers.
 let ucrOfferedIceKinds="pending";
-let ucrLastFailure=null;
+let ucrLastFailure=null,ucrLastActivationError=null;
 // Safe, bounded stage marker. A generic WebRTC category cannot tell whether
 // the offer/SDP/ICE phase was actually reached; never expose keys or SDP.
 let ucrMediaActivationStage="NOT_STARTED";
@@ -479,6 +479,9 @@ function ucrDiagnosticReport(){
   const grant=typeof claims!=="undefined"?claims:null;
   return {
     schema:"ucr-local-diagnostics-v1",
+    // Which client a field dump came from. Public, no secrets; bump with
+    // every client change so a dump can be matched to a patch series.
+    clientBuild:UCR_CLIENT_BUILD,
     capturedAt:new Date().toISOString(),
     preDisconnect:ucrPreLeaveSnapshot,
     page:"conference",
@@ -495,6 +498,7 @@ function ucrDiagnosticReport(){
       gatheredLocalTypes:null
     },
     lastFailure:ucrLastFailure,
+    lastActivationError:ucrLastActivationError,
     mediaActivationStage:ucrMediaActivationStage,
     mediaActivationTiming:ucrActivationTimingSnapshot(),
     // Safe consent diagnostics: no Device ID, grant, key material or SDP.
@@ -516,8 +520,11 @@ function ucrDiagnosticReport(){
     crypto:{adapterReady:typeof e2eeAdapterReady!=="undefined"&&e2eeAdapterReady,
       transportOpen:typeof e2eeChannel!=="undefined"&&e2eeChannel?.readyState==="open",
       // Transport mode is public protocol metadata, not an MLS secret.
-      transportMode:typeof e2eeV2Selected!=="undefined"&&e2eeV2Selected?
-        "unordered-v2":"ordered-v1",
+      // A closed/rebuilding transport has no mode. Reporting the reset
+      // default "ordered-v1" there misread as a v2->v1 downgrade.
+      transportMode:typeof e2eeChannel==="undefined"||e2eeChannel?.readyState!=="open"?"none":
+        typeof e2eeV2Selected!=="undefined"&&e2eeV2Selected?"unordered-v2":"ordered-v1",
+      lastActiveTransportMode:typeof e2eeLastActiveMode!=="undefined"?e2eeLastActiveMode:null,
       v2Offered:typeof e2eeChannelV2!=="undefined"&&!!e2eeChannelV2},
     microphone:ucrDiagnosticTrack(audio),
     camera:ucrDiagnosticTrack(video),
@@ -580,7 +587,12 @@ function ucrDiagnosticReport(){
       encoderQueued:window.__ucrVideoAdaptation.encoderQueued,
       encodeLatencyMs:window.__ucrVideoAdaptation.encodeLatencyMs,
       encodeLatencyMaxMs:window.__ucrVideoAdaptation.encodeLatencyMaxMs,
-      transportPressureSkipped:window.__ucrVideoAdaptation.transportPressureSkipped
+      transportPressureSkipped:window.__ucrVideoAdaptation.transportPressureSkipped,
+      targetBps:window.__ucrVideoAdaptation.targetBps,
+      drainBps:window.__ucrVideoAdaptation.drainBps,
+      queueDelayMs:window.__ucrVideoAdaptation.queueDelayMs,
+      lossFeedback:window.__ucrVideoAdaptation.lossFeedback,
+      requestedKeyframesDeferred:window.__ucrVideoAdaptation.requestedKeyframesDeferred
     }:null),
     videoFrames:(window.__ucrVideoCounters?{
       captured:window.__ucrVideoCounters.captured,
@@ -677,9 +689,9 @@ let packetCount=0,sessionActive=false,mediaActive=false,peer=null,localStream=nu
 let firstPartyAcceptedMediaKind=null;
 let localMediaPromise=null,earlyLocalCapture=false;
 let e2eeChannel=null,e2eePending=null,e2eeMessageId=1,e2eeManagedAdapter=null,e2eeActivationGeneration=0;
-let e2eeChannelV2=null,e2eeV2Pending=new Map(),e2eeV2ForgetThrough=null,e2eeV2Completed=new Set(),e2eeV2Selected=false;
+let e2eeChannelV2=null,e2eeV2Pending=new Map(),e2eeV2ForgetThrough=null,e2eeV2Completed=new Set(),e2eeV2Selected=false,e2eeLastActiveMode=null;
 // Aggregate protocol loss accounting only: never record ciphertext or peer IDs.
-let e2eeV2LossCounters={pendingEvictions:0,keyframeEvictions:0,pressureRejectedDeltas:0,staleFragments:0,duplicateFragments:0,pendingPeak:0};
+let e2eeV2LossCounters={pendingEvictions:0,keyframeEvictions:0,pressureRejectedDeltas:0,staleFragments:0,duplicateFragments:0,pendingPeak:0,keyframeRequestsSent:0,keyframeRequestsReceived:0};
 let mediaCaptureGeneration=0,sessionLifecycleGeneration=0,heartbeatRequestGeneration=0;
 let heartbeatInFlight=false,heartbeatWatchdog=null;
 // A retiring Join may fence only the unauthenticated replacement preflight.
@@ -718,6 +730,7 @@ let receiveRosterSources=[],receiveSpeakerId=null,receiveSpeakerCandidate=null,r
 let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audioLevelContext=null,audioLevelAnalyser=null,audioLevelSource=null,audioLevelBuffer=null;
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
+const UCR_CLIENT_BUILD="2026-11-30-realnet-r4";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -1178,6 +1191,18 @@ function endpointBase64ToBytes(value){
   for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
   return bytes;
 }
+// A gateway hop (edge/BFF/your reverse proxy -> realtime gRPC) can fail once
+// while the canonical server is healthy: HTTP 502/504 with a transport code,
+// or an HTML/empty body from a proxy. Such a request never reached (or never
+// finished in) canonical admission, so one bounded re-send re-runs the full
+// server-side session/Device/MLS checks. Integrity or policy denials that the
+// canonical runtime reports as 502 (invalid_mls_context, mls_context_rejected,
+// any *_rejected envelope) stay terminal and fail closed.
+const UCR_TRANSIENT_GATEWAY_CODES=new Set(["upstream_rejected","first_party_unreachable","first_party_timeout","room_timeout","request_failed"]);
+const UCR_TRANSIENT_GATEWAY_RETRIES=3;
+function ucrTransientGatewayFailure(error){
+  return (error?.status===502||error?.status===504)&&UCR_TRANSIENT_GATEWAY_CODES.has(error?.code);
+}
 async function fetchEndpointMlsContext(signal){
   // Both signed first-party grants may be issued before both realtime Join
   // requests finish. The server returns 503 (not a grant) while waiting for
@@ -1194,7 +1219,7 @@ async function fetchEndpointMlsContext(signal){
   // Limit canonical admission checks for a waiting phone; retain the signed deadline.
   // Both pages usually navigate from the same accepted rendezvous, so the peer's
   // Join lands within ~100-200 ms: start short, then back off to the same cap.
-  let retryDelayMs=100;
+  let retryDelayMs=100,transientRetries=0;
   for(;;){
     if(signal?.aborted)throw new DOMException("MLS admission cancelled","AbortError");
     try{
@@ -1208,10 +1233,16 @@ async function fetchEndpointMlsContext(signal){
     }catch(error){
       // Never retry revoked grants, 401/403, malformed contexts or non-first-
       // party calls. No microphone/camera permission while the peer is pending.
+      // A transient gateway failure (see ucrTransientGatewayFailure) gets the
+      // same backoff and deadline, but at most UCR_TRANSIENT_GATEWAY_RETRIES.
       const waitMs=Math.min(retryDelayMs,deadline-Date.now());
-      if(!firstParty||error?.status!==503||waitMs<50||signal?.aborted)
+      const transient=ucrTransientGatewayFailure(error)&&
+        transientRetries++<UCR_TRANSIENT_GATEWAY_RETRIES;
+      const pendingPeer=firstParty&&error?.status===503;
+      if(!(pendingPeer||transient)||waitMs<50||signal?.aborted)
         throw error;
-      ui.status.textContent="Собеседник подключается. Проверяем защищённый доступ…";
+      ui.status.textContent=transient?"Сервер отвечает с задержкой. Повторяем проверку доступа…":
+        "Собеседник подключается. Проверяем защищённый доступ…";
       await new Promise(resolve=>setTimeout(resolve,waitMs));
       // A 2 s backoff left the joined peer unseen for seconds after the other
       // device published its key. Stay on a short poll for the whole rendezvous.
@@ -1808,6 +1839,7 @@ function isE2eeKeyframeRequest(data){
   return bytes.length===8&&readAscii(bytes,0,8)==="UCRKFRQ1";
 }
 function noteE2eeKeyframeRequest(){
+  e2eeV2LossCounters.keyframeRequestsReceived++;
   const now=Date.now();
   // A loss burst must not force a keyframe on every unordered packet.
   if(now-(noteE2eeKeyframeRequest.at||0)<200)return;
@@ -1816,6 +1848,20 @@ function noteE2eeKeyframeRequest(){
   if(adapter&&typeof adapter.requestPublishedVideoKeyframes==="function")
     adapter.requestPublishedVideoKeyframes();
 }
+// Receiver-driven keyframe request (E2EE analogue of RTCP PLI). After an
+// authenticated video sequence gap, ask the SFU to hint the publisher instead
+// of freezing until its periodic keyframe. 8 public bytes, no keys or ids;
+// at most one per 250 ms, matching the server's per-publisher throttle.
+const E2EE_KEYFRAME_REQUEST_BYTES=new TextEncoder().encode("UCRKFRQ1");
+window.ucrRequestRemoteVideoKeyframe=()=>{
+  const channel=e2eeChannelV2;
+  if(!channel||channel.readyState!=="open")return;
+  const now=Date.now();
+  if(now-(window.ucrRequestRemoteVideoKeyframe.at||0)<250)return;
+  window.ucrRequestRemoteVideoKeyframe.at=now;
+  try{channel.send(E2EE_KEYFRAME_REQUEST_BYTES);e2eeV2LossCounters.keyframeRequestsSent++;}
+  catch(_){/* a hint; recovery falls back to the periodic keyframe */}
+};
 function receiveE2eeChunkV2(data){
   const bytes=data instanceof Uint8Array?data:new Uint8Array(data);
   if(bytes.length<=E2EE_V2_HEADER_BYTES||bytes.length>E2EE_DATA_MESSAGE_BYTES)
@@ -1982,7 +2028,8 @@ function sendE2eeEnvelope(wire,mediaKind,keyframe=false){
   const count=Math.ceil(bytes.length/payloadSize);
   if(count>65535)throw ucrTransportError("UCR_TRANSPORT_INVALID_ENVELOPE","Encrypted media envelope requires too many chunks");
   const messageId=BigInt(e2eeMessageId++);
-  if(v2)e2eeV2Selected=true; // Server may see even the first valid fragment.
+  if(v2){e2eeV2Selected=true;e2eeLastActiveMode="unordered-v2";} // Server may see even the first valid fragment.
+  else if(typeof e2eeV2Selected==="undefined"||!e2eeV2Selected)e2eeLastActiveMode="ordered-v1";
   for(let index=0;index<count;index++){
     const start=index*payloadSize,end=Math.min(bytes.length,start+payloadSize);
     const chunk=new Uint8Array(header+(end-start));
@@ -2149,6 +2196,26 @@ function prewarmAuthorizedMediaRuntime(){
     // loader retries and reports any real failure when the user joins.
   });
 }
+// One activation at a time. Two concurrent activations (channel open racing a
+// membership refresh or a transport replacement) both passed the "no adapter
+// yet" check across their MLS/HTTP awaits; the installer then rejected the
+// second with "installation already active" and the onopen handler ended the
+// whole call, burning its single-use grant. This was measured on a lossy TURN
+// path with 100 ms RTT. Serialize, never skip: a queued activation re-reads
+// the current channel and returns via the fast path if one already succeeded.
+let e2eeActivationTail=Promise.resolve();
+function activateE2eeAdapterSerialized(){
+  const run=e2eeActivationTail.catch(()=>{}).then(()=>activateE2eeAdapter());
+  e2eeActivationTail=run;
+  return run;
+}
+// Activation races are transport-lifecycle conditions, not authorization
+// failures: recover by rebuilding the peer (bounded by the WebRTC retry
+// backoff). Denied grants, untrusted keys and malformed state still end media.
+function isRecoverableE2eeActivationRace(error){
+  const message=String(error?.message||error||"");
+  return /installation already active|installed during asynchronous setup|epoch differs from the canonical conference epoch|no longer active|retired before installer load|changed during (?:adapter installation|restore|startup)/.test(message);
+}
 async function activateE2eeAdapter(){
   const generation=e2eeActivationGeneration;
   const sessionGeneration=sessionLifecycleGeneration,sessionToken=token;
@@ -2292,12 +2359,30 @@ function attachE2eeDataChannel(channel){
   // A replacement v1 must still retire the previous full transport pair.
   if(typeof e2eeChannel!=="undefined"&&e2eeChannel)detachE2eeChannel();
   e2eeChannel=channel;e2eeChannel.binaryType="arraybuffer";
-  channel.onopen=()=>{activateE2eeAdapter().catch(e=>{
+  channel.onopen=()=>{activateE2eeAdapterSerialized().catch(e=>{
     if(e2eeChannel!==channel)return;
+    if(isRecoverableE2eeActivationRace(e)&&sessionActive&&mediaActive&&
+       webrtcRecoveryAttempt<WEBRTC_RETRY_DELAYS_MS.length-1){
+      // Same recovery as a failed membership refresh: no media flows until a
+      // fresh activation completes on a rebuilt peer; nothing is weakened.
+      ucrRecordDiagnostic("E2EE activation race; rebuilding protected transport: "+
+        ucrDiagnosticReason(e?.message),"crypto");
+      ucrLastActivationError={at:new Date().toISOString(),recovered:true,
+        message:String(e?.message||e||"").replace(/[^A-Za-z _:.-]/g,"").slice(0,120)};
+      startWebRtc.retireEndpointMls=true;
+      webrtcNeedsPeerRebuild=true;
+      ui.status.textContent="Encrypted media setup raced a transport change. Reconnecting the protected transport…";
+      scheduleWebRtcRetry();
+      return;
+    }
     closeE2eeTransport();ui.webrtcState.textContent="E2EE unavailable";
     ui.state.textContent="Protected media unavailable";
     ui.status.textContent="Endpoint E2EE adapter failed; encrypted transport closed: "+e.message;
     ucrRecordDiagnostic("E2EE adapter activation failed: "+ucrDiagnosticReason(e?.message),"crypto");
+    // The generic category hid which activation step failed in field dumps.
+    // Keep only a short, character-whitelisted code-message (no ids/keys).
+    ucrLastActivationError={at:new Date().toISOString(),
+      message:String(e?.message||e||"").replace(/[^A-Za-z _:.-]/g,"").slice(0,120)};
     // An opened peer transport is not proof of an authorized E2EE media
     // pipeline. Retire the complete capture/call session on activation failure.
     const generation=sessionLifecycleGeneration;
@@ -3328,7 +3413,7 @@ async function join(){
     if(generation!==sessionLifecycleGeneration)return;
     ui.status.textContent="Authenticating signed session grant…";
     ucrSetMediaActivationStage("REALTIME_JOIN");
-    const r=await api("/v1/realtime/join",body());const data=await r.json();
+    const r=await ucrJoinRealtime(generation);const data=await r.json();
     if(generation!==sessionLifecycleGeneration)return;
     if(!data.ok)throw new Error(data.message||"Join rejected");
     if(!Number.isSafeInteger(data.session_sequence)||data.session_sequence<=0)
@@ -3440,6 +3525,23 @@ async function join(){
        claims&&Date.now()>=claims.expires)
       void endUnverifiedMedia(generation,
         "Renewed Join expired during media startup; local capture stopped.");
+  }
+}
+// Realtime Join with the same bounded transient-gateway retry as MLS
+// admission (100 ms, x1.25 backoff, at most UCR_TRANSIENT_GATEWAY_RETRIES).
+// A repeated Join is re-authenticated by the canonical server; an already
+// joined session answers with its normal conflict, never a second session.
+async function ucrJoinRealtime(generation){
+  let retryDelayMs=100;
+  for(let attempt=0;;attempt++){
+    try{return await api("/v1/realtime/join",body());}
+    catch(error){
+      if(!ucrTransientGatewayFailure(error)||attempt>=UCR_TRANSIENT_GATEWAY_RETRIES||
+         generation!==sessionLifecycleGeneration)throw error;
+      await new Promise(resolve=>setTimeout(resolve,retryDelayMs));
+      if(generation!==sessionLifecycleGeneration)throw error;
+      retryDelayMs=Math.min(450,Math.round(retryDelayMs*1.25));
+    }
   }
 }
 function scheduleEntryRetry(){
@@ -4160,7 +4262,7 @@ async function refreshLocalRoomEndpointAuthority(){
     }
     ui.status.textContent="A participant joined. Refreshing encrypted media for the new conference epoch.";
     try{
-      await activateE2eeAdapter();
+      await activateE2eeAdapterSerialized();
     }catch(error){
       if(generation!==sessionLifecycleGeneration||!sessionActive||!mediaActive)return;
       // The DataChannel stays open, so nothing else will reconnect encryption.

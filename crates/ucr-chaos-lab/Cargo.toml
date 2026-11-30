@@ -27,3 +27,4 @@ ucr-webrtc = { path = "../ucr-webrtc" }
 webrtc-util = { path = "../../third_party/webrtc-util-v0172" }
 
 dtls = { path = "../../third_party/dtls" }
+webrtc-sctp = { path = "../../third_party/webrtc-sctp-v0172" }

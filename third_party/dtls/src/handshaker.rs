@@ -315,6 +315,11 @@ impl DTLSConn {
     async fn send(&mut self) -> Result<HandshakeState> {
         // Send flights
         if let Some(pkts) = self.flights.clone() {
+            if self.current_flight.is_last_send_flight() {
+                if let Ok(mut last) = self.last_flight.lock() {
+                    *last = Some(pkts.clone());
+                }
+            }
             self.write_packets(pkts).await?;
         }
 

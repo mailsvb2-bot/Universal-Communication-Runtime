@@ -78,7 +78,7 @@ def source_contract(root: Path) -> None:
         ("E2EE endpoint", page, "e2eeManagedAdapter"),
         ("transport pressure", codec, "readTransportCongestion()"),
         ("actual E2EE send counter", transport, "sendQueueCongested++"),
-        ("transport to video adaptation", codec, "devicePressure || transportPressure || bwe.pressure"),
+        ("transport to video adaptation", codec, "congested: transportPressure || bwe.pressure"),
         ("bounded v2 Rust channel", webrtc, 'WEBRTC_E2EE_UNORDERED_DATA_CHANNEL_LABEL'),
         ("v2 server explicit opt-in", webrtc, 'UCR_WEBRTC_E2EE_UNORDERED'),
         ("one canonical v1 E2EE owner", page, 'E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1"'),

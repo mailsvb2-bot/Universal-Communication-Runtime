@@ -30,7 +30,11 @@ import {
   ucrAdvanceVideoPacing,
   ucrDetectVideoCodec,
   ucrVideoAllowsH264,
-  ucrAdaptiveVideoStep,
+  ucrVideoRateStep,
+  ucrVideoRateInitial,
+  ucrVideoStageForBitrate,
+  ucrVideoRequestedKeyframeGapUs,
+  UCR_VIDEO_MIN_BPS,
   ucrTransportCongestionDelta,
   ucrVideoTransportMayEncode,
   ucrNormalizeOpusAudio,
@@ -901,7 +905,10 @@ assert.ok(devicePrepareCode.includes('if(authority&&(!beforeJoin||typeof prepare
 const joinScript = browser.slice(browser.indexOf("async function join(){"),
   browser.indexOf("function scheduleEntryRetry(){"));
 const preJoinIndex = joinScript.indexOf("await prepareCanonicalDeviceAfterJoin(generation,true);");
-const serverJoinIndex = joinScript.indexOf('api("/v1/realtime/join"');
+// The Join request goes through its single bounded transient-retry owner.
+const serverJoinIndex = joinScript.indexOf("await ucrJoinRealtime(generation)");
+assert.ok(browser.includes('try{return await api("/v1/realtime/join",body());}'),
+  "ucrJoinRealtime is the only Join sender");
 const postJoinIndex = joinScript.indexOf("await prepareCanonicalDeviceAfterJoin(generation);");
 assert.ok(preJoinIndex >= 0 && serverJoinIndex > preJoinIndex && postJoinIndex > serverJoinIndex,
   "canonical Device is prepared before redeeming the join grant and rechecked afterwards");
@@ -2414,30 +2421,79 @@ assert.equal(ucrVideoAllowsH264("h264"),true,
 assert.equal(ucrVideoAllowsH264({codec:"h264"}),false,
   "reject implicit H264 preferences in an untrusted browser object");
 assert.throws(() => ucrVideoEncodingTarget(0, 1080), /invalid measured source video dimensions/);
-assert.deepEqual(ucrAdaptiveVideoStep(0, 1_500_000, 0, 0), {stage:1, healthySamples:0});
-assert.deepEqual(ucrAdaptiveVideoStep(0, 192 * 1024, 0, 0), {stage:1, healthySamples:0},
-  "real video ceiling is 256 KiB; source must adapt before crossing it");
-assert.deepEqual(ucrAdaptiveVideoStep(1, 64 * 1024, 0, 4), {stage:1, healthySamples:0},
-  "moderate reliable-channel backlog must prevent premature upshift");
-assert.deepEqual(ucrAdaptiveVideoStep(0, 128 * 1024, 0, 0), {stage:0, healthySamples:0});
-assert.deepEqual(ucrAdaptiveVideoStep(1, 1_500_000, 0, 0), {stage:2, healthySamples:0});
-assert.deepEqual(ucrAdaptiveVideoStep(2, 1_500_000, 0, 0), {stage:2, healthySamples:0});
-assert.deepEqual(ucrAdaptiveVideoStep(2, 0, 0, 4), {stage:1, healthySamples:0});
-assert.deepEqual(ucrAdaptiveVideoStep(1, 0, 0, 4), {stage:0, healthySamples:0});
-assert.deepEqual(ucrAdaptiveVideoStep(1, 300_000, 0, 4), {stage:2, healthySamples:0},
-  "congested 300 KiB buffer must escalate quality reduction under the new 192 KiB threshold");
-assert.deepEqual(ucrAdaptiveVideoStep(0, 0, 2, 0), {stage:1, healthySamples:0});
-assert.deepEqual(ucrAdaptiveVideoStep(0, 0, 0, 0, true), {stage:1, healthySamples:0},
-  "local encode pressure must reduce quality without transport congestion");
-assert.deepEqual(ucrAdaptiveVideoStep(1, 0, 0, 4, false), {stage:0, healthySamples:0},
-  "quality must recover after five healthy device and transport samples");
-assert.throws(() => ucrAdaptiveVideoStep(0, -1, 0, 0), /invalid video congestion sample/);
+// Single source-owned rate controller (drain-rate/queue-delay based).
+{
+  const full = 830_000;
+  const sample = (over: Partial<Parameters<typeof ucrVideoRateStep>[1]>) => ({
+    bufferedBytes: 0, encodedBytes: 0, elapsedMs: 1000,
+    congested: false, lossFeedback: false, devicePressure: false, ...over});
+  // Clean link: queue stays empty, quality stays at full.
+  let st = ucrVideoRateInitial(full);
+  let bytes = 0;
+  for (let i = 0; i < 30; i++) {
+    bytes += 100_000;
+    const r = ucrVideoRateStep(st, sample({encodedBytes: bytes}), full);
+    st = r.state;
+    assert.equal(r.stage, 0, "a clean link must never lower quality");
+    assert.equal(r.bitrate, full);
+  }
+  // Slow link: ~120 kbit/s drain with a growing queue converges below it.
+  st = ucrVideoRateInitial(full);
+  let buffered = 0; bytes = 0;
+  let last = {stage: 0, bitrate: full};
+  const tail: {bitrate: number; buffered: number; stage: number}[] = [];
+  for (let i = 0; i < 60; i++) {
+    const offeredBytes = Math.round(last.bitrate / 8);
+    bytes += offeredBytes;
+    buffered = Math.max(0, buffered + offeredBytes - 15_000);
+    const r = ucrVideoRateStep(st, sample({bufferedBytes: buffered, encodedBytes: bytes}), full);
+    st = r.state; last = r;
+    if (i >= 30) tail.push({bitrate: r.bitrate, buffered, stage: r.stage});
+  }
+  const mean = tail.reduce((a, x) => a + x.bitrate, 0) / tail.length;
+  assert.ok(mean <= 125_000, `slow link must converge to its ~120 kbit/s drain rate, got ${mean}`);
+  assert.ok(Math.max(...tail.map((x) => x.buffered)) <= 16 * 1024, "queue must stay short (< ~1 s)");
+  assert.ok(tail.every((x) => x.bitrate >= UCR_VIDEO_MIN_BPS));
+  assert.ok(tail.every((x) => x.stage === tail[0].stage && x.stage >= 3),
+    "a ~120 kbit/s link uses one smaller resolution without flapping");
+  // Recovery: an empty queue ramps back up multiplicatively to full.
+  for (let i = 0; i < 80; i++) {
+    bytes += Math.round(last.bitrate / 8);
+    const r = ucrVideoRateStep(st, sample({bufferedBytes: 0, encodedBytes: bytes}), full);
+    st = r.state; last = r;
+  }
+  assert.equal(last.bitrate, full, "quality must return to full when the channel recovers");
+  assert.equal(last.stage, 0);
+  // Rejected sends, device pressure and receiver loss feedback never raise the rate.
+  const base = ucrVideoRateInitial(400_000);
+  assert.ok(ucrVideoRateStep(base, sample({congested: true}), 830_000).bitrate < 400_000);
+  assert.ok(ucrVideoRateStep(base, sample({devicePressure: true}), 830_000).bitrate < 400_000);
+  assert.ok(ucrVideoRateStep(base, sample({lossFeedback: true}), 830_000).bitrate < 400_000);
+  assert.ok(ucrVideoRateStep(base, sample({bufferedBytes: 192 * 1024}), 830_000).bitrate < 400_000,
+    "real video ceiling is 256 KiB; source must adapt before crossing it");
+  assert.throws(() => ucrVideoRateStep(base, sample({bufferedBytes: -1}), full), /invalid video congestion sample/);
+  assert.throws(() => ucrVideoRateStep(base, sample({elapsedMs: 0}), full), /invalid video congestion sample/);
+  // A counter reset is not a measurement.
+  const reset = ucrVideoRateStep({...base, lastEncodedBytes: 10_000_000}, sample({encodedBytes: 5}), full);
+  assert.equal(reset.state.drainBps, 0);
+  assert.equal(ucrVideoStageForBitrate(full, full), 0);
+  assert.equal(ucrVideoStageForBitrate(60_000, full), 4);
+  // Pre-encode shedding: byte ceiling always, queue delay once a drain rate is known.
+  assert.equal(ucrVideoTransportMayEncode(127 * 1024), true);
+  assert.equal(ucrVideoTransportMayEncode(128 * 1024), false);
+  assert.equal(ucrVideoTransportMayEncode(40 * 1024, 100_000), false, "40 KiB at 100 kbit/s is 3 s of queue");
+  assert.equal(ucrVideoTransportMayEncode(40 * 1024, 2_000_000), true);
+  assert.equal(ucrVideoTransportMayEncode(8 * 1024, 50_000), true, "small queues always pass");
+  assert.equal(ucrVideoRequestedKeyframeGapUs(0), 300_000);
+  assert.equal(ucrVideoRequestedKeyframeGapUs(3), 1_000_000);
+}
 
 assert.deepEqual(ucrTransportCongestionDelta(0, 0), {pressure:false, baseline:0});
 assert.deepEqual(ucrTransportCongestionDelta(0, 39), {pressure:true, baseline:39},
   "39 observed rejected video sends must lower the canonical video stage even after the buffer drained");
-assert.deepEqual(ucrAdaptiveVideoStep(0, 0, 0, 0,
-  ucrTransportCongestionDelta(0, 39).pressure), {stage:1, healthySamples:0});
+assert.ok(ucrVideoRateStep(ucrVideoRateInitial(830_000), {bufferedBytes: 0, encodedBytes: 0,
+  elapsedMs: 1000, congested: ucrTransportCongestionDelta(0, 39).pressure, lossFeedback: false,
+  devicePressure: false}, 830_000).bitrate < 830_000);
 assert.deepEqual(ucrTransportCongestionDelta(39, 39), {pressure:false, baseline:39},
   "repeated periodic reads of the same count must not degrade indefinitely");
 assert.deepEqual(ucrTransportCongestionDelta(39, 0), {pressure:false, baseline:0},

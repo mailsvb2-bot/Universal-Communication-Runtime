@@ -9,7 +9,7 @@ fn read(path: &str) -> String {
 }
 
 fn assert_browser_workflow(workflow: &str) {
-    // Safari runs on macOS in ios-safari-attempts, not the Linux desktop matrix.
+    // Desktop Safari and iOS Simulator run on isolated macOS jobs.
     for browser in ["chrome", "edge", "firefox"] {
         assert!(
             workflow.contains(&format!("browser: {browser}")),
@@ -27,10 +27,32 @@ fn assert_browser_workflow(workflow: &str) {
     );
     assert!(
         workflow.contains("fail-fast: false")
-            && workflow.contains("needs: ios-safari-attempts")
+            && workflow.contains("needs: [ios-safari-attempts, desktop-safari]")
             && workflow.contains("if: always()"),
         "macOS Safari must preserve a mandatory fail-closed evidence gate",
     );
+    // Each macOS job must consume verified assets from the exact revision;
+    // never run the simulator after desktop WebDriver or Rust compilation.
+    let (_, safari_jobs) = workflow
+        .split_once("  desktop-safari:\n")
+        .expect("desktop Safari job");
+    let (desktop, remaining) = safari_jobs
+        .split_once("  ios-safari-attempts:\n")
+        .expect("isolated simulator job");
+    let (ios, _) = remaining
+        .split_once("  ios-safari:\n")
+        .expect("evidence gate");
+    for job in [desktop, ios] {
+        assert!(job.contains("needs: desktop-browser-smoke"));
+        assert!(job.contains("name: ucr-browser-media-${{ github.sha }}"));
+        assert!(job.contains("shasum -a 256 -c SHA256SUMS"));
+        assert!(!job.contains("cargo build"));
+        assert!(!job.contains("cargo install"));
+    }
+    assert!(desktop.contains("Probe real Desktop Safari"));
+    assert!(!desktop.contains("ios_safari_probe_runner.py"));
+    assert!(ios.contains("ios_safari_probe_runner.py"));
+    assert!(!ios.contains("safaridriver --enable"));
     for proof in [
         "Require real Desktop Safari WebDriver evidence",
         "no successful REAL Desktop Safari WebDriver evidence",
