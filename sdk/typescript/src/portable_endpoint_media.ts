@@ -172,6 +172,17 @@ export function ucrOutboundQueueAllows(
   return pending < capacity - audioReserve;
 }
 
+/** Receiver-driven keyframe request (the E2EE analogue of RTCP PLI). Asks the
+ * transport owner to hint the publisher via the SFU; carries no media bytes,
+ * keys or identities. The transport hook owns throttling. Missing hook: no-op,
+ * recovery falls back to the publisher's periodic keyframe. */
+export function ucrRequestRemoteVideoKeyframe(): void {
+  const hook = (globalThis as unknown as {ucrRequestRemoteVideoKeyframe?: () => void})
+    .ucrRequestRemoteVideoKeyframe;
+  if (typeof hook !== "function") return;
+  try { hook(); } catch { /* a feedback hint must never break receive */ }
+}
+
 export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1 {
   readonly contractVersion = UCR_ENDPOINT_E2EE_CONTRACT_VERSION;
   readonly #bridge: UcrGroupMediaCryptoBridge;
@@ -401,6 +412,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
           header.sequence > priorVideo.highest + 1n) {
         ucrMediaStageMetrics.videoSequenceGaps++;
         this.#videoAwaitKeyframe.add(replayKey);
+        ucrRequestRemoteVideoKeyframe();
       }
       ucrReplayCommit(this.#received, replayKey, header.sequence);
       ucrRecordLastRx(header.mediaKind, header.sequence);
@@ -425,6 +437,9 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       if (header.mediaKind === "video" && this.#videoAwaitKeyframe.has(replayKey)) {
         if (!header.keyframe) {
           ucrMediaStageMetrics.videoDeltaDiscardedAfterGap++;
+          // The first request (or the keyframe answering it) may be lost too;
+          // the transport hook throttles repeats to one per interval.
+          ucrRequestRemoteVideoKeyframe();
           return;
         }
         this.#videoAwaitKeyframe.delete(replayKey);
