@@ -232,7 +232,7 @@ function ucrIceServerKinds(servers){
 // "pending" means WebRTC start has not supplied iceServers yet.
 // "none" means a real offer/configuration returned no ICE servers.
 let ucrOfferedIceKinds="pending";
-let ucrLastFailure=null;
+let ucrLastFailure=null,ucrLastActivationError=null;
 // Safe, bounded stage marker. A generic WebRTC category cannot tell whether
 // the offer/SDP/ICE phase was actually reached; never expose keys or SDP.
 let ucrMediaActivationStage="NOT_STARTED";
@@ -498,6 +498,7 @@ function ucrDiagnosticReport(){
       gatheredLocalTypes:null
     },
     lastFailure:ucrLastFailure,
+    lastActivationError:ucrLastActivationError,
     mediaActivationStage:ucrMediaActivationStage,
     mediaActivationTiming:ucrActivationTimingSnapshot(),
     // Safe consent diagnostics: no Device ID, grant, key material or SDP.
@@ -2321,6 +2322,10 @@ function attachE2eeDataChannel(channel){
     ui.state.textContent="Protected media unavailable";
     ui.status.textContent="Endpoint E2EE adapter failed; encrypted transport closed: "+e.message;
     ucrRecordDiagnostic("E2EE adapter activation failed: "+ucrDiagnosticReason(e?.message),"crypto");
+    // The generic category hid which activation step failed in field dumps.
+    // Keep only a short, character-whitelisted code-message (no ids/keys).
+    ucrLastActivationError={at:new Date().toISOString(),
+      message:String(e?.message||e||"").replace(/[^A-Za-z _:.-]/g,"").slice(0,120)};
     // An opened peer transport is not proof of an authorized E2EE media
     // pipeline. Retire the complete capture/call session on activation failure.
     const generation=sessionLifecycleGeneration;
