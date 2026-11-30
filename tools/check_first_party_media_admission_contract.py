@@ -126,7 +126,7 @@ assert 'encodeLatencyMaxMs:window.__ucrVideoAdaptation.encodeLatencyMaxMs' in cl
 assert 'state.next = now + cushion;' in webcodecs
 assert 'const start = Math.max(now + 0.012, state.next)' in webcodecs
 assert 'const start = pending - now > 0.35 ? now' not in webcodecs
-assert 'export function ucrAdaptiveVideoStep(' in webcodecs
+assert 'export function ucrVideoRateStep(' in webcodecs
 assert 'ucrVideoAdaptation.stage = next.stage' in webcodecs
 assert 'ucrEncryptedTransportBufferedAmount' in client
 assert 'window.ucrEncryptedTransportPathStats=' in client
