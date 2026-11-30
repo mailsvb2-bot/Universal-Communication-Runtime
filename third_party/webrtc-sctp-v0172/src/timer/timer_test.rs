@@ -108,7 +108,11 @@ mod test_rto_manager {
     #[tokio::test]
     async fn test_rto_manager_ucr_rfc9260_initial_and_browser_min() -> Result<()> {
         let mut m = RtoManager::new();
-        assert_eq!(m.get_rto(), 1000, "RFC 9260 RTO.Initial");
+        assert_eq!(
+            m.get_rto(),
+            400,
+            "RTO.Initial equals RTO.Min so the first media retransmission lands inside the lifetime"
+        );
         for _ in 0..20 {
             m.set_new_rtt(20);
         }
