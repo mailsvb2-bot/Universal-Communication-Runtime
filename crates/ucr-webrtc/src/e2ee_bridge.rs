@@ -688,11 +688,14 @@ fn unordered_e2ee_enabled(value: Option<&str>) -> bool {
 /// latency stays bounded. The stream is ordered so a retransmitted frame can
 /// never arrive after a newer one and trip the receiver's gap fence.
 ///
-/// Default ON at `DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS` (250 ms). Measured on
-/// a TURN relay-only stand with 2 % loss: the no-retransmit channel gives
-/// 0-2.7 fps with 5-10 s of freezes per 14 s, the 250 ms deadline 18.7-20.1
-/// fps with no freezes and no clean-link regression. 250 ms keeps the worst
-/// added latency below a quarter second (one relay RTT plus a retransmit).
+/// Default ON at `DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS` (1000 ms). The timer
+/// fires at RTO.Min (400 ms) and the retransmit still has to be acknowledged.
+/// A 250 ms lifetime expired before that timer, so the chunk was abandoned
+/// with no retransmission: a two-browser TURN call on 2026-11-30 delivered
+/// about half of the video frames and resynced on a keyframe ~20 times in
+/// 28 s. 1000 ms is the top of the allowed range and covers one 400 ms
+/// retransmission plus a relay RTT. Fast retransmit still repairs a hole in
+/// about one RTT when later packets generate three SACKs.
 ///
 /// `UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS` tunes it (50..=1000). Only an explicit
 /// `0`/`false`/`off`/`no` opts out to the legacy unordered, no-retransmit v2
@@ -711,7 +714,8 @@ pub fn media_retransmit_deadline_from_env() -> Option<u16> {
 }
 
 /// Default SCTP lifetime of an encrypted media fragment (RFC 3758).
-pub const DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS: u16 = 250;
+/// One RTO.Min (400 ms) retransmission plus a relay RTT must fit inside it.
+pub const DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS: u16 = 1000;
 
 fn media_retransmit_deadline(value: Option<&str>) -> Option<u16> {
     let Some(value) = value.map(str::trim) else {
@@ -1557,7 +1561,7 @@ mod tests {
 
     #[test]
     fn media_deadline_is_default_on_bounded_and_explicitly_opt_out() {
-        // Default ON: unset, empty, typos and out-of-range keep 250 ms.
+        // Default ON: unset, empty, typos and out-of-range keep 1000 ms.
         for value in [
             None,
             Some(""),
@@ -1572,7 +1576,7 @@ mod tests {
                 "{value:?}"
             );
         }
-        assert_eq!(DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS, 250);
+        assert_eq!(DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS, 1000);
         // Only an explicit opt-out restores the legacy no-retransmit channel.
         for value in ["0", "false", "OFF", " no "] {
             assert_eq!(media_retransmit_deadline(Some(value)), None, "{value:?}");
