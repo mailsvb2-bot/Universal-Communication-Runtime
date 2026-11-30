@@ -6,8 +6,40 @@ import subprocess
 import sys
 import socket
 from pathlib import Path
+from unittest.mock import patch
 
 from tools.ios_safari_probe_runner import validated_safari_evidence, wait_for_listener, ROOT, PROBE
+
+
+class SimulatorBootTests(unittest.TestCase):
+    @patch("tools.ios_safari_probe_runner.run")
+    def test_boot_failure_never_reaches_navigation(self, run):
+        from tools.ios_safari_probe_runner import boot_simulator
+        run.return_value = subprocess.CompletedProcess([], 1, "boot rejected")
+        with self.assertRaisesRegex(RuntimeError, "simctl boot failed"):
+            boot_simulator("device")
+        self.assertEqual(run.call_count, 1)
+
+    @patch("tools.ios_safari_probe_runner.run")
+    def test_bootstatus_without_safari_launch_is_not_ready(self, run):
+        from tools.ios_safari_probe_runner import boot_simulator
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, ""),
+            subprocess.CompletedProcess([], 0, ""),
+            subprocess.CompletedProcess([], 1, "launch rejected"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "Mobile Safari launch failed"):
+            boot_simulator("device")
+        self.assertEqual(run.call_count, 3)
+
+    @patch("tools.ios_safari_probe_runner.run")
+    def test_boot_and_launch_are_sequential_and_bounded(self, run):
+        from tools.ios_safari_probe_runner import boot_simulator
+        run.return_value = subprocess.CompletedProcess([], 0, "Safari: 42")
+        boot_simulator("device")
+        self.assertEqual([call.args[0][2] for call in run.call_args_list],
+                         ["boot", "bootstatus", "launch"])
+        self.assertTrue(all(call.kwargs["timeout"] > 0 for call in run.call_args_list))
 
 
 class SafariEvidenceTests(unittest.TestCase):
