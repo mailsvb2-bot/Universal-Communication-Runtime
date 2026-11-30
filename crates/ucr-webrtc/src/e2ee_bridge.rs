@@ -125,15 +125,8 @@ fn register_publisher_feedback(header: &GroupMediaFrameHeader, channel: &Arc<RTC
 }
 
 /// Throttled decision for one publisher; returns the channel to notify.
-fn publisher_feedback_target(
-    key: &str,
-    now_ms: u64,
-) -> Option<Arc<RTCDataChannel>> {
-    let entry = PUBLISHER_FEEDBACK
-        .lock()
-        .ok()?
-        .get(key)
-        .cloned()?;
+fn publisher_feedback_target(key: &str, now_ms: u64) -> Option<Arc<RTCDataChannel>> {
+    let entry = PUBLISHER_FEEDBACK.lock().ok()?.get(key).cloned()?;
     let channel = entry.channel.upgrade()?;
     claim_feedback_slot(&entry.last_request_ms, now_ms).then_some(channel)
 }
@@ -565,7 +558,10 @@ impl LiveWebRtcE2eeChannel {
             unordered
                 .recent_video_sources
                 .observe(publisher_feedback_key(&envelope.frame.header), now_ms);
-            if unordered.subscriber_wants_keyframe.swap(false, Ordering::SeqCst) {
+            if unordered
+                .subscriber_wants_keyframe
+                .swap(false, Ordering::SeqCst)
+            {
                 for key in unordered.recent_video_sources.eligible(now_ms) {
                     if let Some(publisher) = publisher_feedback_target(key, now_ms) {
                         E2EE_PUBLISHER_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
