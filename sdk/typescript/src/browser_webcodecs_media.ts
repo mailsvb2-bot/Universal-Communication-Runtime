@@ -896,8 +896,14 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
         if (result.done) break;
         const frame = result.value;
         try {
-          if (!Number.isFinite(readBuffered())) {
-            if (kind === "video") forceKeyframe = true;
+          if (readBuffered() < 0) {
+            if (kind === "video") {
+              forceKeyframe = true;
+              forceLowKeyframe = true;
+              nextVideoEncodeTimestamp = Number.NEGATIVE_INFINITY;
+              nextLowEncodeTimestamp = Number.NEGATIVE_INFINITY;
+            }
+            // Neither audio nor video may encode against a closed transport.
             continue;
           }
           if (kind === "video") ucrVideoCounters.captured++;

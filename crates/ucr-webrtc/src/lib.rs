@@ -396,7 +396,7 @@ pub const LIVE_WEBRTC_MAX_SESSIONS: usize = 1_024;
 pub const LIVE_WEBRTC_REQUEST_TIMEOUT_SECONDS: u64 = 20;
 pub const LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS: u64 = 2_000;
 pub const LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS: u64 = 12;
-/// Hard cap while gathering if the offer still has no candidate at all.
+/// Historical offer gather budget (kept for caller compatibility).
 /// A gathered host, server-reflexive or relay candidate returns the offer
 /// immediately: waiting out this budget for a relay line added 1.1 s on a
 /// real call that already had a host candidate. Later candidates still join
@@ -1959,8 +1959,8 @@ pub fn live_webrtc_offer_candidates_ready(
     }
 }
 
-/// Wait for complete gathering, or for a usable candidate set within the
-/// offer budget; bounded by `hard_limit` either way.
+/// Wait for complete gathering or the first policy-eligible candidate,
+/// bounded by `hard_limit` either way.
 async fn await_offer_candidates(
     peer_connection: &RTCPeerConnection,
     gathering_complete: &mut tokio::sync::mpsc::Receiver<()>,
@@ -2064,8 +2064,8 @@ async fn create_live_peer_connection(
             .await
             .map_err(|_| WebRtcProviderError::Internal)?;
         // No server-to-browser trickle channel exists. Return at complete
-        // gathering, at the first relay candidate, or after a short budget;
-        // never wait for an unreachable STUN/TURN server's 5 s timeout.
+        // gathering or the first policy-eligible candidate; do not hold a
+        // usable offer for an unreachable STUN/TURN server.
         await_offer_candidates(
             &peer_connection,
             &mut gathering_complete,
