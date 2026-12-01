@@ -2474,7 +2474,9 @@ assert.throws(() => ucrVideoEncodingTarget(0, 1080), /invalid measured source vi
   const base = ucrVideoRateInitial(400_000);
   assert.ok(ucrVideoRateStep(base, sample({congested: true}), 830_000).bitrate < 400_000);
   assert.ok(ucrVideoRateStep(base, sample({devicePressure: true}), 830_000).bitrate < 400_000);
-  assert.ok(ucrVideoRateStep(base, sample({lossFeedback: true}), 830_000).bitrate < 400_000);
+  assert.ok(ucrVideoRateStep(base, sample({lossFeedback: true, bufferedBytes: 32 * 1024}), 830_000).bitrate < 400_000);
+  assert.equal(ucrVideoRateStep(base, sample({lossFeedback: true, bufferedBytes: 0}), 830_000).bitrate, 400_000,
+    "a keyframe request on an empty queue must not cut the publish rate");
   assert.ok(ucrVideoRateStep(base, sample({bufferedBytes: 192 * 1024}), 830_000).bitrate < 400_000,
     "real video ceiling is 256 KiB; source must adapt before crossing it");
   assert.throws(() => ucrVideoRateStep(base, sample({bufferedBytes: -1}), full), /invalid video congestion sample/);

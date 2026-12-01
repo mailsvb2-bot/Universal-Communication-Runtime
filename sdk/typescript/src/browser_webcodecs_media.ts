@@ -339,9 +339,10 @@ export function ucrVideoTransportMayEncode(bufferedBytes: number, drainBps = 0):
  * encrypted DataChannel: the drain rate is what the transport really
  * delivered (bytes queued by the encoders minus bufferedAmount growth). The
  * encoder bitrate follows that rate so the send queue stays short; resolution
- * and frame rate step down only when the bitrate needs it. Receiver loss
- * feedback (authenticated keyframe requests) and rejected sends hold or lower
- * the rate. Recovery is multiplicative (+8 %/s) only on an empty queue.
+ * and frame rate step down only when the bitrate needs it. Rejected sends
+ * and a real backlog lower the rate. A keyframe request while the queue is
+ * empty is a missing frame, not congestion, and must not ratchet the target
+ * down. Recovery is multiplicative (+8 %/s) only on an empty queue.
  * Never reads media contents and never changes MLS, keys, or admission.
  */
 export interface UcrVideoRateState {
@@ -403,8 +404,13 @@ export function ucrVideoRateStep(
     const bound = drainBps > 0 ? drainBps * 0.7 : targetBps * 0.5;
     targetBps = Math.min(targetBps * 0.85, bound);
     healthy = 0;
-  } else if (sample.lossFeedback) {
+  } else if (sample.lossFeedback && (sample.congested || sample.bufferedBytes >= 8 * 1024)) {
+    // Loss plus a backlog is congestion. An empty queue is not: the
+    // 2026-12-01 relay call sat at 497 kbit/s with bufferedBytes 0 and
+    // drain above 1 Mbit/s because every keyframe request cut 5 %.
     targetBps *= 0.95;
+    healthy = 0;
+  } else if (sample.lossFeedback) {
     healthy = 0;
   } else if (!growing && sample.bufferedBytes < 16 * 1024 && queueMs < 100) {
     healthy = Math.min(10, healthy + 1);
