@@ -2474,7 +2474,23 @@ assert.throws(() => ucrVideoEncodingTarget(0, 1080), /invalid measured source vi
   const base = ucrVideoRateInitial(400_000);
   assert.ok(ucrVideoRateStep(base, sample({congested: true}), 830_000).bitrate < 400_000);
   assert.ok(ucrVideoRateStep(base, sample({devicePressure: true}), 830_000).bitrate < 400_000);
-  assert.ok(ucrVideoRateStep(base, sample({lossFeedback: true}), 830_000).bitrate < 400_000);
+  assert.ok(ucrVideoRateStep(base, sample({lossFeedback: true, bufferedBytes: 32 * 1024}), 830_000).bitrate < 400_000);
+  assert.equal(ucrVideoRateStep(base, sample({lossFeedback: true, bufferedBytes: 0}), 830_000).bitrate, 400_000,
+    "a keyframe request on an empty queue must not cut the publish rate");
+  // Repeated authenticated recovery requests cannot ratchet a healthy send queue down.
+  let relay = {...base, drainBps: 1_100_000};
+  for (let i = 1; i <= 30; i++) {
+    const result = ucrVideoRateStep(relay, sample({lossFeedback: true, encodedBytes: i * 50_000}), full);
+    assert.equal(result.bitrate, 400_000);
+    assert.equal(result.state.healthy, 0);
+    relay = result.state;
+  }
+  assert.ok(ucrVideoRateStep(relay, sample({lossFeedback: true, congested: true,
+    encodedBytes: 31 * 50_000}), full).bitrate < 400_000,
+    "rejected sends must still lower the rate even with an empty queue and keyframe feedback");
+  assert.ok(ucrVideoRateStep(relay, sample({lossFeedback: true, bufferedBytes: 8192,
+    encodedBytes: 31 * 50_000}), full).bitrate < 400_000,
+    "loss feedback with a real backlog must still lower the rate");
   assert.ok(ucrVideoRateStep(base, sample({bufferedBytes: 192 * 1024}), 830_000).bitrate < 400_000,
     "real video ceiling is 256 KiB; source must adapt before crossing it");
   assert.throws(() => ucrVideoRateStep(base, sample({bufferedBytes: -1}), full), /invalid video congestion sample/);
