@@ -6,6 +6,24 @@ import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
 const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+// Execute the actual diagnostic expressions against open, closed and absent channels.
+const reliabilityStart=html.indexOf("channelOrdered:typeof e2eeChannel");
+const reliabilityEnd=html.indexOf("},",reliabilityStart);
+assert.ok(reliabilityStart>=0&&reliabilityEnd>reliabilityStart);
+const reliability=html.slice(reliabilityStart,reliabilityEnd);
+for(const [channel,ordered,lifetime] of [
+  [{readyState:"open",ordered:true,maxPacketLifeTime:1600},true,1600],
+  [{readyState:"open",ordered:false,maxPacketLifeTime:null},false,null],
+  [{readyState:"closed",ordered:true,maxPacketLifeTime:1600},null,null],
+  [null,null,null],
+]) {
+  const actual=vm.runInNewContext("({"+reliability+"})",{e2eeChannel:channel});
+  assert.equal(actual.channelOrdered,ordered);
+  assert.equal(actual.channelLifetimeMs,lifetime);
+}
+const absent=vm.runInNewContext("({"+reliability+"})",{});
+assert.equal(absent.channelOrdered,null);
+assert.equal(absent.channelLifetimeMs,null);
 const start=html.indexOf("function readAscii(bytes,start,length){");
 const end=html.indexOf("// Aggregate encrypted transport pressure only:",start);
 assert.ok(start>=0&&end>start,"v2 must be in canonical browser transport owner");

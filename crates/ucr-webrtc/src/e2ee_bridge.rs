@@ -695,8 +695,8 @@ fn unordered_e2ee_enabled(value: Option<&str>) -> bool {
 /// with no retransmission. TURN calls on 2026-11-30, 2026-12-01 and
 /// 2026-12-02 still delivered about half of the video frames and resynced on
 /// a keyframe about once a second; ICE-connected to E2EE stayed ~1100 ms,
-/// which is one lost SCTP packet at a 1 s initial timer. 1600 ms covers the
-/// browser's second transmission plus a relay RTT. Fast retransmit still
+/// consistent with a lost SCTP packet at a 1 s initial timer, but not proof.
+/// 1600 ms gives a second retry a chance if the actual RTO and RTT permit. Fast retransmit still
 /// repairs a hole in about one RTT when later packets generate three SACKs.
 ///
 /// `UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS` tunes it (50..=2000). Only an explicit
@@ -716,7 +716,7 @@ pub fn media_retransmit_deadline_from_env() -> Option<u16> {
 }
 
 /// Default SCTP lifetime of an encrypted media fragment (RFC 3758).
-/// The browser's second retransmission (1000 ms) plus a relay RTT must fit.
+/// Allows a second retry when the actual backoff and relay RTT permit.
 pub const DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS: u16 = 1600;
 
 fn media_retransmit_deadline(value: Option<&str>) -> Option<u16> {
@@ -1593,10 +1593,13 @@ mod tests {
         assert_eq!(default.ordered, Some(false));
         assert_eq!(default.max_retransmits, Some(0));
         assert_eq!(default.max_packet_life_time, None);
-        let timed = v2_channel_init(Some(250));
-        assert_eq!(timed.ordered, Some(true));
-        assert_eq!(timed.max_packet_life_time, Some(250));
-        assert_eq!(timed.max_retransmits, None);
+        for value in [None, Some("50"), Some("250"), Some("1600"), Some("2000")] {
+            let deadline = media_retransmit_deadline(value);
+            let timed = v2_channel_init(deadline);
+            assert_eq!(timed.ordered, Some(true));
+            assert_eq!(timed.max_packet_life_time, deadline);
+            assert_eq!(timed.max_retransmits, None);
+        }
     }
 
     #[test]

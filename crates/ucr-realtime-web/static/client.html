@@ -526,12 +526,10 @@ function ucrDiagnosticReport(){
         typeof e2eeV2Selected!=="undefined"&&e2eeV2Selected?"unordered-v2":"ordered-v1",
       lastActiveTransportMode:typeof e2eeLastActiveMode!=="undefined"?e2eeLastActiveMode:null,
       v2Offered:typeof e2eeChannelV2!=="undefined"&&!!e2eeChannelV2,
-      // Negotiated SCTP reliability of the open channel. null when the
-      // browser has no channel object. A lifetime of 250 with ~1 s from
-      // ICE-connected to E2EE means this page is still talking to a server
-      // that abandons media before it retransmits.
-      channelOrdered:typeof e2eeChannel!=="undefined"&&e2eeChannel?e2eeChannel.ordered===true:null,
-      channelLifetimeMs:typeof e2eeChannel!=="undefined"&&e2eeChannel&&
+      // Negotiated SCTP reliability of the currently open channel only.
+      // A short lifetime may be an explicit server configuration, not an old build.
+      channelOrdered:typeof e2eeChannel!=="undefined"&&e2eeChannel?.readyState==="open"?e2eeChannel.ordered===true:null,
+      channelLifetimeMs:typeof e2eeChannel!=="undefined"&&e2eeChannel?.readyState==="open"&&
         typeof e2eeChannel.maxPacketLifeTime==="number"?e2eeChannel.maxPacketLifeTime:null},
     microphone:ucrDiagnosticTrack(audio),
     camera:ucrDiagnosticTrack(video),
