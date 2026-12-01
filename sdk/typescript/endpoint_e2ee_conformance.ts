@@ -37,6 +37,7 @@ import {
   UCR_VIDEO_MIN_BPS,
   ucrTransportCongestionDelta,
   ucrVideoTransportMayEncode,
+  ucrVideoMeasuredBuffer,
   ucrNormalizeOpusAudio,
 } from "./src/browser_webcodecs_media.ts";
 import {
@@ -62,6 +63,11 @@ import {
   assert.equal(ucrVideoTransportMayEncode(Number.POSITIVE_INFINITY), false);
   assert.equal(ucrVideoTransportMayEncode(Number.NaN), false);
   assert.equal(ucrVideoTransportMayEncode(-1), false);
+  assert.equal(ucrVideoMeasuredBuffer(Number.POSITIVE_INFINITY), null);
+  assert.equal(ucrVideoMeasuredBuffer(Number.NaN), null);
+  assert.equal(ucrVideoMeasuredBuffer(-1), null);
+  assert.equal(ucrVideoMeasuredBuffer(0), 0);
+  assert.equal(ucrVideoMeasuredBuffer(4096), 4096);
 }
 
 // The real capture cadence must be preserved at each adaptive encode target.

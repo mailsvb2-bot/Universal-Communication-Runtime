@@ -10,9 +10,14 @@ use crate::association::RtxTimerId;
 // value of 3 s delays every first retransmission, including the DCEP OPEN and
 // the first media chunks, by 3 s on a lossy path). RTO.Min follows the WebRTC
 // SCTP stack shipped in browsers (dcsctp rto_min = 400 ms, which stays above
-// the 200 ms peer delayed-ACK timer). A 1 s floor makes every timer-driven
-// retransmission miss a real-time media deadline. See UCR_PATCH.md.
-pub(crate) const RTO_INITIAL: u64 = 1000; // msec
+// the 200 ms peer delayed-ACK timer).
+//
+// RTO.Initial is the same 400 ms floor, not 1 s. The media channel abandons a
+// chunk at its lifetime (default 1000 ms). A first timer of 1 s fires only
+// after that lifetime, so the chunk is dropped instead of retransmitted — the
+// relay call of 2026-11-30 lost about 40 % of video frames that way. 400 ms
+// still sits above the 200 ms delayed-ACK timer. See UCR_PATCH.md.
+pub(crate) const RTO_INITIAL: u64 = 400; // msec
 pub(crate) const RTO_MIN: u64 = 400; // msec
 pub(crate) const RTO_MAX: u64 = 60000; // msec
 pub(crate) const RTO_ALPHA: u64 = 1;

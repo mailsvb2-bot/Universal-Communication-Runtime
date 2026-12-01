@@ -396,11 +396,20 @@ pub const LIVE_WEBRTC_MAX_SESSIONS: usize = 1_024;
 pub const LIVE_WEBRTC_REQUEST_TIMEOUT_SECONDS: u64 = 20;
 pub const LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS: u64 = 2_000;
 pub const LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS: u64 = 12;
-/// Budget for completing server-side ICE gathering before the offer is
-/// returned with the candidates gathered so far. webrtc-ice waits up to 5 s
-/// (`STUN_GATHER_TIMEOUT`) for every unanswered STUN/TURN server and address
-/// family, so one unreachable server delayed every real call offer by ~5 s.
+/// Historical offer gather budget (kept for caller compatibility).
+/// A gathered host, server-reflexive or relay candidate returns the offer
+/// immediately: waiting out this budget for a relay line added 1.1 s on a
+/// real call that already had a host candidate. Later candidates still join
+/// connectivity checks and surface as peer-reflexive.
+/// webrtc-ice waits up to 5 s (`STUN_GATHER_TIMEOUT`) for every unanswered
+/// STUN/TURN server, which is why an empty gather must stay capped.
 pub const LIVE_WEBRTC_OFFER_GATHER_BUDGET_MILLIS: u64 = 1_000;
+/// Under policy All, a succeeded relay pair is held this long for a direct
+/// pair to outrank it. The engine default is 2 s. Both browsers on the
+/// 2026-11-30 call nominated relay and spent ~2.4 s in `ICE_CONNECTING`.
+/// 200 ms is one direct-check RTT; a host or server-reflexive pair that
+/// succeeds in that window is still nominated first.
+pub const LIVE_WEBRTC_RELAY_NOMINATION_WAIT: Duration = Duration::from_millis(200);
 
 pub(crate) type LiveWebRtcCloseSignal = (String, Option<String>);
 
@@ -1877,9 +1886,9 @@ async fn bounded_peer_close(peer: &RTCPeerConnection) -> Result<(), WebRtcProvid
 /// remote candidate and 2 s for a relayed one. A browser's first check
 /// always arrives before its trickled candidates are posted (and real
 /// browsers hide host addresses behind mDNS), so the remote side of the first
-/// valid pair is peer-reflexive and every call waited a fixed ~1 s; under the
-/// relay-only policy every pair is relayed and waited ~2 s. The waits only
-/// rank path types; they are not an authentication step. STUN message
+/// valid pair is peer-reflexive: that wait is zero. A relay pair under All
+/// waits `LIVE_WEBRTC_RELAY_NOMINATION_WAIT` (200 ms), not the engine's 2 s.
+/// The waits only rank path types; they are not an authentication step. STUN message
 /// integrity, the DTLS fingerprint and endpoint E2EE are unchanged.
 #[must_use]
 pub fn live_webrtc_acceptance_waits(policy: IceTransportPolicy) -> LiveWebRtcAcceptanceWaits {
@@ -1887,11 +1896,12 @@ pub fn live_webrtc_acceptance_waits(policy: IceTransportPolicy) -> LiveWebRtcAcc
         // A browser-originated, integrity-checked check IS the browser's real
         // address on this path (host, NAT mapping or its own relay).
         prflx: Duration::ZERO,
-        // With relay-only policy no better candidate type can ever appear;
-        // under All, keep the engine default so a direct path is preferred.
+        // Relay-only has nothing better to wait for. Under All, hold a
+        // succeeded relay pair briefly so a direct pair already in flight
+        // can win, then nominate the relay instead of the engine's 2 s wait.
         relay: match policy {
             IceTransportPolicy::RelayOnly => Some(Duration::ZERO),
-            IceTransportPolicy::All => None,
+            IceTransportPolicy::All => Some(LIVE_WEBRTC_RELAY_NOMINATION_WAIT),
         },
     }
 }
@@ -1921,14 +1931,15 @@ fn live_webrtc_setting_engine(config: &WebRtcSessionConfig) -> SettingEngine {
 /// the controlling agent runs connectivity checks from them, and the browser
 /// learns those addresses as peer-reflexive (STUN integrity unchanged).
 /// - relay-only: a relay candidate is the only usable type, return on the first;
-/// - all: a relay candidate already guarantees reachability through TURN; after
-///   the budget, any candidate is enough.
+/// - all: the first host, server-reflexive or relay candidate is enough.
+///   `elapsed` and `budget` are retained so callers keep one signature; an
+///   empty offer still waits for the caller's hard limit.
 #[must_use]
 pub fn live_webrtc_offer_candidates_ready(
     sdp: &str,
     policy: IceTransportPolicy,
-    elapsed: Duration,
-    budget: Duration,
+    _elapsed: Duration,
+    _budget: Duration,
 ) -> bool {
     let mut any = false;
     let mut relay = false;
@@ -1944,12 +1955,12 @@ pub fn live_webrtc_offer_candidates_ready(
     }
     match policy {
         IceTransportPolicy::RelayOnly => relay,
-        IceTransportPolicy::All => relay || (any && elapsed >= budget),
+        IceTransportPolicy::All => any,
     }
 }
 
-/// Wait for complete gathering, or for a usable candidate set within the
-/// offer budget; bounded by `hard_limit` either way.
+/// Wait for complete gathering or the first policy-eligible candidate,
+/// bounded by `hard_limit` either way.
 async fn await_offer_candidates(
     peer_connection: &RTCPeerConnection,
     gathering_complete: &mut tokio::sync::mpsc::Receiver<()>,
@@ -2053,8 +2064,8 @@ async fn create_live_peer_connection(
             .await
             .map_err(|_| WebRtcProviderError::Internal)?;
         // No server-to-browser trickle channel exists. Return at complete
-        // gathering, at the first relay candidate, or after a short budget;
-        // never wait for an unreachable STUN/TURN server's 5 s timeout.
+        // gathering or the first policy-eligible candidate; do not hold a
+        // usable offer for an unreachable STUN/TURN server.
         await_offer_candidates(
             &peer_connection,
             &mut gathering_complete,
@@ -2443,8 +2454,9 @@ mod tests {
         let relay =
             "a=candidate:2 1 udp 16777215 203.0.113.9 40000 typ relay raddr 0.0.0.0 rport 0\r\n";
         let early = Duration::from_millis(10);
-        // All: host only waits for the budget, a relay candidate is enough at once.
-        assert!(!live_webrtc_offer_candidates_ready(
+        // All: the first host candidate returns the offer. Do not sit out the
+        // budget waiting for a relay line that may never arrive in time.
+        assert!(live_webrtc_offer_candidates_ready(
             host,
             IceTransportPolicy::All,
             early,
