@@ -406,7 +406,7 @@ pub const LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS: u64 = 12;
 pub const LIVE_WEBRTC_OFFER_GATHER_BUDGET_MILLIS: u64 = 1_000;
 /// Under policy All, a succeeded relay pair is held this long for a direct
 /// pair to outrank it. The engine default is 2 s. Both browsers on the
-/// 2026-11-30 call nominated relay and spent ~2.4 s in ICE_CONNECTING.
+/// 2026-11-30 call nominated relay and spent ~2.4 s in `ICE_CONNECTING`.
 /// 200 ms is one direct-check RTT; a host or server-reflexive pair that
 /// succeeds in that window is still nominated first.
 pub const LIVE_WEBRTC_RELAY_NOMINATION_WAIT: Duration = Duration::from_millis(200);
