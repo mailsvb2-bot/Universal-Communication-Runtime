@@ -13,10 +13,11 @@ use crate::association::RtxTimerId;
 // the 200 ms peer delayed-ACK timer).
 //
 // RTO.Initial is the same 400 ms floor, not 1 s. The media channel abandons a
-// chunk at its lifetime (default 1000 ms). A first timer of 1 s fires only
-// after that lifetime, so the chunk is dropped instead of retransmitted — the
-// relay call of 2026-11-30 lost about 40 % of video frames that way. 400 ms
-// still sits above the 200 ms delayed-ACK timer. See UCR_PATCH.md.
+// chunk at its lifetime (default 1600 ms). A first timer of 1 s fires only
+// after a 1000 ms lifetime, so the chunk is dropped instead of retransmitted.
+// Relay calls through 2026-12-02 still showed ~1100 ms from ICE-connected to
+// E2EE and lost about 40 % of video frames. 400 ms still sits above the
+// 200 ms delayed-ACK timer. See UCR_PATCH.md.
 pub(crate) const RTO_INITIAL: u64 = 400; // msec
 pub(crate) const RTO_MIN: u64 = 400; // msec
 pub(crate) const RTO_MAX: u64 = 60000; // msec

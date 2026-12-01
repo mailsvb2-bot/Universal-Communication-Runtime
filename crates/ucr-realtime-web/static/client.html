@@ -525,7 +525,14 @@ function ucrDiagnosticReport(){
       transportMode:typeof e2eeChannel==="undefined"||e2eeChannel?.readyState!=="open"?"none":
         typeof e2eeV2Selected!=="undefined"&&e2eeV2Selected?"unordered-v2":"ordered-v1",
       lastActiveTransportMode:typeof e2eeLastActiveMode!=="undefined"?e2eeLastActiveMode:null,
-      v2Offered:typeof e2eeChannelV2!=="undefined"&&!!e2eeChannelV2},
+      v2Offered:typeof e2eeChannelV2!=="undefined"&&!!e2eeChannelV2,
+      // Negotiated SCTP reliability of the open channel. null when the
+      // browser has no channel object. A lifetime of 250 with ~1 s from
+      // ICE-connected to E2EE means this page is still talking to a server
+      // that abandons media before it retransmits.
+      channelOrdered:typeof e2eeChannel!=="undefined"&&e2eeChannel?e2eeChannel.ordered===true:null,
+      channelLifetimeMs:typeof e2eeChannel!=="undefined"&&e2eeChannel&&
+        typeof e2eeChannel.maxPacketLifeTime==="number"?e2eeChannel.maxPacketLifeTime:null},
     microphone:ucrDiagnosticTrack(audio),
     camera:ucrDiagnosticTrack(video),
     audioPlayback:context?context.state:"unavailable",
@@ -730,7 +737,7 @@ let receiveRosterSources=[],receiveSpeakerId=null,receiveSpeakerCandidate=null,r
 let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audioLevelContext=null,audioLevelAnalyser=null,audioLevelSource=null,audioLevelBuffer=null;
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
-const UCR_CLIENT_BUILD="2026-12-01-relay-r5";
+const UCR_CLIENT_BUILD="2026-12-02-relay-r6";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
