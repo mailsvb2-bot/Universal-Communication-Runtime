@@ -37,6 +37,8 @@ import {
   UCR_VIDEO_MIN_BPS,
   ucrTransportCongestionDelta,
   ucrVideoTransportMayEncode,
+  ucrVideoTransportMaySend,
+  UCR_VIDEO_MAX_QUEUE_MS,
   ucrVideoMeasuredBuffer,
   ucrNormalizeOpusAudio,
 } from "./src/browser_webcodecs_media.ts";
@@ -56,8 +58,9 @@ import {
 // produce a long tail of signed ciphertext that the DataChannel must reject.
 {
   assert.equal(ucrVideoTransportMayEncode(0), true);
-  assert.equal(ucrVideoTransportMayEncode(64 * 1024), true);
-  assert.equal(ucrVideoTransportMayEncode(128 * 1024 - 1), true);
+  assert.equal(ucrVideoTransportMayEncode(1024), true, "probe noise is not a backlog");
+  assert.equal(ucrVideoTransportMayEncode(64 * 1024), false, "64 KiB at the 400 kbit/s fallback is 1.3 s");
+  assert.equal(ucrVideoTransportMayEncode(128 * 1024 - 1), false);
   assert.equal(ucrVideoTransportMayEncode(128 * 1024), false);
   assert.equal(ucrVideoTransportMayEncode(1_048_577), false);
   assert.equal(ucrVideoTransportMayEncode(Number.POSITIVE_INFINITY), false);
@@ -2500,14 +2503,21 @@ assert.throws(() => ucrVideoEncodingTarget(0, 1080), /invalid measured source vi
   assert.equal(reset.state.drainBps, 0);
   assert.equal(ucrVideoStageForBitrate(full, full), 0);
   assert.equal(ucrVideoStageForBitrate(60_000, full), 4);
-  // Pre-encode shedding: byte ceiling always, queue delay once a drain rate is known.
-  assert.equal(ucrVideoTransportMayEncode(127 * 1024), true);
+  // Pre-encode shedding is bounded by LATENCY (~300 ms), not only by bytes.
+  assert.equal(UCR_VIDEO_MAX_QUEUE_MS, 300);
   assert.equal(ucrVideoTransportMayEncode(128 * 1024), false);
   assert.equal(ucrVideoTransportMayEncode(40 * 1024, 100_000), false, "40 KiB at 100 kbit/s is 3 s of queue");
   assert.equal(ucrVideoTransportMayEncode(40 * 1024, 2_000_000), true);
-  assert.equal(ucrVideoTransportMayEncode(8 * 1024, 50_000), true, "small queues always pass");
-  assert.equal(ucrVideoRequestedKeyframeGapUs(0), 300_000);
-  assert.equal(ucrVideoRequestedKeyframeGapUs(3), 1_000_000);
+  assert.equal(ucrVideoTransportMayEncode(8 * 1024, 50_000), false, "8 KiB at 50 kbit/s is 1.3 s, not a 'small' queue");
+  assert.equal(ucrVideoTransportMayEncode(14_000, 400_000), true, "14 000 B at 400 kbit/s is 280 ms, still admitted");
+  assert.equal(ucrVideoTransportMayEncode(16_000, 400_000), false, "16 000 B at 400 kbit/s is 320 ms, must shed");
+  // Send gate: late deltas are dropped, a keyframe may still go out to resync.
+  assert.equal(ucrVideoTransportMaySend(40 * 1024, 100_000, false), false);
+  assert.equal(ucrVideoTransportMaySend(40 * 1024, 100_000, true), true, "a keyframe is kept under the 256 KiB cap");
+  assert.equal(ucrVideoTransportMaySend(256 * 1024, 2_000_000, true), false, "keyframes still respect the admission cap");
+  assert.equal(ucrVideoTransportMaySend(Number.POSITIVE_INFINITY, 0, true), false);
+  assert.equal(ucrVideoRequestedKeyframeGapUs(0), 200_000);
+  assert.equal(ucrVideoRequestedKeyframeGapUs(3), 200_000, "lossy stages must not defer recovery for a whole second");
 }
 
 assert.deepEqual(ucrTransportCongestionDelta(0, 0), {pressure:false, baseline:0});
@@ -3008,6 +3018,11 @@ const originalGlobals = [
   "VideoFrame",
 ].map((key) => ({key, descriptor: Object.getOwnPropertyDescriptor(globalThis, key)}));
 const producerConfigured: object[] = [];
+// This fixture is about layering and pacing, not congestion: install a healthy
+// send-queue probe so the 200 ms rate sample does not treat a missing probe
+// as a 1 MiB backlog and reconfigure the encoder mid-test.
+const previousBufferedProbe = Object.getOwnPropertyDescriptor(globalThis, "ucrEncryptedTransportBufferedAmount");
+(globalThis as {ucrEncryptedTransportBufferedAmount?: () => number}).ucrEncryptedTransportBufferedAmount = () => 0;
 let lowDraws = 0;
 const outputFrames: {streamId: string; timestamp: bigint; keyframe: boolean}[] = [];
 let captureCount = 0;
@@ -3176,6 +3191,8 @@ try {
     "pending screen publication cannot reattach after source revocation");
   await serialized.stop();
 } finally {
+  if (previousBufferedProbe) Object.defineProperty(globalThis, "ucrEncryptedTransportBufferedAmount", previousBufferedProbe);
+  else delete (globalThis as {ucrEncryptedTransportBufferedAmount?: unknown}).ucrEncryptedTransportBufferedAmount;
   for (const {key, descriptor} of originalGlobals) {
     if (descriptor) Object.defineProperty(globalThis, key, descriptor);
     else Reflect.deleteProperty(globalThis, key);
