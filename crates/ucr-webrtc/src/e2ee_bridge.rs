@@ -688,16 +688,18 @@ fn unordered_e2ee_enabled(value: Option<&str>) -> bool {
 /// latency stays bounded. The stream is ordered so a retransmitted frame can
 /// never arrive after a newer one and trip the receiver's gap fence.
 ///
-/// Default ON at `DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS` (1000 ms). The timer
-/// fires at RTO.Min (400 ms) and the retransmit still has to be acknowledged.
-/// A 250 ms lifetime expired before that timer, so the chunk was abandoned
-/// with no retransmission: a two-browser TURN call on 2026-11-30 delivered
-/// about half of the video frames and resynced on a keyframe ~20 times in
-/// 28 s. 1000 ms is the top of the allowed range and covers one 400 ms
-/// retransmission plus a relay RTT. Fast retransmit still repairs a hole in
-/// about one RTT when later packets generate three SACKs.
+/// Default ON at `DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS` (1600 ms). The server
+/// timer fires at RTO.Min (400 ms). A browser's first timer is 500 ms and the
+/// next is 1000 ms (dcSCTP). The retransmit still has to be acknowledged.
+/// A 250 ms lifetime expired before either timer, so the chunk was abandoned
+/// with no retransmission. TURN calls on 2026-11-30, 2026-12-01 and
+/// 2026-12-02 still delivered about half of the video frames and resynced on
+/// a keyframe about once a second; ICE-connected to E2EE stayed ~1100 ms,
+/// consistent with a lost SCTP packet at a 1 s initial timer, but not proof.
+/// 1600 ms gives a second retry a chance if the actual RTO and RTT permit. Fast retransmit still
+/// repairs a hole in about one RTT when later packets generate three SACKs.
 ///
-/// `UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS` tunes it (50..=1000). Only an explicit
+/// `UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS` tunes it (50..=2000). Only an explicit
 /// `0`/`false`/`off`/`no` opts out to the legacy unordered, no-retransmit v2
 /// channel. An unrecognized or out-of-range value keeps the default instead
 /// of silently freezing video (same opt-out semantics as
@@ -714,8 +716,8 @@ pub fn media_retransmit_deadline_from_env() -> Option<u16> {
 }
 
 /// Default SCTP lifetime of an encrypted media fragment (RFC 3758).
-/// One RTO.Min (400 ms) retransmission plus a relay RTT must fit inside it.
-pub const DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS: u16 = 1000;
+/// Allows a second retry when the actual backoff and relay RTT permit.
+pub const DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS: u16 = 1600;
 
 fn media_retransmit_deadline(value: Option<&str>) -> Option<u16> {
     let Some(value) = value.map(str::trim) else {
@@ -727,13 +729,14 @@ fn media_retransmit_deadline(value: Option<&str>) -> Option<u16> {
     ) {
         return None;
     }
-    // Below one relay RTT nothing can be repaired; above one second the
-    // retransmission would freeze audio sharing the stream.
+    // Below one relay RTT nothing can be repaired. Above 2000 ms a fragment
+    // that is never acknowledged would hold the shared audio/video stream
+    // that long; a fragment that is repaired releases it after one RTT.
     Some(
         value
             .parse::<u16>()
             .ok()
-            .filter(|ms| (50..=1000).contains(ms))
+            .filter(|ms| (50..=2000).contains(ms))
             .unwrap_or(DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS),
     )
 }
@@ -1561,12 +1564,12 @@ mod tests {
 
     #[test]
     fn media_deadline_is_default_on_bounded_and_explicitly_opt_out() {
-        // Default ON: unset, empty, typos and out-of-range keep 1000 ms.
+        // Default ON: unset, empty, typos and out-of-range keep 1600 ms.
         for value in [
             None,
             Some(""),
             Some("49"),
-            Some("1001"),
+            Some("2001"),
             Some("x"),
             Some("yes"),
         ] {
@@ -1576,7 +1579,7 @@ mod tests {
                 "{value:?}"
             );
         }
-        assert_eq!(DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS, 1000);
+        assert_eq!(DEFAULT_MEDIA_RETRANSMIT_DEADLINE_MS, 1600);
         // Only an explicit opt-out restores the legacy no-retransmit channel.
         for value in ["0", "false", "OFF", " no "] {
             assert_eq!(media_retransmit_deadline(Some(value)), None, "{value:?}");
@@ -1584,14 +1587,19 @@ mod tests {
         assert_eq!(media_retransmit_deadline(Some(" 250 ")), Some(250));
         assert_eq!(media_retransmit_deadline(Some("50")), Some(50));
         assert_eq!(media_retransmit_deadline(Some("1000")), Some(1000));
+        assert_eq!(media_retransmit_deadline(Some("1600")), Some(1600));
+        assert_eq!(media_retransmit_deadline(Some("2000")), Some(2000));
         let default = v2_channel_init(None);
         assert_eq!(default.ordered, Some(false));
         assert_eq!(default.max_retransmits, Some(0));
         assert_eq!(default.max_packet_life_time, None);
-        let timed = v2_channel_init(Some(250));
-        assert_eq!(timed.ordered, Some(true));
-        assert_eq!(timed.max_packet_life_time, Some(250));
-        assert_eq!(timed.max_retransmits, None);
+        for value in [None, Some("50"), Some("250"), Some("1600"), Some("2000")] {
+            let deadline = media_retransmit_deadline(value);
+            let timed = v2_channel_init(deadline);
+            assert_eq!(timed.ordered, Some(true));
+            assert_eq!(timed.max_packet_life_time, deadline);
+            assert_eq!(timed.max_retransmits, None);
+        }
     }
 
     #[test]

@@ -2,8 +2,9 @@ Source: published webrtc-sctp 0.17.2, SHA256 1c4b637f0d8eb96d900ac0f79b3060ddd21
 
 Only change to upstream crate files: src/timer/rtx_timer.rs
 - RTO_INITIAL 3000 -> 400 ms. RFC 9260 says 1 s; a 1 s first timer fires after
-  the media lifetime (default 1000 ms) and the chunk is abandoned instead of
-  retransmitted. 400 ms matches RTO.Min and still clears the 200 ms delayed ACK.
+  a 1000 ms media lifetime and the chunk is abandoned instead of
+  retransmitted. The default lifetime is 1600 ms so the browser's second
+  try (1000 ms) still fits. 400 ms matches RTO.Min and still clears the 200 ms delayed ACK.
 - RTO_MIN 1000 -> 400 ms (same floor as the dcsctp stack in Chromium; above
   the 200 ms delayed-ACK timer so it does not cause spurious retransmissions).
 - src/timer/timer_test.rs expectation for the small-RTT sequence updated, and
