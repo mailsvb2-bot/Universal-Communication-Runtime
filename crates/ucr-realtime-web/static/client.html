@@ -472,6 +472,7 @@ function ucrDiagnosticTrack(track){
   return track?{state:track.readyState,enabled:track.enabled,muted:track.muted}:null;
 }
 function ucrDiagnosticReport(){
+  const activeChannel=ucrActiveE2eeMediaChannel();
   const local=typeof localStream!=="undefined"?localStream:null;
   const audio=typeof local?.getAudioTracks==="function"?local.getAudioTracks()[0]||null:null;
   const video=typeof local?.getVideoTracks==="function"?local.getVideoTracks()[0]||null:null;
@@ -518,19 +519,18 @@ function ucrDiagnosticReport(){
       sessionSequenceValid:typeof activeSessionSequence!=="undefined"&&activeSessionSequence>0},
     unorderedV2Loss:typeof e2eeV2LossCounters!=="undefined"?{...e2eeV2LossCounters}:null,
     crypto:{adapterReady:typeof e2eeAdapterReady!=="undefined"&&e2eeAdapterReady,
-      transportOpen:typeof e2eeChannel!=="undefined"&&e2eeChannel?.readyState==="open",
+      transportOpen:activeChannel!==null,
       // Transport mode is public protocol metadata, not an MLS secret.
       // A closed/rebuilding transport has no mode. Reporting the reset
       // default "ordered-v1" there misread as a v2->v1 downgrade.
-      transportMode:typeof e2eeChannel==="undefined"||e2eeChannel?.readyState!=="open"?"none":
-        typeof e2eeV2Selected!=="undefined"&&e2eeV2Selected?"unordered-v2":"ordered-v1",
+      transportMode:!activeChannel?"none":
+        activeChannel===e2eeChannelV2?"unordered-v2":"ordered-v1",
       lastActiveTransportMode:typeof e2eeLastActiveMode!=="undefined"?e2eeLastActiveMode:null,
       v2Offered:typeof e2eeChannelV2!=="undefined"&&!!e2eeChannelV2,
       // Negotiated SCTP reliability of the currently open channel only.
       // A short lifetime may be an explicit server configuration, not an old build.
-      channelOrdered:typeof e2eeChannel!=="undefined"&&e2eeChannel?.readyState==="open"?e2eeChannel.ordered===true:null,
-      channelLifetimeMs:typeof e2eeChannel!=="undefined"&&e2eeChannel?.readyState==="open"&&
-        typeof e2eeChannel.maxPacketLifeTime==="number"?e2eeChannel.maxPacketLifeTime:null},
+      channelOrdered:activeChannel?activeChannel.ordered===true:null,
+      channelLifetimeMs:typeof activeChannel?.maxPacketLifeTime==="number"?activeChannel.maxPacketLifeTime:null},
     microphone:ucrDiagnosticTrack(audio),
     camera:ucrDiagnosticTrack(video),
     audioPlayback:context?context.state:"unavailable",
@@ -2013,12 +2013,16 @@ function ucrInstallPathStats(peer){
 }
 window.ucrEncryptedTransportPathStats=()=>ucrPathStatsSample;
 function ucrTransportError(code,message){const error=new Error(message);error.code=code;return error;}
+function ucrActiveE2eeMediaChannel(){
+  if(typeof e2eeChannel==="undefined"||e2eeChannel?.readyState!=="open")return null;
+  return typeof e2eeChannelV2!=="undefined"&&e2eeChannelV2?.readyState==="open"?e2eeChannelV2:e2eeChannel;
+}
 function sendE2eeEnvelope(wire,mediaKind,keyframe=false){
-  if(!e2eeChannel||e2eeChannel.readyState!=="open")throw ucrTransportError("UCR_TRANSPORT_CHANNEL_CLOSED","Encrypted media channel is not open");
+  const channel=ucrActiveE2eeMediaChannel();
+  if(!channel)throw ucrTransportError("UCR_TRANSPORT_CHANNEL_CLOSED","Encrypted media channel is not open");
   const bytes=wire instanceof Uint8Array?wire:new Uint8Array(wire);
   if(bytes.length===0||bytes.length>E2EE_MAX_WIRE_BYTES)throw ucrTransportError("UCR_TRANSPORT_INVALID_ENVELOPE","Encrypted media envelope exceeds transport bounds");
-  const v2=typeof e2eeChannelV2!=="undefined"&&e2eeChannelV2?.readyState==="open";
-  const channel=v2?e2eeChannelV2:e2eeChannel;
+  const v2=typeof e2eeChannelV2!=="undefined"&&channel===e2eeChannelV2;
   const header=v2?E2EE_V2_HEADER_BYTES:E2EE_CHUNK_HEADER_BYTES;
   const payloadSize=v2?E2EE_V2_PAYLOAD_BYTES:E2EE_CHUNK_PAYLOAD_BYTES;
   // Video must not consume the final 512 KiB of the same ordered data channel:

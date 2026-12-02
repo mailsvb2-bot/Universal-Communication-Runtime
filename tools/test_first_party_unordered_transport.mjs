@@ -6,22 +6,31 @@ import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
 const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
-// Execute the actual diagnostic expressions against open, closed and absent channels.
-const reliabilityStart=html.indexOf("channelOrdered:typeof e2eeChannel");
+// Exercise the shared sender selector and actual diagnostic expressions.
+const selectorStart=html.indexOf("function ucrActiveE2eeMediaChannel(){");
+const selectorEnd=html.indexOf("function sendE2eeEnvelope(",selectorStart);
+const reliabilityStart=html.indexOf("channelOrdered:activeChannel");
 const reliabilityEnd=html.indexOf("},",reliabilityStart);
+assert.ok(selectorStart>=0&&selectorEnd>selectorStart);
 assert.ok(reliabilityStart>=0&&reliabilityEnd>reliabilityStart);
+const selector=html.slice(selectorStart,selectorEnd);
 const reliability=html.slice(reliabilityStart,reliabilityEnd);
-for(const [channel,ordered,lifetime] of [
-  [{readyState:"open",ordered:true,maxPacketLifeTime:1600},true,1600],
-  [{readyState:"open",ordered:false,maxPacketLifeTime:null},false,null],
-  [{readyState:"closed",ordered:true,maxPacketLifeTime:1600},null,null],
-  [null,null,null],
+const v1={readyState:"open",ordered:true,maxPacketLifeTime:null};
+const timedV2={readyState:"open",ordered:true,maxPacketLifeTime:1600};
+const unorderedV2={readyState:"open",ordered:false,maxPacketLifeTime:null};
+for(const [v1Channel,v2Channel,ordered,lifetime] of [
+  [v1,timedV2,true,1600],
+  [v1,unorderedV2,false,null],
+  [v1,{...timedV2,readyState:"closed"},true,null],
+  [v1,null,true,null],
+  [{...v1,readyState:"closed"},timedV2,null,null],
+  [null,null,null,null],
 ]) {
-  const actual=vm.runInNewContext("({"+reliability+"})",{e2eeChannel:channel});
+  const actual=vm.runInNewContext(selector+"\nconst activeChannel=ucrActiveE2eeMediaChannel();({"+reliability+"})",{e2eeChannel:v1Channel,e2eeChannelV2:v2Channel});
   assert.equal(actual.channelOrdered,ordered);
   assert.equal(actual.channelLifetimeMs,lifetime);
 }
-const absent=vm.runInNewContext("({"+reliability+"})",{});
+const absent=vm.runInNewContext(selector+"\nconst activeChannel=ucrActiveE2eeMediaChannel();({"+reliability+"})",{});
 assert.equal(absent.channelOrdered,null);
 assert.equal(absent.channelLifetimeMs,null);
 const start=html.indexOf("function readAscii(bytes,start,length){");
