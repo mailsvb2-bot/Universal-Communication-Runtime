@@ -2473,6 +2473,15 @@ assert.throws(() => ucrVideoEncodingTarget(0, 1080), /invalid measured source vi
   }
   assert.equal(last.bitrate, full, "quality must return to full when the channel recovers");
   assert.equal(last.stage, 0);
+  // Five samples per second must not accelerate the recovery clock.
+  let rapid = ucrVideoRateInitial(400_000);
+  for (let i=0;i<9;i++) {
+    const r=ucrVideoRateStep(rapid,sample({elapsedMs:200}),full);
+    assert.equal(r.bitrate,400_000);
+    rapid=r.state;
+  }
+  const recovered=ucrVideoRateStep(rapid,sample({elapsedMs:200}),full);
+  assert.ok(recovered.bitrate>400_000 && recovered.bitrate<415_000);
   // Rejected sends, device pressure and receiver loss feedback never raise the rate.
   const base = ucrVideoRateInitial(400_000);
   assert.ok(ucrVideoRateStep(base, sample({congested: true}), 830_000).bitrate < 400_000);
@@ -3203,7 +3212,7 @@ try {
 // video. This tests the real browser transport function, not a mock priority
 // implementation; permission/MLS checks stay in the portable adapter.
 {
-  const start = browser.indexOf("function ucrTransportError(code,message){");
+  const start = browser.indexOf("const ucrAdmittedBytesByChannel=new WeakMap();");
   const end = browser.indexOf("function endpointMediaSources(){", start);
   assert.ok(start >= 0 && end > start, "encrypted sender must accept media class");
   const sentChunks: Uint8Array[] = [];

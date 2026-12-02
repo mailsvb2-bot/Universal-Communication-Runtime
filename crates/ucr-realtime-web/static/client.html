@@ -2012,6 +2012,8 @@ function ucrInstallPathStats(peer){
   },1000);
 }
 window.ucrEncryptedTransportPathStats=()=>ucrPathStatsSample;
+const ucrAdmittedBytesByChannel=new WeakMap();
+window.ucrEncryptedTransportAdmittedBytes=()=>ucrAdmittedBytesByChannel.get(ucrActiveE2eeMediaChannel())||0;
 function ucrTransportError(code,message){const error=new Error(message);error.code=code;return error;}
 function ucrActiveE2eeMediaChannel(){
   if(typeof e2eeChannel==="undefined"||e2eeChannel?.readyState!=="open")return null;
@@ -2048,6 +2050,7 @@ function sendE2eeEnvelope(wire,mediaKind,keyframe=false){
     if(v2)view.setUint8(24,mediaKind==="video"&&keyframe===true?1:0);
     chunk.set(bytes.subarray(start,end),header);
     channel.send(chunk);
+    ucrAdmittedBytesByChannel.set(channel,(ucrAdmittedBytesByChannel.get(channel)||0)+chunk.byteLength);
   }
   if(typeof packetCount==="number"){
     packetCount++;

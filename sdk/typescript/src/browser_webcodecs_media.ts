@@ -7,7 +7,6 @@ import {
   ucrRequestRemoteVideoKeyframe,
   ucrVideoQueueDelayMs,
   ucrVideoTransportMayEncode,
-  UCR_VIDEO_MAX_QUEUE_MS,
 } from "./portable_endpoint_media.ts";
 export {
   ucrVideoQueueDelayMs,
@@ -412,12 +411,13 @@ export function ucrVideoRateStep(
   } else if (sample.lossFeedback) {
     healthy = 0;
   } else if (!growing && sample.bufferedBytes < 16 * 1024 && queueMs < 100) {
-    healthy = Math.min(10, healthy + 1);
-    if (healthy >= 2) {
+    healthy = Math.min(10, healthy + Math.min(sample.elapsedMs, 1000) / 1000);
+    if (healthy >= 2 - 1e-9) {
       // Probe fast up to the proven capacity, slowly (+5 %/s) beyond it.
       const proven = drainBps > 0 ? drainBps * 0.9 : Number.POSITIVE_INFINITY;
-      targetBps = Math.max(targetBps * 1.05 + 4_000,
-        Math.min(proven, targetBps * 1.08 + 16_000));
+      const seconds = Math.min(sample.elapsedMs, 1000) / 1000;
+      targetBps = Math.max(targetBps * Math.pow(1.05, seconds) + 4_000 * seconds,
+        Math.min(proven, targetBps * Math.pow(1.08, seconds) + 16_000 * seconds));
     }
   } else {
     healthy = 0;
@@ -480,7 +480,11 @@ const ucrVideoAdaptation = {stage: 0, changes: 0, bufferedBytes: 0, encoderQueue
   targetBps: 0, drainBps: 0, queueDelayMs: 0, lossFeedback: 0, requestedKeyframesDeferred: 0};
 /** Bytes produced by all local encoders (audio + video) for the shared
  * encrypted transport; the rate controller derives the drain rate from it. */
-let ucrEncodedBytesTotal = 0;
+function ucrTransportAdmittedBytes(): number {
+  const probe = (globalThis as unknown as {ucrEncryptedTransportAdmittedBytes?: () => number}).ucrEncryptedTransportAdmittedBytes;
+  try { const n = probe?.(); return Number.isSafeInteger(n) && n! >= 0 ? n! : 0; }
+  catch { return 0; }
+}
 (globalThis as unknown as {__ucrVideoAdaptation?: typeof ucrVideoAdaptation})
   .__ucrVideoAdaptation = ucrVideoAdaptation;
 const MAX_VIDEO_ENCODER_QUEUE = 2;
@@ -702,7 +706,6 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
       }
       const bytes = new Uint8Array(chunk.byteLength);
       chunk.copyTo(bytes);
-      ucrEncodedBytesTotal += chunk.byteLength;
       try {
         if (kind === "audio") ucrAudioCounters.encoded++;
         else {
@@ -829,7 +832,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     let rateState: UcrVideoRateState | null = null;
     // Transport publishes aggregate congestion counters from the SAME
     // authenticated ordered E2EE DataChannel. A short send() pressure spike
-    // can clear before the once-per-second bufferedAmount sample; without
+    // can clear before the periodic bufferedAmount sample; without
     // this feedback video stays at full bitrate while audio waits behind it.
     const initialCongestion = (globalThis as unknown as {
       __ucrMediaStageMetrics?: {sendQueueCongested?: number};
@@ -945,12 +948,13 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
             // measurement after reconnect applies immediately.
             if (buffered >= 0) {
               lastQualitySample = frame.timestamp;
-              if (!rateState) rateState = ucrVideoRateInitial(full.bitrate, buffered, ucrEncodedBytesTotal);
+              const admittedBytes = ucrTransportAdmittedBytes();
+              if (!rateState) rateState = ucrVideoRateInitial(full.bitrate, buffered, admittedBytes);
               const lossFeedback = keyframeDemand > 0 || bwe.hold;
               if (keyframeDemand > 0) ucrVideoAdaptation.lossFeedback++;
               keyframeDemand = 0;
               const next = ucrVideoRateStep(rateState, {
-                bufferedBytes: buffered, encodedBytes: ucrEncodedBytesTotal,
+                bufferedBytes: buffered, encodedBytes: admittedBytes,
                 elapsedMs: Math.max(1, wall - lastQualityWall),
                 congested: transportPressure || bwe.pressure,
                 lossFeedback, devicePressure: devicePressure || encoder.encodeQueueSize >= 2,

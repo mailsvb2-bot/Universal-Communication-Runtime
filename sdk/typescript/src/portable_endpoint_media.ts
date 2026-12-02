@@ -675,10 +675,11 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
         }).__ucrVideoAdaptation?.drainBps) || 0;
         if (Number.isFinite(buffered) && buffered >= 0 &&
             !ucrVideoTransportMaySend(buffered, drain, ownedFrame.keyframe === true)) {
-          if (metrics) metrics.expiredBeforeSeal++;
           ucrMediaStageMetrics.videoExpired++;
-          this.#videoBackpressureNeedsKeyframe.add(ownedFrame.streamId);
-          return;
+          // Route shedding through the existing congestion handling; sealed
+          // nonces remain consumed and unsent bytes are not transport traffic.
+          throw Object.assign(new Error("video transport latency budget exceeded"),
+            {code: "UCR_TRANSPORT_QUEUE_CONGESTED"});
         }
       }
       this.#sender(wire, ownedFrame.mediaKind, ownedFrame.keyframe === true);
