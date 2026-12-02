@@ -735,7 +735,7 @@ let receiveRosterSources=[],receiveSpeakerId=null,receiveSpeakerCandidate=null,r
 let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audioLevelContext=null,audioLevelAnalyser=null,audioLevelSource=null,audioLevelBuffer=null;
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
-const UCR_CLIENT_BUILD="2026-12-02-relay-r6";
+const UCR_CLIENT_BUILD="2026-12-02-stutter-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -2012,6 +2012,8 @@ function ucrInstallPathStats(peer){
   },1000);
 }
 window.ucrEncryptedTransportPathStats=()=>ucrPathStatsSample;
+const ucrAdmittedBytesByChannel=new WeakMap();
+window.ucrEncryptedTransportAdmittedBytes=()=>ucrAdmittedBytesByChannel.get(ucrActiveE2eeMediaChannel())||0;
 function ucrTransportError(code,message){const error=new Error(message);error.code=code;return error;}
 function ucrActiveE2eeMediaChannel(){
   if(typeof e2eeChannel==="undefined"||e2eeChannel?.readyState!=="open")return null;
@@ -2048,6 +2050,7 @@ function sendE2eeEnvelope(wire,mediaKind,keyframe=false){
     if(v2)view.setUint8(24,mediaKind==="video"&&keyframe===true?1:0);
     chunk.set(bytes.subarray(start,end),header);
     channel.send(chunk);
+    ucrAdmittedBytesByChannel.set(channel,(ucrAdmittedBytesByChannel.get(channel)||0)+chunk.byteLength);
   }
   if(typeof packetCount==="number"){
     packetCount++;

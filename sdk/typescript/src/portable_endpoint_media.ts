@@ -13,6 +13,47 @@ import {
   type VideoSourceKind,
 } from "./sfu_forward_wire.ts";
 
+/** Encrypted-send-queue latency bound. A video delta older than this in the
+ * DataChannel is already late for real-time playout; sending more deltas
+ * behind it only extends the freeze. Keyframes may still go out so the
+ * receiver can resynchronize. 300 ms is about one relay RTT plus a retransmit
+ * and matches the product rule "no queue delay above ~300 ms".
+ */
+export const UCR_VIDEO_MAX_QUEUE_MS = 300;
+/** Absolute pre-encode ceiling, well under the 256 KiB video admission cap. */
+export const UCR_VIDEO_ENCODE_BUFFER_CEILING = 128 * 1024;
+/** When the drain rate is not yet measured, assume a modest relay rate so a
+ * byte count still has a latency meaning (16 KiB ≈ 320 ms). */
+export const UCR_VIDEO_FALLBACK_DRAIN_BPS = 400_000;
+
+export function ucrVideoQueueDelayMs(
+  bufferedBytes: number, drainBps: number, floorBps = UCR_VIDEO_FALLBACK_DRAIN_BPS,
+): number {
+  // A measured drain, even if below the fallback, is the real capacity.
+  // Only an unknown (0) drain uses the floor.
+  const rate = drainBps > 0 ? drainBps : floorBps;
+  return bufferedBytes * 8000 / Math.max(rate, 1);
+}
+
+/** Pre-encode admission: do not create a new delta into a late queue. */
+export function ucrVideoTransportMayEncode(bufferedBytes: number, drainBps = 0): boolean {
+  if (!Number.isFinite(bufferedBytes) || bufferedBytes < 0 ||
+      bufferedBytes >= UCR_VIDEO_ENCODE_BUFFER_CEILING) return false;
+  // Sub-2 KiB probe noise is not a backlog.
+  if (bufferedBytes < 2 * 1024) return true;
+  return ucrVideoQueueDelayMs(bufferedBytes, drainBps) <= UCR_VIDEO_MAX_QUEUE_MS;
+}
+
+/** Send-gate admission: drop late deltas, keep keyframes under the 256 KiB cap. */
+export function ucrVideoTransportMaySend(
+  bufferedBytes: number, drainBps: number, keyframe: boolean,
+): boolean {
+  if (!Number.isFinite(bufferedBytes) || bufferedBytes < 0) return false;
+  if (keyframe) return bufferedBytes < 256 * 1024;
+  return ucrVideoTransportMayEncode(bufferedBytes, drainBps);
+}
+
+
 /**
  * Platform-independent endpoint media pipeline.
  *
@@ -619,6 +660,27 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       if (!this.#sender) {
         ucrMediaStageMetrics.sendUnavailable++;
         throw new Error("media sender unavailable");
+      }
+      // Bound the DataChannel queue by LATENCY, not only by the time spent in
+      // this JS authorization lane (maxQueueAgeMs above). A delta sealed in
+      // 2 ms is still late if the SCTP buffer already holds 300 ms of video.
+      if (ownedFrame.mediaKind === "video") {
+        const probe = (globalThis as unknown as {
+          ucrEncryptedTransportBufferedAmount?: () => number;
+        }).ucrEncryptedTransportBufferedAmount;
+        let buffered = Number.NaN;
+        try { if (typeof probe === "function") buffered = Number(probe()); } catch { /* unknown */ }
+        const drain = Number((globalThis as unknown as {
+          __ucrVideoAdaptation?: {drainBps?: number};
+        }).__ucrVideoAdaptation?.drainBps) || 0;
+        if (Number.isFinite(buffered) && buffered >= 0 &&
+            !ucrVideoTransportMaySend(buffered, drain, ownedFrame.keyframe === true)) {
+          ucrMediaStageMetrics.videoExpired++;
+          // Route shedding through the existing congestion handling; sealed
+          // nonces remain consumed and unsent bytes are not transport traffic.
+          throw Object.assign(new Error("video transport latency budget exceeded"),
+            {code: "UCR_TRANSPORT_QUEUE_CONGESTED"});
+        }
       }
       this.#sender(wire, ownedFrame.mediaKind, ownedFrame.keyframe === true);
       // A video reference may have been lost while the video channel was

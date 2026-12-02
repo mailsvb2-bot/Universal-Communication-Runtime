@@ -138,7 +138,7 @@ assert.equal(receiveCtx.e2eeV2LossCounters.pendingEvictions,priorEvictions+1);
 assert.equal(receiveCtx.receiveV2(v2Chunk(301,tail,1,2,splitTotal,false)),null,
   "evicted dependent delta cannot be revived after the replay floor advances");
 
-const sendStart=html.indexOf("function ucrTransportError(code,message){");
+const sendStart=html.indexOf("const ucrAdmittedBytesByChannel=new WeakMap();");
 const sendEnd=html.indexOf("function endpointMediaSources(){",sendStart);
 assert.ok(sendStart>=0&&sendEnd>sendStart);
 const sentV1=[],sentV2=[];
@@ -149,17 +149,20 @@ const sendCtx={
   e2eeMessageId:1,e2eeV2Selected:false,packetCount:0,
   window:{__ucrAudioCounters:{transportQueued:0}},
   ui:{packets:{textContent:""}},
+  WeakMap,
 };
 vm.runInNewContext(html.slice(sendStart,sendEnd)+
   "\nthis.publish=sendE2eeEnvelope;",sendCtx);
 sendCtx.publish(Uint8Array.of(10,20,30),"video",true);
 assert.equal(sentV1.length,0,"v2 transport must not duplicate encrypted frame on v1");
 assert.equal(sentV2.length,1);
+assert.equal(sendCtx.window.ucrEncryptedTransportAdmittedBytes(),sentV2[0].byteLength);
 assert.equal(new DataView(sentV2[0].buffer).getUint8(24),1,
   "verified video keyframe metadata must survive as v2 recovery flag");
 assert.equal(sendCtx.e2eeV2Selected,true);
 // Plain browser with no Rust v2 offer stays on exact v1 envelope contract.
 sendCtx.e2eeChannelV2=null;
+assert.equal(sendCtx.window.ucrEncryptedTransportAdmittedBytes(),0);
 sendCtx.publish(Uint8Array.of(1,2),"audio",false);
 assert.equal(sentV1.length,1);
 assert.equal(String.fromCharCode(...sentV1[0].slice(0,8)),"UCRCHK01");
