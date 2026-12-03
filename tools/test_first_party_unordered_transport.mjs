@@ -232,3 +232,42 @@ console.log("PASS: v2 loss/reorder/replay bounds, keyframe metadata, v1 fallback
   assert.equal(sent.length,2,"closing channel is never used");
 }
 console.log("ok keyframe feedback");
+
+
+// A passive listener must recover a lost audio capability acknowledgement
+// without publishing any media. Closing a retired channel must stop its timer.
+{
+  const start=html.indexOf("function attachAudioE2eeDataChannel(channel){");
+  const end=html.indexOf("function attachE2eeDataChannel(channel){",start);
+  assert.ok(start>=0&&end>start);
+  let tick=null, cleared=0;
+  const sent=[];
+  const ctx={e2eeAudioChannel:null,e2eeAudioSelected:false,e2eeAudioHelloTimer:null,
+    Uint8Array,TextEncoder,readAscii:(bytes,start,len)=>String.fromCharCode(...bytes.slice(start,start+len)),
+    setInterval(fn,ms){assert.equal(ms,250);tick=fn;return 1;},
+    clearInterval(id){assert.equal(id,1);tick=null;cleared++;},
+    sessionActive:false,mediaActive:false};
+  vm.runInNewContext(html.slice(start,end)+"\nthis.attach=attachAudioE2eeDataChannel;",ctx);
+  const channel={readyState:"open",bufferedAmount:0,send:bytes=>sent.push(bytes)};
+  ctx.attach(channel);
+  assert.equal(sent.length,1);
+  tick(); // first acknowledgement lost, no outgoing media
+  assert.equal(sent.length,2);
+  channel.bufferedAmount=16000;
+  tick();
+  assert.equal(sent.length,2,"hello respects audio queue limit");
+  channel.bufferedAmount=0;
+  channel.onmessage({data:new TextEncoder().encode("UCRAUD03").buffer});
+  assert.equal(ctx.e2eeAudioSelected,true);
+  assert.equal(tick,null);
+  assert.equal(cleared,1);
+  channel.onclose();
+  assert.equal(ctx.e2eeAudioChannel,null);
+  ctx.e2eeAudioSelected=false;
+  const next={readyState:"open",bufferedAmount:0,send:bytes=>sent.push(bytes)};
+  ctx.attach(next);
+  assert.equal(typeof tick,"function");
+  next.onclose();
+  assert.equal(tick,null);
+  assert.equal(cleared,2);
+}
