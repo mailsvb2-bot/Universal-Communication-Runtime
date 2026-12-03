@@ -2035,10 +2035,9 @@ fn live_webrtc_ice_configuration(config: &WebRtcSessionConfig) -> RTCConfigurati
     }
 }
 
-async fn create_live_peer_connection(
+async fn create_live_peer_engine(
     config: &WebRtcSessionConfig,
-    e2ee_ingress: Option<tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>>,
-) -> Result<(LiveWebRtcSession, WebRtcSessionDescription), LiveWebRtcCreateFailure> {
+) -> Result<Arc<RTCPeerConnection>, LiveWebRtcCreateFailure> {
     let mut media_engine = MediaEngine::default();
     media_engine
         .register_default_codecs()
@@ -2051,9 +2050,18 @@ async fn create_live_peer_connection(
         .with_setting_engine(live_webrtc_setting_engine(config))
         .build();
     let engine_config = live_webrtc_ice_configuration(config);
-    let peer_connection = Arc::new(api.new_peer_connection(engine_config).await.map_err(|_| {
-        LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::TemporarilyUnavailable)
-    })?);
+    Ok(Arc::new(
+        api.new_peer_connection(engine_config).await.map_err(|_| {
+            LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::TemporarilyUnavailable)
+        })?,
+    ))
+}
+
+async fn create_live_peer_connection(
+    config: &WebRtcSessionConfig,
+    e2ee_ingress: Option<tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>>,
+) -> Result<(LiveWebRtcSession, WebRtcSessionDescription), LiveWebRtcCreateFailure> {
+    let peer_connection = create_live_peer_engine(config).await?;
     let mut audio_channel = None;
     let e2ee_channel = match e2ee_ingress {
         Some(ingress_tx) => {
