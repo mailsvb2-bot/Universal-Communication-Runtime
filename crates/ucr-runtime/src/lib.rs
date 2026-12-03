@@ -3643,12 +3643,20 @@ async fn run_webrtc_e2ee_session_lane(
     tokio::join!(
         consume_webrtc_e2ee_lane(audio, |batch| {
             forward_webrtc_e2ee_fresh_batch(
-                &service, &registry, &provider, batch, &WEBRTC_E2EE_LANE_AUDIO_STALE,
+                &service,
+                &registry,
+                &provider,
+                batch,
+                &WEBRTC_E2EE_LANE_AUDIO_STALE,
             )
         }),
         consume_webrtc_e2ee_lane(video, |batch| {
             forward_webrtc_e2ee_fresh_batch(
-                &service, &registry, &provider, batch, &WEBRTC_E2EE_LANE_VIDEO_STALE,
+                &service,
+                &registry,
+                &provider,
+                batch,
+                &WEBRTC_E2EE_LANE_VIDEO_STALE,
             )
         }),
     );
@@ -3692,7 +3700,8 @@ mod webrtc_e2ee_lane_tests {
         atx.send(9).await.expect("enqueue audio");
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), delivered_rx)
-                .await.expect("audio must not wait for video")
+                .await
+                .expect("audio must not wait for video")
                 .expect("audio delivered"),
             vec![9]
         );
@@ -3750,8 +3759,6 @@ mod webrtc_e2ee_lane_tests {
         assert_eq!(dropped, 2);
         assert_eq!(keep, vec![2, 3]);
     }
-
-
 }
 
 async fn route_webrtc_e2ee_frame_via_configured_route(
