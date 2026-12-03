@@ -330,7 +330,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15-intel]
+        # Independent hosted VMs avoid a single CoreSimulator failure domain.
+        runner: [macos-15-intel, macos-15]
     runs-on: ${{ matrix.runner }}
     needs: desktop-browser-smoke
     timeout-minutes: 40
