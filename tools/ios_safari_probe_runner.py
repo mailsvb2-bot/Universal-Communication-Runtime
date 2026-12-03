@@ -147,7 +147,7 @@ def recover_coresimulator() -> None:
 
 
 def boot_simulator(udid: str) -> None:
-    """Require both a booted OS and responsive launch services."""
+    """Require a booted OS; actual navigation proves browser readiness."""
     boot = run(["xcrun", "simctl", "boot", udid], timeout=60, check=False)
     if boot.returncode != 0:
         raise RuntimeError(f"simctl boot failed: {boot.stdout[-2000:]}")
@@ -158,17 +158,10 @@ def boot_simulator(udid: str) -> None:
     )
     if status.returncode != 0:
         raise RuntimeError(f"bootstatus failed: {status.stdout[-4000:]}")
-    # Boot completion alone does not guarantee SpringBoard and its app
-    # launch service are ready. Verify the actual Safari launch path before
-    # asking it to navigate to the evidence page.
-    launch = run(
-        ["xcrun", "simctl", "launch", udid, SAFARI_BUNDLE_ID],
-        timeout=90,
-        check=False,
-    )
-    if launch.returncode != 0:
-        raise RuntimeError(f"Mobile Safari launch failed: {launch.stdout[-2000:]}")
-    print(f"Mobile Safari launch confirmed on {udid}: {launch.stdout[-500:]}", flush=True)
+    # Navigation itself launches Safari. A separate simctl launch is not
+    # proof of browser readiness and can hang even after successful boot.
+    # Only the authenticated browser self-probe establishes readiness.
+    print(f"Simulator boot confirmed on {udid}; awaiting real Safari evidence", flush=True)
 
 
 def wait_for_probe(

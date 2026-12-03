@@ -21,24 +21,23 @@ class SimulatorBootTests(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
 
     @patch("tools.ios_safari_probe_runner.run")
-    def test_bootstatus_without_safari_launch_is_not_ready(self, run):
+    def test_bootstatus_failure_never_reaches_navigation(self, run):
         from tools.ios_safari_probe_runner import boot_simulator
         run.side_effect = [
             subprocess.CompletedProcess([], 0, ""),
-            subprocess.CompletedProcess([], 0, ""),
-            subprocess.CompletedProcess([], 1, "launch rejected"),
+            subprocess.CompletedProcess([], 1, "bootstatus rejected"),
         ]
-        with self.assertRaisesRegex(RuntimeError, "Mobile Safari launch failed"):
+        with self.assertRaisesRegex(RuntimeError, "bootstatus failed"):
             boot_simulator("device")
-        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_count, 2)
 
     @patch("tools.ios_safari_probe_runner.run")
-    def test_boot_and_launch_are_sequential_and_bounded(self, run):
+    def test_boot_has_no_redundant_safari_launch_gate(self, run):
         from tools.ios_safari_probe_runner import boot_simulator
-        run.return_value = subprocess.CompletedProcess([], 0, "Safari: 42")
+        run.return_value = subprocess.CompletedProcess([], 0, "")
         boot_simulator("device")
         self.assertEqual([call.args[0][2] for call in run.call_args_list],
-                         ["boot", "bootstatus", "launch"])
+                         ["boot", "bootstatus"])
         self.assertTrue(all(call.kwargs["timeout"] > 0 for call in run.call_args_list))
 
 
