@@ -160,6 +160,23 @@ assert.equal(sendCtx.window.ucrEncryptedTransportAdmittedBytes(),sentV2[0].byteL
 assert.equal(new DataView(sentV2[0].buffer).getUint8(24),1,
   "verified video keyframe metadata must survive as v2 recovery flag");
 assert.equal(sendCtx.e2eeV2Selected,true);
+// Negotiated audio has its own queue and cannot be blocked by video backlog.
+const sentAudio=[];
+sendCtx.e2eeAudioSelected=true;
+sendCtx.e2eeAudioChannel={readyState:"open",bufferedAmount:0,send:bytes=>sentAudio.push(bytes)};
+sendCtx.e2eeChannelV2.bufferedAmount=256*1024;
+sendCtx.publish(Uint8Array.of(7,8,9),"audio",false);
+assert.deepEqual([...sentAudio[0]],[7,8,9]);
+assert.equal(sentV2.length,1,"audio never duplicates on video");
+assert.equal(sentV1.length,0);
+sendCtx.e2eeAudioChannel.bufferedAmount=16000;
+assert.throws(()=>sendCtx.publish(Uint8Array.of(1),"audio"),/Audio stream congested/);
+sendCtx.e2eeAudioChannel.readyState="closed";
+assert.throws(()=>sendCtx.publish(Uint8Array.of(1),"audio"),/Audio stream closed/);
+sendCtx.e2eeAudioSelected=false;
+sendCtx.e2eeAudioChannel=null;
+sendCtx.e2eeChannelV2.bufferedAmount=0;
+sendCtx.window.__ucrAudioCounters.transportQueued=0;
 // Plain browser with no Rust v2 offer stays on exact v1 envelope contract.
 sendCtx.e2eeChannelV2=null;
 assert.equal(sendCtx.window.ucrEncryptedTransportAdmittedBytes(),0);

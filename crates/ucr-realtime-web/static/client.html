@@ -527,6 +527,9 @@ function ucrDiagnosticReport(){
         activeChannel===e2eeChannelV2?"unordered-v2":"ordered-v1",
       lastActiveTransportMode:typeof e2eeLastActiveMode!=="undefined"?e2eeLastActiveMode:null,
       v2Offered:typeof e2eeChannelV2!=="undefined"&&!!e2eeChannelV2,
+      audioStreamNegotiated:e2eeAudioSelected,
+      audioStreamOpen:e2eeAudioChannel?.readyState==="open",
+      audioStreamBufferedBytes:e2eeAudioChannel?.readyState==="open"?e2eeAudioChannel.bufferedAmount:null,
       // Negotiated SCTP reliability of the currently open channel only.
       // A short lifetime may be an explicit server configuration, not an old build.
       channelOrdered:activeChannel?activeChannel.ordered===true:null,
@@ -694,6 +697,7 @@ let packetCount=0,sessionActive=false,mediaActive=false,peer=null,localStream=nu
 let firstPartyAcceptedMediaKind=null;
 let localMediaPromise=null,earlyLocalCapture=false;
 let e2eeChannel=null,e2eePending=null,e2eeMessageId=1,e2eeManagedAdapter=null,e2eeActivationGeneration=0;
+let e2eeAudioChannel=null,e2eeAudioSelected=false;
 let e2eeChannelV2=null,e2eeV2Pending=new Map(),e2eeV2ForgetThrough=null,e2eeV2Completed=new Set(),e2eeV2Selected=false,e2eeLastActiveMode=null;
 // Aggregate protocol loss accounting only: never record ciphertext or peer IDs.
 let e2eeV2LossCounters={pendingEvictions:0,keyframeEvictions:0,pressureRejectedDeltas:0,staleFragments:0,duplicateFragments:0,pendingPeak:0,keyframeRequestsSent:0,keyframeRequestsReceived:0};
@@ -735,7 +739,8 @@ let receiveRosterSources=[],receiveSpeakerId=null,receiveSpeakerCandidate=null,r
 let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audioLevelContext=null,audioLevelAnalyser=null,audioLevelSource=null,audioLevelBuffer=null;
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
-const UCR_CLIENT_BUILD="2026-12-02-stutter-r1";
+const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
+const UCR_CLIENT_BUILD="2026-12-03-split-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -1740,6 +1745,12 @@ function detachE2eeChannel(){
     e2eeChannelV2.onclose=null;e2eeChannelV2.onerror=null;
     try{e2eeChannelV2.close();}catch(_){}
   }
+  if(e2eeAudioChannel){
+    e2eeAudioChannel.onopen=null;e2eeAudioChannel.onmessage=null;
+    e2eeAudioChannel.onclose=null;e2eeAudioChannel.onerror=null;
+    try{e2eeAudioChannel.close();}catch(_){}
+  }
+  e2eeAudioChannel=null;e2eeAudioSelected=false;
   e2eeChannelV2=null;e2eeV2Pending.clear();e2eeV2ForgetThrough=null;e2eeV2Completed.clear();e2eeV2Selected=false;
   e2eeChannel=null;e2eePending=null;
   e2eeAdapterReady=false;
@@ -2024,6 +2035,27 @@ function sendE2eeEnvelope(wire,mediaKind,keyframe=false){
   if(!channel)throw ucrTransportError("UCR_TRANSPORT_CHANNEL_CLOSED","Encrypted media channel is not open");
   const bytes=wire instanceof Uint8Array?wire:new Uint8Array(wire);
   if(bytes.length===0||bytes.length>E2EE_MAX_WIRE_BYTES)throw ucrTransportError("UCR_TRANSPORT_INVALID_ENVELOPE","Encrypted media envelope exceeds transport bounds");
+  // Once negotiated, never silently send audio on the old video stream.
+  if(mediaKind==="audio"&&typeof e2eeAudioSelected!=="undefined"&&e2eeAudioSelected){
+    const audio=e2eeAudioChannel;
+    if(!audio||audio.readyState!=="open")
+      throw ucrTransportError("UCR_TRANSPORT_CHANNEL_CLOSED","Audio stream closed");
+    if(bytes.length>16000||audio.bufferedAmount+bytes.length>16000)
+      throw ucrTransportError("UCR_TRANSPORT_QUEUE_CONGESTED","Audio stream congested");
+    audio.send(bytes);
+    ucrAdmittedBytesByChannel.set(audio,(ucrAdmittedBytesByChannel.get(audio)||0)+bytes.byteLength);
+    if(typeof packetCount==="number"){packetCount++;if(typeof ui!=="undefined"&&ui.packets)ui.packets.textContent=String(packetCount);}
+    if(window.__ucrAudioCounters)window.__ucrAudioCounters.transportQueued++;
+    return;
+  }
+  // Repeat the capability probe over the bounded unreliable stream until ack.
+  if(typeof e2eeAudioChannel!=="undefined"&&e2eeAudioChannel?.readyState==="open"&&!e2eeAudioSelected){
+    const now=Date.now();
+    if(now-(sendE2eeEnvelope.audioHelloAt||0)>=250){
+      sendE2eeEnvelope.audioHelloAt=now;
+      try{e2eeAudioChannel.send(new TextEncoder().encode("UCRAUD03"));}catch(_){}
+    }
+  }
   const v2=typeof e2eeChannelV2!=="undefined"&&channel===e2eeChannelV2;
   const header=v2?E2EE_V2_HEADER_BYTES:E2EE_CHUNK_HEADER_BYTES;
   const payloadSize=v2?E2EE_V2_PAYLOAD_BYTES:E2EE_CHUNK_PAYLOAD_BYTES;
@@ -2360,7 +2392,47 @@ async function activateE2eeAdapter(){
       ?"Endpoint E2EE media transport active and sealed state persisted locally. Media keys remain on this endpoint."
       :"Endpoint E2EE media transport active. Media keys remain on this endpoint.";
 }
+function attachAudioE2eeDataChannel(channel){
+  if(e2eeAudioChannel){channel.close();return;}
+  e2eeAudioChannel=channel;channel.binaryType="arraybuffer";
+  const hello=new TextEncoder().encode("UCRAUD03");
+  const announce=()=>{
+    if(e2eeAudioChannel!==channel||channel.readyState!=="open")return;
+    try{channel.send(hello);}catch(_){}
+  };
+  channel.onopen=announce;
+  channel.onmessage=event=>{
+    if(e2eeAudioChannel!==channel)return;
+    const wire=new Uint8Array(event.data);
+    if(wire.length===8&&readAscii(wire,0,8)==="UCRAUD03"){
+      e2eeAudioSelected=true;return;
+    }
+    if(!e2eeAudioSelected||!e2eeAdapterReady||
+       !e2eeChannel||e2eeChannel.readyState!=="open"||
+       !wire.length||wire.length>16000)return;
+    const adapter=requireCompatibleE2eeAdapter(e2eeAdapter());
+    if(!adapter||typeof adapter.onEnvelope!=="function")return;
+    packetCount++;ui.packets.textContent=String(packetCount);
+    Promise.resolve(adapter.onEnvelope(wire)).catch(error=>{
+      if(ucrDiagnosticReason(error?.message)!=="MEDIA_REPLAY_REJECTED")
+        ucrRecordDiagnostic("Audio envelope rejected: "+ucrDiagnosticReason(error?.message),"media");
+    });
+  };
+  const closed=()=>{
+    if(e2eeAudioChannel!==channel)return;
+    e2eeAudioChannel=null;
+    if(e2eeAudioSelected&&sessionActive&&mediaActive){
+      webrtcNeedsPeerRebuild=true;scheduleWebRtcRetry();
+    }
+  };
+  channel.onclose=closed;
+  channel.onerror=()=>{if(channel.readyState==="closed")closed();};
+  if(channel.readyState==="open")announce();
+}
 function attachE2eeDataChannel(channel){
+  if(typeof E2EE_AUDIO_CHANNEL_LABEL!=="undefined"&&channel.label===E2EE_AUDIO_CHANNEL_LABEL){
+    attachAudioE2eeDataChannel(channel);return;
+  }
   if(typeof E2EE_UNORDERED_CHANNEL_LABEL!=="undefined"&&
      channel.label===E2EE_UNORDERED_CHANNEL_LABEL){
     attachUnorderedE2eeDataChannel(channel);return;

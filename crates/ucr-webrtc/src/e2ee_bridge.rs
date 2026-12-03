@@ -377,6 +377,146 @@ pub(crate) struct LiveWebRtcE2eeChannel {
     /// until then (or forever, for v1-only peers) the reliable v1 channel is
     /// used — that is the version negotiation and fallback.
     unordered: Option<UnorderedE2eeChannel>,
+    pub(crate) audio: Arc<LiveAudioChannel>,
+}
+
+// The audio stream has its own admission lane and no ordered delivery
+// dependency on fragmented video. The existing peer and SFU remain owners.
+pub(crate) const AUDIO_CHANNEL_LABEL: &str = "ucr.e2ee.audio.v3";
+const AUDIO_CHANNEL_HELLO: &[u8; 8] = b"UCRAUD03";
+const AUDIO_MAX_BUFFERED: usize = 16_000;
+
+pub(crate) struct LiveAudioChannel {
+    channel: Arc<RTCDataChannel>,
+    negotiated: Arc<AtomicBool>,
+    pub(crate) send_lane: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl LiveAudioChannel {
+    pub(crate) fn negotiated(&self) -> bool {
+        self.negotiated.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn send(
+        &self,
+        envelope: &SfuForwardEnvelope,
+        deadline: Instant,
+        close_rx: &mut broadcast::Receiver<crate::LiveWebRtcCloseSignal>,
+        session_key: &str,
+        offer_id: &str,
+    ) -> Result<(), crate::WebRtcProviderError> {
+        if envelope.frame.header.media_kind != MediaKind::Audio
+            || self.channel.ready_state()
+                != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+        {
+            return Err(crate::WebRtcProviderError::SessionUnavailable);
+        }
+        let wire = encode_webrtc_e2ee_envelope(envelope)
+            .map_err(|_| crate::WebRtcProviderError::Internal)?;
+        let buffered = cancellable_transport_operation(
+            self.channel.buffered_amount(),
+            deadline,
+            close_rx,
+            session_key,
+            offer_id,
+            Ok,
+        )
+        .await?;
+        if wire.len() > MAX_WEBRTC_E2EE_DATA_MESSAGE_BYTES
+            || buffered.saturating_add(wire.len()) > AUDIO_MAX_BUFFERED
+        {
+            E2EE_EGRESS_AUDIO_CONGESTED.fetch_add(1, Ordering::Relaxed);
+            return Err(crate::WebRtcProviderError::CapacityExceeded);
+        }
+        cancellable_transport_operation(
+            self.channel.send(&Bytes::from(wire)),
+            deadline,
+            close_rx,
+            session_key,
+            offer_id,
+            |result| result.map_err(|_| crate::WebRtcProviderError::TemporarilyUnavailable),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn drain_before_close(
+        &self,
+        deadline: Instant,
+    ) -> Result<(), crate::WebRtcProviderError> {
+        let _lane = self.send_lane.lock().await;
+        wait_for_buffered_amount_zero(
+            || self.channel.buffered_amount(),
+            || {
+                self.channel.ready_state()
+                    == webrtc::data_channel::data_channel_state::RTCDataChannelState::Closed
+            },
+            deadline,
+        )
+        .await
+    }
+}
+
+async fn create_audio_channel(
+    peer: &RTCPeerConnection,
+    session_id: &SessionId,
+    ingress: mpsc::Sender<WebRtcE2eeIngressFrame>,
+) -> Result<Arc<LiveAudioChannel>, crate::WebRtcProviderError> {
+    let init = webrtc::data_channel::data_channel_init::RTCDataChannelInit {
+        ordered: Some(false),
+        max_retransmits: Some(0),
+        ..Default::default()
+    };
+    let channel = peer
+        .create_data_channel(AUDIO_CHANNEL_LABEL, Some(init))
+        .await
+        .map_err(|_| crate::WebRtcProviderError::Internal)?;
+    let negotiated = Arc::new(AtomicBool::new(false));
+    let ready = Arc::clone(&negotiated);
+    let feedback = Arc::downgrade(&channel);
+    let session_id = session_id.clone();
+    channel.on_message(Box::new(move |message| {
+        let ready = Arc::clone(&ready);
+        let feedback = feedback.clone();
+        let ingress = ingress.clone();
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            if message.is_string {
+                return;
+            }
+            if message.data.as_ref() == AUDIO_CHANNEL_HELLO {
+                // Transport capability only, never media admission.
+                if let Some(channel) = feedback.upgrade() {
+                    // Confirm on the same stream. A duplicate hello only repeats
+                    // capability acknowledgement, not any media operation.
+                    ready.store(true, Ordering::Release);
+                    let _ = channel.send(&Bytes::from_static(AUDIO_CHANNEL_HELLO)).await;
+                }
+                return;
+            }
+            if !ready.load(Ordering::Acquire)
+                || message.data.len() > MAX_WEBRTC_E2EE_DATA_MESSAGE_BYTES
+            {
+                return;
+            }
+            if let Ok(envelope) = decode_webrtc_e2ee_envelope(&message.data)
+                && envelope.frame.header.media_kind == MediaKind::Audio
+            {
+                enqueue_ingress_with_audio_reserve(
+                    &ingress,
+                    WebRtcE2eeIngressFrame {
+                        session_id,
+                        envelope,
+                    },
+                );
+            }
+        })
+    }));
+    Ok(Arc::new(LiveAudioChannel {
+        channel,
+        negotiated,
+        send_lane: Arc::new(tokio::sync::Mutex::new(())),
+    }))
 }
 
 struct UnorderedE2eeChannel {
@@ -607,6 +747,7 @@ impl LiveWebRtcE2eeChannel {
             )
             .await?;
         }
+        self.audio.drain_before_close(deadline).await?;
         Ok(())
     }
 }
@@ -617,6 +758,7 @@ pub(crate) async fn create_live_e2ee_data_channel(
     ingress_tx: mpsc::Sender<WebRtcE2eeIngressFrame>,
 ) -> Result<LiveWebRtcE2eeChannel, crate::WebRtcProviderError> {
     let ingress_tx_v2 = ingress_tx.clone();
+    let ingress_tx_audio = ingress_tx.clone();
     let channel = peer_connection
         .create_data_channel(WEBRTC_E2EE_DATA_CHANNEL_LABEL, None)
         .await
@@ -652,10 +794,12 @@ pub(crate) async fn create_live_e2ee_data_channel(
     } else {
         None
     };
+    let audio = create_audio_channel(peer_connection, session_id, ingress_tx_audio).await?;
     Ok(LiveWebRtcE2eeChannel {
         channel,
         next_message_id: 1,
         unordered,
+        audio,
     })
 }
 
