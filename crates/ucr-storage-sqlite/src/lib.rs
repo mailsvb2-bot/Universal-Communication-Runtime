@@ -221,6 +221,8 @@ CREATE TABLE active_recovery_plans (
 
 pub struct SqliteLocalStore {
     connection: Mutex<Connection>,
+    // Same durable database, independent connection for the external handoff fence.
+    authorization_fence_connection: Mutex<Connection>,
 }
 
 impl fmt::Debug for SqliteLocalStore {
@@ -253,8 +255,20 @@ impl SqliteLocalStore {
         // interleaved media authorization and session/control reads. No rows or
         // authorization decisions are cached here.
         connection.set_prepared_statement_cache_capacity(64);
+        // WAL readers can continue while the authorization handoff owns the
+        // database writer reservation. Never create a second database here.
+        let authorization_fence_connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|error| map_sqlite_error(&error))?;
+        configure_safe_connection(&authorization_fence_connection)?;
+        preflight_store_ownership(&authorization_fence_connection)?;
+        authorization_revision_store::verify_v59_objects(&authorization_fence_connection)?;
+        authorization_fence_connection
+            .busy_timeout(Duration::from_millis(100))
+            .map_err(|error| map_sqlite_error(&error))?;
         Ok(Self {
             connection: Mutex::new(connection),
+            authorization_fence_connection: Mutex::new(authorization_fence_connection),
         })
     }
 
@@ -4746,13 +4760,15 @@ mod tests {
             permission: COMMAND_ACCEPT_PERMISSION.to_owned(),
             scope: PermissionScope::Exact(scope),
         };
-        let first = SqliteLocalStore::open(db.path()).expect("first connection");
+        let first =
+            std::sync::Arc::new(SqliteLocalStore::open(db.path()).expect("first connection"));
         let second = SqliteLocalStore::open(db.path()).expect("independent connection");
         first.grant_permission(&grant).expect("initial grant");
         let expected = first.authorization_revision().expect("revision");
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let fence_store = std::sync::Arc::clone(&first);
         let fence = std::thread::spawn(move || {
             let mut action = || {
                 entered_tx
@@ -4761,11 +4777,29 @@ mod tests {
                 release_rx.recv().map_err(|_| DurableStoreError::Internal)?;
                 Ok(())
             };
-            AuthorizationEvaluator::with_authorization_revision_fence(&first, expected, &mut action)
+            AuthorizationEvaluator::with_authorization_revision_fence(&*fence_store, expected, &mut action)
         });
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("fence acquired before sink acceptance");
+
+        // A held handoff fence must not monopolize the normal connection.
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let reader_store = std::sync::Arc::clone(&first);
+        let reader = std::thread::spawn(move || {
+            read_tx
+                .send(reader_store.authorization_revision())
+                .expect("reader");
+        });
+        let read = read_rx.recv_timeout(std::time::Duration::from_secs(2));
+        if read.is_err() {
+            release_tx.send(()).expect("release blocked fence");
+            reader.join().expect("reader thread");
+            fence.join().expect("fence thread").expect("fence");
+            panic!("normal authorization reads blocked by transport fence");
+        }
+        assert_eq!(read.expect("concurrent read"), Some(expected));
+        reader.join().expect("reader thread");
 
         let (writer_started_tx, writer_started_rx) = std::sync::mpsc::channel();
         let (writer_done_tx, writer_done_rx) = std::sync::mpsc::channel();
