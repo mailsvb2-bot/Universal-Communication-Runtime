@@ -16,14 +16,12 @@ fn assert_browser_workflow(workflow: &str) {
             "missing desktop browser matrix row {browser}"
         );
     }
-    // GitHub-hosted ARM macOS cancelled twice before runner acquisition.
-    // The verified Intel runner produced authentic real iOS and Desktop Safari
-    // evidence, whereas mixing it with a cancelled ARM job poisons the workflow.
+    // Independent Intel and ARM hosts avoid a single CoreSimulator failure
+    // domain. Both run the real probe; neither may silently ignore failure.
     assert!(
-        workflow.contains("runner: [macos-15-intel]")
-            && !workflow.contains("runner: [macos-15, macos-15-intel]")
+        workflow.contains("runner: [macos-15-intel, macos-15]")
             && !workflow.contains("continue-on-error: true"),
-        "mandatory real Safari runner must avoid unallocated ARM matrix jobs",
+        "real Safari must run on independent Intel and ARM hosts without ignored failures",
     );
     assert!(
         workflow.contains("fail-fast: false")
