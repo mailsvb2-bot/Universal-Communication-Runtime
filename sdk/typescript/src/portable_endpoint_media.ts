@@ -183,7 +183,8 @@ const ucrMediaStageMetrics = {
   videoExpired: 0, videoQueueFull: 0, videoKeyframeRequests: 0,
   videoSequenceGaps: 0, videoDeltaDiscardedAfterGap: 0, videoKeyframeResyncs: 0,
   videoLateReorderedDiscarded: 0,
-  sendChannelClosed: 0, sendQueueCongested: 0, sendInvalidEnvelope: 0,
+  sendChannelClosed: 0, sendQueueCongested: 0, audioSendQueueCongested: 0,
+  videoSendQueueCongested: 0, sendInvalidEnvelope: 0,
   sendUnexpectedFailure: 0, sendUnavailable: 0,
   replayRejected: 0, replayDuplicate: 0, replayStale: 0,
   lastRxAudio: 0, lastRxVideo: 0,
@@ -715,7 +716,11 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
         transportCode = (_error && typeof _error === "object" &&
           "code" in _error) ? (_error as {code?: unknown}).code : null;
         if (transportCode === "UCR_TRANSPORT_CHANNEL_CLOSED") ucrMediaStageMetrics.sendChannelClosed++;
-        else if (transportCode === "UCR_TRANSPORT_QUEUE_CONGESTED") ucrMediaStageMetrics.sendQueueCongested++;
+        else if (transportCode === "UCR_TRANSPORT_QUEUE_CONGESTED") {
+          ucrMediaStageMetrics.sendQueueCongested++;
+          if (frame.mediaKind === "audio") ucrMediaStageMetrics.audioSendQueueCongested++;
+          else ucrMediaStageMetrics.videoSendQueueCongested++;
+        }
         else if (transportCode === "UCR_TRANSPORT_INVALID_ENVELOPE") ucrMediaStageMetrics.sendInvalidEnvelope++;
         else ucrMediaStageMetrics.sendUnexpectedFailure++;
       }
