@@ -1347,6 +1347,20 @@ fn restore_live_control(
     }
 }
 
+// Both queues feed the same canonical admission path. The biased selection
+// reserves priority for audio without duplicating session/offer checks.
+async fn next_live_media_command(
+    audio: &mut tokio::sync::mpsc::Receiver<LiveWebRtcCommand>,
+    video: &mut tokio::sync::mpsc::Receiver<LiveWebRtcCommand>,
+) -> Option<LiveWebRtcCommand> {
+    tokio::select! {
+        biased;
+        command = audio.recv(), if !audio.is_closed() => command,
+        command = video.recv(), if !video.is_closed() => command,
+        else => None,
+    }
+}
+
 async fn run_live_webrtc_worker(
     mut commands: tokio::sync::mpsc::Receiver<LiveWebRtcCommand>,
     mut media_commands: tokio::sync::mpsc::Receiver<LiveWebRtcCommand>,
@@ -1408,20 +1422,8 @@ async fn run_live_webrtc_worker(
                     complete_live_create(&mut sessions, &mut pending, key, outcome, shutdown.load(Ordering::Acquire)).await;
                 }
             }
-            command = audio_commands.recv(), if !audio_commands.is_closed() => {
-                if let Some(command) = command {
-                    // A reserved peer is temporarily busy, not missing. Do not
-                    // invalidate its cached offer or admit media during control.
-                    if let LiveWebRtcCommand::SendE2ee { session_id, .. } = &command
-                        && controls.contains_key(&session_key(session_id))
-                    {
-                        reject_live_control(command);
-                    } else {
-                        handle_live_webrtc_command(command, &mut sessions, &shutdown, e2ee_ingress.as_ref()).await;
-                    }
-                }
-            }
-            command = media_commands.recv(), if !media_commands.is_closed() => {
+            command = next_live_media_command(&mut audio_commands, &mut media_commands),
+                if !audio_commands.is_closed() || !media_commands.is_closed() => {
                 if let Some(command) = command {
                     // A reserved peer is temporarily busy, not missing. Do not
                     // invalidate its cached offer or admit media during control.
