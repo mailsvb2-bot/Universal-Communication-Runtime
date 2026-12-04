@@ -445,7 +445,7 @@ enum LiveWebRtcCommand {
         admission: Arc<MediaHandoffAdmission>,
         session_id: SessionId,
         offer_id: String,
-        envelope: Box<SfuForwardEnvelope>,
+        envelope: Arc<SfuForwardEnvelope>,
         close_rx: tokio::sync::broadcast::Receiver<LiveWebRtcCloseSignal>,
         deadline: Instant,
         reply: std_mpsc::Sender<Result<(), WebRtcProviderError>>,
@@ -835,6 +835,7 @@ impl LiveWebRtcProvider {
     ) -> Vec<Result<(), WebRtcProviderError>> {
         let deadline =
             Instant::now() + Duration::from_millis(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS);
+        let envelope = Arc::new(envelope.clone());
         let pending: Vec<_> = offers
             .iter()
             .map(|(session_id, offer_id)| {
@@ -855,7 +856,7 @@ impl LiveWebRtcProvider {
                         admission: Arc::clone(&admission),
                         session_id: session_id.clone(),
                         offer_id: offer_id.clone(),
-                        envelope: Box::new(envelope.clone()),
+                        envelope: Arc::clone(&envelope),
                         close_rx: self.close_tx.subscribe(),
                         deadline,
                         reply,
@@ -1611,7 +1612,7 @@ async fn handle_live_webrtc_command(
                 sessions,
                 &session_id,
                 offer_id,
-                (*envelope, admission),
+                (envelope, admission),
                 close_rx,
                 deadline,
                 reply,
@@ -1822,7 +1823,7 @@ fn handle_live_send_e2ee(
     sessions: &HashMap<String, LiveWebRtcSession>,
     session_id: &SessionId,
     offer_id: String,
-    (envelope, admission): (SfuForwardEnvelope, Arc<MediaHandoffAdmission>),
+    (envelope, admission): (Arc<SfuForwardEnvelope>, Arc<MediaHandoffAdmission>),
     mut close_rx: tokio::sync::broadcast::Receiver<LiveWebRtcCloseSignal>,
     deadline: Instant,
     reply: std_mpsc::Sender<Result<(), WebRtcProviderError>>,

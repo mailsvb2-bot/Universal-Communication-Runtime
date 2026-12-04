@@ -18,7 +18,9 @@ assert.match(engine,/biased;[\s\S]*?commands\.recv\(\)[\s\S]*?media_commands\.re
 assert.match(engine,/async fn bounded_peer_close\(/);
 assert.match(engine,/session\.shutdown_pending = true;[\s\S]*?bounded_peer_close\(&session\.peer_connection\)\.await/);
 assert.match(engine,/close_rx: tokio::sync::broadcast::Receiver<LiveWebRtcCloseSignal>/);
-assert.match(engine,/SendE2ee \{\s*session_id: SessionId,\s*offer_id: String/);
+assert.match(engine,/SendE2ee \{\s*admission: Arc<MediaHandoffAdmission>,\s*session_id: SessionId,\s*offer_id: String/);
+assert.match(engine,/fn handle_live_send_e2ee\([\s\S]*?if command_expired\(deadline\) \|\| !admission\.begin\(\)/);
+assert.match(engine,/fn await_receipt\([\s\S]*?if self\.cancel_before_start\(\)[\s\S]*?receipt\s*\.recv\(\)/);
 assert.match(engine,/fn media_offer_id\([\s\S]*?cached_media_offer\(&self\.media_offer_cache,[\s\S]*?self\.request_on_with_timeout\([\s\S]*?LiveWebRtcCommand::GetOfferId[\s\S]*?false,\s*Duration::from_millis\(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS\)/,
   "media offer caching must read the original worker-owned offer fence");
 assert.match(engine,/let offer_id = self\.media_offer_id\(session_id\)\?;[\s\S]*?self\.send_e2ee_envelope_if_offer_matches/,
