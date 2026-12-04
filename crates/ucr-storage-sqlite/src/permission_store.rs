@@ -181,7 +181,11 @@ impl AuthorizationEvaluator for SqliteLocalStore {
         expected_revision: u64,
         action: &mut dyn FnMut() -> Result<(), DurableStoreError>,
     ) -> Result<(), DurableStoreError> {
-        let mut connection = match self.authorization_fence_connection.try_lock() {
+        let fence_connection = self
+            .authorization_fence_connection
+            .as_ref()
+            .ok_or(DurableStoreError::PermissionDenied)?;
+        let mut connection = match fence_connection.try_lock() {
             Ok(connection) => connection,
             Err(std::sync::TryLockError::WouldBlock) => {
                 return Err(DurableStoreError::Unavailable);

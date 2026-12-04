@@ -222,7 +222,7 @@ CREATE TABLE active_recovery_plans (
 pub struct SqliteLocalStore {
     connection: Mutex<Connection>,
     // Same durable database, independent connection for the external handoff fence.
-    authorization_fence_connection: Mutex<Connection>,
+    authorization_fence_connection: Option<Mutex<Connection>>,
 }
 
 impl fmt::Debug for SqliteLocalStore {
@@ -268,7 +268,7 @@ impl SqliteLocalStore {
             .map_err(|error| map_sqlite_error(&error))?;
         Ok(Self {
             connection: Mutex::new(connection),
-            authorization_fence_connection: Mutex::new(authorization_fence_connection),
+            authorization_fence_connection: Some(Mutex::new(authorization_fence_connection)),
         })
     }
 
@@ -4777,7 +4777,11 @@ mod tests {
                 release_rx.recv().map_err(|_| DurableStoreError::Internal)?;
                 Ok(())
             };
-            AuthorizationEvaluator::with_authorization_revision_fence(&*fence_store, expected, &mut action)
+            AuthorizationEvaluator::with_authorization_revision_fence(
+                &*fence_store,
+                expected,
+                &mut action,
+            )
         });
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(2))

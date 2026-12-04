@@ -839,6 +839,9 @@ mod tests {
             .expect("recording row");
         SqliteLocalStore {
             connection: Mutex::new(connection),
+            // Historical recording-only fixture has no authorization schema.
+            // Authorization fences must fail closed on this partial store.
+            authorization_fence_connection: None,
         }
     }
 
