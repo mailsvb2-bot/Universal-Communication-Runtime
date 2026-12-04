@@ -15,7 +15,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc as std_mpsc,
     },
     thread,
@@ -442,6 +442,7 @@ enum LiveWebRtcCommand {
         reply: std_mpsc::Sender<Result<(), WebRtcProviderError>>,
     },
     SendE2ee {
+        admission: Arc<MediaHandoffAdmission>,
         session_id: SessionId,
         offer_id: String,
         envelope: Box<SfuForwardEnvelope>,
@@ -455,6 +456,49 @@ enum LiveWebRtcCommand {
         deadline: Instant,
         reply: std_mpsc::Sender<Result<(), WebRtcProviderError>>,
     },
+}
+
+// The authorization owner may cancel a queued command, but must not release
+// its fence while an admitted transport future can still submit ciphertext.
+#[derive(Default)]
+struct MediaHandoffAdmission(AtomicU8);
+
+impl MediaHandoffAdmission {
+    fn begin(&self) -> bool {
+        self.0
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn cancel_before_start(&self) -> bool {
+        self.0
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn await_receipt(
+        &self,
+        receipt: &std_mpsc::Receiver<Result<(), WebRtcProviderError>>,
+        deadline: Instant,
+    ) -> Result<(), WebRtcProviderError> {
+        match receipt.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                Err(WebRtcProviderError::TemporarilyUnavailable)
+            }
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                if self.cancel_before_start() {
+                    return Err(WebRtcProviderError::TemporarilyUnavailable);
+                }
+                // The worker already owns the send. Its transport operations
+                // have the same absolute deadline; wait for cancellation or
+                // acceptance to finish before releasing authorization.
+                receipt
+                    .recv()
+                    .map_err(|_| WebRtcProviderError::TemporarilyUnavailable)?
+            }
+        }
+    }
 }
 
 pub struct LiveWebRtcProvider {
@@ -805,8 +849,10 @@ impl LiveWebRtcProvider {
                     return Err(WebRtcProviderError::TemporarilyUnavailable);
                 }
                 let (reply, receipt) = std_mpsc::channel();
+                let admission = Arc::new(MediaHandoffAdmission::default());
                 sender
                     .try_send(LiveWebRtcCommand::SendE2ee {
+                        admission: Arc::clone(&admission),
                         session_id: session_id.clone(),
                         offer_id: offer_id.clone(),
                         envelope: Box::new(envelope.clone()),
@@ -822,18 +868,15 @@ impl LiveWebRtcProvider {
                             WebRtcProviderError::TemporarilyUnavailable
                         }
                     })?;
-                Ok(receipt)
+                Ok((admission, receipt))
             })
             .collect();
         pending
             .into_iter()
             .zip(offers)
             .map(|(receipt, (session_id, offer_id))| {
-                let result = receipt.and_then(|receipt| {
-                    receipt
-                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                        .map_err(|_| WebRtcProviderError::TemporarilyUnavailable)?
-                });
+                let result = receipt
+                    .and_then(|(admission, receipt)| admission.await_receipt(&receipt, deadline));
                 if matches!(
                     result,
                     Err(WebRtcProviderError::SessionUnavailable | WebRtcProviderError::Conflict)
@@ -1556,6 +1599,7 @@ async fn handle_live_webrtc_command(
             handle_live_remote_candidate(sessions, candidate, offer_id, deadline, reply).await;
         }
         LiveWebRtcCommand::SendE2ee {
+            admission,
             session_id,
             offer_id,
             envelope,
@@ -1567,7 +1611,7 @@ async fn handle_live_webrtc_command(
                 sessions,
                 &session_id,
                 offer_id,
-                *envelope,
+                (*envelope, admission),
                 close_rx,
                 deadline,
                 reply,
@@ -1778,7 +1822,7 @@ fn handle_live_send_e2ee(
     sessions: &HashMap<String, LiveWebRtcSession>,
     session_id: &SessionId,
     offer_id: String,
-    envelope: SfuForwardEnvelope,
+    (envelope, admission): (SfuForwardEnvelope, Arc<MediaHandoffAdmission>),
     mut close_rx: tokio::sync::broadcast::Receiver<LiveWebRtcCloseSignal>,
     deadline: Instant,
     reply: std_mpsc::Sender<Result<(), WebRtcProviderError>>,
@@ -1805,6 +1849,10 @@ fn handle_live_send_e2ee(
     // remains the sole owner of peer admission and the offer fence. Other
     // sessions can make progress while this transport awaits SCTP.
     tokio::spawn(async move {
+        if command_expired(deadline) || !admission.begin() {
+            let _ = reply.send(Err(WebRtcProviderError::TemporarilyUnavailable));
+            return;
+        }
         let result = match channel {
             MediaSendLane::Shared(mut channel) => {
                 channel
@@ -2670,6 +2718,39 @@ mod tests {
             pending.is_empty(),
             "reservation released after confirmed close"
         );
+    }
+
+    #[test]
+    fn expired_queued_handoff_cannot_start_after_authorization_returns() {
+        let admission = MediaHandoffAdmission::default();
+        let (_reply, receipt) = std_mpsc::channel();
+        assert_eq!(
+            admission.await_receipt(&receipt, Instant::now()),
+            Err(WebRtcProviderError::TemporarilyUnavailable)
+        );
+        assert!(!admission.begin());
+    }
+
+    #[test]
+    fn admitted_handoff_keeps_authorization_until_terminal_receipt() {
+        let admission = Arc::new(MediaHandoffAdmission::default());
+        assert!(admission.begin());
+        let (reply, receipt) = std_mpsc::channel();
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let caller = thread::spawn(move || {
+            done_tx
+                .send(admission.await_receipt(&receipt, Instant::now()))
+                .expect("terminal result");
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        reply
+            .send(Err(WebRtcProviderError::TemporarilyUnavailable))
+            .expect("terminal cancellation");
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(Err(WebRtcProviderError::TemporarilyUnavailable))
+        );
+        caller.join().expect("authorization caller");
     }
 
     #[test]
