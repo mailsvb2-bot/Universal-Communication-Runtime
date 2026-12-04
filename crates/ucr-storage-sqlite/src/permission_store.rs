@@ -1,4 +1,4 @@
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, params};
 use ucr_core::{AuthorizationEvaluator, DurableStoreError, PermissionGrantStore};
 use ucr_model::{
     AuthorizationRequest, NamespaceId, OpaqueId, PermissionGrant, PermissionScope, PrincipalKind,
