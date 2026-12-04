@@ -632,3 +632,105 @@ async fn test_assoc_max_message_size_explicit() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn ordered_data_leaves_credit_for_unordered_without_exceeding_windows() {
+    let mut a = create_association_internal(Config {
+        net_conn: Arc::new(DumbConn {}),
+        max_receive_buffer_size: 0,
+        max_message_size: 0,
+        mtu: 0,
+        name: "media-reserve".to_owned(),
+        local_port: 5000,
+        remote_port: 5000,
+    });
+    let audio = a.create_stream(1, false).unwrap();
+    audio.set_reliability_params(true, ReliabilityType::Rexmit, 0);
+    let video = a.create_stream(2, false).unwrap();
+    video.set_reliability_params(false, ReliabilityType::Timed, 1600);
+    let payload = a.max_payload_size as usize;
+    a.cwnd = (payload * 4) as u32;
+    a.rwnd = a.cwnd;
+    let chunk = |stream_identifier, unordered, bytes| ChunkPayloadData {
+        stream_identifier,
+        unordered,
+        beginning_fragment: true,
+        ending_fragment: true,
+        payload_type: PayloadProtocolIdentifier::Binary,
+        user_data: Bytes::from(vec![0; bytes]),
+        ..Default::default()
+    };
+    for _ in 0..4 {
+        a.pending_queue.push(chunk(2, false, payload)).await;
+    }
+    let (sent, _) = a.pop_pending_data_chunks_to_send().await;
+    assert_eq!(sent.len(), 3);
+    assert_eq!(a.rwnd as usize, payload);
+    assert_eq!(a.inflight_queue.get_num_bytes(), payload * 3);
+    a.pending_queue.push(chunk(1, true, payload / 2)).await;
+    let (sent, _) = a.pop_pending_data_chunks_to_send().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].stream_identifier, 1);
+    assert_eq!(a.rwnd as usize, payload - payload / 2);
+    assert!(a.inflight_queue.get_num_bytes() <= a.cwnd as usize);
+    assert_eq!(a.pending_queue.len(), 1);
+}
+
+#[tokio::test]
+async fn media_reserve_does_not_deadlock_small_windows_or_split_fragments() {
+    let mut a = create_association_internal(Config {
+        net_conn: Arc::new(DumbConn {}),
+        max_receive_buffer_size: 0,
+        max_message_size: 0,
+        mtu: 0,
+        name: "media-small-window".to_owned(),
+        local_port: 5000,
+        remote_port: 5000,
+    });
+    let audio = a.create_stream(1, false).unwrap();
+    audio.set_reliability_params(true, ReliabilityType::Rexmit, 0);
+    let video = a.create_stream(2, false).unwrap();
+    video.set_reliability_params(false, ReliabilityType::Timed, 1600);
+    let payload = a.max_payload_size as usize;
+    a.cwnd = payload as u32;
+    a.rwnd = a.cwnd;
+    a.pending_queue.push(ChunkPayloadData {
+        stream_identifier: 2,
+        beginning_fragment: true,
+        ending_fragment: false,
+        payload_type: PayloadProtocolIdentifier::Binary,
+        user_data: Bytes::from(vec![0; payload]),
+        ..Default::default()
+    }).await;
+    a.pending_queue.push(ChunkPayloadData {
+        stream_identifier: 2,
+        beginning_fragment: false,
+        ending_fragment: true,
+        payload_type: PayloadProtocolIdentifier::Binary,
+        user_data: Bytes::from(vec![0; payload]),
+        ..Default::default()
+    }).await;
+    let (first, _) = a.pop_pending_data_chunks_to_send().await;
+    assert_eq!(first.len(), 1);
+    assert!(!first[0].ending_fragment);
+    a.pending_queue.push(ChunkPayloadData {
+        stream_identifier: 1,
+        unordered: true,
+        beginning_fragment: true,
+        ending_fragment: true,
+        payload_type: PayloadProtocolIdentifier::Binary,
+        user_data: Bytes::from_static(b"audio"),
+        ..Default::default()
+    }).await;
+    a.inflight_queue.pop(first[0].tsn).unwrap();
+    a.rwnd = a.cwnd;
+    let (next, _) = a.pop_pending_data_chunks_to_send().await;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].stream_identifier, 2);
+    assert!(next[0].ending_fragment);
+    a.inflight_queue.pop(next[0].tsn).unwrap();
+    a.rwnd = a.cwnd;
+    let (next, _) = a.pop_pending_data_chunks_to_send().await;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].stream_identifier, 1);
+}

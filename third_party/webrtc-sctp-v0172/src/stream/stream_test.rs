@@ -228,3 +228,38 @@ async fn test_poll_stream() -> std::result::Result<(), io::Error> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn cancelled_write_does_not_consume_ssn_or_buffered_bytes() -> Result<()> {
+    let (wake, _rx) = mpsc::channel(1);
+    let queue = Arc::new(PendingQueue::with_limits(16, 16));
+    let stream = Stream::new(
+        "admission-test".to_owned(),
+        1,
+        8,
+        Arc::new(AtomicU32::new(64)),
+        Arc::new(AtomicU8::new(AssociationState::Established as u8)),
+        Arc::new(wake),
+        Arc::clone(&queue),
+    );
+    let data = Bytes::from_static(b"0123456789abcdef");
+    stream.write_sctp(&data, PayloadProtocolIdentifier::Binary).await?;
+    assert_eq!(stream.buffered_amount(), 16);
+    assert_eq!(stream.sequence_number.load(Ordering::SeqCst), 1);
+    let second = Bytes::from_static(b"next");
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_millis(5),
+        stream.write_sctp(&second, PayloadProtocolIdentifier::Binary),
+    )
+    .await
+    .is_err());
+    assert_eq!(stream.buffered_amount(), 16);
+    assert_eq!(stream.sequence_number.load(Ordering::SeqCst), 1);
+    assert_eq!(queue.pop(true, false).unwrap().stream_sequence_number, 0);
+    assert_eq!(queue.pop(false, false).unwrap().stream_sequence_number, 0);
+    stream.write_sctp(&second, PayloadProtocolIdentifier::Binary).await?;
+    assert_eq!(queue.pop(true, false).unwrap().stream_sequence_number, 1);
+    assert_eq!(stream.buffered_amount(), 20);
+    assert_eq!(stream.sequence_number.load(Ordering::SeqCst), 2);
+    Ok(())
+}

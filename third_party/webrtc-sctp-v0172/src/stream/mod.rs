@@ -330,7 +330,7 @@ impl Stream {
                 ending_fragment: remaining - fragment_size == 0,
                 immediate_sack: false,
                 payload_type: ppi,
-                stream_sequence_number: self.sequence_number.load(Ordering::SeqCst),
+                stream_sequence_number: 0, // assigned only at queue commit
                 abandoned: head_abandoned.clone(), // all fragmented chunks use the same abandoned
                 all_inflight: head_all_inflight.clone(), // all fragmented chunks use the same all_inflight
                 ..Default::default()
@@ -341,17 +341,6 @@ impl Stream {
             remaining -= fragment_size;
             i += fragment_size;
         }
-
-        // RFC 4960 Sec 6.6
-        // Note: When transmitting ordered and unordered data, an endpoint does
-        // not increment its Stream Sequence Number when transmitting a DATA
-        // chunk with U flag set to 1.
-        if !unordered {
-            self.sequence_number.fetch_add(1, Ordering::SeqCst);
-        }
-
-        let old_value = self.buffered_amount.fetch_add(raw.len(), Ordering::SeqCst);
-        log::trace!("[{}] bufferedAmount = {}", self.name, old_value + raw.len());
 
         chunks
     }
@@ -487,8 +476,29 @@ impl Stream {
             return Err(Error::ErrPayloadDataStateNotExist);
         }
 
-        // NOTE: append is used here instead of push in order to prevent chunks interlacing.
-        self.pending_queue.append(chunks).await;
+        // Reserve the entire message before changing its SSN or buffered
+        // amount. Cancellation while waiting must not create ordered gaps
+        // or bytes that can never be acknowledged by the association.
+        self.pending_queue
+            .append_message(chunks, |chunks| {
+                if self.write_shutdown.load(Ordering::SeqCst)
+                    || self.get_state() != AssociationState::Established
+                {
+                    return Err(Error::ErrStreamClosed);
+                }
+                let sequence = if chunks[0].unordered {
+                    self.sequence_number.load(Ordering::SeqCst)
+                } else {
+                    self.sequence_number.fetch_add(1, Ordering::SeqCst)
+                };
+                for chunk in chunks.iter_mut() {
+                    chunk.stream_sequence_number = sequence;
+                }
+                let bytes = chunks.iter().map(|c| c.user_data.len()).sum::<usize>();
+                self.buffered_amount.fetch_add(bytes, Ordering::SeqCst);
+                Ok(())
+            })
+            .await?;
 
         self.awake_write_loop();
         Ok(())

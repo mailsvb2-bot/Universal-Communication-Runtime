@@ -835,17 +835,17 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     // can clear before the periodic bufferedAmount sample; without
     // this feedback video stays at full bitrate while audio waits behind it.
     const initialCongestion = (globalThis as unknown as {
-      __ucrMediaStageMetrics?: {sendQueueCongested?: number};
-    }).__ucrMediaStageMetrics?.sendQueueCongested;
+      __ucrMediaStageMetrics?: {videoSendQueueCongested?: number};
+    }).__ucrMediaStageMetrics?.videoSendQueueCongested;
     // The counter is module-lifetime telemetry. Reattaching a track must
     // never interpret earlier capture sessions' rejections as fresh pressure.
     let lastTransportCongestion = Number.isSafeInteger(initialCongestion) &&
       initialCongestion! >= 0 ? initialCongestion! : 0;
     const readTransportCongestion = () => {
       const metrics = (globalThis as unknown as {
-        __ucrMediaStageMetrics?: {sendQueueCongested?: number};
+        __ucrMediaStageMetrics?: {videoSendQueueCongested?: number};
       }).__ucrMediaStageMetrics;
-      const current = metrics?.sendQueueCongested;
+      const current = metrics?.videoSendQueueCongested;
       const sample = ucrTransportCongestionDelta(lastTransportCongestion, current);
       lastTransportCongestion = sample.baseline;
       return sample.pressure;
@@ -859,13 +859,13 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
 
     const readBuffered = () => {
       const probe = (globalThis as unknown as {
-        ucrEncryptedTransportBufferedAmount?: () => number;
+        ucrEncryptedTransportBufferedAmount?: (kind?: "audio" | "video") => number;
       }).ucrEncryptedTransportBufferedAmount;
       // Missing or invalid transport telemetry is NOT proof of a healthy link.
       // Fail toward the most conservative publish stage until real measurements return.
       if (typeof probe !== "function") return 1_048_577;
       try {
-        const measured = ucrVideoMeasuredBuffer(Number(probe()));
+        const measured = ucrVideoMeasuredBuffer(Number(probe(kind)));
         // -1: channel closed or probe failed. Not a backlog measurement.
         return measured === null ? -1 : measured;
       } catch { return -1; }

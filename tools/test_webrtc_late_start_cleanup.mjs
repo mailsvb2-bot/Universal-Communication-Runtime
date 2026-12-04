@@ -14,7 +14,15 @@ const engine=readFileSync("crates/ucr-webrtc/src/lib.rs","utf8");
 const e2ee=readFileSync("crates/ucr-webrtc/src/e2ee_bridge.rs","utf8");
 assert.match(engine,/media_tx: Option<tokio::sync::mpsc::Sender<LiveWebRtcCommand>>/);
 assert.match(engine,/pub fn send_e2ee_fanout_if_offers_match\([\s\S]*?\.try_send\(LiveWebRtcCommand::SendE2ee/);
-assert.match(engine,/biased;[\s\S]*?commands\.recv\(\)[\s\S]*?media_commands\.recv\(\)/);
+const prioritySelector=engine.slice(engine.indexOf("async fn next_live_media_command("),engine.indexOf("async fn run_live_webrtc_worker("));
+const canonicalWorker=engine.slice(engine.indexOf("async fn run_live_webrtc_worker("));
+assert.match(engine,/audio_tx: Option<tokio::sync::mpsc::Sender<LiveWebRtcCommand>>/);
+assert.match(prioritySelector,/biased;[\s\S]*?audio\.recv\(\)[\s\S]*?video\.recv\(\)/,
+  "audio must be selected before video");
+assert.match(canonicalWorker,/biased;[\s\S]*?commands\.recv\(\)[\s\S]*?next_live_media_command\(&mut audio_commands, &mut media_commands\)/,
+  "control must be selected before either media queue");
+assert.match(canonicalWorker,/next_live_media_command\(&mut audio_commands, &mut media_commands\)[\s\S]*?controls\.contains_key\(&session_key\(session_id\)\)[\s\S]*?reject_live_control\(command\)[\s\S]*?handle_live_webrtc_command\(command,/,
+  "both media queues must share the existing control-reservation and dispatch gate");
 assert.match(engine,/async fn bounded_peer_close\(/);
 assert.match(engine,/session\.shutdown_pending = true;[\s\S]*?bounded_peer_close\(&session\.peer_connection\)\.await/);
 assert.match(engine,/close_rx: tokio::sync::broadcast::Receiver<LiveWebRtcCloseSignal>/);

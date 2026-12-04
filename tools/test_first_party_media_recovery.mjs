@@ -379,3 +379,24 @@ assert.equal(closeCtx.startWebRtc.offerId,null,"revoked offer cannot be reused")
 assert.ok(closeEvents.some(msg=>msg.includes("canonical provider cleanup required")));
 assert.ok(!closeEvents.some(msg=>msg.includes("already retired")));
 console.log("PASS: HTTP 401 close fences stale local offer without claiming server cleanup");
+
+// Exercise the existing liveness owner against a stalled, subscribed video.
+{
+  let now=10000,tick,requests=0,retries=0;
+  const channel={readyState:"open"};
+  const ctx={Date:{now:()=>now},sessionActive:true,mediaActive:true,e2eeAdapterReady:true,
+    claims:{call_id:"fp-m-test"},firstPartyAcceptedMediaKind:"video",sessionLifecycleGeneration:1,
+    e2eeChannel:channel,document:{hidden:false},receiveSubscriptionFingerprint:JSON.stringify([{media_kind:2}]),
+    window:{__ucrVideoCounters:{lastRenderedAt:10000},ucrRequestRemoteVideoKeyframe:()=>requests++},
+    setInterval:fn=>{tick=fn;return 1;},clearInterval(){},
+    syncReceiveSubscriptions:async()=>{retries++;}};
+  vm.runInNewContext("let initialVideoRecoveryTimer=null;"+html.slice(html.indexOf("function stopInitialVideoRecovery(){"),firstFrameRecoveryEnd)+"\nthis.start=startInitialVideoRecovery;",ctx);
+  ctx.start();now=10350;tick();assert.equal(requests,0);
+  now=10700;tick();assert.equal(requests,1);
+  now=11050;tick();assert.equal(requests,1);
+  now=11750;tick();assert.equal(requests,2);
+  ctx.document.hidden=true;now=14000;tick();assert.equal(requests,2);
+  ctx.document.hidden=false;ctx.receiveSubscriptionFingerprint=JSON.stringify([{media_kind:1}]);tick();assert.equal(requests,2);
+  ctx.receiveSubscriptionFingerprint=JSON.stringify([{media_kind:2}]);
+  ctx.sessionLifecycleGeneration++;now=15000;tick();assert.equal(requests,2);
+}
