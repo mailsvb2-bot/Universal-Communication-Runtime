@@ -1336,7 +1336,7 @@ impl<'a> WireReader<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use ucr_model::{
         CallId, CryptoSuite, DeviceId, EncryptedGroupMediaFrame, GroupId, GroupMediaFrameHeader,
@@ -1636,7 +1636,7 @@ mod tests {
         );
     }
 
-    fn envelope() -> SfuForwardEnvelope {
+    pub(super) fn envelope() -> SfuForwardEnvelope {
         SfuForwardEnvelope {
             frame: EncryptedGroupMediaFrame {
                 header: GroupMediaFrameHeader {

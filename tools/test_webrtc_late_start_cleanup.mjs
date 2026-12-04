@@ -13,7 +13,7 @@ const source=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
 const engine=readFileSync("crates/ucr-webrtc/src/lib.rs","utf8");
 const e2ee=readFileSync("crates/ucr-webrtc/src/e2ee_bridge.rs","utf8");
 assert.match(engine,/media_tx: Option<tokio::sync::mpsc::Sender<LiveWebRtcCommand>>/);
-assert.match(engine,/self\.request_media\(\|reply, deadline\| LiveWebRtcCommand::SendE2ee/);
+assert.match(engine,/pub fn send_e2ee_fanout_if_offers_match\([\s\S]*?\.try_send\(LiveWebRtcCommand::SendE2ee/);
 assert.match(engine,/biased;[\s\S]*?commands\.recv\(\)[\s\S]*?media_commands\.recv\(\)/);
 assert.match(engine,/async fn bounded_peer_close\(/);
 assert.match(engine,/session\.shutdown_pending = true;[\s\S]*?bounded_peer_close\(&session\.peer_connection\)\.await/);
@@ -23,7 +23,7 @@ assert.match(engine,/fn media_offer_id\([\s\S]*?cached_media_offer\(&self\.media
   "media offer caching must read the original worker-owned offer fence");
 assert.match(engine,/let offer_id = self\.media_offer_id\(session_id\)\?;[\s\S]*?self\.send_e2ee_envelope_if_offer_matches/,
   "encrypted send must always use the worker-verified offer fence");
-assert.match(engine,/pub fn send_e2ee_envelope_if_offer_matches\([\s\S]*?let result = self\.request_media\([\s\S]*?Err\(WebRtcProviderError::SessionUnavailable \| WebRtcProviderError::Conflict\)[\s\S]*?self\.invalidate_media_offer\(session_id, Some\(offer_id\)\)/,
+assert.match(engine,/pub fn send_e2ee_envelope_if_offer_matches\([\s\S]*?self\.send_e2ee_fanout_if_offers_match\([\s\S]*?Err\(WebRtcProviderError::SessionUnavailable \| WebRtcProviderError::Conflict\)[\s\S]*?self\.invalidate_media_offer\(session_id, Some\(offer_id\)\)/,
   "stale transport offers must be evicted on send rejection");
 // The registry delegates admission to the session-local lane. Verify both
 // rejection predicates before acquisition, and the actual send's use of that lane.

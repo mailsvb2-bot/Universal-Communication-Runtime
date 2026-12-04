@@ -640,33 +640,7 @@ impl LiveWebRtcProvider {
             Instant,
         ) -> LiveWebRtcCommand,
     ) -> Result<T, WebRtcProviderError> {
-        self.request_on(command, false)
-    }
-
-    fn request_media<T>(
-        &self,
-        command: impl FnOnce(
-            std_mpsc::Sender<Result<T, WebRtcProviderError>>,
-            Instant,
-        ) -> LiveWebRtcCommand,
-    ) -> Result<T, WebRtcProviderError> {
-        self.request_on(command, true)
-    }
-
-    fn request_on<T>(
-        &self,
-        command: impl FnOnce(
-            std_mpsc::Sender<Result<T, WebRtcProviderError>>,
-            Instant,
-        ) -> LiveWebRtcCommand,
-        media: bool,
-    ) -> Result<T, WebRtcProviderError> {
-        let timeout = if media {
-            Duration::from_millis(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS)
-        } else {
-            self.request_timeout
-        };
-        self.request_on_with_timeout(command, media, timeout)
+        self.request_on_with_timeout(command, false, self.request_timeout)
     }
 
     fn request_on_with_timeout<T>(
@@ -795,27 +769,13 @@ impl LiveWebRtcProvider {
         offer_id: &str,
         envelope: &SfuForwardEnvelope,
     ) -> Result<(), WebRtcProviderError> {
-        if offer_id.is_empty() || offer_id.len() > 64 {
-            return Err(WebRtcProviderError::SessionUnavailable);
-        }
-        let close_rx = self.close_tx.subscribe();
-        let result = self.request_media(|reply, deadline| LiveWebRtcCommand::SendE2ee {
-            session_id: session_id.clone(),
-            offer_id: offer_id.to_owned(),
-            envelope: Box::new(envelope.clone()),
-            close_rx,
-            deadline,
-            reply,
-        });
-        // Never retry an old frame across a transport rebuild. Evict only the
-        // exact stale cached offer, including for a prepared transport send.
-        if matches!(
-            result,
-            Err(WebRtcProviderError::SessionUnavailable | WebRtcProviderError::Conflict)
-        ) {
-            self.invalidate_media_offer(session_id, Some(offer_id));
-        }
-        result
+        self.send_e2ee_fanout_if_offers_match(
+            &[(session_id.clone(), offer_id.to_owned())],
+            envelope,
+        )
+        .into_iter()
+        .next()
+        .ok_or(WebRtcProviderError::Internal)?
     }
 
     /// Submit all offer-fenced destinations before waiting for transport receipts.
@@ -2710,6 +2670,60 @@ mod tests {
             pending.is_empty(),
             "reservation released after confirmed close"
         );
+    }
+
+    #[test]
+    fn fanout_submits_other_device_before_waiting_for_blocked_receipt() {
+        let (media_tx, mut media_rx) = tokio::sync::mpsc::channel(4);
+        let (close_tx, _) = tokio::sync::broadcast::channel(4);
+        let provider = LiveWebRtcProvider {
+            command_tx: None,
+            media_tx: Some(media_tx),
+            close_tx,
+            worker: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+            request_timeout: Duration::from_secs(5),
+            media_offer_cache: Mutex::new(HashMap::new()),
+        };
+        let offers = [
+            (
+                SessionId::from_opaque(OpaqueId::new("blocked-device").expect("id")),
+                "blocked-offer".to_owned(),
+            ),
+            (
+                SessionId::from_opaque(OpaqueId::new("healthy-device").expect("id")),
+                "healthy-offer".to_owned(),
+            ),
+        ];
+        let envelope = crate::e2ee_bridge::tests::envelope();
+        let caller = thread::spawn(move || {
+            provider.send_e2ee_fanout_if_offers_match(&offers, &envelope)
+        });
+        let Some(LiveWebRtcCommand::SendE2ee {
+            reply: blocked,
+            deadline: first_deadline,
+            ..
+        }) = media_rx.blocking_recv()
+        else {
+            panic!("first destination");
+        };
+        let Some(LiveWebRtcCommand::SendE2ee {
+            reply: healthy,
+            deadline: second_deadline,
+            ..
+        }) = media_rx.blocking_recv()
+        else {
+            panic!("second destination must be submitted before waiting");
+        };
+        assert_eq!(first_deadline, second_deadline);
+        healthy.send(Ok(())).expect("healthy transport receipt");
+        let results = caller.join().expect("bounded fanout");
+        assert_eq!(
+            results,
+            vec![Err(WebRtcProviderError::TemporarilyUnavailable), Ok(())]
+        );
+        drop(blocked);
     }
 
     #[test]
