@@ -1636,7 +1636,7 @@ pub(super) mod tests {
         );
     }
 
-    pub(super) fn envelope() -> SfuForwardEnvelope {
+    pub(crate) fn envelope() -> SfuForwardEnvelope {
         SfuForwardEnvelope {
             frame: EncryptedGroupMediaFrame {
                 header: GroupMediaFrameHeader {

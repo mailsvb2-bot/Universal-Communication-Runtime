@@ -2697,9 +2697,8 @@ mod tests {
             ),
         ];
         let envelope = crate::e2ee_bridge::tests::envelope();
-        let caller = thread::spawn(move || {
-            provider.send_e2ee_fanout_if_offers_match(&offers, &envelope)
-        });
+        let caller =
+            thread::spawn(move || provider.send_e2ee_fanout_if_offers_match(&offers, &envelope));
         let Some(LiveWebRtcCommand::SendE2ee {
             reply: blocked,
             deadline: first_deadline,
