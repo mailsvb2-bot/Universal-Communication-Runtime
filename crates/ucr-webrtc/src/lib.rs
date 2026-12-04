@@ -609,8 +609,10 @@ impl LiveWebRtcProvider {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (command_tx, command_rx) =
             tokio::sync::mpsc::channel(LIVE_WEBRTC_COMMAND_QUEUE_CAPACITY);
-        let (media_tx, media_rx) = tokio::sync::mpsc::channel(LIVE_WEBRTC_COMMAND_QUEUE_CAPACITY * 3 / 4);
-        let (audio_tx, audio_rx) = tokio::sync::mpsc::channel(LIVE_WEBRTC_COMMAND_QUEUE_CAPACITY / 4);
+        let (media_tx, media_rx) =
+            tokio::sync::mpsc::channel(LIVE_WEBRTC_COMMAND_QUEUE_CAPACITY * 3 / 4);
+        let (audio_tx, audio_rx) =
+            tokio::sync::mpsc::channel(LIVE_WEBRTC_COMMAND_QUEUE_CAPACITY / 4);
         let (close_tx, _) = tokio::sync::broadcast::channel(LIVE_WEBRTC_COMMAND_QUEUE_CAPACITY);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -868,8 +870,8 @@ impl LiveWebRtcProvider {
                     MediaKind::Audio => &self.audio_tx,
                     MediaKind::Video => &self.media_tx,
                 }
-                    .as_ref()
-                    .ok_or(WebRtcProviderError::TemporarilyUnavailable)?;
+                .as_ref()
+                .ok_or(WebRtcProviderError::TemporarilyUnavailable)?;
                 if self.shutdown.load(Ordering::Acquire) || command_expired(deadline) {
                     return Err(WebRtcProviderError::TemporarilyUnavailable);
                 }
@@ -1362,7 +1364,8 @@ async fn run_live_webrtc_worker(
     let (completed_tx, mut completed_rx) =
         tokio::sync::mpsc::channel::<(String, LiveCreateOutcome)>(LIVE_WEBRTC_MAX_PENDING_CREATES);
     loop {
-        if shutdown.load(Ordering::Acquire) || (commands.is_closed() && media_commands.is_closed() && audio_commands.is_closed())
+        if shutdown.load(Ordering::Acquire)
+            || (commands.is_closed() && media_commands.is_closed() && audio_commands.is_closed())
         {
             break;
         }
