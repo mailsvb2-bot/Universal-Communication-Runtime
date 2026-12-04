@@ -31,3 +31,11 @@ Stream writes now reserve the entire message before assigning SSN and accounting
 buffered bytes, with a second state check at admission. Cancellation before
 commit leaves no partial message or phantom buffered amount. Messages above
 the class capacity fail explicitly; UCR's 16000-byte messages fit both classes.
+
+Association scheduling reserves up to one DATA payload MTU (at most one quarter
+of the effective window) before starting ordered application DATA when an
+unordered writable stream exists. Existing fragmented messages, DCEP, and
+small-window progress are preserved. No additional cwnd/rwnd credit is created;
+retransmission congestion control is unchanged. The zero-window probe is not
+used to bypass a voluntary reservation. This is delivery-class headroom,
+not per-stream bandwidth isolation or a guarantee against network loss.

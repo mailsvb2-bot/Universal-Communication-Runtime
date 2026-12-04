@@ -1914,6 +1914,38 @@ impl AssociationInternal {
         }
     }
 
+    // Reserve at most one payload MTU of currently available congestion and
+    // receive-window credit for unordered traffic. The reservation applies
+    // only before starting an ordered application message. Once fragmented
+    // DATA starts, finish it without interleaving (RFC 4960, no I-DATA).
+    // If the window cannot fit two payloads, allow ordinary progress.
+    fn ordered_start_has_credit(&self, chunk: &ChunkPayloadData) -> bool {
+        if chunk.unordered
+            || !chunk.beginning_fragment
+            || chunk.payload_type == PayloadProtocolIdentifier::Dcep
+            || chunk.user_data.is_empty()
+            || !self.streams.values().any(|stream| {
+                stream.unordered.load(Ordering::SeqCst)
+                    && !stream.write_shutdown.load(Ordering::SeqCst)
+            })
+        {
+            return true;
+        }
+
+        let bytes = chunk.user_data.len();
+        let window = (self.cwnd as usize).min(
+            (self.rwnd as usize).saturating_add(self.inflight_queue.get_num_bytes()),
+        );
+        let reserve = (self.max_payload_size as usize).min(window / 4);
+        // Keep at least one full DATA payload usable, even after an RTO.
+        // rwnd is already the remaining credit; only cwnd needs flight deducted.
+        let congestion_credit = (self.cwnd as usize)
+            .saturating_sub(self.inflight_queue.get_num_bytes());
+        let credit = congestion_credit.min(self.rwnd as usize);
+        let reserve = reserve.min(window.saturating_sub(self.max_payload_size as usize));
+        credit >= bytes.saturating_add(reserve)
+    }
+
     /// pop_pending_data_chunks_to_send pops chunks from the pending queues as many as
     /// the cwnd and rwnd allows to send.
     async fn pop_pending_data_chunks_to_send(&mut self) -> (Vec<ChunkPayloadData>, Vec<u16>) {
@@ -1959,12 +1991,15 @@ impl AssociationInternal {
                 break; // no more rwnd
             }
 
-            self.rwnd -= data_len as u32;
+            if !self.ordered_start_has_credit(&c) {
+                break;
+            }
 
             if let Some(chunk) = self
                 .move_pending_data_chunk_to_inflight_queue(beginning_fragment, unordered)
                 .await
             {
+                self.rwnd -= data_len as u32;
                 chunks.push(chunk);
             }
         }
@@ -1973,13 +2008,17 @@ impl AssociationInternal {
         if chunks.is_empty() && self.inflight_queue.is_empty() {
             // Send zero window probe
             if let Some(c) = self.pending_queue.peek() {
-                let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
-
-                if let Some(chunk) = self
-                    .move_pending_data_chunk_to_inflight_queue(beginning_fragment, unordered)
-                    .await
-                {
-                    chunks.push(chunk);
+                let bytes = c.user_data.len();
+                // Do not turn a voluntary reservation into a probe. The
+                // existing RFC zero-window exception is for rwnd exhaustion.
+                if bytes <= self.cwnd as usize && bytes > self.rwnd as usize {
+                    if let Some(chunk) = self
+                        .move_pending_data_chunk_to_inflight_queue(c.beginning_fragment, c.unordered)
+                        .await
+                    {
+                        self.rwnd = self.rwnd.saturating_sub(bytes as u32);
+                        chunks.push(chunk);
+                    }
                 }
             }
         }
