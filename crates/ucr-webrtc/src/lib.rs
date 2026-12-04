@@ -520,6 +520,7 @@ pub struct LiveWebRtcProvider {
     // Media admission uses the SAME worker/session map. Each session has
     // its own bounded send lane, while control commands retain priority.
     media_tx: Option<tokio::sync::mpsc::Sender<LiveWebRtcCommand>>,
+    audio_tx: Option<tokio::sync::mpsc::Sender<LiveWebRtcCommand>>,
     // Broadcast is only a cancellation signal for in-flight transport futures;
     // canonical Call/Device authorization remains in the existing stores.
     close_tx: tokio::sync::broadcast::Sender<LiveWebRtcCloseSignal>,
@@ -608,7 +609,8 @@ impl LiveWebRtcProvider {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (command_tx, command_rx) =
             tokio::sync::mpsc::channel(LIVE_WEBRTC_COMMAND_QUEUE_CAPACITY);
-        let (media_tx, media_rx) = tokio::sync::mpsc::channel(LIVE_WEBRTC_COMMAND_QUEUE_CAPACITY);
+        let (media_tx, media_rx) = tokio::sync::mpsc::channel(LIVE_WEBRTC_COMMAND_QUEUE_CAPACITY * 3 / 4);
+        let (audio_tx, audio_rx) = tokio::sync::mpsc::channel(LIVE_WEBRTC_COMMAND_QUEUE_CAPACITY / 4);
         let (close_tx, _) = tokio::sync::broadcast::channel(LIVE_WEBRTC_COMMAND_QUEUE_CAPACITY);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -628,6 +630,7 @@ impl LiveWebRtcProvider {
                         runtime.block_on(run_live_webrtc_worker(
                             command_rx,
                             media_rx,
+                            audio_rx,
                             worker_shutdown,
                             worker_shutdown_notify,
                             e2ee_ingress,
@@ -643,6 +646,7 @@ impl LiveWebRtcProvider {
             Ok(Ok(())) => Ok(Self {
                 command_tx: Some(command_tx),
                 media_tx: Some(media_tx),
+                audio_tx: Some(audio_tx),
                 close_tx,
                 worker: Some(worker),
                 shutdown,
@@ -657,6 +661,7 @@ impl LiveWebRtcProvider {
             Err(_) => {
                 drop(command_tx);
                 drop(media_tx);
+                drop(audio_tx);
                 let _ = worker.join();
                 Err(WebRtcProviderError::TemporarilyUnavailable)
             }
@@ -794,6 +799,10 @@ impl LiveWebRtcProvider {
                 .as_ref()
                 .is_some_and(|sender| !sender.is_closed())
             && self
+                .audio_tx
+                .as_ref()
+                .is_some_and(|sender| !sender.is_closed())
+            && self
                 .worker
                 .as_ref()
                 .is_some_and(|worker| !worker.is_finished())
@@ -855,8 +864,10 @@ impl LiveWebRtcProvider {
                 if offer_id.is_empty() || offer_id.len() > 64 {
                     return Err(WebRtcProviderError::SessionUnavailable);
                 }
-                let sender = self
-                    .media_tx
+                let sender = match envelope.frame.header.media_kind {
+                    MediaKind::Audio => &self.audio_tx,
+                    MediaKind::Video => &self.media_tx,
+                }
                     .as_ref()
                     .ok_or(WebRtcProviderError::TemporarilyUnavailable)?;
                 if self.shutdown.load(Ordering::Acquire) || command_expired(deadline) {
@@ -910,6 +921,7 @@ impl Drop for LiveWebRtcProvider {
         self.shutdown_notify.notify_one();
         self.command_tx.take();
         self.media_tx.take();
+        self.audio_tx.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -1336,6 +1348,7 @@ fn restore_live_control(
 async fn run_live_webrtc_worker(
     mut commands: tokio::sync::mpsc::Receiver<LiveWebRtcCommand>,
     mut media_commands: tokio::sync::mpsc::Receiver<LiveWebRtcCommand>,
+    mut audio_commands: tokio::sync::mpsc::Receiver<LiveWebRtcCommand>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     e2ee_ingress: Option<tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>>,
@@ -1349,7 +1362,7 @@ async fn run_live_webrtc_worker(
     let (completed_tx, mut completed_rx) =
         tokio::sync::mpsc::channel::<(String, LiveCreateOutcome)>(LIVE_WEBRTC_MAX_PENDING_CREATES);
     loop {
-        if shutdown.load(Ordering::Acquire) || (commands.is_closed() && media_commands.is_closed())
+        if shutdown.load(Ordering::Acquire) || (commands.is_closed() && media_commands.is_closed() && audio_commands.is_closed())
         {
             break;
         }
@@ -1392,6 +1405,19 @@ async fn run_live_webrtc_worker(
                     complete_live_create(&mut sessions, &mut pending, key, outcome, shutdown.load(Ordering::Acquire)).await;
                 }
             }
+            command = audio_commands.recv(), if !audio_commands.is_closed() => {
+                if let Some(command) = command {
+                    // A reserved peer is temporarily busy, not missing. Do not
+                    // invalidate its cached offer or admit media during control.
+                    if let LiveWebRtcCommand::SendE2ee { session_id, .. } = &command
+                        && controls.contains_key(&session_key(session_id))
+                    {
+                        reject_live_control(command);
+                    } else {
+                        handle_live_webrtc_command(command, &mut sessions, &shutdown, e2ee_ingress.as_ref()).await;
+                    }
+                }
+            }
             command = media_commands.recv(), if !media_commands.is_closed() => {
                 if let Some(command) = command {
                     // A reserved peer is temporarily busy, not missing. Do not
@@ -1409,6 +1435,7 @@ async fn run_live_webrtc_worker(
     }
     commands.close();
     media_commands.close();
+    audio_commands.close();
     for command in deferred {
         reject_live_control(command);
     }
@@ -2789,7 +2816,8 @@ mod tests {
         let (close_tx, _) = tokio::sync::broadcast::channel(4);
         let provider = LiveWebRtcProvider {
             command_tx: None,
-            media_tx: Some(media_tx),
+            media_tx: Some(media_tx.clone()),
+            audio_tx: Some(media_tx),
             close_tx,
             worker: None,
             shutdown: Arc::new(AtomicBool::new(false)),
