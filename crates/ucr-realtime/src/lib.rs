@@ -1198,6 +1198,57 @@ impl RealtimeSessionRegistry {
         })
     }
 
+    /// Replace the exact live lease claims without replacing its media transport.
+    ///
+    /// The caller must authenticate both grants and commit the durable rotation
+    /// through the canonical authorization owner before exposing the new bearer.
+    /// This operation is not an admission or a reconnect: no queue, media-ready
+    /// flag, publisher ownership or Join generation is recreated.
+    ///
+    /// # Errors
+    /// Rejects expired leases, stale generations, changed identity or a
+    /// non-monotonic validity window. Never revives a removed session.
+    pub fn renew_live_claims(
+        &self,
+        current: &RealtimeSessionClaims,
+        replacement: &RealtimeSessionClaims,
+        expected_join_generation: u64,
+        now_unix_ms: i64,
+    ) -> Result<(), RealtimeRegistryError> {
+        if now_unix_ms >= current.expires_at_unix_ms
+            || now_unix_ms >= replacement.expires_at_unix_ms
+        {
+            return Err(RealtimeRegistryError::Expired);
+        }
+        if current.scope != replacement.scope
+            || current.call_id != replacement.call_id
+            || current.session_id != replacement.session_id
+            || current.participant != replacement.participant
+            || current.device_id != replacement.device_id
+            || current.use_policy != replacement.use_policy
+            || replacement.issued_at_unix_ms <= current.issued_at_unix_ms
+            || replacement.issued_at_unix_ms > now_unix_ms
+            || replacement.not_before_unix_ms > now_unix_ms
+            || replacement.expires_at_unix_ms <= current.expires_at_unix_ms
+        {
+            return Err(RealtimeRegistryError::ClaimMismatch);
+        }
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| RealtimeRegistryError::SessionUnavailable)?;
+        self.prune_expired(&mut entries, now_unix_ms)?;
+        let entry = entries
+            .iter_mut()
+            .find(|entry| same_session(entry, current))
+            .ok_or(RealtimeRegistryError::SessionUnavailable)?;
+        if entry.claims != *current || entry.join_generation != expected_join_generation {
+            return Err(RealtimeRegistryError::ClaimMismatch);
+        }
+        entry.claims = replacement.clone();
+        Ok(())
+    }
+
     /// Attaches the one downlink consumer for the current connection.
     ///
     /// The first attachment consumes the prepared receiver. If that receiver was later dropped by
@@ -2155,6 +2206,56 @@ mod tests {
                 10_002
             ),
             Err(RealtimeRegistryError::SessionUnavailable)
+        );
+    }
+
+    #[test]
+    fn renewal_preserves_join_generation_and_existing_downlink() {
+        let registry = RealtimeSessionRegistry::default();
+        let current = issuer()
+            .issue(
+                scope(),
+                CallId::from_opaque(id("renew-call")),
+                participant(),
+                Some(DeviceId::from_opaque(id("renew-device"))),
+                300,
+                10_000,
+            )
+            .expect("issue")
+            .claims;
+        let joined = registry.join(current.clone(), 10_001).expect("join");
+        let downlink = registry
+            .attach_downlink(&current, 10_002)
+            .expect("attach");
+        let mut next = current.clone();
+        next.issued_at_unix_ms += 1_000;
+        next.not_before_unix_ms += 1_000;
+        next.expires_at_unix_ms += 1_000;
+        assert_eq!(
+            registry.renew_live_claims(&current, &next, 0, 11_001),
+            Err(RealtimeRegistryError::ClaimMismatch)
+        );
+        let mut foreign = next.clone();
+        foreign.device_id = Some(DeviceId::from_opaque(id("foreign-device")));
+        assert_eq!(
+            registry.renew_live_claims(&current, &foreign, joined.join_generation, 11_001),
+            Err(RealtimeRegistryError::ClaimMismatch)
+        );
+        registry
+            .renew_live_claims(&current, &next, joined.join_generation, 11_001)
+            .expect("renew");
+        assert_eq!(
+            registry.current_join_generation(&next, 11_002),
+            Ok(joined.join_generation)
+        );
+        assert!(!downlink.receiver.is_closed());
+        assert_eq!(
+            registry.require_active_session(&current, 11_002),
+            Err(RealtimeRegistryError::ClaimMismatch)
+        );
+        assert_eq!(
+            registry.renew_live_claims(&current, &next, joined.join_generation, 11_003),
+            Err(RealtimeRegistryError::ClaimMismatch)
         );
     }
 
