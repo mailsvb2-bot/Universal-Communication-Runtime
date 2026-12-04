@@ -3144,28 +3144,39 @@ impl SfuForwardSink for WebRtcE2eeForwardSink {
             // checked at actual acceptance; newly joined sessions are not part
             // of this prepared frame.
             let sessions = self.recipient_sessions(target, envelope)?;
-            let mut accepted = false;
+            let mut destinations = Vec::with_capacity(offers.len());
+            let mut failure = None;
             let mut saw_backpressure = false;
             for (session_id, offer) in offers {
                 if !sessions.contains(&session_id) {
                     continue;
                 }
-                let result = offer.and_then(|offer_id| {
-                    self.provider.send_e2ee_envelope_if_offer_matches(
-                        &session_id,
-                        &offer_id,
-                        envelope,
-                    )
-                });
+                match offer {
+                    Ok(offer_id) => destinations.push((session_id, offer_id)),
+                    Err(WebRtcProviderError::SessionUnavailable) => {}
+                    Err(WebRtcProviderError::CapacityExceeded) => saw_backpressure = true,
+                    Err(error) => failure = Some(map_webrtc_sink_error(error)),
+                }
+            }
+            // All admitted peers receive their command before any receipt is
+            // awaited. A congested device cannot delay submission to another.
+            // The canonical SFU fence remains held through the shared deadline.
+            let mut accepted = false;
+            for result in self
+                .provider
+                .send_e2ee_fanout_if_offers_match(&destinations, envelope)
+            {
                 match result {
                     Ok(()) => accepted = true,
                     Err(WebRtcProviderError::SessionUnavailable) => {}
                     Err(WebRtcProviderError::CapacityExceeded) => saw_backpressure = true,
-                    Err(error) => return Err(map_webrtc_sink_error(error)),
+                    Err(error) => failure = Some(map_webrtc_sink_error(error)),
                 }
             }
             if accepted {
                 Ok(())
+            } else if let Some(error) = failure {
+                Err(error)
             } else if saw_backpressure {
                 Err(SfuForwardSinkError::Backpressure)
             } else {

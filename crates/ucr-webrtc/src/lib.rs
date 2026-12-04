@@ -817,6 +817,73 @@ impl LiveWebRtcProvider {
         }
         result
     }
+
+    /// Submit all offer-fenced destinations before waiting for transport receipts.
+    /// The caller must retain its authorization fence until this method returns.
+    /// A shared deadline bounds the entire fan-out, not each destination.
+    ///
+    /// # Errors
+    /// Returns per-destination transport or admission errors in input order.
+    pub fn send_e2ee_fanout_if_offers_match(
+        &self,
+        offers: &[(SessionId, String)],
+        envelope: &SfuForwardEnvelope,
+    ) -> Vec<Result<(), WebRtcProviderError>> {
+        let deadline =
+            Instant::now() + Duration::from_millis(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS);
+        let pending: Vec<_> = offers
+            .iter()
+            .map(|(session_id, offer_id)| {
+                if offer_id.is_empty() || offer_id.len() > 64 {
+                    return Err(WebRtcProviderError::SessionUnavailable);
+                }
+                let sender = self
+                    .media_tx
+                    .as_ref()
+                    .ok_or(WebRtcProviderError::TemporarilyUnavailable)?;
+                if self.shutdown.load(Ordering::Acquire) || command_expired(deadline) {
+                    return Err(WebRtcProviderError::TemporarilyUnavailable);
+                }
+                let (reply, receipt) = std_mpsc::channel();
+                sender
+                    .try_send(LiveWebRtcCommand::SendE2ee {
+                        session_id: session_id.clone(),
+                        offer_id: offer_id.clone(),
+                        envelope: Box::new(envelope.clone()),
+                        close_rx: self.close_tx.subscribe(),
+                        deadline,
+                        reply,
+                    })
+                    .map_err(|error| match error {
+                        tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                            WebRtcProviderError::CapacityExceeded
+                        }
+                        tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                            WebRtcProviderError::TemporarilyUnavailable
+                        }
+                    })?;
+                Ok(receipt)
+            })
+            .collect();
+        pending
+            .into_iter()
+            .zip(offers)
+            .map(|(receipt, (session_id, offer_id))| {
+                let result = receipt.and_then(|receipt| {
+                    receipt
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .map_err(|_| WebRtcProviderError::TemporarilyUnavailable)?
+                });
+                if matches!(
+                    result,
+                    Err(WebRtcProviderError::SessionUnavailable | WebRtcProviderError::Conflict)
+                ) {
+                    self.invalidate_media_offer(session_id, Some(offer_id));
+                }
+                result
+            })
+            .collect()
+    }
 }
 
 impl Drop for LiveWebRtcProvider {
