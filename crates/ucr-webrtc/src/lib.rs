@@ -395,6 +395,20 @@ pub const LIVE_WEBRTC_COMMAND_QUEUE_CAPACITY: usize = 256;
 pub const LIVE_WEBRTC_MAX_SESSIONS: usize = 1_024;
 pub const LIVE_WEBRTC_REQUEST_TIMEOUT_SECONDS: u64 = 20;
 pub const LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS: u64 = 2_000;
+
+// Real-time media is not a reliable control request. Bound the total
+// authorization handoff by the useful lifetime of a live frame; do not
+// allow an old video frame to monopolize the SQLite writer reservation
+// for the ordinary offer lookup timeout.
+const LIVE_WEBRTC_AUDIO_HANDOFF_MILLIS: u64 = 40;
+const LIVE_WEBRTC_VIDEO_HANDOFF_MILLIS: u64 = 100;
+
+fn media_handoff_budget(kind: MediaKind) -> Duration {
+    Duration::from_millis(match kind {
+        MediaKind::Audio => LIVE_WEBRTC_AUDIO_HANDOFF_MILLIS,
+        MediaKind::Video => LIVE_WEBRTC_VIDEO_HANDOFF_MILLIS,
+    })
+}
 pub const LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS: u64 = 12;
 /// Historical offer gather budget (kept for caller compatibility).
 /// A gathered host, server-reflexive or relay candidate returns the offer
@@ -833,8 +847,7 @@ impl LiveWebRtcProvider {
         offers: &[(SessionId, String)],
         envelope: &SfuForwardEnvelope,
     ) -> Vec<Result<(), WebRtcProviderError>> {
-        let deadline =
-            Instant::now() + Duration::from_millis(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS);
+        let deadline = Instant::now() + media_handoff_budget(envelope.frame.header.media_kind);
         let envelope = Arc::new(envelope.clone());
         let pending: Vec<_> = offers
             .iter()
@@ -2718,6 +2731,22 @@ mod tests {
         assert!(
             pending.is_empty(),
             "reservation released after confirmed close"
+        );
+    }
+
+    #[test]
+    fn realtime_handoff_budget_is_distinct_from_control_lookup_timeout() {
+        assert_eq!(
+            media_handoff_budget(MediaKind::Audio),
+            Duration::from_millis(40)
+        );
+        assert_eq!(
+            media_handoff_budget(MediaKind::Video),
+            Duration::from_millis(100)
+        );
+        assert!(
+            media_handoff_budget(MediaKind::Video)
+                < Duration::from_millis(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS)
         );
     }
 
