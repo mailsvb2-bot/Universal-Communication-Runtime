@@ -181,39 +181,111 @@ impl AuthorizationEvaluator for SqliteLocalStore {
         expected_revision: u64,
         action: &mut dyn FnMut() -> Result<(), DurableStoreError>,
     ) -> Result<(), DurableStoreError> {
-        let fence_connection = self
+        let fence = self
             .authorization_fence_connection
             .as_ref()
             .ok_or(DurableStoreError::PermissionDenied)?;
-        let mut connection = match fence_connection.try_lock() {
-            Ok(connection) => connection,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(DurableStoreError::Unavailable);
-            }
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                return Err(DurableStoreError::Internal);
-            }
-        };
-        // The dedicated connection has a fixed short busy timeout. Its
-        // writer reservation still fences cross-process revocation, but WAL
-        // readers on the normal connection need not wait for transport I/O.
-        {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|error| map_sqlite_error(&error))?;
-            let value: i64 = transaction
-                .prepare_cached("SELECT revision FROM authorization_revision WHERE singleton = 1")
-                .map_err(|error| map_sqlite_error(&error))?
-                .query_row([], |row| row.get(0))
-                .map_err(|error| map_sqlite_error(&error))?;
-            let current = u64::try_from(value).map_err(|_| DurableStoreError::Corrupt)?;
-            if current != expected_revision {
+        let _lease = AuthorizationFenceLease::acquire(fence, expected_revision)?;
+        action()
+    }
+}
+
+// A bounded cohort of concurrent media handoffs shares ONE SQLite writer
+// reservation. The mutex protects only lease admission and retirement, never
+// external transport I/O. Other connections/processes still cannot commit a
+// revoke until the final lease retires. Do not indefinitely extend a cohort.
+const MAX_FENCE_LEASES: usize = 64;
+const FENCE_ADMISSION_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
+
+pub(super) struct AuthorizationFence {
+    connection: Connection,
+    active: usize,
+    revision: u64,
+    opened: std::time::Instant,
+}
+
+impl AuthorizationFence {
+    pub(super) fn new(connection: Connection) -> Self {
+        Self {
+            connection,
+            active: 0,
+            revision: 0,
+            opened: std::time::Instant::now(),
+        }
+    }
+
+    fn acquire(&mut self, expected: u64) -> Result<(), DurableStoreError> {
+        if self.active != 0 {
+            if self.revision != expected {
                 return Err(DurableStoreError::Conflict);
             }
-            // This transaction is a read-only writer lock. Roll it back on
-            // drop after the external handoff; a commit error must not turn an
-            // already accepted ciphertext into an ambiguous retry.
-            action()
+            if self.active >= MAX_FENCE_LEASES || self.opened.elapsed() >= FENCE_ADMISSION_WINDOW {
+                return Err(DurableStoreError::Unavailable);
+            }
+        } else {
+            // Recover only a reservation with no surviving lease. Never admit
+            // under an ambiguous transaction left by a failed rollback.
+            if !self.connection.is_autocommit() {
+                self.connection
+                    .execute_batch("ROLLBACK")
+                    .map_err(|error| map_sqlite_error(&error))?;
+            }
+            self.connection
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(|error| map_sqlite_error(&error))?;
+            let result = self.read_revision();
+            match result {
+                Ok(revision) if revision == expected => self.revision = revision,
+                other => {
+                    let _ = self.connection.execute_batch("ROLLBACK");
+                    return Err(other.err().unwrap_or(DurableStoreError::Conflict));
+                }
+            }
+            self.opened = std::time::Instant::now();
+        }
+        self.active += 1;
+        Ok(())
+    }
+
+    fn read_revision(&self) -> Result<u64, DurableStoreError> {
+        let value: i64 = self
+            .connection
+            .prepare_cached("SELECT revision FROM authorization_revision WHERE singleton = 1")
+            .map_err(|error| map_sqlite_error(&error))?
+            .query_row([], |row| row.get(0))
+            .map_err(|error| map_sqlite_error(&error))?;
+        u64::try_from(value).map_err(|_| DurableStoreError::Corrupt)
+    }
+}
+
+struct AuthorizationFenceLease<'a>(&'a std::sync::Mutex<AuthorizationFence>);
+
+impl<'a> AuthorizationFenceLease<'a> {
+    fn acquire(
+        fence: &'a std::sync::Mutex<AuthorizationFence>,
+        expected: u64,
+    ) -> Result<Self, DurableStoreError> {
+        fence
+            .lock()
+            .map_err(|_| DurableStoreError::Internal)?
+            .acquire(expected)?;
+        Ok(Self(fence))
+    }
+}
+
+impl Drop for AuthorizationFenceLease<'_> {
+    fn drop(&mut self) {
+        // The callback executes outside the mutex, so unwinding a callback
+        // still retires its lease. Recover the guard solely to release it.
+        let mut fence = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fence.active -= 1;
+        if fence.active == 0 {
+            // Rollback failure cannot invalidate an already accepted send.
+            // A later acquire must recover the transaction or fail closed.
+            let _ = fence.connection.execute_batch("ROLLBACK");
         }
     }
 }

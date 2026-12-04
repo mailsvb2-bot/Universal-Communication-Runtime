@@ -222,7 +222,7 @@ CREATE TABLE active_recovery_plans (
 pub struct SqliteLocalStore {
     connection: Mutex<Connection>,
     // Same durable database, independent connection for the external handoff fence.
-    authorization_fence_connection: Option<Mutex<Connection>>,
+    authorization_fence_connection: Option<Mutex<permission_store::AuthorizationFence>>,
 }
 
 impl fmt::Debug for SqliteLocalStore {
@@ -268,7 +268,9 @@ impl SqliteLocalStore {
             .map_err(|error| map_sqlite_error(&error))?;
         Ok(Self {
             connection: Mutex::new(connection),
-            authorization_fence_connection: Some(Mutex::new(authorization_fence_connection)),
+            authorization_fence_connection: Some(Mutex::new(
+                permission_store::AuthorizationFence::new(authorization_fence_connection),
+            )),
         })
     }
 
@@ -4805,6 +4807,34 @@ mod tests {
         assert_eq!(read.expect("concurrent read"), Some(expected));
         reader.join().expect("reader thread");
 
+        // Another media lane must enter while the first is still executing.
+        // A stale revision must never join the same cohort.
+        assert_eq!(
+            AuthorizationEvaluator::with_authorization_revision_fence(
+                &*first,
+                expected.saturating_add(1),
+                &mut || panic!("stale revision admitted"),
+            ),
+            Err(DurableStoreError::Conflict)
+        );
+        let (audio_entered_tx, audio_entered_rx) = std::sync::mpsc::channel();
+        let (audio_release_tx, audio_release_rx) = std::sync::mpsc::channel();
+        let audio_store = std::sync::Arc::clone(&first);
+        let audio = std::thread::spawn(move || {
+            AuthorizationEvaluator::with_authorization_revision_fence(
+                &*audio_store,
+                expected,
+                &mut || {
+                    audio_entered_tx.send(()).expect("audio entered");
+                    audio_release_rx.recv().expect("release audio");
+                    Ok(())
+                },
+            )
+        });
+        audio_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("audio must enter while video holds its fence");
+
         let (writer_started_tx, writer_started_rx) = std::sync::mpsc::channel();
         let (writer_done_tx, writer_done_rx) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {
@@ -4826,6 +4856,14 @@ mod tests {
 
         release_tx.send(()).expect("release sink acceptance");
         assert_eq!(fence.join().expect("fence thread"), Ok(()));
+        assert!(
+            writer_done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "revocation must still wait for the remaining audio lease"
+        );
+        audio_release_tx.send(()).expect("release audio");
+        assert_eq!(audio.join().expect("audio thread"), Ok(()));
         writer.join().expect("writer thread");
         writer_done_rx
             .recv_timeout(std::time::Duration::from_secs(2))
