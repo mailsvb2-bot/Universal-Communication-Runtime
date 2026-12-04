@@ -13,22 +13,24 @@ const source=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
 const engine=readFileSync("crates/ucr-webrtc/src/lib.rs","utf8");
 const e2ee=readFileSync("crates/ucr-webrtc/src/e2ee_bridge.rs","utf8");
 assert.match(engine,/media_tx: Option<tokio::sync::mpsc::Sender<LiveWebRtcCommand>>/);
-assert.match(engine,/self\.request_media\(\|reply, deadline\| LiveWebRtcCommand::SendE2ee/);
+assert.match(engine,/pub fn send_e2ee_fanout_if_offers_match\([\s\S]*?\.try_send\(LiveWebRtcCommand::SendE2ee/);
 assert.match(engine,/biased;[\s\S]*?commands\.recv\(\)[\s\S]*?media_commands\.recv\(\)/);
 assert.match(engine,/async fn bounded_peer_close\(/);
 assert.match(engine,/session\.shutdown_pending = true;[\s\S]*?bounded_peer_close\(&session\.peer_connection\)\.await/);
 assert.match(engine,/close_rx: tokio::sync::broadcast::Receiver<LiveWebRtcCloseSignal>/);
-assert.match(engine,/SendE2ee \{\s*session_id: SessionId,\s*offer_id: String/);
+assert.match(engine,/SendE2ee \{\s*admission: Arc<MediaHandoffAdmission>,\s*session_id: SessionId,\s*offer_id: String/);
+assert.match(engine,/fn handle_live_send_e2ee\([\s\S]*?if command_expired\(deadline\) \|\| !admission\.begin\(\)/);
+assert.match(engine,/fn await_receipt\([\s\S]*?if self\.cancel_before_start\(\)[\s\S]*?receipt\s*\.recv\(\)/);
 assert.match(engine,/fn media_offer_id\([\s\S]*?cached_media_offer\(&self\.media_offer_cache,[\s\S]*?self\.request_on_with_timeout\([\s\S]*?LiveWebRtcCommand::GetOfferId[\s\S]*?false,\s*Duration::from_millis\(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS\)/,
   "media offer caching must read the original worker-owned offer fence");
 assert.match(engine,/let offer_id = self\.media_offer_id\(session_id\)\?;[\s\S]*?self\.send_e2ee_envelope_if_offer_matches/,
   "encrypted send must always use the worker-verified offer fence");
-assert.match(engine,/pub fn send_e2ee_envelope_if_offer_matches\([\s\S]*?let result = self\.request_media\([\s\S]*?Err\(WebRtcProviderError::SessionUnavailable \| WebRtcProviderError::Conflict\)[\s\S]*?self\.invalidate_media_offer\(session_id, Some\(offer_id\)\)/,
+assert.match(engine,/pub fn send_e2ee_envelope_if_offer_matches\([\s\S]*?self\.send_e2ee_fanout_if_offers_match\([\s\S]*?Err\(WebRtcProviderError::SessionUnavailable \| WebRtcProviderError::Conflict\)[\s\S]*?self\.invalidate_media_offer\(session_id, Some\(offer_id\)\)/,
   "stale transport offers must be evicted on send rejection");
 // The registry delegates admission to the session-local lane. Verify both
 // rejection predicates before acquisition, and the actual send's use of that lane.
 assert.match(engine,/fn try_begin_media_send\([\s\S]*?if self\.shutdown_pending \|\| self\.offer_id != offer_id \{\s*return Err\(WebRtcProviderError::SessionUnavailable\);\s*\}[\s\S]*?\.try_lock_owned\(\)/);
-assert.match(engine,/fn handle_live_send_e2ee\([\s\S]*?\.and_then\(\|session\| session\.try_begin_media_send\(&offer_id\)\)[\s\S]*?tokio::spawn\(async move \{[\s\S]*?\.send\(&envelope, deadline, &mut close_rx, &key, &offer_id\)/);
+assert.match(engine,/fn handle_live_send_e2ee\([\s\S]*?\.and_then\(\|session\|\s*\{\s*session\.try_begin_media_send\(&offer_id, envelope\.frame\.header\.media_kind\)\s*\}\)[\s\S]*?tokio::spawn\(async move \{[\s\S]*?\.send\(&envelope, deadline, &mut close_rx, &key, &offer_id\)/);
 assert.match(engine,/session\.shutdown_pending = true;[\s\S]*?channel\.lock\(\)\.await\.drain_before_close\(deadline\)\.await/);
 assert.match(engine,/fn request_close\([\s\S]*?try_send\(LiveWebRtcCommand::Close[\s\S]*?close_tx\.send/);
 assert.match(e2ee,/async fn wait_for_matching_close\(/);

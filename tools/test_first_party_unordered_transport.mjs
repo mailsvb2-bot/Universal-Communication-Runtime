@@ -160,6 +160,23 @@ assert.equal(sendCtx.window.ucrEncryptedTransportAdmittedBytes(),sentV2[0].byteL
 assert.equal(new DataView(sentV2[0].buffer).getUint8(24),1,
   "verified video keyframe metadata must survive as v2 recovery flag");
 assert.equal(sendCtx.e2eeV2Selected,true);
+// Negotiated audio has its own queue and cannot be blocked by video backlog.
+const sentAudio=[];
+sendCtx.e2eeAudioSelected=true;
+sendCtx.e2eeAudioChannel={readyState:"open",bufferedAmount:0,send:bytes=>sentAudio.push(bytes)};
+sendCtx.e2eeChannelV2.bufferedAmount=256*1024;
+sendCtx.publish(Uint8Array.of(7,8,9),"audio",false);
+assert.deepEqual([...sentAudio[0]],[7,8,9]);
+assert.equal(sentV2.length,1,"audio never duplicates on video");
+assert.equal(sentV1.length,0);
+sendCtx.e2eeAudioChannel.bufferedAmount=16000;
+assert.throws(()=>sendCtx.publish(Uint8Array.of(1),"audio"),/Audio stream congested/);
+sendCtx.e2eeAudioChannel.readyState="closed";
+assert.throws(()=>sendCtx.publish(Uint8Array.of(1),"audio"),/Audio stream closed/);
+sendCtx.e2eeAudioSelected=false;
+sendCtx.e2eeAudioChannel=null;
+sendCtx.e2eeChannelV2.bufferedAmount=0;
+sendCtx.window.__ucrAudioCounters.transportQueued=0;
 // Plain browser with no Rust v2 offer stays on exact v1 envelope contract.
 sendCtx.e2eeChannelV2=null;
 assert.equal(sendCtx.window.ucrEncryptedTransportAdmittedBytes(),0);
@@ -215,3 +232,42 @@ console.log("PASS: v2 loss/reorder/replay bounds, keyframe metadata, v1 fallback
   assert.equal(sent.length,2,"closing channel is never used");
 }
 console.log("ok keyframe feedback");
+
+
+// A passive listener must recover a lost audio capability acknowledgement
+// without publishing any media. Closing a retired channel must stop its timer.
+{
+  const start=html.indexOf("function attachAudioE2eeDataChannel(channel){");
+  const end=html.indexOf("function attachE2eeDataChannel(channel){",start);
+  assert.ok(start>=0&&end>start);
+  let tick=null, cleared=0;
+  const sent=[];
+  const ctx={e2eeAudioChannel:null,e2eeAudioSelected:false,e2eeAudioHelloTimer:null,
+    Uint8Array,TextEncoder,readAscii:(bytes,start,len)=>String.fromCharCode(...bytes.slice(start,start+len)),
+    setInterval(fn,ms){assert.equal(ms,250);tick=fn;return 1;},
+    clearInterval(id){assert.equal(id,1);tick=null;cleared++;},
+    sessionActive:false,mediaActive:false};
+  vm.runInNewContext(html.slice(start,end)+"\nthis.attach=attachAudioE2eeDataChannel;",ctx);
+  const channel={readyState:"open",bufferedAmount:0,send:bytes=>sent.push(bytes)};
+  ctx.attach(channel);
+  assert.equal(sent.length,1);
+  tick(); // first acknowledgement lost, no outgoing media
+  assert.equal(sent.length,2);
+  channel.bufferedAmount=16000;
+  tick();
+  assert.equal(sent.length,2,"hello respects audio queue limit");
+  channel.bufferedAmount=0;
+  channel.onmessage({data:new TextEncoder().encode("UCRAUD03").buffer});
+  assert.equal(ctx.e2eeAudioSelected,true);
+  assert.equal(tick,null);
+  assert.equal(cleared,1);
+  channel.onclose();
+  assert.equal(ctx.e2eeAudioChannel,null);
+  ctx.e2eeAudioSelected=false;
+  const next={readyState:"open",bufferedAmount:0,send:bytes=>sent.push(bytes)};
+  ctx.attach(next);
+  assert.equal(typeof tick,"function");
+  next.onclose();
+  assert.equal(tick,null);
+  assert.equal(cleared,2);
+}

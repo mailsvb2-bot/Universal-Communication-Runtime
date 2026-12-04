@@ -221,6 +221,8 @@ CREATE TABLE active_recovery_plans (
 
 pub struct SqliteLocalStore {
     connection: Mutex<Connection>,
+    // Same durable database, independent connection for the external handoff fence.
+    authorization_fence_connection: Option<Mutex<permission_store::AuthorizationFence>>,
 }
 
 impl fmt::Debug for SqliteLocalStore {
@@ -253,8 +255,22 @@ impl SqliteLocalStore {
         // interleaved media authorization and session/control reads. No rows or
         // authorization decisions are cached here.
         connection.set_prepared_statement_cache_capacity(64);
+        // WAL readers can continue while the authorization handoff owns the
+        // database writer reservation. Never create a second database here.
+        let authorization_fence_connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|error| map_sqlite_error(&error))?;
+        configure_safe_connection(&authorization_fence_connection)?;
+        preflight_store_ownership(&authorization_fence_connection)?;
+        authorization_revision_store::verify_v59_objects(&authorization_fence_connection)?;
+        authorization_fence_connection
+            .busy_timeout(Duration::from_millis(100))
+            .map_err(|error| map_sqlite_error(&error))?;
         Ok(Self {
             connection: Mutex::new(connection),
+            authorization_fence_connection: Some(Mutex::new(
+                permission_store::AuthorizationFence::new(authorization_fence_connection),
+            )),
         })
     }
 
@@ -4728,6 +4744,52 @@ mod tests {
         );
     }
 
+    fn assert_authorization_read_during_handoff(
+        store: &std::sync::Arc<SqliteLocalStore>,
+        expected: u64,
+    ) {
+        use ucr_core::AuthorizationEvaluator;
+
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let reader_store = std::sync::Arc::clone(store);
+        let reader = std::thread::spawn(move || {
+            read_tx
+                .send(reader_store.authorization_revision())
+                .expect("reader");
+        });
+        assert_eq!(
+            read_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("normal authorization reads must not block behind transport"),
+            Some(expected)
+        );
+        reader.join().expect("reader thread");
+    }
+
+    fn assert_revoked_revision_rejects_handoff(path: &std::path::Path, expected: u64) {
+        use ucr_core::AuthorizationEvaluator;
+
+        let reopened = SqliteLocalStore::open(path).expect("reopen");
+        assert!(
+            reopened.authorization_revision().expect("new revision") > expected,
+            "the committed revoke advances the canonical revision"
+        );
+        let mut stale_sink_invoked = false;
+        assert_eq!(
+            AuthorizationEvaluator::with_authorization_revision_fence(
+                &reopened,
+                expected,
+                &mut || {
+                    stale_sink_invoked = true;
+                    Ok(())
+                },
+            ),
+            Err(DurableStoreError::Conflict),
+            "a stale revision must reject the sink callback"
+        );
+        assert!(!stale_sink_invoked);
+    }
+
     #[test]
     fn authorization_revision_fence_blocks_cross_connection_revoke_until_sink_returns() {
         use ucr_core::{AuthorizationEvaluator, PermissionGrantStore};
@@ -4746,13 +4808,15 @@ mod tests {
             permission: COMMAND_ACCEPT_PERMISSION.to_owned(),
             scope: PermissionScope::Exact(scope),
         };
-        let first = SqliteLocalStore::open(db.path()).expect("first connection");
+        let first =
+            std::sync::Arc::new(SqliteLocalStore::open(db.path()).expect("first connection"));
         let second = SqliteLocalStore::open(db.path()).expect("independent connection");
         first.grant_permission(&grant).expect("initial grant");
         let expected = first.authorization_revision().expect("revision");
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let fence_store = std::sync::Arc::clone(&first);
         let fence = std::thread::spawn(move || {
             let mut action = || {
                 entered_tx
@@ -4761,11 +4825,45 @@ mod tests {
                 release_rx.recv().map_err(|_| DurableStoreError::Internal)?;
                 Ok(())
             };
-            AuthorizationEvaluator::with_authorization_revision_fence(&first, expected, &mut action)
+            AuthorizationEvaluator::with_authorization_revision_fence(
+                &*fence_store,
+                expected,
+                &mut action,
+            )
         });
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("fence acquired before sink acceptance");
+
+        assert_authorization_read_during_handoff(&first, expected);
+
+        // Another media lane must enter while the first is still executing.
+        // A stale revision must never join the same cohort.
+        assert_eq!(
+            AuthorizationEvaluator::with_authorization_revision_fence(
+                &*first,
+                expected.saturating_add(1),
+                &mut || panic!("stale revision admitted"),
+            ),
+            Err(DurableStoreError::Conflict)
+        );
+        let (audio_entered_tx, audio_entered_rx) = std::sync::mpsc::channel();
+        let (audio_release_tx, audio_release_rx) = std::sync::mpsc::channel();
+        let audio_store = std::sync::Arc::clone(&first);
+        let audio = std::thread::spawn(move || {
+            AuthorizationEvaluator::with_authorization_revision_fence(
+                &*audio_store,
+                expected,
+                &mut || {
+                    audio_entered_tx.send(()).expect("audio entered");
+                    audio_release_rx.recv().expect("release audio");
+                    Ok(())
+                },
+            )
+        });
+        audio_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("audio must enter while video holds its fence");
 
         let (writer_started_tx, writer_started_rx) = std::sync::mpsc::channel();
         let (writer_done_tx, writer_done_rx) = std::sync::mpsc::channel();
@@ -4788,30 +4886,20 @@ mod tests {
 
         release_tx.send(()).expect("release sink acceptance");
         assert_eq!(fence.join().expect("fence thread"), Ok(()));
+        assert!(
+            writer_done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "revocation must still wait for the remaining audio lease"
+        );
+        audio_release_tx.send(()).expect("release audio");
+        assert_eq!(audio.join().expect("audio thread"), Ok(()));
         writer.join().expect("writer thread");
         writer_done_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("revoke commits after the fence releases");
 
-        let reopened = SqliteLocalStore::open(db.path()).expect("reopen");
-        assert!(
-            reopened.authorization_revision().expect("new revision") > expected,
-            "the committed revoke advances the canonical revision"
-        );
-        let mut stale_sink_invoked = false;
-        assert_eq!(
-            AuthorizationEvaluator::with_authorization_revision_fence(
-                &reopened,
-                expected,
-                &mut || {
-                    stale_sink_invoked = true;
-                    Ok(())
-                },
-            ),
-            Err(DurableStoreError::Conflict),
-            "a stale revision must reject the sink callback"
-        );
-        assert!(!stale_sink_invoked);
+        assert_revoked_revision_rejects_handoff(db.path(), expected);
     }
 
     #[test]

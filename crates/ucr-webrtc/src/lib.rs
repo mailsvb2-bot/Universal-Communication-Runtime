@@ -15,7 +15,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc as std_mpsc,
     },
     thread,
@@ -25,8 +25,8 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
 use ucr_model::{
-    IceCredentialType, IceServerConfig, IceTransportPolicy, SessionId, SfuForwardEnvelope,
-    WebRtcIceCandidate, WebRtcSessionDescription,
+    IceCredentialType, IceServerConfig, IceTransportPolicy, MediaKind, SessionId,
+    SfuForwardEnvelope, WebRtcIceCandidate, WebRtcSessionDescription,
 };
 use ucr_protocol::{
     CapabilityDescriptor, WebRtcProtocolError, canonical_ice_server, canonical_webrtc_candidate,
@@ -49,7 +49,7 @@ use webrtc::{
 };
 use zeroize::ZeroizeOnDrop;
 
-use crate::e2ee_bridge::{LiveWebRtcE2eeChannel, create_live_e2ee_data_channel};
+use crate::e2ee_bridge::{LiveAudioChannel, LiveWebRtcE2eeChannel, create_live_e2ee_data_channel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebRtcProviderError {
@@ -395,6 +395,20 @@ pub const LIVE_WEBRTC_COMMAND_QUEUE_CAPACITY: usize = 256;
 pub const LIVE_WEBRTC_MAX_SESSIONS: usize = 1_024;
 pub const LIVE_WEBRTC_REQUEST_TIMEOUT_SECONDS: u64 = 20;
 pub const LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS: u64 = 2_000;
+
+// Real-time media is not a reliable control request. Bound the total
+// authorization handoff by the useful lifetime of a live frame; do not
+// allow an old video frame to monopolize the SQLite writer reservation
+// for the ordinary offer lookup timeout.
+const LIVE_WEBRTC_AUDIO_HANDOFF_MILLIS: u64 = 40;
+const LIVE_WEBRTC_VIDEO_HANDOFF_MILLIS: u64 = 100;
+
+fn media_handoff_budget(kind: MediaKind) -> Duration {
+    Duration::from_millis(match kind {
+        MediaKind::Audio => LIVE_WEBRTC_AUDIO_HANDOFF_MILLIS,
+        MediaKind::Video => LIVE_WEBRTC_VIDEO_HANDOFF_MILLIS,
+    })
+}
 pub const LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS: u64 = 12;
 /// Historical offer gather budget (kept for caller compatibility).
 /// A gathered host, server-reflexive or relay candidate returns the offer
@@ -442,9 +456,10 @@ enum LiveWebRtcCommand {
         reply: std_mpsc::Sender<Result<(), WebRtcProviderError>>,
     },
     SendE2ee {
+        admission: Arc<MediaHandoffAdmission>,
         session_id: SessionId,
         offer_id: String,
-        envelope: Box<SfuForwardEnvelope>,
+        envelope: Arc<SfuForwardEnvelope>,
         close_rx: tokio::sync::broadcast::Receiver<LiveWebRtcCloseSignal>,
         deadline: Instant,
         reply: std_mpsc::Sender<Result<(), WebRtcProviderError>>,
@@ -455,6 +470,49 @@ enum LiveWebRtcCommand {
         deadline: Instant,
         reply: std_mpsc::Sender<Result<(), WebRtcProviderError>>,
     },
+}
+
+// The authorization owner may cancel a queued command, but must not release
+// its fence while an admitted transport future can still submit ciphertext.
+#[derive(Default)]
+struct MediaHandoffAdmission(AtomicU8);
+
+impl MediaHandoffAdmission {
+    fn begin(&self) -> bool {
+        self.0
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn cancel_before_start(&self) -> bool {
+        self.0
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn await_receipt(
+        &self,
+        receipt: &std_mpsc::Receiver<Result<(), WebRtcProviderError>>,
+        deadline: Instant,
+    ) -> Result<(), WebRtcProviderError> {
+        match receipt.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                Err(WebRtcProviderError::TemporarilyUnavailable)
+            }
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                if self.cancel_before_start() {
+                    return Err(WebRtcProviderError::TemporarilyUnavailable);
+                }
+                // The worker already owns the send. Its transport operations
+                // have the same absolute deadline; wait for cancellation or
+                // acceptance to finish before releasing authorization.
+                receipt
+                    .recv()
+                    .map_err(|_| WebRtcProviderError::TemporarilyUnavailable)?
+            }
+        }
+    }
 }
 
 pub struct LiveWebRtcProvider {
@@ -640,33 +698,7 @@ impl LiveWebRtcProvider {
             Instant,
         ) -> LiveWebRtcCommand,
     ) -> Result<T, WebRtcProviderError> {
-        self.request_on(command, false)
-    }
-
-    fn request_media<T>(
-        &self,
-        command: impl FnOnce(
-            std_mpsc::Sender<Result<T, WebRtcProviderError>>,
-            Instant,
-        ) -> LiveWebRtcCommand,
-    ) -> Result<T, WebRtcProviderError> {
-        self.request_on(command, true)
-    }
-
-    fn request_on<T>(
-        &self,
-        command: impl FnOnce(
-            std_mpsc::Sender<Result<T, WebRtcProviderError>>,
-            Instant,
-        ) -> LiveWebRtcCommand,
-        media: bool,
-    ) -> Result<T, WebRtcProviderError> {
-        let timeout = if media {
-            Duration::from_millis(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS)
-        } else {
-            self.request_timeout
-        };
-        self.request_on_with_timeout(command, media, timeout)
+        self.request_on_with_timeout(command, false, self.request_timeout)
     }
 
     fn request_on_with_timeout<T>(
@@ -795,27 +827,79 @@ impl LiveWebRtcProvider {
         offer_id: &str,
         envelope: &SfuForwardEnvelope,
     ) -> Result<(), WebRtcProviderError> {
-        if offer_id.is_empty() || offer_id.len() > 64 {
-            return Err(WebRtcProviderError::SessionUnavailable);
-        }
-        let close_rx = self.close_tx.subscribe();
-        let result = self.request_media(|reply, deadline| LiveWebRtcCommand::SendE2ee {
-            session_id: session_id.clone(),
-            offer_id: offer_id.to_owned(),
-            envelope: Box::new(envelope.clone()),
-            close_rx,
-            deadline,
-            reply,
-        });
-        // Never retry an old frame across a transport rebuild. Evict only the
-        // exact stale cached offer, including for a prepared transport send.
-        if matches!(
-            result,
-            Err(WebRtcProviderError::SessionUnavailable | WebRtcProviderError::Conflict)
-        ) {
-            self.invalidate_media_offer(session_id, Some(offer_id));
-        }
-        result
+        self.send_e2ee_fanout_if_offers_match(
+            &[(session_id.clone(), offer_id.to_owned())],
+            envelope,
+        )
+        .into_iter()
+        .next()
+        .ok_or(WebRtcProviderError::Internal)?
+    }
+
+    /// Submit all offer-fenced destinations before waiting for transport receipts.
+    /// The caller must retain its authorization fence until this method returns.
+    /// A shared deadline bounds the entire fan-out, not each destination.
+    ///
+    /// # Errors
+    /// Returns per-destination transport or admission errors in input order.
+    pub fn send_e2ee_fanout_if_offers_match(
+        &self,
+        offers: &[(SessionId, String)],
+        envelope: &SfuForwardEnvelope,
+    ) -> Vec<Result<(), WebRtcProviderError>> {
+        let deadline = Instant::now() + media_handoff_budget(envelope.frame.header.media_kind);
+        let envelope = Arc::new(envelope.clone());
+        let pending: Vec<_> = offers
+            .iter()
+            .map(|(session_id, offer_id)| {
+                if offer_id.is_empty() || offer_id.len() > 64 {
+                    return Err(WebRtcProviderError::SessionUnavailable);
+                }
+                let sender = self
+                    .media_tx
+                    .as_ref()
+                    .ok_or(WebRtcProviderError::TemporarilyUnavailable)?;
+                if self.shutdown.load(Ordering::Acquire) || command_expired(deadline) {
+                    return Err(WebRtcProviderError::TemporarilyUnavailable);
+                }
+                let (reply, receipt) = std_mpsc::channel();
+                let admission = Arc::new(MediaHandoffAdmission::default());
+                sender
+                    .try_send(LiveWebRtcCommand::SendE2ee {
+                        admission: Arc::clone(&admission),
+                        session_id: session_id.clone(),
+                        offer_id: offer_id.clone(),
+                        envelope: Arc::clone(&envelope),
+                        close_rx: self.close_tx.subscribe(),
+                        deadline,
+                        reply,
+                    })
+                    .map_err(|error| match error {
+                        tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                            WebRtcProviderError::CapacityExceeded
+                        }
+                        tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                            WebRtcProviderError::TemporarilyUnavailable
+                        }
+                    })?;
+                Ok((admission, receipt))
+            })
+            .collect();
+        pending
+            .into_iter()
+            .zip(offers)
+            .map(|(receipt, (session_id, offer_id))| {
+                let result = receipt
+                    .and_then(|(admission, receipt)| admission.await_receipt(&receipt, deadline));
+                if matches!(
+                    result,
+                    Err(WebRtcProviderError::SessionUnavailable | WebRtcProviderError::Conflict)
+                ) {
+                    self.invalidate_media_offer(session_id, Some(offer_id));
+                }
+                result
+            })
+            .collect()
     }
 }
 
@@ -957,10 +1041,16 @@ fn validate_live_config(config: &WebRtcSessionConfig) -> Result<(), WebRtcProvid
     Ok(())
 }
 
+enum MediaSendLane {
+    Shared(tokio::sync::OwnedMutexGuard<LiveWebRtcE2eeChannel>),
+    Audio(Arc<LiveAudioChannel>, tokio::sync::OwnedMutexGuard<()>),
+}
+
 struct LiveWebRtcSession {
     offer_id: String,
     peer_connection: Arc<RTCPeerConnection>,
     e2ee_channel: Option<Arc<tokio::sync::Mutex<LiveWebRtcE2eeChannel>>>,
+    audio_channel: Option<Arc<LiveAudioChannel>>,
     // Failed close retains the peer for retry, not for further media/signaling.
     shutdown_pending: bool,
 }
@@ -976,14 +1066,27 @@ impl LiveWebRtcSession {
         if let Some(channel) = &self.e2ee_channel {
             drop(channel.lock().await);
         }
+        if let Some(audio) = &self.audio_channel {
+            drop(audio.send_lane.lock().await);
+        }
     }
 
     fn try_begin_media_send(
         &self,
         offer_id: &str,
-    ) -> Result<tokio::sync::OwnedMutexGuard<LiveWebRtcE2eeChannel>, WebRtcProviderError> {
+        kind: MediaKind,
+    ) -> Result<MediaSendLane, WebRtcProviderError> {
         if self.shutdown_pending || self.offer_id != offer_id {
             return Err(WebRtcProviderError::SessionUnavailable);
+        }
+        if kind == MediaKind::Audio
+            && let Some(audio) = &self.audio_channel
+            && audio.negotiated()
+        {
+            let lane = Arc::clone(&audio.send_lane)
+                .try_lock_owned()
+                .map_err(|_| WebRtcProviderError::CapacityExceeded)?;
+            return Ok(MediaSendLane::Audio(Arc::clone(audio), lane));
         }
         let channel = self
             .e2ee_channel
@@ -991,6 +1094,7 @@ impl LiveWebRtcSession {
             .ok_or(WebRtcProviderError::SessionUnavailable)?;
         Arc::clone(channel)
             .try_lock_owned()
+            .map(MediaSendLane::Shared)
             .map_err(|_| WebRtcProviderError::CapacityExceeded)
     }
 }
@@ -1509,6 +1613,7 @@ async fn handle_live_webrtc_command(
             handle_live_remote_candidate(sessions, candidate, offer_id, deadline, reply).await;
         }
         LiveWebRtcCommand::SendE2ee {
+            admission,
             session_id,
             offer_id,
             envelope,
@@ -1520,7 +1625,7 @@ async fn handle_live_webrtc_command(
                 sessions,
                 &session_id,
                 offer_id,
-                *envelope,
+                (envelope, admission),
                 close_rx,
                 deadline,
                 reply,
@@ -1731,7 +1836,7 @@ fn handle_live_send_e2ee(
     sessions: &HashMap<String, LiveWebRtcSession>,
     session_id: &SessionId,
     offer_id: String,
-    envelope: SfuForwardEnvelope,
+    (envelope, admission): (Arc<SfuForwardEnvelope>, Arc<MediaHandoffAdmission>),
     mut close_rx: tokio::sync::broadcast::Receiver<LiveWebRtcCloseSignal>,
     deadline: Instant,
     reply: std_mpsc::Sender<Result<(), WebRtcProviderError>>,
@@ -1744,22 +1849,36 @@ fn handle_live_send_e2ee(
     let channel = sessions
         .get(&key)
         .ok_or(WebRtcProviderError::SessionUnavailable)
-        .and_then(|session| session.try_begin_media_send(&offer_id));
-    let mut channel = match channel {
+        .and_then(|session| {
+            session.try_begin_media_send(&offer_id, envelope.frame.header.media_kind)
+        });
+    let channel = match channel {
         Ok(channel) => channel,
         Err(error) => {
             let _ = reply.send(Err(error));
             return;
         }
     };
-    // One in-flight send per session, no unbounded task queue. The worker
+    // One in-flight send per negotiated media lane, no unbounded task queue. The worker
     // remains the sole owner of peer admission and the offer fence. Other
     // sessions can make progress while this transport awaits SCTP.
     tokio::spawn(async move {
-        let result = channel
-            .send(&envelope, deadline, &mut close_rx, &key, &offer_id)
-            .await;
-        drop(channel);
+        if command_expired(deadline) || !admission.begin() {
+            let _ = reply.send(Err(WebRtcProviderError::TemporarilyUnavailable));
+            return;
+        }
+        let result = match channel {
+            MediaSendLane::Shared(mut channel) => {
+                channel
+                    .send(&envelope, deadline, &mut close_rx, &key, &offer_id)
+                    .await
+            }
+            MediaSendLane::Audio(channel, _lane) => {
+                channel
+                    .send(&envelope, deadline, &mut close_rx, &key, &offer_id)
+                    .await
+            }
+        };
         // Keep the existing synchronous acceptance contract: never report
         // queue admission as successful transport acceptance.
         let _ = reply.send(result);
@@ -2005,10 +2124,9 @@ fn live_webrtc_ice_configuration(config: &WebRtcSessionConfig) -> RTCConfigurati
     }
 }
 
-async fn create_live_peer_connection(
+async fn create_live_peer_engine(
     config: &WebRtcSessionConfig,
-    e2ee_ingress: Option<tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>>,
-) -> Result<(LiveWebRtcSession, WebRtcSessionDescription), LiveWebRtcCreateFailure> {
+) -> Result<Arc<RTCPeerConnection>, LiveWebRtcCreateFailure> {
     let mut media_engine = MediaEngine::default();
     media_engine
         .register_default_codecs()
@@ -2021,15 +2139,28 @@ async fn create_live_peer_connection(
         .with_setting_engine(live_webrtc_setting_engine(config))
         .build();
     let engine_config = live_webrtc_ice_configuration(config);
-    let peer_connection = Arc::new(api.new_peer_connection(engine_config).await.map_err(|_| {
-        LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::TemporarilyUnavailable)
-    })?);
+    Ok(Arc::new(
+        api.new_peer_connection(engine_config).await.map_err(|_| {
+            LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::TemporarilyUnavailable)
+        })?,
+    ))
+}
+
+async fn create_live_peer_connection(
+    config: &WebRtcSessionConfig,
+    e2ee_ingress: Option<tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>>,
+) -> Result<(LiveWebRtcSession, WebRtcSessionDescription), LiveWebRtcCreateFailure> {
+    let peer_connection = create_live_peer_engine(config).await?;
+    let mut audio_channel = None;
     let e2ee_channel = match e2ee_ingress {
         Some(ingress_tx) => {
             match create_live_e2ee_data_channel(&peer_connection, &config.session_id, ingress_tx)
                 .await
             {
-                Ok(channel) => Some(Arc::new(tokio::sync::Mutex::new(channel))),
+                Ok(channel) => {
+                    audio_channel = Some(Arc::clone(&channel.audio));
+                    Some(Arc::new(tokio::sync::Mutex::new(channel)))
+                }
                 Err(error) => {
                     return Err(LiveWebRtcCreateFailure {
                         error,
@@ -2037,6 +2168,7 @@ async fn create_live_peer_connection(
                             offer_id: String::new(),
                             peer_connection,
                             e2ee_channel: None,
+                            audio_channel: None,
                             shutdown_pending: true,
                         }),
                     });
@@ -2091,6 +2223,7 @@ async fn create_live_peer_connection(
                 offer_id: String::new(),
                 peer_connection,
                 e2ee_channel,
+                audio_channel,
                 shutdown_pending: false,
             },
             description,
@@ -2101,6 +2234,7 @@ async fn create_live_peer_connection(
                 offer_id: String::new(),
                 peer_connection,
                 e2ee_channel,
+                audio_channel,
                 shutdown_pending: true,
             }),
         }),
@@ -2601,6 +2735,108 @@ mod tests {
     }
 
     #[test]
+    fn realtime_handoff_budget_is_distinct_from_control_lookup_timeout() {
+        assert_eq!(
+            media_handoff_budget(MediaKind::Audio),
+            Duration::from_millis(40)
+        );
+        assert_eq!(
+            media_handoff_budget(MediaKind::Video),
+            Duration::from_millis(100)
+        );
+        assert!(
+            media_handoff_budget(MediaKind::Video)
+                < Duration::from_millis(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS)
+        );
+    }
+
+    #[test]
+    fn expired_queued_handoff_cannot_start_after_authorization_returns() {
+        let admission = MediaHandoffAdmission::default();
+        let (_reply, receipt) = std_mpsc::channel();
+        assert_eq!(
+            admission.await_receipt(&receipt, Instant::now()),
+            Err(WebRtcProviderError::TemporarilyUnavailable)
+        );
+        assert!(!admission.begin());
+    }
+
+    #[test]
+    fn admitted_handoff_keeps_authorization_until_terminal_receipt() {
+        let admission = Arc::new(MediaHandoffAdmission::default());
+        assert!(admission.begin());
+        let (reply, receipt) = std_mpsc::channel();
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let caller = thread::spawn(move || {
+            done_tx
+                .send(admission.await_receipt(&receipt, Instant::now()))
+                .expect("terminal result");
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        reply
+            .send(Err(WebRtcProviderError::TemporarilyUnavailable))
+            .expect("terminal cancellation");
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(Err(WebRtcProviderError::TemporarilyUnavailable))
+        );
+        caller.join().expect("authorization caller");
+    }
+
+    #[test]
+    fn fanout_submits_other_device_before_waiting_for_blocked_receipt() {
+        let (media_tx, mut media_rx) = tokio::sync::mpsc::channel(4);
+        let (close_tx, _) = tokio::sync::broadcast::channel(4);
+        let provider = LiveWebRtcProvider {
+            command_tx: None,
+            media_tx: Some(media_tx),
+            close_tx,
+            worker: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+            request_timeout: Duration::from_secs(5),
+            media_offer_cache: Mutex::new(HashMap::new()),
+        };
+        let offers = [
+            (
+                SessionId::from_opaque(OpaqueId::new("blocked-device").expect("id")),
+                "blocked-offer".to_owned(),
+            ),
+            (
+                SessionId::from_opaque(OpaqueId::new("healthy-device").expect("id")),
+                "healthy-offer".to_owned(),
+            ),
+        ];
+        let envelope = crate::e2ee_bridge::tests::envelope();
+        let caller =
+            thread::spawn(move || provider.send_e2ee_fanout_if_offers_match(&offers, &envelope));
+        let Some(LiveWebRtcCommand::SendE2ee {
+            reply: blocked,
+            deadline: first_deadline,
+            ..
+        }) = media_rx.blocking_recv()
+        else {
+            panic!("first destination");
+        };
+        let Some(LiveWebRtcCommand::SendE2ee {
+            reply: healthy,
+            deadline: second_deadline,
+            ..
+        }) = media_rx.blocking_recv()
+        else {
+            panic!("second destination must be submitted before waiting");
+        };
+        assert_eq!(first_deadline, second_deadline);
+        healthy.send(Ok(())).expect("healthy transport receipt");
+        let results = caller.join().expect("bounded fanout");
+        assert_eq!(
+            results,
+            vec![Err(WebRtcProviderError::TemporarilyUnavailable), Ok(())]
+        );
+        drop(blocked);
+    }
+
+    #[test]
     fn media_offer_lookup_is_reused_but_worker_fence_remains_required() {
         let cache = Mutex::new(HashMap::new());
         let lookups = std::sync::atomic::AtomicUsize::new(0);
@@ -2983,17 +3219,19 @@ mod tests {
         b.offer_id = webrtc_offer_id(&offer_b.sdp);
         let key_a = session_key(&config_a.session_id);
         let key_b = session_key(&config_b.session_id);
-        let held_a = a.try_begin_media_send(&a.offer_id).expect("lane A");
+        let held_a = a
+            .try_begin_media_send(&a.offer_id, MediaKind::Video)
+            .expect("lane A");
         assert!(matches!(
-            a.try_begin_media_send(&a.offer_id),
+            a.try_begin_media_send(&a.offer_id, MediaKind::Video),
             Err(WebRtcProviderError::CapacityExceeded)
         ));
         assert!(matches!(
-            a.try_begin_media_send("stale-offer"),
+            a.try_begin_media_send("stale-offer", MediaKind::Video),
             Err(WebRtcProviderError::SessionUnavailable)
         ));
         let held_b = b
-            .try_begin_media_send(&b.offer_id)
+            .try_begin_media_send(&b.offer_id, MediaKind::Video)
             .expect("independent lane B");
         drop(held_b);
         let mut sessions = HashMap::from([(key_a.clone(), a), (key_b.clone(), b)]);
@@ -3021,7 +3259,10 @@ mod tests {
         assert_eq!(receiver.try_recv(), Ok(Ok(())));
         assert!(!sessions.contains_key(&key_a));
         let b = sessions.get(&key_b).expect("peer B retained");
-        assert!(b.try_begin_media_send(&b.offer_id).is_ok());
+        assert!(
+            b.try_begin_media_send(&b.offer_id, MediaKind::Video)
+                .is_ok()
+        );
         b.peer_connection.close().await.expect("close peer B");
     }
 

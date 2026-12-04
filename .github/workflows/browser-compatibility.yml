@@ -330,7 +330,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15-intel]
+        # Independent hosted VMs avoid a single CoreSimulator failure domain.
+        runner: [macos-15-intel, macos-15]
     runs-on: ${{ matrix.runner }}
     needs: desktop-browser-smoke
     timeout-minutes: 40
@@ -364,7 +365,7 @@ jobs:
             --port 8765 \
             --output dist/browser-compatibility/ios-safari-${{ matrix.runner }}.json \
             --probe-timeout-seconds 210 \
-            --openurl-timeout-seconds 15 \
+            --openurl-timeout-seconds 90 \
             --open-attempts 4 \
             --max-simulators 2
       - name: Upload iOS Safari attempt evidence

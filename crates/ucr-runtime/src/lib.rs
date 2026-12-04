@@ -3144,28 +3144,39 @@ impl SfuForwardSink for WebRtcE2eeForwardSink {
             // checked at actual acceptance; newly joined sessions are not part
             // of this prepared frame.
             let sessions = self.recipient_sessions(target, envelope)?;
-            let mut accepted = false;
+            let mut destinations = Vec::with_capacity(offers.len());
+            let mut failure = None;
             let mut saw_backpressure = false;
             for (session_id, offer) in offers {
                 if !sessions.contains(&session_id) {
                     continue;
                 }
-                let result = offer.and_then(|offer_id| {
-                    self.provider.send_e2ee_envelope_if_offer_matches(
-                        &session_id,
-                        &offer_id,
-                        envelope,
-                    )
-                });
+                match offer {
+                    Ok(offer_id) => destinations.push((session_id, offer_id)),
+                    Err(WebRtcProviderError::SessionUnavailable) => {}
+                    Err(WebRtcProviderError::CapacityExceeded) => saw_backpressure = true,
+                    Err(error) => failure = Some(map_webrtc_sink_error(error)),
+                }
+            }
+            // All admitted peers receive their command before any receipt is
+            // awaited. A congested device cannot delay submission to another.
+            // The canonical SFU fence remains held through the shared deadline.
+            let mut accepted = false;
+            for result in self
+                .provider
+                .send_e2ee_fanout_if_offers_match(&destinations, envelope)
+            {
                 match result {
                     Ok(()) => accepted = true,
                     Err(WebRtcProviderError::SessionUnavailable) => {}
                     Err(WebRtcProviderError::CapacityExceeded) => saw_backpressure = true,
-                    Err(error) => return Err(map_webrtc_sink_error(error)),
+                    Err(error) => failure = Some(map_webrtc_sink_error(error)),
                 }
             }
             if accepted {
                 Ok(())
+            } else if let Some(error) = failure {
+                Err(error)
             } else if saw_backpressure {
                 Err(SfuForwardSinkError::Backpressure)
             } else {
@@ -3413,13 +3424,26 @@ async fn run_webrtc_e2ee_bridge(
     type Lane = (
         tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>,
         tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>,
-        u64,
+        std::time::Instant,
     );
     let mut lanes: std::collections::HashMap<ucr_model::SessionId, Lane> =
         std::collections::HashMap::new();
-    let mut activity = 0_u64;
-    while let Some(frame) = ingress.recv().await {
-        lanes.retain(|_, (audio, video, _)| !audio.is_closed() && !video.is_closed());
+    let mut cleanup = tokio::time::interval(Duration::from_secs(30));
+    loop {
+        let frame = tokio::select! {
+            frame = ingress.recv() => {
+                let Some(frame) = frame else { break };
+                frame
+            }
+            _ = cleanup.tick() => {
+                lanes.retain(|_, (audio, video, last)| {
+                    (!audio.is_closed() || !video.is_closed())
+                        && last.elapsed() < Duration::from_mins(2)
+                });
+                continue;
+            }
+        };
+        lanes.retain(|_, (audio, video, _)| !audio.is_closed() || !video.is_closed());
         let session_id = frame.session_id.clone();
         if !lanes.contains_key(&session_id) && lanes.len() >= LIVE_WEBRTC_MAX_SESSIONS {
             // Cap per-session workers and reclaim the least recently used one.
@@ -3431,7 +3455,7 @@ async fn run_webrtc_e2ee_bridge(
                 lanes.remove(&oldest);
             }
         }
-        activity = activity.wrapping_add(1);
+        let activity = std::time::Instant::now();
         let (audio_tx, video_tx, last_activity) = lanes.entry(session_id).or_insert_with(|| {
             // The audio lane remains deep enough for short bursts, but video
             // must NOT accumulate two seconds of obsolete reference frames.
@@ -3470,10 +3494,6 @@ async fn run_webrtc_e2ee_bridge(
     }
 }
 
-// A 50 Hz Opus sender alongside a 30 fps camera needs substantially more
-// than one video service opportunity per eight audio frames. With a busy
-// single worker that ratio limits video to ~6 fps even before congestion.
-const LIVE_WEBRTC_E2EE_AUDIO_BURST: u8 = 2;
 const LIVE_WEBRTC_E2EE_VIDEO_LANE_CAPACITY: usize = 8;
 
 /// Newest Opus frames retained per stream when the worker falls behind.
@@ -3542,7 +3562,9 @@ fn low_latency_keep(items: &[BacklogMeta]) -> (Vec<usize>, u64) {
 
 fn drain_ready<T>(first: T, inbound: &mut tokio::sync::mpsc::Receiver<T>) -> Vec<T> {
     let mut batch = vec![first];
-    while let Ok(next) = inbound.try_recv() {
+    let ready = inbound.len();
+    for _ in 0..ready {
+        let Ok(next) = inbound.try_recv() else { break };
         batch.push(next);
     }
     batch
@@ -3559,32 +3581,7 @@ fn take_fresh_batch(batch: Vec<WebRtcE2eeIngressFrame>) -> (Vec<WebRtcE2eeIngres
     (kept, dropped)
 }
 
-/// Deterministic bounded priority: grant the first two waiting audio frames,
-/// then service a waiting video frame, without delaying audio when video is idle.
-async fn receive_prioritized_media<T>(
-    audio: &mut tokio::sync::mpsc::Receiver<T>,
-    video: &mut tokio::sync::mpsc::Receiver<T>,
-    audio_open: bool,
-    video_open: bool,
-    audio_streak: u8,
-) -> (Option<T>, bool) {
-    if audio_streak >= LIVE_WEBRTC_E2EE_AUDIO_BURST {
-        tokio::select! {
-            biased;
-            candidate = video.recv(), if video_open => (candidate, false),
-            candidate = audio.recv(), if audio_open => (candidate, true),
-        }
-    } else {
-        tokio::select! {
-            biased;
-            candidate = audio.recv(), if audio_open => (candidate, true),
-            candidate = video.recv(), if video_open => (candidate, false),
-        }
-    }
-}
-
-// Execute exactly one authorized SFU forward. Keeping it outside the lane
-// scheduler preserves the audio/video interleave on every forwarding turn.
+// Execute exactly one authorized SFU forward through the existing route.
 async fn forward_webrtc_e2ee_lane_frame(
     service: &GrpcRealtimeService<SystemServiceQuotaClock, SqliteLocalStore, SqliteLocalStore>,
     registry: &Arc<RealtimeSessionRegistry>,
@@ -3618,96 +3615,62 @@ async fn forward_webrtc_e2ee_lane_frame(
     }
 }
 
+// Each media kind has one sequential consumer. A pending video forward
+// cannot stop the audio consumer from reaching canonical authorization.
+// Both remain owned by the same session task; no detached per-frame workers.
+async fn consume_webrtc_e2ee_lane<T, F, Fut>(
+    mut inbound: tokio::sync::mpsc::Receiver<T>,
+    mut forward: F,
+) where
+    F: FnMut(Vec<T>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    while let Some(frame) = inbound.recv().await {
+        forward(drain_ready(frame, &mut inbound)).await;
+    }
+}
+
+async fn forward_webrtc_e2ee_fresh_batch(
+    service: &GrpcRealtimeService<SystemServiceQuotaClock, SqliteLocalStore, SqliteLocalStore>,
+    registry: &Arc<RealtimeSessionRegistry>,
+    provider: &Arc<LiveWebRtcProvider>,
+    batch: Vec<WebRtcE2eeIngressFrame>,
+    stale: &AtomicU64,
+) {
+    let (fresh, dropped) = take_fresh_batch(batch);
+    stale.fetch_add(dropped, Ordering::Relaxed);
+    for frame in fresh {
+        forward_webrtc_e2ee_lane_frame(service, registry, provider, frame).await;
+    }
+}
+
 async fn run_webrtc_e2ee_session_lane(
-    mut audio: tokio::sync::mpsc::Receiver<WebRtcE2eeIngressFrame>,
-    mut video: tokio::sync::mpsc::Receiver<WebRtcE2eeIngressFrame>,
+    audio: tokio::sync::mpsc::Receiver<WebRtcE2eeIngressFrame>,
+    video: tokio::sync::mpsc::Receiver<WebRtcE2eeIngressFrame>,
     provider: Arc<LiveWebRtcProvider>,
     registry: Arc<RealtimeSessionRegistry>,
     service: GrpcRealtimeService<SystemServiceQuotaClock, SqliteLocalStore, SqliteLocalStore>,
 ) {
-    let mut audio_open = true;
-    let mut video_open = true;
-    let mut audio_streak = 0_u8;
-    // A filtered video batch remains in the SAME session lane, but each
-    // forwarded frame gives newly arrived audio a chance to run. Never hold
-    // Opus behind an entire batch of slow authenticated SFU forwards.
-    let mut pending_video = std::collections::VecDeque::new();
-    loop {
-        if !audio_open && !video_open && pending_video.is_empty() {
-            break;
-        }
-        let (candidate, from_audio, from_pending) = if pending_video.is_empty() {
-            // No buffered video: retain the existing bounded, biased scheduler.
-            let Ok((candidate, from_audio)) = tokio::time::timeout(
-                Duration::from_mins(2),
-                receive_prioritized_media(
-                    &mut audio,
-                    &mut video,
-                    audio_open,
-                    video_open,
-                    audio_streak,
-                ),
+    tokio::join!(
+        consume_webrtc_e2ee_lane(audio, |batch| {
+            forward_webrtc_e2ee_fresh_batch(
+                &service,
+                &registry,
+                &provider,
+                batch,
+                &WEBRTC_E2EE_LANE_AUDIO_STALE,
             )
-            .await
-            else {
-                break;
-            };
-            (candidate, from_audio, false)
-        } else if audio_open && audio_streak < LIVE_WEBRTC_E2EE_AUDIO_BURST {
-            match audio.try_recv() {
-                Ok(frame) => (Some(frame), true, false),
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    audio_open = false;
-                    (pending_video.pop_front(), false, true)
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                    (pending_video.pop_front(), false, true)
-                }
-            }
-        } else {
-            (pending_video.pop_front(), false, true)
-        };
-        let Some(frame) = candidate else {
-            if from_audio {
-                audio_open = false;
-            } else {
-                video_open = false;
-            }
-            continue;
-        };
-        let batch = if from_pending {
-            vec![frame]
-        } else if from_audio {
-            drain_ready(frame, &mut audio)
-        } else {
-            drain_ready(frame, &mut video)
-        };
-        let (fresh, dropped) = take_fresh_batch(batch);
-        if dropped > 0 {
-            let counter = if from_audio {
-                &WEBRTC_E2EE_LANE_AUDIO_STALE
-            } else {
-                &WEBRTC_E2EE_LANE_VIDEO_STALE
-            };
-            counter.fetch_add(dropped, Ordering::Relaxed);
-        }
-        // Filtered video stays bounded in this lane but is forwarded ONE
-        // frame at a time. Reconsider newly arrived Opus after every frame.
-        // Audio backlogs still collapse to at most three fresh frames.
-        let frames = if from_audio {
-            audio_streak = LIVE_WEBRTC_E2EE_AUDIO_BURST;
-            fresh
-        } else {
-            audio_streak = 0;
-            let mut iter = fresh.into_iter();
-            let Some(first) = iter.next() else { continue };
-            pending_video.extend(iter);
-            vec![first]
-        };
-        for frame in frames {
-            forward_webrtc_e2ee_lane_frame(&service, &registry, &provider, frame).await;
-        }
-    }
+        }),
+        consume_webrtc_e2ee_lane(video, |batch| {
+            forward_webrtc_e2ee_fresh_batch(
+                &service,
+                &registry,
+                &provider,
+                batch,
+                &WEBRTC_E2EE_LANE_VIDEO_STALE,
+            )
+        }),
+    );
 }
 
 #[cfg(test)]
@@ -3715,63 +3678,48 @@ mod webrtc_e2ee_lane_tests {
     use super::*;
 
     #[tokio::test]
-    async fn audio_priority_is_bounded_and_video_is_not_starved() {
-        let (atx, mut audio) = tokio::sync::mpsc::channel(16);
-        let (vtx, mut video) = tokio::sync::mpsc::channel(16);
-        for n in 0..12 {
-            atx.try_send(n).unwrap();
-        }
-        vtx.try_send(999).unwrap();
-        for streak in 0..LIVE_WEBRTC_E2EE_AUDIO_BURST {
-            let (frame, is_audio) =
-                receive_prioritized_media(&mut audio, &mut video, true, true, streak).await;
-            assert!(is_audio);
-            assert_eq!(frame, Some(i32::from(streak)));
-        }
-        let (frame, is_audio) = receive_prioritized_media(
-            &mut audio,
-            &mut video,
-            true,
-            true,
-            LIVE_WEBRTC_E2EE_AUDIO_BURST,
-        )
-        .await;
-        assert!(!is_audio, "video must progress after two Opus frames");
-        assert_eq!(frame, Some(999));
-        let (frame, is_audio) =
-            receive_prioritized_media(&mut audio, &mut video, true, true, 0).await;
-        assert!(is_audio);
-        assert_eq!(frame, Some(2));
-    }
-
-    #[tokio::test]
-    async fn continuously_backlogged_audio_does_not_throttle_video_to_six_fps() {
-        let (atx, mut audio) = tokio::sync::mpsc::channel(128);
-        let (vtx, mut video) = tokio::sync::mpsc::channel(64);
-        for n in 0..90 {
-            atx.try_send(n).unwrap();
-        }
-        for n in 0..30 {
-            vtx.try_send(n).unwrap();
-        }
-        let mut streak = 0_u8;
-        let mut delivered_audio = 0;
-        let mut delivered_video = 0;
-        for _ in 0..60 {
-            let (frame, is_audio) =
-                receive_prioritized_media(&mut audio, &mut video, true, true, streak).await;
-            assert!(frame.is_some());
-            if is_audio {
-                delivered_audio += 1;
-                streak = streak.saturating_add(1);
-            } else {
-                delivered_video += 1;
-                streak = 0;
-            }
-        }
-        assert_eq!(delivered_audio, 40);
-        assert_eq!(delivered_video, 20);
-        assert_eq!(LIVE_WEBRTC_E2EE_VIDEO_LANE_CAPACITY, 8);
+    async fn audio_progresses_while_video_forward_is_pending() {
+        let (atx, audio) = tokio::sync::mpsc::channel(2);
+        let (vtx, video) = tokio::sync::mpsc::channel(2);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (delivered_tx, delivered_rx) = tokio::sync::oneshot::channel();
+        let mut entered = Some(entered_tx);
+        let mut release = Some(release_rx);
+        let mut delivered = Some(delivered_tx);
+        let worker = tokio::spawn(async move {
+            tokio::join!(
+                consume_webrtc_e2ee_lane(audio, |batch| {
+                    let delivered = delivered.take().expect("one audio batch");
+                    async move {
+                        delivered.send(batch).expect("audio receiver");
+                    }
+                }),
+                consume_webrtc_e2ee_lane(video, |batch| {
+                    let entered = entered.take().expect("one video batch");
+                    let release = release.take().expect("one video release");
+                    async move {
+                        assert_eq!(batch, vec![7]);
+                        entered.send(()).expect("video started");
+                        release.await.expect("release video");
+                    }
+                }),
+            );
+        });
+        vtx.send(7).await.expect("enqueue video");
+        entered_rx.await.expect("video in flight");
+        atx.send(9).await.expect("enqueue audio");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), delivered_rx)
+                .await
+                .expect("audio must not wait for video")
+                .expect("audio delivered"),
+            vec![9]
+        );
+        release_tx.send(()).expect("release video");
+        drop(atx);
+        drop(vtx);
+        worker.await.expect("both consumers retired");
     }
 
     #[test]
@@ -3821,18 +3769,6 @@ mod webrtc_e2ee_lane_tests {
         let (keep, dropped) = low_latency_keep(&items);
         assert_eq!(dropped, 2);
         assert_eq!(keep, vec![2, 3]);
-    }
-
-    #[tokio::test]
-    async fn closed_audio_lane_does_not_block_video() {
-        let (atx, mut audio) = tokio::sync::mpsc::channel::<i32>(1);
-        let (vtx, mut video) = tokio::sync::mpsc::channel(1);
-        drop(atx);
-        vtx.try_send(37).unwrap();
-        let (frame, is_audio) =
-            receive_prioritized_media(&mut audio, &mut video, false, true, 0).await;
-        assert_eq!(frame, Some(37));
-        assert!(!is_audio);
     }
 }
 

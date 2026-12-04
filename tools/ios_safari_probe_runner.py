@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -147,7 +148,7 @@ def recover_coresimulator() -> None:
 
 
 def boot_simulator(udid: str) -> None:
-    """Require both a booted OS and responsive launch services."""
+    """Require a booted OS; actual navigation proves browser readiness."""
     boot = run(["xcrun", "simctl", "boot", udid], timeout=60, check=False)
     if boot.returncode != 0:
         raise RuntimeError(f"simctl boot failed: {boot.stdout[-2000:]}")
@@ -158,17 +159,10 @@ def boot_simulator(udid: str) -> None:
     )
     if status.returncode != 0:
         raise RuntimeError(f"bootstatus failed: {status.stdout[-4000:]}")
-    # Boot completion alone does not guarantee SpringBoard and its app
-    # launch service are ready. Verify the actual Safari launch path before
-    # asking it to navigate to the evidence page.
-    launch = run(
-        ["xcrun", "simctl", "launch", udid, SAFARI_BUNDLE_ID],
-        timeout=90,
-        check=False,
-    )
-    if launch.returncode != 0:
-        raise RuntimeError(f"Mobile Safari launch failed: {launch.stdout[-2000:]}")
-    print(f"Mobile Safari launch confirmed on {udid}: {launch.stdout[-500:]}", flush=True)
+    # Navigation itself launches Safari. A separate simctl launch is not
+    # proof of browser readiness and can hang even after successful boot.
+    # Only the authenticated browser self-probe establishes readiness.
+    print(f"Simulator boot confirmed on {udid}; awaiting real Safari evidence", flush=True)
 
 
 def wait_for_probe(
@@ -290,10 +284,13 @@ def probe_device(
             if time.monotonic() >= deadline:
                 break
             navigation_accepted = False
+            # Bound each command by the remaining evidence window, not a
+            # short fixed timeout that kills slow CoreSimulator navigation.
+            navigation_timeout = min(openurl_timeout, max(1, math.ceil(deadline - time.monotonic())))
             try:
                 opened = run(
                     ["xcrun", "simctl", "openurl", udid, url],
-                    timeout=openurl_timeout,
+                    timeout=navigation_timeout,
                     check=False,
                 )
                 navigation_accepted = opened.returncode == 0
@@ -306,7 +303,7 @@ def probe_device(
             except subprocess.TimeoutExpired:
                 print(
                     f"Safari openurl attempt {attempt}/{open_attempts} "
-                    f"timed out after {openurl_timeout}s on {name} ({udid})",
+                    f"timed out after {navigation_timeout}s on {name} ({udid})",
                     flush=True,
                 )
 
@@ -346,7 +343,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--probe-timeout-seconds", type=int, default=210)
-    parser.add_argument("--openurl-timeout-seconds", type=int, default=15)
+    parser.add_argument("--openurl-timeout-seconds", type=int, default=90)
     parser.add_argument("--open-attempts", type=int, default=4)
     parser.add_argument("--max-simulators", type=int, default=2)
     args = parser.parse_args()
