@@ -26,3 +26,8 @@ for current lossy audio when video uses ordered timed delivery; it is not a
 per-stream priority guarantee or congestion-window reservation. Large legacy
 messages retain streaming admission. Regression exercises saturation of ordered
 admission while unordered capacity remains available.
+
+Stream writes now reserve the entire message before assigning SSN and accounting
+buffered bytes, with a second state check at admission. Cancellation before
+commit leaves no partial message or phantom buffered amount. Messages above
+the class capacity fail explicitly; UCR's 16000-byte messages fit both classes.

@@ -58,7 +58,7 @@ impl PendingQueue {
         Self::with_limits(QUEUE_BYTES_LIMIT - UNORDERED_RESERVE, UNORDERED_RESERVE)
     }
 
-    fn with_limits(ordered_limit: usize, unordered_limit: usize) -> Self {
+    pub(crate) fn with_limits(ordered_limit: usize, unordered_limit: usize) -> Self {
         Self {
             ordered_lock: Mutex::default(),
             unordered_lock: Mutex::default(),
@@ -103,6 +103,32 @@ impl PendingQueue {
         self.n_bytes.fetch_add(bytes, Ordering::SeqCst);
         self.queue_len.fetch_add(chunks.len(), Ordering::SeqCst);
         queue.extend(chunks);
+    }
+
+    /// Commit the caller's stream state and the complete message in one
+    /// non-yielding section after capacity is reserved. Dropping a waiting
+    /// future leaves both the queue and the stream's accounting unchanged.
+    pub(crate) async fn append_message(
+        &self,
+        mut chunks: Vec<ChunkPayloadData>,
+        commit: impl FnOnce(&mut [ChunkPayloadData]) -> crate::error::Result<()>,
+    ) -> crate::error::Result<()> {
+        let Some(first) = chunks.first() else {
+            return Ok(());
+        };
+        let unordered = first.unordered;
+        assert!(chunks.iter().all(|c| c.unordered == unordered));
+        let total = chunks.iter().map(|c| c.user_data.len()).sum::<usize>();
+        let (lock, capacity, limit) = self.admission(unordered);
+        if total > limit {
+            return Err(crate::error::Error::ErrOutboundPacketTooLarge);
+        }
+        let _guard = lock.lock().await;
+        let permits = capacity.acquire_many(total as u32).await.unwrap();
+        commit(&mut chunks)?;
+        permits.forget();
+        self.publish(chunks, total, unordered);
+        Ok(())
     }
 
     pub(crate) async fn push(&self, c: ChunkPayloadData) {
