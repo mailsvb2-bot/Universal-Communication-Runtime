@@ -4744,6 +4744,52 @@ mod tests {
         );
     }
 
+    fn assert_authorization_read_during_handoff(
+        store: &std::sync::Arc<SqliteLocalStore>,
+        expected: u64,
+    ) {
+        use ucr_core::AuthorizationEvaluator;
+
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let reader_store = std::sync::Arc::clone(store);
+        let reader = std::thread::spawn(move || {
+            read_tx
+                .send(reader_store.authorization_revision())
+                .expect("reader");
+        });
+        assert_eq!(
+            read_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("normal authorization reads must not block behind transport"),
+            Some(expected)
+        );
+        reader.join().expect("reader thread");
+    }
+
+    fn assert_revoked_revision_rejects_handoff(path: &std::path::Path, expected: u64) {
+        use ucr_core::AuthorizationEvaluator;
+
+        let reopened = SqliteLocalStore::open(path).expect("reopen");
+        assert!(
+            reopened.authorization_revision().expect("new revision") > expected,
+            "the committed revoke advances the canonical revision"
+        );
+        let mut stale_sink_invoked = false;
+        assert_eq!(
+            AuthorizationEvaluator::with_authorization_revision_fence(
+                &reopened,
+                expected,
+                &mut || {
+                    stale_sink_invoked = true;
+                    Ok(())
+                },
+            ),
+            Err(DurableStoreError::Conflict),
+            "a stale revision must reject the sink callback"
+        );
+        assert!(!stale_sink_invoked);
+    }
+
     #[test]
     fn authorization_revision_fence_blocks_cross_connection_revoke_until_sink_returns() {
         use ucr_core::{AuthorizationEvaluator, PermissionGrantStore};
@@ -4789,23 +4835,7 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("fence acquired before sink acceptance");
 
-        // A held handoff fence must not monopolize the normal connection.
-        let (read_tx, read_rx) = std::sync::mpsc::channel();
-        let reader_store = std::sync::Arc::clone(&first);
-        let reader = std::thread::spawn(move || {
-            read_tx
-                .send(reader_store.authorization_revision())
-                .expect("reader");
-        });
-        let read = read_rx.recv_timeout(std::time::Duration::from_secs(2));
-        if read.is_err() {
-            release_tx.send(()).expect("release blocked fence");
-            reader.join().expect("reader thread");
-            fence.join().expect("fence thread").expect("fence");
-            panic!("normal authorization reads blocked by transport fence");
-        }
-        assert_eq!(read.expect("concurrent read"), Some(expected));
-        reader.join().expect("reader thread");
+        assert_authorization_read_during_handoff(&first, expected);
 
         // Another media lane must enter while the first is still executing.
         // A stale revision must never join the same cohort.
@@ -4869,25 +4899,7 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("revoke commits after the fence releases");
 
-        let reopened = SqliteLocalStore::open(db.path()).expect("reopen");
-        assert!(
-            reopened.authorization_revision().expect("new revision") > expected,
-            "the committed revoke advances the canonical revision"
-        );
-        let mut stale_sink_invoked = false;
-        assert_eq!(
-            AuthorizationEvaluator::with_authorization_revision_fence(
-                &reopened,
-                expected,
-                &mut || {
-                    stale_sink_invoked = true;
-                    Ok(())
-                },
-            ),
-            Err(DurableStoreError::Conflict),
-            "a stale revision must reject the sink callback"
-        );
-        assert!(!stale_sink_invoked);
+        assert_revoked_revision_rejects_handoff(db.path(), expected);
     }
 
     #[test]
