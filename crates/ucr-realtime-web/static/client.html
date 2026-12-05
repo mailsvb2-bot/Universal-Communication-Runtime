@@ -118,6 +118,8 @@ button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visi
 </div>
 <div id="pl-call-primary" role="toolbar" aria-label="Управление звонком">
 <button id="mic-toggle" class="secondary" disabled>Mute microphone</button>
+<span style="display:inline-flex;gap:.35rem;align-items:center;font-size:.8rem" aria-label="Уровень микрофона">Микрофон <meter id="ucr-input-meter" min="0" max="1" value="0" style="width:60px"></meter></span>
+<span style="display:inline-flex;gap:.35rem;align-items:center;font-size:.8rem" aria-label="Входящий звук">Собеседник <meter id="ucr-output-meter" min="0" max="1" value="0" style="width:60px"></meter></span>
 <button id="camera-toggle" class="secondary" disabled>Turn camera off</button>
 <button id="sound-unlock" class="secondary" disabled>Enable sound</button>
 <button id="leave" class="secondary" disabled>Завершить</button>
@@ -321,7 +323,22 @@ function ucrShowFreshFirstPartyAdmission(){
   ui.state.textContent="Требуется новый допуск";
   const link=document.createElement("a");
   link.href="/start";
-  link.textContent="Вернуться к действующему звонку";
+  // Restore the existing same-tab locator, not a second Call owner. The
+  // start page still inspects the exact Call under authenticated Device authority.
+  try{
+    const callId=sessionStorage.getItem("ucrFirstPartyDirectCall");
+    const binding=window.ucrFirstPartyAuthenticatedBinding;
+    if(callId&&binding&&/^fp-[av]-[0-9a-f-]{36}$/i.test(callId)){
+      const key="ucr.first-party.active-call.v1";
+      const scope=JSON.stringify([binding.tenantId,binding.namespaceId,binding.participantId,binding.deviceId]);
+      const raw=sessionStorage.getItem(key);
+      const hint=raw?JSON.parse(raw):null;
+      if(!hint)sessionStorage.setItem(key,JSON.stringify({scope,callId}));
+      // Do not overwrite another Call or a persisted explicit stop intent.
+      sessionStorage.removeItem("ucrConferenceMediaActive");
+    }
+  }catch(_){}
+  link.textContent="Проверить и восстановить звонок";
   ui.status.replaceChildren(
     document.createTextNode("Этот медиадопуск уже использован или отклонён. Повторный вход с ним недопустим. "),
     link
@@ -588,7 +605,13 @@ function ucrDiagnosticReport(){
       outputPeak:window.__ucrAudioCounters.outputPeak,
       playoutQueuedMs:window.__ucrAudioCounters.playoutQueuedMs,
       playoutJitterMs:window.__ucrAudioCounters.playoutJitterMs,
-      playoutRebases:window.__ucrAudioCounters.playoutRebases
+      playoutRebases:window.__ucrAudioCounters.playoutRebases,
+      playoutCompleted:window.__ucrAudioCounters.playoutCompleted??0,
+      playoutCompletedNonSilent:window.__ucrAudioCounters.playoutCompletedNonSilent??0,
+      playoutCancelled:window.__ucrAudioCounters.playoutCancelled??0,
+      playoutSuspendedDrops:window.__ucrAudioCounters.playoutSuspendedDrops??0,
+      lastInputAt:window.__ucrAudioCounters.lastInputAt??0,
+      lastPlayoutCompletedAt:window.__ucrAudioCounters.lastPlayoutCompletedAt??0
     }:null),
     videoAdaptation:(window.__ucrVideoAdaptation?{
       stage:window.__ucrVideoAdaptation.stage,
@@ -675,6 +698,15 @@ document.getElementById("ucr-diagnostics-save")?.addEventListener("click",()=>{
 // fetched once on visibilitychange. Browsers additionally clamp hidden-tab
 // timers, so skipping avoids bursts of queued requests on return.
 function ucrBackgroundIdle(){return typeof document!=="undefined"&&document.hidden===true;}
+// UI-only audio evidence; no new capture or playback pipeline.
+setInterval(()=>{
+  const counters=window.__ucrAudioCounters,now=Date.now();
+  const input=document.getElementById("ucr-input-meter");
+  const output=document.getElementById("ucr-output-meter");
+  const level=x=>Math.min(1,Math.sqrt(Math.max(0,Number(x)||0)));
+  if(input)input.value=sessionActive&&mediaActive&&counters&&now-(counters.lastInputAt||0)<1000?level(counters.inputPeak):0;
+  if(output)output.value=sessionActive&&mediaActive&&counters&&now-(counters.lastPlayoutCompletedAt||0)<1000?level(counters.outputPeak):0;
+},200);
 // Snapshot after top-level media state has finished initializing.
 setInterval(()=>{
   if(document.hidden)return;
@@ -742,7 +774,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-05-renew-r1";
+const UCR_CLIENT_BUILD="2026-12-05-renew-r2";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -3170,6 +3202,7 @@ async function restartIce(){
 }
 async function recoverWebRtc(){
   if(restarting||!sessionActive||!mediaActive||Date.now()>=claims.expires||!navigator.onLine)return;
+  if(typeof renewLocalRoomGrant!=="undefined"&&renewLocalRoomGrant.busy){scheduleWebRtcRetry();return;}
   const generation=sessionLifecycleGeneration;
   if(webrtcNeedsPeerRebuild){await restartWebRtc(false);return;}
   if(peer){
@@ -3192,6 +3225,7 @@ async function recoverWebRtc(){
 }
 async function restartWebRtc(forceMedia){
   if(restarting||!sessionActive||!mediaActive||Date.now()>=claims.expires)return;
+  if(typeof renewLocalRoomGrant!=="undefined"&&renewLocalRoomGrant.busy){scheduleWebRtcRetry();return;}
   const generation=sessionLifecycleGeneration;
   restarting=true;
   try{
@@ -3651,7 +3685,11 @@ async function endUnverifiedMedia(generation,message){
   const firstPartyMediaGrant=claims?.call_id?.startsWith("fp-m-")===true;
   // Loss of verified admission is terminal for this signed grant. A hung
   // heartbeat or Leave must never allow same-token Join to regain media.
-  const cleanup=leave({retireGrant:true});
+  // Media authorization failure is not an authenticated user Hangup.
+  // Preserve the parent Direct Call for fresh Device-bound recovery.
+  ucrRecordDiagnostic("Automatic media retirement: "+String(message||"Authorization ended."),"lifecycle");
+  signedGrantRetired=true;
+  const cleanup=leave({retireGrant:!firstPartyMediaGrant});
   const status=String(message||"Authorization ended.")+" Open a fresh authorized call link.";
   ui.state.textContent="Access ended";ui.status.textContent=status;
   await cleanup;
@@ -3673,6 +3711,7 @@ async function endUnverifiedMedia(generation,message){
 // owner on /start can then inspect it and issue fresh Device-bound admission.
 async function retireRejectedFirstPartyMedia(generation){
   if(generation!==sessionLifecycleGeneration||!sessionActive)return;
+  signedGrantRetired=true;
   try{
     // Locally fence capture and remote media before waiting on HTTP cleanup.
     // retireGrant:false is intentional: leave() otherwise hangs up the parent
@@ -3728,6 +3767,7 @@ async function hangupFirstPartyDirectCall(callId){
 }
 async function leave(){
   if(typeof ucrRecordDiagnostic==="function")ucrRecordDiagnostic("Leave requested","lifecycle");
+  ucrRecordDiagnostic(arguments[0]?.retireGrant===false?"Media-only retirement":"Explicit or terminal Leave","lifecycle");
   cancelSoftNetworkGrace();
   const wasActive=sessionActive;
   // DOM click events must never opt out of grant retirement.
@@ -4456,15 +4496,39 @@ async function renewLiveDirectGrant(directCallId,generation){
   // Do not rotate credentials while a transport restart still owns the old
   // offer token. The next heartbeat can retry inside the existing deadline.
   if(restarting||!e2eeAdapterReady||!startWebRtc.offerOwner)return;
-  const response=await fetch("/v1/first-party/call/renew-accepted",{
-    method:"POST",credentials:"same-origin",cache:"no-store",
-    headers:{"Content-Type":"application/json","X-UCR-First-Party-Request":"v1"},
-    body:JSON.stringify({binding,callId:directCallId,expectedRevision:call.revision,
-      expectedSessionSequence:sequence,currentGrant:oldToken})
-  });
-  const result=await response.json();
+  ucrRecordDiagnostic("Live grant renewal started","lifecycle");
+  const payload=JSON.stringify({binding,callId:directCallId,expectedRevision:call.revision,
+    expectedSessionSequence:sequence,currentGrant:oldToken});
+  let result;
+  // Retry only ambiguous delivery failures, with the exact same request.
+  // The canonical server returns the already-committed lease on replay.
+  for(let attempt=0;attempt<2;attempt++){
+    if(!current())return;
+    if(Date.now()>=oldClaims.expires)throw new Error("Live grant expired");
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),Math.min(3500,oldClaims.expires-Date.now()));
+    try{
+      const response=await fetch("/v1/first-party/call/renew-accepted",{
+        method:"POST",credentials:"same-origin",cache:"no-store",signal:controller.signal,
+        headers:{"Content-Type":"application/json","X-UCR-First-Party-Request":"v1"},
+        body:payload
+      });
+      ucrRecordDiagnostic("/v1/first-party/call/renew-accepted HTTP "+response.status,"http");
+      if(!current())return;
+      if(!response.ok){
+        if(attempt===0&&[502,503,504].includes(response.status))continue;
+        throw Object.assign(new Error("Live grant renewal rejected"),{terminal:true});
+      }
+      result=await response.json();
+      break;
+    }catch(error){
+      if(!current())return;
+      if(error?.terminal||attempt===1)throw error;
+      ucrRecordDiagnostic("Live grant renewal response unavailable; retry","lifecycle");
+    }finally{clearTimeout(timeout);}
+  }
   if(!current())return;
-  if(!response.ok||result.callId!==directCallId||result.sessionId!==oldClaims.session_id||
+  if(!result||result.callId!==directCallId||result.sessionId!==oldClaims.session_id||
      result.sessionSequence!==sequence)
     throw new Error("Live grant renewal rejected");
   const next=new URLSearchParams(String(result.joinFragment||"").replace(/^#/,"")).get("ucr_join");
@@ -4648,8 +4712,10 @@ async function renewLocalRoomGrant(){
     }
   }catch(e){
     if(generation===sessionLifecycleGeneration&&sessionActive){
-      if(!isLocalRoom&&claims.call_id.startsWith("fp-m-"))
+      if(!isLocalRoom&&claims.call_id.startsWith("fp-m-")){
+        ucrRecordDiagnostic("Live renewal failed: "+ucrDiagnosticReason(e?.message),"lifecycle");
         await endUnverifiedMedia(generation,"Live media authorization renewal failed; capture stopped.");
+      }
       else ui.status.textContent="Call access renewal failed: "+e.message;
     }
   }finally{

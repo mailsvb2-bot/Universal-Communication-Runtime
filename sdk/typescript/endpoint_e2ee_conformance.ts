@@ -2938,6 +2938,8 @@ try {
   let audioStops = 0;
   let audioDisconnects = 0;
   const audioSink = {
+    state: "running" as AudioContextState,
+    resume: async () => {},
     currentTime: 100,
     destination: {},
     createBuffer(_channels: number, _frames: number, _rate: number) {
@@ -3008,6 +3010,24 @@ try {
   assert.ok(audioStartTimes[startsBefore + 2] >= 200.12,
     "playout must recover after input starvation instead of scheduling in the past");
   adaptive.stop();
+
+  // A suspended output clock cannot consume queued PCM. Exercise the real
+  // consumer, then verify that resumption schedules only fresh speech.
+  const suspended = new UcrBrowserWebCodecsConsumer({
+    audioContext: audioSink as unknown as AudioContext,
+  });
+  const startsBeforeSuspend = audioStartTimes.length;
+  audioSink.state = "suspended";
+  for (let i = 0; i < 30; i++) suspended.play(audioFrame("suspended-mic"), sourceHeader("alice"));
+  assert.equal(audioStartTimes.length, startsBeforeSuspend,
+    "suspended output must not accumulate scheduled PCM");
+  audioSink.state = "running";
+  audioSink.currentTime = 300;
+  suspended.play(audioFrame("suspended-mic"), sourceHeader("alice"));
+  assert.equal(audioStartTimes.length, startsBeforeSuspend + 1);
+  assert.ok(Math.abs(audioStartTimes[startsBeforeSuspend] - 300.06) < 0.000001,
+    "resumed output starts fresh speech without stale backlog");
+  suspended.stop();
 } finally {
   for (const item of savedGlobals) {
     if (item.original) Object.defineProperty(globalThis, item.key, item.original);
