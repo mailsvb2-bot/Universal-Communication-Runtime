@@ -538,7 +538,10 @@ impl<C, A, S> GrpcRealtimeService<C, A, S> {
         scope: &TenantScope,
         call_id: &CallId,
         session_id: &SessionId,
-    ) -> Result<(), CanonicalError> {
+    ) -> Result<(), CanonicalError>
+    where
+        S: ConferenceJoinGrantStore,
+    {
         close_pending_webrtc_provider(
             Arc::clone(&self.webrtc_provider),
             session_id.clone(),
@@ -553,7 +556,10 @@ impl<C, A, S> GrpcRealtimeService<C, A, S> {
         scope: &TenantScope,
         call_id: &CallId,
         session_id: &SessionId,
-    ) -> Result<(), CanonicalError> {
+    ) -> Result<(), CanonicalError>
+    where
+        S: ConferenceJoinGrantStore,
+    {
         if call_id.as_opaque().as_str().starts_with("fp-m-") {
             if let Some(record) = self
                 .store
@@ -1059,7 +1065,10 @@ where
                         &token,
                         now,
                     )?;
-                    if claims.scope != scope || claims.call_id != call_id || claims.session_id != session_id {
+                    if claims.scope != scope
+                        || claims.call_id != call_id
+                        || claims.session_id != session_id
+                    {
                         return Err(CanonicalError::new(CanonicalErrorCode::Unauthenticated));
                     }
                     let admission = self.realtime_admission_state(&claims)?;
@@ -2113,7 +2122,8 @@ where
                                         });
                                 match expires_at_unix_seconds.and_then(|expires_at_unix_seconds| {
                                     if claims.uses_joined_connection_lifetime() {
-                                        self.webrtc_config.session_config(&claims.session_id, now_unix_seconds)
+                                        self.webrtc_config
+                                            .session_config(&claims.session_id, now_unix_seconds)
                                     } else {
                                         self.webrtc_config.session_config_until(
                                             &claims.session_id,
@@ -2373,7 +2383,8 @@ where
                                         });
                                 match expires_at_unix_seconds.and_then(|expires_at_unix_seconds| {
                                     if claims.uses_joined_connection_lifetime() {
-                                        self.webrtc_config.session_config(&claims.session_id, now_unix_seconds)
+                                        self.webrtc_config
+                                            .session_config(&claims.session_id, now_unix_seconds)
                                     } else {
                                         self.webrtc_config.session_config_until(
                                             &claims.session_id,

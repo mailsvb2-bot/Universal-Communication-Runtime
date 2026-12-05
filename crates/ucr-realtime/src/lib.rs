@@ -529,10 +529,7 @@ impl JoinTokenIssuer {
 
     // Signature and immutable claim shape are independent of admission time.
     // This is private: no caller can treat an expired bearer as authorization.
-    fn verify_signed_identity(
-        &self,
-        token: &str,
-    ) -> Result<RealtimeSessionClaims, JoinTokenError> {
+    fn verify_signed_identity(&self, token: &str) -> Result<RealtimeSessionClaims, JoinTokenError> {
         let (payload_text, signature_text) =
             token.split_once('.').ok_or(JoinTokenError::Malformed)?;
         if signature_text.contains('.') {
@@ -2320,10 +2317,12 @@ mod tests {
         let mut now = 10_001;
         for _ in 0..240 {
             now += 15_000;
-            assert!(registry
-                .heartbeat_if_join_generation(&claims, joined.join_generation, now)
-                .expect("heartbeat")
-                .is_some());
+            assert!(
+                registry
+                    .heartbeat_if_join_generation(&claims, joined.join_generation, now)
+                    .expect("heartbeat")
+                    .is_some()
+            );
         }
         assert!(now > claims.expires_at_unix_ms);
         assert!(registry.require_active_session(&claims, now).is_ok());
@@ -2333,9 +2332,11 @@ mod tests {
         ));
         let dead = now + CONNECTED_HEARTBEAT_GRACE_MS + 1;
         assert!(registry.require_active_session(&claims, dead).is_err());
-        assert!(registry
-            .heartbeat_if_join_generation(&claims, joined.join_generation, dead)
-            .is_err());
+        assert!(
+            registry
+                .heartbeat_if_join_generation(&claims, joined.join_generation, dead)
+                .is_err()
+        );
         assert_eq!(registry.pending_webrtc_closes().expect("cleanup").len(), 1);
     }
 
