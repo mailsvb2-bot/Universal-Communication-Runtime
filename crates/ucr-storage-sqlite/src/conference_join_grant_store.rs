@@ -564,6 +564,15 @@ impl ConferenceJoinGrantStore for SqliteLocalStore {
                    SELECT tenant_id, namespace_present, namespace_id, session_id
                    FROM conference_join_grants INDEXED BY conference_join_grants_pending_redaction
                    WHERE expires_at_unix_ms <= ?1 AND metadata_redacted=0
+                     AND (media_group_id IS NULL OR redeemed=0 OR revoked=1
+                       OR NOT EXISTS (
+                           SELECT 1 FROM calls c
+                           WHERE c.tenant_id=conference_join_grants.tenant_id
+                             AND c.namespace_present=conference_join_grants.namespace_present
+                             AND c.namespace_id=conference_join_grants.namespace_id
+                             AND c.call_id=conference_join_grants.call_id
+                             AND c.signalling_state IN ('inviting','ringing','active','reconnecting')
+                       ))
                    LIMIT 4096
                  )",
                 params![now_unix_ms],

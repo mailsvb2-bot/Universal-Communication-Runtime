@@ -1039,9 +1039,16 @@ where
         let result = match (token, request) {
             (Ok(token), Ok((scope, call_id, session_id))) => {
                 async {
-                    let claims =
-                        self.authenticated_claims(&token, &scope, &call_id, &session_id)?;
                     let now = self.now()?;
+                    let claims = authenticate_realtime_bearer_claims(
+                        &*self.store,
+                        &self.join_issuer,
+                        &token,
+                        now,
+                    )?;
+                    if claims.scope != scope || claims.call_id != call_id || claims.session_id != session_id {
+                        return Err(CanonicalError::new(CanonicalErrorCode::Unauthenticated));
+                    }
                     let admission = self.realtime_admission_state(&claims)?;
                     if admission == pb::RealtimeAdmissionState::Closed {
                         return Err(CanonicalError::new(CanonicalErrorCode::PolicyDenied));
@@ -2092,13 +2099,16 @@ where
                                             CanonicalError::new(CanonicalErrorCode::Internal)
                                         });
                                 match expires_at_unix_seconds.and_then(|expires_at_unix_seconds| {
-                                    self.webrtc_config
-                                        .session_config_until(
+                                    if claims.uses_joined_connection_lifetime() {
+                                        self.webrtc_config.session_config(&claims.session_id, now_unix_seconds)
+                                    } else {
+                                        self.webrtc_config.session_config_until(
                                             &claims.session_id,
                                             now_unix_seconds,
                                             expires_at_unix_seconds,
                                         )
-                                        .map_err(map_webrtc_provider_error)
+                                    }
+                                    .map_err(map_webrtc_provider_error)
                                 }) {
                                     Ok(config) => {
                                         let ice_servers = config.ice_servers.clone();
@@ -2349,13 +2359,16 @@ where
                                             CanonicalError::new(CanonicalErrorCode::Internal)
                                         });
                                 match expires_at_unix_seconds.and_then(|expires_at_unix_seconds| {
-                                    self.webrtc_config
-                                        .session_config_until(
+                                    if claims.uses_joined_connection_lifetime() {
+                                        self.webrtc_config.session_config(&claims.session_id, now_unix_seconds)
+                                    } else {
+                                        self.webrtc_config.session_config_until(
                                             &claims.session_id,
                                             now_unix_seconds,
                                             expires_at_unix_seconds,
                                         )
-                                        .map_err(map_webrtc_provider_error)
+                                    }
+                                    .map_err(map_webrtc_provider_error)
                                 }) {
                                     Ok(config) => {
                                         let ice_servers = config.ice_servers.clone();
@@ -2855,6 +2868,29 @@ where
         Ok(outcome.accepted_recipients)
     }
 
+    // A redeemed direct-media grant identifies the already joined connection.
+    // The durable record still owns revocation, and the registry owns liveness.
+    fn require_joined_direct_authority(
+        &self,
+        claims: &RealtimeSessionClaims,
+        now: i64,
+    ) -> Result<(), CanonicalError> {
+        self.registry
+            .require_active_session(claims, now)
+            .map_err(map_registry_error)?;
+        let record = self
+            .store
+            .conference_join_grant(&claims.scope, &claims.session_id)
+            .map_err(map_store_error)?
+            .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::Unauthenticated))?;
+        require_durable_grant_matches_claims(&record, claims)?;
+        if record.revoked || !record.redeemed || now < record.not_before_unix_ms {
+            return Err(CanonicalError::new(CanonicalErrorCode::Unauthenticated));
+        }
+        validate_device_claim(&*self.store, claims)?;
+        self.require_accepted_conference_participant(claims)
+    }
+
     fn require_live_transport_claims(
         &self,
         claims: &RealtimeSessionClaims,
@@ -2865,9 +2901,13 @@ where
         // In particular, a missing first-party grant cannot downgrade to
         // issuer-local state after another process revokes/prunes its record.
         // This also enforces not-before and expiry at the current frame time.
-        self.require_live_canonical_join_grant(claims, now)?;
-        validate_device_claim(&*self.store, claims)?;
-        self.require_accepted_conference_participant(claims)?;
+        if claims.uses_joined_connection_lifetime() {
+            self.require_joined_direct_authority(claims, now)?;
+        } else {
+            self.require_live_canonical_join_grant(claims, now)?;
+            validate_device_claim(&*self.store, claims)?;
+            self.require_accepted_conference_participant(claims)?;
+        }
         self.require_live_universal_conference(claims)
     }
 
@@ -2999,12 +3039,23 @@ where
         call_id: &CallId,
         session_id: &SessionId,
     ) -> Result<RealtimeSessionClaims, CanonicalError> {
-        let claims = authenticate_realtime_bearer_claims(
-            &*self.store,
-            &self.join_issuer,
-            token,
-            self.now()?,
-        )?;
+        let now = self.now()?;
+        let claims = if call_id.as_opaque().as_str().starts_with("fp-m-") {
+            match self.join_issuer.authenticate_joined_connection(token, &self.registry, now) {
+                Ok(claims) => {
+                    self.require_joined_direct_authority(&claims, now)?;
+                    claims
+                }
+                Err(_) => authenticate_realtime_bearer_claims(
+                    &*self.store,
+                    &self.join_issuer,
+                    token,
+                    now,
+                )?,
+            }
+        } else {
+            authenticate_realtime_bearer_claims(&*self.store, &self.join_issuer, token, now)?
+        };
         if claims.scope != *scope || claims.call_id != *call_id || claims.session_id != *session_id
         {
             return Err(CanonicalError::new(CanonicalErrorCode::Unauthenticated));

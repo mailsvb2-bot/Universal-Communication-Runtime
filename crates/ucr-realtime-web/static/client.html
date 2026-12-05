@@ -2574,13 +2574,13 @@ function attachE2eeDataChannel(channel){
   };
 }
 function scheduleStreamRetry(){
-  if(!sessionActive||!mediaActive||Date.now()>=claims.expires)return;
+  if(!sessionActive||!mediaActive||(!joinedDirectMediaLifetime()&&Date.now()>=claims.expires))return;
   if(!navigator.onLine){ui.state.textContent="Reconnecting";ui.status.textContent="Network unavailable. Realtime streams will reconnect automatically.";return;}
   if(streamRetryTimer)clearTimeout(streamRetryTimer);
   streamRetryTimer=setTimeout(()=>{streamRetryTimer=null;openStream();},STREAM_RETRY_MS);
 }
 async function openStream(){
-  if(!sessionActive||!mediaActive||Date.now()>=claims.expires||streamAbort)return;
+  if(!sessionActive||!mediaActive||(!joinedDirectMediaLifetime()&&Date.now()>=claims.expires)||streamAbort)return;
   const controller=new AbortController();streamAbort=controller;
   try{
     const r=await api("/v1/realtime/media/stream",body(),controller.signal);
@@ -2856,7 +2856,7 @@ async function closeServerPeer(keepalive=false,retiredOfferId=null,retiredClaims
   }
 }
 function scheduleWebRtcRetry(immediate=false){
-  if(!sessionActive||!mediaActive||Date.now()>=claims.expires||!navigator.onLine||restarting)return;
+  if(!sessionActive||!mediaActive||(!joinedDirectMediaLifetime()&&Date.now()>=claims.expires)||!navigator.onLine||restarting)return;
   if(webrtcRetryTimer){
     if(!immediate)return; // repeated ICE notifications cannot postpone recovery.
     clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;
@@ -3204,7 +3204,7 @@ async function restartIce(){
   }
 }
 async function recoverWebRtc(){
-  if(restarting||!sessionActive||!mediaActive||Date.now()>=claims.expires||!navigator.onLine)return;
+  if(restarting||!sessionActive||!mediaActive||(!joinedDirectMediaLifetime()&&Date.now()>=claims.expires)||!navigator.onLine)return;
   if(typeof renewLocalRoomGrant!=="undefined"&&renewLocalRoomGrant.busy){scheduleWebRtcRetry();return;}
   const generation=sessionLifecycleGeneration;
   if(webrtcNeedsPeerRebuild){await restartWebRtc(false);return;}
@@ -3227,7 +3227,7 @@ async function recoverWebRtc(){
   await restartWebRtc(false);
 }
 async function restartWebRtc(forceMedia){
-  if(restarting||!sessionActive||!mediaActive||Date.now()>=claims.expires)return;
+  if(restarting||!sessionActive||!mediaActive||(!joinedDirectMediaLifetime()&&Date.now()>=claims.expires))return;
   if(typeof renewLocalRoomGrant!=="undefined"&&renewLocalRoomGrant.busy){scheduleWebRtcRetry();return;}
   const generation=sessionLifecycleGeneration;
   restarting=true;
@@ -3346,6 +3346,9 @@ async function applyAdmissionState(state){
   }
   if(state==="admitted"||!state)await activateAdmittedMedia();
 }
+function joinedDirectMediaLifetime(){
+  return sessionActive&&claims?.call_id?.startsWith("fp-m-")===true;
+}
 async function heartbeat(){
   if(!sessionActive||heartbeatInFlight)return;
   heartbeatInFlight=true;
@@ -3364,7 +3367,7 @@ async function heartbeat(){
   try{
     // A sleeping local room may require a refreshed grant, but a stale
     // heartbeat must never override a newer lifecycle or join generation.
-    if(typeof renewLocalRoomGrant==="function")await renewLocalRoomGrant();
+    if(!joinedDirectMediaLifetime()&&typeof renewLocalRoomGrant==="function")await renewLocalRoomGrant();
     if(!current())return;
     const r=await api("/v1/realtime/heartbeat",{...body(),expected_session_sequence:activeSessionSequence});
     if(!current())return;
@@ -3383,7 +3386,7 @@ async function heartbeat(){
     // A failed heartbeat from a retired/replaced session must not invoke the
     // UI's heartbeat_rejected handler and terminate a newer active session.
     const grantExpired=claims&&typeof claims.expires==="number"&&Date.now()>=claims.expires;
-    if(current()&&grantExpired&&typeof renewLocalRoomGrant==="function"){
+    if(current()&&!joinedDirectMediaLifetime()&&grantExpired&&typeof renewLocalRoomGrant==="function"){
       await renewLocalRoomGrant();
       if(!current()||(sessionActive&&Date.now()<claims.expires))return;
     }
@@ -3573,7 +3576,7 @@ async function join(){
     const interval=Math.max(5000,Number(data.heartbeat_interval_ms||15000));
     heartbeatTimer=setInterval(()=>{
       const generation=sessionLifecycleGeneration;
-      if(sessionActive&&claims&&Date.now()>=claims.expires){
+      if(sessionActive&&claims&&!joinedDirectMediaLifetime()&&Date.now()>=claims.expires){
         // A renewal may be in flight when the timer ticks; let it complete
         // within the existing heartbeat authorization watchdog, never publish
         // or capture beyond the watchdog if the signed handoff stalls.
@@ -3592,7 +3595,7 @@ async function join(){
         // Re-authorize before a rejected heartbeat when the room's grant expired.
         // Never allow an old response to retain capture after a newer Leave.
         const expired=claims&&typeof claims.expires==="number"&&Date.now()>=claims.expires;
-        if(e.code==="heartbeat_rejected"&&expired&&typeof renewLocalRoomGrant==="function"){
+        if(!joinedDirectMediaLifetime()&&e.code==="heartbeat_rejected"&&expired&&typeof renewLocalRoomGrant==="function"){
           void renewLocalRoomGrant().then(()=>{
             if(generation!==sessionLifecycleGeneration||!sessionActive)return;
             heartbeat().catch(()=>endUnverifiedMedia(generation,"Conference authorization could not be verified; media capture stopped."));
@@ -3653,7 +3656,7 @@ async function join(){
     // An already-expired new grant must not keep physical capture when a
     // fast media-startup path cancels its watchdog before the timer fires.
     if(generation===sessionLifecycleGeneration&&sessionActive&&
-       claims&&Date.now()>=claims.expires)
+       claims&&!joinedDirectMediaLifetime()&&Date.now()>=claims.expires)
       void endUnverifiedMedia(generation,
         "Renewed Join expired during media startup; local capture stopped.");
   }
@@ -4556,6 +4559,7 @@ async function renewLiveDirectGrant(directCallId,generation){
 }
 
 async function renewLocalRoomGrant(){
+  if(joinedDirectMediaLifetime())return;
   if(typeof sessionStorage==="undefined"||typeof fetch!=="function")return;
   const isLocalRoom=sessionStorage.getItem("ucrLocalRoom")==="1";
   const directCallId=!isLocalRoom&&claims?.call_id?.startsWith("fp-")
@@ -4728,7 +4732,7 @@ async function renewLocalRoomGrant(){
     // A rejected or invalid renewal can settle before its watchdog runs.
     // Cancelling the timer must never preserve capture on an expired grant.
     if(generation===sessionLifecycleGeneration&&sessionActive&&
-       claims&&Date.now()>=claims.expires)
+       claims&&!joinedDirectMediaLifetime()&&Date.now()>=claims.expires)
       void endUnverifiedMedia(generation,
         "Signed session expired without renewal; media capture stopped.");
     renewLocalRoomGrant.busy=false;

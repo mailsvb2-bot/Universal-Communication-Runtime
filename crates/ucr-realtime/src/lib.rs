@@ -380,6 +380,29 @@ impl JoinTokenIssuer {
         self.verify_signed(token, now_unix_ms)
     }
 
+    /// Authenticates an existing direct-media connection, never a new Join.
+    ///
+    /// # Errors
+    /// Rejects invalid signatures, future claims, missing sessions and stale identities.
+    pub fn authenticate_joined_connection(
+        &self,
+        token: &str,
+        registry: &RealtimeSessionRegistry,
+        now_unix_ms: i64,
+    ) -> Result<RealtimeSessionClaims, JoinTokenError> {
+        let claims = self.verify_signed_identity(token)?;
+        if now_unix_ms < claims.not_before_unix_ms {
+            return Err(JoinTokenError::NotYetValid);
+        }
+        if !claims.uses_joined_connection_lifetime() {
+            return Err(JoinTokenError::Expired);
+        }
+        registry
+            .require_active_session(&claims, now_unix_ms)
+            .map_err(|_| JoinTokenError::UnknownGrant)?;
+        Ok(claims)
+    }
+
     /// Verifies signature and temporal validity and returns the exact signed claims.
     ///
     /// # Errors
