@@ -742,7 +742,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-04-pressure-r1";
+const UCR_CLIENT_BUILD="2026-12-05-renew-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -907,14 +907,16 @@ async function api(path,payload,signal,keepalive=false,bearerToken=token){
     // Telemetry/chat conflicts after grant retirement must not create an
     // unbounded request storm or display a stale "Connected" status.
     // Fail closed, but only for control-plane session-bound polling endpoints.
-    if(r.status===409&&sessionActive&&
+    if(r.status===409&&sessionActive&&bearerToken===token&&
+       !renewLocalRoomGrant.busy&&
        ["/v1/realtime/audio-level","/v1/realtime/active-speaker",
         "/v1/realtime/chat/list","/v1/realtime/reactions/list"].includes(path)){
       const generation=sessionLifecycleGeneration;
       if(!api.retiringConflictGeneration||api.retiringConflictGeneration!==generation){
         api.retiringConflictGeneration=generation;
         queueMicrotask(()=>{
-          if(generation===sessionLifecycleGeneration&&sessionActive){
+          if(generation===sessionLifecycleGeneration&&sessionActive&&bearerToken===token&&
+             !renewLocalRoomGrant.busy){
             void endUnverifiedMedia(generation,
               "Realtime session conflict: audio/video stopped. Start a new authorized call.");
           }
@@ -3003,12 +3005,12 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     // fence only while this exact peer still holds the ORIGINAL grant/claims.
     const currentOwner=startWebRtc.offerOwner;
     if(!currentOwner||currentOwner.claims!==startingOwner.claims||
-       currentOwner.token!==startingToken||
+       (currentOwner.token!==startingToken&&currentOwner.token!==token)||
        currentOwner.offerId!==startWebRtc.offerId)return;
     await api("/v1/realtime/webrtc/ice",
       {...startingClaims,offer_id:currentOwner.offerId,candidate:candidate.candidate,
        sdp_mid:candidate.sdpMid,sdp_mline_index:candidate.sdpMLineIndex},
-      undefined,false,startingToken);
+      undefined,false,currentOwner.token);
   };
   pc.ondatachannel=event=>attachE2eeDataChannel(event.channel);
   pc.ontrack=event=>{event.track.stop();if(typeof e2eeAdapterReady==="undefined"||!e2eeAdapterReady)ui.status.textContent="Unexpected RTP track rejected; conference media must use endpoint E2EE transport.";};
@@ -4430,6 +4432,62 @@ function holdRoomPresence(){
 // A local-room grant cannot be extended in place. Ask for the next
 // one-minute issuance before this one expires, then move the open call
 // onto that session without dropping the camera the page already holds.
+// The First-party BFF independently authenticates the Device and accepted
+// parent Call. A media bearer by itself cannot renew authority.
+async function renewLiveDirectGrant(directCallId,generation){
+  const host=window.ucrCanonicalDeviceAuthority;
+  const binding=window.ucrFirstPartyAuthenticatedBinding;
+  if(!host||!binding)throw new Error("Authenticated Device authority unavailable");
+  const oldToken=token,oldClaims=claims,sequence=activeSessionSequence;
+  const current=()=>sessionActive&&generation===sessionLifecycleGeneration&&
+    claims===oldClaims&&token===oldToken&&activeSessionSequence===sequence;
+  let call;
+  try{call=await host.getDirectCall(binding,directCallId);}
+  catch(error){
+    if(!/HTTP 401\b/.test(String(error?.message||error))||
+       typeof window.ucrRefreshFirstPartyDeviceSession!=="function")throw error;
+    await window.ucrRefreshFirstPartyDeviceSession();
+    if(!current())return;
+    call=await host.getDirectCall(binding,directCallId);
+  }
+  if(!current())return;
+  if(call.state!=="active"||!Number.isSafeInteger(call.revision))
+    throw new Error("Direct Call is no longer active");
+  // Do not rotate credentials while a transport restart still owns the old
+  // offer token. The next heartbeat can retry inside the existing deadline.
+  if(restarting||!e2eeAdapterReady||!startWebRtc.offerOwner)return;
+  const response=await fetch("/v1/first-party/call/renew-accepted",{
+    method:"POST",credentials:"same-origin",cache:"no-store",
+    headers:{"Content-Type":"application/json","X-UCR-First-Party-Request":"v1"},
+    body:JSON.stringify({binding,callId:directCallId,expectedRevision:call.revision,
+      expectedSessionSequence:sequence,currentGrant:oldToken})
+  });
+  const result=await response.json();
+  if(!current())return;
+  if(!response.ok||result.callId!==directCallId||result.sessionId!==oldClaims.session_id||
+     result.sessionSequence!==sequence)
+    throw new Error("Live grant renewal rejected");
+  const next=new URLSearchParams(String(result.joinFragment||"").replace(/^#/,"")).get("ucr_join");
+  if(!next||next===oldToken)throw new Error("Missing renewed media grant");
+  const nextClaims=readGrant(next);
+  for(const key of ["tenant_id","namespace_id","call_id","participant_kind","participant_id","device_id","session_id"]){
+    if(nextClaims[key]!==oldClaims[key])throw new Error("Renewal changed canonical identity");
+  }
+  if(nextClaims.issued<=oldClaims.issued||nextClaims.expires<=oldClaims.expires||
+     nextClaims.not_before>Date.now()||Date.now()>=nextClaims.expires)
+    throw new Error("Invalid renewed validity window");
+  // Preserve the claims object's identity: existing subscription, recovery
+  // and adaptive-media closures belong to this same live transport.
+  const owner=startWebRtc.offerOwner;
+  if(!owner||owner.token!==oldToken||owner.offerId!==startWebRtc.offerId)
+    throw new Error("WebRTC offer changed during grant renewal");
+  Object.assign(oldClaims,nextClaims);
+  token=next;
+  startWebRtc.offerOwner=Object.freeze({...owner,token:next});
+  ui.expires.textContent=new Date(claims.expires).toLocaleTimeString();
+  ucrRecordDiagnostic("Live media grant renewed without transport restart","lifecycle");
+}
+
 async function renewLocalRoomGrant(){
   if(typeof sessionStorage==="undefined"||typeof fetch!=="function")return;
   const isLocalRoom=sessionStorage.getItem("ucrLocalRoom")==="1";
@@ -4458,6 +4516,11 @@ async function renewLocalRoomGrant(){
   },preflightDeadlineMs);
   let handoffWatchdog=null,handoffState=null;
   try{
+    if(!isLocalRoom&&claims.call_id.startsWith("fp-m-")){
+      if(remaining<=0)throw new Error("Live media grant already expired");
+      await renewLiveDirectGrant(directCallId,generation);
+      return;
+    }
     let data;
     if(isLocalRoom){
       const response=await fetch(localRoomRequestUrl("/v1/room/join"),{
@@ -4584,7 +4647,11 @@ async function renewLocalRoomGrant(){
       }
     }
   }catch(e){
-    if(generation===sessionLifecycleGeneration&&sessionActive)ui.status.textContent="Call access renewal failed: "+e.message;
+    if(generation===sessionLifecycleGeneration&&sessionActive){
+      if(!isLocalRoom&&claims.call_id.startsWith("fp-m-"))
+        await endUnverifiedMedia(generation,"Live media authorization renewal failed; capture stopped.");
+      else ui.status.textContent="Call access renewal failed: "+e.message;
+    }
   }finally{
     clearTimeout(preflightWatchdog);
     clearTimeout(handoffWatchdog);

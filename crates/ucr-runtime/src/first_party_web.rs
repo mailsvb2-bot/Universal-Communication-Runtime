@@ -244,6 +244,16 @@ struct JoinRequest {
     expected_revision: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RenewJoinRequest {
+    binding: Binding,
+    call_id: String,
+    expected_revision: u64,
+    expected_session_sequence: u64,
+    current_grant: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EndpointMlsDescriptorRequest {
@@ -2559,6 +2569,11 @@ async fn dispatch_post_with_provider_cleanup(
     body: &[u8],
     session: Option<&Session>,
 ) -> Result<(Value, Option<String>), StatusCode> {
+    if path == "/v1/first-party/call/renew-accepted" {
+        let auth = session.ok_or(StatusCode::UNAUTHORIZED)?;
+        let input: RenewJoinRequest = parse(body)?;
+        return Ok((renew_accepted_join(state, auth, &input).await?, None));
+    }
     let response = dispatch_post(state, path, body, session)?;
     if state.call_wait_enabled {
         // Any accepted write may have moved the authorization revision; the
@@ -2593,6 +2608,78 @@ async fn dispatch_post_with_provider_cleanup(
         }
     }
     Ok(response)
+}
+
+async fn renew_accepted_join(
+    state: &State,
+    auth: &Session,
+    input: &RenewJoinRequest,
+) -> Result<Value, StatusCode> {
+    ensure_binding(&input.binding, auth)?;
+    let gate = protected_action_gate(state, &auth.binding)?;
+    let service = state
+        .realtime_service
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let grant = service
+        .renew_live_direct_media_grant(
+            &input.current_grant,
+            input.expected_session_sequence,
+            |claims| {
+                let denied = || {
+                    ucr_protocol::CanonicalError::new(
+                        ucr_protocol::CanonicalErrorCode::PolicyDenied,
+                    )
+                };
+                let guard = gate.lock().map_err(|_| denied())?;
+                revalidate_session(state, auth).map_err(|_| denied())?;
+                let own_device = device(&auth.binding).map_err(|_| denied())?;
+                let call =
+                    AuthorizedDurableRuntime::new(state.store.as_ref(), state.store.as_ref())
+                        .first_party_call_join_admission(
+                            &auth.subject,
+                            &own_device,
+                            &CallId::from_opaque(opaque(&input.call_id).map_err(|_| denied())?),
+                            input.expected_revision,
+                        )
+                        .map_err(|_| denied())?;
+                let participants =
+                    first_party_media::admissible_participants_for_descriptor(&call, &auth.subject)
+                        .map_err(|_| denied())?;
+                let ids = first_party_media::media_runtime_ids(&call.scope, &call.call_id)
+                    .map_err(|_| denied())?;
+                let (creator, recipient) =
+                    authenticated_endpoint_mls_devices(state, &call, &participants, &ids.group_id)
+                        .map_err(|_| denied())?
+                        .ok_or_else(denied)?;
+                let admitted = if auth.subject.principal == participants[0] {
+                    creator
+                } else {
+                    recipient
+                };
+                if auth.binding.device != admitted
+                    || claims.scope != call.scope
+                    || claims.call_id != ids.call_id
+                    || claims.participant != auth.subject.principal
+                    || claims.device_id.as_ref() != Some(&own_device)
+                {
+                    return Err(denied());
+                }
+                Ok(guard)
+            },
+        )
+        .await
+        .map_err(|_| StatusCode::CONFLICT)?;
+    let (_, fragment) = grant
+        .join_url
+        .split_once('#')
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(json!({
+        "callId": input.call_id,
+        "sessionId": grant.claims.session_id.as_opaque().as_str(),
+        "sessionSequence": input.expected_session_sequence,
+        "joinFragment": format!("#{fragment}"),
+    }))
 }
 
 fn recovery_verifier(secret: &str) -> Result<[u8; 32], StatusCode> {
