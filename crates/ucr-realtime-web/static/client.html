@@ -3005,7 +3005,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     // fence only while this exact peer still holds the ORIGINAL grant/claims.
     const currentOwner=startWebRtc.offerOwner;
     if(!currentOwner||currentOwner.claims!==startingOwner.claims||
-       currentOwner.token!==token||
+       (currentOwner.token!==startingToken&&currentOwner.token!==token)||
        currentOwner.offerId!==startWebRtc.offerId)return;
     await api("/v1/realtime/webrtc/ice",
       {...startingClaims,offer_id:currentOwner.offerId,candidate:candidate.candidate,
