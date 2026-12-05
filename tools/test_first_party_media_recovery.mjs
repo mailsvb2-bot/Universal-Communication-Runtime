@@ -4,6 +4,10 @@ import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
 const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const lifetimeStart=html.indexOf("function joinedDirectMediaLifetime(){");
+const lifetimeEnd=html.indexOf("async function heartbeat(){",lifetimeStart);
+assert.ok(lifetimeStart>=0&&lifetimeEnd>lifetimeStart);
+const lifetime=html.slice(lifetimeStart,lifetimeEnd);
 const start=html.indexOf("function ucrShowFreshFirstPartyAdmission(){");
 const end=html.indexOf("const UCR_CANDIDATE_TYPES",start);
 assert.ok(start>=0&&end>start,"canonical fresh-grant action is missing");
@@ -143,7 +147,7 @@ async function exerciseDeniedClose(firstParty,changeGeneration=false){
     startWebRtc:async()=>events.push("start"),
     retireRejectedFirstPartyMedia:async()=>events.push("retire"),
     endUnverifiedMedia:async()=>events.push("end")};
-  vm.runInNewContext(reconnect+"\nthis.run=restartWebRtc;",ctx);
+  vm.runInNewContext(lifetime+reconnect+"\nthis.run=restartWebRtc;",ctx);
   await ctx.run(false);
   assert.equal(ctx.restarting,false);
   return events;
@@ -162,7 +166,7 @@ const iceRecover=html.slice(iceRecoverStart,iceRecoverEnd);
 async function exerciseIceRestart(status,firstParty){
   const events=[];
   const ctx={restarting:false,sessionActive:true,mediaActive:true,
-    claims:{call_id:firstParty?"fp-m-test":"conference",expires:Date.now()+60000},
+    claims:{call_id:firstParty?"fp-m-test":"conference",expires:Date.now()+(firstParty?-60000:60000)},
     navigator:{onLine:true},peer:{},webrtcNeedsPeerRebuild:false,
     sessionLifecycleGeneration:9,Date,
     restartIce:async()=>{const e=new Error("rejected");e.status=status;throw e;},
@@ -170,7 +174,7 @@ async function exerciseIceRestart(status,firstParty){
     retireRejectedFirstPartyMedia:async()=>{events.push("retire");},
     endUnverifiedMedia:async()=>{events.push("end");},
     ucrRecordDiagnostic:()=>{},ui:{status:{textContent:""}}};
-  vm.runInNewContext(iceRecover+"\nthis.run=recoverWebRtc;",ctx);
+  vm.runInNewContext(lifetime+iceRecover+"\nthis.run=recoverWebRtc;",ctx);
   await ctx.run();return events;
 }
 assert.deepEqual(await exerciseIceRestart(401,true),["retire"]);

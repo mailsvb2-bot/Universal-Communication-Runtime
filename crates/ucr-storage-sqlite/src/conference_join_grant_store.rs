@@ -547,8 +547,9 @@ impl ConferenceJoinGrantStore for SqliteLocalStore {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| map_sqlite_error(&error))?;
-        // Expired grants cannot authorize realtime activity, but their
-        // original exact session IDs MUST remain to prevent an idempotent
+        // Expired grants cannot authorize new admission. Redeemed direct
+        // connections retain exact identity while their canonical Call is live.
+        // Original exact session IDs MUST remain to prevent an idempotent
         // IssueJoinGrant replay from minting a fresh, valid credential.
         // Sanitize identity-bearing fields in the same canonical table;
         // preserve the irreversible revoked/redeemed tombstone.

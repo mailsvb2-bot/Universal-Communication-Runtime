@@ -2884,7 +2884,11 @@ where
             .map_err(map_store_error)?
             .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::Unauthenticated))?;
         require_durable_grant_matches_claims(&record, claims)?;
-        if record.revoked || !record.redeemed || now < record.not_before_unix_ms {
+        if record.integration_id.as_opaque().as_str() != "ucr-first-party-direct-media"
+            || record.revoked
+            || !record.redeemed
+            || now < record.not_before_unix_ms
+        {
             return Err(CanonicalError::new(CanonicalErrorCode::Unauthenticated));
         }
         validate_device_claim(&*self.store, claims)?;
@@ -3041,18 +3045,12 @@ where
     ) -> Result<RealtimeSessionClaims, CanonicalError> {
         let now = self.now()?;
         let claims = if call_id.as_opaque().as_str().starts_with("fp-m-") {
-            match self.join_issuer.authenticate_joined_connection(token, &self.registry, now) {
-                Ok(claims) => {
-                    self.require_joined_direct_authority(&claims, now)?;
-                    claims
-                }
-                Err(_) => authenticate_realtime_bearer_claims(
-                    &*self.store,
-                    &self.join_issuer,
-                    token,
-                    now,
-                )?,
-            }
+            let claims = self
+                .join_issuer
+                .authenticate_joined_connection(token, &self.registry, now)
+                .map_err(map_join_token_error)?;
+            self.require_joined_direct_authority(&claims, now)?;
+            claims
         } else {
             authenticate_realtime_bearer_claims(&*self.store, &self.join_issuer, token, now)?
         };

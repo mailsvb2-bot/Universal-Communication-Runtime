@@ -1196,6 +1196,17 @@ impl RealtimeSessionRegistry {
             .lock()
             .map_err(|_| RealtimeRegistryError::SessionUnavailable)?;
         self.prune_expired(&mut entries, now_unix_ms)?;
+        // A provider close is keyed by SessionId, not Join generation.
+        // Never admit a replacement with that ID while its close is pending.
+        if self
+            .pending_webrtc_closes
+            .lock()
+            .map_err(|_| RealtimeRegistryError::SessionUnavailable)?
+            .iter()
+            .any(|(_, _, session_id)| session_id == &claims.session_id)
+        {
+            return Err(RealtimeRegistryError::SessionUnavailable);
+        }
         if let Some(entry) = entries
             .iter_mut()
             .find(|entry| same_session(entry, &claims))
