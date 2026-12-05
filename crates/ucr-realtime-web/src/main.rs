@@ -1653,8 +1653,13 @@ async fn send_chat_message(
     token: &str,
     input: SendChatMessageRequest,
 ) -> HttpResponse {
-    if let Err(response) = admit_room_chat(state, token).await {
-        return response;
+    // Direct media is not a development Room. The canonical Realtime API
+    // verifies the bearer against this exact scope/call/session, so changing
+    // the request call ID cannot bypass moderation for a Room grant.
+    if chat_requires_room_moderation(&input.session.call) {
+        if let Err(response) = admit_room_chat(state, token).await {
+            return response;
+        }
     }
     let mut client = client(state);
     let mut request = GrpcRequest::new(pb::RealtimeSendChatMessageRequest {
@@ -1688,11 +1693,14 @@ async fn send_chat_message(
                     Err(_) => empty_upstream(),
                 }
             }
-            Some(pb::realtime_send_chat_message_response::Result::Error(_)) | None => api_error(
-                StatusCode::CONFLICT,
-                "chat_message_rejected",
-                "conference chat message rejected",
-            ),
+            Some(pb::realtime_send_chat_message_response::Result::Error(error)) => {
+                canonical_error_response(
+                    &error,
+                    "chat_message_rejected",
+                    "conference chat message rejected",
+                )
+            }
+            None => empty_upstream(),
         },
         Err(status) => grpc_error(&status),
     }
@@ -3135,6 +3143,10 @@ fn forwardable_authorization(value: &str) -> bool {
         && !value
             .bytes()
             .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+}
+
+fn chat_requires_room_moderation(call_id: &str) -> bool {
+    !call_id.starts_with("fp-m-")
 }
 
 async fn admit_room_chat(state: &AppState, token: &str) -> Result<(), HttpResponse> {
@@ -4764,6 +4776,14 @@ mod tests {
         }
         assert!(!CLIENT_HTML.contains("UCR_WEBRTC_TURN_SECRET"));
         assert!(!CLIENT_HTML.contains("randomUUID"));
+    }
+
+    #[test]
+    fn direct_chat_does_not_depend_on_legacy_room_moderator() {
+        assert!(!super::chat_requires_room_moderation("fp-m-direct"));
+        assert!(super::chat_requires_room_moderation("fp-room-webinar"));
+        assert!(super::chat_requires_room_moderation("legacy-room"));
+        assert!(super::chat_requires_room_moderation(""));
     }
 
     #[test]

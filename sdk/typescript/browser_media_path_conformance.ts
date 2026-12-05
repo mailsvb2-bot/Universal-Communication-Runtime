@@ -58,3 +58,10 @@ let rtt = ucrLossRttPressure({minRttMs: 40, smoothedRttMs: 40}, {lossFraction: 0
 for (let i = 0; i < 20 && !rtt.pressure; i++) rtt = ucrLossRttPressure(rtt.state, {lossFraction: 0, rttMs: 200});
 assert.equal(rtt.pressure, true, "sustained RTT growth steps down");
 console.log("UCR_BWE_LOSS_RTT_CONFORMANCE_OK");
+
+import { ucrAudioCatchupRate } from "./src/browser_webcodecs_media.ts";
+assert.equal(ucrAudioCatchupRate(0.06, 0.06), 1);
+assert.equal(ucrAudioCatchupRate(0.08, 0.06), 1);
+assert.ok(ucrAudioCatchupRate(0.16, 0.06) > 1);
+assert.equal(ucrAudioCatchupRate(0.24, 0.06), 1.05);
+assert.equal(ucrAudioCatchupRate(Number.NaN, 0.06), 1);

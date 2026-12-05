@@ -356,6 +356,7 @@ export interface UcrVideoRateState {
 export interface UcrVideoRateSample {
   bufferedBytes: number; encodedBytes: number; elapsedMs: number;
   congested: boolean; lossFeedback: boolean; devicePressure: boolean;
+  audioPressure?: boolean;
 }
 export const UCR_VIDEO_MIN_BPS = 50_000;
 export function ucrVideoRateInitial(fullBps: number, bufferedBytes = 0, encodedBytes = 0): UcrVideoRateState {
@@ -393,14 +394,18 @@ export function ucrVideoRateStep(
   }
   const queueMs = ucrVideoQueueDelayMs(sample.bufferedBytes, drainBps, 64_000);
   const growing = sample.bufferedBytes > state.lastBuffered && sample.bufferedBytes >= 4 * 1024;
-  const overuse = sample.congested || sample.devicePressure ||
+  const overuse = sample.congested || sample.devicePressure || sample.audioPressure === true ||
     sample.bufferedBytes >= 192 * 1024 || (sample.bufferedBytes >= 8 * 1024 && queueMs > 250);
   let targetBps = state.targetBps;
   let healthy = state.healthy;
   if (overuse) {
     // Leave headroom for audio and for draining the existing backlog.
     const bound = drainBps > 0 ? drainBps * 0.7 : targetBps * 0.5;
-    targetBps = Math.min(targetBps * 0.85, bound);
+    // Apply multiplicative decrease per elapsed second, not per 200 ms
+    // polling tick. Persistent pressure still reduces rate; a single burst
+    // must not repeatedly collapse quality while the same queue drains.
+    const seconds = Math.min(sample.elapsedMs, 1000) / 1000;
+    targetBps = Math.min(targetBps * Math.pow(0.85, seconds), bound);
     healthy = 0;
   } else if (sample.lossFeedback && (sample.congested || sample.bufferedBytes >= 8 * 1024)) {
     // Loss plus a backlog is congestion. An empty queue is not: the
@@ -535,6 +540,12 @@ export function ucrCameraLayerStreamId(trackId: string, layer: "full" | "low"): 
   return layer === "full" ? trackId : trackId + "-low";
 }
 const MAX_AUDIO_ENCODER_QUEUE = 8;
+
+/** Bounded queue catch-up, without changing normal speech speed. */
+export function ucrAudioCatchupRate(queuedSeconds: number, cushionSeconds: number): number {
+  if (!Number.isFinite(queuedSeconds) || !Number.isFinite(cushionSeconds)) return 1;
+  return 1 + Math.min(0.05, Math.max(0, queuedSeconds - cushionSeconds - 0.025) * 0.5);
+}
 
 /** Bounded low-latency admission: discard stale source frames, never buffer indefinitely. */
 export function ucrCodecCanEnqueue(kind: "audio" | "video", queued: number): boolean {
@@ -867,6 +878,22 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     let nextVideoEncodeTimestamp = Number.NEGATIVE_INFINITY;
     let videoEncodeCostMs = 0;
     let videoPressureSamples = 0;
+    let lastAudioPressure = ucrAudioCounters.transportPressureSkipped +
+      ucrAudioCounters.encoderPressureSkipped;
+    let audioPressureUntil = 0;
+    const audioNeedsHeadroom = (now: number): boolean => {
+      const current = ucrAudioCounters.transportPressureSkipped +
+        ucrAudioCounters.encoderPressureSkipped;
+      if (current > lastAudioPressure) audioPressureUntil = now + 1000;
+      lastAudioPressure = current;
+      const probe = (globalThis as unknown as {
+        ucrEncryptedTransportBufferedAmount?: (kind?: "audio" | "video") => number;
+      }).ucrEncryptedTransportBufferedAmount;
+      let buffered = 0;
+      try { buffered = probe?.("audio") ?? 0; } catch { /* no measurement */ }
+      if (Number.isFinite(buffered) && buffered >= 6000) audioPressureUntil = now + 1000;
+      return now < audioPressureUntil;
+    };
     let lastWallSample = performance.now();
     let lastMediaSample = -1;
 
@@ -987,6 +1014,9 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
                 bufferedBytes: buffered, encodedBytes: admittedBytes,
                 elapsedMs: Math.max(1, wall - lastQualityWall),
                 congested: transportPressure || bwe.pressure,
+                // Actual audio admission failures are pressure even when
+                // the video channel itself has already drained.
+                audioPressure: audioNeedsHeadroom(wall),
                 lossFeedback, devicePressure: devicePressure || encoder.encodeQueueSize >= 2,
               }, full.bitrate);
               lastQualityWall = wall;
@@ -1052,6 +1082,13 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
               nextLowEncodeTimestamp = Number.NEGATIVE_INFINITY;
               continue;
             }
+          }
+          // Give speech first use of shared SCTP/device resources. During
+          // measured audio pressure, defer fresh video before either encoder.
+          // No encoded reference is dropped and no extra keyframe is forced.
+          if (kind === "video" && audioNeedsHeadroom(performance.now())) {
+            ucrVideoAdaptation.transportPressureSkipped++;
+            continue;
           }
           if (kind === "video" && frame.timestamp < lastVideoEncodeTimestamp)
             nextVideoEncodeTimestamp = Number.NEGATIVE_INFINITY;
@@ -1610,6 +1647,11 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
       // Following starvation, restart promptly with a small measured cushion.
       if (state.next < now) state.next = now + cushion;
       const start = Math.max(now + 0.012, state.next);
+      // Gradually drain modest excess instead of waiting for a destructive
+      // 250 ms queue reset. Keep the existing hard cap for real stalls.
+      const playbackRate = ucrAudioCatchupRate(start - now, cushion);
+      if (node.playbackRate) node.playbackRate.value = playbackRate;
+      const playbackDuration = buffer.duration / (node.playbackRate ? playbackRate : 1);
       let scheduled = this.#scheduledAudio.get(streamKey);
       if (!scheduled) {
         scheduled = new Set<AudioBufferSourceNode>();
@@ -1621,7 +1663,7 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
         owner.delete(node);
         // Natural end on the audio clock is stronger evidence than scheduling.
         // Explicit cancellation removes this callback before stopping the node.
-        if (context.currentTime >= start + buffer.duration - 0.001) {
+        if (context.currentTime >= start + playbackDuration - 0.001) {
           ucrAudioCounters.playoutCompleted++;
           ucrAudioCounters.lastPlayoutCompletedAt = Date.now();
           if (framePeak >= 0.01) ucrAudioCounters.playoutCompletedNonSilent++;
@@ -1632,7 +1674,7 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
       };
       node.start(start);
       ucrAudioCounters.scheduled++;
-      state.next = start + buffer.duration;
+      state.next = start + playbackDuration;
     } catch (error) {
       this.#onError(new Error("UCR_MEDIA_AUDIO_PLAYBACK_FAILURE", {cause: error}));
     }
