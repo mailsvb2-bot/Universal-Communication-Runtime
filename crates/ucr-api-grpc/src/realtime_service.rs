@@ -2509,20 +2509,51 @@ where
         expected_join_generation: u64,
         authorize: impl FnOnce(&RealtimeSessionClaims) -> Result<G, CanonicalError>,
     ) -> Result<ucr_realtime::IssuedJoinGrant, CanonicalError> {
-        let current = authenticate_realtime_bearer_claims(
-            &*self.store,
-            &self.join_issuer,
-            token,
-            self.now()?,
-        )?;
+        // Only this independently Device-authorized endpoint may recover a
+        // lost rotation response. Ordinary media RPCs still require the exact
+        // current durable bearer and reject all superseded credentials.
+        let current = self
+            .join_issuer
+            .verify_signed_claims(token, self.now()?)
+            .map_err(map_join_token_error)?;
         let _guard = self
             .sfu_placement_transition_guard(&current.scope, &current.call_id)
             .await;
         // Keep the independent Device authorization guard through rotation.
         let _device_authority = authorize(&current)?;
         let now = self.now()?;
-        self.require_live_canonical_join_grant(&current, now)?;
+        validate_device_claim(&*self.store, &current)?;
         self.require_accepted_conference_participant(&current)?;
+        let record = self
+            .store
+            .conference_join_grant(&current.scope, &current.session_id)
+            .map_err(map_store_error)?
+            .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::Unauthenticated))?;
+        // A retry after a committed rotation returns the current signed lease
+        // without extending it again or changing the Join generation.
+        let mut durable = current.clone();
+        durable.issued_at_unix_ms = record.issued_at_unix_ms;
+        durable.not_before_unix_ms = record.not_before_unix_ms;
+        durable.expires_at_unix_ms = record.expires_at_unix_ms;
+        require_durable_grant_matches_claims(&record, &durable)?;
+        self.require_live_canonical_join_grant(&durable, now)?;
+        if durable != current {
+            if current.issued_at_unix_ms >= durable.issued_at_unix_ms
+                || current.expires_at_unix_ms >= durable.expires_at_unix_ms
+                || now >= current.expires_at_unix_ms
+                || self
+                    .registry
+                    .current_join_generation(&durable, now)
+                    .map_err(map_registry_error)?
+                    != expected_join_generation
+            {
+                return Err(CanonicalError::new(CanonicalErrorCode::Conflict));
+            }
+            return self
+                .join_issuer
+                .signed_grant_for_claims(&durable)
+                .map_err(map_join_token_error);
+        }
         if self
             .registry
             .current_join_generation(&current, now)
@@ -2531,12 +2562,6 @@ where
         {
             return Err(CanonicalError::new(CanonicalErrorCode::Conflict));
         }
-        let record = self
-            .store
-            .conference_join_grant(&current.scope, &current.session_id)
-            .map_err(map_store_error)?
-            .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::Unauthenticated))?;
-        require_durable_grant_matches_claims(&record, &current)?;
         let mut next = current.clone();
         next.issued_at_unix_ms = now;
         next.not_before_unix_ms = now;
