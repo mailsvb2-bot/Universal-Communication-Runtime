@@ -3698,8 +3698,9 @@ async function endUnverifiedMedia(generation,message){
   const cleanup=leave({retireGrant:!firstPartyMediaGrant});
   const status=String(message||"Authorization ended.")+" Open a fresh authorized call link.";
   ui.state.textContent="Access ended";ui.status.textContent=status;
-  await cleanup;
+  const terminalOutcome=await cleanup;
   if(generation+1!==sessionLifecycleGeneration)return;
+  if(terminalOutcome==="terminal-confirmed"||terminalOutcome==="terminal-pending")return;
   ui.state.textContent="Access ended";
   ui.join.disabled=signedGrantRetired||grantExpired;
   if(firstPartyMediaGrant){
@@ -3722,7 +3723,8 @@ async function retireRejectedFirstPartyMedia(generation){
     // Locally fence capture and remote media before waiting on HTTP cleanup.
     // retireGrant:false is intentional: leave() otherwise hangs up the parent
     // Direct Call for both users, preventing any authorized recovery.
-    await leave({retireGrant:false});
+    const terminalOutcome=await leave({retireGrant:false});
+    if(terminalOutcome==="terminal-confirmed"||terminalOutcome==="terminal-pending")return;
   }catch(_){
     // The canonical Leave already revokes local capture synchronously.
     // Failure to acknowledge remote cleanup never authorizes old-grant reuse.
@@ -3732,6 +3734,12 @@ async function retireRejectedFirstPartyMedia(generation){
   ucrShowFreshFirstPartyAdmission();
 }
 async function hangupFirstPartyDirectCall(callId){
+  const result=await confirmFirstPartyDirectCallStop(callId,false);
+  if(result!=="terminal-confirmed")throw new Error("Canonical Direct Call stop was not confirmed");
+}
+// The same authenticated BFF boundary owns explicit Hangup and terminal-only
+// acknowledgement. Automatic retirement may NEVER terminate an active Call.
+async function confirmFirstPartyDirectCallStop(callId,terminalOnly){
   const host=firstPartyCanonicalHttpHost||window.ucrCanonicalDeviceAuthority;
   if(!host||!/^fp-[av]-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(callId||"")){
     throw new Error("Authenticated first-party Call authority unavailable");
@@ -3756,19 +3764,26 @@ async function hangupFirstPartyDirectCall(callId){
   if(!before||before.callId!==callId||!Number.isSafeInteger(before.revision)||before.revision<0){
     throw new Error("Canonical Direct Call revision unavailable");
   }
+  if(terminalOnly&&before.state!=="terminated")return "not-terminal";
   if(before.state!=="terminated"&&!["active","reconnecting"].includes(before.state)){
     throw new Error("Canonical Direct Call is not active or terminal");
   }
   // The BFF Hangup is idempotent for a terminal Call and awaits the exact
   // derived media Call's provider-close/placement acknowledgement.
-  const result=await host.signalDirectCall(user,{
-    callId,expectedRevision:before.revision,action:"hangup"
-  });
-  if(!result||result.callId!==callId||result.state!=="terminated"||
-     (before.state==="terminated"
-       ?result.revision!==before.revision
-       :result.revision<=before.revision)){
-    throw new Error("Canonical Direct Call stop was not confirmed");
+  try{
+    const result=await host.signalDirectCall(user,{
+      callId,expectedRevision:before.revision,action:"hangup"
+    });
+    if(!result||result.callId!==callId||result.state!=="terminated"||
+       (before.state==="terminated"
+         ?result.revision!==before.revision
+         :result.revision<=before.revision)){
+      throw new Error("Canonical Direct Call stop was not confirmed");
+    }
+    return "terminal-confirmed";
+  }catch(error){
+    if(terminalOnly&&before.state==="terminated")return "terminal-pending";
+    throw error;
   }
 }
 async function leave(){
@@ -3783,8 +3798,9 @@ async function leave(){
   const leavingClaims=wasActive?body():null;
   const leavingSequence=activeSessionSequence;
   const leavingOfferId=startWebRtc.offerId;
-  const isFirstPartyDirectCall=retireGrant&&claims?.call_id?.startsWith("fp-m-");
-  const directCallId=isFirstPartyDirectCall
+  const firstPartyDirectMedia=claims?.call_id?.startsWith("fp-m-")===true;
+  const isFirstPartyDirectCall=retireGrant&&firstPartyDirectMedia;
+  const directCallId=firstPartyDirectMedia
     ?sessionStorage.getItem("ucrFirstPartyDirectCall"):null;
   cancelMediaStartupWatchdog();
   // A late Leave from this grant must never compete with another Join using
@@ -3805,11 +3821,30 @@ async function leave(){
   stopLocalCapture();
   // Stop screen tracks synchronously, even if remote cleanup never resolves.
   if(screenStream){screenStream.getTracks().forEach(track=>track.stop());screenStream=null;setScreenUi(false);}
-  if(leavingOfferId&&leavingClaims){
+  // Capture is already stopped. A terminal parent Call owns provider cleanup;
+  // do not send Close/Leave with its already revoked media bearer.
+  let terminalOutcome=null;
+  if(firstPartyDirectMedia&&!retireGrant&&directCallId){
+    try{
+      terminalOutcome=await confirmFirstPartyDirectCallStop(directCallId,true);
+    }catch(_){}
+    if(leaveGeneration!==sessionLifecycleGeneration)return;
+    if(terminalOutcome==="terminal-confirmed"||terminalOutcome==="terminal-pending"){
+      signedGrantRetired=true;
+      if(sessionStorage.getItem("ucrFirstPartyDirectCall")===directCallId)
+        sessionStorage.removeItem("ucrFirstPartyDirectCall");
+      ucrRecordDiagnostic(terminalOutcome==="terminal-confirmed"
+        ?"Canonical terminal Call cleanup confirmed":"Canonical Call ended; provider cleanup pending","lifecycle");
+    }
+  }
+  const terminalCall=terminalOutcome==="terminal-confirmed"||terminalOutcome==="terminal-pending";
+  if(!isFirstPartyDirectCall&&!terminalCall&&leavingOfferId&&leavingClaims){
     try{await closeServerPeer(false,leavingOfferId,leavingClaims);}catch(_){}
   }
   let remoteStopConfirmed=!wasActive||!leavingClaims||leavingSequence<=0;
-  if(isFirstPartyDirectCall){
+  if(terminalCall){
+    remoteStopConfirmed=terminalOutcome==="terminal-confirmed";
+  }else if(isFirstPartyDirectCall){
     if(directCallId){
       ui.status.textContent="Завершаем защищённый вызов и подтверждаем закрытие медиасессии…";
       try{
@@ -3863,12 +3898,17 @@ async function leave(){
   if(leaveGeneration===sessionLifecycleGeneration){
     ui.state.textContent=remoteStopConfirmed?"Left":"Local media stopped";
     ui.status.textContent=remoteStopConfirmed
-      ?(isFirstPartyDirectCall
+      ?(isFirstPartyDirectCall||terminalCall
         ?"Вызов завершён. Сервер подтвердил закрытие медиасессии."
         :"Сеанс конференции закрыт. Сервер подтвердил закрытие медиасессии.")
       :"Локальные камера и микрофон выключены. Сервер пока не подтвердил закрытие медиасессии; повторная очистка продолжается. Этот сеанс нельзя использовать повторно.";
+    if(terminalCall&&!remoteStopConfirmed){
+      ui.state.textContent="Ended";
+      ui.status.textContent="Вызов завершён. Камера и микрофон выключены. Серверная очистка ещё не подтверждена.";
+    }
     ui.join.disabled=signedGrantRetired;
   }
+  return terminalOutcome;
 }
 function scheduleWaitingRoom(){
   if(signedGrantRetired){ui.join.disabled=true;return true;}

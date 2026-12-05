@@ -55,12 +55,12 @@ const endLogic=html.slice(endStart,endEnd);
 assert.match(endLogic,/const cleanup=leave\(\{retireGrant:!firstPartyMediaGrant\}\)/);
 assert.match(endLogic,/const firstPartyMediaGrant=claims\?\.call_id\?\.startsWith\("fp-m-"\)===true;/);
 assert.match(endLogic,/if\(firstPartyMediaGrant\)\{[\s\S]*?signedGrantRetired=true;\s*ucrShowFreshFirstPartyAdmission\(\);\s*return;/);
-async function runEnd(firstParty){
+async function runEnd(firstParty,terminalOutcome){
  const ui={state:{textContent:""},status:{textContent:"",replaceChildren(...items){this.children=items;}},join:{disabled:false}};
  const c={ui,claims:{call_id:firstParty?"fp-m-call":"conf-call",expires:Date.now()+60000},
   sessionActive:true,sessionLifecycleGeneration:7,signedGrantRetired:false,Date,document:dom,
   ucrRecordDiagnostic:()=>{},leaveModes:[]};
- c.leave=async({retireGrant})=>{c.leaveModes.push(retireGrant);c.sessionActive=false;c.sessionLifecycleGeneration++;if(retireGrant)c.signedGrantRetired=true;};
+ c.leave=async({retireGrant})=>{c.leaveModes.push(retireGrant);c.sessionActive=false;c.sessionLifecycleGeneration++;if(retireGrant)c.signedGrantRetired=true;return terminalOutcome;};
  vm.runInNewContext(action+endLogic+"\nthis.end=endUnverifiedMedia;",c);
  await c.end(7,"Network unavailable");
  return {ui,c};
@@ -71,6 +71,11 @@ assert.equal(fpEnd.c.signedGrantRetired,true);
 assert.deepEqual(fpEnd.c.leaveModes,[false],"automatic first-party failure must preserve parent Call");
 assert.equal(fpEnd.ui.state.textContent,"Требуется новый допуск");
 assert.equal(fpEnd.ui.status.children?.[1]?.href,"/start");
+for(const outcome of ["terminal-confirmed","terminal-pending"]){
+ const ended=await runEnd(true,outcome);
+ assert.equal(ended.ui.status.children,undefined,"terminal Call must not offer fresh admission");
+ assert.deepEqual(ended.c.leaveModes,[false]);
+}
 const confEnd=await runEnd(false);
 assert.equal(confEnd.ui.state.textContent,"Access ended");
 assert.equal(confEnd.ui.join.disabled,true);
@@ -466,3 +471,33 @@ console.log("PASS: HTTP 401 close fences stale local offer without claiming serv
  await exercise("stale");
 }
 console.log("PASS: live renewal retries lost response, rejects denial and fences stale lifecycle");
+
+// Production regression: remote Hangup must acknowledge only a verified
+// terminal parent, using Device authority instead of a revoked media bearer.
+const stopStart=html.indexOf("async function hangupFirstPartyDirectCall(callId){");
+const stopEnd=html.indexOf("async function leave(){",stopStart);
+assert.ok(stopStart>=0&&stopEnd>stopStart);
+async function exerciseCanonicalStop(state,terminalOnly,fail=false,wrongDevice=false){
+ const signals=[];
+ const ctx={claims:{tenant_id:"t",namespace_id:null,participant_id:"p",device_id:"d"},
+  firstPartyCanonicalHttpHost:{
+   resumeAuthenticatedDevice:async()=>({tenantId:"t",namespaceId:null,participantId:"p",deviceId:wrongDevice?"other":"d"}),
+   getDirectCall:async(_user,callId)=>({callId,state,revision:7}),
+   signalDirectCall:async(_user,input)=>{
+    signals.push(input);
+    if(fail)throw new Error("HTTP 503");
+    return {callId:input.callId,state:"terminated",revision:state==="terminated"?7:8};
+   }
+  },window:{}};
+ vm.runInNewContext(html.slice(stopStart,stopEnd)+"\nthis.confirm=confirmFirstPartyDirectCallStop;",ctx);
+ const callId="fp-v-12345678-1234-1234-1234-123456789abc";
+ const result=await ctx.confirm(callId,terminalOnly).catch(()=>"rejected");
+ return {result,signals};
+}
+assert.equal((await exerciseCanonicalStop("active",true)).result,"not-terminal");
+assert.equal((await exerciseCanonicalStop("active",true)).signals.length,0);
+assert.equal((await exerciseCanonicalStop("terminated",true)).result,"terminal-confirmed");
+assert.equal((await exerciseCanonicalStop("terminated",true,true)).result,"terminal-pending");
+assert.equal((await exerciseCanonicalStop("terminated",true,false,true)).signals.length,0);
+assert.equal((await exerciseCanonicalStop("active",false)).result,"terminal-confirmed");
+console.log("PASS: terminal-only Device reconciliation never hangs up an active Call");
