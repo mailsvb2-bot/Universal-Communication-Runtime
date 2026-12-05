@@ -1648,12 +1648,22 @@ async fn handle_chat_route(state: &AppState, token: &str, path: &str, body: &[u8
     }
 }
 
+// The direct-media namespace is routed to the canonical authenticated Realtime
+// owner, not the optional legacy local-room moderation sidecar. The request
+// coordinate is only routing: gRPC verifies the signed token, exact Call,
+// redeemed durable grant, active Device and Group membership before writing.
+fn requires_legacy_chat_moderation(call_id: &str) -> bool {
+    !call_id.starts_with("fp-m-")
+}
+
 async fn send_chat_message(
     state: &AppState,
     token: &str,
     input: SendChatMessageRequest,
 ) -> HttpResponse {
-    if let Err(response) = admit_room_chat(state, token).await {
+    if requires_legacy_chat_moderation(&input.session.call)
+        && let Err(response) = admit_room_chat(state, token).await
+    {
         return response;
     }
     let mut client = client(state);
@@ -1688,11 +1698,14 @@ async fn send_chat_message(
                     Err(_) => empty_upstream(),
                 }
             }
-            Some(pb::realtime_send_chat_message_response::Result::Error(_)) | None => api_error(
-                StatusCode::CONFLICT,
-                "chat_message_rejected",
-                "conference chat message rejected",
-            ),
+            Some(pb::realtime_send_chat_message_response::Result::Error(error)) => {
+                canonical_error_response(
+                    &error,
+                    "chat_message_rejected",
+                    "conference chat message rejected",
+                )
+            }
+            None => empty_upstream(),
         },
         Err(status) => grpc_error(&status),
     }
@@ -4764,6 +4777,14 @@ mod tests {
         }
         assert!(!CLIENT_HTML.contains("UCR_WEBRTC_TURN_SECRET"));
         assert!(!CLIENT_HTML.contains("randomUUID"));
+    }
+
+    #[test]
+    fn direct_chat_routes_to_canonical_owner_without_legacy_room_sidecar() {
+        assert!(!super::requires_legacy_chat_moderation("fp-m-direct"));
+        assert!(super::requires_legacy_chat_moderation("fp-room-webinar"));
+        assert!(super::requires_legacy_chat_moderation("local-room"));
+        assert!(super::requires_legacy_chat_moderation(""));
     }
 
     #[test]
