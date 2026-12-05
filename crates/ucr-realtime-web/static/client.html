@@ -3170,6 +3170,7 @@ async function restartIce(){
 }
 async function recoverWebRtc(){
   if(restarting||!sessionActive||!mediaActive||Date.now()>=claims.expires||!navigator.onLine)return;
+  if(typeof renewLocalRoomGrant!=="undefined"&&renewLocalRoomGrant.busy){scheduleWebRtcRetry();return;}
   const generation=sessionLifecycleGeneration;
   if(webrtcNeedsPeerRebuild){await restartWebRtc(false);return;}
   if(peer){
@@ -3192,6 +3193,7 @@ async function recoverWebRtc(){
 }
 async function restartWebRtc(forceMedia){
   if(restarting||!sessionActive||!mediaActive||Date.now()>=claims.expires)return;
+  if(typeof renewLocalRoomGrant!=="undefined"&&renewLocalRoomGrant.busy){scheduleWebRtcRetry();return;}
   const generation=sessionLifecycleGeneration;
   restarting=true;
   try{
@@ -4461,16 +4463,38 @@ async function renewLiveDirectGrant(directCallId,generation){
   // offer token. The next heartbeat can retry inside the existing deadline.
   if(restarting||!e2eeAdapterReady||!startWebRtc.offerOwner)return;
   ucrRecordDiagnostic("Live grant renewal started","lifecycle");
-  const response=await fetch("/v1/first-party/call/renew-accepted",{
-    method:"POST",credentials:"same-origin",cache:"no-store",
-    headers:{"Content-Type":"application/json","X-UCR-First-Party-Request":"v1"},
-    body:JSON.stringify({binding,callId:directCallId,expectedRevision:call.revision,
-      expectedSessionSequence:sequence,currentGrant:oldToken})
-  });
-  ucrRecordDiagnostic("/v1/first-party/call/renew-accepted HTTP "+response.status,"http");
-  const result=await response.json();
+  const payload=JSON.stringify({binding,callId:directCallId,expectedRevision:call.revision,
+    expectedSessionSequence:sequence,currentGrant:oldToken});
+  let result;
+  // Retry only ambiguous delivery failures, with the exact same request.
+  // The canonical server returns the already-committed lease on replay.
+  for(let attempt=0;attempt<2;attempt++){
+    if(!current())return;
+    if(Date.now()>=oldClaims.expires)throw new Error("Live grant expired");
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),Math.min(3500,oldClaims.expires-Date.now()));
+    try{
+      const response=await fetch("/v1/first-party/call/renew-accepted",{
+        method:"POST",credentials:"same-origin",cache:"no-store",signal:controller.signal,
+        headers:{"Content-Type":"application/json","X-UCR-First-Party-Request":"v1"},
+        body:payload
+      });
+      ucrRecordDiagnostic("/v1/first-party/call/renew-accepted HTTP "+response.status,"http");
+      if(!current())return;
+      if(!response.ok){
+        if(attempt===0&&[502,503,504].includes(response.status))continue;
+        throw Object.assign(new Error("Live grant renewal rejected"),{terminal:true});
+      }
+      result=await response.json();
+      break;
+    }catch(error){
+      if(!current())return;
+      if(error?.terminal||attempt===1)throw error;
+      ucrRecordDiagnostic("Live grant renewal response unavailable; retry","lifecycle");
+    }finally{clearTimeout(timeout);}
+  }
   if(!current())return;
-  if(!response.ok||result.callId!==directCallId||result.sessionId!==oldClaims.session_id||
+  if(!result||result.callId!==directCallId||result.sessionId!==oldClaims.session_id||
      result.sessionSequence!==sequence)
     throw new Error("Live grant renewal rejected");
   const next=new URLSearchParams(String(result.joinFragment||"").replace(/^#/,"")).get("ucr_join");
