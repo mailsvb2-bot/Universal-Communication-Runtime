@@ -48,14 +48,15 @@ const endStart=html.indexOf("async function endUnverifiedMedia(generation,messag
 const endEnd=html.indexOf("async function hangupFirstPartyDirectCall(",endStart);
 assert.ok(endStart>=0&&endEnd>endStart);
 const endLogic=html.slice(endStart,endEnd);
-assert.match(endLogic,/const cleanup=leave\(\{retireGrant:true\}\)/);
+assert.match(endLogic,/const cleanup=leave\(\{retireGrant:!firstPartyMediaGrant\}\)/);
 assert.match(endLogic,/const firstPartyMediaGrant=claims\?\.call_id\?\.startsWith\("fp-m-"\)===true;/);
 assert.match(endLogic,/if\(firstPartyMediaGrant\)\{[\s\S]*?signedGrantRetired=true;\s*ucrShowFreshFirstPartyAdmission\(\);\s*return;/);
 async function runEnd(firstParty){
  const ui={state:{textContent:""},status:{textContent:"",replaceChildren(...items){this.children=items;}},join:{disabled:false}};
  const c={ui,claims:{call_id:firstParty?"fp-m-call":"conf-call",expires:Date.now()+60000},
-  sessionActive:true,sessionLifecycleGeneration:7,signedGrantRetired:false,Date,document:dom};
- c.leave=async({retireGrant})=>{c.sessionActive=false;c.sessionLifecycleGeneration++;if(retireGrant)c.signedGrantRetired=true;};
+  sessionActive:true,sessionLifecycleGeneration:7,signedGrantRetired:false,Date,document:dom,
+  ucrRecordDiagnostic:()=>{},leaveModes:[]};
+ c.leave=async({retireGrant})=>{c.leaveModes.push(retireGrant);c.sessionActive=false;c.sessionLifecycleGeneration++;if(retireGrant)c.signedGrantRetired=true;};
  vm.runInNewContext(action+endLogic+"\nthis.end=endUnverifiedMedia;",c);
  await c.end(7,"Network unavailable");
  return {ui,c};
@@ -63,11 +64,13 @@ async function runEnd(firstParty){
 const fpEnd=await runEnd(true);
 assert.equal(fpEnd.ui.join.disabled,true);
 assert.equal(fpEnd.c.signedGrantRetired,true);
+assert.deepEqual(fpEnd.c.leaveModes,[false],"automatic first-party failure must preserve parent Call");
 assert.equal(fpEnd.ui.state.textContent,"Требуется новый допуск");
 assert.equal(fpEnd.ui.status.children?.[1]?.href,"/start");
 const confEnd=await runEnd(false);
 assert.equal(confEnd.ui.state.textContent,"Access ended");
 assert.equal(confEnd.ui.join.disabled,true);
+assert.deepEqual(confEnd.c.leaveModes,[true],"non-first-party failure remains fail closed");
 for(const stage of ["PREFLIGHT","REALTIME_JOIN","MLS_RESTORE","WEBRTC_START","WEBRTC_OFFER","SDP_ICE_NEGOTIATION"]){
  assert.ok(html.includes('ucrSetMediaActivationStage("'+stage+'")'),"missing safe media stage "+stage);
 }
