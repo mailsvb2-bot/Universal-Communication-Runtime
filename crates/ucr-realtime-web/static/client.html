@@ -118,6 +118,8 @@ button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visi
 </div>
 <div id="pl-call-primary" role="toolbar" aria-label="Управление звонком">
 <button id="mic-toggle" class="secondary" disabled>Mute microphone</button>
+<span style="display:inline-flex;gap:.35rem;align-items:center;font-size:.8rem" aria-label="Уровень микрофона">Микрофон <meter id="ucr-input-meter" min="0" max="1" value="0" style="width:60px"></meter></span>
+<span style="display:inline-flex;gap:.35rem;align-items:center;font-size:.8rem" aria-label="Входящий звук">Собеседник <meter id="ucr-output-meter" min="0" max="1" value="0" style="width:60px"></meter></span>
 <button id="camera-toggle" class="secondary" disabled>Turn camera off</button>
 <button id="sound-unlock" class="secondary" disabled>Enable sound</button>
 <button id="leave" class="secondary" disabled>Завершить</button>
@@ -603,7 +605,13 @@ function ucrDiagnosticReport(){
       outputPeak:window.__ucrAudioCounters.outputPeak,
       playoutQueuedMs:window.__ucrAudioCounters.playoutQueuedMs,
       playoutJitterMs:window.__ucrAudioCounters.playoutJitterMs,
-      playoutRebases:window.__ucrAudioCounters.playoutRebases
+      playoutRebases:window.__ucrAudioCounters.playoutRebases,
+      playoutCompleted:window.__ucrAudioCounters.playoutCompleted??0,
+      playoutCompletedNonSilent:window.__ucrAudioCounters.playoutCompletedNonSilent??0,
+      playoutCancelled:window.__ucrAudioCounters.playoutCancelled??0,
+      playoutSuspendedDrops:window.__ucrAudioCounters.playoutSuspendedDrops??0,
+      lastInputAt:window.__ucrAudioCounters.lastInputAt??0,
+      lastPlayoutCompletedAt:window.__ucrAudioCounters.lastPlayoutCompletedAt??0
     }:null),
     videoAdaptation:(window.__ucrVideoAdaptation?{
       stage:window.__ucrVideoAdaptation.stage,
@@ -690,6 +698,15 @@ document.getElementById("ucr-diagnostics-save")?.addEventListener("click",()=>{
 // fetched once on visibilitychange. Browsers additionally clamp hidden-tab
 // timers, so skipping avoids bursts of queued requests on return.
 function ucrBackgroundIdle(){return typeof document!=="undefined"&&document.hidden===true;}
+// UI-only audio evidence; no new capture or playback pipeline.
+setInterval(()=>{
+  const counters=window.__ucrAudioCounters,now=Date.now();
+  const input=document.getElementById("ucr-input-meter");
+  const output=document.getElementById("ucr-output-meter");
+  const level=x=>Math.min(1,Math.sqrt(Math.max(0,Number(x)||0)));
+  if(input)input.value=sessionActive&&mediaActive&&counters&&now-(counters.lastInputAt||0)<1000?level(counters.inputPeak):0;
+  if(output)output.value=sessionActive&&mediaActive&&counters&&now-(counters.lastPlayoutCompletedAt||0)<1000?level(counters.outputPeak):0;
+},200);
 // Snapshot after top-level media state has finished initializing.
 setInterval(()=>{
   if(document.hidden)return;
