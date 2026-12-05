@@ -2503,10 +2503,11 @@ where
     ///
     /// # Errors
     /// Rejects invalid authority, stale generations and failed durable rotation.
-    pub async fn renew_live_direct_media_grant(
+    pub async fn renew_live_direct_media_grant<G>(
         &self,
         token: &str,
         expected_join_generation: u64,
+        authorize: impl FnOnce(&RealtimeSessionClaims) -> Result<G, CanonicalError>,
     ) -> Result<ucr_realtime::IssuedJoinGrant, CanonicalError> {
         let current = authenticate_realtime_bearer_claims(
             &*self.store,
@@ -2517,6 +2518,8 @@ where
         let _guard = self
             .sfu_placement_transition_guard(&current.scope, &current.call_id)
             .await;
+        // Keep the independent Device authorization guard through rotation.
+        let _device_authority = authorize(&current)?;
         let now = self.now()?;
         self.require_live_canonical_join_grant(&current, now)?;
         self.require_accepted_conference_participant(&current)?;
