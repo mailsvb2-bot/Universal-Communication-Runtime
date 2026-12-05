@@ -560,18 +560,17 @@ impl<C, A, S> GrpcRealtimeService<C, A, S> {
     where
         S: ConferenceJoinGrantStore,
     {
-        if call_id.as_opaque().as_str().starts_with("fp-m-") {
-            if let Some(record) = self
+        if call_id.as_opaque().as_str().starts_with("fp-m-")
+            && let Some(record) = self
                 .store
                 .conference_join_grant(scope, session_id)
                 .map_err(map_store_error)?
-            {
-                if record.call_id == *call_id && !record.revoked {
-                    self.store
-                        .revoke_conference_join_grant(scope, session_id)
-                        .map_err(map_store_error)?;
-                }
-            }
+            && record.call_id == *call_id
+            && !record.revoked
+        {
+            self.store
+                .revoke_conference_join_grant(scope, session_id)
+                .map_err(map_store_error)?;
         }
         self.registry
             .acknowledge_webrtc_close(scope, call_id, session_id)
