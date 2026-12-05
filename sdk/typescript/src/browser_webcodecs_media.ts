@@ -29,7 +29,7 @@ import type { UcrEndpointMediaSources, UcrEndpointAdaptiveQualityV1, UcrVerified
  */
 // Aggregate-only observability: no media samples, participant identities or keys.
 const ucrMediaVisibilityRecoveries = new Set<() => void>();
-const ucrAudioCounters = {captured: 0, encoded: 0, received: 0, decoded: 0, scheduled: 0, dropped: 0, transportQueued: 0, inputPeak: 0, outputPeak: 0, playoutQueuedMs: 0, playoutJitterMs: 0, playoutRebases: 0};
+const ucrAudioCounters = {captured: 0, encoded: 0, received: 0, decoded: 0, scheduled: 0, dropped: 0, transportQueued: 0, inputPeak: 0, outputPeak: 0, playoutQueuedMs: 0, playoutJitterMs: 0, playoutRebases: 0, playoutCompleted: 0, playoutCompletedNonSilent: 0, playoutCancelled: 0, playoutSuspendedDrops: 0, lastInputAt: 0, lastPlayoutCompletedAt: 0, transportPressureSkipped: 0, encoderPressureSkipped: 0, pendingPublishSkipped: 0};
 // Count actual encoded and rendered video separately; a connected DataChannel
 // and encrypted packet count are not evidence of remote picture delivery.
 const ucrVideoCounters = {captured: 0, encoded: 0, received: 0, decoded: 0, rendered: 0, keyframes: 0, firstEncodedAt: 0, firstReceivedAt: 0, firstDecodedAt: 0, encodedCodec: "unknown", receivedCodec: "unknown", decoderFailures: 0, decoderAsyncFailures: 0, decoderDecodeFailures: 0, decoderConfigFailures: 0, videoRenderFailures: 0, firstRenderedAt: 0, lastRenderedAt: 0, lastDecodedAt: 0, firstVisibleUnrenderedDecodeAt: 0, hiddenRenderSkips: 0, droppedStale: 0, hiddenSince: 0, hiddenTotalMs: 0, visibleSince: Date.now()};
@@ -698,10 +698,17 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     let forceKeyframe = false;
     let forceLowKeyframe = false;
     const encodeStartTimes = new Map<number, number>();
+    // Bound asynchronous seal/send work as well as the codec queue. A slow
+    // publisher must not retain an unbounded chain of obsolete speech.
+    let pendingAudioPublishes = 0;
     const emitChunkFor = (encodedStreamId: string) => (chunk: EncodedChunkLike) => {
       if (generation !== this.#generation || !this.#emit) return;
       if (chunk.byteLength < 1 || chunk.byteLength > MAX_CAPTURE_FRAME_BYTES) {
         this.#onError(new Error("WebCodecs frame exceeds bounded E2EE payload"));
+        return;
+      }
+      if (kind === "audio" && pendingAudioPublishes >= 4) {
+        ucrAudioCounters.pendingPublishSkipped++;
         return;
       }
       const bytes = new Uint8Array(chunk.byteLength);
@@ -722,14 +729,20 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
               ucrVideoAdaptation.encodeLatencyMaxMs, Math.round(elapsed));
           }
         }
-        void Promise.resolve(this.#emit({
+        if (kind === "audio") pendingAudioPublishes++;
+        let published: Promise<unknown>;
+        try { published = Promise.resolve(this.#emit({
           mediaKind: kind,
           videoSourceKind: source,
           streamId: encodedStreamId,
           timestamp: wireTimestamp(chunk.timestamp),
           keyframe: kind === "video" && chunk.type === "key",
           bytes,
-        })).catch((error) => {
+        })); } catch (error) {
+          if (kind === "audio") pendingAudioPublishes--;
+          throw error;
+        }
+        void Promise.resolve(published).catch((error) => {
           if (kind === "video") {
             if (encodedStreamId.endsWith("-low") && this.#layeredCamera) {
               forceLowKeyframe = true;
@@ -738,7 +751,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
             }
           }
           this.#onError(error);
-        });
+        }).finally(() => { if (kind === "audio") pendingAudioPublishes--; });
       } catch (error) { this.#onError(error); }
     };
     const encodedStreamId = kind === "video" && source === "camera" &&
@@ -915,6 +928,23 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
             // Neither audio nor video may encode against a closed transport.
             continue;
           }
+          if (generation !== this.#generation) break;
+          if (kind === "audio") {
+            // Shed fresh speech before encoding/sealing when the actual
+            // audio channel is approaching its hard admission ceiling.
+            // Preserve a small bounded queue; never retry old PCM.
+            const probe = (globalThis as unknown as {
+              ucrEncryptedTransportBufferedAmount?: (kind?: "audio" | "video") => number;
+            }).ucrEncryptedTransportBufferedAmount;
+            if (typeof probe === "function" && readBuffered() >= 12_000) {
+              ucrAudioCounters.transportPressureSkipped++;
+              continue;
+            }
+            if (!ucrCodecCanEnqueue(kind, encoder.encodeQueueSize)) {
+              ucrAudioCounters.encoderPressureSkipped++;
+              continue;
+            }
+          }
           if (kind === "video") ucrVideoCounters.captured++;
           if (kind === "video" && Number.isFinite(frame.timestamp)) {
             // Detect a stalled local capture/encode loop: compare media capture
@@ -1048,6 +1078,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
                   let peak = 0;
                   for (let i = 0; i < samples.length; i++) peak = Math.max(peak, Math.abs(samples[i]));
                   ucrAudioCounters.inputPeak = ucrHoldPeak(ucrAudioCounters.inputPeak, peak);
+                  ucrAudioCounters.lastInputAt = Date.now();
                 }
                 encoder.encode(pcm);
               }
@@ -1516,7 +1547,12 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
       // iOS/Android often leave AudioContext suspended after backgrounding or
       // a network switch; scheduling BufferSource while suspended is silent.
       if (context.state === "suspended") {
-        try { void context.resume(); } catch { /* gesture may still be required */ }
+        try { void context.resume().catch(() => {}); } catch { /* gesture may still be required */ }
+      }
+      // Never accumulate stale speech while the browser output clock is suspended.
+      if (context.state !== "running") {
+        ucrAudioCounters.playoutSuspendedDrops++;
+        return;
       }
       const buffer = context.createBuffer(data.numberOfChannels, data.numberOfFrames, data.sampleRate);
       let framePeak = 0;
@@ -1563,6 +1599,7 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
           this.#scheduledAudio.delete(streamKey);
           for (const source of scheduled) {
             source.onended = null;
+            ucrAudioCounters.playoutCancelled++;
             try { source.stop(); } catch { /* source already finished */ }
             if (typeof source.disconnect === "function") source.disconnect();
           }
@@ -1582,6 +1619,13 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
       owner.add(node);
       node.onended = () => {
         owner.delete(node);
+        // Natural end on the audio clock is stronger evidence than scheduling.
+        // Explicit cancellation removes this callback before stopping the node.
+        if (context.currentTime >= start + buffer.duration - 0.001) {
+          ucrAudioCounters.playoutCompleted++;
+          ucrAudioCounters.lastPlayoutCompletedAt = Date.now();
+          if (framePeak >= 0.01) ucrAudioCounters.playoutCompletedNonSilent++;
+        }
         if (typeof node.disconnect === "function") node.disconnect();
         if (owner.size === 0 && this.#scheduledAudio.get(streamKey) === owner)
           this.#scheduledAudio.delete(streamKey);
@@ -1621,6 +1665,7 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
     for (const sources of this.#scheduledAudio.values()) {
       for (const source of sources) {
         source.onended = null;
+        ucrAudioCounters.playoutCancelled++;
         try { source.stop(); } catch { /* already ended */ }
         if (typeof source.disconnect === "function") source.disconnect();
       }

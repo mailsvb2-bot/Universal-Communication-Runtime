@@ -4,6 +4,10 @@ import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
 const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const lifetimeStart=html.indexOf("function joinedDirectMediaLifetime(){");
+const lifetimeEnd=html.indexOf("async function heartbeat(){",lifetimeStart);
+assert.ok(lifetimeStart>=0&&lifetimeEnd>lifetimeStart);
+const lifetime=html.slice(lifetimeStart,lifetimeEnd);
 const start=html.indexOf("function ucrShowFreshFirstPartyAdmission(){");
 const end=html.indexOf("const UCR_CANDIDATE_TYPES",start);
 assert.ok(start>=0&&end>start,"canonical fresh-grant action is missing");
@@ -48,14 +52,15 @@ const endStart=html.indexOf("async function endUnverifiedMedia(generation,messag
 const endEnd=html.indexOf("async function hangupFirstPartyDirectCall(",endStart);
 assert.ok(endStart>=0&&endEnd>endStart);
 const endLogic=html.slice(endStart,endEnd);
-assert.match(endLogic,/const cleanup=leave\(\{retireGrant:true\}\)/);
+assert.match(endLogic,/const cleanup=leave\(\{retireGrant:!firstPartyMediaGrant\}\)/);
 assert.match(endLogic,/const firstPartyMediaGrant=claims\?\.call_id\?\.startsWith\("fp-m-"\)===true;/);
 assert.match(endLogic,/if\(firstPartyMediaGrant\)\{[\s\S]*?signedGrantRetired=true;\s*ucrShowFreshFirstPartyAdmission\(\);\s*return;/);
 async function runEnd(firstParty){
  const ui={state:{textContent:""},status:{textContent:"",replaceChildren(...items){this.children=items;}},join:{disabled:false}};
  const c={ui,claims:{call_id:firstParty?"fp-m-call":"conf-call",expires:Date.now()+60000},
-  sessionActive:true,sessionLifecycleGeneration:7,signedGrantRetired:false,Date,document:dom};
- c.leave=async({retireGrant})=>{c.sessionActive=false;c.sessionLifecycleGeneration++;if(retireGrant)c.signedGrantRetired=true;};
+  sessionActive:true,sessionLifecycleGeneration:7,signedGrantRetired:false,Date,document:dom,
+  ucrRecordDiagnostic:()=>{},leaveModes:[]};
+ c.leave=async({retireGrant})=>{c.leaveModes.push(retireGrant);c.sessionActive=false;c.sessionLifecycleGeneration++;if(retireGrant)c.signedGrantRetired=true;};
  vm.runInNewContext(action+endLogic+"\nthis.end=endUnverifiedMedia;",c);
  await c.end(7,"Network unavailable");
  return {ui,c};
@@ -63,11 +68,13 @@ async function runEnd(firstParty){
 const fpEnd=await runEnd(true);
 assert.equal(fpEnd.ui.join.disabled,true);
 assert.equal(fpEnd.c.signedGrantRetired,true);
+assert.deepEqual(fpEnd.c.leaveModes,[false],"automatic first-party failure must preserve parent Call");
 assert.equal(fpEnd.ui.state.textContent,"Требуется новый допуск");
 assert.equal(fpEnd.ui.status.children?.[1]?.href,"/start");
 const confEnd=await runEnd(false);
 assert.equal(confEnd.ui.state.textContent,"Access ended");
 assert.equal(confEnd.ui.join.disabled,true);
+assert.deepEqual(confEnd.c.leaveModes,[true],"non-first-party failure remains fail closed");
 for(const stage of ["PREFLIGHT","REALTIME_JOIN","MLS_RESTORE","WEBRTC_START","WEBRTC_OFFER","SDP_ICE_NEGOTIATION"]){
  assert.ok(html.includes('ucrSetMediaActivationStage("'+stage+'")'),"missing safe media stage "+stage);
 }
@@ -140,7 +147,7 @@ async function exerciseDeniedClose(firstParty,changeGeneration=false){
     startWebRtc:async()=>events.push("start"),
     retireRejectedFirstPartyMedia:async()=>events.push("retire"),
     endUnverifiedMedia:async()=>events.push("end")};
-  vm.runInNewContext(reconnect+"\nthis.run=restartWebRtc;",ctx);
+  vm.runInNewContext(lifetime+reconnect+"\nthis.run=restartWebRtc;",ctx);
   await ctx.run(false);
   assert.equal(ctx.restarting,false);
   return events;
@@ -159,7 +166,7 @@ const iceRecover=html.slice(iceRecoverStart,iceRecoverEnd);
 async function exerciseIceRestart(status,firstParty){
   const events=[];
   const ctx={restarting:false,sessionActive:true,mediaActive:true,
-    claims:{call_id:firstParty?"fp-m-test":"conference",expires:Date.now()+60000},
+    claims:{call_id:firstParty?"fp-m-test":"conference",expires:Date.now()+(firstParty?-60000:60000)},
     navigator:{onLine:true},peer:{},webrtcNeedsPeerRebuild:false,
     sessionLifecycleGeneration:9,Date,
     restartIce:async()=>{const e=new Error("rejected");e.status=status;throw e;},
@@ -167,7 +174,7 @@ async function exerciseIceRestart(status,firstParty){
     retireRejectedFirstPartyMedia:async()=>{events.push("retire");},
     endUnverifiedMedia:async()=>{events.push("end");},
     ucrRecordDiagnostic:()=>{},ui:{status:{textContent:""}}};
-  vm.runInNewContext(iceRecover+"\nthis.run=recoverWebRtc;",ctx);
+  vm.runInNewContext(lifetime+iceRecover+"\nthis.run=recoverWebRtc;",ctx);
   await ctx.run();return events;
 }
 assert.deepEqual(await exerciseIceRestart(401,true),["retire"]);
@@ -400,3 +407,62 @@ console.log("PASS: HTTP 401 close fences stale local offer without claiming serv
   ctx.receiveSubscriptionFingerprint=JSON.stringify([{media_kind:2}]);
   ctx.sessionLifecycleGeneration++;now=15000;tick();assert.equal(requests,2);
 }
+
+
+// Execute the production renewal owner with a committed-but-lost response.
+// The second request must carry identical credentials, revision and generation;
+// no new Join, teardown or MLS setup is available in this harness.
+{
+ const start=html.indexOf("async function renewLiveDirectGrant(");
+ const end=html.indexOf("async function renewLocalRoomGrant(",start);
+ assert.ok(start>=0&&end>start);
+ const source=html.slice(start,end);
+ async function exercise(mode){
+  const now=Date.now();
+  const claims={tenant_id:"t",namespace_id:null,call_id:"fp-m-call",
+   participant_kind:1,participant_id:"p",device_id:"d",session_id:"s",
+   issued:now-180000,not_before:now-180000,expires:now+120000};
+  const next={...claims,issued:now,not_before:now,expires:now+300000};
+  const owner=Object.freeze({offerId:"offer",claims:{session_id:"s"},token:"old"});
+  const requests=[],events=[];
+  const ctx={claims,token:"old",activeSessionSequence:7,sessionActive:true,
+   sessionLifecycleGeneration:3,restarting:false,e2eeAdapterReady:true,
+   startWebRtc:{offerId:"offer",offerOwner:owner},
+   window:{ucrCanonicalDeviceAuthority:{getDirectCall:async()=>({state:"active",revision:9})},
+    ucrFirstPartyAuthenticatedBinding:{deviceId:"d"}},
+   Date,URLSearchParams,AbortController,setTimeout,clearTimeout,
+   ui:{expires:{textContent:""}},readGrant:()=>next,
+   ucrRecordDiagnostic:m=>events.push(m),
+   fetch:async(path,options)=>{
+    requests.push(options.body);
+    assert.equal(path,"/v1/first-party/call/renew-accepted");
+    if(mode==="denied")return {ok:false,status:403};
+    if(requests.length===1){
+     if(mode==="stale")ctx.sessionLifecycleGeneration++;
+     throw Error("lost response");
+    }
+    return {ok:true,status:200,json:async()=>({callId:"parent",sessionId:"s",
+     sessionSequence:7,joinFragment:"#ucr_join=new"})};
+   }};
+  vm.runInNewContext(source+"\nthis.renew=renewLiveDirectGrant;",ctx);
+  if(mode==="denied")await assert.rejects(ctx.renew("parent",3));
+  else await ctx.renew("parent",3);
+  assert.equal(ctx.claims,claims,"existing claims identity must survive");
+  assert.equal(ctx.startWebRtc.offerId,"offer");
+  if(mode==="lost"){
+   assert.equal(requests.length,2);
+   assert.equal(requests[0],requests[1]);
+   assert.equal(ctx.token,"new");
+   assert.equal(ctx.startWebRtc.offerOwner.token,"new");
+   assert.equal(claims.expires,next.expires);
+  }else{
+   assert.equal(requests.length,1);
+   assert.equal(ctx.token,"old");
+   assert.equal(ctx.startWebRtc.offerOwner,owner);
+  }
+ }
+ await exercise("lost");
+ await exercise("denied");
+ await exercise("stale");
+}
+console.log("PASS: live renewal retries lost response, rejects denial and fences stale lifecycle");
