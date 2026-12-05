@@ -4097,7 +4097,11 @@ mod tests {
             .expect("renewal settlement guard");
         // Direct media has already joined and must not enter the renewal
         // coordinator. Legacy rooms still stop capture on expired authority.
-        assert!(renewal.trim_start().starts_with("if(joinedDirectMediaLifetime())return;"));
+        assert!(
+            renewal
+                .trim_start()
+                .starts_with("if(joinedDirectMediaLifetime())return;")
+        );
         assert!(
             settled.contains("claims&&!joinedDirectMediaLifetime()&&Date.now()>=claims.expires")
         );
