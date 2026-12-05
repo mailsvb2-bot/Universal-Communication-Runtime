@@ -2340,6 +2340,31 @@ mod tests {
     }
 
     #[test]
+    fn lost_direct_connection_cannot_rejoin_while_provider_close_is_pending() {
+        let registry = RealtimeSessionRegistry::default();
+        let claims = issuer()
+            .issue(
+                scope(),
+                CallId::from_opaque(id("fp-m-pending-close-test")),
+                participant(),
+                Some(DeviceId::from_opaque(id("pending-close-device"))),
+                300,
+                10_000,
+            )
+            .expect("issue")
+            .claims;
+        registry.join(claims.clone(), 10_001).expect("join");
+        let dead = 10_001 + CONNECTED_HEARTBEAT_GRACE_MS + 1;
+        assert!(dead < claims.expires_at_unix_ms);
+        assert!(registry.require_active_session(&claims, dead).is_err());
+        assert!(matches!(
+            registry.join(claims.clone(), dead),
+            Err(RealtimeRegistryError::SessionUnavailable)
+        ));
+        assert_eq!(registry.pending_webrtc_closes().expect("cleanup").len(), 1);
+    }
+
+    #[test]
     fn renewal_preserves_join_generation_and_existing_downlink() {
         let registry = RealtimeSessionRegistry::default();
         let current = issuer()

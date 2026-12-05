@@ -554,6 +554,19 @@ impl<C, A, S> GrpcRealtimeService<C, A, S> {
         call_id: &CallId,
         session_id: &SessionId,
     ) -> Result<(), CanonicalError> {
+        if call_id.as_opaque().as_str().starts_with("fp-m-") {
+            if let Some(record) = self
+                .store
+                .conference_join_grant(scope, session_id)
+                .map_err(map_store_error)?
+            {
+                if record.call_id == *call_id && !record.revoked {
+                    self.store
+                        .revoke_conference_join_grant(scope, session_id)
+                        .map_err(map_store_error)?;
+                }
+            }
+        }
         self.registry
             .acknowledge_webrtc_close(scope, call_id, session_id)
             .map_err(map_registry_error)
@@ -2900,11 +2913,9 @@ where
         claims: &RealtimeSessionClaims,
     ) -> Result<(), CanonicalError> {
         let now = self.now()?;
-        // Every encrypted media frame (including long-lived WebRTC streams)
-        // uses the SAME canonical durable Join fence as initial admission.
-        // In particular, a missing first-party grant cannot downgrade to
-        // issuer-local state after another process revokes/prunes its record.
-        // This also enforces not-before and expiry at the current frame time.
+        // Direct media uses the joined connection fence plus current durable
+        // revocation, Device and Call authority. Legacy conference grants retain
+        // their original time-bound transport policy.
         if claims.uses_joined_connection_lifetime() {
             self.require_joined_direct_authority(claims, now)?;
         } else {
