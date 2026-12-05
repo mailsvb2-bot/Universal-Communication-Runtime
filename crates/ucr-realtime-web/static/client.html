@@ -321,6 +321,21 @@ function ucrShowFreshFirstPartyAdmission(){
   ui.state.textContent="Требуется новый допуск";
   const link=document.createElement("a");
   link.href="/start";
+  // Restore the existing same-tab locator, not a second Call owner. The
+  // start page still inspects the exact Call under authenticated Device authority.
+  try{
+    const callId=sessionStorage.getItem("ucrFirstPartyDirectCall");
+    const binding=window.ucrFirstPartyAuthenticatedBinding;
+    if(callId&&binding&&/^fp-[av]-[0-9a-f-]{36}$/i.test(callId)){
+      const key="ucr.first-party.active-call.v1";
+      const scope=JSON.stringify([binding.tenantId,binding.namespaceId,binding.participantId,binding.deviceId]);
+      const raw=sessionStorage.getItem(key);
+      const hint=raw?JSON.parse(raw):null;
+      if(!hint)sessionStorage.setItem(key,JSON.stringify({scope,callId}));
+      // Do not overwrite another Call or a persisted explicit stop intent.
+      sessionStorage.removeItem("ucrConferenceMediaActive");
+    }
+  }catch(_){}
   link.textContent="Проверить и восстановить звонок";
   ui.status.replaceChildren(
     document.createTextNode("Этот медиадопуск уже использован или отклонён. Повторный вход с ним недопустим. "),
@@ -3656,6 +3671,7 @@ async function endUnverifiedMedia(generation,message){
   // Media authorization failure is not an authenticated user Hangup.
   // Preserve the parent Direct Call for fresh Device-bound recovery.
   ucrRecordDiagnostic("Automatic media retirement: "+String(message||"Authorization ended."),"lifecycle");
+  signedGrantRetired=true;
   const cleanup=leave({retireGrant:!firstPartyMediaGrant});
   const status=String(message||"Authorization ended.")+" Open a fresh authorized call link.";
   ui.state.textContent="Access ended";ui.status.textContent=status;
@@ -3678,6 +3694,7 @@ async function endUnverifiedMedia(generation,message){
 // owner on /start can then inspect it and issue fresh Device-bound admission.
 async function retireRejectedFirstPartyMedia(generation){
   if(generation!==sessionLifecycleGeneration||!sessionActive)return;
+  signedGrantRetired=true;
   try{
     // Locally fence capture and remote media before waiting on HTTP cleanup.
     // retireGrant:false is intentional: leave() otherwise hangs up the parent
