@@ -403,3 +403,62 @@ console.log("PASS: HTTP 401 close fences stale local offer without claiming serv
   ctx.receiveSubscriptionFingerprint=JSON.stringify([{media_kind:2}]);
   ctx.sessionLifecycleGeneration++;now=15000;tick();assert.equal(requests,2);
 }
+
+
+// Execute the production renewal owner with a committed-but-lost response.
+// The second request must carry identical credentials, revision and generation;
+// no new Join, teardown or MLS setup is available in this harness.
+{
+ const start=html.indexOf("async function renewLiveDirectGrant(");
+ const end=html.indexOf("async function renewLocalRoomGrant(",start);
+ assert.ok(start>=0&&end>start);
+ const source=html.slice(start,end);
+ async function exercise(mode){
+  const now=Date.now();
+  const claims={tenant_id:"t",namespace_id:null,call_id:"fp-m-call",
+   participant_kind:1,participant_id:"p",device_id:"d",session_id:"s",
+   issued:now-180000,not_before:now-180000,expires:now+120000};
+  const next={...claims,issued:now,not_before:now,expires:now+300000};
+  const owner=Object.freeze({offerId:"offer",claims:{session_id:"s"},token:"old"});
+  const requests=[],events=[];
+  const ctx={claims,token:"old",activeSessionSequence:7,sessionActive:true,
+   sessionLifecycleGeneration:3,restarting:false,e2eeAdapterReady:true,
+   startWebRtc:{offerId:"offer",offerOwner:owner},
+   window:{ucrCanonicalDeviceAuthority:{getDirectCall:async()=>({state:"active",revision:9})},
+    ucrFirstPartyAuthenticatedBinding:{deviceId:"d"}},
+   Date,URLSearchParams,AbortController,setTimeout,clearTimeout,
+   ui:{expires:{textContent:""}},readGrant:()=>next,
+   ucrRecordDiagnostic:m=>events.push(m),
+   fetch:async(path,options)=>{
+    requests.push(options.body);
+    assert.equal(path,"/v1/first-party/call/renew-accepted");
+    if(mode==="denied")return {ok:false,status:403};
+    if(requests.length===1){
+     if(mode==="stale")ctx.sessionLifecycleGeneration++;
+     throw Error("lost response");
+    }
+    return {ok:true,status:200,json:async()=>({callId:"parent",sessionId:"s",
+     sessionSequence:7,joinFragment:"#ucr_join=new"})};
+   }};
+  vm.runInNewContext(source+"\nthis.renew=renewLiveDirectGrant;",ctx);
+  if(mode==="denied")await assert.rejects(ctx.renew("parent",3));
+  else await ctx.renew("parent",3);
+  assert.equal(ctx.claims,claims,"existing claims identity must survive");
+  assert.equal(ctx.startWebRtc.offerId,"offer");
+  if(mode==="lost"){
+   assert.equal(requests.length,2);
+   assert.equal(requests[0],requests[1]);
+   assert.equal(ctx.token,"new");
+   assert.equal(ctx.startWebRtc.offerOwner.token,"new");
+   assert.equal(claims.expires,next.expires);
+  }else{
+   assert.equal(requests.length,1);
+   assert.equal(ctx.token,"old");
+   assert.equal(ctx.startWebRtc.offerOwner,owner);
+  }
+ }
+ await exercise("lost");
+ await exercise("denied");
+ await exercise("stale");
+}
+console.log("PASS: live renewal retries lost response, rejects denial and fences stale lifecycle");
