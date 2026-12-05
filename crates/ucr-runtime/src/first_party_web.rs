@@ -2627,22 +2627,22 @@ async fn renew_accepted_join(
             input.expected_session_sequence,
             |claims| {
                 let denied = || {
-                    ucr_protocol::CanonicalError::new(ucr_protocol::CanonicalErrorCode::PolicyDenied)
+                    ucr_protocol::CanonicalError::new(
+                        ucr_protocol::CanonicalErrorCode::PolicyDenied,
+                    )
                 };
                 let guard = gate.lock().map_err(|_| denied())?;
                 revalidate_session(state, auth).map_err(|_| denied())?;
                 let own_device = device(&auth.binding).map_err(|_| denied())?;
-                let call = AuthorizedDurableRuntime::new(
-                    state.store.as_ref(),
-                    state.store.as_ref(),
-                )
-                .first_party_call_join_admission(
-                    &auth.subject,
-                    &own_device,
-                    &CallId::from_opaque(opaque(&input.call_id).map_err(|_| denied())?),
-                    input.expected_revision,
-                )
-                .map_err(|_| denied())?;
+                let call =
+                    AuthorizedDurableRuntime::new(state.store.as_ref(), state.store.as_ref())
+                        .first_party_call_join_admission(
+                            &auth.subject,
+                            &own_device,
+                            &CallId::from_opaque(opaque(&input.call_id).map_err(|_| denied())?),
+                            input.expected_revision,
+                        )
+                        .map_err(|_| denied())?;
                 let participants =
                     first_party_media::admissible_participants_for_descriptor(&call, &auth.subject)
                         .map_err(|_| denied())?;

@@ -2224,9 +2224,7 @@ mod tests {
             .expect("issue")
             .claims;
         let joined = registry.join(current.clone(), 10_001).expect("join");
-        let downlink = registry
-            .attach_downlink(&current, 10_002)
-            .expect("attach");
+        let downlink = registry.attach_downlink(&current, 10_002).expect("attach");
         let mut next = current.clone();
         next.issued_at_unix_ms += 1_000;
         next.not_before_unix_ms += 1_000;
