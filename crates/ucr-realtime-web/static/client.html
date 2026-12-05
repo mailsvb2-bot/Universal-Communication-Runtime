@@ -611,7 +611,10 @@ function ucrDiagnosticReport(){
       playoutCancelled:window.__ucrAudioCounters.playoutCancelled??0,
       playoutSuspendedDrops:window.__ucrAudioCounters.playoutSuspendedDrops??0,
       lastInputAt:window.__ucrAudioCounters.lastInputAt??0,
-      lastPlayoutCompletedAt:window.__ucrAudioCounters.lastPlayoutCompletedAt??0
+      lastPlayoutCompletedAt:window.__ucrAudioCounters.lastPlayoutCompletedAt??0,
+      transportPressureSkipped:window.__ucrAudioCounters.transportPressureSkipped??0,
+      encoderPressureSkipped:window.__ucrAudioCounters.encoderPressureSkipped??0,
+      pendingPublishSkipped:window.__ucrAudioCounters.pendingPublishSkipped??0
     }:null),
     videoAdaptation:(window.__ucrVideoAdaptation?{
       stage:window.__ucrVideoAdaptation.stage,
