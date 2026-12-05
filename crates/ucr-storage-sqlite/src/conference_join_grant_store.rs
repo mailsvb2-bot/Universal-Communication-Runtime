@@ -388,6 +388,82 @@ impl ConferenceJoinGrantStore for SqliteLocalStore {
         load_grant(&connection, scope, session_id)
     }
 
+    fn renew_conference_join_grant(
+        &self,
+        expected: &ConferenceJoinGrantRecord,
+        issued_at_unix_ms: i64,
+        expires_at_unix_ms: i64,
+        now_unix_ms: i64,
+    ) -> Result<ConferenceJoinGrantRecord, DurableStoreError> {
+        if expected.integration_id.as_opaque().as_str() != FIRST_PARTY_MEDIA_JOIN_INTEGRATION
+            || expected.use_policy != ConferenceJoinGrantUsePolicy::Reusable
+            || expected.revoked
+            || !expected.redeemed
+            || now_unix_ms < expected.not_before_unix_ms
+            || now_unix_ms >= expected.expires_at_unix_ms
+        {
+            return Err(DurableStoreError::PermissionDenied);
+        }
+        if issued_at_unix_ms <= expected.issued_at_unix_ms
+            || issued_at_unix_ms > now_unix_ms
+            || expires_at_unix_ms <= expected.expires_at_unix_ms
+            || expires_at_unix_ms <= now_unix_ms
+        {
+            return Err(DurableStoreError::InvalidRecord);
+        }
+        let mut connection = self.lock_connection()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| map_sqlite_error(&error))?;
+        let current = load_grant(&transaction, &expected.scope, &expected.session_id)?
+            .ok_or(DurableStoreError::Conflict)?;
+        if current.revoked {
+            return Err(DurableStoreError::PermissionDenied);
+        }
+        if current != *expected {
+            return Err(DurableStoreError::Conflict);
+        }
+        let namespace = namespace_storage_key(&expected.scope);
+        let changed = transaction
+            .execute(
+                "UPDATE conference_join_grants
+                 SET issued_at_unix_ms=?1, not_before_unix_ms=?1, expires_at_unix_ms=?2
+                 WHERE tenant_id=?3 AND namespace_present=?4 AND namespace_id=?5
+                   AND session_id=?6 AND revoked=0 AND redeemed=1 AND metadata_redacted=0
+                   AND EXISTS (
+                       SELECT 1 FROM calls c JOIN groups g
+                         ON g.tenant_id=c.tenant_id
+                        AND g.namespace_present=c.namespace_present
+                        AND g.namespace_id=c.namespace_id
+                        AND g.conversation_id=c.conversation_id
+                       WHERE c.tenant_id=?3 AND c.namespace_present=?4
+                         AND c.namespace_id=?5 AND c.call_id=?7 AND g.group_id=?8
+                         AND c.conversation_kind='private_group'
+                         AND c.signalling_state IN ('inviting','ringing','active','reconnecting')
+                   )",
+                params![
+                    issued_at_unix_ms,
+                    expires_at_unix_ms,
+                    expected.scope.tenant_id.as_opaque().as_str(),
+                    namespace.present,
+                    namespace.value,
+                    expected.session_id.as_opaque().as_str(),
+                    expected.call_id.as_opaque().as_str(),
+                    expected.conference_id.as_opaque().as_str(),
+                ],
+            )
+            .map_err(|error| map_sqlite_error(&error))?;
+        if changed != 1 {
+            return Err(DurableStoreError::PermissionDenied);
+        }
+        let renewed = load_grant(&transaction, &expected.scope, &expected.session_id)?
+            .ok_or(DurableStoreError::Corrupt)?;
+        transaction
+            .commit()
+            .map_err(|error| map_sqlite_error(&error))?;
+        Ok(renewed)
+    }
+
     fn revoke_conference_join_grant(
         &self,
         scope: &TenantScope,

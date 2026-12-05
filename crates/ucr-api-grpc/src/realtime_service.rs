@@ -2498,6 +2498,86 @@ where
         + ConferenceJoinGrantStore
         + ServiceQuotaStore,
 {
+    /// Rotate a live direct-media bearer without joining a new transport.
+    /// This internal owner is not a new HTTP admission route.
+    ///
+    /// # Errors
+    /// Rejects invalid authority, stale generations and failed durable rotation.
+    pub async fn renew_live_direct_media_grant(
+        &self,
+        token: &str,
+        expected_join_generation: u64,
+    ) -> Result<ucr_realtime::IssuedJoinGrant, CanonicalError> {
+        let current = authenticate_realtime_bearer_claims(
+            &*self.store,
+            &self.join_issuer,
+            token,
+            self.now()?,
+        )?;
+        let _guard = self
+            .sfu_placement_transition_guard(&current.scope, &current.call_id)
+            .await;
+        let now = self.now()?;
+        self.require_live_canonical_join_grant(&current, now)?;
+        self.require_accepted_conference_participant(&current)?;
+        if self
+            .registry
+            .current_join_generation(&current, now)
+            .map_err(map_registry_error)?
+            != expected_join_generation
+        {
+            return Err(CanonicalError::new(CanonicalErrorCode::Conflict));
+        }
+        let record = self
+            .store
+            .conference_join_grant(&current.scope, &current.session_id)
+            .map_err(map_store_error)?
+            .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::Unauthenticated))?;
+        require_durable_grant_matches_claims(&record, &current)?;
+        let mut next = current.clone();
+        next.issued_at_unix_ms = now;
+        next.not_before_unix_ms = now;
+        // A bounded five-minute lease, not an unlimited transport permit.
+        next.expires_at_unix_ms = now
+            .checked_add(300_000)
+            .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::Internal))?;
+        let signed = self
+            .join_issuer
+            .signed_grant_for_claims(&next)
+            .map_err(map_join_token_error)?;
+        self.store
+            .renew_conference_join_grant(&record, now, next.expires_at_unix_ms, now)
+            .map_err(map_store_error)?;
+        // SQLite and the ephemeral registry cannot share one transaction.
+        // On any failure after durable rotation, retire the credential rather
+        // than restoring an obsolete grant or returning an unusable bearer.
+        let result = self.complete_live_grant_rotation(&current, &next, expected_join_generation);
+        if let Err(error) = result {
+            self.store
+                .revoke_conference_join_grant(&current.scope, &current.session_id)
+                .map_err(map_store_error)?;
+            return Err(error);
+        }
+        Ok(signed)
+    }
+
+    fn complete_live_grant_rotation(
+        &self,
+        current: &RealtimeSessionClaims,
+        next: &RealtimeSessionClaims,
+        expected_join_generation: u64,
+    ) -> Result<(), CanonicalError> {
+        let now = self.now()?;
+        self.require_live_canonical_join_grant(next, now)?;
+        self.require_accepted_conference_participant(next)?;
+        validate_device_claim(&*self.store, next)?;
+        self.registry
+            .renew_live_claims(current, next, expected_join_generation, now)
+            .map_err(map_registry_error)?;
+        self.require_live_canonical_join_grant(next, self.now()?)?;
+        Ok(())
+    }
+
     fn prepare_observed_forward(
         &self,
         claims: &RealtimeSessionClaims,

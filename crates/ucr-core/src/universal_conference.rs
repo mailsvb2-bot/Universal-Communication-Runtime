@@ -348,6 +348,21 @@ pub trait ConferenceJoinGrantStore: StorageProvider {
         session_id: &SessionId,
     ) -> Result<Option<ConferenceJoinGrantRecord>, DurableStoreError>;
 
+    /// Compare-and-swap the validity window of an already redeemed reusable
+    /// direct-media grant. The existing grant row remains the sole authority.
+    ///
+    /// # Errors
+    /// Rejects stale snapshots, revoked/expired grants and unsupported stores.
+    fn renew_conference_join_grant(
+        &self,
+        _expected: &ConferenceJoinGrantRecord,
+        _issued_at_unix_ms: i64,
+        _expires_at_unix_ms: i64,
+        _now_unix_ms: i64,
+    ) -> Result<ConferenceJoinGrantRecord, DurableStoreError> {
+        Err(DurableStoreError::PermissionDenied)
+    }
+
     /// Irreversibly revokes one exact grant. Repeating the same revocation is idempotent.
     ///
     /// # Errors
