@@ -494,6 +494,22 @@ impl JoinTokenIssuer {
         token: &str,
         now_unix_ms: i64,
     ) -> Result<RealtimeSessionClaims, JoinTokenError> {
+        let claims = self.verify_signed_identity(token)?;
+        if now_unix_ms < claims.not_before_unix_ms {
+            return Err(JoinTokenError::NotYetValid);
+        }
+        if now_unix_ms >= claims.expires_at_unix_ms {
+            return Err(JoinTokenError::Expired);
+        }
+        Ok(claims)
+    }
+
+    // Signature and immutable claim shape are independent of admission time.
+    // This is private: no caller can treat an expired bearer as authorization.
+    fn verify_signed_identity(
+        &self,
+        token: &str,
+    ) -> Result<RealtimeSessionClaims, JoinTokenError> {
         let (payload_text, signature_text) =
             token.split_once('.').ok_or(JoinTokenError::Malformed)?;
         if signature_text.contains('.') {
@@ -524,12 +540,6 @@ impl JoinTokenIssuer {
             || claims.not_before_unix_ms >= claims.expires_at_unix_ms
         {
             return Err(JoinTokenError::Malformed);
-        }
-        if now_unix_ms < claims.not_before_unix_ms {
-            return Err(JoinTokenError::NotYetValid);
-        }
-        if now_unix_ms >= claims.expires_at_unix_ms {
-            return Err(JoinTokenError::Expired);
         }
         let maximum_lifetime_ms = i64::from(MAX_JOIN_TTL_SECONDS) * 1000;
         let lifetime = claims
@@ -2207,6 +2217,30 @@ mod tests {
             ),
             Err(RealtimeRegistryError::SessionUnavailable)
         );
+    }
+
+    #[test]
+    fn signed_identity_is_distinct_from_admission_authority() {
+        let issuer = issuer();
+        let grant = issuer
+            .issue(
+                scope(),
+                CallId::from_opaque(id("identity-admission-call")),
+                participant(),
+                Some(DeviceId::from_opaque(id("identity-admission-device"))),
+                300,
+                10_000,
+            )
+            .expect("issue");
+        let token = token_from_url(&grant.join_url);
+        let expiry = grant.claims.expires_at_unix_ms;
+        assert_eq!(issuer.verify_signed_identity(token), Ok(grant.claims));
+        assert_eq!(
+            issuer.verify_signed_claims(token, expiry),
+            Err(JoinTokenError::Expired)
+        );
+        assert_eq!(issuer.redeem(token, expiry), Err(JoinTokenError::Expired));
+        assert!(issuer.verify_signed_identity("invalid.token").is_err());
     }
 
     #[test]
