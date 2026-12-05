@@ -655,6 +655,15 @@ struct BandwidthWindow {
     used_bits: u64,
 }
 
+impl RealtimeSessionClaims {
+    /// First-party direct media uses a joined connection rather than a timed
+    /// conference admission lease. Admission itself remains time-bound.
+    #[must_use]
+    pub fn uses_joined_connection_lifetime(&self) -> bool {
+        self.call_id.as_opaque().as_str().starts_with("fp-m-")
+    }
+}
+
 struct SessionEntry {
     claims: RealtimeSessionClaims,
     sender: mpsc::Sender<SfuForwardEnvelope>,
@@ -893,20 +902,36 @@ impl RealtimeSessionRegistry {
         Ok(())
     }
 
+    fn entry_is_expired(entry: &SessionEntry, now_unix_ms: i64) -> bool {
+        if entry.claims.uses_joined_connection_lifetime() {
+            now_unix_ms.saturating_sub(entry.last_seen_unix_ms) > CONNECTED_HEARTBEAT_GRACE_MS
+        } else {
+            now_unix_ms >= entry.claims.expires_at_unix_ms
+        }
+    }
+
     fn prune_expired(
         &self,
         entries: &mut Vec<SessionEntry>,
         now_unix_ms: i64,
     ) -> Result<(), RealtimeRegistryError> {
+        // Queue exact provider coordinates before dropping a dead direct-media
+        // connection. The existing provider shutdown worker owns the close.
+        for entry in entries.iter().filter(|entry| {
+            entry.claims.uses_joined_connection_lifetime()
+                && Self::entry_is_expired(entry, now_unix_ms)
+        }) {
+            self.queue_webrtc_close(&entry.claims)?;
+        }
         if !self.track_expired_call_cleanup {
-            entries.retain(|entry| now_unix_ms < entry.claims.expires_at_unix_ms);
+            entries.retain(|entry| !Self::entry_is_expired(entry, now_unix_ms));
             return Ok(());
         }
 
         let mut final_expired_calls = Vec::new();
         for entry in entries
             .iter()
-            .filter(|entry| now_unix_ms >= entry.claims.expires_at_unix_ms)
+            .filter(|entry| Self::entry_is_expired(entry, now_unix_ms))
         {
             let scope = &entry.claims.scope;
             let call_id = &entry.claims.call_id;
@@ -919,7 +944,7 @@ impl RealtimeSessionRegistry {
                 continue;
             }
             let has_live_session = entries.iter().any(|candidate| {
-                now_unix_ms < candidate.claims.expires_at_unix_ms
+                !Self::entry_is_expired(candidate, now_unix_ms)
                     && candidate.claims.scope == *scope
                     && candidate.claims.call_id == *call_id
             });
@@ -944,7 +969,7 @@ impl RealtimeSessionRegistry {
             return Err(RealtimeRegistryError::CapacityExceeded);
         }
 
-        entries.retain(|entry| now_unix_ms < entry.claims.expires_at_unix_ms);
+        entries.retain(|entry| !Self::entry_is_expired(entry, now_unix_ms));
         for candidate in final_expired_calls {
             if !pending.iter().any(|existing| existing == &candidate) {
                 pending.push(candidate);
@@ -1274,7 +1299,7 @@ impl RealtimeSessionRegistry {
         claims: &RealtimeSessionClaims,
         now_unix_ms: i64,
     ) -> Result<RealtimeDownlinkAttachment, RealtimeRegistryError> {
-        if now_unix_ms >= claims.expires_at_unix_ms {
+        if !claims.uses_joined_connection_lifetime() && now_unix_ms >= claims.expires_at_unix_ms {
             return Err(RealtimeRegistryError::Expired);
         }
         let mut entries = self
@@ -1360,7 +1385,7 @@ impl RealtimeSessionRegistry {
             .ok_or(RealtimeRegistryError::SessionUnavailable)?
             .claims
             .clone();
-        if matching.next().is_some() || now_unix_ms >= claims.expires_at_unix_ms {
+        if matching.next().is_some() {
             return Err(RealtimeRegistryError::SessionUnavailable);
         }
         Ok(claims)
@@ -1434,7 +1459,7 @@ impl RealtimeSessionRegistry {
         expected_join_generation: Option<u64>,
         now_unix_ms: i64,
     ) -> Result<(u64, bool), RealtimeRegistryError> {
-        if now_unix_ms >= claims.expires_at_unix_ms {
+        if !claims.uses_joined_connection_lifetime() && now_unix_ms >= claims.expires_at_unix_ms {
             return Err(RealtimeRegistryError::Expired);
         }
         let mut entries = self
@@ -1483,7 +1508,7 @@ impl RealtimeSessionRegistry {
         claims: &RealtimeSessionClaims,
         now_unix_ms: i64,
     ) -> Result<u64, RealtimeRegistryError> {
-        if now_unix_ms >= claims.expires_at_unix_ms {
+        if !claims.uses_joined_connection_lifetime() && now_unix_ms >= claims.expires_at_unix_ms {
             return Err(RealtimeRegistryError::Expired);
         }
         let mut entries = self
@@ -1515,7 +1540,7 @@ impl RealtimeSessionRegistry {
         stage: AdaptiveMediaStage,
         now_unix_ms: i64,
     ) -> Result<(), RealtimeRegistryError> {
-        if now_unix_ms >= claims.expires_at_unix_ms {
+        if !claims.uses_joined_connection_lifetime() && now_unix_ms >= claims.expires_at_unix_ms {
             return Err(RealtimeRegistryError::Expired);
         }
         let mut entries = self
@@ -1550,7 +1575,7 @@ impl RealtimeSessionRegistry {
         max_concurrent_publishers: u64,
         now_unix_ms: i64,
     ) -> Result<(), RealtimeRegistryError> {
-        if now_unix_ms >= claims.expires_at_unix_ms {
+        if !claims.uses_joined_connection_lifetime() && now_unix_ms >= claims.expires_at_unix_ms {
             return Err(RealtimeRegistryError::Expired);
         }
         if owner.scope != claims.scope || owner.principal.kind != PrincipalKind::ServiceAccount {
@@ -1670,7 +1695,7 @@ impl RealtimeSessionRegistry {
         claims: &RealtimeSessionClaims,
         now_unix_ms: i64,
     ) -> Result<Option<AttendanceTransition>, RealtimeRegistryError> {
-        if now_unix_ms >= claims.expires_at_unix_ms {
+        if !claims.uses_joined_connection_lifetime() && now_unix_ms >= claims.expires_at_unix_ms {
             return Err(RealtimeRegistryError::Expired);
         }
         let mut entries = self
@@ -2241,6 +2266,43 @@ mod tests {
         );
         assert_eq!(issuer.redeem(token, expiry), Err(JoinTokenError::Expired));
         assert!(issuer.verify_signed_identity("invalid.token").is_err());
+    }
+
+    #[test]
+    fn direct_joined_connection_outlives_admission_but_not_heartbeat() {
+        let registry = RealtimeSessionRegistry::default();
+        let claims = issuer()
+            .issue(
+                scope(),
+                CallId::from_opaque(id("fp-m-lifetime-test")),
+                participant(),
+                Some(DeviceId::from_opaque(id("lifetime-device"))),
+                300,
+                10_000,
+            )
+            .expect("issue")
+            .claims;
+        let joined = registry.join(claims.clone(), 10_001).expect("join");
+        let mut now = 10_001;
+        for _ in 0..240 {
+            now += 15_000;
+            assert!(registry
+                .heartbeat_if_join_generation(&claims, joined.join_generation, now)
+                .expect("heartbeat")
+                .is_some());
+        }
+        assert!(now > claims.expires_at_unix_ms);
+        assert!(registry.require_active_session(&claims, now).is_ok());
+        assert!(matches!(
+            registry.join(claims.clone(), now),
+            Err(RealtimeRegistryError::Expired)
+        ));
+        let dead = now + CONNECTED_HEARTBEAT_GRACE_MS + 1;
+        assert!(registry.require_active_session(&claims, dead).is_err());
+        assert!(registry
+            .heartbeat_if_join_generation(&claims, joined.join_generation, dead)
+            .is_err());
+        assert_eq!(registry.pending_webrtc_closes().expect("cleanup").len(), 1);
     }
 
     #[test]
