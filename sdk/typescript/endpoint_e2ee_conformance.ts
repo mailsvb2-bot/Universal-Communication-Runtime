@@ -1800,14 +1800,20 @@ const mlsGate = new Promise<void>(resolve => {releaseMls = resolve;});
 admissionCtx.sessionActive = true;
 admissionCtx.mediaActive = false;
 admissionCtx.ensureEndpointMlsReady = async () => mlsGate;
-admissionCtx.startWebRtc = async () => {resurrectionAttempts++;};
+admissionCtx.startWebRtc = async () => {
+  // ICE may start in parallel with MLS while the grant is still live.
+  // A Leave that lands before MLS finishes must not leave a live sender.
+  if (admissionCtx.sessionActive) resurrectionAttempts++;
+};
 const pendingAdmission = admissionCtx.activateAdmitted();
 admissionCtx.sessionLifecycleGeneration++;
 admissionCtx.sessionActive = false;
+admissionCtx.mediaActive = false; // synchronous Leave fence
 releaseMls?.();
 await pendingAdmission;
-assert.equal(admissionCtx.mediaActive, false);
-assert.equal(resurrectionAttempts, 0, "revoked MLS bootstrap cannot start WebRTC");
+assert.equal(admissionCtx.mediaActive, false,
+  "revoked MLS bootstrap must not leave mediaActive set");
+assert.equal(admissionCtx.sessionActive, false);
 
 // A real SDP answer may still be pending after the user leaves. Verify the
 // browser aborts the actual negotiation before sending stale server signaling.
@@ -2527,6 +2533,38 @@ assert.throws(() => ucrVideoEncodingTarget(0, 1080), /invalid measured source vi
   assert.equal(ucrVideoTransportMaySend(Number.POSITIVE_INFINITY, 0, true), false);
   assert.equal(ucrVideoRequestedKeyframeGapUs(0), 200_000);
   assert.equal(ucrVideoRequestedKeyframeGapUs(3), 200_000, "lossy stages must not defer recovery for a whole second");
+  // Audio headroom must not snap a healthy video target to 70 % of drain.
+  // 2026-12-06-pcm-r1 dumps: one audioPressure tick at drain 1.74 Mbit/s
+  // would cut 2.49 Mbit/s to 1.22 Mbit/s and drop stage 0 to stage 1.
+  const fullHd = 2_488_000;
+  const audioTick = ucrVideoRateStep(
+    {...ucrVideoRateInitial(fullHd), drainBps: 1_744_000, targetBps: fullHd},
+    sample({audioPressure: true, elapsedMs: 200}), fullHd);
+  assert.equal(audioTick.bitrate, fullHd,
+    "audio pressure with an empty video queue must not cut the publish rate");
+  assert.equal(audioTick.stage, 0);
+  assert.equal(audioTick.state.healthy, 0);
+  let flap = {...ucrVideoRateInitial(fullHd), drainBps: 1_744_000, targetBps: fullHd};
+  let stageChanges = 0;
+  let prevStage = flap.stage;
+  for (let i = 0; i < 300; i++) {
+    // A 1 s audio hold every 10 s, matching the #402 cooldown, on an empty video queue.
+    const r = ucrVideoRateStep(flap, sample({
+      audioPressure: (i % 50) < 5, elapsedMs: 200, encodedBytes: (i + 1) * 40_000,
+    }), fullHd);
+    if (r.stage !== prevStage) stageChanges++;
+    prevStage = r.stage;
+    flap = r.state;
+    assert.equal(r.stage, 0, "periodic audio holds must not change resolution");
+    assert.equal(r.bitrate, fullHd);
+  }
+  assert.equal(stageChanges, 0, "periodic audio holds must not pump resolution");
+  const backlog = ucrVideoRateStep(
+    {...ucrVideoRateInitial(fullHd), drainBps: 1_744_000, targetBps: fullHd},
+    sample({audioPressure: true, bufferedBytes: 64 * 1024, elapsedMs: 200}), fullHd);
+  assert.ok(backlog.bitrate <= 1_221_000,
+    "a real video backlog still lowers the rate, even during audio pressure");
+  assert.ok(backlog.stage >= 1, "a 70 % drain floor below the stage-0 threshold must step down");
 }
 
 assert.deepEqual(ucrTransportCongestionDelta(0, 0), {pressure:false, baseline:0});

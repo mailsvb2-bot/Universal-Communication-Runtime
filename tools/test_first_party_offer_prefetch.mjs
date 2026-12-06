@@ -82,12 +82,17 @@ const accepted={...ctx,claims:{call_id:"fp-m-call-7",expires:Date.now()+60_000},
 runInNewContext(activateCode+"\nthis.activate=activateAdmittedMedia;",accepted);
 const activation=accepted.activate();
 await Promise.resolve();
-assert.deepEqual(activationEvents.slice(0,2),["offer-prefetch","mls-start"],
-  "ICE offer must start concurrently with MLS without starting WebRTC media");
-assert.equal(accepted.mediaActive,false,"MLS is still the media authorization barrier");
+assert.ok(activationEvents.includes("offer-prefetch"));
+assert.ok(activationEvents.includes("mls-start"));
+assert.ok(activationEvents.includes("webrtc-start"),
+  "ICE/SDP may start while MLS restore is still running");
+assert.equal(accepted.mediaActive,true,"transport start is allowed during MLS; E2EE still waits");
+assert.ok(!activationEvents.includes("mls-ready"),
+  "MLS must still be in flight while ICE is already starting");
 releaseMls();
 await activation;
-assert.ok(activationEvents.indexOf("webrtc-start")>activationEvents.indexOf("mls-ready"),
-  "WebRTC media must not start before MLS admission is ready");
+assert.ok(activationEvents.includes("mls-ready"));
 assert.equal(accepted.mediaActive,true);
+assert.match(html,/const mls=await ensureEndpointMlsReady\(\);/,
+  "E2EE adapter activation must still wait for finished MLS before sending media");
 console.log("PASS first-party ICE offer prefetch overlaps MLS, fences ownership and preserves E2EE activation");

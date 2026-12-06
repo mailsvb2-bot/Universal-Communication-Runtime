@@ -167,8 +167,10 @@ function ucrReplayReject(decision: "duplicate" | "stale"): never {
 function ucrRecordLastRx(mediaKind: string, sequence: bigint): void {
   const value = sequence > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(sequence);
   if (mediaKind === "audio") {
+    ucrMediaStageMetrics.audioAuthenticatedFrames++;
     if (value > ucrMediaStageMetrics.lastRxAudio) ucrMediaStageMetrics.lastRxAudio = value;
   } else if (mediaKind === "video") {
+    ucrMediaStageMetrics.videoAuthenticatedFrames++;
     if (value > ucrMediaStageMetrics.lastRxVideo) ucrMediaStageMetrics.lastRxVideo = value;
   }
 }
@@ -188,6 +190,7 @@ const ucrMediaStageMetrics = {
   sendUnexpectedFailure: 0, sendUnavailable: 0,
   replayRejected: 0, replayDuplicate: 0, replayStale: 0,
   lastRxAudio: 0, lastRxVideo: 0,
+  audioAuthenticatedFrames: 0, videoAuthenticatedFrames: 0,
 };
 (globalThis as unknown as {__ucrMediaStageMetrics?: typeof ucrMediaStageMetrics})
   .__ucrMediaStageMetrics = ucrMediaStageMetrics;
