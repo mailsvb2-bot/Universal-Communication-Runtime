@@ -2973,11 +2973,15 @@ fn serve_reference_media_asset(path: &str) -> HttpResponse {
         || std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/static")),
         std::path::PathBuf::from,
     );
+    // These paths are revision-pinned public E2EE modules, already fetched
+    // on the first-party start page. no-store forced a second transfer after
+    // Join navigation and added one RTT plus the body on high-latency paths.
+    // HTML, start.js, Join fragments and API responses stay no-store.
     match std::fs::read(directory.join(file)) {
         Ok(bytes) if !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024 => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, mime)
-            .header(CACHE_CONTROL, "no-store")
+            .header(CACHE_CONTROL, "private, max-age=120")
             .header("X-Content-Type-Options", "nosniff")
             .body(full_body(Bytes::from(bytes)))
             .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR)),
