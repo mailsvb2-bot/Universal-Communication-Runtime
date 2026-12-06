@@ -72,11 +72,15 @@ protocol = (root/"crates/ucr-protocol/src/group_media_e2ee.rs").read_text(encodi
 assert 'keyframe: kind === "video" && chunk.type === "key"' in webcodecs, (
     "Opus audio cannot be a keyframe: Rust seal_wire rejects InvalidAudioHeader")
 assert 'header.media_kind == MediaKind::Audio && header.keyframe' in protocol
-assert 'if (state.next - now > 0.25)' in webcodecs
-assert 'this.#scheduledAudio.get(streamKey)' in webcodecs
-assert 'source.onended = null;' in webcodecs
-assert 'source.stop();' in webcodecs
-assert 'this.#scheduledAudio.delete(streamKey);' in webcodecs
+worklet = (root/"crates/ucr-realtime-web/static/audio-playout-worklet.js").read_text(encoding="utf-8")
+assert 'context.audioWorklet.addModule("/audio-playout-worklet.js")' in webcodecs
+assert 'createBufferSource(' not in webcodecs
+assert 'this.#audioInFlight >= 16' in webcodecs
+assert 'node.disconnect();' in webcodecs
+assert 'node.port.postMessage({type:"stop"});' in webcodecs
+assert 'while (s.seconds > .24 && s.queue.length > 1)' in worklet
+assert 'this.streams.size >= 32' in worklet
+assert 'this.dead = true; this.streams.clear()' in worklet
 assert 'this.#codecRecoveryTimer = setTimeout(' in webcodecs
 assert 'Math.min(10_000, 250 * 2 ** Math.min(this.#codecRecoveryAttempts++, 6))' in webcodecs
 assert 'void this.updateSources(this.#currentSources).catch(this.#onError)' in webcodecs
@@ -87,7 +91,7 @@ normalized = " ".join(
 for guard in ('this.#awaitVideoKeyframe.has(key)', '!decoder'):
     assert (f'if (frame.mediaKind === "video" && {guard} && !frame.keyframe) {{'
             ' ucrRequestRemoteVideoKeyframe(); return; }') in normalized
-assert 'framePeak = Math.max(framePeak, peak)' in webcodecs
+assert 'f.peak=Math.max(f.peak,Math.abs(sample))' in worklet
 assert 'ucrFreezePreLeaveSnapshot()' in client
 assert 'playoutQueuedMs' in webcodecs
 assert 'playoutJitterMs' in webcodecs
@@ -124,9 +128,8 @@ assert 'audioTransportFailure:window.__ucrMediaStageMetrics.audioTransportFailur
 assert 'encodeLatencyMaxMs:window.__ucrVideoAdaptation.encodeLatencyMaxMs' in client
 
 
-assert 'state.next = now + cushion;' in webcodecs
-assert 'const start = Math.max(now + 0.012, state.next)' in webcodecs
-assert 'const start = pending - now > 0.35 ? now' not in webcodecs
+assert 'if (!s.playing && s.seconds>=target) s.playing=true' in worklet
+assert 'if (!f) {s.playing=false;this.underruns++;break;}' in worklet
 assert 'export function ucrVideoRateStep(' in webcodecs
 assert 'ucrVideoAdaptation.stage = next.stage' in webcodecs
 assert 'ucrEncryptedTransportBufferedAmount' in client

@@ -2932,102 +2932,51 @@ try {
     "all replaced authenticated speaker video decoders must be retired");
   rotating.stop();
 
-  // Two speakers' audio is mixed in parallel on WebAudio. A shared playback
-  // watermark must not serialize independent speaker buffers back-to-back.
-  const audioStartTimes: number[] = [];
-  let audioStops = 0;
-  let audioDisconnects = 0;
-  const audioSink = {
-    state: "running" as AudioContextState,
-    resume: async () => {},
-    currentTime: 100,
-    destination: {},
-    createBuffer(_channels: number, _frames: number, _rate: number) {
-      return {duration: 0.01, copyToChannel() {}};
-    },
-    createBufferSource() {
-      return {buffer: null as unknown, connect() {},
-        stop() {audioStops++;}, disconnect() {audioDisconnects++;},
-        start(time: number) {audioStartTimes.push(time);}};
-    },
-  };
-  Object.defineProperty(globalThis, "AudioDecoder", {
-    configurable: true, writable: true, value: class {
-      readonly output: (data: unknown) => void;
-      constructor({output}: {output: (data: unknown) => void}) {this.output = output;}
-      configure() {}
-      decode() {
-        this.output({numberOfChannels: 1, numberOfFrames: 480, sampleRate: 48000,
-          copyTo() {}, close() {}});
-      }
-      close() {}
-    },
-  });
-  const mixing = new UcrBrowserWebCodecsConsumer({
-    audioContext: audioSink as unknown as AudioContext,
-  });
-  const audioFrame = (id: string) => ({
-    mediaKind: "audio" as const, streamId: id, timestamp: 1n,
-    keyframe: false, bytes: Uint8Array.of(1, 2),
-  });
-  mixing.play(audioFrame("mic-a"), sourceHeader("alice"));
-  mixing.play(audioFrame("mic-a"), sourceHeader("alice"));
-  mixing.play(audioFrame("mic-b"), sourceHeader("bob"));
-  assert.equal(audioStartTimes.length, 3);
-  assert.ok(Math.abs(audioStartTimes[0] - 100.06) < 0.000001);
-  assert.ok(Math.abs(audioStartTimes[1] - 100.07) < 0.000001);
-  assert.ok(Math.abs(audioStartTimes[2] - audioStartTimes[0]) < 0.000001,
-    "independent authenticated speakers must overlap while own frames stay ordered");
-  // Drive a stalled sender queue past the bounded playout horizon.
-  // Old WebAudio nodes must be stopped and disconnected before rebasing.
-  // The frame that crosses the horizon is the newest speech and must play.
-  const burstStarts = audioStartTimes.length;
-  for (let i = 0; i < 30; i++) mixing.play(audioFrame("mic-a"), sourceHeader("alice"));
-  assert.equal(audioStartTimes.length, burstStarts + 30,
-    "catch-up must keep the newest speech frame");
-  assert.ok(audioStartTimes[audioStartTimes.length - 1] >= audioSink.currentTime,
-    "the kept frame must start at the rebased cushion, not in the cancelled queue");
-  assert.ok(audioStops > 0, "congested audio must cancel old scheduled PCM");
-  const disconnectedBeforeStop = audioDisconnects;
-  assert.ok(disconnectedBeforeStop > 0, "congested audio must release old audio nodes");
-  mixing.stop();
-  assert.ok(audioDisconnects >= disconnectedBeforeStop,
-    "consumer teardown must not leak its remaining scheduled audio nodes");
-
-  // A burst of jitter must not poison a fresh audio session or cause the
-  // sender's queue to grow unbounded when wall-clock arrival catches up.
-  const adaptive = new UcrBrowserWebCodecsConsumer({
-    audioContext: audioSink as unknown as AudioContext,
-  });
-  const startsBefore = audioStartTimes.length;
-  audioSink.currentTime = 200;
-  adaptive.play(audioFrame("jitter-test"), sourceHeader("alice"));
-  audioSink.currentTime = 200.03;
-  adaptive.play(audioFrame("jitter-test"), sourceHeader("alice"));
-  audioSink.currentTime = 200.12;
-  adaptive.play(audioFrame("jitter-test"), sourceHeader("alice"));
-  assert.equal(audioStartTimes.length, startsBefore + 3);
-  assert.ok(audioStartTimes[startsBefore + 2] >= 200.12,
-    "playout must recover after input starvation instead of scheduling in the past");
-  adaptive.stop();
-
-  // A suspended output clock cannot consume queued PCM. Exercise the real
-  // consumer, then verify that resumption schedules only fresh speech.
-  const suspended = new UcrBrowserWebCodecsConsumer({
-    audioContext: audioSink as unknown as AudioContext,
-  });
-  const startsBeforeSuspend = audioStartTimes.length;
-  audioSink.state = "suspended";
-  for (let i = 0; i < 30; i++) suspended.play(audioFrame("suspended-mic"), sourceHeader("alice"));
-  assert.equal(audioStartTimes.length, startsBeforeSuspend,
-    "suspended output must not accumulate scheduled PCM");
-  audioSink.state = "running";
-  audioSink.currentTime = 300;
-  suspended.play(audioFrame("suspended-mic"), sourceHeader("alice"));
-  assert.equal(audioStartTimes.length, startsBeforeSuspend + 1);
-  assert.ok(Math.abs(audioStartTimes[startsBeforeSuspend] - 300.06) < 0.000001,
-    "resumed output starts fresh speech without stale backlog");
-  suspended.stop();
+  // Exercise the real consumer -> worklet IPC boundary and retirement fence.
+  const oldWorklet = Object.getOwnPropertyDescriptor(globalThis,"AudioWorkletNode");
+  const messages: any[] = [];
+  let disconnected = 0, loads = 0;
+  Object.defineProperty(globalThis,"AudioWorkletNode",{configurable:true,value:class {
+    port = {onmessage:null as any, postMessage(m:any) {
+      messages.push(m);
+      if(m.type==="pcm") this.onmessage?.({data:{type:"ack"}});
+    },close(){}};
+    connect(){}
+    disconnect(){disconnected++;}
+  }});
+  try {
+    const audioSink = {state:"running",destination:{},resume:async()=>{},
+      audioWorklet:{addModule:async()=>{loads++;}}};
+    let timestamp=0;
+    Object.defineProperty(globalThis,"AudioDecoder",{configurable:true,value:class {
+      readonly output:(data:any)=>void;
+      constructor({output}:any){this.output=output;}
+      configure(){}
+      decode(){this.output({numberOfChannels:1,numberOfFrames:480,sampleRate:48000,
+        timestamp:++timestamp*10000,copyTo(p:Float32Array){p.fill(.2);},close(){}});}
+      close(){}
+    }});
+    const consumer=new UcrBrowserWebCodecsConsumer({audioContext:audioSink as any});
+    const audioFrame=(id:string)=>({mediaKind:"audio" as const,streamId:id,
+      timestamp:1n,keyframe:false,bytes:Uint8Array.of(1,2)});
+    consumer.play(audioFrame("mic-a"),sourceHeader("alice"));
+    for(let i=0;i<8;i++)await Promise.resolve();
+    consumer.play(audioFrame("mic-a"),sourceHeader("alice"));
+    consumer.play(audioFrame("mic-b"),sourceHeader("bob"));
+    assert.equal(loads,1);
+    const pcm=messages.filter(m=>m.type==="pcm");
+    assert.equal(pcm.length,2);
+    assert.notEqual(pcm[0].key,pcm[1].key);
+    assert.equal(pcm[0].pcm.length,480);
+    consumer.stop();
+    assert.equal(disconnected,1);
+    assert.equal(messages.at(-1).type,"stop");
+    consumer.play(audioFrame("mic-a"),sourceHeader("alice"));
+    assert.equal(messages.filter(m=>m.type==="pcm").length,2);
+  } finally {
+    if(oldWorklet)Object.defineProperty(globalThis,"AudioWorkletNode",oldWorklet);
+    else Reflect.deleteProperty(globalThis,"AudioWorkletNode");
+  }
 } finally {
   for (const item of savedGlobals) {
     if (item.original) Object.defineProperty(globalThis, item.key, item.original);

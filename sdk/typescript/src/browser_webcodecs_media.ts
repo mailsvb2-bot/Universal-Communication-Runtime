@@ -1193,16 +1193,11 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
   readonly #audioContext?: AudioContext;
   readonly #decoders = new Map<string, DecoderLike>();
   readonly #decoderCodecs = new Map<string, string>();
-  // WebAudio mixes independent AudioBufferSources automatically. Only frames
-  // from the SAME authenticated audio stream must be sequenced; a global clock
-  // serializes different speakers and makes conferences fall behind real time.
-  // One receiver-local playout state per authenticated sender. Jitter is
-  // estimated from actual decoded packet arrival spacing, never fabricated
-  // from network statistics. Keep audio sources independent when mixing.
-  readonly #audioPlayout = new Map<string, {
-    next: number; lastArrival: number; lastDuration: number; jitter: number;
-  }>();
-  readonly #scheduledAudio = new Map<string, Set<AudioBufferSourceNode>>();
+  #audioNode: AudioWorkletNode | null = null;
+  #audioLoading: Promise<void> | null = null;
+  #audioStopped = false;
+  #audioInFlight = 0;
+  #audioResetPending = false;
   #videoEnabled = true;
   #renderGeneration = 0;
   #lowVideoPreferred = false;
@@ -1338,6 +1333,7 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
     frame: UcrEncodedMediaFrame,
     source?: SfuForwardEnvelopeWire["frame"]["header"],
   ): void {
+    if (this.#audioStopped) return;
     if (frame.mediaKind === "video" && !this.#videoEnabled) return;
     const key = this.#decoderKey(frame.mediaKind, frame.videoSourceKind, frame.streamId, source);
     const doc = (globalThis as {document?: {hidden?: boolean}}).document;
@@ -1587,111 +1583,92 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
     }
   }
 
+  #ensureAudioNode(): void {
+    if (this.#audioNode || this.#audioLoading || this.#audioStopped) return;
+    const context = this.#audioContext!;
+    this.#audioLoading = (async () => {
+      await context.audioWorklet.addModule("/audio-playout-worklet.js");
+      if (this.#audioStopped) return;
+      const node = new AudioWorkletNode(context, "ucr-pcm-playout", {
+        numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1],
+      });
+      node.port.onmessage = ({data: m}) => {
+        if (this.#audioNode !== node || this.#audioStopped) return;
+        if (m.type === "ack") this.#audioInFlight = Math.max(0, this.#audioInFlight - 1);
+        if (m.type !== "stats") return;
+        ucrAudioCounters.playoutCompleted += m.completed;
+        ucrAudioCounters.playoutCompletedNonSilent += m.nonSilent;
+        ucrAudioCounters.playoutCancelled += m.discarded;
+        ucrAudioCounters.dropped += m.discarded;
+        ucrAudioCounters.playoutQueuedMs = Math.round(m.queued * 1000);
+        ucrAudioCounters.playoutJitterMs = Math.round(m.jitter * 1000);
+        ucrAudioCounters.outputPeak = ucrHoldPeak(ucrAudioCounters.outputPeak, m.peak);
+        if (m.completed) ucrAudioCounters.lastPlayoutCompletedAt = Date.now();
+      };
+      node.onprocessorerror = () => {
+        if (this.#audioNode === node && !this.#audioStopped)
+          this.#onError(new Error("UCR_MEDIA_AUDIO_PLAYBACK_FAILURE"));
+      };
+      node.connect(context.destination);
+      this.#audioNode = node;
+    })().catch(error => {
+      if (!this.#audioStopped)
+        this.#onError(new Error("UCR_MEDIA_AUDIO_PLAYBACK_FAILURE", {cause: error}));
+    }).finally(() => { this.#audioLoading = null; });
+  }
+
   #playAudio(data: AudioData, streamKey: string): void {
-    ucrAudioCounters.decoded++;
     try {
+      if (this.#audioStopped) return;
+      ucrAudioCounters.decoded++;
       const context = this.#audioContext!;
-      // iOS/Android often leave AudioContext suspended after backgrounding or
-      // a network switch; scheduling BufferSource while suspended is silent.
-      if (context.state === "suspended") {
-        try { void context.resume().catch(() => {}); } catch { /* gesture may still be required */ }
-      }
-      // Never accumulate stale speech while the browser output clock is suspended.
       if (context.state !== "running") {
+        this.#audioResetPending = true;
+        if (context.state === "suspended") void context.resume().catch(() => {});
         ucrAudioCounters.playoutSuspendedDrops++;
         return;
       }
-      const buffer = context.createBuffer(data.numberOfChannels, data.numberOfFrames, data.sampleRate);
-      let framePeak = 0;
-      for (let ch = 0; ch < data.numberOfChannels; ch++) {
-        const pcm = new Float32Array(data.numberOfFrames);
-        data.copyTo(pcm, {planeIndex: ch, format: "f32-planar"});
-        let peak = 0;
-        for (let i = 0; i < pcm.length; i++) peak = Math.max(peak, Math.abs(pcm[i]));
-        framePeak = Math.max(framePeak, peak);
-        buffer.copyToChannel(pcm, ch);
-      }
-      ucrAudioCounters.outputPeak = ucrHoldPeak(ucrAudioCounters.outputPeak, framePeak);
-      const node = context.createBufferSource();
-      node.buffer = buffer;
-      node.connect(context.destination);
-      const now = context.currentTime;
-      let state = this.#audioPlayout.get(streamKey);
-      if (!state) {
-        state = {next: now + 0.06, lastArrival: now,
-          lastDuration: buffer.duration, jitter: 0};
-        this.#audioPlayout.set(streamKey, state);
-      } else {
-        // RFC3550-style EWMA, measured from actual consecutive PCM arrivals.
-        // Clamp spikes to keep a tab suspension from inflating playout forever.
-        const arrivalGap = Math.max(0, now - state.lastArrival);
-        const variation = Math.min(0.25, Math.abs(arrivalGap - state.lastDuration));
-        state.jitter += (variation - state.jitter) / 16;
-        state.lastArrival = now;
-        state.lastDuration = buffer.duration;
-      }
-      const cushion = Math.min(0.12, Math.max(0.04, 0.04 + 2 * state.jitter));
-      ucrAudioCounters.playoutJitterMs = Math.round(state.jitter * 1000);
-      ucrAudioCounters.playoutQueuedMs = Math.max(0, Math.round((state.next - now) * 1000));
-      // Bound queued audio by elapsed wall-clock time. On overflow cancel
-      // obsolete scheduled PCM, then play THIS frame from a fresh cushion.
-      // Dropping the frame that discovered the backlog leaves a hole in
-      // speech right after the catch-up. Rebasing a timestamp without
-      // stopping the old nodes would overlap old and new speech.
-      if (state.next - now > 0.25) {
+      this.#ensureAudioNode();
+      const node = this.#audioNode;
+      if (!node || this.#audioInFlight >= 16) {
         ucrAudioCounters.dropped++;
-        ucrAudioCounters.playoutRebases++;
-        const scheduled = this.#scheduledAudio.get(streamKey);
-        if (scheduled) {
-          this.#scheduledAudio.delete(streamKey);
-          for (const source of scheduled) {
-            source.onended = null;
-            ucrAudioCounters.playoutCancelled++;
-            try { source.stop(); } catch { /* source already finished */ }
-            if (typeof source.disconnect === "function") source.disconnect();
-          }
-          scheduled.clear();
-        }
-        state.next = now + cushion;
+        return;
       }
-      // Following starvation, restart promptly with a small measured cushion.
-      if (state.next < now) state.next = now + cushion;
-      const start = Math.max(now + 0.012, state.next);
-      // Gradually drain modest excess instead of waiting for a destructive
-      // 250 ms queue reset. Keep the existing hard cap for real stalls.
-      const playbackRate = ucrAudioCatchupRate(start - now, cushion);
-      if (node.playbackRate) node.playbackRate.value = playbackRate;
-      const playbackDuration = buffer.duration / (node.playbackRate ? playbackRate : 1);
-      let scheduled = this.#scheduledAudio.get(streamKey);
-      if (!scheduled) {
-        scheduled = new Set<AudioBufferSourceNode>();
-        this.#scheduledAudio.set(streamKey, scheduled);
+      if (this.#audioResetPending) {
+        node.port.postMessage({type:"reset"});
+        this.#audioResetPending = false;
       }
-      const owner = scheduled;
-      owner.add(node);
-      node.onended = () => {
-        owner.delete(node);
-        // Natural end on the audio clock is stronger evidence than scheduling.
-        // Explicit cancellation removes this callback before stopping the node.
-        if (context.currentTime >= start + playbackDuration - 0.001) {
-          ucrAudioCounters.playoutCompleted++;
-          ucrAudioCounters.lastPlayoutCompletedAt = Date.now();
-          if (framePeak >= 0.01) ucrAudioCounters.playoutCompletedNonSilent++;
-        }
-        if (typeof node.disconnect === "function") node.disconnect();
-        if (owner.size === 0 && this.#scheduledAudio.get(streamKey) === owner)
-          this.#scheduledAudio.delete(streamKey);
-      };
-      node.start(start);
+      const pcm = new Float32Array(data.numberOfFrames);
+      for (let ch = 0; ch < data.numberOfChannels; ch++) {
+        const plane = new Float32Array(data.numberOfFrames);
+        data.copyTo(plane, {planeIndex: ch, format: "f32-planar"});
+        for (let i=0;i<pcm.length;i++) pcm[i] += plane[i]/data.numberOfChannels;
+      }
+      this.#audioInFlight++;
+      try {
+        node.port.postMessage({type:"pcm", key:streamKey, pcm,
+          rate:data.sampleRate, ts:data.timestamp}, [pcm.buffer]);
+      } catch (error) {
+        this.#audioInFlight--;
+        throw error;
+      }
       ucrAudioCounters.scheduled++;
-      state.next = start + playbackDuration;
     } catch (error) {
       this.#onError(new Error("UCR_MEDIA_AUDIO_PLAYBACK_FAILURE", {cause: error}));
-    }
-    finally { data.close(); }
+    } finally { data.close(); }
   }
 
   stop(): void {
+    this.#audioStopped = true;
+    const node = this.#audioNode;
+    this.#audioNode = null;
+    if (node) {
+      node.port.onmessage = null;
+      node.onprocessorerror = null;
+      node.disconnect();
+      node.port.postMessage({type:"stop"});
+      node.port.close();
+    }
     if (this.#visibilityRecovery) {
       ucrMediaVisibilityRecoveries.delete(this.#visibilityRecovery);
       this.#visibilityRecovery = null;
@@ -1713,15 +1690,5 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
     this.#lastScreenVideoAt = 0;
     this.#videoEnabled = true;
     this.#lowVideoPreferred = false;
-    this.#audioPlayout.clear();
-    for (const sources of this.#scheduledAudio.values()) {
-      for (const source of sources) {
-        source.onended = null;
-        ucrAudioCounters.playoutCancelled++;
-        try { source.stop(); } catch { /* already ended */ }
-        if (typeof source.disconnect === "function") source.disconnect();
-      }
-    }
-    this.#scheduledAudio.clear();
   }
 }
