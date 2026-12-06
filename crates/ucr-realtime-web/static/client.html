@@ -587,7 +587,9 @@ function ucrDiagnosticReport(){
       replayDuplicate:window.__ucrMediaStageMetrics.replayDuplicate,
       replayStale:window.__ucrMediaStageMetrics.replayStale,
       lastRxAudio:window.__ucrMediaStageMetrics.lastRxAudio,
-      lastRxVideo:window.__ucrMediaStageMetrics.lastRxVideo
+      lastRxVideo:window.__ucrMediaStageMetrics.lastRxVideo,
+      audioAuthenticatedFrames:window.__ucrMediaStageMetrics.audioAuthenticatedFrames||0,
+      videoAuthenticatedFrames:window.__ucrMediaStageMetrics.videoAuthenticatedFrames||0
     }:null,
     replay:window.__ucrMediaStageMetrics?{
       rejected:window.__ucrMediaStageMetrics.replayRejected||0,
