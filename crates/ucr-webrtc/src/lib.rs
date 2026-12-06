@@ -411,13 +411,19 @@ fn media_handoff_budget(kind: MediaKind) -> Duration {
 }
 pub const LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS: u64 = 12;
 /// Historical offer gather budget (kept for caller compatibility).
-/// A gathered host, server-reflexive or relay candidate returns the offer
-/// immediately: waiting out this budget for a relay line added 1.1 s on a
-/// real call that already had a host candidate. Later candidates still join
-/// connectivity checks and surface as peer-reflexive.
+/// A gathered host, server-reflexive or relay candidate used to return the
+/// offer immediately: waiting out this budget for a relay line added 1.1 s
+/// on a real call that already had a host candidate. Later candidates still
+/// join connectivity checks and surface as peer-reflexive.
 /// webrtc-ice waits up to 5 s (`STUN_GATHER_TIMEOUT`) for every unanswered
 /// STUN/TURN server, which is why an empty gather must stay capped.
 pub const LIVE_WEBRTC_OFFER_GATHER_BUDGET_MILLIS: u64 = 1_000;
+/// When TURN is configured, wait this long after the first host or srflx
+/// candidate for a relay line to appear in the un-trickled offer. A nearby
+/// TURN allocate usually finishes in this window; if it does not, the offer
+/// still returns and later server candidates continue as prflx. This is not
+/// the 1 s historical budget and not `STUN_GATHER_TIMEOUT`.
+pub const LIVE_WEBRTC_OFFER_RELAY_GRACE: Duration = Duration::from_millis(150);
 /// Under policy All, a succeeded relay pair is held this long for a direct
 /// pair to outrank it. The engine default is 2 s. Both browsers on the
 /// 2026-11-30 call nominated relay and spent ~2.4 s in `ICE_CONNECTING`.
@@ -2082,15 +2088,17 @@ fn live_webrtc_setting_engine(config: &WebRtcSessionConfig) -> SettingEngine {
 /// the controlling agent runs connectivity checks from them, and the browser
 /// learns those addresses as peer-reflexive (STUN integrity unchanged).
 /// - relay-only: a relay candidate is the only usable type, return on the first;
-/// - all: the first host, server-reflexive or relay candidate is enough.
-///   `elapsed` and `budget` are retained so callers keep one signature; an
-///   empty offer still waits for the caller's hard limit.
+/// - all, no TURN: the first host, server-reflexive or relay candidate is enough;
+/// - all, TURN configured: return immediately on a relay candidate, otherwise
+///   return once `elapsed` reaches `relay_grace` after a host/srflx line.
+///   An empty offer still waits for the caller's hard limit.
 #[must_use]
 pub fn live_webrtc_offer_candidates_ready(
     sdp: &str,
     policy: IceTransportPolicy,
-    _elapsed: Duration,
-    _budget: Duration,
+    elapsed: Duration,
+    relay_grace: Duration,
+    turn_configured: bool,
 ) -> bool {
     let mut any = false;
     let mut relay = false;
@@ -2106,8 +2114,75 @@ pub fn live_webrtc_offer_candidates_ready(
     }
     match policy {
         IceTransportPolicy::RelayOnly => relay,
+        IceTransportPolicy::All if turn_configured => relay || (any && elapsed >= relay_grace),
         IceTransportPolicy::All => any,
     }
+}
+
+/// If the operator listed only UDP TURN, also offer TCP on the same host
+/// and port. A VPN or firewall can block STUN/TURN UDP while HTTPS-like
+/// TCP still works. Never invent a different host or a `turns:` listener:
+/// TLS on 443 must be configured explicitly (see the ICE cascade helper).
+///
+/// Browser ICE stacks gather these TCP/`turns:` URLs. `webrtc-ice` 0.17
+/// (the SFU) does not: `gather_candidates_relay` only implements UDP TURN.
+/// The SFU should therefore keep host candidates so a browser on TURN-TCP
+/// can reach it through coturn (relayed UDP to the SFU host). Process-wide
+/// `UCR_WEBRTC_RELAY_ONLY` on the SFU will fail when UDP TURN is blocked.
+#[must_use]
+pub fn expand_turn_transport_fallbacks(urls: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(urls.len().saturating_mul(2));
+    let mut seen = std::collections::BTreeSet::new();
+    for url in urls {
+        let trimmed = url.trim();
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_owned());
+        }
+        if let Some(tcp) = turn_udp_tcp_sibling(trimmed)
+            && seen.insert(tcp.to_ascii_lowercase())
+        {
+            out.push(tcp);
+        }
+    }
+    out
+}
+
+fn turn_udp_tcp_sibling(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("turn:") {
+        return None;
+    }
+    let (base, query) = match url.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (url, None),
+    };
+    let transport = match query {
+        None => None,
+        Some(q) => {
+            let (key, value) = q.split_once('=')?;
+            if !key.eq_ignore_ascii_case("transport") || q.contains('&') {
+                return None;
+            }
+            Some(value)
+        }
+    };
+    match transport {
+        Some(value) if value.eq_ignore_ascii_case("tcp") => None,
+        Some(value) if !value.eq_ignore_ascii_case("udp") => None,
+        _ => Some(format!("{base}?transport=tcp")),
+    }
+}
+
+fn ice_servers_include_turn(config: &WebRtcSessionConfig) -> bool {
+    config.ice_servers.iter().any(|server| {
+        server.urls.iter().any(|url| {
+            url.get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("turn:"))
+                || url
+                    .get(..6)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("turns:"))
+        })
+    })
 }
 
 /// Wait for complete gathering or the first policy-eligible candidate,
@@ -2117,9 +2192,9 @@ async fn await_offer_candidates(
     gathering_complete: &mut tokio::sync::mpsc::Receiver<()>,
     policy: IceTransportPolicy,
     hard_limit: Duration,
+    turn_configured: bool,
 ) -> Result<(), WebRtcProviderError> {
     let started = Instant::now();
-    let budget = Duration::from_millis(LIVE_WEBRTC_OFFER_GATHER_BUDGET_MILLIS);
     loop {
         let elapsed = started.elapsed();
         if elapsed >= hard_limit {
@@ -2134,7 +2209,13 @@ async fn await_offer_candidates(
             return Ok(());
         }
         if let Some(local) = peer_connection.local_description().await
-            && live_webrtc_offer_candidates_ready(&local.sdp, policy, started.elapsed(), budget)
+            && live_webrtc_offer_candidates_ready(
+                &local.sdp,
+                policy,
+                started.elapsed(),
+                LIVE_WEBRTC_OFFER_RELAY_GRACE,
+                turn_configured,
+            )
         {
             return Ok(());
         }
@@ -2235,6 +2316,7 @@ async fn create_live_peer_connection(
             &mut gathering_complete,
             config.ice_transport_policy,
             Duration::from_secs(LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS),
+            ice_servers_include_turn(config),
         )
         .await?;
         let local = peer_connection
@@ -2313,6 +2395,7 @@ async fn restart_live_peer_connection(
         config.ice_transport_policy,
         Duration::from_secs(LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS)
             .min(deadline.saturating_duration_since(Instant::now())),
+        ice_servers_include_turn(config),
     )
     .await?;
     let local = peer_connection
@@ -2417,6 +2500,7 @@ impl WebRtcSessionConfigFactory {
         turn_ttl_seconds: u32,
         ice_transport_policy: IceTransportPolicy,
     ) -> Result<Self, WebRtcProviderError> {
+        let turn_urls = expand_turn_transport_fallbacks(turn_urls);
         if stun_urls.len().saturating_add(turn_urls.len()) > ucr_protocol::MAX_ICE_SERVERS {
             return Err(WebRtcProviderError::InvalidProtocol(
                 WebRtcProtocolError::TooManyIceServers,
@@ -2615,50 +2699,66 @@ mod tests {
 
     #[test]
     fn server_offer_does_not_wait_for_unreachable_stun() {
+        let grace = LIVE_WEBRTC_OFFER_RELAY_GRACE;
         let budget = Duration::from_millis(LIVE_WEBRTC_OFFER_GATHER_BUDGET_MILLIS);
         let host = "v=0\r\na=candidate:1 1 udp 2130706431 10.0.0.2 50000 typ host\r\n";
         let relay =
             "a=candidate:2 1 udp 16777215 203.0.113.9 40000 typ relay raddr 0.0.0.0 rport 0\r\n";
         let early = Duration::from_millis(10);
-        // All: the first host candidate returns the offer. Do not sit out the
-        // budget waiting for a relay line that may never arrive in time.
+        // All without TURN: the first host candidate still returns immediately.
         assert!(live_webrtc_offer_candidates_ready(
             host,
             IceTransportPolicy::All,
             early,
-            budget
+            grace,
+            false,
+        ));
+        // All with TURN: a lone host candidate waits the short grace so a
+        // nearby allocate can land in the un-trickled offer. Do not sit out
+        // the historical 1 s budget or STUN_GATHER_TIMEOUT.
+        assert!(!live_webrtc_offer_candidates_ready(
+            host,
+            IceTransportPolicy::All,
+            early,
+            grace,
+            true,
         ));
         assert!(live_webrtc_offer_candidates_ready(
             host,
             IceTransportPolicy::All,
-            budget,
-            budget
+            grace,
+            grace,
+            true,
         ));
         assert!(live_webrtc_offer_candidates_ready(
             &format!("{host}{relay}"),
             IceTransportPolicy::All,
             early,
-            budget
+            grace,
+            true,
         ));
         // No candidate at all never returns early.
         assert!(!live_webrtc_offer_candidates_ready(
             "v=0\r\n",
             IceTransportPolicy::All,
             budget * 10,
-            budget
+            grace,
+            true,
         ));
         // Relay-only never returns without a relay candidate.
         assert!(!live_webrtc_offer_candidates_ready(
             host,
             IceTransportPolicy::RelayOnly,
             budget * 10,
-            budget
+            grace,
+            true,
         ));
         assert!(live_webrtc_offer_candidates_ready(
             relay,
             IceTransportPolicy::RelayOnly,
             early,
-            budget
+            grace,
+            true,
         ));
         // "relay" outside the type field is not a relay candidate.
         let tricky = "a=candidate:3 1 udp 1 10.0.0.3 5 typ host generation relay\r\n";
@@ -2666,7 +2766,8 @@ mod tests {
             tricky,
             IceTransportPolicy::RelayOnly,
             budget,
-            budget
+            grace,
+            true,
         ));
         assert!(
             Duration::from_millis(LIVE_WEBRTC_OFFER_GATHER_BUDGET_MILLIS) < Duration::from_secs(5)
@@ -3715,6 +3816,28 @@ mod tests {
             second.ice_servers[1].credential
         );
         assert!(!format!("{factory:?}").contains("09090909"));
+    }
+
+    #[test]
+    fn turn_udp_urls_gain_tcp_fallback_on_the_same_host() {
+        let expanded = expand_turn_transport_fallbacks(vec![
+            "stun:stun.example.test:3478".to_owned(),
+            "turn:turn.example.test:3478?transport=udp".to_owned(),
+        ]);
+        assert_eq!(
+            expanded,
+            vec![
+                "stun:stun.example.test:3478".to_owned(),
+                "turn:turn.example.test:3478?transport=udp".to_owned(),
+                "turn:turn.example.test:3478?transport=tcp".to_owned(),
+            ]
+        );
+        let already_tcp = expand_turn_transport_fallbacks(vec![
+            "turn:turn.example.test:3478?transport=tcp".to_owned(),
+            "turns:turn.example.test:443?transport=tcp".to_owned(),
+        ]);
+        assert_eq!(already_tcp.len(), 2, "do not invent TURNS or duplicate TCP");
+        assert!(already_tcp.iter().all(|url| !url.contains("transport=udp")));
     }
 
     #[test]
