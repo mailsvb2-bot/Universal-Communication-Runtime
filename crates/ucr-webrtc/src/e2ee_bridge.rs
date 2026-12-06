@@ -467,9 +467,12 @@ async fn create_audio_channel(
     // of authenticated audio sequences in a 17-minute relay call, while the
     // deadline-bounded video v2 channel delivered 97-99% of video frames.
     // Reuse the same RFC 3758 lifetime as media v2 (default 1600 ms, same
-    // UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS opt-out). Ciphertext and anti-replay
-    // are unchanged; only SCTP reliability of already-sealed audio changes.
-    let init = v2_channel_init(media_retransmit_deadline_from_env());
+    // UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS opt-out). Unlike video v2, audio is
+    // unordered: 50 frames/s on an ordered+lifetime channel can expire a
+    // cascade of later frames after one delayed fragment (head-of-line).
+    // Opus frames are independently decodable; anti-replay still rejects
+    // duplicates and stale sequences. Ciphertext is unchanged.
+    let init = audio_channel_init(media_retransmit_deadline_from_env());
     let channel = peer
         .create_data_channel(AUDIO_CHANNEL_LABEL, Some(init))
         .await
@@ -893,7 +896,26 @@ fn v2_channel_init(
 ) -> webrtc::data_channel::data_channel_init::RTCDataChannelInit {
     match deadline_ms {
         Some(ms) => webrtc::data_channel::data_channel_init::RTCDataChannelInit {
+            // Video stays ordered so a retransmitted fragment cannot land
+            // after a newer frame and trip the receiver gap fence.
             ordered: Some(true),
+            max_packet_life_time: Some(ms),
+            ..Default::default()
+        },
+        None => webrtc::data_channel::data_channel_init::RTCDataChannelInit {
+            ordered: Some(false),
+            max_retransmits: Some(0),
+            ..Default::default()
+        },
+    }
+}
+
+fn audio_channel_init(
+    deadline_ms: Option<u16>,
+) -> webrtc::data_channel::data_channel_init::RTCDataChannelInit {
+    match deadline_ms {
+        Some(ms) => webrtc::data_channel::data_channel_init::RTCDataChannelInit {
+            ordered: Some(false),
             max_packet_life_time: Some(ms),
             ..Default::default()
         },
@@ -1746,6 +1768,14 @@ pub(super) mod tests {
             assert_eq!(timed.ordered, Some(true));
             assert_eq!(timed.max_packet_life_time, deadline);
             assert_eq!(timed.max_retransmits, None);
+            let audio = audio_channel_init(deadline);
+            assert_eq!(audio.ordered, Some(false));
+            assert_eq!(audio.max_packet_life_time, deadline);
+            if deadline.is_some() {
+                assert_eq!(audio.max_retransmits, None);
+            } else {
+                assert_eq!(audio.max_retransmits, Some(0));
+            }
         }
     }
 

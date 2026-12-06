@@ -234,6 +234,175 @@ function ucrIceServerKinds(servers){
 // "pending" means WebRTC start has not supplied iceServers yet.
 // "none" means a real offer/configuration returned no ICE servers.
 let ucrOfferedIceKinds="pending";
+let ucrIceGather={
+  startedAt:0, firstSrflxMs:null, firstRelayMs:null,
+  errors:[], servers:[], turnHasUrls:false, turnHasCredentials:false,
+  turnExpiresAtUnix:null, turnRemainingSecAtGather:null,
+  serversAppliedBeforeGather:false, privacyMode:null, iceTransportPolicy:null
+};
+function ucrSanitizeIceUrl(url){
+  if(typeof url!=="string")return null;
+  const trimmed=url.trim();
+  const m=trimmed.match(/^(turns?|stuns?):([^?]*)(?:\?(.*))?$/i);
+  if(!m)return null;
+  const scheme=m[1].toLowerCase();
+  let host=m[2];
+  // Drop userinfo if a malformed URL ever includes it.
+  if(host.includes("@"))host=host.slice(host.lastIndexOf("@")+1);
+  if(!/^(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::[0-9]{1,5})?$/.test(host)||host.length>253)return null;
+  let transport=null;
+  if(m[3]){
+    for(const part of m[3].split("&")){
+      const [key,value]=part.split("=");
+      if(key&&key.toLowerCase()==="transport"&&value)
+        transport=/^(udp|tcp)$/i.test(value)?value.toLowerCase():null;
+    }
+  }
+  return transport?scheme+":"+host+"?transport="+transport:scheme+":"+host;
+}
+function ucrTurnCredentialMeta(servers){
+  const list=Array.isArray(servers)?servers:[];
+  let turnHasUrls=false,turnHasCredentials=false,expiresAtUnix=null;
+  for(const server of list){
+    const urls=typeof server.urls==="string"?[server.urls]:server.urls;
+    if(!Array.isArray(urls)||!urls.some(url=>typeof url==="string"&&/^turns?:/i.test(url)))continue;
+    turnHasUrls=true;
+    const user=typeof server.username==="string"?server.username:"";
+    const cred=typeof server.credential==="string"?server.credential:"";
+    if(user&&cred){
+      turnHasCredentials=true;
+      const stamp=Number(user.split(":")[0]);
+      if(Number.isFinite(stamp)&&stamp>0)
+        expiresAtUnix=expiresAtUnix===null?stamp:Math.min(expiresAtUnix,stamp);
+    }
+  }
+  return {turnHasUrls,turnHasCredentials,expiresAtUnix};
+}
+function ucrDeviceClass(){
+  const nav=typeof navigator==="undefined"?null:navigator;
+  let platform=null,mobile=null,brands=null;
+  try{
+    const uaData=nav&&nav.userAgentData;
+    if(uaData){
+      platform=typeof uaData.platform==="string"?uaData.platform.slice(0,32):null;
+      mobile=typeof uaData.mobile==="boolean"?uaData.mobile:null;
+      if(Array.isArray(uaData.brands))
+        brands=uaData.brands.map(item=>String(item.brand||"").replace(/[^A-Za-z0-9 ._-]/g,"").slice(0,40)).filter(Boolean).slice(0,6);
+    }
+  }catch(_){}
+  const ua=nav&&typeof nav.userAgent==="string"?nav.userAgent:"";
+  if(platform===null){
+    if(/Windows/i.test(ua))platform="Windows";
+    else if(/Android/i.test(ua))platform="Android";
+    else if(/iPhone|iPad|iPod/i.test(ua))platform="iOS";
+    else if(/Mac OS X|Macintosh/i.test(ua))platform="macOS";
+    else if(/Linux/i.test(ua))platform="Linux";
+  }
+  if(mobile===null)mobile=/Android|iPhone|iPad|iPod/i.test(ua);
+  // Product family only: no full UA string (avoids extra fingerprinting in dumps).
+  let family="unknown";
+  if(/Edg\//.test(ua))family="Edge";
+  else if(/Chrome\//.test(ua)||(brands&&brands.some(b=>/Chrome|Chromium/i.test(b))))family="Chrome";
+  else if(/Firefox\//.test(ua))family="Firefox";
+  else if(/Safari\//.test(ua))family="Safari";
+  return {platform,mobile,family,touchPoints:nav?Number(nav.maxTouchPoints)||0:0};
+}
+function ucrResetIceGather(config,privacyMode){
+  const servers=config&&Array.isArray(config.iceServers)?config.iceServers:[];
+  const meta=ucrTurnCredentialMeta(servers);
+  const nowUnix=Math.floor(Date.now()/1000);
+  const urlSet=[];
+  for(const server of servers){
+    const urls=typeof server.urls==="string"?[server.urls]:server.urls;
+    if(!Array.isArray(urls))continue;
+    for(const url of urls){
+      const safe=ucrSanitizeIceUrl(url);
+      if(safe&&!urlSet.some(item=>item.url===safe))
+        urlSet.push({url:safe,gathered:0,errorCodes:[]});
+    }
+  }
+  ucrIceGather={
+    startedAt:0, firstSrflxMs:null, firstRelayMs:null,
+    errors:[], servers:urlSet, turnHasUrls:meta.turnHasUrls,
+    turnHasCredentials:meta.turnHasCredentials,
+    turnExpiresAtUnix:meta.expiresAtUnix,
+    turnRemainingSecAtGather:meta.expiresAtUnix!==null?meta.expiresAtUnix-nowUnix:null,
+    serversAppliedBeforeGather:ucrOfferedIceKinds!=="pending"&&ucrOfferedIceKinds!=="none",
+    privacyMode:privacyMode||null,
+    iceTransportPolicy:config&&config.iceTransportPolicy||null
+  };
+}
+function ucrNoteLocalCandidateType(type){
+  if(!ucrIceGather.startedAt)return;
+  const elapsed=Math.max(0,Math.round(performance.now()-ucrIceGather.startedAt));
+  if(type==="srflx"&&ucrIceGather.firstSrflxMs===null)ucrIceGather.firstSrflxMs=elapsed;
+  if(type==="relay"&&ucrIceGather.firstRelayMs===null)ucrIceGather.firstRelayMs=elapsed;
+}
+function ucrIceUrlMatchesCandidate(safeUrl,candidate,urlHint){
+  // Attribute only when Chrome reports the server URL. A typ relay/srflx
+  // line must not increment every turn:/stun: entry in the list.
+  const hint=ucrSanitizeIceUrl(urlHint||"")||"";
+  if(!hint)return false;
+  if(hint===safeUrl)return true;
+  return false; // No transport attribution without an exact server URL.
+}
+function ucrNoteIceCandidateError(event){
+  const url=ucrSanitizeIceUrl(event&&event.url||"");
+  const code=Number(event&&event.errorCode);
+  const text=null; // Browser error text can include private network addresses.
+  if(ucrIceGather.errors.length<16){
+    ucrIceGather.errors.push({
+      url, errorCode:Number.isFinite(code)?code:null, errorText:text||null,
+      timeMs:ucrIceGather.startedAt?Math.max(0,Math.round(performance.now()-ucrIceGather.startedAt)):null
+    });
+  }
+  if(url){
+    const row=ucrIceGather.servers.find(item=>item.url===url);
+    if(row&&Number.isFinite(code)&&row.errorCodes.length<8)row.errorCodes.push(code);
+  }
+  if(typeof ucrRecordDiagnostic==="function")
+    ucrRecordDiagnostic("ICE server error "+(Number.isFinite(code)?code:"?")+" "+(url||"unknown"),"webrtc");
+}
+function ucrAttachIceGatherDiagnostics(pc,config,privacyMode){
+  if(!pc)return;
+  ucrResetIceGather(config,privacyMode);
+  try{
+    const actual=pc.getConfiguration&&pc.getConfiguration();
+    if(actual&&actual.iceTransportPolicy)
+      ucrIceGather.iceTransportPolicy=actual.iceTransportPolicy;
+  }catch(_){}
+  const start=()=>{
+    if(peer!==pc)return;
+    if(!ucrIceGather.startedAt)ucrIceGather.startedAt=performance.now();
+  };
+  if(typeof pc.addEventListener==="function"){
+    pc.addEventListener("icegatheringstatechange",()=>{
+      if(pc.iceGatheringState==="gathering"||pc.iceGatheringState==="complete")start();
+    });
+    pc.addEventListener("icecandidateerror",event=>{if(peer===pc)ucrNoteIceCandidateError(event);});
+  }else{
+    pc.onicecandidateerror=event=>{if(peer===pc)ucrNoteIceCandidateError(event);};
+  }
+}
+function ucrPrivacyRouteSnapshot(){
+  const mode=ucrIceGather.privacyMode||"secure";
+  const canonical=mode==="private"?"elevated":mode==="maximum"?"maximum":"normal";
+  return {
+    privacyMode:mode,
+    privacyRoute:canonical,
+    iceTransportPolicy:ucrIceGather.iceTransportPolicy,
+    turnHasUrls:ucrIceGather.turnHasUrls,
+    turnHasCredentials:ucrIceGather.turnHasCredentials,
+    turnExpiresAtUnix:ucrIceGather.turnExpiresAtUnix,
+    turnRemainingSecAtGather:ucrIceGather.turnRemainingSecAtGather,
+    serversAppliedBeforeGather:ucrIceGather.serversAppliedBeforeGather,
+    firstSrflxMs:ucrIceGather.firstSrflxMs,
+    firstRelayMs:ucrIceGather.firstRelayMs,
+    candidateErrors:ucrIceGather.errors.slice(),
+    iceServers:ucrIceGather.servers.slice(),
+    deviceClass:typeof ucrDeviceClass==="function"?ucrDeviceClass():null
+  };
+}
 let ucrLastFailure=null,ucrLastActivationError=null;
 // Safe, bounded stage marker. A generic WebRTC category cannot tell whether
 // the offer/SDP/ICE phase was actually reached; never expose keys or SDP.
@@ -245,6 +414,33 @@ let ucrActivationStartedAt=0;
 let ucrActivationPhaseAt=0;
 let ucrActivationPhases=[];
 let ucrActivationFirstVideoMs=null;
+let ucrActivationOps={};
+function ucrActivationOpStart(name){
+  const now=performance.now();
+  if(!ucrActivationStartedAt){
+    ucrActivationStartedAt=now;
+    ucrActivationPhaseAt=now;
+    ucrActivationPhases=[];
+    ucrActivationFirstVideoMs=null;
+    ucrActivationOps={};
+  }
+  const existing=ucrActivationOps[name];
+  if(existing&&existing.endMs===null){
+    existing.depth=(existing.depth||1)+1;
+    return existing;
+  }
+  ucrActivationOps[name]={name,startedAt:now,startMs:Math.max(0,Math.round(now-ucrActivationStartedAt)),endMs:null,durationMs:null,depth:1};
+  return ucrActivationOps[name];
+}
+function ucrActivationOpEnd(op){
+  if(!op||ucrActivationOps[op.name]!==op)return;
+  if(!op||op.endMs!==null)return;
+  op.depth=(op.depth||1)-1;
+  if(op.depth>0)return;
+  const now=performance.now();
+  op.endMs=Math.max(0,Math.round(now-ucrActivationStartedAt));
+  op.durationMs=Math.max(0,Math.round(now-op.startedAt));
+}
 function ucrSetMediaActivationStage(stage){
   const now=performance.now();
   if(stage==="PREFLIGHT"||!ucrActivationStartedAt){
@@ -252,6 +448,7 @@ function ucrSetMediaActivationStage(stage){
     ucrActivationPhaseAt=now;
     ucrActivationPhases=[];
     ucrActivationFirstVideoMs=null;
+    ucrActivationOps={};
   }else if(ucrActivationPhases.length){
     ucrActivationPhases[ucrActivationPhases.length-1].durationMs=
       Math.max(0,Math.round(now-ucrActivationPhaseAt));
@@ -279,7 +476,17 @@ function ucrActivationTimingSnapshot(){
     e2eeSetupMs:duration("E2EE_SETUP"),
     e2eeActiveMs:e2eeAt,
     firstVideoAfterE2eeMs:e2eeAt!==null&&firstAt!==null?Math.max(0,firstAt-e2eeAt):null,
-    phases};
+    phases,
+    operations:Object.values(ucrActivationOps).map(op=>({
+      name:op.name,startMs:op.startMs,endMs:op.endMs,durationMs:op.durationMs??
+        (op.startedAt?Math.max(0,Math.round(now-op.startedAt)):null)
+    })),
+    mlsContextMs:ucrActivationOps.MLS_CONTEXT?.durationMs??null,
+    mlsWelcomeMs:ucrActivationOps.MLS_WELCOME?.durationMs??null,
+    mlsRestoreMs:ucrActivationOps.MLS_RESTORE?.durationMs??null,
+    cryptoStateLoadMs:ucrActivationOps.CRYPTO_STATE?.durationMs??null,
+    wasmLoadMs:ucrActivationOps.WASM_LOAD?.durationMs??null,
+    mlsAdmissionMs:ucrActivationOps.MLS_ADMISSION?.durationMs??null};
 }
 function ucrRememberFailure(category){
   const safe=String(category||"unknown").replace(/[^A-Z0-9_]/g,"").slice(0,80);
@@ -352,6 +559,7 @@ async function ucrCaptureIceStats(pc){
   if(!pc||typeof pc.getStats!=="function")return;
   try{
     const stats=await pc.getStats();
+    if(typeof peer!=="undefined"&&peer!==pc)return;
     const locals=Object.create(null),remotes=Object.create(null);
     let selectedPair=null;
     stats.forEach(report=>{
@@ -379,7 +587,8 @@ async function ucrCaptureIceStats(pc){
       offeredIceServerKinds:ucrOfferedIceKinds||"pending",
       localCandidateType:selectedLocal,
       remoteCandidateType:selectedRemote,
-      gatheredLocalTypes:gathered
+      gatheredLocalTypes:gathered,
+      ...ucrPrivacyRouteSnapshot()
     };
     ucrPersistMediaDiagnostics();
   }catch(_){}
@@ -513,7 +722,8 @@ function ucrDiagnosticReport(){
       offeredIceServerKinds:ucrOfferedIceKinds||"pending",
       localCandidateType:null,
       remoteCandidateType:null,
-      gatheredLocalTypes:null
+      gatheredLocalTypes:null,
+      ...ucrPrivacyRouteSnapshot()
     },
     lastFailure:ucrLastFailure,
     lastActivationError:ucrLastActivationError,
@@ -586,6 +796,12 @@ function ucrDiagnosticReport(){
       replayRejected:window.__ucrMediaStageMetrics.replayRejected,
       replayDuplicate:window.__ucrMediaStageMetrics.replayDuplicate,
       replayStale:window.__ucrMediaStageMetrics.replayStale,
+      decryptFailure:window.__ucrMediaStageMetrics.decryptFailure||0,
+      epochReject:window.__ucrMediaStageMetrics.epochReject||0,
+      transportSendAccepted:window.__ucrMediaStageMetrics.transportSendAccepted||0,
+      audioTransportSendAccepted:window.__ucrMediaStageMetrics.audioTransportSendAccepted||0,
+      audioDcMessages:window.__ucrMediaStageMetrics.audioDcMessages||0,
+      videoDcMessages:window.__ucrMediaStageMetrics.videoDcMessages||0,
       lastRxAudio:window.__ucrMediaStageMetrics.lastRxAudio,
       lastRxVideo:window.__ucrMediaStageMetrics.lastRxVideo,
       audioAuthenticatedFrames:window.__ucrMediaStageMetrics.audioAuthenticatedFrames||0,
@@ -619,8 +835,23 @@ function ucrDiagnosticReport(){
       lastPlayoutCompletedAt:window.__ucrAudioCounters.lastPlayoutCompletedAt??0,
       transportPressureSkipped:window.__ucrAudioCounters.transportPressureSkipped??0,
       encoderPressureSkipped:window.__ucrAudioCounters.encoderPressureSkipped??0,
-      pendingPublishSkipped:window.__ucrAudioCounters.pendingPublishSkipped??0
+      pendingPublishSkipped:window.__ucrAudioCounters.pendingPublishSkipped??0,
+      sendAccepted:window.__ucrAudioCounters.sendAccepted??0,
+      sendRejected:window.__ucrAudioCounters.sendRejected??0,
+      sendBufferedPeak:window.__ucrAudioCounters.sendBufferedPeak??0
     }:null),
+    mediaTransportHop:{
+      audioDcMessages:window.__ucrMediaStageMetrics?.audioDcMessages||0,
+      videoDcMessages:window.__ucrMediaStageMetrics?.videoDcMessages||0,
+      audioTransportSendAccepted:window.__ucrMediaStageMetrics?.audioTransportSendAccepted||0,
+      transportSendAccepted:window.__ucrMediaStageMetrics?.transportSendAccepted||0,
+      decryptFailure:window.__ucrMediaStageMetrics?.decryptFailure||0,
+      epochReject:window.__ucrMediaStageMetrics?.epochReject||0,
+      replayRejected:window.__ucrMediaStageMetrics?.replayRejected||0,
+      replayDuplicate:window.__ucrMediaStageMetrics?.replayDuplicate||0,
+      replayStale:window.__ucrMediaStageMetrics?.replayStale||0,
+      audioSendQueueCongested:window.__ucrMediaStageMetrics?.audioSendQueueCongested||0
+    },
     videoAdaptation:(window.__ucrVideoAdaptation?{
       stage:window.__ucrVideoAdaptation.stage,
       changes:window.__ucrVideoAdaptation.changes,
@@ -628,6 +859,11 @@ function ucrDiagnosticReport(){
       encoderQueued:window.__ucrVideoAdaptation.encoderQueued,
       encodeLatencyMs:window.__ucrVideoAdaptation.encodeLatencyMs,
       encodeLatencyMaxMs:window.__ucrVideoAdaptation.encodeLatencyMaxMs,
+      encodeReconfigures:window.__ucrVideoAdaptation.encodeReconfigures||0,
+      encodeSizeReconfigures:window.__ucrVideoAdaptation.encodeSizeReconfigures||0,
+      encodeReconfigureDeferred:window.__ucrVideoAdaptation.encodeReconfigureDeferred||0,
+      encodePostConfigureLatencyMs:window.__ucrVideoAdaptation.encodePostConfigureLatencyMs||0,
+      encodePostConfigureMaxMs:window.__ucrVideoAdaptation.encodePostConfigureMaxMs||0,
       transportPressureSkipped:window.__ucrVideoAdaptation.transportPressureSkipped,
       targetBps:window.__ucrVideoAdaptation.targetBps,
       drainBps:window.__ucrVideoAdaptation.drainBps,
@@ -941,6 +1177,12 @@ function readGrant(raw){
   return {tenant_id,namespace_id,call_id,participant_kind,participant_id,device_id,session_id,issued,not_before,expires};
 }
 function body(){return {tenant_id:claims.tenant_id,namespace_id:claims.namespace_id,call_id:claims.call_id,session_id:claims.session_id};}
+function stopBackgroundCallPolls(){
+  if(reactionTimer){clearInterval(reactionTimer);reactionTimer=null;}
+  if(chatTimer){clearInterval(chatTimer);chatTimer=null;}
+  reactionPollInFlight=false;
+  chatPollInFlight=false;
+}
 async function api(path,payload,signal,keepalive=false,bearerToken=token){
   const r=await fetch(path,{method:"POST",headers:{"Authorization":"Bearer "+bearerToken,"Content-Type":"application/json"},body:JSON.stringify(payload),signal,keepalive});
   if(!r.ok){
@@ -956,6 +1198,7 @@ async function api(path,payload,signal,keepalive=false,bearerToken=token){
       const generation=sessionLifecycleGeneration;
       // Stop telemetry immediately so a peer Hangup cannot queue more 409s
       // or a WebRTC close with an already-revoked bearer.
+      stopBackgroundCallPolls();
       if(typeof stopActiveSpeakerMonitoring==="function")stopActiveSpeakerMonitoring();
       if(typeof stopAdaptiveMediaMonitoring==="function")stopAdaptiveMediaMonitoring();
       if(webrtcRetryTimer){clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;}
@@ -1064,6 +1307,12 @@ async function saveEndpointState(key,value,expectedExisting=undefined){
   return persist();
 }
 async function loadEndpointState(key){
+  const opCRYPTO_STATE=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("CRYPTO_STATE"):null;
+  try{
+  return await loadEndpointStateUnmetered(key);
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opCRYPTO_STATE);}
+}
+async function loadEndpointStateUnmetered(key){
   key=endpointStateKey(key);const db=await openEndpointStateDb();
   try{
     return await new Promise((resolve,reject)=>{
@@ -1216,6 +1465,12 @@ window.ucrEndpointWrappingKeyVault=Object.freeze({
   getWrappingKey:getEndpointWrappingKey
 });
 async function loadEndpointWasmModule(){
+  const opWASM_LOAD=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("WASM_LOAD"):null;
+  try{
+  return await loadEndpointWasmModuleUnmetered();
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opWASM_LOAD);}
+}
+async function loadEndpointWasmModuleUnmetered(){
   if(endpointWasmModulePromise)return endpointWasmModulePromise;
   endpointWasmModulePromise=(async()=>{
     const module=await import(ENDPOINT_WASM_MODULE_URL);
@@ -1265,6 +1520,12 @@ function ucrTransientGatewayFailure(error){
   return (error?.status===502||error?.status===504)&&UCR_TRANSIENT_GATEWAY_CODES.has(error?.code);
 }
 async function fetchEndpointMlsContext(signal){
+  const opMLS_CONTEXT=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("MLS_CONTEXT"):null;
+  try{
+  return await fetchEndpointMlsContextUnmetered(signal);
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opMLS_CONTEXT);}
+}
+async function fetchEndpointMlsContextUnmetered(signal){
   // Both signed first-party grants may be issued before both realtime Join
   // requests finish. The server returns 503 (not a grant) while waiting for
   // the peer to join; retry only this bounded pending-peer condition. Every
@@ -1312,10 +1573,13 @@ async function fetchEndpointMlsContext(signal){
   }
 }
 async function fetchEndpointMlsBootstrap(signal){
+  const opMLS_WELCOME=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("MLS_WELCOME"):null;
+  try{
   const response=await api("/v1/realtime/mls-bootstrap",body(),signal);
   const bootstrap=await response.json();
   if(!bootstrap||bootstrap.ok!==true||typeof bootstrap.group_id!=="string"||!bootstrap.welcome_crypto_state||!bootstrap.current_crypto_state||!Array.isArray(bootstrap.subsequent_commits))throw new Error("Invalid MLS bootstrap");
   return bootstrap;
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opMLS_WELCOME);}
 }
 function endpointBootstrapStates(bootstrap){
   const states=[bootstrap.welcome_crypto_state];
@@ -1336,6 +1600,12 @@ function endpointApplyBootstrapCommits(state,bootstrap,startCommitIndex=0){
   }
 }
 async function restoreEndpointMlsSnapshot(module,groupId,snapshot,bootstrap){
+  const opMLS_RESTORE=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("MLS_RESTORE"):null;
+  try{
+  return await restoreEndpointMlsSnapshotUnmetered(module,groupId,snapshot,bootstrap);
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opMLS_RESTORE);}
+}
+async function restoreEndpointMlsSnapshotUnmetered(module,groupId,snapshot,bootstrap){
   const key=endpointPersistenceStorageKey();
   if(!key)throw new Error("Endpoint MLS persistence requires a Device-bound identity");
   const wrappingKey=await getEndpointWrappingKey(key,{requireExisting:true});
@@ -1391,6 +1661,13 @@ function retireEndpointMlsState(){
 }
 async function ensureEndpointMlsReady(){
   if(endpointMlsState)return endpointMlsState;
+  const opMLS_ADMISSION=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("MLS_ADMISSION"):null;
+  try{
+  return await ensureEndpointMlsReadyUnmetered();
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opMLS_ADMISSION);}
+}
+async function ensureEndpointMlsReadyUnmetered(){
+  if(endpointMlsState)return endpointMlsState;
   const generation=endpointMlsInvalidationGeneration;
   const pending=endpointMlsBootstrapPromise;
   if(pending){
@@ -1417,6 +1694,8 @@ async function ensureEndpointMlsReady(){
 // recipient-bound Welcome. Never fetch a legacy realtime registration package
 // or create a new KeyPackage after the signed Join has been issued.
 async function restoreAuthenticatedFirstPartyMls(module,context,identity,sealed,signal,requireCurrent){
+  const opMLS_RESTORE=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("MLS_RESTORE"):null;
+  try{
   const host=firstPartyCanonicalHttpHost;
   const callId=sessionStorage.getItem("ucrFirstPartyDirectCall");
   if(!host||!callId||!identity.call_id.startsWith("fp-m-")||signal.aborted){
@@ -1446,9 +1725,10 @@ async function restoreAuthenticatedFirstPartyMls(module,context,identity,sealed,
   }
   const key=endpointPersistenceStorageKey(identity);
   if(!key||sealed===null)throw new Error("First-party private MLS state was not saved before Join");
-  const wrappingKey=await getEndpointWrappingKey(key,{requireExisting:true});
-  let restored=null;
+  const opCRYPTO_STATE=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("CRYPTO_STATE"):null;
+  let wrappingKey=null,restored=null;
   try{
+    wrappingKey=await getEndpointWrappingKey(key,{requireExisting:true});
     requireCurrent();
     try{
       restored=module.EndpointMlsState.restore(
@@ -1462,9 +1742,13 @@ async function restoreAuthenticatedFirstPartyMls(module,context,identity,sealed,
       }
       // Only the independently authenticated recipient may use the durable
       // Welcome for the exact KeyPackage previously published by this Device.
-      const handoff=await host.fetchEndpointMlsBootstrap(user,{
+      const opMLS_WELCOME=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("MLS_WELCOME"):null;
+      let handoff;
+      try{
+      handoff=await host.fetchEndpointMlsBootstrap(user,{
         callId,expectedRevision:call.revision
       });
+      }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opMLS_WELCOME);}
       requireCurrent();
       if(handoff.groupId!==descriptor.groupId||
          handoff.cryptoEpoch!==descriptor.cryptoEpoch||
@@ -1492,9 +1776,11 @@ async function restoreAuthenticatedFirstPartyMls(module,context,identity,sealed,
       crypto_epoch:descriptor.cryptoEpoch,crypto_state_ref:descriptor.cryptoStateRef
     }}};
   }finally{
-    wrappingKey.fill(0);
+    wrappingKey?.fill(0);
     if(restored&&typeof restored.free==="function")restored.free();
+    if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opCRYPTO_STATE);
   }
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opMLS_RESTORE);}
 }
 async function bootstrapEndpointMlsForCurrentAdmission(generation,signal){
   const sessionGeneration=sessionLifecycleGeneration;
@@ -2015,6 +2301,7 @@ function attachUnorderedE2eeDataChannel(channel){
     if(e2eeChannelV2!==channel)return;
     try{
       if(isE2eeKeyframeRequest(event.data)){noteE2eeKeyframeRequest();return;}
+      if(typeof window!=="undefined"&&window.__ucrMediaStageMetrics)window.__ucrMediaStageMetrics.videoDcMessages=(window.__ucrMediaStageMetrics.videoDcMessages||0)+1;
       const wire=receiveE2eeChunkV2(event.data);if(!wire)return;
       if(!e2eeAdapterReady||!e2eeChannel||e2eeChannel.readyState!=="open")return;
       const adapter=requireCompatibleE2eeAdapter(e2eeAdapter());
@@ -2096,7 +2383,14 @@ function sendE2eeEnvelope(wire,mediaKind,keyframe=false){
       throw ucrTransportError("UCR_TRANSPORT_CHANNEL_CLOSED","Audio stream closed");
     if(bytes.length>16000||audio.bufferedAmount+bytes.length>16000)
       throw ucrTransportError("UCR_TRANSPORT_QUEUE_CONGESTED","Audio stream congested");
-    audio.send(bytes);
+    try{audio.send(bytes);}catch(error){
+      if(window.__ucrAudioCounters)window.__ucrAudioCounters.sendRejected++;
+      throw error;
+    }
+    if(window.__ucrAudioCounters){
+      window.__ucrAudioCounters.sendAccepted++;
+      window.__ucrAudioCounters.sendBufferedPeak=Math.max(window.__ucrAudioCounters.sendBufferedPeak,audio.bufferedAmount||0);
+    }
     ucrAdmittedBytesByChannel.set(audio,(ucrAdmittedBytesByChannel.get(audio)||0)+bytes.byteLength);
     if(typeof packetCount==="number"){packetCount++;if(typeof ui!=="undefined"&&ui.packets)ui.packets.textContent=String(packetCount);}
     if(window.__ucrAudioCounters)window.__ucrAudioCounters.transportQueued++;
@@ -2127,14 +2421,25 @@ function sendE2eeEnvelope(wire,mediaKind,keyframe=false){
     view.setBigUint64(8,messageId,false);view.setUint16(16,index,false);view.setUint16(18,count,false);view.setUint32(20,bytes.length,false);
     if(v2)view.setUint8(24,mediaKind==="video"&&keyframe===true?1:0);
     chunk.set(bytes.subarray(start,end),header);
-    channel.send(chunk);
+    try{
+      channel.send(chunk);
+      if(mediaKind==="audio"&&typeof window!=="undefined"&&window.__ucrAudioCounters){
+        window.__ucrAudioCounters.sendAccepted=(window.__ucrAudioCounters.sendAccepted||0)+1;
+        const buffered=channel.bufferedAmount||0;
+        window.__ucrAudioCounters.sendBufferedPeak=Math.max(window.__ucrAudioCounters.sendBufferedPeak||0,buffered);
+      }
+    }catch(_err){
+      if(mediaKind==="audio"&&typeof window!=="undefined"&&window.__ucrAudioCounters)
+        window.__ucrAudioCounters.sendRejected=(window.__ucrAudioCounters.sendRejected||0)+1;
+      throw _err;
+    }
     ucrAdmittedBytesByChannel.set(channel,(ucrAdmittedBytesByChannel.get(channel)||0)+chunk.byteLength);
   }
   if(typeof packetCount==="number"){
     packetCount++;
     if(typeof ui!=="undefined"&&ui.packets)ui.packets.textContent=String(packetCount);
   }
-  if(mediaKind==="audio"&&window.__ucrAudioCounters)window.__ucrAudioCounters.transportQueued++;
+  if(mediaKind==="audio"&&typeof window!=="undefined"&&window.__ucrAudioCounters)window.__ucrAudioCounters.transportQueued++;
 }
 function endpointMediaSources(){
   // PROTOTYPE native E2EE RTP: camera/microphone ride the RTP senders through
@@ -2489,6 +2794,7 @@ function attachAudioE2eeDataChannel(channel){
     if(wire.length===8&&readAscii(wire,0,8)==="UCRAUD03"){
       e2eeAudioSelected=true;stopHello();return;
     }
+    if(typeof window!=="undefined"&&window.__ucrMediaStageMetrics)window.__ucrMediaStageMetrics.audioDcMessages=(window.__ucrMediaStageMetrics.audioDcMessages||0)+1;
     if(!e2eeAudioSelected||!e2eeAdapterReady||
        !e2eeChannel||e2eeChannel.readyState!=="open"||
        !wire.length||wire.length>16000)return;
@@ -2558,6 +2864,7 @@ function attachE2eeDataChannel(channel){
   channel.onmessage=event=>{
     if(e2eeChannel!==channel)return;
     try{
+      if(typeof window!=="undefined"&&window.__ucrMediaStageMetrics)window.__ucrMediaStageMetrics.videoDcMessages=(window.__ucrMediaStageMetrics.videoDcMessages||0)+1;
       const wire=receiveE2eeChunk(event.data);if(!wire)return;
       packetCount++;ui.packets.textContent=String(packetCount);
       const adapter=requireCompatibleE2eeAdapter(e2eeAdapter());if(!adapter||typeof adapter.onEnvelope!=="function")return;
@@ -3064,6 +3371,8 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     ucrNativeRtpMode=ucrOfferUsesNativeRtp(offer.sdp);
     // Chrome's encoded-transform API must be enabled at construction.
     pc=new RTCPeerConnection(ucrNativeRtpMode?{...rtcConfig,encodedInsertableStreams:true}:rtcConfig);
+    if(typeof ucrAttachIceGatherDiagnostics==="function")
+      ucrAttachIceGatherDiagnostics(pc,rtcConfig,ui.privacyMode.value);
     if(typeof ucrInstallPathStats==="function")ucrInstallPathStats(pc);
   }catch(error){
     // The server allocated an offer, but the browser rejected peer creation.
@@ -3110,10 +3419,39 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     }
     event.track.stop();if(typeof e2eeAdapterReady==="undefined"||!e2eeAdapterReady)ui.status.textContent="Unexpected RTP track rejected; conference media must use endpoint E2EE transport.";};
   pc.onicecandidate=event=>{
+    if(peer!==pc||generation!==mediaCaptureGeneration)return;
+    if(typeof ucrIceGather!=="undefined"&&event.candidate&&event.candidate.candidate){
+      const typ=(event.candidate.candidate.match(/ typ (host|srflx|prflx|relay)\b/)||[])[1];
+      if(typ){
+        ucrNoteLocalCandidateType(typ);
+        const url=ucrSanitizeIceUrl(event.candidate.url||event.candidate.relatedAddress||"");
+        const row=ucrIceGather.servers.find(item=>ucrIceUrlMatchesCandidate(item.url,event.candidate.candidate,event.candidate.url));
+        if(row)row.gathered++;
+        else if(url){
+          const existing=ucrIceGather.servers.find(item=>item.url===url);
+          if(existing)existing.gathered++;
+        }
+      }
+    }
     if(!event.candidate||!sessionActive||!mediaActive||peer!==pc||
        generation!==mediaCaptureGeneration)return;
     if(!remoteDescriptionAccepted){pendingCandidates.push(event.candidate);return;}
     sendCandidate(event.candidate).catch(e=>{ui.status.textContent="ICE candidate rejected: "+e.message;});
+  };
+  pc.onicegatheringstatechange=()=>{
+    if(peer!==pc||generation!==mediaCaptureGeneration)return;
+    if(typeof ucrIceGather==="undefined")return;
+    if(pc.iceGatheringState==="gathering"&&!ucrIceGather.startedAt)
+      ucrIceGather.startedAt=performance.now();
+    if(pc.iceGatheringState==="complete"){
+      void ucrCaptureIceStats(pc);
+      if(rtcConfig.iceTransportPolicy==="relay"&&ucrIceGather.firstRelayMs===null){
+        // Relay policy is the enforcement owner. Do not close on a stale or
+        // incomplete stats snapshot; ordinary ICE failure uses canonical retry.
+        ucrRecordDiagnostic("Mandatory TURN gather completed without observed relay","webrtc");
+        ui.status.textContent="Повышенная приватность требует TURN. Прямой маршрут запрещён.";
+      }
+    }
   };
   pc.onconnectionstatechange=()=>{
     if(peer!==pc)return;
@@ -3173,6 +3511,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     }
     const answer=await pc.createAnswer();
     ensureOwnedPeer();
+    if(typeof ucrIceGather!=="undefined"&&!ucrIceGather.startedAt)ucrIceGather.startedAt=performance.now();
     await pc.setLocalDescription(answer);
     ensureOwnedPeer();
     if(typeof ucrRecordDiagnostic==="function")
@@ -3650,6 +3989,10 @@ async function join(){
     if(generation!==sessionLifecycleGeneration)return;
     await applyMediaPolicy(data.media_policy);
     if(generation!==sessionLifecycleGeneration)return;
+    // Overlap Welcome/context/restore with remaining Join admission work
+    // and later ICE. ensureEndpointMlsReady is single-flight.
+    if(data.admission_state==="admitted"&&typeof ensureEndpointMlsReady==="function")
+      void ensureEndpointMlsReady().catch(()=>{});
     const handoff=pendingRenewalHandoff;
     if(handoff&&handoff.generation===generation&&handoff.token===token){
       // A successful replacement Join is independently authenticated only

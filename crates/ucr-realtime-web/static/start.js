@@ -1328,7 +1328,7 @@ async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,
     const timed=typeof setTimeout==="function";
     // Same bounded rendezvous window as before (~8.6 s of waits).
     const deadline=Date.now()+8600;
-    let delay=100;
+    let delay=25;
     for(;;){
       const found=await probe();
       if(found)return found;
@@ -1698,6 +1698,9 @@ async function beginMedia(callId) {
   if(navigating||accountScope!==selectedScope||!active||
      active.terminating||active.call.callId!==callId||
      active.call.state!=="active"||activeCallLocator()!==selectedLocator)return;
+  navigating = true;
+  let handoffComplete=false;
+  try {
   let grant;
   try{
     grant = await calls.join(callId);
@@ -1709,20 +1712,44 @@ async function beginMedia(callId) {
   if (!grant || grant.callId !== callId) throw Error("Call admission mismatch");
   // Periodic inspection may replace the object for the SAME active Call.
   // Fence by canonical Call/Device state, not mutable UI object identity.
-  if (navigating || uiAuthGeneration !== selectedGeneration ||
+  if (uiAuthGeneration !== selectedGeneration ||
       accountScope !== selectedScope || !active ||
       active.terminating || active.call.callId !== callId ||
       active.call.state !== "active" ||
       activeCallLocator() !== selectedLocator) return;
-  navigating = true;
   setCallStage(3, active?.call.media === "video" ? "Допуск подтверждён. Открывается защищённый видеоэкран…" : "Допуск подтверждён. Открывается защищённый экран аудиосвязи…");
-  clearInterval(timer);
   const next = new URL("/client.html",location.origin);
   // The signed media Join names the derived Group Call. Preserve only the
   // accepted canonical Direct Call id for independently authenticated renewal.
   sessionStorage.setItem("ucrFirstPartyDirectCall", callId);
   next.hash = grant.joinFragment.slice(1);
   location.replace(next.href);
+  handoffComplete=true;
+  clearInterval(timer);
+  } finally {
+    if(!handoffComplete)navigating=false;
+  }
+}
+// Warm the conference E2EE modules during ringing. They are public
+// revision-pinned assets; this is not a Join and does not start media.
+function prefetchConferenceAssets(){
+  const paths=[
+    "/endpoint-media/reference_browser_media_installer.js",
+    "/endpoint-wasm/ucr_endpoint_wasm.js",
+    "/endpoint-wasm/ucr_endpoint_wasm_bg.wasm",
+  ];
+  for(const href of paths){
+    try{
+      if(document.head.querySelector('link[data-ucr-preconf="'+href+'"]'))continue;
+      const link=document.createElement("link");
+      link.rel="preload";
+      link.href=href;
+      link.as=href.endsWith(".wasm")?"fetch":"script";
+      link.crossOrigin="same-origin";
+      link.dataset.ucrPreconf=href;
+      document.head.append(link);
+    }catch(_){}
+  }
 }
 async function dial(contact,media) {
   if (active && active.call.state !== "terminated") {
@@ -1741,6 +1768,7 @@ async function dial(contact,media) {
   // Do not await it here: Call creation and Device authorization remain owned
   // by the canonical BFF, and this preload cannot request keys or media.
   void mlsWasm().catch(()=>{});
+  if(typeof prefetchConferenceAssets==="function")prefetchConferenceAssets();
   // Re-establish device authority before making an irreversible canonical Call.
   // A stale cookie must not create a Call which the UI then fails to display.
   const scope=accountScope, generation=uiAuthGeneration;
@@ -1824,6 +1852,7 @@ function renderIncoming(items) {
         // Overlap the public OpenMLS/WASM cold load with canonical acceptance.
         // No microphone, camera, key derivation or MLS roster mutation here.
         void mlsWasm().catch(()=>{});
+        if(typeof prefetchConferenceAssets==="function")prefetchConferenceAssets();
         const pendingLocator=activeCallLocator();
         const result = await calls.signal(call.callId,"accept");
         if (!result || result.callId !== call.callId) throw Error("Call acceptance mismatch");
@@ -1878,7 +1907,7 @@ async function refresh() {
     try {
       user = await restoreSession();
     } catch (error) {
-      if(refreshScope!==accountScope || refreshGeneration!==uiAuthGeneration)return;
+      if(refreshScope!==accountScope || refreshGeneration!==uiAuthGeneration || navigating)return;
       // Only an authorization/trust failure invalidates the visible identity.
       // Temporary network, rate-limit and 5xx failures keep the periodic
       // retry alive; no new Call/Join can succeed without server admission.
@@ -1888,7 +1917,7 @@ async function refresh() {
       }
       throw error;
     }
-    if(refreshScope!==accountScope || refreshGeneration!==uiAuthGeneration)return;
+    if(refreshScope!==accountScope || refreshGeneration!==uiAuthGeneration || navigating)return;
     if (accountScope !== principalScope(user)) {
       // Another tab may have changed Identity/Device while the UI was open.
       forgetActiveCall();
