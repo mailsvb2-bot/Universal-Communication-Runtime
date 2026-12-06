@@ -11,6 +11,12 @@ import type {
   UcrCanonicalJoinIssuance,
   UcrFirstPartyAuthenticatedUserHost,
 } from "./canonical_first_party_call_entry.ts";
+import {
+  bumpFirstPartySessionEpoch,
+  captureFirstPartySessionEpoch,
+  ensureFirstPartySessionEpoch,
+  firstPartySessionEpochState,
+} from "./first_party_session_epoch.ts";
 
 /**
  * First-party browser transport only: the server, not this code, owns
@@ -466,6 +472,7 @@ export async function authenticateUcrFirstPartyDevice(
   if (!sameBinding(auth,result)) {
     throw new Error("first-party server authenticated a different Identity or Device");
   }
+  bumpFirstPartySessionEpoch();
   return result;
 }
 
@@ -572,6 +579,7 @@ async function firstPartyAccountEnrollment(
   exactKeys(result,["binding","recoveryCode"]);
   const resolved=parseBinding(result.binding);
   if(!sameBinding(resolved,binding))throw Error("server enrolled a different user/Device");
+  bumpFirstPartySessionEpoch();
   const next=decodeBase64Url(result.recoveryCode,32);
   return {binding:resolved,recoveryCode:encodeBase64Url(next)};
 }
@@ -649,20 +657,69 @@ export function createUcrFirstPartyHttpHost(
     return readBoundedJson(response);
   };
 
-  const session = async (): Promise<UcrAuthenticatedFirstEntry> =>
-    parseBinding(await request("GET", "/v1/first-party/session"));
+  let lastSessionUser: UcrAuthenticatedFirstEntry | null = null;
+  const session = async (): Promise<UcrAuthenticatedFirstEntry> => {
+    const user = parseBinding(await request("GET", "/v1/first-party/session"));
+    // A restored cookie session must have a durable epoch so later MLS/Call
+    // fences can skip a redundant GET when the Device has not changed.
+    ensureFirstPartySessionEpoch();
+    lastSessionUser = user;
+    return user;
+  };
+  const refuseForeignBinding = (auth: UcrAuthenticatedFirstEntry): void => {
+    // A previous GET /session or resume on this host already identified the
+    // cookie Device. A foreign binding is refused locally; the server would
+    // also 403. This avoids a serial GET on every inspect/signal/MLS step.
+    if (lastSessionUser && !sameBinding(auth, lastSessionUser)) {
+      throw new Error("first-party account changed before canonical request");
+    }
+  };
   // A response from a previously authenticated Device must not be consumed
   // after the browser changes account or Device while the request is pending.
-  const requireSameSession = async (auth: UcrAuthenticatedFirstEntry): Promise<void> => {
+  // Capture `epochAtStart` BEFORE the fenced request is sent.
+  const requireSameSession = async (
+    auth: UcrAuthenticatedFirstEntry,
+    epochAtStart: number | null,
+  ): Promise<void> => {
+    const state = firstPartySessionEpochState(epochAtStart);
+    if (state === "changed") {
+      throw new Error("first-party account or Device changed during MLS/Join operation");
+    }
+    if (state === "same") return;
     if (!sameBinding(auth, await session())) {
       throw new Error("first-party account or Device changed during MLS/Join operation");
     }
   };
+  // Cookie binding is enforced by the server on this POST. A leading GET
+  // /session only added a serial round-trip; the post-response fence remains.
   const inspect = async (binding: UcrDeviceEnrollmentBinding): Promise<UcrCanonicalDeviceTrust> => {
     const context = snapshotBinding(binding);
-    const user = await session();
-    if (!sameBinding(context, user)) throw new Error("first-party Device session changed");
-    return parseTrust(await request("POST", "/v1/first-party/device/inspect", {binding: user}));
+    // The inspect POST is bound to the Device, never to a Call/Session scope.
+    // The server correlates this identity with the cookie; a leading GET
+    // /session was only a serial round-trip.
+    const user = parseBinding({
+      tenantId: context.tenantId,
+      namespaceId: context.namespaceId,
+      participantId: context.participantId,
+      deviceId: context.deviceId,
+    });
+    refuseForeignBinding(user);
+    const epoch = captureFirstPartySessionEpoch();
+    const trust = parseTrust(await request("POST", "/v1/first-party/device/inspect", {binding: user}));
+    await requireSameSession(user, epoch);
+    return trust;
+  };
+  const requestFenced = async (
+    method: "GET" | "POST",
+    path: string,
+    data: unknown,
+    auth: UcrAuthenticatedFirstEntry,
+  ): Promise<unknown> => {
+    refuseForeignBinding(auth);
+    const epoch = captureFirstPartySessionEpoch();
+    const value = await request(method, path, data);
+    await requireSameSession(auth, epoch);
+    return value;
   };
 
   // A descriptor is usable only for EXACTLY the requested Call revision and
@@ -896,47 +953,37 @@ export function createUcrFirstPartyHttpHost(
     },
     async startDirectCall(binding, intent: UcrCallStartIntent) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) {
-        throw new Error("first-party account changed before canonical StartCall");
-      }
-      return await request("POST", "/v1/first-party/call/start", {
+      // The canonical BFF rejects a body binding that does not match the
+      // cookie (403). A leading GET /session was a serial round-trip.
+      return await requestFenced("POST", "/v1/first-party/call/start", {
         binding: auth,
         intent: {
           peerIdentityId: requiredId(intent.peerIdentityId,"peer Identity"),
           media: intent.media,
           idempotencyKey: requiredId(intent.idempotencyKey,"Call idempotency"),
         },
-      }) as Awaited<ReturnType<UcrDirectCallHost["startDirectCall"]>>;
+      }, auth) as Awaited<ReturnType<UcrDirectCallHost["startDirectCall"]>>;
     },
     async getDirectCall(binding, callId) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) {
-        throw new Error("first-party account changed before canonical GetCall");
-      }
-      return await request("POST", "/v1/first-party/call/get", {
+      return await requestFenced("POST", "/v1/first-party/call/get", {
         binding: auth, callId: requiredId(callId,"Call"),
-      }) as Awaited<ReturnType<UcrDirectCallHost["getDirectCall"]>>;
+      }, auth) as Awaited<ReturnType<UcrDirectCallHost["getDirectCall"]>>;
     },
     async listIncomingDirectCalls(binding) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) {
-        throw new Error("first-party account changed before canonical incoming Calls");
-      }
-      return await request("POST", "/v1/first-party/call/incoming", {
+      return await requestFenced("POST", "/v1/first-party/call/incoming", {
         binding: auth,
-      }) as Awaited<ReturnType<UcrDirectCallHost["listIncomingDirectCalls"]>>;
+      }, auth) as Awaited<ReturnType<UcrDirectCallHost["listIncomingDirectCalls"]>>;
     },
     async signalDirectCall(binding, input: {
       callId: string; expectedRevision: number; action: UcrDirectCallAction
     }) {
       const auth = snapshotBinding(binding);
-      if (!sameBinding(auth, await session())) {
-        throw new Error("first-party account changed before canonical SignalCall");
-      }
-      return await request("POST", "/v1/first-party/call/signal", {
+      return await requestFenced("POST", "/v1/first-party/call/signal", {
         binding: auth, callId: requiredId(input.callId,"Call"),
         expectedRevision: input.expectedRevision, action: input.action,
-      }) as Awaited<ReturnType<UcrDirectCallHost["signalDirectCall"]>>;
+      }, auth) as Awaited<ReturnType<UcrDirectCallHost["signalDirectCall"]>>;
     },
     async describeAcceptedCallMls(binding, input) {
       const auth = snapshotBinding(binding);
@@ -945,23 +992,23 @@ export function createUcrFirstPartyHttpHost(
       // 403), so a pre-read only adds a serial round-trip per MLS step. The
       // post-response check below still refuses a response consumed after an
       // account/Device change.
-      const descriptor = parseEndpointMlsCallDescriptor(await request(
+      const descriptor = parseEndpointMlsCallDescriptor(await requestFenced(
         "POST", "/v1/first-party/call/mls-descriptor", {
           binding: auth, callId: requiredId(input.callId, "Call"),
           expectedRevision: input.expectedRevision,
         },
+        auth,
       ));
-      await requireSameSession(auth);
       return boundDescriptor(descriptor, input, auth);
     },
     async describeAcceptedCallMlsStep(binding, input) {
       const auth = snapshotBinding(binding);
-      const value = await request("POST", "/v1/first-party/call/mls-descriptor", {
+      const value = await requestFenced("POST", "/v1/first-party/call/mls-descriptor", {
         binding: auth, callId: requiredId(input.callId, "Call"),
         expectedRevision: input.expectedRevision, includeNext: true,
-      });
-      // Same post-response session fence as every MLS step.
-      await requireSameSession(auth);
+      }, auth);
+      // Same post-response session fence as every MLS step (skipped when
+      // the durable Device epoch is unchanged).
       return parseStep(value, input, auth);
     },
     async publishEndpointMlsGroup(binding, input) {
@@ -993,12 +1040,11 @@ export function createUcrFirstPartyHttpHost(
       if (!(signature instanceof Uint8Array) || signature.length !== 64) {
         throw new Error("endpoint MLS group creator signing failed");
       }
-      const result = await request("POST", "/v1/first-party/call/mls-create", {
+      const result = await requestFenced("POST", "/v1/first-party/call/mls-create", {
         binding: auth, callId: input.callId,
         expectedRevision: input.expectedRevision, cryptoStateRef,
         signatureBase64Url: encodeBase64Url(signature), ...nextFlag(input),
-      });
-      await requireSameSession(auth);
+      }, auth);
       if (!isObject(result) || result.callId !== input.callId ||
           result.groupId !== descriptor.groupId ||
           result.cryptoEpoch !== 0 ||
@@ -1024,13 +1070,12 @@ export function createUcrFirstPartyHttpHost(
       // Reuse the descriptor just read: a second identical read added a
       // serial round trip and proved nothing new before the server-bound POST.
       const offer = await signKeyPackage(auth, input, descriptor);
-      const result = await request("POST", "/v1/first-party/call/mls-offer", {
+      const result = await requestFenced("POST", "/v1/first-party/call/mls-offer", {
         binding: auth, callId: input.callId, expectedRevision: input.expectedRevision,
         recipientSignerKeyId: offer.recipientSignerKeyId,
         recipientKeyPackageBase64Url: offer.recipientKeyPackageBase64Url,
         recipientSignatureBase64Url: offer.recipientSignatureBase64Url, ...nextFlag(input),
-      });
-      await requireSameSession(auth);
+      }, auth);
       if (!isObject(result) || result.callId !== input.callId ||
           result.groupId !== descriptor.groupId || result.deviceId !== auth.deviceId ||
           result.offerStored !== true) {
@@ -1045,10 +1090,9 @@ export function createUcrFirstPartyHttpHost(
       if (descriptor.creatorPrincipalId !== auth.participantId) {
         throw new Error("only Call initiator can read recipient MLS offers");
       }
-      const value = await request("POST", "/v1/first-party/call/mls-offers", {
+      const value = await requestFenced("POST", "/v1/first-party/call/mls-offers", {
         binding: auth, callId: input.callId, expectedRevision: input.expectedRevision,
-      });
-      await requireSameSession(auth);
+      }, auth);
       if (!isObject(value) || value.callId !== input.callId ||
           value.groupId !== descriptor.groupId) {
         throw new Error("untrusted endpoint MLS KeyPackage offer list");
@@ -1097,7 +1141,7 @@ export function createUcrFirstPartyHttpHost(
       if (!(signature instanceof Uint8Array) || signature.length !== 64) {
         throw new Error("endpoint MLS Commit signing failed");
       }
-      const result = await request("POST", "/v1/first-party/call/mls-add-peer", {
+      const result = await requestFenced("POST", "/v1/first-party/call/mls-add-peer", {
         binding: auth, callId: input.callId, expectedRevision: input.expectedRevision,
         groupRevision: input.groupRevision, eventId: input.eventId,
         cryptoEpoch: input.cryptoEpoch, cryptoStateRef: input.cryptoStateRef,
@@ -1108,8 +1152,7 @@ export function createUcrFirstPartyHttpHost(
         commitBase64Url: encodeBase64Url(input.commit),
         welcomeBase64Url: encodeBase64Url(input.welcome),
         signatureBase64Url: encodeBase64Url(signature), ...nextFlag(input),
-      });
-      await requireSameSession(auth);
+      }, auth);
       if (!isObject(result) || result.callId !== input.callId ||
           result.groupId !== descriptor.groupId ||
           result.cryptoEpoch !== input.cryptoEpoch ||
@@ -1124,10 +1167,9 @@ export function createUcrFirstPartyHttpHost(
       const auth = snapshotBinding(binding);
       const descriptor = input.descriptor ? boundDescriptor(input.descriptor, input, auth)
         : await this.describeAcceptedCallMls(auth, input);
-      const value = await request("POST", "/v1/first-party/call/mls-bootstrap", {
+      const value = await requestFenced("POST", "/v1/first-party/call/mls-bootstrap", {
         binding: auth, callId: input.callId, expectedRevision: input.expectedRevision,
-      });
-      await requireSameSession(auth);
+      }, auth);
       return parseBootstrap(value, input, auth, descriptor);
     },
     async issueSignedJoinForAcceptedCall(binding, input: {
@@ -1135,13 +1177,13 @@ export function createUcrFirstPartyHttpHost(
     }) {
       const auth = snapshotBinding(binding);
       // Server-bound: join-accepted rejects a binding other than the session's.
-      const issued = parseIssuance(await request(
+      const issued = parseIssuance(await requestFenced(
         "POST", "/v1/first-party/call/join-accepted", {
           binding: auth, callId: requiredId(input.callId,"Call"),
           expectedRevision: input.expectedRevision,
         },
+        auth,
       ));
-      await requireSameSession(auth);
       if (!sameBinding(auth,issued) || issued.callId !== input.callId) {
         throw new Error("first-party Join issuer returned a foreign Call/Device");
       }
@@ -1176,6 +1218,7 @@ export function createUcrFirstPartyHttpHost(
     },
     async logout() {
       const auth=await session();
+      bumpFirstPartySessionEpoch();
       const result=await request("POST","/v1/first-party/logout",{binding:auth});
       if(!isObject(result)||result.signedOut!==true)throw Error("canonical logout not confirmed");
     },
