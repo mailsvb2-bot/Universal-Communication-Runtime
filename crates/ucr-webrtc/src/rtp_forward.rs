@@ -396,14 +396,12 @@ pub async fn prepare_rtp_session(
             state,
             RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
         ) && let Ok(mut hub) = HUB.lock()
+            && let Some(endpoint) = closing_endpoint.upgrade()
+            && hub
+                .get(&closing)
+                .is_some_and(|current| Arc::ptr_eq(current, &endpoint))
         {
-            if let Some(endpoint) = closing_endpoint.upgrade()
-                && hub
-                    .get(&closing)
-                    .is_some_and(|current| Arc::ptr_eq(current, &endpoint))
-            {
-                hub.remove(&closing);
-            }
+            hub.remove(&closing);
         }
         Box::pin(async {})
     }));
