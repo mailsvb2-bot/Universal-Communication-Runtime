@@ -14,6 +14,9 @@ on:
       - 'tools/test_encrypted_media_survival.mjs'
       - 'tools/check_first_party_call_revision_contract.py'
       - 'tools/check_first_party_media_admission_contract.py'
+      - 'tools/test_audio_playout_worklet.mjs'
+      - 'crates/ucr-realtime-web/static/audio-playout-worklet.js'
+      - 'sdk/typescript/src/browser_webcodecs_media.ts'
       - 'crates/ucr-realtime-web/static/client.html'
       - 'crates/ucr-realtime-web/src/main.rs'
       - 'tests/consumer_room_availability.test.mjs'
@@ -81,6 +84,9 @@ jobs:
       - name: Check canonical media admission boundary
         shell: pwsh
         run: python tools/check_first_party_media_admission_contract.py
+      - name: Exercise actual PCM render-clock processor
+        shell: pwsh
+        run: node tools/test_audio_playout_worklet.mjs
       - name: Lock native phonebook, vCard, invite and first-party contact journey
         shell: pwsh
         run: node --test tests/consumer_phonebook.test.mjs tests/consumer_phonebook_lock.test.mjs tests/consumer_user_journey.test.mjs tests/consumer_session_lifecycle.test.mjs tests/consumer_simple_ui.test.mjs

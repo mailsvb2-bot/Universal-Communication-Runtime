@@ -1644,9 +1644,14 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
         data.copyTo(plane, {planeIndex: ch, format: "f32-planar"});
         for (let i=0;i<pcm.length;i++) pcm[i] += plane[i]/data.numberOfChannels;
       }
-      node.port.postMessage({type:"pcm", key:streamKey, pcm,
-        rate:data.sampleRate, ts:data.timestamp}, [pcm.buffer]);
       this.#audioInFlight++;
+      try {
+        node.port.postMessage({type:"pcm", key:streamKey, pcm,
+          rate:data.sampleRate, ts:data.timestamp}, [pcm.buffer]);
+      } catch (error) {
+        this.#audioInFlight--;
+        throw error;
+      }
       ucrAudioCounters.scheduled++;
     } catch (error) {
       this.#onError(new Error("UCR_MEDIA_AUDIO_PLAYBACK_FAILURE", {cause: error}));
@@ -1654,6 +1659,16 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
   }
 
   stop(): void {
+    this.#audioStopped = true;
+    const node = this.#audioNode;
+    this.#audioNode = null;
+    if (node) {
+      node.port.onmessage = null;
+      node.onprocessorerror = null;
+      node.disconnect();
+      node.port.postMessage({type:"stop"});
+      node.port.close();
+    }
     if (this.#visibilityRecovery) {
       ucrMediaVisibilityRecoveries.delete(this.#visibilityRecovery);
       this.#visibilityRecovery = null;
@@ -1675,16 +1690,5 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
     this.#lastScreenVideoAt = 0;
     this.#videoEnabled = true;
     this.#lowVideoPreferred = false;
-    this.#audioStopped = true;
-    const node = this.#audioNode;
-    this.#audioNode = null;
-    if (node) {
-      node.port.onmessage = null;
-      node.onprocessorerror = null;
-      node.disconnect();
-      node.port.postMessage({type:"stop"});
-      node.port.close();
-    }
-
   }
 }

@@ -19,7 +19,8 @@ class UcrPcmPlayout extends AudioWorkletProcessor {
       this.port.postMessage({type:"ack"});
       if (!(m.pcm instanceof Float32Array) || !m.pcm.length ||
           m.pcm.length > 5760 || !Number.isFinite(m.rate) ||
-          m.rate < 8000 || m.rate > 192000 || !Number.isFinite(m.ts)) return;
+          m.rate < 8000 || m.rate > 192000 || m.pcm.length/m.rate > .12 ||
+          !Number.isFinite(m.ts)) { this.discarded++; return; }
       let s = this.streams.get(m.key);
       if (!s) {
         if (this.streams.size >= 32) return;

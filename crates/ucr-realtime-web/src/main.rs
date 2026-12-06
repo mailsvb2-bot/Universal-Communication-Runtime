@@ -754,9 +754,9 @@ fn first_party_static_response(path: &str) -> Option<HttpResponse> {
         "/consumer-actions.js" => static_script_response(FIRST_PARTY_CONSUMER_ACTIONS_JS),
         "/readiness.js" => first_party_readiness_js_response(),
         "/mobile-browser-probe.js" => mobile_browser_probe_js_response(),
-        "/audio-playout-worklet.js" => static_script_response(include_str!(
-            "../static/audio-playout-worklet.js"
-        )),
+        "/audio-playout-worklet.js" => {
+            static_script_response(include_str!("../static/audio-playout-worklet.js"))
+        }
         "/favicon.ico" => favicon_response(),
         _ => return None,
     })
