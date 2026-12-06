@@ -2937,12 +2937,35 @@ where
             .map_err(map_registry_error)?;
         let source = (media_kind == MediaKind::Video).then_some(VideoSourceKind::Camera);
         self.require_universal_publish_allowed(claims, media_kind, source)?;
-        // Experimental RTP has no per-packet canonical bandwidth charging yet.
-        // Do not admit a metered conference into an unmetered transport.
-        if self.universal_bandwidth_quota(claims)?.is_some() {
-            return Err(CanonicalError::new(CanonicalErrorCode::PolicyDenied));
-        }
         self.claim_universal_publisher_quota(claims)
+    }
+
+    /// Resolve the durable bandwidth policy outside the packet loop. The returned
+    /// meter charges the same registry window as the canonical DataChannel sink.
+    ///
+    /// # Errors
+    /// Denies stale authority or unavailable policy.
+    pub fn encrypted_rtp_bandwidth_charge(
+        &self,
+        claims: &RealtimeSessionClaims,
+    ) -> Result<ucr_webrtc::RtpBandwidthCharge, CanonicalError>
+    where
+        C: 'static,
+    {
+        self.require_live_transport_claims(claims)?;
+        let quota = self.universal_bandwidth_quota(claims)?;
+        let clock = Arc::clone(&self.clock);
+        let registry = Arc::clone(&self.registry);
+        Ok(Arc::new(move |bytes| {
+            let Some((owner, limit)) = &quota else {
+                return true;
+            };
+            clock.now_unix_ms().is_ok_and(|now| {
+                registry
+                    .charge_aggregate_bandwidth(owner, *limit, bytes, now)
+                    .is_ok()
+            })
+        }))
     }
 
     /// Recheck the receiving Device and live Call before experimental RTP routing.

@@ -23,6 +23,7 @@ use std::{
 };
 
 use ucr_model::SessionId;
+use webrtc::util::MarshalSize as _;
 use webrtc::{
     api::media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine},
     peer_connection::{RTCPeerConnection, peer_connection_state::RTCPeerConnectionState},
@@ -59,9 +60,13 @@ pub enum RtpRouteKind {
 /// Route snapshot older than this is treated as revoked (fail closed).
 pub const RTP_ROUTE_MAX_AGE: Duration = Duration::from_secs(1);
 
+/// Admission supplies the canonical shared quota meter; the transport owns no budget.
+pub type RtpBandwidthCharge = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+
 struct RouteSnapshot {
     at: Instant,
     publisher: Weak<RtpEndpoint>,
+    charge: Option<RtpBandwidthCharge>,
     audio: Vec<(String, Weak<RtpEndpoint>)>,
     video: Vec<(String, Weak<RtpEndpoint>)>,
 }
@@ -91,6 +96,7 @@ pub fn set_rtp_routes(
     publisher: &SessionId,
     audio: Option<Vec<SessionId>>,
     video: Option<Vec<SessionId>>,
+    charge: Option<RtpBandwidthCharge>,
 ) {
     let publisher_key = key(publisher);
     let Ok(hub) = HUB.lock() else { return };
@@ -109,6 +115,7 @@ pub fn set_rtp_routes(
     let snapshot = RouteSnapshot {
         at: Instant::now(),
         publisher: Arc::downgrade(owner),
+        charge,
         audio: convert(audio),
         video: convert(video),
     };
@@ -629,7 +636,14 @@ async fn serve_subscriber_rtcp(
                 };
                 for packet in resend {
                     if !source.as_ref().is_some_and(|(id, owner)| {
-                        route_allowed(id, owner, &subscriber, &endpoint, kind)
+                        charge_route(
+                            id,
+                            owner,
+                            &subscriber,
+                            &endpoint,
+                            kind,
+                            packet.marshal_size(),
+                        )
                     }) {
                         break;
                     }
@@ -656,14 +670,14 @@ fn endpoint_is_current(id: &str, endpoint: &Arc<RtpEndpoint>) -> bool {
     })
 }
 
-fn route_allowed(
+fn route_meter(
     source: &str,
     owner: &Arc<RtpEndpoint>,
     target: &str,
     recipient: &Arc<RtpEndpoint>,
     kind: RtpRouteKind,
-) -> bool {
-    let Ok(hub) = HUB.lock() else { return false };
+) -> Option<RtpBandwidthCharge> {
+    let Ok(hub) = HUB.lock() else { return None };
     if source == target
         || !hub
             .get(source)
@@ -672,14 +686,14 @@ fn route_allowed(
             .get(target)
             .is_some_and(|entry| Arc::ptr_eq(entry, recipient))
     {
-        return false;
+        return None;
     }
-    ROUTES.lock().is_ok_and(|routes| {
-        routes.get(source).is_some_and(|snapshot| {
+    ROUTES.lock().ok().and_then(|routes| {
+        routes.get(source).and_then(|snapshot| {
             if snapshot.at.elapsed() >= RTP_ROUTE_MAX_AGE
                 || !snapshot.publisher.ptr_eq(&Arc::downgrade(owner))
             {
-                return false;
+                return None;
             }
             let targets = match kind {
                 RtpRouteKind::Audio => &snapshot.audio,
@@ -688,8 +702,32 @@ fn route_allowed(
             targets
                 .iter()
                 .any(|(id, endpoint)| id == target && endpoint.ptr_eq(&Arc::downgrade(recipient)))
+                .then(|| snapshot.charge.clone())
+                .flatten()
         })
     })
+}
+
+fn route_allowed(
+    source: &str,
+    owner: &Arc<RtpEndpoint>,
+    target: &str,
+    recipient: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+) -> bool {
+    route_meter(source, owner, target, recipient, kind).is_some()
+}
+
+/// Count a packet before sending, including failed writes (no free retries).
+fn charge_route(
+    source: &str,
+    owner: &Arc<RtpEndpoint>,
+    target: &str,
+    recipient: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+    bytes: usize,
+) -> bool {
+    route_meter(source, owner, target, recipient, kind).is_some_and(|charge| charge(bytes))
 }
 
 fn resolve_routes(source: &SessionId, kind: RtpRouteKind) -> Vec<(String, Arc<RtpEndpoint>)> {
@@ -817,6 +855,7 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
         }
         // Publisher-leg header extensions (transport-cc sequence, mid) are
         // hop-local; never replay them on another leg.
+        let ingress_bytes = packet.marshal_size();
         packet.header.extension = false;
         packet.header.extensions.clear();
         packet.header.extension_profile = 0;
@@ -832,7 +871,14 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
             }
         }
         for (target_id, target) in &routes {
-            if !route_allowed(&key(&source), &own, target_id, target, kind) {
+            if !charge_route(
+                &key(&source),
+                &own,
+                target_id,
+                target,
+                kind,
+                ingress_bytes.saturating_add(packet.marshal_size()),
+            ) {
                 continue;
             }
             let local = match kind {
@@ -987,7 +1033,7 @@ mod tests {
         let id =
             SessionId::from_opaque(ucr_model::OpaqueId::new("rtp-test-publisher").expect("id"));
         assert!(resolve_routes(&id, RtpRouteKind::Video).is_empty());
-        set_rtp_routes(&id, None, None);
+        set_rtp_routes(&id, None, None, None);
         assert!(resolve_routes(&id, RtpRouteKind::Audio).is_empty());
         assert!(resolve_routes(&id, RtpRouteKind::Video).is_empty());
     }

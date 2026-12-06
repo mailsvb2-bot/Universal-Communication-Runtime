@@ -3475,12 +3475,12 @@ fn evaluate_encrypted_rtp_routes(
             .iter()
             .filter(|claims| claims.session_id == publisher);
         let (Some(claims), None) = (own.next(), own.next()) else {
-            ucr_webrtc::set_rtp_routes(&publisher, None, None);
+            ucr_webrtc::set_rtp_routes(&publisher, None, None, None);
             continue;
         };
         // Experimental path supports exactly one other participant and no group mixing.
         if !claims.uses_joined_connection_lifetime() {
-            ucr_webrtc::set_rtp_routes(&publisher, None, None);
+            ucr_webrtc::set_rtp_routes(&publisher, None, None, None);
             continue;
         }
         let targets: Vec<ucr_model::SessionId> = active
@@ -3498,7 +3498,7 @@ fn evaluate_encrypted_rtp_routes(
                     && service.authorize_encrypted_rtp_receive(other).is_ok()
             })
         {
-            ucr_webrtc::set_rtp_routes(&publisher, None, None);
+            ucr_webrtc::set_rtp_routes(&publisher, None, None, None);
             continue;
         }
         let allowed = |kind| {
@@ -3511,6 +3511,7 @@ fn evaluate_encrypted_rtp_routes(
             &publisher,
             allowed(ucr_model::MediaKind::Audio),
             allowed(ucr_model::MediaKind::Video),
+            service.encrypted_rtp_bandwidth_charge(claims).ok(),
         );
     }
 }
