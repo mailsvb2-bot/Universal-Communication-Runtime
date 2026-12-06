@@ -4314,7 +4314,7 @@ mod tests {
         assert!(client.contains("\"/v1/realtime/chat/list\""));
         assert!(client.contains("\"/v1/realtime/reactions/list\""));
         assert!(client.contains("api.retiringConflictGeneration=generation"));
-        assert!(client.contains("Realtime session conflict: audio/video stopped."));
+        assert!(client.contains("Realtime session ended: audio/video stopped."));
         assert!(client.contains("Date.now()>=claims.expires"));
         assert!(client.contains("Signed session expired without renewal; media capture stopped."));
     }

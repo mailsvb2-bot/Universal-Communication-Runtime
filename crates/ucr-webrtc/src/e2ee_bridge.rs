@@ -384,7 +384,7 @@ pub(crate) struct LiveWebRtcE2eeChannel {
 // dependency on fragmented video. The existing peer and SFU remain owners.
 pub(crate) const AUDIO_CHANNEL_LABEL: &str = "ucr.e2ee.audio.v3";
 const AUDIO_CHANNEL_HELLO: &[u8; 8] = b"UCRAUD03";
-const AUDIO_MAX_BUFFERED: usize = 16_000;
+const AUDIO_MAX_BUFFERED: usize = 32_000;
 
 pub(crate) struct LiveAudioChannel {
     channel: Arc<RTCDataChannel>,
@@ -462,11 +462,14 @@ async fn create_audio_channel(
     session_id: &SessionId,
     ingress: mpsc::Sender<WebRtcE2eeIngressFrame>,
 ) -> Result<Arc<LiveAudioChannel>, crate::WebRtcProviderError> {
-    let init = webrtc::data_channel::data_channel_init::RTCDataChannelInit {
-        ordered: Some(false),
-        max_retransmits: Some(0),
-        ..Default::default()
-    };
+    // Audio has its own DataChannel so video bursts cannot HOL-block speech.
+    // It must still retransmit: max_retransmits=0 on a TURN path lost 13-14%
+    // of authenticated audio sequences in a 17-minute relay call, while the
+    // deadline-bounded video v2 channel delivered 97-99% of video frames.
+    // Reuse the same RFC 3758 lifetime as media v2 (default 1600 ms, same
+    // UCR_WEBRTC_E2EE_MEDIA_DEADLINE_MS opt-out). Ciphertext and anti-replay
+    // are unchanged; only SCTP reliability of already-sealed audio changes.
+    let init = v2_channel_init(media_retransmit_deadline_from_env());
     let channel = peer
         .create_data_channel(AUDIO_CHANNEL_LABEL, Some(init))
         .await

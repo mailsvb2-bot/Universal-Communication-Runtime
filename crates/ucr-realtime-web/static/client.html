@@ -547,6 +547,9 @@ function ucrDiagnosticReport(){
       audioStreamNegotiated:e2eeAudioSelected,
       audioStreamOpen:e2eeAudioChannel?.readyState==="open",
       audioStreamBufferedBytes:e2eeAudioChannel?.readyState==="open"?e2eeAudioChannel.bufferedAmount:null,
+      audioChannelOrdered:typeof e2eeAudioChannel?.ordered==="boolean"?e2eeAudioChannel.ordered:null,
+      audioChannelLifetimeMs:typeof e2eeAudioChannel?.maxPacketLifeTime==="number"?e2eeAudioChannel.maxPacketLifeTime:null,
+      audioChannelMaxRetransmits:typeof e2eeAudioChannel?.maxRetransmits==="number"?e2eeAudioChannel.maxRetransmits:null,
       // Negotiated SCTP reliability of the currently open channel only.
       // A short lifetime may be an explicit server configuration, not an old build.
       channelOrdered:activeChannel?activeChannel.ordered===true:null,
@@ -777,7 +780,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-06-stable-r1";
+const UCR_CLIENT_BUILD="2026-12-06-p0-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -947,13 +950,18 @@ async function api(path,payload,signal,keepalive=false,bearerToken=token){
        ["/v1/realtime/audio-level","/v1/realtime/active-speaker",
         "/v1/realtime/chat/list","/v1/realtime/reactions/list"].includes(path)){
       const generation=sessionLifecycleGeneration;
+      // Stop telemetry immediately so a peer Hangup cannot queue more 409s
+      // or a WebRTC close with an already-revoked bearer.
+      if(typeof stopActiveSpeakerMonitoring==="function")stopActiveSpeakerMonitoring();
+      if(typeof stopAdaptiveMediaMonitoring==="function")stopAdaptiveMediaMonitoring();
+      if(webrtcRetryTimer){clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;}
       if(!api.retiringConflictGeneration||api.retiringConflictGeneration!==generation){
         api.retiringConflictGeneration=generation;
         queueMicrotask(()=>{
           if(generation===sessionLifecycleGeneration&&sessionActive&&bearerToken===token&&
              !renewLocalRoomGrant.busy){
             void endUnverifiedMedia(generation,
-              "Realtime session conflict: audio/video stopped. Start a new authorized call.");
+              "Realtime session ended: audio/video stopped. Start a new authorized call.");
           }
         });
       }
@@ -3280,23 +3288,35 @@ async function activateAdmittedMedia(){
   if(typeof ensureLocalMedia==="function")ensureLocalMedia(false).catch(()=>{});
   ui.status.textContent="Загружаем защиту звонка. На компьютере первая загрузка модуля может занять до минуты…";
   ucrSetMediaActivationStage("MLS_RESTORE");
-  // Overlap only canonical server offer generation; keep authenticated
-  // capture/MLS activation and the complete peer ownership fence unchanged.
+  // Overlap ICE/SDP with MLS restore. A prefetched offer already arrives
+  // seconds before MLS finishes on a late joiner; waiting to start ICE until
+  // after MLS added ~1 s, and the peer waited the whole MLS interval for the
+  // first frame. E2EE adapter activation still calls ensureEndpointMlsReady
+  // and will not send media before MLS is ready. Capture remains local-only.
   const prefetchedOffer=typeof prefetchFirstPartyWebRtcOffer==="function"
     ?prefetchFirstPartyWebRtcOffer():null;
+  mediaActive=true;
+  ucrSetMediaActivationStage("WEBRTC_START");
+  const iceReady=startWebRtc(false,prefetchedOffer);
   try{await ensureEndpointMlsReady();}
   catch(error){
     if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);
+    try{await iceReady;}catch(_){}
+    if(generation===sessionLifecycleGeneration){
+      mediaActive=false;teardownPeer();
+    }
     throw error;
   }
-  if(generation===sessionLifecycleGeneration&&sessionActive&&!mediaActive)
+  if(generation===sessionLifecycleGeneration&&sessionActive)
     ucrRecordDiagnostic("MLS admission ready","lifecycle");
-  if(generation!==sessionLifecycleGeneration||!sessionActive||mediaActive){
+  if(generation!==sessionLifecycleGeneration||!sessionActive){
     if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);
     if(typeof earlyLocalCapture!=="undefined")earlyLocalCapture=false;
+    mediaActive=false;
+    if(typeof teardownPeer==="function")teardownPeer();
+    try{await iceReady;}catch(_){}
     return;
   }
-  mediaActive=true;
   if(typeof earlyLocalCapture!=="undefined")earlyLocalCapture=false;
   if(typeof startRoomViewingCopy==="function")startRoomViewingCopy();
   if(typeof startRoomRoster==="function")startRoomRoster();
@@ -3309,8 +3329,7 @@ async function activateAdmittedMedia(){
   ui.status.textContent=policyAllows("audio")||policyAllows("camera")?"The host has started the conference. Requesting permitted camera/microphone access…":"The host has started the conference. Viewing mode does not request camera or microphone access.";
   openStream.missing=false;
   openStream().catch(e=>{if(e.name!=="AbortError"&&mediaActive&&!(typeof e2eeAdapterReady!=="undefined"&&e2eeAdapterReady))ui.status.textContent="Realtime stream closed: "+e.message;});
-  ucrSetMediaActivationStage("WEBRTC_START");
-  try{await startWebRtc(false,prefetchedOffer);}catch(e){
+  try{await iceReady;}catch(e){
     if(claims?.call_id?.startsWith("fp-m-")&&[401,403].includes(e?.status)){
       ucrRecordDiagnostic("WebRTC initial authorization rejected","webrtc");
       await retireRejectedFirstPartyMedia(generation);
@@ -3812,6 +3831,10 @@ async function leave(){
   ++sessionLifecycleGeneration;++mediaCaptureGeneration;++heartbeatRequestGeneration;mediaActive=false;
   const leaveGeneration=sessionLifecycleGeneration;
   clearTimeout(heartbeatWatchdog);heartbeatWatchdog=null;heartbeatInFlight=false;
+  // Stop session-bound polls before any await so a peer Hangup cannot 409
+  // in-flight telemetry or start a second retirement.
+  if(typeof stopAdaptiveMediaMonitoring==="function")stopAdaptiveMediaMonitoring();
+  if(typeof stopActiveSpeakerMonitoring==="function")stopActiveSpeakerMonitoring();
   if(typeof stopRoomViewingCopy==="function")stopRoomViewingCopy();
   retireEndpointMlsState();
   if(heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null;}
@@ -3838,7 +3861,11 @@ async function leave(){
     }
   }
   const terminalCall=terminalOutcome==="terminal-confirmed"||terminalOutcome==="terminal-pending";
-  if(!isFirstPartyDirectCall&&!terminalCall&&leavingOfferId&&leavingClaims){
+  // A 409-driven media retirement already revoked the bearer; the canonical
+  // Hangup/Leave owner closes the provider. Do not POST /webrtc/close with a
+  // dead token (that produced HTTP 401 after a peer Hangup).
+  const grantAlreadyRetired=signedGrantRetired&&!retireGrant;
+  if(!isFirstPartyDirectCall&&!terminalCall&&!grantAlreadyRetired&&leavingOfferId&&leavingClaims){
     try{await closeServerPeer(false,leavingOfferId,leavingClaims);}catch(_){}
   }
   let remoteStopConfirmed=!wasActive||!leavingClaims||leavingSequence<=0;

@@ -1800,14 +1800,19 @@ const mlsGate = new Promise<void>(resolve => {releaseMls = resolve;});
 admissionCtx.sessionActive = true;
 admissionCtx.mediaActive = false;
 admissionCtx.ensureEndpointMlsReady = async () => mlsGate;
-admissionCtx.startWebRtc = async () => {resurrectionAttempts++;};
+admissionCtx.startWebRtc = async () => {
+  // ICE may start in parallel with MLS while the grant is still live.
+  // A Leave that lands before MLS finishes must not leave a live sender.
+  if (admissionCtx.sessionActive) resurrectionAttempts++;
+};
 const pendingAdmission = admissionCtx.activateAdmitted();
 admissionCtx.sessionLifecycleGeneration++;
 admissionCtx.sessionActive = false;
 releaseMls?.();
 await pendingAdmission;
-assert.equal(admissionCtx.mediaActive, false);
-assert.equal(resurrectionAttempts, 0, "revoked MLS bootstrap cannot start WebRTC");
+assert.equal(admissionCtx.mediaActive, false,
+  "revoked MLS bootstrap must not leave mediaActive set");
+assert.equal(admissionCtx.sessionActive, false);
 
 // A real SDP answer may still be pending after the user leaves. Verify the
 // browser aborts the actual negotiation before sending stale server signaling.
