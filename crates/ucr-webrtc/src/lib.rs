@@ -2130,7 +2130,7 @@ pub fn live_webrtc_offer_candidates_ready(
 /// can reach it through coturn (relayed UDP to the SFU host). Process-wide
 /// `UCR_WEBRTC_RELAY_ONLY` on the SFU will fail when UDP TURN is blocked.
 #[must_use]
-pub fn expand_turn_transport_fallbacks(urls: &[String]) -> Vec<String> {
+pub fn expand_turn_transport_fallbacks(urls: Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(urls.len().saturating_mul(2));
     let mut seen = std::collections::BTreeSet::new();
     for url in urls {
@@ -2138,10 +2138,10 @@ pub fn expand_turn_transport_fallbacks(urls: &[String]) -> Vec<String> {
         if seen.insert(trimmed.to_ascii_lowercase()) {
             out.push(trimmed.to_owned());
         }
-        if let Some(tcp) = turn_udp_tcp_sibling(trimmed) {
-            if seen.insert(tcp.to_ascii_lowercase()) {
-                out.push(tcp);
-            }
+        if let Some(tcp) = turn_udp_tcp_sibling(trimmed)
+            && seen.insert(tcp.to_ascii_lowercase())
+        {
+            out.push(tcp);
         }
     }
     out
@@ -2500,7 +2500,7 @@ impl WebRtcSessionConfigFactory {
         turn_ttl_seconds: u32,
         ice_transport_policy: IceTransportPolicy,
     ) -> Result<Self, WebRtcProviderError> {
-        let turn_urls = expand_turn_transport_fallbacks(&turn_urls);
+        let turn_urls = expand_turn_transport_fallbacks(turn_urls);
         if stun_urls.len().saturating_add(turn_urls.len()) > ucr_protocol::MAX_ICE_SERVERS {
             return Err(WebRtcProviderError::InvalidProtocol(
                 WebRtcProtocolError::TooManyIceServers,
@@ -3820,7 +3820,7 @@ mod tests {
 
     #[test]
     fn turn_udp_urls_gain_tcp_fallback_on_the_same_host() {
-        let expanded = expand_turn_transport_fallbacks(&[
+        let expanded = expand_turn_transport_fallbacks(vec![
             "stun:stun.example.test:3478".to_owned(),
             "turn:turn.example.test:3478?transport=udp".to_owned(),
         ]);
@@ -3832,7 +3832,7 @@ mod tests {
                 "turn:turn.example.test:3478?transport=tcp".to_owned(),
             ]
         );
-        let already_tcp = expand_turn_transport_fallbacks(&[
+        let already_tcp = expand_turn_transport_fallbacks(vec![
             "turn:turn.example.test:3478?transport=tcp".to_owned(),
             "turns:turn.example.test:443?transport=tcp".to_owned(),
         ]);
