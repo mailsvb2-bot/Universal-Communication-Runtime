@@ -1656,10 +1656,10 @@ async fn send_chat_message(
     // Direct media is not a development Room. The canonical Realtime API
     // verifies the bearer against this exact scope/call/session, so changing
     // the request call ID cannot bypass moderation for a Room grant.
-    if chat_requires_room_moderation(&input.session.call) {
-        if let Err(response) = admit_room_chat(state, token).await {
-            return response;
-        }
+    if chat_requires_room_moderation(&input.session.call)
+        && let Err(response) = admit_room_chat(state, token).await
+    {
+        return response;
     }
     let mut client = client(state);
     let mut request = GrpcRequest::new(pb::RealtimeSendChatMessageRequest {

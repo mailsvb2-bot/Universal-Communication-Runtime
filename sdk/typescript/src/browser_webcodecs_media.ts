@@ -882,6 +882,15 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
       ucrAudioCounters.encoderPressureSkipped;
     let audioPressureUntil = 0;
     const audioNeedsHeadroom = (now: number): boolean => {
+      // A video-only source has no local speech to protect. In particular,
+      // the shared fallback channel's video backlog is not audio pressure.
+      const audioTrack = this.#currentSources?.stream.getAudioTracks()[0];
+      if (!audioTrack || audioTrack.enabled === false || audioTrack.readyState === "ended") {
+        audioPressureUntil = 0;
+        lastAudioPressure = ucrAudioCounters.transportPressureSkipped +
+          ucrAudioCounters.encoderPressureSkipped;
+        return false;
+      }
       const current = ucrAudioCounters.transportPressureSkipped +
         ucrAudioCounters.encoderPressureSkipped;
       if (current > lastAudioPressure) audioPressureUntil = now + 1000;
@@ -891,8 +900,9 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
       }).ucrEncryptedTransportBufferedAmount;
       let buffered = 0;
       try { buffered = probe?.("audio") ?? 0; } catch { /* no measurement */ }
-      if (Number.isFinite(buffered) && buffered >= 6000) audioPressureUntil = now + 1000;
-      return now < audioPressureUntil;
+      // Backlog alone must not extend a hold after the queue has drained.
+      // Only a new observed audio admission failure gets a bounded cooldown.
+      return (Number.isFinite(buffered) && buffered >= 6000) || now < audioPressureUntil;
     };
     let lastWallSample = performance.now();
     let lastMediaSample = -1;
