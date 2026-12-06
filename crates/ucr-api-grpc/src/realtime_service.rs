@@ -2936,7 +2936,13 @@ where
             .require_active_session(claims, self.now()?)
             .map_err(map_registry_error)?;
         let source = (media_kind == MediaKind::Video).then_some(VideoSourceKind::Camera);
-        self.require_universal_publish_allowed(claims, media_kind, source)
+        self.require_universal_publish_allowed(claims, media_kind, source)?;
+        // Experimental RTP has no per-packet canonical bandwidth charging yet.
+        // Do not admit a metered conference into an unmetered transport.
+        if self.universal_bandwidth_quota(claims)?.is_some() {
+            return Err(CanonicalError::new(CanonicalErrorCode::PolicyDenied));
+        }
+        self.claim_universal_publisher_quota(claims)
     }
 
     /// Recheck the receiving Device and live Call before experimental RTP routing.

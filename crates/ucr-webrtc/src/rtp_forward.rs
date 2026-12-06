@@ -61,8 +61,9 @@ pub const RTP_ROUTE_MAX_AGE: Duration = Duration::from_secs(1);
 
 struct RouteSnapshot {
     at: Instant,
-    audio: Option<Vec<String>>,
-    video: Option<Vec<String>>,
+    publisher: Weak<RtpEndpoint>,
+    audio: Vec<(String, Weak<RtpEndpoint>)>,
+    video: Vec<(String, Weak<RtpEndpoint>)>,
 }
 
 /// Canonical routing decisions pushed by the runtime authority task. The
@@ -91,21 +92,33 @@ pub fn set_rtp_routes(
     audio: Option<Vec<SessionId>>,
     video: Option<Vec<SessionId>>,
 ) {
+    let publisher_key = key(publisher);
+    let Ok(hub) = HUB.lock() else { return };
+    let Some(owner) = hub.get(&publisher_key) else {
+        return;
+    };
     let convert = |targets: Option<Vec<SessionId>>| {
-        targets.map(|list| list.iter().map(key).take(64).collect::<Vec<_>>())
+        targets
+            .filter(|list| list.len() == 1)
+            .into_iter()
+            .flatten()
+            .map(|id| key(&id))
+            .filter_map(|id| hub.get(&id).map(|target| (id, Arc::downgrade(target))))
+            .collect::<Vec<_>>()
+    };
+    let snapshot = RouteSnapshot {
+        at: Instant::now(),
+        publisher: Arc::downgrade(owner),
+        audio: convert(audio),
+        video: convert(video),
     };
     if let Ok(mut routes) = ROUTES.lock() {
         if routes.len() >= RTP_MAX_SESSIONS {
             routes.retain(|_, snapshot| snapshot.at.elapsed() < RTP_ROUTE_MAX_AGE);
         }
-        routes.insert(
-            key(publisher),
-            RouteSnapshot {
-                at: Instant::now(),
-                audio: convert(audio),
-                video: convert(video),
-            },
-        );
+        if routes.len() < RTP_MAX_SESSIONS || routes.contains_key(&publisher_key) {
+            routes.insert(publisher_key, snapshot);
+        }
     }
 }
 
@@ -274,8 +287,6 @@ struct RtpEndpoint {
     /// SSRC of this session's own published video (for PLI), 0 = unknown.
     video_ssrc: AtomicU32,
     last_pli_ms: AtomicU64,
-    /// Sessions this endpoint currently forwards video to.
-    video_routes: Mutex<Vec<String>>,
     /// Subscriber-leg retransmission history (SFU-owned NACK responder).
     audio_history: Mutex<PacketHistory>,
     video_history: Mutex<PacketHistory>,
@@ -296,6 +307,7 @@ struct PacketHistory {
     missing: HashMap<u16, u64>,
     /// Sequence numbers proven to carry no media (lost padding probes).
     padding_gaps: Vec<Option<u16>>,
+    owner: Option<(String, Weak<RtpEndpoint>)>,
 }
 
 const RTP_HISTORY_SLOTS: usize = 1_024;
@@ -315,7 +327,20 @@ impl PacketHistory {
             slots: vec![None; RTP_HISTORY_SLOTS],
             missing: HashMap::new(),
             padding_gaps: vec![None; RTP_HISTORY_SLOTS],
+            owner: None,
         }
+    }
+
+    fn bind(&mut self, source: &str, owner: &Arc<RtpEndpoint>) {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|(id, old)| id == source && old.ptr_eq(&Arc::downgrade(owner)))
+        {
+            return;
+        }
+        *self = Self::new();
+        self.owner = Some((source.to_owned(), Arc::downgrade(owner)));
     }
 
     fn mark_padding_gap(&mut self, first: u16, count: u16) {
@@ -496,7 +521,6 @@ pub async fn prepare_rtp_session(
         video,
         video_ssrc: AtomicU32::new(0),
         last_pli_ms: AtomicU64::new(0),
-        video_routes: Mutex::new(Vec::new()),
         audio_history: Mutex::new(PacketHistory::new()),
         video_history: Mutex::new(PacketHistory::new()),
     });
@@ -570,6 +594,9 @@ async fn serve_subscriber_rtcp(
         let Some(endpoint) = weak.upgrade() else {
             break;
         };
+        if !endpoint_is_current(&subscriber, &endpoint) {
+            break;
+        }
         for packet in &packets {
             if let Some(nack) = packet.as_any().downcast_ref::<TransportLayerNack>() {
                 let seqs: Vec<u16> = nack
@@ -582,11 +609,30 @@ async fn serve_subscriber_rtcp(
                     RtpRouteKind::Audio => (&endpoint.audio_history, &endpoint.audio),
                     RtpRouteKind::Video => (&endpoint.video_history, &endpoint.video),
                 };
-                let (resend, unrecoverable) = match history.lock() {
-                    Ok(mut history) => history.answer_nack(&seqs, now_ms()),
-                    Err(_) => (Vec::new(), false),
+                let (resend, unrecoverable, source) = match history.lock() {
+                    Ok(mut history) => {
+                        let source = history
+                            .owner
+                            .as_ref()
+                            .and_then(|(id, weak)| weak.upgrade().map(|owner| (id.clone(), owner)));
+                        if source.as_ref().is_some_and(|(id, owner)| {
+                            route_allowed(id, owner, &subscriber, &endpoint, kind)
+                        }) {
+                            let (packets, missing) = history.answer_nack(&seqs, now_ms());
+                            (packets, missing, source)
+                        } else {
+                            *history = PacketHistory::new();
+                            (Vec::new(), false, None)
+                        }
+                    }
+                    Err(_) => (Vec::new(), false, None),
                 };
                 for packet in resend {
+                    if !source.as_ref().is_some_and(|(id, owner)| {
+                        route_allowed(id, owner, &subscriber, &endpoint, kind)
+                    }) {
+                        break;
+                    }
                     if local.write_rtp(&packet).await.is_ok() {
                         RTP_RESENT_PACKETS.fetch_add(1, Ordering::Relaxed);
                     }
@@ -603,35 +649,71 @@ async fn serve_subscriber_rtcp(
     }
 }
 
+fn endpoint_is_current(id: &str, endpoint: &Arc<RtpEndpoint>) -> bool {
+    HUB.lock().is_ok_and(|hub| {
+        hub.get(id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, endpoint))
+    })
+}
+
+fn route_allowed(
+    source: &str,
+    owner: &Arc<RtpEndpoint>,
+    target: &str,
+    recipient: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+) -> bool {
+    let Ok(hub) = HUB.lock() else { return false };
+    if source == target
+        || !hub
+            .get(source)
+            .is_some_and(|entry| Arc::ptr_eq(entry, owner))
+        || !hub
+            .get(target)
+            .is_some_and(|entry| Arc::ptr_eq(entry, recipient))
+    {
+        return false;
+    }
+    ROUTES.lock().is_ok_and(|routes| {
+        routes.get(source).is_some_and(|snapshot| {
+            if snapshot.at.elapsed() >= RTP_ROUTE_MAX_AGE
+                || !snapshot.publisher.ptr_eq(&Arc::downgrade(owner))
+            {
+                return false;
+            }
+            let targets = match kind {
+                RtpRouteKind::Audio => &snapshot.audio,
+                RtpRouteKind::Video => &snapshot.video,
+            };
+            targets
+                .iter()
+                .any(|(id, endpoint)| id == target && endpoint.ptr_eq(&Arc::downgrade(recipient)))
+        })
+    })
+}
+
 fn resolve_routes(source: &SessionId, kind: RtpRouteKind) -> Vec<(String, Arc<RtpEndpoint>)> {
-    let own = key(source);
-    let targets = {
+    let source = key(source);
+    let (owner, targets) = {
         let Ok(routes) = ROUTES.lock() else {
             return Vec::new();
         };
-        let Some(snapshot) = routes.get(&own) else {
+        let Some(snapshot) = routes.get(&source) else {
             return Vec::new();
         };
-        if snapshot.at.elapsed() > RTP_ROUTE_MAX_AGE {
+        let Some(owner) = snapshot.publisher.upgrade() else {
             return Vec::new();
-        }
-        let chosen = match kind {
+        };
+        let targets = match kind {
             RtpRouteKind::Audio => &snapshot.audio,
             RtpRouteKind::Video => &snapshot.video,
         };
-        let Some(list) = chosen else {
-            return Vec::new();
-        };
-        list.clone()
-    };
-    let Ok(hub) = HUB.lock() else {
-        return Vec::new();
+        (owner, targets.clone())
     };
     targets
         .into_iter()
-        .filter(|target| *target != own)
-        .filter_map(|target| hub.get(&target).map(|entry| (target, Arc::clone(entry))))
-        .filter(|(_, entry)| entry.peer.strong_count() > 0)
+        .filter_map(|(id, weak)| weak.upgrade().map(|target| (id, target)))
+        .filter(|(id, target)| route_allowed(&source, &owner, id, target, kind))
         .collect()
 }
 
@@ -717,19 +799,16 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
         let padding_gap = sequence.observe(kind, &packet);
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
             let next = resolve_routes(&source, kind);
-            let added = next
-                .iter()
-                .any(|(target, _)| !routes.iter().any(|(old, _)| old == target));
+            let added = next.iter().any(|(target, endpoint)| {
+                !routes
+                    .iter()
+                    .any(|(old, prior)| old == target && Arc::ptr_eq(prior, endpoint))
+            });
             routes = next;
             refreshed = Some(Instant::now());
-            if kind == RtpRouteKind::Video {
-                if let Ok(mut current) = own.video_routes.lock() {
-                    *current = routes.iter().map(|(target, _)| target.clone()).collect();
-                }
-                // A newly admitted subscriber needs a reference frame now.
-                if added {
-                    request_keyframe(&own).await;
-                }
+            // A newly admitted subscriber needs a reference frame now.
+            if kind == RtpRouteKind::Video && added {
+                request_keyframe(&own).await;
             }
         }
         if routes.is_empty() {
@@ -742,13 +821,20 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
         packet.header.extensions.clear();
         packet.header.extension_profile = 0;
         if let Some((first, count)) = padding_gap {
-            for (_, target) in &routes {
+            for (id, target) in &routes {
+                if !route_allowed(&key(&source), &own, id, target, kind) {
+                    continue;
+                }
                 if let Ok(mut history) = target.video_history.lock() {
+                    history.bind(&key(&source), &own);
                     history.mark_padding_gap(first, count);
                 }
             }
         }
-        for (_, target) in &routes {
+        for (target_id, target) in &routes {
+            if !route_allowed(&key(&source), &own, target_id, target, kind) {
+                continue;
+            }
             let local = match kind {
                 RtpRouteKind::Audio => &target.audio,
                 RtpRouteKind::Video => &target.video,
@@ -760,6 +846,7 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
                     RtpRouteKind::Video => &target.video_history,
                 };
                 if let Ok(mut history) = history.lock() {
+                    history.bind(&key(&source), &own);
                     history.record(&packet);
                 }
             }
@@ -791,20 +878,21 @@ async fn request_keyframe(publisher: &RtpEndpoint) {
 }
 
 async fn relay_keyframe_request_to_publishers_of(subscriber: &str) {
-    let publishers: Vec<Arc<RtpEndpoint>> = {
-        let Ok(hub) = HUB.lock() else { return };
-        hub.values()
-            .filter(|entry| {
-                entry
-                    .video_routes
-                    .lock()
-                    .is_ok_and(|routes| routes.iter().any(|target| target == subscriber))
-            })
-            .cloned()
-            .collect()
+    let endpoints = HUB
+        .lock()
+        .map(|hub| {
+            hub.iter()
+                .map(|(id, entry)| (id.clone(), Arc::clone(entry)))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let Some((_, recipient)) = endpoints.iter().find(|(id, _)| id == subscriber) else {
+        return;
     };
-    for publisher in publishers {
-        request_keyframe(&publisher).await;
+    for (id, publisher) in &endpoints {
+        if route_allowed(id, publisher, subscriber, recipient, RtpRouteKind::Video) {
+            request_keyframe(publisher).await;
+        }
     }
 }
 
