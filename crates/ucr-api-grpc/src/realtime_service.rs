@@ -2918,6 +2918,41 @@ where
         self.require_accepted_conference_participant(claims)
     }
 
+    /// PROTOTYPE (`UCR_MEDIA_TRANSPORT=rtp`): canonical publish authority for
+    /// one encrypted RTP route, re-evaluated by the SFU at most every 250 ms.
+    /// RTP packets carry no UCR frame header to authorize per frame, so the
+    /// same live Join/Device/Call, session and publish-policy checks used by
+    /// the `DataChannel` route are applied to the publishing session instead.
+    ///
+    /// # Errors
+    /// Fails closed exactly where the `DataChannel` route would refuse media.
+    pub fn authorize_encrypted_rtp_publish(
+        &self,
+        claims: &RealtimeSessionClaims,
+        media_kind: MediaKind,
+    ) -> Result<(), CanonicalError> {
+        self.require_live_transport_claims(claims)?;
+        self.registry
+            .require_active_session(claims, self.now()?)
+            .map_err(map_registry_error)?;
+        let source = (media_kind == MediaKind::Video).then_some(VideoSourceKind::Camera);
+        self.require_universal_publish_allowed(claims, media_kind, source)
+    }
+
+    /// Recheck the receiving Device and live Call before experimental RTP routing.
+    ///
+    /// # Errors
+    /// Returns the canonical authorization rejection for a retired recipient.
+    pub fn authorize_encrypted_rtp_receive(
+        &self,
+        claims: &RealtimeSessionClaims,
+    ) -> Result<(), CanonicalError> {
+        self.require_live_transport_claims(claims)?;
+        self.registry
+            .require_active_session(claims, self.now()?)
+            .map_err(map_registry_error)
+    }
+
     fn require_live_transport_claims(
         &self,
         claims: &RealtimeSessionClaims,

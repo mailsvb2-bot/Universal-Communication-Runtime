@@ -678,6 +678,8 @@ function ucrDiagnosticReport(){
             window.__ucrVideoCounters.visibleSince||0)):null
     },
     mediaFailure:{category:ucrLastMediaError||null,count:ucrMediaFailureCount,stopped:ucrMediaFailureStopped},
+    mediaTransport:ucrNativeRtpMode?"native-e2ee-rtp":"e2ee-datachannel",
+    nativeRtpE2ee:ucrNativeRtpMode&&window.__ucrNativeRtpE2ee?{...window.__ucrNativeRtpE2ee}:null,
     remoteVideo:{hasStream:!!document.getElementById("remote-video")?.srcObject,
       canvasVisible:!document.getElementById("remote-e2ee-canvas")?.classList.contains("hidden")},
     recentEvents:ucrDiagnosticsEvents.slice()
@@ -782,7 +784,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-06-p0-r1";
+const UCR_CLIENT_BUILD="2026-12-06-rtp-proto-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -2135,7 +2137,34 @@ function sendE2eeEnvelope(wire,mediaKind,keyframe=false){
   if(mediaKind==="audio"&&window.__ucrAudioCounters)window.__ucrAudioCounters.transportQueued++;
 }
 function endpointMediaSources(){
+  // PROTOTYPE native E2EE RTP: camera/microphone ride the RTP senders through
+  // encoded transforms; the WebCodecs DataChannel producer gets no tracks.
+  if(ucrNativeRtpMode)return {stream:new MediaStream(),cameraStream:new MediaStream(),screenStream:null};
   return {stream:localStream,cameraStream:localStream,screenStream};
+}
+// PROTOTYPE (server UCR_MEDIA_TRANSPORT=rtp, default off). The server offer
+// marks forwarding tracks with msid "ucr-e2ee"; without it nothing changes.
+let ucrNativeRtpMode=false,ucrNativeRtpAudio=null,ucrNativeRtpFrameLoop=0;
+function ucrOfferUsesNativeRtp(sdp){return typeof sdp==="string"&&/^a=msid:ucr-e2ee /m.test(sdp);}
+function ucrNativeRtpEndpoint(){
+  const adapter=e2eeAdapterReady?e2eeAdapter():null;
+  return adapter&&typeof adapter.sealForNativeRtp==="function"&&typeof adapter.openFromNativeRtp==="function"?adapter:null;
+}
+function ucrWatchNativeRtpVideo(){
+  const video=ui.remoteVideo;
+  if(!video||typeof video.requestVideoFrameCallback!=="function")return;
+  const loop=++ucrNativeRtpFrameLoop;
+  const counters=window.__ucrVideoCounters||(window.__ucrVideoCounters={rendered:0,received:0,decoded:0});
+  const step=(_now,meta)=>{
+    if(loop!==ucrNativeRtpFrameLoop)return;
+    const at=Date.now();
+    counters.rendered=(counters.rendered||0)+1;counters.decoded=(counters.decoded||0)+1;counters.received=(counters.received||0)+1;
+    if(!counters.firstRenderedAt){counters.firstRenderedAt=at;counters.firstReceivedAt=at;counters.firstDecodedAt=at;}
+    counters.lastRenderedAt=at;counters.lastDecodedAt=at;
+    if(meta&&meta.width)counters.nativeRtpResolution=meta.width+"x"+meta.height;
+    video.requestVideoFrameCallback(step);
+  };
+  video.requestVideoFrameCallback(step);
 }
 function policyAllows(kind){
   // A Direct Call explicitly accepted as AUDIO never permits camera capture,
@@ -2320,8 +2349,7 @@ async function activateE2eeAdapter(){
     startAdaptiveMediaMonitoring();
     if(typeof startInitialVideoRecovery==="function")startInitialVideoRecovery();
     syncReceiveSubscriptions().catch(e=>{if(sessionActive)ui.status.textContent="Protected receive subscription unavailable: "+e.message;});
-    ui.remoteVideo.classList.add("hidden");
-    ui.remoteCanvas.classList.remove("hidden");
+    if(!ucrNativeRtpMode){ui.remoteVideo.classList.add("hidden");ui.remoteCanvas.classList.remove("hidden");}
     refreshScreenShareControl();
     ucrMarkConferenceMediaActive(true);
     ui.state.textContent="Connected";
@@ -2427,8 +2455,7 @@ async function activateE2eeAdapter(){
   startAdaptiveMediaMonitoring();
   if(typeof startInitialVideoRecovery==="function")startInitialVideoRecovery();
   syncReceiveSubscriptions(preparedReceiveRoster).catch(e=>{if(sessionActive)ui.status.textContent="Protected receive subscription unavailable: "+e.message;});
-  ui.remoteVideo.classList.add("hidden");
-  ui.remoteCanvas.classList.remove("hidden");
+  if(!ucrNativeRtpMode){ui.remoteVideo.classList.add("hidden");ui.remoteCanvas.classList.remove("hidden");}
   refreshScreenShareControl();
   ui.status.textContent=restoreState==="restored"
     ?"Endpoint E2EE media transport restored from sealed local state. Media keys remain on this endpoint."
@@ -2822,6 +2849,7 @@ function teardownPeer(options){
     detachE2eeChannel();
   else closeE2eeTransport();
   if(peer){peer.onicecandidate=null;peer.ontrack=null;peer.ondatachannel=null;peer.onconnectionstatechange=null;peer.close();peer=null;}
+  ucrNativeRtpFrameLoop++;if(ucrNativeRtpAudio)ucrNativeRtpAudio.srcObject=null;
   remoteStream=null;ui.remoteVideo.srcObject=null;ui.webrtcState.textContent="Idle";
 }
 async function closeServerPeer(keepalive=false,retiredOfferId=null,retiredClaims=null,retiredToken=null){
@@ -3033,7 +3061,9 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
   }
   let pc;
   try{
-    pc=new RTCPeerConnection(rtcConfig);
+    ucrNativeRtpMode=ucrOfferUsesNativeRtp(offer.sdp);
+    // Chrome's encoded-transform API must be enabled at construction.
+    pc=new RTCPeerConnection(ucrNativeRtpMode?{...rtcConfig,encodedInsertableStreams:true}:rtcConfig);
     if(typeof ucrInstallPathStats==="function")ucrInstallPathStats(pc);
   }catch(error){
     // The server allocated an offer, but the browser rejected peer creation.
@@ -3065,7 +3095,20 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       undefined,false,currentOwner.token);
   };
   pc.ondatachannel=event=>attachE2eeDataChannel(event.channel);
-  pc.ontrack=event=>{event.track.stop();if(typeof e2eeAdapterReady==="undefined"||!e2eeAdapterReady)ui.status.textContent="Unexpected RTP track rejected; conference media must use endpoint E2EE transport.";};
+  pc.ontrack=event=>{
+    if(ucrNativeRtpMode&&peer===pc){
+      // Remote tracks appear at setRemoteDescription; the receiver E2EE
+      // transforms are installed before the answer, i.e. before any media
+      // can flow, and a failed installation tears this peer down.
+      remoteStream.addTrack(event.track);
+      if(event.track.kind==="video"){ui.remoteVideo.srcObject=remoteStream;ui.remoteVideo.play?.().catch(()=>{});ucrWatchNativeRtpVideo();}
+      else{
+        if(!ucrNativeRtpAudio){ucrNativeRtpAudio=document.createElement("audio");ucrNativeRtpAudio.autoplay=true;ucrNativeRtpAudio.hidden=true;document.body.appendChild(ucrNativeRtpAudio);}
+        ucrNativeRtpAudio.srcObject=new MediaStream([event.track]);ucrNativeRtpAudio.play?.().catch(()=>{});
+      }
+      return;
+    }
+    event.track.stop();if(typeof e2eeAdapterReady==="undefined"||!e2eeAdapterReady)ui.status.textContent="Unexpected RTP track rejected; conference media must use endpoint E2EE transport.";};
   pc.onicecandidate=event=>{
     if(!event.candidate||!sessionActive||!mediaActive||peer!==pc||
        generation!==mediaCaptureGeneration)return;
@@ -3113,6 +3156,21 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     ensureOwnedPeer();
     if(typeof ucrRecordDiagnostic==="function")
       ucrRecordDiagnostic("WebRTC remote offer applied","webrtc");
+    if(ucrNativeRtpMode){
+      // Sender AND receiver E2EE transforms first; only then attach tracks.
+      const module=await import("./endpoint-media/reference_browser_media_installer.js");
+      ensureOwnedPeer();
+      if(module.installUcrNativeRtpE2ee(pc,ucrNativeRtpEndpoint)<2)throw new Error("Native E2EE RTP transforms incomplete; refusing plaintext RTP");
+      pc.__ucrNativeRtpTransforms=true;
+      for(const transceiver of pc.getTransceivers()){
+        const kind=transceiver.receiver.track?.kind;
+        const track=kind==="audio"?localStream?.getAudioTracks()[0]:kind==="video"?localStream?.getVideoTracks()[0]:null;
+        if(kind!=="audio"&&kind!=="video")continue;
+        transceiver.direction=track?"sendrecv":"recvonly";
+        if(track)await transceiver.sender.replaceTrack(track);
+      }
+      ucrRecordDiagnostic("Native E2EE RTP transforms installed","webrtc");
+    }
     const answer=await pc.createAnswer();
     ensureOwnedPeer();
     await pc.setLocalDescription(answer);

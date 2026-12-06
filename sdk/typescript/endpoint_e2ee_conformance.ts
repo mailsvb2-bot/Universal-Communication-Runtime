@@ -1020,7 +1020,9 @@ assert.equal(warmInstaller, 1, "invalid adapter cannot trigger installer preload
 // create a realtime session or start a heartbeat in the first place.
 // VM excerpts intentionally exclude the page's global diagnostics owner.
 // Preserve its stage side-effect in isolated conformance fixtures only.
-const activationStageFixture = "const e2eeV2LossCounters={pendingEvictions:0,keyframeEvictions:0,staleFragments:0,duplicateFragments:0,pendingPeak:0};\nfunction ucrSetMediaActivationStage(stage){globalThis.ucrMediaActivationStage=stage;}\n";
+const activationStageFixture = "const e2eeV2LossCounters={pendingEvictions:0,keyframeEvictions:0,staleFragments:0,duplicateFragments:0,pendingPeak:0};\nfunction ucrSetMediaActivationStage(stage){globalThis.ucrMediaActivationStage=stage;}\n" +
+  // Native RTP prototype (UCR_MEDIA_TRANSPORT=rtp) stays off: DataChannel fixtures.
+  "var ucrNativeRtpMode=false;function ucrOfferUsesNativeRtp(){return false;}\n";
 const preflightJoinSnippet = browser.slice(
   browser.indexOf("async function join(){"),
   browser.indexOf("function scheduleEntryRetry(){"),
@@ -1175,6 +1177,7 @@ const protectedAdapter = {
   onEnvelope() {},
 };
 const lifecycleCtx: Record<string, any> = {
+  ucrNativeRtpMode: false,
   window: {}, token: "fixture-e2ee-token",
   sessionLifecycleGeneration: 0,
   e2eeActivationGeneration: 0,

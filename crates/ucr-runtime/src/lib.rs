@@ -2575,6 +2575,9 @@ impl ProductionRuntime {
             sfu_placement_media_config,
         )?;
         let cleanup_task = spawn_realtime_cleanup_worker(&realtime_service);
+        if ucr_webrtc::rtp_media_transport_enabled_from_env() {
+            install_encrypted_rtp_route_authority(&registry, &realtime_service);
+        }
         let bridge_task = spawn_webrtc_e2ee_bridge(
             dependencies.e2ee_ingress,
             &dependencies.live_provider,
@@ -3396,6 +3399,114 @@ pub fn webrtc_e2ee_routing_counters() -> WebRtcE2eeRoutingCounters {
         lane_closed: WEBRTC_E2EE_LANE_CLOSED.load(Ordering::Relaxed),
         forward_failures: WEBRTC_E2EE_FORWARD_FAILURE.load(Ordering::Relaxed),
         worker_join_failures: WEBRTC_E2EE_BLOCKING_JOIN_FAILURE.load(Ordering::Relaxed),
+    }
+}
+
+/// PROTOTYPE (`UCR_MEDIA_TRANSPORT=rtp`, default off): the SFU forwards a
+/// publisher's E2EE-transformed RTP only to the other active sessions of the
+/// same canonical Call, and only while the publisher passes the canonical
+/// live publish checks. Decisions are computed here, off the peer-engine
+/// runtime, every `RTP_ROUTE_REFRESH` and expire after `RTP_ROUTE_MAX_AGE`.
+/// Confidentiality never depends on this routing: frames are sealed with the
+/// endpoint MLS key before packetization.
+fn install_encrypted_rtp_route_authority(
+    registry: &Arc<RealtimeSessionRegistry>,
+    service: &GrpcRealtimeService<SystemServiceQuotaClock, SqliteLocalStore, SqliteLocalStore>,
+) {
+    let registry = Arc::clone(registry);
+    let service = service.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(ucr_webrtc::RTP_ROUTE_REFRESH);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_report = ucr_webrtc::rtp_forward_counters();
+        let mut ticks = 0_u32;
+        loop {
+            tick.tick().await;
+            ticks = ticks.wrapping_add(1);
+            if ticks.is_multiple_of(20) {
+                // Content-free prototype evidence: what the SFU relays is sealed.
+                let now = ucr_webrtc::rtp_forward_counters();
+                if now != last_report {
+                    eprintln!(
+                        "UCR_RTP_PROTO forwarded={} unrouted={} pli_relayed={} audio_sealed={}/{} video_frame_starts_sealed={}/{} padding_only={}",
+                        now.forwarded_packets,
+                        now.unrouted_packets,
+                        now.relayed_keyframe_requests,
+                        now.audio_packets_sealed,
+                        now.audio_packets,
+                        now.video_frame_starts_sealed,
+                        now.video_frame_starts,
+                        now.empty_payloads
+                    );
+                    last_report = now;
+                }
+            }
+            let registry = Arc::clone(&registry);
+            let service = service.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                evaluate_encrypted_rtp_routes(&registry, &service);
+            })
+            .await;
+        }
+    });
+}
+
+fn evaluate_encrypted_rtp_routes(
+    registry: &RealtimeSessionRegistry,
+    service: &GrpcRealtimeService<SystemServiceQuotaClock, SqliteLocalStore, SqliteLocalStore>,
+) {
+    let publishers = ucr_webrtc::rtp_publisher_sessions();
+    if publishers.is_empty() {
+        return;
+    }
+    let Ok(now_unix_ms) = runtime_now_unix_ms() else {
+        return;
+    };
+    let Ok(active) = registry.active_claims_at(now_unix_ms) else {
+        return;
+    };
+    for publisher in publishers {
+        let mut own = active
+            .iter()
+            .filter(|claims| claims.session_id == publisher);
+        let (Some(claims), None) = (own.next(), own.next()) else {
+            ucr_webrtc::set_rtp_routes(&publisher, None, None);
+            continue;
+        };
+        // Experimental path supports exactly one other participant and no group mixing.
+        if !claims.uses_joined_connection_lifetime() {
+            ucr_webrtc::set_rtp_routes(&publisher, None, None);
+            continue;
+        }
+        let targets: Vec<ucr_model::SessionId> = active
+            .iter()
+            .filter(|other| {
+                other.scope == claims.scope
+                    && other.call_id == claims.call_id
+                    && other.session_id != claims.session_id
+            })
+            .map(|other| other.session_id.clone())
+            .collect();
+        if targets.len() != 1
+            || !active.iter().any(|other| {
+                other.session_id == targets[0]
+                    && service.authorize_encrypted_rtp_receive(other).is_ok()
+            })
+        {
+            ucr_webrtc::set_rtp_routes(&publisher, None, None);
+            continue;
+        }
+        let allowed = |kind| {
+            service
+                .authorize_encrypted_rtp_publish(claims, kind)
+                .is_ok()
+                .then(|| targets.clone())
+        };
+        ucr_webrtc::set_rtp_routes(
+            &publisher,
+            allowed(ucr_model::MediaKind::Audio),
+            allowed(ucr_model::MediaKind::Video),
+        );
     }
 }
 

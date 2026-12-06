@@ -53,3 +53,6 @@ webrtc = "=0.17.2"
 
 [lints]
 workspace = true
+
+[features]
+experimental-native-rtp = ["ucr-webrtc/experimental-native-rtp"]
