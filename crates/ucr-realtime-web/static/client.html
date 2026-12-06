@@ -234,6 +234,175 @@ function ucrIceServerKinds(servers){
 // "pending" means WebRTC start has not supplied iceServers yet.
 // "none" means a real offer/configuration returned no ICE servers.
 let ucrOfferedIceKinds="pending";
+let ucrIceGather={
+  startedAt:0, firstSrflxMs:null, firstRelayMs:null,
+  errors:[], servers:[], turnHasUrls:false, turnHasCredentials:false,
+  turnExpiresAtUnix:null, turnRemainingSecAtGather:null,
+  serversAppliedBeforeGather:false, privacyMode:null, iceTransportPolicy:null
+};
+function ucrSanitizeIceUrl(url){
+  if(typeof url!=="string")return null;
+  const trimmed=url.trim();
+  const m=trimmed.match(/^(turns?|stuns?):([^?]*)(?:\?(.*))?$/i);
+  if(!m)return null;
+  const scheme=m[1].toLowerCase();
+  let host=m[2];
+  // Drop userinfo if a malformed URL ever includes it.
+  if(host.includes("@"))host=host.slice(host.lastIndexOf("@")+1);
+  if(!/^(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::[0-9]{1,5})?$/.test(host)||host.length>253)return null;
+  let transport=null;
+  if(m[3]){
+    for(const part of m[3].split("&")){
+      const [key,value]=part.split("=");
+      if(key&&key.toLowerCase()==="transport"&&value)
+        transport=/^(udp|tcp)$/i.test(value)?value.toLowerCase():null;
+    }
+  }
+  return transport?scheme+":"+host+"?transport="+transport:scheme+":"+host;
+}
+function ucrTurnCredentialMeta(servers){
+  const list=Array.isArray(servers)?servers:[];
+  let turnHasUrls=false,turnHasCredentials=false,expiresAtUnix=null;
+  for(const server of list){
+    const urls=typeof server.urls==="string"?[server.urls]:server.urls;
+    if(!Array.isArray(urls)||!urls.some(url=>typeof url==="string"&&/^turns?:/i.test(url)))continue;
+    turnHasUrls=true;
+    const user=typeof server.username==="string"?server.username:"";
+    const cred=typeof server.credential==="string"?server.credential:"";
+    if(user&&cred){
+      turnHasCredentials=true;
+      const stamp=Number(user.split(":")[0]);
+      if(Number.isFinite(stamp)&&stamp>0)
+        expiresAtUnix=expiresAtUnix===null?stamp:Math.min(expiresAtUnix,stamp);
+    }
+  }
+  return {turnHasUrls,turnHasCredentials,expiresAtUnix};
+}
+function ucrDeviceClass(){
+  const nav=typeof navigator==="undefined"?null:navigator;
+  let platform=null,mobile=null,brands=null;
+  try{
+    const uaData=nav&&nav.userAgentData;
+    if(uaData){
+      platform=typeof uaData.platform==="string"?uaData.platform.slice(0,32):null;
+      mobile=typeof uaData.mobile==="boolean"?uaData.mobile:null;
+      if(Array.isArray(uaData.brands))
+        brands=uaData.brands.map(item=>String(item.brand||"").replace(/[^A-Za-z0-9 ._-]/g,"").slice(0,40)).filter(Boolean).slice(0,6);
+    }
+  }catch(_){}
+  const ua=nav&&typeof nav.userAgent==="string"?nav.userAgent:"";
+  if(platform===null){
+    if(/Windows/i.test(ua))platform="Windows";
+    else if(/Android/i.test(ua))platform="Android";
+    else if(/iPhone|iPad|iPod/i.test(ua))platform="iOS";
+    else if(/Mac OS X|Macintosh/i.test(ua))platform="macOS";
+    else if(/Linux/i.test(ua))platform="Linux";
+  }
+  if(mobile===null)mobile=/Android|iPhone|iPad|iPod/i.test(ua);
+  // Product family only: no full UA string (avoids extra fingerprinting in dumps).
+  let family="unknown";
+  if(/Edg\//.test(ua))family="Edge";
+  else if(/Chrome\//.test(ua)||(brands&&brands.some(b=>/Chrome|Chromium/i.test(b))))family="Chrome";
+  else if(/Firefox\//.test(ua))family="Firefox";
+  else if(/Safari\//.test(ua))family="Safari";
+  return {platform,mobile,family,touchPoints:nav?Number(nav.maxTouchPoints)||0:0};
+}
+function ucrResetIceGather(config,privacyMode){
+  const servers=config&&Array.isArray(config.iceServers)?config.iceServers:[];
+  const meta=ucrTurnCredentialMeta(servers);
+  const nowUnix=Math.floor(Date.now()/1000);
+  const urlSet=[];
+  for(const server of servers){
+    const urls=typeof server.urls==="string"?[server.urls]:server.urls;
+    if(!Array.isArray(urls))continue;
+    for(const url of urls){
+      const safe=ucrSanitizeIceUrl(url);
+      if(safe&&!urlSet.some(item=>item.url===safe))
+        urlSet.push({url:safe,gathered:0,errorCodes:[]});
+    }
+  }
+  ucrIceGather={
+    startedAt:0, firstSrflxMs:null, firstRelayMs:null,
+    errors:[], servers:urlSet, turnHasUrls:meta.turnHasUrls,
+    turnHasCredentials:meta.turnHasCredentials,
+    turnExpiresAtUnix:meta.expiresAtUnix,
+    turnRemainingSecAtGather:meta.expiresAtUnix!==null?meta.expiresAtUnix-nowUnix:null,
+    serversAppliedBeforeGather:ucrOfferedIceKinds!=="pending"&&ucrOfferedIceKinds!=="none",
+    privacyMode:privacyMode||null,
+    iceTransportPolicy:config&&config.iceTransportPolicy||null
+  };
+}
+function ucrNoteLocalCandidateType(type){
+  if(!ucrIceGather.startedAt)return;
+  const elapsed=Math.max(0,Math.round(performance.now()-ucrIceGather.startedAt));
+  if(type==="srflx"&&ucrIceGather.firstSrflxMs===null)ucrIceGather.firstSrflxMs=elapsed;
+  if(type==="relay"&&ucrIceGather.firstRelayMs===null)ucrIceGather.firstRelayMs=elapsed;
+}
+function ucrIceUrlMatchesCandidate(safeUrl,candidate,urlHint){
+  // Attribute only when Chrome reports the server URL. A typ relay/srflx
+  // line must not increment every turn:/stun: entry in the list.
+  const hint=ucrSanitizeIceUrl(urlHint||"")||"";
+  if(!hint)return false;
+  if(hint===safeUrl)return true;
+  return false; // No transport attribution without an exact server URL.
+}
+function ucrNoteIceCandidateError(event){
+  const url=ucrSanitizeIceUrl(event&&event.url||"");
+  const code=Number(event&&event.errorCode);
+  const text=null; // Browser error text can include private network addresses.
+  if(ucrIceGather.errors.length<16){
+    ucrIceGather.errors.push({
+      url, errorCode:Number.isFinite(code)?code:null, errorText:text||null,
+      timeMs:ucrIceGather.startedAt?Math.max(0,Math.round(performance.now()-ucrIceGather.startedAt)):null
+    });
+  }
+  if(url){
+    const row=ucrIceGather.servers.find(item=>item.url===url);
+    if(row&&Number.isFinite(code)&&row.errorCodes.length<8)row.errorCodes.push(code);
+  }
+  if(typeof ucrRecordDiagnostic==="function")
+    ucrRecordDiagnostic("ICE server error "+(Number.isFinite(code)?code:"?")+" "+(url||"unknown"),"webrtc");
+}
+function ucrAttachIceGatherDiagnostics(pc,config,privacyMode){
+  if(!pc)return;
+  ucrResetIceGather(config,privacyMode);
+  try{
+    const actual=pc.getConfiguration&&pc.getConfiguration();
+    if(actual&&actual.iceTransportPolicy)
+      ucrIceGather.iceTransportPolicy=actual.iceTransportPolicy;
+  }catch(_){}
+  const start=()=>{
+    if(peer!==pc)return;
+    if(!ucrIceGather.startedAt)ucrIceGather.startedAt=performance.now();
+  };
+  if(typeof pc.addEventListener==="function"){
+    pc.addEventListener("icegatheringstatechange",()=>{
+      if(pc.iceGatheringState==="gathering"||pc.iceGatheringState==="complete")start();
+    });
+    pc.addEventListener("icecandidateerror",event=>{if(peer===pc)ucrNoteIceCandidateError(event);});
+  }else{
+    pc.onicecandidateerror=event=>{if(peer===pc)ucrNoteIceCandidateError(event);};
+  }
+}
+function ucrPrivacyRouteSnapshot(){
+  const mode=ucrIceGather.privacyMode||"secure";
+  const canonical=mode==="private"?"elevated":mode==="maximum"?"maximum":"normal";
+  return {
+    privacyMode:mode,
+    privacyRoute:canonical,
+    iceTransportPolicy:ucrIceGather.iceTransportPolicy,
+    turnHasUrls:ucrIceGather.turnHasUrls,
+    turnHasCredentials:ucrIceGather.turnHasCredentials,
+    turnExpiresAtUnix:ucrIceGather.turnExpiresAtUnix,
+    turnRemainingSecAtGather:ucrIceGather.turnRemainingSecAtGather,
+    serversAppliedBeforeGather:ucrIceGather.serversAppliedBeforeGather,
+    firstSrflxMs:ucrIceGather.firstSrflxMs,
+    firstRelayMs:ucrIceGather.firstRelayMs,
+    candidateErrors:ucrIceGather.errors.slice(),
+    iceServers:ucrIceGather.servers.slice(),
+    deviceClass:typeof ucrDeviceClass==="function"?ucrDeviceClass():null
+  };
+}
 let ucrLastFailure=null,ucrLastActivationError=null;
 // Safe, bounded stage marker. A generic WebRTC category cannot tell whether
 // the offer/SDP/ICE phase was actually reached; never expose keys or SDP.
@@ -390,6 +559,7 @@ async function ucrCaptureIceStats(pc){
   if(!pc||typeof pc.getStats!=="function")return;
   try{
     const stats=await pc.getStats();
+    if(typeof peer!=="undefined"&&peer!==pc)return;
     const locals=Object.create(null),remotes=Object.create(null);
     let selectedPair=null;
     stats.forEach(report=>{
@@ -417,7 +587,8 @@ async function ucrCaptureIceStats(pc){
       offeredIceServerKinds:ucrOfferedIceKinds||"pending",
       localCandidateType:selectedLocal,
       remoteCandidateType:selectedRemote,
-      gatheredLocalTypes:gathered
+      gatheredLocalTypes:gathered,
+      ...ucrPrivacyRouteSnapshot()
     };
     ucrPersistMediaDiagnostics();
   }catch(_){}
@@ -551,7 +722,8 @@ function ucrDiagnosticReport(){
       offeredIceServerKinds:ucrOfferedIceKinds||"pending",
       localCandidateType:null,
       remoteCandidateType:null,
-      gatheredLocalTypes:null
+      gatheredLocalTypes:null,
+      ...ucrPrivacyRouteSnapshot()
     },
     lastFailure:ucrLastFailure,
     lastActivationError:ucrLastActivationError,
@@ -846,7 +1018,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-06-setup-r1";
+const UCR_CLIENT_BUILD="2026-12-06-prepage-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -3169,6 +3341,8 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
   let pc;
   try{
     pc=new RTCPeerConnection(rtcConfig);
+    if(typeof ucrAttachIceGatherDiagnostics==="function")
+      ucrAttachIceGatherDiagnostics(pc,rtcConfig,ui.privacyMode.value);
     if(typeof ucrInstallPathStats==="function")ucrInstallPathStats(pc);
   }catch(error){
     // The server allocated an offer, but the browser rejected peer creation.
@@ -3202,10 +3376,39 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
   pc.ondatachannel=event=>attachE2eeDataChannel(event.channel);
   pc.ontrack=event=>{event.track.stop();if(typeof e2eeAdapterReady==="undefined"||!e2eeAdapterReady)ui.status.textContent="Unexpected RTP track rejected; conference media must use endpoint E2EE transport.";};
   pc.onicecandidate=event=>{
+    if(peer!==pc||generation!==mediaCaptureGeneration)return;
+    if(typeof ucrIceGather!=="undefined"&&event.candidate&&event.candidate.candidate){
+      const typ=(event.candidate.candidate.match(/ typ (host|srflx|prflx|relay)\b/)||[])[1];
+      if(typ){
+        ucrNoteLocalCandidateType(typ);
+        const url=ucrSanitizeIceUrl(event.candidate.url||event.candidate.relatedAddress||"");
+        const row=ucrIceGather.servers.find(item=>ucrIceUrlMatchesCandidate(item.url,event.candidate.candidate,event.candidate.url));
+        if(row)row.gathered++;
+        else if(url){
+          const existing=ucrIceGather.servers.find(item=>item.url===url);
+          if(existing)existing.gathered++;
+        }
+      }
+    }
     if(!event.candidate||!sessionActive||!mediaActive||peer!==pc||
        generation!==mediaCaptureGeneration)return;
     if(!remoteDescriptionAccepted){pendingCandidates.push(event.candidate);return;}
     sendCandidate(event.candidate).catch(e=>{ui.status.textContent="ICE candidate rejected: "+e.message;});
+  };
+  pc.onicegatheringstatechange=()=>{
+    if(peer!==pc||generation!==mediaCaptureGeneration)return;
+    if(typeof ucrIceGather==="undefined")return;
+    if(pc.iceGatheringState==="gathering"&&!ucrIceGather.startedAt)
+      ucrIceGather.startedAt=performance.now();
+    if(pc.iceGatheringState==="complete"){
+      void ucrCaptureIceStats(pc);
+      if(rtcConfig.iceTransportPolicy==="relay"&&ucrIceGather.firstRelayMs===null){
+        // Relay policy is the enforcement owner. Do not close on a stale or
+        // incomplete stats snapshot; ordinary ICE failure uses canonical retry.
+        ucrRecordDiagnostic("Mandatory TURN gather completed without observed relay","webrtc");
+        ui.status.textContent="Повышенная приватность требует TURN. Прямой маршрут запрещён.";
+      }
+    }
   };
   pc.onconnectionstatechange=()=>{
     if(peer!==pc)return;
@@ -3250,6 +3453,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       ucrRecordDiagnostic("WebRTC remote offer applied","webrtc");
     const answer=await pc.createAnswer();
     ensureOwnedPeer();
+    if(typeof ucrIceGather!=="undefined"&&!ucrIceGather.startedAt)ucrIceGather.startedAt=performance.now();
     await pc.setLocalDescription(answer);
     ensureOwnedPeer();
     if(typeof ucrRecordDiagnostic==="function")

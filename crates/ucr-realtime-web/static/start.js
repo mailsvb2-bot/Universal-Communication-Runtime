@@ -1698,6 +1698,9 @@ async function beginMedia(callId) {
   if(navigating||accountScope!==selectedScope||!active||
      active.terminating||active.call.callId!==callId||
      active.call.state!=="active"||activeCallLocator()!==selectedLocator)return;
+  navigating = true;
+  let handoffComplete=false;
+  try {
   let grant;
   try{
     grant = await calls.join(callId);
@@ -1709,20 +1712,23 @@ async function beginMedia(callId) {
   if (!grant || grant.callId !== callId) throw Error("Call admission mismatch");
   // Periodic inspection may replace the object for the SAME active Call.
   // Fence by canonical Call/Device state, not mutable UI object identity.
-  if (navigating || uiAuthGeneration !== selectedGeneration ||
+  if (uiAuthGeneration !== selectedGeneration ||
       accountScope !== selectedScope || !active ||
       active.terminating || active.call.callId !== callId ||
       active.call.state !== "active" ||
       activeCallLocator() !== selectedLocator) return;
-  navigating = true;
   setCallStage(3, active?.call.media === "video" ? "Допуск подтверждён. Открывается защищённый видеоэкран…" : "Допуск подтверждён. Открывается защищённый экран аудиосвязи…");
-  clearInterval(timer);
   const next = new URL("/client.html",location.origin);
   // The signed media Join names the derived Group Call. Preserve only the
   // accepted canonical Direct Call id for independently authenticated renewal.
   sessionStorage.setItem("ucrFirstPartyDirectCall", callId);
   next.hash = grant.joinFragment.slice(1);
   location.replace(next.href);
+  handoffComplete=true;
+  clearInterval(timer);
+  } finally {
+    if(!handoffComplete)navigating=false;
+  }
 }
 // Warm the conference E2EE modules during ringing. They are public
 // revision-pinned assets; this is not a Join and does not start media.
@@ -1901,7 +1907,7 @@ async function refresh() {
     try {
       user = await restoreSession();
     } catch (error) {
-      if(refreshScope!==accountScope || refreshGeneration!==uiAuthGeneration)return;
+      if(refreshScope!==accountScope || refreshGeneration!==uiAuthGeneration || navigating)return;
       // Only an authorization/trust failure invalidates the visible identity.
       // Temporary network, rate-limit and 5xx failures keep the periodic
       // retry alive; no new Call/Join can succeed without server admission.
@@ -1911,7 +1917,7 @@ async function refresh() {
       }
       throw error;
     }
-    if(refreshScope!==accountScope || refreshGeneration!==uiAuthGeneration)return;
+    if(refreshScope!==accountScope || refreshGeneration!==uiAuthGeneration || navigating)return;
     if (accountScope !== principalScope(user)) {
       // Another tab may have changed Identity/Device while the UI was open.
       forgetActiveCall();
