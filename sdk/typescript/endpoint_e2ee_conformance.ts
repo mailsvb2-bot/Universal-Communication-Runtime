@@ -3147,7 +3147,12 @@ try {
   }).__ucrVideoAdaptation;
   const pressureBefore = pressureCounters?.transportPressureSkipped ?? 0;
   Object.defineProperty(globalThis, "ucrEncryptedTransportBufferedAmount", {
-    configurable: true, value: () => captureCount <= 8 ? 200_000 : 0,
+    configurable: true, value: (kind?: string) => {
+      // On the shared fallback channel both probes see the same backlog,
+      // even though this producer has no audio track.
+      assert.ok(kind === "video" || kind === "audio" || kind === undefined);
+      return captureCount <= 8 ? 200_000 : 0;
+    },
   });
   try {
     const throttled = new UcrBrowserWebCodecsProducer(() => {}, true);
