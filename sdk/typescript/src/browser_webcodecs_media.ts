@@ -29,7 +29,7 @@ import type { UcrEndpointMediaSources, UcrEndpointAdaptiveQualityV1, UcrVerified
  */
 // Aggregate-only observability: no media samples, participant identities or keys.
 const ucrMediaVisibilityRecoveries = new Set<() => void>();
-const ucrAudioCounters = {captured: 0, encoded: 0, received: 0, decoded: 0, scheduled: 0, dropped: 0, transportQueued: 0, inputPeak: 0, outputPeak: 0, playoutQueuedMs: 0, playoutJitterMs: 0, playoutRebases: 0, playoutCompleted: 0, playoutCompletedNonSilent: 0, playoutCancelled: 0, playoutSuspendedDrops: 0, lastInputAt: 0, lastPlayoutCompletedAt: 0, transportPressureSkipped: 0, encoderPressureSkipped: 0, pendingPublishSkipped: 0};
+const ucrAudioCounters = {captured: 0, encoded: 0, received: 0, decoded: 0, scheduled: 0, dropped: 0, transportQueued: 0, inputPeak: 0, outputPeak: 0, playoutQueuedMs: 0, playoutJitterMs: 0, playoutRebases: 0, playoutCompleted: 0, playoutCompletedNonSilent: 0, playoutCancelled: 0, playoutSuspendedDrops: 0, lastInputAt: 0, lastPlayoutCompletedAt: 0, transportPressureSkipped: 0, encoderPressureSkipped: 0, pendingPublishSkipped: 0, sendAccepted: 0, sendRejected: 0, sendBufferedPeak: 0};
 // Count actual encoded and rendered video separately; a connected DataChannel
 // and encrypted packet count are not evidence of remote picture delivery.
 const ucrVideoCounters = {captured: 0, encoded: 0, received: 0, decoded: 0, rendered: 0, keyframes: 0, firstEncodedAt: 0, firstReceivedAt: 0, firstDecodedAt: 0, encodedCodec: "unknown", receivedCodec: "unknown", decoderFailures: 0, decoderAsyncFailures: 0, decoderDecodeFailures: 0, decoderConfigFailures: 0, videoRenderFailures: 0, firstRenderedAt: 0, lastRenderedAt: 0, lastDecodedAt: 0, firstVisibleUnrenderedDecodeAt: 0, hiddenRenderSkips: 0, droppedStale: 0, hiddenSince: 0, hiddenTotalMs: 0, visibleSince: Date.now()};
@@ -491,7 +491,7 @@ export function ucrLossRttPressure(
 }
 // Aggregate quality telemetry exposed to privacy-safe call diagnostics.
 const ucrVideoAdaptation = {stage: 0, changes: 0, bufferedBytes: 0, encoderQueued: 0,
-  encodeLatencyMs: 0, encodeLatencyMaxMs: 0, transportPressureSkipped: 0,
+  encodeLatencyMs: 0, encodeLatencyMaxMs: 0, encodeReconfigures: 0, encodeSizeReconfigures: 0, encodeReconfigureDeferred: 0, encodePostConfigureLatencyMs: 0, encodePostConfigureMaxMs: 0, transportPressureSkipped: 0,
   targetBps: 0, drainBps: 0, queueDelayMs: 0, lossFeedback: 0, requestedKeyframesDeferred: 0};
 /** Bytes produced by all local encoders (audio + video) for the shared
  * encrypted transport; the rate controller derives the drain rate from it. */
@@ -719,6 +719,13 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     let forceKeyframe = false;
     let forceLowKeyframe = false;
     const encodeStartTimes = new Map<number, number>();
+    let pendingVideoConfig: {
+      config: Record<string, unknown>;
+      hwConfig: Record<string, unknown>;
+      sizeChanged: boolean;
+    } | null = null;
+    let lastEncodeSize: {width: number; height: number; fps: number} | null = null;
+    let ignorePostConfigureLatency = false;
     // Bound asynchronous seal/send work as well as the codec queue. A slow
     // publisher must not retain an unbounded chain of obsolete speech.
     let pendingAudioPublishes = 0;
@@ -745,9 +752,17 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
           if (started !== undefined) {
             encodeStartTimes.delete(chunk.timestamp);
             const elapsed = performance.now() - started;
-            ucrVideoAdaptation.encodeLatencyMs = Math.round(elapsed);
-            ucrVideoAdaptation.encodeLatencyMaxMs = Math.max(
-              ucrVideoAdaptation.encodeLatencyMaxMs, Math.round(elapsed));
+            const rounded = Math.round(elapsed);
+            ucrVideoAdaptation.encodeLatencyMs = rounded;
+            if (ignorePostConfigureLatency) {
+              ignorePostConfigureLatency = false;
+              ucrVideoAdaptation.encodePostConfigureLatencyMs = rounded;
+              ucrVideoAdaptation.encodePostConfigureMaxMs = Math.max(
+                ucrVideoAdaptation.encodePostConfigureMaxMs, rounded);
+            } else {
+              ucrVideoAdaptation.encodeLatencyMaxMs = Math.max(
+                ucrVideoAdaptation.encodeLatencyMaxMs, rounded);
+            }
           }
         }
         if (kind === "audio") pendingAudioPublishes++;
@@ -1064,14 +1079,19 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
                 const profile = ucrVideoStageProfile(qualityStage);
                 const software = !ucrVideoUsesH264();
                 const size = ucrVideoEncodeSize(width, height, profile.scale, software);
+                const fps = captureFrameRate(qualityStage);
                 const config = {...ucrVideoCodecConfig(), width: size.width, height: size.height,
-                  framerate: captureFrameRate(qualityStage),
-                  bitrate: next.bitrate, bitrateMode: "variable", latencyMode: "realtime"};
-                try {
-                  encoder.configure({...config, hardwareAcceleration: ucrVideoHw()});
-                } catch {
-                  encoder.configure(config);
-                }
+                  framerate: fps, bitrate: next.bitrate, bitrateMode: "variable",
+                  latencyMode: "realtime"};
+                const sizeChanged = !lastEncodeSize || lastEncodeSize.width !== size.width ||
+                  lastEncodeSize.height !== size.height || lastEncodeSize.fps !== fps;
+                // Never call encoder.configure while earlier frames are still
+                // in the hardware queue: on Windows that stalls the next
+                // keyframe for more than a second.
+                pendingVideoConfig = {
+                  config, hwConfig: {...config, hardwareAcceleration: ucrVideoHw()},
+                  sizeChanged: sizeChanged || stageChanged,
+                };
                 if (stageChanged) forceKeyframe = true;
               }
             }
@@ -1114,6 +1134,32 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
             nextVideoEncodeTimestamp = Number.NEGATIVE_INFINITY;
           if (kind === "video" && frame.timestamp < lastLowEncodeTimestamp)
             nextLowEncodeTimestamp = Number.NEGATIVE_INFINITY;
+          if (kind === "video" && pendingVideoConfig) {
+            if (pendingVideoConfig.sizeChanged && encoder.encodeQueueSize > 0) {
+              ucrVideoAdaptation.encodeReconfigureDeferred++;
+              continue;
+            }
+            if (encoder.encodeQueueSize === 0) {
+              const pending = pendingVideoConfig;
+              pendingVideoConfig = null;
+              try {
+                encoder.configure(pending.hwConfig);
+              } catch {
+                encoder.configure(pending.config);
+              }
+              lastEncodeSize = {
+                width: Number(pending.config.width),
+                height: Number(pending.config.height),
+                fps: Number(pending.config.framerate),
+              };
+              ucrVideoAdaptation.encodeReconfigures++;
+              if (pending.sizeChanged) {
+                ucrVideoAdaptation.encodeSizeReconfigures++;
+                ignorePostConfigureLatency = true;
+                forceKeyframe = true;
+              }
+            }
+          }
           const videoPacing = kind === "video" ?
             ucrAdvanceVideoPacing(frame.timestamp, nextVideoEncodeTimestamp,
               captureFrameRate(qualityStage)) : null;

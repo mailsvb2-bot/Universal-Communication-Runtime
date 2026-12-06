@@ -189,6 +189,9 @@ const ucrMediaStageMetrics = {
   videoSendQueueCongested: 0, sendInvalidEnvelope: 0,
   sendUnexpectedFailure: 0, sendUnavailable: 0,
   replayRejected: 0, replayDuplicate: 0, replayStale: 0,
+  decryptFailure: 0, epochReject: 0,
+  transportSendAccepted: 0, audioTransportSendAccepted: 0,
+  audioDcMessages: 0, videoDcMessages: 0,
   lastRxAudio: 0, lastRxVideo: 0,
   audioAuthenticatedFrames: 0, videoAuthenticatedFrames: 0,
 };
@@ -518,6 +521,11 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       } catch (_error) {
         if (inboundAudio && inboundStage === "DECODE_AND_PLAY")
           ucrMediaStageMetrics.audioDecodeFailure++;
+        if (inboundStage === "VERIFY_AND_DECRYPT") {
+          ucrMediaStageMetrics.decryptFailure++;
+          const message = String((_error as {message?: unknown})?.message || "");
+          if (/epoch/i.test(message)) ucrMediaStageMetrics.epochReject++;
+        }
         const code = "UCR_MEDIA_INBOUND_" + inboundStage;
         this.#onError(new Error(code));
         throw _error;
@@ -710,6 +718,8 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       if (metrics) {
         metrics.outboundFrames++;
         metrics.sealAndSendMs = Math.round(performance.now() - queuedAt);
+        ucrMediaStageMetrics.transportSendAccepted++;
+        if (frame.mediaKind === "audio") ucrMediaStageMetrics.audioTransportSendAccepted++;
       }
     }).catch((_error: unknown) => {
       let transportCode: unknown = null;
