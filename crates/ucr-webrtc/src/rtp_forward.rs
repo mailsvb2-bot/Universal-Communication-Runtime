@@ -635,31 +635,24 @@ fn resolve_routes(source: &SessionId, kind: RtpRouteKind) -> Vec<(String, Arc<Rt
         .collect()
 }
 
-async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpEndpoint>) {
-    let kind = if track.kind() == RTPCodecType::Audio {
-        RtpRouteKind::Audio
-    } else {
-        own.video_ssrc.store(track.ssrc(), Ordering::Relaxed);
-        RtpRouteKind::Video
-    };
-    let mut routes: Vec<(String, Arc<RtpEndpoint>)> = Vec::new();
-    let mut refreshed: Option<Instant> = None;
-    let mut highest_seq: Option<u16> = None;
-    // Last in-order media (non-padding) video packet: (seq, marker, picture id).
-    let mut last_media: Option<(u16, bool, Option<u16>)> = None;
-    let mut padding_gap: Option<(u16, u16)> = None;
-    while let Ok((mut packet, _)) = track.read_rtp().await {
-        observe_sealed_payload(kind, &packet.payload);
-        // A replaced peer must never inherit the replacement session routes.
-        let current = HUB.lock().is_ok_and(|hub| {
-            hub.get(&key(&source))
-                .is_some_and(|entry| Arc::ptr_eq(entry, &own))
-        });
-        if !current {
-            break;
-        }
+/// Publisher-leg sequence accounting, independent of subscriber routing.
+#[derive(Default)]
+struct PublisherSequence {
+    highest_seq: Option<u16>,
+    last_media: Option<(u16, bool, Option<u16>)>,
+}
+
+impl PublisherSequence {
+    fn observe(
+        &mut self,
+        kind: RtpRouteKind,
+        packet: &webrtc::rtp::packet::Packet,
+    ) -> Option<(u16, u16)> {
+        let mut padding_gap = None;
         let seq = packet.header.sequence_number;
-        let in_order = highest_seq.is_none_or(|high| seq.wrapping_sub(high).cast_signed() > 0);
+        let in_order = self
+            .highest_seq
+            .is_none_or(|high| seq.wrapping_sub(high).cast_signed() > 0);
         if !in_order && kind == RtpRouteKind::Video {
             // Publisher retransmission (NACK) or reordering.
             RTP_VIDEO_LATE_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -667,7 +660,7 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
         if in_order && kind == RtpRouteKind::Video {
             // Publisher-leg loss (media and padding alike); `video_late`
             // counts what NACK/retransmission later recovered.
-            if let Some(high) = highest_seq {
+            if let Some(high) = self.highest_seq {
                 let missing = seq.wrapping_sub(high).wrapping_sub(1);
                 if missing < 512 {
                     RTP_VIDEO_GAP_SEQS.fetch_add(u64::from(missing), Ordering::Relaxed);
@@ -675,13 +668,13 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
             }
         }
         if in_order {
-            highest_seq = Some(seq);
+            self.highest_seq = Some(seq);
         }
         if in_order && kind == RtpRouteKind::Video && !packet.payload.is_empty() {
             // A gap since the last media packet is harmless (padding probes
             // only) iff that frame had ended and this packet starts the very
             // next VP8 picture. Such gaps must never trigger keyframes.
-            if let Some((prev_seq, prev_marker, prev_pid)) = last_media {
+            if let Some((prev_seq, prev_marker, prev_pid)) = self.last_media {
                 let missing = seq.wrapping_sub(prev_seq).wrapping_sub(1);
                 if missing > 0 && missing < 512 {
                     let pid = vp8_picture_id(&packet.payload);
@@ -695,8 +688,33 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
                     }
                 }
             }
-            last_media = Some((seq, packet.header.marker, vp8_picture_id(&packet.payload)));
+            self.last_media = Some((seq, packet.header.marker, vp8_picture_id(&packet.payload)));
         }
+        padding_gap
+    }
+}
+
+async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpEndpoint>) {
+    let kind = if track.kind() == RTPCodecType::Audio {
+        RtpRouteKind::Audio
+    } else {
+        own.video_ssrc.store(track.ssrc(), Ordering::Relaxed);
+        RtpRouteKind::Video
+    };
+    let mut routes: Vec<(String, Arc<RtpEndpoint>)> = Vec::new();
+    let mut refreshed: Option<Instant> = None;
+    let mut sequence = PublisherSequence::default();
+    while let Ok((mut packet, _)) = track.read_rtp().await {
+        observe_sealed_payload(kind, &packet.payload);
+        // A replaced peer must never inherit the replacement session routes.
+        let current = HUB.lock().is_ok_and(|hub| {
+            hub.get(&key(&source))
+                .is_some_and(|entry| Arc::ptr_eq(entry, &own))
+        });
+        if !current {
+            break;
+        }
+        let padding_gap = sequence.observe(kind, &packet);
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
             let next = resolve_routes(&source, kind);
             let added = next
@@ -723,7 +741,7 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
         packet.header.extension = false;
         packet.header.extensions.clear();
         packet.header.extension_profile = 0;
-        if let Some((first, count)) = padding_gap.take() {
+        if let Some((first, count)) = padding_gap {
             for (_, target) in &routes {
                 if let Ok(mut history) = target.video_history.lock() {
                     history.mark_padding_gap(first, count);
