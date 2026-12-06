@@ -394,18 +394,28 @@ export function ucrVideoRateStep(
   }
   const queueMs = ucrVideoQueueDelayMs(sample.bufferedBytes, drainBps, 64_000);
   const growing = sample.bufferedBytes > state.lastBuffered && sample.bufferedBytes >= 4 * 1024;
-  const overuse = sample.congested || sample.devicePressure || sample.audioPressure === true ||
+  // Audio pressure is handled separately: the encode path already defers
+  // video for a bounded hold so speech can use the shared SCTP path.
+  // Treating that hold as video overuse snaps the target to 70 % of drain,
+  // drops a resolution stage (and forces a keyframe), then the controller
+  // climbs back until the next hold — 55 and 111 stage changes in a
+  // 17-minute relay call on 2026-12-06-pcm-r1.
+  const videoOveruse = sample.congested || sample.devicePressure ||
     sample.bufferedBytes >= 192 * 1024 || (sample.bufferedBytes >= 8 * 1024 && queueMs > 250);
   let targetBps = state.targetBps;
   let healthy = state.healthy;
-  if (overuse) {
-    // Leave headroom for audio and for draining the existing backlog.
+  if (videoOveruse) {
+    // Leave headroom for audio and for draining the existing video backlog.
     const bound = drainBps > 0 ? drainBps * 0.7 : targetBps * 0.5;
     // Apply multiplicative decrease per elapsed second, not per 200 ms
     // polling tick. Persistent pressure still reduces rate; a single burst
     // must not repeatedly collapse quality while the same queue drains.
     const seconds = Math.min(sample.elapsedMs, 1000) / 1000;
     targetBps = Math.min(targetBps * Math.pow(0.85, seconds), bound);
+    healthy = 0;
+  } else if (sample.audioPressure === true) {
+    // Hold the current target and do not climb. Do not apply the 70 % drain
+    // floor: that floor is for a video backlog, not for a speech hold.
     healthy = 0;
   } else if (sample.lossFeedback && (sample.congested || sample.bufferedBytes >= 8 * 1024)) {
     // Loss plus a backlog is congestion. An empty queue is not: the
