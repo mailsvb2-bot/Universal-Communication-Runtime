@@ -143,6 +143,65 @@ assert.ok(await ucrOpenNativeRtpFrame(receiver, "video", frame(d2, "delta", 9200
 assert.equal(await ucrOpenNativeRtpFrame(receiver, "video", frame(d2, "delta", 9200)), null,
   "replay of the late frame must still be rejected");
 
+// 10. Compact wire (header compression): deltas/audio between canonical
+// frames omit the stream context; the receiver rebuilds the exact canonical
+// envelope, so every auth/anti-replay check is unchanged.
+assert.equal(d1[3], 0xa0, "video delta must use the compact wire");
+report.videoDeltaOverheadBytes = d1.length - delta.length;
+for (let i = 0; i < 12; i++) { // warm-up canonical frames after the context starts
+  const w = new Uint8Array((await ucrSealNativeRtpFrame(sender, "audio", frame(opus, "", 1000 + i)))!);
+  assert.ok(await ucrOpenNativeRtpFrame(receiver, "audio", frame(w, "", 1000 + i)));
+}
+const opusCompact = new Uint8Array((await ucrSealNativeRtpFrame(sender, "audio", frame(opus, "", 1920)))!);
+assert.equal(opusCompact[0], 0xa0, "audio between refreshes must use the compact wire");
+assert.equal(contains(opusCompact, opus.subarray(10, 40)), false);
+report.audioCompactOverheadBytes = opusCompact.length - opus.length;
+// 10a. A receiver that never authenticated the context cannot open compact frames.
+const fresh = await endpoint(bridge("device-b", 2));
+const unknownBefore = counters.compactUnknownContext;
+assert.equal(await ucrOpenNativeRtpFrame(fresh, "audio", frame(opusCompact, "", 1920)), null);
+assert.equal(counters.compactUnknownContext, unknownBefore + 1);
+// 10b. A tampered canonical frame never teaches a context.
+const forgedCanonical = new Uint8Array((await ucrSealNativeRtpFrame(sender, "video", frame(keyPlain, "key", 9400)))!);
+forgedCanonical[forgedCanonical.length - 1] ^= 0x01;
+assert.equal(await ucrOpenNativeRtpFrame(fresh, "video", frame(forgedCanonical, "key", 9400)), null);
+const dAfterForged = new Uint8Array((await ucrSealNativeRtpFrame(sender, "video", frame(delta, "delta", 9500)))!);
+assert.equal(await ucrOpenNativeRtpFrame(fresh, "video", frame(dAfterForged, "delta", 9500)), null,
+  "context must come only from an authenticated canonical frame");
+// 10c. The genuine receiver opens compact audio; replay is still rejected.
+assert.deepEqual(new Uint8Array((await ucrOpenNativeRtpFrame(receiver, "audio", frame(opusCompact, "", 1920)))!), opus);
+assert.equal(await ucrOpenNativeRtpFrame(receiver, "audio", frame(opusCompact, "", 1920)), null,
+  "replayed compact frame must be rejected");
+// 10d. Any modified byte of a compact frame (marker/keyframe bit, context id,
+// epoch, sequence, timestamp, nonce, ciphertext, signature) is rejected.
+async function sealCompactAudio(ts: number): Promise<Uint8Array> {
+  for (let i = 0; i < 32; i++) {
+    const c = new Uint8Array((await ucrSealNativeRtpFrame(sender, "audio", frame(opus, "", ts)))!);
+    if (c[0] === 0xa0) return c;
+    assert.equal(c[0], 0x55, "audio is either canonical or compact");
+  }
+  throw new Error("no compact audio frame");
+}
+let compactTamperRejected = 0;
+const compactOffsets = [0, 1, 9, 10, 11, 13, 20, 40, 60, -30, -1];
+for (const offset of compactOffsets) {
+  const c = await sealCompactAudio(3000 + offset);
+  c[offset < 0 ? c.length + offset : offset] ^= 0x01;
+  if (await ucrOpenNativeRtpFrame(receiver, "audio", frame(c, "", 3000 + offset)) === null) compactTamperRejected++;
+}
+assert.equal(compactTamperRejected, compactOffsets.length, "every tampered compact frame must be rejected");
+// 10e. SFU splicing a compact audio frame onto the video context fails closed.
+const spliced = await sealCompactAudio(4000);
+spliced.set(d1.subarray(4, 12), 1);
+assert.equal(await ucrOpenNativeRtpFrame(receiver, "audio", frame(spliced, "", 4000)), null);
+// 10f. Audio refreshes a canonical frame at least every 15 frames.
+let canonicalSeen = 0;
+for (let i = 0; i < 15; i++) {
+  const a = new Uint8Array((await ucrSealNativeRtpFrame(sender, "audio", frame(opus, "", 5000 + i * 960)))!);
+  if (a[0] === 0x55) canonicalSeen++;
+}
+assert.ok(canonicalSeen >= 1, "audio must periodically send a canonical frame");
+
 // 8. Fail closed: no endpoint => drop, never plaintext.
 assert.equal(await ucrSealNativeRtpFrame(null, "video", frame(keyPlain, "key", 1)), null);
 assert.equal(await ucrOpenNativeRtpFrame(null, "video", frame(sealedKey, "key", 1)), null);

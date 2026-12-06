@@ -1020,7 +1020,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-06-rtp-proto-r1";
+const UCR_CLIENT_BUILD="2026-12-06-rtp-proto-r2";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -3498,7 +3498,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       // Sender AND receiver E2EE transforms first; only then attach tracks.
       const module=await import("./endpoint-media/reference_browser_media_installer.js");
       ensureOwnedPeer();
-      if(module.installUcrNativeRtpE2ee(pc,ucrNativeRtpEndpoint)<2)throw new Error("Native E2EE RTP transforms incomplete; refusing plaintext RTP");
+      if(module.installUcrNativeRtpE2ee(pc,()=>peer===pc&&generation===mediaCaptureGeneration?ucrNativeRtpEndpoint():null)<2)throw new Error("Native E2EE RTP transforms incomplete; refusing plaintext RTP");
       pc.__ucrNativeRtpTransforms=true;
       for(const transceiver of pc.getTransceivers()){
         const kind=transceiver.receiver.track?.kind;

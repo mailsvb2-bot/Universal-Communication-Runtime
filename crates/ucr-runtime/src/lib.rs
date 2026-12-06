@@ -3428,7 +3428,7 @@ fn install_encrypted_rtp_route_authority(
                 let now = ucr_webrtc::rtp_forward_counters();
                 if now != last_report {
                     eprintln!(
-                        "UCR_RTP_PROTO forwarded={} unrouted={} pli_relayed={} audio_sealed={}/{} video_frame_starts_sealed={}/{} padding_only={}",
+                        "UCR_RTP_PROTO forwarded={} unrouted={} pli_relayed={} audio_sealed={}/{} video_frame_starts_sealed={}/{} padding_only={} video_gap={} video_late={} sub_nacked={} resent={} unrecoverable={}",
                         now.forwarded_packets,
                         now.unrouted_packets,
                         now.relayed_keyframe_requests,
@@ -3436,7 +3436,12 @@ fn install_encrypted_rtp_route_authority(
                         now.audio_packets,
                         now.video_frame_starts_sealed,
                         now.video_frame_starts,
-                        now.empty_payloads
+                        now.empty_payloads,
+                        now.video_gap_seqs,
+                        now.video_late_packets,
+                        now.subscriber_nacked_packets,
+                        now.resent_packets,
+                        now.unrecoverable_gaps
                     );
                     last_report = now;
                 }

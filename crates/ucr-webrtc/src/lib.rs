@@ -2084,6 +2084,13 @@ fn live_webrtc_setting_engine(config: &WebRtcSessionConfig) -> SettingEngine {
     if let Some(relay) = waits.relay {
         engine.set_relay_acceptance_min_wait(Some(relay));
     }
+    if rtp_media_transport_enabled_from_env() {
+        // SRTP anti-replay stays on, with the libwebrtc-sized window: the
+        // webrtc-rs default (64 packets) rejects legitimate NACK
+        // retransmissions as replays once ~64 newer packets (incl. Chrome's
+        // padding probes on the media SSRC) arrived first.
+        engine.set_srtp_replay_protection_window(rtp_forward::RTP_SRTP_REPLAY_WINDOW);
+    }
     engine
 }
 
@@ -2252,18 +2259,12 @@ async fn create_live_peer_engine(
         media_engine.register_default_codecs()
     }
     .map_err(|_| LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::Internal))?;
-    if rtp_media_transport_enabled_from_env() {
-        // Audio NACK: lost Opus packets are retransmitted hop-by-hop.
-        media_engine.register_feedback(
-            webrtc::rtp_transceiver::RTCPFeedback {
-                typ: "nack".to_owned(),
-                parameter: String::new(),
-            },
-            RTPCodecType::Audio,
-        );
+    let registry = if rtp_media_transport_enabled_from_env() {
+        rtp_forward::register_rtp_interceptors(Registry::new(), &mut media_engine)
+    } else {
+        register_default_interceptors(Registry::new(), &mut media_engine)
     }
-    let registry = register_default_interceptors(Registry::new(), &mut media_engine)
-        .map_err(|_| LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::Internal))?;
+    .map_err(|_| LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::Internal))?;
     let api = APIBuilder::new()
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
