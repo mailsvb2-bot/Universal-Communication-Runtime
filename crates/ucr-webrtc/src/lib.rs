@@ -422,7 +422,7 @@ pub const LIVE_WEBRTC_OFFER_GATHER_BUDGET_MILLIS: u64 = 1_000;
 /// candidate for a relay line to appear in the un-trickled offer. A nearby
 /// TURN allocate usually finishes in this window; if it does not, the offer
 /// still returns and later server candidates continue as prflx. This is not
-/// the 1 s historical budget and not STUN_GATHER_TIMEOUT.
+/// the 1 s historical budget and not `STUN_GATHER_TIMEOUT`.
 pub const LIVE_WEBRTC_OFFER_RELAY_GRACE: Duration = Duration::from_millis(150);
 /// Under policy All, a succeeded relay pair is held this long for a direct
 /// pair to outrank it. The engine default is 2 s. Both browsers on the
