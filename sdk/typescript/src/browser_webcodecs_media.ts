@@ -754,14 +754,12 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
             const elapsed = performance.now() - started;
             const rounded = Math.round(elapsed);
             ucrVideoAdaptation.encodeLatencyMs = rounded;
+            ucrVideoAdaptation.encodeLatencyMaxMs = Math.max(ucrVideoAdaptation.encodeLatencyMaxMs, rounded);
             if (ignorePostConfigureLatency) {
               ignorePostConfigureLatency = false;
               ucrVideoAdaptation.encodePostConfigureLatencyMs = rounded;
               ucrVideoAdaptation.encodePostConfigureMaxMs = Math.max(
                 ucrVideoAdaptation.encodePostConfigureMaxMs, rounded);
-            } else {
-              ucrVideoAdaptation.encodeLatencyMaxMs = Math.max(
-                ucrVideoAdaptation.encodeLatencyMaxMs, rounded);
             }
           }
         }
@@ -835,6 +833,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
       const config = {...ucrVideoCodecConfig(), width: size.width, height: size.height,
         framerate: captureFrameRate(0),
         bitrate: quality.bitrate, bitrateMode: "variable", latencyMode: "realtime"};
+      lastEncodeSize = {width: size.width, height: size.height, fps: captureFrameRate(0)};
       // On some Windows GPU stacks configure(prefer-hardware) succeeds but
       // the asynchronous first encode fails, leaving a live camera and zero
       // encoded video frames. Prefer a software VP8 encoder for the first call;

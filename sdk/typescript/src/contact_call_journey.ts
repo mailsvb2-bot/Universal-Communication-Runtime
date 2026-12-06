@@ -12,10 +12,6 @@ import {
   type UcrPrivateContact,
   type UcrPrivateContactsStorage,
 } from "./private_contacts.ts";
-import {
-  captureFirstPartySessionEpoch,
-  firstPartySessionEpochState,
-} from "./first_party_session_epoch.ts";
 
 /**
  * Only the canonical Call owner can advance the state of a direct call.
@@ -161,15 +157,7 @@ export function createUcrContactCallJourney(
   async function session(): Promise<UcrAuthenticatedFirstEntry> {
     return snapshotAuth(await host.resumeAuthenticatedDevice());
   }
-  async function stillSame(
-    auth: UcrAuthenticatedFirstEntry,
-    epochAtStart: number | null,
-  ): Promise<void> {
-    const state = firstPartySessionEpochState(epochAtStart);
-    if (state === "changed") {
-      throw new Error("first-party account or Device switched during Call");
-    }
-    if (state === "same") return;
+  async function stillSame(auth: UcrAuthenticatedFirstEntry): Promise<void> {
     if (!sameUser(auth,await session())) {
       throw new Error("first-party account or Device switched during Call");
     }
@@ -180,45 +168,41 @@ export function createUcrContactCallJourney(
       identityId:auth.participantId,
     },storage);
   }
-  async function retrieve(
-    auth: UcrAuthenticatedFirstEntry,
-    callId: string,
-    epochAtStart: number | null,
-  ) {
+  async function retrieve(auth: UcrAuthenticatedFirstEntry,callId: string) {
     identifier(callId,"Call");
     const snapshot=checkedCall(await host.getDirectCall(auth,callId),auth);
     if (snapshot.callId!==callId) throw new Error("canonical Call lookup mismatch");
-    await stillSame(auth, epochAtStart);
+    await stillSame(auth);
     return snapshot;
   }
   return {
     /** Contacts are read only from the logged-in user's encrypted local book. */
     async contacts(): Promise<readonly UcrPrivateContact[]> {
-      const auth=await session(), epoch=captureFirstPartySessionEpoch(), entries=await book(auth).list();
-      await stillSame(auth, epoch);
+      const auth=await session(), entries=await book(auth).list();
+      await stillSame(auth);
       return entries;
     },
     async addContact(name:string,peerIdentityId:string):Promise<UcrPrivateContact> {
-      const auth=await session(), epoch=captureFirstPartySessionEpoch();
+      const auth=await session();
       identifier(peerIdentityId,"peer Identity");
       if (peerIdentityId===auth.participantId) throw new Error("cannot add self as peer");
       const entry=await book(auth).add(name,peerIdentityId);
-      await stillSame(auth, epoch);
+      await stillSame(auth);
       return entry;
     },
     async renameContact(contactId:string,name:string):Promise<void> {
-      const auth=await session(), epoch=captureFirstPartySessionEpoch();
+      const auth=await session();
       await book(auth).rename(contactId,name);
-      await stillSame(auth, epoch);
+      await stillSame(auth);
     },
     async removeContact(contactId:string):Promise<void> {
-      const auth=await session(), epoch=captureFirstPartySessionEpoch();
+      const auth=await session();
       await book(auth).remove(contactId);
-      await stillSame(auth, epoch);
+      await stillSame(auth);
     },
     /** One click = one canonical StartCall; never turn a Contact into a Join. */
     async start(contactId:string,media:UcrDirectCallMedia,idempotencyKey:string):Promise<UcrDirectCall> {
-      const auth=await session(), epoch=captureFirstPartySessionEpoch();
+      const auth=await session();
       if (!["audio","video"].includes(media)) throw new Error("invalid call media");
       identifier(idempotencyKey,"Call idempotency key");
       const contact=(await book(auth).list()).find(c=>c.id===contactId);
@@ -227,7 +211,7 @@ export function createUcrContactCallJourney(
       identifier(peer,"peer Identity");
       if (peer===auth.participantId) throw new Error("cannot call own Identity");
       await prepare(auth);
-      await stillSame(auth, epoch);
+      await stillSame(auth);
       const call=checkedCall(await host.startDirectCall(auth,{
         peerIdentityId:peer,media,idempotencyKey,
       }),auth);
@@ -236,7 +220,7 @@ export function createUcrContactCallJourney(
           !["inviting","ringing"].includes(call.state)) {
         throw new Error("canonical Call not addressed to selected contact");
       }
-      await stillSame(auth, epoch);
+      await stillSame(auth);
       return call;
     },
     /**
@@ -253,10 +237,10 @@ export function createUcrContactCallJourney(
       compromisedCallId:string,
       recoveryIdempotencyKey:string,
     ):Promise<UcrDirectCall> {
-      const auth=await session(), epoch=captureFirstPartySessionEpoch();
+      const auth=await session();
       identifier(compromisedCallId,"compromised Call");
       identifier(recoveryIdempotencyKey,"recovery idempotency key");
-      const previous=await retrieve(auth,compromisedCallId, epoch);
+      const previous=await retrieve(auth,compromisedCallId);
       if (previous.callerIdentityId!==auth.participantId) {
         throw new Error("only the previous Call initiator can restart its media Group");
       }
@@ -264,7 +248,7 @@ export function createUcrContactCallJourney(
         throw new Error("compromised Call must be canonically terminated before restart");
       }
       await prepare(auth);
-      await stillSame(auth, epoch);
+      await stillSame(auth);
       const fresh=checkedCall(await host.startDirectCall(auth,{
         peerIdentityId:previous.calleeIdentityId,
         media:previous.media,
@@ -277,11 +261,11 @@ export function createUcrContactCallJourney(
           !["inviting","ringing"].includes(fresh.state)) {
         throw new Error("MLS recovery requires an independently created canonical Call");
       }
-      await stillSame(auth, epoch);
+      await stillSame(auth);
       return fresh;
     },
     async incoming():Promise<readonly UcrDirectCall[]> {
-      const auth=await session(), epoch=captureFirstPartySessionEpoch();
+      const auth=await session();
       const response=await host.listIncomingDirectCalls(auth);
       if (!Array.isArray(response) || response.length>100) {
         throw new Error("invalid authenticated incoming Call collection");
@@ -292,19 +276,19 @@ export function createUcrContactCallJourney(
           new Set(calls.map(c=>c.callId)).size!==calls.length) {
         throw new Error("foreign or invalid incoming Call");
       }
-      await stillSame(auth, epoch);
+      await stillSame(auth);
       return calls;
     },
     async inspect(callId:string):Promise<UcrDirectCall> {
-      const auth=await session(), epoch=captureFirstPartySessionEpoch();
-      return retrieve(auth,callId, epoch);
+      const auth=await session();
+      return retrieve(auth,callId);
     },
     async signal(callId:string,action:UcrDirectCallAction):Promise<UcrDirectCall> {
-      const auth=await session(), epoch=captureFirstPartySessionEpoch();
+      const auth=await session();
       if (!["accept","reject","busy","cancel","hangup"].includes(action)) {
         throw new Error("unsupported canonical Call signal");
       }
-      const before=await retrieve(auth,callId, epoch);
+      const before=await retrieve(auth,callId);
       if (["accept","reject","busy"].includes(action) &&
           (before.calleeIdentityId!==auth.participantId ||
            !["inviting","ringing"].includes(before.state))) {
@@ -321,7 +305,7 @@ export function createUcrContactCallJourney(
         throw new Error("no active Call to end");
       }
       await prepare(auth);
-      await stillSame(auth, epoch);
+      await stillSame(auth);
       const result=checkedCall(await host.signalDirectCall(auth,{
         callId,action,expectedRevision:before.revision,
       }),auth);
@@ -340,21 +324,21 @@ export function createUcrContactCallJourney(
       if (result.state!==expectedState) {
         throw new Error("canonical Call signal returned unexpected state");
       }
-      await stillSame(auth, epoch);
+      await stillSame(auth);
       return result;
     },
     /** Entry requires live ACCEPTED canonical Call and own trusted signer. */
     async join(callId:string):Promise<UcrCanonicalJoinIssuance> {
-      const auth=await session(), epoch=captureFirstPartySessionEpoch();
-      const before=await retrieve(auth,callId, epoch);
+      const auth=await session();
+      const before=await retrieve(auth,callId);
       if (before.state!=="active") throw new Error("recipient has not accepted Call");
       await prepare(auth);
-      await stillSame(auth, epoch);
+      await stillSame(auth);
       const issued=checkedJoin(await host.issueSignedJoinForAcceptedCall(auth,{
         callId,expectedRevision:before.revision,
       }),auth,callId);
       await prepare({...auth,callId,sessionId:issued.sessionId},true);
-      const current=await retrieve(auth,callId, epoch);
+      const current=await retrieve(auth,callId);
       assertCallIdentity(before,current);
       // Join was issued against before.revision. An intervening Call change,
       // even one that returns to ACTIVE, makes this grant stale for the SDK.
@@ -362,7 +346,7 @@ export function createUcrContactCallJourney(
         throw new Error("canonical Call changed during signed Join issuance");
       }
       if (current.state!=="active") throw new Error("Call ended before media admission");
-      await stillSame(auth, epoch);
+      await stillSame(auth);
       return issued;
     },
   };

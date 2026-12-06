@@ -258,12 +258,13 @@ function ucrActivationOpStart(name){
   const existing=ucrActivationOps[name];
   if(existing&&existing.endMs===null){
     existing.depth=(existing.depth||1)+1;
-    return;
+    return existing;
   }
   ucrActivationOps[name]={name,startedAt:now,startMs:Math.max(0,Math.round(now-ucrActivationStartedAt)),endMs:null,durationMs:null,depth:1};
+  return ucrActivationOps[name];
 }
-function ucrActivationOpEnd(name){
-  const op=ucrActivationOps[name];
+function ucrActivationOpEnd(op){
+  if(!op||ucrActivationOps[op.name]!==op)return;
   if(!op||op.endMs!==null)return;
   op.depth=(op.depth||1)-1;
   if(op.depth>0)return;
@@ -1132,10 +1133,10 @@ async function saveEndpointState(key,value,expectedExisting=undefined){
   return persist();
 }
 async function loadEndpointState(key){
-  if(typeof ucrActivationOpStart==="function")ucrActivationOpStart("CRYPTO_STATE");
+  const opCRYPTO_STATE=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("CRYPTO_STATE"):null;
   try{
   return await loadEndpointStateUnmetered(key);
-  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd("CRYPTO_STATE");}
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opCRYPTO_STATE);}
 }
 async function loadEndpointStateUnmetered(key){
   key=endpointStateKey(key);const db=await openEndpointStateDb();
@@ -1290,10 +1291,10 @@ window.ucrEndpointWrappingKeyVault=Object.freeze({
   getWrappingKey:getEndpointWrappingKey
 });
 async function loadEndpointWasmModule(){
-  if(typeof ucrActivationOpStart==="function")ucrActivationOpStart("WASM_LOAD");
+  const opWASM_LOAD=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("WASM_LOAD"):null;
   try{
   return await loadEndpointWasmModuleUnmetered();
-  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd("WASM_LOAD");}
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opWASM_LOAD);}
 }
 async function loadEndpointWasmModuleUnmetered(){
   if(endpointWasmModulePromise)return endpointWasmModulePromise;
@@ -1345,10 +1346,10 @@ function ucrTransientGatewayFailure(error){
   return (error?.status===502||error?.status===504)&&UCR_TRANSIENT_GATEWAY_CODES.has(error?.code);
 }
 async function fetchEndpointMlsContext(signal){
-  if(typeof ucrActivationOpStart==="function")ucrActivationOpStart("MLS_CONTEXT");
+  const opMLS_CONTEXT=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("MLS_CONTEXT"):null;
   try{
   return await fetchEndpointMlsContextUnmetered(signal);
-  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd("MLS_CONTEXT");}
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opMLS_CONTEXT);}
 }
 async function fetchEndpointMlsContextUnmetered(signal){
   // Both signed first-party grants may be issued before both realtime Join
@@ -1398,13 +1399,13 @@ async function fetchEndpointMlsContextUnmetered(signal){
   }
 }
 async function fetchEndpointMlsBootstrap(signal){
-  if(typeof ucrActivationOpStart==="function")ucrActivationOpStart("MLS_WELCOME");
+  const opMLS_WELCOME=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("MLS_WELCOME"):null;
   try{
   const response=await api("/v1/realtime/mls-bootstrap",body(),signal);
   const bootstrap=await response.json();
   if(!bootstrap||bootstrap.ok!==true||typeof bootstrap.group_id!=="string"||!bootstrap.welcome_crypto_state||!bootstrap.current_crypto_state||!Array.isArray(bootstrap.subsequent_commits))throw new Error("Invalid MLS bootstrap");
   return bootstrap;
-  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd("MLS_WELCOME");}
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opMLS_WELCOME);}
 }
 function endpointBootstrapStates(bootstrap){
   const states=[bootstrap.welcome_crypto_state];
@@ -1425,10 +1426,10 @@ function endpointApplyBootstrapCommits(state,bootstrap,startCommitIndex=0){
   }
 }
 async function restoreEndpointMlsSnapshot(module,groupId,snapshot,bootstrap){
-  if(typeof ucrActivationOpStart==="function")ucrActivationOpStart("MLS_RESTORE");
+  const opMLS_RESTORE=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("MLS_RESTORE"):null;
   try{
   return await restoreEndpointMlsSnapshotUnmetered(module,groupId,snapshot,bootstrap);
-  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd("MLS_RESTORE");}
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opMLS_RESTORE);}
 }
 async function restoreEndpointMlsSnapshotUnmetered(module,groupId,snapshot,bootstrap){
   const key=endpointPersistenceStorageKey();
@@ -1485,10 +1486,11 @@ function retireEndpointMlsState(){
   delete window.ucrEndpointMlsSession;
 }
 async function ensureEndpointMlsReady(){
-  if(typeof ucrActivationOpStart==="function")ucrActivationOpStart("MLS_ADMISSION");
+  if(endpointMlsState)return endpointMlsState;
+  const opMLS_ADMISSION=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("MLS_ADMISSION"):null;
   try{
   return await ensureEndpointMlsReadyUnmetered();
-  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd("MLS_ADMISSION");}
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opMLS_ADMISSION);}
 }
 async function ensureEndpointMlsReadyUnmetered(){
   if(endpointMlsState)return endpointMlsState;
@@ -1518,7 +1520,7 @@ async function ensureEndpointMlsReadyUnmetered(){
 // recipient-bound Welcome. Never fetch a legacy realtime registration package
 // or create a new KeyPackage after the signed Join has been issued.
 async function restoreAuthenticatedFirstPartyMls(module,context,identity,sealed,signal,requireCurrent){
-  if(typeof ucrActivationOpStart==="function")ucrActivationOpStart("MLS_RESTORE");
+  const opMLS_RESTORE=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("MLS_RESTORE"):null;
   try{
   const host=firstPartyCanonicalHttpHost;
   const callId=sessionStorage.getItem("ucrFirstPartyDirectCall");
@@ -1549,10 +1551,10 @@ async function restoreAuthenticatedFirstPartyMls(module,context,identity,sealed,
   }
   const key=endpointPersistenceStorageKey(identity);
   if(!key||sealed===null)throw new Error("First-party private MLS state was not saved before Join");
-  if(typeof ucrActivationOpStart==="function")ucrActivationOpStart("CRYPTO_STATE");
-  const wrappingKey=await getEndpointWrappingKey(key,{requireExisting:true});
-  let restored=null;
+  const opCRYPTO_STATE=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("CRYPTO_STATE"):null;
+  let wrappingKey=null,restored=null;
   try{
+    wrappingKey=await getEndpointWrappingKey(key,{requireExisting:true});
     requireCurrent();
     try{
       restored=module.EndpointMlsState.restore(
@@ -1566,13 +1568,13 @@ async function restoreAuthenticatedFirstPartyMls(module,context,identity,sealed,
       }
       // Only the independently authenticated recipient may use the durable
       // Welcome for the exact KeyPackage previously published by this Device.
-      if(typeof ucrActivationOpStart==="function")ucrActivationOpStart("MLS_WELCOME");
+      const opMLS_WELCOME=typeof ucrActivationOpStart==="function"?ucrActivationOpStart("MLS_WELCOME"):null;
       let handoff;
       try{
       handoff=await host.fetchEndpointMlsBootstrap(user,{
         callId,expectedRevision:call.revision
       });
-      }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd("MLS_WELCOME");}
+      }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opMLS_WELCOME);}
       requireCurrent();
       if(handoff.groupId!==descriptor.groupId||
          handoff.cryptoEpoch!==descriptor.cryptoEpoch||
@@ -1600,11 +1602,11 @@ async function restoreAuthenticatedFirstPartyMls(module,context,identity,sealed,
       crypto_epoch:descriptor.cryptoEpoch,crypto_state_ref:descriptor.cryptoStateRef
     }}};
   }finally{
-    wrappingKey.fill(0);
+    wrappingKey?.fill(0);
     if(restored&&typeof restored.free==="function")restored.free();
-    if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd("CRYPTO_STATE");
+    if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opCRYPTO_STATE);
   }
-  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd("MLS_RESTORE");}
+  }finally{if(typeof ucrActivationOpEnd==="function")ucrActivationOpEnd(opMLS_RESTORE);}
 }
 async function bootstrapEndpointMlsForCurrentAdmission(generation,signal){
   const sessionGeneration=sessionLifecycleGeneration;
@@ -2207,7 +2209,14 @@ function sendE2eeEnvelope(wire,mediaKind,keyframe=false){
       throw ucrTransportError("UCR_TRANSPORT_CHANNEL_CLOSED","Audio stream closed");
     if(bytes.length>16000||audio.bufferedAmount+bytes.length>16000)
       throw ucrTransportError("UCR_TRANSPORT_QUEUE_CONGESTED","Audio stream congested");
-    audio.send(bytes);
+    try{audio.send(bytes);}catch(error){
+      if(window.__ucrAudioCounters)window.__ucrAudioCounters.sendRejected++;
+      throw error;
+    }
+    if(window.__ucrAudioCounters){
+      window.__ucrAudioCounters.sendAccepted++;
+      window.__ucrAudioCounters.sendBufferedPeak=Math.max(window.__ucrAudioCounters.sendBufferedPeak,audio.bufferedAmount||0);
+    }
     ucrAdmittedBytesByChannel.set(audio,(ucrAdmittedBytesByChannel.get(audio)||0)+bytes.byteLength);
     if(typeof packetCount==="number"){packetCount++;if(typeof ui!=="undefined"&&ui.packets)ui.packets.textContent=String(packetCount);}
     if(window.__ucrAudioCounters)window.__ucrAudioCounters.transportQueued++;
@@ -3720,7 +3729,8 @@ async function join(){
     if(generation!==sessionLifecycleGeneration)return;
     // Overlap Welcome/context/restore with remaining Join admission work
     // and later ICE. ensureEndpointMlsReady is single-flight.
-    void ensureEndpointMlsReady().catch(()=>{});
+    if(data.admission_state==="admitted"&&typeof ensureEndpointMlsReady==="function")
+      void ensureEndpointMlsReady().catch(()=>{});
     const handoff=pendingRenewalHandoff;
     if(handoff&&handoff.generation===generation&&handoff.token===token){
       // A successful replacement Join is independently authenticated only

@@ -2121,10 +2121,13 @@ pub fn live_webrtc_offer_candidates_ready(
 
 fn ice_servers_include_turn(config: &WebRtcSessionConfig) -> bool {
     config.ice_servers.iter().any(|server| {
-        server
-            .urls
-            .iter()
-            .any(|url| url.len() >= 4 && url[..4].eq_ignore_ascii_case("turn"))
+        server.urls.iter().any(|url| {
+            url.get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("turn:"))
+                || url
+                    .get(..6)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("turns:"))
+        })
     })
 }
 

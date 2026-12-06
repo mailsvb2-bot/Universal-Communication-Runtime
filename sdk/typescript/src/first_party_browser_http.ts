@@ -11,12 +11,6 @@ import type {
   UcrCanonicalJoinIssuance,
   UcrFirstPartyAuthenticatedUserHost,
 } from "./canonical_first_party_call_entry.ts";
-import {
-  bumpFirstPartySessionEpoch,
-  captureFirstPartySessionEpoch,
-  ensureFirstPartySessionEpoch,
-  firstPartySessionEpochState,
-} from "./first_party_session_epoch.ts";
 
 /**
  * First-party browser transport only: the server, not this code, owns
@@ -472,7 +466,6 @@ export async function authenticateUcrFirstPartyDevice(
   if (!sameBinding(auth,result)) {
     throw new Error("first-party server authenticated a different Identity or Device");
   }
-  bumpFirstPartySessionEpoch();
   return result;
 }
 
@@ -579,7 +572,6 @@ async function firstPartyAccountEnrollment(
   exactKeys(result,["binding","recoveryCode"]);
   const resolved=parseBinding(result.binding);
   if(!sameBinding(resolved,binding))throw Error("server enrolled a different user/Device");
-  bumpFirstPartySessionEpoch();
   const next=decodeBase64Url(result.recoveryCode,32);
   return {binding:resolved,recoveryCode:encodeBase64Url(next)};
 }
@@ -660,9 +652,6 @@ export function createUcrFirstPartyHttpHost(
   let lastSessionUser: UcrAuthenticatedFirstEntry | null = null;
   const session = async (): Promise<UcrAuthenticatedFirstEntry> => {
     const user = parseBinding(await request("GET", "/v1/first-party/session"));
-    // A restored cookie session must have a durable epoch so later MLS/Call
-    // fences can skip a redundant GET when the Device has not changed.
-    ensureFirstPartySessionEpoch();
     lastSessionUser = user;
     return user;
   };
@@ -676,16 +665,9 @@ export function createUcrFirstPartyHttpHost(
   };
   // A response from a previously authenticated Device must not be consumed
   // after the browser changes account or Device while the request is pending.
-  // Capture `epochAtStart` BEFORE the fenced request is sent.
   const requireSameSession = async (
     auth: UcrAuthenticatedFirstEntry,
-    epochAtStart: number | null,
   ): Promise<void> => {
-    const state = firstPartySessionEpochState(epochAtStart);
-    if (state === "changed") {
-      throw new Error("first-party account or Device changed during MLS/Join operation");
-    }
-    if (state === "same") return;
     if (!sameBinding(auth, await session())) {
       throw new Error("first-party account or Device changed during MLS/Join operation");
     }
@@ -704,9 +686,8 @@ export function createUcrFirstPartyHttpHost(
       deviceId: context.deviceId,
     });
     refuseForeignBinding(user);
-    const epoch = captureFirstPartySessionEpoch();
     const trust = parseTrust(await request("POST", "/v1/first-party/device/inspect", {binding: user}));
-    await requireSameSession(user, epoch);
+    await requireSameSession(user);
     return trust;
   };
   const requestFenced = async (
@@ -716,9 +697,8 @@ export function createUcrFirstPartyHttpHost(
     auth: UcrAuthenticatedFirstEntry,
   ): Promise<unknown> => {
     refuseForeignBinding(auth);
-    const epoch = captureFirstPartySessionEpoch();
     const value = await request(method, path, data);
-    await requireSameSession(auth, epoch);
+    await requireSameSession(auth);
     return value;
   };
 
@@ -1007,8 +987,7 @@ export function createUcrFirstPartyHttpHost(
         binding: auth, callId: requiredId(input.callId, "Call"),
         expectedRevision: input.expectedRevision, includeNext: true,
       }, auth);
-      // Same post-response session fence as every MLS step (skipped when
-      // the durable Device epoch is unchanged).
+      // Same canonical post-response session fence as every MLS step.
       return parseStep(value, input, auth);
     },
     async publishEndpointMlsGroup(binding, input) {
@@ -1218,7 +1197,6 @@ export function createUcrFirstPartyHttpHost(
     },
     async logout() {
       const auth=await session();
-      bumpFirstPartySessionEpoch();
       const result=await request("POST","/v1/first-party/logout",{binding:auth});
       if(!isObject(result)||result.signedOut!==true)throw Error("canonical logout not confirmed");
     },
