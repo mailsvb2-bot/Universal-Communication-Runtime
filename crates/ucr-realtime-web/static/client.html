@@ -2936,11 +2936,18 @@ async function retirePrefetchedWebRtcOffer(prefetched){
 // A close RPC is session-scoped and must finish before another start creates
 // a replacement offer for that same participant.
 async function startWebRtc(forceMedia=false,prefetchedOffer=null){
+  const requestedGeneration=mediaCaptureGeneration;
   const preceding=startWebRtc.pending||Promise.resolve();
   let release;
   startWebRtc.pending=new Promise(resolve=>{release=resolve;});
   await preceding;
-  try{return await startWebRtcOnce(forceMedia,prefetchedOffer);}
+  try{
+    if(requestedGeneration!==mediaCaptureGeneration){
+      if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);
+      return;
+    }
+    return await startWebRtcOnce(forceMedia,prefetchedOffer);
+  }
   finally{release();}
 }
 async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
@@ -3284,6 +3291,7 @@ function scheduleWebRtcRetryAfterRestart(){
 async function activateAdmittedMedia(){
   if(!sessionActive||mediaActive)return;
   const generation=sessionLifecycleGeneration;
+  const captureGeneration=typeof mediaCaptureGeneration==="number"?mediaCaptureGeneration:null;
   requireCanonicalMediaHostReady();
   if(ui.privacyMode.value==="maximum")throw new Error("Independent privacy relay is not configured");
   if(typeof earlyLocalCapture!=="undefined")earlyLocalCapture=true;
@@ -3299,30 +3307,32 @@ async function activateAdmittedMedia(){
     ?prefetchFirstPartyWebRtcOffer():null;
   mediaActive=true;
   ucrSetMediaActivationStage("WEBRTC_START");
-  const iceReady=startWebRtc(false,prefetchedOffer);
+  // Observe rejection immediately while MLS is pending. The start owner
+  // already closes its exact abandoned offer; never close a replacement.
+  const iceReady=startWebRtc(false,prefetchedOffer).then(
+    ()=>({ok:true}),error=>({ok:false,error}));
+  const current=()=>generation===sessionLifecycleGeneration&&sessionActive&&mediaActive&&
+    (captureGeneration===null||captureGeneration===mediaCaptureGeneration);
   try{await ensureEndpointMlsReady();}
   catch(error){
-    if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);
-    try{await iceReady;}catch(_){}
-    if(generation===sessionLifecycleGeneration){
-      mediaActive=false;teardownPeer();
+    if(current()){
+      mediaActive=false;
+      if(typeof earlyLocalCapture!=="undefined")earlyLocalCapture=false;
+      const owner=startWebRtc.offerOwner;
+      if(typeof teardownPeer==="function")teardownPeer();
+      if(typeof stopLocalCapture==="function")stopLocalCapture();
+      if(owner)await closeServerPeer(false,owner.offerId,owner.claims,owner.token);
     }
+    await iceReady;
+    if(generation!==sessionLifecycleGeneration||!sessionActive)return;
     throw error;
   }
-  if(generation===sessionLifecycleGeneration&&sessionActive)
-    ucrRecordDiagnostic("MLS admission ready","lifecycle");
-  if(generation!==sessionLifecycleGeneration||!sessionActive){
-    if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);
-    if(typeof earlyLocalCapture!=="undefined")earlyLocalCapture=false;
-    mediaActive=false;
-    if(typeof teardownPeer==="function")teardownPeer();
-    try{await iceReady;}catch(_){}
-    return;
-  }
+  if(!current())return;
+  ucrRecordDiagnostic("MLS admission ready","lifecycle");
   if(typeof earlyLocalCapture!=="undefined")earlyLocalCapture=false;
   if(typeof startRoomViewingCopy==="function")startRoomViewingCopy();
   if(typeof startRoomRoster==="function")startRoomRoster();
-  ui.state.textContent="Connecting";ui.handToggle.disabled=false;ui.reactionSend.disabled=false;ui.chatInput.disabled=false;ui.chatSend.disabled=false;refreshLocalMediaControls();
+  if(typeof e2eeAdapterReady==="undefined"||!e2eeAdapterReady)ui.state.textContent="Connecting";ui.handToggle.disabled=false;ui.reactionSend.disabled=false;ui.chatInput.disabled=false;ui.chatSend.disabled=false;refreshLocalMediaControls();
   if(!reactionTimer){reactionTimer=setInterval(()=>{if(ucrBackgroundIdle())return;pollReactions().catch(()=>{});},1000);}
   if(!chatTimer){chatTimer=setInterval(()=>{if(ucrBackgroundIdle())return;pollChat().catch(()=>{});},1000);}
   pollReactions().catch(()=>{});
@@ -3331,7 +3341,8 @@ async function activateAdmittedMedia(){
   ui.status.textContent=policyAllows("audio")||policyAllows("camera")?"The host has started the conference. Requesting permitted camera/microphone access…":"The host has started the conference. Viewing mode does not request camera or microphone access.";
   openStream.missing=false;
   openStream().catch(e=>{if(e.name!=="AbortError"&&mediaActive&&!(typeof e2eeAdapterReady!=="undefined"&&e2eeAdapterReady))ui.status.textContent="Realtime stream closed: "+e.message;});
-  try{await iceReady;}catch(e){
+  try{const result=await iceReady;if(!current())return;if(!result.ok)throw result.error;}catch(e){
+    if(!current())return;
     if(claims?.call_id?.startsWith("fp-m-")&&[401,403].includes(e?.status)){
       ucrRecordDiagnostic("WebRTC initial authorization rejected","webrtc");
       await retireRejectedFirstPartyMedia(generation);
@@ -3838,6 +3849,8 @@ async function leave(){
   if(typeof stopAdaptiveMediaMonitoring==="function")stopAdaptiveMediaMonitoring();
   if(typeof stopActiveSpeakerMonitoring==="function")stopActiveSpeakerMonitoring();
   if(typeof stopRoomViewingCopy==="function")stopRoomViewingCopy();
+  if(reactionTimer){clearInterval(reactionTimer);reactionTimer=null;}
+  if(chatTimer){clearInterval(chatTimer);chatTimer=null;}
   retireEndpointMlsState();
   if(heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null;}
   if(webrtcRetryTimer){clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;}
@@ -3863,11 +3876,8 @@ async function leave(){
     }
   }
   const terminalCall=terminalOutcome==="terminal-confirmed"||terminalOutcome==="terminal-pending";
-  // A 409-driven media retirement already revoked the bearer; the canonical
-  // Hangup/Leave owner closes the provider. Do not POST /webrtc/close with a
-  // dead token (that produced HTTP 401 after a peer Hangup).
-  const grantAlreadyRetired=signedGrantRetired&&!retireGrant;
-  if(!isFirstPartyDirectCall&&!terminalCall&&!grantAlreadyRetired&&leavingOfferId&&leavingClaims){
+  // Local grant retirement alone is not proof of server-side revocation.
+  if(!isFirstPartyDirectCall&&!terminalCall&&leavingOfferId&&leavingClaims){
     try{await closeServerPeer(false,leavingOfferId,leavingClaims);}catch(_){}
   }
   let remoteStopConfirmed=!wasActive||!leavingClaims||leavingSequence<=0;

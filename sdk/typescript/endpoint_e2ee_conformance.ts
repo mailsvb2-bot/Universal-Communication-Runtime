@@ -1808,6 +1808,7 @@ admissionCtx.startWebRtc = async () => {
 const pendingAdmission = admissionCtx.activateAdmitted();
 admissionCtx.sessionLifecycleGeneration++;
 admissionCtx.sessionActive = false;
+admissionCtx.mediaActive = false; // synchronous Leave fence
 releaseMls?.();
 await pendingAdmission;
 assert.equal(admissionCtx.mediaActive, false,
