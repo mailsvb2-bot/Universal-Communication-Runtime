@@ -15,7 +15,7 @@ function slice(from,to){
 
 // 1. MLS rendezvous: each attempt is ONE probe (a single server-fenced
 //    request that returns the descriptor plus the next step's data); the
-//    first re-read follows 100 ms after the first probe; bounded window.
+//    first re-read follows 25 ms after the first probe; bounded window.
 const poll=slice("  const pollMlsPeer=async(","  const key=mlsStateKey(");
 assert.doesNotMatch(source,/describedProgress|progressed\(\)/,
   "no second, unfenced progress read per attempt: the probe itself is one request");
@@ -31,8 +31,8 @@ async function rendezvous({probeResult=()=>null,now=null}={}){
 }
 let r=await rendezvous({probeResult:log=>log.filter(x=>x==="probe").length===3?"offer":null});
 assert.equal(r.result,"offer");
-assert.deepEqual(r.log,["probe","sleep:100","probe","sleep:125","probe"],
-  "one request per attempt, first re-read after 100 ms");
+assert.deepEqual(r.log,["probe","sleep:25","probe","sleep:50","probe"],
+  "one request per attempt, first re-read after 25 ms");
 r=await rendezvous();
 assert.equal(r.result,null,"bounded rendezvous window ends with no result");
 const waited=r.log.filter(x=>x.startsWith("sleep")).reduce((a,x)=>a+Number(x.slice(6)),0);
