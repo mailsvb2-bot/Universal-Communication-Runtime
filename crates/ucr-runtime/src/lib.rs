@@ -3508,20 +3508,23 @@ fn evaluate_encrypted_rtp_routes(
             })
             .map(|other| other.session_id.clone())
             .collect();
-        if targets.len() != 1
-            || !active.iter().any(|other| {
-                other.session_id == targets[0]
-                    && service.authorize_encrypted_rtp_receive(other).is_ok()
-            })
-        {
+        let recipient = (targets.len() == 1)
+            .then(|| active.iter().find(|other| other.session_id == targets[0]))
+            .flatten();
+        let Some(recipient) = recipient else {
             ucr_webrtc::set_rtp_routes(&publisher, None, None, None);
             continue;
-        }
+        };
+        // Per media kind: the publisher's send permission AND the recipient's
+        // receive permission, as the DataChannel SFU path requires.
         let allowed = |kind| {
-            service
+            (service
                 .authorize_encrypted_rtp_publish(claims, kind)
                 .is_ok()
-                .then(|| targets.clone())
+                && service
+                    .authorize_encrypted_rtp_receive(recipient, kind)
+                    .is_ok())
+            .then(|| targets.clone())
         };
         ucr_webrtc::set_rtp_routes(
             &publisher,
