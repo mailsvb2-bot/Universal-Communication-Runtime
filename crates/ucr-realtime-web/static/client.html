@@ -3260,6 +3260,37 @@ function plConsumerPrefs(){
   return {mic:x?.mic!==false,video:x?.video!==false};
  }catch(_){return {mic:true,video:true};}
 }
+// Preferences only; no bearer, key or admission authority is persisted.
+function ucrRecoveryDeviceKey(){
+  try{
+    const callId=sessionStorage.getItem("ucrFirstPartyDirectCall");
+    if(!claims?.call_id?.startsWith("fp-m-")||!callId||!claims.device_id)return null;
+    return "ucr.recovery.devices.v1:"+JSON.stringify([claims.tenant_id,claims.namespace_id??null,
+      claims.participant_id,claims.device_id,claims.call_id,callId]);
+  }catch(_){return null;}
+}
+function ucrReadRecoveryDevices(){
+  try{
+    const key=ucrRecoveryDeviceKey();
+    const value=key?JSON.parse(sessionStorage.getItem(key)||"null"):null;
+    if(!value||typeof value.mic!=="boolean"||typeof value.video!=="boolean"||
+       typeof value.audioId!=="string"||typeof value.videoId!=="string")return null;
+    return value;
+  }catch(_){return null;}
+}
+function ucrRememberRecoveryDevices(){
+  try{
+    const key=ucrRecoveryDeviceKey();
+    if(!key||!localStream)return;
+    const audio=localStream.getAudioTracks()[0],video=localStream.getVideoTracks()[0];
+    const previous=ucrReadRecoveryDevices();
+    sessionStorage.setItem(key,JSON.stringify({
+      mic:!!(audio&&audio.enabled),video:!!(video&&video.enabled),
+      audioId:audio?.getSettings?.().deviceId||previous?.audioId||ui.mic.value||"",
+      videoId:video?.getSettings?.().deviceId||previous?.videoId||ui.camera.value||""
+    }));
+  }catch(_){}
+}
 async function capturePermittedMedia(audio,video,isCurrent){
   try{
     return {stream:await navigator.mediaDevices.getUserMedia({audio,video}),audioOnlyFallback:false};
@@ -3299,13 +3330,17 @@ async function ensureLocalMedia(force=false){
 async function captureLocalMedia(force){
   if(force&&localStream){localStream.getTracks().forEach(track=>track.stop());localStream=null;}
   const audioAllowed=policyAllows("audio"),cameraAllowed=policyAllows("camera");
-  const preferred=plConsumerPrefs();
+  const recovery=typeof ucrReadRecoveryDevices==="function"?ucrReadRecoveryDevices():null;
+  const preferred=recovery||plConsumerPrefs();
   const requestAudio=audioAllowed&&preferred.mic,requestCamera=cameraAllowed&&preferred.video;
   if(!requestAudio&&!requestCamera){
     localStream=new MediaStream();ui.localVideo.srcObject=localStream;refreshLocalMediaControls();return localStream;
   }
-  const audio=requestAudio?(ui.mic.value?{...preferredMicCapture(),deviceId:{exact:ui.mic.value}}:preferredMicCapture()):false;
-  const video=requestCamera?preferredCameraCapture(ui.camera.value):false;
+  const audioId=recovery?.audioId||ui.mic.value,videoId=recovery?.videoId||ui.camera.value;
+  // Removed hardware may fall back to default; mute and policy never do.
+  const audio=requestAudio?(audioId?{...preferredMicCapture(),deviceId:recovery?{ideal:audioId}:{exact:audioId}}:preferredMicCapture()):false;
+  const video=requestCamera?preferredCameraCapture(videoId):false;
+  if(video&&recovery?.videoId&&typeof video==="object")video.deviceId={ideal:videoId};
   const generation=mediaCaptureGeneration;
   const captureCurrent=()=>generation===mediaCaptureGeneration&&sessionActive&&
     (mediaActive||(typeof earlyLocalCapture!=="undefined"&&earlyLocalCapture))&&
@@ -3484,6 +3519,7 @@ async function ucrSwitchLocalDevice(kind,seq){
     slot.superseded++;
     return;
   }
+  if(typeof ucrRememberRecoveryDevices==="function")ucrRememberRecoveryDevices();
   slot.count++;slot.lastResult="ok";slot.lastMs=Math.round(performance.now()-started);slot.lastAt=Date.now();
   ucrRecordDiagnostic(label+" switched device="+ucrShortHash(track.getSettings?.().deviceId)+" rtpSenders="+rtpSenders+" in "+slot.lastMs+"ms","media");
   await refreshDevices().catch(()=>{});refreshLocalMediaControls();
@@ -3492,7 +3528,9 @@ async function ucrSwitchLocalDevice(kind,seq){
 async function refreshDevices(){
   if(!navigator.mediaDevices||!navigator.mediaDevices.enumerateDevices)return;
   const devices=await navigator.mediaDevices.enumerateDevices();
-  const selectedMic=ui.mic.value,selectedCamera=ui.camera.value;
+  const saved=typeof ucrReadRecoveryDevices==="function"?ucrReadRecoveryDevices():null;
+  const selectedMic=localStream?.getAudioTracks()[0]?.getSettings?.().deviceId||saved?.audioId||ui.mic.value,
+    selectedCamera=localStream?.getVideoTracks()[0]?.getSettings?.().deviceId||saved?.videoId||ui.camera.value;
   fillDevices(ui.mic,devices.filter(d=>d.kind==="audioinput"),tr("defaultMicrophone"),selectedMic);
   fillDevices(ui.camera,devices.filter(d=>d.kind==="videoinput"),tr("defaultCamera"),selectedCamera);
 }
@@ -4258,8 +4296,9 @@ async function heartbeat(){
     if(!current())return;
     await applyMediaPolicy(data.media_policy);
     if(!current())return;
-    if(!await recoverSuspendedDirectMedia(generation,data,request))
-      await applyAdmissionState(data.admission_state);
+    const recovered=await recoverSuspendedDirectMedia(generation,data,request);
+    if(!current())return;
+    if(!recovered)await applyAdmissionState(data.admission_state);
     if(current()&&mediaActive&&e2eeAdapterReady&&typeof refreshLocalRoomEndpointAuthority==="function"){
       refreshLocalRoomEndpointAuthority().catch(e=>{if(current())ui.status.textContent="Encrypted media membership refresh failed: "+e.message;});
     }
@@ -4706,6 +4745,7 @@ async function leave(){
   // the same session identity. Explicit Leave retires; retryable local failures do not.
   if(retireGrant){
     signedGrantRetired=true;
+    try{const key=ucrRecoveryDeviceKey();if(key)sessionStorage.removeItem(key);}catch(_){}
     if(isFirstPartyDirectCall&&directCallId){
       try{
         const key="ucr.first-party.active-call.v1";
@@ -5325,8 +5365,8 @@ ui.soundUnlock.addEventListener("click",()=>{
     }).catch(e=>{if(sessionActive)ui.status.textContent="Audio playback failed: "+e.message;});
   }
 });
-ui.micToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getAudioTracks()[0];if(!track){await ensureLocalTrack("audio");return;}track.enabled=!track.enabled;applyToggleLabels();}catch(e){ui.status.textContent="Microphone failed: "+e.message;}});
-ui.cameraToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getVideoTracks()[0];if(!track){await ensureLocalTrack("camera");return;}track.enabled=!track.enabled;applyToggleLabels();}catch(e){ui.status.textContent="Camera failed: "+e.message;}});
+ui.micToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getAudioTracks()[0];if(!track){await ensureLocalTrack("audio");ucrRememberRecoveryDevices();return;}track.enabled=!track.enabled;ucrRememberRecoveryDevices();applyToggleLabels();}catch(e){ui.status.textContent="Microphone failed: "+e.message;}});
+ui.cameraToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getVideoTracks()[0];if(!track){await ensureLocalTrack("camera");ucrRememberRecoveryDevices();return;}track.enabled=!track.enabled;ucrRememberRecoveryDevices();applyToggleLabels();}catch(e){ui.status.textContent="Camera failed: "+e.message;}});
 ui.screenToggle.addEventListener("click",async()=>{try{if(screenStream){await stopScreenShare(true);ui.status.textContent="Screen sharing stopped.";}else{await startScreenShare();ui.status.textContent="Screen sharing active through the endpoint E2EE adapter.";}}catch(e){ui.status.textContent="Screen sharing failed: "+e.message;}});
 ui.mic.addEventListener("change",()=>{if(sessionActive&&mediaActive)replaceLocalTrack("audio").catch(e=>{ui.status.textContent="Microphone switch failed: "+e.message;});});
 ui.camera.addEventListener("change",()=>{if(sessionActive&&mediaActive)replaceLocalTrack("camera").catch(e=>{ui.status.textContent="Camera switch failed: "+e.message;});});
