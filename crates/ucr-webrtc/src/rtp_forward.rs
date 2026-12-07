@@ -315,6 +315,69 @@ struct PacketHistory {
     /// Sequence numbers proven to carry no media (lost padding probes).
     padding_gaps: Vec<Option<u16>>,
     owner: Option<(String, Weak<RtpEndpoint>)>,
+    /// Subscriber-leg numbering, see [`LegNumbering`]. Survives `bind`.
+    numbering: LegNumbering,
+}
+
+/// The subscriber leg owns its RTP sequence-number and timestamp space.
+///
+/// A publisher that re-joins (WebRTC recovery, new peer, browser restart)
+/// starts a fresh random sequence number and timestamp base on the SAME
+/// subscriber SSRC. Forwarded verbatim, that is a jump of up to 32767 packets
+/// backwards or forwards: the subscriber's SRTP replay window / ROC estimate
+/// and jitter buffer then drop everything until the numbers catch up
+/// (measured: subscriber video stayed black after a publisher recovery).
+/// Every new publisher stream (owner or SSRC change) therefore continues the
+/// leg at `last + 1` / `last + elapsed`, and all packets of that stream are
+/// shifted by one constant offset, so retransmissions and NACKs stay exact.
+#[derive(Default)]
+struct LegNumbering {
+    stream: Option<u32>,
+    seq_offset: u16,
+    ts_offset: u32,
+    last: Option<(u16, u32, u64)>,
+}
+
+impl LegNumbering {
+    /// Forget the current publisher stream; the next packet starts a new
+    /// epoch that continues this leg's numbering.
+    fn restart(&mut self) {
+        self.stream = None;
+    }
+
+    fn map(&mut self, packet: &mut webrtc::rtp::packet::Packet, clock_hz: u32, now: u64) {
+        let ssrc = packet.header.ssrc;
+        if self.stream != Some(ssrc) {
+            self.stream = Some(ssrc);
+            if let Some((seq, ts, at)) = self.last {
+                let elapsed = now.saturating_sub(at).saturating_mul(u64::from(clock_hz)) / 1_000;
+                let advance =
+                    u32::try_from(elapsed.clamp(1, u64::from(u32::MAX >> 2))).unwrap_or(1);
+                self.seq_offset = seq
+                    .wrapping_add(1)
+                    .wrapping_sub(packet.header.sequence_number);
+                self.ts_offset = ts
+                    .wrapping_add(advance)
+                    .wrapping_sub(packet.header.timestamp);
+            } else {
+                self.seq_offset = 0;
+                self.ts_offset = 0;
+            }
+        }
+        packet.header.sequence_number = packet.header.sequence_number.wrapping_add(self.seq_offset);
+        packet.header.timestamp = packet.header.timestamp.wrapping_add(self.ts_offset);
+        let seq = packet.header.sequence_number;
+        if self
+            .last
+            .is_none_or(|(last, _, _)| seq.wrapping_sub(last).cast_signed() > 0)
+        {
+            self.last = Some((seq, packet.header.timestamp, now));
+        }
+    }
+
+    fn map_seq(&self, publisher_seq: u16) -> u16 {
+        publisher_seq.wrapping_add(self.seq_offset)
+    }
 }
 
 const RTP_HISTORY_SLOTS: usize = 1_024;
@@ -335,7 +398,17 @@ impl PacketHistory {
             missing: HashMap::new(),
             padding_gaps: vec![None; RTP_HISTORY_SLOTS],
             owner: None,
+            numbering: LegNumbering::default(),
         }
+    }
+
+    /// Drop history and missing-state but keep the leg's numbering: a reset
+    /// (revoked route, new publisher) must never rewind the subscriber leg.
+    fn reset_keep_numbering(&mut self) {
+        let mut numbering = std::mem::take(&mut self.numbering);
+        numbering.restart();
+        *self = Self::new();
+        self.numbering = numbering;
     }
 
     fn bind(&mut self, source: &str, owner: &Arc<RtpEndpoint>) {
@@ -346,7 +419,7 @@ impl PacketHistory {
         {
             return;
         }
-        *self = Self::new();
+        self.reset_keep_numbering();
         self.owner = Some((source.to_owned(), Arc::downgrade(owner)));
     }
 
@@ -628,7 +701,7 @@ async fn serve_subscriber_rtcp(
                             let (packets, missing) = history.answer_nack(&seqs, now_ms());
                             (packets, missing, source)
                         } else {
-                            *history = PacketHistory::new();
+                            history.reset_keep_numbering();
                             (Vec::new(), false, None)
                         }
                     }
@@ -859,25 +932,37 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
         packet.header.extension = false;
         packet.header.extensions.clear();
         packet.header.extension_profile = 0;
-        if let Some((first, count)) = padding_gap {
-            for (id, target) in &routes {
-                if !route_allowed(&key(&source), &own, id, target, kind) {
-                    continue;
-                }
-                if let Ok(mut history) = target.video_history.lock() {
-                    history.bind(&key(&source), &own);
+        let clock_hz = match kind {
+            RtpRouteKind::Audio => 48_000,
+            RtpRouteKind::Video => 90_000,
+        };
+        for (target_id, target) in &routes {
+            let history = match kind {
+                RtpRouteKind::Audio => &target.audio_history,
+                RtpRouteKind::Video => &target.video_history,
+            };
+            // Subscriber-leg numbering (see `LegNumbering`); padding gaps are
+            // recorded in the same leg space the subscriber NACKs in.
+            let mut out = packet.clone();
+            if let Ok(mut history) = history.lock() {
+                history.bind(&key(&source), &own);
+                history.numbering.map(&mut out, clock_hz, now_ms());
+                if let Some((first, count)) = padding_gap
+                    && route_allowed(&key(&source), &own, target_id, target, kind)
+                {
+                    let first = history.numbering.map_seq(first);
                     history.mark_padding_gap(first, count);
                 }
+            } else {
+                continue;
             }
-        }
-        for (target_id, target) in &routes {
             if !charge_route(
                 &key(&source),
                 &own,
                 target_id,
                 target,
                 kind,
-                ingress_bytes.saturating_add(packet.marshal_size()),
+                ingress_bytes.saturating_add(out.marshal_size()),
             ) {
                 continue;
             }
@@ -885,15 +970,11 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
                 RtpRouteKind::Audio => &target.audio,
                 RtpRouteKind::Video => &target.video,
             };
-            if local.write_rtp(&packet).await.is_ok() {
+            if local.write_rtp(&out).await.is_ok() {
                 RTP_FORWARDED_PACKETS.fetch_add(1, Ordering::Relaxed);
-                let history = match kind {
-                    RtpRouteKind::Audio => &target.audio_history,
-                    RtpRouteKind::Video => &target.video_history,
-                };
                 if let Ok(mut history) = history.lock() {
                     history.bind(&key(&source), &own);
-                    history.record(&packet);
+                    history.record(&out);
                 }
             }
         }
@@ -966,6 +1047,56 @@ mod tests {
             let uri = format!("\"urn:ietf:params:rtp-hdrext:{name}\"");
             assert!(!source.contains(&uri));
         }
+    }
+
+    #[test]
+    fn subscriber_leg_numbering_survives_publisher_restart() {
+        let packet = |ssrc: u32, seq: u16, ts: u32| webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                ssrc,
+                sequence_number: seq,
+                timestamp: ts,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut leg = LegNumbering::default();
+        // First publisher stream is forwarded transparently.
+        let mut p = packet(1, 65_534, 1_000);
+        leg.map(&mut p, 48_000, 10_000);
+        assert_eq!(
+            (p.header.sequence_number, p.header.timestamp),
+            (65_534, 1_000)
+        );
+        let mut p = packet(1, 65_535, 1_960);
+        leg.map(&mut p, 48_000, 10_020);
+        // Publisher recovery: new SSRC, random base far BEHIND the old one.
+        let mut p = packet(2, 30_000, 7);
+        leg.map(&mut p, 48_000, 10_520);
+        assert_eq!(
+            p.header.sequence_number, 0,
+            "continues at last + 1 (wrapping)"
+        );
+        assert_eq!(p.header.timestamp, 1_960 + 24_000, "advances by wall clock");
+        let mut p = packet(2, 30_001, 967);
+        leg.map(&mut p, 48_000, 10_540);
+        assert_eq!(
+            (p.header.sequence_number, p.header.timestamp),
+            (1, 1_960 + 24_000 + 960)
+        );
+        // A late retransmission of the new stream maps with the same offset,
+        // so a subscriber NACK for the leg sequence finds it in history.
+        let mut late = packet(2, 29_999, 0);
+        leg.map(&mut late, 48_000, 10_560);
+        assert_eq!(late.header.sequence_number, 65_535);
+        assert_eq!(leg.map_seq(30_005), 5);
+        // Resetting history (new owner / revoked route) never rewinds the leg.
+        let mut history = PacketHistory::new();
+        history.numbering = leg;
+        history.reset_keep_numbering();
+        let mut p = packet(2, 30_002, 1_927);
+        history.numbering.map(&mut p, 48_000, 10_580);
+        assert_eq!(p.header.sequence_number, 2);
     }
 
     #[test]
