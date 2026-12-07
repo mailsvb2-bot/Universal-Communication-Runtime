@@ -1695,6 +1695,7 @@ const admissionUi: Record<string, any> = {
   expires: {textContent: ""},
 };
 const admissionCtx: Record<string, any> = {
+  AbortController,
   ui: admissionUi, claims: {not_before: 0}, token: "fixture-signed-join", sessionActive: true,
   mediaActive: true, mediaCaptureGeneration: 0, sessionLifecycleGeneration: 0,
   heartbeatRequestGeneration: 0, heartbeatInFlight: false, heartbeatWatchdog: null,

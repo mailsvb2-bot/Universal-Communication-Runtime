@@ -75,6 +75,7 @@ async function exercise({withdraw=false,replace=false,permissionDenied=false,pee
   const oldClaims={tenant_id:"t",namespace_id:null,call_id:"old-call",session_id:"old-session"};
   const newClaims={tenant_id:"t",namespace_id:null,call_id:"new-call",session_id:"new-session"};
   const context={
+    AbortController,setTimeout,clearTimeout,
     sessionActive:true,mediaActive:true,mediaCaptureGeneration:7,
     navigator:{onLine:true},claims:{expires:Date.now()+60000},
     ui:{privacyMode:{value:"secure"}},
@@ -144,6 +145,7 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false}
   const calls=[];
   let createdPeer=null,closed=0,teardowns=0;
   const context={
+    AbortController,setTimeout,clearTimeout,
     sessionActive:true,mediaActive:true,mediaCaptureGeneration:7,
     navigator:{onLine:true},claims:{expires:Date.now()+60000},
     ui:{privacyMode:{value:"secure"},remoteVideo:{srcObject:null},
@@ -299,6 +301,7 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false}={}){
     async setLocalDescription(value){this.localDescription=value;}
   };
   const context={
+    AbortController,setTimeout,clearTimeout,
     sessionActive:true,mediaActive:true,restarting:false,
     navigator:{onLine:true},mediaCaptureGeneration:7,peer:pc,
     startWebRtc:{offerId:oldOffer,offerOwner:oldOwner},
