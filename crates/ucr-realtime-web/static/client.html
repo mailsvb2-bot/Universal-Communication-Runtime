@@ -552,8 +552,9 @@ function ucrShowFreshFirstPartyAdmission(autoRecover=false){
     const generation=sessionLifecycleGeneration;
     let locator=null;
     try{locator=sessionStorage.getItem("ucr.first-party.active-call.v1");}catch(_){}
+    let navigating=false;
     const resume=()=>{
-      if(sessionActive||generation!==sessionLifecycleGeneration||!navigator.onLine)return;
+      if(navigating||sessionActive||generation!==sessionLifecycleGeneration||!navigator.onLine)return;
       try{
         const raw=sessionStorage.getItem("ucr.first-party.active-call.v1");
         const hint=JSON.parse(raw||"null");
@@ -561,6 +562,7 @@ function ucrShowFreshFirstPartyAdmission(autoRecover=false){
         if(!locator||raw!==locator||!binding||!hint||hint.stopRequested||
            hint.callId!==sessionStorage.getItem("ucrFirstPartyDirectCall")||
            hint.scope!==JSON.stringify([binding.tenantId,binding.namespaceId,binding.participantId,binding.deviceId]))return;
+        navigating=true;
         window.removeEventListener("online",resume);
         location.replace("/start");
       }catch(_){}
@@ -1258,9 +1260,12 @@ function stopBackgroundCallPolls(){
 }
 async function api(path,payload,signal,keepalive=false,bearerToken=token){
   const bounded=path==="/v1/realtime/leave"||path==="/v1/realtime/webrtc/close";
-  const requestSignal=bounded&&!signal&&typeof AbortSignal!=="undefined"&&typeof AbortSignal.timeout==="function"
-    ?AbortSignal.timeout(5000):signal;
-  const r=await fetch(path,{method:"POST",headers:{"Authorization":"Bearer "+bearerToken,"Content-Type":"application/json"},body:JSON.stringify(payload),signal:requestSignal,keepalive});
+  const cleanupController=bounded&&!signal?new AbortController():null;
+  const cleanupTimeout=cleanupController?setTimeout(()=>cleanupController.abort(),5000):null;
+  let r;
+  try{
+    r=await fetch(path,{method:"POST",headers:{"Authorization":"Bearer "+bearerToken,"Content-Type":"application/json"},body:JSON.stringify(payload),signal:cleanupController?.signal||signal,keepalive});
+  }finally{if(cleanupTimeout!==null)clearTimeout(cleanupTimeout);}
   if(!r.ok){
     if(ucrDiagnosticAllowedPaths.has(path))ucrRecordDiagnostic(path+" HTTP "+r.status,"http");
     let detail=null;try{detail=await r.clone().json();}catch(_){}
@@ -2546,6 +2551,7 @@ function ucrStartNativeRtpHealth(pc){
     audio:{outPackets:0,inPackets:0,captureEnergy:null,captureLevel:null,inEnergy:0,inLevel:null,inRms:0,inRmsAt:0,
       concealedSamples:0,sendStalls:0,recvStalls:0,sendStalled:false,recvStalled:false,silentSeconds:0,silentCapture:0}};
   let prev=null,sendStalled=false,recvStalled=false,sampling=false;
+  let receiveStallSince=0,lastRecoveryAt=0;
   const generation=mediaCaptureGeneration;
   const pauseBase=window.__ucrLoopPauses.count;
   let lastPauseCount=pauseBase;
@@ -2586,6 +2592,19 @@ function ucrStartNativeRtpHealth(pc){
       else if(out>0&&sendStalled){sendStalled=false;ucrRecordDiagnostic("RTP send resumed","webrtc");}
       if(inb<=0&&!recvStalled){recvStalled=true;health.recvStalls++;ucrRecordDiagnostic("RTP receive stalled "+why,"webrtc");}
       else if(inb>0&&recvStalled){recvStalled=false;ucrRecordDiagnostic("RTP receive resumed","webrtc");}
+      if(inb>0)receiveStallSince=0;
+      else if(prev.inBytes>0&&!receiveStallSince)receiveStallSince=now;
+      // Do not infer a broken network from a muted remote source alone.
+      // Combine missing packets with ICE/path degradation and coalesce through
+      // the existing transport owner; never start another Call.
+      const unhealthy=cur.ice==="disconnected"||cur.ice==="failed"||
+        cur.pair==="failed"||cur.pair==="in-progress"||(cur.rtt!==null&&cur.rtt>=3);
+      if(receiveStallSince&&now-receiveStallSince>=4000&&unhealthy&&
+         sessionActive&&mediaActive&&navigator.onLine&&now-lastRecoveryAt>=15000){
+        lastRecoveryAt=now;
+        ucrRecordDiagnostic("RTP path stalled; requesting canonical transport recovery","webrtc");
+        scheduleWebRtcRetry(true);
+      }
       // Audio-specific evidence: video can keep flowing while the audio
       // sender is bound to an ended track or the microphone delivers silence.
       const a=health.audio,sender=pc.getTransceivers().find(t=>t.receiver.track?.kind==="audio")?.sender;
@@ -4513,7 +4532,9 @@ async function endUnverifiedMedia(generation,message,autoRecover=false){
   // A transient network failure must not block recovery behind remote cleanup.
   // leave() has already fenced capture and advances the lifecycle synchronously.
   // For this path, bounded exact-session cleanup must finish before navigation.
-  const terminalOutcome=await cleanup;
+  const terminalOutcome=autoRecover&&firstPartyMediaGrant
+    ?await Promise.race([cleanup,new Promise(resolve=>setTimeout(()=>resolve(null),11000))])
+    :await cleanup;
   if(generation+1!==sessionLifecycleGeneration)return;
   if(terminalOutcome==="terminal-confirmed"||terminalOutcome==="terminal-pending")return;
   ui.state.textContent="Access ended";
@@ -4712,6 +4733,7 @@ async function leave(){
   // installed new tracks, timers and authority. Only the lifecycle that began
   // this cleanup may finalize shared browser state.
   if(leaveGeneration!==sessionLifecycleGeneration)return;
+  if(options?.networkRecovery)return terminalOutcome;
   ui.privacyMode.disabled=false;
   sessionActive=false;mediaActive=false;handRaised=false;reactionCursor=0;reactionPollInFlight=false;chatCursor=0;chatPollInFlight=false;pendingChatPayload=null;stopAdaptiveMediaMonitoring();stopActiveSpeakerMonitoring();ui.handToggle.textContent="Raise hand";ui.leave.disabled=true;ui.micToggle.disabled=true;ui.cameraToggle.disabled=true;ui.screenToggle.disabled=true;ui.handToggle.disabled=true;ui.reactionSend.disabled=true;if(reactionTimer){clearInterval(reactionTimer);reactionTimer=null;}if(chatTimer){clearInterval(chatTimer);chatTimer=null;}
   if(heartbeatTimer)clearInterval(heartbeatTimer);if(waitTimer)clearTimeout(waitTimer);if(entryRetryTimer)clearTimeout(entryRetryTimer);if(streamRetryTimer)clearTimeout(streamRetryTimer);if(streamAbort)streamAbort.abort();
@@ -6411,7 +6433,12 @@ window.addEventListener("online",()=>{
   cancelSoftNetworkGrace();
   resumeRoomAudio(window.ucrLocalRoomAudioContext);
   ui.status.textContent="Network restored. Reconnecting media…";
-  heartbeat().catch(()=>{});
+  const generation=sessionLifecycleGeneration;
+  heartbeat().catch(e=>{
+    const transient=e.code!=="heartbeat_rejected"&&
+      (e instanceof TypeError||e.name==="AbortError"||[408,429,500,502,503,504].includes(e.status));
+    void endUnverifiedMedia(generation,"Network recovery authorization unavailable; media capture stopped.",transient);
+  });
   scheduleStreamRetry();
   scheduleWebRtcRetry(true);
 });
