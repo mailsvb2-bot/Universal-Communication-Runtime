@@ -184,7 +184,7 @@ fn browser_screen_sharing_stays_endpoint_only_and_privacy_first() {
         .find("screenStream.getTracks().forEach(track=>track.stop())")
         .expect("leave stops local screen capture");
     let server_close = leave
-        .find("closeServerPeer(false,leavingOfferId,leavingClaims)")
+        .find("closeServerPeer(false,leavingOfferId,leavingClaims,leavingToken)")
         .expect("leave requests server peer close");
     assert!(local_screen_stop < server_close);
 
@@ -229,10 +229,11 @@ fn cross_device_call_path_keeps_mobile_recovery_and_ice_diagnostics() {
     let media = read("sdk/typescript/src/browser_webcodecs_media.ts");
     let cascade = read("sdk/typescript/src/ice_cascade.ts");
 
-    // Soft recovery stays opt-in; default offline path still retires the grant.
+    // Legacy conference grace stays opt-in; joined Direct Calls suspend capture.
     assert!(browser.contains("function ucrSoftNetworkRecoveryEnabled()"));
     assert!(browser.contains("localStorage.getItem(\"ucrSoftNetworkRecovery\")===\"1\""));
     assert!(browser.contains("beginSoftNetworkGrace"));
+    assert!(browser.contains("if(suspendDirectNetworkMedia(generation))return;"));
     assert!(browser.contains("Network unavailable; capture stopped until fresh authorization."));
     assert!(browser.contains("resumeRoomAudio(window.ucrLocalRoomAudioContext)"));
     assert!(browser.contains("facingMode:{ideal:\"user\"}"));
@@ -276,7 +277,19 @@ fn cross_device_call_survives_congestion_and_keeps_rejoin() {
     assert!(browser.contains("leave({retireGrant:false})"));
     assert!(browser.contains("const retireGrant=!(options&&options.retireGrant===false)"));
     // Explicit Leave must retire authority even before media becomes active.
-    assert!(browser.contains("if(retireGrant)signedGrantRetired=true"));
+    let leave = browser
+        .split_once("async function leave(){")
+        .expect("leave owner")
+        .1;
+    let retire = leave
+        .find("if(retireGrant){\n    signedGrantRetired=true;")
+        .expect("explicit Leave retires signed authority");
+    let fence = leave
+        .find("sessionActive=false;")
+        .expect("local authority fence");
+    assert!(retire < fence);
+    assert!(leave.contains("const leavingToken=token;"));
+    assert!(leave.contains("closeServerPeer(false,leavingOfferId,leavingClaims,leavingToken)"));
     assert!(browser.contains("signedGrantRetired=true;"));
     assert!(browser.contains("if(isFirstPartyDirectCall){"));
     assert!(browser.contains("await hangupFirstPartyDirectCall(directCallId);"));
