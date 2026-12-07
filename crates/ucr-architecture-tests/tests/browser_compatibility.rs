@@ -212,8 +212,11 @@ fn browser_compatibility_matrix_runs_real_desktop_and_simulator_backed_mobile_br
         "xcrun",
         "simctl",
         "openurl",
-        "timeout=navigation_timeout",
-        "math.ceil(deadline - time.monotonic())",
+        "timeout=openurl_timeout",
+        "evidence_window = probe_timeout if navigation_accepted else 45",
+        "wait_for_probe(process, output, evidence_window)",
+        "Safari accepted navigation",
+        "tempfile.TemporaryFile",
         "mobile_browser_compatibility_probe.py",
         "com.apple.mobilesafari",
         "bootstatus",
@@ -234,6 +237,16 @@ fn browser_compatibility_matrix_runs_real_desktop_and_simulator_backed_mobile_br
             "missing iOS Safari recovery invariant {invariant}"
         );
     }
+    let device_probe = ios_safari_runner
+        .split_once("def probe_device(")
+        .expect("canonical iOS device probe")
+        .1;
+    let boot = device_probe.find("boot_simulator(udid)").expect("boot");
+    let listener = device_probe.find("subprocess.Popen(").expect("listener");
+    assert!(boot < listener, "boot must not consume evidence collector lifetime");
+    assert!(mobile_probe.contains("temporary.replace(args.output)"));
+    assert!(mobile_probe.contains("super().log_message(_format, *_args)"));
+    assert!(workflow.contains("python3 -m unittest tools.test_ios_safari_probe_runner"));
     for invariant in [
         "FirstRunActivity",
         "uiautomator",
