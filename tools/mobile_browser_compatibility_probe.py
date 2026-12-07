@@ -38,7 +38,8 @@ class ProbeServer(http.server.ThreadingHTTPServer):
 
 class ProbeHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, _format: str, *_args: object) -> None:
-        pass
+        if self.path != "/__mobile_probe_ready":
+            super().log_message(_format, *_args)
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path != "/__mobile_probe_ready":
@@ -141,10 +142,12 @@ def main() -> int:
             },
         }
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(
+        temporary = args.output.with_name(args.output.name + ".tmp")
+        temporary.write_text(
             json.dumps(envelope, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
+        temporary.replace(args.output)
         if not envelope["passed"]:
             raise RuntimeError(
                 f"{args.browser} failed mobile browser checks: "

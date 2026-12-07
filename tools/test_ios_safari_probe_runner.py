@@ -6,7 +6,7 @@ import subprocess
 import sys
 import socket
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 from tools.ios_safari_probe_runner import validated_safari_evidence, wait_for_listener, ROOT, PROBE
 
@@ -39,6 +39,31 @@ class SimulatorBootTests(unittest.TestCase):
         self.assertEqual([call.args[0][2] for call in run.call_args_list],
                          ["boot", "bootstatus"])
         self.assertTrue(all(call.kwargs["timeout"] > 0 for call in run.call_args_list))
+
+ 
+class NavigationBudgetTests(unittest.TestCase):
+    @patch("tools.ios_safari_probe_runner.simulator_cleanup")
+    @patch("tools.ios_safari_probe_runner.wait_for_listener")
+    @patch("tools.ios_safari_probe_runner.boot_simulator")
+    @patch("tools.ios_safari_probe_runner.subprocess.Popen")
+    @patch("tools.ios_safari_probe_runner.run")
+    @patch("tools.ios_safari_probe_runner.wait_for_probe")
+    def test_accepted_navigation_receives_full_budget(self, wait, run, popen,
+                                                      boot, listener, cleanup):
+        from tools.ios_safari_probe_runner import probe_device
+        process = Mock()
+        process.poll.side_effect = [None, 0]
+        popen.return_value = process
+        run.return_value = subprocess.CompletedProcess([], 0, "")
+        wait.return_value = False
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "accepted navigation"):
+                probe_device(udid="device", name="iPhone", output=Path(tmp)/"out.json",
+                             port=8765, probe_timeout=210, openurl_timeout=90,
+                             open_attempts=4)
+        self.assertEqual(wait.call_args.args[2], 210)
+        self.assertEqual(run.call_count, 1)
+        cleanup.assert_called_once_with("device")
 
 
 class SafariEvidenceTests(unittest.TestCase):

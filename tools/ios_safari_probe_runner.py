@@ -11,12 +11,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from pathlib import Path
 import re
 import subprocess
 import sys
 import time
+import tempfile
 from typing import Sequence
 
 
@@ -213,8 +213,7 @@ def wait_for_listener(process: subprocess.Popen[str], port: int) -> None:
     last_error = "no HTTP response"
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            stdout = process.communicate(timeout=5)[0]
-            raise RuntimeError("mobile probe terminated before HTTP readiness: " + stdout[-4000:])
+            raise RuntimeError(f"mobile probe terminated before HTTP readiness: {process.returncode}")
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
             conn.request("GET", "/__mobile_probe_ready")
@@ -243,7 +242,13 @@ def probe_device(
     output.unlink(missing_ok=True)
     # The dedicated CI job owns its simulator. Cleanup belongs to the
     # previous attempt, not to the start of a fresh device boot.
-    # Establish the host listener before the resource-intensive simulator boot.
+    # Boot first: simulator boot must not consume the HTTP evidence lifetime.
+    try:
+        boot_simulator(udid)
+    except BaseException:
+        simulator_cleanup(udid)
+        raise
+    # The listener must be ready before dispatching navigation.
     command = [
         sys.executable,
         str(PROBE),
@@ -252,45 +257,40 @@ def probe_device(
         "--port",
         str(port),
         "--timeout-seconds",
-        str(probe_timeout + 540),  # includes bounded simulator boot and readiness
+        str(probe_timeout + open_attempts * (openurl_timeout + 45) + 120),
         "--output",
         str(output),
     ]
-    process = subprocess.Popen(
-        command,
-        cwd=ROOT,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
+    log = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
     try:
-        time.sleep(1)
-        if process.poll() is not None:
-            stdout = process.communicate(timeout=5)[0]
-            raise RuntimeError(f"mobile probe failed to start: {stdout[-4000:]}")
-
-        wait_for_listener(process, port)
-        boot_simulator(udid)
+        process = subprocess.Popen(
+            command,
+            cwd=ROOT,
+            text=True,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    except BaseException:
+        log.close()
+        simulator_cleanup(udid)
+        raise
+    try:
         wait_for_listener(process, port)
         url = f"http://127.0.0.1:{port}/client.html?ucr_mobile_probe=ios-safari"
         # CoreSimulator's openurl return value is not proof that WebKit has
         # executed the page. Treat Safari's authenticated self-probe envelope
         # as the completion event, not a 25-second simctl navigation window.
         # A healthy slow iOS boot must not be repeatedly killed mid-probe.
-        deadline = time.monotonic() + probe_timeout + 30
         for attempt in range(1, open_attempts + 1):
-            if validated_safari_evidence(output):
-                return True
-            if time.monotonic() >= deadline:
-                break
+            if output.is_file():
+                return validated_safari_evidence(output)
+            if process.poll() is not None:
+                raise RuntimeError(f"mobile probe exited before navigation: {process.returncode}")
             navigation_accepted = False
-            # Bound each command by the remaining evidence window, not a
-            # short fixed timeout that kills slow CoreSimulator navigation.
-            navigation_timeout = min(openurl_timeout, max(1, math.ceil(deadline - time.monotonic())))
             try:
                 opened = run(
                     ["xcrun", "simctl", "openurl", udid, url],
-                    timeout=navigation_timeout,
+                    timeout=openurl_timeout,
                     check=False,
                 )
                 navigation_accepted = opened.returncode == 0
@@ -303,39 +303,33 @@ def probe_device(
             except subprocess.TimeoutExpired:
                 print(
                     f"Safari openurl attempt {attempt}/{open_attempts} "
-                    f"timed out after {navigation_timeout}s on {name} ({udid})",
+                    f"timed out after {openurl_timeout}s on {name} ({udid})",
                     flush=True,
                 )
 
-            # Successful openurl means navigation was dispatched, not that
-            # WebKit is done. Reopening the URL can abort pending WASM fetches
-            # and IndexedDB transactions on a slow Intel simulator.
-            remaining = deadline - time.monotonic()
-            if remaining > 0 and wait_for_probe(
-                process, output,
-                int(remaining) + 1 if navigation_accepted else min(45, int(remaining) + 1),
-            ):
+            # Each accepted dispatch gets the full evidence budget. A timeout
+            # may also have dispatched navigation, so allow a bounded grace
+            # period before retrying. Never reopen an accepted navigation.
+            evidence_window = probe_timeout if navigation_accepted else 45
+            if wait_for_probe(process, output, evidence_window):
                 if not validated_safari_evidence(output):
                     raise RuntimeError("Safari returned invalid or failed evidence")
                 return True
-            if navigation_accepted or remaining <= 0 or process.poll() is not None:
-                break
-
-        # The browser can finish shortly after the final openurl wait. Honor
-        # the probe's complete deadline before recycling an otherwise valid
-        # simulator; do not discard late real evidence.
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            wait_for_probe(process, output, int(remaining) + 1)
-        return validated_safari_evidence(output)
+            if navigation_accepted:
+                raise RuntimeError(
+                    f"Safari accepted navigation on {name} but produced no evidence "
+                    f"within {probe_timeout}s"
+                )
+        raise RuntimeError(f"Safari navigation exhausted {open_attempts} attempts on {name}")
     finally:
         if process.poll() is None:
             stop_process(process)
-        if process.stdout is not None:
-            remaining = process.stdout.read()
-            if remaining:
-                print(remaining, end="")
-        simulator_cleanup(udid)
+        try:
+            log.seek(0)
+            print(log.read(), end="", flush=True)
+        finally:
+            log.close()
+            simulator_cleanup(udid)
 
 
 def main() -> int:
