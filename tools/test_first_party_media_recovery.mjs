@@ -501,3 +501,89 @@ assert.equal((await exerciseCanonicalStop("terminated",true,true)).result,"termi
 assert.equal((await exerciseCanonicalStop("terminated",true,false,true)).signals.length,0);
 assert.equal((await exerciseCanonicalStop("active",false)).result,"terminal-confirmed");
 console.log("PASS: terminal-only Device reconciliation never hangs up an active Call");
+
+
+// Execute actual recovery owners, including a second outage while Close is
+// pending, not merely a source-code match. No live media is claimed here.
+{
+  const events=[];
+  let resolveClose;
+  const c={sessionActive:true,mediaActive:true,claims:{call_id:"fp-m-call"},
+    sessionLifecycleGeneration:5,heartbeatRequestGeneration:10,
+    heartbeatWatchdog:null,heartbeatInFlight:true,webrtcRetryTimer:null,
+    streamRetryTimer:null,streamAbort:null,navigator:{onLine:false},
+    clearTimeout(){},stopBackgroundCallPolls(){},stopActiveSpeakerMonitoring(){},
+    stopAdaptiveMediaMonitoring(){},teardownPeer(){events.push("teardown");},
+    stopLocalCapture(){events.push("stop");},refreshLocalMediaControls(){},
+    ucrRememberRecoveryDevices(){events.push("remember");},ucrRecordDiagnostic(){},
+    ui:{state:{},webrtcState:{},status:{}},
+    closeServerPeer:()=>new Promise(resolve=>{resolveClose=resolve;}),
+    applyAdmissionState:async state=>events.push(state),
+    endUnverifiedMedia:async()=>events.push("retire")};
+  vm.runInNewContext(lifetime+"\nthis.suspend=suspendDirectNetworkMedia;this.resume=recoverSuspendedDirectMedia;",c);
+  assert.equal(c.suspend(5),true);
+  assert.equal(c.mediaActive,false);
+  assert.deepEqual(events,["remember","teardown","stop"]);
+  c.navigator.onLine=true;
+  const pending=c.resume(5,{admission_state:"admitted"},c.heartbeatRequestGeneration);
+  c.navigator.onLine=false;
+  c.suspend(5);
+  c.navigator.onLine=true;
+  resolveClose();
+  await pending;
+  assert.deepEqual(events,["remember","teardown","stop"],"late Close cannot reopen capture after second outage");
+  c.closeServerPeer=async()=>"retry";
+  await c.resume(5,{admission_state:"admitted"},c.heartbeatRequestGeneration);
+  assert.equal(events.includes("admitted"),false,"unconfirmed close cannot open competing transport");
+  c.closeServerPeer=async()=>undefined;
+  await c.resume(5,{admission_state:"admitted"},c.heartbeatRequestGeneration);
+  assert.equal(events.at(-1),"admitted");
+  c.mediaActive=true;
+  c.suspend(5);
+  c.closeServerPeer=async()=>"authorization_denied";
+  await c.resume(5,{admission_state:"admitted"},c.heartbeatRequestGeneration);
+  assert.equal(events.at(-1),"retire");
+}
+{
+  const values=new Map();
+  const audio={enabled:false,getSettings:()=>({deviceId:"selected-mic"})};
+  const video={enabled:true,getSettings:()=>({deviceId:"selected-camera"})};
+  const c={claims:{tenant_id:"t",namespace_id:null,participant_id:"p",device_id:"d",call_id:"fp-m-call"},
+    sessionStorage:{getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v)},
+    localStream:{getAudioTracks:()=>[audio],getVideoTracks:()=>[video]},
+    ui:{mic:{value:"default"},camera:{value:"default"}}};
+  values.set("ucrFirstPartyDirectCall","parent");
+  const from=html.indexOf("function ucrRecoveryDeviceKey(){");
+  const to=html.indexOf("async function capturePermittedMedia(",from);
+  assert.ok(from>=0&&to>from);
+  vm.runInNewContext(html.slice(from,to)+"\nthis.save=ucrRememberRecoveryDevices;this.read=ucrReadRecoveryDevices;",c);
+  c.save();
+  assert.equal(c.read().mic,false);
+  assert.equal(c.read().video,true);
+  assert.equal(c.read().audioId,"selected-mic");
+  assert.equal(c.read().videoId,"selected-camera");
+  c.localStream=null;c.save();
+  assert.equal(c.read().mic,false,"suspension cannot erase prior mute");
+  c.claims={...c.claims,device_id:"another"};
+  assert.equal(c.read(),null,"another Device cannot inherit this call's capture preference");
+}
+{
+  const callId="fp-v-12345678-1234-1234-1234-123456789abc";
+  const binding={tenantId:"t",namespaceId:null,participantId:"p",deviceId:"d"};
+  const scope=JSON.stringify(["t",null,"p","d"]);
+  const values=new Map([["ucrFirstPartyDirectCall",callId],
+    ["ucr.first-party.active-call.v1",JSON.stringify({scope,callId})]]);
+  let online,scheduled,navigations=0;
+  const c={document:dom,ui:{join:{},state:{},status:{replaceChildren(){}}},
+    sessionLifecycleGeneration:7,sessionActive:false,navigator:{onLine:false},
+    sessionStorage:{getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)},
+    window:{ucrFirstPartyAuthenticatedBinding:binding,addEventListener:(type,fn)=>{online=fn;},removeEventListener(){}},
+    setTimeout:fn=>{scheduled=fn;},location:{replace:path=>{assert.equal(path,"/start");navigations++;}}};
+  vm.runInNewContext(action+"\nthis.resume=ucrShowFreshFirstPartyAdmission;",c);
+  c.resume(true);scheduled();assert.equal(navigations,0);
+  c.navigator.onLine=true;online();scheduled();assert.equal(navigations,1,"only one automatic canonical navigation");
+  c.resume(true);
+  values.set("ucr.first-party.active-call.v1",JSON.stringify({scope,callId,stopRequested:true}));
+  scheduled();assert.equal(navigations,1,"explicit stop blocks delayed automatic re-admission");
+}
+console.log("PASS: repeated outage, exact heartbeat fence, device preferences and canonical automatic admission (mock browser)");
