@@ -1077,7 +1077,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-07-audio-in-r1";
+const UCR_CLIENT_BUILD="2026-12-08-network-recovery-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -3574,6 +3574,7 @@ async function closeServerPeer(keepalive=false,retiredOfferId=null,retiredClaims
       if(denied)return "authorization_denied";
     }else{
       ucrRecordDiagnostic("WebRTC close failed: "+ucrDiagnosticReason(message),"webrtc");
+      return "retry";
     }
   }
 }
@@ -4177,10 +4178,12 @@ function joinedDirectMediaLifetime(){
 // The heartbeat owner alone can release this fence after server admission.
 function suspendDirectNetworkMedia(generation){
   if(generation!==sessionLifecycleGeneration||!joinedDirectMediaLifetime())return false;
-  if(suspendDirectNetworkMedia.generation===generation)return true;
+  const alreadySuspended=suspendDirectNetworkMedia.generation===generation;
   suspendDirectNetworkMedia.generation=generation;
   ++heartbeatRequestGeneration;
   clearTimeout(heartbeatWatchdog);heartbeatWatchdog=null;heartbeatInFlight=false;
+  if(alreadySuspended&&!mediaActive)return true;
+  if(typeof ucrRememberRecoveryDevices==="function")ucrRememberRecoveryDevices();
   mediaActive=false;
   if(webrtcRetryTimer){clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;}
   if(streamRetryTimer){clearTimeout(streamRetryTimer);streamRetryTimer=null;}
@@ -4194,9 +4197,11 @@ function suspendDirectNetworkMedia(generation){
   ucrRecordDiagnostic("Network suspension; joined authority and MLS retained","lifecycle");
   return true;
 }
-async function recoverSuspendedDirectMedia(generation,data){
+async function recoverSuspendedDirectMedia(generation,data,request){
   if(suspendDirectNetworkMedia.generation!==generation)return false;
-  if(!sessionActive||generation!==sessionLifecycleGeneration||!navigator.onLine)return true;
+  const current=()=>sessionActive&&generation===sessionLifecycleGeneration&&
+    request===heartbeatRequestGeneration&&navigator.onLine;
+  if(!current())return true;
   if(data.admission_state!=="admitted"){
     suspendDirectNetworkMedia.generation=null;
     await applyAdmissionState(data.admission_state);
@@ -4205,11 +4210,14 @@ async function recoverSuspendedDirectMedia(generation,data){
   // Close the exact old offer before allocating its replacement. A rejected
   // Close is not permission to start another offer with the same bearer.
   const result=await closeServerPeer();
-  if(!sessionActive||generation!==sessionLifecycleGeneration||!navigator.onLine)return true;
+  if(!current())return true;
   if(result==="authorization_denied"){
     await endUnverifiedMedia(generation,"Joined media authority rejected.",true);
     return true;
   }
+  if(result==="retry")return true;
+  // Release only this exact verified heartbeat. Capture/negotiation owners
+  // have their own generation fences if the network drops again.
   suspendDirectNetworkMedia.generation=null;
   await applyAdmissionState(data.admission_state);
   return true;
@@ -4250,7 +4258,7 @@ async function heartbeat(){
     if(!current())return;
     await applyMediaPolicy(data.media_policy);
     if(!current())return;
-    if(!await recoverSuspendedDirectMedia(generation,data))
+    if(!await recoverSuspendedDirectMedia(generation,data,request))
       await applyAdmissionState(data.admission_state);
     if(current()&&mediaActive&&e2eeAdapterReady&&typeof refreshLocalRoomEndpointAuthority==="function"){
       refreshLocalRoomEndpointAuthority().catch(e=>{if(current())ui.status.textContent="Encrypted media membership refresh failed: "+e.message;});
@@ -4579,6 +4587,7 @@ async function endUnverifiedMedia(generation,message,autoRecover=false){
   // Preserve the parent Direct Call for fresh Device-bound recovery.
   ucrRecordDiagnostic("Automatic media retirement: "+String(message||"Authorization ended."),"lifecycle");
   signedGrantRetired=true;
+  if(autoRecover&&firstPartyMediaGrant&&typeof ucrRememberRecoveryDevices==="function")ucrRememberRecoveryDevices();
   const cleanup=leave({retireGrant:!firstPartyMediaGrant,networkRecovery:autoRecover&&firstPartyMediaGrant});
   const status=String(message||"Authorization ended.")+" Open a fresh authorized call link.";
   ui.state.textContent="Access ended";ui.status.textContent=status;
@@ -4685,6 +4694,7 @@ async function leave(){
   const retireGrant=!(options&&options.retireGrant===false);
   if(wasActive)ucrFreezePreLeaveSnapshot();
   const leavingClaims=wasActive?body():null;
+  const leavingToken=token;
   const leavingSequence=activeSessionSequence;
   const leavingOfferId=startWebRtc.offerId;
   const firstPartyDirectMedia=claims?.call_id?.startsWith("fp-m-")===true;
@@ -4694,7 +4704,19 @@ async function leave(){
   cancelMediaStartupWatchdog();
   // A late Leave from this grant must never compete with another Join using
   // the same session identity. Explicit Leave retires; retryable local failures do not.
-  if(retireGrant)signedGrantRetired=true;
+  if(retireGrant){
+    signedGrantRetired=true;
+    if(isFirstPartyDirectCall&&directCallId){
+      try{
+        const key="ucr.first-party.active-call.v1";
+        const hint=JSON.parse(sessionStorage.getItem(key)||"null");
+        const binding=window.ucrFirstPartyAuthenticatedBinding;
+        if(hint&&binding&&hint.callId===directCallId&&
+           hint.scope===JSON.stringify([binding.tenantId,binding.namespaceId,binding.participantId,binding.deviceId]))
+          sessionStorage.setItem(key,JSON.stringify({...hint,stopRequested:true}));
+      }catch(_){}
+    }
+  }
   activeSessionSequence=0;
   sessionActive=false; // Revoke local authority before any awaited cleanup.
   // Invalidate late joins, heartbeats and permission prompts synchronously.
@@ -4735,7 +4757,7 @@ async function leave(){
   const terminalCall=terminalOutcome==="terminal-confirmed"||terminalOutcome==="terminal-pending";
   // Local grant retirement alone is not proof of server-side revocation.
   if(!isFirstPartyDirectCall&&!terminalCall&&leavingOfferId&&leavingClaims){
-    try{await closeServerPeer(false,leavingOfferId,leavingClaims);}catch(_){}
+    try{await closeServerPeer(false,leavingOfferId,leavingClaims,leavingToken);}catch(_){}
   }
   let remoteStopConfirmed=!wasActive||!leavingClaims||leavingSequence<=0;
   if(terminalCall){
@@ -4771,11 +4793,12 @@ async function leave(){
       }
     }
   }else if(wasActive&&leavingClaims&&leavingSequence>0){
+    if(leaveGeneration!==sessionLifecycleGeneration)return;
     ui.status.textContent="Закрываем медиасессию на сервере…";
     try{
       await api("/v1/realtime/leave",{
         ...leavingClaims,expected_session_sequence:leavingSequence
-      });
+      },undefined,false,leavingToken);
       remoteStopConfirmed=true;
     }catch(_){}
   }
@@ -4786,7 +4809,7 @@ async function leave(){
   // installed new tracks, timers and authority. Only the lifecycle that began
   // this cleanup may finalize shared browser state.
   if(leaveGeneration!==sessionLifecycleGeneration)return;
-  if(options?.networkRecovery)return terminalOutcome;
+  if(options?.networkRecovery){refreshLocalMediaControls();return terminalOutcome;}
   ui.privacyMode.disabled=false;
   sessionActive=false;mediaActive=false;handRaised=false;reactionCursor=0;reactionPollInFlight=false;chatCursor=0;chatPollInFlight=false;pendingChatPayload=null;stopAdaptiveMediaMonitoring();stopActiveSpeakerMonitoring();ui.handToggle.textContent="Raise hand";ui.leave.disabled=true;ui.micToggle.disabled=true;ui.cameraToggle.disabled=true;ui.screenToggle.disabled=true;ui.handToggle.disabled=true;ui.reactionSend.disabled=true;if(reactionTimer){clearInterval(reactionTimer);reactionTimer=null;}if(chatTimer){clearInterval(chatTimer);chatTimer=null;}
   if(heartbeatTimer)clearInterval(heartbeatTimer);if(waitTimer)clearTimeout(waitTimer);if(entryRetryTimer)clearTimeout(entryRetryTimer);if(streamRetryTimer)clearTimeout(streamRetryTimer);if(streamAbort)streamAbort.abort();
