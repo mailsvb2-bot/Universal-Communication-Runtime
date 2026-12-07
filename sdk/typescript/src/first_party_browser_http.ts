@@ -691,8 +691,8 @@ export function createUcrFirstPartyHttpHost(
   let sessionTrusted = false; // last completed GET succeeded, no error since
   let responseSeq = 0;
   let verifiedSeq = -1;
-  type SessionRead = {user: UcrAuthenticatedFirstEntry; covers: number};
-  type PendingRead = {covers: number; promise: Promise<SessionRead>};
+  type SessionRead = {user: UcrAuthenticatedFirstEntry; covers: number; epoch: number; order: number};
+  type PendingRead = {covers: number; epoch: number; promise: Promise<SessionRead>};
   const pendingReads = new Set<PendingRead>();
   let queued: Promise<SessionRead> | null = null;
   let verifiedEpoch = -1;
@@ -705,6 +705,9 @@ export function createUcrFirstPartyHttpHost(
     const promise = (async (): Promise<SessionRead> => {
       try {
         const user = parseBinding(await request("GET", "/v1/first-party/session"));
+        if (epoch !== firstPartySessionEpoch) {
+          throw new Error("first-party session epoch changed during verification");
+        }
         // Concurrent GETs may complete out of order: only a GET SENT later
         // than the last applied one may update the observed session.
         if (order > appliedRead) {
@@ -714,21 +717,24 @@ export function createUcrFirstPartyHttpHost(
           verifiedEpoch = epoch;
         }
         if (covers > verifiedSeq) verifiedSeq = covers;
-        return {user, covers};
+        return {user, covers, epoch, order};
       } catch (error) {
         // Unknown session state: the next resume must ask the server again.
-        sessionTrusted = false;
+        if (epoch === firstPartySessionEpoch && order >= appliedRead) {
+          appliedRead = order;
+          sessionTrusted = false;
+        }
         throw error;
       }
     })();
-    const entry: PendingRead = {covers, promise};
+    const entry: PendingRead = {covers, epoch, promise};
     pendingReads.add(entry);
     const clear = () => { pendingReads.delete(entry); };
     promise.then(clear, clear);
     return promise;
   };
   const covering = (needed: number): PendingRead | undefined => {
-    for (const read of pendingReads) if (read.covers >= needed) return read;
+    for (const read of pendingReads) if (read.epoch === firstPartySessionEpoch && read.covers >= needed) return read;
     return undefined;
   };
   // One in-flight GET /session per generation (`responseSeq`): every caller
@@ -760,7 +766,7 @@ export function createUcrFirstPartyHttpHost(
   const refuseForeignBinding = (auth: UcrAuthenticatedFirstEntry): void => {
     // A previous GET /session identified the cookie Device. A foreign binding
     // is refused locally; the server would also 403.
-    if (lastSessionUser && !sameBinding(auth, lastSessionUser)) {
+    if (lastSessionUser && verifiedEpoch === firstPartySessionEpoch && !sameBinding(auth, lastSessionUser)) {
       throw new Error("first-party account changed before canonical request");
     }
   };
@@ -768,20 +774,22 @@ export function createUcrFirstPartyHttpHost(
   // the cookie still authenticated `auth`. Shares GETs with the background
   // verification; one fresh retry on a transient failure, then fail closed.
   const confirmSession = async (auth: UcrAuthenticatedFirstEntry): Promise<void> => {
-    const target = responseSeq;
+    const epoch = firstPartySessionEpoch;
     let failures = 0;
     for (;;) {
       let read: SessionRead;
       try {
-        read = await sessionCovering(target, true);
+        read = await sessionCovering(responseSeq, true);
       } catch (error) {
         if (++failures > 1) throw error;
         continue;
       }
-      if (!sameBinding(auth, read.user)) {
+      if (epoch !== firstPartySessionEpoch || read.epoch !== epoch ||
+          !sameBinding(auth, read.user) ||
+          (verifiedEpoch === epoch && lastSessionUser && !sameBinding(auth, lastSessionUser))) {
         throw new Error("first-party account or Device changed during MLS/Join operation");
       }
-      if (read.covers >= target) return;
+      if (read.covers >= responseSeq && read.order >= appliedRead && sessionTrusted) return;
     }
   };
   // Resume: speculative only after this page already verified the session
@@ -804,7 +812,11 @@ export function createUcrFirstPartyHttpHost(
     auth: UcrAuthenticatedFirstEntry,
   ): Promise<unknown> => {
     refuseForeignBinding(auth);
+    const epoch = firstPartySessionEpoch;
     const value = await request(method, path, data);
+    if (epoch !== firstPartySessionEpoch) {
+      throw new Error("first-party session epoch changed during canonical request");
+    }
     responseSeq += 1;
     scheduleVerification();
     // A background verification may already have observed another session.
