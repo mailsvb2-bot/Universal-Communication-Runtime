@@ -1311,7 +1311,8 @@ assert.equal(persistedFrameCount, 0,
 // Execute the actual browser functions rather than asserting only code strings.
 const captureCode = browser.slice(
   browser.indexOf("function ucrSoftNetworkRecoveryEnabled("),
-  browser.indexOf("async function replaceLocalTrack("),
+  // Includes the canonical device-switch owner that ensureLocalTrack uses.
+  browser.indexOf("async function refreshDevices("),
 );
 assert.ok(captureCode.startsWith("function ucrSoftNetworkRecoveryEnabled("));
 assert.match(captureCode, /function preferredCameraCapture\(/);
