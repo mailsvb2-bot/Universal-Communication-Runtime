@@ -243,7 +243,10 @@ fn browser_compatibility_matrix_runs_real_desktop_and_simulator_backed_mobile_br
         .1;
     let boot = device_probe.find("boot_simulator(udid)").expect("boot");
     let listener = device_probe.find("subprocess.Popen(").expect("listener");
-    assert!(boot < listener, "boot must not consume evidence collector lifetime");
+    assert!(
+        boot < listener,
+        "boot must not consume evidence collector lifetime"
+    );
     assert!(mobile_probe.contains("temporary.replace(args.output)"));
     assert!(mobile_probe.contains("super().log_message(_format, *_args)"));
     assert!(workflow.contains("python3 -m unittest tools.test_ios_safari_probe_runner"));
