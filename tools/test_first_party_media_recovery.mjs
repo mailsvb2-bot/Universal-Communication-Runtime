@@ -8,7 +8,7 @@ const lifetimeStart=html.indexOf("function joinedDirectMediaLifetime(){");
 const lifetimeEnd=html.indexOf("async function heartbeat(){",lifetimeStart);
 assert.ok(lifetimeStart>=0&&lifetimeEnd>lifetimeStart);
 const lifetime=html.slice(lifetimeStart,lifetimeEnd);
-const start=html.indexOf("function ucrShowFreshFirstPartyAdmission(){");
+const start=html.indexOf("function ucrShowFreshFirstPartyAdmission(autoRecover=false){");
 const end=html.indexOf("const UCR_CANDIDATE_TYPES",start);
 assert.ok(start>=0&&end>start,"canonical fresh-grant action is missing");
 const action=html.slice(start,end);
@@ -48,13 +48,13 @@ assert.match(joinLogic,/ui\.join\.disabled=signedGrantRetired\|\|grantExpired/);
 assert.match(html,/mediaActivationStage:ucrMediaActivationStage/);
 // Losing accepted first-party access is terminal for the old grant and
 // must expose the canonical fresh-admission link instead of a disabled dead end.
-const endStart=html.indexOf("async function endUnverifiedMedia(generation,message){");
+const endStart=html.indexOf("async function endUnverifiedMedia(generation,message,autoRecover=false){");
 const endEnd=html.indexOf("async function hangupFirstPartyDirectCall(",endStart);
 assert.ok(endStart>=0&&endEnd>endStart);
 const endLogic=html.slice(endStart,endEnd);
-assert.match(endLogic,/const cleanup=leave\(\{retireGrant:!firstPartyMediaGrant\}\)/);
+assert.match(endLogic,/const cleanup=leave\(\{retireGrant:!firstPartyMediaGrant,networkRecovery:autoRecover&&firstPartyMediaGrant\}\)/);
 assert.match(endLogic,/const firstPartyMediaGrant=claims\?\.call_id\?\.startsWith\("fp-m-"\)===true;/);
-assert.match(endLogic,/if\(firstPartyMediaGrant\)\{[\s\S]*?signedGrantRetired=true;\s*ucrShowFreshFirstPartyAdmission\(\);\s*return;/);
+assert.match(endLogic,/if\(firstPartyMediaGrant\)\{[\s\S]*?signedGrantRetired=true;\s*ucrShowFreshFirstPartyAdmission\(autoRecover\);\s*return;/);
 async function runEnd(firstParty,terminalOutcome){
  const ui={state:{textContent:""},status:{textContent:"",replaceChildren(...items){this.children=items;}},join:{disabled:false}};
  const c={ui,claims:{call_id:firstParty?"fp-m-call":"conf-call",expires:Date.now()+60000},
