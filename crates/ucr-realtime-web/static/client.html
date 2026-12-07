@@ -525,7 +525,7 @@ function ucrJoinFailureMessage(error){
 // existing canonical Direct Call and trusted Device and, only if still active,
 // issues a NEW signed media grant. Neither the old fragment nor a local hint
 // authorizes a new Join.
-function ucrShowFreshFirstPartyAdmission(){
+function ucrShowFreshFirstPartyAdmission(autoRecover=false){
   ui.join.disabled=true;
   ui.state.textContent="Требуется новый допуск";
   const link=document.createElement("a");
@@ -546,6 +546,28 @@ function ucrShowFreshFirstPartyAdmission(){
     }
   }catch(_){}
   link.textContent="Проверить и восстановить звонок";
+  if(autoRecover){
+    // No grant or MLS authority is created here. /start independently verifies
+    // the same Device, accepted Call, stop intent and sealed MLS state.
+    const generation=sessionLifecycleGeneration;
+    let locator=null;
+    try{locator=sessionStorage.getItem("ucr.first-party.active-call.v1");}catch(_){}
+    const resume=()=>{
+      if(sessionActive||generation!==sessionLifecycleGeneration||!navigator.onLine)return;
+      try{
+        const raw=sessionStorage.getItem("ucr.first-party.active-call.v1");
+        const hint=JSON.parse(raw||"null");
+        const binding=window.ucrFirstPartyAuthenticatedBinding;
+        if(!locator||raw!==locator||!binding||!hint||hint.stopRequested||
+           hint.callId!==sessionStorage.getItem("ucrFirstPartyDirectCall")||
+           hint.scope!==JSON.stringify([binding.tenantId,binding.namespaceId,binding.participantId,binding.deviceId]))return;
+        window.removeEventListener("online",resume);
+        location.replace("/start");
+      }catch(_){}
+    };
+    window.addEventListener("online",resume,{once:true});
+    setTimeout(resume,0);
+  }
   ui.status.replaceChildren(
     document.createTextNode("Этот медиадопуск уже использован или отклонён. Повторный вход с ним недопустим. "),
     link
@@ -1235,7 +1257,10 @@ function stopBackgroundCallPolls(){
   chatPollInFlight=false;
 }
 async function api(path,payload,signal,keepalive=false,bearerToken=token){
-  const r=await fetch(path,{method:"POST",headers:{"Authorization":"Bearer "+bearerToken,"Content-Type":"application/json"},body:JSON.stringify(payload),signal,keepalive});
+  const bounded=path==="/v1/realtime/leave"||path==="/v1/realtime/webrtc/close";
+  const requestSignal=bounded&&!signal&&typeof AbortSignal!=="undefined"&&typeof AbortSignal.timeout==="function"
+    ?AbortSignal.timeout(5000):signal;
+  const r=await fetch(path,{method:"POST",headers:{"Authorization":"Bearer "+bearerToken,"Content-Type":"application/json"},body:JSON.stringify(payload),signal:requestSignal,keepalive});
   if(!r.ok){
     if(ucrDiagnosticAllowedPaths.has(path))ucrRecordDiagnostic(path+" HTTP "+r.status,"http");
     let detail=null;try{detail=await r.clone().json();}catch(_){}
@@ -3177,7 +3202,7 @@ function beginSoftNetworkGrace(generation){
     if(!sessionActive||generation!==sessionLifecycleGeneration)return;
     if(navigator.onLine)return;
     void endUnverifiedMedia(generation,
-      "Network unavailable; capture stopped until fresh authorization.");
+      "Network unavailable; capture stopped until fresh authorization.",true);
   },UCR_SOFT_NETWORK_GRACE_MS);
 }
 // Coarse mobile heuristic for capture caps. Override with window.ucrMobileCaptureCaps.
@@ -4132,11 +4157,13 @@ async function heartbeat(){
   if(!sessionActive||heartbeatInFlight)return;
   heartbeatInFlight=true;
   const generation=sessionLifecycleGeneration,request=++heartbeatRequestGeneration;
+  const controller=new AbortController();
   // Local watchdog is independent of fetch: a hung control plane cannot
   // silently extend permission to capture or publish media indefinitely.
   heartbeatWatchdog=setTimeout(()=>{
     if(sessionActive&&generation===sessionLifecycleGeneration&&request===heartbeatRequestGeneration){
-      void endUnverifiedMedia(generation,"Conference authorization timed out; media capture stopped.");
+      controller.abort();
+      void endUnverifiedMedia(generation,"Conference authorization timed out; media capture stopped.",true);
     }
   },HEARTBEAT_AUTH_TIMEOUT_MS);
   // Ignore out-of-order concurrent heartbeats: an older "admitted" response
@@ -4148,7 +4175,7 @@ async function heartbeat(){
     // heartbeat must never override a newer lifecycle or join generation.
     if(!joinedDirectMediaLifetime()&&typeof renewLocalRoomGrant==="function")await renewLocalRoomGrant();
     if(!current())return;
-    const r=await api("/v1/realtime/heartbeat",{...body(),expected_session_sequence:activeSessionSequence});
+    const r=await api("/v1/realtime/heartbeat",{...body(),expected_session_sequence:activeSessionSequence},controller.signal);
     if(!current())return;
     const data=await r.json();
     if(!current())return;
@@ -4385,7 +4412,9 @@ async function join(){
           }).catch(()=>endUnverifiedMedia(generation,"Conference access ended by host or server policy."));
           return;
         }
-        void endUnverifiedMedia(generation,e.code==="heartbeat_rejected"?"Conference access ended by host or server policy.":"Conference authorization could not be verified; media capture stopped.");
+        const transient=e.code!=="heartbeat_rejected"&&
+          (e instanceof TypeError||e.name==="AbortError"||[408,429,500,502,503,504].includes(e.status));
+        void endUnverifiedMedia(generation,e.code==="heartbeat_rejected"?"Conference access ended by host or server policy.":"Conference authorization could not be verified; media capture stopped.",transient);
       });
     },interval);
     await applyAdmissionState(data.admission_state);
@@ -4468,7 +4497,7 @@ function scheduleEntryRetry(){
   if(entryRetryTimer)clearTimeout(entryRetryTimer);
   entryRetryTimer=setTimeout(()=>{entryRetryTimer=null;join();},ENTRY_RETRY_MS);
 }
-async function endUnverifiedMedia(generation,message){
+async function endUnverifiedMedia(generation,message,autoRecover=false){
   if(!sessionActive||generation!==sessionLifecycleGeneration)return;
   const grantExpired=claims&&typeof claims.expires==="number"&&Date.now()>=claims.expires;
   const firstPartyMediaGrant=claims?.call_id?.startsWith("fp-m-")===true;
@@ -4478,9 +4507,12 @@ async function endUnverifiedMedia(generation,message){
   // Preserve the parent Direct Call for fresh Device-bound recovery.
   ucrRecordDiagnostic("Automatic media retirement: "+String(message||"Authorization ended."),"lifecycle");
   signedGrantRetired=true;
-  const cleanup=leave({retireGrant:!firstPartyMediaGrant});
+  const cleanup=leave({retireGrant:!firstPartyMediaGrant,networkRecovery:autoRecover&&firstPartyMediaGrant});
   const status=String(message||"Authorization ended.")+" Open a fresh authorized call link.";
   ui.state.textContent="Access ended";ui.status.textContent=status;
+  // A transient network failure must not block recovery behind remote cleanup.
+  // leave() has already fenced capture and advances the lifecycle synchronously.
+  // For this path, bounded exact-session cleanup must finish before navigation.
   const terminalOutcome=await cleanup;
   if(generation+1!==sessionLifecycleGeneration)return;
   if(terminalOutcome==="terminal-confirmed"||terminalOutcome==="terminal-pending")return;
@@ -4490,7 +4522,7 @@ async function endUnverifiedMedia(generation,message){
     // A retired one-time grant remains retired; /start performs fresh
     // canonical Call and Device authorization before granting media again.
     signedGrantRetired=true;
-    ucrShowFreshFirstPartyAdmission();
+    ucrShowFreshFirstPartyAdmission(autoRecover);
     return;
   }
   if(signedGrantRetired)return;
@@ -4613,7 +4645,7 @@ async function leave(){
   // Capture is already stopped. A terminal parent Call owns provider cleanup;
   // do not send Close/Leave with its already revoked media bearer.
   let terminalOutcome=null;
-  if(firstPartyDirectMedia&&!retireGrant&&directCallId){
+  if(firstPartyDirectMedia&&!retireGrant&&directCallId&&!options?.networkRecovery){
     try{
       terminalOutcome=await confirmFirstPartyDirectCallStop(directCallId,true);
     }catch(_){}
@@ -6372,13 +6404,14 @@ window.addEventListener("offline",()=>{
     beginSoftNetworkGrace(generation);
     return;
   }
-  void endUnverifiedMedia(generation,"Network unavailable; capture stopped until fresh authorization.");
+  void endUnverifiedMedia(generation,"Network unavailable; capture stopped until fresh authorization.",true);
 });
 window.addEventListener("online",()=>{
   if(!sessionActive)return;
   cancelSoftNetworkGrace();
   resumeRoomAudio(window.ucrLocalRoomAudioContext);
   ui.status.textContent="Network restored. Reconnecting media…";
+  heartbeat().catch(()=>{});
   scheduleStreamRetry();
   scheduleWebRtcRetry(true);
 });
