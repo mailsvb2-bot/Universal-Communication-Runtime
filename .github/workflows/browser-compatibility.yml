@@ -330,8 +330,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Independent hosted VMs avoid a single CoreSimulator failure domain.
-        runner: [macos-15-intel, macos-15]
+        # The Intel hosted runner is the proven iOS simulator lane. Do not
+        # make an unavailable second architecture a required release gate.
+        # The downstream evidence gate still requires a real passing probe.
+        runner: [macos-15-intel]
     runs-on: ${{ matrix.runner }}
     needs: desktop-browser-smoke
     timeout-minutes: 50
