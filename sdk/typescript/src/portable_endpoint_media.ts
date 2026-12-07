@@ -390,6 +390,44 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
   }
 
   async onEnvelope(wire: Uint8Array): Promise<void> {
+    return this.#receive(wire);
+  }
+
+  /** PROTOTYPE (native E2EE RTP, `UCR_MEDIA_TRANSPORT=rtp`): seal one encoded
+   * frame through the SAME canonical publish authorization, per-stream
+   * sequence reservation, device signature and MLS sealing as the
+   * DataChannel path, and return the wire instead of sending it. `null` means
+   * the frame must be dropped (never sent in plaintext). */
+  async sealForNativeRtp(frame: UcrEncodedMediaFrame): Promise<Uint8Array | null> {
+    if (!this.#active || this.#retired) return null;
+    let sealed: Uint8Array | null = null;
+    await this.#sendFrame(frame, this.#generation, (wire) => { sealed = wire; });
+    return sealed;
+  }
+
+  /** PROTOTYPE: authenticate, replay-check and decrypt one frame received over
+   * native RTP with the SAME binding, source-key, signature and anti-replay
+   * checks as the DataChannel path. `null` means reject/drop. */
+  async openFromNativeRtp(wire: Uint8Array): Promise<Uint8Array | null> {
+    if (!this.#active || this.#retired) return null;
+    let opened: Uint8Array | null = null;
+    try {
+      await this.#receive(wire, (frame) => { opened = frame.bytes; }, true);
+    } catch {
+      return null;
+    }
+    return opened;
+  }
+
+  async #receive(
+    wire: Uint8Array,
+    deliver?: (frame: UcrEncodedMediaFrame, header: InboundHeader) => void,
+    // Native RTP: the browser's jitter/frame buffer (NACK, reorder, reference
+    // tracking, PLI) owns decodability. Anti-replay, binding and signatures
+    // below still apply to every frame; only the DataChannel-specific
+    // gap/reorder decoder policy is skipped, so it has exactly one owner.
+    browserOrdersFrames = false,
+  ): Promise<void> {
     if (!this.#active) return;
     if (!(wire instanceof Uint8Array) || wire.byteLength === 0 ||
         wire.byteLength > this.#maxFrameBytes + 8_192) {
@@ -456,7 +494,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       // somewhere AFTER the producer committed its sequence. Replay and MLS
       // validation must still run; a missing frame is never fabricated.
       const priorVideo = header.mediaKind === "video" ? latest : undefined;
-      if (header.mediaKind === "video" && priorVideo &&
+      if (!browserOrdersFrames && header.mediaKind === "video" && priorVideo &&
           header.sequence > priorVideo.highest + 1n) {
         ucrMediaStageMetrics.videoSequenceGaps++;
         this.#videoAwaitKeyframe.add(replayKey);
@@ -478,7 +516,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       // Authenticated late video is still valid for anti-replay bookkeeping,
       // but feeding it to a decoder after newer frames were committed would
       // rewind interframe reference order. Audio remains re-order tolerant.
-      if (header.mediaKind === "video" && opened === "accept-reorder") {
+      if (!browserOrdersFrames && header.mediaKind === "video" && opened === "accept-reorder") {
         ucrMediaStageMetrics.videoLateReorderedDiscarded++;
         return;
       }
@@ -494,14 +532,16 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
         ucrMediaStageMetrics.videoKeyframeResyncs++;
       }
       inboundStage = "DECODE_AND_PLAY";
-      await this.#consumer.play({
+      const decoded: UcrEncodedMediaFrame = {
         mediaKind: header.mediaKind,
         videoSourceKind: header.videoSourceKind ?? undefined,
         streamId: header.streamId,
         timestamp: header.mediaTimestamp,
         keyframe: header.keyframe,
         bytes: plaintext,
-      }, header);
+      };
+      if (deliver) deliver(decoded, header);
+      else await this.#consumer.play(decoded, header);
       if (this.#active && this.#generation === generation &&
           header.mediaKind === "video" && header.videoSourceKind === "camera") {
         const metadata: UcrVerifiedReceiveVideoStream = {
@@ -578,7 +618,10 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
     if (stopError !== undefined) throw stopError;
   }
 
-  async #sendFrame(frame: UcrEncodedMediaFrame, generation: number): Promise<void> {
+  async #sendFrame(
+    frame: UcrEncodedMediaFrame, generation: number,
+    rtpSink?: (wire: Uint8Array) => void,
+  ): Promise<void> {
     if (!this.#active || generation !== this.#generation) return;
     if (!(frame.bytes instanceof Uint8Array) || frame.bytes.length === 0 ||
         frame.bytes.length > this.#maxFrameBytes) {
@@ -669,6 +712,16 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       }
       if (!this.#active || generation !== this.#generation) return;
       outboundStage = "DATACHANNEL_SEND";
+      if (rtpSink) {
+        // Native RTP: the browser congestion controller, NACK and FEC own the
+        // transport; the sealed frame replaces the encoded frame payload.
+        rtpSink(wire);
+        if (metrics) {
+          metrics.outboundFrames++;
+          metrics.sealAndSendMs = Math.round(performance.now() - queuedAt);
+        }
+        return;
+      }
       if (!this.#sender) {
         ucrMediaStageMetrics.sendUnavailable++;
         throw new Error("media sender unavailable");

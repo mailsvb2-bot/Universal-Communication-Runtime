@@ -2918,6 +2918,70 @@ where
         self.require_accepted_conference_participant(claims)
     }
 
+    /// PROTOTYPE (`UCR_MEDIA_TRANSPORT=rtp`): canonical publish authority for
+    /// one encrypted RTP route, re-evaluated by the SFU at most every 250 ms.
+    /// RTP packets carry no UCR frame header to authorize per frame, so the
+    /// same live Join/Device/Call, session and publish-policy checks used by
+    /// the `DataChannel` route are applied to the publishing session instead.
+    ///
+    /// # Errors
+    /// Fails closed exactly where the `DataChannel` route would refuse media.
+    pub fn authorize_encrypted_rtp_publish(
+        &self,
+        claims: &RealtimeSessionClaims,
+        media_kind: MediaKind,
+    ) -> Result<(), CanonicalError> {
+        self.require_live_transport_claims(claims)?;
+        self.registry
+            .require_active_session(claims, self.now()?)
+            .map_err(map_registry_error)?;
+        let source = (media_kind == MediaKind::Video).then_some(VideoSourceKind::Camera);
+        self.require_universal_publish_allowed(claims, media_kind, source)?;
+        self.claim_universal_publisher_quota(claims)
+    }
+
+    /// Resolve the durable bandwidth policy outside the packet loop. The returned
+    /// meter charges the same registry window as the canonical `DataChannel` sink.
+    ///
+    /// # Errors
+    /// Denies stale authority or unavailable policy.
+    pub fn encrypted_rtp_bandwidth_charge(
+        &self,
+        claims: &RealtimeSessionClaims,
+    ) -> Result<ucr_webrtc::RtpBandwidthCharge, CanonicalError>
+    where
+        C: 'static,
+    {
+        self.require_live_transport_claims(claims)?;
+        let quota = self.universal_bandwidth_quota(claims)?;
+        let clock = Arc::clone(&self.clock);
+        let registry = Arc::clone(&self.registry);
+        Ok(Arc::new(move |bytes| {
+            let Some((owner, limit)) = &quota else {
+                return true;
+            };
+            clock.now_unix_ms().is_ok_and(|now| {
+                registry
+                    .charge_aggregate_bandwidth(owner, *limit, bytes, now)
+                    .is_ok()
+            })
+        }))
+    }
+
+    /// Recheck the receiving Device and live Call before experimental RTP routing.
+    ///
+    /// # Errors
+    /// Returns the canonical authorization rejection for a retired recipient.
+    pub fn authorize_encrypted_rtp_receive(
+        &self,
+        claims: &RealtimeSessionClaims,
+    ) -> Result<(), CanonicalError> {
+        self.require_live_transport_claims(claims)?;
+        self.registry
+            .require_active_session(claims, self.now()?)
+            .map_err(map_registry_error)
+    }
+
     fn require_live_transport_claims(
         &self,
         claims: &RealtimeSessionClaims,

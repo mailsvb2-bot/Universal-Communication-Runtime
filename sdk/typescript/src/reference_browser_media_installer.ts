@@ -81,3 +81,7 @@ export { createUcrFirstPartyHttpHost, authenticateUcrFirstPartyDevice, registerU
 // Authenticated contact picker -> canonical direct Call -> accepted, Device-bound Join.
 // This is an SDK coordinator, not a second Call or cryptographic owner.
 export { createUcrContactCallJourney } from "./contact_call_journey.ts";
+
+// PROTOTYPE (UCR_MEDIA_TRANSPORT=rtp, default off): endpoint E2EE on native
+// RTP frames through encoded transforms; same adapter, keys and checks.
+export { installUcrNativeRtpE2ee, ucrNativeRtpE2eeCounters } from "./native_rtp_e2ee.ts";

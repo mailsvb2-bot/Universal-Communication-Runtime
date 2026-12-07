@@ -59,6 +59,8 @@ function section(begin,end){
   return source.slice(from,to);
 }
 const functions=[
+  "let ucrNativeRtpMode=false;",
+  section("function ucrOfferUsesNativeRtp(","function ucrNativeRtpEndpoint("),
   section("async function api(","function endpointStateKey("),
   section("async function closeServerPeer(","function scheduleWebRtcRetry("),
   section("async function startWebRtcOnce(","async function restartIce("),

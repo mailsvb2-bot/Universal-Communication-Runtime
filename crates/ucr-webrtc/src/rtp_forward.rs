@@ -1,0 +1,1040 @@
+//! PROTOTYPE (flag `UCR_MEDIA_TRANSPORT=rtp`, default OFF): encrypted RTP/SRTP
+//! media forwarding.
+//!
+//! Browsers apply the canonical UCR endpoint E2EE (MLS-derived key, per-frame
+//! device signature, anti-replay) to every *encoded frame* before
+//! packetization (encoded transforms). This module only relays the resulting
+//! SRTP-protected ciphertext packets between authorized sessions of one Call:
+//! it never sees plaintext media, keys or signatures, and it never
+//! decrypts. Hop-by-hop SRTP/DTLS stays in place underneath.
+//!
+//! Routing authority stays canonical and server-side: a runtime task evaluates
+//! the registry + durable Join/Device/Call/publish checks every
+//! [`RTP_ROUTE_REFRESH`] and pushes route snapshots here. A missing or stale
+//! (> [`RTP_ROUTE_MAX_AGE`]) snapshot forwards nothing (fail closed).
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, LazyLock, Mutex, Weak,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use ucr_model::SessionId;
+use webrtc::util::MarshalSize as _;
+use webrtc::{
+    api::media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine},
+    peer_connection::{RTCPeerConnection, peer_connection_state::RTCPeerConnectionState},
+    rtcp::{
+        self, payload_feedbacks::full_intra_request::FullIntraRequest,
+        payload_feedbacks::picture_loss_indication::PictureLossIndication,
+        transport_feedbacks::transport_layer_nack::TransportLayerNack,
+    },
+    rtp_transceiver::{
+        RTCPFeedback, RTCRtpTransceiverInit,
+        rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
+        rtp_transceiver_direction::RTCRtpTransceiverDirection,
+    },
+    track::{
+        track_local::{TrackLocal, TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP},
+        track_remote::TrackRemote,
+    },
+};
+
+/// Re-check canonical routing authority this often per publisher track.
+pub const RTP_ROUTE_REFRESH: Duration = Duration::from_millis(250);
+/// One keyframe request per publisher at most every 250 ms (same bound as the
+/// `DataChannel` `UCRKFRQ1` relay): many receivers cannot cause a keyframe storm.
+const RTP_PLI_INTERVAL_MS: u64 = 250;
+const RTP_MAX_SESSIONS: usize = 4096;
+
+/// Which encrypted media kind a publisher wants to forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtpRouteKind {
+    Audio,
+    Video,
+}
+
+/// Route snapshot older than this is treated as revoked (fail closed).
+pub const RTP_ROUTE_MAX_AGE: Duration = Duration::from_secs(1);
+
+/// Admission supplies the canonical shared quota meter; the transport owns no budget.
+pub type RtpBandwidthCharge = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+
+struct RouteSnapshot {
+    at: Instant,
+    publisher: Weak<RtpEndpoint>,
+    charge: Option<RtpBandwidthCharge>,
+    audio: Vec<(String, Weak<RtpEndpoint>)>,
+    video: Vec<(String, Weak<RtpEndpoint>)>,
+}
+
+/// Canonical routing decisions pushed by the runtime authority task. The
+/// media path never calls back into Call/Device/store code (no lock or
+/// blocking database access on the peer-engine runtime).
+static ROUTES: LazyLock<Mutex<HashMap<String, RouteSnapshot>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Publisher sessions that currently have an RTP forwarding endpoint.
+#[must_use]
+pub fn rtp_publisher_sessions() -> Vec<SessionId> {
+    let Ok(hub) = HUB.lock() else {
+        return Vec::new();
+    };
+    hub.iter()
+        .filter(|(_, entry)| entry.peer.strong_count() > 0)
+        .filter_map(|(id, _)| ucr_model::OpaqueId::new(id.clone()).ok())
+        .map(SessionId::from_opaque)
+        .collect()
+}
+
+/// Publishes the canonical decision for one publisher: `None` = not
+/// authorized to publish that kind; `Some(targets)` = exact recipients.
+pub fn set_rtp_routes(
+    publisher: &SessionId,
+    audio: Option<Vec<SessionId>>,
+    video: Option<Vec<SessionId>>,
+    charge: Option<RtpBandwidthCharge>,
+) {
+    let publisher_key = key(publisher);
+    let Ok(hub) = HUB.lock() else { return };
+    let Some(owner) = hub.get(&publisher_key) else {
+        return;
+    };
+    let convert = |targets: Option<Vec<SessionId>>| {
+        targets
+            .filter(|list| list.len() == 1)
+            .into_iter()
+            .flatten()
+            .map(|id| key(&id))
+            .filter_map(|id| hub.get(&id).map(|target| (id, Arc::downgrade(target))))
+            .collect::<Vec<_>>()
+    };
+    let snapshot = RouteSnapshot {
+        at: Instant::now(),
+        publisher: Arc::downgrade(owner),
+        charge,
+        audio: convert(audio),
+        video: convert(video),
+    };
+    if let Ok(mut routes) = ROUTES.lock() {
+        if routes.len() >= RTP_MAX_SESSIONS {
+            routes.retain(|_, snapshot| snapshot.at.elapsed() < RTP_ROUTE_MAX_AGE);
+        }
+        if routes.len() < RTP_MAX_SESSIONS || routes.contains_key(&publisher_key) {
+            routes.insert(publisher_key, snapshot);
+        }
+    }
+}
+
+/// `UCR_MEDIA_TRANSPORT=rtp` opts in. Anything else (including unset) keeps
+/// the canonical E2EE `DataChannel` media path.
+#[must_use]
+pub fn rtp_media_transport_enabled_from_env() -> bool {
+    cfg!(feature = "experimental-native-rtp")
+        && std::env::var("UCR_MEDIA_TRANSPORT")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("rtp"))
+}
+
+static RTP_FORWARDED_PACKETS: AtomicU64 = AtomicU64::new(0);
+static RTP_UNROUTED_PACKETS: AtomicU64 = AtomicU64::new(0);
+static RTP_RELAYED_KEYFRAME_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static RTP_AUDIO_PACKETS: AtomicU64 = AtomicU64::new(0);
+static RTP_AUDIO_SEALED: AtomicU64 = AtomicU64::new(0);
+static RTP_AUDIO_UNSEALED_LOGGED: AtomicU64 = AtomicU64::new(0);
+static RTP_EMPTY_PAYLOADS: AtomicU64 = AtomicU64::new(0);
+static RTP_VIDEO_LATE_PACKETS: AtomicU64 = AtomicU64::new(0);
+static RTP_VIDEO_GAP_SEQS: AtomicU64 = AtomicU64::new(0);
+static RTP_SUBSCRIBER_NACKED: AtomicU64 = AtomicU64::new(0);
+static RTP_RESENT_PACKETS: AtomicU64 = AtomicU64::new(0);
+static RTP_UNRECOVERABLE_GAPS: AtomicU64 = AtomicU64::new(0);
+static RTP_VIDEO_FRAME_STARTS: AtomicU64 = AtomicU64::new(0);
+static RTP_VIDEO_FRAME_STARTS_SEALED: AtomicU64 = AtomicU64::new(0);
+
+/// Magic of the canonical UCR sealed frame (`ucr_protocol::SFU_FORWARD_WIRE_MAGIC`).
+const UCR_SEALED_FRAME_MAGIC: &[u8; 8] = b"UCRE2EE1";
+/// Compact native-RTP E2EE frame: marker, 8 B context, 3+ B varints, 24 B
+/// nonce, 16 B AEAD tag, 64 B signature (see `native_rtp_e2ee.ts`).
+const UCR_COMPACT_FRAME_MARKER: u8 = 0xa0;
+const UCR_COMPACT_FRAME_MIN_LEN: usize = 1 + 8 + 3 + 24 + 16 + 64;
+
+/// Diagnostic only (the SFU never decides on content): does this frame body
+/// have the shape of a canonical or compact UCR sealed frame?
+fn looks_sealed(body: &[u8]) -> bool {
+    body.starts_with(UCR_SEALED_FRAME_MAGIC)
+        || (body.len() >= UCR_COMPACT_FRAME_MIN_LEN
+            && body
+                .first()
+                .is_some_and(|b| b & 0xfe == UCR_COMPACT_FRAME_MARKER))
+}
+
+/// Content-free observation of what the SFU relays: does the RTP payload
+/// carry a UCR sealed frame where plaintext codec data would otherwise be?
+/// Audio: payload starts with the magic. VP8: first packet of a frame, after
+/// the RFC 7741 descriptor and the 10/3 clear header bytes.
+fn observe_sealed_payload(kind: RtpRouteKind, payload: &[u8]) {
+    match kind {
+        RtpRouteKind::Audio => {
+            if payload.is_empty() {
+                // RTP padding-only packets (bandwidth probing) carry no media.
+                RTP_EMPTY_PAYLOADS.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            RTP_AUDIO_PACKETS.fetch_add(1, Ordering::Relaxed);
+            if looks_sealed(payload) {
+                RTP_AUDIO_SEALED.fetch_add(1, Ordering::Relaxed);
+            } else if RTP_AUDIO_UNSEALED_LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                // Content-free: only the size of the unexpected payload.
+                eprintln!("UCR_RTP_PROTO unsealed_audio_payload_len={}", payload.len());
+            }
+        }
+        RtpRouteKind::Video => {
+            if payload.is_empty() {
+                RTP_EMPTY_PAYLOADS.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let Some(offset) = vp8_frame_start_payload_offset(payload) else {
+                return;
+            };
+            RTP_VIDEO_FRAME_STARTS.fetch_add(1, Ordering::Relaxed);
+            let body = &payload[offset..];
+            let Some(first) = body.first() else { return };
+            let clear = if first & 1 == 0 { 10 } else { 3 };
+            if body.get(clear..).is_some_and(looks_sealed) {
+                RTP_VIDEO_FRAME_STARTS_SEALED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// VP8 `PictureID` from the RFC 7741 payload descriptor (7 or 15 bit).
+fn vp8_picture_id(payload: &[u8]) -> Option<u16> {
+    let first = *payload.first()?;
+    if first & 0x80 == 0 {
+        return None;
+    }
+    let ext = *payload.get(1)?;
+    if ext & 0x80 == 0 {
+        return None;
+    }
+    let high = *payload.get(2)?;
+    if high & 0x80 == 0 {
+        return Some(u16::from(high));
+    }
+    Some((u16::from(high & 0x7f) << 8) | u16::from(*payload.get(3)?))
+}
+
+/// Offset of the VP8 payload in the first packet of a frame, else `None`.
+fn vp8_frame_start_payload_offset(payload: &[u8]) -> Option<usize> {
+    let first = *payload.first()?;
+    if first & 0x10 == 0 || first & 0x0f != 0 {
+        return None;
+    }
+    let mut offset = 1;
+    if first & 0x80 != 0 {
+        let ext = *payload.get(offset)?;
+        offset += 1;
+        if ext & 0x80 != 0 {
+            let picture = *payload.get(offset)?;
+            offset += if picture & 0x80 != 0 { 2 } else { 1 };
+        }
+        if ext & 0x40 != 0 {
+            offset += 1;
+        }
+        if ext & 0x30 != 0 {
+            offset += 1;
+        }
+    }
+    (offset < payload.len()).then_some(offset)
+}
+
+/// Content-free counters for diagnostics/tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtpForwardCounters {
+    pub forwarded_packets: u64,
+    pub unrouted_packets: u64,
+    pub relayed_keyframe_requests: u64,
+    pub audio_packets: u64,
+    pub audio_packets_sealed: u64,
+    pub video_frame_starts: u64,
+    pub video_frame_starts_sealed: u64,
+    pub empty_payloads: u64,
+    pub video_late_packets: u64,
+    pub video_gap_seqs: u64,
+    pub subscriber_nacked_packets: u64,
+    pub resent_packets: u64,
+    pub unrecoverable_gaps: u64,
+}
+
+#[must_use]
+pub fn rtp_forward_counters() -> RtpForwardCounters {
+    RtpForwardCounters {
+        forwarded_packets: RTP_FORWARDED_PACKETS.load(Ordering::Relaxed),
+        unrouted_packets: RTP_UNROUTED_PACKETS.load(Ordering::Relaxed),
+        relayed_keyframe_requests: RTP_RELAYED_KEYFRAME_REQUESTS.load(Ordering::Relaxed),
+        audio_packets: RTP_AUDIO_PACKETS.load(Ordering::Relaxed),
+        audio_packets_sealed: RTP_AUDIO_SEALED.load(Ordering::Relaxed),
+        video_frame_starts: RTP_VIDEO_FRAME_STARTS.load(Ordering::Relaxed),
+        video_frame_starts_sealed: RTP_VIDEO_FRAME_STARTS_SEALED.load(Ordering::Relaxed),
+        empty_payloads: RTP_EMPTY_PAYLOADS.load(Ordering::Relaxed),
+        video_late_packets: RTP_VIDEO_LATE_PACKETS.load(Ordering::Relaxed),
+        video_gap_seqs: RTP_VIDEO_GAP_SEQS.load(Ordering::Relaxed),
+        subscriber_nacked_packets: RTP_SUBSCRIBER_NACKED.load(Ordering::Relaxed),
+        resent_packets: RTP_RESENT_PACKETS.load(Ordering::Relaxed),
+        unrecoverable_gaps: RTP_UNRECOVERABLE_GAPS.load(Ordering::Relaxed),
+    }
+}
+
+struct RtpEndpoint {
+    peer: Weak<RTCPeerConnection>,
+    audio: Arc<TrackLocalStaticRTP>,
+    video: Arc<TrackLocalStaticRTP>,
+    /// SSRC of this session's own published video (for PLI), 0 = unknown.
+    video_ssrc: AtomicU32,
+    last_pli_ms: AtomicU64,
+    /// Subscriber-leg retransmission history (SFU-owned NACK responder).
+    audio_history: Mutex<PacketHistory>,
+    video_history: Mutex<PacketHistory>,
+}
+
+/// Packets already forwarded on one subscriber leg, keyed by sequence number.
+///
+/// The SFU answers subscriber NACKs itself instead of webrtc-rs' generic
+/// responder: forwarding a publisher retransmission (an OLDER sequence number)
+/// through that responder rewinds its ring and erases every newer packet, so
+/// later subscriber NACKs for them could never be served (measured: a few
+/// unrecoverable packets per 20 s at 1 % loss, each freezing Chrome ~3 s until
+/// its no-decodable-frame keyframe timeout). Here insertion order is
+/// irrelevant: a slot is valid only for the exact sequence number it holds.
+struct PacketHistory {
+    slots: Vec<Option<(u16, webrtc::rtp::packet::Packet, u64)>>,
+    /// Requested by the subscriber but never forwarded: seq -> first request ms.
+    missing: HashMap<u16, u64>,
+    /// Sequence numbers proven to carry no media (lost padding probes).
+    padding_gaps: Vec<Option<u16>>,
+    owner: Option<(String, Weak<RtpEndpoint>)>,
+}
+
+const RTP_HISTORY_SLOTS: usize = 1_024;
+/// SRTP replay window on the RTP path (libwebrtc uses 1024 as well).
+pub(crate) const RTP_SRTP_REPLAY_WINDOW: usize = 1_024;
+const RTP_MISSING_TRACKED: usize = 256;
+/// A `NACKed` packet the SFU never received is given this long to arrive from
+/// the publisher (its own NACK/retransmission) before the subscriber gets a
+/// fresh keyframe instead of waiting for Chrome's 3 s decodable-frame timeout.
+const RTP_UNRECOVERABLE_AFTER_MS: u64 = 350;
+/// Never resend the same packet more often than this (duplicate NACKs).
+const RTP_RESEND_GAP_MS: u64 = 20;
+
+impl PacketHistory {
+    fn new() -> Self {
+        Self {
+            slots: vec![None; RTP_HISTORY_SLOTS],
+            missing: HashMap::new(),
+            padding_gaps: vec![None; RTP_HISTORY_SLOTS],
+            owner: None,
+        }
+    }
+
+    fn bind(&mut self, source: &str, owner: &Arc<RtpEndpoint>) {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|(id, old)| id == source && old.ptr_eq(&Arc::downgrade(owner)))
+        {
+            return;
+        }
+        *self = Self::new();
+        self.owner = Some((source.to_owned(), Arc::downgrade(owner)));
+    }
+
+    fn mark_padding_gap(&mut self, first: u16, count: u16) {
+        for offset in 0..count {
+            let seq = first.wrapping_add(offset);
+            self.padding_gaps[usize::from(seq) % RTP_HISTORY_SLOTS] = Some(seq);
+            self.missing.remove(&seq);
+        }
+    }
+
+    fn record(&mut self, packet: &webrtc::rtp::packet::Packet) {
+        let seq = packet.header.sequence_number;
+        self.slots[usize::from(seq) % RTP_HISTORY_SLOTS] = Some((seq, packet.clone(), 0));
+        self.missing.remove(&seq);
+    }
+
+    /// Packets to resend now, and whether an unrecoverable gap needs a keyframe.
+    fn answer_nack(&mut self, seqs: &[u16], now: u64) -> (Vec<webrtc::rtp::packet::Packet>, bool) {
+        let mut resend = Vec::new();
+        for &seq in seqs {
+            match &mut self.slots[usize::from(seq) % RTP_HISTORY_SLOTS] {
+                Some((stored, packet, last)) if *stored == seq => {
+                    if now.saturating_sub(*last) >= RTP_RESEND_GAP_MS {
+                        *last = now;
+                        resend.push(packet.clone());
+                    }
+                }
+                _ if self.padding_gaps[usize::from(seq) % RTP_HISTORY_SLOTS] == Some(seq) => {
+                    // Lost padding probe: nothing to decode, never a keyframe.
+                }
+                _ => {
+                    if self.missing.len() < RTP_MISSING_TRACKED {
+                        self.missing.entry(seq).or_insert(now);
+                    }
+                }
+            }
+        }
+        let before = self.missing.len();
+        self.missing
+            .retain(|_, first| now.saturating_sub(*first) < RTP_UNRECOVERABLE_AFTER_MS);
+        (resend, self.missing.len() != before)
+    }
+}
+
+static HUB: LazyLock<Mutex<HashMap<String, Arc<RtpEndpoint>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn now_ms() -> u64 {
+    u64::try_from(EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn key(session_id: &SessionId) -> String {
+    session_id.as_opaque().as_str().to_owned()
+}
+
+fn feedback(typ: &str, parameter: &str) -> RTCPFeedback {
+    RTCPFeedback {
+        typ: typ.to_owned(),
+        parameter: parameter.to_owned(),
+    }
+}
+
+fn opus_capability() -> RTCRtpCodecCapability {
+    RTCRtpCodecCapability {
+        mime_type: MIME_TYPE_OPUS.to_owned(),
+        clock_rate: 48_000,
+        channels: 2,
+        // In-band FEC recovers isolated audio loss without a retransmission.
+        sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+        rtcp_feedback: vec![feedback("transport-cc", ""), feedback("nack", "")],
+    }
+}
+
+fn vp8_capability() -> RTCRtpCodecCapability {
+    RTCRtpCodecCapability {
+        mime_type: MIME_TYPE_VP8.to_owned(),
+        clock_rate: 90_000,
+        channels: 0,
+        sdp_fmtp_line: String::new(),
+        rtcp_feedback: vec![
+            feedback("transport-cc", ""),
+            feedback("ccm", "fir"),
+            feedback("nack", ""),
+            feedback("nack", "pli"),
+        ],
+    }
+}
+
+/// Only Opus and VP8: VP8 keeps a small unencrypted payload header that the
+/// browser packetizer/depacketizer needs; H.264 NAL parsing does not survive
+/// frame encryption without a generic packetizer. No audio-level header
+/// extension is registered, so the SFU never learns who is speaking.
+///
+/// # Errors
+/// Propagates media engine registration failures.
+pub fn register_rtp_codecs(engine: &mut MediaEngine) -> Result<(), webrtc::Error> {
+    engine.register_codec(
+        RTCRtpCodecParameters {
+            capability: opus_capability(),
+            payload_type: 111,
+            ..Default::default()
+        },
+        RTPCodecType::Audio,
+    )?;
+    engine.register_codec(
+        RTCRtpCodecParameters {
+            capability: vp8_capability(),
+            payload_type: 96,
+            ..Default::default()
+        },
+        RTPCodecType::Video,
+    )?;
+    Ok(())
+}
+
+/// Interceptors for the RTP path: NACK *generator* toward publishers, RTCP
+/// reports and TWCC receiver. No generic NACK responder: subscriber NACKs are
+/// answered by [`PacketHistory`] (see there for why).
+///
+/// # Errors
+/// Propagates registry configuration failures.
+pub fn register_rtp_interceptors(
+    mut registry: webrtc::interceptor::registry::Registry,
+    engine: &mut MediaEngine,
+) -> Result<webrtc::interceptor::registry::Registry, webrtc::Error> {
+    for codec in [RTPCodecType::Audio, RTPCodecType::Video] {
+        engine.register_feedback(feedback("nack", ""), codec);
+    }
+    engine.register_feedback(feedback("nack", "pli"), RTPCodecType::Video);
+    registry.add(Box::new(
+        webrtc::interceptor::nack::generator::Generator::builder(),
+    ));
+    registry = webrtc::api::interceptor_registry::configure_rtcp_reports(registry);
+    webrtc::api::interceptor_registry::configure_twcc_receiver_only(registry, engine)
+}
+
+/// Adds sendrecv audio/video transceivers backed by forwarding tracks and
+/// starts the per-session forwarders. Must run before the server offer.
+///
+/// # Errors
+/// Propagates transceiver creation failures.
+pub async fn prepare_rtp_session(
+    peer: &Arc<RTCPeerConnection>,
+    session_id: &SessionId,
+) -> Result<(), webrtc::Error> {
+    let audio = Arc::new(TrackLocalStaticRTP::new(
+        opus_capability(),
+        "audio".to_owned(),
+        "ucr-e2ee".to_owned(),
+    ));
+    let video = Arc::new(TrackLocalStaticRTP::new(
+        vp8_capability(),
+        "video".to_owned(),
+        "ucr-e2ee".to_owned(),
+    ));
+    let init = || {
+        Some(RTCRtpTransceiverInit {
+            direction: RTCRtpTransceiverDirection::Sendrecv,
+            send_encodings: Vec::new(),
+        })
+    };
+    let audio_transceiver = peer
+        .add_transceiver_from_track(
+            Arc::clone(&audio) as Arc<dyn TrackLocal + Send + Sync>,
+            init(),
+        )
+        .await?;
+    let video_transceiver = peer
+        .add_transceiver_from_track(
+            Arc::clone(&video) as Arc<dyn TrackLocal + Send + Sync>,
+            init(),
+        )
+        .await?;
+    let endpoint = Arc::new(RtpEndpoint {
+        peer: Arc::downgrade(peer),
+        audio,
+        video,
+        video_ssrc: AtomicU32::new(0),
+        last_pli_ms: AtomicU64::new(0),
+        audio_history: Mutex::new(PacketHistory::new()),
+        video_history: Mutex::new(PacketHistory::new()),
+    });
+    let own = key(session_id);
+    if let Ok(mut hub) = HUB.lock() {
+        hub.retain(|_, entry| entry.peer.strong_count() > 0);
+        if hub.len() >= RTP_MAX_SESSIONS {
+            return Err(webrtc::Error::ErrConnectionClosed);
+        }
+        hub.insert(own.clone(), Arc::clone(&endpoint));
+    }
+    // Subscriber -> SFU keyframe requests (PLI/FIR) are relayed to the
+    // publishers routed to this subscriber. RTCP must also be drained so the
+    // NACK responder and report interceptors keep working.
+    for (kind, transceiver) in [
+        (RtpRouteKind::Audio, audio_transceiver),
+        (RtpRouteKind::Video, video_transceiver),
+    ] {
+        let sender = transceiver.sender().await;
+        tokio::spawn(serve_subscriber_rtcp(
+            kind,
+            sender,
+            own.clone(),
+            Arc::downgrade(&endpoint),
+        ));
+    }
+    let source = session_id.clone();
+    let weak_endpoint = Arc::downgrade(&endpoint);
+    peer.on_track(Box::new(move |track, _receiver, _transceiver| {
+        let source = source.clone();
+        let endpoint = weak_endpoint.clone();
+        Box::pin(async move {
+            if let Some(endpoint) = endpoint.upgrade() {
+                tokio::spawn(forward_track(track, source, endpoint));
+            }
+        })
+    }));
+    let closing = own;
+    let closing_endpoint = Arc::downgrade(&endpoint);
+    peer.on_peer_connection_state_change(Box::new(move |state| {
+        if matches!(
+            state,
+            RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
+        ) && let Ok(mut hub) = HUB.lock()
+            && let Some(endpoint) = closing_endpoint.upgrade()
+            && hub
+                .get(&closing)
+                .is_some_and(|current| Arc::ptr_eq(current, &endpoint))
+        {
+            hub.remove(&closing);
+        }
+        Box::pin(async {})
+    }));
+    Ok(())
+}
+
+/// Subscriber -> SFU RTCP: answers NACKs from the SFU-owned packet history
+/// and relays keyframe requests (PLI/FIR, unrecoverable gaps) to publishers.
+async fn serve_subscriber_rtcp(
+    kind: RtpRouteKind,
+    sender: Arc<webrtc::rtp_transceiver::rtp_sender::RTCRtpSender>,
+    subscriber: String,
+    weak: std::sync::Weak<RtpEndpoint>,
+) {
+    while let Ok((packets, _)) = sender.read_rtcp().await {
+        let mut wants_keyframe = packets.iter().any(|packet| {
+            let any = packet.as_any();
+            any.downcast_ref::<PictureLossIndication>().is_some()
+                || any.downcast_ref::<FullIntraRequest>().is_some()
+        });
+        let Some(endpoint) = weak.upgrade() else {
+            break;
+        };
+        if !endpoint_is_current(&subscriber, &endpoint) {
+            break;
+        }
+        for packet in &packets {
+            if let Some(nack) = packet.as_any().downcast_ref::<TransportLayerNack>() {
+                let seqs: Vec<u16> = nack
+                    .nacks
+                    .iter()
+                    .flat_map(webrtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair::packet_list)
+                    .collect();
+                RTP_SUBSCRIBER_NACKED.fetch_add(seqs.len() as u64, Ordering::Relaxed);
+                let (history, local) = match kind {
+                    RtpRouteKind::Audio => (&endpoint.audio_history, &endpoint.audio),
+                    RtpRouteKind::Video => (&endpoint.video_history, &endpoint.video),
+                };
+                let (resend, unrecoverable, source) = match history.lock() {
+                    Ok(mut history) => {
+                        let source = history
+                            .owner
+                            .as_ref()
+                            .and_then(|(id, weak)| weak.upgrade().map(|owner| (id.clone(), owner)));
+                        if source.as_ref().is_some_and(|(id, owner)| {
+                            route_allowed(id, owner, &subscriber, &endpoint, kind)
+                        }) {
+                            let (packets, missing) = history.answer_nack(&seqs, now_ms());
+                            (packets, missing, source)
+                        } else {
+                            *history = PacketHistory::new();
+                            (Vec::new(), false, None)
+                        }
+                    }
+                    Err(_) => (Vec::new(), false, None),
+                };
+                for packet in resend {
+                    if !source.as_ref().is_some_and(|(id, owner)| {
+                        charge_route(
+                            id,
+                            owner,
+                            &subscriber,
+                            &endpoint,
+                            kind,
+                            packet.marshal_size(),
+                        )
+                    }) {
+                        break;
+                    }
+                    if local.write_rtp(&packet).await.is_ok() {
+                        RTP_RESENT_PACKETS.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if unrecoverable && kind == RtpRouteKind::Video {
+                    RTP_UNRECOVERABLE_GAPS.fetch_add(1, Ordering::Relaxed);
+                    wants_keyframe = true;
+                }
+            }
+        }
+        if wants_keyframe {
+            relay_keyframe_request_to_publishers_of(&subscriber).await;
+        }
+    }
+}
+
+fn endpoint_is_current(id: &str, endpoint: &Arc<RtpEndpoint>) -> bool {
+    HUB.lock().is_ok_and(|hub| {
+        hub.get(id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, endpoint))
+    })
+}
+
+fn route_meter(
+    source: &str,
+    owner: &Arc<RtpEndpoint>,
+    target: &str,
+    recipient: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+) -> Option<RtpBandwidthCharge> {
+    let Ok(hub) = HUB.lock() else { return None };
+    if source == target
+        || !hub
+            .get(source)
+            .is_some_and(|entry| Arc::ptr_eq(entry, owner))
+        || !hub
+            .get(target)
+            .is_some_and(|entry| Arc::ptr_eq(entry, recipient))
+    {
+        return None;
+    }
+    ROUTES.lock().ok().and_then(|routes| {
+        routes.get(source).and_then(|snapshot| {
+            if snapshot.at.elapsed() >= RTP_ROUTE_MAX_AGE
+                || !snapshot.publisher.ptr_eq(&Arc::downgrade(owner))
+            {
+                return None;
+            }
+            let targets = match kind {
+                RtpRouteKind::Audio => &snapshot.audio,
+                RtpRouteKind::Video => &snapshot.video,
+            };
+            targets
+                .iter()
+                .any(|(id, endpoint)| id == target && endpoint.ptr_eq(&Arc::downgrade(recipient)))
+                .then(|| snapshot.charge.clone())
+                .flatten()
+        })
+    })
+}
+
+fn route_allowed(
+    source: &str,
+    owner: &Arc<RtpEndpoint>,
+    target: &str,
+    recipient: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+) -> bool {
+    route_meter(source, owner, target, recipient, kind).is_some()
+}
+
+/// Count a packet before sending, including failed writes (no free retries).
+fn charge_route(
+    source: &str,
+    owner: &Arc<RtpEndpoint>,
+    target: &str,
+    recipient: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+    bytes: usize,
+) -> bool {
+    route_meter(source, owner, target, recipient, kind).is_some_and(|charge| charge(bytes))
+}
+
+fn resolve_routes(source: &SessionId, kind: RtpRouteKind) -> Vec<(String, Arc<RtpEndpoint>)> {
+    let source = key(source);
+    let (owner, targets) = {
+        let Ok(routes) = ROUTES.lock() else {
+            return Vec::new();
+        };
+        let Some(snapshot) = routes.get(&source) else {
+            return Vec::new();
+        };
+        let Some(owner) = snapshot.publisher.upgrade() else {
+            return Vec::new();
+        };
+        let targets = match kind {
+            RtpRouteKind::Audio => &snapshot.audio,
+            RtpRouteKind::Video => &snapshot.video,
+        };
+        (owner, targets.clone())
+    };
+    targets
+        .into_iter()
+        .filter_map(|(id, weak)| weak.upgrade().map(|target| (id, target)))
+        .filter(|(id, target)| route_allowed(&source, &owner, id, target, kind))
+        .collect()
+}
+
+/// Publisher-leg sequence accounting, independent of subscriber routing.
+#[derive(Default)]
+struct PublisherSequence {
+    highest_seq: Option<u16>,
+    last_media: Option<(u16, bool, Option<u16>)>,
+}
+
+impl PublisherSequence {
+    fn observe(
+        &mut self,
+        kind: RtpRouteKind,
+        packet: &webrtc::rtp::packet::Packet,
+    ) -> Option<(u16, u16)> {
+        let mut padding_gap = None;
+        let seq = packet.header.sequence_number;
+        let in_order = self
+            .highest_seq
+            .is_none_or(|high| seq.wrapping_sub(high).cast_signed() > 0);
+        if !in_order && kind == RtpRouteKind::Video {
+            // Publisher retransmission (NACK) or reordering.
+            RTP_VIDEO_LATE_PACKETS.fetch_add(1, Ordering::Relaxed);
+        }
+        if in_order && kind == RtpRouteKind::Video {
+            // Publisher-leg loss (media and padding alike); `video_late`
+            // counts what NACK/retransmission later recovered.
+            if let Some(high) = self.highest_seq {
+                let missing = seq.wrapping_sub(high).wrapping_sub(1);
+                if missing < 512 {
+                    RTP_VIDEO_GAP_SEQS.fetch_add(u64::from(missing), Ordering::Relaxed);
+                }
+            }
+        }
+        if in_order {
+            self.highest_seq = Some(seq);
+        }
+        if in_order && kind == RtpRouteKind::Video && !packet.payload.is_empty() {
+            // A gap since the last media packet is harmless (padding probes
+            // only) iff that frame had ended and this packet starts the very
+            // next VP8 picture. Such gaps must never trigger keyframes.
+            if let Some((prev_seq, prev_marker, prev_pid)) = self.last_media {
+                let missing = seq.wrapping_sub(prev_seq).wrapping_sub(1);
+                if missing > 0 && missing < 512 {
+                    let pid = vp8_picture_id(&packet.payload);
+                    let next_picture = matches!((prev_pid, pid), (Some(a), Some(b))
+                        if b == a.wrapping_add(1) & 0x7fff || (a < 0x80 && b == (a + 1) & 0x7f));
+                    if prev_marker
+                        && vp8_frame_start_payload_offset(&packet.payload).is_some()
+                        && next_picture
+                    {
+                        padding_gap = Some((prev_seq.wrapping_add(1), missing));
+                    }
+                }
+            }
+            self.last_media = Some((seq, packet.header.marker, vp8_picture_id(&packet.payload)));
+        }
+        padding_gap
+    }
+}
+
+async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpEndpoint>) {
+    let kind = if track.kind() == RTPCodecType::Audio {
+        RtpRouteKind::Audio
+    } else {
+        own.video_ssrc.store(track.ssrc(), Ordering::Relaxed);
+        RtpRouteKind::Video
+    };
+    let mut routes: Vec<(String, Arc<RtpEndpoint>)> = Vec::new();
+    let mut refreshed: Option<Instant> = None;
+    let mut sequence = PublisherSequence::default();
+    while let Ok((mut packet, _)) = track.read_rtp().await {
+        observe_sealed_payload(kind, &packet.payload);
+        // A replaced peer must never inherit the replacement session routes.
+        let current = HUB.lock().is_ok_and(|hub| {
+            hub.get(&key(&source))
+                .is_some_and(|entry| Arc::ptr_eq(entry, &own))
+        });
+        if !current {
+            break;
+        }
+        let padding_gap = sequence.observe(kind, &packet);
+        if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
+            let next = resolve_routes(&source, kind);
+            let added = next.iter().any(|(target, endpoint)| {
+                !routes
+                    .iter()
+                    .any(|(old, prior)| old == target && Arc::ptr_eq(prior, endpoint))
+            });
+            routes = next;
+            refreshed = Some(Instant::now());
+            // A newly admitted subscriber needs a reference frame now.
+            if kind == RtpRouteKind::Video && added {
+                request_keyframe(&own).await;
+            }
+        }
+        if routes.is_empty() {
+            RTP_UNROUTED_PACKETS.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        // Publisher-leg header extensions (transport-cc sequence, mid) are
+        // hop-local; never replay them on another leg.
+        let ingress_bytes = packet.marshal_size();
+        packet.header.extension = false;
+        packet.header.extensions.clear();
+        packet.header.extension_profile = 0;
+        if let Some((first, count)) = padding_gap {
+            for (id, target) in &routes {
+                if !route_allowed(&key(&source), &own, id, target, kind) {
+                    continue;
+                }
+                if let Ok(mut history) = target.video_history.lock() {
+                    history.bind(&key(&source), &own);
+                    history.mark_padding_gap(first, count);
+                }
+            }
+        }
+        for (target_id, target) in &routes {
+            if !charge_route(
+                &key(&source),
+                &own,
+                target_id,
+                target,
+                kind,
+                ingress_bytes.saturating_add(packet.marshal_size()),
+            ) {
+                continue;
+            }
+            let local = match kind {
+                RtpRouteKind::Audio => &target.audio,
+                RtpRouteKind::Video => &target.video,
+            };
+            if local.write_rtp(&packet).await.is_ok() {
+                RTP_FORWARDED_PACKETS.fetch_add(1, Ordering::Relaxed);
+                let history = match kind {
+                    RtpRouteKind::Audio => &target.audio_history,
+                    RtpRouteKind::Video => &target.video_history,
+                };
+                if let Ok(mut history) = history.lock() {
+                    history.bind(&key(&source), &own);
+                    history.record(&packet);
+                }
+            }
+        }
+    }
+}
+
+async fn request_keyframe(publisher: &RtpEndpoint) {
+    let ssrc = publisher.video_ssrc.load(Ordering::Relaxed);
+    if ssrc == 0 {
+        return;
+    }
+    let now = now_ms();
+    let last = publisher.last_pli_ms.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < RTP_PLI_INTERVAL_MS {
+        return;
+    }
+    publisher.last_pli_ms.store(now, Ordering::Relaxed);
+    let Some(peer) = publisher.peer.upgrade() else {
+        return;
+    };
+    let pli: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(PictureLossIndication {
+        sender_ssrc: 0,
+        media_ssrc: ssrc,
+    });
+    if peer.write_rtcp(&[pli]).await.is_ok() {
+        RTP_RELAYED_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+async fn relay_keyframe_request_to_publishers_of(subscriber: &str) {
+    let endpoints = HUB
+        .lock()
+        .map(|hub| {
+            hub.iter()
+                .map(|(id, entry)| (id.clone(), Arc::clone(entry)))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let Some((_, recipient)) = endpoints.iter().find(|(id, _)| id == subscriber) else {
+        return;
+    };
+    for (id, publisher) in &endpoints {
+        if route_allowed(id, publisher, subscriber, recipient, RtpRouteKind::Video) {
+            request_keyframe(publisher).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_value_parsing_is_strict() {
+        let on = |value: &str| value.trim().eq_ignore_ascii_case("rtp");
+        assert!(on("rtp") && on(" RTP "));
+        assert!(!on("") && !on("1") && !on("true") && !on("datachannel"));
+    }
+
+    #[test]
+    fn codecs_never_offer_audio_level() {
+        let opus = opus_capability();
+        assert!(opus.sdp_fmtp_line.contains("useinbandfec=1"));
+        let mut engine = MediaEngine::default();
+        register_rtp_codecs(&mut engine).expect("codecs");
+        // No header extension is registered here; the audio-level URI must
+        // never be part of the RTP prototype configuration.
+        let source = include_str!("rtp_forward.rs");
+        for name in ["ssrc-audio-level", "csrc-audio-level"] {
+            let uri = format!("\"urn:ietf:params:rtp-hdrext:{name}\"");
+            assert!(!source.contains(&uri));
+        }
+    }
+
+    #[test]
+    fn history_survives_late_packets_and_flags_unrecoverable() {
+        let packet = |seq: u16| webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                sequence_number: seq,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut history = PacketHistory::new();
+        for seq in 100..110 {
+            if seq != 104 {
+                history.record(&packet(seq));
+            }
+        }
+        // Publisher retransmission of 104 arrives late (older sequence).
+        history.record(&packet(104));
+        history.record(&packet(110));
+        let (resend, unrecoverable) = history.answer_nack(&[101, 104, 109], 1_000);
+        assert_eq!(resend.len(), 3, "late insert must not erase newer packets");
+        assert!(!unrecoverable);
+        // Immediate duplicate NACK is throttled.
+        assert!(history.answer_nack(&[101], 1_005).0.is_empty());
+        // Proven padding gap: never tracked, never a keyframe.
+        history.mark_padding_gap(300, 2);
+        history.answer_nack(&[300, 301], 3_000);
+        assert!(
+            !history
+                .answer_nack(&[300, 301], 3_000 + RTP_UNRECOVERABLE_AFTER_MS)
+                .1
+        );
+        assert_eq!(vp8_picture_id(&[0x90, 0x80, 0x81, 0x02]), Some(0x0102));
+        assert_eq!(vp8_picture_id(&[0x90, 0x80, 0x05]), Some(5));
+        // Never-forwarded packet: keyframe only after the grace period.
+        assert!(!history.answer_nack(&[200], 2_000).1);
+        assert!(
+            history
+                .answer_nack(&[200], 2_000 + RTP_UNRECOVERABLE_AFTER_MS)
+                .1
+        );
+    }
+
+    #[test]
+    fn vp8_descriptor_offsets() {
+        // S=1, PartID=0, no extension: payload starts at 1.
+        assert_eq!(vp8_frame_start_payload_offset(&[0x10, 0xaa]), Some(1));
+        // X=1, I=1 with 15-bit picture id: 1 + 1 + 2.
+        assert_eq!(
+            vp8_frame_start_payload_offset(&[0x90, 0x80, 0x81, 0x02, 0xaa]),
+            Some(4)
+        );
+        // Continuation packet (S=0) is not a frame start.
+        assert_eq!(vp8_frame_start_payload_offset(&[0x00, 0xaa]), None);
+        let mut sealed = vec![0x10, 0x01, 0x02, 0x03];
+        sealed.extend_from_slice(UCR_SEALED_FRAME_MAGIC);
+        let before = RTP_VIDEO_FRAME_STARTS_SEALED.load(Ordering::Relaxed);
+        observe_sealed_payload(RtpRouteKind::Video, &sealed);
+        assert!(RTP_VIDEO_FRAME_STARTS_SEALED.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn unrouted_without_or_with_revoked_snapshot() {
+        let id =
+            SessionId::from_opaque(ucr_model::OpaqueId::new("rtp-test-publisher").expect("id"));
+        assert!(resolve_routes(&id, RtpRouteKind::Video).is_empty());
+        set_rtp_routes(&id, None, None, None);
+        assert!(resolve_routes(&id, RtpRouteKind::Audio).is_empty());
+        assert!(resolve_routes(&id, RtpRouteKind::Video).is_empty());
+    }
+}

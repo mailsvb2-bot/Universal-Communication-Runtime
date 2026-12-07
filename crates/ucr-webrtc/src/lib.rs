@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod e2ee_bridge;
+mod rtp_forward;
 pub use e2ee_bridge::{
     LIVE_WEBRTC_E2EE_INGRESS_CAPACITY, MAX_WEBRTC_E2EE_DATA_MESSAGE_BYTES,
     MAX_WEBRTC_E2EE_WIRE_BYTES, WEBRTC_E2EE_DATA_CHANNEL_LABEL, WebRtcE2eeEgressCongestion,
@@ -8,6 +9,11 @@ pub use e2ee_bridge::{
     WebRtcE2eeReassembler, WebRtcE2eeWireError, decode_webrtc_e2ee_envelope,
     egress_congestion_counters, encode_webrtc_e2ee_chunks, encode_webrtc_e2ee_envelope,
     ingress_drop_counters, keyframe_feedback_counters, media_retransmit_deadline_from_env,
+};
+pub use rtp_forward::{
+    RTP_ROUTE_MAX_AGE, RTP_ROUTE_REFRESH, RtpBandwidthCharge, RtpForwardCounters, RtpRouteKind,
+    rtp_forward_counters, rtp_media_transport_enabled_from_env, rtp_publisher_sessions,
+    set_rtp_routes,
 };
 
 use core::fmt;
@@ -2079,6 +2085,13 @@ fn live_webrtc_setting_engine(config: &WebRtcSessionConfig) -> SettingEngine {
     if let Some(relay) = waits.relay {
         engine.set_relay_acceptance_min_wait(Some(relay));
     }
+    if rtp_media_transport_enabled_from_env() {
+        // SRTP anti-replay stays on, with the libwebrtc-sized window: the
+        // webrtc-rs default (64 packets) rejects legitimate NACK
+        // retransmissions as replays once ~64 newer packets (incl. Chrome's
+        // padding probes on the media SSRC) arrived first.
+        engine.set_srtp_replay_protection_window(rtp_forward::RTP_SRTP_REPLAY_WINDOW);
+    }
     engine
 }
 
@@ -2241,11 +2254,18 @@ async fn create_live_peer_engine(
     config: &WebRtcSessionConfig,
 ) -> Result<Arc<RTCPeerConnection>, LiveWebRtcCreateFailure> {
     let mut media_engine = MediaEngine::default();
-    media_engine
-        .register_default_codecs()
-        .map_err(|_| LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::Internal))?;
-    let registry = register_default_interceptors(Registry::new(), &mut media_engine)
-        .map_err(|_| LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::Internal))?;
+    if rtp_media_transport_enabled_from_env() {
+        rtp_forward::register_rtp_codecs(&mut media_engine)
+    } else {
+        media_engine.register_default_codecs()
+    }
+    .map_err(|_| LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::Internal))?;
+    let registry = if rtp_media_transport_enabled_from_env() {
+        rtp_forward::register_rtp_interceptors(Registry::new(), &mut media_engine)
+    } else {
+        register_default_interceptors(Registry::new(), &mut media_engine)
+    }
+    .map_err(|_| LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::Internal))?;
     let api = APIBuilder::new()
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
@@ -2291,14 +2311,21 @@ async fn create_live_peer_connection(
         None => None,
     };
     let result = async {
-        peer_connection
-            .add_transceiver_from_kind(RTPCodecType::Audio, None)
-            .await
-            .map_err(|_| WebRtcProviderError::Internal)?;
-        peer_connection
-            .add_transceiver_from_kind(RTPCodecType::Video, None)
-            .await
-            .map_err(|_| WebRtcProviderError::Internal)?;
+        if rtp_media_transport_enabled_from_env() {
+            // PROTOTYPE: E2EE-transformed RTP media (default off).
+            rtp_forward::prepare_rtp_session(&peer_connection, &config.session_id)
+                .await
+                .map_err(|_| WebRtcProviderError::Internal)?;
+        } else {
+            peer_connection
+                .add_transceiver_from_kind(RTPCodecType::Audio, None)
+                .await
+                .map_err(|_| WebRtcProviderError::Internal)?;
+            peer_connection
+                .add_transceiver_from_kind(RTPCodecType::Video, None)
+                .await
+                .map_err(|_| WebRtcProviderError::Internal)?;
+        }
         let offer = peer_connection
             .create_offer(None)
             .await
