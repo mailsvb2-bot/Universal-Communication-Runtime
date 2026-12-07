@@ -766,6 +766,9 @@ function ucrDiagnosticReport(){
       channelLifetimeMs:typeof activeChannel?.maxPacketLifeTime==="number"?activeChannel.maxPacketLifeTime:null},
     microphone:ucrDiagnosticTrack(audio),
     camera:ucrDiagnosticTrack(video),
+    // Content-free audio path evidence for BOTH transports: capture level,
+    // hashed device identity, sender binding, contexts, RTP audio counters.
+    audioPath:typeof ucrAudioDiagnostics==="function"?ucrAudioDiagnostics():null,
     audioPlayback:context?context.state:"unavailable",
     mediaStageMetrics:window.__ucrMediaStageMetrics?{
       authorizationMs:window.__ucrMediaStageMetrics.authorizationMs,
@@ -952,8 +955,16 @@ setInterval(()=>{
   const input=document.getElementById("ucr-input-meter");
   const output=document.getElementById("ucr-output-meter");
   const level=x=>Math.min(1,Math.sqrt(Math.max(0,Number(x)||0)));
-  if(input)input.value=sessionActive&&mediaActive&&counters&&now-(counters.lastInputAt||0)<1000?level(counters.inputPeak):0;
-  if(output)output.value=sessionActive&&mediaActive&&counters&&now-(counters.lastPlayoutCompletedAt||0)<1000?level(counters.outputPeak):0;
+  // Input: the analyser on the ACTUAL published local track (same owner on
+  // both transports; follows every device switch). Output: what is really
+  // played: decoded RTP receiver level, or the DataChannel playout peak.
+  const live=sessionActive&&mediaActive;
+  const inputLevel=live&&typeof ucrLocalInputLevel==="function"?ucrLocalInputLevel():null;
+  if(input)input.value=!live?0:inputLevel!==null?level(inputLevel):
+    counters&&now-(counters.lastInputAt||0)<1000?level(counters.inputPeak):0;
+  const outputLevel=live&&typeof ucrRemoteRtpAudioLevel==="function"?ucrRemoteRtpAudioLevel():null;
+  if(output)output.value=!live?0:outputLevel!==null?level(outputLevel):
+    counters&&now-(counters.lastPlayoutCompletedAt||0)<1000?level(counters.outputPeak):0;
 },200);
 // Transport-independent suspension detector: a 1 s timer that fires late by
 // more than 3 s means this page did not run (device sleep, tab freeze/
@@ -1042,7 +1053,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-07-fastentry-r1";
+const UCR_CLIENT_BUILD="2026-12-07-audio-in-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -2506,7 +2517,9 @@ function ucrNativeRtpEndpoint(){
 // addresses or identifiers are recorded; only states, counts and durations.
 function ucrStartNativeRtpHealth(pc){
   const health=window.__ucrNativeRtpHealth={samples:0,sendStalls:0,recvStalls:0,bweZero:0,
-    loopPauses:0,maxLoopPauseMs:0,pairStates:{},last:null};
+    loopPauses:0,maxLoopPauseMs:0,pairStates:{},last:null,
+    audio:{outPackets:0,inPackets:0,captureEnergy:null,captureLevel:null,inEnergy:0,inLevel:null,inRms:0,inRmsAt:0,
+      concealedSamples:0,sendStalls:0,recvStalls:0,sendStalled:false,recvStalled:false,silentSeconds:0,silentCapture:0}};
   let prev=null,sendStalled=false,recvStalled=false,sampling=false;
   const generation=mediaCaptureGeneration;
   const pauseBase=window.__ucrLoopPauses.count;
@@ -2520,8 +2533,15 @@ function ucrStartNativeRtpHealth(pc){
     if(lp.count!==lastPauseCount){health.maxLoopPauseMs=Math.max(health.maxLoopPauseMs,lp.lastMs);lastPauseCount=lp.count;}
     let stats;try{stats=await pc.getStats();}catch{return;}finally{sampling=false;}
     if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed")return;
-    const cur={at:now,outBytes:0,framesEncoded:0,inBytes:0,framesDecoded:0,pair:null,rtt:null,bwe:null,ice:pc.iceConnectionState,dtls:null};
+    const cur={at:now,outBytes:0,framesEncoded:0,inBytes:0,framesDecoded:0,pair:null,rtt:null,bwe:null,ice:pc.iceConnectionState,dtls:null,
+      aOut:0,aSrcEnergy:null,aSrcLevel:null,aIn:0,aInEnergy:0,aInDuration:0,aInLevel:null,aConcealed:0};
     stats.forEach(r=>{
+      if(r.kind==="audio"){
+        if(r.type==="outbound-rtp")cur.aOut+=r.packetsSent||0;
+        else if(r.type==="media-source"){cur.aSrcEnergy=r.totalAudioEnergy??null;cur.aSrcLevel=r.audioLevel??null;}
+        else if(r.type==="inbound-rtp"){cur.aIn+=r.packetsReceived||0;cur.aInEnergy+=r.totalAudioEnergy||0;cur.aInDuration+=r.totalSamplesDuration||0;
+          cur.aInLevel=Math.max(cur.aInLevel??0,r.audioLevel??0);cur.aConcealed+=r.concealedSamples||0;}
+      }
       if(r.type==="outbound-rtp"){cur.outBytes+=r.bytesSent||0;cur.framesEncoded+=r.framesEncoded||0;}
       else if(r.type==="inbound-rtp"){cur.inBytes+=r.bytesReceived||0;cur.framesDecoded+=r.framesDecoded||0;}
       else if(r.type==="transport"){cur.dtls=r.dtlsState||null;
@@ -2541,11 +2561,104 @@ function ucrStartNativeRtpHealth(pc){
       else if(out>0&&sendStalled){sendStalled=false;ucrRecordDiagnostic("RTP send resumed","webrtc");}
       if(inb<=0&&!recvStalled){recvStalled=true;health.recvStalls++;ucrRecordDiagnostic("RTP receive stalled "+why,"webrtc");}
       else if(inb>0&&recvStalled){recvStalled=false;ucrRecordDiagnostic("RTP receive resumed","webrtc");}
+      // Audio-specific evidence: video can keep flowing while the audio
+      // sender is bound to an ended track or the microphone delivers silence.
+      const a=health.audio,sender=pc.getTransceivers().find(t=>t.receiver.track?.kind==="audio")?.sender;
+      const senderTrack=sender?.track||null;
+      const aOut=cur.aOut-prev.aOut,aIn=cur.aIn-prev.aIn;
+      if(prev.aOut>0&&aOut<=0&&!a.sendStalled){a.sendStalled=true;a.sendStalls++;
+        ucrRecordDiagnostic("RTP audio send stalled senderTrack="+(senderTrack?senderTrack.readyState+(senderTrack===ucrLocalTrackFor("audio")?"/published":"/stale"):"none"),"webrtc");}
+      else if(aOut>0&&a.sendStalled){a.sendStalled=false;ucrRecordDiagnostic("RTP audio send resumed","webrtc");}
+      if(prev.aIn>0&&aIn<=0&&!a.recvStalled){a.recvStalled=true;a.recvStalls++;ucrRecordDiagnostic("RTP audio receive stalled "+why,"webrtc");}
+      else if(aIn>0&&a.recvStalled){a.recvStalled=false;ucrRecordDiagnostic("RTP audio receive resumed","webrtc");}
+      const flat=aOut>0&&senderTrack&&senderTrack.enabled&&cur.aSrcEnergy!==null&&prev.aSrcEnergy!==null&&cur.aSrcEnergy-prev.aSrcEnergy<=0;
+      a.silentSeconds=flat?a.silentSeconds+1:0;
+      if(a.silentSeconds===5){a.silentCapture++;ucrRecordDiagnostic("Microphone delivers digital silence for 5 s (device/driver or OS privacy mute)","media");}
+      const dDur=cur.aInDuration-prev.aInDuration;
+      a.inRms=dDur>0?Math.sqrt(Math.max(0,cur.aInEnergy-prev.aInEnergy)/dDur):0;
+      a.inRmsAt=now;
     }
+    {const a=health.audio;
+      a.outPackets=cur.aOut;a.inPackets=cur.aIn;a.captureEnergy=cur.aSrcEnergy==null?null:Math.round(cur.aSrcEnergy*1000)/1000;
+      a.captureLevel=cur.aSrcLevel;a.inEnergy=Math.round(cur.aInEnergy*1000)/1000;a.inLevel=cur.aInLevel;a.concealedSamples=cur.aConcealed;}
     health.last={outBytes:cur.outBytes,framesEncoded:cur.framesEncoded,inBytes:cur.inBytes,framesDecoded:cur.framesDecoded,
       pair:cur.pair,rttMs:cur.rtt==null?null:Math.round(cur.rtt*1000),bweKbps:cur.bwe==null?null:Math.round(cur.bwe/1000),ice:cur.ice,dtls:cur.dtls};
     prev=cur;
   },1000);
+}
+// Short non-reversible correlation id for device ids/labels in dumps
+// (FNV-1a 32 bit). Never the raw deviceId or label.
+function ucrShortHash(value){
+  if(typeof value!=="string"||!value)return null;
+  let h=0x811c9dc5;
+  for(let i=0;i<value.length;i++){h^=value.charCodeAt(i);h=Math.imul(h,0x01000193)>>>0;}
+  return h.toString(16).padStart(8,"0");
+}
+const ucrInputLevelState={last:0,max:0,samples:0,nonSilent:0,lastNonSilentAt:0,rebinds:0};
+// Peak amplitude (0..1) of the ACTUAL published local microphone track, from
+// the active-speaker analyser (one capture-level owner for both transports).
+// null = no analyser yet (caller may fall back); 0 = muted/ended/no track.
+function ucrLocalInputLevel(){
+  const track=ucrLocalTrackFor("audio");
+  if(!track||track.readyState!=="live"||!track.enabled)return 0;
+  if(!audioLevelAnalyser||!audioLevelBuffer)return null;
+  const bound=audioLevelSource&&audioLevelSource.mediaStream&&audioLevelSource.mediaStream.getAudioTracks()[0];
+  if(bound&&bound!==track){
+    // Self-heal: never meter a replaced (stopped) track.
+    ucrInputLevelState.rebinds++;startActiveSpeakerMonitoring().catch(()=>{});return 0;
+  }
+  if(audioLevelContext&&audioLevelContext.state==="suspended")audioLevelContext.resume().catch(()=>{});
+  audioLevelAnalyser.getByteTimeDomainData(audioLevelBuffer);
+  let peak=0;
+  for(const v of audioLevelBuffer){const amp=Math.abs(v-128)/128;if(amp>peak)peak=amp;}
+  const st=ucrInputLevelState;
+  st.last=peak;st.samples++;if(peak>st.max)st.max=peak;
+  if(peak>0.02){st.nonSilent++;st.lastNonSilentAt=Date.now();}
+  return peak;
+}
+// Level actually decoded from the remote RTP audio (0..1). Synchronization
+// sources give it per packet when available; otherwise the 1 s receiver
+// getStats energy delta (RMS) from the health sampler.
+function ucrRemoteRtpAudioLevel(){
+  if(!ucrNativeRtpMode||!peer)return null;
+  let level=null;
+  for(const receiver of peer.getReceivers()){
+    if(receiver.track?.kind!=="audio"||typeof receiver.getSynchronizationSources!=="function")continue;
+    for(const source of receiver.getSynchronizationSources())
+      if(typeof source.audioLevel==="number")level=Math.max(level??0,source.audioLevel);
+  }
+  if(level!==null)return level;
+  const a=window.__ucrNativeRtpHealth?.audio;
+  return a&&Date.now()-a.inRmsAt<2500?Math.min(1,a.inRms*1.4142):0;
+}
+function ucrAudioDiagnostics(){
+  const track=ucrLocalTrackFor("audio"),settings=track&&typeof track.getSettings==="function"?track.getSettings():{};
+  const switchView=slot=>({count:slot.count,failures:slot.failures,superseded:slot.superseded,breakBeforeMake:slot.breakBeforeMake,
+    lastResult:slot.lastResult,lastMs:slot.lastMs,lastAgoMs:slot.lastAt?Date.now()-slot.lastAt:null});
+  const st=ucrInputLevelState;
+  const element=typeof ucrNativeRtpAudio!=="undefined"?ucrNativeRtpAudio:null;
+  const elementTrack=element&&element.srcObject&&element.srcObject.getAudioTracks?element.srcObject.getAudioTracks()[0]:null;
+  return {
+    transport:ucrNativeRtpMode?"native-e2ee-rtp":"e2ee-datachannel",
+    input:track?{state:track.readyState,enabled:track.enabled,muted:track.muted,
+      deviceHash:ucrShortHash(settings.deviceId),groupHash:ucrShortHash(settings.groupId),labelHash:ucrShortHash(track.label),
+      selected:ui.mic.value?ucrShortHash(ui.mic.value):"default",
+      sampleRate:settings.sampleRate??null,channelCount:settings.channelCount??null,
+      echoCancellation:settings.echoCancellation??null,autoGainControl:settings.autoGainControl??null,noiseSuppression:settings.noiseSuppression??null}:null,
+    inputDevices:Math.max(0,ui.mic.options.length-1),
+    captureLevel:{last:Math.round(st.last*1000)/1000,max:Math.round(st.max*1000)/1000,samples:st.samples,nonSilent:st.nonSilent,
+      lastNonSilentAgoMs:st.lastNonSilentAt?Date.now()-st.lastNonSilentAt:null,rebinds:st.rebinds,
+      analyserBound:!!(audioLevelSource&&audioLevelSource.mediaStream&&audioLevelSource.mediaStream.getAudioTracks()[0]===track&&track),
+      contextState:audioLevelContext?audioLevelContext.state:"none",contextSampleRate:audioLevelContext?audioLevelContext.sampleRate:null},
+    rtpAudioSenders:ucrNativeRtpMode&&peer?peer.getTransceivers().filter(t=>t.receiver.track?.kind==="audio").map(t=>({
+      direction:t.currentDirection||t.direction,trackState:t.sender.track?t.sender.track.readyState:"none",
+      publishesCurrentTrack:!!track&&t.sender.track===track})):null,
+    rtpAudio:ucrNativeRtpMode&&window.__ucrNativeRtpHealth?{...window.__ucrNativeRtpHealth.audio}:null,
+    playback:{rtpElement:element?{paused:element.paused,muted:element.muted,volume:element.volume,trackState:elementTrack?elementTrack.readyState:"none",trackMuted:elementTrack?elementTrack.muted:null}:null,
+      roomContext:window.ucrLocalRoomAudioContext?window.ucrLocalRoomAudioContext.state:"none",
+      outputLevel:ucrNativeRtpMode?Math.round((ucrRemoteRtpAudioLevel()||0)*1000)/1000:null},
+    deviceSwitch:{audio:switchView(ucrDeviceSwitch.audio),camera:switchView(ucrDeviceSwitch.camera)}
+  };
 }
 function ucrWatchNativeRtpVideo(){
   const video=ui.remoteVideo;
@@ -2605,9 +2718,9 @@ async function applyMediaPolicy(value){
   // Stop physical capture even while a source update is pending; the codec
   // owner serializes generation-bound updates so stale sources cannot return.
   if(!policyAllows("screen")&&screenStream)await stopScreenShare(true,screenShareBusy);
-  if(sourcesChanged&&e2eeChannel&&e2eeChannel.readyState==="open"){
-    const adapter=e2eeAdapter();
-    if(adapter&&typeof adapter.updateSources==="function")await syncEndpointMediaSources();
+  if(sourcesChanged){
+    await ucrPublishLocalTracks("audio");
+    await ucrPublishLocalTracks("camera");
   }
   refreshLocalMediaControls();
 }
@@ -3178,7 +3291,7 @@ async function ensureLocalTrack(kind){
   const existing=kind==="audio"?localStream.getAudioTracks()[0]:localStream.getVideoTracks()[0];
   if(existing&&existing.readyState==="live")return existing;
   if(existing){localStream.removeTrack(existing);existing.stop();}
-  const constraint=kind==="audio"?(ui.mic.value?{deviceId:{exact:ui.mic.value}}:true):preferredCameraCapture(ui.camera.value);
+  const constraint=ucrCaptureConstraint(kind);
   const generation=mediaCaptureGeneration,ownerStream=localStream;
   const captured=await navigator.mediaDevices.getUserMedia(kind==="audio"?{audio:constraint,video:false}:{audio:false,video:constraint});
   if(generation!==mediaCaptureGeneration||!sessionActive||!mediaActive||
@@ -3190,19 +3303,125 @@ async function ensureLocalTrack(kind){
   if(!track){captured.getTracks().forEach(value=>value.stop());throw new Error("Requested media device returned no track");}
   localStream.addTrack(track);
   for(const extra of captured.getTracks()){if(extra!==track)extra.stop();}
-  if(e2eeChannel&&e2eeChannel.readyState==="open"){
-    const adapter=e2eeAdapter();if(adapter&&typeof adapter.updateSources==="function")await syncEndpointMediaSources();
-  }
+  await ucrPublishLocalTracks(kind);
   await refreshDevices();refreshLocalMediaControls();
   if(kind==="audio"&&sessionActive&&mediaActive)startActiveSpeakerMonitoring().catch(()=>{});
   return track;
 }
-async function replaceLocalTrack(kind){
+// Canonical local-device owner for BOTH media transports.
+// - "Which local track does each transport publish" has one answer:
+//   ucrPublishLocalTracks() binds the current localStream track to every live
+//   native-RTP sender (replaceTrack keeps the sender's encoded E2EE transform:
+//   the transform belongs to the RTCRtpSender, not to the track) AND to the
+//   DataChannel endpoint sources.
+// - Device switches are serialized per kind and last-wins (a generation
+//   token per request); a superseded capture is stopped, never published.
+// - Make-before-break: the old device keeps sending until the new track is
+//   captured AND attached; it is stopped only after that. If the new capture
+//   fails the call keeps the old device. Only a device that cannot be opened
+//   twice (NotReadableError/AbortError while the old one is live, typical
+//   for some Windows drivers) falls back to break-before-make.
+const ucrDeviceSwitch={
+  audio:{seq:0,chain:Promise.resolve(),count:0,failures:0,superseded:0,breakBeforeMake:0,lastResult:"none",lastMs:null,lastAt:0},
+  camera:{seq:0,chain:Promise.resolve(),count:0,failures:0,superseded:0,breakBeforeMake:0,lastResult:"none",lastMs:null,lastAt:0}
+};
+function ucrLocalTrackFor(kind){
+  if(!localStream)return null;
+  return (kind==="audio"?localStream.getAudioTracks()[0]:localStream.getVideoTracks()[0])||null;
+}
+function ucrCaptureConstraint(kind){
+  if(kind==="audio")return ui.mic.value?{...preferredMicCapture(),deviceId:{exact:ui.mic.value}}:preferredMicCapture();
+  return preferredCameraCapture(ui.camera.value);
+}
+function ucrNativeRtpTransceivers(kind){
+  if(!ucrNativeRtpMode||!peer||!peer.__ucrNativeRtpTransforms)return [];
+  return peer.getTransceivers().filter(t=>t.receiver.track?.kind===kind&&!t.stopped&&t.direction!=="stopped");
+}
+async function ucrPublishLocalTracks(kind){
+  const rtpKind=kind==="audio"?"audio":"video";
+  const track=ucrLocalTrackFor(rtpKind);
+  let rtpSenders=0;
+  for(const transceiver of ucrNativeRtpTransceivers(rtpKind)){
+    if(transceiver.sender.track!==track)await transceiver.sender.replaceTrack(track);
+    rtpSenders++;
+    if(track&&!/send/.test(transceiver.currentDirection||transceiver.direction||""))
+      ucrRecordDiagnostic("Native RTP "+rtpKind+" sender is "+(transceiver.currentDirection||transceiver.direction)+"; publication needs renegotiation","webrtc");
+  }
+  if(e2eeChannel&&e2eeChannel.readyState==="open"){
+    const adapter=e2eeAdapter();if(adapter&&typeof adapter.updateSources==="function")await syncEndpointMediaSources();
+  }
+  return rtpSenders;
+}
+function replaceLocalTrack(kind){
+  const slot=ucrDeviceSwitch[kind];
+  const seq=++slot.seq;
+  const run=slot.chain.then(()=>ucrSwitchLocalDevice(kind,seq));
+  slot.chain=run.catch(()=>{});
+  return run;
+}
+async function ucrSwitchLocalDevice(kind,seq){
+  const slot=ucrDeviceSwitch[kind];
+  if(seq!==slot.seq){slot.superseded++;return;}
   if(!sessionActive||!mediaActive||!policyAllows(kind))return;
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error("Media capture is unavailable in this browser");
   if(!localStream){await ensureLocalTrack(kind);return;}
-  const oldTracks=kind==="audio"?localStream.getAudioTracks():localStream.getVideoTracks();
-  for(const track of oldTracks){localStream.removeTrack(track);track.stop();}
-  await ensureLocalTrack(kind);
+  const started=performance.now(),label=kind==="audio"?"Microphone":"Camera";
+  const owner=localStream,generation=mediaCaptureGeneration;
+  let old=ucrLocalTrackFor(kind==="audio"?"audio":"video");
+  const wasEnabled=old?old.enabled:true;
+  const request=()=>navigator.mediaDevices.getUserMedia(kind==="audio"?{audio:ucrCaptureConstraint("audio"),video:false}:{audio:false,video:ucrCaptureConstraint("camera")});
+  let captured;
+  try{
+    captured=await request();
+  }catch(error){
+    const busy=error&&(error.name==="NotReadableError"||error.name==="AbortError");
+    if(!busy||!old||old.readyState!=="live"||seq!==slot.seq){
+      slot.failures++;slot.lastResult="capture-failed:"+(error&&error.name||"error");
+      ucrRecordDiagnostic(label+" switch failed ("+(error&&error.name||"error")+"); previous device kept","media");
+      throw error;
+    }
+    // The driver cannot open a second stream: release the old device first.
+    slot.breakBeforeMake++;
+    localStream.removeTrack(old);old.stop();old=null;
+    try{captured=await request();}
+    catch(retry){
+      slot.failures++;slot.lastResult="capture-failed:"+(retry&&retry.name||"error");
+      ucrRecordDiagnostic(label+" switch failed after releasing the previous device ("+(retry&&retry.name||"error")+")","media");
+      await ucrPublishLocalTracks(kind).catch(()=>{});
+      refreshLocalMediaControls();
+      throw retry;
+    }
+  }
+  const track=kind==="audio"?captured.getAudioTracks()[0]:captured.getVideoTracks()[0];
+  for(const extra of captured.getTracks()){if(extra!==track)extra.stop();}
+  if(!track){slot.failures++;slot.lastResult="no-track";throw new Error("Requested media device returned no track");}
+  if(seq!==slot.seq||generation!==mediaCaptureGeneration||!sessionActive||!mediaActive||
+     !policyAllows(kind)||localStream!==owner){
+    track.stop();slot.superseded++;
+    if(!old&&localStream===owner)await ucrPublishLocalTracks(kind).catch(()=>{});
+    return;
+  }
+  track.enabled=wasEnabled;
+  if(old)localStream.removeTrack(old);
+  localStream.addTrack(track);
+  let rtpSenders=0;
+  try{
+    rtpSenders=await ucrPublishLocalTracks(kind);
+  }catch(error){
+    // Roll back to the previous, still-live device: never leave the call
+    // publishing nothing because a switch half-completed.
+    localStream.removeTrack(track);track.stop();
+    if(old&&old.readyState==="live")localStream.addTrack(old);
+    await ucrPublishLocalTracks(kind).catch(()=>{});
+    slot.failures++;slot.lastResult="attach-failed";
+    ucrRecordDiagnostic(label+" switch attach failed; previous device kept","media");
+    throw error;
+  }
+  if(old)old.stop();
+  slot.count++;slot.lastResult="ok";slot.lastMs=Math.round(performance.now()-started);slot.lastAt=Date.now();
+  ucrRecordDiagnostic(label+" switched device="+ucrShortHash(track.getSettings?.().deviceId)+" rtpSenders="+rtpSenders+" in "+slot.lastMs+"ms","media");
+  await refreshDevices().catch(()=>{});refreshLocalMediaControls();
+  if(kind==="audio"&&sessionActive&&mediaActive)startActiveSpeakerMonitoring().catch(()=>{});
 }
 async function refreshDevices(){
   if(!navigator.mediaDevices||!navigator.mediaDevices.enumerateDevices)return;
@@ -3608,9 +3827,12 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       ucrStartNativeRtpHealth(pc);
       for(const transceiver of pc.getTransceivers()){
         const kind=transceiver.receiver.track?.kind;
-        const track=kind==="audio"?localStream?.getAudioTracks()[0]:kind==="video"?localStream?.getVideoTracks()[0]:null;
         if(kind!=="audio"&&kind!=="video")continue;
-        transceiver.direction=track?"sendrecv":"recvonly";
+        const track=ucrLocalTrackFor(kind);
+        // A permitted kind stays sendrecv even without a track (sender with
+        // a null track sends nothing). A later microphone/camera start or
+        // device switch is then one replaceTrack, never a renegotiation.
+        transceiver.direction=track||policyAllows(kind==="audio"?"audio":"camera")?"sendrecv":"recvonly";
         if(track)await transceiver.sender.replaceTrack(track);
       }
       ucrRecordDiagnostic("Native E2EE RTP transforms installed","webrtc");

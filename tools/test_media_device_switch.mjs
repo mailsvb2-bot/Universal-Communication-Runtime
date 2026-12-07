@@ -1,0 +1,185 @@
+#!/usr/bin/env node
+// Executes the ACTUAL client.html device-switch owner (ucrSwitchLocalDevice /
+// ucrPublishLocalTracks) against mocked media objects. Regression for the
+// field dump 2026-12-07 (PC sealed 678 audio frames, then nothing): a
+// microphone switch replaced the track in localStream but never on the live
+// native-RTP sender, which kept sending from the stopped track.
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {runInNewContext} from "node:vm";
+
+const source=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+function section(begin,end){
+  const from=source.indexOf(begin),to=source.indexOf(end,from+begin.length);
+  assert.ok(from>=0&&to>from,`Missing actual browser function: ${begin}`);
+  return source.slice(from,to);
+}
+const code=[
+  section("function ucrShortHash(","const ucrInputLevelState="),
+  section("const ucrDeviceSwitch=","async function refreshDevices(")
+].join("\n")+"\n;globalThis.__api={replaceLocalTrack,ucrPublishLocalTracks,ucrDeviceSwitch};";
+
+// Static contracts that need a real browser to execute.
+const install=section("if(ucrNativeRtpMode){\n      // Sender AND receiver E2EE transforms first","ucrRecordDiagnostic(\"Native E2EE RTP transforms installed\"");
+assert.match(install,/const track=ucrLocalTrackFor\(kind\);/,"RTP install must use the canonical local track owner");
+assert.match(install,/transceiver\.direction=track\|\|policyAllows\(/,"a permitted kind stays sendrecv without a track (later start = replaceTrack, no renegotiation)");
+const meter=section("// UI-only audio evidence","// Transport-independent suspension detector");
+assert.match(meter,/ucrLocalInputLevel\(\)/,"input meter must read the actual local track level on every transport");
+assert.match(meter,/ucrRemoteRtpAudioLevel\(\)/,"output meter must read the decoded RTP level in native RTP mode");
+const ensureBody=section("async function ensureLocalTrack(","function ucrLocalTrackFor(");
+assert.match(ensureBody,/await ucrPublishLocalTracks\(kind\);/,"starting a missing track must publish it on every transport");
+assert.match(source,/audioPath:typeof ucrAudioDiagnostics==="function"\?ucrAudioDiagnostics\(\):null/,"dump must carry audioPath diagnostics");
+const health=section("function ucrStartNativeRtpHealth(","function ucrShortHash(");
+assert.match(health,/RTP audio send stalled senderTrack=/);
+assert.match(health,/Microphone delivers digital silence/);
+
+let nextId=0;
+function track(kind,label){
+  const t={kind,label,id:`${kind}-${++nextId}`,readyState:"live",enabled:true,muted:false,stopped:0,
+    stop(){t.readyState="ended";t.stopped++;events.push(`stop:${t.label}`);},
+    getSettings(){return {deviceId:`dev-${t.label}`,groupId:"g"};}};
+  return t;
+}
+let events=[];
+function stream(tracks){
+  const list=[...tracks];
+  return {getAudioTracks:()=>list.filter(t=>t.kind==="audio"),getVideoTracks:()=>list.filter(t=>t.kind==="video"),
+    getTracks:()=>[...list],addTrack(t){list.push(t);},removeTrack(t){const i=list.indexOf(t);if(i>=0)list.splice(i,1);}};
+}
+function transceiver(kind,initial){
+  const sender={track:initial,replaceTrackError:null,
+    async replaceTrack(t){await null;if(sender.replaceTrackError)throw sender.replaceTrackError;sender.track=t;events.push(`replace:${kind}:${t?t.label:"null"}`);}};
+  return {receiver:{track:{kind}},sender,direction:"sendrecv",currentDirection:"sendrecv",stopped:false};
+}
+function setup({rtp=true,gum}={}){
+  events=[];
+  const mic=track("audio","old-mic"),cam=track("video","old-cam");
+  const local=stream([mic,cam]);
+  const audioT=transceiver("audio",mic),videoT=transceiver("video",cam);
+  const diagnostics=[];let syncs=0;
+  const ctx={
+    console,performance:{now:()=>0},Date,Promise,Error,Math,
+    sessionActive:true,mediaActive:true,mediaCaptureGeneration:3,ucrNativeRtpMode:rtp,localStream:local,
+    peer:rtp?{__ucrNativeRtpTransforms:true,getTransceivers:()=>[audioT,videoT]}:null,
+    ui:{mic:{value:"m2"},camera:{value:"c2"}},
+    policyAllows:()=>true,preferredMicCapture:()=>({echoCancellation:true}),preferredCameraCapture:id=>({deviceId:id}),
+    navigator:{mediaDevices:{getUserMedia:gum}},
+    e2eeChannel:{readyState:"open"},e2eeAdapter:()=>({updateSources(){}}),
+    syncEndpointMediaSources:async()=>{syncs++;events.push("dc-sync");},
+    ucrRecordDiagnostic:(text)=>diagnostics.push(text),
+    refreshDevices:async()=>{},refreshLocalMediaControls:()=>{},startActiveSpeakerMonitoring:async()=>{events.push("meter-rebind");},
+    ensureLocalTrack:async()=>{throw new Error("unexpected ensureLocalTrack");}
+  };
+  runInNewContext(code,ctx);
+  return {ctx,api:ctx.__api,mic,cam,local,audioT,videoT,diagnostics,syncs:()=>syncs};
+}
+const gumReturning=(make)=>async(constraints)=>{events.push("gum");return stream([make(constraints)]);};
+
+// 1. RTP microphone switch: make-before-break, transform-owning sender keeps
+//    publishing, mute state preserved, meter rebound.
+{
+  const s=setup({gum:gumReturning(c=>track(c.audio?"audio":"video","new-mic"))});
+  s.mic.enabled=false; // user had muted
+  await s.api.replaceLocalTrack("audio");
+  const fresh=s.local.getAudioTracks()[0];
+  assert.equal(fresh.label,"new-mic");
+  assert.equal(s.audioT.sender.track,fresh,"live RTP sender must publish the new track");
+  assert.equal(fresh.enabled,false,"mute state survives a device switch");
+  assert.equal(s.mic.readyState,"ended");
+  assert.ok(events.indexOf("replace:audio:new-mic")<events.indexOf("stop:old-mic"),"old device stops only after the new one is attached");
+  assert.ok(events.includes("dc-sync"),"DataChannel sources follow the same owner");
+  assert.ok(events.includes("meter-rebind"));
+  assert.equal(s.videoT.sender.track,s.cam,"camera sender untouched");
+  assert.equal(s.api.ucrDeviceSwitch.audio.lastResult,"ok");
+  assert.match(s.diagnostics.join("\n"),/Microphone switched device=[0-9a-f]{8} rtpSenders=1/);
+}
+// 2. Rapid switching: a capture overtaken by a newer request is stopped and
+//    never published; the newest request wins.
+{
+  const pending=[];
+  const s=setup({gum:()=>{events.push("gum");return new Promise(r=>pending.push(r));}});
+  const run1=s.api.replaceLocalTrack("audio");
+  for(let i=0;i<50&&pending.length===0;i++)await null;
+  assert.equal(pending.length,1);
+  const run2=s.api.replaceLocalTrack("audio");
+  for(let i=0;i<50;i++)await null;
+  assert.equal(pending.length,1,"switches are serialized: one capture in flight");
+  const overtaken=track("audio","overtaken");pending.shift()(stream([overtaken]));
+  await run1;
+  assert.equal(overtaken.readyState,"ended","overtaken capture must be stopped");
+  assert.equal(s.audioT.sender.track,s.mic,"overtaken capture is never published");
+  for(let i=0;i<50&&pending.length===0;i++)await null;
+  const newest=track("audio","newest");pending.shift()(stream([newest]));
+  await run2;
+  assert.equal(s.audioT.sender.track,newest);
+  assert.equal(s.mic.readyState,"ended");
+  assert.equal(s.api.ucrDeviceSwitch.audio.superseded,1);
+}
+{
+  let n=0;
+  const s=setup({gum:gumReturning(()=>track("audio","m"+(++n)))});
+  await Promise.all([s.api.replaceLocalTrack("audio"),s.api.replaceLocalTrack("audio"),s.api.replaceLocalTrack("audio")]);
+  assert.equal(n,1,"only the LAST of three rapid requests captures");
+  assert.equal(s.audioT.sender.track.label,"m1");
+  assert.equal(s.api.ucrDeviceSwitch.audio.superseded,2);
+  assert.equal(s.local.getAudioTracks().length,1);
+}
+// 3. Capture failure keeps the working device.
+{
+  const s=setup({gum:async()=>{const e=new Error("denied");e.name="NotAllowedError";throw e;}});
+  await assert.rejects(s.api.replaceLocalTrack("audio"),/denied/);
+  assert.equal(s.mic.readyState,"live");
+  assert.equal(s.audioT.sender.track,s.mic);
+  assert.equal(s.local.getAudioTracks()[0],s.mic);
+  assert.equal(s.api.ucrDeviceSwitch.audio.failures,1);
+}
+// 4. Driver cannot open two streams: break-before-make fallback, still published.
+{
+  let calls=0;
+  const s=setup({gum:async()=>{calls++;if(calls===1){const e=new Error("busy");e.name="NotReadableError";throw e;}return stream([track("audio","exclusive")]);}});
+  await s.api.replaceLocalTrack("audio");
+  assert.equal(s.mic.readyState,"ended");
+  assert.equal(s.audioT.sender.track.label,"exclusive");
+  assert.equal(s.api.ucrDeviceSwitch.audio.breakBeforeMake,1);
+}
+// 5. Attach failure rolls back to the previous live device.
+{
+  const s=setup({gum:gumReturning(()=>track("audio","bad"))});
+  let first=true;
+  const original=s.audioT.sender.replaceTrack.bind(s.audioT.sender);
+  s.audioT.sender.replaceTrack=async t=>{if(first){first=false;throw new Error("replace failed");}return original(t);};
+  await assert.rejects(s.api.replaceLocalTrack("audio"),/replace failed/);
+  assert.equal(s.local.getAudioTracks()[0],s.mic);
+  assert.equal(s.mic.readyState,"live");
+  assert.equal(s.audioT.sender.track,s.mic);
+  assert.equal(s.api.ucrDeviceSwitch.audio.lastResult,"attach-failed");
+}
+// 6. Camera switch goes through the same owner (video sender).
+{
+  const s=setup({gum:gumReturning(()=>track("video","new-cam"))});
+  await s.api.replaceLocalTrack("camera");
+  assert.equal(s.videoT.sender.track.label,"new-cam");
+  assert.equal(s.cam.readyState,"ended");
+  assert.equal(s.audioT.sender.track,s.mic);
+}
+// 7. DataChannel transport: no RTP senders, sources resynchronized.
+{
+  const s=setup({rtp:false,gum:gumReturning(()=>track("audio","dc-mic"))});
+  await s.api.replaceLocalTrack("audio");
+  assert.equal(s.local.getAudioTracks()[0].label,"dc-mic");
+  assert.ok(s.syncs()>=1);
+  assert.equal(s.mic.readyState,"ended");
+}
+// 8. Session ended while capturing: the capture is discarded.
+{
+  let release;
+  const s=setup({gum:()=>new Promise(r=>{release=r;})});
+  const run=s.api.replaceLocalTrack("audio");
+  for(let i=0;i<20&&!release;i++)await null;
+  s.ctx.mediaCaptureGeneration++;
+  const late=track("audio","late");release(stream([late]));
+  await run;
+  assert.equal(late.readyState,"ended");
+  assert.equal(s.audioT.sender.track,s.mic);
+}
+console.log("PASS media device switch: RTP+DC publication, make-before-break, last-wins, rollback, diagnostics");
