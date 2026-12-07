@@ -916,6 +916,8 @@ function ucrDiagnosticReport(){
     mediaFailure:{category:ucrLastMediaError||null,count:ucrMediaFailureCount,stopped:ucrMediaFailureStopped},
     mediaTransport:ucrNativeRtpMode?"native-e2ee-rtp":"e2ee-datachannel",
     nativeRtpE2ee:ucrNativeRtpMode&&window.__ucrNativeRtpE2ee?{...window.__ucrNativeRtpE2ee}:null,
+    nativeRtpHealth:ucrNativeRtpMode&&window.__ucrNativeRtpHealth?JSON.parse(JSON.stringify(window.__ucrNativeRtpHealth)):null,
+    loopPauses:window.__ucrLoopPauses?{...window.__ucrLoopPauses}:null,
     remoteVideo:{hasStream:!!document.getElementById("remote-video")?.srcObject,
       canvasVisible:!document.getElementById("remote-e2ee-canvas")?.classList.contains("hidden")},
     recentEvents:ucrDiagnosticsEvents.slice()
@@ -953,6 +955,26 @@ setInterval(()=>{
   if(input)input.value=sessionActive&&mediaActive&&counters&&now-(counters.lastInputAt||0)<1000?level(counters.inputPeak):0;
   if(output)output.value=sessionActive&&mediaActive&&counters&&now-(counters.lastPlayoutCompletedAt||0)<1000?level(counters.outputPeak):0;
 },200);
+// Transport-independent suspension detector: a 1 s timer that fires late by
+// more than 3 s means this page did not run (device sleep, tab freeze/
+// throttling, VM pause). ICE/DTLS consent and TURN allocations expire while
+// suspended, so a connection failure right after such a pause is reported as
+// a local suspension, not as an unreachable relay. Only durations are kept.
+const UCR_LOOP_PAUSE_MS=3000;
+window.__ucrLoopPauses={count:0,maxMs:0,lastAt:0,lastMs:0};
+{let lastTick=Date.now();
+setInterval(()=>{
+  const now=Date.now(),drift=now-lastTick-1000;lastTick=now;
+  if(drift<=UCR_LOOP_PAUSE_MS)return;
+  const lp=window.__ucrLoopPauses;
+  lp.count++;lp.maxMs=Math.max(lp.maxMs,drift);lp.lastAt=now;lp.lastMs=drift;
+  if(typeof ucrRecordDiagnostic==="function")ucrRecordDiagnostic("Event loop paused "+Math.round(drift/1000)+"s (device sleep / tab freeze / VM pause)"+(document.hidden?" [tab hidden]":""),"webrtc");
+},1000);}
+function ucrRecentLoopPause(windowMs){
+  const lp=window.__ucrLoopPauses;
+  const age=lp&&lp.lastAt?Date.now()-lp.lastAt:-1;
+  return age>=0&&age<=windowMs?lp.lastMs:0;
+}
 // Snapshot after top-level media state has finished initializing.
 setInterval(()=>{
   if(document.hidden)return;
@@ -1020,7 +1042,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-06-rtp-proto-r2";
+const UCR_CLIENT_BUILD="2026-12-07-rtp-proto-r3";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -2455,6 +2477,54 @@ function ucrNativeRtpEndpoint(){
   const adapter=e2eeAdapterReady?e2eeAdapter():null;
   return adapter&&typeof adapter.sealForNativeRtp==="function"&&typeof adapter.openFromNativeRtp==="function"?adapter:null;
 }
+// Content-free RTP health watchdog (native E2EE RTP only): once per second
+// compares getStats deltas and the local event-loop clock so a dump tells
+// "encoder/transform stopped" apart from "network/ICE/TURN lost" and from
+// "this device/tab was suspended" (event loop did not run). No payloads,
+// addresses or identifiers are recorded; only states, counts and durations.
+function ucrStartNativeRtpHealth(pc){
+  const health=window.__ucrNativeRtpHealth={samples:0,sendStalls:0,recvStalls:0,bweZero:0,
+    loopPauses:0,maxLoopPauseMs:0,pairStates:{},last:null};
+  let prev=null,sendStalled=false,recvStalled=false,sampling=false;
+  const generation=mediaCaptureGeneration;
+  const pauseBase=window.__ucrLoopPauses.count;
+  let lastPauseCount=pauseBase;
+  const timer=setInterval(async()=>{
+    if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed"){clearInterval(timer);return;}
+    if(sampling)return;
+    sampling=true;
+    const now=Date.now(),lp=window.__ucrLoopPauses;
+    health.loopPauses=lp.count-pauseBase;
+    if(lp.count!==lastPauseCount){health.maxLoopPauseMs=Math.max(health.maxLoopPauseMs,lp.lastMs);lastPauseCount=lp.count;}
+    let stats;try{stats=await pc.getStats();}catch{return;}finally{sampling=false;}
+    if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed")return;
+    const cur={at:now,outBytes:0,framesEncoded:0,inBytes:0,framesDecoded:0,pair:null,rtt:null,bwe:null,ice:pc.iceConnectionState,dtls:null};
+    stats.forEach(r=>{
+      if(r.type==="outbound-rtp"){cur.outBytes+=r.bytesSent||0;cur.framesEncoded+=r.framesEncoded||0;}
+      else if(r.type==="inbound-rtp"){cur.inBytes+=r.bytesReceived||0;cur.framesDecoded+=r.framesDecoded||0;}
+      else if(r.type==="transport"){cur.dtls=r.dtlsState||null;
+        const pair=r.selectedCandidatePairId&&stats.get(r.selectedCandidatePairId);
+        if(pair){cur.pair=pair.state||null;cur.rtt=pair.currentRoundTripTime??null;cur.bwe=pair.availableOutgoingBitrate??null;}}
+    });
+    health.samples++;
+    if(cur.pair)health.pairStates[cur.pair]=(health.pairStates[cur.pair]||0)+1;
+    if(cur.bwe===0)health.bweZero++;
+    // Judge stalls only once media has flowed in that direction (the first
+    // seconds before ICE/DTLS complete are setup, not a stall).
+    if(prev&&cur.outBytes>=prev.outBytes&&cur.inBytes>=prev.inBytes){
+      const out=prev.outBytes>0?cur.outBytes-prev.outBytes:1,enc=cur.framesEncoded-prev.framesEncoded,inb=prev.inBytes>0?cur.inBytes-prev.inBytes:1;
+      const why="pair="+cur.pair+" ice="+cur.ice+" dtls="+cur.dtls+" bwe="+(cur.bwe==null?"na":Math.round(cur.bwe/1000)+"k")+
+        " sealInFlight="+(window.__ucrNativeRtpE2ee?.sealInFlight??"na");
+      if(out<=0&&!sendStalled){sendStalled=true;health.sendStalls++;ucrRecordDiagnostic("RTP send stalled: bytes+0 framesEncoded+"+enc+" "+why,"webrtc");}
+      else if(out>0&&sendStalled){sendStalled=false;ucrRecordDiagnostic("RTP send resumed","webrtc");}
+      if(inb<=0&&!recvStalled){recvStalled=true;health.recvStalls++;ucrRecordDiagnostic("RTP receive stalled "+why,"webrtc");}
+      else if(inb>0&&recvStalled){recvStalled=false;ucrRecordDiagnostic("RTP receive resumed","webrtc");}
+    }
+    health.last={outBytes:cur.outBytes,framesEncoded:cur.framesEncoded,inBytes:cur.inBytes,framesDecoded:cur.framesDecoded,
+      pair:cur.pair,rttMs:cur.rtt==null?null:Math.round(cur.rtt*1000),bweKbps:cur.bwe==null?null:Math.round(cur.bwe/1000),ice:cur.ice,dtls:cur.dtls};
+    prev=cur;
+  },1000);
+}
 function ucrWatchNativeRtpVideo(){
   const video=ui.remoteVideo;
   if(!video||typeof video.requestVideoFrameCallback!=="function")return;
@@ -3454,17 +3524,30 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     }
   };
   pc.onconnectionstatechange=()=>{
-    if(peer!==pc)return;
+    if(peer!==pc||generation!==mediaCaptureGeneration)return;
     void ucrCaptureIceStats(pc);
     const state=pc.connectionState;ui.webrtcState.textContent=state||"Connecting";
     if(state==="connected"){
+      pc.__ucrEverConnected=true;
       if(ucrMediaActivationStage==="ICE_CONNECTING")ucrSetMediaActivationStage("ICE_CONNECTED");
       ucrRecordDiagnostic("WebRTC ICE connected","webrtc");
       if(webrtcRetryTimer){clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;}
       ui.state.textContent=e2eeAdapterReady?"Connected":"Securing";
        ui.status.textContent=e2eeAdapterReady?"Encrypted media transport connected.":"WebRTC signalling connected; waiting for authorized encrypted media.";
     }
-    if(state==="failed"&&pc.getConfiguration().iceTransportPolicy==="relay"){
+    // A path that was connected and then failed did reach the relay; blame the
+    // loss on what preceded it instead of reporting the relay as unreachable.
+    const pausedMs=state==="failed"&&typeof ucrRecentLoopPause==="function"?ucrRecentLoopPause(30000):0;
+    if(state==="failed"&&pc.__ucrEverConnected){
+      const relay=pc.getConfiguration().iceTransportPolicy==="relay"?"relay-only ":"";
+      if(pausedMs){
+        ui.status.textContent="Media connection dropped after a local execution pause of about "+Math.round(pausedMs/1000)+" s.";
+        ucrRecordDiagnostic("ICE "+relay+"connection lost after "+Math.round(pausedMs/1000)+"s local execution pause","webrtc");
+      }else{
+        ui.status.textContent="Media connection dropped after it was established (network change or relay lost).";
+        ucrRecordDiagnostic("ICE "+relay+"connection lost after connect","webrtc");
+      }
+    }else if(state==="failed"&&pc.getConfiguration().iceTransportPolicy==="relay"){
       ui.status.textContent="Private mode could not reach the TURN relay. Check the relay or switch privacy mode to secure.";
       ucrRecordDiagnostic("Relay-only ICE failed (TURN unreachable)","webrtc");
     }else if(state==="failed"){
@@ -3500,6 +3583,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       ensureOwnedPeer();
       if(module.installUcrNativeRtpE2ee(pc,()=>peer===pc&&generation===mediaCaptureGeneration?ucrNativeRtpEndpoint():null)<2)throw new Error("Native E2EE RTP transforms incomplete; refusing plaintext RTP");
       pc.__ucrNativeRtpTransforms=true;
+      ucrStartNativeRtpHealth(pc);
       for(const transceiver of pc.getTransceivers()){
         const kind=transceiver.receiver.track?.kind;
         const track=kind==="audio"?localStream?.getAudioTracks()[0]:kind==="video"?localStream?.getVideoTracks()[0]:null;

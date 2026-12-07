@@ -73,7 +73,48 @@ export const ucrNativeRtpE2eeCounters = {
   openedAudio: 0, openedVideo: 0, openRejected: 0, clearPrefixMismatch: 0,
   sealedBytes: 0, plainBytes: 0, sealedCompact: 0, sealedCanonical: 0,
   openedCompact: 0, compactUnknownContext: 0,
+  // Content-free pipeline health (counts and local clock only): an encoder
+  // that stops emitting frames, or a transform that stops completing, is
+  // visible in a dump without any network capture.
+  sealInFlight: 0, sealInFlightMax: 0, sealMaxMs: 0,
+  openInFlight: 0, openInFlightMax: 0, openMaxMs: 0,
+  lastSealAt: 0, lastOpenAt: 0,
+  sendStalls: 0, maxSendGapMs: 0, recvStalls: 0, maxRecvGapMs: 0,
 };
+/** A gap between consecutive frames of one kind longer than this is a stall
+ * (audio is continuous at 50 frames/s; video at least ~1 frame/s). */
+export const UCR_NATIVE_RTP_STALL_MS = 1_000;
+function noteGap(lastFrameAt: Map<string, number>, key: string, now: number, send: boolean): void {
+  const last = lastFrameAt.get(key);
+  lastFrameAt.set(key, now);
+  if (last === undefined) return;
+  const gap = now - last;
+  const c = ucrNativeRtpE2eeCounters;
+  if (send) {
+    if (gap > c.maxSendGapMs) c.maxSendGapMs = Math.round(gap);
+    if (gap > UCR_NATIVE_RTP_STALL_MS) c.sendStalls++;
+  } else {
+    if (gap > c.maxRecvGapMs) c.maxRecvGapMs = Math.round(gap);
+    if (gap > UCR_NATIVE_RTP_STALL_MS) c.recvStalls++;
+  }
+}
+/** Measures one transform step; never changes its result. */
+export async function ucrTimedNativeRtpStep<T>(
+  send: boolean, kind: "audio" | "video", step: () => Promise<T>, lastFrameAt: Map<string, number>,
+): Promise<T> {
+  const c = ucrNativeRtpE2eeCounters;
+  const started = performance.now();
+  noteGap(lastFrameAt, (send ? "s:" : "r:") + kind, started, send);
+  if (send) { c.sealInFlight++; c.sealInFlightMax = Math.max(c.sealInFlightMax, c.sealInFlight); }
+  else { c.openInFlight++; c.openInFlightMax = Math.max(c.openInFlightMax, c.openInFlight); }
+  try {
+    return await step();
+  } finally {
+    const ms = Math.round(performance.now() - started);
+    if (send) { c.sealInFlight--; c.sealMaxMs = Math.max(c.sealMaxMs, ms); c.lastSealAt = Date.now(); }
+    else { c.openInFlight--; c.openMaxMs = Math.max(c.openMaxMs, ms); c.lastOpenAt = Date.now(); }
+  }
+}
 (globalThis as unknown as {__ucrNativeRtpE2ee?: typeof ucrNativeRtpE2eeCounters})
   .__ucrNativeRtpE2ee = ucrNativeRtpE2eeCounters;
 
@@ -354,6 +395,7 @@ export function installUcrNativeRtpE2ee(
   endpoint: () => UcrNativeRtpE2eeEndpoint | null,
 ): number {
   let installed = 0;
+  const lastFrameAt = new Map<string, number>();
   for (const transceiver of peer.getTransceivers()) {
     const kind = transceiver.receiver.track?.kind;
     if (kind !== "audio" && kind !== "video") continue;
@@ -365,12 +407,12 @@ export function installUcrNativeRtpE2ee(
     }
     pipe(sender.createEncodedStreams(), kind, async (frame) => {
       const owner = endpoint();
-      const result = await ucrSealNativeRtpFrame(owner, kind, frame);
+      const result = await ucrTimedNativeRtpStep(true, kind, () => ucrSealNativeRtpFrame(owner, kind, frame), lastFrameAt);
       return owner && endpoint() === owner ? result : null;
     });
     pipe(receiver.createEncodedStreams(), kind, async (frame) => {
       const owner = endpoint();
-      const result = await ucrOpenNativeRtpFrame(owner, kind, frame);
+      const result = await ucrTimedNativeRtpStep(false, kind, () => ucrOpenNativeRtpFrame(owner, kind, frame), lastFrameAt);
       return owner && endpoint() === owner ? result : null;
     });
     installed++;

@@ -3420,9 +3420,25 @@ fn install_encrypted_rtp_route_authority(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_report = ucr_webrtc::rtp_forward_counters();
         let mut ticks = 0_u32;
+        let mut last_tick = std::time::Instant::now();
         loop {
             tick.tick().await;
             ticks = ticks.wrapping_add(1);
+            // A 250 ms tick that arrives seconds late means this process (or
+            // the whole host/VM) did not run: routes expired fail-closed and
+            // peers saw the same pause. Logged so such stalls are never
+            // mistaken for a media-path defect.
+            let since = last_tick.elapsed();
+            last_tick = std::time::Instant::now();
+            if since >= std::time::Duration::from_secs(2) {
+                eprintln!(
+                    "UCR_RTP_PROTO loop_pause_ms={} unix={}",
+                    since.as_millis(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs())
+                );
+            }
             if ticks.is_multiple_of(20) {
                 // Content-free prototype evidence: what the SFU relays is sealed.
                 let now = ucr_webrtc::rtp_forward_counters();
