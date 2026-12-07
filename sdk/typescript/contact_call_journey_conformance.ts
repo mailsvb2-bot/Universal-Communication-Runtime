@@ -180,4 +180,35 @@ host.getDirectCall=async ()=>call!;
 current=bob;
 host.listIncomingDirectCalls=async ()=>[{...first,state:"active"}];
 await assert.rejects(b.incoming(),/foreign or invalid incoming/);
+// A cached resume must not access the old account's encrypted book.
+{
+  let accessed=0;
+  const backing=storage();
+  const guardedStorage: UcrPrivateContactsStorage = {
+    ...backing,
+    async getKey(key) { accessed++; return backing.getKey(key); },
+    async read(key) { accessed++; return backing.read(key); },
+    async compareAndSwap(key,revision,value) {
+      accessed++; return backing.compareAndSwap(key,revision,value);
+    },
+  };
+  let active=alice;
+  const cachedHost={
+    ...host,
+    async resumeAuthenticatedDevice(){return alice;},
+    async confirmAuthenticatedDevice(auth: typeof alice){
+      if(auth.participantId!==active.participantId) throw Error("account switched");
+    },
+  };
+  const journey=createUcrContactCallJourney(cachedHost,vault(),guardedStorage);
+  const contact=await journey.addContact("Bob","bob");
+  active=bob;
+  accessed=0;
+  await assert.rejects(journey.contacts(),/account switched/);
+  await assert.rejects(journey.addContact("Other","other"),/account switched/);
+  await assert.rejects(journey.renameContact(contact.id,"Changed"),/account switched/);
+  await assert.rejects(journey.removeContact(contact.id),/account switched/);
+  await assert.rejects(journey.start(contact.id,"audio","foreign-book"),/account switched/);
+  assert.equal(accessed,0,"stale session cannot touch private book");
+}
 console.log("contract-only contact/call journey: verified state checks and fail-closed gating (NOT live E2E)");

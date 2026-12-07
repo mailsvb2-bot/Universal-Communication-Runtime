@@ -3129,6 +3129,14 @@ fn current_asset_revision() -> Option<std::sync::Arc<AssetRevision>> {
     type Cache = Option<(AssetFingerprint, Option<std::sync::Arc<AssetRevision>>)>;
     static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(None);
     let root = reference_media_asset_root();
+    // A cached digest is not release authorization. Revalidate the same
+    // configured manifest policy as the logical asset route on every use.
+    // In particular, deletion/replacement must immediately revoke the URL.
+    let manifest = std::env::var_os("UCR_REALTIME_WEB_RELEASE_MANIFEST");
+    let source = std::env::var("UCR_REALTIME_WEB_EXPECTED_SOURCE_SHA").ok();
+    if manifest.is_some() || source.is_some() {
+        return compute_asset_revision(&root).map(std::sync::Arc::new);
+    }
     let fingerprint = asset_fingerprint(&root)?;
     let mut cache = CACHE
         .lock()
