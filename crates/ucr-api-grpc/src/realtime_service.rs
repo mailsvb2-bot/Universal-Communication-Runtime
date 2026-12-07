@@ -2937,6 +2937,9 @@ where
             .map_err(map_registry_error)?;
         let source = (media_kind == MediaKind::Video).then_some(VideoSourceKind::Camera);
         self.require_universal_publish_allowed(claims, media_kind, source)?;
+        // The DataChannel route checks the same per-kind send permission in
+        // SfuRuntime before validation and again before fan-out.
+        self.authorize_encrypted_rtp_permission(claims, encrypted_rtp_permissions(media_kind).0)?;
         self.claim_universal_publisher_quota(claims)
     }
 
@@ -2968,18 +2971,38 @@ where
         }))
     }
 
-    /// Recheck the receiving Device and live Call before experimental RTP routing.
+    /// Recheck the receiving Device, live Call and per-kind receive permission
+    /// before experimental RTP routing (the `DataChannel` fan-out checks the
+    /// same receive permission for every recipient).
     ///
     /// # Errors
-    /// Returns the canonical authorization rejection for a retired recipient.
+    /// Returns the canonical authorization rejection for a retired recipient or
+    /// a recipient without the media-kind receive permission.
     pub fn authorize_encrypted_rtp_receive(
         &self,
         claims: &RealtimeSessionClaims,
+        media_kind: MediaKind,
     ) -> Result<(), CanonicalError> {
         self.require_live_transport_claims(claims)?;
         self.registry
             .require_active_session(claims, self.now()?)
-            .map_err(map_registry_error)
+            .map_err(map_registry_error)?;
+        self.authorize_encrypted_rtp_permission(claims, encrypted_rtp_permissions(media_kind).1)
+    }
+
+    fn authorize_encrypted_rtp_permission(
+        &self,
+        claims: &RealtimeSessionClaims,
+        permission: &str,
+    ) -> Result<(), CanonicalError> {
+        self.authorization.authorize_in_call(
+            &ucr_model::AuthorizationRequest {
+                subject: actor_for(claims),
+                permission: permission.to_owned(),
+                resource_scope: claims.scope.clone(),
+            },
+            &claims.call_id,
+        )
     }
 
     fn require_live_transport_claims(
@@ -5214,6 +5237,21 @@ fn negotiation_token(prefix: &str, call_id: &CallId) -> Result<OpaqueId, Canonic
         .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))
 }
 
+/// Canonical (send, receive) permissions of the experimental native RTP route.
+/// The route forwards camera video only; screen share stays on `DataChannel`.
+const fn encrypted_rtp_permissions(media_kind: MediaKind) -> (&'static str, &'static str) {
+    match media_kind {
+        MediaKind::Audio => (
+            ucr_protocol::AUDIO_SEND_PERMISSION,
+            ucr_protocol::AUDIO_RECEIVE_PERMISSION,
+        ),
+        MediaKind::Video => (
+            ucr_protocol::VIDEO_SEND_PERMISSION,
+            ucr_protocol::VIDEO_RECEIVE_PERMISSION,
+        ),
+    }
+}
+
 fn actor_for(claims: &RealtimeSessionClaims) -> ScopedPrincipal {
     ScopedPrincipal {
         scope: claims.scope.clone(),
@@ -5675,6 +5713,134 @@ mod sfu_placement_lifecycle_tests {
             Arc::new(ConferenceRuntimeState::new()),
         )
         .with_sfu_placement_lifecycle(lifecycle)
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingRtpAuthorization {
+        deny: Option<&'static str>,
+        seen: Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl AuthorizationEvaluator for RecordingRtpAuthorization {
+        fn authorize(
+            &self,
+            _request: &ucr_model::AuthorizationRequest,
+        ) -> Result<(), CanonicalError> {
+            Err(CanonicalError::new(CanonicalErrorCode::PermissionDenied))
+        }
+
+        fn authorize_in_call(
+            &self,
+            request: &ucr_model::AuthorizationRequest,
+            call_id: &CallId,
+        ) -> Result<(), CanonicalError> {
+            self.seen.lock().expect("seen").push((
+                request
+                    .subject
+                    .principal
+                    .principal_id
+                    .as_opaque()
+                    .as_str()
+                    .to_owned(),
+                request.permission.clone(),
+                call_id.as_opaque().as_str().to_owned(),
+            ));
+            if self.deny == Some(request.permission.as_str()) {
+                Err(CanonicalError::new(CanonicalErrorCode::PermissionDenied))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn rtp_permission_service(
+        authorization: Arc<RecordingRtpAuthorization>,
+    ) -> GrpcRealtimeService<
+        ucr_core::SystemServiceQuotaClock,
+        RecordingRtpAuthorization,
+        ucr_storage_memory::MemoryLocalStore,
+    > {
+        let join_issuer = Arc::new(
+            JoinTokenIssuer::new(
+                JoinTokenKey::from_bytes([9_u8; 32]),
+                "https://conference.example.test/join",
+            )
+            .expect("join issuer"),
+        );
+        GrpcRealtimeService::new(
+            Arc::new(ucr_core::SystemServiceQuotaClock),
+            authorization,
+            Arc::new(ucr_storage_memory::MemoryLocalStore::default()),
+            join_issuer,
+            Arc::new(RealtimeSessionRegistry::new(8, 2)),
+            Arc::new(ConferenceRuntimeState::new()),
+        )
+    }
+
+    #[test]
+    fn encrypted_rtp_routes_use_canonical_per_kind_media_permissions() {
+        assert_eq!(
+            encrypted_rtp_permissions(MediaKind::Audio),
+            (
+                ucr_protocol::AUDIO_SEND_PERMISSION,
+                ucr_protocol::AUDIO_RECEIVE_PERMISSION
+            )
+        );
+        assert_eq!(
+            encrypted_rtp_permissions(MediaKind::Video),
+            (
+                ucr_protocol::VIDEO_SEND_PERMISSION,
+                ucr_protocol::VIDEO_RECEIVE_PERMISSION
+            )
+        );
+        let authorization = Arc::new(RecordingRtpAuthorization {
+            deny: Some(ucr_protocol::VIDEO_SEND_PERMISSION),
+            ..RecordingRtpAuthorization::default()
+        });
+        let service = rtp_permission_service(Arc::clone(&authorization));
+        let binding = claims("rtp-permission-session", "rtp-permission-device");
+        assert!(
+            service
+                .authorize_encrypted_rtp_permission(&binding, ucr_protocol::AUDIO_SEND_PERMISSION)
+                .is_ok()
+        );
+        assert_eq!(
+            service
+                .authorize_encrypted_rtp_permission(&binding, ucr_protocol::VIDEO_SEND_PERMISSION)
+                .expect_err("revoked camera permission must close the RTP video route")
+                .code,
+            CanonicalErrorCode::PermissionDenied
+        );
+        let seen = authorization.seen.lock().expect("seen").clone();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "placement-participant".to_owned(),
+                    ucr_protocol::AUDIO_SEND_PERMISSION.to_owned(),
+                    "placement-call".to_owned()
+                ),
+                (
+                    "placement-participant".to_owned(),
+                    ucr_protocol::VIDEO_SEND_PERMISSION.to_owned(),
+                    "placement-call".to_owned()
+                ),
+            ],
+            "the route asks the canonical evaluator for the joined Call, never a cached grant"
+        );
+        // Stale or unknown sessions fail before any permission is consulted.
+        authorization.seen.lock().expect("seen").clear();
+        assert!(
+            service
+                .authorize_encrypted_rtp_receive(&binding, MediaKind::Audio)
+                .is_err()
+        );
+        assert!(
+            service
+                .authorize_encrypted_rtp_publish(&binding, MediaKind::Video)
+                .is_err()
+        );
+        assert!(authorization.seen.lock().expect("seen").is_empty());
     }
 
     #[derive(Debug, Default)]
