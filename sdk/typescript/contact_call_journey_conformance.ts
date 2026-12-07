@@ -117,6 +117,25 @@ host.issueSignedJoinForAcceptedCall = async (auth,request) => {
 await assert.rejects(a.join(first.callId),/changed during signed Join issuance/);
 host.issueSignedJoinForAcceptedCall = originalJoin;
 assert.equal(issuanceCount,3);
+// A host with a server-bound session fence ledger gates the returned grant
+// on its commit-point barrier; a failed confirmation fails the Join closed.
+{
+  const fencedHost = host as UcrDirectCallHost & {
+    confirmAuthenticatedDevice?: (auth: unknown) => Promise<void>;
+  };
+  let confirmed = 0;
+  fencedHost.confirmAuthenticatedDevice = async () => { confirmed++; };
+  assert.equal((await a.join(first.callId)).deviceId,"device-a");
+  assert.equal(confirmed,1,"Join confirms the server session before release");
+  fencedHost.confirmAuthenticatedDevice = async () => {
+    throw new Error("first-party account or Device changed during MLS/Join operation");
+  };
+  await assert.rejects(a.join(first.callId),/changed during MLS\/Join operation/);
+  delete fencedHost.confirmAuthenticatedDevice;
+  // Both fenced Joins reached the issuer; keep the later counters unchanged.
+  assert.equal(issuanceCount,5);
+  issuanceCount=3;
+}
 // Never tell the user that Hangup succeeded if the canonical owner returns
 // a newer revision but still reports ACTIVE (e.g. a broken BFF adapter).
 current=bob;

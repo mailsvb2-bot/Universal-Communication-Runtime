@@ -837,6 +837,11 @@ async fn handle_request(
     if method == Method::GET && reference_media_asset(&path).is_some() {
         return Ok(serve_reference_media_asset(&path));
     }
+    if method == Method::GET
+        && let Some((revision, route)) = revisioned_reference_media_asset(&path)
+    {
+        return Ok(serve_revisioned_media_asset(revision, route));
+    }
     if method == Method::GET && path == "/room/viewings" {
         return Ok(with_cors(list_viewings(), origin.as_deref()));
     }
@@ -2989,18 +2994,281 @@ fn serve_reference_media_asset(path: &str) -> HttpResponse {
     }
 }
 
+// ---- Revision-addressed browser E2EE assets ---------------------------
+// The logical asset URLs above are MUTABLE across deploys and stay no-store.
+// The same verified bytes are additionally served under an immutable
+// release-revision path `/r/<revision>/<logical route>`. The revision is
+// derived from the SHA-256 of every asset (the same value
+// tools/verify_release_artifacts.py records in the release manifest), so a
+// revision URL can never name different bytes: a stale revision is 404 and
+// every revisioned response is re-hashed against the revision before it is
+// served. Entry documents stay no-store and carry an import map with SRI
+// (`integrity`) plus a non-executable JSON block for the WASM binary.
+const ASSET_REVISION_DOMAIN: &str = "ucr-browser-release.v1\n";
+const REVISIONED_ASSET_PREFIX: &str = "/r/";
+const IMMUTABLE_ASSET_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
+
+#[derive(Debug)]
+struct RevisionedAsset {
+    route: &'static str,
+    /// JavaScript module (import-mapped) rather than a fetched binary.
+    module: bool,
+    sha256_hex: String,
+    integrity: String,
+}
+
+#[derive(Debug)]
+struct AssetRevision {
+    revision: String,
+    assets: Vec<RevisionedAsset>,
+}
+
+type AssetFingerprint = Vec<(u64, Option<std::time::SystemTime>)>;
+
+fn reference_media_asset_root() -> std::path::PathBuf {
+    std::env::var_os("UCR_REALTIME_WEB_ASSET_DIR").map_or_else(
+        || std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/static")),
+        std::path::PathBuf::from,
+    )
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Deterministic release revision over (filename, sha256, size), sorted by
+/// filename. Mirrors `release_revision()` in `tools/verify_release_artifacts.py`.
+fn browser_release_revision(entries: &[(&str, &str, u64)]) -> String {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|left, right| left.0.cmp(right.0));
+    let mut canonical = String::from(ASSET_REVISION_DOMAIN);
+    for (name, hash, size) in sorted {
+        canonical.push_str(name);
+        canonical.push('\0');
+        canonical.push_str(hash);
+        canonical.push('\0');
+        canonical.push_str(&size.to_string());
+        canonical.push('\n');
+    }
+    sha256_hex(canonical.as_bytes())[..32].to_owned()
+}
+
+fn compute_asset_revision(root: &std::path::Path) -> Option<AssetRevision> {
+    use sha2::{Digest as _, Sha256};
+    let manifest = std::env::var_os("UCR_REALTIME_WEB_RELEASE_MANIFEST");
+    let source = std::env::var("UCR_REALTIME_WEB_EXPECTED_SOURCE_SHA").ok();
+    match (&manifest, &source) {
+        (None, None) => {}
+        (Some(manifest), Some(source)) => {
+            if !browser_media_assets_match_manifest(root, std::path::Path::new(manifest), source) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let mut assets = Vec::with_capacity(REFERENCE_MEDIA_ASSETS.len());
+    let mut entries = Vec::with_capacity(REFERENCE_MEDIA_ASSETS.len());
+    for (route, file, mime) in REFERENCE_MEDIA_ASSETS {
+        let path = root.join(file);
+        if path.is_symlink() {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
+            return None;
+        }
+        let digest = Sha256::digest(&bytes);
+        let sha256_hex = sha256_hex(&bytes);
+        assets.push(RevisionedAsset {
+            route,
+            module: mime.starts_with("text/javascript"),
+            integrity: format!("sha256-{}", STANDARD.encode(digest.as_slice())),
+            sha256_hex: sha256_hex.clone(),
+        });
+        entries.push((file, sha256_hex, bytes.len() as u64));
+    }
+    let borrowed: Vec<(&str, &str, u64)> = entries
+        .iter()
+        .map(|(file, hash, size)| (*file, hash.as_str(), *size))
+        .collect();
+    let revision = browser_release_revision(&borrowed);
+    // A manifest that names a revision must name THIS revision.
+    if let Some(manifest) = manifest {
+        let raw = std::fs::read(manifest).ok()?;
+        let document = serde_json::from_slice::<serde_json::Value>(&raw).ok()?;
+        if let Some(recorded) = document.get("revision")
+            && recorded.as_str() != Some(revision.as_str())
+        {
+            return None;
+        }
+    }
+    Some(AssetRevision { revision, assets })
+}
+
+fn asset_fingerprint(root: &std::path::Path) -> Option<AssetFingerprint> {
+    REFERENCE_MEDIA_ASSETS
+        .iter()
+        .map(|(_, file, _)| {
+            let metadata = std::fs::symlink_metadata(root.join(file)).ok()?;
+            metadata
+                .is_file()
+                .then(|| (metadata.len(), metadata.modified().ok()))
+        })
+        .collect()
+}
+
+/// The current verified asset revision, recomputed only when an asset file's
+/// size or mtime changes. `None` keeps every page on the no-store URLs.
+fn current_asset_revision() -> Option<std::sync::Arc<AssetRevision>> {
+    type Cache = Option<(AssetFingerprint, Option<std::sync::Arc<AssetRevision>>)>;
+    static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(None);
+    let root = reference_media_asset_root();
+    let fingerprint = asset_fingerprint(&root)?;
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((known, revision)) = cache.as_ref()
+        && *known == fingerprint
+    {
+        return revision.clone();
+    }
+    let revision = compute_asset_revision(&root).map(std::sync::Arc::new);
+    *cache = Some((fingerprint, revision.clone()));
+    revision
+}
+
+fn revisioned_reference_media_asset(path: &str) -> Option<(&str, &'static str)> {
+    let rest = path.strip_prefix(REVISIONED_ASSET_PREFIX)?;
+    let (revision, route) = rest.split_at(rest.find('/')?);
+    if revision.len() != 32 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    REFERENCE_MEDIA_ASSETS
+        .iter()
+        .find(|(known, _, _)| *known == route)
+        .map(|(known, _, _)| (revision, *known))
+}
+
+fn serve_revisioned_media_asset(revision: &str, route: &str) -> HttpResponse {
+    let not_found = || {
+        Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(CACHE_CONTROL, "no-store")
+            .body(full_body(Bytes::new()))
+            .unwrap_or_else(|_| empty_response(StatusCode::NOT_FOUND))
+    };
+    let Some(current) = current_asset_revision() else {
+        return not_found();
+    };
+    if current.revision != revision {
+        return not_found();
+    }
+    let (Some((file, mime)), Some(expected)) = (
+        reference_media_asset(route),
+        current.assets.iter().find(|asset| asset.route == route),
+    ) else {
+        return not_found();
+    };
+    match std::fs::read(reference_media_asset_root().join(file)) {
+        // Re-hash at serve time: an immutable URL never carries other bytes.
+        Ok(bytes) if sha256_hex(&bytes) == expected.sha256_hex => Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, mime)
+            .header(CACHE_CONTROL, IMMUTABLE_ASSET_CACHE_CONTROL)
+            .header("X-Content-Type-Options", "nosniff")
+            .body(full_body(Bytes::from(bytes)))
+            .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR)),
+        _ => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "endpoint_media_integrity_mismatch",
+            "Browser E2EE asset changed after its release revision was published",
+        ),
+    }
+}
+
+/// Import map (module remapping + SRI) and a non-executable JSON description
+/// for the WASM binary, inserted at the top of `<head>` of an entry document.
+fn asset_revision_head(revision: &AssetRevision) -> String {
+    let url = |route: &str| format!("{REVISIONED_ASSET_PREFIX}{}{route}", revision.revision);
+    let mut imports = serde_json::Map::new();
+    let mut integrity = serde_json::Map::new();
+    let mut assets = serde_json::Map::new();
+    for asset in &revision.assets {
+        let target = url(asset.route);
+        if asset.module {
+            imports.insert(asset.route.to_owned(), target.clone().into());
+            integrity.insert(target.clone(), asset.integrity.clone().into());
+        }
+        assets.insert(
+            asset.route.to_owned(),
+            serde_json::json!({"url": target, "integrity": asset.integrity}),
+        );
+    }
+    let map = serde_json::json!({"imports": imports, "integrity": integrity});
+    let data = serde_json::json!({"revision": revision.revision, "assets": assets});
+    format!(
+        "<script type=\"importmap\">{map}</script>\
+         <script type=\"application/json\" id=\"ucr-asset-revision\">{data}</script>"
+    )
+}
+
+fn with_asset_revision(html: &str) -> std::borrow::Cow<'_, str> {
+    let Some(revision) = current_asset_revision() else {
+        return std::borrow::Cow::Borrowed(html);
+    };
+    let Some(head) = html.find("<head>") else {
+        return std::borrow::Cow::Borrowed(html);
+    };
+    let at = head + "<head>".len();
+    let mut out = String::with_capacity(html.len() + 1024);
+    out.push_str(&html[..at]);
+    out.push_str(&asset_revision_head(&revision));
+    out.push_str(&html[at..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// CSP hash sources for inline executable scripts, including import maps.
+fn inline_script_hashes(html: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hashes = String::new();
+    for open_tag in ["<script>", "<script type=\"importmap\">"] {
+        let mut rest = html;
+        while let Some(open) = rest.find(open_tag) {
+            let body_start = open + open_tag.len();
+            let Some(close) = rest[body_start..].find("</script>") else {
+                break;
+            };
+            let body = &rest[body_start..body_start + close];
+            hashes.push_str(" 'sha256-");
+            hashes.push_str(&STANDARD.encode(Sha256::digest(body.as_bytes()).as_slice()));
+            hashes.push('\'');
+            rest = &rest[body_start + close..];
+        }
+    }
+    hashes
+}
+
 fn first_party_start_response() -> HttpResponse {
+    let html = with_asset_revision(FIRST_PARTY_START_HTML).into_owned();
+    // Only the server-generated import map is inline; it is hash-pinned.
+    let csp = format!(
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'{}; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+        inline_script_hashes(&html)
+    );
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/html; charset=utf-8")
         .header(CACHE_CONTROL, "no-store")
         .header("Referrer-Policy", "no-referrer")
         .header("X-Content-Type-Options", "nosniff")
-        .header(
-            "Content-Security-Policy",
-            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
-        )
-        .body(full_body(Bytes::from_static(FIRST_PARTY_START_HTML.as_bytes())))
+        .header("Content-Security-Policy", csp)
+        .body(full_body(Bytes::from(html)))
         .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
@@ -3061,20 +3329,7 @@ fn frame_ancestor_policy(config: Option<&str>) -> (String, bool) {
 }
 
 fn call_document_csp(html: &str, frame_ancestors: &str) -> String {
-    use sha2::{Digest as _, Sha256};
-    let mut hashes = String::new();
-    let mut rest = html;
-    while let Some(open) = rest.find("<script>") {
-        let body_start = open + "<script>".len();
-        let Some(close) = rest[body_start..].find("</script>") else {
-            break;
-        };
-        let body = &rest[body_start..body_start + close];
-        hashes.push_str(" 'sha256-");
-        hashes.push_str(&STANDARD.encode(Sha256::digest(body.as_bytes()).as_slice()));
-        hashes.push('\'');
-        rest = &rest[body_start + close..];
-    }
+    let hashes = inline_script_hashes(html);
     format!(
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'{hashes}; \
          style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; \
@@ -3094,6 +3349,10 @@ fn html_body_response_with_policy(
     html: String,
     (ancestors, cross_origin): (String, bool),
 ) -> HttpResponse {
+    let html = match with_asset_revision(&html) {
+        std::borrow::Cow::Owned(revisioned) => revisioned,
+        std::borrow::Cow::Borrowed(_) => html,
+    };
     let csp = call_document_csp(&html, &ancestors);
     let mut builder = Response::builder()
         .status(status)
@@ -3713,6 +3972,83 @@ fn empty_response(status: StatusCode) -> HttpResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn release_revision_matches_manifest_tool_and_paths_are_strict() {
+        // Same vector as tools/verify_release_artifacts.py release_revision().
+        let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let revision = super::browser_release_revision(&[
+            (
+                "endpoint-media/reference_browser_media_installer.js",
+                &c,
+                30,
+            ),
+            ("endpoint-wasm/ucr_endpoint_wasm.js", &a, 10),
+            ("endpoint-wasm/ucr_endpoint_wasm_bg.wasm", &b, 20),
+        ]);
+        assert_eq!(revision, "eb9a0ae98f55bceaec00e6fe7a480ad9");
+        let rev = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            super::revisioned_reference_media_asset(&format!(
+                "/r/{rev}/endpoint-wasm/ucr_endpoint_wasm_bg.wasm"
+            )),
+            Some((rev, "/endpoint-wasm/ucr_endpoint_wasm_bg.wasm"))
+        );
+        for bad in [
+            "/r/short/endpoint-wasm/ucr_endpoint_wasm.js".to_owned(),
+            format!("/r/{rev}/endpoint-wasm/other.js"),
+            format!("/r/{rev}/../endpoint-wasm/ucr_endpoint_wasm.js"),
+            format!("/r/{rev}"),
+            "/r/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz/endpoint-wasm/ucr_endpoint_wasm.js".to_owned(),
+        ] {
+            assert_eq!(super::revisioned_reference_media_asset(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn revision_head_is_import_map_with_sri_and_hash_pinned_by_csp() {
+        let revision = super::AssetRevision {
+            revision: "0123456789abcdef0123456789abcdef".to_owned(),
+            assets: super::REFERENCE_MEDIA_ASSETS
+                .iter()
+                .map(|(route, _, mime)| super::RevisionedAsset {
+                    route,
+                    module: mime.starts_with("text/javascript"),
+                    sha256_hex: "00".repeat(32),
+                    integrity: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+                })
+                .collect(),
+        };
+        let head = super::asset_revision_head(&revision);
+        let open = "<script type=\"importmap\">";
+        let map_start = head.find(open).expect("import map") + open.len();
+        let map_end = map_start + head[map_start..].find("</script>").expect("end");
+        let map: serde_json::Value = serde_json::from_str(&head[map_start..map_end]).expect("json");
+        let target = "/r/0123456789abcdef0123456789abcdef/endpoint-wasm/ucr_endpoint_wasm.js";
+        assert_eq!(
+            map["imports"]["/endpoint-wasm/ucr_endpoint_wasm.js"],
+            target
+        );
+        assert!(
+            map["integrity"][target]
+                .as_str()
+                .is_some_and(|v| v.starts_with("sha256-"))
+        );
+        // The WASM binary is not a module: described by the JSON block only.
+        assert!(
+            map["imports"]
+                .get("/endpoint-wasm/ucr_endpoint_wasm_bg.wasm")
+                .is_none()
+        );
+        assert!(head.contains("id=\"ucr-asset-revision\""));
+        let page = format!("<html><head>{head}</head></html>");
+        let hashes = super::inline_script_hashes(&page);
+        assert_eq!(
+            hashes.matches("'sha256-").count(),
+            1,
+            "only the import map executes"
+        );
+    }
+
     #[test]
     fn call_document_stops_chat_timer_on_leave_and_pauses_hidden_ui_polling() {
         let html = super::CLIENT_HTML;

@@ -162,6 +162,18 @@ export function createUcrContactCallJourney(
       throw new Error("first-party account or Device switched during Call");
     }
   }
+  // Commit point (signed Join grant handed to navigation). A host with a
+  // server-bound session fence ledger confirms that a GET /session sent after
+  // every consumed response still matches; otherwise fall back to a resume.
+  async function committed(auth: UcrAuthenticatedFirstEntry): Promise<void> {
+    const fenced=host as {
+      confirmAuthenticatedDevice?: (auth: UcrAuthenticatedFirstEntry) => Promise<void>;
+    };
+    if (typeof fenced.confirmAuthenticatedDevice==="function") {
+      await fenced.confirmAuthenticatedDevice(auth);
+    }
+    await stillSame(auth);
+  }
   function book(auth: UcrAuthenticatedFirstEntry) {
     return createUcrPrivateContactBook({
       tenantId:auth.tenantId,namespaceId:auth.namespaceId,
@@ -337,8 +349,12 @@ export function createUcrContactCallJourney(
       const issued=checkedJoin(await host.issueSignedJoinForAcceptedCall(auth,{
         callId,expectedRevision:before.revision,
       }),auth,callId);
-      await prepare({...auth,callId,sessionId:issued.sessionId},true);
-      const current=await retrieve(auth,callId);
+      // Both post-issuance checks are independent reads (inspection-only
+      // trust re-check and the canonical Call revision); run them together.
+      const [,current]=await Promise.all([
+        prepare({...auth,callId,sessionId:issued.sessionId},true),
+        retrieve(auth,callId),
+      ]);
       assertCallIdentity(before,current);
       // Join was issued against before.revision. An intervening Call change,
       // even one that returns to ACTIVE, makes this grant stale for the SDK.
@@ -346,7 +362,7 @@ export function createUcrContactCallJourney(
         throw new Error("canonical Call changed during signed Join issuance");
       }
       if (current.state!=="active") throw new Error("Call ended before media admission");
-      await stillSame(auth);
+      await committed(auth);
       return issued;
     },
   };
