@@ -59,7 +59,7 @@ function setup({rtp=true,gum}={}){
   const diagnostics=[];let syncs=0;
   const ctx={
     console,performance:{now:()=>0},Date,Promise,Error,Math,
-    sessionActive:true,mediaActive:true,mediaCaptureGeneration:3,ucrNativeRtpMode:rtp,localStream:local,
+    sessionActive:true,mediaActive:true,mediaCaptureGeneration:3,sessionLifecycleGeneration:1,ucrNativeRtpMode:rtp,localStream:local,
     peer:rtp?{__ucrNativeRtpTransforms:true,getTransceivers:()=>[audioT,videoT]}:null,
     ui:{mic:{value:"m2"},camera:{value:"c2"}},
     policyAllows:()=>true,preferredMicCapture:()=>({echoCancellation:true}),preferredCameraCapture:id=>({deviceId:id}),
@@ -176,10 +176,36 @@ const gumReturning=(make)=>async(constraints)=>{events.push("gum");return stream
   const s=setup({gum:()=>new Promise(r=>{release=r;})});
   const run=s.api.replaceLocalTrack("audio");
   for(let i=0;i<20&&!release;i++)await null;
-  s.ctx.mediaCaptureGeneration++;
+  s.ctx.sessionLifecycleGeneration++;
   const late=track("audio","late");release(stream([late]));
   await run;
   assert.equal(late.readyState,"ended");
   assert.equal(s.audioT.sender.track,s.mic);
+}
+// Mute while getUserMedia is pending must apply to the replacement.
+for(const kind of ["audio","camera"]){
+  let release;
+  const s=setup({gum:()=>new Promise(r=>{release=r;})});
+  const run=s.api.replaceLocalTrack(kind);
+  for(let i=0;i<20&&!release;i++)await null;
+  const old=kind==="audio"?s.mic:s.cam;
+  old.enabled=false;
+  const fresh=track(kind==="audio"?"audio":"video","muted-replacement");
+  release(stream([fresh]));
+  await run;
+  assert.equal(fresh.enabled,false);
+}
+// Transport-only teardown during publication must retain local capture.
+{
+  const s=setup({gum:gumReturning(()=>track("audio","retained"))});
+  const original=s.audioT.sender.replaceTrack.bind(s.audioT.sender);
+  s.audioT.sender.replaceTrack=async t=>{
+    await original(t);
+    s.ctx.mediaCaptureGeneration++;
+    s.ctx.peer=null;
+  };
+  await s.api.replaceLocalTrack("audio");
+  assert.equal(s.local.getAudioTracks()[0].label,"retained");
+  assert.equal(s.local.getAudioTracks()[0].readyState,"live");
 }
 console.log("PASS media device switch: RTP+DC publication, make-before-break, last-wins, rollback, diagnostics");

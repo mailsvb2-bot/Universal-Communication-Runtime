@@ -3366,10 +3366,10 @@ async function ucrSwitchLocalDevice(kind,seq){
   if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error("Media capture is unavailable in this browser");
   if(!localStream){await ensureLocalTrack(kind);return;}
   const started=performance.now(),label=kind==="audio"?"Microphone":"Camera";
-  const owner=localStream,generation=mediaCaptureGeneration;
+  const owner=localStream,generation=sessionLifecycleGeneration;
   let old=ucrLocalTrackFor(kind==="audio"?"audio":"video");
-  const wasEnabled=old?old.enabled:true;
-  const current=()=>generation===mediaCaptureGeneration&&sessionActive&&mediaActive&&
+  let wasEnabled=old?old.enabled:true;
+  const current=()=>generation===sessionLifecycleGeneration&&sessionActive&&mediaActive&&
     policyAllows(kind)&&localStream===owner;
   const request=()=>navigator.mediaDevices.getUserMedia(kind==="audio"?{audio:ucrCaptureConstraint("audio"),video:false}:{audio:false,video:ucrCaptureConstraint("camera")});
   let captured;
@@ -3384,7 +3384,8 @@ async function ucrSwitchLocalDevice(kind,seq){
     }
     // The driver cannot open a second stream: release the old device first.
     slot.breakBeforeMake++;
-    localStream.removeTrack(old);old.stop();old=null;
+    wasEnabled=old.enabled;
+    owner.removeTrack(old);old.stop();old=null;
     try{captured=await request();}
     catch(retry){
       slot.failures++;slot.lastResult="capture-failed:"+(retry&&retry.name||"error");
@@ -3399,29 +3400,39 @@ async function ucrSwitchLocalDevice(kind,seq){
   const track=kind==="audio"?captured.getAudioTracks()[0]:captured.getVideoTracks()[0];
   for(const extra of captured.getTracks()){if(extra!==track)extra.stop();}
   if(!track){slot.failures++;slot.lastResult="no-track";throw new Error("Requested media device returned no track");}
-  if(seq!==slot.seq||generation!==mediaCaptureGeneration||!sessionActive||!mediaActive||
-     !policyAllows(kind)||localStream!==owner){
+  if(seq!==slot.seq||!current()){
     track.stop();slot.superseded++;
     if(!old&&localStream===owner)await ucrPublishLocalTracks(kind).catch(()=>{});
     return;
   }
-  track.enabled=wasEnabled;
+  track.enabled=old?old.enabled:wasEnabled;
   if(old)localStream.removeTrack(old);
   localStream.addTrack(track);
   let rtpSenders=0;
+  const publishingPeer=peer;
   try{
     rtpSenders=await ucrPublishLocalTracks(kind);
   }catch(error){
+    if(current()&&peer!==publishingPeer){
+      try{rtpSenders=await ucrPublishLocalTracks(kind);}
+      catch(retry){if(current()&&peer&&peer.connectionState!=="closed"){
+        owner.removeTrack(track);track.stop();
+        if(old&&old.readyState==="live"){old.enabled=track.enabled;owner.addTrack(old);}
+        await ucrPublishLocalTracks(kind).catch(()=>{});
+        throw retry;
+      }}
+    }else{
     // Roll back to the previous, still-live device: never leave the call
     // publishing nothing because a switch half-completed.
     owner.removeTrack(track);track.stop();
     if(current()){
-      if(old&&old.readyState==="live")owner.addTrack(old);
+      if(old&&old.readyState==="live"){old.enabled=track.enabled;owner.addTrack(old);}
       await ucrPublishLocalTracks(kind).catch(()=>{});
     }else if(old)old.stop();
     slot.failures++;slot.lastResult="attach-failed";
     ucrRecordDiagnostic(label+" switch attach failed; previous device kept","media");
     throw error;
+    }
   }
   if(old)old.stop();
   if(!current()){
