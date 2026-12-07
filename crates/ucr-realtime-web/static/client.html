@@ -4172,8 +4172,51 @@ async function applyAdmissionState(state){
 function joinedDirectMediaLifetime(){
   return sessionActive&&claims?.call_id?.startsWith("fp-m-")===true;
 }
+// A paused transport is not a new Join or a new Call. Retain the joined
+// session and MLS provider only; stop all physical capture synchronously.
+// The heartbeat owner alone can release this fence after server admission.
+function suspendDirectNetworkMedia(generation){
+  if(generation!==sessionLifecycleGeneration||!joinedDirectMediaLifetime())return false;
+  if(suspendDirectNetworkMedia.generation===generation)return true;
+  suspendDirectNetworkMedia.generation=generation;
+  ++heartbeatRequestGeneration;
+  clearTimeout(heartbeatWatchdog);heartbeatWatchdog=null;heartbeatInFlight=false;
+  mediaActive=false;
+  if(webrtcRetryTimer){clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;}
+  if(streamRetryTimer){clearTimeout(streamRetryTimer);streamRetryTimer=null;}
+  if(streamAbort){streamAbort.abort();streamAbort=null;}
+  stopBackgroundCallPolls();
+  stopActiveSpeakerMonitoring();stopAdaptiveMediaMonitoring();
+  teardownPeer();stopLocalCapture();
+  refreshLocalMediaControls();
+  ui.state.textContent="Reconnecting";ui.webrtcState.textContent="Reconnecting";
+  ui.status.textContent="Сеть недоступна. Камера и микрофон остановлены до подтверждения допуска.";
+  ucrRecordDiagnostic("Network suspension; joined authority and MLS retained","lifecycle");
+  return true;
+}
+async function recoverSuspendedDirectMedia(generation,data){
+  if(suspendDirectNetworkMedia.generation!==generation)return false;
+  if(!sessionActive||generation!==sessionLifecycleGeneration||!navigator.onLine)return true;
+  if(data.admission_state!=="admitted"){
+    suspendDirectNetworkMedia.generation=null;
+    await applyAdmissionState(data.admission_state);
+    return true;
+  }
+  // Close the exact old offer before allocating its replacement. A rejected
+  // Close is not permission to start another offer with the same bearer.
+  const result=await closeServerPeer();
+  if(!sessionActive||generation!==sessionLifecycleGeneration||!navigator.onLine)return true;
+  if(result==="authorization_denied"){
+    await endUnverifiedMedia(generation,"Joined media authority rejected.",true);
+    return true;
+  }
+  suspendDirectNetworkMedia.generation=null;
+  await applyAdmissionState(data.admission_state);
+  return true;
+}
 async function heartbeat(){
   if(!sessionActive||heartbeatInFlight)return;
+  if(typeof navigator!=="undefined"&&!navigator.onLine&&joinedDirectMediaLifetime())return;
   heartbeatInFlight=true;
   const generation=sessionLifecycleGeneration,request=++heartbeatRequestGeneration;
   const controller=new AbortController();
@@ -4182,7 +4225,14 @@ async function heartbeat(){
   heartbeatWatchdog=setTimeout(()=>{
     if(sessionActive&&generation===sessionLifecycleGeneration&&request===heartbeatRequestGeneration){
       controller.abort();
-      void endUnverifiedMedia(generation,"Conference authorization timed out; media capture stopped.",true);
+      if(!suspendDirectNetworkMedia(generation))
+        void endUnverifiedMedia(generation,"Conference authorization timed out; media capture stopped.",true);
+      else {
+        // A second timed-out heartbeat must release its own in-flight guard,
+        // even while the transport is already suspended.
+        ++heartbeatRequestGeneration;
+        heartbeatWatchdog=null;heartbeatInFlight=false;
+      }
     }
   },HEARTBEAT_AUTH_TIMEOUT_MS);
   // Ignore out-of-order concurrent heartbeats: an older "admitted" response
@@ -4200,7 +4250,8 @@ async function heartbeat(){
     if(!current())return;
     await applyMediaPolicy(data.media_policy);
     if(!current())return;
-    await applyAdmissionState(data.admission_state);
+    if(!await recoverSuspendedDirectMedia(generation,data))
+      await applyAdmissionState(data.admission_state);
     if(current()&&mediaActive&&e2eeAdapterReady&&typeof refreshLocalRoomEndpointAuthority==="function"){
       refreshLocalRoomEndpointAuthority().catch(e=>{if(current())ui.status.textContent="Encrypted media membership refresh failed: "+e.message;});
     }
@@ -4433,7 +4484,9 @@ async function join(){
         }
         const transient=e.code!=="heartbeat_rejected"&&
           (e instanceof TypeError||e.name==="AbortError"||[408,429,500,502,503,504].includes(e.status));
-        void endUnverifiedMedia(generation,e.code==="heartbeat_rejected"?"Conference access ended by host or server policy.":"Conference authorization could not be verified; media capture stopped.",transient);
+        if(transient&&suspendDirectNetworkMedia(generation))return;
+        const fresh=joinedDirectMediaLifetime()&&[401,409].includes(e.status);
+        void endUnverifiedMedia(generation,e.code==="heartbeat_rejected"?"Conference access ended by host or server policy.":"Conference authorization could not be verified; media capture stopped.",transient||fresh);
       });
     },interval);
     await applyAdmissionState(data.admission_state);
@@ -6422,6 +6475,7 @@ window.addEventListener("offline",()=>{
   if(!sessionActive)return;
   const generation=sessionLifecycleGeneration;
   ui.webrtcState.textContent="Offline";
+  if(suspendDirectNetworkMedia(generation))return;
   if(ucrSoftNetworkRecoveryEnabled()){
     beginSoftNetworkGrace(generation);
     return;
@@ -6437,12 +6491,18 @@ window.addEventListener("online",()=>{
   heartbeat().catch(e=>{
     const transient=e.code!=="heartbeat_rejected"&&
       (e instanceof TypeError||e.name==="AbortError"||[408,429,500,502,503,504].includes(e.status));
-    void endUnverifiedMedia(generation,"Network recovery authorization unavailable; media capture stopped.",transient);
+    if(transient&&suspendDirectNetworkMedia(generation))return;
+    const fresh=joinedDirectMediaLifetime()&&[401,409].includes(e.status);
+    void endUnverifiedMedia(generation,"Network recovery authorization unavailable; media capture stopped.",transient||fresh);
   });
   scheduleStreamRetry();
   scheduleWebRtcRetry(true);
 });
 document.addEventListener("visibilitychange",()=>{
+  if(!document.hidden&&sessionActive&&!mediaActive&&suspendDirectNetworkMedia.generation===sessionLifecycleGeneration){
+    const generation=sessionLifecycleGeneration;
+    heartbeat().catch(e=>{if([401,403,409].includes(e.status))void endUnverifiedMedia(generation,"Recovery authorization rejected.",e.status!==403);});
+  }
   if(!document.hidden&&sessionActive&&mediaActive){
     resumeRoomAudio(window.ucrLocalRoomAudioContext);
     // Catch up immediately on everything skipped while hidden.
