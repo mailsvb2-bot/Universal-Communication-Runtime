@@ -846,12 +846,13 @@ for (const [label, source] of [
   ["start.js", readFileSync(new URL("../crates/ucr-realtime-web/static/start.js", import.meta.url), "utf8")],
   ["client.html", readFileSync(new URL("../crates/ucr-realtime-web/static/client.html", import.meta.url), "utf8")],
 ]) {
-  const begin = source.indexOf("function revisionedAsset(route){");
+  const normalized = source.replace(/\r\n/g, "\n");
+  const begin = normalized.indexOf("function revisionedAsset(route){");
   const endMarker = "})}:undefined;\n}";
-  const end = source.indexOf(endMarker, begin);
+  const end = normalized.indexOf(endMarker, begin);
   assert.ok(begin >= 0 && end > begin, label + ": revisioned asset helpers");
   assert.match(source, /await module\.default\(endpointWasmSource\(\)\)/, label + ": SRI WASM init");
-  const helpers = source.slice(begin, end + endMarker.length);
+  const helpers = normalized.slice(begin, end + endMarker.length);
   const run = (published) => {
     const fetches = [];
     const context = {
