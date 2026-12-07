@@ -2941,7 +2941,7 @@ where
     }
 
     /// Resolve the durable bandwidth policy outside the packet loop. The returned
-    /// meter charges the same registry window as the canonical DataChannel sink.
+    /// meter charges the same registry window as the canonical `DataChannel` sink.
     ///
     /// # Errors
     /// Denies stale authority or unavailable policy.
