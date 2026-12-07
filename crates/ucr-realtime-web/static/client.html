@@ -562,6 +562,14 @@ function ucrShowFreshFirstPartyAdmission(autoRecover=false){
         if(!locator||raw!==locator||!binding||!hint||hint.stopRequested||
            hint.callId!==sessionStorage.getItem("ucrFirstPartyDirectCall")||
            hint.scope!==JSON.stringify([binding.tenantId,binding.namespaceId,binding.participantId,binding.deviceId]))return;
+        // Bound automatic re-admission across page navigations. A permanent
+        // failure must not create an infinite /start -> client redirect loop.
+        const key="ucr.recovery.attempt.v1:"+hint.scope+":"+hint.callId;
+        const now=Date.now();
+        const previous=JSON.parse(sessionStorage.getItem(key)||"null");
+        const attempts=previous&&now-previous.at<60000?previous.count:0;
+        if(attempts>=3)return;
+        sessionStorage.setItem(key,JSON.stringify({at:now,count:attempts+1}));
         navigating=true;
         window.removeEventListener("online",resume);
         location.replace("/start");
@@ -3354,6 +3362,7 @@ async function captureLocalMedia(force){
     throw new Error("Media capture authorization changed while device access was pending");
   }
   localStream=captured;ui.localVideo.srcObject=captured;
+  if(typeof ucrRememberRecoveryDevices==="function")ucrRememberRecoveryDevices();
   if(capture.audioOnlyFallback){
     ui.status.textContent="Camera unavailable; continuing the protected audio call automatically.";
   }
@@ -3370,7 +3379,11 @@ async function ensureLocalTrack(kind){
   const existing=kind==="audio"?localStream.getAudioTracks()[0]:localStream.getVideoTracks()[0];
   if(existing&&existing.readyState==="live")return existing;
   if(existing){localStream.removeTrack(existing);existing.stop();}
+  const saved=typeof ucrReadRecoveryDevices==="function"?ucrReadRecoveryDevices():null;
   const constraint=ucrCaptureConstraint(kind);
+  const selected=kind==="audio"?ui.mic.value:ui.camera.value;
+  const savedId=kind==="audio"?saved?.audioId:saved?.videoId;
+  if(!selected&&savedId&&constraint&&typeof constraint==="object")constraint.deviceId={ideal:savedId};
   const generation=mediaCaptureGeneration,ownerStream=localStream;
   const captured=await navigator.mediaDevices.getUserMedia(kind==="audio"?{audio:constraint,video:false}:{audio:false,video:constraint});
   if(generation!==mediaCaptureGeneration||!sessionActive||!mediaActive||
@@ -4668,7 +4681,7 @@ async function retireRejectedFirstPartyMedia(generation){
   }
   if(generation+1!==sessionLifecycleGeneration||sessionActive)return;
   signedGrantRetired=true;
-  ucrShowFreshFirstPartyAdmission();
+  ucrShowFreshFirstPartyAdmission(true);
 }
 async function hangupFirstPartyDirectCall(callId){
   const result=await confirmFirstPartyDirectCallStop(callId,false);
