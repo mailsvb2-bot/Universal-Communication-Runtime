@@ -937,6 +937,16 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
             RtpRouteKind::Video => 90_000,
         };
         for (target_id, target) in &routes {
+            if !charge_route(
+                &key(&source),
+                &own,
+                target_id,
+                target,
+                kind,
+                ingress_bytes.saturating_add(packet.marshal_size()),
+            ) {
+                continue;
+            }
             let history = match kind {
                 RtpRouteKind::Audio => &target.audio_history,
                 RtpRouteKind::Video => &target.video_history,
@@ -945,6 +955,9 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
             // recorded in the same leg space the subscriber NACKs in.
             let mut out = packet.clone();
             if let Ok(mut history) = history.lock() {
+                if !route_allowed(&key(&source), &own, target_id, target, kind) {
+                    continue;
+                }
                 history.bind(&key(&source), &own);
                 history.numbering.map(&mut out, clock_hz, now_ms());
                 if let Some((first, count)) = padding_gap
@@ -956,16 +969,6 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
             } else {
                 continue;
             }
-            if !charge_route(
-                &key(&source),
-                &own,
-                target_id,
-                target,
-                kind,
-                ingress_bytes.saturating_add(out.marshal_size()),
-            ) {
-                continue;
-            }
             let local = match kind {
                 RtpRouteKind::Audio => &target.audio,
                 RtpRouteKind::Video => &target.video,
@@ -973,8 +976,14 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
             if local.write_rtp(&out).await.is_ok() {
                 RTP_FORWARDED_PACKETS.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut history) = history.lock() {
-                    history.bind(&key(&source), &own);
-                    history.record(&out);
+                    // A completed write from a retired publisher must not
+                    // rebind the history of the replacement stream.
+                    if history.owner.as_ref().is_some_and(|(id, owner)| {
+                        id == &key(&source) && owner.ptr_eq(&Arc::downgrade(&own))
+                    }) && route_allowed(&key(&source), &own, target_id, target, kind)
+                    {
+                        history.record(&out);
+                    }
                 }
             }
         }

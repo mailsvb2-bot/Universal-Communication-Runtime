@@ -3369,13 +3369,15 @@ async function ucrSwitchLocalDevice(kind,seq){
   const owner=localStream,generation=mediaCaptureGeneration;
   let old=ucrLocalTrackFor(kind==="audio"?"audio":"video");
   const wasEnabled=old?old.enabled:true;
+  const current=()=>generation===mediaCaptureGeneration&&sessionActive&&mediaActive&&
+    policyAllows(kind)&&localStream===owner;
   const request=()=>navigator.mediaDevices.getUserMedia(kind==="audio"?{audio:ucrCaptureConstraint("audio"),video:false}:{audio:false,video:ucrCaptureConstraint("camera")});
   let captured;
   try{
     captured=await request();
   }catch(error){
     const busy=error&&(error.name==="NotReadableError"||error.name==="AbortError");
-    if(!busy||!old||old.readyState!=="live"||seq!==slot.seq){
+    if(!busy||!old||old.readyState!=="live"||seq!==slot.seq||!current()){
       slot.failures++;slot.lastResult="capture-failed:"+(error&&error.name||"error");
       ucrRecordDiagnostic(label+" switch failed ("+(error&&error.name||"error")+"); previous device kept","media");
       throw error;
@@ -3387,8 +3389,10 @@ async function ucrSwitchLocalDevice(kind,seq){
     catch(retry){
       slot.failures++;slot.lastResult="capture-failed:"+(retry&&retry.name||"error");
       ucrRecordDiagnostic(label+" switch failed after releasing the previous device ("+(retry&&retry.name||"error")+")","media");
-      await ucrPublishLocalTracks(kind).catch(()=>{});
-      refreshLocalMediaControls();
+      if(current()){
+        await ucrPublishLocalTracks(kind).catch(()=>{});
+        refreshLocalMediaControls();
+      }
       throw retry;
     }
   }
@@ -3410,14 +3414,21 @@ async function ucrSwitchLocalDevice(kind,seq){
   }catch(error){
     // Roll back to the previous, still-live device: never leave the call
     // publishing nothing because a switch half-completed.
-    localStream.removeTrack(track);track.stop();
-    if(old&&old.readyState==="live")localStream.addTrack(old);
-    await ucrPublishLocalTracks(kind).catch(()=>{});
+    owner.removeTrack(track);track.stop();
+    if(current()){
+      if(old&&old.readyState==="live")owner.addTrack(old);
+      await ucrPublishLocalTracks(kind).catch(()=>{});
+    }else if(old)old.stop();
     slot.failures++;slot.lastResult="attach-failed";
     ucrRecordDiagnostic(label+" switch attach failed; previous device kept","media");
     throw error;
   }
   if(old)old.stop();
+  if(!current()){
+    owner.removeTrack(track);track.stop();
+    slot.superseded++;
+    return;
+  }
   slot.count++;slot.lastResult="ok";slot.lastMs=Math.round(performance.now()-started);slot.lastAt=Date.now();
   ucrRecordDiagnostic(label+" switched device="+ucrShortHash(track.getSettings?.().deviceId)+" rtpSenders="+rtpSenders+" in "+slot.lastMs+"ms","media");
   await refreshDevices().catch(()=>{});refreshLocalMediaControls();

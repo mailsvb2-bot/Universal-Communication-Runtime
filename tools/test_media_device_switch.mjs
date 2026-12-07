@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
 
-const source=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const source=readFileSync("crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
 function section(begin,end){
   const from=source.indexOf(begin),to=source.indexOf(end,from+begin.length);
   assert.ok(from>=0&&to>from,`Missing actual browser function: ${begin}`);
