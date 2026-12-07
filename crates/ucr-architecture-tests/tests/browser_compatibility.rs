@@ -16,12 +16,12 @@ fn assert_browser_workflow(workflow: &str) {
             "missing desktop browser matrix row {browser}"
         );
     }
-    // Independent Intel and ARM hosts avoid a single CoreSimulator failure
-    // domain. Both run the real probe; neither may silently ignore failure.
+    // A real iOS simulator on a dedicated hosted VM is required, not a
+    // second host architecture whose runner availability blocks releases.
     assert!(
-        workflow.contains("runner: [macos-15-intel, macos-15]")
+        workflow.contains("runner: [macos-15-intel]")
             && !workflow.contains("continue-on-error: true"),
-        "real Safari must run on independent Intel and ARM hosts without ignored failures",
+        "real Safari must run on the supported Intel host without ignored failures",
     );
     assert!(
         workflow.contains("fail-fast: false")
@@ -50,6 +50,8 @@ fn assert_browser_workflow(workflow: &str) {
     assert!(desktop.contains("Probe real Desktop Safari"));
     assert!(!desktop.contains("ios_safari_probe_runner.py"));
     assert!(ios.contains("ios_safari_probe_runner.py"));
+    assert!(ios.contains("--max-simulators 2"));
+    assert!(ios.contains("steps.ios_probe.outcome == 'success'"));
     assert!(!ios.contains("safaridriver --enable"));
     for proof in [
         "Require real Desktop Safari WebDriver evidence",
@@ -60,6 +62,7 @@ fn assert_browser_workflow(workflow: &str) {
         "real-ios-simulator-safari-self-probe",
         "and data.get(\"passed\") is True",
         "if payload.get(\"passed\") is not True",
+        "probe.get(\"passed\") is not True",
     ] {
         assert!(
             workflow.contains(proof),
@@ -68,7 +71,7 @@ fn assert_browser_workflow(workflow: &str) {
     }
     for invariant in [
         "ubuntu-24.04",
-        "macos-15",
+        "macos-15-intel",
         "safaridriver --enable",
         "browser_compatibility_probe.py",
         "wasm-bindgen-cli --version 0.2.128 --locked",
