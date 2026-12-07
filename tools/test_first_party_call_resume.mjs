@@ -789,13 +789,15 @@ const authorityImpl=mediaPage.slice(authorityBegin,authorityFinish)
   .replace('await import("./endpoint-media/reference_browser_media_installer.js")',
     "await installerStub");
 async function authorityCase(error){
-  let retries=0,inspections=0;
+  let retries=0,inspections=0,confirmations=0;
   const signer={keyId:"own-key",publicKey:new Uint8Array(32)};
   const host={
     resumeAuthenticatedDevice:async()=>{throw error;},
     inspect:async()=>{inspections++;return {
       deviceActive:true,deviceRevoked:false,activeKey:signer
     };},
+    // Commit point: trust is consumed only after server session confirmation.
+    confirmAuthenticatedDevice:async()=>{confirmations++;},
   };
   const context={
     claims:{call_id:"fp-m-target",tenant_id:user.tenantId,namespace_id:null,
@@ -816,7 +818,7 @@ async function authorityCase(error){
     authorityImpl+"\nthis.install=installFirstPartyDeviceAuthority;",context);
   let thrown=null;
   try{await context.install();}catch(e){thrown=e;}
-  return {retries,inspections,thrown,context};
+  return {retries,inspections,confirmations,thrown,context};
 }
 for(const failure of [
   new Error("first-party canonical authority rejected request: HTTP 503"),
@@ -834,7 +836,54 @@ const expiredAuthority=await authorityCase(
 assert.equal(expiredAuthority.thrown,null);
 assert.equal(expiredAuthority.retries,1);
 assert.equal(expiredAuthority.inspections,1);
+assert.equal(expiredAuthority.confirmations,1,"inspected trust is confirmed by a server session fence");
 console.log("PASS: canonical Call resume, pre-auto-Join binding and 401-only media reauthentication");
+
+// Revision-addressed E2EE assets: /start and /client.html take the WASM
+// binary ONLY from the gateway-published immutable revision URL with SRI, and
+// fall back to the no-store logical URL when the page publishes none.
+for (const [label, source] of [
+  ["start.js", readFileSync(new URL("../crates/ucr-realtime-web/static/start.js", import.meta.url), "utf8")],
+  ["client.html", readFileSync(new URL("../crates/ucr-realtime-web/static/client.html", import.meta.url), "utf8")],
+]) {
+  const normalized = source.replace(/\r\n/g, "\n");
+  const begin = normalized.indexOf("function revisionedAsset(route){");
+  const endMarker = "})}:undefined;\n}";
+  const end = normalized.indexOf(endMarker, begin);
+  assert.ok(begin >= 0 && end > begin, label + ": revisioned asset helpers");
+  assert.match(source, /await module\.default\(endpointWasmSource\(\)\)/, label + ": SRI WASM init");
+  const helpers = normalized.slice(begin, end + endMarker.length);
+  const run = (published) => {
+    const fetches = [];
+    const context = {
+      JSON,
+      document: {getElementById: id => id === "ucr-asset-revision" && published !== undefined
+        ? {textContent: JSON.stringify(published)} : null},
+      fetch: (url, init) => { fetches.push({url, init}); return Promise.resolve("response"); },
+    };
+    runInNewContext(helpers + "\nthis.source=endpointWasmSource();", context);
+    return {source: context.source, fetches};
+  };
+  const integrity = "sha256-" + "A".repeat(43) + "=";
+  const url = "/r/0123456789abcdef0123456789abcdef/endpoint-wasm/ucr_endpoint_wasm_bg.wasm";
+  const good = run({assets: {"/endpoint-wasm/ucr_endpoint_wasm_bg.wasm": {url, integrity}}});
+  assert.equal(good.fetches.length, 1);
+  assert.equal(good.fetches[0].url, url);
+  assert.equal(good.fetches[0].init.integrity, integrity, label + ": WASM fetched with SRI");
+  assert.ok(good.source && "module_or_path" in good.source);
+  for (const bad of [
+    undefined,
+    {assets: {}},
+    {assets: {"/endpoint-wasm/ucr_endpoint_wasm_bg.wasm": {url: "https://cdn.example/x.wasm", integrity}}},
+    {assets: {"/endpoint-wasm/ucr_endpoint_wasm_bg.wasm": {url, integrity: "sha512-xyz"}}},
+    {assets: {"/endpoint-wasm/ucr_endpoint_wasm_bg.wasm": {url}}},
+  ]) {
+    const fallback = run(bad);
+    assert.equal(fallback.source, undefined, label + ": logical no-store URL fallback");
+    assert.equal(fallback.fetches.length, 0);
+  }
+}
+console.log("PASS: revision-addressed E2EE WASM is SRI-pinned; untrusted/absent descriptions fall back");
 
 // Exercise consumed-grant recovery from this existing required Windows CI entry.
 await import("./test_first_party_media_recovery.mjs");

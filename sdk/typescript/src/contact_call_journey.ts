@@ -162,6 +162,25 @@ export function createUcrContactCallJourney(
       throw new Error("first-party account or Device switched during Call");
     }
   }
+  // Commit point (signed Join grant handed to navigation). A host with a
+  // server-bound session fence ledger confirms that a GET /session sent after
+  // every consumed response still matches; otherwise fall back to a resume.
+  async function committed(auth: UcrAuthenticatedFirstEntry): Promise<void> {
+    const fenced=host as {
+      confirmAuthenticatedDevice?: (auth: UcrAuthenticatedFirstEntry) => Promise<void>;
+    };
+    if (typeof fenced.confirmAuthenticatedDevice==="function") {
+      await fenced.confirmAuthenticatedDevice(auth);
+    }
+    await stillSame(auth);
+  }
+  // Private local data is not protected by a server-bound POST. Fence
+  // before selecting the account book and again before releasing results.
+  async function privateBookSession(): Promise<UcrAuthenticatedFirstEntry> {
+    const auth=await session();
+    await committed(auth);
+    return auth;
+  }
   function book(auth: UcrAuthenticatedFirstEntry) {
     return createUcrPrivateContactBook({
       tenantId:auth.tenantId,namespaceId:auth.namespaceId,
@@ -178,34 +197,35 @@ export function createUcrContactCallJourney(
   return {
     /** Contacts are read only from the logged-in user's encrypted local book. */
     async contacts(): Promise<readonly UcrPrivateContact[]> {
-      const auth=await session(), entries=await book(auth).list();
-      await stillSame(auth);
+      const auth=await privateBookSession(), entries=await book(auth).list();
+      await committed(auth);
       return entries;
     },
     async addContact(name:string,peerIdentityId:string):Promise<UcrPrivateContact> {
-      const auth=await session();
+      const auth=await privateBookSession();
       identifier(peerIdentityId,"peer Identity");
       if (peerIdentityId===auth.participantId) throw new Error("cannot add self as peer");
       const entry=await book(auth).add(name,peerIdentityId);
-      await stillSame(auth);
+      await committed(auth);
       return entry;
     },
     async renameContact(contactId:string,name:string):Promise<void> {
-      const auth=await session();
+      const auth=await privateBookSession();
       await book(auth).rename(contactId,name);
-      await stillSame(auth);
+      await committed(auth);
     },
     async removeContact(contactId:string):Promise<void> {
-      const auth=await session();
+      const auth=await privateBookSession();
       await book(auth).remove(contactId);
-      await stillSame(auth);
+      await committed(auth);
     },
     /** One click = one canonical StartCall; never turn a Contact into a Join. */
     async start(contactId:string,media:UcrDirectCallMedia,idempotencyKey:string):Promise<UcrDirectCall> {
-      const auth=await session();
+      const auth=await privateBookSession();
       if (!["audio","video"].includes(media)) throw new Error("invalid call media");
       identifier(idempotencyKey,"Call idempotency key");
       const contact=(await book(auth).list()).find(c=>c.id===contactId);
+      await committed(auth);
       if (!contact) throw new Error("selected contact no longer exists");
       const peer=contact.peerIdentityId;
       identifier(peer,"peer Identity");
@@ -337,8 +357,12 @@ export function createUcrContactCallJourney(
       const issued=checkedJoin(await host.issueSignedJoinForAcceptedCall(auth,{
         callId,expectedRevision:before.revision,
       }),auth,callId);
-      await prepare({...auth,callId,sessionId:issued.sessionId},true);
-      const current=await retrieve(auth,callId);
+      // Both post-issuance checks are independent reads (inspection-only
+      // trust re-check and the canonical Call revision); run them together.
+      const [,current]=await Promise.all([
+        prepare({...auth,callId,sessionId:issued.sessionId},true),
+        retrieve(auth,callId),
+      ]);
       assertCallIdentity(before,current);
       // Join was issued against before.revision. An intervening Call change,
       // even one that returns to ACTIVE, makes this grant stale for the SDK.
@@ -346,7 +370,7 @@ export function createUcrContactCallJourney(
         throw new Error("canonical Call changed during signed Join issuance");
       }
       if (current.state!=="active") throw new Error("Call ended before media admission");
-      await stillSame(auth);
+      await committed(auth);
       return issued;
     },
   };

@@ -340,7 +340,22 @@ async function expectLateDeviceResponseRefused(
   await requested.promise;
   active = second;
   delayed.release(reply(payload));
-  await assert.rejects(pending, new RegExp("account or Device changed during MLS/Join operation"));
+  if (route === "/v1/first-party/call/join-accepted") {
+    // The signed grant is a commit point: never released before a GET
+    // /session sent after the response confirms the same Device.
+    await assert.rejects(pending, new RegExp("account or Device changed during MLS/Join operation"));
+    return;
+  }
+  // Intermediate canonical reads are server-bound (body binding == cookie)
+  // and verified concurrently; their consumption is gated at commit points.
+  await pending.catch(() => undefined);
+  await assert.rejects(host.confirmAuthenticatedDevice(binding),
+    new RegExp("account or Device changed during MLS/Join operation"));
+  // Fail closed: once the switch is observed, the old binding is refused
+  // locally before any further canonical request or signed Join.
+  await assert.rejects(host.issueSignedJoinForAcceptedCall(binding, {
+    callId: direct.callId, expectedRevision: 7,
+  }), /first-party account changed before canonical request/);
 }
 
 const acceptedMlsDescriptor = {
@@ -561,5 +576,108 @@ await expectLateDeviceResponseRefused(
   },
   host => host.fetchEndpointMlsBootstrap(binding, {callId: direct.callId, expectedRevision: 7}),
 );
+
+// ---- Non-blocking server-bound session fence ledger -------------------
+// (1) Responses are not serially fenced; ONE GET /session per generation is
+// shared by concurrent callers; (2) the signed Join is released only after a
+// GET sent after every consumed response matches; (3) a failing verification
+// fails closed at the commit point; (4) resume is answered from the verified
+// session only within the same in-memory session epoch.
+{
+  const log: string[] = [];
+  let sessionGate: ReturnType<typeof deferred<void>> | null = null;
+  let sessionStatus = 200;
+  let active = binding;
+  const joinPayload = {
+    ...binding, callId: direct.callId, sessionId: "session-42",
+    joinFragment: "#ucr_join=" + encode(new TextEncoder().encode("fake-claims")) +
+      "." + encode(new TextEncoder().encode("fake-signature")),
+  };
+  const fenced = createUcrFirstPartyHttpHost(first.vault, {
+    origin,
+    fetchImpl: async (url) => {
+      const path = new URL(String(url)).pathname;
+      log.push(path);
+      if (path === "/v1/first-party/session") {
+        const gate = sessionGate;
+        if (gate) await gate.promise;
+        return sessionStatus === 200 ? reply(active) : reply({error: "down"}, sessionStatus);
+      }
+      if (path === "/v1/first-party/call/get") {
+        return reply({...direct, revision: 7, state: "active"});
+      }
+      if (path === "/v1/first-party/call/join-accepted") return reply(joinPayload);
+      throw new Error("unexpected first-party route: " + path);
+    },
+  });
+  const sessions = () => log.filter(p => p === "/v1/first-party/session").length;
+  // First resume on a page always asks the server.
+  assert.deepEqual(await fenced.resumeAuthenticatedDevice(), binding);
+  assert.equal(sessions(), 1);
+  // Concurrent resumes while a verification is in flight share it.
+  sessionGate = deferred<void>();
+  log.length = 0;
+  const resumes = await Promise.all([1, 2, 3, 4].map(() => fenced.resumeAuthenticatedDevice()));
+  for (const user of resumes) assert.deepEqual(user, binding);
+  assert.equal(sessions(), 1, "one in-flight GET /session per generation");
+  // Fenced reads complete without waiting for their verification GET.
+  const reads = await Promise.all([1, 2, 3].map(() => fenced.getDirectCall(binding, direct.callId)));
+  assert.equal(reads.length, 3);
+  assert.ok(sessions() <= 2, "responses during an in-flight GET share one queued GET");
+  // The signed Join waits for a GET sent AFTER its response.
+  let released = false;
+  const join = fenced.issueSignedJoinForAcceptedCall(binding, {
+    callId: direct.callId, expectedRevision: 7,
+  }).then(value => { released = true; return value; });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(released, false, "signed Join is gated on server session verification");
+  sessionGate.release(undefined);
+  sessionGate = null;
+  assert.equal((await join).sessionId, "session-42");
+  const afterJoin = log.lastIndexOf("/v1/first-party/session");
+  assert.ok(afterJoin > log.indexOf("/v1/first-party/call/join-accepted"),
+    "the confirming GET was sent after the join-accepted response");
+  // Fail closed: verification that cannot complete never releases a grant.
+  sessionStatus = 503;
+  await assert.rejects(fenced.issueSignedJoinForAcceptedCall(binding, {
+    callId: direct.callId, expectedRevision: 7,
+  }), /HTTP 503/);
+  // After a failed verification, resume asks the server again.
+  log.length = 0;
+  sessionStatus = 200;
+  assert.deepEqual(await fenced.resumeAuthenticatedDevice(), binding);
+  assert.equal(sessions(), 1);
+  // Switch observed by the background verification: refused locally.
+  active = second;
+  await fenced.getDirectCall(binding, direct.callId).catch(() => undefined);
+  await assert.rejects(fenced.confirmAuthenticatedDevice(binding),
+    /account or Device changed during MLS\/Join operation/);
+  await assert.rejects(fenced.getDirectCall(binding, direct.callId),
+    /first-party account changed before canonical request/);
+  assert.deepEqual(await fenced.resumeAuthenticatedDevice(), second);
+}
+
+{
+  // A session-changing operation on this page (logout/login/signup/recovery)
+  // invalidates the verified-session answer: the next resume asks the server.
+  const log: string[] = [];
+  let signedIn = true;
+  const epochHost = createUcrFirstPartyHttpHost(first.vault, {
+    origin,
+    fetchImpl: async (url) => {
+      const path = new URL(String(url)).pathname;
+      log.push(path);
+      if (path === "/v1/first-party/session") {
+        return signedIn ? reply(binding) : reply({error: "no session"}, 401);
+      }
+      if (path === "/v1/first-party/logout") { signedIn = false; return reply({signedOut: true}); }
+      throw new Error("unexpected first-party route: " + path);
+    },
+  });
+  await epochHost.resumeAuthenticatedDevice();
+  await epochHost.resumeAuthenticatedDevice();
+  await epochHost.logout();
+  await assert.rejects(epochHost.resumeAuthenticatedDevice(), /HTTP 401/);
+}
 
 console.log("RT0 HTTP: existing Device proof, canonical Call routes, and unscoped Join denial passed");

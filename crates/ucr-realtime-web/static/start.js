@@ -1098,6 +1098,25 @@ async function mlsWrappingKey(key,{requireExisting=false}={}){
     throw new MlsIntegrityError("Invalid recovered MLS wrapping key");
   return result;
 }
+// Revision-addressed E2EE assets: the gateway puts an import map (module
+// remapping + SRI) and this JSON description into the no-store entry page.
+// Absent (development without built assets): the no-store logical URLs.
+function revisionedAsset(route){
+  try{
+    const node=document.getElementById("ucr-asset-revision");
+    const asset=node?JSON.parse(node.textContent||"null")?.assets?.[route]:null;
+    if(!asset||typeof asset.url!=="string"||!asset.url.startsWith("/r/")||
+       !/^sha256-[A-Za-z0-9+/]{43}=$/.test(String(asset.integrity)))return null;
+    return {url:asset.url,integrity:asset.integrity};
+  }catch(_){return null;}
+}
+// The WASM binary is fetched with SRI from its immutable revision URL.
+function endpointWasmSource(){
+  const wasm=revisionedAsset("/endpoint-wasm/ucr_endpoint_wasm_bg.wasm");
+  return wasm?{module_or_path:fetch(wasm.url,{
+    integrity:wasm.integrity,credentials:"same-origin",
+  })}:undefined;
+}
 async function mlsWasm(){
   if(!mlsModulePromise)mlsModulePromise=(async()=>{
     const module=await import("/endpoint-wasm/ucr_endpoint_wasm.js");
@@ -1105,7 +1124,7 @@ async function mlsWasm(){
        typeof module.EndpointMlsState!=="function"||
        typeof module.endpoint_wasm_contract_version!=="function")
       throw Error("Endpoint-owned OpenMLS WASM package unavailable");
-    await module.default();
+    await module.default(endpointWasmSource());
     if(module.endpoint_wasm_contract_version()!=="ucr.endpoint-wasm.v1")
       throw Error("Endpoint-owned OpenMLS WASM contract unavailable");
     return module;
@@ -1730,23 +1749,26 @@ async function beginMedia(callId) {
     if(!handoffComplete)navigating=false;
   }
 }
-// Warm the conference E2EE modules during ringing. They are public
-// revision-pinned assets; this is not a Join and does not start media.
+// Warm the conference E2EE modules during ringing. They are public assets;
+// this is not a Join and does not start media. Revision-addressed URLs are
+// immutable, SRI-pinned and reused from the HTTP cache by /client.html.
 function prefetchConferenceAssets(){
   const paths=[
     "/endpoint-media/reference_browser_media_installer.js",
     "/endpoint-wasm/ucr_endpoint_wasm.js",
     "/endpoint-wasm/ucr_endpoint_wasm_bg.wasm",
   ];
-  for(const href of paths){
+  for(const route of paths){
     try{
-      if(document.head.querySelector('link[data-ucr-preconf="'+href+'"]'))continue;
+      if(document.head.querySelector('link[data-ucr-preconf="'+route+'"]'))continue;
+      const revisioned=revisionedAsset(route);
       const link=document.createElement("link");
       link.rel="preload";
-      link.href=href;
-      link.as=href.endsWith(".wasm")?"fetch":"script";
-      link.crossOrigin="same-origin";
-      link.dataset.ucrPreconf=href;
+      link.href=revisioned?.url??route;
+      link.as=route.endsWith(".wasm")?"fetch":"script";
+      link.crossOrigin="anonymous";
+      if(revisioned)link.integrity=revisioned.integrity;
+      link.dataset.ucrPreconf=route;
       document.head.append(link);
     }catch(_){}
   }

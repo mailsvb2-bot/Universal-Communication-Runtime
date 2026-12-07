@@ -131,6 +131,11 @@ function parseEndpointMlsCallDescriptor(value: unknown): UcrEndpointMlsCallDescr
 }
 
 export interface UcrManagedFirstPartyHost extends UcrDirectCallHost {
+  /**
+   * Commit-point barrier: resolves only after a server GET /session, sent
+   * after every canonical response consumed so far, matches `binding`.
+   */
+  confirmAuthenticatedDevice(binding: UcrAuthenticatedFirstEntry): Promise<void>;
   describeAcceptedCallMls(binding: UcrAuthenticatedFirstEntry, input: {callId: string; expectedRevision: number}): Promise<UcrEndpointMlsCallDescriptor>;
   describeAcceptedCallMlsStep(binding: UcrAuthenticatedFirstEntry, input: {callId: string; expectedRevision: number}): Promise<UcrEndpointMlsStep>;
   publishEndpointMlsGroup(binding: UcrAuthenticatedFirstEntry, input: {callId: string; expectedRevision: number; cryptoStateRef: string} & UcrEndpointMlsStepOptions): Promise<UcrEndpointMlsStep | void>;
@@ -391,6 +396,15 @@ async function readBoundedJson(response: Response): Promise<unknown> {
   catch { throw new Error("malformed first-party JSON response"); }
 }
 
+// In-memory (never persisted) counter of session-establishing operations
+// started on this page. A host never answers a resume from its verified
+// session cache across a login/signup/recovery; it asks the server again.
+let firstPartySessionEpoch = 0;
+const sessionChanging = async <T>(run: () => Promise<T>): Promise<T> => {
+  firstPartySessionEpoch += 1;
+  try { return await run(); } finally { firstPartySessionEpoch += 1; }
+};
+
 /**
  * Opens a new first-party human session using independently verified possession
  * of the ALREADY TRUSTED canonical Device signer. This is not Device enrollment:
@@ -398,6 +412,13 @@ async function readBoundedJson(response: Response): Promise<unknown> {
  * Neither a Join URL nor browser-entered identity fields authorize themselves.
  */
 export async function authenticateUcrFirstPartyDevice(
+  vault: UcrCanonicalDeviceKeyVault,
+  options: UcrFirstPartyHttpOptions,
+  binding: UcrAuthenticatedFirstEntry,
+): Promise<UcrAuthenticatedFirstEntry> {
+  return sessionChanging(() => authenticateDevice(vault, options, binding));
+}
+async function authenticateDevice(
   vault: UcrCanonicalDeviceKeyVault,
   options: UcrFirstPartyHttpOptions,
   binding: UcrAuthenticatedFirstEntry,
@@ -580,7 +601,7 @@ async function firstPartyAccountEnrollment(
 export async function registerUcrFirstPartyUser(
   vault:UcrCanonicalDeviceKeyVault,options:UcrFirstPartyHttpOptions,
 ):Promise<{binding:UcrAuthenticatedFirstEntry;recoveryCode:string}>{
-  return firstPartyAccountEnrollment(vault,options,"signup");
+  return sessionChanging(() => firstPartyAccountEnrollment(vault,options,"signup"));
 }
 
 /** Consume a user-held one-time recovery code to add a fresh trusted Device. */
@@ -588,7 +609,8 @@ export async function recoverUcrFirstPartyDevice(
   vault:UcrCanonicalDeviceKeyVault,options:UcrFirstPartyHttpOptions,
   identityId:string,recoveryCode:string,
 ):Promise<{binding:UcrAuthenticatedFirstEntry;recoveryCode:string}>{
-  return firstPartyAccountEnrollment(vault,options,"recover",{identityId,recoveryCode});
+  return sessionChanging(() =>
+    firstPartyAccountEnrollment(vault,options,"recover",{identityId,recoveryCode}));
 }
 
 /**
@@ -649,46 +671,139 @@ export function createUcrFirstPartyHttpHost(
     return readBoundedJson(response);
   };
 
+  // ---- Server-bound session fence ledger -------------------------------
+  // Every POST below is bound to the cookie on the SERVER (body binding must
+  // equal the cookie session, else 403), so a response for binding B can
+  // only be produced while the cookie was B. What the client must still
+  // guarantee is that it never COMMITS (signed Join grant, navigation,
+  // enrollment/management) under B after the browser switched account or
+  // Device. The post-response GET /session therefore stays mandatory, but
+  // it is no longer serial after every response:
+  //  * each fenced response advances `responseSeq` and schedules ONE
+  //    background verification (at most one GET in flight plus one queued
+  //    generation; concurrent callers share it);
+  //  * a GET covers every response received before it was SENT;
+  //  * commit points call `confirmSession(auth)`, which waits for a GET
+  //    that covers all responses so far and matches `auth` (fail closed);
+  //  * a mismatch observed in the background updates `lastSessionUser`, so
+  //    every later request/commit for the old binding is refused locally.
   let lastSessionUser: UcrAuthenticatedFirstEntry | null = null;
-  const session = async (): Promise<UcrAuthenticatedFirstEntry> => {
-    const user = parseBinding(await request("GET", "/v1/first-party/session"));
-    lastSessionUser = user;
-    return user;
+  let sessionTrusted = false; // last completed GET succeeded, no error since
+  let responseSeq = 0;
+  let verifiedSeq = -1;
+  type SessionRead = {user: UcrAuthenticatedFirstEntry; covers: number; epoch: number; order: number};
+  type PendingRead = {covers: number; epoch: number; promise: Promise<SessionRead>};
+  const pendingReads = new Set<PendingRead>();
+  let queued: Promise<SessionRead> | null = null;
+  let verifiedEpoch = -1;
+  let sentReads = 0;
+  let appliedRead = 0;
+  const readSession = (): Promise<SessionRead> => {
+    const covers = responseSeq;
+    const epoch = firstPartySessionEpoch;
+    const order = ++sentReads;
+    const promise = (async (): Promise<SessionRead> => {
+      try {
+        const user = parseBinding(await request("GET", "/v1/first-party/session"));
+        if (epoch !== firstPartySessionEpoch) {
+          throw new Error("first-party session epoch changed during verification");
+        }
+        // Concurrent GETs may complete out of order: only a GET SENT later
+        // than the last applied one may update the observed session.
+        if (order > appliedRead) {
+          appliedRead = order;
+          lastSessionUser = user;
+          sessionTrusted = true;
+          verifiedEpoch = epoch;
+        }
+        if (covers > verifiedSeq) verifiedSeq = covers;
+        return {user, covers, epoch, order};
+      } catch (error) {
+        // Unknown session state: the next resume must ask the server again.
+        if (epoch === firstPartySessionEpoch && order >= appliedRead) {
+          appliedRead = order;
+          sessionTrusted = false;
+        }
+        throw error;
+      }
+    })();
+    const entry: PendingRead = {covers, epoch, promise};
+    pendingReads.add(entry);
+    const clear = () => { pendingReads.delete(entry); };
+    promise.then(clear, clear);
+    return promise;
+  };
+  const covering = (needed: number): PendingRead | undefined => {
+    for (const read of pendingReads) if (read.epoch === firstPartySessionEpoch && read.covers >= needed) return read;
+    return undefined;
+  };
+  // One in-flight GET /session per generation (`responseSeq`): every caller
+  // whose responses are covered by an in-flight GET shares it. Background
+  // verification queues at most ONE extra GET behind in-flight ones; a
+  // commit-point barrier (`urgent`) sends its covering GET immediately.
+  const sessionCovering = (needed: number, urgent = false): Promise<SessionRead> => {
+    const hit = covering(needed);
+    if (hit) return hit.promise;
+    if (urgent || pendingReads.size === 0) return readSession();
+    if (!queued) {
+      queued = Promise.allSettled([...pendingReads].map(read => read.promise)).then(() => {
+        queued = null;
+        return covering(responseSeq)?.promise ?? readSession();
+      });
+    }
+    return queued;
+  };
+  const session = async (): Promise<UcrAuthenticatedFirstEntry> =>
+    (await sessionCovering(responseSeq, true)).user;
+  // Enrollment and Device management: a GET sent after this call began.
+  const freshSession = async (): Promise<UcrAuthenticatedFirstEntry> =>
+    (await sessionCovering(responseSeq + 1, true)).user;
+  const scheduleVerification = (): void => {
+    // Fire-and-forget; failures are handled by commit-point barriers and by
+    // `sessionTrusted`/`lastSessionUser` for subsequent requests.
+    sessionCovering(responseSeq).catch(() => undefined);
   };
   const refuseForeignBinding = (auth: UcrAuthenticatedFirstEntry): void => {
-    // A previous GET /session or resume on this host already identified the
-    // cookie Device. A foreign binding is refused locally; the server would
-    // also 403. This avoids a serial GET on every inspect/signal/MLS step.
-    if (lastSessionUser && !sameBinding(auth, lastSessionUser)) {
+    // A previous GET /session identified the cookie Device. A foreign binding
+    // is refused locally; the server would also 403.
+    if (lastSessionUser && verifiedEpoch === firstPartySessionEpoch && !sameBinding(auth, lastSessionUser)) {
       throw new Error("first-party account changed before canonical request");
     }
   };
-  // A response from a previously authenticated Device must not be consumed
-  // after the browser changes account or Device while the request is pending.
-  const requireSameSession = async (
-    auth: UcrAuthenticatedFirstEntry,
-  ): Promise<void> => {
-    if (!sameBinding(auth, await session())) {
-      throw new Error("first-party account or Device changed during MLS/Join operation");
+  // Commit-point barrier: every response consumed so far was received while
+  // the cookie still authenticated `auth`. Shares GETs with the background
+  // verification; one fresh retry on a transient failure, then fail closed.
+  const confirmSession = async (auth: UcrAuthenticatedFirstEntry): Promise<void> => {
+    const epoch = firstPartySessionEpoch;
+    let failures = 0;
+    for (;;) {
+      let read: SessionRead;
+      try {
+        read = await sessionCovering(responseSeq, true);
+      } catch (error) {
+        if (++failures > 1) throw error;
+        continue;
+      }
+      if (epoch !== firstPartySessionEpoch || read.epoch !== epoch ||
+          !sameBinding(auth, read.user) ||
+          (verifiedEpoch === epoch && lastSessionUser && !sameBinding(auth, lastSessionUser))) {
+        throw new Error("first-party account or Device changed during MLS/Join operation");
+      }
+      if (read.covers >= responseSeq && read.order >= appliedRead && sessionTrusted) return;
     }
   };
-  // Cookie binding is enforced by the server on this POST. A leading GET
-  // /session only added a serial round-trip; the post-response fence remains.
-  const inspect = async (binding: UcrDeviceEnrollmentBinding): Promise<UcrCanonicalDeviceTrust> => {
-    const context = snapshotBinding(binding);
-    // The inspect POST is bound to the Device, never to a Call/Session scope.
-    // The server correlates this identity with the cookie; a leading GET
-    // /session was only a serial round-trip.
-    const user = parseBinding({
-      tenantId: context.tenantId,
-      namespaceId: context.namespaceId,
-      participantId: context.participantId,
-      deviceId: context.deviceId,
-    });
-    refuseForeignBinding(user);
-    const trust = parseTrust(await request("POST", "/v1/first-party/device/inspect", {binding: user}));
-    await requireSameSession(user);
-    return trust;
+  // Resume: speculative only after this page already verified the session
+  // with the server and no verification failed since. The returned binding
+  // is re-verified concurrently; every request is bound server-side and
+  // every commit point awaits `confirmSession`.
+  const resume = async (): Promise<UcrAuthenticatedFirstEntry> => {
+    if (lastSessionUser && sessionTrusted && verifiedSeq >= 0 &&
+        verifiedEpoch === firstPartySessionEpoch) {
+      const user = lastSessionUser;
+      scheduleVerification();
+      return user;
+    }
+    return await session();
   };
   const requestFenced = async (
     method: "GET" | "POST",
@@ -697,9 +812,31 @@ export function createUcrFirstPartyHttpHost(
     auth: UcrAuthenticatedFirstEntry,
   ): Promise<unknown> => {
     refuseForeignBinding(auth);
+    const epoch = firstPartySessionEpoch;
     const value = await request(method, path, data);
-    await requireSameSession(auth);
+    if (epoch !== firstPartySessionEpoch) {
+      throw new Error("first-party session epoch changed during canonical request");
+    }
+    responseSeq += 1;
+    scheduleVerification();
+    // A background verification may already have observed another session.
+    refuseForeignBinding(auth);
     return value;
+  };
+  // Cookie binding is enforced by the server on this POST; the response is
+  // fenced like every other canonical response (non-blocking, barrier at
+  // commit points).
+  const inspect = async (binding: UcrDeviceEnrollmentBinding): Promise<UcrCanonicalDeviceTrust> => {
+    const context = snapshotBinding(binding);
+    // The inspect POST is bound to the Device, never to a Call/Session scope.
+    const user = parseBinding({
+      tenantId: context.tenantId,
+      namespaceId: context.namespaceId,
+      participantId: context.participantId,
+      deviceId: context.deviceId,
+    });
+    return parseTrust(await requestFenced(
+      "POST", "/v1/first-party/device/inspect", {binding: user}, user));
   };
 
   // A descriptor is usable only for EXACTLY the requested Call revision and
@@ -873,7 +1010,9 @@ export function createUcrFirstPartyHttpHost(
   };
 
   return {
-    resumeAuthenticatedDevice: session,
+    resumeAuthenticatedDevice: resume,
+    confirmAuthenticatedDevice: async (binding: UcrAuthenticatedFirstEntry) =>
+      confirmSession(snapshotBinding(binding)),
     inspect,
     async approveNewDevice(binding, signer) {
       const context = snapshotBinding(binding);
@@ -882,7 +1021,7 @@ export function createUcrFirstPartyHttpHost(
         throw new Error("invalid local signer public key");
       }
       const keyId = requiredId(signer.keyId, "key ID");
-      if (!sameBinding(context, await session())) {
+      if (!sameBinding(context, await freshSession())) {
         throw new Error("first-party Device session changed before enrollment");
       }
       const scope: UcrDeviceVaultScope = {
@@ -917,7 +1056,7 @@ export function createUcrFirstPartyHttpHost(
       )) {
         throw new Error("server enrollment challenge signer mismatch");
       }
-      if (!sameBinding(context, await session())) {
+      if (!sameBinding(context, await freshSession())) {
         throw new Error("first-party Device session changed during enrollment");
       }
       const result = await request("POST", "/v1/first-party/device/approve", {
@@ -1166,10 +1305,13 @@ export function createUcrFirstPartyHttpHost(
       if (!sameBinding(auth,issued) || issued.callId !== input.callId) {
         throw new Error("first-party Join issuer returned a foreign Call/Device");
       }
+      // Commit point: the signed grant is released only after a GET /session
+      // sent after this response (and every earlier one) matches `auth`.
+      await confirmSession(auth);
       return issued;
     },
     async listDevices() {
-      const auth=await session();
+      const auth=await freshSession();
       const data=await request("POST","/v1/first-party/device/list",{binding:auth});
       if(!Array.isArray(data)||data.length>64)throw Error("invalid canonical Device list");
       return data.map(row=>{
@@ -1183,21 +1325,22 @@ export function createUcrFirstPartyHttpHost(
       });
     },
     async revokeDevice(deviceId:string) {
-      const auth=await session();
-      const result=await request("POST","/v1/first-party/device/revoke",{
+      const auth=await freshSession();
+      const result=await sessionChanging(()=>request("POST","/v1/first-party/device/revoke",{
         binding:auth,deviceId:requiredId(deviceId,"Device"),
-      });
+      }));
       if(!isObject(result)||result.revoked!==true)throw Error("Device revoke not confirmed");
     },
     async rotateRecoveryCode() {
-      const auth=await session();
+      const auth=await freshSession();
       const result=await request("POST","/v1/first-party/device/rotate-recovery",{binding:auth});
       if(!isObject(result))throw Error("missing rotated recovery code");
       return encodeBase64Url(decodeBase64Url(result.recoveryCode,32));
     },
     async logout() {
-      const auth=await session();
-      const result=await request("POST","/v1/first-party/logout",{binding:auth});
+      const auth=await freshSession();
+      const result=await sessionChanging(()=>
+        request("POST","/v1/first-party/logout",{binding:auth}));
       if(!isObject(result)||result.signedOut!==true)throw Error("canonical logout not confirmed");
     },
     async issueSignedDeviceJoin(_binding) {

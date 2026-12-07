@@ -40,6 +40,22 @@ def hashes(root: Path) -> dict[str, dict[str, int | str]]:
     return result
 
 
+REVISION_DOMAIN = "ucr-browser-release.v1\n"
+
+
+def release_revision(files: dict[str, dict[str, int | str]]) -> str:
+    """Immutable release revision of the browser E2EE assets.
+
+    The gateway serves the verified bytes under /r/<revision>/<route> with an
+    immutable cache policy and derives the same value from the files it
+    serves (browser_release_revision() in ucr-realtime-web)."""
+    canonical = REVISION_DOMAIN + "".join(
+        f"{name}\0{files[name]['sha256']}\0{files[name]['size']}\n"
+        for name in sorted(files)
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()[:32]
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--repo", type=Path, default=Path.cwd())
@@ -51,7 +67,11 @@ def main() -> None:
     ).strip()
     if len(sha) != 40 or not all(c in "0123456789abcdef" for c in sha):
         raise ValueError("unable to pin Git commit")
-    expected = {"schema": 1, "source_sha": sha, "files": hashes(repo / STATIC)}
+    files = hashes(repo / STATIC)
+    expected = {
+        "schema": 1, "source_sha": sha, "files": files,
+        "revision": release_revision(files),
+    }
     manifest = repo / STATIC / "ucr-browser-release-manifest.json"
     if args.create:
         if manifest.is_symlink():
@@ -59,12 +79,13 @@ def main() -> None:
         temp = manifest.with_suffix(".json.tmp")
         temp.write_text(json.dumps(expected, sort_keys=True, indent=2) + "\n")
         os.replace(temp, manifest)
-        print(f"CREATED release manifest for {sha[:12]}")
+        print(f"CREATED release manifest for {sha[:12]} revision {expected['revision']}")
         return
     actual = json.loads(manifest.read_text())
     if actual != expected:
         raise ValueError("generated browser media hashes or Git SHA differ")
-    print(f"PASS release artifact SHA-256 + source Git SHA: {sha[:12]}")
+    print(f"PASS release artifact SHA-256 + source Git SHA: {sha[:12]} "
+          f"revision {expected['revision']}")
 
 
 if __name__ == "__main__":

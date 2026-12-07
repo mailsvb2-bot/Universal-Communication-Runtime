@@ -1042,12 +1042,30 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-07-rtp-proto-r3";
+const UCR_CLIENT_BUILD="2026-12-07-fastentry-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
 const ENDPOINT_WASM_CONTRACT_VERSION="ucr.endpoint-wasm.v1";
 const ENDPOINT_WASM_MODULE_URL="./endpoint-wasm/ucr_endpoint_wasm.js";
+// Revision-addressed E2EE assets (see /start): the gateway's import map
+// remaps and SRI-pins the modules; the WASM binary is fetched with SRI from
+// its immutable revision URL. Absent: the no-store logical URLs.
+function revisionedAsset(route){
+  try{
+    const node=document.getElementById("ucr-asset-revision");
+    const asset=node?JSON.parse(node.textContent||"null")?.assets?.[route]:null;
+    if(!asset||typeof asset.url!=="string"||!asset.url.startsWith("/r/")||
+       !/^sha256-[A-Za-z0-9+/]{43}=$/.test(String(asset.integrity)))return null;
+    return {url:asset.url,integrity:asset.integrity};
+  }catch(_){return null;}
+}
+function endpointWasmSource(){
+  const wasm=revisionedAsset("/endpoint-wasm/ucr_endpoint_wasm_bg.wasm");
+  return wasm?{module_or_path:fetch(wasm.url,{
+    integrity:wasm.integrity,credentials:"same-origin",
+  })}:undefined;
+}
 let endpointWasmModulePromise=null,endpointMlsState=null,endpointMlsGroupId=null;
 let endpointMlsInvalidationGeneration=0,endpointMlsBootstrapPromise=null;
 let endpointMlsBootstrapAbort=null;
@@ -1499,7 +1517,7 @@ async function loadEndpointWasmModuleUnmetered(){
     if(!module||typeof module.default!=="function"||typeof module.endpoint_wasm_contract_version!=="function"||typeof module.EndpointMlsState!=="function"){
       throw new Error("Invalid endpoint WASM package");
     }
-    await module.default();
+    await module.default(endpointWasmSource());
     const contract=module.endpoint_wasm_contract_version();
     if(contract!==ENDPOINT_WASM_CONTRACT_VERSION){
       throw new Error("Unsupported endpoint WASM contract version");
@@ -2035,6 +2053,9 @@ async function installFirstPartyDeviceAuthority(){
     const scope={tenantId:user.tenantId,namespaceId:user.namespaceId,deviceId:user.deviceId};
     const signer=await vault.load(scope);
     const trust=await host.inspect(user);
+    // Commit point: trust is consumed only after a GET /session sent after
+    // the inspect response confirms the same authenticated Device.
+    await host.confirmAuthenticatedDevice(user);
     if(!trust.deviceActive||trust.deviceRevoked||!signer||!trust.activeKey||
        signer.keyId!==trust.activeKey.keyId||
        signer.publicKey.length!==trust.activeKey.publicKey.length||
@@ -2058,6 +2079,7 @@ async function installFirstPartyDeviceAuthority(){
         throw new Error("Device reauthentication changed first-party principal");
       }
       const trustNow=await host.inspect(authenticated);
+      await host.confirmAuthenticatedDevice(authenticated);
       if(!trustNow.deviceActive||trustNow.deviceRevoked||
          !trustNow.activeKey||trustNow.activeKey.keyId!==signer.keyId||
          trustNow.activeKey.publicKey.length!==signer.publicKey.length||
