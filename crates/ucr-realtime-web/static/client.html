@@ -1322,13 +1322,12 @@ function stopBackgroundCallPolls(){
   chatPollInFlight=false;
 }
 async function api(path,payload,signal,keepalive=false,bearerToken=token){
-  const bounded=path==="/v1/realtime/leave"||path==="/v1/realtime/webrtc/close";
-  const cleanupController=bounded&&!signal?new AbortController():null;
-  const cleanupTimeout=cleanupController?setTimeout(()=>cleanupController.abort(),5000):null;
-  let r;
-  try{
-    r=await fetch(path,{method:"POST",headers:{"Authorization":"Bearer "+bearerToken,"Content-Type":"application/json"},body:JSON.stringify(payload),signal:cleanupController?.signal||signal,keepalive});
-  }finally{if(cleanupTimeout!==null)clearTimeout(cleanupTimeout);}
+  const cleanup=path==="/v1/realtime/leave"||path==="/v1/realtime/webrtc/close";
+  // Keep the deadline attached to the response body as well as headers.
+  // Caller cancellation must remain effective during negotiation.
+  const deadline=AbortSignal.timeout(cleanup?5000:10000);
+  const requestSignal=signal?AbortSignal.any([signal,deadline]):deadline;
+  const r=await fetch(path,{method:"POST",headers:{"Authorization":"Bearer "+bearerToken,"Content-Type":"application/json"},body:JSON.stringify(payload),signal:requestSignal,keepalive});
   if(!r.ok){
     if(ucrDiagnosticAllowedPaths.has(path))ucrRecordDiagnostic(path+" HTTP "+r.status,"http");
     let detail=null;try{detail=await r.clone().json();}catch(_){}
@@ -4055,7 +4054,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       if(ucrMediaActivationStage==="ICE_CONNECTING")ucrSetMediaActivationStage("ICE_CONNECTED");
       ucrRecordDiagnostic("WebRTC ICE connected","webrtc");
       if(webrtcRetryTimer){clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;}
-      ui.state.textContent=e2eeAdapterReady?"Connected":"Securing";
+      ui.state.textContent=restarting?"Reconnecting":e2eeAdapterReady?"Connected":"Securing";
        ui.status.textContent=e2eeAdapterReady?"Encrypted media transport connected.":"WebRTC signalling connected; waiting for authorized encrypted media.";
     }
     // A path that was connected and then failed did reach the relay; blame the
@@ -4224,8 +4223,33 @@ async function restartIce(){
       undefined,false,owner.token);
     ensureCurrent();
     ui.webrtcState.textContent="Reconnecting";
-    ui.status.textContent="Network path changed. ICE restart is reconnecting media without recreating the conference session.";
-    return true;
+    ui.state.textContent="Reconnecting";
+    ui.status.textContent="Verifying encrypted media after ICE restart.";
+    // Snapshot AFTER negotiation: old frames cannot satisfy recovery.
+    const metrics=()=>window.__ucrMediaStageMetrics||{};
+    const baseline=metrics();
+    const audio=Number(baseline.audioAuthenticatedFrames)||0;
+    const video=Number(baseline.videoAuthenticatedFrames)||0;
+    const subscribed=JSON.parse(receiveSubscriptionFingerprint||"[]");
+    const expectAudio=subscribed.some(s=>s.media_kind===1);
+    const expectVideo=subscribed.some(s=>s.media_kind===2)&&!document.hidden;
+    const deadline=Date.now()+5000;
+    while(Date.now()<deadline){
+      ensureCurrent();
+      const current=metrics();
+      const connected=pc.connectionState==="connected"&&e2eeAdapterReady;
+      const audioReady=!expectAudio||(Number(current.audioAuthenticatedFrames)||0)>audio;
+      const videoReady=!expectVideo||document.hidden||(Number(current.videoAuthenticatedFrames)||0)>video;
+      if(connected&&audioReady&&videoReady){
+        ui.state.textContent="Connected";ui.webrtcState.textContent="connected";
+        ucrRecordDiagnostic("ICE restart verified current encrypted media","webrtc");
+        return true;
+      }
+      await new Promise(resolve=>setTimeout(resolve,200));
+    }
+    ensureCurrent();
+    ucrRecordDiagnostic("ICE restart media verification timed out","webrtc");
+    return false;
   }finally{
     restarting=false;
   }
