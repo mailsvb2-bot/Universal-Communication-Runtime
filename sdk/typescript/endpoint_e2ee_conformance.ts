@@ -1977,7 +1977,17 @@ const changedFenceCtx: Record<string, any> = {
   },
   webrtcRetryTimer: null,
   ui: {privacyMode: {value: "secure"}, webrtcState: {textContent: ""},
-    status: {textContent: ""}},
+    status: {textContent: ""}, state: {textContent: ""}},
+  e2eeAdapterReady: true,
+  document: {hidden: false},
+  receiveSubscriptionFingerprint: JSON.stringify([{media_kind: 1}, {media_kind: 2}]),
+  window: {__ucrMediaStageMetrics: {audioAuthenticatedFrames: 10, videoAuthenticatedFrames: 10}},
+  setTimeout(callback: () => void) {
+    // Advance only after the actual recovery function takes its baseline.
+    changedFenceCtx.window.__ucrMediaStageMetrics.audioAuthenticatedFrames++;
+    changedFenceCtx.window.__ucrMediaStageMetrics.videoAuthenticatedFrames++;
+    queueMicrotask(callback);
+  },
   api: async (path: string, payload: any, _signal: unknown,
               _keepalive: boolean, grant: string) => {
     rotatedRequests.push({path, payload, grant});
