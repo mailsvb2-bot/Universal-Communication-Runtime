@@ -3032,7 +3032,15 @@ async function activateE2eeAdapter(){
   const isCurrent=()=>generation===e2eeActivationGeneration&&channel===e2eeChannel&&channel?.readyState==="open";
   if(!isCurrent())throw new Error("Encrypted media transport no longer active");
   if(e2eeAdapterStarted&&e2eeAdapter()){
-    requireCompatibleE2eeAdapter(e2eeAdapter());
+    const retained=requireCompatibleE2eeAdapter(e2eeAdapter());
+    // Capture was recreated before SDP negotiation. Rebind the existing
+    // WebCodecs producer before reporting recovery; preserve its signer and
+    // sequence owner. Native RTP tracks are bound during negotiation.
+    if(!ucrNativeRtpMode){
+      await syncEndpointMediaSources();
+      if(!isCurrent()||!sessionActive||!mediaActive||e2eeAdapter()!==retained)
+        throw new Error("Encrypted media session changed during startup");
+    }
     e2eeAdapterReady=true;
     cancelMediaStartupWatchdog(sessionGeneration,sessionToken);
     ucrSetMediaActivationStage("E2EE_ACTIVE");
