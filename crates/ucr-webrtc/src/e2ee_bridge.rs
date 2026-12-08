@@ -964,6 +964,10 @@ async fn create_unordered_channel(
             if message.data.as_ref() == WEBRTC_E2EE_KEYFRAME_REQUEST.as_slice() {
                 E2EE_RECEIVER_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
                 subscriber_wants_keyframe.store(true, Ordering::SeqCst);
+                // Native RTP has no DataChannel video envelopes to drain this
+                // flag. Resolve the same subscriber through the current
+                // canonical RTP route snapshot and send a bounded RTCP PLI.
+                crate::rtp_forward::request_subscriber_keyframe(&session_id).await;
                 return;
             }
             let (decoded, wants_keyframe) = {

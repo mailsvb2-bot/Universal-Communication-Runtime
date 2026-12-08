@@ -5028,7 +5028,11 @@ mod tests {
         assert!(CLIENT_HTML.contains("adapter===e2eeManagedAdapter"));
         assert!(CLIENT_HTML.contains("delete window.ucrE2eeEndpoint"));
         assert!(CLIENT_HTML.contains("e2eeManagedAdapter=installed"));
-        assert!(CLIENT_HTML.contains("pc.setConfiguration(rtcNetworkConfiguration("));
+        assert!(CLIENT_HTML.contains(
+            "const config=rtcNetworkConfiguration(offer.ice_servers||[],ui.privacyMode.value);"
+        ));
+        assert!(CLIENT_HTML.contains("ucrResetIceGather(config,ui.privacyMode.value);"));
+        assert!(CLIENT_HTML.contains("pc.setConfiguration(config);"));
         assert!(CLIENT_HTML.contains("Endpoint E2EE adapter failed; encrypted transport closed"));
         // Closing the encrypted DataChannel is terminal for its old media
         // signer. A new peer and fresh canonical admission are required.
