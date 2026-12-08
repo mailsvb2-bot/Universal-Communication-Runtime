@@ -1085,7 +1085,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-08-network-recovery-r1";
+const UCR_CLIENT_BUILD="2026-12-08-native-rtp-liveness-r2";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -2292,7 +2292,13 @@ function noteE2eeKeyframeRequest(){
   if(now-(noteE2eeKeyframeRequest.at||0)<200)return;
   noteE2eeKeyframeRequest.at=now;
   const adapter=e2eeAdapter();
-  if(adapter&&typeof adapter.requestPublishedVideoKeyframes==="function")
+  if(ucrNativeRtpMode&&peer&&sessionActive&&mediaActive){
+    for(const sender of peer.getSenders()){
+      if(sender.track?.kind==="video"&&sender.track.enabled&&typeof sender.transform?.generateKeyFrame==="function"){
+        try{Promise.resolve(sender.transform.generateKeyFrame()).catch(()=>{});}catch(_){}
+      }
+    }
+  }else if(adapter&&typeof adapter.requestPublishedVideoKeyframes==="function")
     adapter.requestPublishedVideoKeyframes();
 }
 // Receiver-driven keyframe request (E2EE analogue of RTCP PLI). After an
@@ -2559,7 +2565,49 @@ function ucrStartNativeRtpHealth(pc){
     audio:{outPackets:0,inPackets:0,captureEnergy:null,captureLevel:null,inEnergy:0,inLevel:null,inRms:0,inRmsAt:0,
       concealedSamples:0,sendStalls:0,recvStalls:0,sendStalled:false,recvStalled:false,silentSeconds:0,silentCapture:0}};
   let prev=null,sendStalled=false,recvStalled=false,sampling=false;
-  let receiveStallSince=0,lastRecoveryAt=0;
+  let receiveStallSince=0,lastRecoveryAt=0,lastVideoHintAt=0;
+  let lastAuthenticatedAt=0,lastVideoAt=0,videoExpected=false,staleVideoSince=0;
+  let quality=null,qualityCandidate=null,qualitySamples=0,qualityBusy=false;
+  health.recovery={requests:0,keyframeHints:0,authenticatedStallMs:0,videoStallMs:0};
+  health.quality={target:null,changes:0,failures:0};
+  health.turn={checked:false,relayObserved:false};
+  const owned=()=>peer===pc&&generation===mediaCaptureGeneration&&sessionActive&&mediaActive;
+  async function adaptNativeSender(bwe){
+    if(!owned()||qualityBusy||!Number.isFinite(bwe)||bwe<=0)return;
+    const target=bwe<160000?0:bwe<400000?1:bwe<900000?2:bwe<1800000?3:4;
+    if(target!==qualityCandidate){qualityCandidate=target;qualitySamples=1;}else qualitySamples++;
+    if(target===quality||qualitySamples<(quality===null||target<quality?2:8))return;
+    qualityBusy=true;
+    const caps=[{maxBitrate:24000,maxFramerate:3,scaleResolutionDownBy:4},
+      {maxBitrate:100000,maxFramerate:8,scaleResolutionDownBy:3},
+      {maxBitrate:300000,maxFramerate:15,scaleResolutionDownBy:2},
+      {maxBitrate:700000,maxFramerate:24,scaleResolutionDownBy:1.5},
+      {maxBitrate:1500000,maxFramerate:30,scaleResolutionDownBy:1}];
+    try{
+      for(const sender of pc.getSenders()){
+        if(!owned())return;
+        const kind=sender.track?.kind;
+        if(kind!=="audio"&&kind!=="video")continue;
+        const params=sender.getParameters();
+        if(!params.encodings?.length)continue;
+        for(const enc of params.encodings){
+          if(kind==="video")Object.assign(enc,caps[target],{priority:"low",networkPriority:"low"});
+          else Object.assign(enc,{maxBitrate:48000,priority:"high",networkPriority:"high"});
+        }
+        try{await sender.setParameters(params);}
+        catch(error){
+          if(!owned())return;
+          // Some implementations reject networkPriority. Retain the bitrate
+          // cap and encoder priority without disabling E2EE or renegotiating.
+          for(const enc of params.encodings){delete enc.networkPriority;delete enc.priority;}
+          await sender.setParameters(params);
+        }
+      }
+      if(owned()){quality=target;health.quality.target=target;health.quality.changes++;
+        ucrRecordDiagnostic("Native RTP quality tier "+target,"media");}
+    }catch(_){if(owned())health.quality.failures++;}
+    finally{qualityBusy=false;}
+  }
   const generation=mediaCaptureGeneration;
   const pauseBase=window.__ucrLoopPauses.count;
   let lastPauseCount=pauseBase;
@@ -2588,6 +2636,27 @@ function ucrStartNativeRtpHealth(pc){
         if(pair){cur.pair=pair.state||null;cur.rtt=pair.currentRoundTripTime??null;cur.bwe=pair.availableOutgoingBitrate??null;}}
     });
     health.samples++;
+    if(!health.turn.checked&&pc.iceGatheringState==="complete"){
+      health.turn.checked=true;
+      stats.forEach(r=>{if(r.type==="local-candidate"&&r.candidateType==="relay")health.turn.relayObserved=true;});
+      if(!health.turn.relayObserved&&ucrIceGather.turnHasUrls)
+        ucrRecordDiagnostic("TURN configured but no relay candidate gathered","webrtc");
+    }
+    void adaptNativeSender(cur.bwe);
+    const authenticated=Number(window.__ucrNativeRtpE2ee?.lastOpenAt)||0;
+    const rendered=Number(window.__ucrVideoCounters?.lastRenderedAt)||0;
+    if(authenticated>lastAuthenticatedAt)lastAuthenticatedAt=authenticated;
+    if(rendered>lastVideoAt){lastVideoAt=rendered;videoExpected=true;staleVideoSince=0;}
+    const subscribedVideo=receiveRosterSources.some(source=>source.source_kind==="camera"||source.source_kind===1);
+    const videoStalled=videoExpected&&subscribedVideo&&!document.hidden&&lastVideoAt>0&&now-lastVideoAt>=3000;
+    if(videoStalled&&!staleVideoSince)staleVideoSince=now;
+    if(!videoStalled)staleVideoSince=0;
+    health.recovery.videoStallMs=staleVideoSince?now-staleVideoSince:0;
+    health.recovery.authenticatedStallMs=lastAuthenticatedAt?Math.max(0,now-lastAuthenticatedAt):0;
+    if(owned()&&videoStalled&&now-lastVideoHintAt>=1500){
+      lastVideoHintAt=now;health.recovery.keyframeHints++;
+      window.ucrRequestRemoteVideoKeyframe?.();
+    }
     if(cur.pair)health.pairStates[cur.pair]=(health.pairStates[cur.pair]||0)+1;
     if(cur.bwe===0)health.bweZero++;
     // Judge stalls only once media has flowed in that direction (the first
@@ -2607,9 +2676,12 @@ function ucrStartNativeRtpHealth(pc){
       // the existing transport owner; never start another Call.
       const unhealthy=cur.ice==="disconnected"||cur.ice==="failed"||
         cur.pair==="failed"||cur.pair==="in-progress"||(cur.rtt!==null&&cur.rtt>=3);
-      if(receiveStallSince&&now-receiveStallSince>=4000&&unhealthy&&
-         sessionActive&&mediaActive&&navigator.onLine&&now-lastRecoveryAt>=15000){
-        lastRecoveryAt=now;
+      const authenticatedMissing=lastAuthenticatedAt>0&&now-lastAuthenticatedAt>=6000;
+      const pathStalled=receiveStallSince&&now-receiveStallSince>=(unhealthy?2000:5000)&&
+        (unhealthy||authenticatedMissing);
+      if((pathStalled||(staleVideoSince&&now-staleVideoSince>=8000&&authenticatedMissing))&&
+         owned()&&navigator.onLine&&!restarting&&now-lastRecoveryAt>=10000){
+        lastRecoveryAt=now;health.recovery.requests++;
         ucrRecordDiagnostic("RTP path stalled; requesting canonical transport recovery","webrtc");
         scheduleWebRtcRetry(true);
       }
@@ -3887,7 +3959,9 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     void ucrCaptureIceStats(pc);
     const state=pc.connectionState;ui.webrtcState.textContent=state||"Connecting";
     if(state==="connected"){
+      const wasConnected=pc.__ucrEverConnected===true;
       pc.__ucrEverConnected=true;
+      if(wasConnected&&ucrNativeRtpMode)window.ucrRequestRemoteVideoKeyframe?.();
       if(ucrMediaActivationStage==="ICE_CONNECTING")ucrSetMediaActivationStage("ICE_CONNECTED");
       ucrRecordDiagnostic("WebRTC ICE connected","webrtc");
       if(webrtcRetryTimer){clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;}
@@ -3928,7 +4002,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
         ucrRecordDiagnostic("ICE failed with STUN but no TURN","webrtc");
       }
     }
-    if(state==="failed"||state==="disconnected"||state==="closed")scheduleWebRtcRetry();
+    if(state==="failed"||state==="disconnected"||state==="closed")scheduleWebRtcRetry(state==="failed");
   };
   try{
     ucrSetMediaActivationStage("SDP_ICE_NEGOTIATION");
@@ -4100,6 +4174,7 @@ async function restartWebRtc(forceMedia){
       else await endUnverifiedMedia(generation,"WebRTC authorization rejected; media capture stopped.");
       return;
     }
+    if(closeResult==="retry")return scheduleWebRtcRetryAfterRestart();
     // Leave or admission withdrawal during the network request must not
     // destroy a newer peer or resurrect a revoked call.
     if(generation!==sessionLifecycleGeneration||!sessionActive||!mediaActive)return;
@@ -4241,7 +4316,9 @@ function suspendDirectNetworkMedia(generation){
   if(streamAbort){streamAbort.abort();streamAbort=null;}
   stopBackgroundCallPolls();
   stopActiveSpeakerMonitoring();stopAdaptiveMediaMonitoring();
-  teardownPeer();stopLocalCapture();
+  stopLocalCapture();
+  if(screenStream){screenStream.getTracks().forEach(track=>track.stop());screenStream=null;}
+  teardownPeer();
   refreshLocalMediaControls();
   ui.state.textContent="Reconnecting";ui.webrtcState.textContent="Reconnecting";
   ui.status.textContent="Сеть недоступна. Камера и микрофон остановлены до подтверждения допуска.";
