@@ -309,6 +309,7 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false}={}){
     ui:{webrtcState:{textContent:""},status:{textContent:""},privacyMode:{value:"secure"}},
     body:()=>context.token==="old-grant"?oldClaims:newClaims,
     rtcNetworkConfiguration:()=>({}),
+    ucrResetIceGather:()=>{},
     ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{},
     fetch:async(path,options)=>{
       calls.push({path,auth:options.headers.Authorization,payload:JSON.parse(options.body)});
