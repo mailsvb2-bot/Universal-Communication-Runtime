@@ -3739,7 +3739,11 @@ function stopLocalCapture(){
 function teardownPeer(options){
   ++mediaCaptureGeneration;
   if(options&&options.keepAdapter===true&&sessionActive&&e2eeAdapterStarted&&(mediaActive||suspendDirectNetworkMedia.generation===sessionLifecycleGeneration))
-    detachE2eeChannel();
+    {
+      // SFU acknowledgement belongs to the retired transport, not MLS.
+      resetReceiveRoster();
+      detachE2eeChannel();
+    }
   else closeE2eeTransport();
   if(peer){peer.onicecandidate=null;peer.ontrack=null;peer.ondatachannel=null;peer.onconnectionstatechange=null;peer.close();peer=null;}
   ucrNativeRtpFrameLoop++;if(ucrNativeRtpAudio)ucrNativeRtpAudio.srcObject=null;
@@ -5156,9 +5160,10 @@ async function applyReceiveSubscriptions(sources,preferredId,generation,session,
         receiveSubscriptionDirty=false;
         // Recompute latest speaker + roster; never submit an older preference
         // concurrently and overwrite the new participant's subscriptions.
-        Promise.resolve().then(()=>applyReceiveSubscriptions(
-          receiveRosterSources,receiveSpeakerId,receiveRosterGeneration,claims,e2eeChannel
-        )).catch(e=>{if(sessionActive&&e2eeAdapterReady)ui.status.textContent="Protected subscription synchronization failed: "+e.message;});
+        Promise.resolve().then(()=>{
+          if(generation!==receiveRosterGeneration||claims!==session||e2eeChannel!==channel)return;
+          return applyReceiveSubscriptions(receiveRosterSources,receiveSpeakerId,generation,session,channel);
+        }).catch(e=>{if(generation===receiveRosterGeneration&&claims===session&&e2eeChannel===channel&&sessionActive&&e2eeAdapterReady)ui.status.textContent="Protected subscription synchronization failed: "+e.message;});
       }
     }
   }
