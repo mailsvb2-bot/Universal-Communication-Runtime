@@ -1214,6 +1214,7 @@ const lifecycleCtx: Record<string, any> = {
   refreshScreenShareControl() {},
   stopAdaptiveMediaMonitoring: () => {protectedLifecycleEvents.push("monitor-stops");},
   startAdaptiveMediaMonitoring: () => {protectedLifecycleEvents.push("monitor-starts");},
+  syncEndpointMediaSources: async () => {protectedLifecycleEvents.push("sources-rebound");},
   syncReceiveSubscriptions: async () => {protectedLifecycleEvents.push("roster-synced");},
   resetReceiveRoster: () => {protectedLifecycleEvents.push("roster-reset");},
   cancelMediaStartupWatchdog() {},
@@ -1250,6 +1251,8 @@ lifecycleCtx.e2eeChannel = lifecycleChannel;
 await lifecycleCtx.activate();
 assert.equal(protectedLifecycleEvents.filter((event: string) => event === "start-begins").length, 1,
   "DataChannel reconnection must retain epoch signer");
+assert.equal(protectedLifecycleEvents.filter(event => event === "sources-rebound").length, 1,
+  "retained WebCodecs owner must rebind the current capture");
 lifecycleCtx.close();
 assert.equal(lifecycleCtx.e2eeAdapterReady, false);
 assert.ok(protectedLifecycleEvents.includes("monitor-stops"),

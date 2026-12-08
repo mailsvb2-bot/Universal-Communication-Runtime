@@ -513,7 +513,7 @@ console.log("PASS: terminal-only Device reconciliation never hangs up an active 
     heartbeatWatchdog:null,heartbeatInFlight:true,webrtcRetryTimer:null,
     streamRetryTimer:null,streamAbort:null,navigator:{onLine:false},
     clearTimeout(){},stopBackgroundCallPolls(){},stopActiveSpeakerMonitoring(){},
-    stopAdaptiveMediaMonitoring(){},screenStream:null,ucrArchiveDiagnostics(){},teardownPeer(){events.push("teardown");},
+    stopAdaptiveMediaMonitoring(){},screenStream:null,ucrArchiveDiagnostics(){},teardownPeer(options){assert.equal(options.keepAdapter,true,"network suspension must retain sequence owner");events.push("teardown");},
     stopLocalCapture(){events.push("stop");},refreshLocalMediaControls(){},
     ucrRememberRecoveryDevices(){events.push("remember");},ucrRecordDiagnostic(){},
     ui:{state:{},webrtcState:{},status:{}},
@@ -591,7 +591,7 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
 /* Actual native health owner: established path stalls even with healthy ICE,
  * downgrade sender budget, then fence all work on replacement. */
 {
- let now=100000,tick,requests=0,bytes=100,openAt=now;
+ let now=100000,tick,requests=0,bytes=100,openAt=now,bwe=117000;
  const changes=[];
  const sender=kind=>({track:{kind,enabled:true,readyState:"live"},getParameters:()=>({encodings:[{}]}),setParameters:async p=>{changes.push({kind,...p.encodings[0]});}});
  const senders=[sender("audio"),sender("video")];
@@ -600,7 +600,7 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  getStats:async()=>new Map([["o",{type:"outbound-rtp",kind:"audio",bytesSent:bytes,packetsSent:bytes}],
  ["i",{type:"inbound-rtp",kind:"audio",bytesReceived:100,packetsReceived:10}],
  ["t",{type:"transport",selectedCandidatePairId:"p",dtlsState:"connected"}],
- ["p",{state:"succeeded",availableOutgoingBitrate:117000,currentRoundTripTime:.18}]])};
+ ["p",{state:"succeeded",availableOutgoingBitrate:bwe,currentRoundTripTime:.18}]])};
  const c={peer:pc,mediaCaptureGeneration:1,sessionActive:true,mediaActive:true,restarting:false,
  navigator:{onLine:true},document:{hidden:false},claims:{call_id:"fp-m-test"},firstPartyAcceptedMediaKind:"video",
  receiveRosterSources:[],ucrIceGather:{turnHasUrls:true},ucrRecordDiagnostic(){},ucrArchiveDiagnostics(){},
@@ -612,8 +612,11 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  c.start(pc);
  for(let i=0;i<9;i++){now+=1000;bytes+=100;c.window.__ucrNativeRtpE2ee.lastOpenAt=now;await tick();await Promise.resolve();}
  assert.equal(requests,1,"authenticated receive stall must recover despite connected ICE");
- assert.ok(changes.some(x=>x.kind==="audio"&&x.maxBitrate===48000));
- assert.ok(changes.some(x=>x.kind==="video"&&x.maxBitrate===24000));
+ assert.ok(changes.some(x=>x.kind==="audio"&&x.maxBitrate===12000));
+ assert.ok(changes.some(x=>x.kind==="video"&&x.active===false));
+ bwe=2000000;
+ for(let i=0;i<10;i++){now+=1000;bytes+=100;c.window.__ucrNativeRtpE2ee.lastAuthenticatedOpenAt=now;await tick();await Promise.resolve();}
+ assert.ok(changes.some(x=>x.kind==="video"&&x.active===true),"video resumes after sustained recovery");
  assert.equal(c.window.__ucrNativeRtpHealth.turn.relayObserved,false);
  c.mediaCaptureGeneration++;
  now+=20000;await tick();assert.equal(requests,1);
@@ -633,3 +636,41 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  assert.equal(h.attempts[1].snapshots[0].report.preDisconnect,undefined);
 }
 console.log("PASS: native RTP health, audio budget, stale owner fence and persistent call history");
+
+/* Retained adapter must bind fresh capture before reporting readiness.
+ * Test the real retained-owner branch, including revocation during await. */
+{
+ const from=html.indexOf("async function activateE2eeAdapter(){");
+ const to=html.indexOf("  // Integration owner must supply authenticated MLS/media/signing state;",from);
+ assert.ok(from>=0&&to>from);
+ const branch=html.slice(from,to)+"\n}";
+ for(const native of [false,true]){
+  let release,updates=0;
+  const adapter={},channel={readyState:"open"};
+  const c={e2eeActivationGeneration:1,sessionLifecycleGeneration:1,token:"test",
+    e2eeChannel:channel,e2eeAdapterStarted:true,e2eeAdapterReady:false,
+    e2eeAdapter:()=>adapter,requireCompatibleE2eeAdapter:a=>a,
+    sessionActive:true,mediaActive:true,ucrNativeRtpMode:native,
+    syncEndpointMediaSources:()=>{updates++;return new Promise(r=>release=r);},
+    cancelMediaStartupWatchdog(){},ucrSetMediaActivationStage(){},ucrRecordDiagnostic(){},
+    webrtcNeedsPeerRebuild:true,webrtcRecoveryAttempt:1,startAdaptiveMediaMonitoring(){},
+    startInitialVideoRecovery(){},syncReceiveSubscriptions:async()=>{},
+    ui:{remoteVideo:{classList:{add(){}}},remoteCanvas:{classList:{remove(){}}},state:{},status:{}},
+    refreshScreenShareControl(){},ucrMarkConferenceMediaActive(){}};
+  vm.runInNewContext(branch+"\nthis.activate=activateE2eeAdapter;",c);
+  const pending=c.activate();
+  if(!native){assert.equal(updates,1);assert.equal(c.e2eeAdapterReady,false);release();}
+  await pending;
+  assert.equal(c.e2eeAdapterReady,true);
+  assert.equal(updates,native?0:1);
+  if(!native){
+   c.e2eeAdapterReady=false;
+   const retired=c.activate();
+   c.e2eeActivationGeneration++;
+   release();
+   await assert.rejects(retired,/changed during startup/);
+   assert.equal(c.e2eeAdapterReady,false);
+  }
+ }
+}
+console.log("PASS: retained adapter rebind and stale activation fence");
