@@ -603,7 +603,7 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  ["p",{state:"succeeded",availableOutgoingBitrate:bwe,currentRoundTripTime:.18}]])};
  const c={peer:pc,mediaCaptureGeneration:1,sessionActive:true,mediaActive:true,restarting:false,
  navigator:{onLine:true},document:{hidden:false},claims:{call_id:"fp-m-test"},firstPartyAcceptedMediaKind:"video",
- receiveRosterSources:[],ucrIceGather:{turnHasUrls:true},ucrRecordDiagnostic(){},ucrArchiveDiagnostics(){},
+ receiveRosterSources:[],receiveSubscriptionFingerprint:null,setTimeout,clearTimeout,ucrIceGather:{turnHasUrls:true},ucrRecordDiagnostic(){},ucrArchiveDiagnostics(){},
  scheduleWebRtcRetry:()=>requests++,ucrLocalTrackFor:()=>null,syncReceiveSubscriptions:async()=>{},
  window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:{lastAuthenticatedOpenAt:openAt,lastOpenAt:openAt}},
  Date:{now:()=>now},setInterval:fn=>{tick=fn;return 1;},clearInterval(){}};
