@@ -684,22 +684,6 @@ impl RealtimeSessionClaims {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoPublicationState {
-    Disabled,
-    Active,
-    Degraded,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct VideoPublicationObservation {
-    revision: u64,
-    state: VideoPublicationState,
-    observed_at_unix_ms: i64,
-}
-
-const VIDEO_PUBLICATION_FRESHNESS_MS: i64 = 10_000;
-
 struct SessionEntry {
     claims: RealtimeSessionClaims,
     sender: mpsc::Sender<SfuForwardEnvelope>,
@@ -708,7 +692,6 @@ struct SessionEntry {
     // Connection lease fence: stable from this Join until the next actual Join.
     // MediaReady and downlink reattachment only increment attendance sequence.
     join_generation: u64,
-    video_publication: Option<VideoPublicationObservation>,
     media_ready: bool,
     adaptive_stage: Option<AdaptiveMediaStage>,
     publisher_owner: Option<ScopedPrincipal>,
@@ -1234,7 +1217,6 @@ impl RealtimeSessionRegistry {
                 .ok_or(RealtimeRegistryError::SequenceOverflow)?;
             let generation = self.next_join_generation()?;
             entry.join_generation = generation;
-            entry.video_publication = None;
             entry.media_ready = false;
             entry.publisher_owner = None;
             entry.last_seen_unix_ms = now_unix_ms;
@@ -1270,7 +1252,6 @@ impl RealtimeSessionRegistry {
             receiver: Some(receiver),
             sequence: 1,
             join_generation: generation,
-            video_publication: None,
             media_ready: false,
             adaptive_stage: None,
             publisher_owner: None,
@@ -1574,104 +1555,6 @@ impl RealtimeSessionRegistry {
             return Err(RealtimeRegistryError::ClaimMismatch);
         }
         Ok(entry.join_generation)
-    }
-
-    /// Records publisher intent for the exact authenticated Join lease.
-    /// Delayed reports cannot overwrite newer revisions or extend freshness.
-    ///
-    /// # Errors
-    /// Rejects expired or mismatched claims and unavailable session state.
-    pub fn report_video_publication(
-        &self,
-        claims: &RealtimeSessionClaims,
-        join_generation: u64,
-        revision: u64,
-        state: VideoPublicationState,
-        now_unix_ms: i64,
-    ) -> Result<bool, RealtimeRegistryError> {
-        if !claims.uses_joined_connection_lifetime() && now_unix_ms >= claims.expires_at_unix_ms {
-            return Err(RealtimeRegistryError::Expired);
-        }
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| RealtimeRegistryError::SessionUnavailable)?;
-        self.prune_expired(&mut entries, now_unix_ms)?;
-        let entry = entries
-            .iter_mut()
-            .find(|entry| same_session(entry, claims))
-            .ok_or(RealtimeRegistryError::SessionUnavailable)?;
-        if entry.claims != *claims {
-            return Err(RealtimeRegistryError::ClaimMismatch);
-        }
-        if join_generation == 0 || join_generation != entry.join_generation || revision == 0 {
-            return Ok(false);
-        }
-        if entry
-            .video_publication
-            .is_some_and(|previous| revision <= previous.revision)
-        {
-            return Ok(false);
-        }
-        entry.video_publication = Some(VideoPublicationObservation {
-            revision,
-            state,
-            observed_at_unix_ms: now_unix_ms,
-        });
-        Ok(true)
-    }
-
-    /// Returns only fresh publisher intent from live sessions in the exact
-    /// authorized call. Missing or expired reports are unknown, never disabled.
-    /// Multiple devices of one principal are evaluated separately by the caller.
-    ///
-    /// # Errors
-    /// Rejects expired/mismatched reader claims or unavailable registry state.
-    pub fn video_publications_for_session(
-        &self,
-        claims: &RealtimeSessionClaims,
-        now_unix_ms: i64,
-    ) -> Result<Vec<(PrincipalRef, Option<DeviceId>, Option<VideoPublicationState>)>, RealtimeRegistryError> {
-        if !claims.uses_joined_connection_lifetime() && now_unix_ms >= claims.expires_at_unix_ms {
-            return Err(RealtimeRegistryError::Expired);
-        }
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| RealtimeRegistryError::SessionUnavailable)?;
-        self.prune_expired(&mut entries, now_unix_ms)?;
-        let reader = entries
-            .iter()
-            .find(|entry| same_session(entry, claims))
-            .ok_or(RealtimeRegistryError::SessionUnavailable)?;
-        if reader.claims != *claims {
-            return Err(RealtimeRegistryError::ClaimMismatch);
-        }
-        Ok(entries
-            .iter()
-            .filter(|entry| {
-                entry.claims.scope == claims.scope
-                    && entry.claims.call_id == claims.call_id
-                    && entry.claims.participant != claims.participant
-                    && now_unix_ms.saturating_sub(entry.last_seen_unix_ms)
-                        <= CONNECTED_HEARTBEAT_GRACE_MS
-            })
-            .map(|entry| {
-                let state = entry
-                    .video_publication
-                    .filter(|observation| {
-                        now_unix_ms >= observation.observed_at_unix_ms
-                            && now_unix_ms.saturating_sub(observation.observed_at_unix_ms)
-                                <= VIDEO_PUBLICATION_FRESHNESS_MS
-                    })
-                    .map(|observation| observation.state);
-                (
-                    entry.claims.participant.clone(),
-                    entry.claims.device_id.clone(),
-                    state,
-                )
-            })
-            .collect())
     }
 
     /// Applies one already-evaluated adaptive-media stage to the exact live realtime session.
