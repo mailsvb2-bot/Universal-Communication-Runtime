@@ -2698,7 +2698,7 @@ function ucrStartNativeRtpHealth(pc){
         ucrRecordDiagnostic("TURN configured but no relay candidate gathered","webrtc");
     }
     void adaptNativeSender(cur.bwe);
-    const authenticated=Number(window.__ucrNativeRtpE2ee?.lastOpenAt)||0;
+    const authenticated=Number(window.__ucrNativeRtpE2ee?.lastAuthenticatedOpenAt)||0;
     const rendered=Number(window.__ucrVideoCounters?.lastRenderedAt)||0;
     if(authenticated>lastAuthenticatedAt)lastAuthenticatedAt=authenticated;
     if(rendered>lastVideoAt){lastVideoAt=rendered;videoExpected=true;staleVideoSince=0;}

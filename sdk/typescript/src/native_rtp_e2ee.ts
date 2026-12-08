@@ -78,7 +78,7 @@ export const ucrNativeRtpE2eeCounters = {
   // visible in a dump without any network capture.
   sealInFlight: 0, sealInFlightMax: 0, sealMaxMs: 0,
   openInFlight: 0, openInFlightMax: 0, openMaxMs: 0,
-  lastSealAt: 0, lastOpenAt: 0,
+  lastSealAt: 0, lastOpenAt: 0, lastAuthenticatedOpenAt: 0,
   sendStalls: 0, maxSendGapMs: 0, recvStalls: 0, maxRecvGapMs: 0,
 };
 /** A gap between consecutive frames of one kind longer than this is a stall
@@ -364,6 +364,7 @@ export async function ucrOpenNativeRtpFrame(
   }
   if (kind === "audio") ucrNativeRtpE2eeCounters.openedAudio++;
   else ucrNativeRtpE2eeCounters.openedVideo++;
+  ucrNativeRtpE2eeCounters.lastAuthenticatedOpenAt = Date.now();
   return plain.byteOffset === 0 && plain.byteLength === plain.buffer.byteLength
     ? plain.buffer as ArrayBuffer : plain.slice().buffer;
 }

@@ -10,6 +10,7 @@ import {
   ucrNativeRtpE2eeCounters as counters,
   ucrOpenNativeRtpFrame,
   ucrSealNativeRtpFrame,
+  ucrTimedNativeRtpStep,
 } from "./src/native_rtp_e2ee.ts";
 
 const wasmDir = "crates/ucr-realtime-web/static/endpoint-wasm";
@@ -93,9 +94,15 @@ const opened = await ucrOpenNativeRtpFrame(receiver, "video", frame(sealedKey, "
 assert.ok(opened);
 assert.deepEqual(new Uint8Array(opened!), keyPlain);
 
-// 3. Replay of the same sealed frame is rejected.
-assert.equal(await ucrOpenNativeRtpFrame(receiver, "video", frame(sealedKey, "key", 9000)), null,
+// 3. Rejected transforms are not authenticated liveness.
+assert.ok(counters.lastAuthenticatedOpenAt > 0);
+const acceptedAt = counters.lastAuthenticatedOpenAt;
+await new Promise(resolve => setTimeout(resolve, 5));
+assert.equal(await ucrTimedNativeRtpStep(false, "video",
+  () => ucrOpenNativeRtpFrame(receiver, "video", frame(sealedKey, "key", 9000)), new Map()), null,
   "replayed frame must be rejected");
+assert.equal(counters.lastAuthenticatedOpenAt, acceptedAt);
+assert.ok(counters.lastOpenAt >= acceptedAt);
 
 // 4. Tampering with any ciphertext byte is rejected (fresh frames each time).
 let tamperRejected = 0;
