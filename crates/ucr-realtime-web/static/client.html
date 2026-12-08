@@ -2622,7 +2622,7 @@ function ucrStartNativeRtpHealth(pc){
   let receiveStallSince=0,lastRecoveryAt=0,lastVideoHintAt=0;
   let lastAuthenticatedAt=0,lastVideoAt=0,staleVideoSince=0,lastRosterRetryAt=0;
   let lastVideoRecoveryAt=0,videoPacketsSince=0,lastLossPressureAt=0;
-  let videoRepairPending=false,videoRepairSelection=null;
+  let videoRepairPending=false,videoRepairSelection=null,videoRepairAttempts=0;
   const startedAt=Date.now();
   let quality=null,qualityCandidate=null,qualitySamples=0,qualityBusy=false;
   health.recovery={requests:0,keyframeHints:0,authenticatedStallMs:0,videoStallMs:0};
@@ -2722,26 +2722,33 @@ function ucrStartNativeRtpHealth(pc){
     if(rendered>=startedAt&&rendered>lastVideoAt){lastVideoAt=rendered;staleVideoSince=0;videoPacketsSince=0;}
     // A repair temporarily invalidates the ACK. Retain the expected selection
     // only within this owned health loop, not as a transport acknowledgement.
-    if(typeof receiveSubscriptionFingerprint==="string")videoRepairSelection=receiveSubscriptionFingerprint;
+    if(typeof receiveSubscriptionFingerprint==="string"&&videoRepairSelection!==receiveSubscriptionFingerprint){
+      videoRepairSelection=receiveSubscriptionFingerprint;
+      videoRepairAttempts=0;staleVideoSince=0;videoPacketsSince=0;
+    }
     const subscribedVideo=typeof videoRepairSelection==="string"&&JSON.parse(videoRepairSelection).some(source=>Number(source.media_kind)===2);
     const videoStalled=subscribedVideo&&!document.hidden&&now-Math.max(startedAt,lastVideoAt)>=3000;
     if(videoStalled&&!staleVideoSince)staleVideoSince=now;
-    if(!videoStalled){staleVideoSince=0;videoPacketsSince=0;}
+    if(!videoStalled){staleVideoSince=0;videoPacketsSince=0;videoRepairAttempts=0;}
     else if(prev&&cur.vIn>prev.vIn)videoPacketsSince+=cur.vIn-prev.vIn;
     health.recovery.videoStallMs=staleVideoSince?now-staleVideoSince:0;
     health.recovery.authenticatedStallMs=lastAuthenticatedAt?Math.max(0,now-lastAuthenticatedAt):0;
-    if(owned()&&videoStalled&&now-lastVideoHintAt>=3000){
+    // A subscription expresses permission/selection, not remote camera intent.
+    // With no incoming video packets, repair the subscription at most twice
+    // per uninterrupted outage; never tear down healthy audio on that evidence.
+    health.recovery.videoState=!subscribedVideo?"not-subscribed":document.hidden?"hidden":!videoStalled?"flowing":videoPacketsSince>0?"decode-stalled":"source-unconfirmed";
+    if(owned()&&videoStalled&&now-lastVideoHintAt>=3000&&(videoPacketsSince>0||videoRepairAttempts<2)){
       lastVideoHintAt=now;health.recovery.keyframeHints++;
       window.ucrRequestRemoteVideoKeyframe?.();
       if(!videoRepairPending&&now-staleVideoSince>=2000&&now-lastRosterRetryAt>=6000){
-        lastRosterRetryAt=now;videoRepairPending=true;
+        lastRosterRetryAt=now;videoRepairPending=true;videoRepairAttempts++;
         syncReceiveSubscriptions(null,true).catch(()=>{}).finally(()=>{videoRepairPending=false;});
       }
     }
     // Incoming video packets without rendered frames distinguish decoder/path
     // failure from an intentionally disabled camera. Escalate once through
     // the existing peer owner after bounded subscription/keyframe recovery.
-    if(owned()&&videoStalled&&videoPacketsSince>0&&!videoRepairPending&&now-staleVideoSince>=6000&&
+    if(owned()&&videoStalled&&videoPacketsSince>0&&!videoRepairPending&&videoRepairAttempts>0&&now-staleVideoSince>=6000&&
        navigator.onLine&&!restarting&&now-lastVideoRecoveryAt>=15000){
       lastVideoRecoveryAt=now;lastRecoveryAt=now;health.recovery.requests++;
       webrtcNeedsPeerRebuild=true;
