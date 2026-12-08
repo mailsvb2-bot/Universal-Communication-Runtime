@@ -172,12 +172,60 @@ const $=id=>document.getElementById(id);
 // participant IDs, device IDs, SDP, room messages, local paths or media payloads.
 const ucrDiagnosticsEvents=[];
 let ucrPreLeaveSnapshot=null;
+const UCR_HISTORY_PREFIX="ucr.call-diagnostics.v1:";
+let ucrHistoryIdentity=null, ucrHistoryAttempt=null, ucrHistoryLastWrite=0;
+async function ucrBindDiagnosticHistory(){
+  const binding=window.ucrFirstPartyAuthenticatedBinding;
+  const callId=sessionStorage.getItem("ucrFirstPartyDirectCall");
+  if(!binding||!callId||!claims?.call_id?.startsWith("fp-m-"))return;
+  const scope=JSON.stringify([binding.tenantId,binding.namespaceId,binding.participantId,binding.deviceId]);
+  const digest=async value=>Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value))),x=>x.toString(16).padStart(2,"0")).join("");
+  const generation=sessionLifecycleGeneration;
+  const [scopeHash,callHash]=await Promise.all([digest(scope),digest(scope+"\n"+callId)]);
+  if(generation!==sessionLifecycleGeneration||binding!==window.ucrFirstPartyAuthenticatedBinding||callId!==sessionStorage.getItem("ucrFirstPartyDirectCall"))return;
+  ucrHistoryIdentity=UCR_HISTORY_PREFIX+scopeHash+":"+callHash;
+  ucrHistoryAttempt=crypto.randomUUID();
+}
+function ucrArchiveDiagnostics(reason,force=false){
+  if(!ucrHistoryIdentity||!ucrHistoryAttempt)return;
+  const now=Date.now();
+  if(!force&&now-ucrHistoryLastWrite<10000)return;
+  try{
+    const report=ucrDiagnosticReport();
+    // Only the existing sanitized report enters durable storage. Avoid
+    // recursive preDisconnect copies; each boundary gets its own snapshot.
+    delete report.preDisconnect;
+    const history=JSON.parse(localStorage.getItem(ucrHistoryIdentity)||"null")||
+      {schema:"ucr-call-history-v1",startedAt:report.capturedAt,attempts:[],droppedSnapshots:0};
+    let attempt=history.attempts.find(a=>a.id===ucrHistoryAttempt);
+    if(!attempt){attempt={id:ucrHistoryAttempt,snapshots:[]};history.attempts.push(attempt);}
+    attempt.snapshots.push({reason,report});
+    // Bound storage even during lengthy calls; preserve first and latest
+    // checkpoints and count any omitted intermediate evidence.
+    while(attempt.snapshots.length>12){attempt.snapshots.splice(1,1);history.droppedSnapshots++;}
+    while(history.attempts.length>8){history.attempts.shift();history.droppedSnapshots++;}
+    history.updatedAt=report.capturedAt;
+    const keys=Object.keys(localStorage).filter(k=>k.startsWith(UCR_HISTORY_PREFIX)&&k!==ucrHistoryIdentity);
+    const entries=keys.map(k=>{try{return {k,t:JSON.parse(localStorage.getItem(k)).updatedAt||""};}catch{return {k,t:""};}});
+    entries.sort((a,b)=>a.t.localeCompare(b.t));
+    while(entries.length>=20)localStorage.removeItem(entries.shift().k);
+    const encoded=JSON.stringify(history);
+    // Browser quota differs; evict only diagnostic history, never keys,
+    // settings or account state. A storage failure cannot block media.
+    for(;;){
+      try{localStorage.setItem(ucrHistoryIdentity,encoded);break;}
+      catch(error){if(!entries.length)throw error;localStorage.removeItem(entries.shift().k);}
+    }
+    ucrHistoryLastWrite=now;
+  }catch(_){}
+}
 function ucrFreezePreLeaveSnapshot(){
   // Observability is best-effort; it must NEVER veto security revocation,
   // synchronous track stop, or authenticated Leave on a partially torn-down UI.
   if( ucrPreLeaveSnapshot )return;
   try {
     ucrPreLeaveSnapshot=ucrDiagnosticReport();
+    ucrArchiveDiagnostics("before-disconnect",true);
     ucrRecordDiagnostic("Pre-disconnect media snapshot captured","lifecycle");
   } catch (_) {
     ucrRecordDiagnostic("Pre-disconnect snapshot unavailable","lifecycle");
@@ -623,6 +671,7 @@ async function ucrCaptureIceStats(pc){
       ...ucrPrivacyRouteSnapshot()
     };
     ucrPersistMediaDiagnostics();
+    ucrArchiveDiagnostics("ice-snapshot");
   }catch(_){}
 }
 function ucrPersistMediaDiagnostics(){
@@ -963,7 +1012,13 @@ function ucrRenderDiagnostics(){
   if(!area)return;
   area.textContent=JSON.stringify(ucrDiagnosticReport(),null,2);
 }
-function ucrDiagnosticJson(){return JSON.stringify(ucrDiagnosticReport(),null,2);}
+function ucrDiagnosticJson(){
+  const report=ucrDiagnosticReport();
+  ucrArchiveDiagnostics("manual-export",true);
+  try{if(ucrHistoryIdentity)report.callHistory=JSON.parse(localStorage.getItem(ucrHistoryIdentity)||"null");}catch(_){}
+  return JSON.stringify(report,null,2);
+}
+setInterval(()=>{if(sessionActive)ucrArchiveDiagnostics("periodic");},10000);
 document.getElementById("ucr-diagnostics-copy")?.addEventListener("click",async()=>{
   try{await navigator.clipboard.writeText(ucrDiagnosticJson());ucrRecordDiagnostic("Report copied","diagnostics");}
   catch(_){ucrRecordDiagnostic("Clipboard unavailable; use Save JSON","diagnostics");}
@@ -2683,6 +2738,7 @@ function ucrStartNativeRtpHealth(pc){
       if((pathStalled||(staleVideoSince&&now-staleVideoSince>=8000&&authenticatedMissing))&&
          owned()&&navigator.onLine&&!restarting&&now-lastRecoveryAt>=10000){
         lastRecoveryAt=now;health.recovery.requests++;
+        ucrArchiveDiagnostics("rtp-recovery-request",true);
         ucrRecordDiagnostic("RTP path stalled; requesting canonical transport recovery","webrtc");
         scheduleWebRtcRetry(true);
       }
@@ -3962,7 +4018,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     if(state==="connected"){
       const wasConnected=pc.__ucrEverConnected===true;
       pc.__ucrEverConnected=true;
-      if(wasConnected&&ucrNativeRtpMode)window.ucrRequestRemoteVideoKeyframe?.();
+      if(wasConnected&&ucrNativeRtpMode){window.ucrRequestRemoteVideoKeyframe?.();ucrArchiveDiagnostics("transport-reconnected",true);}
       if(ucrMediaActivationStage==="ICE_CONNECTING")ucrSetMediaActivationStage("ICE_CONNECTED");
       ucrRecordDiagnostic("WebRTC ICE connected","webrtc");
       if(webrtcRetryTimer){clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;}
@@ -4313,6 +4369,7 @@ function suspendDirectNetworkMedia(generation){
   ++heartbeatRequestGeneration;
   clearTimeout(heartbeatWatchdog);heartbeatWatchdog=null;heartbeatInFlight=false;
   if(alreadySuspended&&!mediaActive)return true;
+  ucrArchiveDiagnostics("network-suspension",true);
   if(typeof ucrRememberRecoveryDevices==="function")ucrRememberRecoveryDevices();
   mediaActive=false;
   if(webrtcRetryTimer){clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;}
@@ -4352,6 +4409,7 @@ async function recoverSuspendedDirectMedia(generation,data,request){
   // have their own generation fences if the network drops again.
   suspendDirectNetworkMedia.generation=null;
   await applyAdmissionState(data.admission_state);
+  ucrArchiveDiagnostics("admission-recovered",true);
   return true;
 }
 async function heartbeat(){
@@ -4542,6 +4600,7 @@ async function join(){
         await verifyFirstPartyAutoJoinHandoff(hintedCall,claims);
     }
     prewarmAuthorizedMediaRuntime();
+    try{await ucrBindDiagnosticHistory();}catch(_){}
   }
   catch(error){
     if(signedGrantRetired||preflightGeneration!==sessionLifecycleGeneration||
