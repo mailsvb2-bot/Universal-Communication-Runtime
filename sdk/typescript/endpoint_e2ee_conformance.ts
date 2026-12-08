@@ -1983,6 +1983,7 @@ const changedFenceCtx: Record<string, any> = {
     })} : {ok: true};
   },
   body: () => ({}), rtcNetworkConfiguration: () => ({}),
+  ucrResetIceGather() {}, ucrRecordDiagnostic() {},
   clearTimeout() {},
 };
 runInNewContext(restartCode + "\nthis.restart = restartIce;", changedFenceCtx);

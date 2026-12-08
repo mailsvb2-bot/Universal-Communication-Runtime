@@ -609,7 +609,7 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  Date:{now:()=>now},setInterval:fn=>{tick=fn;return 1;},clearInterval(){}};
  const from=html.indexOf("function ucrStartNativeRtpHealth(pc){"),to=html.indexOf("function ucrShortHash(",from);
  vm.runInNewContext(html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
- c.start();
+ c.start(pc);
  for(let i=0;i<9;i++){now+=1000;bytes+=100;await tick();await Promise.resolve();}
  assert.equal(requests,1,"authenticated receive stall must recover despite connected ICE");
  assert.ok(changes.some(x=>x.kind==="audio"&&x.maxBitrate===48000));

@@ -184,7 +184,7 @@ async function ucrBindDiagnosticHistory(){
   const [scopeHash,callHash]=await Promise.all([digest(scope),digest(scope+"\n"+callId)]);
   if(generation!==sessionLifecycleGeneration||binding!==window.ucrFirstPartyAuthenticatedBinding||callId!==sessionStorage.getItem("ucrFirstPartyDirectCall"))return;
   ucrHistoryIdentity=UCR_HISTORY_PREFIX+scopeHash+":"+callHash;
-  ucrHistoryAttempt=crypto.randomUUID();
+  ucrHistoryAttempt=Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,"0")).join("");
 }
 function ucrArchiveDiagnostics(reason,force=false){
   if(!ucrHistoryIdentity||!ucrHistoryAttempt)return;
