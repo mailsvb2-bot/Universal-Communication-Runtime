@@ -1013,6 +1013,10 @@ async fn request_keyframe(publisher: &RtpEndpoint) {
     }
 }
 
+pub(crate) async fn request_subscriber_keyframe(session: &SessionId) {
+    relay_keyframe_request_to_publishers_of(&key(session)).await;
+}
+
 async fn relay_keyframe_request_to_publishers_of(subscriber: &str) {
     let endpoints = HUB
         .lock()
