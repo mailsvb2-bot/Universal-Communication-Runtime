@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 minreq = { version = "=3.0.0", default-features = false, features = ["https-native-tls"] }
 serde_json = "=1.0.157"
 ucr-bridge = { path = "../ucr-bridge" }
