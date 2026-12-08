@@ -2647,7 +2647,7 @@ function ucrStartNativeRtpHealth(pc){
     const rendered=Number(window.__ucrVideoCounters?.lastRenderedAt)||0;
     if(authenticated>lastAuthenticatedAt)lastAuthenticatedAt=authenticated;
     if(rendered>lastVideoAt){lastVideoAt=rendered;videoExpected=true;staleVideoSince=0;}
-    const subscribedVideo=receiveRosterSources.some(source=>source.source_kind==="camera"||source.source_kind===1);
+    const subscribedVideo=receiveRosterSources.length>0&&(!claims?.call_id?.startsWith("fp-m-")||firstPartyAcceptedMediaKind==="video");
     const videoStalled=videoExpected&&subscribedVideo&&!document.hidden&&lastVideoAt>0&&now-lastVideoAt>=3000;
     if(videoStalled&&!staleVideoSince)staleVideoSince=now;
     if(!videoStalled)staleVideoSince=0;
@@ -2656,6 +2656,7 @@ function ucrStartNativeRtpHealth(pc){
     if(owned()&&videoStalled&&now-lastVideoHintAt>=1500){
       lastVideoHintAt=now;health.recovery.keyframeHints++;
       window.ucrRequestRemoteVideoKeyframe?.();
+      if(now-staleVideoSince>=4000)syncReceiveSubscriptions(null,true).catch(()=>{});
     }
     if(cur.pair)health.pairStates[cur.pair]=(health.pairStates[cur.pair]||0)+1;
     if(cur.bwe===0)health.bweZero++;
@@ -4118,7 +4119,10 @@ async function restartIce(){
     owner=Object.freeze({offerId:offer.offer_id,claims:owner.claims,token:owner.token});
     startWebRtc.offerId=offer.offer_id;
     startWebRtc.offerOwner=owner;
-    pc.setConfiguration(rtcNetworkConfiguration(offer.ice_servers||[],ui.privacyMode.value));
+    const config=rtcNetworkConfiguration(offer.ice_servers||[],ui.privacyMode.value);
+    ucrResetIceGather(config,ui.privacyMode.value);
+    pc.setConfiguration(config);
+    ucrRecordDiagnostic("ICE restart refreshed canonical TURN configuration","webrtc");
     await pc.setRemoteDescription({type:offer.sdp_type,sdp:offer.sdp});
     ensureCurrent();
     const answer=await pc.createAnswer();
@@ -6624,8 +6628,20 @@ ui.join.addEventListener("click",()=>{
 if(navigator.mediaDevices&&typeof navigator.mediaDevices.addEventListener==="function"){
   navigator.mediaDevices.addEventListener("devicechange",()=>{handleMediaDeviceChange();});
 }
+// Connection API is an advisory signal, not authorization or proof of loss.
+const ucrNetworkConnection=navigator.connection||navigator.mozConnection||navigator.webkitConnection;
+let ucrNetworkFingerprint=ucrNetworkConnection?String(ucrNetworkConnection.type||"unknown"):null;
+ucrNetworkConnection?.addEventListener?.("change",()=>{
+  const next=String(ucrNetworkConnection.type||"unknown");
+  if(next===ucrNetworkFingerprint)return;
+  ucrNetworkFingerprint=next;
+  if(!sessionActive)return;
+  ucrRecordDiagnostic("Network interface changed; revalidating media route","webrtc");
+  if(mediaActive&&navigator.onLine)scheduleWebRtcRetry(true);
+});
 window.addEventListener("offline",()=>{
   if(!sessionActive)return;
+  ucrRecordDiagnostic("Browser network offline","webrtc");
   const generation=sessionLifecycleGeneration;
   ui.webrtcState.textContent="Offline";
   if(suspendDirectNetworkMedia(generation))return;
@@ -6638,6 +6654,7 @@ window.addEventListener("offline",()=>{
 window.addEventListener("online",()=>{
   if(!sessionActive)return;
   cancelSoftNetworkGrace();
+  ucrRecordDiagnostic("Browser network online","webrtc");
   resumeRoomAudio(window.ucrLocalRoomAudioContext);
   ui.status.textContent="Network restored. Reconnecting media…";
   const generation=sessionLifecycleGeneration;
