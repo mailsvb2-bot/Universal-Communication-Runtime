@@ -636,3 +636,41 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  assert.equal(h.attempts[1].snapshots[0].report.preDisconnect,undefined);
 }
 console.log("PASS: native RTP health, audio budget, stale owner fence and persistent call history");
+
+/* Retained adapter must bind fresh capture before reporting readiness.
+ * Test the real retained-owner branch, including revocation during await. */
+{
+ const from=html.indexOf("async function activateE2eeAdapter(){");
+ const to=html.indexOf("  e2eeAdapterReady=false;\n  // Integration owner",from);
+ assert.ok(from>=0&&to>from);
+ const branch=html.slice(from,to)+"\n}";
+ for(const native of [false,true]){
+  let release,updates=0;
+  const adapter={},channel={readyState:"open"};
+  const c={e2eeActivationGeneration:1,sessionLifecycleGeneration:1,token:"test",
+    e2eeChannel:channel,e2eeAdapterStarted:true,e2eeAdapterReady:false,
+    e2eeAdapter:()=>adapter,requireCompatibleE2eeAdapter:a=>a,
+    sessionActive:true,mediaActive:true,ucrNativeRtpMode:native,
+    syncEndpointMediaSources:()=>{updates++;return new Promise(r=>release=r);},
+    cancelMediaStartupWatchdog(){},ucrSetMediaActivationStage(){},ucrRecordDiagnostic(){},
+    webrtcNeedsPeerRebuild:true,webrtcRecoveryAttempt:1,startAdaptiveMediaMonitoring(){},
+    startInitialVideoRecovery(){},syncReceiveSubscriptions:async()=>{},
+    ui:{remoteVideo:{classList:{add(){}}},remoteCanvas:{classList:{remove(){}}},state:{},status:{}},
+    refreshScreenShareControl(){},ucrMarkConferenceMediaActive(){}};
+  vm.runInNewContext(branch+"\nthis.activate=activateE2eeAdapter;",c);
+  const pending=c.activate();
+  if(!native){assert.equal(updates,1);assert.equal(c.e2eeAdapterReady,false);release();}
+  await pending;
+  assert.equal(c.e2eeAdapterReady,true);
+  assert.equal(updates,native?0:1);
+  if(!native){
+   c.e2eeAdapterReady=false;
+   const retired=c.activate();
+   c.e2eeActivationGeneration++;
+   release();
+   await assert.rejects(retired,/changed during startup/);
+   assert.equal(c.e2eeAdapterReady,false);
+  }
+ }
+}
+console.log("PASS: retained adapter rebind and stale activation fence");
