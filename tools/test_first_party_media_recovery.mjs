@@ -641,7 +641,7 @@ console.log("PASS: native RTP health, audio budget, stale owner fence and persis
  * Test the real retained-owner branch, including revocation during await. */
 {
  const from=html.indexOf("async function activateE2eeAdapter(){");
- const to=html.indexOf("  e2eeAdapterReady=false;\n  // Integration owner",from);
+ const to=html.indexOf("  // Integration owner must supply authenticated MLS/media/signing state;",from);
  assert.ok(from>=0&&to>from);
  const branch=html.slice(from,to)+"\n}";
  for(const native of [false,true]){
