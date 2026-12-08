@@ -2621,7 +2621,7 @@ function ucrStartNativeRtpHealth(pc){
   let prev=null,sendStalled=false,recvStalled=false,sampling=false;
   let receiveStallSince=0,lastRecoveryAt=0,lastVideoHintAt=0;
   let lastAuthenticatedAt=0,lastVideoAt=0,staleVideoSince=0,lastRosterRetryAt=0;
-  let lastVideoRecoveryAt=0,videoPacketsSince=0;
+  let lastVideoRecoveryAt=0,videoPacketsSince=0,lastLossPressureAt=0;
   const startedAt=Date.now();
   let quality=null,qualityCandidate=null,qualitySamples=0,qualityBusy=false;
   health.recovery={requests:0,keyframeHints:0,authenticatedStallMs:0,videoStallMs:0};
@@ -2682,13 +2682,13 @@ function ucrStartNativeRtpHealth(pc){
     let stats;try{stats=await pc.getStats();}catch{return;}finally{sampling=false;}
     if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed")return;
     const cur={at:now,outBytes:0,framesEncoded:0,inBytes:0,framesDecoded:0,pair:null,rtt:null,bwe:null,ice:pc.iceConnectionState,dtls:null,
-      aOut:0,aSrcEnergy:null,aSrcLevel:null,aIn:0,aInEnergy:0,aInDuration:0,aInLevel:null,aConcealed:0,vIn:0};
+      aOut:0,aSrcEnergy:null,aSrcLevel:null,aIn:0,aInEnergy:0,aInDuration:0,aInLevel:null,aConcealed:0,aLost:0,vIn:0};
     stats.forEach(r=>{
       if(r.kind==="audio"){
         if(r.type==="outbound-rtp")cur.aOut+=r.packetsSent||0;
         else if(r.type==="media-source"){cur.aSrcEnergy=r.totalAudioEnergy??null;cur.aSrcLevel=r.audioLevel??null;}
         else if(r.type==="inbound-rtp"){cur.aIn+=r.packetsReceived||0;cur.aInEnergy+=r.totalAudioEnergy||0;cur.aInDuration+=r.totalSamplesDuration||0;
-          cur.aInLevel=Math.max(cur.aInLevel??0,r.audioLevel??0);cur.aConcealed+=r.concealedSamples||0;}
+          cur.aInLevel=Math.max(cur.aInLevel??0,r.audioLevel??0);cur.aConcealed+=r.concealedSamples||0;cur.aLost+=r.packetsLost||0;}
       }
       if(r.type==="inbound-rtp"&&r.kind==="video")cur.vIn+=r.packetsReceived||0;
       if(r.type==="outbound-rtp"){cur.outBytes+=r.bytesSent||0;cur.framesEncoded+=r.framesEncoded||0;}
@@ -2704,11 +2704,19 @@ function ucrStartNativeRtpHealth(pc){
       if(!health.turn.relayObserved&&ucrIceGather.turnHasUrls)
         ucrRecordDiagnostic("TURN configured but no relay candidate gathered","webrtc");
     }
-    void adaptNativeSender(cur.bwe);
+    // Audio loss takes precedence over optimistic outgoing bandwidth estimates.
+    if(prev&&cur.aIn>=prev.aIn){
+      const received=cur.aIn-prev.aIn,lost=Math.max(0,cur.aLost-prev.aLost);
+      if(received+lost>=20&&lost/(received+lost)>=0.05)lastLossPressureAt=now;
+    }
+    const audioPressure=lastLossPressureAt>0&&now-lastLossPressureAt<6000;
+    health.audio.lossPressure=audioPressure;
+    health.audio.packetsLost=cur.aLost;
+    void adaptNativeSender(audioPressure?Math.min(cur.bwe??160000,160000):cur.bwe);
     const authenticated=Number(window.__ucrNativeRtpE2ee?.lastAuthenticatedOpenAt)||0;
     const rendered=Number(window.__ucrVideoCounters?.lastRenderedAt)||0;
-    if(authenticated>lastAuthenticatedAt)lastAuthenticatedAt=authenticated;
-    if(rendered>lastVideoAt){lastVideoAt=rendered;staleVideoSince=0;videoPacketsSince=0;}
+    if(authenticated>=startedAt&&authenticated>lastAuthenticatedAt)lastAuthenticatedAt=authenticated;
+    if(rendered>=startedAt&&rendered>lastVideoAt){lastVideoAt=rendered;staleVideoSince=0;videoPacketsSince=0;}
     const subscribedVideo=typeof receiveSubscriptionFingerprint==="string"&&JSON.parse(receiveSubscriptionFingerprint).some(source=>Number(source.media_kind)===2);
     const videoStalled=subscribedVideo&&!document.hidden&&now-Math.max(startedAt,lastVideoAt)>=3000;
     if(videoStalled&&!staleVideoSince)staleVideoSince=now;
@@ -4186,6 +4194,7 @@ async function restartIce(){
   try{
     if(webrtcRetryTimer){clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;}
     ui.webrtcState.textContent="ICE restart";
+    if(ui.state)ui.state.textContent="Reconnecting";
     const response=await api("/v1/realtime/webrtc/restart",
       owner.claims,undefined,false,owner.token);
     const offer=await response.json();
