@@ -75,7 +75,7 @@ async function exercise({withdraw=false,replace=false,permissionDenied=false,pee
   const oldClaims={tenant_id:"t",namespace_id:null,call_id:"old-call",session_id:"old-session"};
   const newClaims={tenant_id:"t",namespace_id:null,call_id:"new-call",session_id:"new-session"};
   const context={
-    AbortController,setTimeout,clearTimeout,
+    AbortController,AbortSignal,setTimeout,clearTimeout,
     sessionActive:true,mediaActive:true,mediaCaptureGeneration:7,
     navigator:{onLine:true},claims:{expires:Date.now()+60000},
     ui:{privacyMode:{value:"secure"}},
@@ -145,7 +145,7 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false}
   const calls=[];
   let createdPeer=null,closed=0,teardowns=0;
   const context={
-    AbortController,setTimeout,clearTimeout,
+    AbortController,AbortSignal,setTimeout,clearTimeout,
     sessionActive:true,mediaActive:true,mediaCaptureGeneration:7,
     navigator:{onLine:true},claims:{expires:Date.now()+60000},
     ui:{privacyMode:{value:"secure"},remoteVideo:{srcObject:null},
@@ -284,13 +284,14 @@ console.log("PASS: SDP/ICE failure retires exact original offer, closes old peer
 // ICE restart and ordinary Leave cleanup must never borrow a newer bearer
 // grant for the old offer. This executes the actual browser functions with
 // delayed restart responses and independently mutable Call/Join state.
-async function exerciseIceOwnership({replace=false,rotatedOffer=false}={}){
+async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMedia=false}={}){
   const oldOffer="e".repeat(43),newOffer="f".repeat(43),restartOffer="g".repeat(43);
   const oldClaims={tenant_id:"t",namespace_id:null,call_id:"call-old",session_id:"session-old"};
   const newClaims={tenant_id:"t",namespace_id:null,call_id:"call-new",session_id:"session-new"};
   const oldOwner=Object.freeze({offerId:oldOffer,claims:oldClaims,token:"old-grant"});
   const newOwner=Object.freeze({offerId:newOffer,claims:newClaims,token:"new-grant"});
-  let resolveRestart,configured=0,remoteDescriptions=0;
+  let resolveRestart,configured=0,remoteDescriptions=0,clock=1000;
+  const metrics={audioAuthenticatedFrames:10,videoAuthenticatedFrames:10};
   const pendingRestart=new Promise(resolve=>{resolveRestart=resolve;});
   const calls=[];
   const pc={
@@ -301,12 +302,15 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false}={}){
     async setLocalDescription(value){this.localDescription=value;}
   };
   const context={
-    AbortController,setTimeout,clearTimeout,
+    AbortController,AbortSignal,setTimeout,clearTimeout,
     sessionActive:true,mediaActive:true,restarting:false,
     navigator:{onLine:true},mediaCaptureGeneration:7,peer:pc,
     startWebRtc:{offerId:oldOffer,offerOwner:oldOwner},
     token:"old-grant",webrtcRetryTimer:null,
-    ui:{webrtcState:{textContent:""},status:{textContent:""},privacyMode:{value:"secure"}},
+    ui:{webrtcState:{textContent:""},state:{textContent:""},status:{textContent:""},privacyMode:{value:"secure"}},
+    window:{__ucrMediaStageMetrics:metrics},document:{hidden:false},e2eeAdapterReady:true,
+    receiveSubscriptionFingerprint:JSON.stringify([{media_kind:1},{media_kind:2}]),
+    Date:{now:()=>clock},setTimeout:(fn,ms)=>{clock+=ms;if(!missingMedia){metrics.audioAuthenticatedFrames++;metrics.videoAuthenticatedFrames++;}queueMicrotask(fn);},
     body:()=>context.token==="old-grant"?oldClaims:newClaims,
     rtcNetworkConfiguration:()=>({}),
     ucrResetIceGather:()=>{},
@@ -344,7 +348,8 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false}={}){
     assert.equal(staleClose.payload.call_id,oldClaims.call_id);
     assert.equal(staleClose.auth,"Bearer old-grant");
   }else{
-    assert.equal(await restarted,true);
+    assert.equal(await restarted,!missingMedia);
+    assert.equal(context.ui.state.textContent,missingMedia?"Reconnecting":"Connected");
     assert.equal(configured,1);
     assert.equal(remoteDescriptions,1);
     assert.equal(context.startWebRtc.offerId,rotatedOffer?restartOffer:oldOffer);
@@ -381,5 +386,6 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false}={}){
 await exerciseIceOwnership();
 await exerciseIceOwnership({replace:true});
 await exerciseIceOwnership({rotatedOffer:true});
+await exerciseIceOwnership({missingMedia:true});
 await exerciseIceOwnership({replace:true,rotatedOffer:true});
 console.log("PASS: rotated ICE restart fence follows the original grant for SDP/Leave; late responses close only their own offer after replacement (MOCK HTTP, NOT live media)");
