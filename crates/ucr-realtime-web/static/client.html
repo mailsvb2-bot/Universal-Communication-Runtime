@@ -2622,6 +2622,7 @@ function ucrStartNativeRtpHealth(pc){
   let receiveStallSince=0,lastRecoveryAt=0,lastVideoHintAt=0;
   let lastAuthenticatedAt=0,lastVideoAt=0,staleVideoSince=0,lastRosterRetryAt=0;
   let lastVideoRecoveryAt=0,videoPacketsSince=0,lastLossPressureAt=0;
+  let videoRepairPending=false,videoRepairSelection=null;
   const startedAt=Date.now();
   let quality=null,qualityCandidate=null,qualitySamples=0,qualityBusy=false;
   health.recovery={requests:0,keyframeHints:0,authenticatedStallMs:0,videoStallMs:0};
@@ -2679,7 +2680,9 @@ function ucrStartNativeRtpHealth(pc){
     const now=Date.now(),lp=window.__ucrLoopPauses;
     health.loopPauses=lp.count-pauseBase;
     if(lp.count!==lastPauseCount){health.maxLoopPauseMs=Math.max(health.maxLoopPauseMs,lp.lastMs);lastPauseCount=lp.count;}
-    let stats;try{stats=await pc.getStats();}catch{return;}finally{sampling=false;}
+    let stats,statsTimeout;
+    try{stats=await Promise.race([pc.getStats(),new Promise((_,reject)=>{statsTimeout=setTimeout(()=>reject(new Error("RTP stats deadline")),2500);})]);}
+    catch{return;}finally{clearTimeout(statsTimeout);sampling=false;}
     if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed")return;
     const cur={at:now,outBytes:0,framesEncoded:0,inBytes:0,framesDecoded:0,pair:null,rtt:null,bwe:null,ice:pc.iceConnectionState,dtls:null,
       aOut:0,aSrcEnergy:null,aSrcLevel:null,aIn:0,aInEnergy:0,aInDuration:0,aInLevel:null,aConcealed:0,aLost:0,vIn:0};
@@ -2717,7 +2720,10 @@ function ucrStartNativeRtpHealth(pc){
     const rendered=Number(window.__ucrVideoCounters?.lastRenderedAt)||0;
     if(authenticated>=startedAt&&authenticated>lastAuthenticatedAt)lastAuthenticatedAt=authenticated;
     if(rendered>=startedAt&&rendered>lastVideoAt){lastVideoAt=rendered;staleVideoSince=0;videoPacketsSince=0;}
-    const subscribedVideo=typeof receiveSubscriptionFingerprint==="string"&&JSON.parse(receiveSubscriptionFingerprint).some(source=>Number(source.media_kind)===2);
+    // A repair temporarily invalidates the ACK. Retain the expected selection
+    // only within this owned health loop, not as a transport acknowledgement.
+    if(typeof receiveSubscriptionFingerprint==="string")videoRepairSelection=receiveSubscriptionFingerprint;
+    const subscribedVideo=typeof videoRepairSelection==="string"&&JSON.parse(videoRepairSelection).some(source=>Number(source.media_kind)===2);
     const videoStalled=subscribedVideo&&!document.hidden&&now-Math.max(startedAt,lastVideoAt)>=3000;
     if(videoStalled&&!staleVideoSince)staleVideoSince=now;
     if(!videoStalled){staleVideoSince=0;videoPacketsSince=0;}
@@ -2727,12 +2733,15 @@ function ucrStartNativeRtpHealth(pc){
     if(owned()&&videoStalled&&now-lastVideoHintAt>=3000){
       lastVideoHintAt=now;health.recovery.keyframeHints++;
       window.ucrRequestRemoteVideoKeyframe?.();
-      if(now-staleVideoSince>=2000&&now-lastRosterRetryAt>=6000){lastRosterRetryAt=now;syncReceiveSubscriptions(null,true).catch(()=>{});}
+      if(!videoRepairPending&&now-staleVideoSince>=2000&&now-lastRosterRetryAt>=6000){
+        lastRosterRetryAt=now;videoRepairPending=true;
+        syncReceiveSubscriptions(null,true).catch(()=>{}).finally(()=>{videoRepairPending=false;});
+      }
     }
     // Incoming video packets without rendered frames distinguish decoder/path
     // failure from an intentionally disabled camera. Escalate once through
     // the existing peer owner after bounded subscription/keyframe recovery.
-    if(owned()&&videoStalled&&videoPacketsSince>0&&now-staleVideoSince>=6000&&
+    if(owned()&&videoStalled&&videoPacketsSince>0&&!videoRepairPending&&now-staleVideoSince>=6000&&
        navigator.onLine&&!restarting&&now-lastVideoRecoveryAt>=15000){
       lastVideoRecoveryAt=now;lastRecoveryAt=now;health.recovery.requests++;
       webrtcNeedsPeerRebuild=true;
@@ -4001,8 +4010,12 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
        sdp_mid:candidate.sdpMid,sdp_mline_index:candidate.sdpMLineIndex},
       undefined,false,currentOwner.token);
   };
-  pc.ondatachannel=event=>attachE2eeDataChannel(event.channel);
+  pc.ondatachannel=event=>{
+    if(peer!==pc||generation!==mediaCaptureGeneration||!sessionActive||!mediaActive){event.channel.close();return;}
+    attachE2eeDataChannel(event.channel);
+  };
   pc.ontrack=event=>{
+    if(peer!==pc||generation!==mediaCaptureGeneration||!sessionActive||!mediaActive){event.track.stop();return;}
     if(ucrNativeRtpMode&&peer===pc){
       // Remote tracks appear at setRemoteDescription; the receiver E2EE
       // transforms are installed before the answer, i.e. before any media
@@ -4034,7 +4047,11 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     if(!event.candidate||!sessionActive||!mediaActive||peer!==pc||
        generation!==mediaCaptureGeneration)return;
     if(!remoteDescriptionAccepted){pendingCandidates.push(event.candidate);return;}
-    sendCandidate(event.candidate).catch(e=>{ui.status.textContent="ICE candidate rejected: "+e.message;});
+    const candidateOwner=startWebRtc.offerOwner;
+    sendCandidate(event.candidate).catch(e=>{
+      if(peer===pc&&generation===mediaCaptureGeneration&&sessionActive&&mediaActive&&startWebRtc.offerOwner===candidateOwner)
+        ui.status.textContent="ICE candidate rejected: "+e.message;
+    });
   };
   pc.onicegatheringstatechange=()=>{
     if(peer!==pc||generation!==mediaCaptureGeneration)return;
@@ -4122,7 +4139,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
         // a null track sends nothing). A later microphone/camera start or
         // device switch is then one replaceTrack, never a renegotiation.
         transceiver.direction=track||policyAllows(kind==="audio"?"audio":"camera")?"sendrecv":"recvonly";
-        if(track)await transceiver.sender.replaceTrack(track);
+        if(track){await transceiver.sender.replaceTrack(track);ensureOwnedPeer();}
       }
       ucrRecordDiagnostic("Native E2EE RTP transforms installed","webrtc");
     }
