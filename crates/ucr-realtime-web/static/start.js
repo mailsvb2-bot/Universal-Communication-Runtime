@@ -509,6 +509,56 @@ el("auth-diagnostics-save").addEventListener("click",()=>{
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
 authRenderDiagnostics();
+// Diagnostics are local to the authenticated Device scope; neither a
+// locator nor an archived report provides Call or media authority.
+async function localCallDiagnosticKeys(){
+  const scope=accountScope;
+  if(!scope)return [];
+  const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(scope));
+  if(scope!==accountScope)return [];
+  const prefix="ucr.call-diagnostics.v1:"+Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,"0")).join("")+":";
+  return Object.keys(localStorage).filter(key=>key.startsWith(prefix));
+}
+el("call-history-open").addEventListener("click",async()=>{
+  const scope=accountScope,select=el("call-history-select");
+  select.replaceChildren();
+  try{
+    const keys=await localCallDiagnosticKeys();
+    if(scope!==accountScope)return;
+    const entries=keys.flatMap(key=>{
+      try{const item=JSON.parse(localStorage.getItem(key));return item?.schema==="ucr-call-history-v1"?[{key,item}]:[];}catch{return [];}
+    }).sort((a,b)=>String(b.item.updatedAt).localeCompare(String(a.item.updatedAt)));
+    for(const {key,item} of entries){
+      const option=document.createElement("option");
+      option.value=key;option.textContent=new Date(item.startedAt).toLocaleString()+" — "+item.attempts.length+" медиасессий";
+      select.append(option);
+    }
+    message(entries.length?"Выберите звонок для выгрузки диагностики.":"Сохранённых звонков нет.");
+  }catch{message("Локальная история недоступна.");}
+});
+el("call-history-save").addEventListener("click",async()=>{
+  const scope=accountScope,key=el("call-history-select").value;
+  try{
+    const keys=await localCallDiagnosticKeys();
+    if(scope!==accountScope||!keys.includes(key))return;
+    const raw=localStorage.getItem(key);
+    if(!raw)return;
+    const url=URL.createObjectURL(new Blob([raw],{type:"application/json"}));
+    const link=document.createElement("a");link.href=url;link.download="ucr-call-history.json";link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }catch{message("Не удалось выгрузить историю.");}
+});
+el("call-history-clear").addEventListener("click",async()=>{
+  if(!window.confirm("Удалить сохранённую диагностику звонков этого устройства?"))return;
+  const scope=accountScope;
+  try{
+    const keys=await localCallDiagnosticKeys();
+    if(scope!==accountScope)return;
+    for(const key of keys)localStorage.removeItem(key);
+    el("call-history-select").replaceChildren();
+    message("Локальная история диагностики удалена.");
+  }catch{message("Не удалось удалить историю.");}
+});
 async function authTrace(stage,operation){
   try{const result=await operation();authDiagnostic(stage,"ok");return result;}
   catch(error){authDiagnostic(stage,"failed",error);throw error;}
