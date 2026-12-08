@@ -513,7 +513,7 @@ console.log("PASS: terminal-only Device reconciliation never hangs up an active 
     heartbeatWatchdog:null,heartbeatInFlight:true,webrtcRetryTimer:null,
     streamRetryTimer:null,streamAbort:null,navigator:{onLine:false},
     clearTimeout(){},stopBackgroundCallPolls(){},stopActiveSpeakerMonitoring(){},
-    stopAdaptiveMediaMonitoring(){},teardownPeer(){events.push("teardown");},
+    stopAdaptiveMediaMonitoring(){},screenStream:null,ucrArchiveDiagnostics(){},teardownPeer(){events.push("teardown");},
     stopLocalCapture(){events.push("stop");},refreshLocalMediaControls(){},
     ucrRememberRecoveryDevices(){events.push("remember");},ucrRecordDiagnostic(){},
     ui:{state:{},webrtcState:{},status:{}},
@@ -523,7 +523,7 @@ console.log("PASS: terminal-only Device reconciliation never hangs up an active 
   vm.runInNewContext(lifetime+"\nthis.suspend=suspendDirectNetworkMedia;this.resume=recoverSuspendedDirectMedia;",c);
   assert.equal(c.suspend(5),true);
   assert.equal(c.mediaActive,false);
-  assert.deepEqual(events,["remember","teardown","stop"]);
+  assert.deepEqual(events,["remember","stop","teardown"]);
   c.navigator.onLine=true;
   const pending=c.resume(5,{admission_state:"admitted"},c.heartbeatRequestGeneration);
   c.navigator.onLine=false;
@@ -531,7 +531,7 @@ console.log("PASS: terminal-only Device reconciliation never hangs up an active 
   c.navigator.onLine=true;
   resolveClose();
   await pending;
-  assert.deepEqual(events,["remember","teardown","stop"],"late Close cannot reopen capture after second outage");
+  assert.deepEqual(events,["remember","stop","teardown"],"late Close cannot reopen capture after second outage");
   c.closeServerPeer=async()=>"retry";
   await c.resume(5,{admission_state:"admitted"},c.heartbeatRequestGeneration);
   assert.equal(events.includes("admitted"),false,"unconfirmed close cannot open competing transport");
@@ -587,3 +587,49 @@ console.log("PASS: terminal-only Device reconciliation never hangs up an active 
   scheduled();assert.equal(navigations,1,"explicit stop blocks delayed automatic re-admission");
 }
 console.log("PASS: repeated outage, exact heartbeat fence, device preferences and canonical automatic admission (mock browser)");
+
+/* Actual native health owner: established path stalls even with healthy ICE,
+ * downgrade sender budget, then fence all work on replacement. */
+{
+ let now=100000,tick,requests=0,bytes=100,openAt=now;
+ const changes=[];
+ const sender=kind=>({track:{kind,enabled:true,readyState:"live"},getParameters:()=>({encodings:[{}]}),setParameters:async p=>{changes.push({kind,...p.encodings[0]});}});
+ const senders=[sender("audio"),sender("video")];
+ const pc={connectionState:"connected",iceConnectionState:"connected",iceGatheringState:"complete",
+ getSenders:()=>senders,getTransceivers:()=>[],
+ getStats:async()=>new Map([["o",{type:"outbound-rtp",kind:"audio",bytesSent:bytes,packetsSent:bytes}],
+ ["i",{type:"inbound-rtp",kind:"audio",bytesReceived:100,packetsReceived:10}],
+ ["t",{type:"transport",selectedCandidatePairId:"p",dtlsState:"connected"}],
+ ["p",{state:"succeeded",availableOutgoingBitrate:117000,currentRoundTripTime:.18}]])};
+ const c={peer:pc,mediaCaptureGeneration:1,sessionActive:true,mediaActive:true,restarting:false,
+ navigator:{onLine:true},document:{hidden:false},claims:{call_id:"fp-m-test"},firstPartyAcceptedMediaKind:"video",
+ receiveRosterSources:[],ucrIceGather:{turnHasUrls:true},ucrRecordDiagnostic(){},ucrArchiveDiagnostics(){},
+ scheduleWebRtcRetry:()=>requests++,ucrLocalTrackFor:()=>null,syncReceiveSubscriptions:async()=>{},
+ window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:{lastOpenAt:openAt}},
+ Date:{now:()=>now},setInterval:fn=>{tick=fn;return 1;},clearInterval(){}};
+ const from=html.indexOf("function ucrStartNativeRtpHealth(pc){"),to=html.indexOf("function ucrShortHash(",from);
+ vm.runInNewContext(html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
+ c.start();
+ for(let i=0;i<9;i++){now+=1000;bytes+=100;await tick();await Promise.resolve();}
+ assert.equal(requests,1,"authenticated receive stall must recover despite connected ICE");
+ assert.ok(changes.some(x=>x.kind==="audio"&&x.maxBitrate===48000));
+ assert.ok(changes.some(x=>x.kind==="video"&&x.maxBitrate===24000));
+ assert.equal(c.window.__ucrNativeRtpHealth.turn.relayObserved,false);
+ c.mediaCaptureGeneration++;
+ now+=20000;await tick();assert.equal(requests,1);
+}
+{
+ const data=new Map(),storage={getItem:k=>data.get(k)||null,setItem:(k,v)=>{data.set(k,v);storage[k]=v;},removeItem:k=>{data.delete(k);delete storage[k];}};
+ const c={localStorage:storage,Date,ucrDiagnosticReport:()=>({capturedAt:new Date().toISOString(),preDisconnect:{old:true},recentEvents:[]})};
+ const from=html.indexOf("const UCR_HISTORY_PREFIX="),to=html.indexOf("function ucrFreezePreLeaveSnapshot()",from);
+ vm.runInNewContext(html.slice(from,to)+'\nthis.bind=(id,attempt)=>{ucrHistoryIdentity=id;ucrHistoryAttempt=attempt;};this.archive=ucrArchiveDiagnostics;',c);
+ const key="ucr.call-diagnostics.v1:scope:call";
+ c.bind(key,"a");for(let i=0;i<15;i++)c.archive("sample",true);
+ c.bind(key,"b");c.archive("reconnect",true);
+ const h=JSON.parse(data.get(key));
+ assert.equal(h.attempts.length,2);
+ assert.equal(h.attempts[0].snapshots.length,12);
+ assert.equal(h.droppedSnapshots,3);
+ assert.equal(h.attempts[1].snapshots[0].report.preDisconnect,undefined);
+}
+console.log("PASS: native RTP health, audio budget, stale owner fence and persistent call history");
