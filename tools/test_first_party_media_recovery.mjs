@@ -612,7 +612,7 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  c.start(pc);
  for(let i=0;i<9;i++){now+=1000;bytes+=100;c.window.__ucrNativeRtpE2ee.lastOpenAt=now;await tick();await Promise.resolve();}
  assert.equal(requests,1,"authenticated receive stall must recover despite connected ICE");
- assert.ok(changes.some(x=>x.kind==="audio"&&x.maxBitrate===12000));
+ assert.ok(changes.some(x=>x.kind==="audio"&&x.maxBitrate===24000));
  assert.ok(changes.some(x=>x.kind==="video"&&x.active===false));
  bwe=2000000;
  for(let i=0;i<10;i++){now+=1000;bytes+=100;c.window.__ucrNativeRtpE2ee.lastAuthenticatedOpenAt=now;await tick();await Promise.resolve();}
