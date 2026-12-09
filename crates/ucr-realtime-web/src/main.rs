@@ -842,22 +842,9 @@ async fn handle_request(
     {
         return Ok(serve_revisioned_media_asset(revision, route));
     }
-    if method == Method::GET && path == "/room/viewings" {
-        return Ok(with_cors(list_viewings(), origin.as_deref()));
-    }
-    if method == Method::GET
-        && let Some(id) = path.strip_prefix("/room/viewings/")
-    {
-        return Ok(with_cors(serve_viewing(id), origin.as_deref()));
-    }
-    if method == Method::POST && path == "/v1/room/viewing" {
-        let viewing_id = viewing_id_header(request.headers());
-        let body = match bounded_body_limit(request.into_body(), MAX_VIEWING_BYTES).await {
-            Ok(body) => body,
-            Err(error) => return Ok(error.into_response()),
-        };
+    if room_viewing_path(&method, &path) {
         return Ok(with_cors(
-            store_viewing(viewing_id.as_deref(), &body),
+            handle_room_viewing(request, &state, &method, &path).await,
             origin.as_deref(),
         ));
     }
@@ -3446,6 +3433,122 @@ async fn admit_room_chat(state: &AppState, token: &str) -> Result<(), HttpRespon
     }
 }
 
+/// Room "viewing copies" are recordings of DECRYPTED call media made by the
+/// local-room client. They are opt-in (`UCR_ROOM_VIEWING_COPIES=true`, default
+/// off) and, when enabled, every route requires a room bearer that the room
+/// API accepts; a copy can only be replaced by the bearer that created it and
+/// the directory is bounded. Before this, the routes were public: anyone could
+/// list and download every copy and write 32 MiB files without limit.
+const MAX_VIEWING_COPIES: usize = 64;
+const MAX_VIEWING_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn room_viewing_copies_enabled() -> bool {
+    std::env::var("UCR_ROOM_VIEWING_COPIES").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+fn room_viewing_path(method: &Method, path: &str) -> bool {
+    (method == Method::GET && (path == "/room/viewings" || path.starts_with("/room/viewings/")))
+        || (method == Method::POST && path == "/v1/room/viewing")
+}
+
+fn viewing_owner(token: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(token.as_bytes());
+    digest
+        .iter()
+        .fold(String::with_capacity(64), |mut out, byte| {
+            use std::fmt::Write;
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+fn viewing_quota_allows(directory: &std::path::Path, incoming: usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return true;
+    };
+    let mut copies = 0_usize;
+    let mut total = 0_u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // Server-written names only (`viewing_id` is ASCII, suffix is fixed).
+        if std::path::Path::new(name)
+            .extension()
+            .is_some_and(|extension| extension == "webm")
+        {
+            copies += 1;
+            total = total.saturating_add(entry.metadata().map_or(0, |meta| meta.len()));
+        }
+    }
+    copies < MAX_VIEWING_COPIES && total.saturating_add(incoming as u64) <= MAX_VIEWING_TOTAL_BYTES
+}
+
+async fn admit_room_viewing(state: &AppState, token: &str) -> Result<(), HttpResponse> {
+    let authorization = format!("Bearer {token}");
+    match tokio::time::timeout(
+        ROOM_PROXY_TIMEOUT,
+        read_room_proxy(
+            state.room_api,
+            "/v1/room/roster",
+            b"{}",
+            Some(authorization.as_str()),
+        ),
+    )
+    .await
+    {
+        Ok(Ok((status, _))) if status.is_success() => Ok(()),
+        Ok(Ok((status, _))) if status.is_client_error() => Err(api_error(
+            StatusCode::FORBIDDEN,
+            "viewing_forbidden",
+            "room membership is required for viewing copies",
+        )),
+        _ => Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "viewing_unavailable",
+            "room membership check unavailable",
+        )),
+    }
+}
+
+async fn handle_room_viewing(
+    request: Request<Incoming>,
+    state: &AppState,
+    method: &Method,
+    path: &str,
+) -> HttpResponse {
+    if !room_viewing_copies_enabled() {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "viewing copies are disabled",
+        );
+    }
+    let token = match bearer_from_headers(request.headers()) {
+        Ok(token) => token,
+        Err(error) => return error.into_response(),
+    };
+    if let Err(response) = admit_room_viewing(state, &token).await {
+        return response;
+    }
+    if *method == Method::GET {
+        return match path.strip_prefix("/room/viewings/") {
+            Some(id) => serve_viewing(id),
+            None => list_viewings(),
+        };
+    }
+    let viewing_id = viewing_id_header(request.headers());
+    match bounded_body_limit(request.into_body(), MAX_VIEWING_BYTES).await {
+        Ok(body) => store_viewing(viewing_id.as_deref(), &viewing_owner(&token), &body),
+        Err(error) => error.into_response(),
+    }
+}
+
 fn viewing_id_header(headers: &hyper::HeaderMap) -> Option<String> {
     let value = headers.get("x-ucr-viewing-id")?.to_str().ok()?;
     viewing_id(value).map(str::to_owned)
@@ -3511,7 +3614,16 @@ fn write_private_viewing(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
     file.sync_all()
 }
 
-fn store_viewing(id: Option<&str>, body: &[u8]) -> HttpResponse {
+fn store_viewing(id: Option<&str>, owner: &str, body: &[u8]) -> HttpResponse {
+    store_viewing_at(&viewing_directory(), id, owner, body)
+}
+
+fn store_viewing_at(
+    directory: &std::path::Path,
+    id: Option<&str>,
+    owner: &str,
+    body: &[u8],
+) -> HttpResponse {
     let Some(id) = id else {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -3526,12 +3638,38 @@ fn store_viewing(id: Option<&str>, body: &[u8]) -> HttpResponse {
             "viewing copy is empty",
         );
     }
-    let directory = viewing_directory();
-    if ensure_private_viewing_dir(&directory).is_err() {
+    if ensure_private_viewing_dir(directory).is_err() {
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "viewing_unavailable",
             "viewing copy could not be stored",
+        );
+    }
+    // An existing copy may only be replaced by the bearer that created it.
+    let existing_owner = std::fs::read(directory.join(format!("{id}.json")))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .map(|meta| {
+            meta.get("owner")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        });
+    if existing_owner
+        .as_deref()
+        .is_some_and(|current| current != owner)
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "viewing_forbidden",
+            "viewing copy belongs to another participant",
+        );
+    }
+    if existing_owner.is_none() && !viewing_quota_allows(directory, body.len()) {
+        return api_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "viewing_quota",
+            "viewing storage quota exhausted",
         );
     }
     let webm = directory.join(format!("{id}.webm"));
@@ -3555,6 +3693,7 @@ fn store_viewing(id: Option<&str>, body: &[u8]) -> HttpResponse {
         "id": id,
         "bytes": body.len(),
         "updatedAt": unix_time_ms(),
+        "owner": owner,
     });
     if write_private_viewing(
         &directory.join(format!("{id}.json")),
@@ -3573,8 +3712,12 @@ fn store_viewing(id: Option<&str>, body: &[u8]) -> HttpResponse {
 }
 
 fn list_viewings() -> HttpResponse {
+    list_viewings_at(&viewing_directory())
+}
+
+fn list_viewings_at(directory: &std::path::Path) -> HttpResponse {
     let mut viewings = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(viewing_directory()) {
+    if let Ok(entries) = std::fs::read_dir(directory) {
         for entry in entries.flatten() {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
@@ -3591,7 +3734,11 @@ fn list_viewings() -> HttpResponse {
             let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
                 continue;
             };
-            viewings.push(value);
+            viewings.push(serde_json::json!({
+                "id": value.get("id").cloned().unwrap_or_default(),
+                "bytes": value.get("bytes").cloned().unwrap_or_default(),
+                "updatedAt": value.get("updatedAt").cloned().unwrap_or_default(),
+            }));
         }
     }
     viewings.sort_by_key(|item| std::cmp::Reverse(viewing_time(item)));
@@ -3980,6 +4127,103 @@ fn empty_response(status: StatusCode) -> HttpResponse {
 
 #[cfg(test)]
 mod tests {
+    fn viewing_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ucr-viewing-test-{tag}-{}-{}",
+            std::process::id(),
+            super::unix_time_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn room_viewing_copies_are_off_by_default_and_routes_are_exact() {
+        if std::env::var_os("UCR_ROOM_VIEWING_COPIES").is_none() {
+            assert!(!super::room_viewing_copies_enabled());
+        }
+        let get = hyper::Method::GET;
+        let post = hyper::Method::POST;
+        assert!(super::room_viewing_path(&get, "/room/viewings"));
+        assert!(super::room_viewing_path(&get, "/room/viewings/abc"));
+        assert!(super::room_viewing_path(&post, "/v1/room/viewing"));
+        assert!(!super::room_viewing_path(&post, "/room/viewings"));
+        assert!(!super::room_viewing_path(&get, "/v1/room/viewing"));
+        assert_ne!(super::viewing_owner("a"), super::viewing_owner("b"));
+        assert_eq!(super::viewing_owner("a").len(), 64);
+    }
+
+    #[test]
+    fn viewing_copy_cannot_be_overwritten_by_another_bearer_and_list_hides_owner() {
+        use hyper::StatusCode;
+        let dir = viewing_test_dir("owner");
+        let alice = super::viewing_owner("alice-token");
+        let mallory = super::viewing_owner("mallory-token");
+        assert_eq!(
+            super::store_viewing_at(&dir, Some("v1"), &alice, b"one").status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            super::store_viewing_at(&dir, Some("v1"), &mallory, b"evil").status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(std::fs::read(dir.join("v1.webm")).unwrap(), b"one");
+        assert_eq!(
+            super::store_viewing_at(&dir, Some("v1"), &alice, b"two").status(),
+            StatusCode::OK
+        );
+        assert_eq!(std::fs::read(dir.join("v1.webm")).unwrap(), b"two");
+        let listed = futures_executor_block_on_list(&dir);
+        assert!(listed.contains("\"v1\""), "{listed}");
+        assert!(!listed.contains(&alice), "owner digest leaked: {listed}");
+        assert!(!listed.contains("owner"), "{listed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewing_storage_is_bounded_by_copy_count() {
+        use hyper::StatusCode;
+        let dir = viewing_test_dir("quota");
+        let owner = super::viewing_owner("owner");
+        for index in 0..super::MAX_VIEWING_COPIES {
+            assert_eq!(
+                super::store_viewing_at(&dir, Some(&format!("c{index}")), &owner, b"x").status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            super::store_viewing_at(&dir, Some("overflow"), &owner, b"x").status(),
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+        // Replacing an owned copy is not a new allocation.
+        assert_eq!(
+            super::store_viewing_at(&dir, Some("c0"), &owner, b"y").status(),
+            StatusCode::OK
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn futures_executor_block_on_list(dir: &std::path::Path) -> String {
+        use http_body_util::BodyExt as _;
+        let response = super::list_viewings_at(dir);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let bytes = runtime
+            .block_on(response.into_body().collect())
+            .unwrap()
+            .to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn client_viewing_requests_carry_the_room_bearer() {
+        let html = super::CLIENT_HTML;
+        assert!(!html.contains("fetch(\"/room/viewings\");"));
+        assert!(!html.contains("video.src=\"/room/viewings/\""));
+        assert!(html.contains("fetch(\"/room/viewings\",{headers:auth})"));
+    }
+
     #[test]
     fn release_revision_matches_manifest_tool_and_paths_are_strict() {
         // Same vector as tools/verify_release_artifacts.py release_revision().

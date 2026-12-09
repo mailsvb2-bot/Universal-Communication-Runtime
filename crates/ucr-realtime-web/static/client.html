@@ -1189,7 +1189,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-09-r5-fixes-r1";
+const UCR_CLIENT_BUILD="2026-12-10-arch-audit-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -6999,6 +6999,7 @@ function viewingCopyId(){
 }
 function startRoomViewingCopy(){
   if(typeof sessionStorage==="undefined"||sessionStorage.getItem("ucrLocalRoom")!=="1")return;
+  if(viewingCopiesDisabled)return;
   if(viewingRecorder||viewingCopyStarting)return;
   if(typeof MediaRecorder==="undefined")return;
   viewingCopyStarting=true;
@@ -7056,16 +7057,25 @@ function startRoomViewingCopy(){
   };
   waitAndRecord().catch(()=>{}).finally(()=>{viewingCopyStarting=false;});
 }
+let viewingCopiesDisabled=false;
+const roomViewingObjectUrls=[];
 async function uploadViewingCopy(){
-  if(!viewingChunks.length)return;
+  if(!viewingChunks.length||viewingCopiesDisabled||!token)return;
   const id=viewingCopyId();
   if(!id)return;
   const blob=new Blob(viewingChunks,{type:"video/webm"});
-  await fetch("/v1/room/viewing",{
+  // Viewing copies hold decrypted media: the server keeps them only when the
+  // operator enabled them, and only for an authenticated room member.
+  const response=await fetch("/v1/room/viewing",{
     method:"POST",
-    headers:{"content-type":"video/webm","x-ucr-viewing-id":id},
+    headers:{"content-type":"video/webm","x-ucr-viewing-id":id,"authorization":"Bearer "+token},
     body:blob
   });
+  if(response.status===404||response.status===403){
+    viewingCopiesDisabled=true;
+    stopRoomViewingCopy();
+    return;
+  }
   refreshRoomViewings().catch(()=>{});
 }
 function stopRoomViewingCopy(){
@@ -7093,12 +7103,17 @@ function stopRoomViewingCopy(){
 async function refreshRoomViewings(){
   const list=document.getElementById("room-viewings-list");
   if(!list)return;
-  const response=await fetch("/room/viewings");
+  if(!token)return;
+  const auth={authorization:"Bearer "+token};
+  const response=await fetch("/room/viewings",{headers:auth});
   const data=await response.json().catch(()=>({}));
   if(!response.ok||!data.ok||!Array.isArray(data.viewings)){
     list.textContent="Записи просмотра недоступны.";
     return;
   }
+  // Rows are rebuilt after every upload: release earlier object URLs.
+  for(const url of roomViewingObjectUrls)URL.revokeObjectURL(url);
+  roomViewingObjectUrls.length=0;
   list.replaceChildren();
   if(!data.viewings.length){
     list.textContent="Пока нет записи просмотра.";
@@ -7115,7 +7130,21 @@ async function refreshRoomViewings(){
     const video=document.createElement("video");
     video.controls=true;
     video.playsInline=true;
-    video.src="/room/viewings/"+item.id;
+    // Download a copy (up to 32 MiB) only when the user asks for it.
+    const open=document.createElement("button");
+    open.type="button";
+    open.textContent="Открыть";
+    open.addEventListener("click",()=>{
+      open.disabled=true;
+      fetch("/room/viewings/"+item.id,{headers:auth}).then(r=>r.ok?r.blob():null).then(blob=>{
+        if(!blob||!video.isConnected){open.disabled=false;return;}
+        const url=URL.createObjectURL(blob);
+        roomViewingObjectUrls.push(url);
+        video.src=url;
+        open.remove();
+      }).catch(()=>{open.disabled=false;});
+    });
+    row.appendChild(open);
     row.appendChild(video);
     list.appendChild(row);
   }
