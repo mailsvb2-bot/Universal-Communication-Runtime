@@ -36,11 +36,12 @@ assert.equal(f(Object.assign(domError("TimeoutError"),{code:"heartbeat_rejected"
 assert.equal(f(new Error("activation failed")),false,"unknown local errors stay fail-closed");
 assert.equal(f(null),false);
 
-// Both heartbeat failure owners use the single classifier.
-const timerOwner=section("heartbeatTimer=setInterval(()=>{","await applyAdmissionState(data.admission_state);\n  }catch(e){");
-assert.match(timerOwner,/const transient=ucrTransientControlFailure\(e\);\s*\n\s*if\(transient&&suspendDirectNetworkMedia\(generation\)\)return;/);
-const onlineOwner=section('window.addEventListener("online",()=>{','document.addEventListener("visibilitychange"');
-assert.match(onlineOwner,/const transient=ucrTransientControlFailure\(e\);/);
+// One heartbeat failure owner uses the single classifier; the timer, the
+// browser online event and tab re-show all route to it.
+const failureOwner=section("function ucrHandleHeartbeatFailure(","// Bounded fast resume");
+assert.match(failureOwner,/const transient=ucrTransientControlFailure\(e\);\s*\n\s*if\(transient&&suspendDirectNetworkMedia\(generation\)\)return;/);
+assert.match(source,/heartbeatTimer=setInterval\(ucrHeartbeatTick,interval\);/);
+assert.equal((source.match(/heartbeat\(\)\.catch\(e=>ucrHandleHeartbeatFailure\(generation,e\)\)/g)||[]).length,3,"timer, online, visibility share one owner");
 assert.doesNotMatch(source,/e instanceof TypeError\|\|e\.name==="AbortError"\|\|\[408/,"no second, divergent classifier");
 // api()'s local deadline is still shorter than the heartbeat watchdog, so the
 // TimeoutError path is the one a slow heartbeat actually takes.

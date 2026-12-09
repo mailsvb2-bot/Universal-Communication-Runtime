@@ -1,0 +1,166 @@
+#!/usr/bin/env node
+// Executes the ACTUAL native-RTP health owner (ucrStartNativeRtpHealth) and
+// endpoint gate against mocks. Regressions for audit findings P1-3/4/5/6/8
+// (field dumps 2026-12-09, Android + Windows, native E2EE RTP):
+//  P1-3 the RECEIVER rebuilt its own healthy peer when the bottleneck was the
+//       SENDER (packets arrived but no authenticated frame opened);
+//  P1-4 the E2EE endpoint vanished for the whole DataChannel reconnect window
+//       after an owned peer rebuild, dropping every sealed/opened frame;
+//  P1-5 the phone reported "not-subscribed" while opening video frames;
+//  P1-6 a stall caused by the remote participant leaving triggered transport
+//       recovery of a healthy path;
+//  P1-8 a camera the user switched off was indistinguishable from lost video.
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import vm from "node:vm";
+
+const html=readFileSync(process.env.UCR_CLIENT_HTML||"crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+function section(begin,end){
+  const from=html.indexOf(begin),to=html.indexOf(end,from+begin.length);
+  assert.ok(from>=0&&to>from,`Missing actual browser function: ${begin}`);
+  return html.slice(from,to);
+}
+const healthSrc=section("function ucrStartNativeRtpHealth(pc){","function ucrShortHash(");
+// Optional on older builds (absent helper = previous behaviour) so this file
+// can be run against the base client to show which findings it reproduces.
+const cameraIntentSrc=html.includes("function ucrNativeCameraIntent(){")?section("function ucrNativeCameraIntent(){","function ucrNativeRtpEndpoint(){"):"";
+const videoSelection=JSON.stringify([{participant:"remote",media_kind:1},{participant:"remote",media_kind:2}]);
+
+function harness({fingerprint=videoSelection,absentSince=0,cameraEnabled=true}={}){
+  const st={now:100000,tick:null,requests:0,syncs:0,events:[],hints:0,changes:[],
+    vIn:0,aIn:0,inBytes:0,outBytes:0,openedVideo:0,openedAudio:0,rendered:0,bwe:2000000,note:{textContent:"",hidden:true}};
+  const sender=kind=>({track:{kind,enabled:true,readyState:"live"},getParameters:()=>({encodings:[{}]}),
+    setParameters:async p=>{st.changes.push({kind,...p.encodings[0]});}});
+  const senders=[sender("audio"),sender("video")];
+  const pc={connectionState:"connected",iceConnectionState:"connected",iceGatheringState:"complete",
+    getSenders:()=>senders,getTransceivers:()=>[],
+    getStats:async()=>new Map([
+      ["oa",{type:"outbound-rtp",kind:"audio",bytesSent:st.outBytes,packetsSent:st.outBytes}],
+      ["ia",{type:"inbound-rtp",kind:"audio",bytesReceived:st.inBytes,packetsReceived:st.aIn}],
+      ["iv",{type:"inbound-rtp",kind:"video",bytesReceived:st.vIn*1000,packetsReceived:st.vIn}],
+      ["t",{type:"transport",selectedCandidatePairId:"p",dtlsState:"connected"}],
+      ["p",{state:"succeeded",availableOutgoingBitrate:st.bwe,currentRoundTripTime:.05}]])};
+  const e2ee={get lastAuthenticatedOpenAt(){return st.lastAuth||0;},get openedVideo(){return st.openedVideo;},get openedAudio(){return st.openedAudio;}};
+  const c={peer:pc,mediaCaptureGeneration:1,sessionActive:true,mediaActive:true,restarting:false,webrtcNeedsPeerRebuild:false,
+    navigator:{onLine:true},document:{hidden:false,getElementById:id=>id==="ucr-remote-video-note"?st.note:null},
+    claims:{call_id:"fp-m-test"},receiveSubscriptionFingerprint:fingerprint,ucrRemoteAbsentSince:absentSince,
+    localStream:{getVideoTracks:()=>[{enabled:cameraEnabled,readyState:"live"}]},
+    setTimeout,clearTimeout,ucrIceGather:{turnHasUrls:true},
+    ucrRecordDiagnostic:m=>st.events.push(m),ucrArchiveDiagnostics(){},
+    scheduleWebRtcRetry:()=>st.requests++,ucrLocalTrackFor:()=>null,
+    syncReceiveSubscriptions:async()=>{st.syncs++;},
+    window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:e2ee,
+      get __ucrVideoCounters(){return {lastRenderedAt:st.rendered};},ucrRequestRemoteVideoKeyframe:()=>st.hints++},
+    Date:{now:()=>st.now},setInterval:fn=>{st.tick=fn;return 1;},clearInterval(){}};
+  vm.runInNewContext(cameraIntentSrc+healthSrc+"\nthis.start=ucrStartNativeRtpHealth;",c);
+  c.start(pc);
+  st.c=c;
+  st.step=async(n,mutate)=>{for(let i=0;i<n;i++){st.now+=1000;st.outBytes+=100;mutate?.(st);await st.tick();await Promise.resolve();await Promise.resolve();}};
+  return st;
+}
+const health=st=>st.c.window.__ucrNativeRtpHealth;
+const failures=[];
+async function check(name,fn){
+  try{await fn();console.log("ok   "+name);}
+  catch(e){failures.push(name);console.log("FAIL "+name+": "+(e.message||e).split("\n")[0]);}
+}
+
+// ---- P1-3: sender-side bottleneck must not rebuild the receiver's peer.
+await check('P1-3',async()=>{
+  const st=harness();
+  // Audio and video packets arrive and audio opens, but no video frame is
+  // ever authenticated (the sender cannot complete frames / keyframes).
+  await st.step(25,s=>{s.vIn+=50;s.aIn+=50;s.inBytes+=5000;s.openedAudio+=50;s.lastAuth=s.now;});
+  assert.equal(st.requests,0,"P1-3: a starved SENDER never rebuilds the receiver's peer");
+  assert.equal(st.c.webrtcNeedsPeerRebuild,false);
+  assert.equal(health(st).recovery.videoState,"sender-starved");
+  assert.ok(st.hints>0,"keyframe hints still ask the sender for recovery");
+  assert.ok(st.events.some(e=>e.startsWith("Remote video starved at sender")));
+});
+// ---- P1-3 control: authenticated frames that never render = local fault.
+await check('P1-3 control',async()=>{
+  const st=harness();
+  await st.step(16,s=>{s.vIn+=50;s.aIn+=50;s.inBytes+=5000;s.openedVideo+=20;s.openedAudio+=50;s.lastAuth=s.now;});
+  assert.equal(health(st).recovery.videoState,"decode-stalled");
+  assert.equal(st.requests,1,"P1-3: local decode/render failure still rebuilds once via the peer owner");
+  assert.equal(st.c.webrtcNeedsPeerRebuild,true);
+});
+// ---- P1-5: opened video without an acknowledged fingerprint is subscribed.
+await check('P1-5',async()=>{
+  const st=harness({fingerprint:null});
+  await st.step(4,s=>{s.vIn+=50;s.aIn+=50;s.inBytes+=5000;s.openedVideo+=20;s.openedAudio+=50;s.rendered=s.now;s.lastAuth=s.now;});
+  assert.equal(health(st).recovery.videoState,"flowing","P1-5: opened+rendered video is never reported not-subscribed");
+  assert.equal(health(st).recovery.subscriptionAcked,false);
+  assert.ok(st.syncs>=1,"P1-5: the canonical roster owner resynchronizes the ACK");
+  const syncs=st.syncs;
+  await st.step(3,s=>{s.vIn+=50;s.aIn+=50;s.inBytes+=5000;s.openedVideo+=20;s.openedAudio+=50;s.rendered=s.now;s.lastAuth=s.now;});
+  assert.equal(st.syncs,syncs,"resync is rate-limited");
+});
+// ---- P1-6: remote participant absent -> no transport recovery.
+await check('P1-6',async()=>{
+  const st=harness({fingerprint:null,absentSince:50000});
+  await st.step(2,s=>{s.aIn+=50;s.inBytes+=5000;s.openedAudio+=50;s.lastAuth=s.now;});
+  await st.step(20);   // nothing arrives: the peer left the call
+  assert.equal(st.requests,0,"P1-6: no transport recovery for an absent participant");
+  assert.ok(st.events.some(e=>e.startsWith("Receive stall while remote participant is absent")));
+  // Presence returns but the path really is dead: recovery proceeds after
+  // one bounded presence probe of the canonical roster.
+  st.c.ucrRemoteAbsentSince=0;
+  await st.step(12);
+  assert.equal(st.requests,1,"P1-6: a present peer with a dead path still recovers");
+  assert.ok(st.syncs>=1,"presence is probed through the canonical roster owner");
+});
+// ---- P1-8 receiver: camera off at the sender vs lost video.
+await check('P1-8 receiver',async()=>{
+  const st=harness();
+  await st.step(3,s=>{s.vIn+=50;s.aIn+=50;s.inBytes+=5000;s.openedVideo+=20;s.openedAudio+=50;s.rendered=s.now;s.lastAuth=s.now;});
+  // Remote disables the camera: audio continues, no video packet at all.
+  await st.step(8,s=>{s.aIn+=50;s.inBytes+=5000;s.openedAudio+=50;s.lastAuth=s.now;});
+  assert.equal(health(st).recovery.videoState,"remote-camera-off","P1-8: distinguishable from lost video");
+  assert.equal(st.note.hidden,false);
+  assert.match(st.note.textContent,/Камера собеседника выключена/);
+  const hints=st.hints;
+  await st.step(10,s=>{s.aIn+=50;s.inBytes+=5000;s.openedAudio+=50;s.lastAuth=s.now;});
+  assert.equal(st.hints,hints,"no keyframe storm against a disabled camera");
+  assert.equal(st.requests,0);
+  // Camera back on.
+  await st.step(2,s=>{s.vIn+=50;s.aIn+=50;s.inBytes+=5000;s.openedVideo+=20;s.openedAudio+=50;s.rendered=s.now;s.lastAuth=s.now;});
+  assert.equal(health(st).recovery.videoState,"flowing");
+  assert.equal(st.note.hidden,true);
+});
+// ---- P1-8 sender: a user-disabled camera stops the video encoding.
+await check('P1-8 sender',async()=>{
+  const st=harness({cameraEnabled:false});
+  await st.step(6,s=>{s.aIn+=50;s.inBytes+=5000;s.openedAudio+=50;s.lastAuth=s.now;});
+  const video=st.changes.filter(x=>x.kind==="video");
+  assert.ok(video.length>0&&video.every(x=>x.active===false),"P1-8: camera off => video encoding inactive even at high bandwidth");
+  assert.equal(typeof st.c.window.__ucrApplyNativeCameraIntent,"function");
+  st.c.localStream={getVideoTracks:()=>[{enabled:true,readyState:"live"}]};
+  st.changes.length=0;
+  await st.c.window.__ucrApplyNativeCameraIntent();
+  assert.ok(st.changes.some(x=>x.kind==="video"&&x.active===true),"camera on restarts the encoding immediately");
+  assert.match(html,/track\.enabled=!track\.enabled;ucrRememberRecoveryDevices\(\);applyToggleLabels\(\);window\.__ucrApplyNativeCameraIntent\?\.\(\);/,"camera toggle applies intent");
+});
+// ---- P1-4: the endpoint survives an owned peer rebuild of the same session.
+await check('P1-4',async()=>{
+  const src=html.includes("let ucrNativeEndpointSession=null;")?section("let ucrNativeEndpointSession=null;","// Content-free RTP health watchdog")
+    :section("function ucrNativeRtpEndpoint(){","// Content-free RTP health watchdog");
+  const adapter={sealForNativeRtp(){},openFromNativeRtp(){}};
+  const c={ucrNativeRtpMode:true,e2eeAdapterReady:true,e2eeAdapterStarted:true,sessionActive:true,mediaActive:true,
+    claims:{call_id:"fp-m-1"},e2eeAdapter:()=>adapter};
+  vm.runInNewContext(src+";this.ep=ucrNativeRtpEndpoint;this.bind=()=>{if(typeof ucrBindNativeEndpoint===\"function\")ucrBindNativeEndpoint();};"+
+    "this.clear=()=>{if(typeof ucrBindNativeEndpoint===\"function\")ucrNativeEndpointSession=null;};",c);
+  c.bind();
+  assert.equal(c.ep(),adapter);
+  c.e2eeAdapterReady=false;   // detachE2eeChannel during teardownPeer({keepAdapter:true})
+  assert.equal(c.ep(),adapter,"P1-4: no endpoint gap while the DataChannel reconnects");
+  c.mediaActive=false;assert.equal(c.ep(),null,"suspension/withdrawal still fences the endpoint");c.mediaActive=true;
+  c.claims={call_id:"fp-m-2"};assert.equal(c.ep(),null,"a new joined session needs its own activation");
+  c.claims={call_id:"fp-m-1"};c.e2eeAdapterStarted=false;assert.equal(c.ep(),null,"closed transport fences it");
+  c.e2eeAdapterStarted=true;c.clear();assert.equal(c.ep(),null);
+  const close=section("function closeE2eeTransport(){","\n}\n");
+  assert.match(close,/ucrNativeEndpointSession=null/,"full close clears the binding");
+  assert.equal((html.match(/ucrBindNativeEndpoint\(\);/g)||[]).length,2,"bound only by the two activation success branches");
+});
+assert.deepEqual(failures,[],"failed: "+failures.join(", "));
+console.log("PASS: sender-starved != local fault; opened video = subscribed; absent peer = no transport recovery; camera off is explicit on both ends; endpoint survives an owned peer rebuild");
