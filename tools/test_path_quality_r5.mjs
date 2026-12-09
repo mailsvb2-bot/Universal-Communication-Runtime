@@ -224,6 +224,54 @@ await check("outbound loss blocks first probe even with healthy inbound audio",a
   assert.equal(H(st).quality.probes,0);
 });
 
+await check("one percent loss blocks promotion and probe admission",async()=>{
+  const st=harness({bwe:110000});
+  await st.step(90,s=>{s.remoteLoss=0.01;});
+  assert.equal(H(st).quality.probes,0);
+  st.bwe=2000000;
+  await st.step(15);
+  assert.equal(H(st).quality.target,0);
+  await st.step(20,s=>{s.remoteLoss=0;});
+  assert.equal(H(st).quality.target,4);
+});
+
+await check("two percent sustained loss reduces video tier without dropping voice",async()=>{
+  const st=harness();
+  await st.step(5);
+  assert.equal(H(st).quality.target,4);
+  await st.step(1,s=>{s.remoteLoss=0.02;});
+  assert.equal(H(st).quality.target,4,"one moderate sample is not a reduction");
+  await st.step(3);
+  assert.equal(H(st).quality.target,3);
+  assert.equal(st.changes.filter(x=>x.kind==="audio").at(-1).maxBitrate,64000);
+  await st.step(10);
+  assert.equal(H(st).quality.target,3,"no repeated staircase reduction");
+});
+
+await check("three percent loss aborts probe immediately",async()=>{
+  const st=harness({bwe:110000});
+  await st.step(36);
+  assert.equal(H(st).quality.target,1);
+  await st.step(1,s=>{s.remoteLoss=0.03;});
+  assert.equal(H(st).quality.target,0);
+});
+
+await check("probe abort does not depend on bandwidth estimate availability",async()=>{
+  const st=harness({bwe:110000});
+  await st.step(36);
+  assert.equal(H(st).quality.target,1);
+  await st.step(1,s=>{s.remoteLoss=0.03;s.bwe=null;});
+  assert.equal(H(st).quality.target,0);
+});
+
+await check("five percent caps video aggressively but preserves fitting audio",async()=>{
+  const st=harness();
+  await st.step(5);
+  await st.step(3,s=>{s.remoteLoss=0.05;});
+  assert.equal(H(st).quality.target,1);
+  assert.equal(st.changes.filter(x=>x.kind==="audio").at(-1).maxBitrate,64000);
+});
+
 await check("loss pressure keeps voice at tier 1 (40 kbit/s), not 24 kbit/s",async()=>{
   const st=harness({bwe:2000000});
   st.c.peer.getStats=(orig=>async()=>{const m=await orig();m.get("ia").packetsLost=(st.lostN=(st.lostN||0)+8);return m;})(st.c.peer.getStats);

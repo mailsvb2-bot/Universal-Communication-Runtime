@@ -2855,13 +2855,14 @@ function ucrStartNativeRtpHealth(pc){
   let receiveStallSince=0,lastRecoveryAt=0,lastVideoHintAt=0;
   let lastAuthenticatedAt=0,lastVideoAt=0,staleVideoSince=0,lastRosterRetryAt=0;
   let lastVideoRecoveryAt=0,videoPacketsSince=0,lastLossPressureAt=0,lastOutboundLossPressureAt=0;
+  let outboundModerateSamples=0,lastOutboundReductionAt=0,lastOutboundSevereAt=0;
   let videoRepairPending=false,videoRepairSelection=null,videoRepairAttempts=0;
   // Authenticated (opened) frames per kind are the receive truth; the
   // subscription fingerprint is only the acknowledged selection.
   let lastAudioOpenAt=0,lastVideoOpenAt=0,videoOpenedSince=0,lastPresenceProbeAt=0;
   let lastSelectionResyncAt=0,videoNote=null,starvedNoted=false,absentNoted=false;
   const startedAt=Date.now();
-  let quality=null,qualityCandidate=null,qualitySamples=0,qualityBusy=false;
+  let quality=null,qualityAudioTier=null,qualityCandidate=null,qualitySamples=0,qualityBusy=false;
   health.recovery={requests:0,keyframeHints:0,authenticatedStallMs:0,videoStallMs:0};
   health.quality={target:null,changes:0,failures:0};
   health.turn={checked:false,relayObserved:false};
@@ -2888,30 +2889,41 @@ function ucrStartNativeRtpHealth(pc){
   let qualityCandidateSince=0;
   const tierProbe={nextAt:0,until:0,backoffMs:30000};
   health.quality.probes=0;health.quality.probeFailures=0;
-  async function adaptNativeSender(bwe,pressure=false,now=Date.now(),outboundPressure=false){
-    if(!owned()||qualityBusy||!Number.isFinite(bwe)||bwe<0)return;
+  async function adaptNativeSender(bwe,pressure=false,now=Date.now(),outboundLevel=0){
+    if(!owned()||qualityBusy)return;
+    const validBwe=Number.isFinite(bwe)&&bwe>=0;
+    // Loss must still abort an active probe when the estimate disappears.
+    if(!validBwe&&!(tierProbe.until&&(pressure||outboundLevel>=3)))return;
+    if(!validBwe)bwe=0;
     const tierFor=typeof ucrNativeTierFor==="function"?ucrNativeTierFor(bwe,health.voice?.overheadBytes,health.voice?.ptime)
       :bwe<160000?0:bwe<400000?1:bwe<900000?2:bwe<1800000?3:4;
     // Audio loss pressure caps video at tier 1 (as before r5) but never takes
     // voice below the tier the link fits: random loss is not cured by a lower
     // Opus rate, and tier 0 (24 kbit/s Opus) measurably hurt speech under loss.
     let target=pressure?Math.min(tierFor,1):tierFor,probing=false,abortProbe=false;
+    // Outbound loss constrains video first; keep the voice rate supported by
+    // the bandwidth estimate. A fixed cap relative to tierFor avoids a
+    // staircase down on repeated samples of the same loss.
+    if(outboundLevel>=2)target=Math.min(target,Math.max(0,tierFor-1));
+    if(outboundLevel>=4)target=Math.min(target,1);
+    if(outboundLevel>=1&&quality!==null)target=Math.min(target,quality);
+    if(outboundLevel>=1&&quality===null)target=0;
     if(tierProbe.until){
-      if(now<tierProbe.until&&!pressure&&!outboundPressure)return;
-      const ok=!pressure&&!outboundPressure&&target>=1;
+      if(now<tierProbe.until&&!pressure&&outboundLevel<3)return;
+      const ok=!pressure&&outboundLevel===0&&target>=1;
       tierProbe.until=0;
       if(ok)tierProbe.backoffMs=30000;
-      else{health.quality.probeFailures++;tierProbe.backoffMs=Math.min(300000,tierProbe.backoffMs*2);abortProbe=pressure||outboundPressure;if(abortProbe)target=0;}
+      else{health.quality.probeFailures++;tierProbe.backoffMs=Math.min(300000,tierProbe.backoffMs*2);abortProbe=pressure||outboundLevel>0;target=0;}
       tierProbe.nextAt=now+tierProbe.backoffMs;
     }
-    if(quality===0&&target===0&&!pressure&&!outboundPressure&&tierProbe.nextAt&&now>=tierProbe.nextAt){target=1;probing=true;}
+    if(quality===0&&target===0&&!pressure&&outboundLevel===0&&tierProbe.nextAt&&now>=tierProbe.nextAt){target=1;probing=true;}
     if(!probing&&!abortProbe){
       if(target!==qualityCandidate){qualityCandidate=target;qualitySamples=1;qualityCandidateSince=now;}else qualitySamples++;
-      if(target===quality)return;
-      if(quality===null||target<quality){if(qualitySamples<2)return;}
-      else if(now-qualityCandidateSince<10000)return; // >=10 s before stepping up
+      if(target!==quality&&(quality===null||target<quality)){if(qualitySamples<2)return;}
+      else if(target!==quality&&now-qualityCandidateSince<10000)return; // >=10 s before stepping up
     }
-    if(target===quality)return;
+    const audioTier=outboundLevel>0&&!probing?Math.max(target,pressure?Math.min(tierFor,1):tierFor):target;
+    if(target===quality&&audioTier===qualityAudioTier)return;
     qualityBusy=true;
     const caps=[{active:false,maxBitrate:12000,maxFramerate:3,scaleResolutionDownBy:4},
       {maxBitrate:100000,maxFramerate:8,scaleResolutionDownBy:3},
@@ -2927,7 +2939,7 @@ function ucrStartNativeRtpHealth(pc){
         if(!params.encodings?.length)continue;
         for(const enc of params.encodings){
           if(kind==="video")Object.assign(enc,{active:target!==0&&(typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())},caps[target],{priority:"low",networkPriority:"low"});
-          else Object.assign(enc,{maxBitrate:audioTierBps[target],priority:"high",networkPriority:"high"});
+          else Object.assign(enc,{maxBitrate:audioTierBps[audioTier],priority:"high",networkPriority:"high"});
         }
         try{await sender.setParameters(params);}
         catch(error){
@@ -2938,12 +2950,12 @@ function ucrStartNativeRtpHealth(pc){
           if(!fallback.encodings?.length)continue;
           for(const enc of fallback.encodings){
             if(kind==="video")Object.assign(enc,{active:target!==0&&(typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())},caps[target]);
-            else enc.maxBitrate=audioTierBps[target];
+            else enc.maxBitrate=audioTierBps[audioTier];
           }
           await sender.setParameters(fallback);
         }
       }
-      if(owned()){quality=target;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
+      if(owned()){quality=target;qualityAudioTier=audioTier;health.quality.audioTier=audioTier;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
         if(probing){tierProbe.until=now+8000;health.quality.probes++;}
         else if(target===0)tierProbe.nextAt=Math.max(tierProbe.nextAt,now+tierProbe.backoffMs);
         ucrRecordDiagnostic("Native RTP quality tier "+target+(probing?" (probe)":abortProbe?" (probe ended: audio loss)":""),"media");}
@@ -2974,7 +2986,7 @@ function ucrStartNativeRtpHealth(pc){
       voice.sealed=sealed;voice.sealedBytes=sb;voice.plainBytes=pb;
     }
     const overhead=health.voice.overheadBytes;
-    const opus=Number.isFinite(cur.aTarget)&&cur.aTarget>0?cur.aTarget:audioTierBps[quality??0];
+    const opus=Number.isFinite(cur.aTarget)&&cur.aTarget>0?cur.aTarget:audioTierBps[qualityAudioTier??0];
     const current=ucrVoicePtimeOf(pc.remoteDescription?.sdp);
     health.voice.ptime=current;health.voice.remoteLoss=cur.aRemoteLoss;
     if(overhead!==null)health.voice.wireKbps=Math.round(ucrVoiceWireBps(opus,overhead,current)/1000);
@@ -3092,12 +3104,21 @@ function ucrStartNativeRtpHealth(pc){
     const audioPressure=lastLossPressureAt>0&&now-lastLossPressureAt<6000;
     // Remote inbound RTCP reports describe our outgoing audio, not the
     // audio we receive. Keep probes suppressed for a short quiet window.
-    if(Number.isFinite(cur.aRemoteLoss)&&cur.aRemoteLoss>=0.05)lastOutboundLossPressureAt=now;
-    const outboundPressure=lastOutboundLossPressureAt>0&&now-lastOutboundLossPressureAt<6000;
+    const remoteLoss=cur.aRemoteLoss;
+    if(Number.isFinite(remoteLoss)&&remoteLoss>=0.01)lastOutboundLossPressureAt=now;
+    outboundModerateSamples=Number.isFinite(remoteLoss)&&remoteLoss>=0.02?outboundModerateSamples+1:0;
+    if(outboundModerateSamples>=2)lastOutboundReductionAt=now;
+    if(Number.isFinite(remoteLoss)&&remoteLoss>=0.05)lastOutboundSevereAt=now;
+    const recent=t=>t>0&&now-t<6000;
+    const outboundLevel=recent(lastOutboundSevereAt)?4:
+      Number.isFinite(remoteLoss)&&remoteLoss>=0.03?3:
+      recent(lastOutboundReductionAt)?2:recent(lastOutboundLossPressureAt)?1:0;
+    const outboundPressure=outboundLevel>0;
     health.audio.lossPressure=audioPressure;
     health.audio.outboundLossPressure=outboundPressure;
+    health.audio.outboundLossLevel=outboundLevel;
     health.audio.packetsLost=cur.aLost;
-    void adaptNativeSender(cur.bwe,audioPressure,now,outboundPressure);
+    void adaptNativeSender(cur.bwe,audioPressure,now,outboundLevel);
     adaptVoicePacketization(cur,now);
     if(prev&&typeof ucrRecordNetEqWindow==="function")ucrRecordNetEqWindow(health,prev,cur);
     {// Per-window transform timing (reset each window by this owner only).
