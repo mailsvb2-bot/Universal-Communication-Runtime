@@ -200,6 +200,30 @@ await check("audio loss ends a probe at once",async()=>{
   assert.ok(st.events.some(e=>/probe ended: audio loss/.test(e)));
 });
 
+await check("outbound audio loss aborts probe and blocks readmission",async()=>{
+  const st=harness({bwe:110000});
+  await st.step(36);
+  assert.equal(H(st).quality.target,1);
+  await st.step(1,s=>{s.remoteLoss=0.25;});
+  assert.equal(H(st).quality.target,0,"abort on first reported outbound loss");
+  assert.equal(videoChanges(st).at(-1).active,false);
+  assert.equal(H(st).quality.probeFailures,1);
+  const probes=H(st).quality.probes;
+  await st.step(90);
+  assert.equal(H(st).quality.probes,probes,"persistent outbound loss blocks probes");
+  await st.step(1,s=>{s.remoteLoss=0;});
+  assert.equal(H(st).quality.probes,probes,"require a quiet loss window");
+  await st.step(7);
+  assert.equal(H(st).quality.probes,probes+1,"probe resumes after loss clears");
+});
+
+await check("outbound loss blocks first probe even with healthy inbound audio",async()=>{
+  const st=harness({bwe:110000});
+  await st.step(90,s=>{s.remoteLoss=0.25;});
+  assert.equal(H(st).quality.target,0);
+  assert.equal(H(st).quality.probes,0);
+});
+
 await check("loss pressure keeps voice at tier 1 (40 kbit/s), not 24 kbit/s",async()=>{
   const st=harness({bwe:2000000});
   st.c.peer.getStats=(orig=>async()=>{const m=await orig();m.get("ia").packetsLost=(st.lostN=(st.lostN||0)+8);return m;})(st.c.peer.getStats);
