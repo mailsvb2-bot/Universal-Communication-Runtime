@@ -4591,7 +4591,11 @@ async function restartIce(){
     startWebRtc.offerOwner=owner;
     const config=rtcNetworkConfiguration(offer.ice_servers||[],ui.privacyMode.value);
     ucrResetIceGather(config,ui.privacyMode.value);
-    pc.setConfiguration(config);
+    // setConfiguration must restate every construction-time field: a native
+    // RTP peer is created with encodedInsertableStreams, and omitting it is an
+    // "unsupported modification" that made every ICE restart throw and fall
+    // back to a full peer rebuild. Only ICE servers/policy are refreshed.
+    pc.setConfiguration(typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode?{...config,encodedInsertableStreams:true}:config);
     ucrRecordDiagnostic("ICE restart refreshed canonical TURN configuration","webrtc");
     // Never interleave with a local voice re-answer; keep its packet duration.
     if(pc.__ucrVoiceReneg){try{await pc.__ucrVoiceReneg;}catch(_){}ensureCurrent();}
