@@ -80,7 +80,16 @@ export const ucrNativeRtpE2eeCounters = {
   openInFlight: 0, openInFlightMax: 0, openMaxMs: 0,
   lastSealAt: 0, lastOpenAt: 0, lastAuthenticatedOpenAt: 0,
   sendStalls: 0, maxSendGapMs: 0, recvStalls: 0, maxRecvGapMs: 0,
+  // Audio-only E2EE cost and per-window timing. The *Window* fields are
+  // maxima since the native RTP health owner last read and reset them (one
+  // health window), so a dump shows recurring transform delay, not only the
+  // session maximum. Slow = a step longer than one 20 ms voice frame.
+  sealedAudioBytes: 0, plainAudioBytes: 0,
+  audioSealWindowMaxMs: 0, audioOpenWindowMaxMs: 0, audioRecvGapWindowMaxMs: 0,
+  audioSealSlow: 0, audioOpenSlow: 0,
 };
+/** One voice frame; a transform step longer than this delays playout. */
+const UCR_NATIVE_RTP_AUDIO_FRAME_MS = 20;
 /** A gap between consecutive frames of one kind longer than this is a stall
  * (audio is continuous at 50 frames/s; video at least ~1 frame/s). */
 export const UCR_NATIVE_RTP_STALL_MS = 1_000;
@@ -90,6 +99,7 @@ function noteGap(lastFrameAt: Map<string, number>, key: string, now: number, sen
   if (last === undefined) return;
   const gap = now - last;
   const c = ucrNativeRtpE2eeCounters;
+  if (!send && key === "r:audio" && gap > c.audioRecvGapWindowMaxMs) c.audioRecvGapWindowMaxMs = Math.round(gap);
   if (send) {
     if (gap > c.maxSendGapMs) c.maxSendGapMs = Math.round(gap);
     if (gap > UCR_NATIVE_RTP_STALL_MS) c.sendStalls++;
@@ -113,6 +123,15 @@ export async function ucrTimedNativeRtpStep<T>(
     const ms = Math.round(performance.now() - started);
     if (send) { c.sealInFlight--; c.sealMaxMs = Math.max(c.sealMaxMs, ms); c.lastSealAt = Date.now(); }
     else { c.openInFlight--; c.openMaxMs = Math.max(c.openMaxMs, ms); c.lastOpenAt = Date.now(); }
+    if (kind === "audio") {
+      if (send) {
+        c.audioSealWindowMaxMs = Math.max(c.audioSealWindowMaxMs, ms);
+        if (ms > UCR_NATIVE_RTP_AUDIO_FRAME_MS) c.audioSealSlow++;
+      } else {
+        c.audioOpenWindowMaxMs = Math.max(c.audioOpenWindowMaxMs, ms);
+        if (ms > UCR_NATIVE_RTP_AUDIO_FRAME_MS) c.audioOpenSlow++;
+      }
+    }
   }
 }
 (globalThis as unknown as {__ucrNativeRtpE2ee?: typeof ucrNativeRtpE2eeCounters})
@@ -326,8 +345,11 @@ export async function ucrSealNativeRtpFrame(
   const out = new Uint8Array(clear + onRtp.length);
   out.set(data.subarray(0, clear), 0);
   out.set(onRtp, clear);
-  if (kind === "audio") ucrNativeRtpE2eeCounters.sealedAudio++;
-  else ucrNativeRtpE2eeCounters.sealedVideo++;
+  if (kind === "audio") {
+    ucrNativeRtpE2eeCounters.sealedAudio++;
+    ucrNativeRtpE2eeCounters.sealedAudioBytes += out.length;
+    ucrNativeRtpE2eeCounters.plainAudioBytes += data.length;
+  } else ucrNativeRtpE2eeCounters.sealedVideo++;
   ucrNativeRtpE2eeCounters.sealedBytes += out.length;
   ucrNativeRtpE2eeCounters.plainBytes += data.length;
   return out.buffer;

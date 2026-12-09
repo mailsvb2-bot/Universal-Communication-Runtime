@@ -30,7 +30,8 @@ use webrtc::{
     rtcp::{
         self, payload_feedbacks::full_intra_request::FullIntraRequest,
         payload_feedbacks::picture_loss_indication::PictureLossIndication,
-        transport_feedbacks::transport_layer_nack::TransportLayerNack,
+        receiver_report::ReceiverReport, reception_report::ReceptionReport,
+        sender_report::SenderReport, transport_feedbacks::transport_layer_nack::TransportLayerNack,
     },
     rtp_transceiver::{
         RTCPFeedback, RTCRtpTransceiverInit,
@@ -49,6 +50,11 @@ pub const RTP_ROUTE_REFRESH: Duration = Duration::from_millis(250);
 /// `DataChannel` `UCRKFRQ1` relay): many receivers cannot cause a keyframe storm.
 const RTP_PLI_INTERVAL_MS: u64 = 250;
 const RTP_MAX_SESSIONS: usize = 4096;
+/// Subscriber-leg audio loss is relayed to the publisher at most this often.
+const RTP_LOSS_FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
+/// A subscriber loss report is applied for this long (libwebrtc sends audio
+/// receiver reports about every 5 s; two missed reports retire it).
+const RTP_LOSS_REPORT_TTL_MS: u64 = 11_000;
 
 /// Which encrypted media kind a publisher wants to forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +156,8 @@ static RTP_VIDEO_GAP_SEQS: AtomicU64 = AtomicU64::new(0);
 static RTP_SUBSCRIBER_NACKED: AtomicU64 = AtomicU64::new(0);
 static RTP_RESENT_PACKETS: AtomicU64 = AtomicU64::new(0);
 static RTP_UNRECOVERABLE_GAPS: AtomicU64 = AtomicU64::new(0);
+static RTP_SUBSCRIBER_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
+static RTP_RELAYED_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_VIDEO_FRAME_STARTS: AtomicU64 = AtomicU64::new(0);
 static RTP_VIDEO_FRAME_STARTS_SEALED: AtomicU64 = AtomicU64::new(0);
 
@@ -266,6 +274,8 @@ pub struct RtpForwardCounters {
     pub subscriber_nacked_packets: u64,
     pub resent_packets: u64,
     pub unrecoverable_gaps: u64,
+    pub subscriber_loss_reports: u64,
+    pub relayed_loss_reports: u64,
 }
 
 #[must_use]
@@ -284,6 +294,8 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
         subscriber_nacked_packets: RTP_SUBSCRIBER_NACKED.load(Ordering::Relaxed),
         resent_packets: RTP_RESENT_PACKETS.load(Ordering::Relaxed),
         unrecoverable_gaps: RTP_UNRECOVERABLE_GAPS.load(Ordering::Relaxed),
+        subscriber_loss_reports: RTP_SUBSCRIBER_LOSS_REPORTS.load(Ordering::Relaxed),
+        relayed_loss_reports: RTP_RELAYED_LOSS_REPORTS.load(Ordering::Relaxed),
     }
 }
 
@@ -293,6 +305,12 @@ struct RtpEndpoint {
     video: Arc<TrackLocalStaticRTP>,
     /// SSRC of this session's own published video (for PLI), 0 = unknown.
     video_ssrc: AtomicU32,
+    /// SSRC / extended highest sequence number of this session's own
+    /// published audio, for relayed loss feedback (0 = unknown).
+    audio_ssrc: AtomicU32,
+    audio_ext_seq: AtomicU32,
+    /// Audio loss reported by the subscribers of this publisher.
+    audio_loss: Mutex<SubscriberLoss>,
     last_pli_ms: AtomicU64,
     /// Subscriber-leg retransmission history (SFU-owned NACK responder).
     audio_history: Mutex<PacketHistory>,
@@ -600,6 +618,9 @@ pub async fn prepare_rtp_session(
         audio,
         video,
         video_ssrc: AtomicU32::new(0),
+        audio_ssrc: AtomicU32::new(0),
+        audio_ext_seq: AtomicU32::new(0),
+        audio_loss: Mutex::new(SubscriberLoss::default()),
         last_pli_ms: AtomicU64::new(0),
         audio_history: Mutex::new(PacketHistory::new()),
         video_history: Mutex::new(PacketHistory::new()),
@@ -627,6 +648,7 @@ pub async fn prepare_rtp_session(
             Arc::downgrade(&endpoint),
         ));
     }
+    tokio::spawn(relay_subscriber_loss(Arc::downgrade(&endpoint)));
     let source = session_id.clone();
     let weak_endpoint = Arc::downgrade(&endpoint);
     peer.on_track(Box::new(move |track, _receiver, _transceiver| {
@@ -676,6 +698,11 @@ async fn serve_subscriber_rtcp(
         };
         if !endpoint_is_current(&subscriber, &endpoint) {
             break;
+        }
+        if kind == RtpRouteKind::Audio
+            && let Some(fraction_lost) = audio_fraction_lost(&packets)
+        {
+            record_subscriber_loss(&subscriber, &endpoint, fraction_lost);
         }
         for packet in &packets {
             if let Some(nack) = packet.as_any().downcast_ref::<TransportLayerNack>() {
@@ -889,6 +916,7 @@ impl PublisherSequence {
 
 async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpEndpoint>) {
     let kind = if track.kind() == RTPCodecType::Audio {
+        own.audio_ssrc.store(track.ssrc(), Ordering::Relaxed);
         RtpRouteKind::Audio
     } else {
         own.video_ssrc.store(track.ssrc(), Ordering::Relaxed);
@@ -899,6 +927,9 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
     let mut sequence = PublisherSequence::default();
     while let Ok((mut packet, _)) = track.read_rtp().await {
         observe_sealed_payload(kind, &packet.payload);
+        if kind == RtpRouteKind::Audio {
+            own.observe_audio_sequence(packet.header.sequence_number);
+        }
         // A replaced peer must never inherit the replacement session routes.
         let current = HUB.lock().is_ok_and(|hub| {
             hub.get(&key(&source))
@@ -986,6 +1017,157 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
                     }
                 }
             }
+        }
+    }
+}
+
+/// Loss reported by each subscriber leg of one publisher's audio.
+///
+/// The SFU terminates RTCP per leg, so without this the publisher only ever
+/// sees the loss of its own uplink: a lossy *downlink* of a receiver never
+/// reaches the sender's Opus encoder and in-band FEC stays off exactly when
+/// it is needed (audit P1-7). Only content-free loss fractions are relayed;
+/// media, keys and the E2EE envelope are untouched.
+#[derive(Default)]
+struct SubscriberLoss {
+    /// subscriber session key -> (`fraction_lost` 0..=255, received at ms).
+    reports: HashMap<String, (u8, u64)>,
+}
+
+impl SubscriberLoss {
+    fn record(&mut self, subscriber: &str, fraction_lost: u8, now: u64) {
+        self.reports
+            .retain(|_, (_, at)| now.saturating_sub(*at) < RTP_LOSS_REPORT_TTL_MS);
+        if self.reports.len() < RTP_MAX_SESSIONS || self.reports.contains_key(subscriber) {
+            self.reports
+                .insert(subscriber.to_owned(), (fraction_lost, now));
+        }
+    }
+
+    /// The worst fresh subscriber leg governs the publisher's FEC budget
+    /// (one encoder serves every receiver). `None` = nothing to relay.
+    fn worst(&self, now: u64) -> Option<u8> {
+        self.reports
+            .values()
+            .filter(|(_, at)| now.saturating_sub(*at) < RTP_LOSS_REPORT_TTL_MS)
+            .map(|(fraction, _)| *fraction)
+            .max()
+            .filter(|fraction| *fraction > 0)
+    }
+}
+
+/// Highest `fraction_lost` in the report blocks of one subscriber RTCP
+/// compound (RR, or SR when the subscriber also sends on that m-line).
+fn audio_fraction_lost(packets: &[Box<dyn rtcp::packet::Packet + Send + Sync>]) -> Option<u8> {
+    packets
+        .iter()
+        .flat_map(|packet| {
+            let any = packet.as_any();
+            any.downcast_ref::<ReceiverReport>()
+                .map(|rr| rr.reports.as_slice())
+                .or_else(|| {
+                    any.downcast_ref::<SenderReport>()
+                        .map(|sr| sr.reports.as_slice())
+                })
+                .unwrap_or_default()
+        })
+        .map(|report| report.fraction_lost)
+        .max()
+}
+
+impl RtpEndpoint {
+    /// Single writer: the publisher's own audio `forward_track` task.
+    fn observe_audio_sequence(&self, seq: u16) {
+        let next = extend_sequence(self.audio_ext_seq.load(Ordering::Relaxed), seq);
+        self.audio_ext_seq.store(next, Ordering::Relaxed);
+    }
+}
+
+/// Extend a 16-bit RTP sequence number with the wrap count of `previous`.
+fn extend_sequence(previous: u32, seq: u16) -> u32 {
+    let cycles = previous & 0xFFFF_0000;
+    let last = (previous & 0xFFFF) as u16;
+    if previous == 0 {
+        return u32::from(seq);
+    }
+    let delta = seq.wrapping_sub(last).cast_signed();
+    if delta <= 0 {
+        return previous;
+    }
+    if seq < last {
+        cycles.wrapping_add(0x1_0000) | u32::from(seq)
+    } else {
+        cycles | u32::from(seq)
+    }
+}
+
+fn record_subscriber_loss(subscriber: &str, endpoint: &Arc<RtpEndpoint>, fraction_lost: u8) {
+    RTP_SUBSCRIBER_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
+    let source = endpoint.audio_history.lock().ok().and_then(|history| {
+        history
+            .owner
+            .as_ref()
+            .and_then(|(id, weak)| weak.upgrade().map(|owner| (id.clone(), owner)))
+    });
+    // Only a publisher currently routed to this subscriber receives it.
+    if let Some((id, publisher)) = source
+        && route_allowed(&id, &publisher, subscriber, endpoint, RtpRouteKind::Audio)
+        && let Ok(mut loss) = publisher.audio_loss.lock()
+    {
+        loss.record(subscriber, fraction_lost, now_ms());
+    }
+}
+
+/// RTCP receiver report carrying the subscribers' worst audio loss for the
+/// publisher's own audio SSRC (libwebrtc feeds RR `fraction_lost` to the Opus
+/// encoder: packet-loss percentage -> in-band FEC / bitrate).
+fn loss_feedback_report(media_ssrc: u32, ext_seq: u32, fraction_lost: u8) -> ReceiverReport {
+    ReceiverReport {
+        ssrc: 0,
+        reports: vec![ReceptionReport {
+            ssrc: media_ssrc,
+            fraction_lost,
+            total_lost: 0,
+            last_sequence_number: ext_seq,
+            jitter: 0,
+            last_sender_report: 0,
+            delay: 0,
+        }],
+        profile_extensions: bytes::Bytes::new(),
+    }
+}
+
+async fn relay_subscriber_loss(weak: Weak<RtpEndpoint>) {
+    let mut tick = tokio::time::interval(RTP_LOSS_FEEDBACK_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let Some(publisher) = weak.upgrade() else {
+            break;
+        };
+        let ssrc = publisher.audio_ssrc.load(Ordering::Relaxed);
+        let Some(fraction) = publisher
+            .audio_loss
+            .lock()
+            .ok()
+            .and_then(|loss| loss.worst(now_ms()))
+        else {
+            continue;
+        };
+        if ssrc == 0 {
+            continue;
+        }
+        let Some(peer) = publisher.peer.upgrade() else {
+            break;
+        };
+        let report: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(loss_feedback_report(
+            ssrc,
+            publisher.audio_ext_seq.load(Ordering::Relaxed),
+            fraction,
+        ));
+        drop(publisher);
+        if peer.write_rtcp(&[report]).await.is_ok() {
+            RTP_RELAYED_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -1170,6 +1352,85 @@ mod tests {
         let before = RTP_VIDEO_FRAME_STARTS_SEALED.load(Ordering::Relaxed);
         observe_sealed_payload(RtpRouteKind::Video, &sealed);
         assert!(RTP_VIDEO_FRAME_STARTS_SEALED.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn subscriber_audio_loss_reaches_publisher_feedback() {
+        use webrtc::util::{Marshal as _, Unmarshal as _};
+        // RR and SR (sendrecv subscriber) report blocks both carry the leg loss.
+        let rr: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(ReceiverReport {
+            ssrc: 7,
+            reports: vec![
+                ReceptionReport {
+                    ssrc: 1,
+                    fraction_lost: 5,
+                    ..Default::default()
+                },
+                ReceptionReport {
+                    ssrc: 2,
+                    fraction_lost: 13,
+                    ..Default::default()
+                },
+            ],
+            profile_extensions: bytes::Bytes::new(),
+        });
+        let sr: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(SenderReport {
+            ssrc: 8,
+            reports: vec![ReceptionReport {
+                ssrc: 1,
+                fraction_lost: 9,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let pli: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(PictureLossIndication {
+            sender_ssrc: 0,
+            media_ssrc: 1,
+        });
+        assert_eq!(audio_fraction_lost(&[rr]), Some(13));
+        assert_eq!(audio_fraction_lost(&[sr]), Some(9));
+        assert_eq!(audio_fraction_lost(&[pli]), None);
+
+        // Worst fresh subscriber governs; zero/expired reports relay nothing.
+        let mut loss = SubscriberLoss::default();
+        assert_eq!(loss.worst(1_000), None);
+        loss.record("a", 0, 1_000);
+        assert_eq!(loss.worst(1_000), None, "no loss = no synthetic feedback");
+        loss.record("b", 6, 1_000); // ~2.3 % on subscriber b's downlink
+        loss.record("c", 3, 2_000);
+        assert_eq!(loss.worst(2_000), Some(6));
+        loss.record("b", 0, 3_000);
+        assert_eq!(loss.worst(3_000), Some(3));
+        assert_eq!(
+            loss.worst(2_000 + RTP_LOSS_REPORT_TTL_MS),
+            None,
+            "stale reports expire"
+        );
+        loss.record("d", 1, 50_000);
+        assert_eq!(loss.reports.len(), 1, "expired subscribers are pruned");
+
+        // The relayed report addresses the publisher's own audio SSRC and
+        // round-trips through the RTCP wire format.
+        let report = loss_feedback_report(0xABCD_0001, 0x0002_0010, 6);
+        let wire = report.marshal().expect("marshal");
+        let parsed = ReceiverReport::unmarshal(&mut wire.clone()).expect("unmarshal");
+        assert_eq!(parsed.reports.len(), 1);
+        assert_eq!(parsed.reports[0].ssrc, 0xABCD_0001);
+        assert_eq!(parsed.reports[0].fraction_lost, 6);
+        assert_eq!(parsed.reports[0].last_sequence_number, 0x0002_0010);
+    }
+
+    #[test]
+    fn extended_audio_sequence_wraps_and_ignores_reordering() {
+        assert_eq!(extend_sequence(0, 65_530), 65_530);
+        assert_eq!(extend_sequence(65_530, 65_535), 65_535);
+        assert_eq!(extend_sequence(65_535, 2), 0x1_0002);
+        assert_eq!(
+            extend_sequence(0x1_0002, 65_534),
+            0x1_0002,
+            "late packet keeps the maximum"
+        );
+        assert_eq!(extend_sequence(0x1_0002, 3), 0x1_0003);
     }
 
     #[test]

@@ -24,6 +24,14 @@ for(const critical of ["holdRoomPresence","reportAdaptiveMedia","reportLocalAudi
 }
 assert.doesNotMatch(source,/setInterval\(holdRoomPresence[^)]*ucrBackgroundIdle/,"presence must keep running");
 assert.doesNotMatch(source,/heartbeatTimer=setInterval\(\(\)=>\{if\(ucrBackgroundIdle/,"heartbeat must keep running");
-const vis=source.slice(source.indexOf('addEventListener("visibilitychange"'));
-for(const f of ["pollChat()","pollReactions()","pollActiveSpeaker()","refreshRoomRoster()"])assert.ok(vis.slice(0,600).includes(f),`catch-up ${f}`);
+assert.doesNotMatch(source,/function ucrHeartbeatTick\(\)\{\s*if\(ucrBackgroundIdle/,"heartbeat tick must keep running");
+// Slice the WHOLE visibilitychange handler (up to the next top-level
+// listener) instead of a fixed 600-character window: the handler now starts
+// with the suspended-call resume block, and a character budget made this
+// test fail although every catch-up poll is present.
+const visFrom=source.indexOf('addEventListener("visibilitychange"');
+const visTo=source.indexOf('window.addEventListener("pageshow"',visFrom);
+assert.ok(visFrom>0&&visTo>visFrom,"visibilitychange handler");
+const vis=source.slice(visFrom,visTo);
+for(const f of ["pollChat()","pollReactions()","pollActiveSpeaker()","refreshRoomRoster()"])assert.ok(vis.includes(f),`catch-up ${f}`);
 console.log("hidden-tab timer policy: ok");
