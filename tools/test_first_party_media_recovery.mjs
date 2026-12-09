@@ -615,7 +615,8 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  assert.ok(changes.some(x=>x.kind==="audio"&&x.maxBitrate===24000));
  assert.ok(changes.some(x=>x.kind==="video"&&x.active===false));
  bwe=2000000;
- for(let i=0;i<10;i++){now+=1000;bytes+=100;c.window.__ucrNativeRtpE2ee.lastAuthenticatedOpenAt=now;await tick();await Promise.resolve();}
+ // Stepping up needs >=10 s of a sustained higher tier (r5: tier flapping).
+ for(let i=0;i<12;i++){now+=1000;bytes+=100;c.window.__ucrNativeRtpE2ee.lastAuthenticatedOpenAt=now;await tick();await Promise.resolve();}
  assert.ok(changes.some(x=>x.kind==="video"&&x.active===true),"video resumes after sustained recovery");
  assert.equal(c.window.__ucrNativeRtpHealth.turn.relayObserved,false);
  c.mediaCaptureGeneration++;
