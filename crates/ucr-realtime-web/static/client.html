@@ -3512,6 +3512,9 @@ function scheduleStreamRetry(){
   streamRetryTimer=setTimeout(()=>{streamRetryTimer=null;openStream();},STREAM_RETRY_MS);
 }
 async function openStream(){
+  // The legacy plaintext SSE downlink carries no call media in native RTP
+  // mode (the server answers 404); never open it there (audit P3-1).
+  if(typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode)return;
   if(!sessionActive||!mediaActive||(!joinedDirectMediaLifetime()&&Date.now()>=claims.expires)||streamAbort)return;
   const controller=new AbortController();streamAbort=controller;
   try{
