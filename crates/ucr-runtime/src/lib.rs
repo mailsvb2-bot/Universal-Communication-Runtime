@@ -28,8 +28,8 @@ use tonic::transport::{
 use ucr_api_grpc::{
     GrpcAttachmentService, GrpcCallService, GrpcConferenceService, GrpcDeviceService,
     GrpcEventService, GrpcGroupService, GrpcIntegrationService, GrpcMachineAuthService,
-    GrpcOperatorRuntimeService, GrpcRealtimeService, GrpcRecordingService, GrpcSfuNodeMediaService,
-    GrpcSfuPlacementService, GrpcStoreForwardService, GrpcSyncService,
+    GrpcOperatorRuntimeService, GrpcRealtimeService, GrpcRecordingService, GrpcRecoveryService,
+    GrpcSfuNodeMediaService, GrpcSfuPlacementService, GrpcStoreForwardService, GrpcSyncService,
     GrpcUniversalConferenceService, MachineAuthDiscovery, MachineTokenVerificationKeyProvider,
     OperatorRuntimeHealthSource, OperatorSfuClusterControl, OperatorSfuClusterError,
     OperatorSfuNodeHeartbeat, PlacementAwareSfuNodeRouter, RealtimeSfuMediaRouter,
@@ -39,18 +39,20 @@ use ucr_api_grpc::{
     conference_service_server, device_service_server, event_service_server,
     expire_due_recordings_once, group_service_server, integration_service_server,
     machine_auth_service_server, operator_runtime_service_server, pb, realtime_service_server,
-    recording_provider_ready_event, recording_service_server, sfu_node_media_service_server,
-    sfu_placement_service_server, store_forward_service_server, sync_service_server,
-    universal_conference_service_server,
+    recording_provider_ready_event, recording_service_server, recovery_service_server,
+    sfu_node_media_service_server, sfu_placement_service_server, store_forward_service_server,
+    sync_service_server, universal_conference_service_server,
 };
 use ucr_conference::ConferenceRuntimeState;
 use ucr_core::{
-    DurableStoreError, EventWebhookDispatcher, MAX_ACTIVE_RECORDINGS_PER_CALL,
-    MAX_RECORDING_PROVIDER_OPERATION_BATCH, MAX_RECORDING_RETENTION_BATCH, RecordingMediaProvider,
-    RecordingProviderCaptureContext, RecordingProviderDispatchSweep, RecordingProviderError,
-    RecordingProviderHealth, RecordingProviderOperation, RecordingProviderOperationState,
-    RecordingProviderOperationStore, RecordingProviderRequest, RecordingStore, StorageHealth,
-    StorageProvider, SystemEventDeliveryClock, SystemServiceQuotaClock, WebhookDispatchOutcome,
+    DeviceReverificationVerificationError, DeviceReverificationVerifier, DurableStoreError,
+    EventWebhookDispatcher, MAX_ACTIVE_RECORDINGS_PER_CALL, MAX_RECORDING_PROVIDER_OPERATION_BATCH,
+    MAX_RECORDING_RETENTION_BATCH, RecordingMediaProvider, RecordingProviderCaptureContext,
+    RecordingProviderDispatchSweep, RecordingProviderError, RecordingProviderHealth,
+    RecordingProviderOperation, RecordingProviderOperationState, RecordingProviderOperationStore,
+    RecordingProviderRequest, RecordingStore, RecoveryAuthorityVerificationError,
+    RecoveryAuthorityVerifier, StorageHealth, StorageProvider, SystemEventDeliveryClock,
+    SystemServiceQuotaClock, WebhookDispatchOutcome,
     dispatch_recording_provider_operations_with_ready_once, generate_opaque_id,
     recover_recording_provider_ready_events_once,
 };
@@ -59,8 +61,9 @@ use ucr_crypto::{
     MachineTokenSigningKey,
 };
 use ucr_model::{
-    EncryptedGroupMediaFrame, EventEnvelope, EventSubscriptionId, IceTransportPolicy, KeyId,
-    NamespaceId, OpaqueId, SfuForwardEnvelope, TenantId, TenantScope,
+    DeviceDescriptor, EncryptedGroupMediaFrame, EventEnvelope, EventSubscriptionId,
+    IceTransportPolicy, KeyId, NamespaceId, OpaqueId, RecoveryPlan, RecoveryRequest,
+    SfuForwardEnvelope, TenantId, TenantScope,
 };
 use ucr_protocol::{CanonicalError, CanonicalErrorCode};
 use ucr_realtime::{JoinTokenIssuer, JoinTokenKey, RealtimeSessionRegistry};
@@ -2653,6 +2656,31 @@ async fn bind_realtime_operator_listener(
         .map(Some)
 }
 
+// Plan administration uses the durable owner without requiring possession of a
+// recovery secret. Execution must remain unavailable until the host supplies
+// real independent proof providers; ordinary service permissions are not proof.
+#[derive(Debug)]
+struct UnconfiguredRecoveryProofProvider;
+
+impl RecoveryAuthorityVerifier for UnconfiguredRecoveryProofProvider {
+    fn verify_authority(
+        &self,
+        _plan: &RecoveryPlan,
+        _request: &RecoveryRequest,
+    ) -> Result<(), RecoveryAuthorityVerificationError> {
+        Err(RecoveryAuthorityVerificationError::Unavailable)
+    }
+}
+
+impl DeviceReverificationVerifier for UnconfiguredRecoveryProofProvider {
+    fn verify_reverification(
+        &self,
+        _device: &DeviceDescriptor,
+    ) -> Result<(), DeviceReverificationVerificationError> {
+        Err(DeviceReverificationVerificationError::Unavailable)
+    }
+}
+
 async fn serve_api_public_services(
     clock: Arc<SystemServiceQuotaClock>,
     event_clock: Arc<SystemEventDeliveryClock>,
@@ -2689,6 +2717,13 @@ async fn serve_api_public_services(
             Arc::clone(&store),
         )))
         .add_service(attachment_service_server(attachment_service))
+        .add_service(recovery_service_server(GrpcRecoveryService::new(
+            Arc::clone(&clock),
+            Arc::clone(&authorization),
+            Arc::clone(&store),
+            Arc::new(UnconfiguredRecoveryProofProvider),
+            Arc::new(UnconfiguredRecoveryProofProvider),
+        )))
         .add_service(group_service_server(GrpcGroupService::new(
             Arc::clone(&clock),
             Arc::clone(&authorization),
@@ -2792,6 +2827,13 @@ async fn serve_realtime_services(
             Arc::clone(&store),
         )))
         .add_service(attachment_service_server(attachment_service))
+        .add_service(recovery_service_server(GrpcRecoveryService::new(
+            Arc::clone(&clock),
+            Arc::clone(&authorization),
+            Arc::clone(&store),
+            Arc::new(UnconfiguredRecoveryProofProvider),
+            Arc::new(UnconfiguredRecoveryProofProvider),
+        )))
         .add_service(group_service_server(GrpcGroupService::new(
             Arc::clone(&clock),
             Arc::clone(&authorization),
