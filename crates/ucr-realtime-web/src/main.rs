@@ -4225,6 +4225,15 @@ mod tests {
     }
 
     #[test]
+    fn client_reload_resumes_the_direct_call_only_through_start() {
+        let html = super::CLIENT_HTML;
+        assert!(html.contains("||ucrResumeFirstPartyCallAfterReload()))){"));
+        assert!(html.contains("location.replace(\"/start\");\n    return true;"));
+        assert!(html.contains("if(attempts>=3)return false;"));
+        assert!(html.contains("if(!hint||hint.stopRequested||hint.callId!==callId"));
+    }
+
+    #[test]
     fn release_revision_matches_manifest_tool_and_paths_are_strict() {
         // Same vector as tools/verify_release_artifacts.py release_revision().
         let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));

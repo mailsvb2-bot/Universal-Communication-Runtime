@@ -648,6 +648,31 @@ function ucrShowFreshFirstPartyAdmission(autoRecover=false){
     link
   );
 }
+// A reload strips the one-time #ucr_join fragment (replaceState above), so an
+// accepted Direct Call would otherwise dead-end on "Missing #ucr_join grant"
+// while the peer waits. Route ONLY through the canonical /start re-admission:
+// it re-authenticates the Device, inspects the exact Call and issues a fresh
+// grant. The same-tab locator authorizes nothing; attempts share the bounded
+// recovery counter so a permanent failure cannot loop.
+function ucrResumeFirstPartyCallAfterReload(){
+  try{
+    if(sessionStorage.getItem("ucrLocalRoom")==="1"||!navigator.onLine)return false;
+    const callId=sessionStorage.getItem("ucrFirstPartyDirectCall");
+    if(!/^fp-[av]-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(callId||""))return false;
+    const hint=JSON.parse(sessionStorage.getItem("ucr.first-party.active-call.v1")||"null");
+    if(!hint||hint.stopRequested||hint.callId!==callId||typeof hint.scope!=="string")return false;
+    const key="ucr.recovery.attempt.v1:"+hint.scope+":"+hint.callId;
+    const now=Date.now();
+    const previous=JSON.parse(sessionStorage.getItem(key)||"null");
+    const attempts=previous&&now-previous.at<60000?previous.count:0;
+    if(attempts>=3)return false;
+    sessionStorage.setItem(key,JSON.stringify({at:now,count:attempts+1}));
+    ui.join.disabled=true;
+    ui.status.textContent="Восстанавливаем звонок после перезагрузки страницы…";
+    location.replace("/start");
+    return true;
+  }catch(_){return false;}
+}
 const UCR_CANDIDATE_TYPES=new Set(["host","srflx","prflx","relay"]);
 function ucrSanitizeCandidateType(value){
   return UCR_CANDIDATE_TYPES.has(value)?value:null;
@@ -1189,7 +1214,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-10-arch-audit-r1";
+const UCR_CLIENT_BUILD="2026-12-10-arch-audit-r2";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -7395,7 +7420,7 @@ try{
   // Signed fragment grants are not shared media secrets.
   // /room has no grant yet. The form and the call share this document, so the
   // click's MediaStream is the call stream. A pasted grant still joins below.
-  if(!(!token&&typeof beginLocalRoomLobby==="function"&&beginLocalRoomLobby())){
+  if(!(!token&&((typeof beginLocalRoomLobby==="function"&&beginLocalRoomLobby())||ucrResumeFirstPartyCallAfterReload()))){
   if(!token)throw new Error("Missing #ucr_join grant");
   claims=readGrant(token);firstPartyAcceptedMediaKind=null;
   if(Date.now()>=claims.expires)throw new Error("Join grant has expired");
