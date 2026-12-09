@@ -3524,6 +3524,8 @@ fn evaluate_encrypted_rtp_routes(
     if publishers.is_empty() {
         return;
     }
+    // Sessions that currently own a live RTP peer (the only possible recipients).
+    let live = publishers.clone();
     let Ok(now_unix_ms) = runtime_now_unix_ms() else {
         return;
     };
@@ -3543,22 +3545,11 @@ fn evaluate_encrypted_rtp_routes(
             ucr_webrtc::set_rtp_routes(&publisher, None, None, None);
             continue;
         }
-        let targets: Vec<ucr_model::SessionId> = active
-            .iter()
-            .filter(|other| {
-                other.scope == claims.scope
-                    && other.call_id == claims.call_id
-                    && other.session_id != claims.session_id
-            })
-            .map(|other| other.session_id.clone())
-            .collect();
-        let recipient = (targets.len() == 1)
-            .then(|| active.iter().find(|other| other.session_id == targets[0]))
-            .flatten();
-        let Some(recipient) = recipient else {
+        let Some(recipient) = encrypted_rtp_route_recipient(&active, claims, &live) else {
             ucr_webrtc::set_rtp_routes(&publisher, None, None, None);
             continue;
         };
+        let targets = vec![recipient.session_id.clone()];
         // Per media kind: the publisher's send permission AND the recipient's
         // receive permission, as the DataChannel SFU path requires.
         let allowed = |kind| {
@@ -3576,6 +3567,63 @@ fn evaluate_encrypted_rtp_routes(
             allowed(ucr_model::MediaKind::Video),
             service.encrypted_rtp_bandwidth_charge(claims).ok(),
         );
+    }
+}
+
+/// The single counterpart of a Direct Call publisher on the experimental RTP
+/// path (exactly one other participant Device, no group mixing).
+///
+/// A re-admission (page reload, `/start` recovery, a killed mobile tab) issues
+/// a NEW Join with a new `SessionId`, while the previous session of the same
+/// Device stays in the registry until `CONNECTED_HEARTBEAT_GRACE_MS` (120 s)
+/// because no Leave was sent. Counting every session of the Call made such a
+/// Call look like three parties, so BOTH directions lost their routes for up
+/// to two minutes after any recovery. Instead:
+/// - only sessions that currently own a live RTP peer can receive;
+/// - the publisher's own Device (an older tab of itself) is never a recipient;
+/// - several live sessions of the same counterpart Device collapse to its
+///   newest Join (latest `issued_at`, then latest registry position);
+/// - anything other than exactly one counterpart Device still fails closed.
+///
+/// Authorization is unchanged: the caller still checks publish/receive
+/// permission of the chosen recipient for every media kind.
+fn encrypted_rtp_route_recipient<'a>(
+    active: &'a [ucr_realtime::RealtimeSessionClaims],
+    publisher: &ucr_realtime::RealtimeSessionClaims,
+    live: &[ucr_model::SessionId],
+) -> Option<&'a ucr_realtime::RealtimeSessionClaims> {
+    let device = |claims: &ucr_realtime::RealtimeSessionClaims| {
+        (
+            claims.participant.principal_id.clone(),
+            claims.device_id.clone(),
+        )
+    };
+    let own = device(publisher);
+    let mut newest: Vec<(usize, &'a ucr_realtime::RealtimeSessionClaims)> = Vec::new();
+    for (index, other) in active.iter().enumerate() {
+        if other.scope != publisher.scope
+            || other.call_id != publisher.call_id
+            || other.session_id == publisher.session_id
+            || device(other) == own
+            || !live.contains(&other.session_id)
+        {
+            continue;
+        }
+        match newest
+            .iter_mut()
+            .find(|(_, current)| device(current) == device(other))
+        {
+            Some(slot) => {
+                if (other.issued_at_unix_ms, index) >= (slot.1.issued_at_unix_ms, slot.0) {
+                    *slot = (index, other);
+                }
+            }
+            None => newest.push((index, other)),
+        }
+    }
+    match newest.as_slice() {
+        [(_, recipient)] => Some(*recipient),
+        _ => None,
     }
 }
 
@@ -4076,6 +4124,113 @@ const fn health_label(health: StorageHealth) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rtp_claims(
+        principal: &str,
+        device: &str,
+        session: &str,
+        issued: i64,
+    ) -> ucr_realtime::RealtimeSessionClaims {
+        let id = |value: &str| ucr_model::OpaqueId::new(value.to_owned()).expect("opaque id");
+        ucr_realtime::RealtimeSessionClaims {
+            scope: ucr_model::TenantScope {
+                tenant_id: ucr_model::TenantId::from_opaque(id("tenant")),
+                namespace_id: None,
+            },
+            call_id: ucr_model::CallId::from_opaque(id("fp-m-route-call")),
+            participant: ucr_model::PrincipalRef {
+                principal_id: ucr_model::PrincipalId::from_opaque(id(principal)),
+                kind: ucr_model::PrincipalKind::Person,
+            },
+            device_id: Some(ucr_model::DeviceId::from_opaque(id(device))),
+            session_id: ucr_model::SessionId::from_opaque(id(session)),
+            issued_at_unix_ms: issued,
+            not_before_unix_ms: issued,
+            expires_at_unix_ms: issued + 600_000,
+            use_policy: ucr_realtime::JoinGrantUsePolicy::SingleUse,
+        }
+    }
+
+    #[test]
+    fn rtp_route_survives_readmission_of_either_side() {
+        let a = rtp_claims("alice", "alice-phone", "a-1", 1_000);
+        let b_old = rtp_claims("bob", "bob-pc", "b-1", 1_000);
+        let b_new = rtp_claims("bob", "bob-pc", "b-2", 50_000);
+        let a_new = rtp_claims("alice", "alice-phone", "a-2", 60_000);
+        let live = |list: &[&ucr_realtime::RealtimeSessionClaims]| {
+            list.iter()
+                .map(|c| c.session_id.clone())
+                .collect::<Vec<_>>()
+        };
+        // Plain 1:1.
+        let active = vec![a.clone(), b_old.clone()];
+        assert_eq!(
+            encrypted_rtp_route_recipient(&active, &a, &live(&[&a, &b_old])).map(|c| &c.session_id),
+            Some(&b_old.session_id)
+        );
+        // Bob re-admitted (reload / recovery): his old session is still in the
+        // registry for up to 120 s and may still hold a peer. Alice must route
+        // to Bob's NEWEST Join, not drop every route.
+        let active = vec![a.clone(), b_old.clone(), b_new.clone()];
+        assert_eq!(
+            encrypted_rtp_route_recipient(&active, &a, &live(&[&a, &b_old, &b_new]))
+                .map(|c| &c.session_id),
+            Some(&b_new.session_id)
+        );
+        // Bob's new session must not count his own stale session as a party.
+        assert_eq!(
+            encrypted_rtp_route_recipient(&active, &b_new, &live(&[&a, &b_old, &b_new]))
+                .map(|c| &c.session_id),
+            Some(&a.session_id)
+        );
+        // A session without a live RTP peer can never be the recipient.
+        assert_eq!(
+            encrypted_rtp_route_recipient(&active, &a, &live(&[&a, &b_old])).map(|c| &c.session_id),
+            Some(&b_old.session_id)
+        );
+        // Both re-admitted.
+        let active = vec![a.clone(), b_old.clone(), b_new.clone(), a_new.clone()];
+        assert_eq!(
+            encrypted_rtp_route_recipient(&active, &a_new, &live(&[&a, &b_new, &a_new]))
+                .map(|c| &c.session_id),
+            Some(&b_new.session_id)
+        );
+    }
+
+    #[test]
+    fn rtp_route_still_fails_closed_for_groups_and_other_calls() {
+        let a = rtp_claims("alice", "alice-phone", "a-1", 1_000);
+        let b = rtp_claims("bob", "bob-pc", "b-1", 1_000);
+        let c = rtp_claims("carol", "carol-pc", "c-1", 1_000);
+        let all = [a.clone(), b.clone(), c.clone()];
+        let live: Vec<_> = all.iter().map(|x| x.session_id.clone()).collect();
+        assert!(
+            encrypted_rtp_route_recipient(&all, &a, &live).is_none(),
+            "three Devices = group"
+        );
+        // A second Device of the same principal is a distinct party, not a duplicate.
+        let b2 = rtp_claims("bob", "bob-tablet", "b-9", 2_000);
+        let set = [a.clone(), b.clone(), b2.clone()];
+        let live: Vec<_> = set.iter().map(|x| x.session_id.clone()).collect();
+        assert!(encrypted_rtp_route_recipient(&set, &a, &live).is_none());
+        // Another Call never counts.
+        let mut other = rtp_claims("bob", "bob-pc", "b-x", 9_000);
+        other.call_id = ucr_model::CallId::from_opaque(
+            ucr_model::OpaqueId::new("fp-m-other".to_owned()).expect("id"),
+        );
+        let set = [a.clone(), other.clone()];
+        let live: Vec<_> = set.iter().map(|x| x.session_id.clone()).collect();
+        assert!(encrypted_rtp_route_recipient(&set, &a, &live).is_none());
+        // Alone in the Call.
+        assert!(
+            encrypted_rtp_route_recipient(
+                std::slice::from_ref(&a),
+                &a,
+                std::slice::from_ref(&a.session_id)
+            )
+            .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn grpc_incoming_accepts_with_nodelay() {
