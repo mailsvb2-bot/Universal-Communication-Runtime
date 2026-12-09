@@ -1,0 +1,344 @@
+#!/usr/bin/env node
+// Connection-quality regression for the r5 field dumps (2026-12-09, Windows
+// Chrome PC + Android Chrome phone, native E2EE RTP):
+//  - the phone sat ~75 s on a pair that was "in-progress" in 44 % of ticks with
+//    12-29 % relayed uplink loss; only a later full stall recovered it, and
+//    the stall itself waited 6 s because the flipping pair reset "unhealthy";
+//  - the PC stayed in tier 0 (video off) for the whole call at BWE 110k: the
+//    congestion controller does not estimate far above the traffic it sends;
+//  - tier 1 (100k video) + ~82k E2EE voice on a 164k estimate flapped 0<->1;
+//  - receivers showed "camera off" while the remote camera was on;
+//  - Android noise suppression produced false "privacy mute" warnings.
+// Executes the ACTUAL client helpers and the ACTUAL native RTP health owner.
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import vm from "node:vm";
+
+const html=readFileSync(process.env.UCR_CLIENT_HTML||"crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+const failures=[];
+async function check(name,fn){
+  try{await fn();console.log("ok   "+name);}
+  catch(e){failures.push(name);console.log("FAIL "+name+": "+(e.message||e).split("\n")[0]);}
+}
+function section(begin,end){
+  const from=html.indexOf(begin),to=html.indexOf(end,from+begin.length);
+  return from>=0&&to>from?html.slice(from,to):"";
+}
+const helpers=section("// Voice packetization (audio-quality)","function ucrStartNativeRtpHealth(pc){");
+const healthSrc=section("function ucrStartNativeRtpHealth(pc){","function ucrShortHash(");
+const OFFER=["v=0","o=- 1 2 IN IP4 127.0.0.1","s=-","t=0 0","a=group:BUNDLE 0 1",
+  "m=audio 9 UDP/TLS/RTP/SAVPF 111","c=IN IP4 0.0.0.0","a=mid:0","a=rtpmap:111 opus/48000/2","a=fmtp:111 minptime=10;useinbandfec=1",
+  "m=video 9 UDP/TLS/RTP/SAVPF 96","c=IN IP4 0.0.0.0","a=mid:1","a=rtpmap:96 VP8/90000",""].join("\r\n");
+
+function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
+  const st={now:100000,tick:null,events:[],bwe,remoteLoss:0,pair:"succeeded",rtt:.05,aIn:0,aOut:0,inBytes:0,outBytes:0,
+    concealed:0,samples:0,energy:0,sealed:0,sealedBytes:0,plainBytes:0,requests:0,changes:[],
+    remote:{type:"offer",sdp:OFFER},signaling:"stable",gap:60,remotePtime:20,
+    local:{candidateType:"host",protocol:"udp",address:"2a00:1::5"},remoteCand:{candidateType:"prflx"}};
+  const track=kind=>({kind,enabled:true,readyState:"live"});
+  st.micTrack=track("audio");
+  const sender=t=>({track:t,getParameters:()=>({encodings:[{}]}),setParameters:async p=>{st.changes.push({at:st.now,kind:t.kind,...p.encodings[0]});}});
+  const senders=[sender(st.micTrack),sender(track("video"))];
+  const pc={connectionState:"connected",iceConnectionState:"connected",iceGatheringState:"complete",
+    get signalingState(){return st.signaling;},get remoteDescription(){return st.remote;},localDescription:{type:"answer",sdp:"x"},
+    async setRemoteDescription(d){if(d.type==="rollback"){st.signaling="stable";st.remote=st.stableRemote;return;}st.stableRemote=st.remote;st.remote=d;st.signaling="have-remote-offer";},
+    async createAnswer(){return {type:"answer",sdp:"a"};},async setLocalDescription(){st.signaling="stable";},
+    getSenders:()=>senders,getTransceivers:()=>[{receiver:{track:{kind:"audio"}},sender:senders[0]}],
+    getStats:async()=>new Map([
+      ["oa",{type:"outbound-rtp",kind:"audio",bytesSent:st.outBytes,packetsSent:st.aOut,targetBitrate:24000}],
+      ["ra",{type:"remote-inbound-rtp",kind:"audio",fractionLost:st.remoteLoss}],
+      ["ms",{type:"media-source",kind:"audio",totalAudioEnergy:st.energy,audioLevel:0}],
+      ["ia",{type:"inbound-rtp",kind:"audio",bytesReceived:st.inBytes,packetsReceived:st.aIn,totalSamplesReceived:st.samples,concealedSamples:st.concealed,
+        silentConcealedSamples:0,removedSamplesForAcceleration:0,insertedSamplesForDeceleration:0,jitterBufferDelay:0,jitterBufferEmittedCount:0}],
+      ["t",{type:"transport",selectedCandidatePairId:"p",dtlsState:"connected"}],
+      ["p",{state:st.pair,availableOutgoingBitrate:st.bwe,currentRoundTripTime:st.rtt,localCandidateId:"lc",remoteCandidateId:"rc"}],
+      ["lc",{type:"local-candidate",...st.local}],["rc",{type:"remote-candidate",...st.remoteCand}]])};
+  const e2ee={get sealedAudio(){return st.sealed;},get sealedAudioBytes(){return st.sealedBytes;},get plainAudioBytes(){return st.plainBytes;},
+    audioSealWindowMaxMs:1,audioOpenWindowMaxMs:1,audioRecvGapWindowMaxMs:0,lastAuthenticatedOpenAt:0,openedAudio:0,openedVideo:0};
+  const c={peer:pc,mediaCaptureGeneration:1,sessionActive:true,mediaActive:true,restarting:false,webrtcNeedsPeerRebuild:false,
+    navigator:{onLine:true},document:{hidden:false,getElementById:()=>null},claims,
+    receiveSubscriptionFingerprint:null,ucrRemoteAbsentSince:0,localStream:null,setTimeout,clearTimeout,ucrIceGather:{turnHasUrls:true},
+    ucrRecordDiagnostic:m=>st.events.push(m),ucrArchiveDiagnostics(){},scheduleWebRtcRetry:()=>{st.requests++;st.requestAt.push(st.now);},
+    ucrLocalTrackFor:()=>st.micTrack,syncReceiveSubscriptions:async()=>{},
+    window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:e2ee,__ucrVideoCounters:{lastRenderedAt:0},ucrRequestRemoteVideoKeyframe(){}},
+    Date:{now:()=>st.now},setInterval:fn=>{st.tick=fn;return 1;},clearInterval(){}};
+  st.requestAt=[];
+  vm.runInNewContext(helpers+healthSrc+"\nthis.start=ucrStartNativeRtpHealth;",c);
+  st.c=c;st.e2ee=e2ee;st.start=()=>c.start(pc);st.start();
+  st.step=async(n,mutate)=>{for(let i=0;i<n;i++){st.now+=1000;
+    mutate?.(st,i);
+    if(!st.stalled){const pk=1000/st.remotePtime;st.aIn+=pk;st.inBytes+=pk*200;st.samples+=48000;}
+    st.aOut+=50;st.outBytes+=50*200;st.sealed+=50;st.sealedBytes+=50*(158+60);st.plainBytes+=50*60;
+    e2ee.audioRecvGapWindowMaxMs=st.gap;
+    if(!st.stalled){e2ee.lastAuthenticatedOpenAt=st.now;e2ee.openedAudio+=50;}
+    await st.tick();for(let k=0;k<8;k++)await Promise.resolve();}};
+  return st;
+}
+const H=st=>st.c.window.__ucrNativeRtpHealth;
+const videoChanges=st=>st.changes.filter(x=>x.kind==="video");
+
+await check("degraded-path evidence (pure)",async()=>{
+  const c={};vm.runInNewContext(helpers+"\nthis.f=ucrPathDegradedReason;this.g=ucrSlowRecvGapMs;this.t=ucrNativeTierFor;",c);
+  const t=(o={})=>({inProgress:false,loss:0,rttMs:50,audioIn:true,concealedPct:0,...o});
+  assert.equal(c.f(Array(9).fill(t({inProgress:true}))),null,"needs 10 s of evidence");
+  assert.equal(c.f(Array(10).fill(0).map((_,i)=>t({inProgress:i%2===0}))),"pair-in-progress-5/10");
+  assert.equal(c.f(Array(10).fill(0).map((_,i)=>t({inProgress:i===3}))),null,"a single in-progress tick is not degradation");
+  assert.equal(c.f(Array(10).fill(t({inProgress:true,settled:false}))),null,"checks delayed by our own rate change are not path evidence");
+  assert.equal(c.f(Array(10).fill(t({loss:0.15}))),"relayed-loss-15%");
+  assert.equal(c.f(Array(10).fill(t({loss:0.05}))),null);
+  assert.equal(c.f(Array(10).fill(t({concealedPct:30}))),null,"concealment alone may be the REMOTE sender's uplink");
+  assert.ok(c.f(Array(10).fill(0).map((_,i)=>t({concealedPct:30,inProgress:i<2}))),"concealment + own pair degrading");
+  assert.equal(c.g(20),120);assert.equal(c.g(40),140);assert.equal(c.g(60),180);
+  assert.equal(c.t(164000,163,40),0,"r5 phone: 164k leaves no room for 100k video after the voice");
+  assert.equal(c.t(110000,163,40),0,"r5 PC");
+  assert.ok(c.t(400000,160,20)>=1);assert.equal(c.t(2000000,160,20),4);
+});
+
+await check("flapping pair triggers ONE early recovery, then bounded backoff",async()=>{
+  const st=harness();
+  await st.step(25,(s,i)=>{s.pair=i%2?"in-progress":"succeeded";});
+  assert.equal(st.requests,1,"one canonical recovery request");
+  assert.ok(st.requestAt[0]-100000<=25000,"within ~10 s of settled evidence, not after a full stall");
+  assert.ok(st.events.some(e=>/RTP path degraded \(pair-in-progress/.test(e)));
+  assert.equal(H(st).path.degradedRequests,1);
+  await st.step(25,(s,i)=>{s.pair=i%2?"in-progress":"succeeded";});
+  assert.equal(st.requests,1,"nothing inside 45 s");
+  await st.step(20,(s,i)=>{s.pair=i%2?"in-progress":"succeeded";});
+  assert.equal(st.requests,2,"second request only after 45 s");
+  assert.ok(st.requestAt[1]-st.requestAt[0]>=45000);
+  await st.step(160,(s,i)=>{s.pair=i%2?"in-progress":"succeeded";});
+  assert.equal(st.requests,2,"backoff grew to 3 min "+st.requestAt.map(x=>(x-100000)/1000));
+  await st.step(30,(s,i)=>{s.pair=i%2?"in-progress":"succeeded";});
+  assert.equal(st.requests,3);assert.ok(st.requestAt[2]-st.requestAt[1]>=180000);
+});
+
+await check("backoff survives a rebuilt peer of the same joined session",async()=>{
+  const claims={call_id:"fp-m-same"};
+  const st=harness({claims});
+  await st.step(25,(s,i)=>{s.pair=i%2?"in-progress":"succeeded";});
+  assert.equal(st.requests,1);
+  st.start(); // new health owner instance (rebuilt peer)
+  await st.step(25,(s,i)=>{s.pair=i%2?"in-progress":"succeeded";});
+  assert.equal(st.requests,1,"no second request inside 45 s after a rebuild");
+});
+
+await check("sustained relayed loss >=10 % recovers; 5 % does not",async()=>{
+  const st=harness();
+  await st.step(40,s=>{s.remoteLoss=0.15;});
+  assert.equal(st.requests,1);
+  const iProbe=st.events.findIndex(e=>/loss-not-rate-induced/.test(e)),iReq=st.events.findIndex(e=>/relayed-loss-15%/.test(e));
+  assert.ok(iProbe>=0&&iReq>iProbe,"path recovery only after the voice owner showed the loss is not rate-induced");
+  // Loss explained by our own rate (voice does not fit the estimate) is not path evidence.
+  const st3=harness({bwe:56000});
+  await st3.step(60,s=>{s.remoteLoss=0.15;});
+  assert.equal(st3.requests,0);
+  const st2=harness();
+  await st2.step(30,s=>{s.remoteLoss=0.05;});
+  assert.equal(st2.requests,0);
+});
+
+await check("remote sender's loss alone never rebuilds the receiver",async()=>{
+  const st=harness();
+  await st.step(30,s=>{s.concealed+=48000*0.3;});
+  assert.equal(st.requests,0,"P1-3 principle: PC concealment came from the phone uplink");
+});
+
+await check("full stall with a flipping pair recovers in ~2 s, not 6 s",async()=>{
+  const st=harness();
+  await st.step(5);
+  const at=st.now;
+  await st.step(8,(s,i)=>{s.stalled=true;s.pair=i%2?"in-progress":"succeeded";});
+  assert.ok(st.requests>=1);
+  assert.ok(st.requestAt[0]-at<=4000,"recovery "+(st.requestAt[0]-at)+" ms after the stall began");
+});
+
+await check("tier from bwe minus voice wire, >=10 s to step up",async()=>{
+  const st=harness({bwe:164000});
+  await st.step(20,s=>{s.bwe=164000+((s.now/1000)%2?8000:-8000);});
+  const tiers=st.events.filter(e=>/^Native RTP quality tier \d$/.test(e));
+  assert.deepEqual(tiers,["Native RTP quality tier 0"],"no 0<->1 flapping at 156-172k");
+  const st2=harness({bwe:2000000});
+  await st2.step(3);
+  assert.equal(H(st2).quality.target,4);
+  st2.bwe=500000;await st2.step(3);
+  const down=H(st2).quality.target;assert.ok(down<4,"steps down after 2 samples");
+  st2.bwe=2000000;await st2.step(8);
+  assert.equal(H(st2).quality.target,down,"no step up before 10 s");
+  await st2.step(4);
+  assert.equal(H(st2).quality.target,4);
+});
+
+await check("tier 0 is not a trap: bounded tier-1 probe",async()=>{
+  const st=harness({bwe:110000});
+  await st.step(5);
+  assert.equal(H(st).quality.target,0);
+  assert.equal(videoChanges(st).at(-1).active,false,"tier 0 protects voice");
+  await st.step(30);
+  assert.ok(st.events.some(e=>/quality tier 1 \(probe\)/.test(e)),"probe after 30 s");
+  const v=videoChanges(st).at(-1);assert.equal(v.active,true);assert.equal(v.maxBitrate,100000);
+  // estimate does not grow: probe fails, back off (60 s)
+  await st.step(10);
+  assert.equal(H(st).quality.target,0);assert.equal(H(st).quality.probeFailures,1);
+  const probes=H(st).quality.probes;
+  await st.step(45);assert.equal(H(st).quality.probes,probes,"backoff doubled to 60 s");
+  await st.step(20);assert.equal(H(st).quality.probes,probes+1);
+  // the probe lets the estimate grow: keep the higher tier
+  await st.step(3,s=>{s.bwe=600000;});
+  await st.step(8,s=>{s.bwe=600000;});
+  assert.ok(H(st).quality.target>=1,"probe succeeded, video stays on");
+});
+
+await check("audio loss ends a probe at once",async()=>{
+  const st=harness({bwe:110000});
+  await st.step(36);
+  assert.equal(H(st).quality.target,1);
+  await st.step(2,s=>{s.aLostBump=true;s.remoteLoss=0;});
+  // local loss pressure: lost packets in inbound stats
+  st.c.peer.getStats=(orig=>async()=>{const m=await orig();m.get("ia").packetsLost=(st.lostN=(st.lostN||0)+5);return m;})(st.c.peer.getStats);
+  await st.step(2);
+  assert.equal(H(st).quality.target,0);
+  assert.ok(st.events.some(e=>/probe ended: audio loss/.test(e)));
+});
+
+await check("outbound audio loss aborts probe and blocks readmission",async()=>{
+  const st=harness({bwe:110000});
+  await st.step(36);
+  assert.equal(H(st).quality.target,1);
+  await st.step(1,s=>{s.remoteLoss=0.25;});
+  assert.equal(H(st).quality.target,0,"abort on first reported outbound loss");
+  assert.equal(videoChanges(st).at(-1).active,false);
+  assert.equal(H(st).quality.probeFailures,1);
+  const probes=H(st).quality.probes;
+  await st.step(90);
+  assert.equal(H(st).quality.probes,probes,"persistent outbound loss blocks probes");
+  await st.step(1,s=>{s.remoteLoss=0;});
+  assert.equal(H(st).quality.probes,probes,"require a quiet loss window");
+  await st.step(7);
+  assert.equal(H(st).quality.probes,probes+1,"probe resumes after loss clears");
+});
+
+await check("outbound loss blocks first probe even with healthy inbound audio",async()=>{
+  const st=harness({bwe:110000});
+  await st.step(90,s=>{s.remoteLoss=0.25;});
+  assert.equal(H(st).quality.target,0);
+  assert.equal(H(st).quality.probes,0);
+});
+
+await check("one percent loss blocks promotion and probe admission",async()=>{
+  const st=harness({bwe:110000});
+  await st.step(90,s=>{s.remoteLoss=0.01;});
+  assert.equal(H(st).quality.probes,0);
+  st.bwe=2000000;
+  await st.step(15);
+  assert.equal(H(st).quality.target,0);
+  await st.step(20,s=>{s.remoteLoss=0;});
+  assert.equal(H(st).quality.target,4);
+});
+
+await check("two percent sustained loss reduces video tier without dropping voice",async()=>{
+  const st=harness();
+  await st.step(5);
+  assert.equal(H(st).quality.target,4);
+  await st.step(1,s=>{s.remoteLoss=0.02;});
+  assert.equal(H(st).quality.target,4,"one moderate sample is not a reduction");
+  await st.step(3);
+  assert.equal(H(st).quality.target,3);
+  assert.equal(st.changes.filter(x=>x.kind==="audio").at(-1).maxBitrate,64000);
+  await st.step(10);
+  assert.equal(H(st).quality.target,3,"no repeated staircase reduction");
+});
+
+await check("three percent loss aborts probe immediately",async()=>{
+  const st=harness({bwe:110000});
+  await st.step(36);
+  assert.equal(H(st).quality.target,1);
+  await st.step(1,s=>{s.remoteLoss=0.03;});
+  assert.equal(H(st).quality.target,0);
+});
+
+await check("probe abort does not depend on bandwidth estimate availability",async()=>{
+  const st=harness({bwe:110000});
+  await st.step(36);
+  assert.equal(H(st).quality.target,1);
+  await st.step(1,s=>{s.remoteLoss=0.03;s.bwe=null;});
+  assert.equal(H(st).quality.target,0);
+});
+
+await check("five percent caps video aggressively but preserves fitting audio",async()=>{
+  const st=harness();
+  await st.step(5);
+  await st.step(3,s=>{s.remoteLoss=0.05;});
+  assert.equal(H(st).quality.target,1);
+  assert.equal(st.changes.filter(x=>x.kind==="audio").at(-1).maxBitrate,64000);
+});
+
+await check("loss pressure keeps voice at tier 1 (40 kbit/s), not 24 kbit/s",async()=>{
+  const st=harness({bwe:2000000});
+  st.c.peer.getStats=(orig=>async()=>{const m=await orig();m.get("ia").packetsLost=(st.lostN=(st.lostN||0)+8);return m;})(st.c.peer.getStats);
+  await st.step(6);
+  assert.equal(H(st).quality.target,1,"pressure caps video at tier 1 like before r5");
+  const a=st.changes.filter(x=>x.kind==="audio").at(-1);assert.equal(a.maxBitrate,40000);
+});
+
+await check("ICE restart keeps the peer's construction-time config (no forced rebuild)",async()=>{
+  const ri=html.slice(html.indexOf("async function restartIce(){"),html.indexOf("async function recoverWebRtc(){"));
+  assert.match(ri,/pc\.setConfiguration\(typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode\?\{\.\.\.config,encodedInsertableStreams:true\}:config\)/,
+    "omitting encodedInsertableStreams throws InvalidModificationError and every restart became a full rebuild");
+  assert.match(html,/new RTCPeerConnection\(ucrNativeRtpMode\?\{\.\.\.rtcConfig,encodedInsertableStreams:true\}:rtcConfig\)/);
+});
+
+await check("neutral remote-video note, no false camera-off",async()=>{
+  assert.ok(!/Камера собеседника выключена/.test(healthSrc),"no camera-off claim without a signed camera state");
+  assert.ok(/Видео собеседника приостановлено/.test(healthSrc));
+  assert.ok(/"remote-video-paused"/.test(healthSrc));
+});
+
+await check("speech pauses after energy are not 'privacy mute'",async()=>{
+  const st=harness();
+  await st.step(3,s=>{s.energy+=0.01;});
+  await st.step(12);
+  assert.ok(!st.events.some(e=>/digital silence/.test(e)),"Android NS zeros in a pause");
+  assert.equal(H(st).audio.silentCapture,0);
+  assert.ok(H(st).audio.silentPauses>=1);
+  const st2=harness();
+  await st2.step(8);
+  assert.ok(st2.events.some(e=>/Microphone delivers digital silence for 5 s/.test(e)),"a mic that never delivered energy is still reported");
+});
+
+await check("slow receive windows relative to the sender's packet duration",async()=>{
+  const st=harness();st.remotePtime=60;st.gap=130;
+  await st.step(10);
+  assert.equal(H(st).audioTransform.remotePtime,60);
+  assert.ok(H(st).audioTransform.slowWindows<=1,"130 ms gaps are normal for 60 ms packets");
+  const st2=harness();st2.remotePtime=20;st2.gap=130;
+  await st2.step(10);
+  assert.ok(H(st2).audioTransform.slowWindows>=8);
+});
+
+await check("selected pair type, protocol, relay protocol, family",async()=>{
+  const st=harness();
+  await st.step(2);
+  assert.deepEqual({...H(st).path,changes:0,degraded:null,degradedRequests:0},
+    {localType:"host",remoteType:"prflx",protocol:"udp",relayProtocol:null,networkType:null,family:"ipv6",changes:0,degraded:null,degradedRequests:0});
+  assert.ok(!JSON.stringify(H(st).path).includes("2a00"),"content-free: no address");
+  st.local={candidateType:"relay",protocol:"udp",relayProtocol:"tls",address:"10.0.0.1"};st.c.window.x=1;
+  st.c.peer.getStats=(orig=>async()=>{const m=await orig();m.get("t").selectedCandidatePairId="p2";m.set("p2",{...m.get("p"),localCandidateId:"lc"});return m;})(st.c.peer.getStats);
+  await st.step(1);
+  assert.equal(H(st).path.relayProtocol,"tls");assert.equal(H(st).path.family,"ipv4");assert.equal(H(st).path.changes,2);
+  assert.ok(st.events.some(e=>/Selected path relay\/udp\(relay tls\) ipv4 -> prflx/.test(e)));
+});
+
+await check("ptime shortens only with 0.7 x BWE headroom",async()=>{
+  const st=harness({bwe:56000});
+  await st.step(4);
+  const c={};vm.runInNewContext(helpers+"\nthis.p=ucrVoicePtimeOf;",c);
+  assert.equal(c.p(st.remote.sdp),60);
+  // 40 ms fits 0.8 x 90k (=72k: 24k+41k=65k) but not 0.7 x 90k (=63k)
+  await st.step(45,s=>{s.bwe=90000;});
+  assert.equal(c.p(st.remote.sdp),60,"no shortening at the edge");
+  await st.step(45,s=>{s.bwe=200000;});
+  assert.ok(c.p(st.remote.sdp)<60);
+});
+
+if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
+console.log("r5 path quality: all checks passed");

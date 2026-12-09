@@ -117,9 +117,10 @@ await check('P1-8 receiver',async()=>{
   await st.step(3,s=>{s.vIn+=50;s.aIn+=50;s.inBytes+=5000;s.openedVideo+=20;s.openedAudio+=50;s.rendered=s.now;s.lastAuth=s.now;});
   // Remote disables the camera: audio continues, no video packet at all.
   await st.step(8,s=>{s.aIn+=50;s.inBytes+=5000;s.openedAudio+=50;s.lastAuth=s.now;});
-  assert.equal(health(st).recovery.videoState,"remote-camera-off","P1-8: distinguishable from lost video");
+  assert.equal(health(st).recovery.videoState,"remote-video-paused","P1-8/r5: distinguishable from lost video, neutral about the cause");
   assert.equal(st.note.hidden,false);
-  assert.match(st.note.textContent,/Камера собеседника выключена/);
+  assert.match(st.note.textContent,/Видео собеседника приостановлено/);
+  assert.doesNotMatch(st.note.textContent,/Камера собеседника выключена/,"r5: tier 0 pause must not claim camera off");
   const hints=st.hints;
   await st.step(10,s=>{s.aIn+=50;s.inBytes+=5000;s.openedAudio+=50;s.lastAuth=s.now;});
   assert.equal(st.hints,hints,"no keyframe storm against a disabled camera");

@@ -5032,7 +5032,11 @@ mod tests {
             "const config=rtcNetworkConfiguration(offer.ice_servers||[],ui.privacyMode.value);"
         ));
         assert!(CLIENT_HTML.contains("ucrResetIceGather(config,ui.privacyMode.value);"));
-        assert!(CLIENT_HTML.contains("pc.setConfiguration(config);"));
+        // ICE refresh must keep the construction-time E2EE transform flag.
+        // Both branches retain the privacy-filtered ICE configuration.
+        assert!(CLIENT_HTML.contains(
+            "pc.setConfiguration(typeof ucrNativeRtpMode!==\"undefined\"&&ucrNativeRtpMode?{...config,encodedInsertableStreams:true}:config);"
+        ));
         assert!(CLIENT_HTML.contains("Endpoint E2EE adapter failed; encrypted transport closed"));
         // Closing the encrypted DataChannel is terminal for its old media
         // signer. A new peer and fresh canonical admission are required.
