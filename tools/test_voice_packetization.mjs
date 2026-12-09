@@ -1,0 +1,158 @@
+#!/usr/bin/env node
+// Audio-quality regression (user report 2026-12-09: the PC voice sounds
+// "quacking" on the phone). Measured root cause on the harness: every sealed
+// Opus frame carries ~160 B of E2EE envelope (signature, nonce, tag, compact
+// header) + ~48 B IP/UDP/RTP/SRTP, i.e. ~80 kbit/s at 20 ms packets, so even
+// the 24 kbit/s voice tier needs ~105 kbit/s and saturates a mobile uplink
+// (RTT ~1.1 s, lost consent, receive stalls, 23-27 % concealment).
+// Executes the ACTUAL client helpers and the ACTUAL native RTP health owner:
+//  - the shortest packet duration whose wire rate fits the budget is chosen;
+//  - a low budget lengthens packets to 60 ms through a LOCAL re-answer of the
+//    current remote offer (no server, no second negotiation owner);
+//  - loss that longer packets do not reduce is treated as random and reverted;
+//  - recovery back to 20 ms needs 20 s of fitting budget (hysteresis);
+//  - an ICE restart awaits an in-flight re-answer and keeps the duration;
+//  - NetEq and per-window transform evidence reach the diagnostics.
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import vm from "node:vm";
+
+const html=readFileSync(process.env.UCR_CLIENT_HTML||"crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+function section(begin,end){
+  const from=html.indexOf(begin),to=html.indexOf(end,from+begin.length);
+  assert.ok(from>=0&&to>from,`Missing actual browser function: ${begin}`);
+  return html.slice(from,to);
+}
+const failures=[];
+async function check(name,fn){
+  try{await fn();console.log("ok   "+name);}
+  catch(e){failures.push(name);console.log("FAIL "+name+": "+(e.message||e).split("\n")[0]);}
+}
+const has=html.includes("// Voice packetization (audio-quality)");
+const voiceSrc=has?section("// Voice packetization (audio-quality)","function ucrStartNativeRtpHealth(pc){"):"";
+const healthSrc=section("function ucrStartNativeRtpHealth(pc){","function ucrShortHash(");
+const OFFER=["v=0","o=- 1 2 IN IP4 127.0.0.1","s=-","t=0 0","a=group:BUNDLE 0 1",
+  "m=audio 9 UDP/TLS/RTP/SAVPF 111","c=IN IP4 0.0.0.0","a=mid:0","a=rtpmap:111 opus/48000/2","a=fmtp:111 minptime=10;useinbandfec=1",
+  "m=video 9 UDP/TLS/RTP/SAVPF 96","c=IN IP4 0.0.0.0","a=mid:1","a=rtpmap:96 VP8/90000",""].join("\r\n");
+
+await check("helpers",async()=>{
+  assert.ok(has,"client has the voice packetization owner");
+  const c={};vm.runInNewContext(voiceSrc+"\nthis.h={ucrVoicePtimeOf,ucrVoicePtimeSdp,ucrVoiceWireBps,ucrVoicePtimeForBudget};",c);
+  const h=c.h;
+  assert.equal(h.ucrVoicePtimeOf(OFFER),20);
+  const s60=h.ucrVoicePtimeSdp(OFFER,60);
+  assert.equal(h.ucrVoicePtimeOf(s60),60);
+  assert.match(s60,/a=rtpmap:111 opus\/48000\/2\r\na=ptime:60\r\n/);
+  assert.ok(s60.indexOf("a=ptime")<s60.indexOf("m=video"),"only the audio section changes");
+  assert.equal(h.ucrVoicePtimeSdp(s60,20),OFFER,"back to 20 ms restores the SFU offer byte-for-byte");
+  assert.equal(h.ucrVoicePtimeOf(h.ucrVoicePtimeSdp(s60,40)),40);
+  assert.equal(h.ucrVoicePtimeSdp(OFFER,33),OFFER,"unsupported durations are ignored");
+  // Measured: 158 B E2EE overhead per frame (harness, Chrome 156).
+  assert.equal(Math.round(h.ucrVoiceWireBps(24000,158,20)/1000),106);
+  assert.equal(Math.round(h.ucrVoiceWireBps(24000,158,60)/1000),51);
+  assert.equal(h.ucrVoicePtimeForBudget(2000000,64000,158),20,"healthy link keeps 20 ms");
+  assert.equal(h.ucrVoicePtimeForBudget(150000,24000,158),20);
+  assert.equal(h.ucrVoicePtimeForBudget(100000,24000,158),40);
+  assert.equal(h.ucrVoicePtimeForBudget(56000,24000,158),60,"phone uplink of the field dump (BWE 56 kbit/s)");
+  assert.equal(h.ucrVoicePtimeForBudget(NaN,24000,158),null,"no estimate, no decision");
+});
+
+function harness({bwe=2000000}={}){
+  const st={now:100000,tick:null,events:[],bwe,remoteLoss:0,aOut:0,sealed:0,sealedBytes:0,plainBytes:0,
+    answers:0,remote:{type:"offer",sdp:OFFER},signaling:"stable",concealed:0,samples:0,removed:0};
+  const pc={connectionState:"connected",iceConnectionState:"connected",iceGatheringState:"complete",
+    get signalingState(){return st.signaling;},get remoteDescription(){return st.remote;},localDescription:{type:"answer",sdp:"x"},
+    async setRemoteDescription(d){if(d.type==="rollback"){st.signaling="stable";st.remote=st.stableRemote;return;}st.stableRemote=st.remote;st.remote=d;st.signaling="have-remote-offer";},
+    async createAnswer(){return {type:"answer",sdp:"a"};},
+    async setLocalDescription(){st.signaling="stable";st.answers++;},
+    getSenders:()=>[],getTransceivers:()=>[],
+    getStats:async()=>new Map([
+      ["oa",{type:"outbound-rtp",kind:"audio",bytesSent:st.aOut*200,packetsSent:st.aOut,targetBitrate:24000}],
+      ["ra",{type:"remote-inbound-rtp",kind:"audio",fractionLost:st.remoteLoss}],
+      ["ia",{type:"inbound-rtp",kind:"audio",packetsReceived:st.aOut,totalSamplesReceived:st.samples,concealedSamples:st.concealed,
+        removedSamplesForAcceleration:st.removed,insertedSamplesForDeceleration:0,jitterBufferDelay:st.samples*0.06,
+        jitterBufferEmittedCount:st.samples,jitterBufferTargetDelay:st.samples*0.05,jitter:0.004}],
+      ["t",{type:"transport",selectedCandidatePairId:"p",dtlsState:"connected"}],
+      ["p",{state:"succeeded",availableOutgoingBitrate:st.bwe,currentRoundTripTime:.05}]])};
+  const e2ee={get sealedAudio(){return st.sealed;},get sealedAudioBytes(){return st.sealedBytes;},get plainAudioBytes(){return st.plainBytes;},
+    audioSealWindowMaxMs:3,audioOpenWindowMaxMs:45,audioRecvGapWindowMaxMs:130,lastAuthenticatedOpenAt:0,openedAudio:0,openedVideo:0};
+  const c={peer:pc,mediaCaptureGeneration:1,sessionActive:true,mediaActive:true,restarting:false,webrtcNeedsPeerRebuild:false,
+    navigator:{onLine:true},document:{hidden:false,getElementById:()=>null},claims:{call_id:"fp-m-test"},
+    receiveSubscriptionFingerprint:null,ucrRemoteAbsentSince:0,localStream:null,setTimeout,clearTimeout,ucrIceGather:{turnHasUrls:false},
+    ucrRecordDiagnostic:m=>st.events.push(m),ucrArchiveDiagnostics(){},scheduleWebRtcRetry(){},ucrLocalTrackFor:()=>null,
+    syncReceiveSubscriptions:async()=>{},
+    window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:e2ee,__ucrVideoCounters:{lastRenderedAt:0},ucrRequestRemoteVideoKeyframe(){}},
+    Date:{now:()=>st.now},setInterval:fn=>{st.tick=fn;return 1;},clearInterval(){}};
+  vm.runInNewContext(voiceSrc+healthSrc+"\nthis.start=ucrStartNativeRtpHealth;this.ptimeOf=ucrVoicePtimeOf;",c);
+  c.start(pc);
+  st.c=c;st.ptime=()=>c.ptimeOf(st.remote.sdp);
+  st.step=async(n,mutate)=>{for(let i=0;i<n;i++){st.now+=1000;const p=st.ptime();const frames=1000/p;
+    st.aOut+=frames;st.sealed+=frames;st.sealedBytes+=frames*(158+60);st.plainBytes+=frames*60;st.samples+=48000;
+    mutate?.(st);await st.tick();for(let k=0;k<6;k++)await Promise.resolve();}};
+  return st;
+}
+const health=st=>st.c.window.__ucrNativeRtpHealth;
+
+await check("healthy link stays at 20 ms",async()=>{
+  const st=harness();
+  await st.step(30);
+  assert.equal(st.ptime(),20);assert.equal(st.answers,0,"no renegotiation without a reason");
+  assert.equal(health(st).voice.overheadBytes,158,"overhead is MEASURED from sealed-minus-plain audio bytes");
+});
+await check("low budget lengthens to 60 ms, recovery needs 20 s",async()=>{
+  const st=harness({bwe:56000});
+  await st.step(4);
+  assert.equal(st.ptime(),60,"wire budget: 24k Opus + E2EE does not fit 56 kbit/s at 20/40 ms");
+  assert.equal(st.signaling,"stable");assert.equal(st.answers,1,"one local re-answer");
+  assert.ok(st.events.some(e=>/Voice packets 20→60 ms \(wire-budget\)/.test(e)));
+  st.bwe=2000000;
+  await st.step(15);
+  assert.equal(st.ptime(),60,"hysteresis: not back before 20 s of fitting budget");
+  await st.step(8);
+  assert.equal(st.ptime(),40,"steps back one duration at a time");
+  await st.step(22);
+  assert.equal(st.ptime(),20);
+});
+await check("rate-induced relayed loss lengthens; random loss is reverted",async()=>{
+  const st=harness();
+  await st.step(2);
+  await st.step(2,s=>{s.remoteLoss=0.12;});
+  assert.equal(st.ptime(),40,"sustained subscriber loss probes a longer packet");
+  await st.step(9,s=>{s.remoteLoss=0;});
+  assert.equal(st.ptime(),40,"loss disappeared with longer packets: keep them");
+  const st2=harness();
+  await st2.step(2);
+  await st2.step(12,s=>{s.remoteLoss=0.12;});
+  assert.equal(st2.ptime(),20,"loss unchanged by longer packets is random: back to 20 ms");
+  assert.ok(st2.events.some(e=>/loss-not-rate-induced/.test(e)));
+  const answers=st2.answers;
+  await st2.step(20,s=>{s.remoteLoss=0.12;});
+  assert.equal(st2.answers,answers,"no flapping: loss-triggered lengthening is blocked for 60 s");
+});
+await check("failed re-answer rolls back and keeps the previous duration",async()=>{
+  const st=harness({bwe:56000});
+  st.c.peer.createAnswer=async()=>{throw new Error("boom");};
+  await st.step(4);
+  assert.equal(st.signaling,"stable","rolled back");
+  assert.equal(st.ptime(),20);
+  assert.ok(health(st).voice.failures>=1);
+});
+await check("NetEq and transform windows in diagnostics",async()=>{
+  const st=harness();
+  await st.step(3,s=>{s.concealed+=4800;s.removed+=960;});
+  const h=health(st);
+  assert.equal(h.neteq.last.concealedPct,10);assert.equal(h.neteq.last.accelPct,2);
+  assert.equal(h.neteq.last.jbMs,60);assert.ok(h.neteq.stretchedWindows>=2);
+  assert.equal(h.audioTransform.last.openMaxMs,0,"window maxima are reset by the owner each window");
+  assert.equal(h.audioTransform.worst.openMaxMs,45);
+});
+await check("ICE restart and peer rebuild keep the chosen duration",async()=>{
+  const restart=section("ICE restart refreshed canonical TURN configuration","const answer=await pc.createAnswer();");
+  assert.match(restart,/await pc\.__ucrVoiceReneg/,"restart awaits an in-flight local re-answer");
+  assert.match(restart,/ucrVoicePtimeSdp\(offer\.sdp,voicePtime\)/);
+  const start=section('ucrSetMediaActivationStage("SDP_ICE_NEGOTIATION");','ensureOwnedPeer();');
+  assert.match(start,/ucrVoiceCarriedPtime\(\)/,"a rebuilt peer of the same session starts with the carried duration");
+  assert.equal((html.match(/"a=ptime:"\+/g)||[]).length,1,"one place writes a=ptime");
+});
+if(failures.length){console.error("FAILED: "+failures.join(", "));process.exit(1);}
+console.log("voice packetization: all checks passed");

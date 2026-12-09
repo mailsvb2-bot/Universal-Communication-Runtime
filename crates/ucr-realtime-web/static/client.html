@@ -196,8 +196,14 @@ function ucrArchiveDiagnostics(reason,force=false){
     // Only the existing sanitized report enters durable storage. Avoid
     // recursive preDisconnect copies; each boundary gets its own snapshot.
     delete report.preDisconnect;
-    const history=JSON.parse(localStorage.getItem(ucrHistoryIdentity)||"null")||
-      {schema:"ucr-call-history-v1",startedAt:report.capturedAt,attempts:[],droppedSnapshots:0};
+    // The page owns its call history while the call runs: keep the parsed
+    // object instead of re-parsing ~0.5 MB from storage every 10 s (a
+    // main-thread stall on phones that delays the E2EE audio transform).
+    const cached=ucrArchiveDiagnostics.cache;
+    const history=cached&&cached.identity===ucrHistoryIdentity?cached.history:
+      (JSON.parse(localStorage.getItem(ucrHistoryIdentity)||"null")||
+       {schema:"ucr-call-history-v1",startedAt:report.capturedAt,attempts:[],droppedSnapshots:0});
+    ucrArchiveDiagnostics.cache={identity:ucrHistoryIdentity,history};
     let attempt=history.attempts.find(a=>a.id===ucrHistoryAttempt);
     if(!attempt){attempt={id:ucrHistoryAttempt,snapshots:[]};history.attempts.push(attempt);}
     attempt.snapshots.push({reason,report});
@@ -206,10 +212,16 @@ function ucrArchiveDiagnostics(reason,force=false){
     while(attempt.snapshots.length>12){attempt.snapshots.splice(1,1);history.droppedSnapshots++;}
     while(history.attempts.length>8){history.attempts.shift();history.droppedSnapshots++;}
     history.updatedAt=report.capturedAt;
-    const keys=Object.keys(localStorage).filter(k=>k.startsWith(UCR_HISTORY_PREFIX)&&k!==ucrHistoryIdentity);
-    const entries=keys.map(k=>{try{return {k,t:JSON.parse(localStorage.getItem(k)).updatedAt||""};}catch{return {k,t:""};}});
-    entries.sort((a,b)=>a.t.localeCompare(b.t));
-    while(entries.length>=20)localStorage.removeItem(entries.shift().k);
+    // Other calls' histories do not change during this call: scan (full
+    // JSON parse of every stored history) once per call, not every 10 s.
+    let entries=ucrArchiveDiagnostics.others;
+    if(!entries||ucrArchiveDiagnostics.othersFor!==ucrHistoryIdentity){
+      const keys=Object.keys(localStorage).filter(k=>k.startsWith(UCR_HISTORY_PREFIX)&&k!==ucrHistoryIdentity);
+      entries=keys.map(k=>{try{return {k,t:JSON.parse(localStorage.getItem(k)).updatedAt||""};}catch{return {k,t:""};}});
+      entries.sort((a,b)=>a.t.localeCompare(b.t));
+      while(entries.length>=20)localStorage.removeItem(entries.shift().k);
+      ucrArchiveDiagnostics.others=entries;ucrArchiveDiagnostics.othersFor=ucrHistoryIdentity;
+    }
     const encoded=JSON.stringify(history);
     // Browser quota differs; evict only diagnostic history, never keys,
     // settings or account state. A storage failure cannot block media.
@@ -1177,7 +1189,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-09-audit-p1-r1";
+const UCR_CLIENT_BUILD="2026-12-09-audio-quality-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -2681,6 +2693,104 @@ function ucrNativeRtpEndpoint(){
 // "encoder/transform stopped" apart from "network/ICE/TURN lost" and from
 // "this device/tab was suspended" (event loop did not run). No payloads,
 // addresses or identifiers are recorded; only states, counts and durations.
+// Voice packetization (audio-quality). Every sealed Opus frame carries a
+// fixed E2EE cost (Ed25519 signature 64 B, XChaCha nonce 24 B, AEAD tag 16 B,
+// compact header; canonical envelope periodically) plus IP/UDP/RTP/SRTP
+// headers, ~200 B measured per packet. At 20 ms that is ~80 kbit/s on top of
+// the codec, so a 24 kbit/s voice tier costs ~105 kbit/s on the wire and
+// saturates a 56-100 kbit/s mobile uplink (queueing, lost consent checks,
+// "pair in-progress" receive stalls, concealment: the quacking voice).
+// The sender therefore chooses the SHORTEST Opus packet duration whose wire
+// rate fits the voice budget. The packet duration is a receive preference of
+// the SFU offer (a=ptime); only our own sender reads it, so the current
+// remote offer is re-applied locally with a different a=ptime and answered
+// again: no server round-trip, ICE/DTLS/E2EE transforms are untouched and
+// the crypto format is unchanged. The SDP owner stays the SFU offer.
+const UCR_VOICE_PTIMES=[20,40,60];
+const UCR_VOICE_HEADER_BYTES=48; // IPv4 20 + UDP 8 + RTP 12 + SRTP tag 10 (TURN/IPv6 add more)
+const UCR_VOICE_BUDGET_SHARE=0.8;
+function ucrVoiceAudioSection(sdp){
+  const text=String(sdp||""),start=text.search(/(^|\r\n)m=audio /);
+  if(start<0)return null;
+  const from=start===0?0:start+2,next=text.indexOf("\r\nm=",from+1);
+  return {from,to:next<0?text.length:next+2};
+}
+function ucrVoicePtimeOf(sdp){
+  const section=ucrVoiceAudioSection(sdp);
+  if(!section)return 20;
+  const match=/(^|\r\n)a=ptime:(\d+)/.exec(String(sdp).slice(section.from,section.to));
+  return match?Number(match[2]):20;
+}
+function ucrVoicePtimeSdp(sdp,ptime){
+  const text=String(sdp||""),section=ucrVoiceAudioSection(text);
+  if(!section||!UCR_VOICE_PTIMES.includes(ptime))return text;
+  let body=text.slice(section.from,section.to).replace(/a=ptime:\d+\r\n/g,"");
+  if(ptime!==20){
+    const rtpmap=/a=rtpmap:\d+ opus\/48000\/2\r\n/i.exec(body);
+    if(!rtpmap)return text;
+    const at=rtpmap.index+rtpmap[0].length;
+    body=body.slice(0,at)+"a=ptime:"+ptime+"\r\n"+body.slice(at);
+  }
+  return text.slice(0,section.from)+body+text.slice(section.to);
+}
+function ucrVoiceWireBps(opusBps,overheadBytes,ptime){
+  return opusBps+(overheadBytes+UCR_VOICE_HEADER_BYTES)*8*1000/ptime;
+}
+// Shortest packet duration whose wire rate fits the budget; 60 ms otherwise.
+function ucrVoicePtimeForBudget(budgetBps,opusBps,overheadBytes){
+  if(!Number.isFinite(budgetBps)||!Number.isFinite(opusBps)||!Number.isFinite(overheadBytes))return null;
+  for(const ptime of UCR_VOICE_PTIMES)
+    if(ucrVoiceWireBps(opusBps,overheadBytes,ptime)<=budgetBps*UCR_VOICE_BUDGET_SHARE)return ptime;
+  return UCR_VOICE_PTIMES[UCR_VOICE_PTIMES.length-1];
+}
+// Last chosen duration of THIS joined session: a rebuilt peer starts with it.
+let ucrVoicePtimeCarry=null;
+function ucrVoiceCarriedPtime(){
+  return ucrVoicePtimeCarry&&typeof claims!=="undefined"&&ucrVoicePtimeCarry.session===claims?ucrVoicePtimeCarry.ptime:20;
+}
+// Local re-answer of the CURRENT remote offer with another a=ptime. Single
+// in-flight operation per peer; an ICE restart awaits it before applying a
+// server offer. Failure rolls back and keeps the previous duration.
+async function ucrApplyVoicePtime(pc,ptime){
+  if(pc.signalingState!=="stable"||pc.remoteDescription?.type!=="offer"||!pc.localDescription||pc.__ucrVoiceReneg)return false;
+  const current=pc.remoteDescription.sdp,sdp=ucrVoicePtimeSdp(current,ptime);
+  if(sdp===current)return ucrVoicePtimeOf(current)===ptime;
+  const run=(async()=>{
+    await pc.setRemoteDescription({type:"offer",sdp});
+    try{
+      const answer=await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+    }catch(error){
+      if(pc.signalingState==="have-remote-offer"){try{await pc.setRemoteDescription({type:"rollback"});}catch(_){}}
+      throw error;
+    }
+  })();
+  pc.__ucrVoiceReneg=run;
+  try{await run;}
+  finally{if(pc.__ucrVoiceReneg===run)pc.__ucrVoiceReneg=null;}
+  return ucrVoicePtimeOf(pc.remoteDescription?.sdp)===ptime;
+}
+// Per-window (health tick) receive playout evidence: what NetEq actually did
+// to the remote voice. Rates in percent of received samples; keeps the worst
+// of the last 30 windows plus totals. Counts only, no audio content.
+function ucrRecordNetEqWindow(health,prev,cur){
+  const a=prev.neteq,b=cur.neteq,samples=b.samples-a.samples;
+  if(!(samples>0))return;
+  const pct=x=>Math.round(10000*Math.max(0,x)/samples)/100;
+  const emitted=b.jbEmitted-a.jbEmitted;
+  const w={concealedPct:pct(cur.aConcealed-prev.aConcealed-(b.silentConcealed-a.silentConcealed)),
+    accelPct:pct(b.removed-a.removed),decelPct:pct(b.inserted-a.inserted),events:b.events-a.events,
+    jbMs:emitted>0?Math.round(1000*(b.jbDelay-a.jbDelay)/emitted):null,
+    jbTargetMs:emitted>0?Math.round(1000*(b.jbTarget-a.jbTarget)/emitted):null,
+    discarded:b.discarded-a.discarded,fec:b.fec-a.fec,jitterMs:b.jitterMs};
+  const q=health.neteq||(health.neteq={windows:0,stretchedWindows:0,last:null,worst:null,recent:[],totals:null});
+  q.windows++;q.last=w;
+  if(w.concealedPct>=2||w.accelPct+w.decelPct>=2)q.stretchedWindows++;
+  q.recent.push(w.concealedPct+w.accelPct+w.decelPct);if(q.recent.length>30)q.recent.shift();
+  const score=x=>x?x.concealedPct+x.accelPct+x.decelPct:-1;
+  if(score(w)>score(q.worst))q.worst=w;
+  q.totals={samples:b.samples,silentConcealed:b.silentConcealed,events:b.events,inserted:b.inserted,removed:b.removed,discarded:b.discarded,fec:b.fec};
+}
 function ucrStartNativeRtpHealth(pc){
   const health=window.__ucrNativeRtpHealth={samples:0,sendStalls:0,recvStalls:0,bweZero:0,
     loopPauses:0,maxLoopPauseMs:0,pairStates:{},last:null,
@@ -2700,6 +2810,13 @@ function ucrStartNativeRtpHealth(pc){
   health.recovery={requests:0,keyframeHints:0,authenticatedStallMs:0,videoStallMs:0};
   health.quality={target:null,changes:0,failures:0};
   health.turn={checked:false,relayObserved:false};
+  // Voice packetization state (see ucrVoicePtimeForBudget). Lengthen after 2
+  // agreeing samples; shorten only after 20 s of fitting budget and no
+  // rate-induced loss; a loss-triggered lengthening that does not reduce the
+  // relayed loss is reverted (random loss: short packets conceal better).
+  health.voice={ptime:20,switches:0,failures:0,reason:null,overheadBytes:null,wireKbps:null,remoteLoss:null};
+  const voice={busy:false,overCount:0,lossCount:0,fitSince:0,lossProbe:null,lossBlockedUntil:0,lossBlockMs:60000,lastLossAt:0,lossHist:[],
+    sealed:0,sealedBytes:0,plainBytes:0};
   const owned=()=>peer===pc&&generation===mediaCaptureGeneration&&sessionActive&&mediaActive;
   async function adaptNativeSender(bwe){
     if(!owned()||qualityBusy||!Number.isFinite(bwe)||bwe<0)return;
@@ -2756,6 +2873,64 @@ function ucrStartNativeRtpHealth(pc){
       try{await sender.setParameters(params);}catch(_){}
     }
   };
+  function adaptVoicePacketization(cur,now){
+    const n=window.__ucrNativeRtpE2ee;
+    if(!owned()||voice.busy||pc.connectionState!=="connected"||!n||typeof ucrVoicePtimeOf!=="function")return;
+    // Measured per-frame E2EE cost of OUR audio (sealed minus plain bytes).
+    const sealed=Number(n.sealedAudio)||0,sb=Number(n.sealedAudioBytes)||0,pb=Number(n.plainAudioBytes)||0;
+    if(sealed-voice.sealed>=10&&sb>voice.sealedBytes){
+      health.voice.overheadBytes=Math.round((sb-voice.sealedBytes-(pb-voice.plainBytes))/(sealed-voice.sealed));
+      voice.sealed=sealed;voice.sealedBytes=sb;voice.plainBytes=pb;
+    }
+    const overhead=health.voice.overheadBytes;
+    const opus=Number.isFinite(cur.aTarget)&&cur.aTarget>0?cur.aTarget:[24000,40000,48000,56000,64000][quality??0];
+    const current=ucrVoicePtimeOf(pc.remoteDescription?.sdp);
+    health.voice.ptime=current;health.voice.remoteLoss=cur.aRemoteLoss;
+    if(overhead!==null)health.voice.wireKbps=Math.round(ucrVoiceWireBps(opus,overhead,current)/1000);
+    const budgetPtime=overhead===null?null:ucrVoicePtimeForBudget(cur.bwe,opus,overhead);
+    // Relayed subscriber loss (SFU RR, audit P1-7) on our audio.
+    const loss=Number.isFinite(cur.aRemoteLoss)?cur.aRemoteLoss:0;
+    if(loss>=0.05){voice.lossCount++;voice.lastLossAt=now;}else voice.lossCount=0;
+    // RR fraction_lost per second is noisy: compare MEANS before/after a probe.
+    voice.lossHist.push(loss);if(voice.lossHist.length>6)voice.lossHist.shift();
+    const mean=xs=>xs.reduce((a,b)=>a+b,0)/Math.max(1,xs.length);
+    let target=current,reason=null;
+    const probe=voice.lossProbe;
+    if(probe&&now-probe.at>=2000)probe.after.push(loss);
+    if(probe&&now-probe.at>=9000){
+      voice.lossProbe=null;
+      if(mean(probe.after)>probe.loss/2){
+        // Longer packets did not halve the loss: not rate-induced. Back off
+        // exponentially (60 s .. 8 min) before probing again.
+        voice.lossBlockedUntil=now+voice.lossBlockMs;voice.lossBlockMs=Math.min(480000,voice.lossBlockMs*2);
+        target=Math.max(probe.from,budgetPtime??20);reason="loss-not-rate-induced";
+      }else voice.lossBlockMs=60000;
+    }
+    if(reason===null){
+      if(budgetPtime!==null&&budgetPtime>current){
+        voice.overCount++;voice.fitSince=0;
+        if(voice.overCount>=2){target=budgetPtime;reason="wire-budget";}
+      }else{
+        voice.overCount=0;
+        if(voice.lossCount>=2&&current<60&&now>=voice.lossBlockedUntil&&!voice.lossProbe){
+          target=UCR_VOICE_PTIMES[UCR_VOICE_PTIMES.indexOf(current)+1];reason="relayed-loss";
+          voice.lossProbe={at:now,loss:mean(voice.lossHist),from:current,after:[]};
+        }else if(budgetPtime!==null&&budgetPtime<current&&!voice.lossProbe&&now-voice.lastLossAt>=20000){
+          if(!voice.fitSince)voice.fitSince=now;
+          if(now-voice.fitSince>=20000){target=UCR_VOICE_PTIMES[UCR_VOICE_PTIMES.indexOf(current)-1];reason="healthy";}
+        }else voice.fitSince=0;
+      }
+    }
+    if(target===current||!reason)return;
+    voice.busy=true;voice.overCount=0;voice.fitSince=0;
+    ucrApplyVoicePtime(pc,target).then(applied=>{
+      if(!applied||!owned())return;
+      health.voice.ptime=target;health.voice.switches++;health.voice.reason=reason;
+      if(typeof claims!=="undefined")ucrVoicePtimeCarry={session:claims,ptime:target};
+      ucrRecordDiagnostic("Voice packets "+current+"→"+target+" ms ("+reason+")","media");
+    }).catch(()=>{if(owned()){health.voice.failures++;voice.lossProbe=null;}})
+      .finally(()=>{voice.busy=false;});
+  }
   const generation=mediaCaptureGeneration;
   const pauseBase=window.__ucrLoopPauses.count;
   let lastPauseCount=pauseBase;
@@ -2772,13 +2947,20 @@ function ucrStartNativeRtpHealth(pc){
     if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed")return;
     const cur={at:now,outBytes:0,framesEncoded:0,inBytes:0,framesDecoded:0,pair:null,rtt:null,bwe:null,ice:pc.iceConnectionState,dtls:null,
       aOut:0,aSrcEnergy:null,aSrcLevel:null,aIn:0,aInEnergy:0,aInDuration:0,aInLevel:null,aConcealed:0,aLost:0,vIn:0,
-      oA:Number(window.__ucrNativeRtpE2ee?.openedAudio)||0,oV:Number(window.__ucrNativeRtpE2ee?.openedVideo)||0};
+      oA:Number(window.__ucrNativeRtpE2ee?.openedAudio)||0,oV:Number(window.__ucrNativeRtpE2ee?.openedVideo)||0,
+      aTarget:null,aRemoteLoss:null,
+      neteq:{samples:0,silentConcealed:0,events:0,inserted:0,removed:0,jbDelay:0,jbTarget:0,jbEmitted:0,discarded:0,fec:0,jitterMs:0}};
     stats.forEach(r=>{
       if(r.kind==="audio"){
-        if(r.type==="outbound-rtp")cur.aOut+=r.packetsSent||0;
+        if(r.type==="outbound-rtp"){cur.aOut+=r.packetsSent||0;if(Number.isFinite(r.targetBitrate))cur.aTarget=r.targetBitrate;}
+        else if(r.type==="remote-inbound-rtp"&&Number.isFinite(r.fractionLost))cur.aRemoteLoss=Math.max(cur.aRemoteLoss??0,r.fractionLost);
         else if(r.type==="media-source"){cur.aSrcEnergy=r.totalAudioEnergy??null;cur.aSrcLevel=r.audioLevel??null;}
         else if(r.type==="inbound-rtp"){cur.aIn+=r.packetsReceived||0;cur.aInEnergy+=r.totalAudioEnergy||0;cur.aInDuration+=r.totalSamplesDuration||0;
-          cur.aInLevel=Math.max(cur.aInLevel??0,r.audioLevel??0);cur.aConcealed+=r.concealedSamples||0;cur.aLost+=r.packetsLost||0;}
+          cur.aInLevel=Math.max(cur.aInLevel??0,r.audioLevel??0);cur.aConcealed+=r.concealedSamples||0;cur.aLost+=r.packetsLost||0;
+          const q=cur.neteq;q.samples+=r.totalSamplesReceived||0;q.silentConcealed+=r.silentConcealedSamples||0;q.events+=r.concealmentEvents||0;
+          q.inserted+=r.insertedSamplesForDeceleration||0;q.removed+=r.removedSamplesForAcceleration||0;q.jbDelay+=r.jitterBufferDelay||0;
+          q.jbTarget+=r.jitterBufferTargetDelay||0;q.jbEmitted+=r.jitterBufferEmittedCount||0;q.discarded+=r.packetsDiscarded||0;
+          q.fec+=r.fecPacketsReceived||0;q.jitterMs=Math.max(q.jitterMs,Math.round((r.jitter||0)*1000));}
       }
       if(r.type==="inbound-rtp"&&r.kind==="video")cur.vIn+=r.packetsReceived||0;
       if(r.type==="outbound-rtp"){cur.outBytes+=r.bytesSent||0;cur.framesEncoded+=r.framesEncoded||0;}
@@ -2797,12 +2979,25 @@ function ucrStartNativeRtpHealth(pc){
     // Audio loss takes precedence over optimistic outgoing bandwidth estimates.
     if(prev&&cur.aIn>=prev.aIn){
       const received=cur.aIn-prev.aIn,lost=Math.max(0,cur.aLost-prev.aLost);
-      if(received+lost>=20&&lost/(received+lost)>=0.05)lastLossPressureAt=now;
+      // >=10 packets: a 60 ms voice stream sends ~17 per second.
+      if(received+lost>=10&&lost/(received+lost)>=0.05)lastLossPressureAt=now;
     }
     const audioPressure=lastLossPressureAt>0&&now-lastLossPressureAt<6000;
     health.audio.lossPressure=audioPressure;
     health.audio.packetsLost=cur.aLost;
     void adaptNativeSender(audioPressure?Math.min(cur.bwe??160000,160000):cur.bwe);
+    adaptVoicePacketization(cur,now);
+    if(prev&&typeof ucrRecordNetEqWindow==="function")ucrRecordNetEqWindow(health,prev,cur);
+    {// Per-window transform timing (reset each window by this owner only).
+      const n=window.__ucrNativeRtpE2ee;
+      if(n&&"audioOpenWindowMaxMs" in n){
+        const w={sealMaxMs:n.audioSealWindowMaxMs,openMaxMs:n.audioOpenWindowMaxMs,recvGapMaxMs:n.audioRecvGapWindowMaxMs};
+        n.audioSealWindowMaxMs=0;n.audioOpenWindowMaxMs=0;n.audioRecvGapWindowMaxMs=0;
+        const t=health.audioTransform||(health.audioTransform={windows:0,last:null,worst:null,slowWindows:0});
+        t.windows++;t.last=w;
+        if(w.openMaxMs>20||w.sealMaxMs>20||w.recvGapMaxMs>120)t.slowWindows++;
+        if(!t.worst||Math.max(w.openMaxMs,w.sealMaxMs,w.recvGapMaxMs/6)>Math.max(t.worst.openMaxMs,t.worst.sealMaxMs,t.worst.recvGapMaxMs/6))t.worst=w;
+      }}
     const authenticated=Number(window.__ucrNativeRtpE2ee?.lastAuthenticatedOpenAt)||0;
     const rendered=Number(window.__ucrVideoCounters?.lastRenderedAt)||0;
     if(authenticated>=startedAt&&authenticated>lastAuthenticatedAt)lastAuthenticatedAt=authenticated;
@@ -4278,7 +4473,10 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
   };
   try{
     ucrSetMediaActivationStage("SDP_ICE_NEGOTIATION");
-    await pc.setRemoteDescription({type:offer.sdp_type,sdp:offer.sdp});
+    // A rebuilt peer of the same joined session starts with the voice packet
+    // duration last chosen by the native RTP quality owner (local only).
+    const voicePtime=typeof ucrVoiceCarriedPtime==="function"&&ucrNativeRtpMode&&offer.sdp_type==="offer"?ucrVoiceCarriedPtime():20;
+    await pc.setRemoteDescription({type:offer.sdp_type,sdp:voicePtime!==20?ucrVoicePtimeSdp(offer.sdp,voicePtime):offer.sdp});
     ensureOwnedPeer();
     if(typeof ucrRecordDiagnostic==="function")
       ucrRecordDiagnostic("WebRTC remote offer applied","webrtc");
@@ -4395,7 +4593,10 @@ async function restartIce(){
     ucrResetIceGather(config,ui.privacyMode.value);
     pc.setConfiguration(config);
     ucrRecordDiagnostic("ICE restart refreshed canonical TURN configuration","webrtc");
-    await pc.setRemoteDescription({type:offer.sdp_type,sdp:offer.sdp});
+    // Never interleave with a local voice re-answer; keep its packet duration.
+    if(pc.__ucrVoiceReneg){try{await pc.__ucrVoiceReneg;}catch(_){}ensureCurrent();}
+    const voicePtime=typeof ucrVoicePtimeOf==="function"&&typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode&&offer.sdp_type==="offer"?ucrVoicePtimeOf(pc.remoteDescription?.sdp):20;
+    await pc.setRemoteDescription({type:offer.sdp_type,sdp:voicePtime!==20?ucrVoicePtimeSdp(offer.sdp,voicePtime):offer.sdp});
     ensureCurrent();
     const answer=await pc.createAnswer();
     ensureCurrent();

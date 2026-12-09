@@ -20,7 +20,8 @@ function section(begin,end){
   assert.ok(from>=0&&to>from,`Missing actual browser function: ${begin}`);
   return html.slice(from,to);
 }
-const healthSrc=section("function ucrStartNativeRtpHealth(pc){","function ucrShortHash(");
+const voiceSrc=html.includes("// Voice packetization (audio-quality)")?section("// Voice packetization (audio-quality)","function ucrStartNativeRtpHealth(pc){"):"";
+const healthSrc=voiceSrc+section("function ucrStartNativeRtpHealth(pc){","function ucrShortHash(");
 // Optional on older builds (absent helper = previous behaviour) so this file
 // can be run against the base client to show which findings it reproduces.
 const cameraIntentSrc=html.includes("function ucrNativeCameraIntent(){")?section("function ucrNativeCameraIntent(){","function ucrNativeRtpEndpoint(){"):"";
