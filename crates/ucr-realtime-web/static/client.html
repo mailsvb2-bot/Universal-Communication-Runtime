@@ -1111,7 +1111,17 @@ document.getElementById("ucr-diagnostics-save")?.addEventListener("click",()=>{
 // timers, so skipping avoids bursts of queued requests on return.
 function ucrBackgroundIdle(){return typeof document!=="undefined"&&document.hidden===true;}
 // UI-only audio evidence; no new capture or playback pipeline.
-setInterval(()=>{
+// The meters are sampled every 200 ms; speech is syllables and pauses, so a
+// raw instantaneous reading is empty most of the time even while someone
+// talks (r7 screenshot: both meters empty during a working call). Show a
+// peak with a short decay (~1 s to a quarter) instead of the last sample.
+const UCR_METER_DECAY=0.75;
+function ucrMeterHold(previous,next){
+  const p=Number(previous)||0,n=Math.max(0,Math.min(1,Number(next)||0));
+  return n>=p*UCR_METER_DECAY?n:p*UCR_METER_DECAY;
+}
+const ucrMeterState={input:0,output:0};
+function ucrUpdateLevelMeters(){
   const counters=window.__ucrAudioCounters,now=Date.now();
   const input=document.getElementById("ucr-input-meter");
   const output=document.getElementById("ucr-output-meter");
@@ -1121,12 +1131,17 @@ setInterval(()=>{
   // played: decoded RTP receiver level, or the DataChannel playout peak.
   const live=sessionActive&&mediaActive;
   const inputLevel=live&&typeof ucrLocalInputLevel==="function"?ucrLocalInputLevel():null;
-  if(input)input.value=!live?0:inputLevel!==null?level(inputLevel):
+  const rawInput=!live?0:inputLevel!==null?level(inputLevel):
     counters&&now-(counters.lastInputAt||0)<1000?level(counters.inputPeak):0;
   const outputLevel=live&&typeof ucrRemoteRtpAudioLevel==="function"?ucrRemoteRtpAudioLevel():null;
-  if(output)output.value=!live?0:outputLevel!==null?level(outputLevel):
+  const rawOutput=!live?0:outputLevel!==null?level(outputLevel):
     counters&&now-(counters.lastPlayoutCompletedAt||0)<1000?level(counters.outputPeak):0;
-},200);
+  ucrMeterState.input=live?ucrMeterHold(ucrMeterState.input,rawInput):0;
+  ucrMeterState.output=live?ucrMeterHold(ucrMeterState.output,rawOutput):0;
+  if(input)input.value=ucrMeterState.input;
+  if(output)output.value=ucrMeterState.output;
+}
+setInterval(ucrUpdateLevelMeters,200);
 // Transport-independent suspension detector: a 1 s timer that fires late by
 // more than 3 s means this page did not run (device sleep, tab freeze/
 // throttling, VM pause). ICE/DTLS consent and TURN allocations expire while
@@ -6350,7 +6365,10 @@ async function startActiveSpeakerMonitoring(){
   if(track&&AudioContextCtor){
     audioLevelContext=new AudioContextCtor();
     audioLevelAnalyser=audioLevelContext.createAnalyser();
-    audioLevelAnalyser.fftSize=256;
+    // 2048 samples = 42.7 ms at 48 kHz per read (256 = 5.3 ms, i.e. the
+    // 200 ms meter and the 750 ms level report saw ~3 % / ~1 % of the
+    // signal). One getByteTimeDomainData per tick - negligible CPU.
+    audioLevelAnalyser.fftSize=2048;
     audioLevelBuffer=new Uint8Array(audioLevelAnalyser.fftSize);
     audioLevelSource=audioLevelContext.createMediaStreamSource(new MediaStream([track]));
     audioLevelSource.connect(audioLevelAnalyser);
