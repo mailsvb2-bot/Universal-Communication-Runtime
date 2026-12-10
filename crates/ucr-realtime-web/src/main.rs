@@ -4355,7 +4355,10 @@ mod tests {
         assert!(!html.contains("UCR_CLIENT_BUILD=\"2026-12-10-arch-audit-r2\""));
         assert!(!html.contains("UCR_CLIENT_BUILD=\"2026-12-10-main-421-r1\""));
         // r6 (network switch + default microphone) changed client.html again.
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-10-netswitch-r1\";"));
+        assert!(!html.contains("UCR_CLIENT_BUILD=\"2026-12-10-netswitch-r1\""));
+        // r7 (exact system-default microphone, audio-verified ICE restart,
+        // held level meters) changed client.html again.
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-10-exactmic-r1\";"));
         assert!(html.contains("function ucrOwnLegAlive(s){"));
         // r7: Chrome's own mic preference overrides an ideal deviceId; the
         // system default is requested exactly when the browser exposes it.
