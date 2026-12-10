@@ -1229,7 +1229,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-10-exactmic-r1";
+const UCR_CLIENT_BUILD="2026-12-11-seqfloor-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -2911,6 +2911,7 @@ function ucrStartNativeRtpHealth(pc){
   // subscription fingerprint is only the acknowledged selection.
   let lastAudioOpenAt=0,lastVideoOpenAt=0,videoOpenedSince=0,lastPresenceProbeAt=0;
   let lastSelectionResyncAt=0,videoNote=null,starvedNoted=false,absentNoted=false;
+  let replayStaleSeen=null,replayNotedAt=0;
   const startedAt=Date.now();
   let quality=null,qualityAudioTier=null,qualityCandidate=null,qualitySamples=0,qualityBusy=false;
   health.recovery={requests:0,keyframeHints:0,authenticatedStallMs:0,videoStallMs:0};
@@ -3201,6 +3202,17 @@ function ucrStartNativeRtpHealth(pc){
     if(authenticated>=startedAt&&authenticated>lastAuthenticatedAt)lastAuthenticatedAt=authenticated;
     if(rendered>=startedAt&&rendered>lastVideoAt){lastVideoAt=rendered;staleVideoSince=0;videoPacketsSince=0;}
     if(prev&&cur.oA>prev.oA)lastAudioOpenAt=now;
+    // Frames that arrive but are rejected as replay-stale while nothing opens
+    // mean a remote sender restarted its frame sequence under the same MLS
+    // epoch (re-admission/reload of a pre-r8 client). That is not a path
+    // fault and a transport recovery cannot cure it: name it once per 30 s.
+    const staleTotal=Number(window.__ucrMediaStageMetrics?.replayStale)||0;
+    const staleDelta=replayStaleSeen===null?0:Math.max(0,staleTotal-replayStaleSeen);replayStaleSeen=staleTotal;
+    health.replayStale=(health.replayStale||0)+staleDelta;
+    if(staleDelta>=25&&!(prev&&cur.oA>prev.oA)&&now-replayNotedAt>=30000){
+      replayNotedAt=now;
+      ucrRecordDiagnostic("Inbound media rejected by anti-replay ("+staleDelta+" stale frames in 1 s, nothing opened): remote sender restarted its frame sequence under the same MLS epoch","media");
+    }
     const videoOpened=prev&&cur.oV>prev.oV?cur.oV-prev.oV:0;
     if(videoOpened>0)lastVideoOpenAt=now;
     // A repair temporarily invalidates the ACK. Retain the expected selection
