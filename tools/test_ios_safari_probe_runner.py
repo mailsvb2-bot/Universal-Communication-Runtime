@@ -32,6 +32,47 @@ class SimulatorBootTests(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
 
     @patch("tools.ios_safari_probe_runner.run")
+    def test_bootstatus_timeout_on_booted_device_allows_real_probe(self, run):
+        from tools.ios_safari_probe_runner import boot_simulator
+        data = {"devices": {"iOS": [
+            {"udid": "other", "isAvailable": True, "state": "Booted"},
+            {"udid": "device", "isAvailable": True, "state": "Booted"},
+        ]}}
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, ""),
+            subprocess.TimeoutExpired("bootstatus", 300),
+            subprocess.CompletedProcess([], 0, json.dumps(data)),
+        ]
+        boot_simulator("device")
+        self.assertEqual(run.call_args.args[0][2], "list")
+
+    @patch("tools.ios_safari_probe_runner.run")
+    def test_bootstatus_timeout_does_not_accept_other_booted_device(self, run):
+        from tools.ios_safari_probe_runner import boot_simulator
+        data = {"devices": {"iOS": [
+            {"udid": "other", "isAvailable": True, "state": "Booted"},
+            {"udid": "device", "isAvailable": True, "state": "Booting"},
+        ]}}
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, ""),
+            subprocess.TimeoutExpired("bootstatus", 300),
+            subprocess.CompletedProcess([], 0, json.dumps(data)),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "not Booted: Booting"):
+            boot_simulator("device")
+
+    @patch("tools.ios_safari_probe_runner.run")
+    def test_bootstatus_timeout_and_unresponsive_state_fails_closed(self, run):
+        from tools.ios_safari_probe_runner import boot_simulator
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, ""),
+            subprocess.TimeoutExpired("bootstatus", 300),
+            subprocess.TimeoutExpired("list", 20),
+        ]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            boot_simulator("device")
+
+    @patch("tools.ios_safari_probe_runner.run")
     def test_boot_has_no_redundant_safari_launch_gate(self, run):
         from tools.ios_safari_probe_runner import boot_simulator
         run.return_value = subprocess.CompletedProcess([], 0, "")
