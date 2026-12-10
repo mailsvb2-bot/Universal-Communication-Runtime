@@ -4357,7 +4357,9 @@ mod tests {
         // r6 (network switch + default microphone) changed client.html again.
         assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-10-netswitch-r1\";"));
         assert!(html.contains("function ucrOwnLegAlive(s){"));
-        assert!(html.contains("deviceId:id?{exact:id}:{ideal:\"default\"}"));
+        // r7: Chrome's own mic preference overrides an ideal deviceId; the
+        // system default is requested exactly when the browser exposes it.
+        assert!(html.contains("deviceId:id?{exact:id}:ucrSystemDefaultMic===true?{exact:\"default\"}:{ideal:\"default\"}"));
     }
 
     #[test]

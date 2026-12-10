@@ -63,7 +63,7 @@ function setup({rtp=true,gum}={}){
     peer:rtp?{__ucrNativeRtpTransforms:true,getTransceivers:()=>[audioT,videoT]}:null,
     ui:{mic:{value:"m2"},camera:{value:"c2"}},ucrMicExplicitId:"m2",
     policyAllows:()=>true,preferredMicCapture:()=>({echoCancellation:true}),preferredCameraCapture:id=>({deviceId:id}),
-    navigator:{mediaDevices:{getUserMedia:gum}},
+    navigator:{mediaDevices:{getUserMedia:gum}},ucrGetUserMedia:c=>gum(c),
     e2eeChannel:{readyState:"open"},e2eeAdapter:()=>({updateSources(){}}),
     syncEndpointMediaSources:async()=>{syncs++;events.push("dc-sync");},
     ucrRecordDiagnostic:(text)=>diagnostics.push(text),

@@ -252,7 +252,8 @@ const localCaptureStart=html.indexOf("async function captureLocalMedia(force){")
 const localCaptureEnd=html.indexOf("async function ensureLocalTrack(kind){",localCaptureStart);
 assert.ok(localCaptureStart>=0&&localCaptureEnd>localCaptureStart);
 const localCapture=html.slice(localCaptureStart,localCaptureEnd);
-assert.match(localCapture,/void refreshDevices\(\)\.catch\(\(\)=>\{\}\)/);
+// r7: the not-awaited enumeration may chain the system-default check.
+assert.match(localCapture,/void refreshDevices\(\)(?:\.then\([^;\n]*\))?\.catch\(\(\)=>\{\}\)/);
 assert.doesNotMatch(localCapture,/await refreshDevices\(\)/,
   "enumerating device labels must not delay the first WebRTC SDP");
 const firstFrameRecoveryStart=html.indexOf("function startInitialVideoRecovery(){");

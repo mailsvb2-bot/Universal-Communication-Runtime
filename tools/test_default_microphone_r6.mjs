@@ -171,7 +171,8 @@ for(const transition of ["leave","new generation","policy withdrawal","microphon
       navigator:{mediaDevices:{getUserMedia:async()=>{captures++;return captured;}}},
       refreshLocalMediaControls(){},refreshDevices:async()=>{}
     };
-    vm.runInNewContext(section("async function capturePermittedMedia(","async function ensureLocalTrack(kind){")+"\nthis.capture=captureLocalMedia;",c);
+    vm.runInNewContext(section("async function ucrGetUserMedia(","// After the FIRST capture")+"\n"+
+      section("async function capturePermittedMedia(","async function ensureLocalTrack(kind){")+"\nthis.capture=captureLocalMedia;",c);
     const pending=c.capture(false);
     assert.equal(typeof resolveValidation,"function");
     if(transition==="leave"){c.sessionActive=false;c.mediaActive=false;c.mediaCaptureGeneration++;}
