@@ -2816,6 +2816,16 @@ function ucrPathDegradedReason(ticks){
   if(concealing&&(inProgress>=2||last.filter(t=>t.rttMs>=1000).length>=2))return "concealment-own-path";
   return null;
 }
+// Own leg to the SFU proven alive (r6 field dump 2026-12-10: the PC rebuilt
+// its healthy leg 7 times in 2 min - pair succeeded, ICE/DTLS connected,
+// rtt 104 ms, bytes going out - while the PHONE was switching Wi-Fi->mobile
+// behind a VPN; each rebuild only added churn). A fresh STUN consent
+// response is proof the SFU answers us on the selected pair right now.
+function ucrOwnLegAlive(s){
+  if(!s)return false;
+  return (s.ice==="connected"||s.ice==="completed")&&s.dtls==="connected"&&s.pair==="succeeded"&&
+    Number.isFinite(s.consentAgeMs)&&s.consentAgeMs<=6000&&s.outDelta>0;
+}
 // Degraded-path recoveries of THIS joined session survive a rebuilt peer:
 // at most one per backoffMs (45 s, then 3 min, then 10 min while the path
 // keeps degrading; reset after 60 s healthy), so loss that a new path does
@@ -2895,6 +2905,17 @@ function ucrStartNativeRtpHealth(pc){
   health.path={localType:null,remoteType:null,protocol:null,relayProtocol:null,networkType:null,family:null,changes:0,
     degraded:null,degradedRequests:0};
   const pathTicks=[];let selectedPairId=null,lastRateChangeAt=0;
+  // Own-leg liveness (r6 netswitch): consent responses on the selected pair
+  // prove OUR leg to the SFU works; a receive stall then means the remote
+  // sender is gone (e.g. switching networks), not that our path broke.
+  let lastConsentAt=0,prevConsentResponses=null,ownAliveStallMs=20000,ownAliveNoted=false;
+  // Connect watchdog (r6 netswitch harness, relay-only, 60 s outage): a peer
+  // rebuilt while the network was down gathered no relay candidate; with no
+  // candidate pair ICE never reports "failed", so nothing ever retried after
+  // the network returned (both clients silent for good). A peer that is not
+  // ICE-connected for 12 s asks the canonical owner for an ICE restart
+  // (fresh TURN credentials, fresh gather); 12 s, 24 s, then every 30 s.
+  let notConnectedSince=0,connectWatchMs=12000;
   // Voice packetization state (see ucrVoicePtimeForBudget). Lengthen after 2
   // agreeing samples; shorten only after 20 s of fitting budget and no
   // rate-induced loss; a loss-triggered lengthening that does not reduce the
@@ -3096,7 +3117,7 @@ function ucrStartNativeRtpHealth(pc){
       else if(r.type==="inbound-rtp"){cur.inBytes+=r.bytesReceived||0;cur.framesDecoded+=r.framesDecoded||0;}
       else if(r.type==="transport"){cur.dtls=r.dtlsState||null;
         const pair=r.selectedCandidatePairId&&stats.get(r.selectedCandidatePairId);
-        if(pair){cur.pair=pair.state||null;cur.rtt=pair.currentRoundTripTime??null;cur.bwe=pair.availableOutgoingBitrate??null;}}
+        if(pair){cur.pair=pair.state||null;cur.rtt=pair.currentRoundTripTime??null;cur.bwe=pair.availableOutgoingBitrate??null;cur.resp=pair.responsesReceived??null;}}
     });
     health.samples++;
     {// Selected pair description, only when the selected pair changes.
@@ -3245,6 +3266,19 @@ function ucrStartNativeRtpHealth(pc){
       ucrRecordDiagnostic("Authenticated RTP video frames arrive without rendering - rebuilding owned peer","webrtc");
       scheduleWebRtcRetry(true);
     }
+    if(cur.ice==="connected"||cur.ice==="completed"){notConnectedSince=0;connectWatchMs=12000;}
+    else{
+      if(!notConnectedSince)notConnectedSince=now;
+      if(owned()&&navigator.onLine&&!restarting&&now-notConnectedSince>=connectWatchMs&&now-lastRecoveryAt>=connectWatchMs){
+        const waitedS=Math.round((now-notConnectedSince)/1000);
+        lastRecoveryAt=now;notConnectedSince=now;connectWatchMs=Math.min(30000,connectWatchMs*2);
+        health.recovery.requests++;
+        if(typeof ucrCountRecovery==="function")ucrCountRecovery("transportRecoveryRequests","ice-not-connected");
+        ucrRecordDiagnostic("ICE "+cur.ice+" for "+waitedS+" s"+(health.turn.checked&&!health.turn.relayObserved?" (no relay candidate)":"")+
+          "; restarting ICE with fresh TURN credentials","webrtc");
+        scheduleWebRtcRetry(true);
+      }
+    }
     if(cur.pair)health.pairStates[cur.pair]=(health.pairStates[cur.pair]||0)+1;
     if(cur.bwe===0)health.bweZero++;
     // Judge stalls only once media has flowed in that direction (the first
@@ -3281,7 +3315,20 @@ function ucrStartNativeRtpHealth(pc){
       const unhealthy=cur.ice==="disconnected"||cur.ice==="failed"||
         cur.pair==="failed"||pathTicks.slice(-5).some(t=>t.inProgress)||(cur.rtt!==null&&cur.rtt>=3);
       const authenticatedMissing=now-Math.max(startedAt,lastAuthenticatedAt)>=6000;
-      const pathStalled=receiveStallSince&&now-receiveStallSince>=(unhealthy?2000:5000)&&
+      if(Number.isFinite(cur.resp)){if(prevConsentResponses!==null&&cur.resp>prevConsentResponses)lastConsentAt=now;prevConsentResponses=cur.resp;}
+      const ownLegAlive=typeof ucrOwnLegAlive==="function"&&ucrOwnLegAlive({ice:cur.ice,dtls:cur.dtls,pair:cur.pair,consentAgeMs:lastConsentAt?now-lastConsentAt:Infinity,outDelta:out});
+      if(inb>0){ownAliveStallMs=20000;ownAliveNoted=false;}
+      // A healthy own leg does not prove the SFU still routes to us (stale
+      // route after a restart), so recovery is DEFERRED with backoff, never
+      // disabled: 20 s, 40 s, 80 s, 160 s while the remote stays silent.
+      const stallWindowMs=unhealthy?2000:(ownLegAlive?ownAliveStallMs:5000);
+      if(!unhealthy&&ownLegAlive&&authenticatedMissing&&receiveStallSince&&now-receiveStallSince>=5000&&
+         now-receiveStallSince<stallWindowMs&&!ownAliveNoted){
+        ownAliveNoted=true;
+        if(typeof ucrCountRecovery==="function")ucrCountRecovery("recoverySkippedOwnPathAlive","receive-stall");
+        ucrRecordDiagnostic("Receive stall with live own path - waiting for remote sender; transport kept","webrtc");
+      }
+      const pathStalled=receiveStallSince&&now-receiveStallSince>=stallWindowMs&&
         (unhealthy||authenticatedMissing);
       const recoveryWanted=(pathStalled||(staleVideoSince&&now-staleVideoSince>=8000&&authenticatedMissing&&unhealthy))&&
          owned()&&navigator.onLine&&!restarting&&now-lastRecoveryAt>=10000;
@@ -3302,6 +3349,7 @@ function ucrStartNativeRtpHealth(pc){
       if(!remoteAbsent)absentNoted=false;
       const fired=recoveryWanted&&!remoteAbsent&&presenceKnown;
       if(fired){
+        if(ownLegAlive&&!unhealthy){ownAliveStallMs=Math.min(160000,ownAliveStallMs*2);ownAliveNoted=false;receiveStallSince=now;}
         lastRecoveryAt=now;health.recovery.requests++;
         if(typeof ucrCountRecovery==="function")ucrCountRecovery("transportRecoveryRequests","rtp-path-stalled");
         ucrArchiveDiagnostics("rtp-recovery-request",true);
