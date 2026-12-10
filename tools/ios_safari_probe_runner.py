@@ -147,21 +147,47 @@ def recover_coresimulator() -> None:
     available_iphones()
 
 
+def simulator_state(udid: str, *, timeout: int = 20) -> str:
+    """Read the exact selected device, never infer readiness from another iPhone."""
+    result = run(
+        ["xcrun", "simctl", "list", "devices", "available", "-j"],
+        timeout=timeout,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"simctl device state failed: {result.stdout[-1000:]}")
+    data = json.loads(result.stdout)
+    for devices in data.get("devices", {}).values():
+        for device in devices:
+            if device.get("udid") == udid and device.get("isAvailable"):
+                return str(device.get("state", "unknown"))
+    raise RuntimeError(f"selected iPhone is no longer available: {udid}")
+
+
 def boot_simulator(udid: str) -> None:
-    """Require a booted OS; actual navigation proves browser readiness."""
+    """Boot the selected OS; real Safari evidence, not setup UI, proves readiness."""
     boot = run(["xcrun", "simctl", "boot", udid], timeout=60, check=False)
     if boot.returncode != 0:
         raise RuntimeError(f"simctl boot failed: {boot.stdout[-2000:]}")
-    status = run(
-        ["xcrun", "simctl", "bootstatus", udid, "-b"],
-        timeout=300,
-        check=False,
-    )
-    if status.returncode != 0:
-        raise RuntimeError(f"bootstatus failed: {status.stdout[-4000:]}")
-    # Navigation itself launches Safari. A separate simctl launch is not
-    # proof of browser readiness and can hang even after successful boot.
-    # Only the authenticated browser self-probe establishes readiness.
+    try:
+        status = run(
+            ["xcrun", "simctl", "bootstatus", udid, "-b"],
+            timeout=300,
+            check=False,
+        )
+        if status.returncode != 0:
+            raise RuntimeError(f"bootstatus failed: {status.stdout[-4000:]}")
+    except subprocess.TimeoutExpired as error:
+        # bootstatus also waits for post-boot setup tasks. On hosted Intel
+        # macOS those can hang. Do not recycle an OS that is already booted.
+        # This is NOT passing browser evidence: openurl and the authenticated
+        # Safari self-probe remain mandatory, with their original budgets.
+        state = simulator_state(udid)
+        print(f"bootstatus timed out; selected simulator state={state}", flush=True)
+        if state != "Booted":
+            raise RuntimeError(
+                f"bootstatus timed out and simulator is not Booted: {state}"
+            ) from error
     print(f"Simulator boot confirmed on {udid}; awaiting real Safari evidence", flush=True)
 
 
