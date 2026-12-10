@@ -134,7 +134,11 @@ turns 503 into 502, and the BFF refuses any non-HTTPS Origin and issues
 WSL2, because coturn has no native Windows build):
 
 ```sh
-turnserver -n --use-auth-secret --static-auth-secret="$(openssl rand -hex 32)" ... &
+# coturn keys HMAC with the static-auth-secret TEXT; UCR hex-decodes
+# UCR_WEBRTC_TURN_SECRET_HEX to 32 bytes. Use 32 ASCII chars for coturn and
+# their hex for UCR (a hex string in both places makes every Allocate 401).
+TURN_SECRET=$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c 32)
+turnserver -n --use-auth-secret --static-auth-secret="$TURN_SECRET" ... &
 UCR_REALTIME_JOIN_KEY_HEX=$(openssl rand -hex 32) \
 UCR_FIRST_PARTY_BIND=127.0.0.1:18081 \
 UCR_FIRST_PARTY_PUBLIC_ORIGIN=https://localhost:8443 \
@@ -142,7 +146,7 @@ UCR_FIRST_PARTY_SELF_SERVICE_TENANT=tenant-local \
 UCR_BROWSER_REALTIME_GATEWAY_ENABLED=true \
 UCR_WEBRTC_STUN_URLS=stun:127.0.0.1:3478 \
 UCR_WEBRTC_TURN_URLS="turn:127.0.0.1:3478?transport=udp" \
-UCR_WEBRTC_TURN_SECRET_HEX=<same secret as coturn> \
+UCR_WEBRTC_TURN_SECRET_HEX=$(printf %s "$TURN_SECRET" | od -An -tx1 | tr -d ' \n') \
 ucr-runtime serve-realtime --database ucr.sqlite3 --bind 127.0.0.1:50051 \
   --operator-bind 127.0.0.1:50062 --join-base-url https://localhost:8443/client.html &
 UCR_REALTIME_WEB_BIND=127.0.0.1:8080 UCR_REALTIME_GRPC_UPSTREAM=http://127.0.0.1:50051 \
@@ -153,6 +157,10 @@ UCR_HTTPS_EDGE_CERT_FILE=cert.pem UCR_HTTPS_EDGE_KEY_FILE=key.pem ucr-https-edge
 ```
 
 Initialise the database once with `ucr-runtime init --database ucr.sqlite3`.
+
+Check TURN end to end (read-only, never prints secrets) with
+`sudo python3 tools/ucr_doctor.py --origin https://<your-domain>`; exit code
+0 = OK, 1 = degraded, 2 = fail.
 
 ## Direct-call media
 
