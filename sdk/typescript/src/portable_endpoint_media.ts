@@ -158,6 +158,38 @@ function ucrReplayCommit(cursors: Map<string, UcrReplayCursor>, key: string, seq
   const delta = cursor.highest - sequence;
   if (delta < UCR_MEDIA_REPLAY_WINDOW) cursor.bits |= 1n << delta;
 }
+/** Sender sequence lifecycle (one owner: #sendFrame below).
+ *
+ * Every receiver keeps an anti-replay cursor per (call, group, source device,
+ * MLS epoch, kind, stream) and rejects a sequence at or below its highest
+ * opened sequence minus the window as "stale". A re-admitted, reloaded or
+ * re-joined Device restores the SAME canonical MLS epoch, so a new adapter
+ * that restarted its sequences at 1 was rejected by every receiver that had
+ * already opened the previous adapter's frames - until the new counter passed
+ * the old one (field dump 2026-12-10: 2216 stale frames, one-way silence for
+ * the whole second call). Receivers stay unchanged: anti-replay is never
+ * relaxed. Instead the FIRST sequence of each stream in an adapter starts at a
+ * clock-derived floor that advances 250 per second, faster than any stream's
+ * frame rate (audio <= 50/s, video <= 60/s), so it is above every sequence the
+ * same Device sent earlier on that stream; within one JS realm the last issued
+ * sequence is also kept, which covers a clock that steps backwards. Wire cost:
+ * the varint grows to 5 bytes (until 2030) instead of 1-3 bytes. */
+export const UCR_SENDER_SEQUENCE_ORIGIN_MS = Date.UTC(2026, 0, 1);
+export const UCR_SENDER_SEQUENCE_TICK_MS = 4;
+const ucrIssuedSenderSequences = new Map<string, bigint>();
+export function ucrSenderSequenceFloor(nowMs: number = Date.now()): bigint {
+  const ticks = Math.floor((nowMs - UCR_SENDER_SEQUENCE_ORIGIN_MS) / UCR_SENDER_SEQUENCE_TICK_MS);
+  return Number.isSafeInteger(ticks) && ticks > 0 ? BigInt(ticks) : 0n;
+}
+function ucrFirstSenderSequence(realmKey: string): bigint {
+  const floor = ucrSenderSequenceFloor();
+  const issued = ucrIssuedSenderSequences.get(realmKey) ?? 0n;
+  return (issued >= floor ? issued : floor) + 1n;
+}
+function ucrNoteIssuedSenderSequence(realmKey: string, sequence: bigint, bound: number): void {
+  if (!ucrIssuedSenderSequences.has(realmKey) && ucrIssuedSenderSequences.size >= bound) return;
+  ucrIssuedSenderSequences.set(realmKey, sequence);
+}
 function ucrReplayReject(decision: "duplicate" | "stale"): never {
   if (decision === "duplicate") ucrMediaStageMetrics.replayDuplicate++;
   else ucrMediaStageMetrics.replayStale++;
@@ -618,6 +650,13 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
     if (stopError !== undefined) throw stopError;
   }
 
+  /** Realm-wide sequence memory key: the same Device stream under the same
+   * call, MLS group and epoch shares one receiver anti-replay cursor. */
+  #senderRealmKey(streamKey: string): string {
+    const b = this.#binding;
+    return b ? [b.tenantId, b.callId, b.groupId, b.cryptoEpoch.toString(), streamKey].join("\u0000") : streamKey;
+  }
+
   async #sendFrame(
     frame: UcrEncodedMediaFrame, generation: number,
     rtpSink?: (wire: Uint8Array) => void,
@@ -692,7 +731,10 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
         } else ucrMediaStageMetrics.audioExpired++;
         return;
       }
-      const sequence = (this.#sequences.get(streamKey) ?? 0n) + 1n;
+      const previousSequence = this.#sequences.get(streamKey);
+      const realmKey = this.#senderRealmKey(streamKey);
+      const sequence = previousSequence !== undefined ? previousSequence + 1n :
+        ucrFirstSenderSequence(realmKey);
       if (sequence > 18_446_744_073_709_551_615n) {
         throw new Error("media sequence exhausted; rotate session");
       }
@@ -702,6 +744,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       // Reserve BEFORE encryption: even a crypto or transport error must never
       // allow a previously used sequence/nonce to be retried with new plaintext.
       this.#sequences.set(streamKey, sequence);
+      ucrNoteIssuedSenderSequence(realmKey, sequence, this.#maxReplayStreams);
       outboundStage = "SEAL_WIRE";
       const wire = this.#bridge.seal_wire(
         ownedFrame.streamId, ownedFrame.mediaKind === "audio" ? 1 : 2,
