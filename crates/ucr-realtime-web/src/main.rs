@@ -4347,6 +4347,16 @@ mod tests {
     }
 
     #[test]
+    fn client_build_identifies_the_viewing_admission_probe_revision() {
+        // #421 changed client.html (viewing admission probe) after
+        // 2026-12-10-arch-audit-r2; dumps must tell the two clients apart.
+        let html = super::CLIENT_HTML;
+        assert!(html.contains("const permission=await fetch(\"/room/viewings\""));
+        assert!(!html.contains("UCR_CLIENT_BUILD=\"2026-12-10-arch-audit-r2\""));
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-10-main-421-r1\";"));
+    }
+
+    #[test]
     fn client_reload_resumes_the_direct_call_only_through_start() {
         let html = super::CLIENT_HTML;
         assert!(html.contains("||ucrResumeFirstPartyCallAfterReload()))){"));
