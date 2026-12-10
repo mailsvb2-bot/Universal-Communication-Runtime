@@ -4353,7 +4353,11 @@ mod tests {
         let html = super::CLIENT_HTML;
         assert!(html.contains("const permission=await fetch(\"/room/viewings\""));
         assert!(!html.contains("UCR_CLIENT_BUILD=\"2026-12-10-arch-audit-r2\""));
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-10-main-421-r1\";"));
+        assert!(!html.contains("UCR_CLIENT_BUILD=\"2026-12-10-main-421-r1\""));
+        // r6 (network switch + default microphone) changed client.html again.
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-10-netswitch-r1\";"));
+        assert!(html.contains("function ucrOwnLegAlive(s){"));
+        assert!(html.contains("deviceId:id?{exact:id}:{ideal:\"default\"}"));
     }
 
     #[test]
