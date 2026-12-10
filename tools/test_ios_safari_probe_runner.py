@@ -5,8 +5,11 @@ import unittest
 import subprocess
 import sys
 import socket
+import http.client
+import time
 from pathlib import Path
 from unittest.mock import patch, Mock
+from tools.mobile_browser_compatibility_probe import ProbeServer, ProbeHandler
 
 from tools.ios_safari_probe_runner import validated_safari_evidence, wait_for_listener, ROOT, PROBE
 
@@ -93,7 +96,7 @@ class NavigationBudgetTests(unittest.TestCase):
                                                       boot, listener, cleanup):
         from tools.ios_safari_probe_runner import probe_device
         process = Mock()
-        process.poll.side_effect = [None, 0]
+        process.poll.side_effect = [None, None, 0]
         popen.return_value = process
         run.return_value = subprocess.CompletedProcess([], 0, "")
         wait.return_value = False
@@ -105,9 +108,18 @@ class NavigationBudgetTests(unittest.TestCase):
         self.assertEqual(wait.call_args.args[2], 210)
         self.assertEqual(run.call_count, 1)
         cleanup.assert_called_once_with("device")
+        self.assertEqual(listener.call_count, 2)
+        self.assertEqual(listener.call_args.kwargs, {"armed": True})
+        process.stdin.write.assert_called_once_with("ARM\n")
 
 
 class SafariEvidenceTests(unittest.TestCase):
+    def test_numeric_listener_bind_never_resolves_dns(self):
+        with patch("socket.getfqdn", side_effect=AssertionError("unexpected DNS lookup")):
+            with ProbeServer(("127.0.0.1", 0), ProbeHandler, "ios-safari") as server:
+                self.assertEqual(server.server_name, "127.0.0.1")
+                self.assertGreater(server.server_port, 0)
+
     def test_real_host_readiness_does_not_create_browser_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "safari.json"
@@ -126,7 +138,69 @@ class SafariEvidenceTests(unittest.TestCase):
                 self.assertFalse(validated_safari_evidence(output))
             finally:
                 process.terminate()
-                process.communicate(timeout=10)
+                process.communicate(timeout=90)
+
+    def test_deferred_collector_survives_boot_budget_and_rejects_early_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "safari.json"
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            process = subprocess.Popen(
+                [sys.executable, str(PROBE), "--browser", "ios-safari",
+                 "--port", str(port), "--output", str(output),
+                 "--timeout-seconds", "5", "--arm-on-stdin"],
+                cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True,
+            )
+            try:
+                wait_for_listener(process, port)
+                def submit():
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request("POST", "/__mobile_probe_result",
+                                     json.dumps({"browser_requested": "ios-safari", "passed": False}),
+                                     {"Content-Type": "application/json"})
+                        response = conn.getresponse()
+                        response.read()
+                        return response.status
+                    finally:
+                        conn.close()
+                self.assertEqual(submit(), 409)
+                time.sleep(5.2)
+                self.assertIsNone(process.poll())
+                self.assertFalse(output.exists())
+                process.stdin.write("ARM\n")
+                process.stdin.flush()
+                wait_for_listener(process, port, armed=True)
+                self.assertEqual(submit(), 204)
+                process.communicate(timeout=90)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertFalse(validated_safari_evidence(output))
+                self.assertTrue(output.exists())
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.communicate(timeout=90)
+
+    def test_deferred_collector_owner_eof_fails_without_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "safari.json"
+            process = subprocess.Popen(
+                [sys.executable, str(PROBE), "--browser", "ios-safari",
+                 "--port", "0", "--output", str(output), "--arm-on-stdin"],
+                cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True,
+            )
+            try:
+                logs, _ = process.communicate(input="", timeout=90)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertIn("owner closed without arming", logs)
+                self.assertFalse(output.exists())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate(timeout=30)
 
     def test_only_completed_real_safari_evidence_passes(self):
         with tempfile.TemporaryDirectory() as tmp:

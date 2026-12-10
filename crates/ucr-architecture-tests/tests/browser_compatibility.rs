@@ -194,23 +194,7 @@ fn assert_endpoint_mls_binding(client: &str, realtime: &str, universal: &str) {
     );
 }
 
-#[test]
-fn browser_compatibility_matrix_runs_real_desktop_and_simulator_backed_mobile_browsers() {
-    let workflow = read(".github/workflows/browser-compatibility.yml");
-    let probe = read("tools/browser_compatibility_probe.py");
-    let mobile_probe = read("tools/mobile_browser_compatibility_probe.py");
-    let ios_safari_runner = read("tools/ios_safari_probe_runner.py");
-    let android_first_run = read("tools/android_chrome_first_run.py");
-    let android_probe_runner = read("tools/android_chrome_probe_runner.py");
-    let mobile_probe_js = read("crates/ucr-realtime-web/static/mobile-browser-probe.js");
-    let client = read("crates/ucr-realtime-web/static/client.html");
-    let realtime = read("crates/ucr-api-grpc/src/realtime_service.rs");
-    let universal = read("crates/ucr-api-grpc/src/universal_conference_service.rs");
-    let spec = read("spec/browser-compatibility.md");
-
-    assert_browser_workflow(&workflow);
-    assert_desktop_probe(&probe);
-    assert_mobile_probe(&mobile_probe, &mobile_probe_js);
+fn assert_ios_probe_lifecycle(ios_safari_runner: &str, mobile_probe: &str) {
     for invariant in [
         "xcrun",
         "simctl",
@@ -246,12 +230,47 @@ fn browser_compatibility_matrix_runs_real_desktop_and_simulator_backed_mobile_br
         .1;
     let boot = device_probe.find("boot_simulator(udid)").expect("boot");
     let listener = device_probe.find("subprocess.Popen(").expect("listener");
+    let ready = device_probe
+        .find("wait_for_listener(process, port)")
+        .expect("HTTP readiness");
+    let arm = device_probe
+        .find("process.stdin.write")
+        .expect("explicit evidence arm");
+    let armed = device_probe
+        .find("wait_for_listener(process, port, armed=True)")
+        .expect("arm acknowledgement");
+    let navigation = device_probe
+        .find("simctl\", \"openurl")
+        .expect("Safari navigation");
     assert!(
-        boot < listener,
-        "boot must not consume evidence collector lifetime"
+        listener < ready && ready < boot && boot < arm && arm < armed && armed < navigation,
+        "collector readiness, simulator boot, evidence arm and navigation must be ordered"
     );
+    assert!(mobile_probe.contains("--arm-on-stdin"));
+    assert!(mobile_probe.contains("accepted = server.armed and server.result_payload is None"));
+    assert!(mobile_probe.contains("server.result_lock"));
     assert!(mobile_probe.contains("temporary.replace(args.output)"));
     assert!(mobile_probe.contains("super().log_message(_format, *_args)"));
+}
+
+#[test]
+fn browser_compatibility_matrix_runs_real_desktop_and_simulator_backed_mobile_browsers() {
+    let workflow = read(".github/workflows/browser-compatibility.yml");
+    let probe = read("tools/browser_compatibility_probe.py");
+    let mobile_probe = read("tools/mobile_browser_compatibility_probe.py");
+    let ios_safari_runner = read("tools/ios_safari_probe_runner.py");
+    let android_first_run = read("tools/android_chrome_first_run.py");
+    let android_probe_runner = read("tools/android_chrome_probe_runner.py");
+    let mobile_probe_js = read("crates/ucr-realtime-web/static/mobile-browser-probe.js");
+    let client = read("crates/ucr-realtime-web/static/client.html");
+    let realtime = read("crates/ucr-api-grpc/src/realtime_service.rs");
+    let universal = read("crates/ucr-api-grpc/src/universal_conference_service.rs");
+    let spec = read("spec/browser-compatibility.md");
+
+    assert_browser_workflow(&workflow);
+    assert_desktop_probe(&probe);
+    assert_mobile_probe(&mobile_probe, &mobile_probe_js);
+    assert_ios_probe_lifecycle(&ios_safari_runner, &mobile_probe);
     assert!(workflow.contains("python3 -m unittest tools.test_ios_safari_probe_runner"));
     for invariant in [
         "FirstRunActivity",

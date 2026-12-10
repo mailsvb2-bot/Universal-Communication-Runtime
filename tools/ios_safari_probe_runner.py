@@ -231,10 +231,13 @@ def validated_safari_evidence(output: Path) -> bool:
     )
 
 
-def wait_for_listener(process: subprocess.Popen[str], port: int) -> None:
+def wait_for_listener(
+    process: subprocess.Popen[str], port: int, *, armed: bool = False,
+) -> None:
     """Prove the actual HTTP service is answering, not just an open socket."""
     import http.client
 
+    expected = b"ucr-mobile-probe-ready:armed" if armed else b"ucr-mobile-probe-ready"
     deadline = time.monotonic() + 60
     last_error = "no HTTP response"
     while time.monotonic() < deadline:
@@ -244,7 +247,7 @@ def wait_for_listener(process: subprocess.Popen[str], port: int) -> None:
         try:
             conn.request("GET", "/__mobile_probe_ready")
             response = conn.getresponse()
-            if response.status == 200 and response.read(64) == b"ucr-mobile-probe-ready":
+            if response.status == 200 and response.read(64) == expected:
                 return
             last_error = f"HTTP {response.status}: unexpected readiness response"
         except (OSError, http.client.HTTPException) as error:
@@ -266,15 +269,8 @@ def probe_device(
     open_attempts: int,
 ) -> bool:
     output.unlink(missing_ok=True)
-    # The dedicated CI job owns its simulator. Cleanup belongs to the
-    # previous attempt, not to the start of a fresh device boot.
-    # Boot first: simulator boot must not consume the HTTP evidence lifetime.
-    try:
-        boot_simulator(udid)
-    except BaseException:
-        simulator_cleanup(udid)
-        raise
-    # The listener must be ready before dispatching navigation.
+    # Establish the canonical HTTP collector before CoreSimulator consumes
+    # runner resources. Its evidence deadline is dormant until explicitly armed.
     command = [
         sys.executable,
         str(PROBE),
@@ -284,6 +280,7 @@ def probe_device(
         str(port),
         "--timeout-seconds",
         str(probe_timeout + open_attempts * (openurl_timeout + 45) + 120),
+        "--arm-on-stdin",
         "--output",
         str(output),
     ]
@@ -293,15 +290,24 @@ def probe_device(
             command,
             cwd=ROOT,
             text=True,
+            stdin=subprocess.PIPE,
             stdout=log,
             stderr=subprocess.STDOUT,
         )
     except BaseException:
         log.close()
-        simulator_cleanup(udid)
         raise
+    boot_started = False
     try:
         wait_for_listener(process, port)
+        boot_started = True
+        boot_simulator(udid)
+        if process.poll() is not None or process.stdin is None:
+            raise RuntimeError("mobile probe exited during simulator boot")
+        process.stdin.write("ARM\n")
+        process.stdin.flush()
+        process.stdin.close()
+        wait_for_listener(process, port, armed=True)
         url = f"http://127.0.0.1:{port}/client.html?ucr_mobile_probe=ios-safari"
         # CoreSimulator's openurl return value is not proof that WebKit has
         # executed the page. Treat Safari's authenticated self-probe envelope
@@ -348,14 +354,21 @@ def probe_device(
                 )
         raise RuntimeError(f"Safari navigation exhausted {open_attempts} attempts on {name}")
     finally:
-        if process.poll() is None:
-            stop_process(process)
         try:
-            log.seek(0)
-            print(log.read(), end="", flush=True)
+            try:
+                if process.stdin is not None and not process.stdin.closed:
+                    process.stdin.close()
+            finally:
+                if process.poll() is None:
+                    stop_process(process)
         finally:
-            log.close()
-            simulator_cleanup(udid)
+            try:
+                log.seek(0)
+                print(log.read(), end="", flush=True)
+            finally:
+                log.close()
+                if boot_started:
+                    simulator_cleanup(udid)
 
 
 def main() -> int:
