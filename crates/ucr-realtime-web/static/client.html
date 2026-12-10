@@ -3417,7 +3417,7 @@ function ucrAudioDiagnostics(){
     transport:ucrNativeRtpMode?"native-e2ee-rtp":"e2ee-datachannel",
     input:track?{state:track.readyState,enabled:track.enabled,muted:track.muted,
       deviceHash:ucrShortHash(settings.deviceId),groupHash:ucrShortHash(settings.groupId),labelHash:ucrShortHash(track.label),
-      selected:ui.mic.value?ucrShortHash(ui.mic.value):"default",
+      selected:typeof ucrMicExplicitId==="string"&&ucrMicExplicitId?ucrShortHash(ucrMicExplicitId):"default",
       sampleRate:settings.sampleRate??null,channelCount:settings.channelCount??null,
       echoCancellation:settings.echoCancellation??null,autoGainControl:settings.autoGainControl??null,noiseSuppression:settings.noiseSuppression??null}:null,
     inputDevices:Math.max(0,ui.mic.options.length-1),
@@ -3993,10 +3993,41 @@ function preferredCameraCapture(deviceId){
   if(deviceId)video.deviceId={exact:deviceId};
   return video;
 }
-// Request voice-friendly mono 48 kHz capture with browser AEC/NS/AGC.
-function preferredMicCapture(){
+// ONE microphone constraint owner (r6 field dump 2026-12-10, Windows PC:
+// the call captured a concrete NON-default device, hash f8151b6c, and the
+// microphone stayed silent until the user picked "Default - built-in
+// microphone array" by hand). Chrome scores EVERY input device by fitness
+// distance to the ideal constraints and the system default only wins ties:
+// the old ideal channelCount:1 / sampleRate:48000 made any mono/48 kHz
+// device (headset, virtual cable, webcam mic) beat a multi-channel built-in
+// array. Without an explicit user choice we now ask for the system default
+// only ("default" is Chrome's id that follows the OS default; browsers
+// without it tie and pick their default). AEC/NS/AGC stay on; the voice
+// pipeline downmixes/resamples itself, so nothing else is lost.
+// ucrMicExplicitId is set ONLY by the user's own selection (or its saved
+// value after a reload); the device a capture happened to get never becomes
+// a "choice".
+let ucrMicExplicitId="";
+function preferredMicCapture(explicitId){
+  const id=typeof explicitId==="string"?explicitId:"";
   return {echoCancellation:true,noiseSuppression:true,autoGainControl:true,
-    channelCount:{ideal:1},sampleRate:{ideal:48000}};
+    deviceId:id?{exact:id}:{ideal:"default"}};
+}
+// A saved/explicit microphone that is no longer present falls back to the
+// system default - loudly (diagnostic), never to some other device. Device
+// lists without ids (no permission yet) cannot disprove the id: keep it.
+function ucrResolveMicId(id,devices){
+  if(!id)return "";
+  const inputs=(devices||[]).filter(d=>d&&d.kind==="audioinput");
+  if(!inputs.some(d=>d.deviceId))return id;
+  if(inputs.some(d=>d.deviceId===id))return id;
+  if(typeof ucrRecordDiagnostic==="function")
+    ucrRecordDiagnostic("Selected microphone "+(typeof ucrShortHash==="function"?ucrShortHash(id):"?")+" is gone; using the system default","media");
+  return "";
+}
+async function ucrValidatedMicId(id){
+  if(!id||!navigator.mediaDevices?.enumerateDevices)return id||"";
+  try{return ucrResolveMicId(id,await navigator.mediaDevices.enumerateDevices());}catch(_){return id;}
 }
 // One click should establish an audio conversation even when a user's camera
 // is absent, disconnected, or held by another application. Never reinterpret
@@ -4032,7 +4063,8 @@ function ucrRememberRecoveryDevices(){
     const previous=ucrReadRecoveryDevices();
     sessionStorage.setItem(key,JSON.stringify({
       mic:!!(audio&&audio.enabled),video:!!(video&&video.enabled),
-      audioId:audio?.getSettings?.().deviceId||previous?.audioId||ui.mic.value||"",
+      // Only an explicit user choice is remembered: "" = follow the system default.
+      audioId:typeof ucrMicExplicitId==="string"?ucrMicExplicitId:"",
       videoId:video?.getSettings?.().deviceId||previous?.videoId||ui.camera.value||""
     }));
   }catch(_){}
@@ -4082,9 +4114,11 @@ async function captureLocalMedia(force){
   if(!requestAudio&&!requestCamera){
     localStream=new MediaStream();ui.localVideo.srcObject=localStream;refreshLocalMediaControls();return localStream;
   }
-  const audioId=recovery?.audioId||ui.mic.value,videoId=recovery?.videoId||ui.camera.value;
-  // Removed hardware may fall back to default; mute and policy never do.
-  const audio=requestAudio?(audioId?{...preferredMicCapture(),deviceId:recovery?{ideal:audioId}:{exact:audioId}}:preferredMicCapture()):false;
+  const videoId=recovery?.videoId||ui.camera.value;
+  // Removed hardware falls back to the system default; mute and policy never do.
+  if(recovery&&typeof recovery.audioId==="string")ucrMicExplicitId=recovery.audioId;
+  if(requestAudio&&ucrMicExplicitId)ucrMicExplicitId=await ucrValidatedMicId(ucrMicExplicitId);
+  const audio=requestAudio?preferredMicCapture(ucrMicExplicitId):false;
   const video=requestCamera?preferredCameraCapture(videoId):false;
   if(video&&recovery?.videoId&&typeof video==="object")video.deviceId={ideal:videoId};
   const generation=mediaCaptureGeneration;
@@ -4119,9 +4153,10 @@ async function ensureLocalTrack(kind){
   if(existing){localStream.removeTrack(existing);existing.stop();}
   const saved=typeof ucrReadRecoveryDevices==="function"?ucrReadRecoveryDevices():null;
   const constraint=ucrCaptureConstraint(kind);
-  const selected=kind==="audio"?ui.mic.value:ui.camera.value;
-  const savedId=kind==="audio"?saved?.audioId:saved?.videoId;
-  if(!selected&&savedId&&constraint&&typeof constraint==="object")constraint.deviceId={ideal:savedId};
+  if(kind!=="audio"){
+    const savedId=saved?.videoId;
+    if(!ui.camera.value&&savedId&&constraint&&typeof constraint==="object")constraint.deviceId={ideal:savedId};
+  }
   const generation=mediaCaptureGeneration,ownerStream=localStream;
   const captured=await navigator.mediaDevices.getUserMedia(kind==="audio"?{audio:constraint,video:false}:{audio:false,video:constraint});
   if(generation!==mediaCaptureGeneration||!sessionActive||!mediaActive||
@@ -4160,7 +4195,7 @@ function ucrLocalTrackFor(kind){
   return (kind==="audio"?localStream.getAudioTracks()[0]:localStream.getVideoTracks()[0])||null;
 }
 function ucrCaptureConstraint(kind){
-  if(kind==="audio")return ui.mic.value?{...preferredMicCapture(),deviceId:{exact:ui.mic.value}}:preferredMicCapture();
+  if(kind==="audio")return preferredMicCapture(ucrMicExplicitId);
   return preferredCameraCapture(ui.camera.value);
 }
 function ucrNativeRtpTransceivers(kind){
@@ -4280,7 +4315,10 @@ async function refreshDevices(){
   if(!navigator.mediaDevices||!navigator.mediaDevices.enumerateDevices)return;
   const devices=await navigator.mediaDevices.enumerateDevices();
   const saved=typeof ucrReadRecoveryDevices==="function"?ucrReadRecoveryDevices():null;
-  const selectedMic=localStream?.getAudioTracks()[0]?.getSettings?.().deviceId||saved?.audioId||ui.mic.value,
+  // The select shows the user's CHOICE ("" = system default), not whatever
+  // device a capture landed on - otherwise an implicit device looks chosen.
+  ucrMicExplicitId=ucrResolveMicId(ucrMicExplicitId,devices);
+  const selectedMic=ucrMicExplicitId,
     selectedCamera=localStream?.getVideoTracks()[0]?.getSettings?.().deviceId||saved?.videoId||ui.camera.value;
   fillDevices(ui.mic,devices.filter(d=>d.kind==="audioinput"),tr("defaultMicrophone"),selectedMic);
   fillDevices(ui.camera,devices.filter(d=>d.kind==="videoinput"),tr("defaultCamera"),selectedCamera);
@@ -4290,12 +4328,29 @@ async function handleMediaDeviceChange(){
     await refreshDevices();
     if(!sessionActive||!mediaActive||!localStream)return;
     const audio=localStream.getAudioTracks()[0],video=localStream.getVideoTracks()[0];
-    if(policyAllows("audio")&&audio&&audio.readyState==="ended")await replaceLocalTrack("audio");
+    if(policyAllows("audio")&&audio&&audio.readyState==="live"&&ucrMicNeedsFollow(audio,await navigator.mediaDevices.enumerateDevices()))
+      await replaceLocalTrack("audio");
+    else if(policyAllows("audio")&&audio&&audio.readyState==="ended")await replaceLocalTrack("audio");
     if(policyAllows("camera")&&video&&video.readyState==="ended")await replaceLocalTrack("camera");
     refreshLocalMediaControls();
   }catch(e){
     if(sessionActive)ui.status.textContent="Media device change failed: "+e.message;
   }
+}
+// devicechange: the live microphone must be the user's choice, or - without
+// one - the CURRENT system default (headset plugged in, OS default changed).
+// Chrome keeps an open "default" track on the old physical device.
+function ucrMicNeedsFollow(track,devices){
+  const settings=track?.getSettings?.()||{};
+  const inputs=(devices||[]).filter(d=>d&&d.kind==="audioinput"&&d.deviceId);
+  if(!inputs.length)return false;
+  if(ucrMicExplicitId)return settings.deviceId!==ucrMicExplicitId;
+  const def=inputs.find(d=>d.deviceId==="default");
+  if(!def)return false;
+  if(settings.deviceId==="default"&&!settings.groupId)return false;
+  if(def.groupId&&settings.groupId&&def.groupId===settings.groupId)return false;
+  if(typeof ucrRecordDiagnostic==="function")ucrRecordDiagnostic("System default microphone changed; following it","media");
+  return true;
 }
 function fillDevices(select,devices,fallback,selected){
   select.textContent="";
@@ -6279,7 +6334,7 @@ ui.soundUnlock.addEventListener("click",()=>{
 ui.micToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getAudioTracks()[0];if(!track){await ensureLocalTrack("audio");ucrRememberRecoveryDevices();return;}track.enabled=!track.enabled;ucrRememberRecoveryDevices();applyToggleLabels();}catch(e){ui.status.textContent="Microphone failed: "+e.message;}});
 ui.cameraToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getVideoTracks()[0];if(!track){await ensureLocalTrack("camera");ucrRememberRecoveryDevices();window.__ucrApplyNativeCameraIntent?.();return;}track.enabled=!track.enabled;ucrRememberRecoveryDevices();applyToggleLabels();window.__ucrApplyNativeCameraIntent?.();}catch(e){ui.status.textContent="Camera failed: "+e.message;}});
 ui.screenToggle.addEventListener("click",async()=>{try{if(screenStream){await stopScreenShare(true);ui.status.textContent="Screen sharing stopped.";}else{await startScreenShare();ui.status.textContent="Screen sharing active through the endpoint E2EE adapter.";}}catch(e){ui.status.textContent="Screen sharing failed: "+e.message;}});
-ui.mic.addEventListener("change",()=>{if(sessionActive&&mediaActive)replaceLocalTrack("audio").catch(e=>{ui.status.textContent="Microphone switch failed: "+e.message;});});
+ui.mic.addEventListener("change",()=>{ucrMicExplicitId=ui.mic.value||"";if(sessionActive&&mediaActive)replaceLocalTrack("audio").catch(e=>{ui.status.textContent="Microphone switch failed: "+e.message;});});
 ui.camera.addEventListener("change",()=>{if(sessionActive&&mediaActive)replaceLocalTrack("camera").catch(e=>{ui.status.textContent="Camera switch failed: "+e.message;});});
 function bytesToBase64(bytes){
   let binary="";
@@ -6891,7 +6946,7 @@ function startRoomGestureCapture(){
   const epoch=roomGestureEpoch;
   const preference=plConsumerPrefs();
   const preferred=preference.video?preferredCameraCapture(""):false;
-  const microphone=preference.mic?preferredMicCapture():false;
+  const microphone=preference.mic?preferredMicCapture(ucrMicExplicitId):false;
   if(!preferred&&!microphone)return;
   const capture=(async()=>{
     try{
