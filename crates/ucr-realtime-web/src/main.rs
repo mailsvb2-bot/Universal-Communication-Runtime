@@ -4353,7 +4353,11 @@ mod tests {
         let html = super::CLIENT_HTML;
         assert!(html.contains("const permission=await fetch(\"/room/viewings\""));
         assert!(!html.contains("UCR_CLIENT_BUILD=\"2026-12-10-arch-audit-r2\""));
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-10-main-421-r1\";"));
+        assert!(!html.contains("UCR_CLIENT_BUILD=\"2026-12-10-main-421-r1\""));
+        // r6 (network switch + default microphone) changed client.html again.
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-10-netswitch-r1\";"));
+        assert!(html.contains("function ucrOwnLegAlive(s){"));
+        assert!(html.contains("deviceId:id?{exact:id}:{ideal:\"default\"}"));
     }
 
     #[test]
@@ -5165,7 +5169,12 @@ mod tests {
         // canonical Call coordinator. No manual grant, static Contact/Call
         // authority or parallel browser-side permission store.
         assert!(js.contains("createUcrBrowserProtectedDeviceVault()"));
-        assert!(js.contains("createUcrFirstPartyHttpHost(vault, {origin:location.origin})"));
+        // Same single bridge; r6 bounds every canonical request (no hang
+        // on a connection that died with the previous network).
+        assert!(js.contains(
+            "createUcrFirstPartyHttpHost(vault, {origin:location.origin,fetchImpl:ucrBoundedFetch})"
+        ));
+        assert!(js.contains("signal:AbortSignal.timeout(UCR_FIRST_PARTY_REQUEST_TIMEOUT_MS)"));
         assert!(js.contains("createUcrContactCallJourney(host,vault)"));
         // Recovery button only for a Call whose endpoint MLS state failed
         // integrity checks, never for an ordinary terminated Call; EN UI.

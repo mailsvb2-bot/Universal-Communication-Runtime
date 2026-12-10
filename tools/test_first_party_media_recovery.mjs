@@ -560,8 +560,11 @@ console.log("PASS: terminal-only Device reconciliation never hangs up an active 
   c.save();
   assert.equal(c.read().mic,false);
   assert.equal(c.read().video,true);
-  assert.equal(c.read().audioId,"selected-mic");
+  // r6: the device a capture landed on is not a choice; "" = system default.
+  assert.equal(c.read().audioId,"","implicit microphone is not pinned across a reload");
   assert.equal(c.read().videoId,"selected-camera");
+  c.ucrMicExplicitId="selected-mic";c.save();
+  assert.equal(c.read().audioId,"selected-mic","an explicit choice survives a reload");
   c.localStream=null;c.save();
   assert.equal(c.read().mic,false,"suspension cannot erase prior mute");
   c.claims={...c.claims,device_id:"another"};

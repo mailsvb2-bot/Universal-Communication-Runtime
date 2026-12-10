@@ -200,7 +200,22 @@ const signup=document.getElementById("signup");
 
 const status = el("status");
 const vault = createUcrBrowserProtectedDeviceVault();
-const host = createUcrFirstPartyHttpHost(vault, {origin:location.origin});
+// r6 field dump 2026-12-10 (phone switched Wi-Fi -> mobile behind a VPN):
+// the /start recovery logged begin_media "started" and then nothing - one
+// request on a connection that died with the old network never settled,
+// and because refresh() awaits beginMedia() (and beginMedia() returns early
+// while mlsPreparation is set) the page could never retry. Every canonical
+// first-party request is bounded; a timeout is an ordinary retryable
+// failure of that step (all MLS steps are journaled/idempotent and CAS-
+// fenced by the server). Requests that bring their own signal (long-polls)
+// keep it. Nothing about authorization, keys or MLS changes.
+const UCR_FIRST_PARTY_REQUEST_TIMEOUT_MS=15000;
+function ucrBoundedFetch(input,init){
+  if(init&&init.signal)return fetch(input,init);
+  if(typeof AbortSignal==="undefined"||typeof AbortSignal.timeout!=="function")return fetch(input,init);
+  return fetch(input,{...(init||{}),signal:AbortSignal.timeout(UCR_FIRST_PARTY_REQUEST_TIMEOUT_MS)});
+}
+const host = createUcrFirstPartyHttpHost(vault, {origin:location.origin,fetchImpl:ucrBoundedFetch});
 const calls = createUcrContactCallJourney(host,vault);
 let active = null, busy = false, navigating = false, refreshing = false, timer = null;
 let knownContacts = [];
@@ -414,6 +429,7 @@ function authFailureCategory(error){
   const raw=String(error instanceof Error?error.message:error||"");
   if(/wasm|module|import/i.test(raw))return "MEDIA_MODULE_LOAD_FAILURE";
   if(/lock unavailable/i.test(raw))return "MLS_LOCK_UNAVAILABLE";
+  if(error&&(error.name==="TimeoutError"||error.name==="AbortError"))return "REQUEST_TIMEOUT";
   if(/media fenced|epoch conflicts|Commit not canonically/i.test(raw))return "MLS_EPOCH_CONFLICT";
   if(/snapshot is missing/i.test(raw))return "MLS_SNAPSHOT_MISSING";
   if(/canonical Call changed during signed Join/i.test(raw))return "JOIN_REVISION_CHANGED";
@@ -428,7 +444,7 @@ const SESSION_STAGES=new Set([
   "mls_welcome","join_grant","begin_media","mls_prestage"
 ]);
 const MLS_PHASES=new Set(["prepare","wait_group","published_group","wait_offer","published_offer",
-  "committed","wait_welcome","ready","cancelled","failed","lock_unavailable","prestage"]);
+  "committed","wait_welcome","ready","cancelled","failed","lock_unavailable","prestage","lock_wait"]);
 const CALL_STATES=new Set(["inviting","ringing","active","reconnecting","terminated"]);
 const CALL_ROLES=new Set(["caller","callee"]);
 let sessionCallInfo={callState:null,role:null,mlsPhase:null,grantPresent:false};
@@ -1699,7 +1715,19 @@ async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,
       {mlsPhase:"lock_unavailable"});
     throw Error("Cross-tab MLS persistence lock unavailable; refusing unsafe Join");
   }
-  return navigator.locks.request("ucr-first-party-mls:"+key,{mode:"exclusive"},operation);
+  // Bounded wait for the lock (a holder stuck on a dead connection is itself
+  // bounded by the request timeout above); never runs the operation without it.
+  const lockOptions={mode:"exclusive"};
+  if(typeof AbortSignal!=="undefined"&&typeof AbortSignal.timeout==="function")
+    lockOptions.signal=AbortSignal.timeout(UCR_FIRST_PARTY_REQUEST_TIMEOUT_MS+5000);
+  let lockGranted=false;
+  const lockNote=typeof setTimeout==="function"?setTimeout(()=>{
+    if(!lockGranted)authDiagnostic("mls_prepare","pending",null,{mlsPhase:"lock_wait"});
+  },1000):null;
+  try{
+    return await navigator.locks.request("ucr-first-party-mls:"+key,lockOptions,
+      (...args)=>{lockGranted=true;if(lockNote!==null)clearTimeout(lockNote);return operation(...args);});
+  }finally{if(lockNote!==null)clearTimeout(lockNote);}
 }
 
 async function beginMedia(callId) {
