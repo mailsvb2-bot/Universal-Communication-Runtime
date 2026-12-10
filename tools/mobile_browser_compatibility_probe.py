@@ -8,6 +8,7 @@ import functools
 import http.server
 import json
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any
@@ -29,9 +30,13 @@ class ProbeServer(http.server.ThreadingHTTPServer):
         server_address: tuple[str, int],
         handler: type[http.server.BaseHTTPRequestHandler],
         expected_browser: str,
+        *, armed: bool = True,
     ) -> None:
         super().__init__(server_address, handler)
         self.expected_browser = expected_browser
+        self.result_lock = threading.Lock()
+        self.deferred_arm = not armed
+        self.armed = armed
         self.result_event = threading.Event()
         self.result_payload: dict[str, Any] | None = None
 
@@ -45,7 +50,10 @@ class ProbeHandler(http.server.SimpleHTTPRequestHandler):
         if self.path != "/__mobile_probe_ready":
             super().do_GET()
             return
+        server = self.server
         body = b"ucr-mobile-probe-ready"
+        if isinstance(server, ProbeServer) and server.deferred_arm and server.armed:
+            body += b":armed"
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Cache-Control", "no-store")
@@ -80,11 +88,14 @@ class ProbeHandler(http.server.SimpleHTTPRequestHandler):
         if payload.get("browser_requested") != server.expected_browser:
             self.send_error(409)
             return
-        if server.result_payload is not None:
+        with server.result_lock:
+            accepted = server.armed and server.result_payload is None
+            if accepted:
+                server.result_payload = payload
+                server.result_event.set()
+        if not accepted:
             self.send_error(409)
             return
-        server.result_payload = payload
-        server.result_event.set()
         self.send_response(204)
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -108,15 +119,24 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--timeout-seconds", type=int, default=240)
+    parser.add_argument("--arm-on-stdin", action="store_true",
+                        help="Serve before boot; start evidence deadline on parent ARM")
     args = parser.parse_args()
+    if args.timeout_seconds <= 0:
+        parser.error("--timeout-seconds must be positive")
 
     handler = functools.partial(ProbeHandler, directory=str(CLIENT_ROOT))
-    server = ProbeServer(("127.0.0.1" if args.browser == "ios-safari" else "0.0.0.0", args.port), handler, args.browser)
+    server = ProbeServer(("127.0.0.1" if args.browser == "ios-safari" else "0.0.0.0", args.port), handler, args.browser, armed=not args.arm_on_stdin)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 
-    started_at = time.time()
     try:
+        if args.arm_on_stdin:
+            if sys.stdin.readline() != "ARM\n":
+                raise RuntimeError("mobile probe owner closed without arming")
+            with server.result_lock:
+                server.armed = True
+        started_at = time.monotonic()
         if not server.result_event.wait(args.timeout_seconds):
             raise RuntimeError(
                 f"timed out waiting for {args.browser} mobile browser evidence"
@@ -130,7 +150,7 @@ def main() -> int:
             "evidence_kind": evidence_kind(args.browser),
             "reference_page": "crates/ucr-realtime-web/static/client.html",
             "probe": payload,
-            "elapsed_seconds": round(time.time() - started_at, 3),
+            "elapsed_seconds": round(time.monotonic() - started_at, 3),
             "passed": payload.get("passed") is True,
             "notes": {
                 "simulator_or_emulator_backed": True,

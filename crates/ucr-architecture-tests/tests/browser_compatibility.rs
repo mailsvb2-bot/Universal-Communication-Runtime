@@ -246,10 +246,25 @@ fn browser_compatibility_matrix_runs_real_desktop_and_simulator_backed_mobile_br
         .1;
     let boot = device_probe.find("boot_simulator(udid)").expect("boot");
     let listener = device_probe.find("subprocess.Popen(").expect("listener");
+    let ready = device_probe
+        .find("wait_for_listener(process, port)")
+        .expect("HTTP readiness");
+    let arm = device_probe
+        .find("process.stdin.write")
+        .expect("explicit evidence arm");
+    let armed = device_probe
+        .find("wait_for_listener(process, port, armed=True)")
+        .expect("arm acknowledgement");
+    let navigation = device_probe
+        .find("simctl\", \"openurl")
+        .expect("Safari navigation");
     assert!(
-        boot < listener,
-        "boot must not consume evidence collector lifetime"
+        listener < ready && ready < boot && boot < arm && arm < armed && armed < navigation,
+        "collector readiness, simulator boot, evidence arm and navigation must be ordered"
     );
+    assert!(mobile_probe.contains("--arm-on-stdin"));
+    assert!(mobile_probe.contains("accepted = server.armed and server.result_payload is None"));
+    assert!(mobile_probe.contains("server.result_lock"));
     assert!(mobile_probe.contains("temporary.replace(args.output)"));
     assert!(mobile_probe.contains("super().log_message(_format, *_args)"));
     assert!(workflow.contains("python3 -m unittest tools.test_ios_safari_probe_runner"));
