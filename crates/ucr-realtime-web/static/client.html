@@ -5014,9 +5014,17 @@ async function restartIce(){
       ensureCurrent();
       const current=metrics();
       const connected=pc.connectionState==="connected"&&e2eeAdapterReady;
-      const audioReady=!expectAudio||(Number(current.audioAuthenticatedFrames)||0)>audio;
-      const videoReady=!expectVideo||document.hidden||(Number(current.videoAuthenticatedFrames)||0)>video;
-      if(connected&&audioReady&&videoReady){
+      const audioFlowing=(Number(current.audioAuthenticatedFrames)||0)>audio;
+      const videoFlowing=(Number(current.videoAuthenticatedFrames)||0)>video;
+      // ONE bundled transport (bundlePolicy max-bundle): new authenticated
+      // audio proves the restarted ICE/DTLS path and the E2EE context. Video
+      // is the proof only when no audio is expected - the remote SENDER may
+      // have paused video (bandwidth tier 0 / camera off). r7 field dump: the
+      // phone's restart had audio back in 1 s but waited for video the PC was
+      // not sending (sealedVideo unchanged 11 s), "timed out" and rebuilt the
+      // peer for nothing. Video starvation has its own keyframe owner.
+      const verified=expectAudio?audioFlowing:(!expectVideo||document.hidden||videoFlowing);
+      if(connected&&verified){
         ui.state.textContent=typeof ucrConnectedLabel==="function"?ucrConnectedLabel():"Connected";ui.webrtcState.textContent="connected";
         ucrRecordDiagnostic("ICE restart verified current encrypted media","webrtc");
         return true;
