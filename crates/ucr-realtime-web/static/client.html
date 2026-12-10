@@ -648,6 +648,31 @@ function ucrShowFreshFirstPartyAdmission(autoRecover=false){
     link
   );
 }
+// A reload strips the one-time #ucr_join fragment (replaceState above), so an
+// accepted Direct Call would otherwise dead-end on "Missing #ucr_join grant"
+// while the peer waits. Route ONLY through the canonical /start re-admission:
+// it re-authenticates the Device, inspects the exact Call and issues a fresh
+// grant. The same-tab locator authorizes nothing; attempts share the bounded
+// recovery counter so a permanent failure cannot loop.
+function ucrResumeFirstPartyCallAfterReload(){
+  try{
+    if(sessionStorage.getItem("ucrLocalRoom")==="1"||!navigator.onLine)return false;
+    const callId=sessionStorage.getItem("ucrFirstPartyDirectCall");
+    if(!/^fp-[av]-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(callId||""))return false;
+    const hint=JSON.parse(sessionStorage.getItem("ucr.first-party.active-call.v1")||"null");
+    if(!hint||hint.stopRequested||hint.callId!==callId||typeof hint.scope!=="string")return false;
+    const key="ucr.recovery.attempt.v1:"+hint.scope+":"+hint.callId;
+    const now=Date.now();
+    const previous=JSON.parse(sessionStorage.getItem(key)||"null");
+    const attempts=previous&&now-previous.at<60000?previous.count:0;
+    if(attempts>=3)return false;
+    sessionStorage.setItem(key,JSON.stringify({at:now,count:attempts+1}));
+    ui.join.disabled=true;
+    ui.status.textContent="Восстанавливаем звонок после перезагрузки страницы…";
+    location.replace("/start");
+    return true;
+  }catch(_){return false;}
+}
 const UCR_CANDIDATE_TYPES=new Set(["host","srflx","prflx","relay"]);
 function ucrSanitizeCandidateType(value){
   return UCR_CANDIDATE_TYPES.has(value)?value:null;
@@ -1189,7 +1214,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-09-r5-fixes-r1";
+const UCR_CLIENT_BUILD="2026-12-10-arch-audit-r2";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -6999,11 +7024,19 @@ function viewingCopyId(){
 }
 function startRoomViewingCopy(){
   if(typeof sessionStorage==="undefined"||sessionStorage.getItem("ucrLocalRoom")!=="1")return;
+  if(viewingCopiesDisabled)return;
   if(viewingRecorder||viewingCopyStarting)return;
   if(typeof MediaRecorder==="undefined")return;
   viewingCopyStarting=true;
   const generation=sessionLifecycleGeneration;
   const waitAndRecord=async()=>{
+    // Never capture decoded media until the opt-in endpoint has admitted
+    // this exact room bearer. Default-off means no local recorder either.
+    const admissionToken=token;
+    if(!admissionToken)return;
+    const permission=await fetch("/room/viewings",{headers:{authorization:"Bearer "+admissionToken},cache:"no-store"});
+    if(!permission.ok){if([401,403,404].includes(permission.status))viewingCopiesDisabled=true;return;}
+    if(token!==admissionToken||!mediaActive||generation!==sessionLifecycleGeneration)return;
     for(let attempt=0;attempt<10;attempt++){
       if(!mediaActive||generation!==sessionLifecycleGeneration)return;
       const canvas=ui.remoteCanvas;
@@ -7011,7 +7044,7 @@ function startRoomViewingCopy(){
       if(attempt>=6&&localStream&&localStream.getVideoTracks().length)break;
       await new Promise(resolve=>setTimeout(resolve,500));
     }
-    if(!mediaActive||generation!==sessionLifecycleGeneration||viewingRecorder)return;
+    if(token!==admissionToken||!mediaActive||generation!==sessionLifecycleGeneration||viewingRecorder)return;
     const tracks=[];
     viewingOwned=[];
     const canvas=ui.remoteCanvas;
@@ -7044,7 +7077,7 @@ function startRoomViewingCopy(){
       viewingChunks.push(event.data);
       viewingBytes+=event.data.size;
     };
-    if(!mediaActive||generation!==sessionLifecycleGeneration){
+    if(token!==admissionToken||!mediaActive||generation!==sessionLifecycleGeneration){
       stream.getTracks().forEach(track=>{if(track.readyState==="live")track.stop();});
       return;
     }
@@ -7056,16 +7089,25 @@ function startRoomViewingCopy(){
   };
   waitAndRecord().catch(()=>{}).finally(()=>{viewingCopyStarting=false;});
 }
+let viewingCopiesDisabled=false;
+const roomViewingObjectUrls=[];
 async function uploadViewingCopy(){
-  if(!viewingChunks.length)return;
+  if(!viewingChunks.length||viewingCopiesDisabled||!token)return;
   const id=viewingCopyId();
   if(!id)return;
   const blob=new Blob(viewingChunks,{type:"video/webm"});
-  await fetch("/v1/room/viewing",{
+  // Viewing copies hold decrypted media: the server keeps them only when the
+  // operator enabled them, and only for an authenticated room member.
+  const response=await fetch("/v1/room/viewing",{
     method:"POST",
-    headers:{"content-type":"video/webm","x-ucr-viewing-id":id},
+    headers:{"content-type":"video/webm","x-ucr-viewing-id":id,"authorization":"Bearer "+token},
     body:blob
   });
+  if([401,403,404,507].includes(response.status)){
+    viewingCopiesDisabled=true;
+    stopRoomViewingCopy();
+    return;
+  }
   refreshRoomViewings().catch(()=>{});
 }
 function stopRoomViewingCopy(){
@@ -7093,12 +7135,17 @@ function stopRoomViewingCopy(){
 async function refreshRoomViewings(){
   const list=document.getElementById("room-viewings-list");
   if(!list)return;
-  const response=await fetch("/room/viewings");
+  if(!token)return;
+  const auth={authorization:"Bearer "+token};
+  const response=await fetch("/room/viewings",{headers:auth});
   const data=await response.json().catch(()=>({}));
   if(!response.ok||!data.ok||!Array.isArray(data.viewings)){
     list.textContent="Записи просмотра недоступны.";
     return;
   }
+  // Rows are rebuilt after every upload: release earlier object URLs.
+  for(const url of roomViewingObjectUrls)URL.revokeObjectURL(url);
+  roomViewingObjectUrls.length=0;
   list.replaceChildren();
   if(!data.viewings.length){
     list.textContent="Пока нет записи просмотра.";
@@ -7115,7 +7162,21 @@ async function refreshRoomViewings(){
     const video=document.createElement("video");
     video.controls=true;
     video.playsInline=true;
-    video.src="/room/viewings/"+item.id;
+    // Download a copy (up to 32 MiB) only when the user asks for it.
+    const open=document.createElement("button");
+    open.type="button";
+    open.textContent="Открыть";
+    open.addEventListener("click",()=>{
+      open.disabled=true;
+      fetch("/room/viewings/"+item.id,{headers:auth}).then(r=>r.ok?r.blob():null).then(blob=>{
+        if(!blob||!video.isConnected){open.disabled=false;return;}
+        const url=URL.createObjectURL(blob);
+        roomViewingObjectUrls.push(url);
+        video.src=url;
+        open.remove();
+      }).catch(()=>{open.disabled=false;});
+    });
+    row.appendChild(open);
     row.appendChild(video);
     list.appendChild(row);
   }
@@ -7366,7 +7427,7 @@ try{
   // Signed fragment grants are not shared media secrets.
   // /room has no grant yet. The form and the call share this document, so the
   // click's MediaStream is the call stream. A pasted grant still joins below.
-  if(!(!token&&typeof beginLocalRoomLobby==="function"&&beginLocalRoomLobby())){
+  if(!(!token&&((typeof beginLocalRoomLobby==="function"&&beginLocalRoomLobby())||ucrResumeFirstPartyCallAfterReload()))){
   if(!token)throw new Error("Missing #ucr_join grant");
   claims=readGrant(token);firstPartyAcceptedMediaKind=null;
   if(Date.now()>=claims.expires)throw new Error("Join grant has expired");
