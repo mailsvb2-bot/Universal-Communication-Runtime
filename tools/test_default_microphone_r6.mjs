@@ -155,5 +155,39 @@ await check("every capture path uses the one owner",async()=>{
   assert.doesNotMatch(html,/ui\.mic\.value\?\{\.\.\.preferredMicCapture\(\)/);
 });
 
+// Deferred device enumeration must not adopt a newer media owner or start
+// a permission prompt after Leave, revocation or peer replacement.
+for(const transition of ["leave","new generation","policy withdrawal","microphone changed","unchanged"]){
+  await check("capture ownership across microphone validation: "+transition,async()=>{
+    let resolveValidation,captures=0;
+    const captured={getTracks:()=>[]};
+    const c={
+      sessionActive:true,mediaActive:true,mediaCaptureGeneration:1,
+      localStream:null,ucrMicExplicitId:"array-id",
+      ui:{mic:{value:"array-id"},camera:{value:""},localVideo:{},status:{}},
+      policyAllows:()=>true,plConsumerPrefs:()=>({mic:true,video:true}),
+      ucrValidatedMicId:()=>new Promise(resolve=>{resolveValidation=resolve;}),
+      preferredMicCapture:id=>({deviceId:{exact:id}}),preferredCameraCapture:()=>true,
+      navigator:{mediaDevices:{getUserMedia:async()=>{captures++;return captured;}}},
+      refreshLocalMediaControls(){},refreshDevices:async()=>{}
+    };
+    vm.runInNewContext(section("async function capturePermittedMedia(","async function ensureLocalTrack(kind){")+"\nthis.capture=captureLocalMedia;",c);
+    const pending=c.capture(false);
+    assert.equal(typeof resolveValidation,"function");
+    if(transition==="leave"){c.sessionActive=false;c.mediaActive=false;c.mediaCaptureGeneration++;}
+    if(transition==="new generation"){c.mediaCaptureGeneration++;}
+    if(transition==="policy withdrawal"){c.policyAllows=()=>false;}
+    if(transition==="microphone changed"){c.ucrMicExplicitId="new-id";}
+    resolveValidation("array-id");
+    if(transition==="unchanged"){assert.equal(await pending,captured);assert.equal(captures,1);}
+    else{
+      await assert.rejects(pending,/authorization changed/);
+      assert.equal(captures,0,"stale invocation must not request device access");
+      assert.equal(c.localStream,null);
+      if(transition==="microphone changed")assert.equal(c.ucrMicExplicitId,"new-id");
+    }
+  });
+}
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("default microphone r6: all checks passed");

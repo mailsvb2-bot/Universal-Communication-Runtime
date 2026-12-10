@@ -4163,16 +4163,24 @@ async function captureLocalMedia(force){
     localStream=new MediaStream();ui.localVideo.srcObject=localStream;refreshLocalMediaControls();return localStream;
   }
   const videoId=recovery?.videoId||ui.camera.value;
-  // Removed hardware falls back to the system default; mute and policy never do.
-  if(recovery&&typeof recovery.audioId==="string")ucrMicExplicitId=recovery.audioId;
-  if(requestAudio&&ucrMicExplicitId)ucrMicExplicitId=await ucrValidatedMicId(ucrMicExplicitId);
-  const audio=requestAudio?preferredMicCapture(ucrMicExplicitId):false;
-  const video=requestCamera?preferredCameraCapture(videoId):false;
-  if(video&&recovery?.videoId&&typeof video==="object")video.deviceId={ideal:videoId};
   const generation=mediaCaptureGeneration;
   const captureCurrent=()=>generation===mediaCaptureGeneration&&sessionActive&&
     (mediaActive||(typeof earlyLocalCapture!=="undefined"&&earlyLocalCapture))&&
     audioAllowed===policyAllows("audio")&&cameraAllowed===policyAllows("camera")&&!localStream;
+  if(!captureCurrent())throw new Error("Media capture authorization changed before device access");
+  // Removed hardware falls back to the system default; mute and policy never do.
+  if(recovery&&typeof recovery.audioId==="string")ucrMicExplicitId=recovery.audioId;
+  const requestedMic=ucrMicExplicitId;
+  if(requestAudio&&requestedMic){
+    const validatedMic=await ucrValidatedMicId(requestedMic);
+    if(!captureCurrent()||ucrMicExplicitId!==requestedMic)
+      throw new Error("Media capture authorization changed while validating microphone");
+    ucrMicExplicitId=validatedMic;
+  }
+  const audio=requestAudio?preferredMicCapture(ucrMicExplicitId):false;
+  const video=requestCamera?preferredCameraCapture(videoId):false;
+  if(video&&recovery?.videoId&&typeof video==="object")video.deviceId={ideal:videoId};
+  if(!captureCurrent())throw new Error("Media capture authorization changed before device access");
   const capture=await capturePermittedMedia(audio,video,captureCurrent);
   const captured=capture.stream;
   // Permission prompts can outlive Leave, admission withdrawal and a peer
