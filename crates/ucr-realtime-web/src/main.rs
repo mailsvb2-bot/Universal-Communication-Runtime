@@ -5165,7 +5165,12 @@ mod tests {
         // canonical Call coordinator. No manual grant, static Contact/Call
         // authority or parallel browser-side permission store.
         assert!(js.contains("createUcrBrowserProtectedDeviceVault()"));
-        assert!(js.contains("createUcrFirstPartyHttpHost(vault, {origin:location.origin})"));
+        // Same single bridge; r6 bounds every canonical request (no hang
+        // on a connection that died with the previous network).
+        assert!(js.contains(
+            "createUcrFirstPartyHttpHost(vault, {origin:location.origin,fetchImpl:ucrBoundedFetch})"
+        ));
+        assert!(js.contains("signal:AbortSignal.timeout(UCR_FIRST_PARTY_REQUEST_TIMEOUT_MS)"));
         assert!(js.contains("createUcrContactCallJourney(host,vault)"));
         // Recovery button only for a Call whose endpoint MLS state failed
         // integrity checks, never for an ordinary terminated Call; EN UI.
