@@ -156,5 +156,23 @@ await check("every getUserMedia site uses the exact-default owner",async()=>{
   assert.match(html,/\nucrPrimeSystemDefaultMic\(\);/,"page-load enumeration");
 });
 
+await check("exact-default fallback cannot reopen capture after owner withdrawal",async()=>{
+  const c=env();await tick();
+  let active=true,reject;
+  c.navigator.mediaDevices.getUserMedia=()=>{c.gum.push(1);return new Promise((_,r)=>{reject=r;});};
+  const pending=c.api.gum({audio:c.api.preferredMicCapture(""),video:false},()=>active);
+  active=false;
+  const error=new Error("Overconstrained");error.name="OverconstrainedError";
+  reject(error);
+  await assert.rejects(pending,/Overconstrained/);
+  assert.equal(c.gum.length,1);
+  await assert.rejects(c.api.gum({audio:true},()=>false),/authorization changed/);
+  assert.equal(c.gum.length,1);
+});
+await check("every canonical capture path fences fallback with its owner",async()=>{
+  assert.match(html,/ucrGetUserMedia\(kind==="audio"\?\{audio:constraint,video:false\}:\{audio:false,video:constraint\},current\)/);
+  assert.match(html,/const request=\(\)=>ucrGetUserMedia\([^;]+,\(\)=>seq===slot.seq&&current\(\)\);/);
+  assert.match(html,/ucrGetUserMedia\(\{audio:microphone,video:preferred\},\(\)=>epoch===roomGestureEpoch\)/);
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("default microphone r7: all checks passed");

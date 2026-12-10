@@ -4096,6 +4096,7 @@ function preferredMicCapture(explicitId){
 // between enumeration and capture, retry once letting the browser choose
 // (never fail a call over it), with a diagnostic.
 async function ucrGetUserMedia(constraints,isCurrent){
+  if(typeof isCurrent==="function"&&!isCurrent())throw new Error("Media capture authorization changed before device access");
   try{return await navigator.mediaDevices.getUserMedia(constraints);}
   catch(error){
     const audio=constraints&&constraints.audio;
@@ -4292,7 +4293,9 @@ async function ensureLocalTrack(kind){
     if(!ui.camera.value&&savedId&&constraint&&typeof constraint==="object")constraint.deviceId={ideal:savedId};
   }
   const generation=mediaCaptureGeneration,ownerStream=localStream;
-  const captured=await ucrGetUserMedia(kind==="audio"?{audio:constraint,video:false}:{audio:false,video:constraint});
+  const current=()=>generation===mediaCaptureGeneration&&sessionActive&&mediaActive&&
+    policyAllows(kind)&&localStream===ownerStream;
+  const captured=await ucrGetUserMedia(kind==="audio"?{audio:constraint,video:false}:{audio:false,video:constraint},current);
   if(generation!==mediaCaptureGeneration||!sessionActive||!mediaActive||
      !policyAllows(kind)||localStream!==ownerStream){
     captured.getTracks().forEach(track=>track.stop());
@@ -4370,7 +4373,7 @@ async function ucrSwitchLocalDevice(kind,seq){
   let wasEnabled=old?old.enabled:true;
   const current=()=>generation===sessionLifecycleGeneration&&sessionActive&&mediaActive&&
     policyAllows(kind)&&localStream===owner;
-  const request=()=>ucrGetUserMedia(kind==="audio"?{audio:ucrCaptureConstraint("audio"),video:false}:{audio:false,video:ucrCaptureConstraint("camera")});
+  const request=()=>ucrGetUserMedia(kind==="audio"?{audio:ucrCaptureConstraint("audio"),video:false}:{audio:false,video:ucrCaptureConstraint("camera")},()=>seq===slot.seq&&current());
   let captured;
   try{
     captured=await request();
@@ -7097,7 +7100,7 @@ function startRoomGestureCapture(){
   if(!preferred&&!microphone)return;
   const capture=(async()=>{
     try{
-      const stream=await ucrGetUserMedia({audio:microphone,video:preferred});
+      const stream=await ucrGetUserMedia({audio:microphone,video:preferred},()=>epoch===roomGestureEpoch);
       if(epoch!==roomGestureEpoch){
         stream.getTracks().forEach(track=>track.stop());
         return null;
