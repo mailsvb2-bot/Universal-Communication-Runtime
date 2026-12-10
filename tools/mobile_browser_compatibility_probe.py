@@ -9,6 +9,7 @@ import http.server
 import json
 from pathlib import Path
 import sys
+import socketserver
 import threading
 import time
 from typing import Any
@@ -25,6 +26,13 @@ class ProbeServer(http.server.ThreadingHTTPServer):
     # an already validated probe process from exiting.
     daemon_threads = True
     block_on_close = False
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind resolves the local address through getfqdn.
+        # This collector only binds numeric addresses; DNS is unnecessary
+        # and can stall startup on hosted macOS before HTTP is available.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
     def __init__(
         self,
         server_address: tuple[str, int],

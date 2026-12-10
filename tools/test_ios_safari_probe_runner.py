@@ -9,6 +9,7 @@ import http.client
 import time
 from pathlib import Path
 from unittest.mock import patch, Mock
+from tools.mobile_browser_compatibility_probe import ProbeServer, ProbeHandler
 
 from tools.ios_safari_probe_runner import validated_safari_evidence, wait_for_listener, ROOT, PROBE
 
@@ -113,6 +114,12 @@ class NavigationBudgetTests(unittest.TestCase):
 
 
 class SafariEvidenceTests(unittest.TestCase):
+    def test_numeric_listener_bind_never_resolves_dns(self):
+        with patch("socket.getfqdn", side_effect=AssertionError("unexpected DNS lookup")):
+            with ProbeServer(("127.0.0.1", 0), ProbeHandler, "ios-safari") as server:
+                self.assertEqual(server.server_name, "127.0.0.1")
+                self.assertGreater(server.server_port, 0)
+
     def test_real_host_readiness_does_not_create_browser_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "safari.json"
@@ -131,7 +138,7 @@ class SafariEvidenceTests(unittest.TestCase):
                 self.assertFalse(validated_safari_evidence(output))
             finally:
                 process.terminate()
-                process.communicate(timeout=10)
+                process.communicate(timeout=90)
 
     def test_deferred_collector_survives_boot_budget_and_rejects_early_result(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -167,14 +174,14 @@ class SafariEvidenceTests(unittest.TestCase):
                 process.stdin.flush()
                 wait_for_listener(process, port, armed=True)
                 self.assertEqual(submit(), 204)
-                process.communicate(timeout=10)
+                process.communicate(timeout=90)
                 self.assertNotEqual(process.returncode, 0)
                 self.assertFalse(validated_safari_evidence(output))
                 self.assertTrue(output.exists())
             finally:
                 if process.poll() is None:
                     process.terminate()
-                    process.communicate(timeout=10)
+                    process.communicate(timeout=90)
 
     def test_deferred_collector_owner_eof_fails_without_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -185,10 +192,15 @@ class SafariEvidenceTests(unittest.TestCase):
                 cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True,
             )
-            logs, _ = process.communicate(input="", timeout=10)
-            self.assertNotEqual(process.returncode, 0)
-            self.assertIn("owner closed without arming", logs)
-            self.assertFalse(output.exists())
+            try:
+                logs, _ = process.communicate(input="", timeout=90)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertIn("owner closed without arming", logs)
+                self.assertFalse(output.exists())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate(timeout=30)
 
     def test_only_completed_real_safari_evidence_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
