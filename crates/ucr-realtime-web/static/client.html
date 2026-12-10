@@ -1111,7 +1111,17 @@ document.getElementById("ucr-diagnostics-save")?.addEventListener("click",()=>{
 // timers, so skipping avoids bursts of queued requests on return.
 function ucrBackgroundIdle(){return typeof document!=="undefined"&&document.hidden===true;}
 // UI-only audio evidence; no new capture or playback pipeline.
-setInterval(()=>{
+// The meters are sampled every 200 ms; speech is syllables and pauses, so a
+// raw instantaneous reading is empty most of the time even while someone
+// talks (r7 screenshot: both meters empty during a working call). Show a
+// peak with a short decay (~1 s to a quarter) instead of the last sample.
+const UCR_METER_DECAY=0.75;
+function ucrMeterHold(previous,next){
+  const p=Number(previous)||0,n=Math.max(0,Math.min(1,Number(next)||0));
+  return n>=p*UCR_METER_DECAY?n:p*UCR_METER_DECAY;
+}
+const ucrMeterState={input:0,output:0};
+function ucrUpdateLevelMeters(){
   const counters=window.__ucrAudioCounters,now=Date.now();
   const input=document.getElementById("ucr-input-meter");
   const output=document.getElementById("ucr-output-meter");
@@ -1121,12 +1131,17 @@ setInterval(()=>{
   // played: decoded RTP receiver level, or the DataChannel playout peak.
   const live=sessionActive&&mediaActive;
   const inputLevel=live&&typeof ucrLocalInputLevel==="function"?ucrLocalInputLevel():null;
-  if(input)input.value=!live?0:inputLevel!==null?level(inputLevel):
+  const rawInput=!live?0:inputLevel!==null?level(inputLevel):
     counters&&now-(counters.lastInputAt||0)<1000?level(counters.inputPeak):0;
   const outputLevel=live&&typeof ucrRemoteRtpAudioLevel==="function"?ucrRemoteRtpAudioLevel():null;
-  if(output)output.value=!live?0:outputLevel!==null?level(outputLevel):
+  const rawOutput=!live?0:outputLevel!==null?level(outputLevel):
     counters&&now-(counters.lastPlayoutCompletedAt||0)<1000?level(counters.outputPeak):0;
-},200);
+  ucrMeterState.input=live?ucrMeterHold(ucrMeterState.input,rawInput):0;
+  ucrMeterState.output=live?ucrMeterHold(ucrMeterState.output,rawOutput):0;
+  if(input)input.value=ucrMeterState.input;
+  if(output)output.value=ucrMeterState.output;
+}
+setInterval(ucrUpdateLevelMeters,200);
 // Transport-independent suspension detector: a 1 s timer that fires late by
 // more than 3 s means this page did not run (device sleep, tab freeze/
 // throttling, VM pause). ICE/DTLS consent and TURN allocations expire while
@@ -1214,7 +1229,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-10-netswitch-r1";
+const UCR_CLIENT_BUILD="2026-12-10-exactmic-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -4056,11 +4071,70 @@ function preferredCameraCapture(deviceId){
 // value after a reload); the device a capture happened to get never becomes
 // a "choice".
 let ucrMicExplicitId="";
+// r7 field dump 2026-12-10 20:28 MSK (Windows Chrome, clientBuild
+// netswitch-r1): with {ideal:"default"} the call STILL captured f8151b6c and
+// the user again picked the default by hand 23 s in. Since Chrome M123 the
+// microphone chosen in Chrome's permission prompt / site settings overrides
+// any non-exact deviceId (crbug 370332086: "if the app wants a specific
+// device it must use exact"). So without a user choice we ask for the
+// system default EXACTLY whenever the browser exposes its "default" input
+// (Chrome desktop and Android); browsers without that id (Firefox, Safari)
+// keep the browser's own choice. null = not enumerated yet (no ids before
+// the first permission grant).
+let ucrSystemDefaultMic=null;
+function ucrNoteSystemDefaultMic(devices){
+  const inputs=(devices||[]).filter(d=>d&&d.kind==="audioinput"&&d.deviceId);
+  if(inputs.length)ucrSystemDefaultMic=inputs.some(d=>d.deviceId==="default");
+  return ucrSystemDefaultMic;
+}
 function preferredMicCapture(explicitId){
   const id=typeof explicitId==="string"?explicitId:"";
   return {echoCancellation:true,noiseSuppression:true,autoGainControl:true,
-    deviceId:id?{exact:id}:{ideal:"default"}};
+    deviceId:id?{exact:id}:ucrSystemDefaultMic===true?{exact:"default"}:{ideal:"default"}};
 }
+// One getUserMedia owner for the exact system default: if "default" vanished
+// between enumeration and capture, retry once letting the browser choose
+// (never fail a call over it), with a diagnostic.
+async function ucrGetUserMedia(constraints,isCurrent){
+  if(typeof isCurrent==="function"&&!isCurrent())throw new Error("Media capture authorization changed before device access");
+  try{return await navigator.mediaDevices.getUserMedia(constraints);}
+  catch(error){
+    const audio=constraints&&constraints.audio;
+    if(error?.name!=="OverconstrainedError"||!audio||typeof audio!=="object"||audio.deviceId?.exact!=="default")throw error;
+    if(typeof isCurrent==="function"&&!isCurrent())throw error;
+    ucrSystemDefaultMic=false;
+    if(typeof ucrRecordDiagnostic==="function")ucrRecordDiagnostic("System default microphone id unavailable; letting the browser choose","media");
+    return await navigator.mediaDevices.getUserMedia({...constraints,audio:{...audio,deviceId:{ideal:"default"}}});
+  }
+}
+// After the FIRST capture of a page (no ids before the permission grant the
+// request could only be ideal) the browser may have put us on its preferred
+// device. Without a user choice, move once to the system default - unless it
+// is the same physical device (same groupId).
+function ucrCapturedMicNeedsDefault(track,devices){
+  if(!track||track.readyState!=="live"||ucrMicExplicitId)return false;
+  const settings=track.getSettings?.()||{};
+  if(settings.deviceId==="default")return false;
+  const def=(devices||[]).find(d=>d&&d.kind==="audioinput"&&d.deviceId==="default");
+  if(!def)return false;
+  if(def.groupId&&settings.groupId&&def.groupId===settings.groupId)return false;
+  return true;
+}
+let ucrDefaultMicCheckedTrack=null;
+async function ucrEnsureSystemDefaultMic(devices){
+  const track=localStream&&localStream.getAudioTracks()[0];
+  if(!track||ucrDefaultMicCheckedTrack===track||!sessionActive||!mediaActive||!policyAllows("audio"))return false;
+  ucrDefaultMicCheckedTrack=track;
+  if(!ucrCapturedMicNeedsDefault(track,devices))return false;
+  if(typeof ucrRecordDiagnostic==="function")
+    ucrRecordDiagnostic("Captured microphone "+ucrShortHash(track.getSettings?.().deviceId)+" is not the system default (browser preference); switching to the system default","media");
+  await replaceLocalTrack("audio");
+  return true;
+}
+function ucrPrimeSystemDefaultMic(){
+  try{navigator.mediaDevices?.enumerateDevices?.().then(ucrNoteSystemDefaultMic).catch(()=>{});}catch(_){}
+}
+ucrPrimeSystemDefaultMic();
 // A saved/explicit microphone that is no longer present falls back to the
 // system default - loudly (diagnostic), never to some other device. Device
 // lists without ids (no permission yet) cannot disprove the id: keep it.
@@ -4119,7 +4193,7 @@ function ucrRememberRecoveryDevices(){
 }
 async function capturePermittedMedia(audio,video,isCurrent){
   try{
-    return {stream:await navigator.mediaDevices.getUserMedia({audio,video}),audioOnlyFallback:false};
+    return {stream:await ucrGetUserMedia({audio,video},isCurrent),audioOnlyFallback:false};
   }catch(error){
     if(!audio||!video||
        !["NotFoundError","NotReadableError","OverconstrainedError",
@@ -4131,7 +4205,7 @@ async function capturePermittedMedia(audio,video,isCurrent){
     if(!isCurrent())throw new Error("Media capture authorization changed while device access was pending");
     // Canonical policy must already authorize audio. No second user action
     // is needed; the same protected media adapter receives an audio-only stream.
-    return {stream:await navigator.mediaDevices.getUserMedia({audio,video:false}),audioOnlyFallback:true};
+    return {stream:await ucrGetUserMedia({audio,video:false},isCurrent),audioOnlyFallback:true};
   }
 }
 async function ensureLocalMedia(force=false){
@@ -4176,6 +4250,11 @@ async function captureLocalMedia(force){
     if(!captureCurrent()||ucrMicExplicitId!==requestedMic)
       throw new Error("Media capture authorization changed while validating microphone");
     ucrMicExplicitId=validatedMic;
+  }else if(requestAudio&&ucrSystemDefaultMic===null&&navigator.mediaDevices?.enumerateDevices){
+    // One enumeration per page, only until it has ids: decides exact "default".
+    try{ucrNoteSystemDefaultMic(await navigator.mediaDevices.enumerateDevices());}catch(_){}
+    if(!captureCurrent()||ucrMicExplicitId!==requestedMic)
+      throw new Error("Media capture authorization changed while enumerating microphones");
   }
   const audio=requestAudio?preferredMicCapture(ucrMicExplicitId):false;
   const video=requestCamera?preferredCameraCapture(videoId):false;
@@ -4197,7 +4276,7 @@ async function captureLocalMedia(force){
   refreshLocalMediaControls();
   // enumerateDevices is UI housekeeping, not a prerequisite for already
   // authorized getUserMedia. Awaiting it holds the first SDP/ICE handshake.
-  void refreshDevices().catch(()=>{});
+  void refreshDevices().then(devices=>ucrEnsureSystemDefaultMic(devices)).catch(()=>{});
   return localStream;
 }
 async function ensureLocalTrack(kind){
@@ -4214,7 +4293,9 @@ async function ensureLocalTrack(kind){
     if(!ui.camera.value&&savedId&&constraint&&typeof constraint==="object")constraint.deviceId={ideal:savedId};
   }
   const generation=mediaCaptureGeneration,ownerStream=localStream;
-  const captured=await navigator.mediaDevices.getUserMedia(kind==="audio"?{audio:constraint,video:false}:{audio:false,video:constraint});
+  const current=()=>generation===mediaCaptureGeneration&&sessionActive&&mediaActive&&
+    policyAllows(kind)&&localStream===ownerStream;
+  const captured=await ucrGetUserMedia(kind==="audio"?{audio:constraint,video:false}:{audio:false,video:constraint},current);
   if(generation!==mediaCaptureGeneration||!sessionActive||!mediaActive||
      !policyAllows(kind)||localStream!==ownerStream){
     captured.getTracks().forEach(track=>track.stop());
@@ -4292,7 +4373,7 @@ async function ucrSwitchLocalDevice(kind,seq){
   let wasEnabled=old?old.enabled:true;
   const current=()=>generation===sessionLifecycleGeneration&&sessionActive&&mediaActive&&
     policyAllows(kind)&&localStream===owner;
-  const request=()=>navigator.mediaDevices.getUserMedia(kind==="audio"?{audio:ucrCaptureConstraint("audio"),video:false}:{audio:false,video:ucrCaptureConstraint("camera")});
+  const request=()=>ucrGetUserMedia(kind==="audio"?{audio:ucrCaptureConstraint("audio"),video:false}:{audio:false,video:ucrCaptureConstraint("camera")},()=>seq===slot.seq&&current());
   let captured;
   try{
     captured=await request();
@@ -4370,6 +4451,7 @@ async function ucrSwitchLocalDevice(kind,seq){
 async function refreshDevices(){
   if(!navigator.mediaDevices||!navigator.mediaDevices.enumerateDevices)return;
   const devices=await navigator.mediaDevices.enumerateDevices();
+  if(typeof ucrNoteSystemDefaultMic==="function")ucrNoteSystemDefaultMic(devices);
   const saved=typeof ucrReadRecoveryDevices==="function"?ucrReadRecoveryDevices():null;
   // The select shows the user's CHOICE ("" = system default), not whatever
   // device a capture landed on - otherwise an implicit device looks chosen.
@@ -4378,6 +4460,7 @@ async function refreshDevices(){
     selectedCamera=localStream?.getVideoTracks()[0]?.getSettings?.().deviceId||saved?.videoId||ui.camera.value;
   fillDevices(ui.mic,devices.filter(d=>d.kind==="audioinput"),tr("defaultMicrophone"),selectedMic);
   fillDevices(ui.camera,devices.filter(d=>d.kind==="videoinput"),tr("defaultCamera"),selectedCamera);
+  return devices;
 }
 async function handleMediaDeviceChange(){
   try{
@@ -4949,9 +5032,17 @@ async function restartIce(){
       ensureCurrent();
       const current=metrics();
       const connected=pc.connectionState==="connected"&&e2eeAdapterReady;
-      const audioReady=!expectAudio||(Number(current.audioAuthenticatedFrames)||0)>audio;
-      const videoReady=!expectVideo||document.hidden||(Number(current.videoAuthenticatedFrames)||0)>video;
-      if(connected&&audioReady&&videoReady){
+      const audioFlowing=(Number(current.audioAuthenticatedFrames)||0)>audio;
+      const videoFlowing=(Number(current.videoAuthenticatedFrames)||0)>video;
+      // ONE bundled transport (bundlePolicy max-bundle): new authenticated
+      // audio proves the restarted ICE/DTLS path and the E2EE context. Video
+      // is the proof only when no audio is expected - the remote SENDER may
+      // have paused video (bandwidth tier 0 / camera off). r7 field dump: the
+      // phone's restart had audio back in 1 s but waited for video the PC was
+      // not sending (sealedVideo unchanged 11 s), "timed out" and rebuilt the
+      // peer for nothing. Video starvation has its own keyframe owner.
+      const verified=expectAudio?audioFlowing:(!expectVideo||document.hidden||videoFlowing);
+      if(connected&&verified){
         ui.state.textContent=typeof ucrConnectedLabel==="function"?ucrConnectedLabel():"Connected";ui.webrtcState.textContent="connected";
         ucrRecordDiagnostic("ICE restart verified current encrypted media","webrtc");
         return true;
@@ -6277,7 +6368,10 @@ async function startActiveSpeakerMonitoring(){
   if(track&&AudioContextCtor){
     audioLevelContext=new AudioContextCtor();
     audioLevelAnalyser=audioLevelContext.createAnalyser();
-    audioLevelAnalyser.fftSize=256;
+    // 2048 samples = 42.7 ms at 48 kHz per read (256 = 5.3 ms, i.e. the
+    // 200 ms meter and the 750 ms level report saw ~3 % / ~1 % of the
+    // signal). One getByteTimeDomainData per tick - negligible CPU.
+    audioLevelAnalyser.fftSize=2048;
     audioLevelBuffer=new Uint8Array(audioLevelAnalyser.fftSize);
     audioLevelSource=audioLevelContext.createMediaStreamSource(new MediaStream([track]));
     audioLevelSource.connect(audioLevelAnalyser);
@@ -7006,7 +7100,7 @@ function startRoomGestureCapture(){
   if(!preferred&&!microphone)return;
   const capture=(async()=>{
     try{
-      const stream=await navigator.mediaDevices.getUserMedia({audio:microphone,video:preferred});
+      const stream=await ucrGetUserMedia({audio:microphone,video:preferred},()=>epoch===roomGestureEpoch);
       if(epoch!==roomGestureEpoch){
         stream.getTracks().forEach(track=>track.stop());
         return null;

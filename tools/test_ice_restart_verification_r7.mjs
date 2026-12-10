@@ -1,0 +1,68 @@
+#!/usr/bin/env node
+// r7 field dump 2026-12-10 20:31 MSK (phone, Android Chrome): an ICE restart
+// at 17:31:40Z had remote audio back at 17:31:41 but the PC sender was on
+// bandwidth tier 0 (sealedVideo 340 -> 340 over 11 s, no video), the
+// verification waited for new VIDEO frames, "timed out" at 17:31:45.4 and
+// rebuilt the whole peer. With bundlePolicy max-bundle audio and video share
+// one ICE/DTLS transport: new authenticated audio proves the restarted path.
+// Executes the ACTUAL verification loop of restartIce() from client.html.
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import vm from "node:vm";
+
+const html=readFileSync(process.env.UCR_CLIENT_HTML||"crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+const failures=[];
+async function check(name,fn){
+  try{await fn();console.log("ok   "+name);}
+  catch(e){failures.push(name);console.log("FAIL "+name+": "+(e.message||e).split("\n")[0]);}
+}
+const begin="    // Snapshot AFTER negotiation: old frames cannot satisfy recovery.";
+const end="    ensureCurrent();\n    ucrRecordDiagnostic(\"ICE restart media verification timed out\",\"webrtc\");";
+const from=html.indexOf(begin),to=html.indexOf(end,from);
+assert.ok(from>0&&to>from,"verification loop not found");
+const loop=html.slice(from,to);
+assert.match(html,/bundlePolicy:"max-bundle"/,"premise: one bundled transport");
+
+async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,hidden=false}){
+  let clock=1_000_000,polls=0;
+  const m={audioAuthenticatedFrames:100,videoAuthenticatedFrames:50};
+  const c={
+    window:{get __ucrMediaStageMetrics(){polls++;
+      if(polls>2&&audioSteps>0){m.audioAuthenticatedFrames++;audioSteps--;}
+      if(polls>2&&videoSteps>0){m.videoAuthenticatedFrames++;videoSteps--;}
+      return {...m};}},
+    Date:{now:()=>clock},setTimeout:(f,ms)=>{clock+=ms;f();},Promise,JSON,Number,
+    document:{hidden},pc:{connectionState:connected?"connected":"connecting"},e2eeAdapterReady:true,
+    receiveSubscriptionFingerprint:JSON.stringify(subscribe.map(k=>({media_kind:k}))),
+    ui:{state:{},webrtcState:{}},ucrConnectedLabel:()=>"Connected",events:[],
+    ensureCurrent(){},ucrRecordDiagnostic(msg){c.events.push(msg);}};
+  vm.runInNewContext("this.run=async()=>{\n"+loop+"\nreturn false;};",c);
+  const ok=await c.run();
+  return {ok,elapsed:clock-1_000_000};
+}
+
+await check("field case: audio resumes, remote sender paused video -> restart verified (no rebuild)",async()=>{
+  const r=await verify({audioSteps:50,videoSteps:0});
+  assert.equal(r.ok,true,"timed out waiting for video the sender was not sending -> needless peer rebuild");
+  assert.ok(r.elapsed<2000,"verified as soon as audio flows, took "+r.elapsed+" ms");
+});
+await check("nothing flows -> not verified (recovery escalates as before)",async()=>{
+  const r=await verify({audioSteps:0,videoSteps:0});
+  assert.equal(r.ok,false);assert.ok(r.elapsed>=5000);
+});
+await check("video alone does not prove the path while audio is expected",async()=>{
+  assert.equal((await verify({audioSteps:0,videoSteps:50})).ok,false);
+});
+await check("no audio expected: video is the proof",async()=>{
+  assert.equal((await verify({subscribe:[2],videoSteps:50})).ok,true);
+  assert.equal((await verify({subscribe:[2],videoSteps:0})).ok,false);
+});
+await check("not connected / E2EE not ready -> never verified",async()=>{
+  assert.equal((await verify({audioSteps:50,videoSteps:50,connected:false})).ok,false);
+});
+await check("audio + video both flowing -> verified",async()=>{
+  assert.equal((await verify({audioSteps:50,videoSteps:50})).ok,true);
+});
+
+if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
+console.log("ICE restart verification r7: all checks passed");
