@@ -3439,6 +3439,7 @@ async fn admit_room_chat(state: &AppState, token: &str) -> Result<(), HttpRespon
 /// API accepts; a copy can only be replaced by the bearer that created it and
 /// the directory is bounded. Before this, the routes were public: anyone could
 /// list and download every copy and write 32 MiB files without limit.
+static VIEWING_STORAGE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const MAX_VIEWING_COPIES: usize = 64;
 const MAX_VIEWING_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -3468,25 +3469,56 @@ fn viewing_owner(token: &str) -> String {
         })
 }
 
-fn viewing_quota_allows(directory: &std::path::Path, incoming: usize) -> bool {
+fn viewing_quota_allows(directory: &std::path::Path, id: &str, incoming: usize) -> bool {
     let Ok(entries) = std::fs::read_dir(directory) else {
-        return true;
+        return false;
     };
     let mut copies = 0_usize;
     let mut total = 0_u64;
-    for entry in entries.flatten() {
+    let replacement = format!("{id}.webm");
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
         let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        // Server-written names only (`viewing_id` is ASCII, suffix is fixed).
+        let Some(name) = name.to_str() else {
+            return false;
+        };
         if std::path::Path::new(name)
             .extension()
             .is_some_and(|extension| extension == "webm")
         {
-            copies += 1;
-            total = total.saturating_add(entry.metadata().map_or(0, |meta| meta.len()));
+            let Ok(meta) = entry.metadata() else {
+                return false;
+            };
+            if !meta.is_file() {
+                return false;
+            }
+            if name != replacement {
+                copies += 1;
+                total = total.saturating_add(meta.len());
+            }
         }
     }
     copies < MAX_VIEWING_COPIES && total.saturating_add(incoming as u64) <= MAX_VIEWING_TOTAL_BYTES
+}
+
+fn viewing_member_confirmed(payload: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return false;
+    };
+    value.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
+        && matches!(
+            value.get("selfRole").and_then(serde_json::Value::as_str),
+            Some("attendee" | "speaker" | "owner")
+        )
+        && value.get("selfActive").and_then(serde_json::Value::as_bool) == Some(true)
+        && value
+            .get("selfCallMatches")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        && value
+            .get("selfBlocked")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
 }
 
 async fn admit_room_viewing(state: &AppState, token: &str) -> Result<(), HttpResponse> {
@@ -3502,8 +3534,10 @@ async fn admit_room_viewing(state: &AppState, token: &str) -> Result<(), HttpRes
     )
     .await
     {
-        Ok(Ok((status, _))) if status.is_success() => Ok(()),
-        Ok(Ok((status, _))) if status.is_client_error() => Err(api_error(
+        Ok(Ok((status, payload))) if status.is_success() && viewing_member_confirmed(&payload) => {
+            Ok(())
+        }
+        Ok(Ok((status, _))) if status.is_success() || status.is_client_error() => Err(api_error(
             StatusCode::FORBIDDEN,
             "viewing_forbidden",
             "room membership is required for viewing copies",
@@ -3536,15 +3570,16 @@ async fn handle_room_viewing(
     if let Err(response) = admit_room_viewing(state, &token).await {
         return response;
     }
+    let owner = viewing_owner(&token);
     if *method == Method::GET {
         return match path.strip_prefix("/room/viewings/") {
-            Some(id) => serve_viewing(id),
-            None => list_viewings(),
+            Some(id) => serve_viewing(id, &owner),
+            None => list_viewings(&owner),
         };
     }
     let viewing_id = viewing_id_header(request.headers());
     match bounded_body_limit(request.into_body(), MAX_VIEWING_BYTES).await {
-        Ok(body) => store_viewing(viewing_id.as_deref(), &viewing_owner(&token), &body),
+        Ok(body) => store_viewing(viewing_id.as_deref(), &owner, &body),
         Err(error) => error.into_response(),
     }
 }
@@ -3624,7 +3659,7 @@ fn store_viewing_at(
     owner: &str,
     body: &[u8],
 ) -> HttpResponse {
-    let Some(id) = id else {
+    let Some(id) = id.and_then(viewing_id) else {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_viewing",
@@ -3638,6 +3673,9 @@ fn store_viewing_at(
             "viewing copy is empty",
         );
     }
+    let Ok(_guard) = VIEWING_STORAGE_GATE.lock() else {
+        return empty_response(StatusCode::SERVICE_UNAVAILABLE);
+    };
     if ensure_private_viewing_dir(directory).is_err() {
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3646,33 +3684,22 @@ fn store_viewing_at(
         );
     }
     // An existing copy may only be replaced by the bearer that created it.
-    let existing_owner = std::fs::read(directory.join(format!("{id}.json")))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .map(|meta| {
-            meta.get("owner")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        });
-    if existing_owner
-        .as_deref()
-        .is_some_and(|current| current != owner)
-    {
+    let webm = directory.join(format!("{id}.webm"));
+    let metadata = directory.join(format!("{id}.json"));
+    if (webm.exists() || metadata.exists()) && !viewing_owned_by(directory, id, owner) {
         return api_error(
             StatusCode::FORBIDDEN,
             "viewing_forbidden",
             "viewing copy belongs to another participant",
         );
     }
-    if existing_owner.is_none() && !viewing_quota_allows(directory, body.len()) {
+    if !viewing_quota_allows(directory, id, body.len()) {
         return api_error(
             StatusCode::INSUFFICIENT_STORAGE,
             "viewing_quota",
             "viewing storage quota exhausted",
         );
     }
-    let webm = directory.join(format!("{id}.webm"));
     let temporary = directory.join(format!("{id}.webm.tmp"));
     if write_private_viewing(&temporary, body).is_err() {
         return api_error(
@@ -3711,11 +3738,23 @@ fn store_viewing_at(
     json_response(StatusCode::OK, &serde_json::json!({"ok": true, "id": id}))
 }
 
-fn list_viewings() -> HttpResponse {
-    list_viewings_at(&viewing_directory())
+// Do not expose historical plaintext copies or other members' copies. The
+// bearer is already verified by the canonical room owner before this check.
+fn viewing_owned_by(directory: &std::path::Path, id: &str, owner: &str) -> bool {
+    std::fs::read(directory.join(format!("{id}.json")))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|meta| meta.get("owner").and_then(serde_json::Value::as_str) == Some(owner))
 }
 
-fn list_viewings_at(directory: &std::path::Path) -> HttpResponse {
+fn list_viewings(owner: &str) -> HttpResponse {
+    list_viewings_at(&viewing_directory(), owner)
+}
+
+fn list_viewings_at(directory: &std::path::Path, owner: &str) -> HttpResponse {
+    let Ok(_guard) = VIEWING_STORAGE_GATE.lock() else {
+        return empty_response(StatusCode::SERVICE_UNAVAILABLE);
+    };
     let mut viewings = Vec::new();
     if let Ok(entries) = std::fs::read_dir(directory) {
         for entry in entries.flatten() {
@@ -3734,6 +3773,9 @@ fn list_viewings_at(directory: &std::path::Path) -> HttpResponse {
             let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
                 continue;
             };
+            if value.get("owner").and_then(serde_json::Value::as_str) != Some(owner) {
+                continue;
+            }
             viewings.push(serde_json::json!({
                 "id": value.get("id").cloned().unwrap_or_default(),
                 "bytes": value.get("bytes").cloned().unwrap_or_default(),
@@ -3755,11 +3797,21 @@ fn viewing_time(value: &serde_json::Value) -> i64 {
         .unwrap_or(0)
 }
 
-fn serve_viewing(id: &str) -> HttpResponse {
+fn serve_viewing(id: &str, owner: &str) -> HttpResponse {
+    serve_viewing_at(&viewing_directory(), id, owner)
+}
+
+fn serve_viewing_at(directory: &std::path::Path, id: &str, owner: &str) -> HttpResponse {
+    let Ok(_guard) = VIEWING_STORAGE_GATE.lock() else {
+        return empty_response(StatusCode::SERVICE_UNAVAILABLE);
+    };
     let Some(id) = viewing_id(id) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "viewing copy not found");
     };
-    let path = viewing_directory().join(format!("{id}.webm"));
+    if !viewing_owned_by(directory, id, owner) {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "viewing copy not found");
+    }
+    let path = directory.join(format!("{id}.webm"));
     match std::fs::read(&path) {
         Ok(bytes) if !bytes.is_empty() && bytes.len() <= MAX_VIEWING_BYTES => Response::builder()
             .status(StatusCode::OK)
@@ -4173,10 +4225,80 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(std::fs::read(dir.join("v1.webm")).unwrap(), b"two");
-        let listed = futures_executor_block_on_list(&dir);
+        let listed = futures_executor_block_on_list(&dir, &alice);
+        assert!(!futures_executor_block_on_list(&dir, &mallory).contains("\"v1\""));
+        assert_eq!(
+            super::serve_viewing_at(&dir, "v1", &mallory).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            super::serve_viewing_at(&dir, "v1", &alice).status(),
+            StatusCode::OK
+        );
         assert!(listed.contains("\"v1\""), "{listed}");
         assert!(!listed.contains(&alice), "owner digest leaked: {listed}");
         assert!(!listed.contains("owner"), "{listed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewing_admission_requires_explicit_active_unblocked_membership() {
+        for payload in [
+            r#"{"ok":true,"selfRole":"","people":[]}"#,
+            r#"{"ok":true,"selfRole":"attendee"}"#,
+            r#"{"ok":true,"selfRole":"attendee","selfActive":false,"selfCallMatches":true,"selfBlocked":false}"#,
+            r#"{"ok":true,"selfRole":"attendee","selfActive":true,"selfCallMatches":true,"selfBlocked":true}"#,
+            r#"{"ok":false,"selfRole":"speaker","selfActive":true,"selfCallMatches":true,"selfBlocked":false}"#,
+            r#"{"ok":true,"selfRole":"attendee","selfActive":true,"selfCallMatches":false,"selfBlocked":false}"#,
+            r#"{"ok":true,"selfRole":"attendee","selfActive":true,"selfBlocked":false}"#,
+        ] {
+            assert!(!super::viewing_member_confirmed(payload.as_bytes()));
+        }
+        assert!(super::viewing_member_confirmed(
+            br#"{"ok":true,"selfRole":"attendee","selfActive":true,"selfCallMatches":true,"selfBlocked":false}"#
+        ));
+    }
+
+    #[test]
+    fn viewing_legacy_or_orphaned_copy_cannot_be_read_or_claimed() {
+        use hyper::StatusCode;
+        let dir = viewing_test_dir("legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("legacy.webm"), b"legacy").unwrap();
+        std::fs::write(dir.join("legacy.json"), br#"{"id":"legacy","bytes":6}"#).unwrap();
+        std::fs::write(dir.join("orphan.webm"), b"orphan").unwrap();
+        let owner = super::viewing_owner("owner");
+        for id in ["legacy", "orphan"] {
+            assert_eq!(
+                super::serve_viewing_at(&dir, id, &owner).status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                super::store_viewing_at(&dir, Some(id), &owner, b"replace").status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert!(!futures_executor_block_on_list(&dir, &owner).contains("legacy"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewing_replacement_counts_against_total_bytes() {
+        let dir = viewing_test_dir("byte-quota");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Sparse files avoid actually allocating gigabytes in CI.
+        std::fs::File::create(dir.join("other.webm"))
+            .unwrap()
+            .set_len(super::MAX_VIEWING_TOTAL_BYTES - 2)
+            .unwrap();
+        std::fs::write(dir.join("mine.webm"), b"x").unwrap();
+        assert!(super::viewing_quota_allows(&dir, "mine", 2));
+        assert!(!super::viewing_quota_allows(&dir, "mine", 3));
+        assert!(!super::viewing_quota_allows(
+            &dir.join("missing"),
+            "mine",
+            1
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4203,9 +4325,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn futures_executor_block_on_list(dir: &std::path::Path) -> String {
+    fn futures_executor_block_on_list(dir: &std::path::Path, owner: &str) -> String {
         use http_body_util::BodyExt as _;
-        let response = super::list_viewings_at(dir);
+        let response = super::list_viewings_at(dir, owner);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();

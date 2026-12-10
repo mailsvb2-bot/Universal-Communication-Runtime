@@ -7030,6 +7030,13 @@ function startRoomViewingCopy(){
   viewingCopyStarting=true;
   const generation=sessionLifecycleGeneration;
   const waitAndRecord=async()=>{
+    // Never capture decoded media until the opt-in endpoint has admitted
+    // this exact room bearer. Default-off means no local recorder either.
+    const admissionToken=token;
+    if(!admissionToken)return;
+    const permission=await fetch("/room/viewings",{headers:{authorization:"Bearer "+admissionToken},cache:"no-store"});
+    if(!permission.ok){if([401,403,404].includes(permission.status))viewingCopiesDisabled=true;return;}
+    if(token!==admissionToken||!mediaActive||generation!==sessionLifecycleGeneration)return;
     for(let attempt=0;attempt<10;attempt++){
       if(!mediaActive||generation!==sessionLifecycleGeneration)return;
       const canvas=ui.remoteCanvas;
@@ -7037,7 +7044,7 @@ function startRoomViewingCopy(){
       if(attempt>=6&&localStream&&localStream.getVideoTracks().length)break;
       await new Promise(resolve=>setTimeout(resolve,500));
     }
-    if(!mediaActive||generation!==sessionLifecycleGeneration||viewingRecorder)return;
+    if(token!==admissionToken||!mediaActive||generation!==sessionLifecycleGeneration||viewingRecorder)return;
     const tracks=[];
     viewingOwned=[];
     const canvas=ui.remoteCanvas;
@@ -7070,7 +7077,7 @@ function startRoomViewingCopy(){
       viewingChunks.push(event.data);
       viewingBytes+=event.data.size;
     };
-    if(!mediaActive||generation!==sessionLifecycleGeneration){
+    if(token!==admissionToken||!mediaActive||generation!==sessionLifecycleGeneration){
       stream.getTracks().forEach(track=>{if(track.readyState==="live")track.stop();});
       return;
     }
@@ -7096,7 +7103,7 @@ async function uploadViewingCopy(){
     headers:{"content-type":"video/webm","x-ucr-viewing-id":id,"authorization":"Bearer "+token},
     body:blob
   });
-  if(response.status===404||response.status===403){
+  if([401,403,404,507].includes(response.status)){
     viewingCopiesDisabled=true;
     stopRoomViewingCopy();
     return;

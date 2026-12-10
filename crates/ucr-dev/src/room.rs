@@ -1580,6 +1580,7 @@ struct RoomMember {
     external_user_id: String,
     role: ConferenceParticipantRole,
     active: bool,
+    call_id: ucr_model::CallId,
 }
 
 fn conference_group(host: &RoomHost) -> Result<Option<GroupId>, String> {
@@ -1651,6 +1652,7 @@ fn room_member(host: &RoomHost, authorization: Option<&str>) -> Result<Option<Ro
         external_user_id,
         role: profile.role,
         active: profile.active,
+        call_id: claims.call_id,
     }))
 }
 
@@ -1668,6 +1670,11 @@ fn roster(host: &RoomHost, authorization: Option<&str>) -> Result<Vec<u8>, (u16,
         .map_err(|error| room_failure(format!("encode roster: {error}")));
     };
     let self_role = role_name(member.role);
+    // Only the canonical room host can attest that this bearer belongs to
+    // the current room Call. A valid grant for another Call is insufficient.
+    let self_call_matches = conference_id(host)
+        .and_then(|id| active_call(host, &id))
+        .is_ok_and(|call| call.is_some_and(|call| call.call_id == member.call_id));
     let people = conference_people(host).map_err(room_failure)?;
     let policy = host
         .policy
@@ -1707,6 +1714,9 @@ fn roster(host: &RoomHost, authorization: Option<&str>) -> Result<Vec<u8>, (u16,
     serde_json::to_vec(&serde_json::json!({
         "ok": true,
         "selfRole": self_role,
+        "selfActive": member.active,
+        "selfCallMatches": self_call_matches,
+        "selfBlocked": policy.is_blocked(Some(&member.external_user_id), None),
         "people": listed,
     }))
     .map_err(|error| room_failure(format!("encode roster: {error}")))
