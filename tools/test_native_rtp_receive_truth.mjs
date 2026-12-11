@@ -151,6 +151,18 @@ await check('P1-8 sender',async()=>{
   assert.ok(st.changes.some(x=>x.kind==="video"&&x.active===true),"camera on restarts the encoding immediately");
   assert.match(html,/track\.enabled=!track\.enabled;ucrRememberRecoveryDevices\(\);applyToggleLabels\(\);window\.__ucrApplyNativeCameraIntent\?\.\(\);/,"camera toggle applies intent");
 });
+await check('R11 camera intent waits for owned quality mutation',async()=>{
+  const st=harness();const sender=st.c.peer.getSenders()[1];
+  let release,active=0,overlap=false,once=true;
+  sender.setParameters=async p=>{active++;if(active>1)overlap=true;
+    if(once){once=false;await new Promise(r=>release=r);}
+    st.changes.push({kind:"video",...p.encodings[0]});active--;};
+  await st.step(3);assert.equal(typeof release,"function");
+  st.c.localStream={getVideoTracks:()=>[{enabled:false,readyState:"live"}]};
+  await st.c.window.__ucrApplyNativeCameraIntent();assert.equal(active,1);
+  release();for(let i=0;i<20;i++)await Promise.resolve();
+  assert.equal(overlap,false);assert.equal(st.changes.filter(x=>x.kind==="video").at(-1).active,false);
+});
 // ---- P1-4: the endpoint survives an owned peer rebuild of the same session.
 await check('P1-4',async()=>{
   const src=html.includes("let ucrNativeEndpointSession=null;")?section("let ucrNativeEndpointSession=null;","// Content-free RTP health watchdog")
