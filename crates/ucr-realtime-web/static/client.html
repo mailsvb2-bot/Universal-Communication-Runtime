@@ -3611,7 +3611,9 @@ function refreshLocalMediaControls(){
 }
 async function applyMediaPolicy(value){
   mediaPolicy=value&&typeof value==="object"?value:null;
+  if(!policyAllows("screen"))++screenPolicyEpoch;
   let sourcesChanged=false;
+  for(const kind of ["audio","camera"])if(!policyAllows(kind))retireDeviceSwitch(kind);
   if(localStream){
     if(!policyAllows("audio")){
       for(const track of localStream.getAudioTracks()){localStream.removeTrack(track);track.stop();sourcesChanged=true;}
@@ -3652,6 +3654,7 @@ async function stopScreenShare(notifyAdapter=true,alreadyBusy=false){
     if(!alreadyBusy){screenShareBusy=false;refreshScreenShareControl();}
   }
 }
+let screenPolicyEpoch=0;
 async function startScreenShare(){
   if(!sessionActive||!mediaActive)throw new Error("Join the live conference before sharing your screen");
   if(!policyAllows("screen"))throw new Error("Screen sharing is not allowed for this participant");
@@ -3659,7 +3662,8 @@ async function startScreenShare(){
   if(!screenShareSupported())throw new Error("Screen sharing is unavailable in this browser or endpoint E2EE adapter");
   screenShareBusy=true;refreshScreenShareControl();
   const lifecycle=sessionLifecycleGeneration,capture=mediaCaptureGeneration;
-  const current=()=>lifecycle===sessionLifecycleGeneration&&capture===mediaCaptureGeneration;
+  const permission=screenPolicyEpoch;
+  const current=()=>permission===screenPolicyEpoch&&lifecycle===sessionLifecycleGeneration&&capture===mediaCaptureGeneration;
   let captured=null;
   try{
     captured=await navigator.mediaDevices.getDisplayMedia({video:true,audio:false});
@@ -4303,7 +4307,10 @@ async function captureLocalMedia(force){
   }
   const videoId=recovery?.videoId||ui.camera.value;
   const generation=mediaCaptureGeneration;
+  const audioEpoch=ucrDeviceSwitch.audio.epoch,cameraEpoch=ucrDeviceSwitch.camera.epoch;
   const captureCurrent=()=>generation===mediaCaptureGeneration&&sessionActive&&
+    (!requestAudio||audioEpoch===ucrDeviceSwitch.audio.epoch)&&
+    (!requestCamera||cameraEpoch===ucrDeviceSwitch.camera.epoch)&&
     (mediaActive||(typeof earlyLocalCapture!=="undefined"&&earlyLocalCapture))&&
     audioAllowed===policyAllows("audio")&&cameraAllowed===policyAllows("camera")&&!localStream;
   if(!captureCurrent())throw new Error("Media capture authorization changed before device access");
@@ -4341,10 +4348,13 @@ async function captureLocalMedia(force){
   refreshLocalMediaControls();
   // enumerateDevices is UI housekeeping, not a prerequisite for already
   // authorized getUserMedia. Awaiting it holds the first SDP/ICE handshake.
-  void refreshDevices().then(devices=>ucrEnsureSystemDefaultMic(devices)).catch(()=>{});
+  void refreshDevices().then(devices=>devices&&localStream===captured&&ucrEnsureSystemDefaultMic(devices)).catch(()=>{});
   return localStream;
 }
 async function ensureLocalTrack(kind){
+  return queueLocalDevice(kind,true);
+}
+async function openMissingLocalTrack(kind,slot,epoch){
   if(!sessionActive||!mediaActive||!policyAllows(kind))return null;
   if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error("Media capture is unavailable in this browser");
   if(!localStream){localStream=new MediaStream();ui.localVideo.srcObject=localStream;}
@@ -4358,11 +4368,10 @@ async function ensureLocalTrack(kind){
     if(!ui.camera.value&&savedId&&constraint&&typeof constraint==="object")constraint.deviceId={ideal:savedId};
   }
   const generation=mediaCaptureGeneration,ownerStream=localStream;
-  const current=()=>generation===mediaCaptureGeneration&&sessionActive&&mediaActive&&
+  const current=()=>slot.epoch===epoch&&generation===mediaCaptureGeneration&&sessionActive&&mediaActive&&
     policyAllows(kind)&&localStream===ownerStream;
   const captured=await ucrGetUserMedia(kind==="audio"?{audio:constraint,video:false}:{audio:false,video:constraint},current);
-  if(generation!==mediaCaptureGeneration||!sessionActive||!mediaActive||
-     !policyAllows(kind)||localStream!==ownerStream){
+  if(!current()){
     captured.getTracks().forEach(track=>track.stop());
     throw new Error("Media track authorization changed while device access was pending");
   }
@@ -4370,8 +4379,17 @@ async function ensureLocalTrack(kind){
   if(!track){captured.getTracks().forEach(value=>value.stop());throw new Error("Requested media device returned no track");}
   localStream.addTrack(track);
   for(const extra of captured.getTracks()){if(extra!==track)extra.stop();}
-  await ucrPublishLocalTracks(kind);
-  await refreshDevices();refreshLocalMediaControls();
+  try{await ucrPublishLocalTracks(kind);}
+  catch(error){
+    ownerStream.removeTrack(track);
+    if(track.readyState!=="ended")track.stop();
+    if(current())await ucrPublishLocalTracks(kind).catch(()=>{});
+    throw error;
+  }
+  if(!current())return null;
+  await refreshDevices().catch(()=>{});
+  if(!current())return null;
+  refreshLocalMediaControls();
   if(kind==="audio"&&sessionActive&&mediaActive)startActiveSpeakerMonitoring().catch(()=>{});
   return track;
 }
@@ -4389,9 +4407,20 @@ async function ensureLocalTrack(kind){
 //   twice (NotReadableError/AbortError while the old one is live, typical
 //   for some Windows drivers) falls back to break-before-make.
 const ucrDeviceSwitch={
-  audio:{seq:0,chain:Promise.resolve(),count:0,failures:0,superseded:0,breakBeforeMake:0,lastResult:"none",lastMs:null,lastAt:0},
-  camera:{seq:0,chain:Promise.resolve(),count:0,failures:0,superseded:0,breakBeforeMake:0,lastResult:"none",lastMs:null,lastAt:0}
+  audio:{seq:0,epoch:0,rollback:null,chain:Promise.resolve(),count:0,failures:0,superseded:0,breakBeforeMake:0,lastResult:"none",lastMs:null,lastAt:0},
+  camera:{seq:0,epoch:0,rollback:null,chain:Promise.resolve(),count:0,failures:0,superseded:0,breakBeforeMake:0,lastResult:"none",lastMs:null,lastAt:0}
 };
+// A make-before-break switch holds a live rollback track outside localStream.
+// Revoke both ownership and pending work synchronously, even if replaceTrack
+// or a browser permission prompt never settles. Transport resets keep capture.
+function retireDeviceSwitch(kind){
+  const slot=ucrDeviceSwitch[kind];
+  ++slot.epoch;++slot.seq;
+  slot.chain=Promise.resolve();
+  const previous=slot.rollback;
+  slot.rollback=null;
+  if(previous&&previous.readyState!=="ended")previous.stop();
+}
 function ucrLocalTrackFor(kind){
   if(!localStream)return null;
   return (kind==="audio"?localStream.getAudioTracks()[0]:localStream.getVideoTracks()[0])||null;
@@ -4420,9 +4449,16 @@ async function ucrPublishLocalTracks(kind){
   return rtpSenders;
 }
 function replaceLocalTrack(kind){
-  const slot=ucrDeviceSwitch[kind];
-  const seq=++slot.seq;
-  const run=slot.chain.then(()=>ucrSwitchLocalDevice(kind,seq));
+  return queueLocalDevice(kind,false);
+}
+function queueLocalDevice(kind,onlyMissing){
+  const slot=ucrDeviceSwitch[kind],epoch=slot.epoch,lifecycle=sessionLifecycleGeneration;
+  const seq=onlyMissing?slot.seq:++slot.seq;
+  const run=slot.chain.then(()=>{
+    if(epoch!==slot.epoch||lifecycle!==sessionLifecycleGeneration){slot.superseded++;return null;}
+    if(onlyMissing)return openMissingLocalTrack(kind,slot,epoch);
+    return ucrSwitchLocalDevice(kind,seq);
+  });
   slot.chain=run.catch(()=>{});
   return run;
 }
@@ -4431,12 +4467,12 @@ async function ucrSwitchLocalDevice(kind,seq){
   if(seq!==slot.seq){slot.superseded++;return;}
   if(!sessionActive||!mediaActive||!policyAllows(kind))return;
   if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error("Media capture is unavailable in this browser");
-  if(!localStream){await ensureLocalTrack(kind);return;}
+  if(!localStream)return openMissingLocalTrack(kind,slot,slot.epoch);
   const started=performance.now(),label=kind==="audio"?"Microphone":"Camera";
-  const owner=localStream,generation=sessionLifecycleGeneration;
+  const owner=localStream,generation=sessionLifecycleGeneration,epoch=slot.epoch;
   let old=ucrLocalTrackFor(kind==="audio"?"audio":"video");
   let wasEnabled=old?old.enabled:true;
-  const current=()=>generation===sessionLifecycleGeneration&&sessionActive&&mediaActive&&
+  const current=()=>epoch===slot.epoch&&generation===sessionLifecycleGeneration&&sessionActive&&mediaActive&&
     policyAllows(kind)&&localStream===owner;
   const request=()=>ucrGetUserMedia(kind==="audio"?{audio:ucrCaptureConstraint("audio"),video:false}:{audio:false,video:ucrCaptureConstraint("camera")},()=>seq===slot.seq&&current());
   let captured;
@@ -4473,7 +4509,7 @@ async function ucrSwitchLocalDevice(kind,seq){
     return;
   }
   track.enabled=old?old.enabled:wasEnabled;
-  if(old)localStream.removeTrack(old);
+  if(old){slot.rollback=old;localStream.removeTrack(old);}
   localStream.addTrack(track);
   let rtpSenders=0;
   const publishingPeer=peer;
@@ -4491,19 +4527,22 @@ async function ucrSwitchLocalDevice(kind,seq){
     }else{
     // Roll back to the previous, still-live device: never leave the call
     // publishing nothing because a switch half-completed.
-    owner.removeTrack(track);track.stop();
+    owner.removeTrack(track);if(track.readyState!=="ended")track.stop();
     if(current()){
       if(old&&old.readyState==="live"){old.enabled=track.enabled;owner.addTrack(old);}
       await ucrPublishLocalTracks(kind).catch(()=>{});
-    }else if(old)old.stop();
+    }else if(old&&old.readyState!=="ended")old.stop();
     slot.failures++;slot.lastResult="attach-failed";
     ucrRecordDiagnostic(label+" switch attach failed; previous device kept","media");
     throw error;
     }
+  }finally{
+    if(slot.rollback===old)slot.rollback=null;
   }
-  if(old)old.stop();
+  if(old&&old.readyState!=="ended")old.stop();
   if(!current()){
-    owner.removeTrack(track);track.stop();
+    owner.removeTrack(track);
+    if(track.readyState!=="ended")track.stop();
     slot.superseded++;
     return;
   }
@@ -4514,8 +4553,10 @@ async function ucrSwitchLocalDevice(kind,seq){
   if(kind==="audio"&&sessionActive&&mediaActive)startActiveSpeakerMonitoring().catch(()=>{});
 }
 async function refreshDevices(){
+  const lifecycle=sessionLifecycleGeneration,owner=localStream,choice=ucrMicExplicitId;
   if(!navigator.mediaDevices||!navigator.mediaDevices.enumerateDevices)return;
   const devices=await navigator.mediaDevices.enumerateDevices();
+  if(lifecycle!==sessionLifecycleGeneration||owner!==localStream||choice!==ucrMicExplicitId)return;
   if(typeof ucrNoteSystemDefaultMic==="function")ucrNoteSystemDefaultMic(devices);
   const saved=typeof ucrReadRecoveryDevices==="function"?ucrReadRecoveryDevices():null;
   // The select shows the user's CHOICE ("" = system default), not whatever
@@ -4528,17 +4569,20 @@ async function refreshDevices(){
   return devices;
 }
 async function handleMediaDeviceChange(){
+  const lifecycle=sessionLifecycleGeneration,owner=localStream;
+  const current=()=>sessionActive&&mediaActive&&owner&&owner===localStream&&lifecycle===sessionLifecycleGeneration;
   try{
-    await refreshDevices();
-    if(!sessionActive||!mediaActive||!localStream)return;
+    const devices=await refreshDevices();
+    if(!devices||!current())return;
     const audio=localStream.getAudioTracks()[0],video=localStream.getVideoTracks()[0];
-    if(policyAllows("audio")&&audio&&audio.readyState==="live"&&ucrMicNeedsFollow(audio,await navigator.mediaDevices.enumerateDevices()))
+    if(policyAllows("audio")&&audio&&audio.readyState==="live"&&ucrMicNeedsFollow(audio,devices))
       await replaceLocalTrack("audio");
     else if(policyAllows("audio")&&audio&&audio.readyState==="ended")await replaceLocalTrack("audio");
+    if(!current())return;
     if(policyAllows("camera")&&video&&video.readyState==="ended")await replaceLocalTrack("camera");
     refreshLocalMediaControls();
   }catch(e){
-    if(sessionActive)ui.status.textContent="Media device change failed: "+e.message;
+    if(current())ui.status.textContent="Media device change failed: "+e.message;
   }
 }
 // devicechange: the live microphone must be the user's choice, or - without
@@ -4568,6 +4612,7 @@ function applyToggleLabels(){
   ui.cameraToggle.textContent=!policyAllows("camera")?tr("cameraUnavailable"):video?(video.enabled?tr("turnCameraOff"):tr("turnCameraOn")):tr("startCamera");
 }
 function stopLocalCapture(){
+  retireDeviceSwitch("audio");retireDeviceSwitch("camera");
   ++mediaCaptureGeneration;
   if(typeof roomGestureEpoch==="number")roomGestureEpoch++;
   if(typeof earlyLocalCapture!=="undefined")earlyLocalCapture=false;

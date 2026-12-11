@@ -56,7 +56,7 @@ function env({devices=DEVICES,sessionStore={},claims=null}={}){
     document:{createElement:()=>({value:"",textContent:""})},
     navigator:{mediaDevices:{enumerateDevices:async()=>c.devices}},
     sessionStorage:{getItem:k=>sessionStore[k]??null,setItem:(k,v)=>{sessionStore[k]=v;}},
-    tr:k=>k,claims,localStream:null,sessionActive:true,mediaActive:true,policyAllows:()=>true,
+    tr:k=>k,claims,sessionLifecycleGeneration:1,localStream:null,sessionActive:true,mediaActive:true,policyAllows:()=>true,
     replaceLocalTrack:async k=>{c.replaced.push(k);},refreshLocalMediaControls(){},
     ucrRecordDiagnostic:m=>c.events.push(m),JSON,Math,String,Number,Array,Object};
   vm.runInNewContext(micOwner+"\nthis.api={preferredMicCapture,refreshDevices,handleMediaDeviceChange,ucrRememberRecoveryDevices,"+
@@ -103,6 +103,18 @@ await check("recovery storage keeps '' (default) for an implicit device",async()
   assert.equal(JSON.parse(store[key]).audioId,"","a reload must not pin the device the browser happened to pick");
   c.api.explicit="array-id";c.api.ucrRememberRecoveryDevices();
   assert.equal(JSON.parse(store[key]).audioId,"array-id","an explicit choice survives a reload");
+});
+
+await check("devicechange cannot migrate to a new call",async()=>{
+  const c=env();
+  c.localStream=stream(track("default","g-old"));
+  const pending=c.api.handleMediaDeviceChange();
+  c.sessionLifecycleGeneration++;
+  c.localStream=stream(track("default","g-other"));
+  c.api.explicit="chosen-in-new-call";
+  await pending;
+  assert.equal(c.api.explicit,"chosen-in-new-call");
+  assert.deepEqual(c.replaced,[]);
 });
 
 await check("explicit device removed: falls back to the system default, loudly",async()=>{
@@ -157,7 +169,7 @@ await check("every capture path uses the one owner",async()=>{
 
 // Deferred device enumeration must not adopt a newer media owner or start
 // a permission prompt after Leave, revocation or peer replacement.
-for(const transition of ["leave","new generation","policy withdrawal","microphone changed","unchanged"]){
+for(const transition of ["leave","new generation","policy withdrawal","revoked then restored","microphone changed","unchanged"]){
   await check("capture ownership across microphone validation: "+transition,async()=>{
     let resolveValidation,captures=0;
     const captured={getTracks:()=>[]};
@@ -172,11 +184,12 @@ for(const transition of ["leave","new generation","policy withdrawal","microphon
       refreshLocalMediaControls(){},refreshDevices:async()=>{}
     };
     vm.runInNewContext(section("async function ucrGetUserMedia(","// After the FIRST capture")+"\n"+
-      section("async function capturePermittedMedia(","async function ensureLocalTrack(kind){")+"\nthis.capture=captureLocalMedia;",c);
+      section("const ucrDeviceSwitch=","function ucrLocalTrackFor(")+"\n"+section("async function capturePermittedMedia(","async function ensureLocalTrack(kind){")+"\nthis.capture=captureLocalMedia;",c);
     const pending=c.capture(false);
     assert.equal(typeof resolveValidation,"function");
     if(transition==="leave"){c.sessionActive=false;c.mediaActive=false;c.mediaCaptureGeneration++;}
     if(transition==="new generation"){c.mediaCaptureGeneration++;}
+    if(transition==="revoked then restored")vm.runInNewContext('retireDeviceSwitch("audio")',c);
     if(transition==="policy withdrawal"){c.policyAllows=()=>false;}
     if(transition==="microphone changed"){c.ucrMicExplicitId="new-id";}
     resolveValidation("array-id");

@@ -1332,6 +1332,7 @@ const fakeCapture = (track: any) => ({
   getVideoTracks: () => [],
 });
 const mediaCtx: Record<string, any> = {
+  sessionLifecycleGeneration: 1,
   sessionActive: true, mediaActive: true, mediaCaptureGeneration: 0,
   localStream: null,
   navigator: {mediaDevices: {
@@ -1362,6 +1363,7 @@ mediaCtx.localStream = {
   addTrack() { throw new Error("revoked track must not be added"); },
 };
 const trackPermissionPending = mediaCtx.getTrack("audio");
+await Promise.resolve(); // let the serialized device owner start capture
 assert.equal(capturedResolvers.length, 1);
 mediaCtx.sessionActive = false;
 mediaCtx.mediaCaptureGeneration++;
@@ -1668,6 +1670,10 @@ assert.equal(fencedCtx.startWebRtc.offerId, "C".repeat(43), "refused close prese
 
 // Real browser conference admission withdrawal must turn OFF physical
 // camera/microphone capture, not only close the encrypted DataChannel.
+const switchOwnerCode = browser.slice(
+  browser.indexOf("const ucrDeviceSwitch="),
+  browser.indexOf("function ucrLocalTrackFor("),
+);
 const captureStopCode = browser.slice(
   browser.indexOf("function stopLocalCapture(){"),
   browser.indexOf("function teardownPeer("),
@@ -1719,7 +1725,7 @@ const admissionCtx: Record<string, any> = {
   api: async () => {throw new Error("unexpected network request");},
 };
 runInNewContext(
-  activationStageFixture + mlsSnippet + "\n" + captureStopCode + "\n" + admissionCode +
+  activationStageFixture + mlsSnippet + "\n" + switchOwnerCode + captureStopCode + "\n" + admissionCode +
   "\nthis.admission = applyAdmissionState;" +
   "\nthis.heartbeat = heartbeat; this.joinConference = join;" +
   "\nthis.activateAdmitted = activateAdmittedMedia;",
@@ -2374,9 +2380,18 @@ const screenCtx: Record<string, any> = {
   // function; execute the real policy controls with a harmless text stub.
   applyToggleLabels() {},
 };
-runInNewContext(screenCode +
+runInNewContext(switchOwnerCode + screenCode +
   "\nthis.startScreen = startScreenShare; this.applyPolicy = applyMediaPolicy;",
   screenCtx);
+const stalePicker = screenCtx.startScreen();
+await screenCtx.applyPolicy({...allowedScreenPolicy, screen_share_allowed: false});
+await screenCtx.applyPolicy(allowedScreenPolicy);
+resolveScreenPicker?.(screenCapture);
+await assert.rejects(stalePicker, /authorization changed/);
+assert.equal(screenCtx.screenStream, null);
+assert.equal(stoppedScreenTracks.length, 1);
+stoppedScreenTracks.length = 0;
+screenCtx.navigator.mediaDevices.getDisplayMedia = () => new Promise(resolve => {resolveScreenPicker = resolve;});
 const revokedInPicker = screenCtx.startScreen();
 await screenCtx.applyPolicy({...allowedScreenPolicy, screen_share_allowed: false});
 resolveScreenPicker?.(screenCapture);

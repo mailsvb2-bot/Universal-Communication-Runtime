@@ -3,7 +3,7 @@ import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
 const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
-const start=html.indexOf("async function startScreenShare(){");
+const start=html.indexOf("let screenPolicyEpoch=");
 const end=html.indexOf("let referenceMediaInstallerPromise",start);
 assert.ok(start>=0&&end>start);
 for(const change of ["session","capture","cancel","none"]){
