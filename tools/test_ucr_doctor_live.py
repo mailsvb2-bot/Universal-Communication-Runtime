@@ -225,6 +225,53 @@ class LiveCoturn(unittest.TestCase):
                         "\n".join(self.titles(rep)))
         self.assertFinding(rep, "degraded", "listening", f"{web}/tcp занят не coturn")
 
+    def test_10_sni_passthrough_proxy_in_front_of_coturn(self):
+        # r8 field run: haproxy owns 443 and passes TURN/TLS through to coturn.
+        # TLS + Allocate + relay data work there, so "port taken" is INFO, not DEGRADED.
+        plain, tls, front = free_port(), free_port(), free_port()
+        conf = self.coturn("sni-proxy", plain=plain, tls=tls)
+        wait_port(tls)
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", front))
+        srv.listen(16)
+        stop = threading.Event()
+
+        def pump(a, b):
+            with contextlib.suppress(OSError):
+                while True:
+                    data = a.recv(65536)
+                    if not data:
+                        break
+                    b.sendall(data)
+            with contextlib.suppress(OSError):
+                b.shutdown(socket.SHUT_WR)
+
+        def serve():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    continue
+                try:
+                    up = socket.create_connection(("127.0.0.1", tls), timeout=2)
+                except OSError:
+                    c.close()
+                    continue
+                for x, y in ((c, up), (up, c)):
+                    threading.Thread(target=pump, args=(x, y), daemon=True).start()
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (stop.set(), t.join(2), srv.close()))
+        urls = [f"turn:{HOST}:{plain}?transport=udp", f"turn:{HOST}:{plain}?transport=tcp", f"turns:{HOST}:{front}?transport=tcp"]
+        rc, rep, _ = self.run_doctor("10-sni-proxy", ["--env-file", self.env(urls), "--turn-config", conf, "--tls-port", str(front)])
+        self.assertFinding(rep, "ok", "relay", f"{front} (tls)")
+        self.assertFinding(rep, "info", "listening", "маршрутизация TURN работает")
+        self.assertFalse([x for x in self.titles(rep, "listening") if x.startswith("degraded|")], "\n".join(self.titles(rep)))
+        self.assertEqual((rc, rep["status"]), (0, "ok"), "\n".join(self.titles(rep)))
+
     def test_05_hex_literal_secret_pitfall(self):
         plain, tls = free_port(), free_port()
         conf = self.coturn("hex-pitfall", plain=plain, tls=tls, secret=self.secret.encode().hex())

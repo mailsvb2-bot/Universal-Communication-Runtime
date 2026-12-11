@@ -245,6 +245,99 @@ class Classification(unittest.TestCase):
         st, _, _ = d.analyze_firewall("iptables", "-P INPUT ACCEPT\n", ports, (1, 2))
         self.assertEqual(st, d.OK)
 
+    # r8 field run 2026-12-10: iptables-nft + Docker. Docker's FORWARD chain
+    # has "policy drop" and raw PREROUTING drops container addresses; the INPUT
+    # hook accepts. That is not "inbound denied by default".
+    DOCKER_NFT = """# Warning: table ip nat is managed by iptables-nft, do not touch!
+table ip nat {
+\tchain PREROUTING {
+\t\ttype nat hook prerouting priority dstnat; policy accept;
+\t\tiifname != "br-x" udp dport 443 counter packets 340 bytes 131760 dnat to 172.18.0.3:443
+\t}
+}
+# Warning: table ip filter is managed by iptables-nft, do not touch!
+table ip filter {
+\tchain INPUT {
+\t\ttype filter hook input priority filter; policy accept;
+\t}
+\tchain FORWARD {
+\t\ttype filter hook forward priority filter; policy drop;
+\t\tiifname != "br-x" oifname "br-x" counter packets 0 bytes 0 drop
+\t}
+\tchain DOCKER-USER {
+\t}
+}
+table ip raw {
+\tchain PREROUTING {
+\t\ttype filter hook prerouting priority raw; policy accept;
+\t\tip daddr 172.18.0.2 iifname != "br-x" counter packets 0 bytes 0 drop
+\t}
+}
+"""
+
+    def test_nft_docker_forward_drop_is_not_inbound_policy(self):
+        ports = {"3478/udp": 3478, "443/tcp": 443}
+        st, missing, summary = d.analyze_firewall("nft", self.DOCKER_NFT, ports, (49160, 49260))
+        self.assertEqual((st, missing), (d.OK, []), summary)
+        self.assertIn("hook input", summary)
+
+    def test_nft_input_policy_drop_still_detected(self):
+        ports = {"3478/udp": 3478, "443/tcp": 443}
+        text = ("table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy drop;\n"
+                "\t\tudp dport 3478 accept\n\t}\n}\n")
+        st, missing, _ = d.analyze_firewall("nft", text, ports, (49160, 49260))
+        self.assertEqual(st, d.DEGRADED)
+        self.assertIn("443/tcp", missing)
+        text = ("table inet filter {\n\tchain input {\n\t\ttype filter hook input priority 0; policy accept;\n"
+                "\t\tct state established,related accept\n\t\tudp dport 3478 accept\n\t\ttcp dport 443 accept\n"
+                "\t\tudp dport 49160-49260 accept\n\t\tcounter packets 5 bytes 300 drop\n\t}\n}\n")
+        st, missing, _ = d.analyze_firewall("nft", text, ports, (49160, 49260))
+        self.assertEqual((st, missing), (d.OK, []))
+        text = text.replace("\t\ttcp dport 443 accept\n", "")
+        st, missing, _ = d.analyze_firewall("nft", text, ports, (49160, 49260))
+        self.assertEqual((st, missing), (d.DEGRADED, ["443/tcp"]))
+
+    def test_nft_conditional_turn_drop(self):
+        ports = {"3478/udp": 3478, "3478/tcp": 3478}
+        text = self.DOCKER_NFT.replace("hook input priority filter; policy accept;", "hook input priority filter; policy accept;\n udp dport 3478 drop")
+        status, missing, _ = d.analyze_firewall("nft", text, ports, (49160, 49999))
+        self.assertEqual((status, missing), (d.DEGRADED, ["3478/udp"]))
+        text = text.replace("udp dport 3478 drop", "udp dport 49500-49600 reject")
+        status, missing, _ = d.analyze_firewall("nft", text, ports, (49160, 49999))
+        self.assertEqual((status, missing), (d.DEGRADED, ["relay 49160-49999/udp"]))
+
+    def test_proxy_does_not_hide_udp_or_unverified_relay(self):
+        doc = self._proxied(True)
+        doc.add("listening", d.DEGRADED, "443/udp занят не coturn: other", "", "", {"port": "443/udp"})
+        doc.reconcile_proxied_ports()
+        self.assertEqual(doc.findings[-1].status, d.DEGRADED)
+        doc = self._proxied(False)
+        doc.findings = [f for f in doc.findings if f.check != "relay"]
+        doc.reconcile_proxied_ports()
+        self.assertEqual(doc.findings[0].status, d.DEGRADED)
+
+    def _proxied(self, relay_ok: bool):
+        doc = self._doctor({"UCR_WEBRTC_TURN_URLS": "turn:h:3478?transport=udp,turns:h:443?transport=tcp"}, "")
+        u = doc.urls[1]
+        doc.add("listening", d.DEGRADED, "443/tcp занят не coturn: haproxy", "", "", {"port": "443/tcp"})
+        doc.add("tls", d.OK, f"{u.label}: TLS ок, сертификат действителен ещё 86 дн.")
+        doc.add("turn-probe", d.OK, f"{u.label}: Allocate с учёткой UCR — успех")
+        doc.add("relay", d.OK if relay_ok else d.DEGRADED,
+                f"{u.label}: " + ("данные прошли через relay туда и обратно" if relay_ok else "данные через relay не вернулись"))
+        doc.reconcile_proxied_ports()
+        return doc
+
+    def test_sni_proxy_on_443_is_info_when_turn_works_end_to_end(self):
+        doc = self._proxied(True)
+        f = doc.findings[0]
+        self.assertEqual(f.status, d.INFO)
+        self.assertIn("haproxy", f.title)
+        self.assertEqual(d.overall(doc.findings), d.OK)
+
+    def test_port_owner_stays_degraded_when_turn_fails_there(self):
+        doc = self._proxied(False)
+        self.assertEqual(doc.findings[0].status, d.DEGRADED)
+
     def test_external_requires_urls(self):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(d.main(["--external"]), 3)

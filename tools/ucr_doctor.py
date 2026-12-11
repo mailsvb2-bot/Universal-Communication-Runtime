@@ -833,6 +833,38 @@ def port_mentioned(text: str, port: int) -> bool:
     return False
 
 
+def nft_input_chains(text: str) -> list[list[str]]:
+    """Lines of every nft chain whose base-chain declaration uses hook input."""
+    chains: list[list[str]] = []
+    current: list[str] | None = None
+    depth = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if current is None:
+            if re.match(r"chain\s+\S+\s*\{", stripped):
+                current, depth = [], 1
+            continue
+        depth += stripped.count("{") - stripped.count("}")
+        if depth <= 0:
+            if any(re.search(r"\bhook\s+input\b", l) for l in current):
+                chains.append(current)
+            current = None
+            continue
+        current.append(stripped)
+    return chains
+
+
+def nft_chain_denies(lines: list[str]) -> bool:
+    """Conservative INPUT-chain denial heuristic, including conditional rules."""
+    for l in lines:
+        low = l.lower()
+        if re.search(r"\bhook\s+input\b", low) and re.search(r"policy\s+drop", low):
+            return True
+        if re.search(r"\b(drop|reject)\b", low):
+            return True
+    return False
+
+
 def analyze_firewall(kind: str, text: str, ports: dict[str, int], relay: tuple[int, int]) -> tuple[str, list[str], str]:
     """Returns (status, missing, summary). Heuristic over ufw/iptables/nft listings."""
     t = text.lower()
@@ -849,9 +881,33 @@ def analyze_firewall(kind: str, text: str, ports: dict[str, int], relay: tuple[i
             return OK, [], "iptables: INPUT ACCEPT без запрещающих правил"
         allow = "\n".join(l for l in text.splitlines() if "-j ACCEPT" in l)
     else:  # nft
-        if not re.search(r"hook input[^\n]*policy drop", t) and " drop" not in t and "reject" not in t:
-            return OK, [], "nftables: входящие не режутся"
-        allow = "\n".join(l for l in text.splitlines() if "accept" in l)
+        # Only chains attached to the INPUT hook decide what reaches this host.
+        # Docker's forward chain ("policy drop") and raw/prerouting drops for
+        # container addresses are not inbound policy (field run 2026-12-10).
+        chains = nft_input_chains(text)
+        if not any(nft_chain_denies(c) for c in chains):
+            return OK, [], "nftables: входящие (hook input) не режутся"
+        # A conditional denial must not be hidden by an allow in another chain.
+        # Unknown predicates remain heuristic, never proof of reachability.
+        denied = []
+        for c in chains:
+            for line in c:
+                rule = line.lower()
+                if not re.search(r"\b(drop|reject)\b", rule) or "hook input" in rule:
+                    continue
+                match = re.search(r"\b(tcp|udp)\s+dport\s+(\{[^}]+\}|[0-9,-]+)", rule)
+                if not match:
+                    continue
+                proto, values = match.groups()
+                denied.extend(name for name, port in ports.items()
+                              if name.endswith("/" + proto) and port_mentioned(values, port))
+                if proto == "udp":
+                    for lo, hi in re.findall(r"(\d+)(?:-(\d+))?", values):
+                        if int(lo) <= relay[1] and int(hi or lo) >= relay[0]:
+                            denied.append(f"relay {relay[0]}-{relay[1]}/udp")
+        if denied:
+            return DEGRADED, list(dict.fromkeys(denied)), "nft: возможный запрет TURN в hook input"
+        allow = "\n".join(l for c in chains for l in c if "accept" in l.lower())
     missing = [name for name, port in ports.items() if not port_mentioned(allow, port)]
     if not (port_mentioned(allow, relay[0]) and port_mentioned(allow, relay[1])):
         missing.append(f"relay {relay[0]}-{relay[1]}/udp")
@@ -1020,6 +1076,55 @@ class Doctor:
                          "Дайте TURN отдельный IP для 443 или маршрутизацию по SNI (nginx stream ssl_preread / haproxy).", ev)
                 continue
             self.add("listening", OK, f"{port}/{proto} слушается" + (f" ({', '.join(sorted(owners))})" if owners else ""), "", "", ev)
+
+    def reconcile_proxied_ports(self) -> None:
+        """A TLS/SNI proxy (haproxy, nginx stream) in front of coturn is a valid
+        setup. 'Port owned by something else' is only a problem when TURN on
+        that port does not work end to end: keep DEGRADED unless TLS, Allocate
+        and relay data all passed for every TURN URL there."""
+        def passed(check: str, u: "IceUrl") -> bool:
+            return any(g.check == check and g.status == OK and g.title.startswith(u.label + ":") for g in self.findings)
+
+        def checked(check: str, u: "IceUrl") -> bool:
+            return any(g.check == check and g.title.startswith(u.label + ":") for g in self.findings)
+
+        verified: list[int] = []
+        for f in self.findings:
+            if f.check != "listening" or f.status != DEGRADED or "занят не coturn" not in f.title:
+                continue
+            try:
+                port_text, proto = str(f.evidence.get("port", "")).split("/", 1)
+                if proto != "tcp":
+                    continue
+                port = int(port_text)
+            except ValueError:
+                continue
+            urls = [u for u in self.urls if u.scheme.startswith("turn") and u.transport != "udp" and u.port == port]
+            if not urls:
+                continue
+            if all((not u.scheme.startswith("turns") or passed("tls", u)) and passed("turn-probe", u) and
+                   passed("relay", u) for u in urls):
+                owners = f.title.split("занят не coturn:", 1)[-1].strip()
+                f.status = INFO
+                f.title = f"{port}/tcp: перед coturn стоит {owners} — маршрутизация TURN работает"
+                f.detail = "TLS, Allocate" + (" и данные через relay" if any(checked("relay", u) for u in urls) else "") + \
+                    " на этом порту прошли: " + ", ".join(u.label for u in urls)
+                f.fix = ""
+                f.evidence = {**f.evidence, "proxied_turn_verified": [u.label for u in urls]}
+                verified.append(port)
+        # coturn's own TLS/plain port that no client URL names is the proxy's
+        # backend; loopback-only is then the intended layout, not a fault.
+        if not verified:
+            return
+        for f in self.findings:
+            if f.check != "listening" or f.status != DEGRADED or "только на loopback" not in f.title:
+                continue
+            why = list(f.evidence.get("for") or [])
+            if str(f.evidence.get("port", "")).endswith("/tcp") and why and all(w == "coturn tls-listening-port" for w in why):
+                f.status = INFO
+                f.title = f"{f.evidence.get('port')}: backend coturn только на loopback — клиенты приходят через прокси"
+                f.detail = "TURN через прокси на " + ", ".join(f"{p}/tcp" for p in verified) + " проверен целиком"
+                f.fix = ""
 
     def check_coturn(self) -> None:
         c = self.coturn
@@ -1544,6 +1649,7 @@ class Doctor:
             self.probe(u)
         if self.ucr and self.ucr.secrets and not self.a.no_allocate:
             self.check_relay_roundtrip()
+        self.reconcile_proxied_ports()
         turn = [u.raw for u in self.urls if u.scheme.startswith("turn")]
         if turn and not any(self.probe_ok.get(t) for t in turn):
             self.add("summary", FAIL, "ни один TURN URL не работает", "TURN недоступен ни по одному транспорту",
