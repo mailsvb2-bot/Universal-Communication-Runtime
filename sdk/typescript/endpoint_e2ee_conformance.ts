@@ -1703,7 +1703,7 @@ const admissionCtx: Record<string, any> = {
   mediaActive: true, mediaCaptureGeneration: 0, sessionLifecycleGeneration: 0,
   heartbeatRequestGeneration: 0, heartbeatInFlight: false, heartbeatWatchdog: null,
   signedGrantRetired: false, activeSessionSequence: 1,
-  HEARTBEAT_AUTH_TIMEOUT_MS: 12000, setTimeout: () => 1,
+  HEARTBEAT_AUTH_TIMEOUT_MS: 12000, HEARTBEAT_MEDIA_TIMEOUT_MS: 12000, setTimeout: () => 1,
   requireCanonicalMediaHostReady() {},
   endpointMlsInvalidationGeneration: 0, endpointMlsBootstrapAbort: null,
   endpointMlsState: null, endpointMlsGroupId: null, window: {},
