@@ -1221,6 +1221,7 @@ function armMediaStartupWatchdog(generation,grantToken,deadlineMs){
 // Rejoining must start with a newly issued canonical Call/Session grant.
 let signedGrantRetired=false,activeSessionSequence=0;
 const HEARTBEAT_AUTH_TIMEOUT_MS=12000;
+const HEARTBEAT_MEDIA_TIMEOUT_MS=12000;
 let appliedAdaptiveQuality=null,e2eeAdapterReady=false,e2eeAdapterStarted=false;
 let receiveRosterGeneration=0,receiveRosterInFlight=false,receiveSubscriptionFingerprint=null;
 let receiveSubscriptionInFlight=false,receiveSubscriptionDirty=false;
@@ -1229,7 +1230,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-11-r11owner-r1";
+const UCR_CLIENT_BUILD="2026-12-12-r12heartbeat-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -5332,9 +5333,11 @@ async function recoverSuspendedDirectMedia(generation,data,request){
   if(result==="retry")return true;
   // Release only this exact verified heartbeat. Capture/negotiation owners
   // have their own generation fences if the network drops again.
+  const suspendedSince=suspendDirectNetworkMedia.since;
   suspendDirectNetworkMedia.generation=null;
   await applyAdmissionState(data.admission_state);
-  if(typeof ucrRecordResume==="function")ucrRecordResume(suspendDirectNetworkMedia.since);
+  if(!current()||!mediaActive||suspendDirectNetworkMedia.generation===generation)return true;
+  if(typeof ucrRecordResume==="function")ucrRecordResume(suspendedSince);
   ucrArchiveDiagnostics("admission-recovered",true);
   return true;
 }
@@ -5377,7 +5380,34 @@ async function heartbeat(){
     const data=await r.json();
     if(!current())return;
     ucrLastHeartbeatOkAt=Date.now();
+    // The response has arrived: a slow local device must not be reported as
+    // a failed HTTP authorization. Bound restoration separately, using the
+    // same request and lifecycle fence. Never extend a local-room grant.
+    clearTimeout(heartbeatWatchdog);
+    const mediaDeadline=joinedDirectMediaLifetime()?HEARTBEAT_MEDIA_TIMEOUT_MS:
+      Math.max(0,Math.min(HEARTBEAT_MEDIA_TIMEOUT_MS,Number.isFinite(claims?.expires)?claims.expires-Date.now():0));
+    heartbeatWatchdog=setTimeout(()=>{
+      if(!current())return;
+      if(!joinedDirectMediaLifetime()&&Date.now()>=claims.expires){
+        void endUnverifiedMedia(generation,"Signed session expired during media restoration; capture stopped.");
+        return;
+      }
+      // Invalidate before invoking the owner so a late local completion
+      // cannot record success or refresh a replacement session.
+      ++heartbeatRequestGeneration;heartbeatWatchdog=null;heartbeatInFlight=false;
+      const error=new Error("Media restoration deadline");error.code="local_media_failure";error.stage="heartbeat_restore";
+      ucrHandleHeartbeatFailure(generation,error);
+      if(sessionActive&&generation===sessionLifecycleGeneration&&!joinedDirectMediaLifetime())
+        void endUnverifiedMedia(generation,"Media restoration timed out; capture stopped.");
+    },mediaDeadline);
     try{
+      if(data.admission_state==="closed"||data.admission_state==="waiting_room"){
+        suspendDirectNetworkMedia.generation=null;
+        await applyAdmissionState(data.admission_state);
+        if(!current())return;
+        await applyMediaPolicy(data.media_policy);
+        return;
+      }
       await applyMediaPolicy(data.media_policy);
       if(!current())return;
       const recovered=await recoverSuspendedDirectMedia(generation,data,request);
