@@ -2921,7 +2921,7 @@ function ucrStartNativeRtpHealth(pc){
   let lastSelectionResyncAt=0,videoNote=null,starvedNoted=false,absentNoted=false;
   let replayStaleSeen=null,replayNotedAt=0;
   const startedAt=Date.now();
-  let quality=null,qualityAudioTier=null,qualityVideoCap=null,qualityCandidate=null,qualitySamples=0,qualityBusy=false;
+  let quality=null,qualityAudioTier=null,qualityVideoCap=null,qualityProbing=false,qualityCandidate=null,qualitySamples=0,qualityBusy=false;
   health.recovery={requests:0,keyframeHints:0,authenticatedStallMs:0,videoStallMs:0};
   health.quality={target:null,changes:0,failures:0};
   health.turn={checked:false,relayObserved:false};
@@ -2997,7 +2997,7 @@ function ucrStartNativeRtpHealth(pc){
     }
     const audioTier=lowVideo?0:outboundLevel>0&&!probing?Math.max(target,tierFor):target;
     const videoCap=target===0?0:lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):null;
-    if(!cameraDirty&&target===quality&&audioTier===qualityAudioTier&&videoCap===qualityVideoCap)return;
+    if(!cameraDirty&&target===quality&&audioTier===qualityAudioTier&&videoCap===qualityVideoCap&&probing===qualityProbing)return;
     // Do not chase noisy residual estimates upward every second.
     if(target===quality&&audioTier===qualityAudioTier&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000)return;
     qualityBusy=true;cameraDirty=false;
@@ -3034,7 +3034,7 @@ function ucrStartNativeRtpHealth(pc){
           await sender.setParameters(fallback);
         }
       }
-      if(owned()){quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.audioTier=audioTier;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
+      if(owned()){quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;qualityProbing=probing;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.audioTier=audioTier;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
         if(probing){tierProbe.until=now+8000;health.quality.probes++;}
         else if(target===0)tierProbe.nextAt=Math.max(tierProbe.nextAt,now+tierProbe.backoffMs);
         ucrRecordDiagnostic("Native RTP quality tier "+target+(probing?" (probe)":abortProbe?" (probe ended: audio loss)":""),"media");}

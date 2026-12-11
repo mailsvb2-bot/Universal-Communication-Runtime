@@ -189,6 +189,18 @@ await check("tier 0 is not a trap: bounded tier-1 probe",async()=>{
   assert.ok(H(st).quality.target>=1,"probe succeeded, video stays on");
 });
 
+await check("R11: successful bounded probe restores normal encoder limits",async()=>{
+  const st=harness({bwe:90000});await st.step(33);
+  assert.equal(H(st).quality.probes,1);
+  assert.ok(videoChanges(st).at(-1).maxBitrate<100000);
+  await st.step(25,s=>{s.bwe=250000;});
+  assert.equal(H(st).quality.target,1);
+  const video=videoChanges(st).at(-1);
+  assert.equal(video.maxBitrate,100000);
+  assert.equal(video.maxFramerate,8);
+  assert.equal(video.scaleResolutionDownBy,3);
+  assert.equal(H(st).quality.videoCapBps,100000);
+});
 await check("incoming loss does not abort an outgoing video probe",async()=>{
   const st=harness({bwe:110000});await st.step(36);
   assert.equal(H(st).quality.target,1);
