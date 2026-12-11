@@ -56,7 +56,58 @@ fn phase44_covers_canonical_supply_chain_controls() {
     assert!(workflow.contains("actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"));
     assert!(workflow.contains("gh attestation verify"));
     assert!(workflow.contains("--source-digest \"$GITHUB_SHA\""));
-    assert!(!workflow.contains("continue-on-error"));
+    // Only the first two attempts of each pinned attestation may fail provisionally.
+    // The final attempt and mandatory bundle gate must fail closed; verification
+    // consumes only that gate's output, never a failed attempt's bundle.
+    let mut retry_ids = Vec::new();
+    for step in workflow.split("      - name: ").skip(1) {
+        if step.contains("continue-on-error") {
+            assert_eq!(step.matches("continue-on-error: true").count(), 1);
+            assert!(step.contains("uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"));
+            let id = step
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("id: "))
+                .expect("retry step id");
+            retry_ids.push(id);
+        }
+    }
+    assert_eq!(
+        retry_ids,
+        [
+            "attest-provenance-try-1",
+            "attest-provenance-try-2",
+            "attest-sbom-try-1",
+            "attest-sbom-try-2",
+            "attest-evidence-try-1",
+            "attest-evidence-try-2",
+        ]
+    );
+    for id in ["attest-provenance", "attest-sbom", "attest-evidence"] {
+        let final_id = format!("id: {id}-try-3");
+        let final_attempt = workflow
+            .split("      - name: ")
+            .find(|step| step.contains(&final_id))
+            .expect("final attestation attempt");
+        assert!(!final_attempt.contains("continue-on-error"));
+        for n in [1, 2] {
+            assert!(final_attempt.contains(&format!("steps.{id}-try-{n}.outcome == 'failure'")));
+        }
+        let gate_id = format!("id: {id}\n");
+        let gate = workflow
+            .split("      - name: ")
+            .find(|step| step.contains(&gate_id))
+            .expect("required attestation bundle gate");
+        assert!(!gate.contains("continue-on-error"));
+        assert!(gate.contains("set -euo pipefail"));
+        assert!(gate.contains("exit 1"));
+        assert!(gate.contains("== success && -s"));
+        assert!(workflow.contains(&format!("steps.{id}.outputs.bundle-path")));
+        for n in 1..=3 {
+            assert!(gate.contains(&format!("steps.{id}-try-{n}.outcome")));
+            assert!(gate.contains(&format!("steps.{id}-try-{n}.outputs.bundle-path")));
+        }
+    }
+    assert_eq!(workflow.matches("continue-on-error").count(), 6);
     assert!(!workflow.contains("|| true"));
 }
 

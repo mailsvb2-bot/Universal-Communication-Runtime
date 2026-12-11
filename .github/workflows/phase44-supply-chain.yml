@@ -109,14 +109,60 @@ jobs:
       - name: Check GitHub CLI attestation support
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: gh attestation verify --help >/dev/null
-      - name: Attest binary provenance
-        id: attest-provenance
+      - name: Attest binary provenance (attempt 1)
+        id: attest-provenance-try-1
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: |
             dist/phase44/ucr-linux-x86_64
             dist/phase44/ucr-runtime-linux-x86_64
+      - name: Backoff before Attest binary provenance attempt 2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.attest-provenance-try-1.outcome == 'failure'
+        run: sleep 15
+      - name: Attest binary provenance (attempt 2)
+        id: attest-provenance-try-2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.attest-provenance-try-1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            dist/phase44/ucr-linux-x86_64
+            dist/phase44/ucr-runtime-linux-x86_64
+      - name: Backoff before Attest binary provenance attempt 3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.attest-provenance-try-2.outcome == 'failure' && steps.attest-provenance-try-1.outcome == 'failure'
+        run: sleep 45
+      - name: Attest binary provenance (attempt 3)
+        id: attest-provenance-try-3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.attest-provenance-try-2.outcome == 'failure' && steps.attest-provenance-try-1.outcome == 'failure'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            dist/phase44/ucr-linux-x86_64
+            dist/phase44/ucr-runtime-linux-x86_64
+      - name: Require successful attest binary provenance bundle
+        id: attest-provenance
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          OUTCOME_1: ${{ steps.attest-provenance-try-1.outcome }}
+          OUTCOME_2: ${{ steps.attest-provenance-try-2.outcome }}
+          OUTCOME_3: ${{ steps.attest-provenance-try-3.outcome }}
+          BUNDLE_1: ${{ steps.attest-provenance-try-1.outputs.bundle-path }}
+          BUNDLE_2: ${{ steps.attest-provenance-try-2.outputs.bundle-path }}
+          BUNDLE_3: ${{ steps.attest-provenance-try-3.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            outcome="OUTCOME_$attempt"
+            bundle="BUNDLE_$attempt"
+            if [[ "${!outcome}" == success && -s "${!bundle}" ]]; then
+              printf 'bundle-path=%s\n' "${!bundle}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "No successful attestation bundle" >&2
+          exit 1
       - name: Verify binary provenance
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
@@ -136,15 +182,63 @@ jobs:
             --source-ref refs/heads/main \
             --source-digest "$GITHUB_SHA" \
             --deny-self-hosted-runners
-      - name: Attest SPDX SBOM
-        id: attest-sbom
+      - name: Attest SPDX SBOM (attempt 1)
+        id: attest-sbom-try-1
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: |
             dist/phase44/ucr-linux-x86_64
             dist/phase44/ucr-runtime-linux-x86_64
           sbom-path: dist/phase44/ucr.spdx.json
+      - name: Backoff before Attest SPDX SBOM attempt 2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.attest-sbom-try-1.outcome == 'failure'
+        run: sleep 15
+      - name: Attest SPDX SBOM (attempt 2)
+        id: attest-sbom-try-2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.attest-sbom-try-1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            dist/phase44/ucr-linux-x86_64
+            dist/phase44/ucr-runtime-linux-x86_64
+          sbom-path: dist/phase44/ucr.spdx.json
+      - name: Backoff before Attest SPDX SBOM attempt 3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.attest-sbom-try-2.outcome == 'failure' && steps.attest-sbom-try-1.outcome == 'failure'
+        run: sleep 45
+      - name: Attest SPDX SBOM (attempt 3)
+        id: attest-sbom-try-3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.attest-sbom-try-2.outcome == 'failure' && steps.attest-sbom-try-1.outcome == 'failure'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            dist/phase44/ucr-linux-x86_64
+            dist/phase44/ucr-runtime-linux-x86_64
+          sbom-path: dist/phase44/ucr.spdx.json
+      - name: Require successful attest spdx sbom bundle
+        id: attest-sbom
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          OUTCOME_1: ${{ steps.attest-sbom-try-1.outcome }}
+          OUTCOME_2: ${{ steps.attest-sbom-try-2.outcome }}
+          OUTCOME_3: ${{ steps.attest-sbom-try-3.outcome }}
+          BUNDLE_1: ${{ steps.attest-sbom-try-1.outputs.bundle-path }}
+          BUNDLE_2: ${{ steps.attest-sbom-try-2.outputs.bundle-path }}
+          BUNDLE_3: ${{ steps.attest-sbom-try-3.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            outcome="OUTCOME_$attempt"
+            bundle="BUNDLE_$attempt"
+            if [[ "${!outcome}" == success && -s "${!bundle}" ]]; then
+              printf 'bundle-path=%s\n' "${!bundle}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "No successful attestation bundle" >&2
+          exit 1
       - name: Verify SPDX SBOM attestation
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
@@ -215,14 +309,60 @@ jobs:
             --artifact-dir dist/phase44 \
             --minimum-release-sequence "$GITHUB_RUN_NUMBER" \
             --expected-commit "$GITHUB_SHA"
-      - name: Attest release evidence
-        id: attest-evidence
+      - name: Attest release evidence (attempt 1)
+        id: attest-evidence-try-1
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: |
             dist/phase44/build-evidence.json
             dist/phase44/release-manifest.json
+      - name: Backoff before Attest release evidence attempt 2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.attest-evidence-try-1.outcome == 'failure'
+        run: sleep 15
+      - name: Attest release evidence (attempt 2)
+        id: attest-evidence-try-2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.attest-evidence-try-1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            dist/phase44/build-evidence.json
+            dist/phase44/release-manifest.json
+      - name: Backoff before Attest release evidence attempt 3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.attest-evidence-try-2.outcome == 'failure' && steps.attest-evidence-try-1.outcome == 'failure'
+        run: sleep 45
+      - name: Attest release evidence (attempt 3)
+        id: attest-evidence-try-3
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.attest-evidence-try-2.outcome == 'failure' && steps.attest-evidence-try-1.outcome == 'failure'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            dist/phase44/build-evidence.json
+            dist/phase44/release-manifest.json
+      - name: Require successful attest release evidence bundle
+        id: attest-evidence
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          OUTCOME_1: ${{ steps.attest-evidence-try-1.outcome }}
+          OUTCOME_2: ${{ steps.attest-evidence-try-2.outcome }}
+          OUTCOME_3: ${{ steps.attest-evidence-try-3.outcome }}
+          BUNDLE_1: ${{ steps.attest-evidence-try-1.outputs.bundle-path }}
+          BUNDLE_2: ${{ steps.attest-evidence-try-2.outputs.bundle-path }}
+          BUNDLE_3: ${{ steps.attest-evidence-try-3.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            outcome="OUTCOME_$attempt"
+            bundle="BUNDLE_$attempt"
+            if [[ "${!outcome}" == success && -s "${!bundle}" ]]; then
+              printf 'bundle-path=%s\n' "${!bundle}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "No successful attestation bundle" >&2
+          exit 1
       - name: Verify build-evidence provenance
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
