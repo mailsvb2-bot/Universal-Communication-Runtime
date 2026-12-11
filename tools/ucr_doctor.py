@@ -855,12 +855,12 @@ def nft_input_chains(text: str) -> list[list[str]]:
 
 
 def nft_chain_denies(lines: list[str]) -> bool:
-    """policy drop on the hook, or an unconditional (catch-all) drop/reject rule."""
+    """Conservative INPUT-chain denial heuristic, including conditional rules."""
     for l in lines:
         low = l.lower()
         if re.search(r"\bhook\s+input\b", low) and re.search(r"policy\s+drop", low):
             return True
-        if re.match(r"^(counter(\s+packets\s+\d+\s+bytes\s+\d+)?\s+)?(drop|reject)\b", low):
+        if re.search(r"\b(drop|reject)\b", low):
             return True
     return False
 
@@ -887,6 +887,26 @@ def analyze_firewall(kind: str, text: str, ports: dict[str, int], relay: tuple[i
         chains = nft_input_chains(text)
         if not any(nft_chain_denies(c) for c in chains):
             return OK, [], "nftables: входящие (hook input) не режутся"
+        # A conditional denial must not be hidden by an allow in another chain.
+        # Unknown predicates remain heuristic, never proof of reachability.
+        denied = []
+        for c in chains:
+            for line in c:
+                rule = line.lower()
+                if not re.search(r"\b(drop|reject)\b", rule) or "hook input" in rule:
+                    continue
+                match = re.search(r"\b(tcp|udp)\s+dport\s+(\{[^}]+\}|[0-9,-]+)", rule)
+                if not match:
+                    continue
+                proto, values = match.groups()
+                denied.extend(name for name, port in ports.items()
+                              if name.endswith("/" + proto) and port_mentioned(values, port))
+                if proto == "udp":
+                    for lo, hi in re.findall(r"(\d+)(?:-(\d+))?", values):
+                        if int(lo) <= relay[1] and int(hi or lo) >= relay[0]:
+                            denied.append(f"relay {relay[0]}-{relay[1]}/udp")
+        if denied:
+            return DEGRADED, list(dict.fromkeys(denied)), "nft: возможный запрет TURN в hook input"
         allow = "\n".join(l for c in chains for l in c if "accept" in l.lower())
     missing = [name for name, port in ports.items() if not port_mentioned(allow, port)]
     if not (port_mentioned(allow, relay[0]) and port_mentioned(allow, relay[1])):
@@ -1061,7 +1081,7 @@ class Doctor:
         """A TLS/SNI proxy (haproxy, nginx stream) in front of coturn is a valid
         setup. 'Port owned by something else' is only a problem when TURN on
         that port does not work end to end: keep DEGRADED unless TLS, Allocate
-        and (when checked) relay data all passed for every TURN URL there."""
+        and relay data all passed for every TURN URL there."""
         def passed(check: str, u: "IceUrl") -> bool:
             return any(g.check == check and g.status == OK and g.title.startswith(u.label + ":") for g in self.findings)
 
@@ -1073,14 +1093,17 @@ class Doctor:
             if f.check != "listening" or f.status != DEGRADED or "занят не coturn" not in f.title:
                 continue
             try:
-                port = int(str(f.evidence.get("port", "")).split("/")[0])
+                port_text, proto = str(f.evidence.get("port", "")).split("/", 1)
+                if proto != "tcp":
+                    continue
+                port = int(port_text)
             except ValueError:
                 continue
             urls = [u for u in self.urls if u.scheme.startswith("turn") and u.transport != "udp" and u.port == port]
             if not urls:
                 continue
             if all((not u.scheme.startswith("turns") or passed("tls", u)) and passed("turn-probe", u) and
-                   (passed("relay", u) or not checked("relay", u)) for u in urls):
+                   passed("relay", u) for u in urls):
                 owners = f.title.split("занят не coturn:", 1)[-1].strip()
                 f.status = INFO
                 f.title = f"{port}/tcp: перед coturn стоит {owners} — маршрутизация TURN работает"
@@ -1097,7 +1120,7 @@ class Doctor:
             if f.check != "listening" or f.status != DEGRADED or "только на loopback" not in f.title:
                 continue
             why = list(f.evidence.get("for") or [])
-            if why and all(w.startswith("coturn ") for w in why):
+            if str(f.evidence.get("port", "")).endswith("/tcp") and why and all(w == "coturn tls-listening-port" for w in why):
                 f.status = INFO
                 f.title = f"{f.evidence.get('port')}: backend coturn только на loopback — клиенты приходят через прокси"
                 f.detail = "TURN через прокси на " + ", ".join(f"{p}/tcp" for p in verified) + " проверен целиком"

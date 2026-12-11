@@ -297,6 +297,25 @@ table ip raw {
         st, missing, _ = d.analyze_firewall("nft", text, ports, (49160, 49260))
         self.assertEqual((st, missing), (d.DEGRADED, ["443/tcp"]))
 
+    def test_nft_conditional_turn_drop(self):
+        ports = {"3478/udp": 3478, "3478/tcp": 3478}
+        text = self.DOCKER_NFT.replace("hook input priority filter; policy accept;", "hook input priority filter; policy accept;\n udp dport 3478 drop")
+        status, missing, _ = d.analyze_firewall("nft", text, ports, (49160, 49999))
+        self.assertEqual((status, missing), (d.DEGRADED, ["3478/udp"]))
+        text = text.replace("udp dport 3478 drop", "udp dport 49500-49600 reject")
+        status, missing, _ = d.analyze_firewall("nft", text, ports, (49160, 49999))
+        self.assertEqual((status, missing), (d.DEGRADED, ["relay 49160-49999/udp"]))
+
+    def test_proxy_does_not_hide_udp_or_unverified_relay(self):
+        doc = self._proxied(True)
+        doc.add("listening", d.DEGRADED, "443/udp занят не coturn: other", "", "", {"port": "443/udp"})
+        doc.reconcile_proxied_ports()
+        self.assertEqual(doc.findings[-1].status, d.DEGRADED)
+        doc = self._proxied(False)
+        doc.findings = [f for f in doc.findings if f.check != "relay"]
+        doc.reconcile_proxied_ports()
+        self.assertEqual(doc.findings[0].status, d.DEGRADED)
+
     def _proxied(self, relay_ok: bool):
         doc = self._doctor({"UCR_WEBRTC_TURN_URLS": "turn:h:3478?transport=udp,turns:h:443?transport=tcp"}, "")
         u = doc.urls[1]
