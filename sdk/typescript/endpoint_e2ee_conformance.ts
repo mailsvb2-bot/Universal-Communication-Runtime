@@ -2351,6 +2351,7 @@ const allowedScreenPolicy = {
 const screenCtx: Record<string, any> = {
   sessionActive: true, mediaActive: true, localStream: null,
   screenStream: null, screenShareBusy: false,
+  sessionLifecycleGeneration: 1, mediaCaptureGeneration: 1,
   e2eeChannel: {readyState: "open"}, mediaPolicy: allowedScreenPolicy,
   // This unrelated conference scenario has no first-party accepted Direct
   // Call. Keep its policy separate from the new audio-only camera fence.

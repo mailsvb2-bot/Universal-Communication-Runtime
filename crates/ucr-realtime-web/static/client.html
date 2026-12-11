@@ -3658,10 +3658,12 @@ async function startScreenShare(){
   if(screenShareBusy)throw new Error("Screen sharing is already changing");
   if(!screenShareSupported())throw new Error("Screen sharing is unavailable in this browser or endpoint E2EE adapter");
   screenShareBusy=true;refreshScreenShareControl();
+  const lifecycle=sessionLifecycleGeneration,capture=mediaCaptureGeneration;
+  const current=()=>lifecycle===sessionLifecycleGeneration&&capture===mediaCaptureGeneration;
   let captured=null;
   try{
     captured=await navigator.mediaDevices.getDisplayMedia({video:true,audio:false});
-    if(!sessionActive||!mediaActive||!policyAllows("screen")){
+    if(!current()||!sessionActive||!mediaActive||!policyAllows("screen")){
       throw new Error("Screen sharing authorization changed while choosing capture");
     }
     if(!e2eeChannel||e2eeChannel.readyState!=="open")throw new Error("Encrypted media transport changed while screen capture was being selected");
@@ -3669,15 +3671,15 @@ async function startScreenShare(){
     if(!track)throw new Error("Screen capture returned no video track");
     screenStream=captured;setScreenUi(true);
     await syncEndpointMediaSources();
-    if(track.readyState==="ended"||screenStream!==captured||
+    if(!current()||track.readyState==="ended"||screenStream!==captured||
        !sessionActive||!mediaActive||!policyAllows("screen")||
        !e2eeChannel||e2eeChannel.readyState!=="open"){
-      await stopScreenShare(true,true);
+      if(screenStream===captured)await stopScreenShare(true,true);
       throw new Error("Screen sharing ended or authorization changed before publication became active");
     }
     track.addEventListener("ended",()=>{if(screenStream===captured)stopScreenShare(true).catch(e=>{ui.status.textContent="Screen-share cleanup failed: "+e.message;});},{once:true});
   }catch(e){
-    if(screenStream===captured){
+    if(captured&&screenStream===captured){
       screenStream=null;setScreenUi(false);
       try{await syncEndpointMediaSources();}catch(_){}
     }
@@ -5468,6 +5470,7 @@ function ucrHeartbeatTick(){
 // Consecutive local (post-response) media failures; reset by a fully
 // processed heartbeat. Bounded so a broken device cannot loop forever.
 let ucrLocalMediaFailureStreak=0;
+let ucrLocalMediaFailureGeneration=null;
 const UCR_LOCAL_MEDIA_FAILURE_LIMIT=3;
 function ucrHandleHeartbeatFailure(generation,e){
   if(!sessionActive||generation!==sessionLifecycleGeneration)return;
@@ -5487,6 +5490,10 @@ function ucrHandleHeartbeatFailure(generation,e){
   // and retry, and only after a bounded streak re-enter through canonical
   // fresh admission (never with the same grant, never silently).
   if(e?.code==="local_media_failure"){
+    if(ucrLocalMediaFailureGeneration!==generation){
+      ucrLocalMediaFailureGeneration=generation;
+      ucrLocalMediaFailureStreak=0;
+    }
     ucrLocalMediaFailureStreak++;
     if(typeof ucrCountRecovery==="function")ucrCountRecovery("localMediaFailures",e.stage||"activation");
     ucrRecordDiagnostic("Local media restore failed after admitted heartbeat ("+ucrLocalMediaFailureStreak+"/"+UCR_LOCAL_MEDIA_FAILURE_LIMIT+")","lifecycle");

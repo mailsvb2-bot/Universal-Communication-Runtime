@@ -102,6 +102,14 @@ await check("P1-1 owner: suspend+retry, bounded, then fresh admission",async()=>
   assert.equal(st.ended[0].auto,true,"auto-recover through canonical fresh admission");
   assert.doesNotMatch(st.ended[0].msg,/authoriz/i,"P1-1: never reported as an authorization failure");
 });
+await check("new session has its own local retry budget",async()=>{
+  const st=ownerContext(),e={code:"local_media_failure"};
+  st.c.fail(7,e);st.c.fail(7,e);
+  st.c.sessionLifecycleGeneration=8;
+  st.c.fail(8,e);st.c.fail(7,e);st.c.fail(8,e);
+  assert.equal(st.ended.length,0);
+  st.c.fail(8,e);assert.equal(st.ended.length,1);
+});
 await check("P1-1 owner: server verdicts unchanged",async()=>{
   const st=ownerContext();
   st.c.fail(7,Object.assign(new Error("x"),{status:403}));
