@@ -4362,7 +4362,9 @@ mod tests {
         // r8 (sender sequence floor in the endpoint media bundle + anti-replay
         // rejection diagnostic) changed client.html again.
         assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-11-seqfloor-r1\";"));
-        assert!(html.contains("remote sender restarted its frame sequence under the same MLS epoch"));
+        assert!(
+            html.contains("remote sender restarted its frame sequence under the same MLS epoch")
+        );
         assert!(html.contains("function ucrOwnLegAlive(s){"));
         // r7: Chrome's own mic preference overrides an ideal deviceId; the
         // system default is requested exactly when the browser exposes it.
