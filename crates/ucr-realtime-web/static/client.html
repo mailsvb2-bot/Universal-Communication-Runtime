@@ -5305,6 +5305,9 @@ async function heartbeat(){
   heartbeatWatchdog=setTimeout(()=>{
     if(sessionActive&&generation===sessionLifecycleGeneration&&request===heartbeatRequestGeneration){
       controller.abort();
+      if(suspendDirectNetworkMedia.generation===generation){
+        ucrNoteSuspendedHeartbeatFailure({name:"TimeoutError"});
+      }
       if(!suspendDirectNetworkMedia(generation))
         void endUnverifiedMedia(generation,"Conference authorization timed out; media capture stopped.",true);
       else {
@@ -7730,7 +7733,10 @@ ucrNetworkConnection?.addEventListener?.("change",()=>{
   ucrNetworkFingerprint=next;
   if(!sessionActive)return;
   ucrRecordDiagnostic("Network interface changed; revalidating media route","webrtc");
-  if(mediaActive&&navigator.onLine)scheduleWebRtcRetry(true);
+  if(!navigator.onLine)return;
+  if(suspendDirectNetworkMedia.generation===sessionLifecycleGeneration){
+    ucrHeartbeatTick();
+  }else if(mediaActive)scheduleWebRtcRetry(true);
 });
 window.addEventListener("offline",()=>{
   if(!sessionActive)return;

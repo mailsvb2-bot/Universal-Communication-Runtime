@@ -132,6 +132,19 @@ await check("R9: suspended heartbeat diagnostics are bounded and content-free",a
   now+=1000;c.suspendDirectNetworkMedia.since=now;c.fail(7,error());
   assert.match(st.events[2],/failure 1/);
 });
+await check("R9: interface change wakes suspended canonical heartbeat",async()=>{
+  const st=ownerContext(),c=st.c;
+  let listener,routeRetries=0;
+  c.navigator.connection={type:"wifi",addEventListener:(name,fn)=>{assert.equal(name,"change");listener=fn;}};
+  c.mediaActive=false;c.scheduleWebRtcRetry=()=>routeRetries++;
+  vm.runInNewContext(section("const ucrNetworkConnection=","window.addEventListener(\"offline\""),c);
+  c.suspendDirectNetworkMedia.generation=7;
+  c.navigator.connection.type="cellular";listener();assert.equal(st.ticks,1);
+  listener();assert.equal(st.ticks,1,"unchanged interface must not wake twice");
+  c.navigator.onLine=false;c.navigator.connection.type="wifi";listener();assert.equal(st.ticks,1);
+  c.navigator.onLine=true;c.suspendDirectNetworkMedia.generation=null;c.mediaActive=true;
+  c.navigator.connection.type="cellular";listener();assert.equal(routeRetries,1);
+});
 await check("diagnostics: resume duration",async()=>{
   const c={window:{__ucrRecoveryTotals:{}},Date};
   vm.runInNewContext(section("function ucrCountRecovery(kind,reason){","\n}\n")+"\n}\n"+section("function ucrRecordResume(since){","\n}\n")+"\n}\nthis.r=ucrRecordResume;",c);
