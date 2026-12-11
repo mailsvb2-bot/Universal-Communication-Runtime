@@ -564,5 +564,51 @@ await check("playout leaves an existing application target unchanged",async()=>{
   await st.step(6,s=>s.concealed+=2400);
   assert.equal(receiver.jitterBufferTarget,35);
 });
+await check("fresh clean audio report cannot replay loss from a retired sender",async()=>{
+  const st=harness();await st.step(8);
+  const old={id:"old",type:"remote-inbound-rtp",kind:"audio",timestamp:st.now,fractionLost:.15};
+  st.c.peer.getStats=(original=>async()=>{const m=await original();m.set("old",old);return m;})(st.c.peer.getStats);
+  await st.step(9);
+  assert.equal(H(st).voice.switches,0,"one lossy report must not renegotiate speech");
+  assert.equal(H(st).audio.outboundLossLevel,0);
+});
+await check("a gap in sampling cannot earn HD promotion",async()=>{
+  const st=harness({bwe:300000});await st.step(6);
+  st.bwe=2500000;await st.step(1);st.now+=15000;await st.step(1);
+  assert.equal(H(st).quality.target,1);
+  await st.step(11);assert.equal(H(st).quality.target,4);
+});
+await check("active video replaces the older high byte count in diagnostics",async()=>{
+  const st=harness();let frames=0;
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();
+    m.set("old",{id:"old",type:"inbound-rtp",kind:"video",bytesReceived:9000000,framesDecoded:1000,frameWidth:1280});
+    m.set("new",{id:"new",type:"inbound-rtp",kind:"video",bytesReceived:frames*1000,framesDecoded:frames,frameWidth:320});
+    return m;
+  })(st.c.peer.getStats);
+  await st.step(4,()=>{frames+=8;});
+  assert.equal(H(st).video.decodedFps,8);assert.equal(H(st).video.width,320);
+});
+await check("112 link and loss combinations recover after capacity returns",async()=>{
+  for(const link of [50000,56000,90000,110000,140000,175000,227000,250000,300000,500000,520000,1000000,2000000,10000000]){
+    for(const loss of [0,.01,.02,.03,.05,.1,.2,.3]){
+      const st=harness({bwe:link});await st.step(12);
+      st.remoteLoss=loss;await st.step(16,(s,i)=>s.bwe=link*(i%2?.97:1.03));
+      const label="bwe="+link+" loss="+loss;
+      assert.notEqual(H(st).quality.target,null,label);
+      st.bwe=2500000;st.remoteLoss=0;await st.step(30);
+      assert.equal(H(st).quality.target,4,label);
+      assert.equal(H(st).quality.failures+H(st).voice.failures,0,label);
+    }
+  }
+});
+await check("a missing poll cannot turn cached RTCP into new evidence",async()=>{
+  const st=harness();await st.step(5);
+  st.reportTimestamp=st.now+1000;st.remoteLoss=.15;await st.step(1);
+  st.remoteLoss=null;await st.step(1);
+  st.remoteLoss=.15;await st.step(5);
+  assert.equal(H(st).audio.outboundLossLevel,0);
+  assert.equal(H(st).voice.remoteLoss,null);
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");
