@@ -116,6 +116,22 @@ await check("P1-2 fast resume 1/2/4 s",async()=>{
   const susp=section("function suspendDirectNetworkMedia(generation){","async function recoverSuspendedDirectMedia(");
   assert.match(susp,/ucrScheduleSuspendedResume\(generation\)/,"every new suspension starts the fast resume");
 });
+await check("R9: suspended heartbeat diagnostics are bounded and content-free",async()=>{
+  const st=ownerContext(),c=st.c;
+  let now=100000;
+  c.Date={now:()=>now};
+  c.suspendDirectNetworkMedia.generation=7;
+  c.suspendDirectNetworkMedia.since=now-1000;
+  const error=()=>Object.assign(new Error("private request contents"),{name:"TimeoutError"});
+  c.fail(7,error());
+  assert.match(st.events[0],/Heartbeat still failing while suspended: timeout.*failure 1/);
+  assert.doesNotMatch(st.events[0],/private request contents/);
+  now+=1000;c.fail(7,error());assert.equal(st.events.length,1);
+  now+=29000;c.fail(7,error());assert.match(st.events[1],/failure 3/);
+  c.fail(6,error());assert.equal(st.events.length,2);
+  now+=1000;c.suspendDirectNetworkMedia.since=now;c.fail(7,error());
+  assert.match(st.events[2],/failure 1/);
+});
 await check("diagnostics: resume duration",async()=>{
   const c={window:{__ucrRecoveryTotals:{}},Date};
   vm.runInNewContext(section("function ucrCountRecovery(kind,reason){","\n}\n")+"\n}\n"+section("function ucrRecordResume(since){","\n}\n")+"\n}\nthis.r=ucrRecordResume;",c);
