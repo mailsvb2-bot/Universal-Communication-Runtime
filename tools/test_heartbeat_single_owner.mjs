@@ -116,6 +116,35 @@ await check("P1-2 fast resume 1/2/4 s",async()=>{
   const susp=section("function suspendDirectNetworkMedia(generation){","async function recoverSuspendedDirectMedia(");
   assert.match(susp,/ucrScheduleSuspendedResume\(generation\)/,"every new suspension starts the fast resume");
 });
+await check("R9: suspended heartbeat diagnostics are bounded and content-free",async()=>{
+  const st=ownerContext(),c=st.c;
+  let now=100000;
+  c.Date={now:()=>now};
+  c.suspendDirectNetworkMedia.generation=7;
+  c.suspendDirectNetworkMedia.since=now-1000;
+  const error=()=>Object.assign(new Error("private request contents"),{name:"TimeoutError"});
+  c.fail(7,error());
+  assert.match(st.events[0],/Heartbeat still failing while suspended: timeout.*failure 1/);
+  assert.doesNotMatch(st.events[0],/private request contents/);
+  now+=1000;c.fail(7,error());assert.equal(st.events.length,1);
+  now+=29000;c.fail(7,error());assert.match(st.events[1],/failure 3/);
+  c.fail(6,error());assert.equal(st.events.length,2);
+  now+=1000;c.suspendDirectNetworkMedia.since=now;c.fail(7,error());
+  assert.match(st.events[2],/failure 1/);
+});
+await check("R9: interface change wakes suspended canonical heartbeat",async()=>{
+  const st=ownerContext(),c=st.c;
+  let listener,routeRetries=0;
+  c.navigator.connection={type:"wifi",addEventListener:(name,fn)=>{assert.equal(name,"change");listener=fn;}};
+  c.mediaActive=false;c.scheduleWebRtcRetry=()=>routeRetries++;
+  vm.runInNewContext(section("const ucrNetworkConnection=","window.addEventListener(\"offline\""),c);
+  c.suspendDirectNetworkMedia.generation=7;
+  c.navigator.connection.type="cellular";listener();assert.equal(st.ticks,1);
+  listener();assert.equal(st.ticks,1,"unchanged interface must not wake twice");
+  c.navigator.onLine=false;c.navigator.connection.type="wifi";listener();assert.equal(st.ticks,1);
+  c.navigator.onLine=true;c.suspendDirectNetworkMedia.generation=null;c.mediaActive=true;
+  c.navigator.connection.type="cellular";listener();assert.equal(routeRetries,1);
+});
 await check("diagnostics: resume duration",async()=>{
   const c={window:{__ucrRecoveryTotals:{}},Date};
   vm.runInNewContext(section("function ucrCountRecovery(kind,reason){","\n}\n")+"\n}\n"+section("function ucrRecordResume(since){","\n}\n")+"\n}\nthis.r=ucrRecordResume;",c);

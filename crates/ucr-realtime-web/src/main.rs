@@ -4361,7 +4361,11 @@ mod tests {
         assert!(!html.contains("UCR_CLIENT_BUILD=\"2026-12-10-exactmic-r1\""));
         // r8 (sender sequence floor in the endpoint media bundle + anti-replay
         // rejection diagnostic) changed client.html again.
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-11-seqfloor-r1\";"));
+        // r9: suspended heartbeat outcomes and starved-video evidence are recorded.
+        assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-11-seqfloor-r1\";"));
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-11-r9diag-r1\";"));
+        assert!(html.contains("Heartbeat still failing while suspended: "));
+        assert!(html.contains(" payload bytes) - keyframe only and no local rebuild"));
         assert!(
             html.contains("remote sender restarted its frame sequence under the same MLS epoch")
         );

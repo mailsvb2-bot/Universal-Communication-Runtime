@@ -77,6 +77,7 @@ await check('P1-3',async()=>{
   assert.equal(health(st).recovery.videoState,"sender-starved");
   assert.ok(st.hints>0,"keyframe hints still ask the sender for recovery");
   assert.ok(st.events.some(e=>e.startsWith("Remote video starved at sender")));
+  assert.ok(st.events.some(e=>/\d+ packets, \d+ payload bytes/.test(e)),"R9: packet and payload evidence is recorded");
 });
 // ---- P1-3 control: authenticated frames that never render = local fault.
 await check('P1-3 control',async()=>{
