@@ -45,7 +45,7 @@ function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
     getSenders:()=>senders,getTransceivers:()=>[{receiver:{track:{kind:"audio"}},sender:senders[0]}],
     getStats:async()=>new Map([
       ["oa",{type:"outbound-rtp",kind:"audio",bytesSent:st.outBytes,packetsSent:st.aOut,targetBitrate:24000}],
-      ["ra",{type:"remote-inbound-rtp",kind:"audio",fractionLost:st.remoteLoss}],
+      ["ra",{type:"remote-inbound-rtp",kind:"audio",fractionLost:st.remoteLoss,timestamp:st.reportTimestamp??st.now}],
       ["ms",{type:"media-source",kind:"audio",totalAudioEnergy:st.energy,audioLevel:0}],
       ["ia",{type:"inbound-rtp",kind:"audio",bytesReceived:st.inBytes,packetsReceived:st.aIn,totalSamplesReceived:st.samples,concealedSamples:st.concealed,
         silentConcealedSamples:0,removedSamplesForAcceleration:0,insertedSamplesForDeceleration:0,jitterBufferDelay:0,jitterBufferEmittedCount:0}],
