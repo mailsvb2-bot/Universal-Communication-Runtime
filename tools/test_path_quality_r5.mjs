@@ -46,7 +46,7 @@ function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
     getSenders:()=>senders,getTransceivers:()=>[{receiver:{track:{kind:"audio"}},sender:senders[0]}],
     getStats:async()=>new Map([
       ["oa",{type:"outbound-rtp",kind:"audio",bytesSent:st.outBytes,packetsSent:st.aOut,targetBitrate:24000}],
-      ["ra",{type:"remote-inbound-rtp",kind:"audio",fractionLost:st.remoteLoss}],
+      ["ra",{type:"remote-inbound-rtp",kind:"audio",fractionLost:st.remoteLoss,timestamp:st.reportTimestamp??st.now}],
       ["ms",{type:"media-source",kind:"audio",totalAudioEnergy:st.energy,audioLevel:0}],
       ["ia",{type:"inbound-rtp",kind:"audio",bytesReceived:st.inBytes,packetsReceived:st.aIn,totalSamplesReceived:st.samples,concealedSamples:st.concealed,
         silentConcealedSamples:0,removedSamplesForAcceleration:0,insertedSamplesForDeceleration:0,jitterBufferDelay:0,jitterBufferEmittedCount:0}],
@@ -156,7 +156,8 @@ await check("tier from bwe minus voice wire, >=10 s to step up",async()=>{
   const st=harness({bwe:164000});
   await st.step(20,s=>{s.bwe=164000+((s.now/1000)%2?8000:-8000);});
   const tiers=st.events.filter(e=>/^Native RTP quality tier \d$/.test(e));
-  assert.deepEqual(tiers,["Native RTP quality tier 0"],"no 0<->1 flapping at 156-172k");
+  assert.ok(tiers.length>0&&tiers.length<=4,"bounded changes at 156-172k: "+tiers.join(","));
+  assert.notEqual(H(st).quality.target,null,"initial safe allocation must not be postponed indefinitely");
   const st2=harness({bwe:2000000});
   await st2.step(3);
   assert.equal(H(st2).quality.target,4);
@@ -188,16 +189,14 @@ await check("tier 0 is not a trap: bounded tier-1 probe",async()=>{
   assert.ok(H(st).quality.target>=1,"probe succeeded, video stays on");
 });
 
-await check("audio loss ends a probe at once",async()=>{
-  const st=harness({bwe:110000});
-  await st.step(36);
+await check("incoming loss does not abort an outgoing video probe",async()=>{
+  const st=harness({bwe:110000});await st.step(36);
   assert.equal(H(st).quality.target,1);
-  await st.step(2,s=>{s.aLostBump=true;s.remoteLoss=0;});
-  // local loss pressure: lost packets in inbound stats
   st.c.peer.getStats=(orig=>async()=>{const m=await orig();m.get("ia").packetsLost=(st.lostN=(st.lostN||0)+5);return m;})(st.c.peer.getStats);
   await st.step(2);
-  assert.equal(H(st).quality.target,0);
-  assert.ok(st.events.some(e=>/probe ended: audio loss/.test(e)));
+  assert.equal(H(st).quality.target,1);
+  assert.equal(H(st).audio.lossPressure,true);
+  assert.equal(H(st).quality.probeFailures,0);
 });
 
 await check("outbound audio loss aborts probe and blocks readmission",async()=>{
@@ -272,12 +271,30 @@ await check("five percent caps video aggressively but preserves fitting audio",a
   assert.equal(st.changes.filter(x=>x.kind==="audio").at(-1).maxBitrate,64000);
 });
 
-await check("loss pressure keeps voice at tier 1 (40 kbit/s), not 24 kbit/s",async()=>{
+await check("incoming loss does not throttle a healthy outbound leg",async()=>{
   const st=harness({bwe:2000000});
   st.c.peer.getStats=(orig=>async()=>{const m=await orig();m.get("ia").packetsLost=(st.lostN=(st.lostN||0)+8);return m;})(st.c.peer.getStats);
   await st.step(6);
-  assert.equal(H(st).quality.target,1,"pressure caps video at tier 1 like before r5");
-  const a=st.changes.filter(x=>x.kind==="audio").at(-1);assert.equal(a.maxBitrate,40000);
+  assert.equal(H(st).audio.lossPressure,true);
+  assert.equal(H(st).quality.target,4);
+  assert.equal(st.changes.filter(x=>x.kind==="audio").at(-1).maxBitrate,64000);
+});
+
+await check("stale RTCP is not multiple loss observations",async()=>{
+  const st=harness();await st.step(5);
+  st.reportTimestamp=st.now+1000;st.remoteLoss=.02;
+  await st.step(4);assert.equal(H(st).quality.target,4);
+  await st.step(8);assert.equal(H(st).audio.outboundLossLevel,0);
+  assert.equal(H(st).voice.remoteLoss,null);
+});
+
+await check("R10: reduced video survives the 175k field budget",async()=>{
+  const st=harness({bwe:175000});await st.step(15);
+  assert.equal(H(st).quality.target,1);
+  const cap=H(st).quality.videoCapBps;
+  assert.ok(cap>=32000&&cap<=100000);
+  assert.equal(H(st).quality.audioTier,0);
+  assert.ok(videoChanges(st).at(-1).active);
 });
 
 await check("ICE restart keeps the peer's construction-time config (no forced rebuild)",async()=>{

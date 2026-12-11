@@ -38,7 +38,7 @@ function harness({fingerprint=videoSelection,absentSince=0,cameraEnabled=true}={
     getStats:async()=>new Map([
       ["oa",{type:"outbound-rtp",kind:"audio",bytesSent:st.outBytes,packetsSent:st.outBytes}],
       ["ia",{type:"inbound-rtp",kind:"audio",bytesReceived:st.inBytes,packetsReceived:st.aIn}],
-      ["iv",{type:"inbound-rtp",kind:"video",bytesReceived:st.vIn*1000,packetsReceived:st.vIn}],
+      ["iv",{type:"inbound-rtp",kind:"video",bytesReceived:st.vPayload??st.vIn*1000,packetsReceived:st.vIn}],
       ["t",{type:"transport",selectedCandidatePairId:"p",dtlsState:"connected"}],
       ["p",{state:"succeeded",availableOutgoingBitrate:st.bwe,currentRoundTripTime:.05}]])};
   const e2ee={get lastAuthenticatedOpenAt(){return st.lastAuth||0;},get openedVideo(){return st.openedVideo;},get openedAudio(){return st.openedAudio;}};
@@ -78,6 +78,13 @@ await check('P1-3',async()=>{
   assert.ok(st.hints>0,"keyframe hints still ask the sender for recovery");
   assert.ok(st.events.some(e=>e.startsWith("Remote video starved at sender")));
   assert.ok(st.events.some(e=>/\d+ packets, \d+ payload bytes/.test(e)),"R9: packet and payload evidence is recorded");
+});
+await check('R10 padding is not video payload',async()=>{
+  const st=harness();
+  await st.step(12,s=>{s.vIn+=50;s.vPayload=0;s.aIn+=50;s.inBytes+=5000;s.openedAudio+=50;s.lastAuth=s.now;});
+  assert.equal(health(st).recovery.videoState,"remote-video-paused");
+  const hints=st.hints;await st.step(10,s=>{s.vIn+=50;s.aIn+=50;s.inBytes+=5000;s.openedAudio+=50;s.lastAuth=s.now;});
+  assert.equal(st.hints,hints);assert.equal(st.requests,0);
 });
 // ---- P1-3 control: authenticated frames that never render = local fault.
 await check('P1-3 control',async()=>{

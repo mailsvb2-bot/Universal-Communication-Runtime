@@ -68,7 +68,7 @@ function harness({bwe=2000000}={}){
     getSenders:()=>[],getTransceivers:()=>[],
     getStats:async()=>new Map([
       ["oa",{type:"outbound-rtp",kind:"audio",bytesSent:st.aOut*200,packetsSent:st.aOut,targetBitrate:24000}],
-      ["ra",{type:"remote-inbound-rtp",kind:"audio",fractionLost:st.remoteLoss}],
+      ["ra",{type:"remote-inbound-rtp",kind:"audio",fractionLost:st.remoteLoss,timestamp:st.reportTimestamp??st.now}],
       ["ia",{type:"inbound-rtp",kind:"audio",packetsReceived:st.aOut,totalSamplesReceived:st.samples,concealedSamples:st.concealed,
         removedSamplesForAcceleration:st.removed,insertedSamplesForDeceleration:0,jitterBufferDelay:st.samples*0.06,
         jitterBufferEmittedCount:st.samples,jitterBufferTargetDelay:st.samples*0.05,jitter:0.004}],
