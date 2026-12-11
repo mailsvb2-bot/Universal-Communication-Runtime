@@ -52,8 +52,8 @@ const RTP_PLI_INTERVAL_MS: u64 = 250;
 const RTP_MAX_SESSIONS: usize = 4096;
 /// Subscriber-leg audio loss is relayed to the publisher at most this often.
 const RTP_LOSS_FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
-/// A subscriber loss report is applied for this long (libwebrtc sends audio
-/// receiver reports about every 5 s; two missed reports retire it).
+/// Drop old observations if a feedback tick was delayed. This is a maximum
+/// age, not a license to resend one observation on every relay tick.
 const RTP_LOSS_REPORT_TTL_MS: u64 = 11_000;
 
 /// Which encrypted media kind a publisher wants to forward.
@@ -1044,13 +1044,14 @@ impl SubscriberLoss {
         }
     }
 
-    /// The worst fresh subscriber leg governs the publisher's FEC budget
-    /// (one encoder serves every receiver). `None` = nothing to relay.
-    fn worst(&self, now: u64) -> Option<u8> {
+    /// Coalesce one batch per tick. Replaying a single lossy RR at 4 Hz
+    /// makes the publisher count it as a series of independent observations.
+    fn take_worst(&mut self, now: u64) -> Option<u8> {
         self.reports
-            .values()
+            .drain()
+            .map(|(_, report)| report)
             .filter(|(_, at)| now.saturating_sub(*at) < RTP_LOSS_REPORT_TTL_MS)
-            .map(|(fraction, _)| *fraction)
+            .map(|(fraction, _)| fraction)
             .max()
             .filter(|fraction| *fraction > 0)
     }
@@ -1146,17 +1147,17 @@ async fn relay_subscriber_loss(weak: Weak<RtpEndpoint>) {
             break;
         };
         let ssrc = publisher.audio_ssrc.load(Ordering::Relaxed);
+        if ssrc == 0 {
+            continue;
+        }
         let Some(fraction) = publisher
             .audio_loss
             .lock()
             .ok()
-            .and_then(|loss| loss.worst(now_ms()))
+            .and_then(|mut loss| loss.take_worst(now_ms()))
         else {
             continue;
         };
-        if ssrc == 0 {
-            continue;
-        }
         let Some(peer) = publisher.peer.upgrade() else {
             break;
         };
@@ -1393,19 +1394,24 @@ mod tests {
 
         // Worst fresh subscriber governs; zero/expired reports relay nothing.
         let mut loss = SubscriberLoss::default();
-        assert_eq!(loss.worst(1_000), None);
+        assert_eq!(loss.take_worst(1_000), None);
         loss.record("a", 0, 1_000);
-        assert_eq!(loss.worst(1_000), None, "no loss = no synthetic feedback");
+        assert_eq!(loss.take_worst(1_000), None);
         loss.record("b", 6, 1_000); // ~2.3 % on subscriber b's downlink
         loss.record("c", 3, 2_000);
-        assert_eq!(loss.worst(2_000), Some(6));
+        assert_eq!(loss.take_worst(2_000), Some(6));
+        assert_eq!(loss.take_worst(2_250), None, "never replay one sample");
+        loss.record("b", 6, 2_500);
+        loss.record("c", 3, 2_500);
         loss.record("b", 0, 3_000);
-        assert_eq!(loss.worst(3_000), Some(3));
+        assert_eq!(loss.take_worst(3_000), Some(3));
+        loss.record("c", 3, 2_000);
         assert_eq!(
-            loss.worst(2_000 + RTP_LOSS_REPORT_TTL_MS),
+            loss.take_worst(2_000 + RTP_LOSS_REPORT_TTL_MS),
             None,
             "stale reports expire"
         );
+        loss.record("c", 3, 20_000);
         loss.record("d", 1, 50_000);
         assert_eq!(loss.reports.len(), 1, "expired subscribers are pruned");
 

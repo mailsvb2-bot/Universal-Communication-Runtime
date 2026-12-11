@@ -480,5 +480,89 @@ await check("failed optional packet change does not cause a renegotiation loop",
   assert.equal(H(st).voice.ptime,20);
   assert.equal(H(st).quality.target,1);
 });
+await check("alternating 500/520k allocates on startup and drops HD within two samples",async()=>{
+  for(const warm of [false,true]){
+    const st=harness();
+    if(warm)await st.step(5);
+    await st.step(2,(s,i)=>s.bwe=i?520000:500000);
+    assert.equal(H(st).quality.target,1);
+    await st.step(30,(s,i)=>s.bwe=i%2?520000:500000);
+    assert.equal(H(st).quality.target,1);
+    assert.equal(H(st).quality.changes,warm?2:1);
+    await st.step(12,s=>s.bwe=2000000);
+    assert.equal(H(st).quality.target,4);
+  }
+});
+await check("moderate loss keeps existing low video inside residual, never restarts it under loss",async()=>{
+  const st=harness({bwe:175000});await st.step(15);
+  await st.step(10,s=>s.remoteLoss=.02);
+  assert.equal(H(st).quality.target,1);
+  assert.equal(H(st).quality.videoCapBps,24000);
+  assert.equal(videoChanges(st).at(-1).active,true);
+  await st.step(4,s=>s.remoteLoss=.05);
+  assert.equal(H(st).quality.target,0);
+  await st.step(10,s=>s.remoteLoss=.02);
+  assert.equal(H(st).quality.target,0);
+  await st.step(6,s=>s.remoteLoss=0);
+  assert.equal(H(st).quality.target,1);
+});
+await check("Wi-Fi to cellular to Wi-Fi retires path evidence and stale reports",async()=>{
+  const st=harness();let route="wifi";
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();m.get("t").selectedCandidatePairId=route;
+    m.set(route,m.get("p"));m.get("lc").networkType=route;
+    return m;
+  })(st.c.peer.getStats);
+  await st.step(8);st.reportTimestamp=st.now+1000;st.remoteLoss=.15;await st.step(1);
+  route="cellular";st.bwe=175000;await st.step(2);
+  assert.equal(H(st).audio.outboundLossLevel,0);
+  assert.equal(H(st).voice.remoteLoss,null);
+  assert.equal(H(st).quality.target,1);
+  route="wifi";st.bwe=2000000;st.remoteLoss=0;delete st.reportTimestamp;
+  await st.step(12);assert.equal(H(st).quality.target,4);
+  assert.equal(H(st).path.changes,3);assert.equal(st.requests,0);
+});
+await check("late packets and concealment bound playout delay and release it after recovery",async()=>{
+  const st=harness(),receiver={track:{kind:"audio"},jitterBufferTarget:null};
+  st.c.peer.getReceivers=()=>[receiver];
+  let late=0;
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();Object.assign(m.get("ia"),{packetsDiscarded:late,jitter:.035,
+      jitterBufferEmittedCount:st.samples,jitterBufferDelay:st.samples*.03});
+    return m;
+  })(st.c.peer.getStats);
+  await st.step(5,s=>s.concealed+=2400);
+  assert.equal(receiver.jitterBufferTarget,null,"random loss alone cannot grow latency");
+  await st.step(4,s=>{s.concealed+=2400;late++;});
+  assert.ok(receiver.jitterBufferTarget>=40&&receiver.jitterBufferTarget<=80);
+  assert.equal(H(st).neteq.last.fec,null,"missing RTP FEC evidence is unknown");
+  await st.step(12);assert.equal(receiver.jitterBufferTarget,null);
+});
+await check("alternating higher estimates promote the sustainable tier only",async()=>{
+  const st=harness({bwe:300000});await st.step(5);
+  assert.equal(H(st).quality.target,1);
+  await st.step(14,(s,i)=>s.bwe=i%2?1500000:2200000);
+  assert.equal(H(st).quality.target,3);
+  assert.equal(H(st).quality.videoCapBps,700000);
+});
+await check("route switch in audio-only mode re-arms a bounded video probe",async()=>{
+  const st=harness({bwe:110000});await st.step(12);
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();m.get("t").selectedCandidatePairId="other";
+    m.set("other",m.get("p"));return m;
+  })(st.c.peer.getStats);
+  await st.step(25);assert.equal(H(st).quality.probes,0);
+  await st.step(8);assert.equal(H(st).quality.probes,1);
+});
+await check("playout leaves an existing application target unchanged",async()=>{
+  const st=harness(),receiver={track:{kind:"audio"},jitterBufferTarget:35};
+  st.c.peer.getReceivers=()=>[receiver];
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();Object.assign(m.get("ia"),{packetsDiscarded:st.aIn,jitter:.04,
+      jitterBufferEmittedCount:st.samples,jitterBufferDelay:st.samples*.03});return m;
+  })(st.c.peer.getStats);
+  await st.step(6,s=>s.concealed+=2400);
+  assert.equal(receiver.jitterBufferTarget,35);
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");
