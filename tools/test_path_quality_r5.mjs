@@ -176,7 +176,7 @@ await check("tier 0 is not a trap: bounded tier-1 probe",async()=>{
   assert.equal(videoChanges(st).at(-1).active,false,"tier 0 protects voice");
   await st.step(30);
   assert.ok(st.events.some(e=>/quality tier 1 \(probe\)/.test(e)),"probe after 30 s");
-  const v=videoChanges(st).at(-1);assert.equal(v.active,true);assert.equal(v.maxBitrate,100000);
+  const v=videoChanges(st).at(-1);assert.equal(v.active,true);assert.ok(v.maxBitrate>=24000&&v.maxBitrate<100000,"bounded probe cap");
   // estimate does not grow: probe fails, back off (60 s)
   await st.step(10);
   assert.equal(H(st).quality.target,0);assert.equal(H(st).quality.probeFailures,1);
@@ -297,6 +297,18 @@ await check("R10: reduced video survives the 175k field budget",async()=>{
   assert.ok(videoChanges(st).at(-1).active);
 });
 
+await check("R11: stale report cannot request path recovery",async()=>{
+  const st=harness();await st.step(12);
+  st.reportTimestamp=st.now+1000;st.remoteLoss=.15;
+  await st.step(35);
+  assert.equal(st.requests,0,"one report is not sustained path degradation");
+});
+await check("R11: tier and residual budget use same headroom",async()=>{
+  const c={};vm.runInNewContext(helpers+"\nthis.f=ucrNativeTierFor;this.b=ucrNativeVideoBudget;",c);
+  for(const p of [20,40,60])for(let bwe=50000;bwe<=2500000;bwe+=10000){
+    const t=c.f(bwe,160,p);if(t>0)assert.ok(c.b(bwe,[24000,40000,48000,56000,64000][t],160,p)>=[0,100000,300000,700000,1500000][t]);
+  }
+});
 await check("ICE restart keeps the peer's construction-time config (no forced rebuild)",async()=>{
   const ri=html.slice(html.indexOf("async function restartIce(){"),html.indexOf("async function recoverWebRtc(){"));
   assert.match(ri,/pc\.setConfiguration\(typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode\?\{\.\.\.config,encodedInsertableStreams:true\}:config\)/,

@@ -1229,7 +1229,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-11-r10budget-r1";
+const UCR_CLIENT_BUILD="2026-12-11-r11owner-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -2808,7 +2808,7 @@ function ucrNativeTierFor(bwe,overheadBytes,ptime){
   if(!Number.isFinite(bwe)||bwe<0)return null;
   const over=Number.isFinite(overheadBytes)?overheadBytes:160,p=UCR_VOICE_PTIMES.includes(ptime)?ptime:20;
   for(let tier=UCR_VIDEO_TIER_FLOOR_BPS.length-1;tier>0;tier--)
-    if(bwe-ucrVoiceWireBps(UCR_AUDIO_TIER_BPS[tier],over,p)>=UCR_VIDEO_TIER_FLOOR_BPS[tier])return tier;
+    if(ucrNativeVideoBudget(bwe,UCR_AUDIO_TIER_BPS[tier],over,p)>=UCR_VIDEO_TIER_FLOOR_BPS[tier])return tier;
   return 0;
 }
 // A receive gap is "slow" relative to the sender's packet duration (40/60 ms
@@ -2830,7 +2830,7 @@ function ucrPathDegradedReason(ticks){
   // are not path evidence: queueing they cause delays consent checks too.
   const inProgress=last.filter(t=>t.inProgress&&t.settled!==false).length;
   const losses=last.map(t=>t.loss).filter(Number.isFinite);
-  const meanLoss=losses.length===10?losses.reduce((a,b)=>a+b,0)/10:0;
+  const meanLoss=losses.length>=4?losses.reduce((a,b)=>a+b,0)/losses.length:0;
   const tail=last.slice(-2);
   const concealing=tail.every(t=>t.audioIn&&Number.isFinite(t.concealedPct)&&t.concealedPct>=10);
   if(inProgress>=3)return "pair-in-progress-"+inProgress+"/10";
@@ -2956,11 +2956,11 @@ function ucrStartNativeRtpHealth(pc){
   // supports it after 8 s, and backs off 30 s .. 5 min otherwise. Relayed or
   // local audio loss ends a probe at once.
   const audioTierBps=typeof UCR_AUDIO_TIER_BPS!=="undefined"?UCR_AUDIO_TIER_BPS:[24000,40000,48000,56000,64000];
-  let qualityCandidateSince=0;
+  let qualityCandidateSince=0,cameraDirty=false,mediaMutation=null;
   const tierProbe={nextAt:0,until:0,backoffMs:30000};
   health.quality.probes=0;health.quality.probeFailures=0;
   async function adaptNativeSender(bwe,pressure=false,now=Date.now(),outboundLevel=0){
-    if(!owned()||qualityBusy)return;
+    if(!owned()||qualityBusy||voice.busy||restarting||mediaMutation)return;
     const validBwe=Number.isFinite(bwe)&&bwe>=0;
     // Loss must still abort an active probe when the estimate disappears.
     if(!validBwe&&!(tierProbe.until&&(pressure||outboundLevel>=3)))return;
@@ -2997,16 +2997,18 @@ function ucrStartNativeRtpHealth(pc){
     }
     const audioTier=lowVideo?0:outboundLevel>0&&!probing?Math.max(target,tierFor):target;
     const videoCap=target===0?0:lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):null;
-    if(target===quality&&audioTier===qualityAudioTier&&videoCap===qualityVideoCap)return;
+    if(!cameraDirty&&target===quality&&audioTier===qualityAudioTier&&videoCap===qualityVideoCap)return;
     // Do not chase noisy residual estimates upward every second.
     if(target===quality&&audioTier===qualityAudioTier&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000)return;
-    qualityBusy=true;
+    qualityBusy=true;cameraDirty=false;
     const caps=[{active:false,maxBitrate:12000,maxFramerate:3,scaleResolutionDownBy:4},
       {maxBitrate:100000,maxFramerate:8,scaleResolutionDownBy:3},
       {maxBitrate:300000,maxFramerate:15,scaleResolutionDownBy:2},
       {maxBitrate:700000,maxFramerate:24,scaleResolutionDownBy:1.5},
       {maxBitrate:1500000,maxFramerate:30,scaleResolutionDownBy:1}];
     if(videoCap!==null&&target>0){caps[target].maxBitrate=videoCap;caps[target].maxFramerate=5;caps[target].scaleResolutionDownBy=4;}
+    // Probes may exceed the current estimate only by a small, bounded increment.
+    if(probing){caps[target].maxBitrate=Math.min(caps[target].maxBitrate,Math.max(24000,residual+16000));caps[target].maxFramerate=5;caps[target].scaleResolutionDownBy=4;}
     try{
       for(const sender of [...pc.getSenders()].sort((a,b)=>Number(b.track?.kind==="audio")-Number(a.track?.kind==="audio"))){
         if(!owned())return;
@@ -3032,27 +3034,37 @@ function ucrStartNativeRtpHealth(pc){
           await sender.setParameters(fallback);
         }
       }
-      if(owned()){quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;health.quality.videoCapBps=videoCap??caps[target].maxBitrate;health.quality.audioTier=audioTier;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
+      if(owned()){quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.audioTier=audioTier;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
         if(probing){tierProbe.until=now+8000;health.quality.probes++;}
         else if(target===0)tierProbe.nextAt=Math.max(tierProbe.nextAt,now+tierProbe.backoffMs);
         ucrRecordDiagnostic("Native RTP quality tier "+target+(probing?" (probe)":abortProbe?" (probe ended: audio loss)":""),"media");}
-    }catch(_){if(owned())health.quality.failures++;}
-    finally{qualityBusy=false;}
+    }catch(_){if(owned()){health.quality.failures++;cameraDirty=true;}}
+    finally{qualityBusy=false;if(cameraDirty&&owned())void applyCameraIntent();}
   }
   // A user-disabled camera stops the video encoding instead of sending
   // black frames, so receivers can tell "camera off" (audio continues, no
   // video packets) from lost video. Re-enabling restarts it with a keyframe.
-  window.__ucrApplyNativeCameraIntent=async()=>{
+  async function applyCameraIntent(){
     if(!owned())return;
-    for(const sender of pc.getSenders()){
-      if(sender.track?.kind!=="video")continue;
-      const params=sender.getParameters();
-      if(!params.encodings?.length)continue;
-      const on=(typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&quality!==0;
-      for(const enc of params.encodings)enc.active=on;
-      try{await sender.setParameters(params);}catch(_){}
-    }
-  };
+    cameraDirty=true;
+    if(qualityBusy||voice.busy||restarting||mediaMutation)return;
+    cameraDirty=false;
+    const run=(async()=>{
+      for(const sender of pc.getSenders()){
+        if(!owned())return;
+        if(sender.track?.kind!=="video")continue;
+        const params=sender.getParameters();
+        if(!params.encodings?.length)continue;
+        const on=(typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&quality!==0;
+        for(const enc of params.encodings)enc.active=on;
+        try{await sender.setParameters(params);}catch(_){if(owned())health.quality.failures++;}
+      }
+    })();
+    mediaMutation=run;
+    try{await run;}finally{if(mediaMutation===run)mediaMutation=null;}
+    if(cameraDirty&&owned())await applyCameraIntent();
+  }
+  window.__ucrApplyNativeCameraIntent=applyCameraIntent;
   function adaptVoicePacketization(cur,now){
     const n=window.__ucrNativeRtpE2ee;
     if(!owned()||voice.busy||pc.connectionState!=="connected"||!n||typeof ucrVoicePtimeOf!=="function")return;
@@ -3085,7 +3097,7 @@ function ucrStartNativeRtpHealth(pc){
         // Longer packets did not halve the loss: not rate-induced. Back off
         // exponentially (60 s .. 8 min) before probing again.
         voice.lossBlockedUntil=now+voice.lossBlockMs;voice.lossBlockMs=Math.min(480000,voice.lossBlockMs*2);
-        target=Math.max(probe.from,budgetPtime??20);reason="loss-not-rate-induced";
+        target=Math.max(probe.from,budgetPtime??20);reason=probe.after.length<2?"loss-probe-inconclusive":"loss-not-rate-induced";
       }else voice.lossBlockMs=60000;
     }
     if(reason===null){
@@ -3096,7 +3108,7 @@ function ucrStartNativeRtpHealth(pc){
         voice.overCount=0;
         if(voice.lossCount>=2&&current<60&&now>=voice.lossBlockedUntil&&!voice.lossProbe){
           target=UCR_VOICE_PTIMES[UCR_VOICE_PTIMES.indexOf(current)+1];reason="relayed-loss";
-          voice.lossProbe={at:now,loss:mean(voice.lossHist),from:current,after:[]};
+
         }else if(budgetPtime!==null&&budgetPtime<current&&!voice.lossProbe&&now-voice.lastLossAt>=20000&&
           (ucrVoicePtimeForBudget(cur.bwe,opus,overhead,typeof UCR_VOICE_SHORTEN_SHARE==="number"?UCR_VOICE_SHORTEN_SHARE:0.7)??60)<current){
           if(!voice.fitSince)voice.fitSince=now;
@@ -3104,15 +3116,16 @@ function ucrStartNativeRtpHealth(pc){
         }else voice.fitSince=0;
       }
     }
-    if(target===current||!reason)return;
+    if(target===current||!reason||qualityBusy||mediaMutation||restarting)return;
+    if(reason==="relayed-loss")voice.lossProbe={at:now,loss:mean(voice.lossHist),from:current,after:[]};
     voice.busy=true;voice.overCount=0;voice.fitSince=0;
     ucrApplyVoicePtime(pc,target).then(applied=>{
-      if(!applied||!owned())return;
+      if(!applied||!owned()){voice.lossProbe=null;return;}
       health.voice.ptime=target;health.voice.switches++;health.voice.reason=reason;lastRateChangeAt=Date.now();
       if(typeof claims!=="undefined")ucrVoicePtimeCarry={session:claims,ptime:target};
       ucrRecordDiagnostic("Voice packets "+current+"→"+target+" ms ("+reason+")","media");
     }).catch(()=>{if(owned()){health.voice.failures++;voice.lossProbe=null;}})
-      .finally(()=>{voice.busy=false;});
+      .finally(()=>{voice.busy=false;if(cameraDirty&&owned())void applyCameraIntent();});
   }
   const generation=mediaCaptureGeneration;
   const pauseBase=window.__ucrLoopPauses.count;
@@ -3133,11 +3146,12 @@ function ucrStartNativeRtpHealth(pc){
       oA:Number(window.__ucrNativeRtpE2ee?.openedAudio)||0,oV:Number(window.__ucrNativeRtpE2ee?.openedVideo)||0,
       aTarget:null,aRemoteLoss:null,aRemoteFresh:false,
       neteq:{samples:0,silentConcealed:0,events:0,inserted:0,removed:0,jbDelay:0,jbTarget:0,jbEmitted:0,discarded:0,fec:0,jitterMs:0}};
+    const seenReports=new Set();
     stats.forEach(r=>{
       if(r.kind==="audio"){
         if(r.type==="outbound-rtp"){cur.aOut+=r.packetsSent||0;if(Number.isFinite(r.targetBitrate))cur.aTarget=r.targetBitrate;}
         else if(r.type==="remote-inbound-rtp"&&Number.isFinite(r.fractionLost)&&Number.isFinite(r.timestamp)){
-          const id=r.id||r.localId||"audio",prior=remoteReports.get(id);
+          const id=r.id||r.localId||"audio",prior=remoteReports.get(id);seenReports.add(id);
           if(!prior||r.timestamp>prior.timestamp){
             remoteReports.set(id,{timestamp:r.timestamp,at:now,loss:Math.max(0,Math.min(1,r.fractionLost))});
             cur.aRemoteFresh=true;
@@ -3158,7 +3172,9 @@ function ucrStartNativeRtpHealth(pc){
         const pair=r.selectedCandidatePairId&&stats.get(r.selectedCandidatePairId);
         if(pair){cur.pair=pair.state||null;cur.rtt=pair.currentRoundTripTime??null;cur.bwe=pair.availableOutgoingBitrate??null;cur.resp=pair.responsesReceived??null;}}
     });
-    for(const report of remoteReports.values()){
+    for(const [id,report] of remoteReports){
+      // Retain a timestamp watermark only while its stats object exists.
+      if(!seenReports.has(id)){remoteReports.delete(id);continue;}
       if(now-report.at<6000)cur.aRemoteLoss=Math.max(cur.aRemoteLoss??0,report.loss);
     }
     health.samples++;
@@ -3366,7 +3382,7 @@ function ucrStartNativeRtpHealth(pc){
       // rebuilt a path that was merely saturated by us).
       const voiceFits=Number.isFinite(health.voice?.wireKbps)&&Number.isFinite(cur.bwe)&&health.voice.wireKbps*1000<=0.8*cur.bwe;
       const settled=now-Math.max(lastRateChangeAt,startedAt)>=10000;
-      pathTicks.push({inProgress:cur.pair==="in-progress",settled,loss:voiceFits&&settled?cur.aRemoteLoss:null,rttMs:cur.rtt==null?null:cur.rtt*1000,
+      pathTicks.push({inProgress:cur.pair==="in-progress",settled,loss:voiceFits&&settled&&cur.aRemoteFresh?cur.aRemoteLoss:null,rttMs:cur.rtt==null?null:cur.rtt*1000,
         audioIn:cur.aIn>prev.aIn,concealedPct:w&&w!==pathTicks.lastNetEq?w.concealedPct:null});
       pathTicks.lastNetEq=w;
       if(pathTicks.length>10)pathTicks.shift();
