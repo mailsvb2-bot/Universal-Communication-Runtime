@@ -1229,7 +1229,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-11-seqfloor-r1";
+const UCR_CLIENT_BUILD="2026-12-11-r9diag-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -2904,7 +2904,7 @@ function ucrStartNativeRtpHealth(pc){
   let prev=null,sendStalled=false,recvStalled=false,sampling=false;
   let receiveStallSince=0,lastRecoveryAt=0,lastVideoHintAt=0;
   let lastAuthenticatedAt=0,lastVideoAt=0,staleVideoSince=0,lastRosterRetryAt=0;
-  let lastVideoRecoveryAt=0,videoPacketsSince=0,lastLossPressureAt=0,lastOutboundLossPressureAt=0;
+  let lastVideoRecoveryAt=0,videoPacketsSince=0,videoPayloadSince=0,lastLossPressureAt=0,lastOutboundLossPressureAt=0;
   let outboundModerateSamples=0,lastOutboundReductionAt=0,lastOutboundSevereAt=0;
   let videoRepairPending=false,videoRepairSelection=null,videoRepairAttempts=0;
   // Authenticated (opened) frames per kind are the receive truth; the
@@ -3112,7 +3112,7 @@ function ucrStartNativeRtpHealth(pc){
     catch{return;}finally{clearTimeout(statsTimeout);sampling=false;}
     if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed")return;
     const cur={at:now,outBytes:0,framesEncoded:0,inBytes:0,framesDecoded:0,pair:null,rtt:null,bwe:null,ice:pc.iceConnectionState,dtls:null,
-      aOut:0,aSrcEnergy:null,aSrcLevel:null,aIn:0,aInEnergy:0,aInDuration:0,aInLevel:null,aConcealed:0,aLost:0,vIn:0,
+      aOut:0,aSrcEnergy:null,aSrcLevel:null,aIn:0,aInEnergy:0,aInDuration:0,aInLevel:null,aConcealed:0,aLost:0,vIn:0,vPayload:0,
       oA:Number(window.__ucrNativeRtpE2ee?.openedAudio)||0,oV:Number(window.__ucrNativeRtpE2ee?.openedVideo)||0,
       aTarget:null,aRemoteLoss:null,
       neteq:{samples:0,silentConcealed:0,events:0,inserted:0,removed:0,jbDelay:0,jbTarget:0,jbEmitted:0,discarded:0,fec:0,jitterMs:0}};
@@ -3128,7 +3128,7 @@ function ucrStartNativeRtpHealth(pc){
           q.jbTarget+=r.jitterBufferTargetDelay||0;q.jbEmitted+=r.jitterBufferEmittedCount||0;q.discarded+=r.packetsDiscarded||0;
           q.fec+=r.fecPacketsReceived||0;q.jitterMs=Math.max(q.jitterMs,Math.round((r.jitter||0)*1000));}
       }
-      if(r.type==="inbound-rtp"&&r.kind==="video")cur.vIn+=r.packetsReceived||0;
+      if(r.type==="inbound-rtp"&&r.kind==="video"){cur.vIn+=r.packetsReceived||0;cur.vPayload+=r.bytesReceived||0;}
       if(r.type==="outbound-rtp"){cur.outBytes+=r.bytesSent||0;cur.framesEncoded+=r.framesEncoded||0;}
       else if(r.type==="inbound-rtp"){cur.inBytes+=r.bytesReceived||0;cur.framesDecoded+=r.framesDecoded||0;}
       else if(r.type==="transport"){cur.dtls=r.dtlsState||null;
@@ -3200,7 +3200,7 @@ function ucrStartNativeRtpHealth(pc){
     const authenticated=Number(window.__ucrNativeRtpE2ee?.lastAuthenticatedOpenAt)||0;
     const rendered=Number(window.__ucrVideoCounters?.lastRenderedAt)||0;
     if(authenticated>=startedAt&&authenticated>lastAuthenticatedAt)lastAuthenticatedAt=authenticated;
-    if(rendered>=startedAt&&rendered>lastVideoAt){lastVideoAt=rendered;staleVideoSince=0;videoPacketsSince=0;}
+    if(rendered>=startedAt&&rendered>lastVideoAt){lastVideoAt=rendered;staleVideoSince=0;videoPacketsSince=0;videoPayloadSince=0;}
     if(prev&&cur.oA>prev.oA)lastAudioOpenAt=now;
     // Frames that arrive but are rejected as replay-stale while nothing opens
     // mean a remote sender restarted its frame sequence under the same MLS
@@ -3219,7 +3219,7 @@ function ucrStartNativeRtpHealth(pc){
     // only within this owned health loop, not as a transport acknowledgement.
     if(typeof receiveSubscriptionFingerprint==="string"&&videoRepairSelection!==receiveSubscriptionFingerprint){
       videoRepairSelection=receiveSubscriptionFingerprint;
-      videoRepairAttempts=0;staleVideoSince=0;videoPacketsSince=0;videoOpenedSince=0;
+      videoRepairAttempts=0;staleVideoSince=0;videoPacketsSince=0;videoPayloadSince=0;videoOpenedSince=0;
     }
     const ackedVideo=typeof videoRepairSelection==="string"&&JSON.parse(videoRepairSelection).some(source=>Number(source.media_kind)===2);
     // Authenticated video proves an active SFU subscription even when this
@@ -3236,9 +3236,13 @@ function ucrStartNativeRtpHealth(pc){
     const subscribedVideo=ackedVideo||openedVideoRecently;
     const videoStalled=subscribedVideo&&!document.hidden&&now-Math.max(startedAt,lastVideoAt)>=3000;
     if(videoStalled&&!staleVideoSince)staleVideoSince=now;
-    if(!videoStalled){staleVideoSince=0;videoPacketsSince=0;videoOpenedSince=0;videoRepairAttempts=0;starvedNoted=false;}
+    if(!videoStalled){staleVideoSince=0;videoPacketsSince=0;videoPayloadSince=0;videoOpenedSince=0;videoRepairAttempts=0;starvedNoted=false;}
     else{
       if(prev&&cur.vIn>prev.vIn)videoPacketsSince+=cur.vIn-prev.vIn;
+      // bytesReceived excludes RTP headers and padding: bandwidth-probe padding
+      // on a paused video stream adds packets but no payload (2026-12-11 dump:
+      // "starved" while the remote sender sat at tier 0 with video inactive).
+      if(prev&&cur.vPayload>prev.vPayload)videoPayloadSince+=cur.vPayload-prev.vPayload;
       videoOpenedSince+=videoOpened;
     }
     health.recovery.videoStallMs=staleVideoSince?now-staleVideoSince:0;
@@ -3271,7 +3275,8 @@ function ucrStartNativeRtpHealth(pc){
     if(senderStarved&&!starvedNoted&&now-staleVideoSince>=3000){
       starvedNoted=true;
       if(typeof ucrCountRecovery==="function")ucrCountRecovery("senderStarvedEpisodes","video-packets-not-opened");
-      ucrRecordDiagnostic("Remote video starved at sender/path (packets without authenticated frames) - keyframe only and no local rebuild","webrtc");
+      ucrRecordDiagnostic("Remote video starved at sender/path (packets without authenticated frames: "+videoPacketsSince+" packets, "+
+        videoPayloadSince+" payload bytes) - keyframe only and no local rebuild","webrtc");
     }
     if(owned()&&videoStalled&&!remoteCameraOff&&now-lastVideoHintAt>=3000&&(videoPacketsSince>0||videoRepairAttempts<2)){
       lastVideoHintAt=now;health.recovery.keyframeHints++;
@@ -5415,6 +5420,7 @@ function ucrHandleHeartbeatFailure(generation,e){
     void endUnverifiedMedia(generation,"Media could not be restored on this device; reopening the call.",true);
     return;
   }
+  if(suspendDirectNetworkMedia.generation===generation&&ucrTransientControlFailure(e))ucrNoteSuspendedHeartbeatFailure(e);
   const transient=ucrTransientControlFailure(e);
   if(transient&&suspendDirectNetworkMedia(generation))return;
   const fresh=joinedDirectMediaLifetime()&&[401,409].includes(e?.status);
@@ -5438,6 +5444,23 @@ function ucrScheduleSuspendedResume(generation,attempt=0){
     }
     ucrScheduleSuspendedResume(generation,attempt+1);
   },UCR_RESUME_PROBE_MS[Math.min(attempt,UCR_RESUME_PROBE_MS.length-1)]);
+}
+// While suspended, every failed resume probe used to return silently, so a
+// dump showed no events for the whole outage (field 2026-12-10: 222 s; 2026-12-11:
+// 30 s after "online"). Record the outcome class, rate-limited to one line per
+// 30 s per suspension, so a hung control connection is told apart from a
+// refused one. Counters only; no request content.
+const ucrSuspendedHeartbeat={since:0,failures:0,notedAt:0};
+function ucrNoteSuspendedHeartbeatFailure(e){
+  const s=ucrSuspendedHeartbeat,now=Date.now(),since=suspendDirectNetworkMedia.since||now;
+  if(s.since!==since){s.since=since;s.failures=0;s.notedAt=0;}
+  s.failures++;
+  if(s.notedAt&&now-s.notedAt<30000)return;
+  s.notedAt=now;
+  const kind=typeof e?.status==="number"?"HTTP "+e.status:
+    (e?.name==="TimeoutError"||e?.name==="AbortError")?"timeout":e instanceof TypeError?"network error":"error";
+  ucrRecordDiagnostic("Heartbeat still failing while suspended: "+kind+" (failure "+s.failures+", "+
+    Math.round((now-since)/1000)+" s since suspension, online="+(typeof navigator==="undefined"||navigator.onLine)+")","lifecycle");
 }
 // Canonical Device registration belongs before signed Join issuance. A host
 // with independent Device/Trust authority may also verify the already-registered
