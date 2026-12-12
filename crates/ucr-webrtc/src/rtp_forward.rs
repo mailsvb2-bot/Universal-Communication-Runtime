@@ -579,16 +579,7 @@ pub async fn prepare_rtp_session(
     peer: &Arc<RTCPeerConnection>,
     session_id: &SessionId,
 ) -> Result<(), webrtc::Error> {
-    let audio = Arc::new(TrackLocalStaticRTP::new(
-        opus_capability(),
-        "audio".to_owned(),
-        "ucr-e2ee".to_owned(),
-    ));
-    let video = Arc::new(TrackLocalStaticRTP::new(
-        vp8_capability(),
-        "video".to_owned(),
-        "ucr-e2ee".to_owned(),
-    ));
+    let endpoint = Arc::new(RtpEndpoint::new(Arc::downgrade(peer)));
     let init = || {
         Some(RTCRtpTransceiverInit {
             direction: RTCRtpTransceiverDirection::Sendrecv,
@@ -597,26 +588,16 @@ pub async fn prepare_rtp_session(
     };
     let audio_transceiver = peer
         .add_transceiver_from_track(
-            Arc::clone(&audio) as Arc<dyn TrackLocal + Send + Sync>,
+            Arc::clone(&endpoint.audio) as Arc<dyn TrackLocal + Send + Sync>,
             init(),
         )
         .await?;
     let video_transceiver = peer
         .add_transceiver_from_track(
-            Arc::clone(&video) as Arc<dyn TrackLocal + Send + Sync>,
+            Arc::clone(&endpoint.video) as Arc<dyn TrackLocal + Send + Sync>,
             init(),
         )
         .await?;
-    let endpoint = Arc::new(RtpEndpoint {
-        peer: Arc::downgrade(peer),
-        audio,
-        video,
-        audio_feedback: StreamFeedback::default(),
-        video_feedback: StreamFeedback::default(),
-        last_pli_ms: AtomicU64::new(0),
-        audio_history: Mutex::new(PacketHistory::new()),
-        video_history: Mutex::new(PacketHistory::new()),
-    });
     let own = key(session_id);
     if let Ok(mut hub) = HUB.lock() {
         hub.retain(|_, entry| entry.peer.strong_count() > 0);
@@ -672,6 +653,26 @@ pub async fn prepare_rtp_session(
     Ok(())
 }
 
+// SRTCP delivers the complete compound to every destination stream. A NACK
+// from another leg must never index this leg's unrelated sequence space.
+fn repair_for_stream(
+    packet: &(dyn rtcp::packet::Packet + Send + Sync),
+    kind: RtpRouteKind,
+    ssrc: u32,
+) -> bool {
+    if ssrc == 0 {
+        return false;
+    }
+    let any = packet.as_any();
+    if let Some(nack) = any.downcast_ref::<TransportLayerNack>() {
+        return nack.media_ssrc == ssrc;
+    }
+    // FIR names its targets in the command entries, not the common header.
+    kind == RtpRouteKind::Video
+        && (any.is::<PictureLossIndication>() || any.is::<FullIntraRequest>())
+        && packet.destination_ssrc().contains(&ssrc)
+}
+
 /// Subscriber -> SFU RTCP: answers NACKs from the SFU-owned packet history
 /// and relays keyframe requests (PLI/FIR, unrecoverable gaps) to publishers.
 async fn serve_subscriber_rtcp(
@@ -685,29 +686,29 @@ async fn serve_subscriber_rtcp(
         // One fixed send encoding per SFU transceiver for its lifetime.
         if leg_ssrc.is_none() {
             let params = sender.get_parameters().await;
-            if let [encoding] = params.encodings.as_slice() {
+            if let [encoding] = params.encodings.as_slice()
+                && encoding.ssrc != 0
+            {
                 leg_ssrc = Some(encoding.ssrc);
             }
         }
-        let mut wants_keyframe = packets.iter().any(|packet| {
-            let any = packet.as_any();
-            any.downcast_ref::<PictureLossIndication>().is_some()
-                || any.downcast_ref::<FullIntraRequest>().is_some()
-        });
         let Some(endpoint) = weak.upgrade() else {
             break;
         };
         if !endpoint_is_current(&subscriber, &endpoint) {
             break;
         }
+        let Some(ssrc) = leg_ssrc else { continue };
         // BUNDLE can deliver a compound RR/SR with both audio and video
         // blocks. Match the subscriber leg's SSRC, never the publisher SSRC.
-        if let Some(ssrc) = leg_ssrc
-            && let Some(loss) = stream_fraction_lost(&packets, ssrc)
-        {
+        if let Some(loss) = stream_fraction_lost(&packets, ssrc) {
             record_subscriber_loss(&subscriber, &endpoint, kind, loss);
         }
+        let mut wants_keyframe = false;
         for packet in &packets {
+            if !repair_for_stream(packet.as_ref(), kind, ssrc) {
+                continue;
+            }
             if let Some(nack) = packet.as_any().downcast_ref::<TransportLayerNack>() {
                 let seqs: Vec<u16> = nack
                     .nacks
@@ -758,9 +759,11 @@ async fn serve_subscriber_rtcp(
                     RTP_UNRECOVERABLE_GAPS.fetch_add(1, Ordering::Relaxed);
                     wants_keyframe = true;
                 }
+            } else {
+                wants_keyframe = true;
             }
         }
-        if wants_keyframe {
+        if wants_keyframe && endpoint_is_current(&subscriber, &endpoint) {
             relay_keyframe_request_to_publishers_of(&subscriber).await;
         }
     }
@@ -1050,6 +1053,26 @@ impl StreamFeedback {
 }
 
 impl RtpEndpoint {
+    fn new(peer: Weak<RTCPeerConnection>) -> Self {
+        let track = |codec, name: &str| {
+            Arc::new(TrackLocalStaticRTP::new(
+                codec,
+                name.to_owned(),
+                "ucr-e2ee".to_owned(),
+            ))
+        };
+        Self {
+            peer,
+            audio: track(opus_capability(), "audio"),
+            video: track(vp8_capability(), "video"),
+            audio_feedback: StreamFeedback::default(),
+            video_feedback: StreamFeedback::default(),
+            last_pli_ms: AtomicU64::new(0),
+            audio_history: Mutex::new(PacketHistory::new()),
+            video_history: Mutex::new(PacketHistory::new()),
+        }
+    }
+
     fn feedback(&self, kind: RtpRouteKind) -> &StreamFeedback {
         match kind {
             RtpRouteKind::Audio => &self.audio_feedback,
@@ -1215,17 +1238,23 @@ async fn relay_subscriber_loss(id: String, weak: Weak<RtpEndpoint>) {
     }
 }
 
+// A route admission, subscriber PLI and application hint can arrive on
+// different tasks at once. Reserve the interval before the async write.
+fn reserve_keyframe(last_ms: &AtomicU64, now: u64) -> bool {
+    let last = last_ms.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < RTP_PLI_INTERVAL_MS {
+        return false;
+    }
+    last_ms
+        .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
 async fn request_keyframe(publisher: &RtpEndpoint) {
     let ssrc = publisher.video_feedback.ssrc.load(Ordering::Relaxed);
-    if ssrc == 0 {
+    if ssrc == 0 || !reserve_keyframe(&publisher.last_pli_ms, now_ms()) {
         return;
     }
-    let now = now_ms();
-    let last = publisher.last_pli_ms.load(Ordering::Relaxed);
-    if last != 0 && now.saturating_sub(last) < RTP_PLI_INTERVAL_MS {
-        return;
-    }
-    publisher.last_pli_ms.store(now, Ordering::Relaxed);
     let Some(peer) = publisher.peer.upgrade() else {
         return;
     };
@@ -1398,6 +1427,47 @@ mod tests {
     }
 
     #[test]
+    fn repairs_only_reach_the_named_subscriber_stream() {
+        use rtcp::payload_feedbacks::full_intra_request::FirEntry;
+        let nack = TransportLayerNack {
+            media_ssrc: 7,
+            ..Default::default()
+        };
+        let pli = PictureLossIndication {
+            sender_ssrc: 1,
+            media_ssrc: 8,
+        };
+        let fir = FullIntraRequest {
+            sender_ssrc: 1,
+            media_ssrc: 0,
+            fir: vec![FirEntry {
+                ssrc: 8,
+                sequence_number: 1,
+            }],
+        };
+        let audio = RtpRouteKind::Audio;
+        let video = RtpRouteKind::Video;
+        assert!(repair_for_stream(&nack, audio, 7));
+        assert!(!repair_for_stream(&nack, video, 8));
+        assert!(!repair_for_stream(&pli, audio, 8));
+        assert!(!repair_for_stream(&pli, video, 7));
+        assert!(repair_for_stream(&pli, video, 8));
+        assert!(!repair_for_stream(&fir, video, 0));
+        assert!(!repair_for_stream(&fir, video, 7));
+        assert!(repair_for_stream(&fir, video, 8));
+    }
+
+    #[test]
+    fn keyframe_requests_share_one_interval_from_startup() {
+        let last = AtomicU64::new(0);
+        assert!(reserve_keyframe(&last, 0));
+        assert!(!reserve_keyframe(&last, 0));
+        assert!(!reserve_keyframe(&last, RTP_PLI_INTERVAL_MS - 1));
+        assert!(reserve_keyframe(&last, RTP_PLI_INTERVAL_MS + 1));
+        assert!(!reserve_keyframe(&last, RTP_PLI_INTERVAL_MS + 2));
+    }
+
+    #[test]
     fn subscriber_loss_is_scoped_to_the_published_stream() {
         use webrtc::util::{Marshal as _, Unmarshal as _};
         // RR and SR (sendrecv subscriber) report blocks both carry the leg loss.
@@ -1470,6 +1540,55 @@ mod tests {
         assert_eq!(parsed.reports[0].ssrc, 0xABCD_0001);
         assert_eq!(parsed.reports[0].fraction_lost, 6);
         assert_eq!(parsed.reports[0].last_sequence_number, 0x0002_0010);
+    }
+
+    #[test]
+    fn queued_loss_requires_the_same_authorized_subscriber_at_flush() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("rtp-feedback-source");
+        let target = id("rtp-feedback-target");
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        let video = RtpRouteKind::Video;
+        publisher.video_feedback.bind(171);
+        publisher.video_feedback.observe_sequence(349);
+        let src = key(&source);
+        let dst = key(&target);
+        let history = &subscriber.video_history;
+        history.lock().unwrap().bind(&src, &publisher);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), Arc::clone(&publisher));
+            hub.insert(dst.clone(), Arc::clone(&subscriber));
+        }
+        let admit = || {
+            let targets = Some(vec![target.clone()]);
+            set_rtp_routes(&source, None, targets, Some(Arc::new(|_| true)));
+        };
+        let queue = || record_subscriber_loss(&dst, &subscriber, video, 12);
+        let flush = || take_feedback(&src, &publisher, video);
+        admit();
+        queue();
+        assert!(take_feedback(&src, &publisher, RtpRouteKind::Audio).is_none());
+        let rr = flush().unwrap();
+        assert_eq!(rr.reports[0].ssrc, 171);
+        assert_eq!(rr.reports[0].last_sequence_number, 349);
+        assert_eq!(rr.reports[0].fraction_lost, 12);
+        assert!(flush().is_none());
+
+        queue();
+        set_rtp_routes(&source, None, None, None);
+        assert!(flush().is_none());
+        admit();
+        queue();
+        let replacement = Arc::new(RtpEndpoint::new(Weak::new()));
+        HUB.lock().unwrap().insert(dst.clone(), replacement);
+        admit();
+        assert!(flush().is_none());
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
     }
 
     #[test]
