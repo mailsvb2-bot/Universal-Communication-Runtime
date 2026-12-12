@@ -517,6 +517,55 @@ Promise.resolve().then(async () => {
             )
         legacy_key = f"ucr-browser-legacy-{args.browser}"
         legacy_bytes = [11, 22, 33, 44, 55]
+        native_loopback = None
+        call_layouts = None
+        if args.browser in {"chrome", "edge"}:
+            # Render the actual controls and styles at narrow CSS widths.
+            # No client script or second admission runs in the frame.
+            call_layouts = request_json(
+                "POST", f"{base}/execute/sync",
+                {"script": """
+const frame = document.createElement("iframe");
+frame.style.cssText = "position:fixed;left:-2000px;top:0;height:900px;border:0";
+document.body.appendChild(frame);
+try {
+  const d = frame.contentDocument;
+  d.head.append(document.querySelector("style").cloneNode(true));
+  d.body.className = "pl-call-live";
+  const main = d.createElement("main"), card = d.createElement("section");
+  card.className = "card";
+  d.body.append(main);
+  main.append(card);
+  for (const selector of [".media", "#pl-call-primary"]) {
+    card.append(document.querySelector(selector).cloneNode(true));
+  }
+  const rect = id => d.getElementById(id).getBoundingClientRect();
+  return [320, 390, 768, 1280].map(width => {
+    frame.style.width = width + "px";
+    const local = rect("local-video"), remote = rect("remote-video");
+    const controls = [...d.querySelectorAll("#pl-call-primary > *")];
+    const fits = controls.every(node => {
+      const box = node.getBoundingClientRect();
+      return box.left >= 0 && box.right <= width && node.scrollWidth <= node.clientWidth + 1;
+    });
+    const mic = rect("mic-toggle"), camera = rect("camera-toggle");
+    const input = rect("ucr-input-meter"), output = rect("ucr-output-meter");
+    return {width, ok: fits && mic.height >= 48 && mic.right <= camera.left &&
+      input.width >= 60 && input.right <= output.left && input.bottom <= mic.top &&
+      (width < 780 ? remote.bottom <= local.top && remote.height > local.height :
+       remote.right <= local.left && remote.width > local.width)};
+  });
+} finally { frame.remove(); }
+""", "args": []},
+            ).get("value")
+            if not call_layouts or not all(item.get("ok") for item in call_layouts):
+                raise RuntimeError(f"Call layout regression: {call_layouts!r}")
+            native_loopback = execute_async(
+                base, (ROOT / "tools/native_rtp_loopback.js").read_text(encoding="utf-8")
+            )
+            if not isinstance(native_loopback, dict) or native_loopback.get("ok") is not True:
+                raise RuntimeError(f"Encrypted RTP loopback failed: {native_loopback!r}")
+
         legacy_upgrade = execute_async(
             base,
             """
@@ -1594,6 +1643,8 @@ const done = arguments[arguments.length - 1];
             "platform_name": reported.get("platformName"),
             "evidence_kind": "real-desktop-browser-webdriver-smoke",
             "probe": probe,
+            "native_rtp_loopback": native_loopback,
+            "call_layouts": call_layouts,
             "full_hd_local_codec_probe": full_hd_codec_probe,
             "full_hd_local_codec_probe_kind": "real-browser-synthetic-frame-no-network",
             "endpoint_media_installer": {

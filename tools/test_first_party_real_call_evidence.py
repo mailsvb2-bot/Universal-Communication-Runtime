@@ -47,6 +47,68 @@ def fixture(elapsed=6, stall=75, audio=True, first_video_delay=1):
 
 
 class RealCallEvidenceTest(TestCase):
+    @staticmethod
+    def native_fixture():
+        a = fixture()
+        a["mediaTransport"] = "native-e2ee-rtp"
+        a["audioFrames"] = {"received": 0, "scheduled": 0, "dropped": 0}
+        a["firstEvents"], a["recentEvents"] = a["recentEvents"], []
+        a["audioPath"] = {"playback": {"rtpElement": {
+            "paused": False, "muted": False, "volume": 1,
+            "trackState": "live", "trackMuted": False}}}
+        end = a["videoFrames"]["lastRenderedAt"]
+        a["nativeRtpHealth"] = {"recovery": {"videoState": "flowing"}, "audio": {"playout": {
+            "startedAt": end - 8000, "endedAt": end,
+            "authenticatedFrames": 395, "authenticatedMs": 7900, "emittedSamples": 380000,
+            "concealedSamples": 500, "lastPlayoutAt": end}}}
+        return a
+
+    def test_native_opus_requires_real_playout_after_event_tail_rotates(self):
+        a = self.native_fixture()
+        result = gate.inspect(a, "native")
+        self.assertEqual(result["received_audio_frames"], 395)
+        self.assertNotIn("scheduled_audio_fps", result)
+        for key, value in [("emittedSamples", 4800), ("concealedSamples", 50000),
+                           ("lastPlayoutAt", 1), ("authenticatedFrames", 5)]:
+            bad = deepcopy(a)
+            bad["nativeRtpHealth"]["audio"]["playout"][key] = value
+            with self.assertRaises(gate.EvidenceError):
+                gate.inspect(bad, key)
+        a["audioPath"]["playback"]["rtpElement"]["paused"] = True
+        with self.assertRaisesRegex(gate.EvidenceError, "inactive RTP"):
+            gate.inspect(a, "native")
+
+    def test_recovered_peer_has_a_matching_audio_window_and_variable_packet_duration(self):
+        for packets in (100, 150, 300, 225):
+            with self.subTest(packets=packets):
+                a = self.native_fixture()
+                w = a["nativeRtpHealth"]["audio"]["playout"]
+                w.update(startedAt=w["endedAt"] - 6000, emittedSamples=288000,
+                         authenticatedFrames=packets, authenticatedMs=6000)
+                result = gate.inspect(a, "recovered")
+                self.assertEqual(result["audio_observation_ms"], 6000)
+                self.assertEqual(result["authenticated_audio_fps"], round(packets / 6, 2))
+                w.update(authenticatedFrames=80, authenticatedMs=4800)
+                with self.assertRaisesRegex(gate.EvidenceError, "duration"):
+                    gate.inspect(a, "missing")
+
+    def test_native_audio_window_cannot_be_short_stale_or_before_join(self):
+        a = self.native_fixture()
+        w = a["nativeRtpHealth"]["audio"]["playout"]
+        end = w["endedAt"]
+        for start, stop in [(end-4999, end), (end-8000, end-2000),
+                            (end-20000, end), (end-8000, end+200)]:
+            w.update(startedAt=start, endedAt=stop)
+            with self.assertRaisesRegex(gate.EvidenceError, "observation"):
+                gate.inspect(a, "window")
+
+    def test_new_join_cannot_reuse_previous_timing(self):
+        a = fixture()
+        a["firstEvents"] = a["recentEvents"]
+        a["recentEvents"] = [a["firstEvents"][0]]
+        with self.assertRaisesRegex(gate.EvidenceError, "timing evidence missing"):
+            gate.inspect(a, "rejoin")
+
     def test_proven_call_with_measured_end_to_end_latency(self):
         r = gate.quality_gate(fixture(), fixture(), 130, 220)
         self.assertEqual(r["quality_gate"], "pass")
