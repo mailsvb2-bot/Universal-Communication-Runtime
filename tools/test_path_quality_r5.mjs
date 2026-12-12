@@ -36,9 +36,9 @@ function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
     remote:{type:"offer",sdp:OFFER},signaling:"stable",gap:60,remotePtime:20,
     local:{candidateType:"host",protocol:"udp",address:"2a00:1::5"},remoteCand:{candidateType:"prflx"}};
   const track=kind=>({kind,enabled:true,readyState:"live"});
-  st.micTrack=track("audio");
+  st.micTrack=track("audio");st.camera=track("video");
   const sender=t=>({track:t,getParameters:()=>({encodings:[{}]}),setParameters:async p=>{st.changes.push({at:st.now,kind:t.kind,...p.encodings[0]});}});
-  const senders=[sender(st.micTrack),sender(track("video"))];
+  const senders=[sender(st.micTrack),sender(st.camera)];
   const pc={connectionState:"connected",iceConnectionState:"connected",iceGatheringState:"complete",
     get signalingState(){return st.signaling;},get remoteDescription(){return st.remote;},localDescription:{type:"answer",sdp:"x"},
     async setRemoteDescription(d){if(d.type==="rollback"){st.signaling="stable";st.remote=st.stableRemote;return;}st.stableRemote=st.remote;st.remote=d;st.signaling="have-remote-offer";},
@@ -68,7 +68,8 @@ function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
   st.step=async(n,mutate)=>{for(let i=0;i<n;i++){st.now+=1000;
     mutate?.(st,i);
     if(!st.stalled){const pk=1000/st.remotePtime;st.aIn+=pk;st.inBytes+=pk*200;st.samples+=48000;}
-    st.aOut+=50;st.outBytes+=50*200;st.sealed+=50;st.sealedBytes+=50*(158+60);st.plainBytes+=50*60;
+    const packets=st.fixedPackets?50:Math.round(1000/c.ucrVoicePtimeOf(st.remote.sdp));
+    st.aOut+=packets;st.outBytes+=packets*200;st.sealed+=packets;st.sealedBytes+=packets*((st.overhead??158)+60);st.plainBytes+=packets*60;
     e2ee.audioRecvGapWindowMaxMs=st.gap;
     if(!st.stalled){e2ee.lastAuthenticatedOpenAt=st.now;e2ee.openedAudio+=50;}
     await st.tick();for(let k=0;k<8;k++)await Promise.resolve();}};
@@ -381,5 +382,233 @@ await check("ptime shortens only with 0.7 x BWE headroom",async()=>{
   assert.ok(c.p(st.remote.sdp)<60);
 });
 
+await check("field uplinks: share measured encrypted overhead without starving speech",async()=>{
+  for(const [bwe,overhead,expected] of [[175000,145,80000],[227000,154,100000]]){
+    const st=harness({bwe});st.overhead=overhead;
+    await st.step(50);
+    assert.equal(H(st).voice.ptime,40);
+    assert.equal(H(st).voice.switches,1,"steady link must not oscillate");
+    assert.equal(H(st).quality.videoCapBps,expected);
+    assert.equal(videoChanges(st).at(-1).maxFramerate,8);
+    assert.ok(H(st).voice.wireKbps*1000+expected<=0.85*bwe);
+    assert.equal(videoChanges(st).at(-1).active,true);
+    await st.step(32,s=>{s.bwe=2500000;});
+    assert.equal(H(st).voice.ptime,20);
+    assert.equal(H(st).quality.target,4);
+  }
+});
+await check("no extra voice latency for a disabled camera or outbound loss",async()=>{
+  for(const disabled of [true,false]){
+    const st=harness({bwe:175000});
+    st.camera.enabled=!disabled;st.remoteLoss=disabled?0:0.01;
+    await st.step(25);
+    assert.equal(H(st).voice.ptime,20);
+  }
+});
+await check("probe must not raise Opus or start below the voice budget",async()=>{
+  const poor=harness({bwe:56000});await poor.step(50);
+  assert.equal(H(poor).quality.probes,0);
+  const st=harness({bwe:110000});await st.step(34);
+  assert.equal(H(st).quality.probes,1);
+  assert.equal(H(st).quality.audioTier,0);
+});
+await check("ignored SDP ptime cannot spend phantom bandwidth",async()=>{
+  const st=harness({bwe:175000});st.fixedPackets=true;
+  await st.step(30);
+  assert.equal(H(st).voice.budgetPtime,20);
+  assert.ok(H(st).quality.videoCapBps<=42000);
+});
+await check("restore low video promptly, retain HD promotion hysteresis",async()=>{
+  const st=harness({bwe:56000});await st.step(8);
+  assert.equal(H(st).quality.target,0);
+  await st.step(5,s=>{s.bwe=2000000;});
+  assert.equal(H(st).quality.target,1);
+  await st.step(9);assert.equal(H(st).quality.target,4);
+});
+await check("measure decoded video separately from audio and handle stats reset",async()=>{
+  const st=harness();let frames=0;
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();m.set("vi",{type:"inbound-rtp",kind:"video",framesDecoded:frames,bytesReceived:frames*2000,
+      frameWidth:640,frameHeight:360,freezeCount:2,totalFreezesDuration:1.75,framesDropped:3});
+    return m;
+  })(st.c.peer.getStats);
+  await st.step(3,()=>{frames+=15;});
+  const v=H(st).video;
+  assert.equal(v.decodedFps,15);assert.equal(v.receivedKbps,240);
+  assert.equal(v.width,640);assert.equal(v.height,360);assert.equal(v.freezeMs,1750);
+  await st.step(1);assert.equal(H(st).video.decodedFps,0);
+  frames=0;await st.step(1);assert.equal(H(st).video.decodedFps,null);
+});
+await check("no repeated packet changes around the shared budget boundary",async()=>{
+  const st=harness({bwe:175000});
+  await st.step(12);
+  await st.step(90,(s,i)=>{s.bwe=i%2?145000:175000;});
+  assert.equal(H(st).voice.switches,1);
+  assert.equal(H(st).quality.target,1);
+  assert.ok(H(st).quality.changes<25);
+});
+await check("missing loss feedback cannot justify a video-driven ptime change",async()=>{
+  const st=harness({bwe:175000});st.remoteLoss=null;
+  await st.step(25);
+  assert.equal(H(st).voice.ptime,20);
+});
+await check("a probe releases video immediately if bandwidth disappears",async()=>{
+  const st=harness({bwe:110000});await st.step(34);
+  assert.equal(H(st).quality.probes,1);
+  await st.step(1,s=>{s.bwe=0;});
+  assert.equal(H(st).quality.target,0);
+  assert.equal(videoChanges(st).at(-1).active,false);
+});
+await check("field loss: protect speech at 19.9% and restore video after a clean window",async()=>{
+  const st=harness({bwe:175000});st.overhead=145;st.remoteLoss=0.19921875;
+  await st.step(30);
+  assert.equal(H(st).quality.target,0);
+  assert.equal(H(st).quality.probes,0);
+  assert.equal(H(st).voice.ptime,20,"ineffective loss experiment must roll back");
+  st.remoteLoss=0;st.bwe=2500000;
+  await st.step(4);assert.equal(H(st).quality.target,0);
+  await st.step(6);assert.equal(H(st).quality.target,1);
+  await st.step(10);assert.equal(H(st).quality.target,4);
+});
+await check("failed optional packet change does not cause a renegotiation loop",async()=>{
+  const st=harness({bwe:175000});
+  let attempts=0;
+  st.c.peer.createAnswer=async()=>{attempts++;throw new Error("unsupported");};
+  await st.step(50);
+  assert.equal(attempts,1);
+  assert.equal(st.signaling,"stable");
+  assert.equal(H(st).voice.ptime,20);
+  assert.equal(H(st).quality.target,1);
+});
+await check("alternating 500/520k allocates on startup and drops HD within two samples",async()=>{
+  for(const warm of [false,true]){
+    const st=harness();
+    if(warm)await st.step(5);
+    await st.step(2,(s,i)=>s.bwe=i?520000:500000);
+    assert.equal(H(st).quality.target,1);
+    await st.step(30,(s,i)=>s.bwe=i%2?520000:500000);
+    assert.equal(H(st).quality.target,1);
+    assert.equal(H(st).quality.changes,warm?2:1);
+    await st.step(12,s=>s.bwe=2000000);
+    assert.equal(H(st).quality.target,4);
+  }
+});
+await check("moderate loss keeps existing low video inside residual, never restarts it under loss",async()=>{
+  const st=harness({bwe:175000});await st.step(15);
+  await st.step(10,s=>s.remoteLoss=.02);
+  assert.equal(H(st).quality.target,1);
+  assert.equal(H(st).quality.videoCapBps,24000);
+  assert.equal(videoChanges(st).at(-1).active,true);
+  await st.step(4,s=>s.remoteLoss=.05);
+  assert.equal(H(st).quality.target,0);
+  await st.step(10,s=>s.remoteLoss=.02);
+  assert.equal(H(st).quality.target,0);
+  await st.step(6,s=>s.remoteLoss=0);
+  assert.equal(H(st).quality.target,1);
+});
+await check("Wi-Fi to cellular to Wi-Fi retires path evidence and stale reports",async()=>{
+  const st=harness();let route="wifi";
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();m.get("t").selectedCandidatePairId=route;
+    m.set(route,m.get("p"));m.get("lc").networkType=route;
+    return m;
+  })(st.c.peer.getStats);
+  await st.step(8);st.reportTimestamp=st.now+1000;st.remoteLoss=.15;await st.step(1);
+  route="cellular";st.bwe=175000;await st.step(2);
+  assert.equal(H(st).audio.outboundLossLevel,0);
+  assert.equal(H(st).voice.remoteLoss,null);
+  assert.equal(H(st).quality.target,1);
+  route="wifi";st.bwe=2000000;st.remoteLoss=0;delete st.reportTimestamp;
+  await st.step(12);assert.equal(H(st).quality.target,4);
+  assert.equal(H(st).path.changes,3);assert.equal(st.requests,0);
+});
+await check("late packets and concealment bound playout delay and release it after recovery",async()=>{
+  const st=harness(),receiver={track:{kind:"audio"},jitterBufferTarget:null};
+  st.c.peer.getReceivers=()=>[receiver];
+  let late=0;
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();Object.assign(m.get("ia"),{packetsDiscarded:late,jitter:.035,
+      jitterBufferEmittedCount:st.samples,jitterBufferDelay:st.samples*.03});
+    return m;
+  })(st.c.peer.getStats);
+  await st.step(5,s=>s.concealed+=2400);
+  assert.equal(receiver.jitterBufferTarget,null,"random loss alone cannot grow latency");
+  await st.step(4,s=>{s.concealed+=2400;late++;});
+  assert.ok(receiver.jitterBufferTarget>=40&&receiver.jitterBufferTarget<=80);
+  assert.equal(H(st).neteq.last.fec,null,"missing RTP FEC evidence is unknown");
+  await st.step(12);assert.equal(receiver.jitterBufferTarget,null);
+});
+await check("alternating higher estimates promote the sustainable tier only",async()=>{
+  const st=harness({bwe:300000});await st.step(5);
+  assert.equal(H(st).quality.target,1);
+  await st.step(14,(s,i)=>s.bwe=i%2?1500000:2200000);
+  assert.equal(H(st).quality.target,3);
+  assert.equal(H(st).quality.videoCapBps,700000);
+});
+await check("route switch in audio-only mode re-arms a bounded video probe",async()=>{
+  const st=harness({bwe:110000});await st.step(12);
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();m.get("t").selectedCandidatePairId="other";
+    m.set("other",m.get("p"));return m;
+  })(st.c.peer.getStats);
+  await st.step(25);assert.equal(H(st).quality.probes,0);
+  await st.step(8);assert.equal(H(st).quality.probes,1);
+});
+await check("playout leaves an existing application target unchanged",async()=>{
+  const st=harness(),receiver={track:{kind:"audio"},jitterBufferTarget:35};
+  st.c.peer.getReceivers=()=>[receiver];
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();Object.assign(m.get("ia"),{packetsDiscarded:st.aIn,jitter:.04,
+      jitterBufferEmittedCount:st.samples,jitterBufferDelay:st.samples*.03});return m;
+  })(st.c.peer.getStats);
+  await st.step(6,s=>s.concealed+=2400);
+  assert.equal(receiver.jitterBufferTarget,35);
+});
+await check("fresh clean audio report cannot replay loss from a retired sender",async()=>{
+  const st=harness();await st.step(8);
+  const old={id:"old",type:"remote-inbound-rtp",kind:"audio",timestamp:st.now,fractionLost:.15};
+  st.c.peer.getStats=(original=>async()=>{const m=await original();m.set("old",old);return m;})(st.c.peer.getStats);
+  await st.step(9);
+  assert.equal(H(st).voice.switches,0,"one lossy report must not renegotiate speech");
+  assert.equal(H(st).audio.outboundLossLevel,0);
+});
+await check("a gap in sampling cannot earn HD promotion",async()=>{
+  const st=harness({bwe:300000});await st.step(6);
+  st.bwe=2500000;await st.step(1);st.now+=15000;await st.step(1);
+  assert.equal(H(st).quality.target,1);
+  await st.step(11);assert.equal(H(st).quality.target,4);
+});
+await check("active video replaces the older high byte count in diagnostics",async()=>{
+  const st=harness();let frames=0;
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();
+    m.set("old",{id:"old",type:"inbound-rtp",kind:"video",bytesReceived:9000000,framesDecoded:1000,frameWidth:1280});
+    m.set("new",{id:"new",type:"inbound-rtp",kind:"video",bytesReceived:frames*1000,framesDecoded:frames,frameWidth:320});
+    return m;
+  })(st.c.peer.getStats);
+  await st.step(4,()=>{frames+=8;});
+  assert.equal(H(st).video.decodedFps,8);assert.equal(H(st).video.width,320);
+});
+await check("112 link and loss combinations recover after capacity returns",async()=>{
+  for(const link of [50000,56000,90000,110000,140000,175000,227000,250000,300000,500000,520000,1000000,2000000,10000000]){
+    for(const loss of [0,.01,.02,.03,.05,.1,.2,.3]){
+      const st=harness({bwe:link});await st.step(12);
+      st.remoteLoss=loss;await st.step(16,(s,i)=>s.bwe=link*(i%2?.97:1.03));
+      const label="bwe="+link+" loss="+loss;
+      assert.notEqual(H(st).quality.target,null,label);
+      st.bwe=2500000;st.remoteLoss=0;await st.step(30);
+      assert.equal(H(st).quality.target,4,label);
+      assert.equal(H(st).quality.failures+H(st).voice.failures,0,label);
+    }
+  }
+});
+await check("a missing poll cannot turn cached RTCP into new evidence",async()=>{
+  const st=harness();await st.step(5);
+  st.reportTimestamp=st.now+1000;st.remoteLoss=.15;await st.step(1);
+  st.remoteLoss=null;await st.step(1);
+  st.remoteLoss=.15;await st.step(5);
+  assert.equal(H(st).audio.outboundLossLevel,0);
+  assert.equal(H(st).voice.remoteLoss,null);
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");

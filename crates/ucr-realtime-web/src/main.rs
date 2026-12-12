@@ -4363,7 +4363,7 @@ mod tests {
         // rejection diagnostic) changed client.html again.
         // r9: suspended heartbeat outcomes and starved-video evidence are recorded.
         assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-11-seqfloor-r1\";"));
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-11-r11owner-r1\";"));
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-12-r12media-r4\";"));
         assert!(html.contains("Heartbeat still failing while suspended: "));
         assert!(html.contains(" payload bytes) - keyframe only and no local rebuild"));
         assert!(

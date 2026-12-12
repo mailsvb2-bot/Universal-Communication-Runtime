@@ -16,6 +16,9 @@ function section(begin,end){
 }
 const code=[
   section("function ucrShortHash(","const ucrInputLevelState="),
+  section("async function ensureLocalTrack(kind){","const ucrDeviceSwitch="),
+  section("function stopLocalCapture(){","function teardownPeer("),
+  section("async function applyMediaPolicy(","function setScreenUi("),
   section("const ucrDeviceSwitch=","async function refreshDevices(")
 ].join("\n")+"\n;globalThis.__api={replaceLocalTrack,ucrPublishLocalTracks,ucrDeviceSwitch};";
 
@@ -61,14 +64,14 @@ function setup({rtp=true,gum}={}){
     console,performance:{now:()=>0},Date,Promise,Error,Math,
     sessionActive:true,mediaActive:true,mediaCaptureGeneration:3,sessionLifecycleGeneration:1,ucrNativeRtpMode:rtp,localStream:local,
     peer:rtp?{__ucrNativeRtpTransforms:true,getTransceivers:()=>[audioT,videoT]}:null,
-    ui:{mic:{value:"m2"},camera:{value:"c2"}},ucrMicExplicitId:"m2",
+    ui:{localVideo:{},mic:{value:"m2"},camera:{value:"c2"}},ucrMicExplicitId:"m2",
     policyAllows:()=>true,preferredMicCapture:()=>({echoCancellation:true}),preferredCameraCapture:id=>({deviceId:id}),
     navigator:{mediaDevices:{getUserMedia:gum}},ucrGetUserMedia:c=>gum(c),
     e2eeChannel:{readyState:"open"},e2eeAdapter:()=>({updateSources(){}}),
     syncEndpointMediaSources:async()=>{syncs++;events.push("dc-sync");},
     ucrRecordDiagnostic:(text)=>diagnostics.push(text),
     refreshDevices:async()=>{},refreshLocalMediaControls:()=>{},startActiveSpeakerMonitoring:async()=>{events.push("meter-rebind");},
-    ensureLocalTrack:async()=>{throw new Error("unexpected ensureLocalTrack");}
+    screenStream:null,mediaPolicy:null,
   };
   runInNewContext(code,ctx);
   return {ctx,api:ctx.__api,mic,cam,local,audioT,videoT,diagnostics,syncs:()=>syncs};
@@ -208,4 +211,48 @@ for(const kind of ["audio","camera"]){
   assert.equal(s.local.getAudioTracks()[0].label,"retained");
   assert.equal(s.local.getAudioTracks()[0].readyState,"live");
 }
+// Exercise the actual teardown and policy owners while sender publication stalls.
+const checks=[];
+async function regression(name,fn){
+  try{await fn();}catch(e){checks.push(name+": "+e.message);}
+}
+for(const kind of ["audio","camera"]){
+  for(const action of ["leave","revoke"])await regression(kind+" "+action,async()=>{
+    const gate=Promise.withResolvers(),entered=Promise.withResolvers();
+    const next=track(kind==="audio"?"audio":"video","candidate");
+    const s=setup({gum:gumReturning(()=>next)});
+    const sender=(kind==="audio"?s.audioT:s.videoT).sender;
+    sender.replaceTrack=async value=>{if(value===next){entered.resolve();await gate.promise;}};
+    const run=s.api.replaceLocalTrack(kind);
+    await entered.promise;
+    if(action==="leave")s.ctx.stopLocalCapture();
+    else{
+      s.ctx.policyAllows=k=>k!==kind;
+      await s.ctx.applyMediaPolicy({});
+    }
+    const previous=kind==="audio"?s.mic:s.cam;
+    assert.equal(previous.readyState,"ended","detached device still capturing");
+    assert.equal(next.readyState,"ended");
+    gate.resolve();await run;
+    assert.equal(previous.stopped,1);
+    assert.equal(next.stopped,1);
+  });
+  await regression(kind+" double enable",async()=>{
+    let opens=0;
+    const s=setup({gum:gumReturning(()=>track(kind==="audio"?"audio":"video","new"+(++opens)))});
+    s.local.removeTrack(kind==="audio"?s.mic:s.cam);
+    const [a,b]=await Promise.all([s.ctx.ensureLocalTrack(kind),s.ctx.ensureLocalTrack(kind)]);
+    assert.equal(opens,1,"duplicate physical captures");
+    assert.equal(a,b);
+  });
+}
+await regression("queued switch crosses session",async()=>{
+  let opens=0;
+  const s=setup({gum:gumReturning(()=>track("audio","new"+(++opens)))});
+  const run=s.api.replaceLocalTrack("audio");
+  s.ctx.sessionLifecycleGeneration++;
+  await run;
+  assert.equal(opens,0,"old request opened device in replacement call");
+});
+assert.deepEqual(checks,[]);
 console.log("PASS media device switch: RTP+DC publication, make-before-break, last-wins, rollback, diagnostics");

@@ -26,14 +26,15 @@ const classifier=section("function ucrTransientControlFailure(","async function 
 
 function heartbeatContext({restoreError=null,policyError=null,apiError=null}={}){
   const c={sessionActive:true,mediaActive:false,e2eeAdapterReady:false,sessionLifecycleGeneration:1,heartbeatRequestGeneration:0,
-    heartbeatInFlight:false,heartbeatWatchdog:null,HEARTBEAT_AUTH_TIMEOUT_MS:12000,activeSessionSequence:1,
+    heartbeatInFlight:false,heartbeatWatchdog:null,HEARTBEAT_AUTH_TIMEOUT_MS:12000,HEARTBEAT_MEDIA_TIMEOUT_MS:12000,activeSessionSequence:1,
     claims:{call_id:"fp-m-1",expires:Date.now()+3600e3},navigator:{onLine:true},ucrMediaActivationStage:"LOCAL_CAPTURE",
     ui:{status:{}},body:()=>({}),setTimeout:()=>0,clearTimeout(){},AbortController,Date,Error,
+    suspendDirectNetworkMedia:Object.assign(()=>false,{generation:null}),
     joinedDirectMediaLifetime:()=>true,
     api:async()=>{if(apiError)throw apiError;return {json:async()=>({admission_state:"admitted",media_policy:{}})};},
     applyMediaPolicy:async()=>{if(policyError)throw policyError;},
     recoverSuspendedDirectMedia:async()=>{if(restoreError)throw restoreError;return true;},
-    applyAdmissionState:async()=>{},suspendDirectNetworkMedia(){return false;}};
+    applyAdmissionState:async()=>{}};
   const from=html.indexOf("let ucrLastHeartbeatOkAt=0;"),to=html.indexOf("\n}\n",html.indexOf("async function heartbeat(){",from));
   assert.ok(from>=0&&to>from,"Missing actual browser function: heartbeat()");
   vm.runInNewContext(classifier+html.slice(from,to)+"\n}\n;this.hb=heartbeat;this.ok=()=>ucrLastHeartbeatOkAt;",c);
@@ -57,6 +58,23 @@ await check("P1-1 nested server status stays a server verdict",async()=>{
   assert.equal(t2.status,401);assert.notEqual(t2.code,"local_media_failure");
 });
 
+await check("R12: local restore deadline is independent of HTTP authorization",async()=>{
+  const c=heartbeatContext();const timers=new Map();let id=0,release,failures=[];
+  c.setTimeout=(fn,ms)=>{timers.set(++id,{fn,ms});return id;};c.clearTimeout=id=>timers.delete(id);
+  c.ucrHandleHeartbeatFailure=(g,e)=>failures.push(e.code);
+  c.recoverSuspendedDirectMedia=()=>new Promise(r=>release=r);
+  const run=c.hb();for(let i=0;i<10;i++)await Promise.resolve();
+  assert.equal(typeof release,"function");assert.equal(timers.size,1);
+  assert.ok(c.ok()>0);assert.equal(c.heartbeatWatchdog,2);
+  timers.get(2).fn();assert.deepEqual(failures,["local_media_failure"]);
+  assert.equal(c.heartbeatInFlight,false);release(true);await run;
+});
+await check("R12: withdrawal precedes asynchronous policy publication",async()=>{
+  const c=heartbeatContext();const order=[];
+  c.api=async()=>({json:async()=>({admission_state:"closed",media_policy:{}})});
+  c.applyAdmissionState=async()=>{order.push("closed");};c.applyMediaPolicy=async()=>{order.push("policy");};
+  await c.hb();assert.deepEqual(order,["closed","policy"]);
+});
 function ownerContext(){
   const st={ended:[],suspended:0,retries:0,counts:[],events:[],ticks:0,timers:[]};
   const c={sessionActive:true,sessionLifecycleGeneration:7,claims:{call_id:"fp-m-1",expires:Date.now()+3600e3},
@@ -83,6 +101,14 @@ await check("P1-1 owner: suspend+retry, bounded, then fresh admission",async()=>
   assert.equal(st.ended.length,1,"bounded: the third consecutive failure re-enters fresh admission");
   assert.equal(st.ended[0].auto,true,"auto-recover through canonical fresh admission");
   assert.doesNotMatch(st.ended[0].msg,/authoriz/i,"P1-1: never reported as an authorization failure");
+});
+await check("new session has its own local retry budget",async()=>{
+  const st=ownerContext(),e={code:"local_media_failure"};
+  st.c.fail(7,e);st.c.fail(7,e);
+  st.c.sessionLifecycleGeneration=8;
+  st.c.fail(8,e);st.c.fail(7,e);st.c.fail(8,e);
+  assert.equal(st.ended.length,0);
+  st.c.fail(8,e);assert.equal(st.ended.length,1);
 });
 await check("P1-1 owner: server verdicts unchanged",async()=>{
   const st=ownerContext();

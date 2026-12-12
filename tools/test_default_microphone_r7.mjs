@@ -26,7 +26,7 @@ const micOwner=section("function ucrShortHash(","const ucrInputLevelState=")+"\n
   section("// ONE microphone constraint owner","// One click should establish")+"\n"+
   section("// Preferences only; no bearer, key or admission authority is persisted.","async function capturePermittedMedia(")+"\n"+
   section("async function refreshDevices(){","function applyToggleLabels(){");
-const captureOwner=section("async function capturePermittedMedia(","async function ensureLocalTrack(kind){");
+const captureOwner=section("const ucrDeviceSwitch=","function ucrLocalTrackFor(")+"\n"+section("async function capturePermittedMedia(","async function ensureLocalTrack(kind){");
 
 // Chrome >= M123: exact -> that device or OverconstrainedError; otherwise the
 // browser's PREFERRED device (permission prompt / site setting) wins; only
@@ -61,7 +61,7 @@ function env({devices=DEVICES,preferred="f8151b6c-like"}={}){
         const t=d?{kind:"audio",readyState:"live",enabled:true,stop(){},getSettings:()=>({deviceId:d.deviceId,groupId:d.groupId})}:null;
         return {getTracks:()=>t?[t]:[],getAudioTracks:()=>t?[t]:[],getVideoTracks:()=>[]};}}},
     sessionStorage:{getItem:()=>null,setItem(){}},
-    tr:k=>k,claims:null,localStream:null,sessionActive:true,mediaActive:true,mediaCaptureGeneration:1,
+    tr:k=>k,claims:null,sessionLifecycleGeneration:1,localStream:null,sessionActive:true,mediaActive:true,mediaCaptureGeneration:1,
     policyAllows:()=>true,plConsumerPrefs:()=>({mic:true,video:false}),preferredCameraCapture:()=>false,
     replaceLocalTrack:async k=>{c.replaced.push(k);},refreshLocalMediaControls(){},
     ucrRecordDiagnostic:m=>c.events.push(m),JSON,Math,String,Number,Array,Object,Promise,Error};
@@ -152,7 +152,7 @@ await check("no switch: explicit choice, same physical device, already default, 
 
 await check("every getUserMedia site uses the exact-default owner",async()=>{
   assert.equal((html.match(/navigator\.mediaDevices\.getUserMedia\(/g)||[]).length,2,"only inside ucrGetUserMedia");
-  assert.match(html,/void refreshDevices\(\)\.then\(devices=>ucrEnsureSystemDefaultMic\(devices\)\)/);
+  assert.match(html,/void refreshDevices\(\)\.then\(devices=>devices&&localStream===captured&&ucrEnsureSystemDefaultMic\(devices\)\)/);
   assert.match(html,/\nucrPrimeSystemDefaultMic\(\);/,"page-load enumeration");
 });
 
