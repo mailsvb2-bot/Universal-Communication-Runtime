@@ -31,7 +31,11 @@ const done=arguments[arguments.length-1];
     draw.fillStyle="#f0dd71";draw.fillRect((x+=5)%280,60,40,120);
   },66);
   const picture=canvas.captureStream(15);
-  const sink=document.createElement("video");
+  const sink=document.createElement("video"),speaker=document.createElement("audio");
+  speaker.autoplay=true;speaker.hidden=true;
+  document.body.appendChild(speaker);
+  const analyser=ctx.createAnalyser();
+  const pcm=new Float32Array(analyser.fftSize);
   sink.muted=true;sink.autoplay=true;sink.playsInline=true;
   sink.style.cssText="position:fixed;inset:0 auto auto 0;width:320px;height:240px;z-index:9999";
   document.body.appendChild(sink);
@@ -40,7 +44,7 @@ const done=arguments[arguments.length-1];
   const deadline=performance.now()+21000;
   async function until(fn,stage){
     while(!await fn()){
-      if(performance.now()>deadline)throw Error(stage+" timed out, opened A/V "+counters.openedAudio+"/"+counters.openedVideo+", painted "+painted);
+      if(performance.now()>deadline)throw Error(stage+" timed out, opened A/V "+counters.openedAudio+"/"+counters.openedVideo+" "+JSON.stringify(await received()));
       await delay(80);
     }
   }
@@ -56,7 +60,9 @@ const done=arguments[arguments.length-1];
     const stats=await rx.getStats();
     const rows=[...stats.values()].filter(r=>r.type==="inbound-rtp");
     const a=rows.find(r=>r.kind==="audio"),v=rows.find(r=>r.kind==="video");
-    return {decoded:v?.framesDecoded??0,painted,audioSamples:a?.totalSamplesReceived??0,
+    analyser.getFloatTimeDomainData(pcm);
+    const rms=Math.sqrt(pcm.reduce((sum,value)=>sum+value*value,0)/pcm.length);
+    return {rms,paused:speaker.paused,playbackTime:speaker.currentTime,decoded:v?.framesDecoded??0,painted,audioSamples:a?.totalSamplesReceived??0,
       energy:a?.totalAudioEnergy??0,concealed:a?.concealedSamples??0,
       audioCodec:stats.get(a?.codecId)?.mimeType,videoCodec:stats.get(v?.codecId)?.mimeType};
   }
@@ -72,12 +78,19 @@ const done=arguments[arguments.length-1];
     await video.sender.replaceTrack(picture.getVideoTracks()[0]);
     await negotiate(tx,rx,await tx.createOffer());install(rx);
     const tracks=rx.getReceivers().map(r=>r.track);
-    const source=ctx.createMediaStreamSource(new MediaStream(tracks.filter(t=>t.kind==="audio")));
-    const gain=ctx.createGain();gain.gain.value=0;source.connect(gain);gain.connect(ctx.destination);
+    // Drive Chromium's WebRTC audio output via the same dedicated element
+    // as the client. A zero-gain WebAudio graph alone may never pull NetEq.
+    speaker.srcObject=new MediaStream(tracks.filter(t=>t.kind==="audio"));
+    const source=ctx.createMediaStreamSource(speaker.srcObject);
+    source.connect(analyser);
     sink.srcObject=new MediaStream(tracks.filter(t=>t.kind==="video"));
     sink.requestVideoFrameCallback(onFrame);
     await negotiate(rx,tx,await rx.createAnswer());
-    await until(async()=>painted>=6&&(await received()).energy>0,"initial decode");
+    await speaker.play();
+    await until(async()=>{
+      const v=await received();
+      return painted>=6&&!v.paused&&v.audioSamples>0&&(v.energy>0||v.rms>0.001);
+    },"initial decode");
     const before=await received();
     const setVideo=async enabled=>{
       const p=video.sender.getParameters();
@@ -89,7 +102,8 @@ const done=arguments[arguments.length-1];
     await delay(1200);
     const b=await received();
     if(counters.sealedVideo!==sealed||b.decoded!==a.decoded)throw Error("video failed to pause");
-    if(b.energy<=a.energy||b.audioSamples-a.audioSamples<24000)throw Error("audio stopped during video pause");
+    if(b.paused||b.playbackTime<=a.playbackTime||b.audioSamples-a.audioSamples<24000||
+       (b.energy<=a.energy&&b.rms<=0.001))throw Error("audio stopped during video pause "+JSON.stringify({a,b}));
     await setVideo(true);
     await until(async()=>painted>=b.painted+5&&(await received()).decoded>=b.decoded+5,"resume");
     const after=await received();
@@ -102,6 +116,6 @@ const done=arguments[arguments.length-1];
   }finally{
     active=false;clearInterval(timer);tx.close();rx.close();sink.srcObject=null;sink.remove();
     for(const track of [...dest.stream.getTracks(),...picture.getTracks()])track.stop();
-    tone.stop();await ctx.close();bridge.revoke();bridge.free();state.free();
+    speaker.srcObject=null;speaker.remove();tone.stop();await ctx.close();bridge.revoke();bridge.free();state.free();
   }
 })().then(done,error=>done({ok:false,reason:String(error)}));

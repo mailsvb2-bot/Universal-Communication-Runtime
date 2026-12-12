@@ -665,5 +665,37 @@ await check("R13 ignore closed transport rows and avoid retrying a failed SDP ch
   assert.equal(attempts,1);assert.equal(st.requests,0);
   assert.equal(H(st).quality.target,0);
 });
+
+await check("R13 repeated PLI reduces picture cost, a single burst and cached counters do not",async()=>{
+  const st=harness();let count=0;
+  st.c.peer.getStats=(orig=>async()=>{
+    const m=await orig();
+    m.set("sender",{type:"outbound-rtp",kind:"video",id:"v",pliCount:count});
+    return m;
+  })(st.c.peer.getStats);
+  await st.step(7);
+  count=10;await st.step(10);
+  assert.equal(H(st).quality.target,4);
+  await st.step(4,()=>count++);
+  assert.equal(H(st).quality.target,2);
+  await st.step(4,()=>count++);
+  assert.equal(H(st).quality.target,1);
+  assert.equal(H(st).quality.audioCapBps,64000);
+  assert.equal(H(st).voice.switches,0);
+  await st.step(20);assert.equal(H(st).quality.target,4);
+});
+await check("R13 late track and empty encodings cannot inherit a fictitious rate cap",async()=>{
+  const st=harness({bwe:56000}),sender=st.c.peer.getSenders()[1];
+  sender.track=null;await st.step(6);
+  assert.equal(videoChanges(st).length,0);
+  sender.track=st.camera;const params=sender.getParameters;
+  sender.getParameters=()=>({encodings:[]});await st.step(1);
+  sender.getParameters=params;await st.step(2);
+  assert.equal(videoChanges(st).at(-1).active,false);
+  const applied=st.changes.length;
+  sender.track={...st.camera};await st.step(2);
+  assert.ok(st.changes.length>applied);
+  assert.equal(videoChanges(st).at(-1).active,false);
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");

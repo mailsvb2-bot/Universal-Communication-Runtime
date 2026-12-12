@@ -279,7 +279,8 @@ const ucrDiagnosticAllowedPaths=new Set([
 function ucrRecordDiagnostic(event,category="runtime"){
   const safe=String(event).replace(/[^a-zA-Z0-9_ .:()/-]/g,"?").slice(0,180);
   const entry={time:new Date().toISOString(),category,safe};
-  // Keep the first events of the page (join/activation) as well as the
+  if(event==="Join requested")ucrDiagnosticsHead.length=0;
+  // Keep the first events of the current admission as well as the
   // rolling tail: a long call otherwise loses its own start (audit P2-3).
   if(ucrDiagnosticsHead.length<40)ucrDiagnosticsHead.push(entry);
   ucrDiagnosticsEvents.push(entry);
@@ -2948,6 +2949,8 @@ function ucrStartNativeRtpHealth(pc){
   let cleanReports=0,outboundModerateSamples=0,lastOutboundReductionAt=0,lastOutboundSevereAt=0,lastOutboundProbeAbortAt=0;
   const remoteReports=new Map();
   let videoLossCap=4,videoLossUntil=0,lastVideoPressure=0;
+  const initialOpens=Number(window.__ucrNativeRtpE2ee?.openedAudio)||0;
+  const repairBursts=[];
   let lastDecisionAt=0;
   let videoRepairPending=false,videoRepairSelection=null,videoRepairAttempts=0;
   // Authenticated (opened) frames per kind are the receive truth; the
@@ -3023,6 +3026,7 @@ function ucrStartNativeRtpHealth(pc){
   const audioTierBps=typeof UCR_AUDIO_TIER_BPS!=="undefined"?UCR_AUDIO_TIER_BPS:[24000,40000,48000,56000,64000];
   const tierReadySince=[0,0,0,0,0];
   let videoReadySince=0,cameraDirty=false,mediaMutation=null;
+  const configuredTracks=new WeakMap();
   const tierProbe={nextAt:0,until:0,backoffMs:30000};
   health.quality.probes=0;health.quality.probeFailures=0;
   async function adaptNativeSender(bwe,now,outboundLevel){
@@ -3098,7 +3102,7 @@ function ucrStartNativeRtpHealth(pc){
         videoReadySince=0;
         if(quality!==null&&target>quality){
           while(target>quality&&now-tierReadySince[target]<10000)target--;
-          if(target===quality)return;
+          if(target===quality&&pc.getSenders().every(s=>!s.track||configuredTracks.get(s)===s.track))return;
         }
       }
     }
@@ -3110,10 +3114,14 @@ function ucrStartNativeRtpHealth(pc){
     const speechOnly=target===0&&validBwe&&bwe>0&&bwe<(health.quality.audioCapBps===16000?80000:64000);
     const audioCap=speechOnly?16000:audioTierBps[audioTier];
     const videoCap=target===0?0:retainLow?24000:lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):null;
-    if(!cameraDirty&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&
+    // A permission grant or switch can attach a track after we already
+    // reached a stable tier. Empty sender encodings are not applied caps.
+    const senders=pc.getSenders().filter(s=>s.track?.kind==="audio"||s.track?.kind==="video");
+    const configured=senders.every(sender=>configuredTracks.get(sender)===sender.track);
+    if(configured&&!cameraDirty&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&
        videoCap===qualityVideoCap&&probing===qualityProbing)return;
     // Do not chase noisy residual estimates upward every second.
-    if(target===quality&&audioTier===qualityAudioTier&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000)return;
+    if(configured&&target===quality&&audioTier===qualityAudioTier&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000)return;
     qualityBusy=true;cameraDirty=false;
     const caps=[{active:false,maxBitrate:12000,maxFramerate:3,scaleResolutionDownBy:4},
       {maxBitrate:100000,maxFramerate:8,scaleResolutionDownBy:3},
@@ -3124,10 +3132,11 @@ function ucrStartNativeRtpHealth(pc){
     // Bound a probe by the estimate left after the minimum voice allocation.
     if(probing){caps[target].maxBitrate=Math.min(probeRoom,caps[target].maxBitrate,Math.max(24000,residual+16000));caps[target].maxFramerate=5;caps[target].scaleResolutionDownBy=4;}
     try{
-      for(const sender of [...pc.getSenders()].sort((a,b)=>Number(b.track?.kind==="audio")-Number(a.track?.kind==="audio"))){
+      for(const sender of senders.sort((a,b)=>Number(b.track?.kind==="audio")-Number(a.track?.kind==="audio"))){
         if(!owned())return;
-        const kind=sender.track?.kind;
+        const track=sender.track,kind=track?.kind;
         if(kind!=="audio"&&kind!=="video")continue;
+        configuredTracks.delete(sender);
         const params=sender.getParameters();
         if(!params.encodings?.length)continue;
         for(const enc of params.encodings){
@@ -3147,6 +3156,7 @@ function ucrStartNativeRtpHealth(pc){
           }
           await sender.setParameters(fallback);
         }
+        if(owned()&&sender.track===track)configuredTracks.set(sender,track);
       }
       if(owned()){quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;qualityProbing=probing;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.audioTier=audioTier;health.quality.audioCapBps=audioCap;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
         if(probing){tierProbe.until=now+8000;health.quality.probes++;}
@@ -3281,7 +3291,7 @@ function ucrStartNativeRtpHealth(pc){
       oA:Number(window.__ucrNativeRtpE2ee?.openedAudio)||0,oV:Number(window.__ucrNativeRtpE2ee?.openedVideo)||0,
       video:null,videoBytes:new Map(),aTarget:null,aRemoteLoss:null,aRemoteFresh:false,
       neteq:{samples:0,silentConcealed:0,events:0,inserted:0,removed:0,jbDelay:0,jbTarget:0,jbEmitted:0,discarded:0,fec:null,jitterMs:0}};
-    cur.vRemoteLoss=null;cur.vRemoteFresh=false;
+    cur.vRemoteLoss=null;cur.vRemoteFresh=false;cur.pli=null;cur.videoSender=null;
     const seenReports=new Set();
     let bestDelta=-1,transport=null;
     stats.forEach(r=>{
@@ -3304,6 +3314,9 @@ function ucrStartNativeRtpHealth(pc){
           q.jbTarget+=r.jitterBufferTargetDelay||0;q.jbEmitted+=r.jitterBufferEmittedCount||0;q.discarded+=r.packetsDiscarded||0;
           if(Number.isFinite(r.fecPacketsReceived))q.fec=(q.fec??0)+r.fecPacketsReceived;
           q.jitterMs=Math.max(q.jitterMs,Math.round((r.jitter||0)*1000));}
+      }
+      if(r.type==="outbound-rtp"&&r.kind==="video"&&Number.isFinite(r.pliCount)){
+        cur.pli=r.pliCount;cur.videoSender=r.id??r.ssrc;
       }
       if(r.type==="inbound-rtp"&&r.kind==="video"){
         cur.vIn+=r.packetsReceived||0;cur.vPayload+=r.bytesReceived||0;
@@ -3344,7 +3357,7 @@ function ucrStartNativeRtpHealth(pc){
           resetVideoEvidence();lastAudioOpenAt=lastVideoOpenAt=0;visibleAt=now;
           lastConsentAt=0;prevConsentResponses=null;ownAliveStallMs=20000;
           cleanReports=outboundModerateSamples=0;
-          videoLossCap=4;videoLossUntil=lastVideoPressure=0;
+          videoLossCap=4;videoLossUntil=lastVideoPressure=0;repairBursts.length=0;
           lastOutboundLossPressureAt=lastOutboundReductionAt=lastOutboundProbeAbortAt=lastOutboundSevereAt=0;
           for(const report of remoteReports.values())if(report.at!==now)report.at=-Infinity;
           previousDecision=null;tierReadySince.fill(0);videoReadySince=0;
@@ -3384,6 +3397,17 @@ function ucrStartNativeRtpHealth(pc){
       }
       lastVideoPressure=now;
     }
+    // A receiver may lose reference frames even with little packet loss.
+    // Repeated picture loss requests are useful when ordinary SFU reports
+    // obscure downstream loss. Count distinct intervals, never startup PLI.
+    if(!prev||cur.videoSender!==prev.videoSender||cur.pli===null||cur.pli<prev.pli||
+       now-prev.at>3000||quality===0)repairBursts.length=0;
+    else if(prev.pli!==null&&cur.pli>prev.pli&&now-startedAt>=5000)repairBursts.push(now);
+    while(repairBursts.length&&now-repairBursts[0]>=8000)repairBursts.shift();
+    if(repairBursts.length>=3&&repairBursts.at(-1)===now){
+      videoLossCap=Math.min(videoLossCap,repairBursts.length>=5?1:2);
+      videoLossUntil=now+6000;
+    }
     if(!health.turn.checked&&pc.iceGatheringState==="complete"){
       health.turn.checked=true;
       stats.forEach(r=>{if(r.type==="local-candidate"&&r.candidateType==="relay")health.turn.relayObserved=true;});
@@ -3422,6 +3446,9 @@ function ucrStartNativeRtpHealth(pc){
     health.audio.outboundLossPressure=outboundPressure;
     health.audio.outboundLossLevel=outboundLevel;
     health.audio.packetsLost=cur.aLost;
+    health.audio.authenticatedFrames=Math.max(0,cur.oA-initialOpens);
+    health.audio.emittedSamples=cur.neteq.jbEmitted;
+    if(prev&&cur.neteq.jbEmitted>prev.neteq.jbEmitted&&cur.oA>prev.oA)health.audio.lastPlayoutAt=now;
     // SDP is a request. Reserve actual packet overhead if the browser
     // keeps sending shorter packets. Never infer savings from silence.
     const requested=typeof ucrVoicePtimeOf==="function"?ucrVoicePtimeOf(pc.remoteDescription?.sdp):20;
@@ -3495,7 +3522,8 @@ function ucrStartNativeRtpHealth(pc){
     const decoded=!!(prev&&cur.framesDecoded>prev.framesDecoded);
     // Without a presentation callback use decode progress as a fallback.
     if(element&&typeof element.requestVideoFrameCallback!=="function"&&decoded&&!element.paused)lastVideoAt=now;
-    const videoStalled=subscribedVideo&&!document.hidden&&now-Math.max(startedAt,lastVideoAt,visibleAt)>=3000;
+    const absent=typeof ucrRemoteAbsentSince!=="undefined"&&ucrRemoteAbsentSince>0;
+    const videoStalled=subscribedVideo&&!absent&&!document.hidden&&now-Math.max(startedAt,lastVideoAt,visibleAt)>=3000;
     if(!videoStalled)resetVideoEvidence();
     else{
       if(!staleVideoSince)staleVideoSince=now;
@@ -3518,11 +3546,13 @@ function ucrStartNativeRtpHealth(pc){
     const remoteCameraOff=videoStalled&&!videoPayloadSince&&!openWindows&&audioAlive&&now-staleVideoSince>=2000;
     const senderStarved=videoStalled&&videoPayloadSince>0&&!openWindows;
     const renderStalled=videoStalled&&decoderActive;
-    health.recovery.videoState=!subscribedVideo?"not-subscribed":document.hidden?"hidden":!videoStalled?"flowing":
+    health.recovery.videoState=absent?"absent":!subscribedVideo?"not-subscribed":document.hidden?"hidden":!videoStalled?"flowing":
       renderStalled?"render-stalled":sustainedOpen?"decode-stalled":senderStarved?"sender-starved":
       remoteCameraOff?"remote-video-paused":"source-unconfirmed";
     health.recovery.subscriptionAcked=ackedVideo;
-    const note=remoteCameraOff?"Видео собеседника приостановлено":videoStalled?"Восстанавливаем видео…":null;
+    const english=typeof locale!=="undefined"&&locale==="en";
+    const note=remoteCameraOff?(english?"Remote video paused":"Видео собеседника приостановлено"):
+      videoStalled?(english?"Restoring video…":"Восстанавливаем видео…"):null;
     if(note!==videoNote&&owned()){
       videoNote=note;
       const el=document.getElementById?.("ucr-remote-video-note");
@@ -3554,8 +3584,7 @@ function ucrStartNativeRtpHealth(pc){
     // Escalate only for sustained, current authenticated delivery without
     // decode progress, after keyframe and subscription repair. Apply the
     // cooldown to the joined session even if this peer gets replaced.
-    const absent=typeof ucrRemoteAbsentSince!=="undefined"&&ucrRemoteAbsentSince>0;
-    if(owned()&&videoStalled&&sustainedOpen&&!decoderActive&&!absent&&!videoRepairPending&&videoRepairAttempts>0&&
+    if(owned()&&videoStalled&&sustainedOpen&&!decoderActive&&!videoRepairPending&&videoRepairAttempts>0&&
        now-staleVideoSince>=6000&&navigator.onLine&&!restarting&&now-lastVideoRecoveryAt>=15000&&
        (!recovery.lastVideoRebuildAt||now-recovery.lastVideoRebuildAt>=45000)){
       recovery.lastVideoRebuildAt=lastVideoRecoveryAt=lastRecoveryAt=now;health.recovery.requests++;
@@ -3708,7 +3737,7 @@ function ucrStartNativeRtpHealth(pc){
     const rate=(key,scale)=>v&&last&&(v.id??v.ssrc)===(last.id??last.ssrc)&&elapsed>0&&elapsed<=3000&&
       Number.isFinite(v[key])&&Number.isFinite(last[key])&&v[key]>=last[key]
       ?Math.round((v[key]-last[key])*scale/elapsed):null;
-    health.video={remoteLoss:cur.vRemoteLoss,lossCap:videoLossCap,decodedFps:rate("framesDecoded",1000),receivedKbps:rate("bytesReceived",8),
+    health.video={remoteLoss:cur.vRemoteLoss,lossCap:videoLossCap,pliWindows:repairBursts.length,decodedFps:rate("framesDecoded",1000),receivedKbps:rate("bytesReceived",8),
       width:v?.frameWidth??null,height:v?.frameHeight??null,dropped:v?.framesDropped??null,
       freezes:v?.freezeCount??null,freezeMs:Number.isFinite(v?.totalFreezesDuration)?Math.round(v.totalFreezesDuration*1000):null};
     health.last={outBytes:cur.outBytes,framesEncoded:cur.framesEncoded,inBytes:cur.inBytes,framesDecoded:cur.framesDecoded,
@@ -3803,10 +3832,8 @@ function ucrWatchNativeRtpVideo(){
     if(!counters.firstRenderedAt){counters.firstRenderedAt=at;counters.firstReceivedAt=at;counters.firstDecodedAt=at;}
     counters.lastRenderedAt=at;counters.lastDecodedAt=at;
     if(meta&&meta.width)counters.nativeRtpResolution=meta.width+"x"+meta.height;
-    if(ucrActivationStartedAt&&ucrActivationFirstVideoMs===null&&e2eeAdapterReady){
-      ucrActivationFirstVideoMs=Math.max(0,Math.round(performance.now()-ucrActivationStartedAt));
-      ucrSetMediaActivationStage("FIRST_VIDEO_RENDERED");
-    }
+    if(ucrActivationStartedAt&&ucrActivationFirstVideoMs===null&&e2eeAdapterReady&&
+       window.__ucrNativeRtpE2ee?.openedVideo>0)window.ucrFirstAuthenticatedVideoRendered();
     video.requestVideoFrameCallback(step);
   };
   video.requestVideoFrameCallback(step);

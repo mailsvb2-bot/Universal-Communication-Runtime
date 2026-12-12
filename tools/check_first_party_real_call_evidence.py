@@ -50,6 +50,14 @@ def _timestamp(value: object) -> datetime:
 def _events(report: dict) -> dict[str, datetime]:
     events = report.get("recentEvents")
     require(isinstance(events, list), "recent event history missing")
+    # Long calls evict activation markers from the rolling event tail. The
+    # client resets its head on every Join. Never borrow an older admission
+    # when the tail contains a new Join.
+    head = report.get("firstEvents")
+    if isinstance(head, list) and not any(
+        isinstance(e, dict) and e.get("safe") == "Join requested" for e in events
+    ):
+        events = head + events
     found: dict[str, datetime] = {}
     for item in events:
         if isinstance(item, dict) and isinstance(item.get("safe"), str):
@@ -127,10 +135,6 @@ def inspect(report: dict, label: str) -> dict[str, object]:
     captured_ms = int(_timestamp(report.get("capturedAt")).timestamp() * 1000)
     require(0 <= captured_ms - last_rendered <= MAX_VIDEO_STALL_MS,
             f"{label}: final remote video frame stale")
-    require(isinstance(audio.get("received"), int) and audio["received"] > 0,
-            f"{label}: no remote audio received")
-    require(isinstance(audio.get("scheduled"), int) and audio["scheduled"] > 0,
-            f"{label}: no remote audio scheduled for playback")
     require(report.get("audioPlayback") == "running",
             f"{label}: audio playback not running")
     # Enough decoded samples must reach the playback scheduler for the full
@@ -139,15 +143,54 @@ def inspect(report: dict, label: str) -> dict[str, object]:
     require(e2ee_at is not None, f"{label}: E2EE timing evidence missing")
     audio_seconds = (_timestamp(report.get("capturedAt")) - e2ee_at).total_seconds()
     require(audio_seconds >= 5, f"{label}: insufficient sustained audio observation")
-    audio_fps = audio["scheduled"] / audio_seconds
-    require(audio_fps >= MIN_SUSTAINED_AUDIO_FPS,
-            f"{label}: scheduled audio {audio_fps:.1f}fps below {MIN_SUSTAINED_AUDIO_FPS}fps")
-    dropped_audio = audio.get("dropped")
-    require(isinstance(dropped_audio, int) and dropped_audio >= 0,
-            f"{label}: audio drop evidence missing")
-    drop_fraction = dropped_audio / (dropped_audio + audio["scheduled"])
-    require(drop_fraction <= MAX_AUDIO_DROP_FRACTION,
-            f"{label}: audio drop fraction {drop_fraction:.1%} exceeds {MAX_AUDIO_DROP_FRACTION:.0%}")
+    if report.get("mediaTransport") == "native-e2ee-rtp":
+        # The WebCodecs scheduling counters are intentionally zero for
+        # native Opus. Require proof at each layer: authenticated frames,
+        # actual NetEq output at 48 kHz, and a live, audible HTML sink.
+        health = report.get("nativeRtpHealth") or {}
+        voice = health.get("audio") or {}
+        sink = ((report.get("audioPath") or {}).get("playback") or {}).get("rtpElement") or {}
+        require(sink.get("paused") is False and sink.get("muted") is False and
+                sink.get("trackState") == "live" and sink.get("trackMuted") is False and
+                isinstance(sink.get("volume"), (int, float)) and 0 < sink["volume"] <= 1,
+                f"{label}: inactive RTP audio sink")
+        received = voice.get("authenticatedFrames")
+        emitted = voice.get("emittedSamples")
+        concealed = voice.get("concealedSamples")
+        last_playout = voice.get("lastPlayoutAt")
+        require(isinstance(last_playout, int) and 0 <= captured_ms - last_playout <= 2000,
+                f"{label}: stale RTP audio output")
+        require(isinstance(received, int) and received >= MIN_SUSTAINED_AUDIO_FPS * audio_seconds,
+                f"{label}: insufficient authenticated RTP audio frames")
+        require(isinstance(emitted, int) and emitted >= 48000 * audio_seconds * 0.9 and
+                isinstance(concealed, int) and concealed >= 0,
+                f"{label}: insufficient RTP audio playout samples")
+        fraction = concealed / emitted
+        require(fraction <= MAX_AUDIO_DROP_FRACTION,
+                f"{label}: concealed RTP audio fraction {fraction:.1%} exceeds limit")
+        require((health.get("recovery") or {}).get("videoState") == "flowing",
+                f"{label}: RTP video not flowing")
+        audio_evidence = {"received_audio_frames": received,
+                          "authenticated_audio_fps": round(received / audio_seconds, 2),
+                          "emitted_audio_samples": emitted,
+                          "concealed_audio_fraction": round(fraction, 4)}
+    else:
+        require(isinstance(audio.get("received"), int) and audio["received"] > 0,
+                f"{label}: no remote audio received")
+        require(isinstance(audio.get("scheduled"), int) and audio["scheduled"] > 0,
+                f"{label}: no remote audio scheduled for playback")
+        audio_fps = audio["scheduled"] / audio_seconds
+        require(audio_fps >= MIN_SUSTAINED_AUDIO_FPS,
+                f"{label}: scheduled audio {audio_fps:.1f}fps below {MIN_SUSTAINED_AUDIO_FPS}fps")
+        dropped_audio = audio.get("dropped")
+        require(isinstance(dropped_audio, int) and dropped_audio >= 0,
+                f"{label}: audio drop evidence missing")
+        drop_fraction = dropped_audio / (dropped_audio + audio["scheduled"])
+        require(drop_fraction <= MAX_AUDIO_DROP_FRACTION,
+                f"{label}: audio drop fraction {drop_fraction:.1%} exceeds {MAX_AUDIO_DROP_FRACTION:.0%}")
+        audio_evidence = {"received_audio_frames": audio["received"],
+                          "scheduled_audio_fps": round(audio_fps, 2),
+                          "audio_drop_fraction": round(drop_fraction, 4)}
     stall = video.get("renderStallMs")
     require(isinstance(stall, (float, int)) and 0 <= stall <= MAX_VIDEO_STALL_MS,
             f"{label}: video stall {stall!r} ms exceeds {MAX_VIDEO_STALL_MS}")
@@ -191,9 +234,7 @@ def inspect(report: dict, label: str) -> dict[str, object]:
             "rendered_frames": video["rendered"],
             "sustained_video_fps": round(fps, 2),
             "sustained_observation_ms": observed_ms,
-            "received_audio_frames": audio["received"],
-            "scheduled_audio_fps": round(audio_fps, 2),
-            "audio_drop_fraction": round(drop_fraction, 4),
+            **audio_evidence,
             "observed_phases": sorted(events)}
 
 
