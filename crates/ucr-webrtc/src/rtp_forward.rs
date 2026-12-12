@@ -50,7 +50,7 @@ pub const RTP_ROUTE_REFRESH: Duration = Duration::from_millis(250);
 /// `DataChannel` `UCRKFRQ1` relay): many receivers cannot cause a keyframe storm.
 const RTP_PLI_INTERVAL_MS: u64 = 250;
 const RTP_MAX_SESSIONS: usize = 4096;
-/// Subscriber-leg audio loss is relayed to the publisher at most this often.
+/// Subscriber-leg media loss is relayed to the publisher at most this often.
 const RTP_LOSS_FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
 /// Drop old observations if a feedback tick was delayed. This is a maximum
 /// age, not a license to resend one observation on every relay tick.
@@ -303,14 +303,8 @@ struct RtpEndpoint {
     peer: Weak<RTCPeerConnection>,
     audio: Arc<TrackLocalStaticRTP>,
     video: Arc<TrackLocalStaticRTP>,
-    /// SSRC of this session's own published video (for PLI), 0 = unknown.
-    video_ssrc: AtomicU32,
-    /// SSRC / extended highest sequence number of this session's own
-    /// published audio, for relayed loss feedback (0 = unknown).
-    audio_ssrc: AtomicU32,
-    audio_ext_seq: AtomicU32,
-    /// Audio loss reported by the subscribers of this publisher.
-    audio_loss: Mutex<SubscriberLoss>,
+    audio_feedback: StreamFeedback,
+    video_feedback: StreamFeedback,
     last_pli_ms: AtomicU64,
     /// Subscriber-leg retransmission history (SFU-owned NACK responder).
     audio_history: Mutex<PacketHistory>,
@@ -585,16 +579,7 @@ pub async fn prepare_rtp_session(
     peer: &Arc<RTCPeerConnection>,
     session_id: &SessionId,
 ) -> Result<(), webrtc::Error> {
-    let audio = Arc::new(TrackLocalStaticRTP::new(
-        opus_capability(),
-        "audio".to_owned(),
-        "ucr-e2ee".to_owned(),
-    ));
-    let video = Arc::new(TrackLocalStaticRTP::new(
-        vp8_capability(),
-        "video".to_owned(),
-        "ucr-e2ee".to_owned(),
-    ));
+    let endpoint = Arc::new(RtpEndpoint::new(Arc::downgrade(peer)));
     let init = || {
         Some(RTCRtpTransceiverInit {
             direction: RTCRtpTransceiverDirection::Sendrecv,
@@ -603,28 +588,16 @@ pub async fn prepare_rtp_session(
     };
     let audio_transceiver = peer
         .add_transceiver_from_track(
-            Arc::clone(&audio) as Arc<dyn TrackLocal + Send + Sync>,
+            Arc::clone(&endpoint.audio) as Arc<dyn TrackLocal + Send + Sync>,
             init(),
         )
         .await?;
     let video_transceiver = peer
         .add_transceiver_from_track(
-            Arc::clone(&video) as Arc<dyn TrackLocal + Send + Sync>,
+            Arc::clone(&endpoint.video) as Arc<dyn TrackLocal + Send + Sync>,
             init(),
         )
         .await?;
-    let endpoint = Arc::new(RtpEndpoint {
-        peer: Arc::downgrade(peer),
-        audio,
-        video,
-        video_ssrc: AtomicU32::new(0),
-        audio_ssrc: AtomicU32::new(0),
-        audio_ext_seq: AtomicU32::new(0),
-        audio_loss: Mutex::new(SubscriberLoss::default()),
-        last_pli_ms: AtomicU64::new(0),
-        audio_history: Mutex::new(PacketHistory::new()),
-        video_history: Mutex::new(PacketHistory::new()),
-    });
     let own = key(session_id);
     if let Ok(mut hub) = HUB.lock() {
         hub.retain(|_, entry| entry.peer.strong_count() > 0);
@@ -648,7 +621,8 @@ pub async fn prepare_rtp_session(
             Arc::downgrade(&endpoint),
         ));
     }
-    tokio::spawn(relay_subscriber_loss(Arc::downgrade(&endpoint)));
+    let weak = Arc::downgrade(&endpoint);
+    tokio::spawn(relay_subscriber_loss(own.clone(), weak));
     let source = session_id.clone();
     let weak_endpoint = Arc::downgrade(&endpoint);
     peer.on_track(Box::new(move |track, _receiver, _transceiver| {
@@ -679,6 +653,26 @@ pub async fn prepare_rtp_session(
     Ok(())
 }
 
+// SRTCP delivers the complete compound to every destination stream. A NACK
+// from another leg must never index this leg's unrelated sequence space.
+fn repair_for_stream(
+    packet: &(dyn rtcp::packet::Packet + Send + Sync),
+    kind: RtpRouteKind,
+    ssrc: u32,
+) -> bool {
+    if ssrc == 0 {
+        return false;
+    }
+    let any = packet.as_any();
+    if let Some(nack) = any.downcast_ref::<TransportLayerNack>() {
+        return nack.media_ssrc == ssrc;
+    }
+    // FIR names its targets in the command entries, not the common header.
+    kind == RtpRouteKind::Video
+        && (any.is::<PictureLossIndication>() || any.is::<FullIntraRequest>())
+        && packet.destination_ssrc().contains(&ssrc)
+}
+
 /// Subscriber -> SFU RTCP: answers NACKs from the SFU-owned packet history
 /// and relays keyframe requests (PLI/FIR, unrecoverable gaps) to publishers.
 async fn serve_subscriber_rtcp(
@@ -687,24 +681,34 @@ async fn serve_subscriber_rtcp(
     subscriber: String,
     weak: std::sync::Weak<RtpEndpoint>,
 ) {
+    let mut leg_ssrc = None;
     while let Ok((packets, _)) = sender.read_rtcp().await {
-        let mut wants_keyframe = packets.iter().any(|packet| {
-            let any = packet.as_any();
-            any.downcast_ref::<PictureLossIndication>().is_some()
-                || any.downcast_ref::<FullIntraRequest>().is_some()
-        });
+        // One fixed send encoding per SFU transceiver for its lifetime.
+        if leg_ssrc.is_none() {
+            let params = sender.get_parameters().await;
+            if let [encoding] = params.encodings.as_slice()
+                && encoding.ssrc != 0
+            {
+                leg_ssrc = Some(encoding.ssrc);
+            }
+        }
         let Some(endpoint) = weak.upgrade() else {
             break;
         };
         if !endpoint_is_current(&subscriber, &endpoint) {
             break;
         }
-        if kind == RtpRouteKind::Audio
-            && let Some(fraction_lost) = audio_fraction_lost(&packets)
-        {
-            record_subscriber_loss(&subscriber, &endpoint, fraction_lost);
+        let Some(ssrc) = leg_ssrc else { continue };
+        // BUNDLE can deliver a compound RR/SR with both audio and video
+        // blocks. Match the subscriber leg's SSRC, never the publisher SSRC.
+        if let Some(loss) = stream_fraction_lost(&packets, ssrc) {
+            record_subscriber_loss(&subscriber, &endpoint, kind, loss);
         }
+        let mut wants_keyframe = false;
         for packet in &packets {
+            if !repair_for_stream(packet.as_ref(), kind, ssrc) {
+                continue;
+            }
             if let Some(nack) = packet.as_any().downcast_ref::<TransportLayerNack>() {
                 let seqs: Vec<u16> = nack
                     .nacks
@@ -755,9 +759,11 @@ async fn serve_subscriber_rtcp(
                     RTP_UNRECOVERABLE_GAPS.fetch_add(1, Ordering::Relaxed);
                     wants_keyframe = true;
                 }
+            } else {
+                wants_keyframe = true;
             }
         }
-        if wants_keyframe {
+        if wants_keyframe && endpoint_is_current(&subscriber, &endpoint) {
             relay_keyframe_request_to_publishers_of(&subscriber).await;
         }
     }
@@ -916,20 +922,21 @@ impl PublisherSequence {
 
 async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpEndpoint>) {
     let kind = if track.kind() == RTPCodecType::Audio {
-        own.audio_ssrc.store(track.ssrc(), Ordering::Relaxed);
         RtpRouteKind::Audio
     } else {
-        own.video_ssrc.store(track.ssrc(), Ordering::Relaxed);
         RtpRouteKind::Video
     };
+    let feedback = own.feedback(kind);
+    feedback.bind(track.ssrc());
     let mut routes: Vec<(String, Arc<RtpEndpoint>)> = Vec::new();
     let mut refreshed: Option<Instant> = None;
     let mut sequence = PublisherSequence::default();
     while let Ok((mut packet, _)) = track.read_rtp().await {
         observe_sealed_payload(kind, &packet.payload);
-        if kind == RtpRouteKind::Audio {
-            own.observe_audio_sequence(packet.header.sequence_number);
+        if feedback.ssrc.load(Ordering::Relaxed) != track.ssrc() {
+            break;
         }
+        feedback.observe_sequence(packet.header.sequence_number);
         // A replaced peer must never inherit the replacement session routes.
         let current = HUB.lock().is_ok_and(|hub| {
             hub.get(&key(&source))
@@ -1021,26 +1028,72 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
     }
 }
 
-/// Loss reported by each subscriber leg of one publisher's audio.
-///
-/// The SFU terminates RTCP per leg, so without this the publisher only ever
-/// sees the loss of its own uplink: a lossy *downlink* of a receiver never
-/// reaches the sender's Opus encoder and in-band FEC stays off exactly when
-/// it is needed (audit P1-7). Only content-free loss fractions are relayed;
-/// media, keys and the E2EE envelope are untouched.
+/// The publisher has separate RTP sequence spaces and downstream loss
+/// samples for Opus and VP8. A new track cannot inherit queued feedback.
+#[derive(Default)]
+struct StreamFeedback {
+    ssrc: AtomicU32,
+    ext_seq: AtomicU32,
+    loss: Mutex<SubscriberLoss>,
+}
+
+impl StreamFeedback {
+    fn bind(&self, ssrc: u32) {
+        if let Ok(mut loss) = self.loss.lock() {
+            loss.reports.clear();
+            self.ext_seq.store(0, Ordering::Relaxed);
+            self.ssrc.store(ssrc, Ordering::Relaxed);
+        }
+    }
+
+    fn observe_sequence(&self, seq: u16) {
+        let next = extend_sequence(self.ext_seq.load(Ordering::Relaxed), seq);
+        self.ext_seq.store(next, Ordering::Relaxed);
+    }
+}
+
+impl RtpEndpoint {
+    fn new(peer: Weak<RTCPeerConnection>) -> Self {
+        let track = |codec, name: &str| {
+            Arc::new(TrackLocalStaticRTP::new(
+                codec,
+                name.to_owned(),
+                "ucr-e2ee".to_owned(),
+            ))
+        };
+        Self {
+            peer,
+            audio: track(opus_capability(), "audio"),
+            video: track(vp8_capability(), "video"),
+            audio_feedback: StreamFeedback::default(),
+            video_feedback: StreamFeedback::default(),
+            last_pli_ms: AtomicU64::new(0),
+            audio_history: Mutex::new(PacketHistory::new()),
+            video_history: Mutex::new(PacketHistory::new()),
+        }
+    }
+
+    fn feedback(&self, kind: RtpRouteKind) -> &StreamFeedback {
+        match kind {
+            RtpRouteKind::Audio => &self.audio_feedback,
+            RtpRouteKind::Video => &self.video_feedback,
+        }
+    }
+}
+
+/// The SFU terminates RTCP per leg. Relay only loss fractions, never
+/// subscriber identifiers, media, keys or the subscriber's sequence space.
 #[derive(Default)]
 struct SubscriberLoss {
-    /// subscriber session key -> (`fraction_lost` 0..=255, received at ms).
-    reports: HashMap<String, (u8, u64)>,
+    reports: HashMap<String, (u8, u64, Weak<RtpEndpoint>)>,
 }
 
 impl SubscriberLoss {
-    fn record(&mut self, subscriber: &str, fraction_lost: u8, now: u64) {
+    fn record(&mut self, id: &str, loss: u8, now: u64, owner: Weak<RtpEndpoint>) {
         self.reports
-            .retain(|_, (_, at)| now.saturating_sub(*at) < RTP_LOSS_REPORT_TTL_MS);
-        if self.reports.len() < RTP_MAX_SESSIONS || self.reports.contains_key(subscriber) {
-            self.reports
-                .insert(subscriber.to_owned(), (fraction_lost, now));
+            .retain(|_, (_, at, _)| now.saturating_sub(*at) < RTP_LOSS_REPORT_TTL_MS);
+        if self.reports.len() < RTP_MAX_SESSIONS || self.reports.contains_key(id) {
+            self.reports.insert(id.to_owned(), (loss, now, owner));
         }
     }
 
@@ -1050,8 +1103,8 @@ impl SubscriberLoss {
         self.reports
             .drain()
             .map(|(_, report)| report)
-            .filter(|(_, at)| now.saturating_sub(*at) < RTP_LOSS_REPORT_TTL_MS)
-            .map(|(fraction, _)| fraction)
+            .filter(|(_, at, _)| now.saturating_sub(*at) < RTP_LOSS_REPORT_TTL_MS)
+            .map(|(fraction, _, _)| fraction)
             .max()
             .filter(|fraction| *fraction > 0)
     }
@@ -1059,7 +1112,10 @@ impl SubscriberLoss {
 
 /// Highest `fraction_lost` in the report blocks of one subscriber RTCP
 /// compound (RR, or SR when the subscriber also sends on that m-line).
-fn audio_fraction_lost(packets: &[Box<dyn rtcp::packet::Packet + Send + Sync>]) -> Option<u8> {
+fn stream_fraction_lost(
+    packets: &[Box<dyn rtcp::packet::Packet + Send + Sync>],
+    ssrc: u32,
+) -> Option<u8> {
     packets
         .iter()
         .flat_map(|packet| {
@@ -1072,16 +1128,9 @@ fn audio_fraction_lost(packets: &[Box<dyn rtcp::packet::Packet + Send + Sync>]) 
                 })
                 .unwrap_or_default()
         })
+        .filter(|report| ssrc != 0 && report.ssrc == ssrc)
         .map(|report| report.fraction_lost)
         .max()
-}
-
-impl RtpEndpoint {
-    /// Single writer: the publisher's own audio `forward_track` task.
-    fn observe_audio_sequence(&self, seq: u16) {
-        let next = extend_sequence(self.audio_ext_seq.load(Ordering::Relaxed), seq);
-        self.audio_ext_seq.store(next, Ordering::Relaxed);
-    }
 }
 
 /// Extend a 16-bit RTP sequence number with the wrap count of `previous`.
@@ -1102,9 +1151,18 @@ fn extend_sequence(previous: u32, seq: u16) -> u32 {
     }
 }
 
-fn record_subscriber_loss(subscriber: &str, endpoint: &Arc<RtpEndpoint>, fraction_lost: u8) {
+fn record_subscriber_loss(
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+    fraction_lost: u8,
+) {
     RTP_SUBSCRIBER_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
-    let source = endpoint.audio_history.lock().ok().and_then(|history| {
+    let history = match kind {
+        RtpRouteKind::Audio => &endpoint.audio_history,
+        RtpRouteKind::Video => &endpoint.video_history,
+    };
+    let source = history.lock().ok().and_then(|history| {
         history
             .owner
             .as_ref()
@@ -1112,16 +1170,15 @@ fn record_subscriber_loss(subscriber: &str, endpoint: &Arc<RtpEndpoint>, fractio
     });
     // Only a publisher currently routed to this subscriber receives it.
     if let Some((id, publisher)) = source
-        && route_allowed(&id, &publisher, subscriber, endpoint, RtpRouteKind::Audio)
-        && let Ok(mut loss) = publisher.audio_loss.lock()
+        && route_allowed(&id, &publisher, subscriber, endpoint, kind)
+        && let Ok(mut loss) = publisher.feedback(kind).loss.lock()
     {
-        loss.record(subscriber, fraction_lost, now_ms());
+        let owner = Arc::downgrade(endpoint);
+        loss.record(subscriber, fraction_lost, now_ms(), owner);
     }
 }
 
-/// RTCP receiver report carrying the subscribers' worst audio loss for the
-/// publisher's own audio SSRC (libwebrtc feeds RR `fraction_lost` to the Opus
-/// encoder: packet-loss percentage -> in-band FEC / bitrate).
+/// Address feedback to the publisher's matching media SSRC.
 fn loss_feedback_report(media_ssrc: u32, ext_seq: u32, fraction_lost: u8) -> ReceiverReport {
     ReceiverReport {
         ssrc: 0,
@@ -1138,7 +1195,29 @@ fn loss_feedback_report(media_ssrc: u32, ext_seq: u32, fraction_lost: u8) -> Rec
     }
 }
 
-async fn relay_subscriber_loss(weak: Weak<RtpEndpoint>) {
+fn take_feedback(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+) -> Option<ReceiverReport> {
+    let stream = publisher.feedback(kind);
+    let mut loss = stream.loss.lock().ok()?;
+    if loss.reports.is_empty() {
+        return None;
+    }
+    // A subscription can be withdrawn or replaced between RR and flush.
+    loss.reports.retain(|subscriber, (_, _, owner)| {
+        owner
+            .upgrade()
+            .is_some_and(|target| route_allowed(id, publisher, subscriber, &target, kind))
+    });
+    let fraction = loss.take_worst(now_ms())?;
+    let ssrc = stream.ssrc.load(Ordering::Relaxed);
+    let seq = stream.ext_seq.load(Ordering::Relaxed);
+    (ssrc != 0).then(|| loss_feedback_report(ssrc, seq, fraction))
+}
+
+async fn relay_subscriber_loss(id: String, weak: Weak<RtpEndpoint>) {
     let mut tick = tokio::time::interval(RTP_LOSS_FEEDBACK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1146,44 +1225,36 @@ async fn relay_subscriber_loss(weak: Weak<RtpEndpoint>) {
         let Some(publisher) = weak.upgrade() else {
             break;
         };
-        let ssrc = publisher.audio_ssrc.load(Ordering::Relaxed);
-        if ssrc == 0 {
-            continue;
-        }
-        let Some(fraction) = publisher
-            .audio_loss
-            .lock()
-            .ok()
-            .and_then(|mut loss| loss.take_worst(now_ms()))
-        else {
-            continue;
-        };
         let Some(peer) = publisher.peer.upgrade() else {
             break;
         };
-        let report: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(loss_feedback_report(
-            ssrc,
-            publisher.audio_ext_seq.load(Ordering::Relaxed),
-            fraction,
-        ));
-        drop(publisher);
-        if peer.write_rtcp(&[report]).await.is_ok() {
-            RTP_RELAYED_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
+        for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+            if let Some(report) = take_feedback(&id, &publisher, kind)
+                && peer.write_rtcp(&[Box::new(report)]).await.is_ok()
+            {
+                RTP_RELAYED_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
 
-async fn request_keyframe(publisher: &RtpEndpoint) {
-    let ssrc = publisher.video_ssrc.load(Ordering::Relaxed);
-    if ssrc == 0 {
-        return;
-    }
-    let now = now_ms();
-    let last = publisher.last_pli_ms.load(Ordering::Relaxed);
+// A route admission, subscriber PLI and application hint can arrive on
+// different tasks at once. Reserve the interval before the async write.
+fn reserve_keyframe(last_ms: &AtomicU64, now: u64) -> bool {
+    let last = last_ms.load(Ordering::Relaxed);
     if last != 0 && now.saturating_sub(last) < RTP_PLI_INTERVAL_MS {
+        return false;
+    }
+    last_ms
+        .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
+async fn request_keyframe(publisher: &RtpEndpoint) {
+    let ssrc = publisher.video_feedback.ssrc.load(Ordering::Relaxed);
+    if ssrc == 0 || !reserve_keyframe(&publisher.last_pli_ms, now_ms()) {
         return;
     }
-    publisher.last_pli_ms.store(now, Ordering::Relaxed);
     let Some(peer) = publisher.peer.upgrade() else {
         return;
     };
@@ -1356,7 +1427,48 @@ mod tests {
     }
 
     #[test]
-    fn subscriber_audio_loss_reaches_publisher_feedback() {
+    fn repairs_only_reach_the_named_subscriber_stream() {
+        use rtcp::payload_feedbacks::full_intra_request::FirEntry;
+        let nack = TransportLayerNack {
+            media_ssrc: 7,
+            ..Default::default()
+        };
+        let pli = PictureLossIndication {
+            sender_ssrc: 1,
+            media_ssrc: 8,
+        };
+        let fir = FullIntraRequest {
+            sender_ssrc: 1,
+            media_ssrc: 0,
+            fir: vec![FirEntry {
+                ssrc: 8,
+                sequence_number: 1,
+            }],
+        };
+        let audio = RtpRouteKind::Audio;
+        let video = RtpRouteKind::Video;
+        assert!(repair_for_stream(&nack, audio, 7));
+        assert!(!repair_for_stream(&nack, video, 8));
+        assert!(!repair_for_stream(&pli, audio, 8));
+        assert!(!repair_for_stream(&pli, video, 7));
+        assert!(repair_for_stream(&pli, video, 8));
+        assert!(!repair_for_stream(&fir, video, 0));
+        assert!(!repair_for_stream(&fir, video, 7));
+        assert!(repair_for_stream(&fir, video, 8));
+    }
+
+    #[test]
+    fn keyframe_requests_share_one_interval_from_startup() {
+        let last = AtomicU64::new(0);
+        assert!(reserve_keyframe(&last, 0));
+        assert!(!reserve_keyframe(&last, 0));
+        assert!(!reserve_keyframe(&last, RTP_PLI_INTERVAL_MS - 1));
+        assert!(reserve_keyframe(&last, RTP_PLI_INTERVAL_MS + 1));
+        assert!(!reserve_keyframe(&last, RTP_PLI_INTERVAL_MS + 2));
+    }
+
+    #[test]
+    fn subscriber_loss_is_scoped_to_the_published_stream() {
         use webrtc::util::{Marshal as _, Unmarshal as _};
         // RR and SR (sendrecv subscriber) report blocks both carry the leg loss.
         let rr: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(ReceiverReport {
@@ -1388,31 +1500,35 @@ mod tests {
             sender_ssrc: 0,
             media_ssrc: 1,
         });
-        assert_eq!(audio_fraction_lost(&[rr]), Some(13));
-        assert_eq!(audio_fraction_lost(&[sr]), Some(9));
-        assert_eq!(audio_fraction_lost(&[pli]), None);
+        let compound = [rr];
+        assert_eq!(stream_fraction_lost(&compound, 1), Some(5));
+        assert_eq!(stream_fraction_lost(&compound, 2), Some(13));
+        assert_eq!(stream_fraction_lost(&compound, 3), None);
+        assert_eq!(stream_fraction_lost(&compound, 0), None);
+        assert_eq!(stream_fraction_lost(&[sr], 1), Some(9));
+        assert_eq!(stream_fraction_lost(&[pli], 1), None);
 
         // Worst fresh subscriber governs; zero/expired reports relay nothing.
         let mut loss = SubscriberLoss::default();
         assert_eq!(loss.take_worst(1_000), None);
-        loss.record("a", 0, 1_000);
+        loss.record("a", 0, 1_000, Weak::new());
         assert_eq!(loss.take_worst(1_000), None);
-        loss.record("b", 6, 1_000); // ~2.3 % on subscriber b's downlink
-        loss.record("c", 3, 2_000);
+        loss.record("b", 6, 1_000, Weak::new()); // ~2.3 % on subscriber b's downlink
+        loss.record("c", 3, 2_000, Weak::new());
         assert_eq!(loss.take_worst(2_000), Some(6));
         assert_eq!(loss.take_worst(2_250), None, "never replay one sample");
-        loss.record("b", 6, 2_500);
-        loss.record("c", 3, 2_500);
-        loss.record("b", 0, 3_000);
+        loss.record("b", 6, 2_500, Weak::new());
+        loss.record("c", 3, 2_500, Weak::new());
+        loss.record("b", 0, 3_000, Weak::new());
         assert_eq!(loss.take_worst(3_000), Some(3));
-        loss.record("c", 3, 2_000);
+        loss.record("c", 3, 2_000, Weak::new());
         assert_eq!(
             loss.take_worst(2_000 + RTP_LOSS_REPORT_TTL_MS),
             None,
             "stale reports expire"
         );
-        loss.record("c", 3, 20_000);
-        loss.record("d", 1, 50_000);
+        loss.record("c", 3, 20_000, Weak::new());
+        loss.record("d", 1, 50_000, Weak::new());
         assert_eq!(loss.reports.len(), 1, "expired subscribers are pruned");
 
         // The relayed report addresses the publisher's own audio SSRC and
@@ -1424,6 +1540,73 @@ mod tests {
         assert_eq!(parsed.reports[0].ssrc, 0xABCD_0001);
         assert_eq!(parsed.reports[0].fraction_lost, 6);
         assert_eq!(parsed.reports[0].last_sequence_number, 0x0002_0010);
+    }
+
+    #[test]
+    fn queued_loss_requires_the_same_authorized_subscriber_at_flush() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("rtp-feedback-source");
+        let target = id("rtp-feedback-target");
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        let video = RtpRouteKind::Video;
+        publisher.video_feedback.bind(171);
+        publisher.video_feedback.observe_sequence(349);
+        let src = key(&source);
+        let dst = key(&target);
+        let history = &subscriber.video_history;
+        history.lock().unwrap().bind(&src, &publisher);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), Arc::clone(&publisher));
+            hub.insert(dst.clone(), Arc::clone(&subscriber));
+        }
+        let admit = || {
+            let targets = Some(vec![target.clone()]);
+            set_rtp_routes(&source, None, targets, Some(Arc::new(|_| true)));
+        };
+        let queue = || record_subscriber_loss(&dst, &subscriber, video, 12);
+        let flush = || take_feedback(&src, &publisher, video);
+        admit();
+        queue();
+        assert!(take_feedback(&src, &publisher, RtpRouteKind::Audio).is_none());
+        let rr = flush().unwrap();
+        assert_eq!(rr.reports[0].ssrc, 171);
+        assert_eq!(rr.reports[0].last_sequence_number, 349);
+        assert_eq!(rr.reports[0].fraction_lost, 12);
+        assert!(flush().is_none());
+
+        queue();
+        set_rtp_routes(&source, None, None, None);
+        assert!(flush().is_none());
+        admit();
+        queue();
+        let replacement = Arc::new(RtpEndpoint::new(Weak::new()));
+        HUB.lock().unwrap().insert(dst.clone(), replacement);
+        admit();
+        assert!(flush().is_none());
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
+    }
+
+    #[test]
+    fn track_replacement_clears_only_its_feedback() {
+        let audio = StreamFeedback::default();
+        let video = StreamFeedback::default();
+        for stream in [&audio, &video] {
+            stream.bind(7);
+            stream.observe_sequence(65535);
+            stream.observe_sequence(3);
+            let mut loss = stream.loss.lock().unwrap();
+            loss.record("a", 9, 1000, Weak::new());
+        }
+        video.bind(8);
+        assert_eq!(video.ext_seq.load(Ordering::Relaxed), 0);
+        assert_eq!(video.loss.lock().unwrap().take_worst(1200), None);
+        assert_eq!(audio.ext_seq.load(Ordering::Relaxed), 65539);
+        assert_eq!(audio.loss.lock().unwrap().take_worst(1200), Some(9));
     }
 
     #[test]
