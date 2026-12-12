@@ -2963,7 +2963,29 @@ function ucrStartNativeRtpHealth(pc){
   let cleanReports=0,outboundModerateSamples=0,lastOutboundReductionAt=0,lastOutboundSevereAt=0,lastOutboundProbeAbortAt=0;
   const remoteReports=new Map();
   let videoLossCap=4,videoLossUntil=0,lastVideoPressure=0;
-  const initialOpens=Number(window.__ucrNativeRtpE2ee?.openedAudio)||0;
+  // Use one observation period for the transform and the browser counters.
+  // A replaced peer may share the admission's cumulative E2EE counters, but
+  // its jitter buffer starts over. A changed route also retires prev.
+  function recordAudioPlayout(cur){
+    const a=health.audio,w=a.playout;
+    if(!prev||!w||cur.at<=prev.at||cur.at-prev.at>3000||cur.oA<prev.oA||cur.aIn<prev.aIn||
+       cur.neteq.samples<prev.neteq.samples||cur.neteq.jbEmitted<prev.neteq.jbEmitted||
+       cur.aConcealed<prev.aConcealed||(typeof e2eeAdapterReady!=="undefined"&&!e2eeAdapterReady)){
+      a.playout={startedAt:cur.at,endedAt:cur.at,authenticatedFrames:0,authenticatedMs:0,
+        emittedSamples:0,concealedSamples:0,lastPlayoutAt:null};
+      return null;
+    }
+    const packets=cur.aIn-prev.aIn,samples=cur.neteq.samples-prev.neteq.samples;
+    const opened=cur.oA-prev.oA,emitted=cur.neteq.jbEmitted-prev.neteq.jbEmitted;
+    // Estimate the remote packet duration per interval, including a change
+    // between 20/40/60 ms. Unknown intervals only earn the minimum duration.
+    const ms=packets>=5&&samples>0?samples/48/packets:null;
+    const ptime=ms===null?null:ms>=50?60:ms>=30?40:20;
+    w.endedAt=cur.at;w.authenticatedFrames+=opened;w.authenticatedMs+=opened*(ptime??20);
+    w.emittedSamples+=emitted;w.concealedSamples+=cur.aConcealed-prev.aConcealed;
+    if(emitted>0&&opened>0)w.lastPlayoutAt=cur.at;
+    return ptime;
+  }
   const repairBursts=[];
   let lastDecisionAt=0;
   let videoRepairPending=false,videoRepairSelection=null,videoRepairAttempts=0;
@@ -3462,9 +3484,7 @@ function ucrStartNativeRtpHealth(pc){
     health.audio.outboundLossPressure=outboundPressure;
     health.audio.outboundLossLevel=outboundLevel;
     health.audio.packetsLost=cur.aLost;
-    health.audio.authenticatedFrames=Math.max(0,cur.oA-initialOpens);
-    health.audio.emittedSamples=cur.neteq.jbEmitted;
-    if(prev&&cur.neteq.jbEmitted>prev.neteq.jbEmitted&&cur.oA>prev.oA)health.audio.lastPlayoutAt=now;
+    const observedAudioPtime=recordAudioPlayout(cur);
     // SDP is a request. Reserve actual packet overhead if the browser
     // keeps sending shorter packets. Never infer savings from silence.
     const requested=typeof ucrVoicePtimeOf==="function"?ucrVoicePtimeOf(pc.remoteDescription?.sdp):20;
@@ -3488,9 +3508,7 @@ function ucrStartNativeRtpHealth(pc){
         const w={sealMaxMs:n.audioSealWindowMaxMs,openMaxMs:n.audioOpenWindowMaxMs,recvGapMaxMs:n.audioRecvGapWindowMaxMs};
         n.audioSealWindowMaxMs=0;n.audioOpenWindowMaxMs=0;n.audioRecvGapWindowMaxMs=0;
         const t=health.audioTransform||(health.audioTransform={windows:0,last:null,worst:null,slowWindows:0,remotePtime:null});
-        // Remote packet duration from samples per received packet.
-        const dPk=prev?cur.aIn-prev.aIn:0,dS=prev?cur.neteq.samples-prev.neteq.samples:0;
-        if(dPk>=5&&dS>0){const ms=dS/48/dPk;t.remotePtime=ms>=50?60:ms>=30?40:20;}
+        if(observedAudioPtime!==null)t.remotePtime=observedAudioPtime;
         t.windows++;t.last=w;
         const slowGap=typeof ucrSlowRecvGapMs==="function"?ucrSlowRecvGapMs(t.remotePtime):120;
         if(w.openMaxMs>20||w.sealMaxMs>20||w.recvGapMaxMs>slowGap)t.slowWindows++;

@@ -626,6 +626,48 @@ await check("a missing poll cannot turn cached RTCP into new evidence",async()=>
   assert.equal(H(st).voice.remoteLoss,null);
 });
 
+await check("R13 audio observations follow Opus changes and reset on peer or stats replacement",async()=>{
+  const st=harness();
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();
+    m.get("ia").jitterBufferEmittedCount=st.samples;
+    return m;
+  })(st.c.peer.getStats);
+  const sample=(ptime,packets)=>st.step(1,s=>{
+    s.remotePtime=ptime;
+    s.e2ee.openedAudio+=packets-50; // harness adds 50 on each tick
+  });
+  await st.step(1,s=>s.concealed=960);
+  const start=st.now;
+  for(const n of [17,16,17])await sample(60,n);
+  await sample(40,25);
+  await sample(20,50);
+  await sample(20,50);
+  const w=H(st).audio.playout;
+  assert.equal(w.startedAt,start);
+  assert.equal(w.endedAt-start,6000);
+  assert.equal(w.authenticatedFrames,175);
+  assert.equal(w.authenticatedMs,6000);
+  assert.equal(w.emittedSamples,288000);
+  assert.equal(w.concealedSamples,0);
+  assert.equal(w.lastPlayoutAt,st.now);
+
+  st.start(); // the transform keeps the admission's cumulative openedAudio
+  st.samples=st.aIn=st.concealed=0;
+  await sample(60,17);
+  const restored=H(st).audio.playout;
+  assert.equal(restored.startedAt,st.now);
+  assert.equal(restored.authenticatedFrames,0);
+  assert.equal(restored.lastPlayoutAt,null);
+  for(const n of [17,16,17,17,16,17])await sample(60,n);
+  assert.equal(restored.endedAt-restored.startedAt,6000);
+  assert.equal(restored.authenticatedFrames,100);
+  assert.equal(restored.authenticatedMs,6000);
+  assert.equal(restored.emittedSamples,288000);
+  st.samples=0;await sample(60,17);
+  assert.equal(H(st).audio.playout.emittedSamples,0);
+  assert.equal(H(st).audio.playout.lastPlayoutAt,null);
+});
 await check("R13 loss on the viewer video leg limits HD independently of voice",async()=>{
   const st=harness({bwe:3647000});let loss=0,timestamp;
   st.c.peer.getStats=(orig=>async()=>{

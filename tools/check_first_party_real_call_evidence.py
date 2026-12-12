@@ -137,9 +137,8 @@ def inspect(report: dict, label: str) -> dict[str, object]:
             f"{label}: final remote video frame stale")
     require(report.get("audioPlayback") == "running",
             f"{label}: audio playback not running")
-    # Enough decoded samples must reach the playback scheduler for the full
-    # E2EE-active observation, not merely a single nonzero counter.
-    e2ee_at = _events(report).get("Endpoint E2EE transport active")
+    events = _events(report)
+    e2ee_at = events.get("Endpoint E2EE transport active")
     require(e2ee_at is not None, f"{label}: E2EE timing evidence missing")
     audio_seconds = (_timestamp(report.get("capturedAt")) - e2ee_at).total_seconds()
     require(audio_seconds >= 5, f"{label}: insufficient sustained audio observation")
@@ -148,22 +147,38 @@ def inspect(report: dict, label: str) -> dict[str, object]:
         # native Opus. Require proof at each layer: authenticated frames,
         # actual NetEq output at 48 kHz, and a live, audible HTML sink.
         health = report.get("nativeRtpHealth") or {}
-        voice = health.get("audio") or {}
+        voice = (health.get("audio") or {}).get("playout") or {}
         sink = ((report.get("audioPath") or {}).get("playback") or {}).get("rtpElement") or {}
         require(sink.get("paused") is False and sink.get("muted") is False and
                 sink.get("trackState") == "live" and sink.get("trackMuted") is False and
                 isinstance(sink.get("volume"), (int, float)) and 0 < sink["volume"] <= 1,
                 f"{label}: inactive RTP audio sink")
+        # All deltas cover the current peer's sampled interval. Admission
+        # timing above remains a separate requirement across peer rebuilds.
+        started = voice.get("startedAt")
+        ended = voice.get("endedAt")
+        joined_at = events.get("Join requested")
+        require(joined_at is not None and type(started) is int and type(ended) is int and
+                int(joined_at.timestamp() * 1000) <= started <= ended and
+                0 <= captured_ms - ended <= 2000 and ended - started >= 5000,
+                f"{label}: insufficient or stale RTP audio observation")
+        observed_audio_ms = ended - started
         received = voice.get("authenticatedFrames")
+        authenticated_ms = voice.get("authenticatedMs")
         emitted = voice.get("emittedSamples")
         concealed = voice.get("concealedSamples")
         last_playout = voice.get("lastPlayoutAt")
-        require(isinstance(last_playout, int) and 0 <= captured_ms - last_playout <= 2000,
+        require(type(last_playout) is int and started < last_playout <= ended and
+                0 <= captured_ms - last_playout <= 2000,
                 f"{label}: stale RTP audio output")
-        require(isinstance(received, int) and received >= MIN_SUSTAINED_AUDIO_FPS * audio_seconds,
-                f"{label}: insufficient authenticated RTP audio frames")
-        require(isinstance(emitted, int) and emitted >= 48000 * audio_seconds * 0.9 and
-                isinstance(concealed, int) and concealed >= 0,
+        # 60 ms Opus produces only 16.7 packets per second. Count the
+        # duration earned in each interval, even if packetization changed.
+        require(type(received) is int and type(authenticated_ms) is int and
+                20 * received <= authenticated_ms <= 60 * received and
+                authenticated_ms >= observed_audio_ms * 0.9,
+                f"{label}: insufficient authenticated RTP audio duration")
+        require(type(emitted) is int and emitted >= 48 * observed_audio_ms * 0.9 and
+                type(concealed) is int and concealed >= 0,
                 f"{label}: insufficient RTP audio playout samples")
         fraction = concealed / emitted
         require(fraction <= MAX_AUDIO_DROP_FRACTION,
@@ -171,7 +186,9 @@ def inspect(report: dict, label: str) -> dict[str, object]:
         require((health.get("recovery") or {}).get("videoState") == "flowing",
                 f"{label}: RTP video not flowing")
         audio_evidence = {"received_audio_frames": received,
-                          "authenticated_audio_fps": round(received / audio_seconds, 2),
+                          "audio_observation_ms": observed_audio_ms,
+                          "estimated_authenticated_audio_ms": authenticated_ms,
+                          "authenticated_audio_fps": round(1000 * received / observed_audio_ms, 2),
                           "emitted_audio_samples": emitted,
                           "concealed_audio_fraction": round(fraction, 4)}
     else:
@@ -199,7 +216,6 @@ def inspect(report: dict, label: str) -> dict[str, object]:
             f"{label}: protected media was fail-closed")
     require(not failure.get("category"),
             f"{label}: media failure reported: {failure.get('category')}")
-    events = _events(report)
     require("Join requested" in events and "Endpoint E2EE transport active" in events,
             f"{label}: Join→E2EE timing evidence missing")
     start = events["Join requested"]
