@@ -459,6 +459,21 @@ await check("a probe releases video immediately if bandwidth disappears",async()
   assert.equal(H(st).quality.target,0);
   assert.equal(videoChanges(st).at(-1).active,false);
 });
+await check("R13 a running probe must still fit after the link shrinks",async()=>{
+  const st=harness({bwe:110000});await st.step(34);
+  const h=H(st);
+  assert.equal(h.quality.probes,1);
+  assert.ok(h.quality.videoCapBps>25000);
+  // A minimum 24 kbit/s probe still fits, but the active 44 kbit/s cap
+  // would now use the capacity reserved for the encrypted audio packets.
+  await st.step(1,s=>s.bwe=90000);
+  assert.equal(h.quality.target,0);
+  assert.equal(h.quality.probeFailures,1);
+  assert.equal(videoChanges(st).at(-1).active,false);
+  assert.equal(h.quality.audioCapBps,24000);
+  await st.step(15,s=>s.bwe=2000000);
+  assert.equal(h.quality.target,4);
+});
 await check("field loss: protect speech at 19.9% and restore video after a clean window",async()=>{
   const st=harness({bwe:175000});st.overhead=145;st.remoteLoss=0.19921875;
   await st.step(30);

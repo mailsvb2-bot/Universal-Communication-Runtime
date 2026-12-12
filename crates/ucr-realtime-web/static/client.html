@@ -51,8 +51,8 @@ canvas.remote-media.hidden{display:none}
 
 
 /* BEGIN PETRELLINK-CONSUMER-20261113-V3: one-screen call controls, original event handlers retained */
-body{min-height:100dvh;background:radial-gradient(circle at 70% -15%,#163d50,#07111e 70%)}
-main{width:min(100%,1100px);padding:clamp(12px,3vw,34px);margin:auto}
+body{min-height:100dvh;grid-template-columns:minmax(0,1fr);background:radial-gradient(circle at 70% -15%,#163d50,#07111e 70%)}
+main{width:min(100%,1168px);box-sizing:border-box;padding:clamp(12px,3vw,34px);margin:auto;overflow-wrap:anywhere}
 .card{padding:clamp(16px,3vw,28px);border-radius:22px}
 #brand-name{font-size:clamp(1.45rem,4vw,2rem)}
 #intro{font-size:.94rem;margin:4px 0 15px}
@@ -61,7 +61,9 @@ main{width:min(100%,1100px);padding:clamp(12px,3vw,34px);margin:auto}
 .video-card{position:relative;border:1px solid #3b596c;border-radius:18px;overflow:hidden;background:#041018}
 .video-card video,.video-card canvas{aspect-ratio:16/9;min-height:210px;background:#01070d}
 #pl-call-primary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin:16px 0}
-#pl-call-primary button{min-height:56px;padding:10px 6px;border-radius:13px;font-size:.92rem}
+#pl-call-primary button{min-width:0;min-height:56px;padding:10px 6px;border-radius:13px;font-size:.92rem;overflow-wrap:anywhere}
+#pl-call-primary label{grid-column:span 2;display:flex;align-items:center;gap:8px;min-width:0;font-size:.8rem;color:var(--ucr-muted)}
+#pl-call-primary meter{min-width:0;flex:1;width:100%}
 #pl-call-primary #leave{background:#e55f69;color:white}
 #pl-call-more,#pl-room-details,#pl-connection-details,#pl-chat-details{background:#0b2231;border:1px solid #315568;border-radius:15px;padding:10px 14px;margin:12px 0}
 #pl-call-more>summary,#pl-room-details>summary,#pl-connection-details>summary,#pl-chat-details>summary{padding:7px 4px;cursor:pointer;color:#c7e0ec;font-weight:700}
@@ -71,7 +73,17 @@ main{width:min(100%,1100px);padding:clamp(12px,3vw,34px);margin:auto}
 #ucr-diagnostics:not([open]){padding:9px 13px}
 button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #69e5d2;outline-offset:3px}
 @media(min-width:780px){.media{grid-template-columns:minmax(0,1fr) 240px;align-items:start}.media>.video-card:first-child{grid-column:2;grid-row:1}.media>.video-card:last-child{grid-column:1;grid-row:1}.media>.video-card:not(:first-child):not(:last-child){grid-column:1 / -1}}
-@media(max-width:620px){main{padding:10px}.card{padding:14px}.video-card video,.video-card canvas{min-height:170px}#pl-call-primary{gap:6px}#pl-call-primary button{font-size:.76rem;min-height:55px}}
+@media(max-width:779px){
+  main{padding:10px}.card{padding:14px}.brand{flex-wrap:wrap}
+  .video-card video,.video-card canvas{min-height:170px}
+  .pl-call-live .media>.video-card:last-child{order:-1}
+  .pl-call-live #remote-video{aspect-ratio:auto 16/9;max-height:52dvh}
+  .pl-call-live #local-video{min-height:0;height:clamp(104px,17dvh,158px)}
+  #pl-call-primary{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  #pl-call-primary label{grid-column:span 1;flex-direction:column;align-items:stretch;gap:2px}
+  #pl-call-primary meter{flex:none;height:1rem}
+  #pl-call-primary button{font-size:.86rem}
+}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
 /* END PETRELLINK-CONSUMER-20261113-V3 */
 
@@ -120,9 +132,9 @@ button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visi
 <div class="video-card"><header><span id="remote-label">Remote</span><span id="ucr-remote-video-note" role="status" hidden></span></header><video id="remote-video" autoplay muted playsinline webkit-playsinline></video><canvas id="remote-e2ee-canvas" class="remote-media hidden" width="640" height="360" aria-label="Decrypted endpoint-only video"></canvas></div>
 </div>
 <div id="pl-call-primary" role="toolbar" aria-label="Управление звонком">
+<label><span id="ucr-input-label">Микрофон</span><meter id="ucr-input-meter" min="0" max="1" value="0"></meter></label>
+<label><span id="ucr-output-label">Собеседник</span><meter id="ucr-output-meter" min="0" max="1" value="0"></meter></label>
 <button id="mic-toggle" class="secondary" disabled>Mute microphone</button>
-<span style="display:inline-flex;gap:.35rem;align-items:center;font-size:.8rem" aria-label="Уровень микрофона">Микрофон <meter id="ucr-input-meter" min="0" max="1" value="0" style="width:60px"></meter></span>
-<span style="display:inline-flex;gap:.35rem;align-items:center;font-size:.8rem" aria-label="Входящий звук">Собеседник <meter id="ucr-output-meter" min="0" max="1" value="0" style="width:60px"></meter></span>
 <button id="camera-toggle" class="secondary" disabled>Turn camera off</button>
 <button id="sound-unlock" class="secondary" disabled>Enable sound</button>
 <button id="leave" class="secondary" disabled>Завершить</button>
@@ -1383,6 +1395,8 @@ function applyLocale(language){
   document.title=brandNameOverride||tr("defaultTitle");
   ui.intro.textContent=tr("intro");ui.stateLabel.textContent=tr("state");ui.webrtcLabel.textContent=tr("webrtc");ui.packetsLabel.textContent=tr("packets");ui.expiresLabel.textContent=tr("expires");
   ui.localLabel.textContent=tr("you");ui.screenLabel.textContent=tr("yourScreen");ui.remoteLabel.textContent=tr("remote");
+  document.getElementById("ucr-input-label").textContent=tr("microphone");
+  document.getElementById("ucr-output-label").textContent=locale==="ru"?"Собеседник":"Remote audio";
   ui.mic.setAttribute("aria-label",tr("microphone"));ui.camera.setAttribute("aria-label",tr("camera"));ui.reaction.setAttribute("aria-label",tr("reaction"));
   if(ui.mic.options.length)ui.mic.options[0].textContent=tr("defaultMicrophone");
   if(ui.camera.options.length)ui.camera.options[0].textContent=tr("defaultCamera");
@@ -3068,7 +3082,9 @@ function ucrStartNativeRtpHealth(pc){
       ?Math.floor(bwe-ucrVoiceWireBps(audioTierBps[0],health.voice.overheadBytes??160,packetMs)):0;
     const probeFits=probeRoom>=24000&&videoLossCap===4;
     if(tierProbe.until){
-      if(now<tierProbe.until&&probeFits&&outboundLevel<3)return;
+      // Recheck the running encoder cap, not just the minimum needed
+      // to start a new probe, on every estimate in the eight-second window.
+      if(now<tierProbe.until&&probeFits&&probeRoom>=health.quality.videoCapBps&&outboundLevel<3)return;
       const ok=videoLossCap===4&&outboundLevel===0&&target>=1;
       tierProbe.until=0;
       if(ok)tierProbe.backoffMs=30000;
@@ -3161,7 +3177,7 @@ function ucrStartNativeRtpHealth(pc){
       if(owned()){quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;qualityProbing=probing;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.audioTier=audioTier;health.quality.audioCapBps=audioCap;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
         if(probing){tierProbe.until=now+8000;health.quality.probes++;}
         else if(target===0)tierProbe.nextAt=Math.max(tierProbe.nextAt,now+tierProbe.backoffMs);
-        ucrRecordDiagnostic("Native RTP quality tier "+target+(probing?" (probe)":abortProbe?" (probe ended: audio loss)":""),"media");}
+        ucrRecordDiagnostic("Native RTP quality tier "+target+(probing?" (probe)":abortProbe?" (probe ended)":""),"media");}
     }catch(_){if(owned()){health.quality.failures++;cameraDirty=true;}}
     finally{qualityBusy=false;if(cameraDirty&&owned())void applyCameraIntent();}
   }
