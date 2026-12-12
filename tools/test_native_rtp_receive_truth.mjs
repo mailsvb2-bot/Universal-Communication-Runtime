@@ -184,5 +184,67 @@ await check('P1-4',async()=>{
   assert.match(close,/ucrNativeEndpointSession=null/,"full close clears the binding");
   assert.equal((html.match(/ucrBindNativeEndpoint\(\);/g)||[]).length,2,"bound only by the two activation success branches");
 });
+
+const voice=s=>{s.aIn+=25;s.openedAudio+=25;s.inBytes+=4500;s.lastAuth=s.now;};
+const unrendered=s=>{voice(s);s.vIn+=20;s.openedVideo+=12;};
+await check("R13 one late frame cannot rebuild a healthy audio connection",async()=>{
+  for(const payload of [false,true]){
+    const st=harness();
+    await st.step(3,voice);
+    await st.step(1,unrendered);
+    await st.step(20,s=>{voice(s);if(payload)s.vIn+=15;});
+    assert.equal(st.requests,0);
+    assert.equal(st.c.webrtcNeedsPeerRebuild,false);
+    assert.equal(health(st).recovery.videoState,payload?"sender-starved":"remote-video-paused");
+    assert.equal(health(st).recovery.openWindows,0);
+    await st.step(1,s=>{unrendered(s);s.rendered=s.now;});
+    assert.equal(st.note.hidden,true);
+  }
+});
+await check("R13 fresh decode progress repairs the video sink without touching audio",async()=>{
+  const st=harness();let plays=0;
+  st.c.ui={remoteVideo:{paused:true,srcObject:{},requestVideoFrameCallback(){},async play(){plays++;}}};
+  st.c.peer.getStats=(original=>async()=>{
+    const reports=await original();reports.get("iv").framesDecoded=st.openedVideo;return reports;
+  })(st.c.peer.getStats);
+  await st.step(15,unrendered);
+  assert.equal(health(st).recovery.videoState,"render-stalled");
+  assert.ok(plays>0&&plays<=3);
+  assert.equal(st.requests,0);
+  st.c.ui.remoteVideo.paused=false;
+  delete st.c.ui.remoteVideo.requestVideoFrameCallback;
+  await st.step(6,unrendered);
+  assert.equal(health(st).recovery.videoState,"flowing");
+});
+await check("R13 hidden windows, an absent party and session cooldown fence video rebuilds",async()=>{
+  const st=harness();
+  await st.step(8,unrendered);
+  st.c.document.hidden=true;await st.step(20,unrendered);
+  st.c.document.hidden=false;await st.step(5,unrendered);
+  assert.equal(st.requests,0);
+  st.c.ucrRemoteAbsentSince=st.now;
+  await st.step(20,unrendered);assert.equal(st.requests,0);
+  st.c.ucrRemoteAbsentSince=0;
+  await st.step(10,unrendered);assert.equal(st.requests,1);
+  st.c.start(st.c.peer);
+  await st.step(20,unrendered);assert.equal(st.requests,1);
+});
+await check("R13 an autoplay block on native audio remains actionable even with a running context",async()=>{
+  const audio={paused:true,muted:false,volume:1,srcObject:{},async play(){throw Error("blocked");}};
+  const button={addEventListener(_,fn){this.click=fn;}};
+  const c={sessionActive:true,mediaActive:true,ucrNativeRtpMode:true,ucrNativeRtpAudio:audio,
+    window:{ucrLocalRoomAudioContext:{state:"running"}},ui:{soundUnlock:button},tr:x=>x,ucrRecordDiagnostic(){}};
+  vm.runInNewContext(section("function ucrPlaybackRunning(","function holdRoomPresence(")+
+    section('ui.soundUnlock.addEventListener("click",','ui.micToggle.addEventListener("click",')+
+    "this.play=ucrPlayRemoteAudio",c);
+  c.play(false);await new Promise(r=>setImmediate(r));
+  assert.equal(button.disabled,false);assert.equal(button.textContent,"enableSound");
+  audio.play=async()=>{audio.paused=false;};button.click();await new Promise(r=>setImmediate(r));
+  assert.equal(button.disabled,true);assert.equal(button.textContent,"soundEnabled");
+  audio.paused=true;let done;
+  audio.play=()=>new Promise(r=>done=r);button.click();
+  audio.srcObject={};audio.paused=false;done();await new Promise(r=>setImmediate(r));
+  assert.equal(button.disabled,false,"retired stream cannot claim successful playback");
+});
 assert.deepEqual(failures,[],"failed: "+failures.join(", "));
 console.log("PASS: sender-starved != local fault; opened video = subscribed; absent peer = no transport recovery; camera off is explicit on both ends; endpoint survives an owned peer rebuild");

@@ -517,6 +517,14 @@ Promise.resolve().then(async () => {
             )
         legacy_key = f"ucr-browser-legacy-{args.browser}"
         legacy_bytes = [11, 22, 33, 44, 55]
+        native_loopback = None
+        if args.browser in {"chrome", "edge"}:
+            native_loopback = execute_async(
+                base, (ROOT / "tools/native_rtp_loopback.js").read_text(encoding="utf-8")
+            )
+            if not isinstance(native_loopback, dict) or native_loopback.get("ok") is not True:
+                raise RuntimeError(f"Encrypted RTP loopback failed: {native_loopback!r}")
+
         legacy_upgrade = execute_async(
             base,
             """
@@ -1594,6 +1602,7 @@ const done = arguments[arguments.length - 1];
             "platform_name": reported.get("platformName"),
             "evidence_kind": "real-desktop-browser-webdriver-smoke",
             "probe": probe,
+            "native_rtp_loopback": native_loopback,
             "full_hd_local_codec_probe": full_hd_codec_probe,
             "full_hd_local_codec_probe_kind": "real-browser-synthetic-frame-no-network",
             "endpoint_media_installer": {
