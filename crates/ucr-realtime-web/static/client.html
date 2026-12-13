@@ -1294,7 +1294,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-13-r14media-r3";
+const UCR_CLIENT_BUILD="2026-12-13-r14media-r4";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -3031,12 +3031,23 @@ function ucrStartNativeRtpHealth(pc){
     w.emittedSamples+=emitted;w.concealedSamples+=concealed;
     a.freshPlayout=a.sampledNetEq&&emitted>0&&opened>0&&samples>concealed;
     if(a.freshPlayout)lastConfirmedPlayoutAt=w.lastPlayoutAt=cur.at;
-    // Count only time since confirmed output on this same peer.
+    // Per-peer counters never cross an SSRC reset. For the entire Join,
+    // a fresh interval only proves output from its own baseline onwards.
+    // Include unobserved time between peers without crediting it as audio.
     if(lastConfirmedPlayoutAt!==null){
       a.gapMs=cur.at-lastConfirmedPlayoutAt;
       a.maxGapMs=Math.max(a.maxGapMs||0,a.gapMs);
-      const totals=window.__ucrRecoveryTotals;
-      if(totals)totals.maxAudioPlayoutGapMs=Math.max(totals.maxAudioPlayoutGapMs||0,a.gapMs);
+    }
+    const totals=window.__ucrRecoveryTotals;
+    if(totals){
+      if(Number.isFinite(totals.lastAudioPlayoutAt)){
+        const until=a.freshPlayout?prev.at:cur.at;
+        totals.maxAudioPlayoutGapMs=Math.max(totals.maxAudioPlayoutGapMs||0,until-totals.lastAudioPlayoutAt);
+      }
+      if(a.freshPlayout){
+        totals.lastAudioPlayoutAt=cur.at;
+        totals.maxAudioPlayoutGapMs??=0;
+      }
     }
     return ptime;
   }
@@ -3690,8 +3701,15 @@ function ucrStartNativeRtpHealth(pc){
     // Repair an audio-only outage even when video masks it in aggregate
     // byte counts. Reuse the authorized roster and shared subscription lock.
     // A silent microphone with authenticated Opus packets is healthy.
-    if(ackedAudio&&!absent&&prev&&lastAudioOpenAt&&now-lastAudioOpenAt>=2000&&
-       cur.aIn===prev.aIn&&owned()&&!restarting&&navigator.onLine&&
+    // No earlier audio is available after some starts and handoffs. Even
+    // receiving packets does not imply they authenticated. Ask once per
+    // episode while video is opening, without touching replay state or ICE.
+    const audioBaseline=Math.max(startedAt,lastAudioOpenAt);
+    const missingBehindVideo=ackedVideo&&videoOpened>0&&now-audioBaseline>=4000&&
+      lastAudioRepairAt<audioBaseline;
+    const stoppedAudio=lastAudioOpenAt&&now-lastAudioOpenAt>=2000&&prev&&cur.aIn===prev.aIn;
+    if(ackedAudio&&!absent&&(stoppedAudio||missingBehindVideo)&&
+       owned()&&!restarting&&navigator.onLine&&
        now-lastAudioRepairAt>=12000&&now-lastRosterRetryAt>=6000&&
        !videoRepairPending&&typeof syncReceiveSubscriptions==="function"){
       lastAudioRepairAt=lastRosterRetryAt=now;
@@ -4020,6 +4038,16 @@ function ucrWatchNativeRtpVideo(){
   const step=(_now,meta)=>{
     if(loop!==ucrNativeRtpFrameLoop)return;
     const at=Date.now();
+    // The final frame age and average FPS both miss a freeze followed
+    // by smooth video. Keep the longest visible interval across peers.
+    const totals=window.__ucrRecoveryTotals;
+    if(totals&&!document.hidden){
+      if(Number.isFinite(totals.lastVideoRenderAt)){
+        const baseline=Math.max(totals.lastVideoRenderAt,counters.visibleSince||0);
+        totals.maxVideoRenderGapMs=Math.max(totals.maxVideoRenderGapMs||0,at-baseline);
+      }
+      totals.lastVideoRenderAt=at;
+    }
     counters.rendered=(counters.rendered||0)+1;counters.decoded=(counters.decoded||0)+1;counters.received=(counters.received||0)+1;
     if(!counters.firstRenderedAt){counters.firstRenderedAt=at;counters.firstReceivedAt=at;counters.firstDecodedAt=at;}
     counters.lastRenderedAt=at;counters.lastDecodedAt=at;

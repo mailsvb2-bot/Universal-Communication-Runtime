@@ -180,6 +180,9 @@ def inspect(report: dict, label: str) -> dict[str, object]:
         # A fresh-looking tail after a route change cannot erase a measured
         # outage. Absence of continuity evidence cannot certify a real call.
         totals = report.get("recoveryTotals") or {}
+        render_gap = totals.get("maxVideoRenderGapMs")
+        require(type(render_gap) is int and 0 <= render_gap <= MAX_VIDEO_STALL_MS,
+                f"{label}: missing or excessive native video render gap")
         require(audio_health.get("freshPlayout") is True,
                 f"{label}: no fresh authenticated RTP audio output")
         for gap in (audio_health.get("maxGapMs"), totals.get("maxAudioPlayoutGapMs")):

@@ -61,7 +61,7 @@ class RealCallEvidenceTest(TestCase):
             "startedAt": end - 8000, "endedAt": end,
             "authenticatedFrames": 395, "authenticatedMs": 7900, "emittedSamples": 380000,
             "concealedSamples": 500, "lastPlayoutAt": end}, "freshPlayout": True, "maxGapMs": 0}}
-        a["recoveryTotals"] = {"maxAudioPlayoutGapMs": 1000}
+        a["recoveryTotals"] = {"maxAudioPlayoutGapMs": 1000, "maxVideoRenderGapMs": 90}
         return a
 
     def test_private_route_requires_selected_relay(self):
@@ -75,6 +75,13 @@ class RealCallEvidenceTest(TestCase):
             bad["ice"][key] = value
             with self.assertRaisesRegex(gate.EvidenceError, "relay-only"):
                 gate.inspect(bad, key)
+
+    def test_native_average_fps_does_not_hide_an_earlier_freeze(self):
+        for gap in (None, True, -1, 501, 3500):
+            report = self.native_fixture()
+            report["recoveryTotals"]["maxVideoRenderGapMs"] = gap
+            with self.assertRaisesRegex(gate.EvidenceError, "render gap"):
+                gate.inspect(report, "recovered")
 
     def test_native_output_must_be_fresh_without_an_earlier_outage(self):
         a = self.native_fixture()

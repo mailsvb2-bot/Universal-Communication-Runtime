@@ -960,5 +960,18 @@ await check("R14 receive queue suppresses optional detail without disrupting a h
   st.bufferMs=75;await st.step(12);
   assert.equal(H(st).quality.extraDetail,true);
 });
+await check("R14 audio observation includes time between peers of this Join only",async()=>{
+  const st=audioQueue(harness()),totals=st.c.window.__ucrRecoveryTotals={};
+  await st.step(8);
+  assert.equal(totals.maxAudioPlayoutGapMs,0);
+  st.now+=7000;st.start();st.aIn=st.samples=0;
+  await st.step(8);
+  assert.equal(H(st).audio.freshPlayout,true);
+  assert.equal(H(st).audio.maxGapMs,0,"new peer has healthy local windows");
+  assert.equal(totals.maxAudioPlayoutGapMs,8000,"no proof across the handoff");
+  st.c.window.__ucrRecoveryTotals={};st.now+=9000;st.start();
+  await st.step(6);
+  assert.equal(st.c.window.__ucrRecoveryTotals.maxAudioPlayoutGapMs,0);
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");
