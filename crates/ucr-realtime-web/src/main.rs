@@ -4363,7 +4363,7 @@ mod tests {
         // rejection diagnostic) changed client.html again.
         // r9: suspended heartbeat outcomes and starved-video evidence are recorded.
         assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-11-seqfloor-r1\";"));
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-13-r14media-r1\";"));
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-13-r14media-r2\";"));
         assert!(html.contains("Heartbeat still failing while suspended: "));
         assert!(html.contains(" payload bytes) - keyframe only and no local rebuild"));
         assert!(html.contains("Inbound stale frames rejected by anti-replay"));
@@ -5435,9 +5435,10 @@ mod tests {
         assert!(CLIENT_HTML.contains("adapter===e2eeManagedAdapter"));
         assert!(CLIENT_HTML.contains("delete window.ucrE2eeEndpoint"));
         assert!(CLIENT_HTML.contains("e2eeManagedAdapter=installed"));
-        assert!(CLIENT_HTML.contains(
-            "const config=rtcNetworkConfiguration(offer.ice_servers||[],mode);"
-        ));
+        assert!(
+            CLIENT_HTML
+                .contains("const config=rtcNetworkConfiguration(offer.ice_servers||[],mode);")
+        );
         assert!(CLIENT_HTML.contains("ucrResetIceGather(config,mode);"));
         // ICE refresh must keep the construction-time E2EE transform flag.
         // Both branches retain the privacy-filtered ICE configuration.
