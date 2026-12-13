@@ -174,5 +174,112 @@ await check("connect watchdog stays quiet while offline or restarting",async()=>
   assert.equal(st.requests,0,"an ICE restart/rebuild in progress is not interrupted");
 });
 
+
+// Two independent endpoints, each running the real native media owner.
+// Interface labels are synthetic. A VPN switch can keep the OS interface
+// unchanged, and an ICE pair can change without raising a browser event.
+function privateEndpoint(initial){
+  const s=harness(),c=s.c,pc=c.peer,raw=pc.getStats;
+  c.sessionLifecycleGeneration=7;c.suspendDirectNetworkMedia=()=>{};
+  c.navigator.connection={type:initial,addEventListener:(name,fn)=>{s.notify=fn;}};
+  c.ui={joinedPrivacyMode:"private"};c.ucrIceGather.privacyMode="private";
+  c.ucrOfferedIceKinds="turn";
+  c.ucrPrivacyRouteSnapshot=()=>({privacyMode:"private",iceTransportPolicy:"relay"});
+  c.window.__ucrRecoveryTotals={};
+  s.policy="relay";s.route=1;s.stopped=0;
+  pc.getConfiguration=()=>({iceTransportPolicy:s.policy});
+  c.endUnverifiedMedia=async()=>{s.stopped++;};
+  Object.assign(s.local,{candidateType:"relay",networkType:initial,relayProtocol:"udp"});
+  pc.getStats=async()=>{
+    const m=await raw(),id="route-"+s.route;
+    m.get("ia").jitterBufferEmittedCount=s.samples;
+    m.set(id,m.get("p"));m.get("t").selectedCandidatePairId=id;
+    m.set("old",{type:"transport",dtlsState:"closed",selectedCandidatePairId:"other"});
+    m.set("other",{type:"candidate-pair",state:"succeeded",localCandidateId:"host",nominated:true});
+    m.set("host",{type:"local-candidate",candidateType:"host"});
+    return m;
+  };
+  vm.runInNewContext(section("function ucrIceServerKinds(servers){",'// "pending" means')+
+    section("function ucrResolvedIceServerKinds(pc){","function ucrJoinFailureMessage(")+
+    section("const UCR_CANDIDATE_TYPES=","function ucrPersistMediaDiagnostics(")+
+    section("const ucrNetworkConnection=",'window.addEventListener("offline"'),c);
+  s.change=type=>{c.navigator.connection.type=type;s.notify();};
+  return s;
+}
+await check("R15 eight PC / phone VPN and Wi-Fi / cellular states keep one private call",async()=>{
+  const pc=privateEndpoint("ethernet"),phone=privateEndpoint("wifi");
+  const matrix=[[true,"wifi",true],[true,"wifi",false],[true,"cellular",false],[true,"cellular",true],
+    [false,"cellular",false],[false,"wifi",false],[false,"wifi",true],[false,"cellular",true]];
+  for(const [desktopVpn,radio,phoneVpn] of matrix){
+    for(const [s,vpn,iface] of [[pc,desktopVpn,"ethernet"],[phone,phoneVpn,radio]]){
+      const fingerprint=iface+vpn;
+      if(s.previous!==fingerprint)s.route++;
+      s.previous=fingerprint;
+      // The final radio switch keeps VPN enabled and the OS reports
+      // the underlying radio. Earlier changes report a VPN interface.
+      s.local.networkType=vpn&&!(s===phone&&!desktopVpn&&radio==="cellular")?"vpn":iface;
+      s.local.relayProtocol=vpn?"tls":"udp";
+      await s.step(2);
+      s.change(iface);s.notify();
+      await s.step(14);
+      const h=s.c.window.__ucrNativeRtpHealth,snapshot=s.c.window.__ucrIceSnapshot;
+      assert.equal(h.path.networkType,s.local.networkType);
+      assert.equal(h.path.relayProtocol,s.local.relayProtocol);
+      assert.equal(h.path.localType,snapshot.localCandidateType);
+      assert.equal(snapshot.relayEvidence,"relay");assert.equal(snapshot.observedPolicy,"relay");
+      assert.equal(snapshot.selectedAt,s.now);assert.equal(h.audio.freshPlayout,true);
+      assert.equal(recov(s).unverifiedRelaySamples,0);assert.equal(s.stopped,0);
+      assert.equal(s.requests,0,"verified new path must not be restarted");
+    }
+  }
+  assert.equal(pc.c.window.__ucrNativeRtpHealth.path.changes,2);
+  assert.equal(phone.c.window.__ucrNativeRtpHealth.path.changes,8);
+  assert.equal(phone.events.filter(m=>m.includes("already verified")).length,3);
+  assert.equal(pc.c.sessionLifecycleGeneration,7);assert.equal(phone.c.sessionLifecycleGeneration,7);
+});
+await check("R15 late interface hints need fresh authenticated audio and fresh consent on that interface",async()=>{
+  for(const mode of ["missing-audio","missing-consent","expired","other-interface","failed","rebuild","same-path"]){
+    const s=privateEndpoint("wifi");
+    await s.step(5);
+    if(mode!=="same-path"){s.route++;s.local.networkType="cellular";}
+    if(mode==="missing-audio")s.stalled=true;
+    if(mode==="missing-consent")s.consentDead=true;
+    await s.step(2);
+    if(mode==="expired")s.now+=2000;
+    if(mode==="failed")s.c.peer.iceConnectionState="failed";
+    if(mode==="rebuild")s.c.webrtcNeedsPeerRebuild=true;
+    s.change(mode==="other-interface"?"vpn":"cellular");s.notify();
+    assert.equal(s.requests,1,mode);
+  }
+});
+await check("R15 no second restart for transition checks, no grace for a true receive stall",async()=>{
+  for(const mode of ["id","same-id","same-transport","stall","persistent"]){
+    const s=privateEndpoint("wifi");await s.step(20);
+    if(mode==="same-transport")s.c.ucrIceGather={...s.c.ucrIceGather};
+    else if(mode==="same-id")s.local.networkType="cellular";
+    else s.route++;
+    await s.step(1);
+    if(mode==="stall"){
+      s.stalled=true;s.pair="in-progress";await s.step(4);
+      assert.equal(s.requests,1);continue;
+    }
+    await s.step(10,(s,i)=>s.pair=i<6?"in-progress":"succeeded");
+    assert.equal(s.requests,0,mode);
+    await s.step(14,(s,i)=>s.pair=mode==="persistent"&&i%2?"in-progress":"succeeded");
+    assert.equal(s.requests,mode==="persistent"?1:0,mode);
+  }
+});
+await check("R15 live sampler notices same-ID relay changes and rejects actual direct selection",async()=>{
+  const s=privateEndpoint("wifi");await s.step(4);
+  s.local.candidateType="prflx";s.local.networkType="vpn";await s.step(1);
+  assert.equal(s.c.window.__ucrIceSnapshot.relayEvidence,"turn-reported");assert.equal(s.stopped,0);
+  assert.equal(recov(s).unverifiedRelaySamples,1);
+  s.local.candidateType="relay";s.local.relayProtocol="tls";await s.step(1);
+  assert.equal(s.c.window.__ucrNativeRtpHealth.path.localType,"relay");
+  assert.equal(s.c.window.__ucrIceSnapshot.relayEvidence,"relay");
+  assert.equal(recov(s).unverifiedRelaySamples,1,"restart must not erase a gap in proof");
+  s.local.candidateType="host";await s.step(1);
+  assert.equal(s.stopped,1);
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("netswitch r6 regression: all checks passed");

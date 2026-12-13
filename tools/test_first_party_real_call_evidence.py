@@ -67,14 +67,31 @@ class RealCallEvidenceTest(TestCase):
     def test_private_route_requires_selected_relay(self):
         a = self.native_fixture()
         a["ice"].update(privacyMode="private", iceTransportPolicy="relay",
-                        localCandidateType="relay")
+                        localCandidateType="relay", observedPolicy="relay",
+                        selectedAt=a["videoFrames"]["lastRenderedAt"], relayEvidence="relay")
+        a["recoveryTotals"].update(relaySamples=12, unverifiedRelaySamples=0)
+        a["nativeRtpHealth"]["path"] = {"localType": "relay"}
         gate.inspect(a, "private")
         for key, value in [("localCandidateType", "host"), ("localCandidateType", None),
+                           ("localCandidateType", "prflx"), ("observedPolicy", None),
+                           ("relayEvidence", "turn-reported"), ("selectedAt", None),
+                           ("selectedAt", a["ice"]["selectedAt"] - 3000),
+                           ("selectedAt", a["ice"]["selectedAt"] + 1000),
                            ("iceTransportPolicy", "all")]:
             bad = deepcopy(a)
             bad["ice"][key] = value
             with self.assertRaisesRegex(gate.EvidenceError, "relay-only"):
                 gate.inspect(bad, key)
+        for key, value in [("unverifiedRelaySamples", 1), ("unverifiedRelaySamples", False),
+                           ("unverifiedRelaySamples", None), ("relaySamples", True),
+                           ("relaySamples", 0)]:
+            bad = deepcopy(a)
+            bad["recoveryTotals"][key] = value
+            with self.assertRaisesRegex(gate.EvidenceError, "relay-only"):
+                gate.inspect(bad, key)
+        a["nativeRtpHealth"]["path"]["localType"] = "prflx"
+        with self.assertRaisesRegex(gate.EvidenceError, "relay-only"):
+            gate.inspect(a, "conflict")
 
     def test_native_average_fps_does_not_hide_an_earlier_freeze(self):
         for gap in (None, True, -1, 501, 3500):
