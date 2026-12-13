@@ -24,6 +24,7 @@ MIN_SUSTAINED_VIDEO_MS = 5000
 MIN_SUSTAINED_VIDEO_FPS = 8
 MIN_SUSTAINED_AUDIO_FPS = 20
 MAX_AUDIO_DROP_FRACTION = 0.05
+MAX_AUDIO_PLAYOUT_GAP_MS = 2000
 MAX_ONE_WAY_AUDIO_MS = 300
 MAX_GLASS_TO_GLASS_VIDEO_MS = 500
 
@@ -105,8 +106,12 @@ def inspect(report: dict, label: str) -> dict[str, object]:
             auth.get("mediaActive") is True, f"{label}: media not active")
     require(crypto.get("adapterReady") is True and
             crypto.get("transportOpen") is True, f"{label}: authenticated E2EE not open")
-    require((report.get("ice") or {}).get("connectionState") == "connected",
-            f"{label}: WebRTC not connected")
+    ice = report.get("ice") or {}
+    require(ice.get("connectionState") == "connected", f"{label}: WebRTC not connected")
+    if ice.get("privacyMode") == "private" or ice.get("iceTransportPolicy") == "relay":
+        require(ice.get("iceTransportPolicy") == "relay" and
+                ice.get("localCandidateType") == "relay",
+                f"{label}: relay-only route not confirmed")
     media_policy = report.get("localMediaPolicy") or {}
     require(media_policy.get("acceptedCallMedia") == "video",
             f"{label}: not a verified video Call")
@@ -147,7 +152,8 @@ def inspect(report: dict, label: str) -> dict[str, object]:
         # native Opus. Require proof at each layer: authenticated frames,
         # actual NetEq output at 48 kHz, and a live, audible HTML sink.
         health = report.get("nativeRtpHealth") or {}
-        voice = (health.get("audio") or {}).get("playout") or {}
+        audio_health = health.get("audio") or {}
+        voice = audio_health.get("playout") or {}
         sink = ((report.get("audioPath") or {}).get("playback") or {}).get("rtpElement") or {}
         require(sink.get("paused") is False and sink.get("muted") is False and
                 sink.get("trackState") == "live" and sink.get("trackMuted") is False and
@@ -171,6 +177,17 @@ def inspect(report: dict, label: str) -> dict[str, object]:
         require(type(last_playout) is int and started < last_playout <= ended and
                 0 <= captured_ms - last_playout <= 2000,
                 f"{label}: stale RTP audio output")
+        # A fresh-looking tail after a route change cannot erase a measured
+        # outage. Absence of continuity evidence cannot certify a real call.
+        totals = report.get("recoveryTotals") or {}
+        render_gap = totals.get("maxVideoRenderGapMs")
+        require(type(render_gap) is int and 0 <= render_gap <= MAX_VIDEO_STALL_MS,
+                f"{label}: missing or excessive native video render gap")
+        require(audio_health.get("freshPlayout") is True,
+                f"{label}: no fresh authenticated RTP audio output")
+        for gap in (audio_health.get("maxGapMs"), totals.get("maxAudioPlayoutGapMs")):
+            require(type(gap) is int and 0 <= gap <= MAX_AUDIO_PLAYOUT_GAP_MS,
+                    f"{label}: missing or excessive RTP audio playout gap")
         # 60 ms Opus produces only 16.7 packets per second. Count the
         # duration earned in each interval, even if packetization changed.
         require(type(received) is int and type(authenticated_ms) is int and

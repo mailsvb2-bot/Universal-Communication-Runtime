@@ -132,7 +132,8 @@ main>section[role="status"]>h2{font-size:1rem}
 #pl-quick-name{width:100%;min-height:48px}
 .pl-quick-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .pl-quick-item{display:flex;align-items:center;gap:10px;padding:13px;border:1px solid #497182;border-radius:14px;background:#102f3c}
-.pl-quick-item input{width:22px;height:22px}
+.pl-quick-item input{width:22px;height:22px;flex-shrink:0}
+.pl-quick-relay{grid-column:1/-1;font-size:.9rem;line-height:1.35}
 #pl-quick-action{min-height:56px;background:#65e2cf;color:#092d30;font-weight:750;font-size:1.05rem}
 .pl-quick-info{font-size:.87rem;line-height:1.5}
 .pl-quick-tip{font-size:.85rem;color:#acf0e0}
@@ -184,6 +185,7 @@ main>section[role="status"]>h2{font-size:1rem}
     <div class="pl-quick-grid" role="group" aria-label="Предпочтения звонка">
       <label class="pl-quick-item" for="pl-quick-video"><input type="checkbox" id="pl-quick-video" checked><span data-pl-ui="video">Видеозвонок</span></label>
       <label class="pl-quick-item" for="pl-quick-mic"><input type="checkbox" id="pl-quick-mic" checked><span data-pl-ui="mic">Микрофон</span></label>
+      <label class="pl-quick-item pl-quick-relay" for="pl-quick-relay"><input type="checkbox" id="pl-quick-relay"><span data-pl-ui="relay">Повышенная приватность. Только через TURN, без сохранения диагностики в браузере. Без TURN звонок не подключится.</span></label>
     </div>
     <button type="button" id="pl-quick-action">Продолжить</button>
     <p class="pl-quick-info" id="pl-quick-hint" aria-live="polite">Устройство и доступ проверяются перед звонком.</p>

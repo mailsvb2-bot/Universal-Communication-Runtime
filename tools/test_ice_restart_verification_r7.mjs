@@ -23,11 +23,11 @@ assert.ok(from>0&&to>from,"verification loop not found");
 const loop=html.slice(from,to);
 assert.match(html,/bundlePolicy:"max-bundle"/,"premise: one bundled transport");
 
-async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,hidden=false}){
+async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,hidden=false,priorPackets=0}){
   let clock=1_000_000,polls=0;
   const m={audioAuthenticatedFrames:100,videoAuthenticatedFrames:50};
   const c={
-    window:{get __ucrMediaStageMetrics(){polls++;
+    window:{__ucrNativeRtpHealth:{audio:{inPackets:priorPackets}},get __ucrMediaStageMetrics(){polls++;
       if(polls>2&&audioSteps>0){m.audioAuthenticatedFrames++;audioSteps--;}
       if(polls>2&&videoSteps>0){m.videoAuthenticatedFrames++;videoSteps--;}
       return {...m};}},
@@ -45,6 +45,11 @@ await check("field case: audio resumes, remote sender paused video -> restart ve
   const r=await verify({audioSteps:50,videoSteps:0});
   assert.equal(r.ok,true,"timed out waiting for video the sender was not sending -> needless peer rebuild");
   assert.ok(r.elapsed<2000,"verified as soon as audio flows, took "+r.elapsed+" ms");
+});
+await check("one delayed audio burst cannot verify a recovered connection",async()=>{
+  assert.equal((await verify({audioSteps:1,videoSteps:50})).ok,false);
+  assert.equal((await verify({audioSteps:2,videoSteps:0})).ok,true);
+  assert.equal((await verify({subscribe:[],priorPackets:300,videoSteps:50})).ok,false);
 });
 await check("nothing flows -> not verified (recovery escalates as before)",async()=>{
   const r=await verify({audioSteps:0,videoSteps:0});

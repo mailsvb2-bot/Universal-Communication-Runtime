@@ -754,5 +754,224 @@ await check("R13 late track and empty encodings cannot inherit a fictitious rate
   assert.ok(st.changes.length>applied);
   assert.equal(videoChanges(st).at(-1).active,false);
 });
+
+// Recreate a mobile uplink parked just below the old 24k probe floor.
+// Fake delivery only when the actual sender has been enabled by the client.
+function senderWithFeedback(bwe=38000){
+  const st=harness({bwe}),raw=st.c.peer.getStats;
+  let frames=0;
+  st.c.peer.getStats=async()=>{
+    const rows=await raw();
+    if(videoChanges(st).at(-1)?.active){
+      if(!st.noVideo){frames+=2;st.e2ee.sealedVideo=frames;}
+      if(!st.noFeedback)rows.set("rv",{type:"remote-inbound-rtp",kind:"video",
+        timestamp:st.videoTimestamp??st.now,fractionLost:st.videoLoss??0});
+    }
+    rows.set("ov",{type:"outbound-rtp",kind:"video",framesEncoded:frames,
+      qualityLimitationReason:st.cpuLimited?"cpu":"none"});
+    return rows;
+  };
+  return st;
+}
+await check("R14 recover a measured low-rate picture, protect speech and graduate to HD",async()=>{
+  const st=senderWithFeedback();await st.step(12);
+  assert.equal(H(st).quality.audioCapBps,16000);
+  st.bwe=74000;await st.step(7);
+  assert.equal(H(st).quality.probes,0);
+  await st.step(3);
+  assert.equal(H(st).quality.videoProbe,true);
+  assert.equal(videoChanges(st).at(-1).maxFramerate,2);
+  assert.equal(videoChanges(st).at(-1).maxBitrate,16000);
+  await st.step(30);
+  const h=H(st);
+  assert.equal(h.quality.probes,1);
+  assert.equal(h.quality.thumbnail,true);
+  assert.equal(h.quality.videoProbe,false);
+  assert.equal(h.quality.audioCapBps,16000);
+  assert.ok(st.e2ee.sealedVideo>40);
+  st.bwe=2500000;await st.step(2);
+  assert.equal(h.quality.thumbnail,false);
+  assert.equal(h.quality.target,1);
+  await st.step(12);
+  assert.equal(h.quality.target,4);
+  assert.equal(videoChanges(st).at(-1).maxFramerate,30);
+});
+await check("R14 require current receiver evidence and local encrypted frames",async()=>{
+  for(const opt of [{noFeedback:true},{noVideo:true},{videoTimestamp:100000}]){
+    const st=Object.assign(senderWithFeedback(),opt);await st.step(12);
+    st.bwe=74000;await st.step(52);
+    assert.equal(H(st).quality.probeFailures,1);
+    assert.equal(H(st).quality.probes,1);
+    assert.equal(videoChanges(st).at(-1).active,false);
+  }
+});
+await check("R14 release a running thumbnail on first loss, camera stop or packet rate rise",async()=>{
+  for(const change of [s=>s.remoteLoss=.01,s=>s.videoLoss=.03,s=>s.bwe=56000,
+    s=>s.camera.enabled=false,s=>s.fixedPackets=true,s=>s.pair="in-progress"]){
+    const st=senderWithFeedback();await st.step(12);
+    st.bwe=74000;await st.step(11);
+    assert.equal(H(st).quality.videoProbe,true);
+    await st.step(1,change);
+    assert.equal(videoChanges(st).at(-1).active,false);
+    assert.equal(H(st).quality.audioCapBps,16000);
+  }
+});
+await check("R14 no small probe with stale reports, disabled camera or excess wire cost",async()=>{
+  for(const change of [s=>s.reportTimestamp=1,s=>s.camera.enabled=false,s=>s.overhead=250,
+    s=>s.fixedPackets=true,s=>s.remoteLoss=.01,s=>s.c.peer.iceConnectionState="disconnected"]){
+    const st=senderWithFeedback();await st.step(12);change(st);
+    st.bwe=74000;await st.step(48);
+    assert.equal(H(st).quality.probes,0);
+  }
+});
+await check("R14 use stable spare bandwidth between tiers, release on CPU or loss",async()=>{
+  for(const [bwe,cap,fps] of [[324000,144000,12],[700000,450000,20],
+                            [1587000,1050000,30],[5000000,2200000,30]]){
+    const st=senderWithFeedback(bwe);
+    await st.step(8);assert.ok(videoChanges(st).at(-1).maxBitrate<cap);
+    await st.step(12);
+    const v=videoChanges(st).at(-1);
+    assert.equal(v.maxBitrate,cap,"stable link "+bwe);
+    assert.equal(v.maxFramerate,fps);
+    assert.ok(cap+H(st).voice.wireKbps*1000<=bwe*.85);
+    await st.step(1,s=>s.cpuLimited=true);
+    assert.ok(videoChanges(st).at(-1).maxBitrate<cap);
+    st.cpuLimited=false;
+    await st.step(12);assert.equal(videoChanges(st).at(-1).maxBitrate,cap);
+    await st.step(1,s=>s.remoteLoss=.01);
+    assert.ok(videoChanges(st).at(-1).maxBitrate<cap);
+    assert.equal(H(st).quality.extraDetail,false);
+  }
+  const st=senderWithFeedback(324000);
+  await st.step(15);
+  assert.equal(H(st).quality.extraDetail,true);
+  st.bwe=null;await st.step(1);
+  assert.equal(videoChanges(st).at(-1).maxBitrate,100000);
+  st.bwe=324000;st.noFeedback=true;await st.step(30);
+  assert.equal(videoChanges(st).at(-1).maxBitrate,100000);
+});
+await check("R14 synthetic silence cannot refresh output or hide an eight-second outage",async()=>{
+  const st=harness(),raw=st.c.peer.getStats;
+  const totals=st.c.window.__ucrRecoveryTotals={};
+  let emitted=0,silent=0,plays=0;
+  const sink=st.c.ucrNativeRtpAudio={srcObject:{},paused:true,muted:true,currentTime:5,volume:1};
+  st.c.ucrPlayRemoteAudio=gesture=>{assert.equal(gesture,false);plays++;};
+  st.c.peer.getStats=async()=>{
+    const rows=await raw(),audio=rows.get("ia");
+    if(st.stalled){silent+=48000;st.samples+=48000;audio.totalSamplesReceived=st.samples;}
+    else emitted+=48000;
+    Object.assign(audio,{silentConcealedSamples:silent,concealedSamples:silent,
+      jitterBufferEmittedCount:emitted,jitterBufferDelay:emitted*.18});
+    return rows;
+  };
+  await st.step(12);
+  const h=H(st),before=structuredClone(h.audio.playout);
+  assert.equal(h.audio.freshPlayout,true);assert.equal(plays,0);
+  st.stalled=true;sink.muted=false;await st.step(8);
+  assert.equal(h.audio.freshPlayout,false);
+  assert.equal(h.audio.playout.lastPlayoutAt,before.lastPlayoutAt);
+  assert.equal(h.audio.playout.emittedSamples,before.emittedSamples);
+  assert.equal(h.audio.playout.authenticatedFrames,before.authenticatedFrames);
+  assert.equal(h.neteq.last.concealedTotalPct,100);
+  assert.equal(h.neteq.last.silentConcealedPct,100);
+  assert.equal(h.neteq.last.jbMs,null);
+  assert.equal(h.audio.gapMs,8000);assert.equal(plays,0);
+  st.stalled=false;await st.step(4);
+  assert.equal(h.audio.freshPlayout,true);assert.equal(plays,1);
+  assert.equal(h.audio.gapMs,0);assert.equal(totals.maxAudioPlayoutGapMs,8000);
+});
+
+await check("R14 repeated ICE pair changes cannot hide a continuous audio outage",async()=>{
+  const st=harness(),raw=st.c.peer.getStats;
+  let route="wifi";
+  st.c.window.__ucrRecoveryTotals={};
+  st.c.peer.getStats=async()=>{
+    const m=await raw();m.get("t").selectedCandidatePairId=route;
+    m.set(route,m.get("p"));m.get("ia").jitterBufferEmittedCount=st.samples;
+    return m;
+  };
+  await st.step(8);
+  const rotate=s=>{route=route==="wifi"?"cellular":"wifi";};
+  await st.step(6,rotate);
+  assert.equal(st.requests,0,"a switch alone does not need repair");
+  assert.equal(H(st).audio.freshPlayout,true,"same peer is still playing");
+  st.pair="in-progress";st.stalled=true;
+  const start=st.now;
+  await st.step(8,rotate);
+  assert.equal(st.requests,1);
+  assert.ok(st.requestAt[0]-start<=4000);
+  assert.equal(H(st).audio.freshPlayout,false);
+  assert.equal(H(st).audio.gapMs,8000);
+  st.stalled=false;st.pair="succeeded";
+  await st.step(4);
+  assert.equal(H(st).audio.gapMs,0);
+  assert.equal(st.c.window.__ucrRecoveryTotals.maxAudioPlayoutGapMs,8000);
+});
+
+function audioQueue(st){
+  const raw=st.c.peer.getStats;
+  let delay=0;
+  st.c.peer.getStats=async()=>{
+    const rows=await raw();
+    delay+=48*(st.bufferMs??40);
+    Object.assign(rows.get("ia"),{jitterBufferEmittedCount:st.samples,jitterBufferDelay:delay});
+    return rows;
+  };
+  return st;
+}
+await check("R14 recover a queued mobile call when Opus cap changes keep resetting the loss window",async()=>{
+  for(const mode of ["combined","cached","short-queue","missing-output","late-poll"]){
+    const st=audioQueue(harness({bwe:56000}));
+    st.bufferMs=420;
+    await st.step(12);
+    assert.equal(H(st).quality.target,0);
+    // Capacity fluctuates as the audio-only sender changes its Opus cap.
+    // Require three separate reports despite one cached high loss value.
+    for(const [i,[bwe,loss]] of [[126,.06],[162,.07],[248,.06],[267,.18],[316,.41],[316,.41],[300,.53]].entries()){
+      st.bwe=bwe*1000;st.remoteLoss=loss;
+      if(i===3&&mode==="cached")st.reportTimestamp=st.now+1000;
+      if(i===4&&mode==="short-queue")st.bufferMs=50;
+      if(i===4&&mode==="late-poll")st.now+=7000;
+      if(i>=4&&mode==="missing-output")st.e2ee.openedAudio-=50;
+      if(i===5&&mode!=="cached")st.reportTimestamp=st.now;
+      if(i===6&&mode!=="cached")delete st.reportTimestamp;
+      await st.step(1);
+    }
+    assert.equal(st.requests,mode==="combined"?1:0,mode);
+    if(mode==="combined"){
+      assert.equal(H(st).path.degraded,"speech-loss-and-queue");
+      assert.equal(st.c.webrtcNeedsPeerRebuild,false);
+      await st.step(16,s=>{s.bufferMs=35;s.remoteLoss=0;s.bwe=1587000;});
+      assert.equal(st.requests,1);
+      assert.equal(H(st).quality.target,3);
+    }
+  }
+});
+await check("R14 receive queue suppresses optional detail without disrupting a healthy video tier",async()=>{
+  const st=audioQueue(senderWithFeedback(1587000));
+  await st.step(18);
+  assert.equal(H(st).quality.extraDetail,true);
+  st.bufferMs=575;await st.step(1);
+  assert.equal(H(st).quality.extraDetail,true,"one spike does not cause a rate change");
+  await st.step(3);
+  assert.equal(H(st).quality.extraDetail,false);
+  assert.equal(H(st).quality.videoCapBps,700000);
+  assert.equal(st.requests,0,"a receiver queue alone is not a failed path");
+  st.bufferMs=75;await st.step(12);
+  assert.equal(H(st).quality.extraDetail,true);
+});
+await check("R14 audio observation includes time between peers of this Join only",async()=>{
+  const st=audioQueue(harness()),totals=st.c.window.__ucrRecoveryTotals={};
+  await st.step(8);
+  assert.equal(totals.maxAudioPlayoutGapMs,0);
+  st.now+=7000;st.start();st.aIn=st.samples=0;
+  await st.step(8);
+  assert.equal(H(st).audio.freshPlayout,true);
+  assert.equal(H(st).audio.maxGapMs,0,"new peer has healthy local windows");
+  assert.equal(totals.maxAudioPlayoutGapMs,8000,"no proof across the handoff");
+  st.c.window.__ucrRecoveryTotals={};st.now+=9000;st.start();
+  await st.step(6);
+  assert.equal(st.c.window.__ucrRecoveryTotals.maxAudioPlayoutGapMs,0);
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");

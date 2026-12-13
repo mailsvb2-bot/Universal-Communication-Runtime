@@ -194,11 +194,15 @@ let ucrTimeline=null;
 function ucrRecordRtpSample(now,h){
   if(!ucrHistoryAttempt)return;
   if(ucrTimeline?.attempt!==ucrHistoryAttempt)
-    ucrTimeline={attempt:ucrHistoryAttempt,rows:[],dropped:0,columns:["timeMs","peerSample","bweKbps","rttMs","tier","videoCapBps","voicePtime","outAudioLoss","outVideoLoss","concealedPct","bufferMs","decodedFps","receivedKbps","videoState","hidden"]};
+    ucrTimeline={attempt:ucrHistoryAttempt,rows:[],dropped:0,columns:["timeMs","peerSample","bweKbps","rttMs","tier","videoCapBps","voicePtime","outAudioLoss","outVideoLoss","concealedPct","bufferMs","decodedFps","receivedKbps","videoState","hidden",
+      "freshPlayout","concealedTotalPct","silentConcealedPct","audioGapMs","audioCapBps","audioWireKbps","videoProbe","staleFrames","pairChanged"]};
   const w=h.neteq?.last;
   ucrTimeline.rows.push([now,h.samples,h.last.bweKbps,h.last.rttMs,h.quality.target,h.quality.videoCapBps,
     h.voice.ptime,h.voice.remoteLoss,h.video.remoteLoss,h.audio.freshPlayout?w.concealedPct:null,
-    h.audio.freshPlayout?w.jbMs:null,h.video.decodedFps,h.video.receivedKbps,h.recovery.videoState,!!document.hidden]);
+    h.audio.freshPlayout?w.jbMs:null,h.video.decodedFps,h.video.receivedKbps,h.recovery.videoState,!!document.hidden,
+    h.audio.freshPlayout,h.audio.sampledNetEq?w.concealedTotalPct:null,h.audio.sampledNetEq?w.silentConcealedPct:null,
+    h.audio.gapMs??null,h.quality.audioCapBps??null,h.voice.wireKbps??null,h.quality.videoProbe??false,
+    h.staleThisWindow??null,h.pairChanged??false]);
   if(ucrTimeline.rows.length>1200){ucrTimeline.rows.shift();ucrTimeline.dropped++;}
 }
 async function ucrBindDiagnosticHistory(){
@@ -226,19 +230,26 @@ function ucrArchiveDiagnostics(reason,force=false){
     // object instead of re-parsing ~0.5 MB from storage every 10 s (a
     // main-thread stall on phones that delays the E2EE audio transform).
     const cached=ucrArchiveDiagnostics.cache;
-    const history=cached&&cached.identity===ucrHistoryIdentity?cached.history:
-      (JSON.parse(localStorage.getItem(ucrHistoryIdentity)||"null")||
+    const memoryOnly=typeof ui!=="undefined"&&ui.joinedPrivacyMode==="private";
+    const history=cached&&cached.identity===ucrHistoryIdentity&&cached.memoryOnly===memoryOnly?cached.history:
+      ((!memoryOnly&&JSON.parse(localStorage.getItem(ucrHistoryIdentity)||"null"))||
        {schema:"ucr-call-history-v1",startedAt:report.capturedAt,attempts:[],droppedSnapshots:0});
-    ucrArchiveDiagnostics.cache={identity:ucrHistoryIdentity,history};
+    ucrArchiveDiagnostics.cache={identity:ucrHistoryIdentity,memoryOnly,history};
     let attempt=history.attempts.find(a=>a.id===ucrHistoryAttempt);
     if(!attempt){attempt={id:ucrHistoryAttempt,snapshots:[]};history.attempts.push(attempt);}
     if(ucrTimeline?.attempt===ucrHistoryAttempt)attempt.timeline=ucrTimeline;
+    // Repeated manual saves must not displace in-call or outage evidence.
+    if(reason==="manual-export"&&attempt.snapshots.at(-1)?.reason===reason)attempt.snapshots.pop();
     attempt.snapshots.push({reason,report});
     // Bound storage even during lengthy calls; preserve first and latest
     // checkpoints and count any omitted intermediate evidence.
-    while(attempt.snapshots.length>12){attempt.snapshots.splice(1,1);history.droppedSnapshots++;}
+    while(attempt.snapshots.length>12){
+      const periodic=attempt.snapshots.findIndex((s,i)=>i>0&&i<attempt.snapshots.length-1&&s.reason==="periodic");
+      attempt.snapshots.splice(periodic<0?1:periodic,1);history.droppedSnapshots++;
+    }
     while(history.attempts.length>8){history.attempts.shift();history.droppedSnapshots++;}
     history.updatedAt=report.capturedAt;
+    if(memoryOnly){ucrHistoryLastWrite=now;return;}
     // Other calls' histories do not change during this call: scan (full
     // JSON parse of every stored history) once per call, not every 10 s.
     let entries=ucrArchiveDiagnostics.others;
@@ -291,7 +302,18 @@ const ucrDiagnosticAllowedPaths=new Set([
 function ucrRecordDiagnostic(event,category="runtime"){
   const safe=String(event).replace(/[^a-zA-Z0-9_ .:()/-]/g,"?").slice(0,180);
   const entry={time:new Date().toISOString(),category,safe};
-  if(event==="Join requested")ucrDiagnosticsHead.length=0;
+  if(event==="Join requested"){
+    ucrDiagnosticsHead.length=0;ucrDiagnosticsEvents.length=0;ucrPreLeaveSnapshot=null;
+    ucrHistoryIdentity=ucrHistoryAttempt=ucrTimeline=null;ucrHistoryLastWrite=0;
+    ucrArchiveDiagnostics.cache=null;
+    window.__ucrIceSnapshot=null;
+    if(typeof ucrResetIceGather==="function"){
+      ucrOfferedIceKinds="pending";
+      ucrResetIceGather(null,ui.privacyMode.value);
+    }
+    window.__ucrRecoveryTotals={transportRecoveryRequests:0,peerRebuildRequests:0,lastReason:null,lastAt:null};
+    if(typeof ucrShortHash==="function")ucrShortHash.aliases=null;
+  }
   // Keep the first events of the current admission as well as the
   // rolling tail: a long call otherwise loses its own start (audit P2-3).
   if(ucrDiagnosticsHead.length<40)ucrDiagnosticsHead.push(entry);
@@ -458,7 +480,8 @@ function ucrNoteIceCandidateError(event){
     if(row&&Number.isFinite(code)&&row.errorCodes.length<8)row.errorCodes.push(code);
   }
   if(typeof ucrRecordDiagnostic==="function")
-    ucrRecordDiagnostic("ICE server error "+(Number.isFinite(code)?code:"?")+" "+(url||"unknown"),"webrtc");
+    ucrRecordDiagnostic("ICE server error "+(Number.isFinite(code)?code:"?")+" "+
+      (ucrIceGather.privacyMode==="private"?"relay":url||"unknown"),"webrtc");
 }
 function ucrAttachIceGatherDiagnostics(pc,config,privacyMode){
   if(!pc)return;
@@ -495,8 +518,8 @@ function ucrPrivacyRouteSnapshot(){
     serversAppliedBeforeGather:ucrIceGather.serversAppliedBeforeGather,
     firstSrflxMs:ucrIceGather.firstSrflxMs,
     firstRelayMs:ucrIceGather.firstRelayMs,
-    candidateErrors:ucrIceGather.errors.slice(),
-    iceServers:ucrIceGather.servers.slice(),
+    candidateErrors:ucrIceGather.errors.map(row=>({...row,url:mode==="private"?null:row.url})),
+    iceServers:ucrIceGather.servers.map(row=>({...row,url:mode==="private"?null:row.url,errorCodes:[...row.errorCodes]})),
     deviceClass:typeof ucrDeviceClass==="function"?ucrDeviceClass():null
   };
 }
@@ -754,6 +777,7 @@ async function ucrCaptureIceStats(pc){
   }catch(_){}
 }
 function ucrPersistMediaDiagnostics(){
+  if(ui.joinedPrivacyMode==="private")return;
   try{
     const report=ucrDiagnosticReport();
     sessionStorage.setItem("ucrSessionMediaDiagnostics",JSON.stringify({
@@ -957,7 +981,7 @@ function ucrDiagnosticReport(){
     microphone:ucrDiagnosticTrack(audio),
     camera:ucrDiagnosticTrack(video),
     // Content-free audio path evidence for BOTH transports: capture level,
-    // hashed device identity, sender binding, contexts, RTP audio counters.
+    // per-Join device aliases, sender binding, contexts, RTP audio counters.
     audioPath:typeof ucrAudioDiagnostics==="function"?ucrAudioDiagnostics():null,
     audioPlayback:ucrNativeRtpMode&&ucrNativeRtpAudio?.srcObject?
       (ucrPlaybackRunning(context)?"running":"suspended"):context?context.state:"unavailable",
@@ -1127,7 +1151,8 @@ function ucrRenderDiagnostics(){
 function ucrDiagnosticJson(){
   const report=ucrDiagnosticReport();
   ucrArchiveDiagnostics("manual-export",true);
-  try{if(ucrHistoryIdentity)report.callHistory=JSON.parse(localStorage.getItem(ucrHistoryIdentity)||"null");}catch(_){}
+  const cached=ucrArchiveDiagnostics.cache;
+  if(ucrHistoryIdentity&&cached?.identity===ucrHistoryIdentity)report.callHistory=cached.history;
   return JSON.stringify(report,null,2);
 }
 setInterval(()=>{if(sessionActive)ucrArchiveDiagnostics("periodic");},10000);
@@ -1216,6 +1241,7 @@ const ui={
   localVideo:$("local-video"),screenVideo:$("screen-video"),screenCard:$("screen-card"),remoteVideo:$("remote-video"),remoteCanvas:$("remote-e2ee-canvas"),
   privacyMode:$("privacy-mode"),mic:$("microphone"),camera:$("camera"),micToggle:$("mic-toggle"),soundUnlock:$("sound-unlock"),cameraToggle:$("camera-toggle"),screenToggle:$("screen-toggle"),handToggle:$("hand-toggle"),reaction:$("reaction"),reactionSend:$("reaction-send"),reactions:$("reactions"),activeSpeaker:$("active-speaker"),chatMessages:$("chat-messages"),chatInput:$("chat-input"),chatSend:$("chat-send")
 };
+if(plConsumerPrefs().relayOnly)ui.privacyMode.value="private";
 let token="",claims=null,heartbeatTimer=null,waitTimer=null,entryRetryTimer=null,streamAbort=null,streamRetryTimer=null,reactionTimer=null,reactionPollInFlight=false,chatTimer=null,chatPollInFlight=false,audioLevelTimer=null,activeSpeakerTimer=null,audioLevelReportInFlight=false,activeSpeakerPollInFlight=false,adaptiveMediaTimer=null,adaptiveMediaReportInFlight=false,adaptiveMediaGeneration=0;
 let packetCount=0,sessionActive=false,mediaActive=false,peer=null,localStream=null,screenStream=null,remoteStream=null,webrtcRetryTimer=null,restarting=false,screenShareBusy=false,mediaPolicy=null;
 // The signed media grant alone has no audio/video kind. The authoritative
@@ -1268,7 +1294,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-12-r13media-r1";
+const UCR_CLIENT_BUILD="2026-12-13-r14media-r4";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -2761,12 +2787,13 @@ function ucrBindNativeEndpoint(){ucrNativeEndpointSession=claims;}
 function ucrNativeCameraIntent(){
   const track=typeof localStream!=="undefined"&&localStream&&typeof localStream.getVideoTracks==="function"
     ?localStream.getVideoTracks()[0]:null;
-  return !track||(track.enabled&&track.readyState==="live");
+  return !!track&&track.enabled&&track.readyState==="live"&&
+    (typeof policyAllows!=="function"||policyAllows("camera"));
 }
 function ucrNativeRtpEndpoint(){
-  const retained=ucrNativeRtpMode&&typeof e2eeAdapterStarted!=="undefined"&&e2eeAdapterStarted&&
-    sessionActive&&mediaActive&&ucrNativeEndpointSession!==null&&ucrNativeEndpointSession===claims;
-  const adapter=e2eeAdapterReady||retained?e2eeAdapter():null;
+  if(!ucrNativeRtpMode||!sessionActive||!mediaActive||!ucrNativeEndpointSession||
+     ucrNativeEndpointSession!==claims)return null;
+  const adapter=e2eeAdapterReady||e2eeAdapterStarted?e2eeAdapter():null;
   return adapter&&typeof adapter.sealForNativeRtp==="function"&&typeof adapter.openFromNativeRtp==="function"?adapter:null;
 }
 // Content-free RTP health watchdog (native E2EE RTP only): once per second
@@ -2874,6 +2901,14 @@ function ucrPathDegradedReason(ticks){
   const meanLoss=losses.length>=4?losses.reduce((a,b)=>a+b,0)/losses.length:0;
   const tail=last.slice(-2);
   const concealing=tail.every(t=>t.audioIn&&Number.isFinite(t.concealedPct)&&t.concealedPct>=10);
+  // With video already off and the actual encrypted 60 ms speech rate
+  // well below capacity, varying the Opus cap can keep resetting the normal
+  // ten-second settling period. Require independent *new* loss reports
+  // plus a concurrent, sustained receive queue. Never act on jitter alone.
+  const speech=last.slice(-6);
+  if(speech.every(t=>t.speechOnlyFits)&&speech.at(-1).speechLoss>=0.12&&
+     speech.filter(t=>t.speechLoss>=0.12).length>=3&&
+     speech.slice(-3).every(t=>t.bufferMs>=300))return "speech-loss-and-queue";
   if(inProgress>=3)return "pair-in-progress-"+inProgress+"/10";
   if(meanLoss>=0.10)return "relayed-loss-"+Math.round(meanLoss*100)+"%";
   if(concealing&&(inProgress>=2||last.filter(t=>t.rttMs>=1000).length>=2))return "concealment-own-path";
@@ -2929,10 +2964,13 @@ async function ucrApplyVoicePtime(pc,ptime){
 function ucrRecordNetEqWindow(health,prev,cur){
   const a=prev.neteq,b=cur.neteq,samples=b.samples-a.samples;
   if(!(samples>0)||b.jbEmitted<a.jbEmitted||b.jbDelay<a.jbDelay||b.discarded<a.discarded||
-     b.events<a.events||cur.aConcealed<prev.aConcealed)return;
+     b.events<a.events||cur.aConcealed<prev.aConcealed||b.silentConcealed<a.silentConcealed)return;
   const pct=x=>Math.round(10000*Math.max(0,x)/samples)/100;
   const emitted=b.jbEmitted-a.jbEmitted;
-  const w={concealedPct:pct(cur.aConcealed-prev.aConcealed-(b.silentConcealed-a.silentConcealed)),
+  const concealed=cur.aConcealed-prev.aConcealed,silent=b.silentConcealed-a.silentConcealed;
+  // NetEq may keep accounting for synthetic silence with no audio leaving
+  // the jitter buffer. Preserve speech distortion and total outage separately.
+  const w={concealedPct:pct(concealed-silent),concealedTotalPct:pct(concealed),silentConcealedPct:pct(silent),
     accelPct:pct(b.removed-a.removed),decelPct:pct(b.inserted-a.inserted),events:b.events-a.events,
     jbMs:emitted>0?Math.round(1000*(b.jbDelay-a.jbDelay)/emitted):null,
     jbTargetMs:emitted>0?Math.round(1000*(b.jbTarget-a.jbTarget)/emitted):null,
@@ -2965,9 +3003,16 @@ function ucrStartNativeRtpHealth(pc){
   let videoLossCap=4,videoLossUntil=0,lastVideoPressure=0;
   // Use one observation period for the transform and the browser counters.
   // A replaced peer may share the admission's cumulative E2EE counters, but
-  // its jitter buffer starts over. A changed route also retires prev.
+  // its jitter buffer starts over. A pair change alone keeps the same RTP streams.
+  let lastConfirmedPlayoutAt=null;
   function recordAudioPlayout(cur){
     const a=health.audio,w=a.playout;
+    const before=health.neteq?.last;
+    if(prev&&typeof ucrRecordNetEqWindow==="function")ucrRecordNetEqWindow(health,prev,cur);
+    a.sampledNetEq=before!==health.neteq?.last;
+    a.freshPlayout=false;
+    a.gapMs=null;
+    if(lastConfirmedPlayoutAt!==null&&cur.at<lastConfirmedPlayoutAt)lastConfirmedPlayoutAt=null;
     if(!prev||!w||cur.at<=prev.at||cur.at-prev.at>3000||cur.oA<prev.oA||cur.aIn<prev.aIn||
        cur.neteq.samples<prev.neteq.samples||cur.neteq.jbEmitted<prev.neteq.jbEmitted||
        cur.aConcealed<prev.aConcealed||(typeof e2eeAdapterReady!=="undefined"&&!e2eeAdapterReady)){
@@ -2979,11 +3024,31 @@ function ucrStartNativeRtpHealth(pc){
     const opened=cur.oA-prev.oA,emitted=cur.neteq.jbEmitted-prev.neteq.jbEmitted;
     // Estimate the remote packet duration per interval, including a change
     // between 20/40/60 ms. Unknown intervals only earn the minimum duration.
-    const ms=packets>=5&&samples>0?samples/48/packets:null;
+    const concealed=cur.aConcealed-prev.aConcealed;
+    const ms=packets>=5&&samples>concealed?(samples-concealed)/48/packets:null;
     const ptime=ms===null?null:ms>=50?60:ms>=30?40:20;
     w.endedAt=cur.at;w.authenticatedFrames+=opened;w.authenticatedMs+=opened*(ptime??20);
-    w.emittedSamples+=emitted;w.concealedSamples+=cur.aConcealed-prev.aConcealed;
-    if(emitted>0&&opened>0)w.lastPlayoutAt=cur.at;
+    w.emittedSamples+=emitted;w.concealedSamples+=concealed;
+    a.freshPlayout=a.sampledNetEq&&emitted>0&&opened>0&&samples>concealed;
+    if(a.freshPlayout)lastConfirmedPlayoutAt=w.lastPlayoutAt=cur.at;
+    // Per-peer counters never cross an SSRC reset. For the entire Join,
+    // a fresh interval only proves output from its own baseline onwards.
+    // Include unobserved time between peers without crediting it as audio.
+    if(lastConfirmedPlayoutAt!==null){
+      a.gapMs=cur.at-lastConfirmedPlayoutAt;
+      a.maxGapMs=Math.max(a.maxGapMs||0,a.gapMs);
+    }
+    const totals=window.__ucrRecoveryTotals;
+    if(totals){
+      if(Number.isFinite(totals.lastAudioPlayoutAt)){
+        const until=a.freshPlayout?prev.at:cur.at;
+        totals.maxAudioPlayoutGapMs=Math.max(totals.maxAudioPlayoutGapMs||0,until-totals.lastAudioPlayoutAt);
+      }
+      if(a.freshPlayout){
+        totals.lastAudioPlayoutAt=cur.at;
+        totals.maxAudioPlayoutGapMs??=0;
+      }
+    }
     return ptime;
   }
   const repairBursts=[];
@@ -2992,6 +3057,7 @@ function ucrStartNativeRtpHealth(pc){
   // Authenticated (opened) frames per kind are the receive truth; the
   // subscription fingerprint is only the acknowledged selection.
   let lastAudioOpenAt=0,lastVideoOpenAt=0,lastPresenceProbeAt=0;
+  let lastAudioRepairAt=0,lastSinkResumeAt=0,queuedAudioWindows=0;
   let lastSelectionResyncAt=0,videoNote=null,starvedNoted=false,absentNoted=false;
   let replayStaleSeen=null,replayNotedAt=0;
   const startedAt=Date.now();
@@ -3063,28 +3129,52 @@ function ucrStartNativeRtpHealth(pc){
   const tierReadySince=[0,0,0,0,0];
   let videoReadySince=0,cameraDirty=false,mediaMutation=null;
   const configuredTracks=new WeakMap();
-  const tierProbe={nextAt:0,until:0,backoffMs:30000};
+  const tierProbe={nextAt:0,until:0,backoffMs:30000,smallSince:0,small:false};
+  // A 74 kbit/s estimate can be self-limiting when the only traffic is
+  // encrypted Opus. A 2 fps thumbnail costs 16k plus ~4k of framing.
+  // Reserve the larger of measured and configured speech, including headers.
+  // Only keep the picture with fresh receiver feedback and actual output.
+  let smallPicture=false,lastCleanVideoAt=0,lastSentVideoAt=0;
+  let detailSince=0,detailActive=false;
+  // Intermediate caps use spare bandwidth between the existing tiers.
+  // Never raise capture constraints or create another sender.
+  const detailCaps=[null,
+    {maxBitrate:144000,maxFramerate:12,scaleResolutionDownBy:2.5},
+    {maxBitrate:450000,maxFramerate:20,scaleResolutionDownBy:1.75},
+    {maxBitrate:1050000,maxFramerate:30,scaleResolutionDownBy:1.25},
+    {maxBitrate:2200000,maxFramerate:30,scaleResolutionDownBy:1}];
+  const thumbnailBps=16000,thumbnailWireBps=20000;
+  function canSendCamera(){
+    return (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&
+      pc.getSenders().some(s=>s.track?.kind==="video"&&s.track.enabled&&s.track.readyState==="live");
+  }
   health.quality.probes=0;health.quality.probeFailures=0;
-  async function adaptNativeSender(bwe,now,outboundLevel){
+  async function adaptNativeSender(cur,now,outboundLevel){
+    let bwe=cur.bwe;
     if(!owned()||qualityBusy||voice.busy||restarting||mediaMutation)return;
     // A throttled tab or a stalled stats request supplies no sustained
     // capacity evidence. Require consecutive observations again.
     if(lastDecisionAt&&(now-lastDecisionAt>3000||now<lastDecisionAt)){
       previousDecision=null;tierReadySince.fill(0);videoReadySince=0;
+      tierProbe.smallSince=0;detailSince=0;
     }
     lastDecisionAt=now;
     const validBwe=Number.isFinite(bwe)&&bwe>=0;
     // Loss must still abort an active probe when the estimate disappears.
-    if(!validBwe){previousDecision=null;tierReadySince.fill(0);videoReadySince=0;if(!tierProbe.until)return;}
+    if(!validBwe){
+      previousDecision=null;tierReadySince.fill(0);videoReadySince=0;tierProbe.smallSince=detailSince=0;
+      if(!tierProbe.until&&!smallPicture&&!detailActive)return;
+    }
     const packetMs=health.voice.budgetPtime??health.voice.ptime;
     if(!validBwe)bwe=0;
-    const tierFor=typeof ucrNativeTierFor==="function"?ucrNativeTierFor(bwe,health.voice?.overheadBytes,packetMs)
+    const tierFor=!validBwe&&detailActive?quality:typeof ucrNativeTierFor==="function"?
+      ucrNativeTierFor(bwe,health.voice?.overheadBytes,packetMs)
       :bwe<160000?0:bwe<400000?1:bwe<900000?2:bwe<1800000?3:4;
     // Severe outbound audio loss caps video at tier 1 but never takes
     // voice below the tier the link fits: random loss is not cured by a lower
     // Opus rate, and tier 0 (24 kbit/s Opus) measurably hurt speech under loss.
     const residual=typeof ucrNativeVideoBudget==="function"?ucrNativeVideoBudget(bwe,audioTierBps[0],health.voice.overheadBytes,packetMs):0;
-    let target=tierFor,probing=false,abortProbe=false;
+    let target=tierFor,probing=false,abortProbe=false,thumbnail=false;
     const lowVideo=tierFor===0&&residual>=(quality===1&&qualityVideoCap!==null?24000:32000);
     if(lowVideo)target=1;
     // Outbound loss constrains video first; keep the voice rate supported by
@@ -3100,9 +3190,31 @@ function ucrStartNativeRtpHealth(pc){
     const beforeVideoLoss=target;
     target=Math.min(target,videoLossCap);
     // No speculative video if even the minimum probe would crowd out speech.
-    const probeRoom=validBwe&&typeof ucrVoiceWireBps==="function"
-      ?Math.floor(bwe-ucrVoiceWireBps(audioTierBps[0],health.voice.overheadBytes??160,packetMs)):0;
-    const probeFits=probeRoom>=24000&&videoLossCap===4;
+    const voiceCap=health.quality.audioCapBps??audioTierBps[0];
+    const reserve=cap=>typeof ucrVoiceWireBps==="function"?
+      Math.max(health.voice.measuredWireBps??0,ucrVoiceWireBps(
+        Math.max(cap,health.voice.encoderBps||0),health.voice.overheadBytes??160,packetMs)):Infinity;
+    const probeRoom=validBwe?Math.floor(bwe-reserve(audioTierBps[0])):0;
+    const probeFits=probeRoom>=24000&&videoLossCap===4&&(voiceCap!==16000||bwe>=80000);
+    const pathReady=validBwe&&health.voice.measuredWireBps!==null&&cleanReports>=3&&outboundLevel===0&&
+      videoLossCap===4&&cur.dtls==="connected"&&cur.pair==="succeeded"&&
+      (cur.ice==="connected"||cur.ice==="completed")&&canSendCamera();
+    const roomForSmall=pathReady&&packetMs===60&&bwe>=72000&&bwe*0.98>=reserve(voiceCap)+thumbnailWireBps&&
+      (cur.vRemoteLoss===null||cur.vRemoteLoss<0.02);
+    const smallReady=roomForSmall&&target===0&&residual<24000;
+    tierProbe.smallSince=smallReady?(tierProbe.smallSince||now):0;
+    const videoProgress=lastSentVideoAt>0&&lastCleanVideoAt>0&&now-lastSentVideoAt<3000&&now-lastCleanVideoAt<6000;
+    if(tierProbe.small||smallPicture){
+      // A clean capacity increase can graduate directly to normal adaptation.
+      if(tierProbe.small&&smallReady&&now<tierProbe.until)return;
+      tierProbe.until=0;tierProbe.small=false;
+      if(smallReady&&videoProgress){target=1;thumbnail=true;}
+      else if(target===0||outboundLevel){
+        health.quality.probeFailures++;abortProbe=true;target=0;
+        tierProbe.backoffMs=Math.min(300000,tierProbe.backoffMs*2);
+        tierProbe.nextAt=now+tierProbe.backoffMs;
+      }
+    }
     if(tierProbe.until){
       // Recheck the running encoder cap, not just the minimum needed
       // to start a new probe, on every estimate in the eight-second window.
@@ -3113,8 +3225,10 @@ function ucrStartNativeRtpHealth(pc){
       else{health.quality.probeFailures++;tierProbe.backoffMs=Math.min(300000,tierProbe.backoffMs*2);abortProbe=true;target=0;}
       tierProbe.nextAt=now+tierProbe.backoffMs;
     }
-    if(quality===0&&target===0&&probeFits&&outboundLevel===0&&tierProbe.nextAt&&now>=tierProbe.nextAt&&
-       pc.getSenders().some(s=>s.track?.kind==="video"&&s.track.enabled&&s.track.readyState==="live")){
+    if(quality===0&&target===0&&tierProbe.smallSince&&now-tierProbe.smallSince>=8000&&
+       (tierProbe.backoffMs===30000||now>=tierProbe.nextAt)){
+      target=1;probing=true;thumbnail=true;lastCleanVideoAt=lastSentVideoAt=0;
+    }else if(quality===0&&target===0&&probeFits&&outboundLevel===0&&tierProbe.nextAt&&now>=tierProbe.nextAt&&canSendCamera()){
       target=1;probing=true;
     }
     if(!probing&&!abortProbe){
@@ -3127,7 +3241,10 @@ function ucrStartNativeRtpHealth(pc){
       for(let i=1;i<tierReadySince.length;i++)
         tierReadySince[i]=i<=target?(tierReadySince[i]||now):0;
       if(quality===null||target<quality){
-        if(target!==0&&(prior===null||(quality!==null&&prior>=quality)))return;
+        if(target!==0&&(prior===null||(quality!==null&&prior>=quality))){
+          if(!detailActive)return;
+          target=quality; // release optional headroom while confirming the downshift
+        }
         if(prior!==null)target=Math.min(target,prior);
       }
       // Recover a small picture first. Do not reset its timer when the
@@ -3140,35 +3257,45 @@ function ucrStartNativeRtpHealth(pc){
         videoReadySince=0;
         if(quality!==null&&target>quality){
           while(target>quality&&now-tierReadySince[target]<10000)target--;
-          if(target===quality&&pc.getSenders().every(s=>!s.track||configuredTracks.get(s)===s.track))return;
         }
       }
     }
-    const audioTier=lowVideo||probing?0:outboundLevel>0?Math.max(target,tierFor):
+    const audioTier=lowVideo||probing||thumbnail?0:outboundLevel>0?Math.max(target,tierFor):
       videoLossCap<beforeVideoLoss?Math.max(target,Math.min(qualityAudioTier??tierFor,tierFor)):target;
     // With 60 ms packets and ~158 B of envelope, even the lowest regular
     // Opus tier consumes ~51 kbit/s. Reserve speech headroom on the mobile
     // tail. Release the emergency cap with hysteresis before enabling video.
     const speechOnly=target===0&&validBwe&&bwe>0&&bwe<(health.quality.audioCapBps===16000?80000:64000);
-    const audioCap=speechOnly?16000:audioTierBps[audioTier];
-    const videoCap=target===0?0:retainLow?24000:lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):null;
+    const audioCap=thumbnail?voiceCap:speechOnly?16000:audioTierBps[audioTier];
+    const videoCap=target===0?0:thumbnail?thumbnailBps:retainLow?24000:lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):null;
+    // A stable 324k link can carry more than 8 fps but cannot yet afford
+    // the next full 300k tier. Earn the extra detail on the current peer
+    // only, then drop it immediately if CPU, feedback or the budget changes.
+    const extra=detailCaps[target];
+    const canImprove=extra&&pathReady&&target===quality&&target===tierFor&&videoCap===null&&!probing&&
+      !health.audio.queuePressure&&!cur.videoCpuLimited&&videoProgress&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
+      bwe*0.85>=reserve(audioCap)+extra.maxBitrate;
+    detailSince=canImprove?(detailSince||now):0;
+    const improve=detailSince>0&&now-detailSince>=10000;
     // A permission grant or switch can attach a track after we already
     // reached a stable tier. Empty sender encodings are not applied caps.
     const senders=pc.getSenders().filter(s=>s.track?.kind==="audio"||s.track?.kind==="video");
     const configured=senders.every(sender=>configuredTracks.get(sender)===sender.track);
     if(configured&&!cameraDirty&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&
-       videoCap===qualityVideoCap&&probing===qualityProbing)return;
+       videoCap===qualityVideoCap&&probing===qualityProbing&&improve===detailActive)return;
     // Do not chase noisy residual estimates upward every second.
-    if(configured&&target===quality&&audioTier===qualityAudioTier&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000)return;
+    if(configured&&!smallPicture&&target===quality&&audioTier===qualityAudioTier&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000)return;
     qualityBusy=true;cameraDirty=false;
     const caps=[{active:false,maxBitrate:12000,maxFramerate:3,scaleResolutionDownBy:4},
       {maxBitrate:100000,maxFramerate:8,scaleResolutionDownBy:3},
       {maxBitrate:300000,maxFramerate:15,scaleResolutionDownBy:2},
       {maxBitrate:700000,maxFramerate:24,scaleResolutionDownBy:1.5},
       {maxBitrate:1500000,maxFramerate:30,scaleResolutionDownBy:1}];
+    if(improve)Object.assign(caps[target],extra);
     if(videoCap!==null&&target>0){caps[target].maxBitrate=videoCap;caps[target].maxFramerate=videoCap>=80000?8:5;caps[target].scaleResolutionDownBy=4;}
     // Bound a probe by the estimate left after the minimum voice allocation.
-    if(probing){caps[target].maxBitrate=Math.min(probeRoom,caps[target].maxBitrate,Math.max(24000,residual+16000));caps[target].maxFramerate=5;caps[target].scaleResolutionDownBy=4;}
+    if(thumbnail){caps[target].maxFramerate=2;caps[target].scaleResolutionDownBy=6;}
+    else if(probing){caps[target].maxBitrate=Math.min(probeRoom,caps[target].maxBitrate,Math.max(24000,residual+16000));caps[target].maxFramerate=5;caps[target].scaleResolutionDownBy=4;}
     try{
       for(const sender of senders.sort((a,b)=>Number(b.track?.kind==="audio")-Number(a.track?.kind==="audio"))){
         if(!owned())return;
@@ -3197,7 +3324,9 @@ function ucrStartNativeRtpHealth(pc){
         if(owned()&&sender.track===track)configuredTracks.set(sender,track);
       }
       if(owned()){quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;qualityProbing=probing;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.audioTier=audioTier;health.quality.audioCapBps=audioCap;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
-        if(probing){tierProbe.until=now+8000;health.quality.probes++;}
+        smallPicture=thumbnail;health.quality.videoProbe=probing;health.quality.thumbnail=thumbnail;
+        detailActive=health.quality.extraDetail=improve;
+        if(probing){tierProbe.until=now+8000;tierProbe.small=thumbnail;health.quality.probes++;}
         else if(target===0)tierProbe.nextAt=Math.max(tierProbe.nextAt,now+tierProbe.backoffMs);
         ucrRecordDiagnostic("Native RTP quality tier "+target+(probing?" (probe)":abortProbe?" (probe ended)":""),"media");}
     }catch(_){if(owned()){health.quality.failures++;cameraDirty=true;}}
@@ -3327,6 +3456,8 @@ function ucrStartNativeRtpHealth(pc){
     const cur={at:now,outBytes:0,framesEncoded:0,inBytes:0,framesDecoded:0,pair:null,rtt:null,bwe:null,ice:pc.iceConnectionState,dtls:null,
       aOut:0,aSrcEnergy:null,aSrcLevel:null,aIn:0,aInEnergy:0,aInDuration:0,aInLevel:null,aConcealed:0,aLost:0,vIn:0,vPayload:0,
       oA:Number(window.__ucrNativeRtpE2ee?.openedAudio)||0,oV:Number(window.__ucrNativeRtpE2ee?.openedVideo)||0,
+      sealedAudioBytes:Number(window.__ucrNativeRtpE2ee?.sealedAudioBytes)||0,
+      sealedVideo:Number(window.__ucrNativeRtpE2ee?.sealedVideo)||0,
       video:null,videoBytes:new Map(),aTarget:null,aRemoteLoss:null,aRemoteFresh:false,
       neteq:{samples:0,silentConcealed:0,events:0,inserted:0,removed:0,jbDelay:0,jbTarget:0,jbEmitted:0,discarded:0,fec:null,jitterMs:0}};
     cur.vRemoteLoss=null;cur.vRemoteFresh=false;cur.pli=null;cur.videoSender=null;
@@ -3353,8 +3484,9 @@ function ucrStartNativeRtpHealth(pc){
           if(Number.isFinite(r.fecPacketsReceived))q.fec=(q.fec??0)+r.fecPacketsReceived;
           q.jitterMs=Math.max(q.jitterMs,Math.round((r.jitter||0)*1000));}
       }
-      if(r.type==="outbound-rtp"&&r.kind==="video"&&Number.isFinite(r.pliCount)){
-        cur.pli=r.pliCount;cur.videoSender=r.id??r.ssrc;
+      if(r.type==="outbound-rtp"&&r.kind==="video"){
+        if(r.qualityLimitationReason==="cpu")cur.videoCpuLimited=true;
+        if(Number.isFinite(r.pliCount)){cur.pli=r.pliCount;cur.videoSender=r.id??r.ssrc;}
       }
       if(r.type==="inbound-rtp"&&r.kind==="video"){
         cur.vIn+=r.packetsReceived||0;cur.vPayload+=r.bytesReceived||0;
@@ -3375,6 +3507,7 @@ function ucrStartNativeRtpHealth(pc){
           (transport.dtlsState!=="connected"||r.selectedCandidatePairId&&!transport.selectedCandidatePairId)))transport=r;
     });
     const pairId=transport?.selectedCandidatePairId,pair=pairId?stats.get(pairId):null;
+    health.pairChanged=!!pair&&selectedPairId!==null&&pairId!==selectedPairId;
     cur.dtls=transport?.dtlsState??null;
     if(pair){cur.pair=pair.state||null;cur.rtt=pair.currentRoundTripTime??null;cur.bwe=pair.availableOutgoingBitrate??null;cur.resp=pair.responsesReceived??null;}
     for(const [id,report] of remoteReports){
@@ -3391,19 +3524,21 @@ function ucrStartNativeRtpHealth(pc){
         if(selectedPairId!==null){
           // Keep the RTCP timestamp watermark. A cached report from the
           // old interface is not evidence about the new transport.
-          pathTicks.length=0;lastLossPressureAt=0;receiveStallSince=0;
-          resetVideoEvidence();lastAudioOpenAt=lastVideoOpenAt=0;visibleAt=now;
+          pathTicks.length=0;lastLossPressureAt=0;
+          // Keep the RTP counters for this peer. Changing only the selected
+          // pair neither proves a recovery nor invalidates NetEq playout.
+          resetVideoEvidence();lastVideoOpenAt=0;visibleAt=now;
           lastConsentAt=0;prevConsentResponses=null;ownAliveStallMs=20000;
           cleanReports=outboundModerateSamples=0;
           videoLossCap=4;videoLossUntil=lastVideoPressure=0;repairBursts.length=0;
           lastOutboundLossPressureAt=lastOutboundReductionAt=lastOutboundProbeAbortAt=lastOutboundSevereAt=0;
           for(const report of remoteReports.values())if(report.at!==now)report.at=-Infinity;
           previousDecision=null;tierReadySince.fill(0);videoReadySince=0;
-          tierProbe.until=0;tierProbe.backoffMs=30000;
+          tierProbe.until=0;tierProbe.backoffMs=30000;tierProbe.smallSince=0;tierProbe.small=false;
+          lastSentVideoAt=lastCleanVideoAt=detailSince=0;
           tierProbe.nextAt=quality===0?now+tierProbe.backoffMs:0;
           voice.lossHist.length=0;voice.lossProbe=null;voice.lossCount=voice.overCount=voice.fitSince=0;
           voice.lossBlockedUntil=voice.lastLossAt=0;voice.lossBlockMs=60000;
-          prev=null;
           releasePlayout();
         }
         selectedPairId=pairId;
@@ -3453,7 +3588,7 @@ function ucrStartNativeRtpHealth(pc){
         ucrRecordDiagnostic("TURN configured but no relay candidate gathered","webrtc");
     }
     // Audio loss takes precedence over optimistic outgoing bandwidth estimates.
-    if(prev&&cur.aIn>=prev.aIn){
+    if(prev&&!health.pairChanged&&cur.aIn>=prev.aIn){
       const received=cur.aIn-prev.aIn,lost=Math.max(0,cur.aLost-prev.aLost);
       // >=10 packets: a 60 ms voice stream sends ~17 per second.
       if(received+lost>=10&&lost/(received+lost)>=0.05)lastLossPressureAt=now;
@@ -3485,23 +3620,27 @@ function ucrStartNativeRtpHealth(pc){
     health.audio.outboundLossLevel=outboundLevel;
     health.audio.packetsLost=cur.aLost;
     const observedAudioPtime=recordAudioPlayout(cur);
+    const bufferMs=health.audio.freshPlayout?health.neteq.last.jbMs:null;
+    if(health.pairChanged||!prev||now<=prev.at||now-prev.at>3000)queuedAudioWindows=0;
+    queuedAudioWindows=bufferMs>=300?queuedAudioWindows+1:0;
+    health.audio.queuePressure=queuedAudioWindows>=2;
     // SDP is a request. Reserve actual packet overhead if the browser
     // keeps sending shorter packets. Never infer savings from silence.
     const requested=typeof ucrVoicePtimeOf==="function"?ucrVoicePtimeOf(pc.remoteDescription?.sdp):20;
     const elapsed=prev?now-prev.at:0;
     const packets=prev?cur.aOut-prev.aOut:0;
-    const pps=elapsed>=500&&elapsed<=3000&&packets>0?packets*1000/elapsed:null;
+    const pps=!health.pairChanged&&elapsed>=500&&elapsed<=3000&&packets>0?packets*1000/elapsed:null;
     health.voice.packetsPerSecond=pps===null?null:Math.round(pps);
     health.voice.budgetPtime=pps===null||pps>30?20:Math.min(requested,pps>20?40:60);
-    void adaptNativeSender(cur.bwe,now,outboundLevel);
+    const wireBytes=prev?cur.sealedAudioBytes-prev.sealedAudioBytes:0;
+    health.voice.measuredWireBps=pps!==null&&wireBytes>0&&typeof UCR_VOICE_HEADER_BYTES==="number"?
+      Math.ceil((wireBytes+packets*UCR_VOICE_HEADER_BYTES)*8000/elapsed):null;
+    health.voice.encoderBps=cur.aTarget;
+    if(cur.vRemoteFresh&&cur.vRemoteLoss<0.01)lastCleanVideoAt=now;
+    if(prev&&!health.pairChanged&&cur.sealedVideo>prev.sealedVideo&&cur.framesEncoded>prev.framesEncoded)lastSentVideoAt=now;
+    void adaptNativeSender(cur,now,outboundLevel);
     adaptVoicePacketization(cur,now);
-    health.audio.freshPlayout=false;
-    if(prev&&typeof ucrRecordNetEqWindow==="function"){
-      const before=health.neteq?.last;
-      ucrRecordNetEqWindow(health,prev,cur);
-      health.audio.freshPlayout=before!==health.neteq?.last;
-      updatePlayout(health.audio.freshPlayout?health.neteq.last:null);
-    }
+    if(prev)updatePlayout(health.audio.freshPlayout?health.neteq.last:null);
     {// Per-window transform timing (reset each window by this owner only).
       const n=window.__ucrNativeRtpE2ee;
       if(n&&"audioOpenWindowMaxMs" in n){
@@ -3520,16 +3659,16 @@ function ucrStartNativeRtpHealth(pc){
     if(rendered>=startedAt&&rendered>lastVideoAt){lastVideoAt=rendered;resetVideoEvidence();}
     if(document.hidden||elapsed>3000||elapsed<0){visibleAt=now;resetVideoEvidence();}
     if(prev&&cur.oA>prev.oA)lastAudioOpenAt=now;
-    // Frames that arrive but are rejected as replay-stale while nothing opens
-    // mean a remote sender restarted its frame sequence under the same MLS
-    // epoch (re-admission/reload of a pre-r8 client). That is not a path
-    // fault and a transport recovery cannot cure it: name it once per 30 s.
+    // Late packets around a route switch and a sender sequence reset can
+    // both cross the replay window. Never infer the cause or relax the cursor.
     const staleTotal=Number(window.__ucrMediaStageMetrics?.replayStale)||0;
     const staleDelta=replayStaleSeen===null?0:Math.max(0,staleTotal-replayStaleSeen);replayStaleSeen=staleTotal;
     health.replayStale=(health.replayStale||0)+staleDelta;
-    if(staleDelta>=25&&!(prev&&cur.oA>prev.oA)&&now-replayNotedAt>=30000){
+    health.staleThisWindow=staleDelta;
+    if(staleDelta>=25&&now-replayNotedAt>=30000){
       replayNotedAt=now;
-      ucrRecordDiagnostic("Inbound media rejected by anti-replay ("+staleDelta+" stale frames in 1 s, nothing opened): remote sender restarted its frame sequence under the same MLS epoch","media");
+      ucrRecordDiagnostic("Inbound stale frames rejected by anti-replay: "+staleDelta+
+        (health.pairChanged?" during route change":" in sample"),"media");
     }
     const videoOpened=prev&&cur.oV>prev.oV?cur.oV-prev.oV:0;
     if(videoOpened>0)lastVideoOpenAt=now;
@@ -3539,7 +3678,9 @@ function ucrStartNativeRtpHealth(pc){
       videoRepairSelection=receiveSubscriptionFingerprint;
       resetVideoEvidence();
     }
-    const ackedVideo=typeof videoRepairSelection==="string"&&JSON.parse(videoRepairSelection).some(source=>Number(source.media_kind)===2);
+    const selection=typeof videoRepairSelection==="string"?JSON.parse(videoRepairSelection):[];
+    const ackedVideo=selection.some(source=>Number(source.media_kind)===2);
+    const ackedAudio=selection.some(source=>Number(source.media_kind)===1);
     // Authenticated video proves an active SFU subscription even when this
     // loop has no acknowledged fingerprint (dump 2026-12-09: Android showed
     // "not-subscribed" while 172 frames were opened). Resynchronize the ACK
@@ -3557,6 +3698,33 @@ function ucrStartNativeRtpHealth(pc){
     // Without a presentation callback use decode progress as a fallback.
     if(element&&typeof element.requestVideoFrameCallback!=="function"&&decoded&&!element.paused)lastVideoAt=now;
     const absent=typeof ucrRemoteAbsentSince!=="undefined"&&ucrRemoteAbsentSince>0;
+    // Repair an audio-only outage even when video masks it in aggregate
+    // byte counts. Reuse the authorized roster and shared subscription lock.
+    // A silent microphone with authenticated Opus packets is healthy.
+    // No earlier audio is available after some starts and handoffs. Even
+    // receiving packets does not imply they authenticated. Ask once per
+    // episode while video is opening, without touching replay state or ICE.
+    const audioBaseline=Math.max(startedAt,lastAudioOpenAt);
+    const missingBehindVideo=ackedVideo&&videoOpened>0&&now-audioBaseline>=4000&&
+      lastAudioRepairAt<audioBaseline;
+    const stoppedAudio=lastAudioOpenAt&&now-lastAudioOpenAt>=2000&&prev&&cur.aIn===prev.aIn;
+    if(ackedAudio&&!absent&&(stoppedAudio||missingBehindVideo)&&
+       owned()&&!restarting&&navigator.onLine&&
+       now-lastAudioRepairAt>=12000&&now-lastRosterRetryAt>=6000&&
+       !videoRepairPending&&typeof syncReceiveSubscriptions==="function"){
+      lastAudioRepairAt=lastRosterRetryAt=now;
+      if(typeof ucrCountRecovery==="function")ucrCountRecovery("audioResyncs","missing-audio");
+      syncReceiveSubscriptions(null,true).catch(()=>{});
+    }
+    // A previously playing native output can pause after a mobile handoff.
+    // Never override a user mute, request new hardware, or retry autoplay
+    // indefinitely on an element that has never been allowed to play.
+    const sink=typeof ucrNativeRtpAudio!=="undefined"?ucrNativeRtpAudio:null;
+    if(owned()&&!absent&&health.audio.freshPlayout&&sink?.srcObject&&sink.paused&&
+       sink.currentTime>0&&!sink.ended&&!sink.muted&&sink.volume>0&&!document.hidden&&
+       now-lastSinkResumeAt>=10000&&typeof ucrPlayRemoteAudio==="function"){
+      lastSinkResumeAt=now;ucrPlayRemoteAudio(false);
+    }
     const videoStalled=subscribedVideo&&!absent&&!document.hidden&&now-Math.max(startedAt,lastVideoAt,visibleAt)>=3000;
     if(!videoStalled)resetVideoEvidence();
     else{
@@ -3652,13 +3820,13 @@ function ucrStartNativeRtpHealth(pc){
       else if(out>0&&sendStalled){sendStalled=false;ucrRecordDiagnostic("RTP send resumed","webrtc");}
       if(inb<=0&&!recvStalled){recvStalled=true;health.recvStalls++;ucrRecordDiagnostic("RTP receive stalled "+why,"webrtc");}
       else if(inb>0&&recvStalled){recvStalled=false;ucrRecordDiagnostic("RTP receive resumed","webrtc");}
-      if(inb>0)receiveStallSince=0;
+      if(inb>0||cur.oA>prev.oA||cur.oV>prev.oV)receiveStallSince=0;
       else if(prev.inBytes>0&&!receiveStallSince)receiveStallSince=now;
       // Do not infer a broken network from a muted remote source alone.
       // Combine missing packets with ICE/path degradation and coalesce through
       // the existing transport owner; never start another Call.
       // Path evidence of the last 10 ticks (degraded-path owner below).
-      const w=health.neteq?.last;
+      const w=health.audio.sampledNetEq?health.neteq?.last:null;
       // Relayed loss and pair checks are path evidence only when NOT explained
       // by our own rate: the voice wire rate fits the estimate (loss) and no
       // tier/packet change happened in the last 10 s (harness, 90k uplink:
@@ -3666,7 +3834,12 @@ function ucrStartNativeRtpHealth(pc){
       // rebuilt a path that was merely saturated by us).
       const voiceFits=Number.isFinite(health.voice?.wireKbps)&&Number.isFinite(cur.bwe)&&health.voice.wireKbps*1000<=0.8*cur.bwe;
       const settled=now-Math.max(lastRateChangeAt,startedAt)>=10000;
+      if(elapsed<=0||elapsed>3000)pathTicks.length=0;
+      const speechOnlyFits=quality===0&&cur.framesEncoded===prev.framesEncoded&&
+        health.voice.budgetPtime===60&&voiceFits&&health.voice.measuredWireBps!==null&&
+        health.voice.measuredWireBps<=cur.bwe*0.8&&cur.dtls==="connected"&&!restarting;
       pathTicks.push({inProgress:cur.pair==="in-progress",settled,loss:voiceFits&&settled&&cur.aRemoteFresh?cur.aRemoteLoss:null,rttMs:cur.rtt==null?null:cur.rtt*1000,
+        speechOnlyFits,speechLoss:speechOnlyFits&&cur.aRemoteFresh?cur.aRemoteLoss:null,bufferMs,
         audioIn:cur.aIn>prev.aIn,concealedPct:w&&w!==pathTicks.lastNetEq?w.concealedPct:null});
       pathTicks.lastNetEq=w;
       if(pathTicks.length>10)pathTicks.shift();
@@ -3780,13 +3953,16 @@ function ucrStartNativeRtpHealth(pc){
     if(typeof ucrRecordRtpSample==="function")ucrRecordRtpSample(now,health);
   },1000);
 }
-// Short non-reversible correlation id for device ids/labels in dumps
-// (FNV-1a 32 bit). Never the raw deviceId or label.
+// Diagnostic aliases are scoped to one Join. Keep the existing field shape
+// for readers, without exporting a stable fingerprint of a device or label.
 function ucrShortHash(value){
   if(typeof value!=="string"||!value)return null;
-  let h=0x811c9dc5;
-  for(let i=0;i<value.length;i++){h^=value.charCodeAt(i);h=Math.imul(h,0x01000193)>>>0;}
-  return h.toString(16).padStart(8,"0");
+  const aliases=ucrShortHash.aliases??=new Map();
+  if(!aliases.has(value)){
+    if(aliases.size>=64)return null;
+    aliases.set(value,(aliases.size+1).toString(16).padStart(8,"0"));
+  }
+  return aliases.get(value);
 }
 const ucrInputLevelState={last:0,max:0,samples:0,nonSilent:0,lastNonSilentAt:0,rebinds:0};
 // Peak amplitude (0..1) of the ACTUAL published local microphone track, from
@@ -3847,7 +4023,7 @@ function ucrAudioDiagnostics(){
     rtpAudioSenders:ucrNativeRtpMode&&peer?peer.getTransceivers().filter(t=>t.receiver.track?.kind==="audio").map(t=>({
       direction:t.currentDirection||t.direction,trackState:t.sender.track?t.sender.track.readyState:"none",
       publishesCurrentTrack:!!track&&t.sender.track===track})):null,
-    rtpAudio:ucrNativeRtpMode&&window.__ucrNativeRtpHealth?{...window.__ucrNativeRtpHealth.audio}:null,
+    rtpAudio:ucrNativeRtpMode&&window.__ucrNativeRtpHealth?JSON.parse(JSON.stringify(window.__ucrNativeRtpHealth.audio)):null,
     playback:{rtpElement:element?{paused:element.paused,muted:element.muted,volume:element.volume,trackState:elementTrack?elementTrack.readyState:"none",trackMuted:elementTrack?elementTrack.muted:null}:null,
       roomContext:window.ucrLocalRoomAudioContext?window.ucrLocalRoomAudioContext.state:"none",
       outputLevel:ucrNativeRtpMode?Math.round((ucrRemoteRtpAudioLevel()||0)*1000)/1000:null},
@@ -3862,6 +4038,16 @@ function ucrWatchNativeRtpVideo(){
   const step=(_now,meta)=>{
     if(loop!==ucrNativeRtpFrameLoop)return;
     const at=Date.now();
+    // The final frame age and average FPS both miss a freeze followed
+    // by smooth video. Keep the longest visible interval across peers.
+    const totals=window.__ucrRecoveryTotals;
+    if(totals&&!document.hidden){
+      if(Number.isFinite(totals.lastVideoRenderAt)){
+        const baseline=Math.max(totals.lastVideoRenderAt,counters.visibleSince||0);
+        totals.maxVideoRenderGapMs=Math.max(totals.maxVideoRenderGapMs||0,at-baseline);
+      }
+      totals.lastVideoRenderAt=at;
+    }
     counters.rendered=(counters.rendered||0)+1;counters.decoded=(counters.decoded||0)+1;counters.received=(counters.received||0)+1;
     if(!counters.firstRenderedAt){counters.firstRenderedAt=at;counters.firstReceivedAt=at;counters.firstDecodedAt=at;}
     counters.lastRenderedAt=at;counters.lastDecodedAt=at;
@@ -4515,9 +4701,21 @@ async function ucrValidatedMicId(id){
 // is absent, disconnected, or held by another application. Never reinterpret
 // a permission denial as a recoverable hardware failure.
 function plConsumerPrefs(){
- try{const x=JSON.parse(localStorage.getItem("petrellink.ui.preferences.v1")||"{}");
-  return {mic:x?.mic!==false,video:x?.video!==false};
- }catch(_){return {mic:true,video:true};}
+  // These are capture preferences only. The authenticated Direct Call,
+  // media policy and active admission still authorize every device.
+  try{
+    const callId=typeof sessionStorage!=="undefined"&&sessionStorage.getItem("ucrFirstPartyDirectCall");
+    const raw=callId&&sessionStorage.getItem("ucrFirstPartyJoinPrefs");
+    if(raw){
+      const p=JSON.parse(raw);
+      if(p?.callId===callId)return {mic:p.mic===true,video:p.video===true,relayOnly:p.relayOnly!==false,fromHandoff:true};
+      return {mic:false,video:false,relayOnly:true,fromHandoff:true};
+    }
+  }catch(_){return {mic:false,video:false,relayOnly:true,fromHandoff:true};}
+  try{
+    const x=JSON.parse(localStorage.getItem("petrellink.ui.preferences.v1")||"{}");
+    return {mic:x?.mic!==false,video:x?.video!==false,relayOnly:x?.relayOnly===true};
+  }catch(_){return {mic:false,video:false,relayOnly:false};}
 }
 // Preferences only; no bearer, key or admission authority is persisted.
 function ucrRecoveryDeviceKey(){
@@ -4543,12 +4741,20 @@ function ucrRememberRecoveryDevices(){
     if(!key||!localStream)return;
     const audio=localStream.getAudioTracks()[0],video=localStream.getVideoTracks()[0];
     const previous=ucrReadRecoveryDevices();
+    const micOn=!!audio?.enabled,cameraOn=!!video?.enabled;
     sessionStorage.setItem(key,JSON.stringify({
-      mic:!!(audio&&audio.enabled),video:!!(video&&video.enabled),
+      mic:micOn,video:cameraOn,
       // Only an explicit user choice is remembered: "" = follow the system default.
       audioId:typeof ucrMicExplicitId==="string"?ucrMicExplicitId:"",
       videoId:video?.getSettings?.().deviceId||previous?.videoId||ui.camera.value||""
     }));
+    // A successful explicit in-call change survives a same-tab reconnect.
+    // Never change global defaults or inherit another call's opt-in.
+    const handoff=JSON.parse(sessionStorage.getItem("ucrFirstPartyJoinPrefs")||"null");
+    if(handoff?.callId&&handoff.callId===sessionStorage.getItem("ucrFirstPartyDirectCall"))
+      sessionStorage.setItem("ucrFirstPartyJoinPrefs",JSON.stringify({
+        callId:handoff.callId,mic:micOn,video:cameraOn,relayOnly:handoff.relayOnly!==false
+      }));
   }catch(_){}
 }
 async function capturePermittedMedia(audio,video,isCurrent){
@@ -4591,7 +4797,9 @@ async function captureLocalMedia(force){
   if(force&&localStream){localStream.getTracks().forEach(track=>track.stop());localStream=null;}
   const audioAllowed=policyAllows("audio"),cameraAllowed=policyAllows("camera");
   const recovery=typeof ucrReadRecoveryDevices==="function"?ucrReadRecoveryDevices():null;
-  const preferred=recovery||plConsumerPrefs();
+  const choices=plConsumerPrefs();
+  const preferred=recovery&&choices.fromHandoff?
+    {mic:recovery.mic&&choices.mic,video:recovery.video&&choices.video}:recovery||choices;
   const requestAudio=audioAllowed&&preferred.mic,requestCamera=cameraAllowed&&preferred.video;
   if(!requestAudio&&!requestCamera){
     localStream=new MediaStream();ui.localVideo.srcObject=localStream;refreshLocalMediaControls();return localStream;
@@ -4989,6 +5197,14 @@ function scheduleWebRtcRetry(immediate=false){
 function rtcNetworkConfiguration(iceServers,mode){
   if(mode!=="secure"&&mode!=="private")throw new Error("Requested privacy mode requires unavailable infrastructure");
   if(!Array.isArray(iceServers))throw new Error("Invalid canonical ICE server configuration");
+  if(mode==="private"){
+    iceServers=iceServers.flatMap(server=>{
+      const urls=[].concat(server?.urls||[]).filter(url=>typeof url==="string"&&/^turns?:[^\s]+$/i.test(url));
+      if(!urls.length||typeof server.username!=="string"||!server.username.trim()||
+         typeof server.credential!=="string"||!server.credential.trim())return [];
+      return [{urls,username:server.username,credential:server.credential}];
+    });
+  }
   const hasTurn=iceServers.some(server=>{
     const urls=typeof server.urls==="string"?[server.urls]:server.urls;
     return Array.isArray(urls)&&urls.some(url=>typeof url==="string"&&/^turns?:/i.test(url));
@@ -5004,6 +5220,23 @@ function rtcNetworkConfiguration(iceServers,mode){
   return {iceServers,iceTransportPolicy:mode==="private"?"relay":"all",bundlePolicy:"max-bundle",
     // Continuously gather so mobile network switches can surface new candidates.
     iceCandidatePoolSize:0};
+}
+// Check both signaling paths. A browser ignoring relay policy must not send
+// a host/reflexive candidate (or a relay's unmasked base address) upstream.
+function ucrRelayCandidate(candidate){
+  if(typeof candidate!=="string"||/[\r\n]/.test(candidate))return false;
+  const fields=candidate.trim().toLowerCase().split(/\s+/);
+  if(!fields[0].startsWith("candidate:")||fields[6]!=="typ"||fields[7]!=="relay")return false;
+  for(let i=8;i<fields.length;i+=2){
+    if(fields[i]==="raddr"&&!["0.0.0.0","::"].includes(fields[i+1]))return false;
+    if(fields[i]==="rport"&&fields[i+1]!=="0")return false;
+  }
+  return true;
+}
+function ucrRequireRelay(pc,sdp){
+  if(pc.getConfiguration?.()?.iceTransportPolicy!=="relay"||
+     (sdp&&sdp.split(/\r?\n/).some(line=>/^a=candidate:/i.test(line)&&!ucrRelayCandidate(line.slice(2)))))
+    throw new Error("Higher privacy requires a relay-only local description");
 }
 // First-party accepted Direct Call may overlap the *server-only* ICE offer
 // preparation with endpoint MLS bootstrap. Neither capture nor E2EE data
@@ -5059,7 +5292,8 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     startWebRtc.retireEndpointMls=false;
     retireEndpointMlsState();
   }
-  if(ui.privacyMode.value==="maximum")throw new Error("Independent privacy relay is not configured");
+  const mode=ui.joinedPrivacyMode??ui.privacyMode.value;
+  if(mode==="maximum")throw new Error("Independent privacy relay is not configured");
   // Reject missing canonical trust before reading a grant or allocating an offer.
   // The preflight must remain earlier than body() even in isolated SDK tests.
   requireCanonicalMediaHostReady();
@@ -5117,7 +5351,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
         ucrRecordDiagnostic("WebRTC start returned no STUN/TURN; only same-LAN host candidates","webrtc");
       }
     }
-    rtcConfig=rtcNetworkConfiguration(offer.ice_servers||[],ui.privacyMode.value);
+    rtcConfig=rtcNetworkConfiguration(offer.ice_servers||[],mode);
     await ensureLocalMedia(forceMedia);
     ensureCurrent();
     if(typeof ucrRecordDiagnostic==="function")
@@ -5139,10 +5373,12 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     ucrNativeRtpMode=ucrOfferUsesNativeRtp(offer.sdp);
     // Chrome's encoded-transform API must be enabled at construction.
     pc=new RTCPeerConnection(ucrNativeRtpMode?{...rtcConfig,encodedInsertableStreams:true}:rtcConfig);
+    if(mode==="private")ucrRequireRelay(pc);
     if(typeof ucrAttachIceGatherDiagnostics==="function")
-      ucrAttachIceGatherDiagnostics(pc,rtcConfig,ui.privacyMode.value);
+      ucrAttachIceGatherDiagnostics(pc,rtcConfig,mode);
     if(typeof ucrInstallPathStats==="function")ucrInstallPathStats(pc);
   }catch(error){
+    pc?.close();
     // The server allocated an offer, but the browser rejected peer creation.
     // No local peer owns that offer; release the server session for retry.
     await closeServerPeer(false,offer.offer_id,startingClaims,startingToken);
@@ -5196,6 +5432,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     event.track.stop();if(typeof e2eeAdapterReady==="undefined"||!e2eeAdapterReady)ui.status.textContent="Unexpected RTP track rejected; conference media must use endpoint E2EE transport.";};
   pc.onicecandidate=event=>{
     if(peer!==pc||generation!==mediaCaptureGeneration)return;
+    if(mode==="private"&&event.candidate&&!ucrRelayCandidate(event.candidate.candidate))return;
     if(typeof ucrIceGather!=="undefined"&&event.candidate&&event.candidate.candidate){
       const typ=(event.candidate.candidate.match(/ typ (host|srflx|prflx|relay)\b/)||[])[1];
       if(typ){
@@ -5316,6 +5553,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     if(typeof ucrIceGather!=="undefined"&&!ucrIceGather.startedAt)ucrIceGather.startedAt=performance.now();
     await pc.setLocalDescription(answer);
     ensureOwnedPeer();
+    if(mode==="private")ucrRequireRelay(pc,pc.localDescription.sdp);
     if(typeof ucrRecordDiagnostic==="function")
       ucrRecordDiagnostic("WebRTC local answer ready","webrtc");
     await api("/v1/realtime/webrtc/remote-description",
@@ -5401,13 +5639,15 @@ async function restartIce(){
     owner=Object.freeze({offerId:offer.offer_id,claims:owner.claims,token:owner.token});
     startWebRtc.offerId=offer.offer_id;
     startWebRtc.offerOwner=owner;
-    const config=rtcNetworkConfiguration(offer.ice_servers||[],ui.privacyMode.value);
-    ucrResetIceGather(config,ui.privacyMode.value);
+    const mode=ui.joinedPrivacyMode??ui.privacyMode.value;
+    const config=rtcNetworkConfiguration(offer.ice_servers||[],mode);
+    ucrResetIceGather(config,mode);
     // setConfiguration must restate every construction-time field: a native
     // RTP peer is created with encodedInsertableStreams, and omitting it is an
     // "unsupported modification" that made every ICE restart throw and fall
     // back to a full peer rebuild. Only ICE servers/policy are refreshed.
     pc.setConfiguration(typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode?{...config,encodedInsertableStreams:true}:config);
+    if(mode==="private")ucrRequireRelay(pc);
     ucrRecordDiagnostic("ICE restart refreshed canonical TURN configuration","webrtc");
     // Never interleave with a local voice re-answer; keep its packet duration.
     if(pc.__ucrVoiceReneg){try{await pc.__ucrVoiceReneg;}catch(_){}ensureCurrent();}
@@ -5418,6 +5658,7 @@ async function restartIce(){
     ensureCurrent();
     await pc.setLocalDescription(answer);
     ensureCurrent();
+    if(mode==="private")ucrRequireRelay(pc,pc.localDescription.sdp);
     await api("/v1/realtime/webrtc/remote-description",
       {...owner.claims,offer_id:owner.offerId,
        sdp_type:pc.localDescription.type,sdp:pc.localDescription.sdp},
@@ -5432,14 +5673,23 @@ async function restartIce(){
     const audio=Number(baseline.audioAuthenticatedFrames)||0;
     const video=Number(baseline.videoAuthenticatedFrames)||0;
     const subscribed=JSON.parse(receiveSubscriptionFingerprint||"[]");
-    const expectAudio=subscribed.some(s=>s.media_kind===1);
+    // A subscription refresh temporarily clears the ACK. A call that was
+    // already receiving audio still needs proof from the same media kind.
+    const expectAudio=subscribed.some(s=>s.media_kind===1)||
+      (!subscribed.length&&Number(window.__ucrNativeRtpHealth?.audio?.inPackets)>0);
+    let firstAudioProgress=null;
     const expectVideo=subscribed.some(s=>s.media_kind===2)&&!document.hidden;
     const deadline=Date.now()+5000;
     while(Date.now()<deadline){
       ensureCurrent();
       const current=metrics();
       const connected=pc.connectionState==="connected"&&e2eeAdapterReady;
-      const audioFlowing=(Number(current.audioAuthenticatedFrames)||0)>audio;
+      const audioNow=Number(current.audioAuthenticatedFrames)||0;
+      // A late burst at one poll is not sustained recovery. Require another
+      // authenticated advance while connected before declaring audio back.
+      if(!connected||audioNow<=audio)firstAudioProgress=null;
+      else if(firstAudioProgress===null)firstAudioProgress=audioNow;
+      const audioFlowing=firstAudioProgress!==null&&audioNow>firstAudioProgress;
       const videoFlowing=(Number(current.videoAuthenticatedFrames)||0)>video;
       // ONE bundled transport (bundlePolicy max-bundle): new authenticated
       // audio proves the restarted ICE/DTLS path and the E2EE context. Video
@@ -5452,6 +5702,8 @@ async function restartIce(){
       if(connected&&verified){
         ui.state.textContent=typeof ucrConnectedLabel==="function"?ucrConnectedLabel():"Connected";ui.webrtcState.textContent="connected";
         ucrRecordDiagnostic("ICE restart verified current encrypted media","webrtc");
+        if(typeof ucrCaptureIceStats==="function")void ucrCaptureIceStats(pc);
+        if(expectVideo&&!videoFlowing)window.ucrRequestRemoteVideoKeyframe?.();
         return true;
       }
       await new Promise(resolve=>setTimeout(resolve,200));
@@ -5538,9 +5790,11 @@ async function activateAdmittedMedia(){
   const generation=sessionLifecycleGeneration;
   const captureGeneration=typeof mediaCaptureGeneration==="number"?mediaCaptureGeneration:null;
   requireCanonicalMediaHostReady();
-  if(ui.privacyMode.value==="maximum")throw new Error("Independent privacy relay is not configured");
-  if(typeof earlyLocalCapture!=="undefined")earlyLocalCapture=true;
-  if(typeof ensureLocalMedia==="function")ensureLocalMedia(false).catch(()=>{});
+  if((ui.joinedPrivacyMode??ui.privacyMode.value)==="maximum")throw new Error("Independent privacy relay is not configured");
+  if((ui.joinedPrivacyMode??ui.privacyMode.value)==="secure"){
+    if(typeof earlyLocalCapture!=="undefined")earlyLocalCapture=true;
+    if(typeof ensureLocalMedia==="function")ensureLocalMedia(false).catch(()=>{});
+  }
   ui.status.textContent="Загружаем защиту звонка. На компьютере первая загрузка модуля может занять до минуты…";
   ucrSetMediaActivationStage("MLS_RESTORE");
   // Overlap ICE/SDP with MLS restore. A prefetched offer already arrives
@@ -6047,6 +6301,9 @@ async function join(){
       throw new Error("Join was not bound to a valid canonical session generation");
     activeSessionSequence=data.session_sequence;
     sessionActive=true;ui.leave.disabled=false;ui.privacyMode.disabled=true;
+    // Freeze the selected transport for the entire Join, including retries.
+    ui.joinedPrivacyMode=ui.privacyMode.value;
+    if(typeof ucrResetIceGather==="function")ucrResetIceGather(null,ui.joinedPrivacyMode);
     // Complete approved enrollment/recovery before media admission can prompt
     // for camera/microphone. This is not authorized by the URL alone.
     await prepareCanonicalDeviceAfterJoin(generation);
@@ -6324,8 +6581,10 @@ async function leave(){
     if(leaveGeneration!==sessionLifecycleGeneration)return;
     if(terminalOutcome==="terminal-confirmed"||terminalOutcome==="terminal-pending"){
       signedGrantRetired=true;
-      if(sessionStorage.getItem("ucrFirstPartyDirectCall")===directCallId)
+      if(sessionStorage.getItem("ucrFirstPartyDirectCall")===directCallId){
         sessionStorage.removeItem("ucrFirstPartyDirectCall");
+        sessionStorage.removeItem("ucrFirstPartyJoinPrefs");
+      }
       ucrRecordDiagnostic(terminalOutcome==="terminal-confirmed"
         ?"Canonical terminal Call cleanup confirmed":"Canonical Call ended; provider cleanup pending","lifecycle");
     }
@@ -6344,7 +6603,10 @@ async function leave(){
       try{
         await hangupFirstPartyDirectCall(directCallId);
         remoteStopConfirmed=true;
-        sessionStorage.removeItem("ucrFirstPartyDirectCall");
+        if(sessionStorage.getItem("ucrFirstPartyDirectCall")===directCallId){
+          sessionStorage.removeItem("ucrFirstPartyDirectCall");
+          sessionStorage.removeItem("ucrFirstPartyJoinPrefs");
+        }
       }catch(_){
         remoteStopConfirmed=false;
         // The local capture is already stopped. Best-effort exact-session Leave
@@ -8251,21 +8513,8 @@ window.addEventListener("pagehide",()=>{cancelSoftNetworkGrace();releaseRoomPres
  for(const b of document.querySelectorAll('#pl-call-primary button,#pl-call-actions button')){
   new MutationObserver(sync).observe(b,{attributes:true,attributeFilter:['disabled','hidden']});
  }
- // Explicitly enabling a missing local track takes precedence over a saved capture opt-out.
- for(const [id,kind] of [['mic-toggle','mic'],['camera-toggle','video']]){
-  const button=safe(id);if(!button)continue;
-  button.addEventListener('click',()=>{
-   const stream=safe('local-video')?.srcObject;
-   const track=kind==='mic'?stream?.getAudioTracks?.()[0]:stream?.getVideoTracks?.()[0];
-   if(track)return;
-   try{
-    const key='petrellink.ui.preferences.v1';
-    const stored=JSON.parse(localStorage.getItem(key)||'{}');
-    const next=stored&&typeof stored==='object'&&!Array.isArray(stored)?stored:{};
-    next[kind]=true;localStorage.setItem(key,JSON.stringify(next));
-   }catch(_){}
-  },{capture:true});
- }
+ // In-call toggles belong to the current media owner. Only the pre-call
+ // controls change defaults for future calls, even if a device fails to open.
  sync();
 })();
 /* END PETRELLINK-CONSUMER-20261113-V3 */

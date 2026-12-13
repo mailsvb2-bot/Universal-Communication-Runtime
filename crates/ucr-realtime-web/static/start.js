@@ -1818,6 +1818,11 @@ async function beginMedia(callId) {
   const next = new URL("/client.html",location.origin);
   // The signed media Join names the derived Group Call. Preserve only the
   // accepted canonical Direct Call id for independently authenticated renewal.
+  // Bind the visible choices to this tab's exact accepted call. Another
+  // tab or a blocked preference store cannot turn a device back on.
+  sessionStorage.setItem("ucrFirstPartyJoinPrefs",JSON.stringify({
+    callId,mic:plQuickMic.checked,video:plQuickVideo.checked,relayOnly:plQuickRelay.checked
+  }));
   sessionStorage.setItem("ucrFirstPartyDirectCall", callId);
   next.hash = grant.joinFragment.slice(1);
   location.replace(next.href);
@@ -2492,15 +2497,19 @@ const PL_UI_KEY='petrellink.ui.preferences.v1';
 const plUI=id=>document.getElementById(id);
 const plQuickPanel=plUI('pl-quick-panel'),plQuickName=plUI('pl-quick-name');
 const plQuickVideo=plUI('pl-quick-video'),plQuickMic=plUI('pl-quick-mic');
+const plQuickRelay=plUI('pl-quick-relay');
 const plQuickAction=plUI('pl-quick-action'),plQuickHint=plUI('pl-quick-hint');
 function plUiRead(){
   try{const x=JSON.parse(localStorage.getItem(PL_UI_KEY)||'{}');
     if(!x||typeof x!=='object'||Array.isArray(x))return {};
-    return {name:typeof x.name==='string'?x.name.slice(0,40):'',video:x.video!==false,mic:x.mic!==false};
+    return {name:typeof x.name==='string'?x.name.slice(0,40):'',video:x.video!==false,mic:x.mic!==false,relayOnly:x.relayOnly===true};
   }catch(_){return {};}
 }
 function plUiSave(){
-  try{localStorage.setItem(PL_UI_KEY,JSON.stringify({name:plQuickName.value.trim().slice(0,40),video:plQuickVideo.checked,mic:plQuickMic.checked}));}catch(_){}
+  try{localStorage.setItem(PL_UI_KEY,JSON.stringify({name:plQuickName.value.trim().slice(0,40),video:plQuickVideo.checked,mic:plQuickMic.checked,relayOnly:plQuickRelay.checked}));}
+  catch(_){
+    message(document.documentElement.lang==="en"?"Call preferences apply in this tab only.":"Настройки звонка действуют только в этой вкладке.");
+  }
 }
 function plUiPreferredButtons(){
   const video=plQuickVideo.checked;
@@ -2512,8 +2521,8 @@ function plUiPreferredButtons(){
   });
 }
 const plUiText={
- ru:{calls:'Звонки',broadcast:'Эфир',title:'Всё готово для общения',subtitle:'Вам понадобится только знакомый человек.',name:'Как подписать этот браузер? (видно только вам)',video:'Видеозвонок',mic:'Микрофон',secure:'🔒 Защищённое соединение · Без установки приложения',join:'Выбрать, кому позвонить',signup:'Создать защищённый профиль',hintIn:'Выберите контакт ниже. Камера и микрофон потребуют вашего разрешения.',hintOut:'Первое устройство регистрируется защищённым способом. Имя остаётся только в этом браузере.'},
- en:{calls:'Calls',broadcast:'Live',title:'Ready to connect',subtitle:'All you need is someone you know.',name:'Name for this browser (visible only to you)',video:'Video call',mic:'Microphone',secure:'🔒 Secure connection · No app required',join:'Choose someone to call',signup:'Create a secure profile',hintIn:'Choose a contact below. Camera and microphone require your permission.',hintOut:'Your first device will be enrolled securely. This name stays in this browser.'}
+ ru:{calls:'Звонки',broadcast:'Эфир',title:'Всё готово для общения',subtitle:'Вам понадобится только знакомый человек.',name:'Как подписать этот браузер? (видно только вам)',video:'Видеозвонок',mic:'Микрофон',relay:'Повышенная приватность. Только через TURN, без сохранения диагностики в браузере. Без TURN звонок не подключится.',secure:'🔒 Защищённое соединение · Без установки приложения',join:'Выбрать, кому позвонить',signup:'Создать защищённый профиль',hintIn:'Выберите контакт ниже. Камера и микрофон потребуют вашего разрешения.',hintOut:'Первое устройство регистрируется защищённым способом. Имя остаётся только в этом браузере.'},
+ en:{calls:'Calls',broadcast:'Live',title:'Ready to connect',subtitle:'All you need is someone you know.',name:'Name for this browser (visible only to you)',video:'Video call',mic:'Microphone',relay:'Higher privacy. TURN only, no browser diagnostic history. Without TURN the call will not connect.',secure:'🔒 Secure connection · No app required',join:'Choose someone to call',signup:'Create a secure profile',hintIn:'Choose a contact below. Camera and microphone require your permission.',hintOut:'Your first device will be enrolled securely. This name stays in this browser.'}
 };
 function plUiSync(){
  const signed=document.body.classList.contains('pl-signed-in');
@@ -2544,7 +2553,8 @@ const plSavedUi=plUiRead();
 plQuickName.value=plSavedUi.name||'';
 plQuickVideo.checked=plSavedUi.video!==false;
 plQuickMic.checked=plSavedUi.mic!==false;
-for(const input of [plQuickName,plQuickVideo,plQuickMic]){
+plQuickRelay.checked=plSavedUi.relayOnly===true;
+for(const input of [plQuickName,plQuickVideo,plQuickMic,plQuickRelay]){
  input.addEventListener('input',()=>{plUiSave();plUiPreferredButtons();});
  input.addEventListener('change',()=>{plUiSave();plUiPreferredButtons();});
 }

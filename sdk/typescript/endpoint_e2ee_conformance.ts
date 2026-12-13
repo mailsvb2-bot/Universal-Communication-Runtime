@@ -1332,6 +1332,7 @@ const fakeCapture = (track: any) => ({
   getVideoTracks: () => [],
 });
 const mediaCtx: Record<string, any> = {
+  localStorage: {getItem: () => JSON.stringify({mic: true, video: false})},
   sessionLifecycleGeneration: 1,
   sessionActive: true, mediaActive: true, mediaCaptureGeneration: 0,
   localStream: null,
@@ -1378,6 +1379,7 @@ let cameraRequests = 0, voiceFallbackRequests = 0;
 const voiceTrack = capturedTrack();
 const voiceStream = fakeCapture(voiceTrack);
 const fallbackCtx: Record<string, any> = {
+  localStorage: {getItem: () => JSON.stringify({mic: true, video: true})},
   sessionActive: true, mediaActive: true, mediaCaptureGeneration: 0,
   localStream: null,
   navigator: {mediaDevices: {
@@ -1454,6 +1456,17 @@ await assert.rejects(blockedCtx.getMedia(), /User denied access/);
 assert.equal(blockedPermissionAttempts, 1,
   "explicit operating-system/browser permission denial must never trigger alternate capture");
 
+
+// A failed preference read must not silently request devices.
+for (const getItem of [() => { throw new Error("storage denied"); }, () => "{broken"]) {
+  const unknownCtx: Record<string, any> = {
+    ...blockedCtx, localStream: null, localStorage: {getItem},
+    ui: {localVideo: {srcObject: null}},
+  };
+  runInNewContext(captureCode + "\nthis.getMedia = ensureLocalMedia;", unknownCtx);
+  assert.ok(await unknownCtx.getMedia() instanceof unknownCtx.MediaStream);
+  assert.equal(blockedPermissionAttempts, 1, "unknown device choices must not open either device");
+}
 
 const startCode = browser.slice(
   browser.indexOf("async function startWebRtc("),

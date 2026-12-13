@@ -279,6 +279,23 @@ context.prepareFirstPartyEndpointMls=async()=>true;
 
 // A delayed accepted-Call Join cannot navigate to an ended/replaced Call.
 const accepted={...call,state:"active"};
+// Exercise the actual pre-call controls and their consumer before auto-Join.
+const fields={},prefs=new Map();
+const settings={
+  localStorage:{getItem:k=>prefs.get(k),setItem:(k,v)=>prefs.set(k,v)},
+  document:{getElementById:id=>fields[id]??={value:"",checked:false}},
+};
+runInNewContext(source.slice(source.indexOf("const PL_UI_KEY="),source.indexOf("function plUiPreferredButtons("))+
+  mediaPage.slice(mediaPage.indexOf("function plConsumerPrefs("),mediaPage.indexOf("function ucrRecoveryDeviceKey(")),settings);
+assert.equal(settings.plConsumerPrefs().relayOnly,false);
+context.plQuickRelay=fields["pl-quick-relay"];
+context.plQuickMic=fields["pl-quick-mic"];
+context.plQuickVideo=fields["pl-quick-video"];
+context.plQuickRelay.checked=true;
+settings.plUiSave();
+assert.equal(settings.plUiRead().relayOnly,true);
+assert.equal(settings.plConsumerPrefs().relayOnly,true);
+assert.equal(settings.plConsumerPrefs().mic,false);
 context.active={call:accepted,identity:"alice"};
 forgetActiveCall();
 rememberActiveCall(accepted,"alice");
@@ -312,6 +329,34 @@ await validJoin;
 assert.equal(context.navigating,true,"same active Call refresh must not block Join");
 assert.match(navigatedTo,/\/client\.html#signed$/);
 assert.equal(values.get("ucrFirstPartyDirectCall"),accepted.callId);
+assert.deepEqual(JSON.parse(values.get("ucrFirstPartyJoinPrefs")),{callId:accepted.callId,mic:false,video:false,relayOnly:true});
+prefs.clear();
+settings.ui={privacyMode:{value:"secure"}};
+settings.sessionStorage={getItem:k=>values.get(k)};
+runInNewContext(mediaPage.slice(mediaPage.indexOf("if(plConsumerPrefs().relayOnly)"),mediaPage.indexOf('let token="",claims=null')),settings);
+assert.equal(settings.ui.privacyMode.value,"private","a blocked preference store cannot silently downgrade the handoff");
+assert.equal(settings.plConsumerPrefs().mic,false);
+assert.equal(settings.plConsumerPrefs().video,false);
+settings.localStorage.getItem=()=>JSON.stringify({mic:true,video:true,relayOnly:false});
+assert.equal(settings.plConsumerPrefs().mic,false,"a second tab cannot re-enable the first tab's microphone");
+assert.equal(settings.plConsumerPrefs().video,false);
+settings.localStorage.getItem=()=>{throw Error("blocked");};
+assert.equal(settings.plConsumerPrefs().relayOnly,true);
+assert.equal(settings.plConsumerPrefs().mic,false);
+assert.doesNotMatch(mediaPage,/next\[kind\]=true;localStorage/,"device attempts must not opt future calls in");
+// Exercise the capture owner with stale, previously enabled devices.
+let captures=0;
+settings.ui.localVideo={};
+Object.assign(settings,{policyAllows:()=>true,ucrReadRecoveryDevices:()=>({mic:true,video:true}),
+  MediaStream:class{},localStream:null,refreshLocalMediaControls(){},ucrGetUserMedia:()=>{captures++;}});
+runInNewContext(mediaPage.slice(mediaPage.indexOf("async function captureLocalMedia(force){"),
+  mediaPage.indexOf("async function ensureLocalTrack(kind){")),settings);
+await settings.captureLocalMedia(false);
+assert.ok(settings.localStream instanceof settings.MediaStream);
+assert.equal(captures,0);
+settings.sessionStorage={getItem:k=>k==="ucrFirstPartyDirectCall"?"unrelated":values.get(k)};
+assert.equal(settings.plConsumerPrefs().video,false);
+assert.equal(settings.plConsumerPrefs().mic,false);
 context.navigating=false;
 navigatedTo=null;
 
