@@ -907,5 +907,58 @@ await check("R14 repeated ICE pair changes cannot hide a continuous audio outage
   assert.equal(H(st).audio.gapMs,0);
   assert.equal(st.c.window.__ucrRecoveryTotals.maxAudioPlayoutGapMs,8000);
 });
+
+function audioQueue(st){
+  const raw=st.c.peer.getStats;
+  let delay=0;
+  st.c.peer.getStats=async()=>{
+    const rows=await raw();
+    delay+=48*(st.bufferMs??40);
+    Object.assign(rows.get("ia"),{jitterBufferEmittedCount:st.samples,jitterBufferDelay:delay});
+    return rows;
+  };
+  return st;
+}
+await check("R14 recover a queued mobile call when Opus cap changes keep resetting the loss window",async()=>{
+  for(const mode of ["combined","cached","short-queue","missing-output","late-poll"]){
+    const st=audioQueue(harness({bwe:56000}));
+    st.bufferMs=420;
+    await st.step(12);
+    assert.equal(H(st).quality.target,0);
+    // Capacity fluctuates as the audio-only sender changes its Opus cap.
+    // Require three separate reports despite one cached high loss value.
+    for(const [i,[bwe,loss]] of [[126,.06],[162,.07],[248,.06],[267,.18],[316,.41],[316,.41],[300,.53]].entries()){
+      st.bwe=bwe*1000;st.remoteLoss=loss;
+      if(i===3&&mode==="cached")st.reportTimestamp=st.now+1000;
+      if(i===4&&mode==="short-queue")st.bufferMs=50;
+      if(i===4&&mode==="late-poll")st.now+=7000;
+      if(i>=4&&mode==="missing-output")st.e2ee.openedAudio-=50;
+      if(i===5&&mode!=="cached")st.reportTimestamp=st.now;
+      if(i===6&&mode!=="cached")delete st.reportTimestamp;
+      await st.step(1);
+    }
+    assert.equal(st.requests,mode==="combined"?1:0,mode);
+    if(mode==="combined"){
+      assert.equal(H(st).path.degraded,"speech-loss-and-queue");
+      assert.equal(st.c.webrtcNeedsPeerRebuild,false);
+      await st.step(16,s=>{s.bufferMs=35;s.remoteLoss=0;s.bwe=1587000;});
+      assert.equal(st.requests,1);
+      assert.equal(H(st).quality.target,3);
+    }
+  }
+});
+await check("R14 receive queue suppresses optional detail without disrupting a healthy video tier",async()=>{
+  const st=audioQueue(senderWithFeedback(1587000));
+  await st.step(18);
+  assert.equal(H(st).quality.extraDetail,true);
+  st.bufferMs=575;await st.step(1);
+  assert.equal(H(st).quality.extraDetail,true,"one spike does not cause a rate change");
+  await st.step(3);
+  assert.equal(H(st).quality.extraDetail,false);
+  assert.equal(H(st).quality.videoCapBps,700000);
+  assert.equal(st.requests,0,"a receiver queue alone is not a failed path");
+  st.bufferMs=75;await st.step(12);
+  assert.equal(H(st).quality.extraDetail,true);
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");

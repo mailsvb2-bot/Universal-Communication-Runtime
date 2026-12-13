@@ -1818,10 +1818,11 @@ async function beginMedia(callId) {
   const next = new URL("/client.html",location.origin);
   // The signed media Join names the derived Group Call. Preserve only the
   // accepted canonical Direct Call id for independently authenticated renewal.
-  // Carry an explicit relay requirement through navigation even when the
-  // preference store is blocked or another tab changes its default.
-  if(plQuickRelay.checked)sessionStorage.setItem("ucrFirstPartyRelayOnly",callId);
-  else sessionStorage.removeItem("ucrFirstPartyRelayOnly");
+  // Bind the visible choices to this tab's exact accepted call. Another
+  // tab or a blocked preference store cannot turn a device back on.
+  sessionStorage.setItem("ucrFirstPartyJoinPrefs",JSON.stringify({
+    callId,mic:plQuickMic.checked,video:plQuickVideo.checked,relayOnly:plQuickRelay.checked
+  }));
   sessionStorage.setItem("ucrFirstPartyDirectCall", callId);
   next.hash = grant.joinFragment.slice(1);
   location.replace(next.href);
@@ -2507,8 +2508,7 @@ function plUiRead(){
 function plUiSave(){
   try{localStorage.setItem(PL_UI_KEY,JSON.stringify({name:plQuickName.value.trim().slice(0,40),video:plQuickVideo.checked,mic:plQuickMic.checked,relayOnly:plQuickRelay.checked}));}
   catch(_){
-    if(plQuickRelay.checked!==!!plUiRead().relayOnly)
-      message(document.documentElement.lang==="en"?"Privacy choice applies in this tab only.":"Выбор приватности действует только в этой вкладке.");
+    message(document.documentElement.lang==="en"?"Call preferences apply in this tab only.":"Настройки звонка действуют только в этой вкладке.");
   }
 }
 function plUiPreferredButtons(){

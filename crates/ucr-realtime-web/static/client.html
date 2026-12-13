@@ -1242,10 +1242,6 @@ const ui={
   privacyMode:$("privacy-mode"),mic:$("microphone"),camera:$("camera"),micToggle:$("mic-toggle"),soundUnlock:$("sound-unlock"),cameraToggle:$("camera-toggle"),screenToggle:$("screen-toggle"),handToggle:$("hand-toggle"),reaction:$("reaction"),reactionSend:$("reaction-send"),reactions:$("reactions"),activeSpeaker:$("active-speaker"),chatMessages:$("chat-messages"),chatInput:$("chat-input"),chatSend:$("chat-send")
 };
 if(plConsumerPrefs().relayOnly)ui.privacyMode.value="private";
-try{
-  const callId=sessionStorage.getItem("ucrFirstPartyDirectCall");
-  if(callId&&sessionStorage.getItem("ucrFirstPartyRelayOnly")===callId)ui.privacyMode.value="private";
-}catch(_){/* A direct-call handoff itself requires session storage. */}
 let token="",claims=null,heartbeatTimer=null,waitTimer=null,entryRetryTimer=null,streamAbort=null,streamRetryTimer=null,reactionTimer=null,reactionPollInFlight=false,chatTimer=null,chatPollInFlight=false,audioLevelTimer=null,activeSpeakerTimer=null,audioLevelReportInFlight=false,activeSpeakerPollInFlight=false,adaptiveMediaTimer=null,adaptiveMediaReportInFlight=false,adaptiveMediaGeneration=0;
 let packetCount=0,sessionActive=false,mediaActive=false,peer=null,localStream=null,screenStream=null,remoteStream=null,webrtcRetryTimer=null,restarting=false,screenShareBusy=false,mediaPolicy=null;
 // The signed media grant alone has no audio/video kind. The authoritative
@@ -1298,7 +1294,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-13-r14media-r2";
+const UCR_CLIENT_BUILD="2026-12-13-r14media-r3";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -2905,6 +2901,14 @@ function ucrPathDegradedReason(ticks){
   const meanLoss=losses.length>=4?losses.reduce((a,b)=>a+b,0)/losses.length:0;
   const tail=last.slice(-2);
   const concealing=tail.every(t=>t.audioIn&&Number.isFinite(t.concealedPct)&&t.concealedPct>=10);
+  // With video already off and the actual encrypted 60 ms speech rate
+  // well below capacity, varying the Opus cap can keep resetting the normal
+  // ten-second settling period. Require independent *new* loss reports
+  // plus a concurrent, sustained receive queue. Never act on jitter alone.
+  const speech=last.slice(-6);
+  if(speech.every(t=>t.speechOnlyFits)&&speech.at(-1).speechLoss>=0.12&&
+     speech.filter(t=>t.speechLoss>=0.12).length>=3&&
+     speech.slice(-3).every(t=>t.bufferMs>=300))return "speech-loss-and-queue";
   if(inProgress>=3)return "pair-in-progress-"+inProgress+"/10";
   if(meanLoss>=0.10)return "relayed-loss-"+Math.round(meanLoss*100)+"%";
   if(concealing&&(inProgress>=2||last.filter(t=>t.rttMs>=1000).length>=2))return "concealment-own-path";
@@ -3042,7 +3046,7 @@ function ucrStartNativeRtpHealth(pc){
   // Authenticated (opened) frames per kind are the receive truth; the
   // subscription fingerprint is only the acknowledged selection.
   let lastAudioOpenAt=0,lastVideoOpenAt=0,lastPresenceProbeAt=0;
-  let lastAudioRepairAt=0,lastSinkResumeAt=0;
+  let lastAudioRepairAt=0,lastSinkResumeAt=0,queuedAudioWindows=0;
   let lastSelectionResyncAt=0,videoNote=null,starvedNoted=false,absentNoted=false;
   let replayStaleSeen=null,replayNotedAt=0;
   const startedAt=Date.now();
@@ -3258,7 +3262,7 @@ function ucrStartNativeRtpHealth(pc){
     // only, then drop it immediately if CPU, feedback or the budget changes.
     const extra=detailCaps[target];
     const canImprove=extra&&pathReady&&target===quality&&target===tierFor&&videoCap===null&&!probing&&
-      !cur.videoCpuLimited&&videoProgress&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
+      !health.audio.queuePressure&&!cur.videoCpuLimited&&videoProgress&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
       bwe*0.85>=reserve(audioCap)+extra.maxBitrate;
     detailSince=canImprove?(detailSince||now):0;
     const improve=detailSince>0&&now-detailSince>=10000;
@@ -3605,6 +3609,10 @@ function ucrStartNativeRtpHealth(pc){
     health.audio.outboundLossLevel=outboundLevel;
     health.audio.packetsLost=cur.aLost;
     const observedAudioPtime=recordAudioPlayout(cur);
+    const bufferMs=health.audio.freshPlayout?health.neteq.last.jbMs:null;
+    if(health.pairChanged||!prev||now<=prev.at||now-prev.at>3000)queuedAudioWindows=0;
+    queuedAudioWindows=bufferMs>=300?queuedAudioWindows+1:0;
+    health.audio.queuePressure=queuedAudioWindows>=2;
     // SDP is a request. Reserve actual packet overhead if the browser
     // keeps sending shorter packets. Never infer savings from silence.
     const requested=typeof ucrVoicePtimeOf==="function"?ucrVoicePtimeOf(pc.remoteDescription?.sdp):20;
@@ -3808,7 +3816,12 @@ function ucrStartNativeRtpHealth(pc){
       // rebuilt a path that was merely saturated by us).
       const voiceFits=Number.isFinite(health.voice?.wireKbps)&&Number.isFinite(cur.bwe)&&health.voice.wireKbps*1000<=0.8*cur.bwe;
       const settled=now-Math.max(lastRateChangeAt,startedAt)>=10000;
+      if(elapsed<=0||elapsed>3000)pathTicks.length=0;
+      const speechOnlyFits=quality===0&&cur.framesEncoded===prev.framesEncoded&&
+        health.voice.budgetPtime===60&&voiceFits&&health.voice.measuredWireBps!==null&&
+        health.voice.measuredWireBps<=cur.bwe*0.8&&cur.dtls==="connected"&&!restarting;
       pathTicks.push({inProgress:cur.pair==="in-progress",settled,loss:voiceFits&&settled&&cur.aRemoteFresh?cur.aRemoteLoss:null,rttMs:cur.rtt==null?null:cur.rtt*1000,
+        speechOnlyFits,speechLoss:speechOnlyFits&&cur.aRemoteFresh?cur.aRemoteLoss:null,bufferMs,
         audioIn:cur.aIn>prev.aIn,concealedPct:w&&w!==pathTicks.lastNetEq?w.concealedPct:null});
       pathTicks.lastNetEq=w;
       if(pathTicks.length>10)pathTicks.shift();
@@ -4660,9 +4673,21 @@ async function ucrValidatedMicId(id){
 // is absent, disconnected, or held by another application. Never reinterpret
 // a permission denial as a recoverable hardware failure.
 function plConsumerPrefs(){
- try{const x=JSON.parse(localStorage.getItem("petrellink.ui.preferences.v1")||"{}");
-  return {mic:x?.mic!==false,video:x?.video!==false,relayOnly:x?.relayOnly===true};
- }catch(_){return {mic:true,video:true,relayOnly:false};}
+  // These are capture preferences only. The authenticated Direct Call,
+  // media policy and active admission still authorize every device.
+  try{
+    const callId=typeof sessionStorage!=="undefined"&&sessionStorage.getItem("ucrFirstPartyDirectCall");
+    const raw=callId&&sessionStorage.getItem("ucrFirstPartyJoinPrefs");
+    if(raw){
+      const p=JSON.parse(raw);
+      if(p?.callId===callId)return {mic:p.mic===true,video:p.video===true,relayOnly:p.relayOnly!==false,fromHandoff:true};
+      return {mic:false,video:false,relayOnly:true,fromHandoff:true};
+    }
+  }catch(_){return {mic:false,video:false,relayOnly:true,fromHandoff:true};}
+  try{
+    const x=JSON.parse(localStorage.getItem("petrellink.ui.preferences.v1")||"{}");
+    return {mic:x?.mic!==false,video:x?.video!==false,relayOnly:x?.relayOnly===true};
+  }catch(_){return {mic:false,video:false,relayOnly:false};}
 }
 // Preferences only; no bearer, key or admission authority is persisted.
 function ucrRecoveryDeviceKey(){
@@ -4688,12 +4713,20 @@ function ucrRememberRecoveryDevices(){
     if(!key||!localStream)return;
     const audio=localStream.getAudioTracks()[0],video=localStream.getVideoTracks()[0];
     const previous=ucrReadRecoveryDevices();
+    const micOn=!!audio?.enabled,cameraOn=!!video?.enabled;
     sessionStorage.setItem(key,JSON.stringify({
-      mic:!!(audio&&audio.enabled),video:!!(video&&video.enabled),
+      mic:micOn,video:cameraOn,
       // Only an explicit user choice is remembered: "" = follow the system default.
       audioId:typeof ucrMicExplicitId==="string"?ucrMicExplicitId:"",
       videoId:video?.getSettings?.().deviceId||previous?.videoId||ui.camera.value||""
     }));
+    // A successful explicit in-call change survives a same-tab reconnect.
+    // Never change global defaults or inherit another call's opt-in.
+    const handoff=JSON.parse(sessionStorage.getItem("ucrFirstPartyJoinPrefs")||"null");
+    if(handoff?.callId&&handoff.callId===sessionStorage.getItem("ucrFirstPartyDirectCall"))
+      sessionStorage.setItem("ucrFirstPartyJoinPrefs",JSON.stringify({
+        callId:handoff.callId,mic:micOn,video:cameraOn,relayOnly:handoff.relayOnly!==false
+      }));
   }catch(_){}
 }
 async function capturePermittedMedia(audio,video,isCurrent){
@@ -4736,7 +4769,9 @@ async function captureLocalMedia(force){
   if(force&&localStream){localStream.getTracks().forEach(track=>track.stop());localStream=null;}
   const audioAllowed=policyAllows("audio"),cameraAllowed=policyAllows("camera");
   const recovery=typeof ucrReadRecoveryDevices==="function"?ucrReadRecoveryDevices():null;
-  const preferred=recovery||plConsumerPrefs();
+  const choices=plConsumerPrefs();
+  const preferred=recovery&&choices.fromHandoff?
+    {mic:recovery.mic&&choices.mic,video:recovery.video&&choices.video}:recovery||choices;
   const requestAudio=audioAllowed&&preferred.mic,requestCamera=cameraAllowed&&preferred.video;
   if(!requestAudio&&!requestCamera){
     localStream=new MediaStream();ui.localVideo.srcObject=localStream;refreshLocalMediaControls();return localStream;
@@ -6520,7 +6555,7 @@ async function leave(){
       signedGrantRetired=true;
       if(sessionStorage.getItem("ucrFirstPartyDirectCall")===directCallId){
         sessionStorage.removeItem("ucrFirstPartyDirectCall");
-        sessionStorage.removeItem("ucrFirstPartyRelayOnly");
+        sessionStorage.removeItem("ucrFirstPartyJoinPrefs");
       }
       ucrRecordDiagnostic(terminalOutcome==="terminal-confirmed"
         ?"Canonical terminal Call cleanup confirmed":"Canonical Call ended; provider cleanup pending","lifecycle");
@@ -6542,7 +6577,7 @@ async function leave(){
         remoteStopConfirmed=true;
         if(sessionStorage.getItem("ucrFirstPartyDirectCall")===directCallId){
           sessionStorage.removeItem("ucrFirstPartyDirectCall");
-          sessionStorage.removeItem("ucrFirstPartyRelayOnly");
+          sessionStorage.removeItem("ucrFirstPartyJoinPrefs");
         }
       }catch(_){
         remoteStopConfirmed=false;
@@ -8450,21 +8485,8 @@ window.addEventListener("pagehide",()=>{cancelSoftNetworkGrace();releaseRoomPres
  for(const b of document.querySelectorAll('#pl-call-primary button,#pl-call-actions button')){
   new MutationObserver(sync).observe(b,{attributes:true,attributeFilter:['disabled','hidden']});
  }
- // Explicitly enabling a missing local track takes precedence over a saved capture opt-out.
- for(const [id,kind] of [['mic-toggle','mic'],['camera-toggle','video']]){
-  const button=safe(id);if(!button)continue;
-  button.addEventListener('click',()=>{
-   const stream=safe('local-video')?.srcObject;
-   const track=kind==='mic'?stream?.getAudioTracks?.()[0]:stream?.getVideoTracks?.()[0];
-   if(track)return;
-   try{
-    const key='petrellink.ui.preferences.v1';
-    const stored=JSON.parse(localStorage.getItem(key)||'{}');
-    const next=stored&&typeof stored==='object'&&!Array.isArray(stored)?stored:{};
-    next[kind]=true;localStorage.setItem(key,JSON.stringify(next));
-   }catch(_){}
-  },{capture:true});
- }
+ // In-call toggles belong to the current media owner. Only the pre-call
+ // controls change defaults for future calls, even if a device fails to open.
  sync();
 })();
 /* END PETRELLINK-CONSUMER-20261113-V3 */
