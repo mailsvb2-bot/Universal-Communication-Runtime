@@ -183,7 +183,7 @@ function privateEndpoint(initial){
   c.sessionLifecycleGeneration=7;c.suspendDirectNetworkMedia=()=>{};
   c.navigator.connection={type:initial,addEventListener:(name,fn)=>{s.notify=fn;}};
   c.ui={joinedPrivacyMode:"private"};c.ucrIceGather.privacyMode="private";
-  c.ucrResolvedIceServerKinds=()=>"turn";c.ucrOfferedIceKinds="turn";
+  c.ucrOfferedIceKinds="turn";
   c.ucrPrivacyRouteSnapshot=()=>({privacyMode:"private",iceTransportPolicy:"relay"});
   c.window.__ucrRecoveryTotals={};
   s.policy="relay";s.route=1;s.stopped=0;
@@ -199,7 +199,9 @@ function privateEndpoint(initial){
     m.set("host",{type:"local-candidate",candidateType:"host"});
     return m;
   };
-  vm.runInNewContext(section("const UCR_CANDIDATE_TYPES=","function ucrPersistMediaDiagnostics(")+
+  vm.runInNewContext(section("function ucrIceServerKinds(servers){",'// "pending" means')+
+    section("function ucrResolvedIceServerKinds(pc){","function ucrJoinFailureMessage(")+
+    section("const UCR_CANDIDATE_TYPES=","function ucrPersistMediaDiagnostics(")+
     section("const ucrNetworkConnection=",'window.addEventListener("offline"'),c);
   s.change=type=>{c.navigator.connection.type=type;s.notify();};
   return s;

@@ -13,11 +13,13 @@ const c={document:{hidden:false},window:{},Date,
   localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
   ucrDiagnosticReport:()=>({capturedAt:new Date().toISOString()}),
   ucrIceGather:{errors:[],servers:[]},ucrRecordDiagnostic:e=>events.push(e),
-  ucrResolvedIceServerKinds:()=>"both",ucrOfferedIceKinds:"both",ucrPrivacyRouteSnapshot:()=>({}),
+  ucrOfferedIceKinds:"both",ucrPrivacyRouteSnapshot:()=>({}),
   ucrPersistMediaDiagnostics(){}};
 vm.runInNewContext(part("const UCR_HISTORY_PREFIX=","function ucrFreezePreLeaveSnapshot()")+
   part("function ucrSanitizeIceUrl(","function ucrTurnCredentialMeta(")+
   part("function ucrNoteIceCandidateError(","function ucrAttachIceGatherDiagnostics(")+
+  part("function ucrIceServerKinds(servers){",'// "pending" means')+
+  part("function ucrResolvedIceServerKinds(pc){","function ucrJoinFailureMessage(")+
   part("function ucrSelectedIceTransport(stats){","function ucrShortHash(")+
   part("const UCR_CANDIDATE_TYPES=","function ucrPersistMediaDiagnostics(")+
   'this.bind=id=>{ucrHistoryIdentity="test";ucrHistoryAttempt=id;}',c);
@@ -49,6 +51,9 @@ const stats=new Map([
 ]);
 await c.ucrCaptureIceStats({getStats:async()=>stats});
 assert.equal(c.window.__ucrIceSnapshot.localCandidateType,"relay");
+assert.equal(c.window.__ucrIceSnapshot.iceServerKinds,"both");
+assert.equal(c.ucrResolvedIceServerKinds(null),"both");
+assert.equal(c.ucrResolvedIceServerKinds({getConfiguration:()=>({iceServers:[{urls:"stun:example.invalid"}]})}),"stun");
 console.log("PASS: bounded RTP timeline across peer replacement, redacted 701 counts and selected ICE route");
 
 // A relay-only Join may be exported by hand but must not import or modify
@@ -90,8 +95,11 @@ console.log("PASS: private call history in memory, route redaction and per-Join 
 // for the selected pair. A protocol alone is not certified relay evidence.
 const badge={hidden:true,textContent:""};
 c.document.getElementById=id=>id==="ucr-turn-route"?badge:null;
-let stopped=0,policy="relay";
-const pc=c.peer={getStats:async()=>stats,connectionState:"connected",getConfiguration:()=>({iceTransportPolicy:policy})};
+let stopped=0,policy="relay",configReads=0;
+const pc=c.peer={getStats:async()=>stats,connectionState:"connected",getConfiguration:()=>{
+  configReads++;
+  return {iceTransportPolicy:policy,iceServers:[{urls:["turns:secret.invalid"]}]};
+}};
 c.sessionActive=c.mediaActive=true;c.sessionLifecycleGeneration=4;
 c.endUnverifiedMedia=async generation=>{assert.equal(generation,4);stopped++;};
 stats.set("closed",{type:"transport",dtlsState:"closed",selectedCandidatePairId:"old"});
@@ -100,6 +108,7 @@ Object.assign(stats.get("relay"),{relayProtocol:"tls",address:"192.0.2.1",url:"t
 await c.ucrCaptureIceStats(pc);
 const snap=()=>c.window.__ucrIceSnapshot;
 assert.equal(snap().relayEvidence,"relay");assert.equal(snap().observedPolicy,"relay");
+assert.equal(snap().iceServerKinds,"turn");assert.equal(configReads,1);
 assert.equal(badge.hidden,false);assert.match(badge.textContent,/TURN.*TLS/);
 assert.doesNotMatch(JSON.stringify(snap()),/192\.0\.2|secret|relay\.invalid/);
 stats.get("t").selectedCandidatePairId=null;

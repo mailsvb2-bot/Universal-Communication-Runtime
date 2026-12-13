@@ -618,12 +618,12 @@ function ucrRememberFailure(category){
   const safe=String(category||"unknown").replace(/[^A-Z0-9_]/g,"").slice(0,80);
   ucrLastFailure={category:safe||"unknown",at:new Date().toISOString()};
 }
-function ucrResolvedIceServerKinds(pc,config=pc?.getConfiguration?.()){
-  if(config){
-    const live=ucrIceServerKinds(config.iceServers);
-    if(live!=="none")return live;
-  }
-  return ucrOfferedIceKinds||"pending";
+function ucrResolvedIceServerKinds(pc){
+  return ucrConfiguredIceKinds(pc?.getConfiguration?.());
+}
+function ucrConfiguredIceKinds(config){
+  const live=ucrIceServerKinds(config?.iceServers);
+  return live==="none"?ucrOfferedIceKinds||"pending":live;
 }
 function ucrJoinFailureMessage(error){
   const raw=String(error&&error.message||error||"");
@@ -768,7 +768,7 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
     const config=pc.getConfiguration?.();
     const configured=config?.iceTransportPolicy;
     if(configured==="relay"||configured==="all")policy=configured;
-    kinds=ucrResolvedIceServerKinds(pc,config);
+    kinds=ucrConfiguredIceKinds(config);
   }catch(_){}
   // Some browser reports carry prflx and a TURN protocol together. Preserve
   // both fields. Neither a relay elsewhere in the list nor a policy setting
@@ -1326,7 +1326,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-13-r15media-r1";
+const UCR_CLIENT_BUILD="2026-12-13-r15media-r2";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
