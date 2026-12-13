@@ -754,5 +754,104 @@ await check("R13 late track and empty encodings cannot inherit a fictitious rate
   assert.ok(st.changes.length>applied);
   assert.equal(videoChanges(st).at(-1).active,false);
 });
+
+// Recreate a mobile uplink parked just below the old 24k probe floor.
+// Fake delivery only when the actual sender has been enabled by the client.
+function narrowUplink(){
+  const st=harness({bwe:38000}),raw=st.c.peer.getStats;
+  let frames=0;
+  st.c.peer.getStats=async()=>{
+    const rows=await raw();
+    if(videoChanges(st).at(-1)?.active){
+      if(!st.noVideo){frames+=2;st.e2ee.sealedVideo=frames;}
+      if(!st.noFeedback)rows.set("rv",{type:"remote-inbound-rtp",kind:"video",
+        timestamp:st.videoTimestamp??st.now,fractionLost:st.videoLoss??0});
+    }
+    rows.set("ov",{type:"outbound-rtp",kind:"video",framesEncoded:frames});
+    return rows;
+  };
+  return st;
+}
+await check("R14 recover a measured low-rate picture, protect speech and graduate to HD",async()=>{
+  const st=narrowUplink();await st.step(12);
+  assert.equal(H(st).quality.audioCapBps,16000);
+  st.bwe=74000;await st.step(7);
+  assert.equal(H(st).quality.probes,0);
+  await st.step(3);
+  assert.equal(H(st).quality.videoProbe,true);
+  assert.equal(videoChanges(st).at(-1).maxFramerate,2);
+  assert.equal(videoChanges(st).at(-1).maxBitrate,16000);
+  await st.step(30);
+  const h=H(st);
+  assert.equal(h.quality.probes,1);
+  assert.equal(h.quality.thumbnail,true);
+  assert.equal(h.quality.videoProbe,false);
+  assert.equal(h.quality.audioCapBps,16000);
+  assert.ok(st.e2ee.sealedVideo>40);
+  st.bwe=2500000;await st.step(2);
+  assert.equal(h.quality.thumbnail,false);
+  assert.equal(h.quality.target,1);
+  await st.step(12);
+  assert.equal(h.quality.target,4);
+  assert.equal(videoChanges(st).at(-1).maxFramerate,30);
+});
+await check("R14 require current receiver evidence and local encrypted frames",async()=>{
+  for(const opt of [{noFeedback:true},{noVideo:true},{videoTimestamp:100000}]){
+    const st=Object.assign(narrowUplink(),opt);await st.step(12);
+    st.bwe=74000;await st.step(52);
+    assert.equal(H(st).quality.probeFailures,1);
+    assert.equal(H(st).quality.probes,1);
+    assert.equal(videoChanges(st).at(-1).active,false);
+  }
+});
+await check("R14 release a running thumbnail on first loss, camera stop or packet rate rise",async()=>{
+  for(const change of [s=>s.remoteLoss=.01,s=>s.videoLoss=.03,s=>s.bwe=56000,
+    s=>s.camera.enabled=false,s=>s.fixedPackets=true,s=>s.pair="in-progress"]){
+    const st=narrowUplink();await st.step(12);
+    st.bwe=74000;await st.step(11);
+    assert.equal(H(st).quality.videoProbe,true);
+    await st.step(1,change);
+    assert.equal(videoChanges(st).at(-1).active,false);
+    assert.equal(H(st).quality.audioCapBps,16000);
+  }
+});
+await check("R14 no small probe with stale reports, disabled camera or excess wire cost",async()=>{
+  for(const change of [s=>s.reportTimestamp=1,s=>s.camera.enabled=false,s=>s.overhead=250,
+    s=>s.fixedPackets=true,s=>s.remoteLoss=.01,s=>s.c.peer.iceConnectionState="disconnected"]){
+    const st=narrowUplink();await st.step(12);change(st);
+    st.bwe=74000;await st.step(48);
+    assert.equal(H(st).quality.probes,0);
+  }
+});
+await check("R14 synthetic silence cannot refresh output or hide an eight-second outage",async()=>{
+  const st=harness(),raw=st.c.peer.getStats;
+  const totals=st.c.window.__ucrRecoveryTotals={};
+  let emitted=0,silent=0,plays=0;
+  const sink=st.c.ucrNativeRtpAudio={srcObject:{},paused:true,muted:true,currentTime:5,volume:1};
+  st.c.ucrPlayRemoteAudio=gesture=>{assert.equal(gesture,false);plays++;};
+  st.c.peer.getStats=async()=>{
+    const rows=await raw(),audio=rows.get("ia");
+    if(st.stalled){silent+=48000;st.samples+=48000;audio.totalSamplesReceived=st.samples;}
+    else emitted+=48000;
+    Object.assign(audio,{silentConcealedSamples:silent,concealedSamples:silent,
+      jitterBufferEmittedCount:emitted,jitterBufferDelay:emitted*.18});
+    return rows;
+  };
+  await st.step(12);
+  const h=H(st),before=structuredClone(h.audio.playout);
+  assert.equal(h.audio.freshPlayout,true);assert.equal(plays,0);
+  st.stalled=true;sink.muted=false;await st.step(8);
+  assert.equal(h.audio.freshPlayout,false);
+  assert.equal(h.audio.playout.lastPlayoutAt,before.lastPlayoutAt);
+  assert.equal(h.audio.playout.emittedSamples,before.emittedSamples);
+  assert.equal(h.audio.playout.authenticatedFrames,before.authenticatedFrames);
+  assert.equal(h.neteq.last.concealedTotalPct,100);
+  assert.equal(h.neteq.last.silentConcealedPct,100);
+  assert.equal(h.neteq.last.jbMs,null);
+  assert.equal(h.audio.gapMs,8000);assert.equal(plays,0);
+  st.stalled=false;await st.step(4);
+  assert.equal(h.audio.freshPlayout,true);assert.equal(plays,1);
+  assert.equal(h.audio.gapMs,0);assert.equal(totals.maxAudioPlayoutGapMs,8000);
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");

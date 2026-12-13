@@ -279,6 +279,21 @@ context.prepareFirstPartyEndpointMls=async()=>true;
 
 // A delayed accepted-Call Join cannot navigate to an ended/replaced Call.
 const accepted={...call,state:"active"};
+// Exercise the actual pre-call controls and their consumer before auto-Join.
+const fields={},prefs=new Map();
+const settings={
+  localStorage:{getItem:k=>prefs.get(k),setItem:(k,v)=>prefs.set(k,v)},
+  document:{getElementById:id=>fields[id]??={value:"",checked:false}},
+};
+runInNewContext(source.slice(source.indexOf("const PL_UI_KEY="),source.indexOf("function plUiPreferredButtons("))+
+  mediaPage.slice(mediaPage.indexOf("function plConsumerPrefs("),mediaPage.indexOf("function ucrRecoveryDeviceKey(")),settings);
+assert.equal(settings.plConsumerPrefs().relayOnly,false);
+context.plQuickRelay=fields["pl-quick-relay"];
+context.plQuickRelay.checked=true;
+settings.plUiSave();
+assert.equal(settings.plUiRead().relayOnly,true);
+assert.equal(settings.plConsumerPrefs().relayOnly,true);
+assert.equal(settings.plConsumerPrefs().mic,false);
 context.active={call:accepted,identity:"alice"};
 forgetActiveCall();
 rememberActiveCall(accepted,"alice");
@@ -312,6 +327,12 @@ await validJoin;
 assert.equal(context.navigating,true,"same active Call refresh must not block Join");
 assert.match(navigatedTo,/\/client\.html#signed$/);
 assert.equal(values.get("ucrFirstPartyDirectCall"),accepted.callId);
+assert.equal(values.get("ucrFirstPartyRelayOnly"),accepted.callId);
+prefs.clear();
+settings.ui={privacyMode:{value:"secure"}};
+settings.sessionStorage={getItem:k=>values.get(k)};
+runInNewContext(mediaPage.slice(mediaPage.indexOf("if(plConsumerPrefs().relayOnly)"),mediaPage.indexOf('let token="",claims=null')),settings);
+assert.equal(settings.ui.privacyMode.value,"private","a blocked preference store cannot silently downgrade the handoff");
 context.navigating=false;
 navigatedTo=null;
 

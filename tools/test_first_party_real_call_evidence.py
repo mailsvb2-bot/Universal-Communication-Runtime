@@ -60,8 +60,37 @@ class RealCallEvidenceTest(TestCase):
         a["nativeRtpHealth"] = {"recovery": {"videoState": "flowing"}, "audio": {"playout": {
             "startedAt": end - 8000, "endedAt": end,
             "authenticatedFrames": 395, "authenticatedMs": 7900, "emittedSamples": 380000,
-            "concealedSamples": 500, "lastPlayoutAt": end}}}
+            "concealedSamples": 500, "lastPlayoutAt": end}, "freshPlayout": True, "maxGapMs": 0}}
+        a["recoveryTotals"] = {"maxAudioPlayoutGapMs": 1000}
         return a
+
+    def test_private_route_requires_selected_relay(self):
+        a = self.native_fixture()
+        a["ice"].update(privacyMode="private", iceTransportPolicy="relay",
+                        localCandidateType="relay")
+        gate.inspect(a, "private")
+        for key, value in [("localCandidateType", "host"), ("localCandidateType", None),
+                           ("iceTransportPolicy", "all")]:
+            bad = deepcopy(a)
+            bad["ice"][key] = value
+            with self.assertRaisesRegex(gate.EvidenceError, "relay-only"):
+                gate.inspect(bad, key)
+
+    def test_native_output_must_be_fresh_without_an_earlier_outage(self):
+        a = self.native_fixture()
+        current = a["nativeRtpHealth"]["audio"]
+        gate.inspect(a, "current")
+        for record, key, bad in [(current, "freshPlayout", False),
+                                 (current, "maxGapMs", 8000),
+                                 (a["recoveryTotals"], "maxAudioPlayoutGapMs", 8000)]:
+            old = record[key]
+            record[key] = bad
+            with self.assertRaises(gate.EvidenceError):
+                gate.inspect(a, key)
+            del record[key]
+            with self.assertRaises(gate.EvidenceError):
+                gate.inspect(a, key)
+            record[key] = old
 
     def test_native_opus_requires_real_playout_after_event_tail_rotates(self):
         a = self.native_fixture()

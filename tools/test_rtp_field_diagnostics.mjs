@@ -49,3 +49,38 @@ const stats=new Map([
 await c.ucrCaptureIceStats({getStats:async()=>stats});
 assert.equal(c.window.__ucrIceSnapshot.localCandidateType,"relay");
 console.log("PASS: bounded RTP timeline across peer replacement, redacted 701 counts and selected ICE route");
+
+// A relay-only Join may be exported by hand but must not import or modify
+// earlier normal diagnostics, even if the same Call is being resumed.
+const previous=storage.get("test");
+let reads=0,writes=0;
+c.ui={joinedPrivacyMode:"private"};
+c.localStorage={getItem:()=>{reads++;return previous;},setItem:()=>{writes++;}};
+c.sessionStorage={setItem:()=>{writes++;}};
+vm.runInNewContext(part("function ucrDiagnosticJson()","setInterval(()=>{if(sessionActive)ucrArchiveDiagnostics")+
+  part("function ucrPersistMediaDiagnostics()","function ucrDiagnosticReason(")+
+  part("function ucrPrivacyRouteSnapshot()","let ucrLastFailure=")+
+  part("function ucrShortHash(","const ucrInputLevelState=")+
+  part("function ucrRecordDiagnostic(","// Rendering is the real user-visible success boundary")+
+  "let ucrPreLeaveSnapshot=null;const ucrDiagnosticsHead=[],ucrDiagnosticsEvents=[];",c);
+c.ucrIceGather.privacyMode="private";
+c.ucrIceGather.servers=[{url:"turn:relay.invalid",errorCodes:[701]}];
+c.ucrRecordDiagnostic("Join requested");
+c.bind("private");c.ucrPersistMediaDiagnostics();
+assert.doesNotMatch(JSON.stringify(c.ucrPrivacyRouteSnapshot()),/relay\.invalid/);
+c.ucrArchiveDiagnostics("start",true);
+c.ucrArchiveDiagnostics("network-suspension",true);
+for(let i=0;i<18;i++)c.ucrArchiveDiagnostics("periodic",true);
+for(let i=0;i<15;i++)c.ucrDiagnosticJson();
+const {attempts}=JSON.parse(c.ucrDiagnosticJson()).callHistory;
+assert.equal(attempts.length,1);assert.equal(attempts[0].id,"private");
+assert.equal(attempts[0].snapshots.length,12);
+assert.equal(attempts[0].snapshots.filter(s=>s.reason==="manual-export").length,1);
+assert.ok(attempts[0].snapshots.some(s=>s.reason==="network-suspension"));
+assert.equal(reads,0);assert.equal(writes,0);
+assert.equal(c.ucrShortHash("mic-1"),c.ucrShortHash("mic-1"));
+const oldAlias=c.ucrShortHash("mic-2");
+c.ucrRecordDiagnostic("Join requested");
+assert.notEqual(c.ucrShortHash("mic-2"),oldAlias);
+assert.equal(JSON.parse(c.ucrDiagnosticJson()).callHistory,undefined);
+console.log("PASS: private call history in memory, route redaction and per-Join diagnostic aliases");

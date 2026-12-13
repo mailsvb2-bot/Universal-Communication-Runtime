@@ -63,11 +63,12 @@ const functions=[
   section("function ucrOfferUsesNativeRtp(","function ucrNativeRtpEndpoint("),
   section("async function api(","function endpointStateKey("),
   section("async function closeServerPeer(","function scheduleWebRtcRetry("),
+  section("function rtcNetworkConfiguration(","// First-party accepted Direct Call may overlap"),
   section("async function startWebRtcOnce(","async function restartIce("),
   section("async function restartIce(","async function recoverWebRtc(")
 ].join("\n");
 
-async function exercise({withdraw=false,replace=false,permissionDenied=false,peerConstructorDenied=false}={}){
+async function exercise({withdraw=false,replace=false,permissionDenied=false,peerConstructorDenied=false,missingRelay=false}={}){
   const oldOffer="a".repeat(43),newOffer="b".repeat(43);
   const calls=[];
   let resolveStart,localMediaRequests=0,peerConstructors=0;
@@ -78,12 +79,11 @@ async function exercise({withdraw=false,replace=false,permissionDenied=false,pee
     AbortController,AbortSignal,setTimeout,clearTimeout,
     sessionActive:true,mediaActive:true,mediaCaptureGeneration:7,
     navigator:{onLine:true},claims:{expires:Date.now()+60000},
-    ui:{privacyMode:{value:"secure"}},
+    ui:{privacyMode:{value:"secure"},joinedPrivacyMode:missingRelay?"private":"secure"},
     token:"old-grant",startWebRtc:{offerId:replace?newOffer:null},peer:null,
     ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{},
     body:()=>context.token==="old-grant"?oldClaims:newClaims,
     requireCanonicalMediaHostReady:()=>{},
-    rtcNetworkConfiguration:()=>({}),
     ensureLocalMedia:async()=>{
       localMediaRequests++;
       if(permissionDenied)throw Error("media permission denied");
@@ -114,7 +114,7 @@ async function exercise({withdraw=false,replace=false,permissionDenied=false,pee
   resolveStart({ok:true,json:async()=>({offer_id:oldOffer,ice_servers:[]})});
   await assert.rejects(started,withdraw||replace
     ?/WebRTC start cancelled/
-    :permissionDenied?/media permission denied/:/peer creation denied/);
+    :missingRelay?/requires configured TURN/:permissionDenied?/media permission denied/:/peer creation denied/);
   const closes=calls.filter(x=>x.path==="/v1/realtime/webrtc/close");
   assert.equal(closes.length,1,"Every allocated offer must receive an offer-scoped close");
   assert.equal(closes[0].payload.offer_id,oldOffer);
@@ -123,7 +123,7 @@ async function exercise({withdraw=false,replace=false,permissionDenied=false,pee
   assert.equal(closes[0].auth,"Bearer old-grant","Cleanup must not borrow a replacement grant");
   assert.equal(context.startWebRtc.offerId,replace?newOffer:null,
     "Late start must not install its stale offer over a replacement");
-  if(withdraw||replace){
+  if(withdraw||replace||missingRelay){
     assert.equal(localMediaRequests,0,"Revoked start must not request media");
     assert.equal(peerConstructors,0,"Revoked start must not allocate a peer");
   }
@@ -132,13 +132,25 @@ async function exercise({withdraw=false,replace=false,permissionDenied=false,pee
 await exercise({withdraw:true});
 await exercise({replace:true});
 await exercise({permissionDenied:true});
+await exercise({missingRelay:true});
 await exercise({peerConstructorDenied:true});
 console.log("PASS: late WebRTC start response after Leave/replace and failed media/peer setup closes exact retired offer with original grant (MOCK HTTP, NOT live media)");
 
 // The same real browser function must clean up a server offer if any later
 // SDP/ICE step fails. A new grant must never inherit the retired offer's
 // remote-description or ICE messages, even when token rotation races setup.
-async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false}={}){
+const relayServers=[{urls:["stun:example.invalid","turns:example.invalid"],username:"short-lived",credential:"test"}];
+const validCandidate="candidate:1 1 udp 123 192.0.2.1 5555 typ relay raddr 0.0.0.0 rport 0";
+const hostCandidate="candidate:2 1 udp 123 10.1.2.3 5555 typ host";
+const policy={};
+runInNewContext(section("function rtcNetworkConfiguration(","// First-party accepted Direct Call may overlap"),policy);
+assert.throws(()=>policy.rtcNetworkConfiguration([{urls:"turn:invalid"}],"private"),/requires configured TURN/);
+assert.throws(()=>policy.ucrRequireRelay({getConfiguration:()=>({iceTransportPolicy:"all"})}),/relay-only/);
+assert.equal(policy.ucrRelayCandidate(validCandidate),true);
+for(const line of [hostCandidate,validCandidate.replace("0.0.0.0","10.0.0.1"),
+  validCandidate.replace("rport 0","rport 1234"),hostCandidate+" typ relay",validCandidate+"\r\n"+hostCandidate])
+  assert.equal(policy.ucrRelayCandidate(line),false);
+async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false,privateMode=false}={}){
   const oldOffer="c".repeat(43),newOffer="d".repeat(43);
   const oldClaims={tenant_id:"t",namespace_id:null,call_id:"call-a",session_id:"session-a"};
   const newClaims={tenant_id:"t",namespace_id:null,call_id:"call-b",session_id:"session-b"};
@@ -148,13 +160,12 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false}
     AbortController,AbortSignal,setTimeout,clearTimeout,
     sessionActive:true,mediaActive:true,mediaCaptureGeneration:7,
     navigator:{onLine:true},claims:{expires:Date.now()+60000},
-    ui:{privacyMode:{value:"secure"},remoteVideo:{srcObject:null},
+    ui:{privacyMode:{value:"secure"},joinedPrivacyMode:privateMode?"private":"secure",remoteVideo:{srcObject:null},
       webrtcState:{textContent:""},state:{textContent:""},status:{textContent:""}},
     token:"original-grant",startWebRtc:{offerId:null},peer:null,
     ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{},
     body:()=>context.token==="original-grant"?oldClaims:newClaims,
     requireCanonicalMediaHostReady:()=>{},
-    rtcNetworkConfiguration:()=>({}),
     ensureLocalMedia:async()=>{},
     MediaStream:class {},
     ucrDiagnosticReason:message=>message,
@@ -165,7 +176,8 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false}
       context.mediaCaptureGeneration++;
     },
     RTCPeerConnection:class {
-      constructor(){this.connectionState="connecting";createdPeer=this;}
+      constructor(config){this.config=config;this.connectionState="connecting";createdPeer=this;}
+      getConfiguration(){return this.config;}
       async setRemoteDescription(){
         if(replace){
           context.token="replacement-grant";
@@ -181,10 +193,11 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false}
       }
       async setLocalDescription(answer){
         if(failAt==="local")throw Error("local SDP failed");
-        this.localDescription=answer;
+        this.localDescription=failAt==="privacy"?{type:"answer",sdp:"a="+hostCandidate}:answer;
         if(rotateToken)context.token="replacement-grant";
+        if(privateMode)this.onicecandidate({candidate:{candidate:hostCandidate}});
         this.onicecandidate({candidate:{
-          candidate:"candidate:1",sdpMid:"0",sdpMLineIndex:0
+          candidate:privateMode?validCandidate:"candidate:1",sdpMid:"0",sdpMLineIndex:0
         }});
       }
       close(){this.connectionState="closed";closed++;}
@@ -194,7 +207,7 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false}
         payload:JSON.parse(options.body)});
       if(path==="/v1/realtime/webrtc/start")
         return {ok:true,json:async()=>({
-          offer_id:oldOffer,ice_servers:[],sdp_type:"offer",sdp:"offer"
+          offer_id:oldOffer,ice_servers:privateMode?relayServers:[],sdp_type:"offer",sdp:"offer"
         })};
       if(path==="/v1/realtime/webrtc/close")return {ok:true};
       if(path==="/v1/realtime/webrtc/remote-description"){
@@ -212,6 +225,7 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false}
   if(failAt||replace){
     await assert.rejects(context.runNegotiation(),
       replace?/WebRTC start cancelled/:new RegExp(
+        failAt==="privacy"?"relay-only local description":
         failAt==="remote"?"remote SDP failed":
         failAt==="answer"?"answer failed":
         failAt==="local"?"local SDP failed":
@@ -222,6 +236,12 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false}
   const closes=calls.filter(x=>x.path==="/v1/realtime/webrtc/close");
   const signals=calls.filter(x=>x.path==="/v1/realtime/webrtc/remote-description"||
     x.path==="/v1/realtime/webrtc/ice");
+  if(privateMode){
+    assert.equal(createdPeer.config.iceTransportPolicy,"relay","the locked Join wins over the visible selector");
+    assert.deepEqual([...createdPeer.config.iceServers[0].urls],["turns:example.invalid"]);
+    assert.doesNotMatch(JSON.stringify(signals),/10\.1\.2\.3/);
+    if(failAt==="privacy")assert.equal(signals.length,0);
+  }
   for(const item of signals){
     assert.equal(item.auth,"Bearer original-grant",
       "SDP and ICE must use the grant that allocated this exact offer");
@@ -253,7 +273,7 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false}
     });
     context.startWebRtc.offerId=restartOffer;
     createdPeer.onicecandidate({candidate:{
-      candidate:"candidate:2",sdpMid:"0",sdpMLineIndex:0
+      candidate:privateMode?validCandidate:"candidate:2",sdpMid:"0",sdpMLineIndex:0
     }});
     await new Promise(resolve=>setTimeout(resolve,0));
     const iceAfterRestart=calls.filter(item=>item.path.endsWith("/ice"));
@@ -278,13 +298,15 @@ for(const failAt of ["remote","answer","local","submit","ice"]){
 }
 await exerciseNegotiation({replace:true});
 await exerciseNegotiation({rotateToken:true});
+await exerciseNegotiation({privateMode:true});
+await exerciseNegotiation({privateMode:true,failAt:"privacy"});
 console.log("PASS: SDP/ICE failure retires exact original offer, closes old peer, preserves replacement, and never borrows renewed grant (MOCK HTTP, NOT live media)");
 
 
 // ICE restart and ordinary Leave cleanup must never borrow a newer bearer
 // grant for the old offer. This executes the actual browser functions with
 // delayed restart responses and independently mutable Call/Join state.
-async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMedia=false}={}){
+async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMedia=false,privateMode=false}={}){
   const oldOffer="e".repeat(43),newOffer="f".repeat(43),restartOffer="g".repeat(43);
   const oldClaims={tenant_id:"t",namespace_id:null,call_id:"call-old",session_id:"session-old"};
   const newClaims={tenant_id:"t",namespace_id:null,call_id:"call-new",session_id:"session-new"};
@@ -296,7 +318,8 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMed
   const calls=[];
   const pc={
     connectionState:"connected",localDescription:null,
-    setConfiguration(){configured++;},
+    setConfiguration(config){this.config=config;configured++;},
+    getConfiguration(){return this.config;},
     async setRemoteDescription(){remoteDescriptions++;},
     async createAnswer(){return {type:"answer",sdp:"answer"};},
     async setLocalDescription(value){this.localDescription=value;}
@@ -307,12 +330,12 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMed
     navigator:{onLine:true},mediaCaptureGeneration:7,peer:pc,
     startWebRtc:{offerId:oldOffer,offerOwner:oldOwner},
     token:"old-grant",webrtcRetryTimer:null,
-    ui:{webrtcState:{textContent:""},state:{textContent:""},status:{textContent:""},privacyMode:{value:"secure"}},
+    ui:{webrtcState:{textContent:""},state:{textContent:""},status:{textContent:""},privacyMode:{value:"secure"},
+      joinedPrivacyMode:privateMode?"private":"secure"},
     window:{__ucrMediaStageMetrics:metrics},document:{hidden:false},e2eeAdapterReady:true,
     receiveSubscriptionFingerprint:JSON.stringify([{media_kind:1},{media_kind:2}]),
     Date:{now:()=>clock},setTimeout:(fn,ms)=>{clock+=ms;if(!missingMedia){metrics.audioAuthenticatedFrames++;metrics.videoAuthenticatedFrames++;}queueMicrotask(fn);},
     body:()=>context.token==="old-grant"?oldClaims:newClaims,
-    rtcNetworkConfiguration:()=>({}),
     ucrResetIceGather:()=>{},
     ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{},
     fetch:async(path,options)=>{
@@ -336,7 +359,7 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMed
   }
   resolveRestart({ok:true,json:async()=>({
     offer_id:rotatedOffer?restartOffer:oldOffer,
-    ice_servers:[],sdp_type:"offer",sdp:"offer"
+    ice_servers:privateMode?relayServers:[],sdp_type:"offer",sdp:"offer"
   })});
   if(replace){
     await assert.rejects(restarted,/ICE restart cancelled/);
@@ -351,6 +374,7 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMed
     assert.equal(await restarted,!missingMedia);
     assert.equal(context.ui.state.textContent,missingMedia?"Reconnecting":"Connected");
     assert.equal(configured,1);
+    assert.equal(pc.config.iceTransportPolicy,privateMode?"relay":"all");
     assert.equal(remoteDescriptions,1);
     assert.equal(context.startWebRtc.offerId,rotatedOffer?restartOffer:oldOffer);
     assert.equal(context.startWebRtc.offerOwner.offerId,rotatedOffer?restartOffer:oldOffer);
@@ -384,6 +408,7 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMed
   }
 }
 await exerciseIceOwnership();
+await exerciseIceOwnership({privateMode:true,rotatedOffer:true});
 await exerciseIceOwnership({replace:true});
 await exerciseIceOwnership({rotatedOffer:true});
 await exerciseIceOwnership({missingMedia:true});

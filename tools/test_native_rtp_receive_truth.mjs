@@ -172,8 +172,13 @@ await check('P1-4',async()=>{
     claims:{call_id:"fp-m-1"},e2eeAdapter:()=>adapter};
   vm.runInNewContext(src+";this.ep=ucrNativeRtpEndpoint;this.bind=()=>{if(typeof ucrBindNativeEndpoint===\"function\")ucrBindNativeEndpoint();};"+
     "this.clear=()=>{if(typeof ucrBindNativeEndpoint===\"function\")ucrNativeEndpointSession=null;};",c);
+  assert.equal(c.ep(),null,"a ready adapter alone has no authority over this Join");
   c.bind();
   assert.equal(c.ep(),adapter);
+  c.mediaActive=false;assert.equal(c.ep(),null,"withdrawal must fence even a ready adapter");c.mediaActive=true;
+  const bound=c.claims;c.claims={...bound};
+  assert.equal(c.ep(),null,"a replacement Join cannot reuse the previous binding");
+  c.claims=bound;
   c.e2eeAdapterReady=false;   // detachE2eeChannel during teardownPeer({keepAdapter:true})
   assert.equal(c.ep(),adapter,"P1-4: no endpoint gap while the DataChannel reconnects");
   c.mediaActive=false;assert.equal(c.ep(),null,"suspension/withdrawal still fences the endpoint");c.mediaActive=true;
@@ -186,6 +191,27 @@ await check('P1-4',async()=>{
 });
 
 const voice=s=>{s.aIn+=25;s.openedAudio+=25;s.inBytes+=4500;s.lastAuth=s.now;};
+await check("R14 audio disappears behind live video, resubscribe without ICE restart",async()=>{
+  const st=harness();
+  const picture=s=>{s.vIn+=20;s.inBytes+=8000;s.openedVideo+=20;s.rendered=s.lastAuth=s.now;};
+  await st.step(5,s=>{voice(s);picture(s);});
+  assert.equal(st.syncs,0);
+  await st.step(1,picture);assert.equal(st.syncs,0);
+  await st.step(1,picture);assert.equal(st.syncs,1);
+  await st.step(9,picture);assert.equal(st.syncs,1);
+  await st.step(20,s=>{voice(s);picture(s);});
+  assert.equal(st.syncs,1,"authenticated quiet audio does not need repair");
+  assert.equal(st.requests,0,"working video transport must survive audio repair");
+});
+await check("R14 camera needs an enabled live track and current permission",async()=>{
+  const c={localStream:null,policyAllows:()=>true};
+  vm.runInNewContext(cameraIntentSrc,c);
+  assert.equal(c.ucrNativeCameraIntent(),false);
+  c.localStream={getVideoTracks:()=>[{enabled:true,readyState:"live"}]};
+  assert.equal(c.ucrNativeCameraIntent(),true);
+  c.policyAllows=()=>false;
+  assert.equal(c.ucrNativeCameraIntent(),false);
+});
 const unrendered=s=>{voice(s);s.vIn+=20;s.openedVideo+=12;};
 await check("R13 one late frame cannot rebuild a healthy audio connection",async()=>{
   for(const payload of [false,true]){
