@@ -973,5 +973,112 @@ await check("R14 audio observation includes time between peers of this Join only
   await st.step(6);
   assert.equal(st.c.window.__ucrRecoveryTotals.maxAudioPlayoutGapMs,0);
 });
+
+// A single lost 60ms packet aborted the desktop picture at 83k. The
+// subsequent clean 84-88k estimate lasted less than the 60s backoff.
+async function interruptedPicture(){
+  const st=senderWithFeedback(52000);st.overhead=154;
+  await st.step(12);st.bwe=74000;
+  await st.step(12);
+  assert.equal(H(st).quality.videoProbe,true);
+  st.bwe=83000;st.remoteLoss=.0625;
+  await st.step(1);
+  assert.equal(H(st).quality.target,0,"stop on the very first loss report");
+  st.remoteLoss=0;st.bwe=84000;
+  return st;
+}
+await check("R15 one early picture retry after an isolated loss and proven spare bandwidth",async()=>{
+  const st=await interruptedPicture();
+  await st.step(7);
+  assert.equal(H(st).quality.probes,1);
+  await st.step(7,s=>s.bwe=87000);
+  assert.equal(H(st).quality.probes,2);
+  assert.equal(H(st).quality.thumbnail,true);
+  assert.equal(H(st).quality.audioCapBps,24000);
+  const v=videoChanges(st).at(-1);
+  assert.equal(v.maxFramerate,2);assert.equal(v.maxBitrate,16000);
+  await st.step(10);
+  assert.equal(H(st).quality.videoProbe,false);
+  assert.equal(H(st).quality.thumbnail,true);
+  st.remoteLoss=.0625;await st.step(1);
+  assert.equal(H(st).quality.target,0);
+  st.remoteLoss=0;await st.step(50);
+  assert.equal(H(st).quality.probes,2,"second failure keeps full backoff");
+});
+await check("R15 no early retry without current clean reports, actual spare budget and camera consent",async()=>{
+  for(const mode of ["missing","cached","pressure","no-spare","cpu","camera","video-loss","long-gap"]){
+    const st=await interruptedPicture();
+    if(mode==="missing")st.remoteLoss=null;
+    if(mode==="cached")st.reportTimestamp=st.now;
+    if(mode==="pressure")st.remoteLoss=.0625;
+    if(mode==="no-spare")st.bwe=77000;
+    if(mode==="cpu")st.cpuLimited=true;
+    if(mode==="camera")st.camera.enabled=false;
+    if(mode==="video-loss")st.remoteLoss=.33;
+    if(mode==="long-gap")st.now+=6000;
+    await st.step(18);
+    assert.equal(H(st).quality.target,0,mode);
+    assert.equal(H(st).quality.probes,1,mode);
+  }
+});
+await check("R15 repair sustained two-way speech loss through the existing ICE owner",async()=>{
+  for(const mode of ["combined","cached","incoming-only","outgoing-only","no-auth","low-rtt","over-budget"]){
+    const st=audioQueue(harness({bwe:56000}));
+    st.bufferMs=140;
+    await st.step(12);
+    st.bwe=mode==="over-budget"?56000:172000;
+    st.rtt=mode==="low-rtt"?.04:.16;
+    st.remoteLoss=.02;
+    await st.step(6,s=>{if(mode!=="outgoing-only")s.concealed+=10080;});
+    for(const loss of [.199,.117,.121]){
+      st.remoteLoss=mode==="incoming-only"?0:loss;
+      if(mode==="cached")st.reportTimestamp=st.reportTimestamp??st.now+1000;
+      if(mode!=="outgoing-only")st.concealed+=10080;
+      if(mode==="no-auth")st.e2ee.openedAudio-=50;
+      await st.step(1);
+    }
+    assert.equal(st.requests,mode==="combined"?1:0,mode);
+    if(mode!=="combined")continue;
+    assert.equal(H(st).path.degraded,"two-way-speech-loss");
+    assert.equal(st.c.webrtcNeedsPeerRebuild,false);
+    await st.step(24,s=>s.concealed+=10080);
+    assert.equal(st.requests,1);
+  }
+});
+await check("R15 do not double packet overhead during a constrained two-way outage",async()=>{
+  const st=audioQueue(harness({bwe:172000}));
+  st.rtt=.16;st.remoteLoss=.19;st.bufferMs=125;
+  await st.step(14,s=>s.concealed+=9600);
+  assert.equal(H(st).voice.ptime,40);
+  assert.ok(H(st).voice.wireKbps<80);
+  st.bwe=2000000;st.remoteLoss=0;
+  await st.step(30);
+  assert.equal(H(st).voice.ptime,40,"still observing the quiet interval");
+  await st.step(12);
+  assert.equal(H(st).voice.ptime,20);
+});
+
+await check("R15 moving a live thumbnail between networks cannot penalize the new route",async()=>{
+  for(const mode of ["weak","viable"]){
+    const st=senderWithFeedback(52000);st.overhead=154;
+    await st.step(12);st.bwe=74000;await st.step(12);
+    assert.equal(H(st).quality.videoProbe,true);
+    const raw=st.c.peer.getStats;
+    st.c.peer.getStats=async()=>{
+      const stats=await raw();
+      stats.get("t").selectedCandidatePairId="mobile";stats.set("mobile",stats.get("p"));
+      return stats;
+    };
+    st.bwe=mode==="weak"?53000:74000;
+    await st.step(1);
+    assert.equal(H(st).quality.target,0);
+    assert.equal(H(st).quality.probeFailures,0,"old probe ended at handover");
+    await st.step(7);
+    assert.equal(H(st).quality.target,0);
+    await st.step(8);
+    assert.equal(H(st).quality.thumbnail,mode==="viable");
+    assert.equal(H(st).quality.probes,mode==="weak"?1:2);
+  }
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");

@@ -108,10 +108,22 @@ def inspect(report: dict, label: str) -> dict[str, object]:
             crypto.get("transportOpen") is True, f"{label}: authenticated E2EE not open")
     ice = report.get("ice") or {}
     require(ice.get("connectionState") == "connected", f"{label}: WebRTC not connected")
+    captured_ms = int(_timestamp(report.get("capturedAt")).timestamp() * 1000)
     if ice.get("privacyMode") == "private" or ice.get("iceTransportPolicy") == "relay":
-        require(ice.get("iceTransportPolicy") == "relay" and
-                ice.get("localCandidateType") == "relay",
+        totals = report.get("recoveryTotals") or {}
+        samples = totals.get("relaySamples")
+        unverified = totals.get("unverifiedRelaySamples")
+        selected_at = ice.get("selectedAt")
+        require(ice.get("iceTransportPolicy") == ice.get("observedPolicy") == "relay" and
+                ice.get("localCandidateType") == ice.get("relayEvidence") == "relay" and
+                type(selected_at) is int and 0 <= captured_ms - selected_at <= 3000 and
+                type(samples) is int and samples > 0 and
+                type(unverified) is int and unverified == 0,
                 f"{label}: relay-only route not confirmed")
+        if report.get("mediaTransport") == "native-e2ee-rtp":
+            path = (report.get("nativeRtpHealth") or {}).get("path") or {}
+            require(path.get("localType") == "relay",
+                    f"{label}: relay-only route disagrees with RTP path")
     media_policy = report.get("localMediaPolicy") or {}
     require(media_policy.get("acceptedCallMedia") == "video",
             f"{label}: not a verified video Call")
@@ -137,7 +149,6 @@ def inspect(report: dict, label: str) -> dict[str, object]:
     visibility = report.get("videoVisibility") or {}
     require(visibility.get("hiddenTotalMs") == 0,
             f"{label}: video observation includes background/hidden time")
-    captured_ms = int(_timestamp(report.get("capturedAt")).timestamp() * 1000)
     require(0 <= captured_ms - last_rendered <= MAX_VIDEO_STALL_MS,
             f"{label}: final remote video frame stale")
     require(report.get("audioPlayback") == "running",
