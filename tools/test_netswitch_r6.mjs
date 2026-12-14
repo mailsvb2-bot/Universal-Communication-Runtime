@@ -100,6 +100,7 @@ await check("remote goes silent, own leg alive: no rebuild churn, deferred with 
   assert.equal(st.events.filter(e=>/live own path/.test(e)).length,1);
   await st.step(10,s=>{s.stalled=true;});
   assert.equal(st.requests,1,"deferred, NOT disabled (stale SFU route looks the same)");
+  assert.ok(!st.c.peer.__ucrPathStallAt,"silence with live consent does not prove a broken interface");
   const first=st.requestAt[0]-at;assert.ok(first>=20000&&first<=24000,"first at ~20 s, got "+first);
   await st.step(45,s=>{s.stalled=true;});
   assert.equal(st.requests,2,"second after a doubled window");
@@ -125,6 +126,7 @@ await check("unhealthy own pair recovers in ~2 s regardless of consent",async()=
   const at=st.now;
   await st.step(8,(s,i)=>{s.stalled=true;s.pair=i%2?"in-progress":"succeeded";});
   assert.ok(st.requests>=1);
+  assert.equal(st.c.peer.__ucrPathStallAt,st.requestAt[0],"verified recovery may get one mixed report");
   assert.ok(st.requestAt[0]-at<=4000,"got "+(st.requestAt[0]-at));
 });
 
@@ -346,7 +348,7 @@ await check("R16 SFU counts prove one-way loss before ICE notices, missing recei
     if(repeat){
       s.route++;
       c.ucrIceGather={...c.ucrIceGather};
-      if(mode!=="unverified")c.peer.__ucrRecoveredUplink={at:s.now+500,pairId:mode==="wrong-pair"?"p":"route-2"};
+      if(mode!=="unverified")c.peer.__ucrRecoveredPath={at:s.now+500,pairId:mode==="wrong-pair"?"p":"route-2"};
       await s.step(1);
       await s.step(11,(_s,i)=>inject(5+i,100+50*Math.min(i,mode==="one-sample"?1:5)));
       assert.equal(s.requests,mode==="twice"?2:1,mode);

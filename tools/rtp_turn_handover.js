@@ -124,7 +124,7 @@ async ({side,relays,holdMs})=>{
         tier:health?.quality.target,cap:health?.quality.videoCapBps,rr:health?.last?.audioReportFresh,
         wire:health?.voice.measuredWireBps,ptime:health?.voice.budgetPtime,
         pressure:health?.audio.outboundLossLevel,queue:health?.audio.queuePressure,playout:health?.audio.freshPlayout,
-        recovering:!!restarting,repairAge:peer.__ucrRecoveredUplink?Date.now()-peer.__ucrRecoveredUplink.at:null};
+        recovering:!!restarting,repairAge:peer.__ucrRecoveredPath?Date.now()-peer.__ucrRecoveredPath.at:null};
     },
     async close(){
       clearInterval(timer);sessionActive=mediaActive=false;

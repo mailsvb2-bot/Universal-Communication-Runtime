@@ -18,6 +18,9 @@ check.
   output when available. It works when the other camera is off.
 * A failed ICE transport loses its authorized forwarding routes. The SFU can
   reuse the same peer only after connection and a fresh route decision.
+  Close retires both directions immediately. The provider still drains
+  accepted ciphertext. A channel carrying only disposable feedback cannot
+  hold close open while waiting for an acknowledgement from a dead path.
   Subscriber sequence numbers continue across the interruption so that a
   receiver does not request the entire missing interval. Normal loss still
   uses the existing retransmission history.
@@ -33,6 +36,12 @@ check.
 * A browser offline event stops physical capture immediately. Only an
   admitted heartbeat may resume suspended Direct Call media. Revocation,
   withdrawal and Leave still stop media. Private mode still requires TURN.
+* On a verified new route, the first loss report can cover the old outage.
+  The sender can limit an existing picture to 24 kbit/s while waiting for
+  fresh feedback, if there is sufficient room above the voice allocation.
+  A second adverse report ends that allowance. The encoder can keep using
+  its measured 40 or 60 ms Opus cadence across the switch only when the
+  same sender, SSRC and encrypted packet counts confirm it.
 
 ## Run the regression tests
 
@@ -83,8 +92,9 @@ run_handover() {
 }
 run_handover
 UCR_TEST_PASSIVE_HANDOVER=1 run_handover
-UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_UPLINK=1 run_handover
-UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_UPLINK=1 run_handover
+UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover
+UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover
+UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_DOWNLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover
 UCR_TEST_LONG_HANDOVER=1 UCR_TEST_PASSIVE_HANDOVER=1 run_handover
 ```
 
@@ -99,6 +109,7 @@ flow and does not exercise production HTTP or heartbeat timeouts.
 | Default | Retire the left, right and then both TURN allocations | Both sides play new A/V on the same peers after each switch |
 | Passive | Same sequence without an explicit network hint | Browser or media evidence triggers recovery |
 | Silent uplink | Drop traffic from one browser to its TURN server while incoming audio continues | One automatic request per outage and six seconds of continued two-way A/V after each repair |
+| Silent downlink | Drop traffic from TURN to one browser while the other endpoint still hears it | Restore two-way A/V on the existing peers without reporting an uplink failure |
 | Long | Hold local restart signaling for 32.5 seconds after losing both allocations | The original SFU endpoints forward again after ICE failure and reauthorization |
 
 `confirmed_av_ms` includes the interruption, any explicit hold, verification

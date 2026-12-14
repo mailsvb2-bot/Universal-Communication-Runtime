@@ -940,6 +940,35 @@ await check("R16 a clean full-size picture can shrink directly into a 25k residu
     }
   }
 });
+await check("R16 a delayed 740k to 159k contraction on a repaired route lowers both caps together",async()=>{
+  for(const mode of ["live","overrun","narrow","incomplete","cpu","no-video","loss","queue","stale","other"]){
+    const s=audioQueue(senderWithFeedback(740371)),pc=s.c.peer;
+    await s.step(12);
+    assert.equal(H(s).quality.target,2);
+    assert.equal(H(s).quality.audioCapBps,48000);
+    pc.__ucrRecoveredPath={at:s.now-(mode==="stale"?10000:3000),pairId:mode==="other"?"old":"p"};
+    if(mode==="no-video")s.noFeedback=true;
+    if(mode==="queue"){s.bufferMs=500;await s.step(1);}
+    s.bwe=mode==="narrow"?150000:159671;
+    if(mode==="cpu")s.cpuLimited=true;
+    if(mode==="incomplete")s.stalled=true;
+    if(mode==="loss")s.remoteLoss=.05;
+    // The sample still includes traffic at the old 48k voice cap.
+    const payload=mode==="overrun"?3100:2000;
+    s.sealedBytes+=payload;s.plainBytes+=payload;
+    await s.step(1);
+    assert.equal(H(s).quality.target,mode==="live"?1:0,mode);
+    if(mode!=="live")continue;
+    assert.equal(H(s).quality.videoCapBps,24000);
+    assert.equal(H(s).quality.audioCapBps,24000);
+    await s.step(1);
+    assert.equal(H(s).quality.target,1);
+    // Failure to obey the lower rate cannot extend this one-tick allowance.
+    s.sealedBytes+=payload;s.plainBytes+=payload;
+    await s.step(1);
+    assert.equal(H(s).quality.target,0);
+  }
+});
 await check("R16 isolated loss on a flowing 330k video call trims the sender without repeated blackouts",async()=>{
   const st=audioQueue(senderWithFeedback(330000));
   await st.step(12);
@@ -991,7 +1020,7 @@ await check("R16 one mixed report after a verified uplink repair cannot blank a 
     const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
     await s.step(12);
     s.c.ucrIceGather={turnHasUrls:true};
-    pc.__ucrRecoveredUplink={at:s.now-(mode==="stale-path"?3000:0),pairId:mode==="wrong-pair"?"wrong":"p"};
+    pc.__ucrRecoveredPath={at:s.now-(mode==="stale-path"?3000:0),pairId:mode==="wrong-pair"?"wrong":"p"};
     if(mode==="low")s.bwe=83000;
     if(mode==="cpu")s.cpuLimited=true;
     if(mode==="no-consent")s.camera.enabled=false;
@@ -1010,13 +1039,51 @@ await check("R16 one mixed report after a verified uplink repair cannot blank a 
     if(mode==="live")assert.ok(videoChanges(s).every(change=>change.active));
   }
 });
+await check("R16 a verified switch can keep a 40 ms sender only with matching encrypted cadence",async()=>{
+  for(const mode of ["live","unverified","reset","other-ssrc","other-sender","ambiguous","ignored",
+    "delayed","no-seals","no-bytes","slow","narrow","another-loss"]){
+    const s=audioQueue(senderWithFeedback(140000)),pc=s.c.peer,raw=pc.getStats;
+    s.remote.sdp=s.c.ucrVoicePtimeSdp(s.remote.sdp,40);
+    let switching=false;
+    pc.getStats=async()=>{
+      const m=await raw(),audio=m.get("oa");
+      audio.id=switching&&mode==="other-sender"?"replacement":"original";
+      audio.ssrc=switching&&mode==="other-ssrc"?889:888;
+      if(switching&&mode==="ambiguous")m.set("second",{...audio,id:"second",packetsSent:0,ssrc:889});
+      if(switching&&mode==="reset")audio.packetsSent=2;
+      return m;
+    };
+    await s.step(12);
+    assert.equal(H(s).voice.budgetPtime,40,mode);
+    assert.equal(H(s).quality.target,1,mode);
+    switching=true;
+    s.c.ucrIceGather={turnHasUrls:true};
+    if(mode!=="unverified")pc.__ucrRecoveredPath={at:s.now+700,pairId:"p"};
+    if(mode==="ignored")s.fixedPackets=true;
+    if(mode==="delayed")s.now+=2000;
+    if(mode==="no-seals")s.sealed-=25;
+    if(mode==="no-bytes")s.sealedBytes-=25*218;
+    if(mode==="slow"){s.aOut-=12;s.sealed-=12;}
+    if(mode==="narrow")s.bwe=119000;
+    s.remoteLoss=.984;
+    await s.step(1);
+    const keep=mode==="live"||mode==="another-loss";
+    assert.equal(H(s).quality.target,keep?1:0,mode);
+    if(!keep)continue;
+    assert.equal(H(s).quality.videoCapBps,24000,mode);
+    assert.equal(H(s).voice.budgetPtime,40,mode);
+    if(mode==="live")s.remoteLoss=0;
+    await s.step(1);
+    assert.equal(H(s).quality.target,mode==="live"?1:0,mode);
+  }
+});
 await check("R16 the loss report can arrive just before ICE verification completes",async()=>{
   for(const mode of ["verified","reduced","wrong-pair","too-late","unconfirmed","another-loss","no-budget"]){
     const s=audioQueue(senderWithFeedback(mode==="reduced"?260000:330000)),pc=s.c.peer;
     await s.step(9);
     s.c.restarting={ice:true};
     s.c.ucrIceGather={turnHasUrls:true};
-    pc.__ucrUplinkStallAt=s.now;
+    pc.__ucrPathStallAt=s.now;
     s.remoteLoss=.67578125;
     await s.step(1);
     assert.equal(H(s).quality.target,1,"do not change the rate during the restart");
@@ -1025,9 +1092,9 @@ await check("R16 the loss report can arrive just before ICE verification complet
       await s.step(2);
       s.reportTimestamp=null;
     }
-    if(mode!=="unconfirmed")pc.__ucrRecoveredUplink={at:s.now+200,pairId:mode==="wrong-pair"?"old":"p"};
+    if(mode!=="unconfirmed")pc.__ucrRecoveredPath={at:s.now+200,pairId:mode==="wrong-pair"?"old":"p"};
     s.c.restarting=false;
-    pc.__ucrUplinkStallAt=0;
+    pc.__ucrPathStallAt=0;
     if(mode==="no-budget")s.bwe=165000;
     if(mode!=="another-loss")s.remoteLoss=0;
     await s.step(1);
@@ -1243,22 +1310,26 @@ await check("R16 reapplying a cap does not starve a probe or bypass fresh feedba
   }
 });
 await check("R16 clean capacity after a handover restores a small picture before HD",async()=>{
-  for(const mode of ["recovered","cached","loss","queue"]){
+  for(const mode of ["recovered","reduced","cached","loss","queue","reduced-queue","reduced-loss","reduced-cached"]){
     const s=audioQueue(harness({bwe:56000}));
     await s.step(12);
     const raw=s.c.peer.getStats;
     s.c.peer.getStats=async()=>{
       const m=await raw();m.set("new",m.get("p"));m.get("t").selectedCandidatePairId="new";return m;
     };
-    s.bwe=1059000;s.remoteLoss=.925;
+    s.bwe=mode.startsWith("reduced")?138000:1059000;s.remoteLoss=.925;
     await s.step(1);
     assert.equal(H(s).quality.target,0);
     assert.ok(H(s).quality.audioCapBps<=24000,"no rate jump on the outage report");
-    s.remoteLoss=mode==="loss"?.06:0;
-    if(mode==="cached")s.reportTimestamp=s.now+1000;
-    if(mode==="queue")s.bufferMs=500;
+    s.remoteLoss=mode.endsWith("loss")?.06:0;
+    if(mode.endsWith("cached"))s.reportTimestamp=s.now+1000;
+    if(mode.endsWith("queue"))s.bufferMs=500;
     await s.step(4);
-    assert.equal(H(s).quality.target,mode==="recovered"?1:0,mode);
+    assert.equal(H(s).quality.target,mode==="recovered"||mode==="reduced"?1:0,mode);
+    if(mode==="reduced"){
+      assert.ok([48000,56000,64000].includes(videoChanges(s).at(-1).maxBitrate));
+      assert.equal(H(s).quality.audioCapBps,24000);
+    }
     if(mode==="recovered"){
       assert.equal(videoChanges(s).at(-1).maxBitrate,100000);
       await s.step(12);assert.equal(H(s).quality.target,3);

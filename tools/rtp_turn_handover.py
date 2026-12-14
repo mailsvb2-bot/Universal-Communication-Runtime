@@ -72,7 +72,7 @@ class QuietFiles(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def test_link(stack, port, drop, delay):
+def test_link(stack, port, drop, delay, *, downlink):
     """Keep TURN open during a one-way outage, optionally emulating latency."""
     stopped = threading.Event()
 
@@ -85,7 +85,7 @@ def test_link(stack, port, drop, delay):
                     while not stopped.is_set():
                         while pending and pending[0][0] <= time.monotonic():
                             _, target, packet = pending.popleft()
-                            if target is self.request or not drop.is_set():
+                            if not drop.is_set() or (target is self.request) != downlink:
                                 target.sendall(packet)
                         timeout = min(.25, max(0, pending[0][0] - time.monotonic())) if pending else .25
                         for source in select.select(endpoints, [], [], timeout)[0]:
@@ -121,14 +121,19 @@ def run():
     # Optional long mode delays only the local signalling fixture past the
     # webrtc-ice failed timeout. It does not change application deadlines.
     hold = 32500 if os.getenv("UCR_TEST_LONG_HANDOVER") == "1" else 0
-    silent = os.getenv("UCR_TEST_SILENT_UPLINK") == "1"
+    uplink = os.getenv("UCR_TEST_SILENT_UPLINK") == "1"
+    downlink = os.getenv("UCR_TEST_SILENT_DOWNLINK") == "1"
+    if uplink and downlink:
+        raise ValueError("use one loss direction per run")
+    silent = uplink or downlink
     rtt_ms = int(os.getenv("UCR_TEST_RTT_MS", "0"))
     if not 0 <= rtt_ms <= 400:
         raise ValueError("UCR_TEST_RTT_MS must be between 0 and 400")
     passive = silent or os.getenv("UCR_TEST_PASSIVE_HANDOVER") == "1"
     changes = [(0, 1)] if hold else [(0,), (1,), (0, 1)]
     if silent:
-        changes = [(0,), (0,)] if os.getenv("UCR_TEST_REPEAT_UPLINK") == "1" else [(0,)]
+        repeat = os.getenv("UCR_TEST_REPEAT_LOSS") == "1" or (uplink and os.getenv("UCR_TEST_REPEAT_UPLINK") == "1")
+        changes = [(0,), (0,)] if repeat else [(0,)]
     drops = [threading.Event() for _ in changes]
     with contextlib.ExitStack() as stack:
         server_port, credential = stack.enter_context(relay(0))
@@ -143,7 +148,8 @@ def run():
         threading.Thread(target=server.serve_forever, daemon=True).start()
         stack.callback(server.shutdown)
         pw = stack.enter_context(sync_playwright())
-        browser = pw.chromium.launch(executable_path=shutil.which("chromium"), headless=True,
+        executable = shutil.which("chromium") or shutil.which("google-chrome")
+        browser = pw.chromium.launch(executable_path=executable, headless=True,
                                      args=["--autoplay-policy=no-user-gesture-required",
                                            "--disable-background-timer-throttling",
                                            "--disable-renderer-backgrounding"])
@@ -159,7 +165,7 @@ def run():
                 port, password = allocation.enter_context(relay(1 + 4 * side + n))
                 if side == 0 and (rtt_ms or (silent and n < len(changes))):
                     drop = drops[n] if silent and n < len(changes) else threading.Event()
-                    port = test_link(allocation, port, drop, rtt_ms / 2000)
+                    port = test_link(allocation, port, drop, rtt_ms / 2000, downlink=downlink)
                 allocations[side].append(allocation)
                 urls.append(dict(urls=f"turn:{LOCAL}:{port}?transport=tcp",
                                  username="test", credential=password))
@@ -189,25 +195,27 @@ def run():
             baseline = None
             traced = -1
             one_way = False
-            initial = None
+            previous = None
             while True:
                 stats = [page.evaluate("handover.stats()") for page in pages]
                 elapsed = round(1000 * (time.monotonic() - start))
                 if silent and changed and elapsed // 1000 > traced:
                     traced = elapsed // 1000
-                    if initial is None:
-                        initial = stats
-                    if (stats[0]["audio"] - initial[0]["audio"] > 8
-                            and stats[1]["audio"] - initial[1]["audio"] < 4):
-                        one_way = True
+                    if previous is not None:
+                        moving, stalled = (1, 0) if downlink else (0, 1)
+                        if (stats[moving]["audio"] - previous[moving]["audio"] > 8
+                                and stats[stalled]["audio"] - previous[stalled]["audio"] < 4):
+                            one_way = True
+                    previous = stats
                     if os.getenv("UCR_TEST_TRACE") == "1":
                         print(f"t={traced} sender={stats[0]} received_audio={stats[1]['audio']}", file=sys.stderr)
                 if baseline is None and all(row["ready"] for row in stats):
                     baseline = stats
                 if baseline and all(map(flowing, baseline, stats)):
-                    if silent and changed and not (one_way and stats[0]["uplinkRequests"] == turn):
+                    if silent and changed and not (one_way and stats[0]["uplinkRequests"] == (turn if uplink else 0)):
                         raise AssertionError("silent one-way outage or automatic recovery not observed")
-                    print(f"switched={list(changed)} passive={passive} silent={silent} hold_ms={hold if changed else 0} "
+                    print(f"switched={list(changed)} passive={passive} silent={silent} downlink={downlink} "
+                          f"hold_ms={hold if changed else 0} "
                           f"rtt_added_ms={rtt_ms} confirmed_av_ms={elapsed}", file=sys.stderr)
                     break
                 if elapsed > 15000 + (hold if changed else 0):
