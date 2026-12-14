@@ -1,0 +1,128 @@
+// Evaluated by the opt-in Playwright test on a disposable loopback origin.
+// Each page has an independent OpenMLS store, device key and synthetic tracks.
+async ({side,relays,holdMs})=>{
+  const wasm=await window.ucrEndpointWasm.load();
+  const media=await import("/endpoint-media/reference_browser_media_installer.js");
+  const counters=media.ucrNativeRtpE2eeCounters;
+  const state=new wasm.EndpointMlsState("tenant","namespace","fp-mg-handover","device-"+side);
+  let relay=0,original,fragment,bridge,ctx,timer,accepted=false,verified=0,uplinkRequests=0;
+  const ufrag=()=>/^a=ice-ufrag:(.+)$/m.exec(peer.localDescription?.sdp||"")?.[1];
+  window.handover={
+    invite(pack){
+      state.create_endpoint_group();
+      state.stage_add_device("device-1",Uint8Array.from(pack));
+      const welcome={message:Array.from(state.pending_welcome()),epoch:Number(state.pending_epoch()),ref:state.pending_state_ref()};
+      state.merge_endpoint_transition(BigInt(welcome.epoch),welcome.ref);
+      return welcome;
+    },
+    bind(welcome){
+      if(side===1)state.join_from_welcome(Uint8Array.from(welcome.message),BigInt(welcome.epoch),welcome.ref);
+      state.authorize_direct_call_roster("device-"+(1-side));
+      bridge=state.media_bridge("fp-m-handover","offer",1n,"user-"+side,1,"key-"+side,crypto.getRandomValues(new Uint8Array(32)));
+      return Array.from(bridge.local_verifying_key());
+    },
+    async connect(key){
+      ctx=new AudioContext();
+      const tone=ctx.createOscillator(),dest=ctx.createMediaStreamDestination();
+      await ctx.resume();
+      tone.frequency.value=side?330:440;
+      tone.connect(dest);tone.start();
+      const canvas=document.createElement("canvas");
+      canvas.width=640;canvas.height=480;
+      const draw=canvas.getContext("2d");
+      let x=0;
+      timer=setInterval(()=>{
+        draw.fillStyle=side?"#174775":"#278765";draw.fillRect(0,0,640,480);
+        draw.fillStyle="#f0dd71";draw.fillRect((x+=5)%550,60,40,120);
+      },66);
+      this.picture=canvas.captureStream(15);
+      localStream=new MediaStream([...dest.stream.getAudioTracks(),...this.picture.getVideoTracks()]);
+      const sequence={audio:0n,video:0n},remoteKey=Uint8Array.from(key);
+      // Local fixture substitutes the authenticated application and HTTP
+      // hosts. Use the actual peer, channel events, transforms and sampler.
+      claims={tenant_id:"tenant",session_id:"local-"+side,call_id:"fp-m-handover"};
+      token="fixture";sessionActive=mediaActive=true;
+      ui.joinedPrivacyMode="private";firstPartyAcceptedMediaKind="video";
+      window.ucrE2eeEndpoint={
+        async sealForNativeRtp(f){
+          const video=f.mediaKind==="video";
+          return bridge.seal_wire("track-"+side+"-"+f.streamId,video?2:1,video?1:0,
+            ++sequence[f.mediaKind],f.timestamp,f.keyframe,f.bytes);
+        },
+        async openFromNativeRtp(wire){return bridge.open_wire(wire,remoteKey);}
+      };
+      Object.defineProperty(window,"__ucrMediaStageMetrics",{configurable:true,get:()=>({
+        audioAuthenticatedFrames:counters.openedAudio,videoAuthenticatedFrames:counters.openedVideo
+      })});
+      receiveSubscriptionFingerprint='[{"media_kind":1},{"media_kind":2}]';
+      requireCanonicalMediaHostReady=()=>{};
+      syncReceiveSubscriptions=async()=>{};
+      activateE2eeAdapterSerialized=async()=>{
+        e2eeAdapterStarted=e2eeAdapterReady=true;
+        ucrBindNativeEndpoint();
+      };
+      const record=ucrRecordDiagnostic;
+      ucrRecordDiagnostic=(m,c)=>{
+        if(m==="ICE restart verified current encrypted media")verified++;
+        if(m.startsWith("RTP uplink stalled"))uplinkRequests++;
+        record(m,c);
+      };
+      api=async(path,payload)=>{
+        const op=path.split("/").pop();
+        if(op==="remote-description")await new Promise(resolve=>setTimeout(resolve,100));
+        if(op==="restart"&&holdMs)await new Promise(resolve=>setTimeout(resolve,holdMs));
+        if(op==="ice"&&(!accepted||!ucrRelayCandidate(payload.candidate)))throw Error("ICE ownership violation");
+        const response=await signalLocal(side,op,payload);
+        if(response.error)throw Error("local provider rejected "+op);
+        if(op==="remote-description")accepted=true;
+        if(op==="start"||op==="restart"){
+          accepted=false;
+          if(!ucrOfferUsesNativeRtp(response.sdp))throw Error("missing native RTP offer");
+          response.ice_servers=[relays[relay]];
+        }
+        return {ok:true,json:async()=>response};
+      };
+      await startWebRtc(false);
+      original=peer;
+    },
+    switchRelay(){fragment=ufrag();relay++;},
+    notify(){
+      // Some engines report failed immediately, others need the same
+      // network-change hint as the application receives from the browser.
+      if(!restarting&&fragment===ufrag())scheduleWebRtcRetry(true);
+    },
+    async stats(){
+      if(!peer||peer!==original)throw Error("peer was rebuilt");
+      const stats=await peer.getStats(),transport=ucrSelectedIceTransport(stats);
+      const pair=stats.get(transport?.selectedCandidatePairId),local=stats.get(pair?.localCandidateId);
+      const rows=[...stats.values()].filter(r=>r.type==="inbound-rtp");
+      const audio=rows.find(r=>r.kind==="audio"),video=rows.find(r=>r.kind==="video");
+      const report=[...stats.values()].find(r=>r.type==="remote-inbound-rtp"&&r.kind==="audio");
+      const current=peer.connectionState==="connected"&&e2eeChannel?.readyState==="open"&&
+        ["connected","completed"].includes(peer.iceConnectionState)&&transport?.dtlsState==="connected"&&
+        local?.candidateType==="relay"&&local.relayProtocol==="tcp"&&
+        local.usernameFragment===ufrag()&&verified===relay&&(!relay||fragment!==ufrag());
+      if(counters.clearPrefixMismatch)throw Error("transform prefix mismatch");
+      const health=window.__ucrNativeRtpHealth;
+      return {ready:current&&pair.state==="succeeded",checking:current&&pair.state==="in-progress",
+        played:audio?.jitterBufferEmittedCount||0,energy:audio?.totalAudioEnergy||0,
+        decoded:video?.framesDecoded||0,painted:window.__ucrVideoCounters.rendered,
+        audio:counters.openedAudio,video:counters.openedVideo,verified,uplinkRequests,
+        checks:pair?.consentRequestsSent,answers:pair?.responsesReceived,pair:pair?.state,
+        ice:peer.iceConnectionState,bwe:pair?.availableOutgoingBitrate,mediaLoss:report?.fractionLost,
+        rttMs:Math.round(1000*pair?.currentRoundTripTime),
+        receipts:peer.__ucrReceipts?.last?.delta,flat:peer.__ucrReceipts?.last?.windows,
+        tier:health?.quality.target,cap:health?.quality.videoCapBps,rr:health?.last?.audioReportFresh,
+        wire:health?.voice.measuredWireBps,ptime:health?.voice.budgetPtime,
+        pressure:health?.audio.outboundLossLevel,queue:health?.audio.queuePressure,playout:health?.audio.freshPlayout,
+        recovering:!!restarting,repairAge:peer.__ucrRecoveredUplink?Date.now()-peer.__ucrRecoveredUplink.at:null};
+    },
+    async close(){
+      clearInterval(timer);sessionActive=mediaActive=false;
+      peer?.close();peer=null;
+      for(const track of localStream.getTracks())track.stop();
+      await ctx.close();bridge.revoke();bridge.free();state.free();
+    }
+  };
+  return side?Array.from(state.key_package()):null;
+}
