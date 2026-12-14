@@ -343,7 +343,8 @@ struct RtpEndpoint {
 /// its no-decodable-frame keyframe timeout). Here insertion order is
 /// irrelevant: a slot is valid only for the exact sequence number it holds.
 struct PacketHistory {
-    slots: Vec<Option<(u16, webrtc::rtp::packet::Packet, u64)>>,
+    slots: Vec<Option<SentPacket>>,
+    expired_repair_at: u64,
     /// Requested by the subscriber but never forwarded: seq -> first request ms.
     missing: HashMap<u16, u64>,
     /// Sequence numbers proven to carry no media (lost padding probes).
@@ -352,6 +353,12 @@ struct PacketHistory {
     generations: (u64, u64),
     /// Subscriber-leg numbering, see [`LegNumbering`]. Survives `bind`.
     numbering: LegNumbering,
+}
+
+struct SentPacket {
+    packet: webrtc::rtp::packet::Packet,
+    sent_at: u64,
+    resent_at: u64,
 }
 
 /// The subscriber leg owns its RTP sequence-number and timestamp space.
@@ -440,7 +447,8 @@ const RTP_RESEND_GAP_MS: u64 = 20;
 impl PacketHistory {
     fn new() -> Self {
         Self {
-            slots: vec![None; RTP_HISTORY_SLOTS],
+            slots: (0..RTP_HISTORY_SLOTS).map(|_| None).collect(),
+            expired_repair_at: 0,
             missing: HashMap::new(),
             padding_gaps: vec![None; RTP_HISTORY_SLOTS],
             owner: None,
@@ -514,21 +522,43 @@ impl PacketHistory {
         }
     }
 
-    fn record(&mut self, packet: &webrtc::rtp::packet::Packet) {
+    fn record(&mut self, packet: &webrtc::rtp::packet::Packet, now: u64) {
         let seq = packet.header.sequence_number;
-        self.slots[usize::from(seq) % RTP_HISTORY_SLOTS] = Some((seq, packet.clone(), 0));
+        self.slots[usize::from(seq) % RTP_HISTORY_SLOTS] = Some(SentPacket {
+            packet: packet.clone(),
+            sent_at: now,
+            resent_at: 0,
+        });
         self.missing.remove(&seq);
     }
 
     /// Packets to resend now, and whether an unrecoverable gap needs a keyframe.
-    fn answer_nack(&mut self, seqs: &[u16], now: u64) -> (Vec<webrtc::rtp::packet::Packet>, bool) {
+    fn answer_nack(
+        &mut self,
+        seqs: &[u16],
+        now: u64,
+        subscriber_restart: u64,
+    ) -> (Vec<webrtc::rtp::packet::Packet>, bool) {
         let mut resend = Vec::new();
+        let mut refresh = false;
         for &seq in seqs {
             match &mut self.slots[usize::from(seq) % RTP_HISTORY_SLOTS] {
-                Some((stored, packet, last)) if *stored == seq => {
-                    if now.saturating_sub(*last) >= RTP_RESEND_GAP_MS {
-                        *last = now;
-                        resend.push(packet.clone());
+                Some(sent) if sent.packet.header.sequence_number == seq => {
+                    // When only the subscriber lost its route, the SFU kept
+                    // sending. Do not rewind its SRTP index or flood the new
+                    // path with seconds of obsolete media. Request one fresh
+                    // video reference frame per restart. Recent packets and
+                    // ordinary losses on the current path stay repairable.
+                    if sent.sent_at < subscriber_restart
+                        && now.saturating_sub(sent.sent_at) >= 1_000
+                    {
+                        if self.expired_repair_at != subscriber_restart {
+                            self.expired_repair_at = subscriber_restart;
+                            refresh = true;
+                        }
+                    } else if now.saturating_sub(sent.resent_at) >= RTP_RESEND_GAP_MS {
+                        sent.resent_at = now;
+                        resend.push(sent.packet.clone());
                     }
                 }
                 _ if self.padding_gaps[usize::from(seq) % RTP_HISTORY_SLOTS] == Some(seq) => {
@@ -544,7 +574,7 @@ impl PacketHistory {
         let before = self.missing.len();
         self.missing
             .retain(|_, first| now.saturating_sub(*first) < RTP_UNRECOVERABLE_AFTER_MS);
-        (resend, self.missing.len() != before)
+        (resend, refresh || self.missing.len() != before)
     }
 }
 
@@ -853,7 +883,8 @@ async fn serve_subscriber_rtcp(
                         if source.as_ref().is_some_and(|(id, owner)| {
                             route_allowed(id, owner, &subscriber, &endpoint, kind)
                         }) {
-                            let (packets, missing) = history.answer_nack(&seqs, now_ms());
+                            let restart = endpoint.last_ice_restart_ms.load(Ordering::Relaxed);
+                            let (packets, missing) = history.answer_nack(&seqs, now_ms(), restart);
                             (packets, missing, source, history.generations)
                         } else {
                             history.reset_keep_numbering();
@@ -1142,7 +1173,7 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
                     && generations == own.leg_generations(target)
                     && route_allowed(&source_id, &own, target_id, target, kind)
                 {
-                    history.record(&out);
+                    history.record(&out, now_ms());
                 }
                 if rebound
                     && kind == RtpRouteKind::Video
@@ -1575,7 +1606,7 @@ mod tests {
         assert!(history.bind("source", &publisher, &subscriber, 65_535, 1_000));
         let mut first = packet(65_535);
         assert!(history.numbering.map(&mut first, 48_000, 1_000));
-        history.record(&first);
+        history.record(&first, 1_000);
         publisher
             .transport_generation
             .fetch_add(1, Ordering::Relaxed);
@@ -1588,7 +1619,7 @@ mod tests {
             resumed.header.timestamp,
             first.header.timestamp + 32 * 48_000
         );
-        assert!(history.answer_nack(&[65_535], 33_010).0.is_empty());
+        assert!(history.answer_nack(&[65_535], 33_010, 0).0.is_empty());
         assert!(!history.numbering.map(&mut packet(1599), 48_000, 33_020));
         assert!(!history.bind("source", &publisher, &subscriber, 1_602, 33_040));
         let mut gap = packet(1_602);
@@ -1626,7 +1657,7 @@ mod tests {
         assert!(history.bind("s", &publisher, &subscriber, 65_500, 1000));
         let mut p = packet(65_500);
         assert!(history.numbering.map(&mut p, 48_000, 1000));
-        history.record(&p);
+        history.record(&p, 5_000);
         subscriber
             .last_ice_restart_ms
             .store(1100, Ordering::Relaxed);
@@ -1635,14 +1666,45 @@ mod tests {
         assert!(!history.bind("s", &publisher, &subscriber, 200, 1300));
         assert!(!history.bind("s", &publisher, &subscriber, 65_499, 6000));
         assert!(!history.bind("s", &publisher, &subscriber, 65_502, 6000));
-        assert_eq!(history.answer_nack(&[65_500], 6000).0.len(), 1);
+        assert_eq!(history.answer_nack(&[65_500], 6000, 0).0.len(), 1);
         assert!(history.bind("s", &publisher, &subscriber, 200, 6000));
         let mut resumed = packet(200);
         assert!(history.numbering.map(&mut resumed, 48_000, 6000));
         assert_eq!(resumed.header.sequence_number, 65_501);
-        assert!(history.answer_nack(&[65_500], 6050).0.is_empty());
+        assert!(history.answer_nack(&[65_500], 6050, 0).0.is_empty());
         assert!(!history.numbering.map(&mut packet(199), 48_000, 6070));
         assert!(!history.bind("s", &publisher, &subscriber, 300, 9000));
+    }
+
+    #[test]
+    fn downlink_restart_repairs_current_media_without_replaying_the_outage() {
+        let mut history = PacketHistory::new();
+        let mut add = |seq, at| {
+            let mut packet = webrtc::rtp::packet::Packet::default();
+            packet.header.sequence_number = seq;
+            history.record(&packet, at);
+        };
+        add(65_534, 1_000);
+        add(65_535, 2_500);
+        add(0, 4_900);
+        add(1, 5_001);
+        let all = [65_534, 65_535, 0, 1];
+        // Age alone cannot distinguish a network change from ordinary loss.
+        assert_eq!(history.answer_nack(&all, 5_050, 0).0.len(), 4);
+        let (sent, refresh) = history.answer_nack(&all, 5_100, 5_000);
+        assert!(refresh);
+        assert_eq!(
+            sent.iter()
+                .map(|p| p.header.sequence_number)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        let (sent, refresh) = history.answer_nack(&all, 6_500, 5_000);
+        assert!(!refresh, "one keyframe hint per outage");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].header.sequence_number, 1);
+        let (sent, refresh) = history.answer_nack(&[1], 9_000, 8_500);
+        assert!(sent.is_empty() && refresh);
     }
 
     #[test]
@@ -1657,32 +1719,32 @@ mod tests {
         let mut history = PacketHistory::new();
         for seq in 100..110 {
             if seq != 104 {
-                history.record(&packet(seq));
+                history.record(&packet(seq), 800);
             }
         }
         // Publisher retransmission of 104 arrives late (older sequence).
-        history.record(&packet(104));
-        history.record(&packet(110));
-        let (resend, unrecoverable) = history.answer_nack(&[101, 104, 109], 1_000);
+        history.record(&packet(104), 900);
+        history.record(&packet(110), 950);
+        let (resend, unrecoverable) = history.answer_nack(&[101, 104, 109], 1_000, 0);
         assert_eq!(resend.len(), 3, "late insert must not erase newer packets");
         assert!(!unrecoverable);
         // Immediate duplicate NACK is throttled.
-        assert!(history.answer_nack(&[101], 1_005).0.is_empty());
+        assert!(history.answer_nack(&[101], 1_005, 0).0.is_empty());
         // Proven padding gap: never tracked, never a keyframe.
         history.mark_padding_gap(300, 2);
-        history.answer_nack(&[300, 301], 3_000);
+        history.answer_nack(&[300, 301], 3_000, 0);
         assert!(
             !history
-                .answer_nack(&[300, 301], 3_000 + RTP_UNRECOVERABLE_AFTER_MS)
+                .answer_nack(&[300, 301], 3_000 + RTP_UNRECOVERABLE_AFTER_MS, 0)
                 .1
         );
         assert_eq!(vp8_picture_id(&[0x90, 0x80, 0x81, 0x02]), Some(0x0102));
         assert_eq!(vp8_picture_id(&[0x90, 0x80, 0x05]), Some(5));
         // Never-forwarded packet: keyframe only after the grace period.
-        assert!(!history.answer_nack(&[200], 2_000).1);
+        assert!(!history.answer_nack(&[200], 2_000, 0).1);
         assert!(
             history
-                .answer_nack(&[200], 2_000 + RTP_UNRECOVERABLE_AFTER_MS)
+                .answer_nack(&[200], 2_000 + RTP_UNRECOVERABLE_AFTER_MS, 0)
                 .1
         );
     }

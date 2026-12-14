@@ -21,9 +21,12 @@ check.
   Close retires both directions immediately. The provider still drains
   accepted ciphertext. A channel carrying only disposable feedback cannot
   hold close open while waiting for an acknowledgement from a dead path.
-  Subscriber sequence numbers continue across the interruption so that a
-  receiver does not request the entire missing interval. Normal loss still
-  uses the existing retransmission history.
+  When the publisher disappears, the SFU continues the subscriber sequence
+  after a confirmed outage. When only the subscriber loses its path, the
+  SFU has already sent those packets and must keep the original sequence
+  numbers. On a NACK it skips pre-restart packets at least a second old
+  and requests a fresh video keyframe once. Newer packets and ordinary
+  loss still use the existing retransmission history.
 * Native senders can opt in to ingress feedback over the existing unordered
   DTLS channel with the eight ASCII bytes `UCRMON01`. About once a second
   the SFU may return `UCRRTP01`, a sample number (u32), a count of nonempty
