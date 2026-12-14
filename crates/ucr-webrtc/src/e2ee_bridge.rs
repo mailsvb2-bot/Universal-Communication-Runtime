@@ -775,6 +775,11 @@ impl LiveWebRtcE2eeChannel {
         &self,
         deadline: Instant,
     ) -> Result<(), crate::WebRtcProviderError> {
+        if let Some(unordered) = &self.unordered {
+            unordered
+                .wants_audio_receipts
+                .store(false, Ordering::Relaxed);
+        }
         wait_for_buffered_amount_zero(
             || self.channel.buffered_amount(),
             || {
@@ -784,7 +789,14 @@ impl LiveWebRtcE2eeChannel {
             deadline,
         )
         .await?;
-        if let Some(unordered) = &self.unordered {
+        // send() can select v2 only after this monotonic flag is set.
+        // Holding the send lane with it still false proves this channel
+        // has carried only disposable hints. A lost SCTP acknowledgement
+        // for an 18-byte receipt must not block Close for the RPC deadline.
+        // Never infer that a buffer is safe to skip from its size.
+        if let Some(unordered) = &self.unordered
+            && unordered.peer_speaks_v2.load(Ordering::SeqCst)
+        {
             wait_for_buffered_amount_zero(
                 || unordered.channel.buffered_amount(),
                 || {

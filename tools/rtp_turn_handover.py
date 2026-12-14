@@ -113,8 +113,8 @@ def flowing(before, after, *, monitoring=False):
     current = after["ready"] or (monitoring and before["ready"] and after["checking"])
     return (current and after["played"] - before["played"] >= 12000
             and after["energy"] > before["energy"]
-            and all(after[key] - before[key] >= 3 for key in ("decoded", "painted", "video"))
-            and after["audio"] - before["audio"] >= 8)
+            and all(after[key] - before[key] >= 3 for key in ("decoded", "painted", "video", "openedVideo"))
+            and all(after[key] - before[key] >= 8 for key in ("audio", "openedAudio")))
 
 
 def run():

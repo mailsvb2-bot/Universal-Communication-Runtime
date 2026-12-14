@@ -37,30 +37,36 @@ async ({side,relays,holdMs})=>{
       },66);
       this.picture=canvas.captureStream(15);
       localStream=new MediaStream([...dest.stream.getAudioTracks(),...this.picture.getVideoTracks()]);
-      const sequence={audio:0n,video:0n},remoteKey=Uint8Array.from(key);
-      // Local fixture substitutes the authenticated application and HTTP
-      // hosts. Use the actual peer, channel events, transforms and sampler.
-      claims={tenant_id:"tenant",session_id:"local-"+side,call_id:"fp-m-handover"};
+      // The fixture supplies the two allowed devices and trusted public
+      // keys out of band. Use the production installer, sequence reservation,
+      // replay checks, authenticated counters, transforms and sampler.
+      const remoteKey=Uint8Array.from(key),other=1-side;
+      const binding={tenantId:"tenant",namespaceId:"namespace",callId:"fp-m-handover",
+        groupId:"fp-mg-handover",cryptoEpoch:state.crypto_epoch(),negotiationRef:"offer",negotiationGeneration:1n};
+      claims={tenant_id:binding.tenantId,namespace_id:binding.namespaceId,session_id:"local-"+side,
+        call_id:binding.callId,device_id:"device-"+side,participant_id:"user-"+side,participant_kind:1};
       token="fixture";sessionActive=mediaActive=true;
       ui.joinedPrivacyMode="private";firstPartyAcceptedMediaKind="video";
-      window.ucrE2eeEndpoint={
-        async sealForNativeRtp(f){
-          const video=f.mediaKind==="video";
-          return bridge.seal_wire("track-"+side+"-"+f.streamId,video?2:1,video?1:0,
-            ++sequence[f.mediaKind],f.timestamp,f.keyframe,f.bytes);
-        },
-        async openFromNativeRtp(wire){return bridge.open_wire(wire,remoteKey);}
-      };
-      Object.defineProperty(window,"__ucrMediaStageMetrics",{configurable:true,get:()=>({
-        audioAuthenticatedFrames:counters.openedAudio,videoAuthenticatedFrames:counters.openedVideo
-      })});
+      const allowed=header=>sessionActive&&mediaActive&&header.sourceDeviceId==="device-"+other&&
+        header.source.principalId==="user-"+other;
+      window.ucrCanonicalAuthorizedMediaFactory=()=>({
+        bridge,binding,audioContext:ctx,
+        authorizeFrame:allowed,
+        authorizePublish:f=>sessionActive&&mediaActive&&
+          (f.mediaKind==="audio"||(f.mediaKind==="video"&&f.videoSourceKind==="camera")),
+        trustedKeys:{resolve(header,keyId){
+          if(!allowed(header)||keyId!=="key-"+other)throw Error("unexpected signing identity");
+          return remoteKey;
+        }}
+      });
+      await media.installUcrReferenceBrowserMedia({
+        state,groupId:binding.groupId,loadWasm:async()=>wasm,
+        claims:{tenantId:binding.tenantId,namespaceId:binding.namespaceId,callId:binding.callId,
+          deviceId:claims.device_id,participantId:claims.participant_id,participantKind:1,sessionId:claims.session_id}
+      });
       receiveSubscriptionFingerprint='[{"media_kind":1},{"media_kind":2}]';
       requireCanonicalMediaHostReady=()=>{};
       syncReceiveSubscriptions=async()=>{};
-      activateE2eeAdapterSerialized=async()=>{
-        e2eeAdapterStarted=e2eeAdapterReady=true;
-        ucrBindNativeEndpoint();
-      };
       const record=ucrRecordDiagnostic;
       ucrRecordDiagnostic=(m,c)=>{
         if(m==="ICE restart verified current encrypted media")verified++;
@@ -69,6 +75,7 @@ async ({side,relays,holdMs})=>{
       };
       api=async(path,payload)=>{
         const op=path.split("/").pop();
+        if(op==="receive-roster")return {ok:true,json:async()=>({})};
         if(op==="remote-description")await new Promise(resolve=>setTimeout(resolve,100));
         if(op==="restart"&&holdMs)await new Promise(resolve=>setTimeout(resolve,holdMs));
         if(op==="ice"&&(!accepted||!ucrRelayCandidate(payload.candidate)))throw Error("ICE ownership violation");
@@ -98,16 +105,18 @@ async ({side,relays,holdMs})=>{
       const rows=[...stats.values()].filter(r=>r.type==="inbound-rtp");
       const audio=rows.find(r=>r.kind==="audio"),video=rows.find(r=>r.kind==="video");
       const report=[...stats.values()].find(r=>r.type==="remote-inbound-rtp"&&r.kind==="audio");
-      const current=peer.connectionState==="connected"&&e2eeChannel?.readyState==="open"&&
+      const current=peer.connectionState==="connected"&&e2eeChannel?.readyState==="open"&&e2eeAdapterReady&&
         ["connected","completed"].includes(peer.iceConnectionState)&&transport?.dtlsState==="connected"&&
         local?.candidateType==="relay"&&local.relayProtocol==="tcp"&&
         local.usernameFragment===ufrag()&&verified===relay&&(!relay||fragment!==ufrag());
       if(counters.clearPrefixMismatch)throw Error("transform prefix mismatch");
+      const authenticated=window.__ucrMediaStageMetrics;
       const health=window.__ucrNativeRtpHealth;
       return {ready:current&&pair.state==="succeeded",checking:current&&pair.state==="in-progress",
         played:audio?.jitterBufferEmittedCount||0,energy:audio?.totalAudioEnergy||0,
         decoded:video?.framesDecoded||0,painted:window.__ucrVideoCounters.rendered,
-        audio:counters.openedAudio,video:counters.openedVideo,verified,uplinkRequests,
+        audio:authenticated.audioAuthenticatedFrames,video:authenticated.videoAuthenticatedFrames,
+        openedAudio:counters.openedAudio,openedVideo:counters.openedVideo,verified,uplinkRequests,
         checks:pair?.consentRequestsSent,answers:pair?.responsesReceived,pair:pair?.state,
         ice:peer.iceConnectionState,bwe:pair?.availableOutgoingBitrate,mediaLoss:report?.fractionLost,
         rttMs:Math.round(1000*pair?.currentRoundTripTime),
@@ -121,7 +130,9 @@ async ({side,relays,holdMs})=>{
       clearInterval(timer);sessionActive=mediaActive=false;
       peer?.close();peer=null;
       for(const track of localStream.getTracks())track.stop();
-      await ctx.close();bridge.revoke();bridge.free();state.free();
+      await window.ucrE2eeEndpoint.stop();
+      if(ctx.state!=="closed")await ctx.close();
+      bridge.free();state.free();
     }
   };
   return side?Array.from(state.key_package()):null;

@@ -1226,6 +1226,7 @@ async fn complete_live_create(
             if revoked {
                 // Retain the peer while closing so a failed close remains retryable.
                 session.shutdown_pending = true;
+                rtp_forward::retire_rtp_peer(&key, &session.peer_connection);
                 let peer = Arc::clone(&session.peer_connection);
                 sessions.insert(key.clone(), session);
                 let closed = bounded_peer_close(&peer).await;
@@ -1242,6 +1243,7 @@ async fn complete_live_create(
                     && let Some(retained) = sessions.get_mut(&key)
                 {
                     retained.shutdown_pending = true;
+                    rtp_forward::retire_rtp_peer(&key, &retained.peer_connection);
                     let peer = Arc::clone(&retained.peer_connection);
                     let closed = bounded_peer_close(&peer).await;
                     let _ = retire_peer_only_after_confirmed_close(sessions, &key, closed);
@@ -1792,6 +1794,7 @@ async fn handle_live_restart(
     if must_retire {
         if let Some(session) = sessions.get_mut(&key) {
             session.shutdown_pending = true;
+            rtp_forward::retire_rtp_peer(&key, &session.peer_connection);
             let peer = Arc::clone(&session.peer_connection);
             retire_restart_before_reporting_error(
                 sessions,
@@ -1816,6 +1819,7 @@ async fn handle_live_restart(
     // mutated peer. Retire it before allowing any subsequent worker command.
     if let Some(session) = sessions.get_mut(&key) {
         session.shutdown_pending = true;
+        rtp_forward::retire_rtp_peer(&key, &session.peer_connection);
         let closed = bounded_peer_close(&session.peer_connection).await;
         let _ = retire_peer_only_after_confirmed_close(sessions, &key, closed);
     }
@@ -1991,6 +1995,7 @@ async fn handle_live_close(
         Some(session) => {
             // Quarantine BEFORE either fallible operation: a retained peer is retry-only.
             session.shutdown_pending = true;
+            rtp_forward::retire_rtp_peer(&key, &session.peer_connection);
             // The matching Close signal interrupts any in-flight send. Wait
             // for that session's lane before draining accepted ciphertext.
             // No new send can be admitted while the worker handles Close.

@@ -730,6 +730,30 @@ pub(crate) fn note_ice_restart(session: &SessionId, peer: &RTCPeerConnection) {
     }
 }
 
+// A provider Close or abandoned negotiation is terminal even if draining
+// SCTP or closing DTLS takes time. Revoke this exact peer's routes first.
+pub(crate) fn retire_rtp_peer(id: &str, peer: &RTCPeerConnection) {
+    if let Ok(mut hub) = HUB.lock()
+        && hub
+            .get(id)
+            .is_some_and(|entry| std::ptr::eq(entry.peer.as_ptr(), peer))
+    {
+        hub.remove(id);
+        invalidate_routes(id);
+    }
+}
+
+// Called with HUB locked, in the same lock order as set_rtp_routes.
+fn invalidate_routes(id: &str) {
+    if let Ok(mut routes) = ROUTES.lock() {
+        routes.remove(id);
+        for snapshot in routes.values_mut() {
+            snapshot.audio.retain(|(target, _)| target != id);
+            snapshot.video.retain(|(target, _)| target != id);
+        }
+    }
+}
+
 // Failed ICE can restart on this same peer. Removing the endpoint here used
 // to make forward_track exit forever, even when both DTLS and ICE came back.
 // Invalidate both directions atomically and require fresh canonical routes.
@@ -744,6 +768,7 @@ fn update_endpoint_transport(id: &str, endpoint: &Arc<RtpEndpoint>, state: RTCPe
     match state {
         RTCPeerConnectionState::Closed => {
             hub.remove(id);
+            invalidate_routes(id);
         }
         RTCPeerConnectionState::Failed => {
             if !endpoint.failed.swap(true, Ordering::Relaxed) {
@@ -751,13 +776,7 @@ fn update_endpoint_transport(id: &str, endpoint: &Arc<RtpEndpoint>, state: RTCPe
                     .transport_generation
                     .fetch_add(1, Ordering::Relaxed);
             }
-            if let Ok(mut routes) = ROUTES.lock() {
-                routes.remove(id);
-                for snapshot in routes.values_mut() {
-                    snapshot.audio.retain(|(target, _)| target != id);
-                    snapshot.video.retain(|(target, _)| target != id);
-                }
-            }
+            invalidate_routes(id);
         }
         RTCPeerConnectionState::Connected => endpoint.failed.store(false, Ordering::Relaxed),
         _ => {}
@@ -1802,14 +1821,19 @@ mod tests {
         assert_eq!(parsed.reports[0].last_sequence_number, 0x0002_0010);
     }
 
-    #[test]
-    fn failed_ice_keeps_the_endpoint_but_requires_fresh_routes_in_both_directions() {
+    #[tokio::test]
+    async fn failed_ice_keeps_the_endpoint_but_requires_fresh_routes_in_both_directions() {
         use RTCPeerConnectionState::{Closed, Connected, Failed};
+        use webrtc::{api::APIBuilder, peer_connection::configuration::RTCConfiguration};
 
+        let api = APIBuilder::new().build();
+        let peer = || api.new_peer_connection(RTCConfiguration::default());
+        let old = Arc::new(peer().await.unwrap());
+        let new = Arc::new(peer().await.unwrap());
         let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
         let a = id("handover-publisher");
         let b = id("handover-subscriber");
-        let first = Arc::new(RtpEndpoint::new(Weak::new()));
+        let first = Arc::new(RtpEndpoint::new(Arc::downgrade(&old)));
         let other = Arc::new(RtpEndpoint::new(Weak::new()));
         let insert = |peer: &Arc<RtpEndpoint>| {
             let mut hub = HUB.lock().unwrap();
@@ -1850,7 +1874,7 @@ mod tests {
         expect_routes(0);
         admit();
         expect_routes(1);
-        let replacement = Arc::new(RtpEndpoint::new(Weak::new()));
+        let replacement = Arc::new(RtpEndpoint::new(Arc::downgrade(&new)));
         insert(&replacement);
         assert!(!receipt_allowed(&key(&a), &first));
         expect_routes(0);
@@ -1859,14 +1883,19 @@ mod tests {
             update_endpoint_transport(&key(&a), &first, state);
             expect_routes(1);
         }
-        update_endpoint_transport(&key(&a), &replacement, Closed);
+        retire_rtp_peer(&key(&a), &old);
+        expect_routes(1);
+        retire_rtp_peer(&key(&a), &new);
+        admit();
+        expect_routes(0);
         update_endpoint_transport(&key(&a), &replacement, Connected);
         assert!(!endpoint_is_current(&key(&a), &replacement));
         expect_routes(0);
         update_endpoint_transport(&key(&b), &other, Closed);
-        let mut routes = ROUTES.lock().unwrap();
-        routes.remove(&key(&a));
-        routes.remove(&key(&b));
+        assert!(!ROUTES.lock().unwrap().contains_key(&key(&a)));
+        assert!(!ROUTES.lock().unwrap().contains_key(&key(&b)));
+        old.close().await.unwrap();
+        new.close().await.unwrap();
     }
 
     #[test]

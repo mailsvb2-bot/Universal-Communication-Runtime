@@ -7,6 +7,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
     sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
 use ucr_model::{
     IceCredentialType, IceServerConfig, IceTransportPolicy, OpaqueId, SessionId,
@@ -121,7 +122,17 @@ fn two_chromium_clients_survive_turn_handover() {
     routes.join().unwrap();
     let counts = rtp_forward_counters();
     for side in 0..=1 {
+        // The browser and its TURN server are already gone. In particular
+        // no SCTP ACK for outstanding RTP feedback will ever arrive.
+        let started = Instant::now();
         provider.close_session(&session(side)).unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("retired endpoint {side} in {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "browser close deadline");
+        assert_eq!(
+            provider.session_offer_id(&session(side)),
+            Err(WebRtcProviderError::SessionUnavailable)
+        );
     }
     assert!(result.success());
     assert!(counts.audio_packets > 0 && counts.video_frame_starts > 0);
