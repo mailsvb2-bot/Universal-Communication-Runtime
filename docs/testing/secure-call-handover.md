@@ -66,6 +66,13 @@ node tools/test_rtp_field_diagnostics.mjs
 
 ### Two Chromium endpoints over local TURN
 
+GitHub Actions runs the `encrypted-audio-video-handover` job in Browser
+Compatibility. It verifies the media bundle from the same commit, builds
+the native RTP provider and exercises normal switches, repeated silent
+uplink loss, silent downlink loss and a prolonged interruption. The GitHub
+runner uses the pinned Python wheels in `tools/requirements-turn-probe.txt`
+for CPython 3.12 on Linux x86-64.
+
 The ignored integration test needs Python 3 with Playwright, Chromium,
 coturn (`turnserver`), a Rust wasm32 target and the browser bundles. Use
 the build from `.github/workflows/browser-compatibility.yml` or run
