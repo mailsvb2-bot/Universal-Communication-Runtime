@@ -23,7 +23,7 @@ assert.ok(from>0&&to>from,"verification loop not found");
 const loop=html.slice(from,to);
 assert.match(html,/bundlePolicy:"max-bundle"/,"premise: one bundled transport");
 
-async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,hidden=false,priorPackets=0}){
+async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,hidden=false,priorPackets=0,proof}){
   let clock=1_000_000,polls=0;
   const m={audioAuthenticatedFrames:100,videoAuthenticatedFrames:50};
   const c={
@@ -32,12 +32,15 @@ async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,
       if(polls>2&&videoSteps>0){m.videoAuthenticatedFrames++;videoSteps--;}
       return {...m};}},
     Date:{now:()=>clock},setTimeout:(f,ms)=>{clock+=ms;f();},Promise,JSON,Number,
-    document:{hidden},pc:{connectionState:connected?"connected":"connecting"},e2eeAdapterReady:true,
+    document:{hidden},pc:{connectionState:connected?"connected":"connecting",iceConnectionState:"connected",
+      __ucrNativeRtpTransforms:!!proof},e2eeAdapterReady:true,
+    async ucrCaptureIceStats(pc){pc.__ucrIceProof=proof?.(clock,polls);},
     receiveSubscriptionFingerprint:JSON.stringify(subscribe.map(k=>({media_kind:k}))),
-    ui:{state:{},webrtcState:{}},ucrConnectedLabel:()=>"Connected",events:[],
+    ui:{state:{},webrtcState:{},status:{}},ucrConnectedLabel:()=>"Connected",events:[],
     ensureCurrent(){},ucrRecordDiagnostic(msg){c.events.push(msg);}};
   vm.runInNewContext("this.run=async()=>{\n"+loop+"\nreturn false;};",c);
   const ok=await c.run();
+  if(ok)assert.match(c.ui.status.textContent,/Encrypted media transport connected/);
   return {ok,elapsed:clock-1_000_000};
 }
 
@@ -67,6 +70,21 @@ await check("not connected / E2EE not ready -> never verified",async()=>{
 });
 await check("audio + video both flowing -> verified",async()=>{
   assert.equal((await verify({audioSteps:50,videoSteps:50})).ok,true);
+});
+
+await check("native restart requires a current pair, new authenticated audio and advancing playout",async()=>{
+  const live=(at,step)=>({at,pairId:"selected",emitted:step*960});
+  for(const proof of [
+    ()=>null,
+    (_,step)=>live(999_999,step),
+    (at)=>live(at,1),
+    (at,step)=>({...live(at,step),pairId:String(step)})
+  ])assert.equal((await verify({audioSteps:50,proof})).ok,false);
+  const late=(at,step)=>step>=6?live(at,step):null;
+  assert.equal((await verify({audioSteps:5,proof:late})).ok,false,"queued old audio is not current path evidence");
+  assert.equal((await verify({audioSteps:50,proof:late})).ok,true);
+  assert.equal((await verify({audioSteps:50,proof:at=>({at,pairId:"selected",emitted:null})})).ok,true,
+    "engines without NetEq counters still require consecutive authenticated audio");
 });
 
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}

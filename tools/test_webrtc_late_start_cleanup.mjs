@@ -221,7 +221,7 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false,
       throw Error("Unexpected HTTP route: "+path);
     }
   };
-  runInNewContext(functions+"\nglobalThis.runNegotiation=startWebRtcOnce;",context);
+  runInNewContext(functions+"\nglobalThis.runNegotiation=startWebRtcOnce;globalThis.runRestart=restartIce;",context);
   if(failAt||replace){
     await assert.rejects(context.runNegotiation(),
       replace?/WebRTC start cancelled/:new RegExp(
@@ -265,6 +265,45 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false,
     assert.equal(closed,0);
     assert.equal(signals.length,2,"Successful SDP must submit one answer and ICE candidate");
     assert.equal(context.startWebRtc.offerId,oldOffer);
+    if(privateMode){
+      // Run the real restart against the SAME peer. Hold the HTTP answer
+      // while the browser emits old, new and forbidden candidates.
+      const next="k".repeat(43),fetch=context.fetch;
+      let acceptAnswer,notify;
+      const pending=new Promise(resolve=>{acceptAnswer=resolve;});
+      const submitted=new Promise(resolve=>{notify=resolve;});
+      const frame={audioAuthenticatedFrames:2};
+      Object.assign(context,{restarting:false,webrtcRetryTimer:null,e2eeAdapterReady:true,document:{hidden:false},
+        window:{__ucrMediaStageMetrics:frame},receiveSubscriptionFingerprint:'[{"media_kind":1}]',
+        ucrResetIceGather(){},setTimeout(fn){frame.audioAuthenticatedFrames++;queueMicrotask(fn);},
+        fetch:async(path,options)=>{
+          if(path.endsWith("/restart"))return {ok:true,json:async()=>({offer_id:next,ice_servers:relayServers,sdp_type:"offer",sdp:"offer"})};
+          if(path.endsWith("/remote-description")){notify();return pending;}
+          return fetch(path,options);
+        }});
+      const emit=(candidate,usernameFragment)=>createdPeer.onicecandidate({candidate:{candidate,usernameFragment,sdpMid:"0",sdpMLineIndex:0}});
+      createdPeer.connectionState="connected";
+      createdPeer.setConfiguration=config=>{createdPeer.config=config;};
+      createdPeer.setLocalDescription=async()=>{
+        createdPeer.localDescription={type:"answer",sdp:"v=0\r\na=ice-ufrag:second\r\n"};
+        emit(validCandidate,"first");
+        emit(validCandidate,"second");
+      };
+      const running=context.runRestart();
+      await submitted;
+      emit(hostCandidate,"second");
+      emit(validCandidate+" ufrag first");
+      emit(validCandidate+" ufrag second");
+      const sent=()=>calls.filter(x=>x.path.endsWith("/ice")&&x.payload.offer_id===next);
+      assert.equal(sent().length,0,"ICE must never precede its own answer acknowledgement");
+      acceptAnswer({ok:true});
+      assert.equal(await running,true);
+      emit(validCandidate,"first");
+      emit(validCandidate,"second");
+      assert.deepEqual(sent().map(x=>x.payload.candidate),[validCandidate,validCandidate+" ufrag second",validCandidate]);
+      assert.ok(sent().every(x=>x.auth==="Bearer original-grant"));
+      return;
+    }
     // Exercise the actual onicecandidate closure after a successful restart.
     // The original peer/grant is unchanged, but the server offer fence rotated.
     const restartOffer="h".repeat(43),owner=context.startWebRtc.offerOwner;
@@ -387,6 +426,7 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMed
       "ICE restart must use the original offer's grant after global token renewal");
     assert.equal(item.payload.call_id,oldClaims.call_id);
     assert.equal(item.payload.session_id,oldClaims.session_id);
+    if(item.path.endsWith("/restart"))assert.equal(item.payload.offer_id,oldOffer);
     if(item.path.endsWith("/remote-description"))
       assert.equal(item.payload.offer_id,rotatedOffer?restartOffer:oldOffer);
   }

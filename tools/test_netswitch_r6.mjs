@@ -269,6 +269,98 @@ await check("R15 no second restart for transition checks, no grace for a true re
     assert.equal(s.requests,mode==="persistent"?1:0,mode);
   }
 });
+await check("R16 restore a stranded uplink even while authenticated incoming Opus still plays",async()=>{
+  for(const mode of ["bandwidth","checks","healthy","consent","brief","late","new-pair","offline","absent","no-playout"]){
+    const s=privateEndpoint("wifi"),pc=s.c.peer,raw=pc.getStats;
+    let checks=0;
+    pc.getStats=async()=>{
+      const m=await raw();
+      m.get("p").consentRequestsSent=checks;
+      if(mode==="no-playout")m.get("ia").jitterBufferEmittedCount=0;
+      return m;
+    };
+    s.bwe=713000;await s.step(8);
+    s.consentDead=mode!=="consent";
+    if(mode==="offline")s.c.navigator.onLine=false;
+    if(mode==="absent")s.c.ucrRemoteAbsentSince=s.now;
+    await s.step(3,(s,i)=>{
+      s.pair=i===2&&mode==="brief"?"succeeded":"in-progress";
+      if(mode==="checks")checks++;
+      else if(mode!=="healthy")s.bwe=[713000,713000,570000][i];
+      if(i===1&&mode==="late")s.now+=4000;
+      if(i===1&&mode==="new-pair")s.route++;
+    });
+    const recover=mode==="checks"||mode==="bandwidth";
+    assert.equal(s.requests,recover?1:0,mode);
+    if(!recover)continue;
+    assert.equal(s.c.window.__ucrNativeRtpHealth.audio.freshPlayout,true);
+    assert.equal(s.c.webrtcNeedsPeerRebuild,false);
+    assert.ok(s.events.some(e=>e.includes("uplink stalled")));
+    s.pair="succeeded";s.consentDead=false;await s.step(8);
+    assert.equal(s.requests,1);
+  }
+});
+await check("R16 SFU counts prove one-way loss before ICE notices, missing receipts never do",async()=>{
+  for(const mode of ["stalled","early","short","moving","legacy","gap","duplicate","reordered","delayed","replaced","route",
+    "restart","inactive","absent","offline","paused","dtx","no-prior-flow","wrap",
+    "twice","wrong-pair","one-sample","unverified"]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    const hints=[];
+    const channel={readyState:"open",send:wire=>hints.push(new TextDecoder().decode(wire))};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    await s.step(5);
+    assert.deepEqual(hints,["UCRMON01","UCRMON01","UCRMON01"],"bounded opt-in with a legacy provider");
+    const inject=(serial,count,source=channel)=>{
+      const bytes=new Uint8Array(18);
+      bytes.set(new TextEncoder().encode("UCRRTP01"));
+      const view=new DataView(bytes.buffer);
+      view.setUint32(8,serial);view.setUint32(12,count);
+      view.setUint16(16,mode==="short"?900:mode==="early"?1800:serial>=4?2000:1000);
+      assert.equal(c.ucrReceiveRtpReceipt(source,bytes.buffer),true);
+    };
+    assert.equal(c.ucrReceiveRtpReceipt(channel,new ArrayBuffer(18)),false);
+    assert.equal(c.ucrReceiveRtpReceipt(channel,new ArrayBuffer(17)),false);
+    await s.step(mode==="early"?3:4,(s,i)=>{
+      if(mode==="legacy")return;
+      if(i===2){
+        if(mode==="gap")return;
+        if(mode==="delayed")s.now+=4000;
+        if(mode==="replaced")c.e2eeChannelV2={...channel};
+        if(mode==="route")s.route++;
+        if(mode==="restart")c.restarting={ice:true};
+        if(mode==="inactive")c.e2eeAdapterReady=false;
+        if(mode==="absent")c.ucrRemoteAbsentSince=s.now;
+        if(mode==="offline")c.navigator.onLine=false;
+        if(mode==="paused")s.stalled=true;
+        if(mode==="dtx")s.sealed-=48;
+      }
+      const serial=i===3&&mode==="duplicate"?3:i===3&&mode==="reordered"?2:i+1;
+      const count=mode==="wrap"?0xffffff90+i*50:mode==="moving"?i*50:
+        mode==="no-prior-flow"?100:i===0?50:100;
+      inject(serial,count);
+      if(i<3)assert.equal(s.requests,0,"a single quiet interval is insufficient");
+    });
+    const repeat=["twice","wrong-pair","one-sample","unverified"].includes(mode);
+    assert.equal(s.requests,mode==="stalled"||mode==="early"||repeat?1:0,mode);
+    if(repeat){
+      s.route++;
+      c.ucrIceGather={...c.ucrIceGather};
+      if(mode!=="unverified")c.peer.__ucrRecoveredUplink={at:s.now+500,pairId:mode==="wrong-pair"?"p":"route-2"};
+      await s.step(1);
+      await s.step(11,(_s,i)=>inject(5+i,100+50*Math.min(i,mode==="one-sample"?1:5)));
+      assert.equal(s.requests,mode==="twice"?2:1,mode);
+    }
+    if(mode==="stalled"){
+      const h=c.window.__ucrNativeRtpHealth;
+      assert.equal(h.last.sfuAudioDelta,0);
+      assert.equal(h.last.sfuAudioStallMs,2000);
+      assert.equal(h.last.pair,"succeeded");
+      await s.step(11,(_s,i)=>inject(5+i,100));
+      assert.equal(s.requests,1,"respect the same per-Join cooldown");
+    }
+  }
+});
 await check("R15 live sampler notices same-ID relay changes and rejects actual direct selection",async()=>{
   const s=privateEndpoint("wifi");await s.step(4);
   s.local.candidateType="prflx";s.local.networkType="vpn";await s.step(1);

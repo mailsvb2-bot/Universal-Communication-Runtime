@@ -117,8 +117,21 @@ pub trait WebRtcProvider: fmt::Debug + Send + Sync {
         config: &WebRtcSessionConfig,
     ) -> Result<WebRtcSessionDescription, WebRtcProviderError>;
 
-    /// Returns the immutable original offer identity for this live transport attempt.
-    /// ICE restart generates a new SDP but keeps this identity until peer replacement.
+    /// Atomically checks the current offer and restarts ICE on that transport.
+    /// Network-facing callers must use this operation. Providers without
+    /// an atomic check cannot safely implement it as a lookup followed by restart.
+    ///
+    /// # Errors
+    /// Returns `SessionUnavailable` for a stale offer or an unsupported provider.
+    fn restart_session_if_offer_matches(
+        &self,
+        _config: &WebRtcSessionConfig,
+        _offer_id: &str,
+    ) -> Result<WebRtcSessionDescription, WebRtcProviderError> {
+        Err(WebRtcProviderError::SessionUnavailable)
+    }
+
+    /// Returns the current offer identity. A successful ICE restart rotates it.
     ///
     /// # Errors
     /// Returns `SessionUnavailable` if no matching active transport exists.
@@ -447,6 +460,7 @@ enum LiveWebRtcCommand {
     },
     Restart {
         config: WebRtcSessionConfig,
+        offer_id: Option<String>,
         deadline: Instant,
         reply: std_mpsc::Sender<Result<WebRtcSessionDescription, WebRtcProviderError>>,
     },
@@ -970,6 +984,22 @@ impl WebRtcProvider for LiveWebRtcProvider {
         self.invalidate_media_offer(&config.session_id, None);
         self.request(|reply, deadline| LiveWebRtcCommand::Restart {
             config: config.clone(),
+            offer_id: None,
+            deadline,
+            reply,
+        })
+    }
+
+    fn restart_session_if_offer_matches(
+        &self,
+        config: &WebRtcSessionConfig,
+        offer_id: &str,
+    ) -> Result<WebRtcSessionDescription, WebRtcProviderError> {
+        validate_live_config(config)?;
+        self.invalidate_media_offer(&config.session_id, Some(offer_id));
+        self.request(|reply, deadline| LiveWebRtcCommand::Restart {
+            config: config.clone(),
+            offer_id: Some(offer_id.to_owned()),
             deadline,
             reply,
         })
@@ -1621,9 +1651,10 @@ async fn handle_live_webrtc_command(
         }
         LiveWebRtcCommand::Restart {
             config,
+            offer_id,
             deadline,
             reply,
-        } => handle_live_restart(sessions, config, deadline, reply).await,
+        } => handle_live_restart(sessions, config, offer_id, deadline, reply).await,
         LiveWebRtcCommand::GetOfferId {
             session_id,
             deadline,
@@ -1708,6 +1739,7 @@ async fn retire_failed_live_create(
 async fn handle_live_restart(
     sessions: &mut HashMap<String, LiveWebRtcSession>,
     config: WebRtcSessionConfig,
+    offer_id: Option<String>,
     deadline: Instant,
     reply: std_mpsc::Sender<Result<WebRtcSessionDescription, WebRtcProviderError>>,
 ) {
@@ -1716,10 +1748,12 @@ async fn handle_live_restart(
         return;
     }
     let key = session_key(&config.session_id);
-    if sessions
-        .get(&key)
-        .is_some_and(|session| !session.permits_signaling_and_media())
-    {
+    // The control lane exclusively owns this session. Reject a delayed restart
+    // before waiting for media, changing ICE or entering failed-peer retirement.
+    if sessions.get(&key).is_some_and(|session| {
+        !session.permits_signaling_and_media()
+            || offer_id.as_ref().is_some_and(|id| id != &session.offer_id)
+    }) {
         let _ = reply.send(Err(WebRtcProviderError::SessionUnavailable));
         return;
     }
@@ -2285,6 +2319,7 @@ async fn create_live_peer_connection(
 ) -> Result<(LiveWebRtcSession, WebRtcSessionDescription), LiveWebRtcCreateFailure> {
     let peer_connection = create_live_peer_engine(config).await?;
     let mut audio_channel = None;
+    let mut audio_receipts = None;
     let e2ee_channel = match e2ee_ingress {
         Some(ingress_tx) => {
             match create_live_e2ee_data_channel(&peer_connection, &config.session_id, ingress_tx)
@@ -2292,6 +2327,7 @@ async fn create_live_peer_connection(
             {
                 Ok(channel) => {
                     audio_channel = Some(Arc::clone(&channel.audio));
+                    audio_receipts = channel.audio_receipts();
                     Some(Arc::new(tokio::sync::Mutex::new(channel)))
                 }
                 Err(error) => {
@@ -2313,7 +2349,7 @@ async fn create_live_peer_connection(
     let result = async {
         if rtp_media_transport_enabled_from_env() {
             // PROTOTYPE: E2EE-transformed RTP media (default off).
-            rtp_forward::prepare_rtp_session(&peer_connection, &config.session_id)
+            rtp_forward::prepare_rtp_session(&peer_connection, &config.session_id, audio_receipts)
                 .await
                 .map_err(|_| WebRtcProviderError::Internal)?;
         } else {
@@ -2399,7 +2435,10 @@ async fn restart_live_peer_connection(
             return Err(WebRtcProviderError::TemporarilyUnavailable);
         }
         match peer_connection.restart_ice().await {
-            Ok(()) => break,
+            Ok(()) => {
+                rtp_forward::note_ice_restart(&config.session_id, peer_connection);
+                break;
+            }
             Err(webrtc::Error::Ice(webrtc::ice::Error::ErrRestartWhenGathering)) => {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -3273,6 +3312,7 @@ mod tests {
             .expect("command sender")
             .try_send(LiveWebRtcCommand::Restart {
                 config: config.clone(),
+                offer_id: None,
                 deadline,
                 reply: reply_tx,
             })
@@ -3449,7 +3489,7 @@ mod tests {
             let mut sessions = HashMap::from([(key.clone(), session)]);
             let deadline = Instant::now() + Duration::from_secs(20);
             let (reply, receiver) = std_mpsc::channel();
-            handle_live_restart(&mut sessions, config, deadline, reply).await;
+            handle_live_restart(&mut sessions, config, None, deadline, reply).await;
             assert!(matches!(
                 receiver.try_recv(),
                 Ok(Err(WebRtcProviderError::SessionUnavailable))
@@ -3775,13 +3815,20 @@ mod tests {
             .session_offer_id(&session_id)
             .expect("original offer ID");
         assert_eq!(offer_id, webrtc_offer_id(&initial.sdp));
-        let restarted = provider.restart_session(&config).expect("restart offer");
+        let restarted = provider
+            .restart_session_if_offer_matches(&config, &offer_id)
+            .expect("restart offer");
         assert_eq!(restarted.session_id, session_id);
         assert_eq!(restarted.sdp_type, ucr_model::WebRtcSdpType::Offer);
         assert!(restarted.sdp.starts_with("v=0"));
         assert_ne!(initial.sdp, restarted.sdp);
         let restarted_offer_id = webrtc_offer_id(&restarted.sdp);
         assert_ne!(offer_id, restarted_offer_id);
+        assert_eq!(
+            provider.restart_session_if_offer_matches(&config, &offer_id),
+            Err(WebRtcProviderError::SessionUnavailable),
+            "a delayed duplicate must not restart or retire the newer transport"
+        );
         assert_eq!(
             provider.session_offer_id(&session_id),
             Ok(restarted_offer_id.clone()),

@@ -1967,8 +1967,9 @@ assert.equal(staleRestartConfigWrites, 0,
 assert.equal(iceCtx.restarting, false, "aborted ICE restart must release restart guard");
 assert.equal(restartRequests.length, 1, "revoked ICE restart must not retry signaling");
 assert.equal(restartRequests[0].path, "/v1/realtime/webrtc/restart");
-assert.equal(restartRequests[0].claims, restartOwner.claims,
-  "ICE restart must use the original offer's session binding");
+assert.deepEqual({...restartRequests[0].claims as Record<string, unknown>},
+  {...restartOwner.claims, offer_id: restartOwner.offerId},
+  "ICE restart must use both the original session binding and its current offer");
 assert.equal(restartRequests[0].grant, restartOwner.token,
   "ICE restart must never borrow a refreshed bearer");
 assert.equal(staleRestartCloses.length, 1,
@@ -2027,6 +2028,7 @@ assert.equal(changedFenceCtx.startWebRtc.offerOwner.offerId, rotatedFence);
 assert.equal(changedFenceCtx.startWebRtc.offerOwner.claims, restartOwner.claims);
 assert.equal(changedFenceCtx.startWebRtc.offerOwner.token, restartOwner.token);
 assert.equal(rotatedRequests.length, 2);
+assert.equal(rotatedRequests[0].payload.offer_id, restartOfferId);
 assert.equal(rotatedRequests[1].path, "/v1/realtime/webrtc/remote-description");
 assert.equal(rotatedRequests[1].payload.offer_id, rotatedFence);
 assert.equal(rotatedRequests[1].grant, restartOwner.token);

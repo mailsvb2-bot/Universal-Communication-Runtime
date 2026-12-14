@@ -2192,12 +2192,7 @@ where
         // SDP mutations must remain fenced against Leave even after request cancellation.
         let token = decode_bearer_token(request.metadata());
         let body = request.into_inner();
-        let offer_id = body.offer_id.clone().filter(|id| {
-            id.len() == 43
-                && id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        });
+        let offer_id = body.offer_id.filter(|id| valid_webrtc_offer_id(id));
         let lookup = decode_realtime_lookup_fields(body.scope, body.call_id, body.session_id);
         // The gate is taken BEFORE any provider operation, keyed by this Call.
         let peer_lifecycle_guard = self.sfu_placement_transition_guard_for(&lookup).await;
@@ -2275,12 +2270,7 @@ where
         // ICE mutations share the cancellable-request-safe Join/Leave gate.
         let token = decode_bearer_token(request.metadata());
         let body = request.into_inner();
-        let offer_id = body.offer_id.clone().filter(|id| {
-            id.len() == 43
-                && id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        });
+        let offer_id = body.offer_id.filter(|id| valid_webrtc_offer_id(id));
         let lookup = decode_realtime_lookup_fields(body.scope, body.call_id, body.session_id);
         // The gate is taken BEFORE any provider operation, keyed by this Call.
         let peer_lifecycle_guard = self.sfu_placement_transition_guard_for(&lookup).await;
@@ -2362,13 +2352,18 @@ where
         // Serialize WebRTC peer creation and ICE restart with Join/Leave.
         // A provider operation completing late must not resurrect a retired lease.
         let token = decode_bearer_token(request.metadata());
-        let lookup = decode_realtime_lookup(request.into_inner());
+        let body = request.into_inner();
+        let expected = body.offer_id.filter(|id| valid_webrtc_offer_id(id));
+        let lookup = decode_realtime_lookup_fields(body.scope, body.call_id, body.session_id);
         // The gate is taken BEFORE any provider operation, keyed by this Call.
         let peer_lifecycle_guard = self.sfu_placement_transition_guard_for(&lookup).await;
         let result = match (token, lookup) {
             (Ok(token), Ok((scope, call_id, session_id))) => {
                 match self.authenticated_webrtc_claims(&token, &scope, &call_id, &session_id) {
                     Ok(claims) => {
+                        let expected = expected.ok_or_else(|| {
+                            Status::invalid_argument("missing transport offer identity")
+                        })?;
                         let now_ms = self.now();
                         match now_ms.and_then(|value| {
                             u64::try_from(value.div_euclid(1_000))
@@ -2402,11 +2397,9 @@ where
                                         match run_webrtc_lifecycle_operation_with_recheck(
                                             peer_lifecycle_guard,
                                             move || {
-                                                let description =
-                                                    provider.restart_session(&config)?;
-                                                let offer_id = provider
-                                                    .session_offer_id(&config.session_id)?;
-                                                Ok((description, offer_id))
+                                                provider.restart_session_if_offer_matches(
+                                                    &config, &expected,
+                                                )
                                             },
                                             move || {
                                                 validation_service
@@ -2418,18 +2411,18 @@ where
                                         )
                                         .await
                                         {
-                                            Ok((description, offer_id)) => {
-                                                Ok(pb::RealtimeWebRtcOffer {
-                                                    offer_id: Some(offer_id),
-                                                    description: Some(pb_webrtc_description(
-                                                        &description,
-                                                    )),
-                                                    ice_servers: ice_servers
-                                                        .iter()
-                                                        .map(pb_webrtc_ice_server)
-                                                        .collect(),
-                                                })
-                                            }
+                                            Ok(description) => Ok(pb::RealtimeWebRtcOffer {
+                                                offer_id: Some(ucr_webrtc::webrtc_offer_id(
+                                                    &description.sdp,
+                                                )),
+                                                description: Some(pb_webrtc_description(
+                                                    &description,
+                                                )),
+                                                ice_servers: ice_servers
+                                                    .iter()
+                                                    .map(pb_webrtc_ice_server)
+                                                    .collect(),
+                                            }),
                                             Err(error) => Err(error),
                                         }
                                     }
@@ -2468,12 +2461,7 @@ where
             (Ok(token), Ok((scope, call_id, session_id))) => {
                 match self.authenticated_webrtc_claims(&token, &scope, &call_id, &session_id) {
                     Ok(claims) => {
-                        if !offer_id.as_ref().is_some_and(|id| {
-                            id.len() == 43
-                                && id.bytes().all(|byte| {
-                                    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
-                                })
-                        }) {
+                        if !offer_id.as_deref().is_some_and(valid_webrtc_offer_id) {
                             return Ok(Response::new(pb::RealtimeCloseWebRtcResponse {
                                 result: Some(pb::realtime_close_web_rtc_response::Result::Error(
                                     pb_error(CanonicalError::new(
@@ -5313,6 +5301,13 @@ fn require_durable_grant_matches_claims(
         return Err(CanonicalError::new(CanonicalErrorCode::Unauthenticated));
     }
     Ok(())
+}
+
+fn valid_webrtc_offer_id(id: &str) -> bool {
+    id.len() == 43
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 fn pb_webrtc_description(description: &WebRtcSessionDescription) -> pb::WebRtcDescription {

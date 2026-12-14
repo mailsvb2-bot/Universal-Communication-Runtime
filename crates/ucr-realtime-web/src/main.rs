@@ -117,7 +117,7 @@ struct SessionRequest {
 }
 
 #[derive(Debug, Deserialize)]
-struct WebRtcCloseRequest {
+struct WebRtcOfferRequest {
     #[serde(flatten)]
     session: SessionRequest,
     offer_id: Option<String>,
@@ -961,11 +961,11 @@ async fn handle_post_route(state: &AppState, token: &str, path: &str, body: &[u8
             Ok(input) => add_webrtc_ice_candidate(state, token, input).await,
             Err(error) => error.into_response(),
         },
-        "/v1/realtime/webrtc/restart" => match decode_json::<SessionRequest>(body) {
+        "/v1/realtime/webrtc/restart" => match decode_json::<WebRtcOfferRequest>(body) {
             Ok(input) => restart_webrtc(state, token, input).await,
             Err(error) => error.into_response(),
         },
-        "/v1/realtime/webrtc/close" => match decode_json::<WebRtcCloseRequest>(body) {
+        "/v1/realtime/webrtc/close" => match decode_json::<WebRtcOfferRequest>(body) {
             Ok(input) => close_webrtc(state, token, input).await,
             Err(error) => error.into_response(),
         },
@@ -2469,12 +2469,13 @@ async fn add_webrtc_ice_candidate(
     }
 }
 
-async fn restart_webrtc(state: &AppState, token: &str, input: SessionRequest) -> HttpResponse {
+async fn restart_webrtc(state: &AppState, token: &str, input: WebRtcOfferRequest) -> HttpResponse {
     let mut client = client(state);
     let mut request = GrpcRequest::new(pb::RealtimeRestartWebRtcRequest {
-        scope: Some(pb_scope(&input)),
-        call_id: Some(pb_id(&input.call)),
-        session_id: Some(pb_id(&input.session)),
+        scope: Some(pb_scope(&input.session)),
+        call_id: Some(pb_id(&input.session.call)),
+        session_id: Some(pb_id(&input.session.session)),
+        offer_id: input.offer_id,
     });
     if let Err(error) = attach_bearer(&mut request, token) {
         return error.into_response();
@@ -2500,7 +2501,7 @@ async fn restart_webrtc(state: &AppState, token: &str, input: SessionRequest) ->
     }
 }
 
-async fn close_webrtc(state: &AppState, token: &str, input: WebRtcCloseRequest) -> HttpResponse {
+async fn close_webrtc(state: &AppState, token: &str, input: WebRtcOfferRequest) -> HttpResponse {
     let mut client = client(state);
     let session = &input.session;
     let mut request = GrpcRequest::new(pb::RealtimeCloseWebRtcRequest {
@@ -4363,7 +4364,7 @@ mod tests {
         // rejection diagnostic) changed client.html again.
         // r9: suspended heartbeat outcomes and starved-video evidence are recorded.
         assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-11-seqfloor-r1\";"));
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-13-r15media-r2\";"));
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-14-r16media-r1\";"));
         assert!(html.contains("Heartbeat still failing while suspended: "));
         assert!(html.contains(" payload bytes) - keyframe only and no local rebuild"));
         assert!(html.contains("Inbound stale frames rejected by anti-replay"));
@@ -5386,6 +5387,27 @@ mod tests {
             parse_room_proxy_response(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n")
                 .expect("wait")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn restart_and_close_address_an_exact_web_rtc_offer() {
+        let body = br#"{"tenant_id":"t","namespace_id":"n","call_id":"c","session_id":"s",
+                       "offer_id":"01234567890123456789012345678901234567890-_"}"#;
+        let input = decode_json::<WebRtcOfferRequest>(body).expect("offer-scoped request");
+        assert_eq!(input.session.tenant, "t");
+        assert_eq!(input.session.namespace.as_deref(), Some("n"));
+        assert_eq!(input.session.call, "c");
+        assert_eq!(input.session.session, "s");
+        assert_eq!(
+            input.offer_id.unwrap(),
+            "01234567890123456789012345678901234567890-_"
+        );
+        assert!(
+            decode_json::<WebRtcOfferRequest>(
+                br#"{"tenant_id":"t","call_id":"c","session_id":"s","offer_id":123}"#
+            )
+            .is_err()
         );
     }
 

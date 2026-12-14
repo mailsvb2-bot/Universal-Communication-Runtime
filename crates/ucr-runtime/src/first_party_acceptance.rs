@@ -735,12 +735,14 @@ impl ucr_sfu::SfuForwardSink for FirstPartyWebRtcForwardSink {
     }
 }
 
+type TestRealtime = ucr_api_grpc::GrpcRealtimeService<
+    ucr_core::SystemServiceQuotaClock,
+    ucr_storage_sqlite::SqliteLocalStore,
+    ucr_storage_sqlite::SqliteLocalStore,
+>;
+
 async fn first_party_webrtc_offer(
-    realtime: &ucr_api_grpc::GrpcRealtimeService<
-        ucr_core::SystemServiceQuotaClock,
-        ucr_storage_sqlite::SqliteLocalStore,
-        ucr_storage_sqlite::SqliteLocalStore,
-    >,
+    realtime: &TestRealtime,
     claims: &ucr_realtime::RealtimeSessionClaims,
     token: &str,
 ) -> (
@@ -780,12 +782,115 @@ async fn first_party_webrtc_offer(
     (lookup, offer_id, description)
 }
 
+async fn answer_first_party_offer(
+    realtime: &TestRealtime,
+    lookup: &ucr_api_grpc::pb::RealtimeJoinRequest,
+    token: &str,
+    peer: &webrtc::peer_connection::RTCPeerConnection,
+    offer_id: &str,
+    description: ucr_api_grpc::pb::WebRtcDescription,
+) {
+    use ucr_api_grpc::{
+        REALTIME_AUTHORIZATION_METADATA_KEY, pb, pb::realtime_service_server::RealtimeService as _,
+    };
+    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+    peer.set_remote_description(
+        RTCSessionDescription::offer(description.sdp).expect("canonical server offer"),
+    )
+    .await
+    .expect("apply server offer");
+    let answer = peer
+        .create_answer(None)
+        .await
+        .expect("create browser answer");
+    let mut gathering = peer.gathering_complete_promise().await;
+    peer.set_local_description(answer)
+        .await
+        .expect("set browser answer");
+    tokio::time::timeout(std::time::Duration::from_secs(12), gathering.recv())
+        .await
+        .expect("browser ICE gathering deadline");
+
+    let answer_sdp = peer
+        .local_description()
+        .await
+        .expect("browser local answer")
+        .sdp;
+    let mut set_remote = tonic::Request::new(pb::RealtimeSetWebRtcRemoteDescriptionRequest {
+        scope: lookup.scope.clone(),
+        call_id: lookup.call_id.clone(),
+        session_id: lookup.session_id.clone(),
+        offer_id: Some(offer_id.to_owned()),
+        description: Some(pb::WebRtcDescription {
+            sdp_type: pb::WebRtcSdpType::Answer as i32,
+            sdp: answer_sdp,
+        }),
+    });
+    set_remote.metadata_mut().insert(
+        REALTIME_AUTHORIZATION_METADATA_KEY,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    let applied = realtime
+        .set_web_rtc_remote_description(set_remote)
+        .await
+        .expect("offer-bound answer RPC")
+        .into_inner();
+    assert!(
+        matches!(
+            applied.result,
+            Some(pb::realtime_set_web_rtc_remote_description_response::Result::Acknowledgement(_))
+        ),
+        "Realtime must accept only the answer for this exact offer: {applied:?}"
+    );
+}
+
+// Keep both device admissions live. A delayed or invalid request must
+// never mutate the newer authenticated transport of this same Join.
+async fn restart_first_party_offer(
+    realtime: &TestRealtime,
+    lookup: &ucr_api_grpc::pb::RealtimeJoinRequest,
+    token: &str,
+    current: &str,
+) -> (String, ucr_api_grpc::pb::WebRtcDescription) {
+    use ucr_api_grpc::{
+        REALTIME_AUTHORIZATION_METADATA_KEY, pb,
+        pb::realtime_restart_web_rtc_response::Result as RestartResult,
+        pb::realtime_service_server::RealtimeService as _,
+    };
+    let request = |offer_id| {
+        let mut req = tonic::Request::new(pb::RealtimeRestartWebRtcRequest {
+            scope: lookup.scope.clone(),
+            call_id: lookup.call_id.clone(),
+            session_id: lookup.session_id.clone(),
+            offer_id,
+        });
+        req.metadata_mut().insert(
+            REALTIME_AUTHORIZATION_METADATA_KEY,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        req
+    };
+    for bad in [None, Some("short".to_owned()), Some("+".repeat(43))] {
+        let status = realtime.restart_web_rtc(request(bad)).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+    let restart = || realtime.restart_web_rtc(request(Some(current.to_owned())));
+    let Some(RestartResult::Offer(offer)) = restart().await.unwrap().into_inner().result else {
+        panic!("current first-party offer must admit an ICE restart");
+    };
+    let id = offer.offer_id.unwrap();
+    let description = offer.description.unwrap();
+    assert_ne!(id, current);
+    assert_eq!(id, ucr_webrtc::webrtc_offer_id(&description.sdp));
+    assert!(matches!(
+        restart().await.unwrap().into_inner().result,
+        Some(RestartResult::Error(error)) if error.code == pb::ErrorCode::NotFound as i32
+    ));
+    (id, description)
+}
+
 async fn first_party_browser_webrtc_peer(
-    realtime: &ucr_api_grpc::GrpcRealtimeService<
-        ucr_core::SystemServiceQuotaClock,
-        ucr_storage_sqlite::SqliteLocalStore,
-        ucr_storage_sqlite::SqliteLocalStore,
-    >,
+    realtime: &TestRealtime,
     claims: &ucr_realtime::RealtimeSessionClaims,
     token: &str,
 ) -> (
@@ -793,9 +898,6 @@ async fn first_party_browser_webrtc_peer(
     Arc<webrtc::data_channel::RTCDataChannel>,
     String,
 ) {
-    use ucr_api_grpc::{
-        REALTIME_AUTHORIZATION_METADATA_KEY, pb, pb::realtime_service_server::RealtimeService as _,
-    };
     use ucr_webrtc::WEBRTC_E2EE_DATA_CHANNEL_LABEL;
     use webrtc::{
         api::{
@@ -804,9 +906,7 @@ async fn first_party_browser_webrtc_peer(
         },
         data_channel::data_channel_state::RTCDataChannelState,
         interceptor::registry::Registry,
-        peer_connection::{
-            configuration::RTCConfiguration, sdp::session_description::RTCSessionDescription,
-        },
+        peer_connection::configuration::RTCConfiguration,
     };
 
     let (lookup, offer_id, description) = first_party_webrtc_offer(realtime, claims, token).await;
@@ -833,54 +933,7 @@ async fn first_party_browser_webrtc_peer(
             let _ = channel_tx.try_send(channel);
         })
     }));
-    peer.set_remote_description(
-        RTCSessionDescription::offer(description.sdp).expect("canonical server offer"),
-    )
-    .await
-    .expect("apply server offer");
-    let answer = peer
-        .create_answer(None)
-        .await
-        .expect("create browser answer");
-    let mut gathering = peer.gathering_complete_promise().await;
-    peer.set_local_description(answer)
-        .await
-        .expect("set browser answer");
-    tokio::time::timeout(std::time::Duration::from_secs(12), gathering.recv())
-        .await
-        .expect("browser ICE gathering deadline");
-
-    let answer_sdp = peer
-        .local_description()
-        .await
-        .expect("browser local answer")
-        .sdp;
-    let mut set_remote = tonic::Request::new(pb::RealtimeSetWebRtcRemoteDescriptionRequest {
-        scope: lookup.scope,
-        call_id: lookup.call_id,
-        session_id: lookup.session_id,
-        offer_id: Some(offer_id.clone()),
-        description: Some(pb::WebRtcDescription {
-            sdp_type: pb::WebRtcSdpType::Answer as i32,
-            sdp: answer_sdp,
-        }),
-    });
-    set_remote.metadata_mut().insert(
-        REALTIME_AUTHORIZATION_METADATA_KEY,
-        format!("Bearer {token}").parse().unwrap(),
-    );
-    let applied = realtime
-        .set_web_rtc_remote_description(set_remote)
-        .await
-        .expect("offer-bound answer RPC")
-        .into_inner();
-    assert!(
-        matches!(
-            applied.result,
-            Some(pb::realtime_set_web_rtc_remote_description_response::Result::Acknowledgement(_))
-        ),
-        "Realtime must accept only the answer for this exact offer: {applied:?}"
-    );
+    answer_first_party_offer(realtime, &lookup, token, &peer, &offer_id, description).await;
 
     let channel = tokio::time::timeout(std::time::Duration::from_secs(15), channel_rx.recv())
         .await
@@ -894,7 +947,10 @@ async fn first_party_browser_webrtc_peer(
     })
     .await
     .expect("E2EE DataChannel open deadline");
-    (peer, channel, offer_id)
+    let (rotated, fresh) = restart_first_party_offer(realtime, &lookup, token, &offer_id).await;
+    answer_first_party_offer(realtime, &lookup, token, &peer, &rotated, fresh).await;
+    assert_eq!(channel.ready_state(), RTCDataChannelState::Open);
+    (peer, channel, rotated)
 }
 
 /// Regression: a first-party direct Call started through `/start` was refused
