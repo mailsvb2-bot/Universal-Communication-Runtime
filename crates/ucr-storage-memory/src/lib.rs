@@ -3717,6 +3717,69 @@ impl CommandOutcomeStore for MemoryLocalStore {
     }
 }
 
+impl ucr_core::BridgeIngressStore for MemoryLocalStore {
+    fn bridge_ingress_checkpoint(
+        &self,
+        scope: &TenantScope,
+        integration: &IntegrationId,
+    ) -> Result<ucr_model::BridgeIngressCheckpoint, DurableStoreError> {
+        let state = self.state.lock().map_err(|_| DurableStoreError::Internal)?;
+        let key = bridge_registration_key(scope, integration);
+        if !state.bridge_registrations.contains_key(&key) {
+            return Err(DurableStoreError::PermissionDenied);
+        }
+        Ok(state.bridge_ingress.get(&key).cloned().unwrap_or_default())
+    }
+    fn commit_bridge_ingress(
+        &self,
+        registration: &BridgeRegistration,
+        expected: &ucr_model::BridgeIngressCheckpoint,
+        page: &ucr_model::BridgeEventPage,
+        history_gap: bool,
+    ) -> Result<ucr_model::BridgeEventPage, DurableStoreError> {
+        let next =
+            ucr_protocol::bridge_ingress_transition(registration, expected, page, history_gap)
+                .map_err(|_| DurableStoreError::InvalidRecord)?;
+        let key = bridge_registration_key(&registration.scope, &registration.integration_id);
+        let mut state = self
+            .lock_state_mut()
+            .map_err(|_| DurableStoreError::Internal)?;
+        if state.bridge_registrations.get(&key) != Some(registration)
+            || registration.state != BridgeRegistrationState::Active
+            || !ucr_protocol::bridge_manifest_allows_data(
+                &registration.manifest,
+                ucr_model::BridgeDataPermission::InboundEvents,
+            )
+        {
+            return Err(DurableStoreError::PermissionDenied);
+        }
+        if state.bridge_ingress.get(&key).cloned().unwrap_or_default() != *expected {
+            return Err(DurableStoreError::Conflict);
+        }
+        let mut pending = Vec::new();
+        let mut events = Vec::new();
+        for event in &page.events {
+            let id = (key.clone(), event.external_event_id.clone());
+            let hash = ucr_protocol::bridge_inbound_fingerprint(event)
+                .map_err(|_| DurableStoreError::InvalidRecord)?;
+            match state.bridge_inbound.get(&id) {
+                Some(previous) if previous != &hash => return Err(DurableStoreError::Conflict),
+                Some(_) => (),
+                None => {
+                    pending.push((id, hash));
+                    events.push(event.clone());
+                }
+            }
+        }
+        state.bridge_inbound.extend(pending);
+        state.bridge_ingress.insert(key, next.clone());
+        Ok(ucr_model::BridgeEventPage {
+            events,
+            next_cursor: next.cursor,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ucr_core::{
@@ -11939,68 +12002,5 @@ mod service_resource_participant_quota_tests {
             store.consume_service_recording_duration(&subject_a, 0),
             Err(ucr_core::ServiceResourceQuotaConsumeError::InvalidUsage)
         );
-    }
-}
-
-impl ucr_core::BridgeIngressStore for MemoryLocalStore {
-    fn bridge_ingress_checkpoint(
-        &self,
-        scope: &TenantScope,
-        integration: &IntegrationId,
-    ) -> Result<ucr_model::BridgeIngressCheckpoint, DurableStoreError> {
-        let state = self.state.lock().map_err(|_| DurableStoreError::Internal)?;
-        let key = bridge_registration_key(scope, integration);
-        if !state.bridge_registrations.contains_key(&key) {
-            return Err(DurableStoreError::PermissionDenied);
-        }
-        Ok(state.bridge_ingress.get(&key).cloned().unwrap_or_default())
-    }
-    fn commit_bridge_ingress(
-        &self,
-        registration: &BridgeRegistration,
-        expected: &ucr_model::BridgeIngressCheckpoint,
-        page: &ucr_model::BridgeEventPage,
-        history_gap: bool,
-    ) -> Result<ucr_model::BridgeEventPage, DurableStoreError> {
-        let next =
-            ucr_protocol::bridge_ingress_transition(registration, expected, page, history_gap)
-                .map_err(|_| DurableStoreError::InvalidRecord)?;
-        let key = bridge_registration_key(&registration.scope, &registration.integration_id);
-        let mut state = self
-            .lock_state_mut()
-            .map_err(|_| DurableStoreError::Internal)?;
-        if state.bridge_registrations.get(&key) != Some(registration)
-            || registration.state != BridgeRegistrationState::Active
-            || !ucr_protocol::bridge_manifest_allows_data(
-                &registration.manifest,
-                ucr_model::BridgeDataPermission::InboundEvents,
-            )
-        {
-            return Err(DurableStoreError::PermissionDenied);
-        }
-        if state.bridge_ingress.get(&key).cloned().unwrap_or_default() != *expected {
-            return Err(DurableStoreError::Conflict);
-        }
-        let mut pending = Vec::new();
-        let mut events = Vec::new();
-        for event in &page.events {
-            let id = (key.clone(), event.external_event_id.clone());
-            let hash = ucr_protocol::bridge_inbound_fingerprint(event)
-                .map_err(|_| DurableStoreError::InvalidRecord)?;
-            match state.bridge_inbound.get(&id) {
-                Some(previous) if previous != &hash => return Err(DurableStoreError::Conflict),
-                Some(_) => (),
-                None => {
-                    pending.push((id, hash));
-                    events.push(event.clone());
-                }
-            }
-        }
-        state.bridge_inbound.extend(pending);
-        state.bridge_ingress.insert(key, next.clone());
-        Ok(ucr_model::BridgeEventPage {
-            events,
-            next_cursor: next.cursor,
-        })
     }
 }

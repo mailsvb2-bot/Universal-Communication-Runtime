@@ -436,56 +436,6 @@ const fn map_extension_error(error: ExtensionError) -> BridgeProtocolError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use ucr_model::{
-        BridgeCapability, BridgeDataPermission, BridgeProviderManifest, ProtocolVersion,
-    };
-
-    use super::{BRIDGE_SDK_VERSION, BridgeProtocolError, canonical_bridge_manifest};
-
-    fn manifest() -> BridgeProviderManifest {
-        BridgeProviderManifest {
-            provider_id: "vendor.example.bridge".to_owned(),
-            sdk_min: BRIDGE_SDK_VERSION,
-            sdk_max: BRIDGE_SDK_VERSION,
-            protocol_min: ProtocolVersion::new(1, 0),
-            protocol_max: ProtocolVersion::new(1, 0),
-            capabilities: vec![BridgeCapability::Text, BridgeCapability::Reply],
-            permissions: vec![BridgeDataPermission::MessageContent],
-            extensions: vec![],
-        }
-    }
-
-    #[test]
-    fn manifest_is_canonical_and_duplicate_capabilities_fail_closed() {
-        let mut value = manifest();
-        value.capabilities.reverse();
-        assert_eq!(
-            canonical_bridge_manifest(&value)
-                .expect("canonical")
-                .capabilities,
-            vec![BridgeCapability::Text, BridgeCapability::Reply]
-        );
-        value.capabilities.push(BridgeCapability::Reply);
-        assert_eq!(
-            canonical_bridge_manifest(&value),
-            Err(BridgeProtocolError::DuplicateCapability)
-        );
-    }
-
-    #[test]
-    fn incompatible_sdk_fails_closed() {
-        let mut value = manifest();
-        value.sdk_min = ProtocolVersion::new(2, 0);
-        value.sdk_max = ProtocolVersion::new(2, 0);
-        assert_eq!(
-            canonical_bridge_manifest(&value),
-            Err(BridgeProtocolError::IncompatibleSdk)
-        );
-    }
-}
-
 /// Fingerprint an admitted provider event without persisting its plaintext.
 /// # Errors
 /// Returns an error for an invalid event.
@@ -546,4 +496,54 @@ pub fn bridge_ingress_transition(
             .checked_add(u64::from(gap))
             .ok_or(BridgeProtocolError::InvalidCursor)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use ucr_model::{
+        BridgeCapability, BridgeDataPermission, BridgeProviderManifest, ProtocolVersion,
+    };
+
+    use super::{BRIDGE_SDK_VERSION, BridgeProtocolError, canonical_bridge_manifest};
+
+    fn manifest() -> BridgeProviderManifest {
+        BridgeProviderManifest {
+            provider_id: "vendor.example.bridge".to_owned(),
+            sdk_min: BRIDGE_SDK_VERSION,
+            sdk_max: BRIDGE_SDK_VERSION,
+            protocol_min: ProtocolVersion::new(1, 0),
+            protocol_max: ProtocolVersion::new(1, 0),
+            capabilities: vec![BridgeCapability::Text, BridgeCapability::Reply],
+            permissions: vec![BridgeDataPermission::MessageContent],
+            extensions: vec![],
+        }
+    }
+
+    #[test]
+    fn manifest_is_canonical_and_duplicate_capabilities_fail_closed() {
+        let mut value = manifest();
+        value.capabilities.reverse();
+        assert_eq!(
+            canonical_bridge_manifest(&value)
+                .expect("canonical")
+                .capabilities,
+            vec![BridgeCapability::Text, BridgeCapability::Reply]
+        );
+        value.capabilities.push(BridgeCapability::Reply);
+        assert_eq!(
+            canonical_bridge_manifest(&value),
+            Err(BridgeProtocolError::DuplicateCapability)
+        );
+    }
+
+    #[test]
+    fn incompatible_sdk_fails_closed() {
+        let mut value = manifest();
+        value.sdk_min = ProtocolVersion::new(2, 0);
+        value.sdk_max = ProtocolVersion::new(2, 0);
+        assert_eq!(
+            canonical_bridge_manifest(&value),
+            Err(BridgeProtocolError::IncompatibleSdk)
+        );
+    }
 }
