@@ -28,12 +28,14 @@ impl AuthorizationEvaluator for AllowAll {
 struct CountingMaxApi {
     sends: AtomicUsize,
     polls: AtomicUsize,
+    stale_marker: bool,
 }
 impl CountingMaxApi {
     const fn new() -> Self {
         Self {
             sends: AtomicUsize::new(0),
             polls: AtomicUsize::new(0),
+            stale_marker: false,
         }
     }
 }
@@ -59,7 +61,11 @@ impl MaxApiClient for CountingMaxApi {
                 text: "provider text".to_owned(),
                 occurred_at_unix_ms: 1_700_000_000_123,
             }],
-            next_marker: marker.or(Some(92)),
+            next_marker: if self.stale_marker {
+                marker
+            } else {
+                marker.map_or(Some(92), |value| value.checked_add(1))
+            },
         })
     }
 }
@@ -182,9 +188,31 @@ fn compromised_max_boundary_cannot_bypass_core_policy_or_choose_ucr_scope() {
         )
         .expect("page");
     assert_eq!(provider.client().polls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        page.next_cursor.as_ref().expect("advanced marker").token,
+        b"92"
+    );
     assert_eq!(page.events[0].scope, scope());
     assert_eq!(page.events[0].integration_id, integration());
     assert_eq!(page.events[0].external_conversation_id, b"chat:-999");
+
+    let stale = MaxProvider::new(CountingMaxApi {
+        stale_marker: true,
+        ..CountingMaxApi::new()
+    });
+    assert_eq!(
+        runtime.poll_events(
+            &actor(),
+            &integration(),
+            &stale,
+            Some(&BridgeEventCursor {
+                token: b"91".to_vec()
+            }),
+            10
+        ),
+        Err(BridgeError::EventBindingMismatch)
+    );
+    assert_eq!(stale.client().polls.load(Ordering::SeqCst), 1);
 
     let token = MaxBotToken::new("max.secret-token_ABC").expect("token");
     assert!(!format!("{token:?}").contains("secret-token"));
