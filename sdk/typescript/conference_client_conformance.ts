@@ -1,3 +1,9 @@
+import "./conference_envelope_conformance.ts";
+import "./conference_origin_conformance.ts";
+import "./conference_frame_permissions_conformance.ts";
+import "./conference_transport_security_conformance.ts";
+import "./conference_json_conformance.ts";
+import "./ice_cascade_validation_conformance.ts";
 import {
   UniversalConferenceClient,
   UniversalConferenceHttpError,

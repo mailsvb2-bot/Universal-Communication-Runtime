@@ -38,6 +38,17 @@ pub enum BridgeProviderFailure {
 /// this boundary. The UCR host passes only the exact action/event context admitted by Core.
 pub trait BridgeProvider: fmt::Debug + Send + Sync {
     fn manifest(&self) -> BridgeProviderManifest;
+    /// Obtain a provider-confirmed forward recovery cursor; never acknowledges it.
+    /// # Errors
+    /// Unsupported providers and unconfirmed gaps fail closed.
+    fn history_gap_recovery_cursor(
+        &self,
+        _cursor: &BridgeEventCursor,
+    ) -> Result<BridgeEventCursor, BridgeProviderFailure> {
+        Err(BridgeProviderFailure::NotAccepted(
+            BridgeProviderFailureKind::Rejected,
+        ))
+    }
 
     /// Executes one already-authorized provider action.
     ///
@@ -463,6 +474,120 @@ where
             return Err(BridgeError::EventBindingMismatch);
         }
         Ok(page)
+    }
+
+    /// Read a provider page at the durable checkpoint, without acknowledging it.
+    /// The caller must persist processing outcomes before acknowledging the page.
+    /// # Errors
+    /// Authorization, provider and storage failures are explicit.
+    pub fn poll_ingress(
+        &self,
+        actor: &ScopedPrincipal,
+        integration_id: &IntegrationId,
+        provider: &dyn BridgeProvider,
+        limit: usize,
+    ) -> Result<(ucr_model::BridgeIngressCheckpoint, BridgeEventPage), BridgeError>
+    where
+        S: ucr_core::BridgeIngressStore,
+    {
+        authorize(self.authorization, actor, BRIDGE_EVENTS_READ_PERMISSION)?;
+        self.admit_provider(&actor.scope, integration_id, provider)?;
+        let expected = self
+            .store
+            .bridge_ingress_checkpoint(&actor.scope, integration_id)?;
+        let page = self.poll_events(
+            actor,
+            integration_id,
+            provider,
+            expected.cursor.as_ref(),
+            limit,
+        )?;
+        Ok((expected, page))
+    }
+
+    /// Commit the checkpoint only after the trusted host has durably processed this exact page.
+    /// This does not claim delivery, and callers must use stable external event identities
+    /// for idempotent downstream processing across a crash before acknowledgement.
+    /// # Errors
+    /// Rejects stale checkpoint, invalid page or inadmissible registration.
+    pub fn acknowledge_ingress(
+        &self,
+        actor: &ScopedPrincipal,
+        integration_id: &IntegrationId,
+        provider: &dyn BridgeProvider,
+        expected: &ucr_model::BridgeIngressCheckpoint,
+        page: &BridgeEventPage,
+    ) -> Result<BridgeEventPage, BridgeError>
+    where
+        S: ucr_core::BridgeIngressStore,
+    {
+        authorize(self.authorization, actor, BRIDGE_EVENTS_READ_PERMISSION)?;
+        let (registration, manifest) =
+            self.admit_provider(&actor.scope, integration_id, provider)?;
+        require_data_permission(
+            &registration.manifest,
+            &manifest,
+            BridgeDataPermission::InboundEvents,
+        )?;
+        for event in &page.events {
+            require_capability(&registration.manifest, &manifest, event.capability)?;
+        }
+        self.store
+            .commit_bridge_ingress(&registration, expected, page, false)
+            .map_err(BridgeError::Store)
+    }
+
+    /// Explicitly acknowledge provider-confirmed history loss; never synthesize events.
+    /// # Errors
+    /// Requires management and read permission, exact checkpoint, live provider confirmation.
+    pub fn acknowledge_history_gap(
+        &self,
+        actor: &ScopedPrincipal,
+        integration_id: &IntegrationId,
+        provider: &dyn BridgeProvider,
+        expected: &ucr_model::BridgeIngressCheckpoint,
+    ) -> Result<BridgeEventPage, BridgeError>
+    where
+        S: ucr_core::BridgeIngressStore,
+    {
+        authorize(
+            self.authorization,
+            actor,
+            BRIDGE_REGISTRATION_MANAGE_PERMISSION,
+        )?;
+        authorize(self.authorization, actor, BRIDGE_EVENTS_READ_PERMISSION)?;
+        let (registration, manifest) =
+            self.admit_provider(&actor.scope, integration_id, provider)?;
+        require_data_permission(
+            &registration.manifest,
+            &manifest,
+            BridgeDataPermission::InboundEvents,
+        )?;
+        if self
+            .store
+            .bridge_ingress_checkpoint(&actor.scope, integration_id)?
+            != *expected
+        {
+            return Err(BridgeError::Store(DurableStoreError::Conflict));
+        }
+        let cursor = expected
+            .cursor
+            .as_ref()
+            .ok_or(BridgeError::EventBindingMismatch)?;
+        let next = provider
+            .history_gap_recovery_cursor(cursor)
+            .map_err(map_poll_failure)?;
+        self.store
+            .commit_bridge_ingress(
+                &registration,
+                expected,
+                &BridgeEventPage {
+                    events: vec![],
+                    next_cursor: Some(next),
+                },
+                true,
+            )
+            .map_err(BridgeError::Store)
     }
 
     fn admit_provider(

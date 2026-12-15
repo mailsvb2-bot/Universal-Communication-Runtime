@@ -161,6 +161,13 @@ pub struct VkEventBatch {
 }
 
 pub trait VkApiClient: fmt::Debug + Send + Sync {
+    /// Obtain a provider-confirmed recovery position.
+    /// # Errors
+    /// Unsupported implementations fail closed.
+    fn history_gap_recovery_cursor(&self, _cursor: &str) -> Result<String, VkApiFailure> {
+        Err(VkApiFailure::Rejected)
+    }
+
     /// Sends plain text through VK `messages.send` semantics.
     ///
     /// `random_id` must remain stable for the same canonical bridge action.
@@ -307,6 +314,10 @@ impl VkHttpApiClient {
 }
 
 impl VkApiClient for VkHttpApiClient {
+    fn history_gap_recovery_cursor(&self, cursor: &str) -> Result<String, VkApiFailure> {
+        VkHttpApiClient::history_gap_recovery_cursor(self, cursor)
+    }
+
     fn send_text(
         &self,
         target: VkPeerTarget,
@@ -408,6 +419,31 @@ impl<C> BridgeProvider for VkProvider<C>
 where
     C: VkApiClient,
 {
+    fn history_gap_recovery_cursor(
+        &self,
+        cursor: &BridgeEventCursor,
+    ) -> Result<BridgeEventCursor, BridgeProviderFailure> {
+        let requested = parse_cursor(Some(cursor))
+            .map_err(|_| not_accepted(BridgeProviderFailureKind::Rejected))?
+            .ok_or_else(|| not_accepted(BridgeProviderFailureKind::Rejected))?;
+        let next = self
+            .client
+            .history_gap_recovery_cursor(requested)
+            .map_err(map_poll_failure)?;
+        validate_long_poll_ts(&next)
+            .map_err(|_| not_accepted(BridgeProviderFailureKind::Rejected))?;
+        let old = parse_poll_cursor_text(requested)
+            .map_err(|_| not_accepted(BridgeProviderFailureKind::Rejected))?;
+        let a = old.ts.trim_start_matches('0');
+        let b = next.trim_start_matches('0');
+        if (b.len(), b) <= (a.len(), a) {
+            return Err(not_accepted(BridgeProviderFailureKind::Rejected));
+        }
+        Ok(BridgeEventCursor {
+            token: next.into_bytes(),
+        })
+    }
+
     fn manifest(&self) -> BridgeProviderManifest {
         BridgeProviderManifest {
             provider_id: VK_PROVIDER_ID.to_owned(),

@@ -214,3 +214,11 @@ pub struct BridgeEventPage {
     pub events: Vec<BridgeInboundEvent>,
     pub next_cursor: Option<BridgeEventCursor>,
 }
+
+/// Durable provider ingress position. A recorded gap is not delivery evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BridgeIngressCheckpoint {
+    pub cursor: Option<BridgeEventCursor>,
+    pub generation: u64,
+    pub history_gaps: u64,
+}

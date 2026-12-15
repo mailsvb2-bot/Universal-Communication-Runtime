@@ -847,6 +847,29 @@ pub trait BridgeRegistrationStore: StorageProvider {
     ) -> Result<DurableRecordStatus, DurableStoreError>;
 }
 
+/// Durable provider checkpoint and acknowledged-event identity ledger.
+pub trait BridgeIngressStore: StorageProvider {
+    /// Returns the durable position for one registered integration.
+    /// # Errors
+    /// Returns storage or registration errors.
+    fn bridge_ingress_checkpoint(
+        &self,
+        scope: &TenantScope,
+        integration: &IntegrationId,
+    ) -> Result<ucr_model::BridgeIngressCheckpoint, DurableStoreError>;
+    /// Atomically acknowledges an already processed page and advances its cursor.
+    /// Returns only newly admitted events. A gap requires an empty page.
+    /// # Errors
+    /// Returns conflict for a stale checkpoint or changed event identity, or storage errors.
+    fn commit_bridge_ingress(
+        &self,
+        registration: &BridgeRegistration,
+        expected: &ucr_model::BridgeIngressCheckpoint,
+        page: &ucr_model::BridgeEventPage,
+        history_gap: bool,
+    ) -> Result<ucr_model::BridgeEventPage, DurableStoreError>;
+}
+
 /// Metadata-only crash/idempotency ledger for bridge provider side effects.
 pub trait BridgeActionStore: StorageProvider {
     /// Persists or deduplicates a prepared action record. The record contains no provider plaintext.

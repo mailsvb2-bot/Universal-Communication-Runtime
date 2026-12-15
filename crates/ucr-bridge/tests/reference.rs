@@ -788,3 +788,88 @@ fn inbound_page_is_bounded_and_provider_cannot_spoof_scope_or_integration() {
         Err(BridgeError::InvalidPageLimit)
     );
 }
+
+#[test]
+fn ingress_acknowledgement_is_explicit_and_conflicts_are_atomic() {
+    use ucr_core::BridgeIngressStore;
+    let store = MemoryLocalStore::default();
+    let runtime = BridgeRuntime::new(&AllowAll, &store);
+    let provider = TestProvider::new(manifest(vec![BridgeCapability::Text]), vec![]);
+    runtime
+        .register(&actor(), &integration(), &provider)
+        .expect("register");
+    let event = BridgeInboundEvent {
+        scope: scope(),
+        integration_id: integration(),
+        external_event_id: b"e1".to_vec(),
+        external_conversation_id: b"c1".to_vec(),
+        external_actor_id: None,
+        capability: BridgeCapability::Text,
+        payload: b"hello".to_vec(),
+        occurred_at_unix_ms: 1_700_000_000_001,
+    };
+    let page = BridgeEventPage {
+        events: vec![event],
+        next_cursor: Some(BridgeEventCursor {
+            token: b"1".to_vec(),
+        }),
+    };
+    provider.set_page(page.clone());
+    let (checkpoint, received) = runtime
+        .poll_ingress(&actor(), &integration(), &provider, 10)
+        .expect("poll");
+    assert_eq!(received, page);
+    assert_eq!(
+        store.bridge_ingress_checkpoint(&scope(), &integration()),
+        Ok(checkpoint.clone())
+    );
+    assert_eq!(
+        runtime
+            .poll_ingress(&actor(), &integration(), &provider, 10)
+            .expect("redelivery")
+            .1,
+        page
+    );
+    assert_eq!(
+        runtime.acknowledge_ingress(&actor(), &integration(), &provider, &checkpoint, &received),
+        Ok(page.clone())
+    );
+    assert_eq!(
+        runtime.acknowledge_ingress(&actor(), &integration(), &provider, &checkpoint, &received),
+        Err(BridgeError::Store(DurableStoreError::Conflict))
+    );
+    let current = store
+        .bridge_ingress_checkpoint(&scope(), &integration())
+        .expect("checkpoint");
+    let mut replay = page.clone();
+    replay.next_cursor = Some(BridgeEventCursor {
+        token: b"2".to_vec(),
+    });
+    provider.set_page(replay.clone());
+    let (expected, received) = runtime
+        .poll_ingress(&actor(), &integration(), &provider, 10)
+        .expect("poll replay");
+    assert_eq!(expected, current);
+    assert!(
+        runtime
+            .acknowledge_ingress(&actor(), &integration(), &provider, &expected, &received)
+            .expect("dedup")
+            .events
+            .is_empty()
+    );
+    let current = store
+        .bridge_ingress_checkpoint(&scope(), &integration())
+        .expect("checkpoint");
+    replay.events[0].payload = b"changed".to_vec();
+    replay.next_cursor = Some(BridgeEventCursor {
+        token: b"3".to_vec(),
+    });
+    assert_eq!(
+        runtime.acknowledge_ingress(&actor(), &integration(), &provider, &current, &replay),
+        Err(BridgeError::Store(DurableStoreError::Conflict))
+    );
+    assert_eq!(
+        store.bridge_ingress_checkpoint(&scope(), &integration()),
+        Ok(current)
+    );
+}

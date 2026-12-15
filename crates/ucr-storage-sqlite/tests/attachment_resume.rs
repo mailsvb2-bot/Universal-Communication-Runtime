@@ -128,6 +128,8 @@ fn sqlite_v44_migrates_to_v45_without_inventing_attachment_state() {
         connection
             .execute_batch(
                 "PRAGMA foreign_keys=OFF;
+                 DROP TABLE IF EXISTS bridge_inbound_seen;
+                 DROP TABLE IF EXISTS bridge_ingress_checkpoints;
                  -- Remove newer objects when constructing the v44 fixture.
                  -- This is an authentic pre-v52 historical database. A recovery
                  -- credential table from a current fixture must not survive:
