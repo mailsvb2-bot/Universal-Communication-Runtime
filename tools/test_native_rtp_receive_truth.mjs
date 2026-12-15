@@ -151,6 +151,44 @@ await check('P1-8 sender',async()=>{
   assert.ok(st.changes.some(x=>x.kind==="video"&&x.active===true),"camera on restarts the encoding immediately");
   assert.match(html,/track\.enabled=!track\.enabled;ucrRememberRecoveryDevices\(\);applyToggleLabels\(\);window\.__ucrApplyNativeCameraIntent\?\.\(\);/,"camera toggle applies intent");
 });
+await check('R16 a toggle during restart is applied even without another bandwidth estimate',async()=>{
+  for(const on of [false,true]){
+    const st=harness({cameraEnabled:!on});
+    await st.step(5);
+    st.c.restarting={ice:true};
+    st.bwe=undefined;
+    st.c.localStream={getVideoTracks:()=>[{enabled:on,readyState:"live"}]};
+    st.changes.length=0;
+    await st.c.window.__ucrApplyNativeCameraIntent();
+    assert.deepEqual(st.changes,[]);
+    st.c.restarting=false;
+    await st.step(2);
+    assert.deepEqual(st.changes.map(x=>[x.kind,x.active]),[["video",on]]);
+    assert.equal(health(st).last.cameraIntent,on);
+  }
+});
+await check("R16 foreground repair only resumes the current muted remote element with authenticated frames",async()=>{
+  const stream={},events=[];
+  const video={srcObject:stream,muted:true,paused:true,async play(){events.push("play");}};
+  const c={ui:{remoteVideo:video},document:{hidden:false},sessionActive:true,mediaActive:true,
+    ucrNativeRtpMode:true,e2eeAdapterReady:true,peer:{connectionState:"connected"},restarting:false,
+    remoteStream:stream,Date:{now:()=>4000},window:{
+      __ucrVideoCounters:{lastRenderedAt:1000},__ucrNativeRtpE2ee:{openedVideo:50},
+      __ucrNativeRtpHealth:{last:{openedVideoDelta:3}},ucrRequestRemoteVideoKeyframe:()=>events.push("hint")}};
+  vm.runInNewContext(section("function ucrResumeVisibleNativeVideo(","function policyAllows("),c);
+  for(const [obj,key,value] of [[c.document,"hidden",true],[c,"sessionActive",false],[c,"mediaActive",false],
+    [c,"e2eeAdapterReady",false],[c,"restarting",true],[c.window.__ucrNativeRtpE2ee,"openedVideo",0],
+    [video,"muted",false],[video,"srcObject",{}],[c.peer,"connectionState","disconnected"]]){
+    const saved=obj[key];obj[key]=value;c.ucrResumeVisibleNativeVideo();obj[key]=saved;
+  }
+  assert.deepEqual(events,[]);
+  c.ucrResumeVisibleNativeVideo();
+  assert.deepEqual(events,["play","hint"]);
+  video.paused=false;
+  c.window.__ucrNativeRtpHealth.last.openedVideoDelta=0;
+  c.ucrResumeVisibleNativeVideo();
+  assert.deepEqual(events,["play","hint"],"no hint against a paused source");
+});
 await check('R11 camera intent waits for owned quality mutation',async()=>{
   const st=harness();const sender=st.c.peer.getSenders()[1];
   let release,active=0,overlap=false,once=true;

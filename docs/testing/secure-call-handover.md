@@ -1,0 +1,152 @@
+# Private call handover
+
+The browser, HTTP gateway and Realtime service must be upgraded together.
+Version R16 sends the current `offer_id` on WebRTC restart, answer, ICE and
+close. A successful restart rotates it. The field is optional on the protobuf
+wire to preserve decoding. The service rejects a missing or malformed ID and
+the live provider rejects a retired ID before changing ICE. An R15 page
+talking to the new service can fall back to a scoped peer rebuild. Reload
+both clients before evaluating R16. An older backend cannot enforce this
+check.
+
+## What survives a network change
+
+* A network hint can request ICE restart. A successful restart retains the
+  Join, peer, MLS context, replay protection and media transforms. Verification
+  on a native voice call requires a selected current pair, connected DTLS,
+  repeated advances in authenticated audio and progress in jitter buffer
+  output when available. It works when the other camera is off.
+* A failed ICE transport loses its authorized forwarding routes. The SFU can
+  reuse the same peer only after connection and a fresh route decision.
+  Close retires both directions immediately. The provider still drains
+  accepted ciphertext. A channel carrying only disposable feedback cannot
+  hold close open while waiting for an acknowledgement from a dead path.
+  When the publisher disappears, the SFU continues the subscriber sequence
+  after a confirmed outage. When only the subscriber loses its path, the
+  SFU has already sent those packets and must keep the original sequence
+  numbers. On a NACK it skips pre-restart packets at least a second old
+  and requests a fresh video keyframe once. Newer packets and ordinary
+  loss still use the existing retransmission history.
+* Native senders can opt in to ingress feedback over the existing unordered
+  DTLS channel with the eight ASCII bytes `UCRMON01`. About once a second
+  the SFU may return `UCRRTP01`, a sample number (u32), a count of nonempty
+  audio RTP packets received from this publisher (u32) and elapsed time since
+  the last one in milliseconds (u16, saturated). All integers are big-endian.
+  Reports go back only to the same publisher with a current authorized audio
+  route. No peer identities, IP addresses, media, keys or wall times are sent.
+  Missing, outdated or reordered reports cannot prove an outage. Reported
+  counts cannot grant access, prove decryption or stand in for playout.
+* A browser offline event stops physical capture immediately. Only an
+  admitted heartbeat may resume suspended Direct Call media. Revocation,
+  withdrawal and Leave still stop media. Private mode still requires TURN.
+* On a verified new route, the first loss report can cover the old outage.
+  The sender can limit an existing picture to 24 kbit/s while waiting for
+  fresh feedback, if there is sufficient room above the voice allocation.
+  A second adverse report ends that allowance. The encoder can keep using
+  its measured 40 or 60 ms Opus cadence across the switch only when the
+  same sender, SSRC and encrypted packet counts confirm it.
+
+## Run the regression tests
+
+Run from the repository root with the workspace toolchain, Node 24 and the
+normal project prerequisites. The runtime acceptance test exercises real
+local Join, SQLite, gRPC, live peers, stale restart rejection, delivery and
+revocation.
+
+```sh
+cargo test --locked -p ucr-runtime -p ucr-api-grpc -p ucr-realtime-web \
+  -p ucr-webrtc -p ucr-sfu -p ucr-realtime --features ucr-runtime/experimental-native-rtp
+node tools/test_netswitch_r6.mjs
+node tools/test_path_quality_r5.mjs
+node tools/test_ice_restart_verification_r7.mjs
+node tools/test_first_party_media_recovery.mjs
+node tools/test_native_rtp_receive_truth.mjs
+node tools/test_rtp_field_diagnostics.mjs
+```
+
+### Two Chromium endpoints over local TURN
+
+GitHub Actions runs the `encrypted-audio-video-handover` job in Browser
+Compatibility. It verifies the media bundle from the same commit, builds
+the native RTP provider and exercises normal switches, repeated silent
+uplink loss, silent downlink loss and a prolonged interruption. The GitHub
+runner uses the pinned Python wheels in `tools/requirements-turn-probe.txt`
+for CPython 3.12 on Linux x86-64.
+
+The ignored integration test needs Python 3 with Playwright, Chromium,
+coturn (`turnserver`), a Rust wasm32 target and the browser bundles. Use
+the build from `.github/workflows/browser-compatibility.yml` or run
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.128 --locked
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo build --manifest-path crates/ucr-endpoint-wasm/Cargo.toml \
+  --target wasm32-unknown-unknown --release
+wasm-bindgen "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/ucr_endpoint_wasm.wasm" \
+  --target web --out-dir crates/ucr-realtime-web/static/endpoint-wasm --out-name ucr_endpoint_wasm
+npm exec --yes --package=esbuild@0.25.5 -- \
+  esbuild sdk/typescript/src/reference_browser_media_installer.ts \
+  --bundle --format=esm --platform=browser --target=es2022 \
+  --outfile=crates/ucr-realtime-web/static/endpoint-media/reference_browser_media_installer.js
+```
+
+Run one instance at a time. The fixture binds only to loopback, uses
+disposable TURN credentials, and reserves local relay ports from 46000.
+No application server, external credentials or call dumps are required.
+
+```sh
+run_handover() {
+  UCR_MEDIA_TRANSPORT=rtp cargo test --locked -p ucr-webrtc \
+    --features experimental-native-rtp --test rtp_turn_handover -- --ignored --nocapture
+}
+run_handover
+UCR_TEST_PASSIVE_HANDOVER=1 run_handover
+UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover
+UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover
+UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_DOWNLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover
+UCR_TEST_LONG_HANDOVER=1 UCR_TEST_PASSIVE_HANDOVER=1 run_handover
+```
+
+Two independent browser contexts join a fresh OpenMLS group and exchange
+signed, encrypted synthetic Opus and VP8 frames through the live Rust SFU.
+Each browser uses TCP to TURN. The fixture supplies the signaling link and
+two allowed route decisions. It substitutes for the application admission
+flow and does not exercise production HTTP or heartbeat timeouts.
+
+| Mode | Interruption | What must happen |
+| --- | --- | --- |
+| Default | Retire the left, right and then both TURN allocations | Both sides play new A/V on the same peers after each switch |
+| Passive | Same sequence without an explicit network hint | Browser or media evidence triggers recovery |
+| Silent uplink | Drop traffic from one browser to its TURN server while incoming audio continues | One automatic request per outage and six seconds of continued two-way A/V after each repair |
+| Silent downlink | Drop traffic from TURN to one browser while the other endpoint still hears it | Restore two-way A/V on the existing peers without reporting an uplink failure |
+| Long | Hold local restart signaling for 32.5 seconds after losing both allocations | The original SFU endpoints forward again after ICE failure and reauthorization |
+
+`confirmed_av_ms` includes the interruption, any explicit hold, verification
+and a further observation window. For both browsers this window must show
+more authenticated frames, emitted audio samples, audio energy, decoded
+video and painted frames. The initial `switched=[]` row measures startup.
+`UCR_TEST_RTT_MS` optionally adds 0–400 ms of round-trip delay between
+the first browser and its TURN server, split equally between directions.
+The tests do not emulate cellular radio behavior, VPN routing policy,
+background capture limits or the acoustic quality of a physical device.
+
+## Check a phone and a computer
+
+Use the approved device environment described in
+[the Android test boundary](android-cellular-remote-call.md). Start a
+private video call with both cameras requested. Switch Wi-Fi to cellular
+and back, VPN on and off on each device, then both sides together. Repeat a
+change shortly after recovery. Include switching to the VPN app and back.
+Also check intentional mute, camera off, airplane mode and Leave during a
+restart. Export the redacted reports on both devices before closing the tabs.
+
+Inspect the timelines for the same interval on both devices. A gap in
+`sealedVideoDelta` with `cameraIntent` still true can be separated into
+source interruption (`cameraSourceMuted`, `sourceVideoDelta`) and sender
+adaptation (`tier`, `videoEncodingActive`, `encodedVideoDelta`). Compare
+`sfuAudioDelta` and `sfuAudioStallMs` with authenticated audio, fresh playout
+and the remote report. Check selected relay evidence, actual rendered video,
+audible gaps, delayed second freezes, repeated retries and capture teardown.
+Usable video requires capacity above the encrypted voice budget. Record any
+period without a usable network separately from recovery after it returns.

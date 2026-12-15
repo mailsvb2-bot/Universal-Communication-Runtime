@@ -282,6 +282,59 @@ jobs:
         shell: bash
         run: adb emu kill >/dev/null 2>&1 || true
 
+  encrypted-handover:
+    name: encrypted-audio-video-handover
+    runs-on: ubuntu-24.04
+    needs: desktop-browser-smoke
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      UCR_MEDIA_TRANSPORT: rtp
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Download exact revision browser media
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ucr-browser-media-${{ github.sha }}
+          path: crates/ucr-realtime-web/static
+      - name: Verify browser media and build the real SFU fixture
+        run: |
+          (cd crates/ucr-realtime-web/static && sha256sum -c SHA256SUMS)
+          rustup show
+          cargo test --locked -p ucr-webrtc --features experimental-native-rtp --test rtp_turn_handover --no-run
+      - name: Prepare local-only TURN and browser driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          google-chrome --version
+          python3 -m pip install --only-binary=:all: --require-hashes --target "$RUNNER_TEMP/driver" \
+            -r tools/requirements-turn-probe.txt
+          # Extract verified packages without installing or starting a system relay.
+          if ! command -v turnserver; then
+            mkdir -p "$RUNNER_TEMP/archives/partial"
+            bash tools/ci_install_apt_packages.sh --download-only \
+              -o "Dir::Cache::archives=$RUNNER_TEMP/archives" coturn
+            for package in "$RUNNER_TEMP"/archives/*.deb; do
+              dpkg-deb --extract "$package" "$RUNNER_TEMP/turn"
+            done
+            echo "$RUNNER_TEMP/turn/usr/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Exchange OpenMLS-protected Opus and VP8 across lost TURN allocations
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$RUNNER_TEMP/driver"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          command -v turnserver
+          run_handover() {
+            cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
+              --test rtp_turn_handover -- --ignored --nocapture
+          }
+          run_handover
+          UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover
+          UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_DOWNLINK=1 run_handover
+          UCR_TEST_PASSIVE_HANDOVER=1 UCR_TEST_LONG_HANDOVER=1 run_handover
+
   desktop-safari:
     name: desktop-safari
     runs-on: macos-15-intel

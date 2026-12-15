@@ -528,6 +528,7 @@ async fn create_audio_channel(
 struct UnorderedE2eeChannel {
     channel: Arc<RTCDataChannel>,
     peer_speaks_v2: Arc<AtomicBool>,
+    wants_audio_receipts: Arc<AtomicBool>,
     keyframe_wanted: Arc<AtomicBool>,
     /// This subscriber lost a video frame and asked for a fresh keyframe.
     subscriber_wants_keyframe: Arc<AtomicBool>,
@@ -535,6 +536,13 @@ struct UnorderedE2eeChannel {
 }
 
 impl LiveWebRtcE2eeChannel {
+    pub(crate) fn audio_receipts(&self) -> Option<AudioReceipts> {
+        self.unordered.as_ref().map(|u| AudioReceipts {
+            channel: Arc::downgrade(&u.channel),
+            enabled: Arc::clone(&u.wants_audio_receipts),
+        })
+    }
+
     /// Returns (and clears) a pending request for a keyframe caused by an
     /// unrecoverable loss on the unordered channel.
     #[allow(dead_code)] // Consumed once the media source path is wired.
@@ -542,6 +550,40 @@ impl LiveWebRtcE2eeChannel {
         self.unordered
             .as_ref()
             .is_some_and(|u| u.keyframe_wanted.swap(false, Ordering::SeqCst))
+    }
+}
+
+// Optional feedback to the same publisher over its DTLS channel. No user
+// payload, participant, wall clock, RTP sequence number or media key crosses
+// this boundary. A control hint never selects the v2 media transport.
+pub(crate) struct AudioReceipts {
+    channel: Weak<RTCDataChannel>,
+    enabled: Arc<AtomicBool>,
+}
+
+impl AudioReceipts {
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn report(&self, sample: u32, received: u32, quiet_ms: u16) {
+        let Some(channel) = self.channel.upgrade() else {
+            return;
+        };
+        // A one-way outage also delays SCTP selective acknowledgements.
+        // Allow up to four tiny reports in flight. Never queue a backlog
+        // against the media channel or the RTCP timer.
+        let _ = tokio::time::timeout(Duration::from_millis(40), async {
+            let mut wire = [0; 18];
+            if channel.buffered_amount().await <= 3 * wire.len() {
+                wire[..8].copy_from_slice(b"UCRRTP01");
+                wire[8..12].copy_from_slice(&sample.to_be_bytes());
+                wire[12..16].copy_from_slice(&received.to_be_bytes());
+                wire[16..].copy_from_slice(&quiet_ms.to_be_bytes());
+                let _ = channel.send(&Bytes::copy_from_slice(&wire)).await;
+            }
+        })
+        .await;
     }
 }
 
@@ -733,6 +775,11 @@ impl LiveWebRtcE2eeChannel {
         &self,
         deadline: Instant,
     ) -> Result<(), crate::WebRtcProviderError> {
+        if let Some(unordered) = &self.unordered {
+            unordered
+                .wants_audio_receipts
+                .store(false, Ordering::Relaxed);
+        }
         wait_for_buffered_amount_zero(
             || self.channel.buffered_amount(),
             || {
@@ -742,7 +789,14 @@ impl LiveWebRtcE2eeChannel {
             deadline,
         )
         .await?;
-        if let Some(unordered) = &self.unordered {
+        // send() can select v2 only after this monotonic flag is set.
+        // Holding the send lane with it still false proves this channel
+        // has carried only disposable hints. A lost SCTP acknowledgement
+        // for an 18-byte receipt must not block Close for the RPC deadline.
+        // Never infer that a buffer is safe to skip from its size.
+        if let Some(unordered) = &self.unordered
+            && unordered.peer_speaks_v2.load(Ordering::SeqCst)
+        {
             wait_for_buffered_amount_zero(
                 || unordered.channel.buffered_amount(),
                 || {
@@ -938,6 +992,8 @@ async fn create_unordered_channel(
         .await
         .map_err(|_| crate::WebRtcProviderError::Internal)?;
     let peer_speaks_v2 = Arc::new(AtomicBool::new(false));
+    let wants_audio_receipts = Arc::new(AtomicBool::new(false));
+    let receipt_opt_in = Arc::clone(&wants_audio_receipts);
     let keyframe_wanted = Arc::new(AtomicBool::new(false));
     let subscriber_wants_keyframe = Arc::new(AtomicBool::new(false));
     let reassembler = Arc::new(tokio::sync::Mutex::new(WebRtcE2eeLossyReassembler::new()));
@@ -949,6 +1005,10 @@ async fn create_unordered_channel(
         session_id.clone(),
     );
     channel.on_message(Box::new(move |message| {
+        if !message.is_string && message.data.as_ref() == b"UCRMON01" {
+            receipt_opt_in.store(true, Ordering::Relaxed);
+            return Box::pin(async {});
+        }
         let reassembler = Arc::clone(&reassembler);
         let ingress_tx = ingress_tx.clone();
         let session_id = cb_session.clone();
@@ -1010,6 +1070,7 @@ async fn create_unordered_channel(
     Ok(UnorderedE2eeChannel {
         channel,
         peer_speaks_v2,
+        wants_audio_receipts,
         keyframe_wanted,
         subscriber_wants_keyframe,
         recent_video_sources: RecentVideoSources::default(),

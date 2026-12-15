@@ -4251,6 +4251,7 @@ dependencies = [
  "bytes",
  "openssl",
  "rustls",
+ "serde_json",
  "tokio",
  "ucr-model",
  "ucr-protocol",

@@ -6,10 +6,10 @@ import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
 const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
-const begin=html.indexOf("    const initialCandidates=pendingCandidates.splice(0);");
-const end=html.indexOf("    // SDP completion must not overwrite",begin);
+const begin=html.indexOf("async function ucrDrainIceCandidates(");
+const end=html.indexOf("\n}",begin);
 assert.ok(begin>=0&&end>begin,"canonical WebRTC ICE drain unavailable");
-const block=html.slice(begin,end);
+const block=html.slice(begin,end+2);
 assert.match(block,/Promise\.allSettled\(/);
 assert.match(block,/initialCandidates\.slice\(offset,offset\+4\)/);
 assert.match(block,/ensureOwnedPeer\(\)/);
@@ -17,8 +17,8 @@ assert.ok(block.indexOf("const settled=await Promise.allSettled")<
   block.indexOf("const rejected=settled.find"),
   "close/revocation must await all candidate writes before cleanup");
 const load=(scope)=>{
-  vm.runInNewContext("async function drain(){\n"+block+"\n}\nthis.drain=drain;",scope);
-  return scope.drain();
+  vm.runInNewContext(block,scope);
+  return scope.ucrDrainIceCandidates(scope.pendingCandidates,scope.ensureOwnedPeer,scope.sendCandidate);
 };
 let active=0,maximum=0,finished=[];
 await load({

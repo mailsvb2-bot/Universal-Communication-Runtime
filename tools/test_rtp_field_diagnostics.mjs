@@ -25,7 +25,9 @@ vm.runInNewContext(part("const UCR_HISTORY_PREFIX=","function ucrFreezePreLeaveS
   'this.bind=id=>{ucrHistoryIdentity="test";ucrHistoryAttempt=id;}',c);
 c.bind("first");
 for(let i=0;i<1204;i++){
-  c.ucrRecordRtpSample(i,{samples:i%600,last:{bweKbps:127,rttMs:83},quality:{target:0},
+  c.ucrRecordRtpSample(i,{samples:i%600,last:{bweKbps:127,rttMs:83,cameraIntent:true,
+    cameraSourceMuted:false,videoEncodingActive:false,sourceVideoDelta:28,encodedVideoDelta:0,
+    sealedVideoDelta:0,openedVideoDelta:3,pair:"succeeded",consentAgeMs:32},quality:{target:0},
     voice:{ptime:60},audio:{freshPlayout:false},video:{decodedFps:0},recovery:{videoState:"remote-video-paused"}});
 }
 c.ucrArchiveDiagnostics("rebuild",true);
@@ -36,6 +38,11 @@ assert.equal(a.timeline.dropped,4);
 assert.equal(a.timeline.rows[0][0],4);
 assert.equal(a.timeline.rows.at(-1)[1],3);
 assert.equal(a.timeline.rows[0].length,a.timeline.columns.length);
+for(const [field,value] of Object.entries({cameraIntent:true,cameraSourceMuted:false,videoEncodingActive:false,
+  sourceVideoDelta:28,encodedVideoDelta:0,sealedVideoDelta:0,openedVideoDelta:3,pairState:"succeeded",
+  consentAgeMs:32,measuredAudioWireKbps:null})){
+  assert.equal(a.timeline.rows[0][a.timeline.columns.indexOf(field)],value,field);
+}
 assert.equal(b.timeline,undefined,"a new attempt must not inherit another's timeline");
 
 for(let i=0;i<30;i++)c.ucrNoteIceCandidateError({url:"turn:secret@relay.invalid?transport=tcp&token=secret",errorCode:701,errorText:"private"});
@@ -125,6 +132,32 @@ stats.get("relay").relayProtocol="untrusted-value";
 await c.ucrCaptureIceStats(pc);
 assert.equal(snap().relayEvidence,"unverified");assert.equal(snap().relayProtocol,null);
 assert.equal(stopped,0);
+pc.localDescription={sdp:"v=0\r\na=ice-ufrag:current-generation\r\n"};
+Object.assign(stats.get("relay"),{candidateType:"relay",relayProtocol:"tcp",usernameFragment:"retired-generation"});
+await c.ucrCaptureIceStats(pc);
+assert.equal(snap().relayEvidence,"unverified");
+assert.equal(pc.__ucrIceProof,null,"the previous allocation can still report succeeded");
+stats.get("relay").usernameFragment="current-generation";
+stats.get("t").iceLocalUsernameFragment="retired-generation";
+await c.ucrCaptureIceStats(pc);
+assert.equal(pc.__ucrIceProof,null,"candidate and transport credentials must agree");
+stats.get("t").iceLocalUsernameFragment="current-generation";
+pc.remoteDescription={sdp:"v=0\r\na=ice-ufrag:new-remote\r\n"};
+const far={type:"remote-candidate",candidateType:"relay"};
+stats.set("far",far);stats.get("live").remoteCandidateId="far";
+far.usernameFragment="old-remote";
+await c.ucrCaptureIceStats(pc);
+assert.equal(pc.__ucrIceProof,null,"discard previous server allocation");
+far.usernameFragment="new-remote";
+stats.get("live").state="in-progress";
+await c.ucrCaptureIceStats(pc);
+assert.equal(pc.__ucrIceProof,null);
+stats.get("live").state="succeeded";
+stats.set("playout",{type:"inbound-rtp",kind:"audio",jitterBufferEmittedCount:960});
+await c.ucrCaptureIceStats(pc);
+assert.equal(pc.__ucrIceProof.emitted,960);
+assert.equal(snap().relayEvidence,"relay");
+assert.doesNotMatch(JSON.stringify(snap()),/current-generation|retired-generation|new-remote|old-remote|ice-ufrag/);
 const direct=structuredClone(stats);
 direct.get("t").selectedCandidatePairId="old";
 for(const invalidation of ["sample","restart","replacement"]){

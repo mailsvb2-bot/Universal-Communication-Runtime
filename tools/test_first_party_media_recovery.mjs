@@ -173,7 +173,7 @@ async function exerciseIceRestart(status,firstParty){
   const ctx={restarting:false,sessionActive:true,mediaActive:true,
     claims:{call_id:firstParty?"fp-m-test":"conference",expires:Date.now()+(firstParty?-60000:60000)},
     navigator:{onLine:true},peer:{},webrtcNeedsPeerRebuild:false,
-    sessionLifecycleGeneration:9,Date,
+    sessionLifecycleGeneration:9,mediaCaptureGeneration:3,Date,
     restartIce:async()=>{const e=new Error("rejected");e.status=status;throw e;},
     restartWebRtc:async()=>{events.push("rebuild");},
     retireRejectedFirstPartyMedia:async()=>{events.push("retire");},
@@ -186,6 +186,101 @@ assert.deepEqual(await exerciseIceRestart(401,true),["retire"]);
 assert.deepEqual(await exerciseIceRestart(403,false),["end"]);
 assert.deepEqual(await exerciseIceRestart(503,true),["rebuild"]);
 console.log("PASS: rejected ICE restart never rebuilds a revoked grant; transient retry stays canonical");
+
+// A Direct Call keeps the same Join and bearer across network suspension.
+// Retire one peer with the actual teardown code, install its replacement, then
+// deliver the old HTTP reply while ANOTHER ICE recovery owns the new peer.
+const transportCode=html.slice(html.indexOf("function teardownPeer("),html.indexOf("async function closeServerPeer("))+
+  html.slice(html.indexOf("async function restartIce("),html.indexOf("async function activateAdmittedMedia("));
+async function lateTransportReply(operation,outcome){
+  const events=[],requests=[];
+  const startWebRtc=async()=>events.push("start");
+  const install=offerId=>{
+    startWebRtc.offerId=offerId;
+    startWebRtc.offerOwner={offerId,claims:{session_id:"same-session"},token:"same-grant"};
+    return {connectionState:"connected",close(){this.connectionState="closed";}};
+  };
+  const old=install("a".repeat(43));
+  const deferred=()=>new Promise((resolve,reject)=>requests.push({resolve,reject}));
+  const c={sessionActive:true,mediaActive:true,restarting:false,navigator:{onLine:true},Date,
+    sessionLifecycleGeneration:8,mediaCaptureGeneration:4,peer:old,claims:{call_id:"fp-m-joined"},
+    ui:{webrtcState:{},state:{},status:{},remoteVideo:{}},remoteStream:{},
+    webrtcRetryTimer:null,webrtcNeedsPeerRebuild:false,e2eeAdapterStarted:true,
+    ucrNativeRtpFrameLoop:0,ucrNativeRtpAudio:null,resetReceiveRoster(){},detachE2eeChannel(){},
+    closeE2eeTransport(){},startWebRtc,joinedDirectMediaLifetime:()=>true,
+    api:deferred,closeServerPeer:(keepalive,id)=>id?events.push("close-"+id[0]):deferred(),
+    ucrRecordDiagnostic(){},retireRejectedFirstPartyMedia:async()=>events.push("retire"),
+    scheduleWebRtcRetry:()=>events.push("retry")};
+  vm.runInNewContext(transportCode,c);
+  const first=operation==="restart"?c.recoverWebRtc():c.restartWebRtc(false);
+  assert.equal(requests.length,1);
+  c.teardownPeer();
+  assert.equal(c.restarting,false,"a retired peer cannot block recovery on the next path");
+  c.peer=install("b".repeat(43));
+  const second=c.restartIce(),owner=c.restarting;
+  assert.equal(requests.length,2);
+  if(typeof outcome==="number")requests[0].reject(Object.assign(new Error("late"),{status:outcome}));
+  else if(operation==="restart")requests[0].resolve({json:async()=>({offer_id:"c".repeat(43)})});
+  else requests[0].resolve(outcome);
+  await first;
+  assert.equal(c.restarting,owner,"a stale finally must not release another recovery");
+  assert.equal(c.peer.connectionState,"connected");
+  assert.equal(startWebRtc.offerId,"b".repeat(43));
+  assert.deepEqual(events,outcome==="rotated"?["close-c"]:[],
+    "a stale response cannot retire, tear down, start or retry a replacement");
+  requests[1].reject(new Error("test complete"));
+  await assert.rejects(second,/test complete/);
+  assert.equal(c.restarting,false);
+}
+for(const outcome of [403,503,"rotated"])await lateTransportReply("restart",outcome);
+for(const outcome of ["authorization_denied","retry",undefined])await lateTransportReply("close",outcome);
+console.log("PASS: late ICE/close results cannot retire a re-admitted peer or unlock its recovery");
+
+// Losing the restart response leaves the server with a *new* offer which the
+// old scoped close cannot retire. Exercise the real chain through /start.
+async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code="webrtc_start_rejected"}={}){
+  const calls=[],admissions=[],delays=[];
+  const grant="joined",old="a".repeat(43),identity={session_id:"same-session"};
+  const c={sessionActive:true,mediaActive:true,navigator:{onLine:true},restarting:false,
+    sessionLifecycleGeneration:8,mediaCaptureGeneration:4,token:grant,body:()=>identity,
+    claims:{call_id:direct?"fp-m-joined":"room",expires:Date.now()+60_000},
+    ui:{privacyMode:{value:"private"},webrtcState:{},state:{},status:{},remoteVideo:{}},
+    peer:{connectionState:"disconnected",close(){}},remoteStream:{},
+    webrtcRetryTimer:null,webrtcNeedsPeerRebuild:false,e2eeAdapterStarted:true,
+    WEBRTC_RETRY_DELAYS_MS:[250,500,1000,2000],webrtcRecoveryAttempt:0,
+    ucrNativeRtpFrameLoop:0,ucrNativeRtpAudio:null,resetReceiveRoster(){},detachE2eeChannel(){},
+    requireCanonicalMediaHostReady(){},ucrSetMediaActivationStage(){},ucrRecordDiagnostic(){},
+    setTimeout(_fn,ms){delays.push(ms);return delays.length;},clearTimeout(){},
+    endUnverifiedMedia:async(generation,_message,auto)=>{admissions.push([generation,auto]);},
+    async api(path,payload,_signal,_keepalive,bearer){
+      assert.equal(bearer,grant);
+      const step=path.split("/").pop();
+      calls.push(step);
+      if(step==="restart"){assert.equal(payload.offer_id,old);throw new TypeError("response lost");}
+      if(step==="close"){assert.equal(payload.offer_id,old,"no wildcard close");return {};}
+      assert.equal(step,"start");
+      throw Object.assign(new Error("conflict"),{status:codes.shift(),code});
+    }};
+  vm.runInNewContext(lifetime+html.slice(html.indexOf("function teardownPeer("),
+    html.indexOf("async function activateAdmittedMedia(")),c);
+  c.startWebRtc.offerId=old;
+  c.startWebRtc.offerOwner={offerId:old,claims:identity,token:grant};
+  for(let i=0;codes.length;i++){
+    if(i===newJoinAt)c.sessionLifecycleGeneration++;
+    const remaining=codes.length;
+    await c.recoverWebRtc();
+    assert.equal(codes.length,remaining-1);
+    assert.equal(c.restarting,false);
+  }
+  assert.deepEqual(calls.slice(0,3),["restart","close","start"]);
+  assert.ok(calls.slice(3).every(step=>step==="start"));
+  return {admissions,delays};
+}
+assert.deepEqual(await lostOffer(),{admissions:[[8,true]],delays:[250,500,1000]});
+for(const options of [{direct:false},{newJoinAt:2},{code:"webrtc_remote_rejected"},{codes:[409,409,503,409,409]}]){
+  assert.deepEqual((await lostOffer(options)).admissions,[],"only consecutive start conflicts on one Direct Join qualify");
+}
+console.log("PASS: lost offer response gets bounded recovery without an unscoped close or signed Join replay");
 const activationStart=html.indexOf("async function activateAdmittedMedia(){");
 const activationEnd=html.indexOf("async function applyAdmissionState(state){",activationStart);
 assert.ok(activationStart>=0&&activationEnd>activationStart);

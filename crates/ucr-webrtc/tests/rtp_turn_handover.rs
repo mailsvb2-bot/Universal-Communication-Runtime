@@ -1,0 +1,142 @@
+//! Opt-in local integration probe. The child owns two synthetic browser
+//! endpoints and disposable TURN allocations. Only signalling crosses stdio.
+#![cfg(feature = "experimental-native-rtp")]
+
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Command, Stdio},
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+use ucr_model::{
+    IceCredentialType, IceServerConfig, IceTransportPolicy, OpaqueId, SessionId,
+    WebRtcIceCandidate, WebRtcSdpType, WebRtcSessionDescription,
+};
+use ucr_webrtc::{
+    LiveWebRtcProvider, RTP_ROUTE_REFRESH, WebRtcProvider, WebRtcProviderError,
+    WebRtcSessionConfig, rtp_forward_counters, rtp_media_transport_enabled_from_env,
+    set_rtp_routes, webrtc_offer_id,
+};
+
+fn session(side: u64) -> SessionId {
+    assert!(side < 2);
+    SessionId::from_opaque(OpaqueId::new(format!("handover-test-{side}")).unwrap())
+}
+
+fn signal(provider: &LiveWebRtcProvider, request: &Value) -> Result<Value, WebRtcProviderError> {
+    let session_id = session(request["side"].as_u64().unwrap());
+    let payload = &request["payload"];
+    let offer_id = payload["offer_id"].as_str().unwrap_or_default();
+    let op = request["op"].as_str().unwrap();
+    match op {
+        "start" | "restart" => {
+            let port = u16::try_from(request["port"].as_u64().unwrap()).unwrap();
+            let config = WebRtcSessionConfig {
+                session_id: session_id.clone(),
+                ice_servers: vec![IceServerConfig {
+                    urls: vec![format!("turn:127.0.0.1:{port}?transport=udp")],
+                    username: Some("test".into()),
+                    credential: Some(request["credential"].as_str().unwrap().to_owned()),
+                    credential_type: IceCredentialType::Password,
+                }],
+                ice_transport_policy: IceTransportPolicy::RelayOnly,
+            };
+            let offer = if op == "start" {
+                provider.create_session(&config)?
+            } else {
+                provider.restart_session_if_offer_matches(&config, offer_id)?
+            };
+            let id = webrtc_offer_id(&offer.sdp);
+            assert_eq!(provider.session_offer_id(&session_id)?, id);
+            Ok(json!({"offer_id":id, "sdp":offer.sdp, "sdp_type":"offer"}))
+        }
+        "remote-description" => {
+            let answer = WebRtcSessionDescription {
+                session_id,
+                sdp_type: WebRtcSdpType::Answer,
+                sdp: payload["sdp"].as_str().unwrap().to_owned(),
+            };
+            provider.set_remote_description_if_offer_matches(&answer, offer_id)?;
+            Ok(json!({}))
+        }
+        "ice" => {
+            let candidate = WebRtcIceCandidate {
+                session_id,
+                candidate: payload["candidate"].as_str().unwrap().to_owned(),
+                sdp_mid: payload["sdp_mid"].as_str().map(str::to_owned),
+                sdp_mline_index: payload["sdp_mline_index"]
+                    .as_u64()
+                    .map(|n| u16::try_from(n).unwrap()),
+            };
+            provider.add_remote_candidate_if_offer_matches(&candidate, offer_id)?;
+            Ok(json!({}))
+        }
+        "close" => {
+            provider.close_session_if_offer_matches(&session_id, offer_id)?;
+            Ok(json!({}))
+        }
+        _ => panic!("unexpected handover probe operation"),
+    }
+}
+
+#[test]
+#[ignore = "requires local Chromium, Python Playwright, coturn and built browser bundles"]
+fn two_chromium_clients_survive_turn_handover() {
+    assert!(
+        rtp_media_transport_enabled_from_env(),
+        "set UCR_MEDIA_TRANSPORT=rtp"
+    );
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let provider = LiveWebRtcProvider::with_e2ee_ingress(tx).unwrap();
+    // The test fixture substitutes only the two-device admission decision.
+    // Production expiry, route binding, metering and forwarding still run.
+    let (stop, done) = mpsc::channel::<()>();
+    let routes = std::thread::spawn(move || {
+        while done.recv_timeout(RTP_ROUTE_REFRESH) == Err(mpsc::RecvTimeoutError::Timeout) {
+            for side in 0..=1 {
+                let recipients = Some(vec![session(1 - side)]);
+                set_rtp_routes(
+                    &session(side),
+                    recipients.clone(),
+                    recipients,
+                    Some(Arc::new(|_| true)),
+                );
+            }
+        }
+    });
+    let mut child = Command::new("python3")
+        .arg("../../tools/rtp_turn_handover.py")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut replies = child.stdin.take().unwrap();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let response = signal(&provider, &request).unwrap_or_else(|_| json!({"error":true}));
+        writeln!(replies, "{response}").unwrap();
+    }
+    let result = child.wait().unwrap();
+    drop(stop);
+    routes.join().unwrap();
+    let counts = rtp_forward_counters();
+    for side in 0..=1 {
+        // The browser and its TURN server are already gone. In particular
+        // no SCTP ACK for outstanding RTP feedback will ever arrive.
+        let started = Instant::now();
+        provider.close_session(&session(side)).unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("retired endpoint {side} in {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "browser close deadline");
+        assert_eq!(
+            provider.session_offer_id(&session(side)),
+            Err(WebRtcProviderError::SessionUnavailable)
+        );
+    }
+    assert!(result.success());
+    assert!(counts.audio_packets > 0 && counts.video_frame_starts > 0);
+    assert_eq!(counts.audio_packets, counts.audio_packets_sealed);
+    assert_eq!(counts.video_frame_starts, counts.video_frame_starts_sealed);
+    eprintln!("{counts:?}");
+}

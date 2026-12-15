@@ -481,6 +481,8 @@ message RealtimeRestartWebRtcRequest {
   TenantScope scope = 1;
   OpaqueId call_id = 2;
   OpaqueId session_id = 3;
+  // Required by the service. Only the current transport may rotate its ICE offer.
+  optional string offer_id = 4;
 }
 
 message RealtimeRestartWebRtcResponse {

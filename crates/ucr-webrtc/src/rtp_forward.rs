@@ -17,7 +17,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, LazyLock, Mutex, Weak,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -63,6 +63,15 @@ pub enum RtpRouteKind {
     Video,
 }
 
+impl RtpRouteKind {
+    const fn clock_hz(self) -> u32 {
+        match self {
+            Self::Audio => 48_000,
+            Self::Video => 90_000,
+        }
+    }
+}
+
 /// Route snapshot older than this is treated as revoked (fail closed).
 pub const RTP_ROUTE_MAX_AGE: Duration = Duration::from_secs(1);
 
@@ -90,7 +99,7 @@ pub fn rtp_publisher_sessions() -> Vec<SessionId> {
         return Vec::new();
     };
     hub.iter()
-        .filter(|(_, entry)| entry.peer.strong_count() > 0)
+        .filter(|(_, entry)| entry.peer.strong_count() > 0 && !entry.failed.load(Ordering::Relaxed))
         .filter_map(|(id, _)| ucr_model::OpaqueId::new(id.clone()).ok())
         .map(SessionId::from_opaque)
         .collect()
@@ -106,7 +115,10 @@ pub fn set_rtp_routes(
 ) {
     let publisher_key = key(publisher);
     let Ok(hub) = HUB.lock() else { return };
-    let Some(owner) = hub.get(&publisher_key) else {
+    let Some(owner) = hub
+        .get(&publisher_key)
+        .filter(|p| !p.failed.load(Ordering::Relaxed))
+    else {
         return;
     };
     let convert = |targets: Option<Vec<SessionId>>| {
@@ -115,7 +127,11 @@ pub fn set_rtp_routes(
             .into_iter()
             .flatten()
             .map(|id| key(&id))
-            .filter_map(|id| hub.get(&id).map(|target| (id, Arc::downgrade(target))))
+            .filter_map(|id| {
+                hub.get(&id)
+                    .filter(|p| !p.failed.load(Ordering::Relaxed))
+                    .map(|target| (id, Arc::downgrade(target)))
+            })
             .collect::<Vec<_>>()
     };
     let snapshot = RouteSnapshot {
@@ -301,6 +317,12 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
 
 struct RtpEndpoint {
     peer: Weak<RTCPeerConnection>,
+    // Accessed under HUB alongside the identity and current route snapshot.
+    failed: AtomicBool,
+    transport_generation: AtomicU64,
+    last_ice_restart_ms: AtomicU64,
+    audio_received: AtomicU32,
+    last_audio_ms: AtomicU64,
     audio: Arc<TrackLocalStaticRTP>,
     video: Arc<TrackLocalStaticRTP>,
     audio_feedback: StreamFeedback,
@@ -321,14 +343,22 @@ struct RtpEndpoint {
 /// its no-decodable-frame keyframe timeout). Here insertion order is
 /// irrelevant: a slot is valid only for the exact sequence number it holds.
 struct PacketHistory {
-    slots: Vec<Option<(u16, webrtc::rtp::packet::Packet, u64)>>,
+    slots: Vec<Option<SentPacket>>,
+    expired_repair_at: u64,
     /// Requested by the subscriber but never forwarded: seq -> first request ms.
     missing: HashMap<u16, u64>,
     /// Sequence numbers proven to carry no media (lost padding probes).
     padding_gaps: Vec<Option<u16>>,
     owner: Option<(String, Weak<RtpEndpoint>)>,
+    generations: (u64, u64),
     /// Subscriber-leg numbering, see [`LegNumbering`]. Survives `bind`.
     numbering: LegNumbering,
+}
+
+struct SentPacket {
+    packet: webrtc::rtp::packet::Packet,
+    sent_at: u64,
+    resent_at: u64,
 }
 
 /// The subscriber leg owns its RTP sequence-number and timestamp space.
@@ -348,6 +378,9 @@ struct LegNumbering {
     seq_offset: u16,
     ts_offset: u32,
     last: Option<(u16, u32, u64)>,
+    /// Distance from the first packet of a rebased stream. An older
+    /// retransmission would reuse the preceding stream's SRTP index.
+    span: u16,
 }
 
 impl LegNumbering {
@@ -357,11 +390,13 @@ impl LegNumbering {
         self.stream = None;
     }
 
-    fn map(&mut self, packet: &mut webrtc::rtp::packet::Packet, clock_hz: u32, now: u64) {
+    fn map(&mut self, packet: &mut webrtc::rtp::packet::Packet, clock_hz: u32, now: u64) -> bool {
         let ssrc = packet.header.ssrc;
-        if self.stream != Some(ssrc) {
+        let changed = self.stream != Some(ssrc);
+        if changed {
             self.stream = Some(ssrc);
             if let Some((seq, ts, at)) = self.last {
+                self.span = 0;
                 let elapsed = now.saturating_sub(at).saturating_mul(u64::from(clock_hz)) / 1_000;
                 let advance =
                     u32::try_from(elapsed.clamp(1, u64::from(u32::MAX >> 2))).unwrap_or(1);
@@ -372,6 +407,7 @@ impl LegNumbering {
                     .wrapping_add(advance)
                     .wrapping_sub(packet.header.timestamp);
             } else {
+                self.span = u16::MAX;
                 self.seq_offset = 0;
                 self.ts_offset = 0;
             }
@@ -379,12 +415,17 @@ impl LegNumbering {
         packet.header.sequence_number = packet.header.sequence_number.wrapping_add(self.seq_offset);
         packet.header.timestamp = packet.header.timestamp.wrapping_add(self.ts_offset);
         let seq = packet.header.sequence_number;
-        if self
-            .last
-            .is_none_or(|(last, _, _)| seq.wrapping_sub(last).cast_signed() > 0)
-        {
-            self.last = Some((seq, packet.header.timestamp, now));
+        if let Some((last, _, _)) = self.last {
+            let delta = seq.wrapping_sub(last).cast_signed();
+            if delta <= 0 {
+                return delta.unsigned_abs() <= self.span;
+            }
+            if !changed {
+                self.span = self.span.saturating_add(delta.unsigned_abs());
+            }
         }
+        self.last = Some((seq, packet.header.timestamp, now));
+        true
     }
 
     fn map_seq(&self, publisher_seq: u16) -> u16 {
@@ -406,10 +447,12 @@ const RTP_RESEND_GAP_MS: u64 = 20;
 impl PacketHistory {
     fn new() -> Self {
         Self {
-            slots: vec![None; RTP_HISTORY_SLOTS],
+            slots: (0..RTP_HISTORY_SLOTS).map(|_| None).collect(),
+            expired_repair_at: 0,
             missing: HashMap::new(),
             padding_gaps: vec![None; RTP_HISTORY_SLOTS],
             owner: None,
+            generations: (0, 0),
             numbering: LegNumbering::default(),
         }
     }
@@ -423,16 +466,52 @@ impl PacketHistory {
         self.numbering = numbering;
     }
 
-    fn bind(&mut self, source: &str, owner: &Arc<RtpEndpoint>) {
-        if self
-            .owner
+    fn publisher(&self, subscriber: &RtpEndpoint) -> Option<(String, Arc<RtpEndpoint>)> {
+        let (id, weak) = self.owner.as_ref()?;
+        let owner = weak.upgrade()?;
+        (self.generations == owner.leg_generations(subscriber)).then(|| (id.clone(), owner))
+    }
+
+    fn bound_to(&self, source: &str, owner: &Arc<RtpEndpoint>, generations: (u64, u64)) -> bool {
+        self.owner
             .as_ref()
             .is_some_and(|(id, old)| id == source && old.ptr_eq(&Arc::downgrade(owner)))
-        {
-            return;
+            && self.generations == generations
+    }
+
+    fn bind(
+        &mut self,
+        source: &str,
+        owner: &Arc<RtpEndpoint>,
+        subscriber: &RtpEndpoint,
+        publisher_seq: u16,
+        now: u64,
+    ) -> bool {
+        let generations = owner.leg_generations(subscriber);
+        if self.bound_to(source, owner, generations) {
+            // A one-way outage can keep ICE "Connected" throughout the
+            // restart. Collapse only a large publisher hole straddling a
+            // confirmed restart and at least a second of missing media.
+            // Ordinary loss and uninterrupted migrations retain exact NACKs.
+            let restart = owner.last_ice_restart_ms.load(Ordering::Relaxed);
+            let gap = self.numbering.last.is_some_and(|(seq, _, sent)| {
+                restart > sent
+                    && now.saturating_sub(sent) >= 1_000
+                    && self
+                        .numbering
+                        .map_seq(publisher_seq)
+                        .wrapping_sub(seq)
+                        .cast_signed()
+                        > 8
+            });
+            if !gap {
+                return false;
+            }
         }
         self.reset_keep_numbering();
         self.owner = Some((source.to_owned(), Arc::downgrade(owner)));
+        self.generations = generations;
+        true
     }
 
     fn mark_padding_gap(&mut self, first: u16, count: u16) {
@@ -443,21 +522,43 @@ impl PacketHistory {
         }
     }
 
-    fn record(&mut self, packet: &webrtc::rtp::packet::Packet) {
+    fn record(&mut self, packet: &webrtc::rtp::packet::Packet, now: u64) {
         let seq = packet.header.sequence_number;
-        self.slots[usize::from(seq) % RTP_HISTORY_SLOTS] = Some((seq, packet.clone(), 0));
+        self.slots[usize::from(seq) % RTP_HISTORY_SLOTS] = Some(SentPacket {
+            packet: packet.clone(),
+            sent_at: now,
+            resent_at: 0,
+        });
         self.missing.remove(&seq);
     }
 
     /// Packets to resend now, and whether an unrecoverable gap needs a keyframe.
-    fn answer_nack(&mut self, seqs: &[u16], now: u64) -> (Vec<webrtc::rtp::packet::Packet>, bool) {
+    fn answer_nack(
+        &mut self,
+        seqs: &[u16],
+        now: u64,
+        subscriber_restart: u64,
+    ) -> (Vec<webrtc::rtp::packet::Packet>, bool) {
         let mut resend = Vec::new();
+        let mut refresh = false;
         for &seq in seqs {
             match &mut self.slots[usize::from(seq) % RTP_HISTORY_SLOTS] {
-                Some((stored, packet, last)) if *stored == seq => {
-                    if now.saturating_sub(*last) >= RTP_RESEND_GAP_MS {
-                        *last = now;
-                        resend.push(packet.clone());
+                Some(sent) if sent.packet.header.sequence_number == seq => {
+                    // When only the subscriber lost its route, the SFU kept
+                    // sending. Do not rewind its SRTP index or flood the new
+                    // path with seconds of obsolete media. Request one fresh
+                    // video reference frame per restart. Recent packets and
+                    // ordinary losses on the current path stay repairable.
+                    if sent.sent_at < subscriber_restart
+                        && now.saturating_sub(sent.sent_at) >= 1_000
+                    {
+                        if self.expired_repair_at != subscriber_restart {
+                            self.expired_repair_at = subscriber_restart;
+                            refresh = true;
+                        }
+                    } else if now.saturating_sub(sent.resent_at) >= RTP_RESEND_GAP_MS {
+                        sent.resent_at = now;
+                        resend.push(sent.packet.clone());
                     }
                 }
                 _ if self.padding_gaps[usize::from(seq) % RTP_HISTORY_SLOTS] == Some(seq) => {
@@ -473,7 +574,7 @@ impl PacketHistory {
         let before = self.missing.len();
         self.missing
             .retain(|_, first| now.saturating_sub(*first) < RTP_UNRECOVERABLE_AFTER_MS);
-        (resend, self.missing.len() != before)
+        (resend, refresh || self.missing.len() != before)
     }
 }
 
@@ -499,7 +600,7 @@ fn feedback(typ: &str, parameter: &str) -> RTCPFeedback {
 fn opus_capability() -> RTCRtpCodecCapability {
     RTCRtpCodecCapability {
         mime_type: MIME_TYPE_OPUS.to_owned(),
-        clock_rate: 48_000,
+        clock_rate: RtpRouteKind::Audio.clock_hz(),
         channels: 2,
         // In-band FEC recovers isolated audio loss without a retransmission.
         sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
@@ -510,7 +611,7 @@ fn opus_capability() -> RTCRtpCodecCapability {
 fn vp8_capability() -> RTCRtpCodecCapability {
     RTCRtpCodecCapability {
         mime_type: MIME_TYPE_VP8.to_owned(),
-        clock_rate: 90_000,
+        clock_rate: RtpRouteKind::Video.clock_hz(),
         channels: 0,
         sdp_fmtp_line: String::new(),
         rtcp_feedback: vec![
@@ -575,9 +676,10 @@ pub fn register_rtp_interceptors(
 ///
 /// # Errors
 /// Propagates transceiver creation failures.
-pub async fn prepare_rtp_session(
+pub(crate) async fn prepare_rtp_session(
     peer: &Arc<RTCPeerConnection>,
     session_id: &SessionId,
+    receipts: Option<crate::e2ee_bridge::AudioReceipts>,
 ) -> Result<(), webrtc::Error> {
     let endpoint = Arc::new(RtpEndpoint::new(Arc::downgrade(peer)));
     let init = || {
@@ -622,7 +724,7 @@ pub async fn prepare_rtp_session(
         ));
     }
     let weak = Arc::downgrade(&endpoint);
-    tokio::spawn(relay_subscriber_loss(own.clone(), weak));
+    tokio::spawn(relay_subscriber_loss(own.clone(), weak, receipts));
     let source = session_id.clone();
     let weak_endpoint = Arc::downgrade(&endpoint);
     peer.on_track(Box::new(move |track, _receiver, _transceiver| {
@@ -637,20 +739,78 @@ pub async fn prepare_rtp_session(
     let closing = own;
     let closing_endpoint = Arc::downgrade(&endpoint);
     peer.on_peer_connection_state_change(Box::new(move |state| {
-        if matches!(
-            state,
-            RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
-        ) && let Ok(mut hub) = HUB.lock()
-            && let Some(endpoint) = closing_endpoint.upgrade()
-            && hub
-                .get(&closing)
-                .is_some_and(|current| Arc::ptr_eq(current, &endpoint))
-        {
-            hub.remove(&closing);
+        if let Some(endpoint) = closing_endpoint.upgrade() {
+            update_endpoint_transport(&closing, &endpoint, state);
         }
         Box::pin(async {})
     }));
     Ok(())
+}
+
+/// Only the exact peer that completed `restart_ice` can mark a gap. A late
+/// operation from a retired peer must not affect its successor's numbering.
+pub(crate) fn note_ice_restart(session: &SessionId, peer: &RTCPeerConnection) {
+    if let Ok(hub) = HUB.lock()
+        && let Some(endpoint) = hub.get(&key(session))
+        && std::ptr::eq(endpoint.peer.as_ptr(), peer)
+    {
+        endpoint
+            .last_ice_restart_ms
+            .store(now_ms(), Ordering::Relaxed);
+    }
+}
+
+// A provider Close or abandoned negotiation is terminal even if draining
+// SCTP or closing DTLS takes time. Revoke this exact peer's routes first.
+pub(crate) fn retire_rtp_peer(id: &str, peer: &RTCPeerConnection) {
+    if let Ok(mut hub) = HUB.lock()
+        && hub
+            .get(id)
+            .is_some_and(|entry| std::ptr::eq(entry.peer.as_ptr(), peer))
+    {
+        hub.remove(id);
+        invalidate_routes(id);
+    }
+}
+
+// Called with HUB locked, in the same lock order as set_rtp_routes.
+fn invalidate_routes(id: &str) {
+    if let Ok(mut routes) = ROUTES.lock() {
+        routes.remove(id);
+        for snapshot in routes.values_mut() {
+            snapshot.audio.retain(|(target, _)| target != id);
+            snapshot.video.retain(|(target, _)| target != id);
+        }
+    }
+}
+
+// Failed ICE can restart on this same peer. Removing the endpoint here used
+// to make forward_track exit forever, even when both DTLS and ICE came back.
+// Invalidate both directions atomically and require fresh canonical routes.
+fn update_endpoint_transport(id: &str, endpoint: &Arc<RtpEndpoint>, state: RTCPeerConnectionState) {
+    let Ok(mut hub) = HUB.lock() else { return };
+    if !hub
+        .get(id)
+        .is_some_and(|current| Arc::ptr_eq(current, endpoint))
+    {
+        return;
+    }
+    match state {
+        RTCPeerConnectionState::Closed => {
+            hub.remove(id);
+            invalidate_routes(id);
+        }
+        RTCPeerConnectionState::Failed => {
+            if !endpoint.failed.swap(true, Ordering::Relaxed) {
+                endpoint
+                    .transport_generation
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            invalidate_routes(id);
+        }
+        RTCPeerConnectionState::Connected => endpoint.failed.store(false, Ordering::Relaxed),
+        _ => {}
+    }
 }
 
 // SRTCP delivers the complete compound to every destination stream. A NACK
@@ -716,38 +876,34 @@ async fn serve_subscriber_rtcp(
                     .flat_map(webrtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair::packet_list)
                     .collect();
                 RTP_SUBSCRIBER_NACKED.fetch_add(seqs.len() as u64, Ordering::Relaxed);
-                let (history, local) = match kind {
-                    RtpRouteKind::Audio => (&endpoint.audio_history, &endpoint.audio),
-                    RtpRouteKind::Video => (&endpoint.video_history, &endpoint.video),
-                };
-                let (resend, unrecoverable, source) = match history.lock() {
+                let (history, local) = endpoint.outbound(kind);
+                let (resend, unrecoverable, source, generations) = match history.lock() {
                     Ok(mut history) => {
-                        let source = history
-                            .owner
-                            .as_ref()
-                            .and_then(|(id, weak)| weak.upgrade().map(|owner| (id.clone(), owner)));
+                        let source = history.publisher(&endpoint);
                         if source.as_ref().is_some_and(|(id, owner)| {
                             route_allowed(id, owner, &subscriber, &endpoint, kind)
                         }) {
-                            let (packets, missing) = history.answer_nack(&seqs, now_ms());
-                            (packets, missing, source)
+                            let restart = endpoint.last_ice_restart_ms.load(Ordering::Relaxed);
+                            let (packets, missing) = history.answer_nack(&seqs, now_ms(), restart);
+                            (packets, missing, source, history.generations)
                         } else {
                             history.reset_keep_numbering();
-                            (Vec::new(), false, None)
+                            continue;
                         }
                     }
-                    Err(_) => (Vec::new(), false, None),
+                    Err(_) => continue,
                 };
                 for packet in resend {
                     if !source.as_ref().is_some_and(|(id, owner)| {
-                        charge_route(
-                            id,
-                            owner,
-                            &subscriber,
-                            &endpoint,
-                            kind,
-                            packet.marshal_size(),
-                        )
+                        generations == owner.leg_generations(&endpoint)
+                            && charge_route(
+                                id,
+                                owner,
+                                &subscriber,
+                                &endpoint,
+                                kind,
+                                packet.marshal_size(),
+                            )
                     }) {
                         break;
                     }
@@ -785,6 +941,8 @@ fn route_meter(
 ) -> Option<RtpBandwidthCharge> {
     let Ok(hub) = HUB.lock() else { return None };
     if source == target
+        || owner.failed.load(Ordering::Relaxed)
+        || recipient.failed.load(Ordering::Relaxed)
         || !hub
             .get(source)
             .is_some_and(|entry| Arc::ptr_eq(entry, owner))
@@ -927,6 +1085,7 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
         RtpRouteKind::Video
     };
     let feedback = own.feedback(kind);
+    let source_id = key(&source);
     feedback.bind(track.ssrc());
     let mut routes: Vec<(String, Arc<RtpEndpoint>)> = Vec::new();
     let mut refreshed: Option<Instant> = None;
@@ -938,13 +1097,10 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
         }
         feedback.observe_sequence(packet.header.sequence_number);
         // A replaced peer must never inherit the replacement session routes.
-        let current = HUB.lock().is_ok_and(|hub| {
-            hub.get(&key(&source))
-                .is_some_and(|entry| Arc::ptr_eq(entry, &own))
-        });
-        if !current {
+        if !endpoint_is_current(&source_id, &own) {
             break;
         }
+        own.observe_ingress(kind, &packet);
         let padding_gap = sequence.observe(kind, &packet);
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
             let next = resolve_routes(&source, kind);
@@ -970,13 +1126,9 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
         packet.header.extension = false;
         packet.header.extensions.clear();
         packet.header.extension_profile = 0;
-        let clock_hz = match kind {
-            RtpRouteKind::Audio => 48_000,
-            RtpRouteKind::Video => 90_000,
-        };
         for (target_id, target) in &routes {
             if !charge_route(
-                &key(&source),
+                &source_id,
                 &own,
                 target_id,
                 target,
@@ -985,21 +1137,27 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
             ) {
                 continue;
             }
-            let history = match kind {
-                RtpRouteKind::Audio => &target.audio_history,
-                RtpRouteKind::Video => &target.video_history,
-            };
+            let (history, local) = target.outbound(kind);
             // Subscriber-leg numbering (see `LegNumbering`); padding gaps are
             // recorded in the same leg space the subscriber NACKs in.
             let mut out = packet.clone();
+            let (rebound, generations);
             if let Ok(mut history) = history.lock() {
-                if !route_allowed(&key(&source), &own, target_id, target, kind) {
+                if !route_allowed(&source_id, &own, target_id, target, kind) {
                     continue;
                 }
-                history.bind(&key(&source), &own);
-                history.numbering.map(&mut out, clock_hz, now_ms());
-                if let Some((first, count)) = padding_gap
-                    && route_allowed(&key(&source), &own, target_id, target, kind)
+                // ICE may recover on the same SSRC after a complete outage.
+                // Packets lost while no route existed must not turn into a
+                // burst of subscriber NACKs for the entire missing interval.
+                let now = now_ms();
+                rebound = history.bind(&source_id, &own, target, out.header.sequence_number, now);
+                generations = history.generations;
+                if !history.numbering.map(&mut out, kind.clock_hz(), now) {
+                    continue;
+                }
+                if !rebound
+                    && let Some((first, count)) = padding_gap
+                    && route_allowed(&source_id, &own, target_id, target, kind)
                 {
                     let first = history.numbering.map_seq(first);
                     history.mark_padding_gap(first, count);
@@ -1007,21 +1165,23 @@ async fn forward_track(track: Arc<TrackRemote>, source: SessionId, own: Arc<RtpE
             } else {
                 continue;
             }
-            let local = match kind {
-                RtpRouteKind::Audio => &target.audio,
-                RtpRouteKind::Video => &target.video,
-            };
             if local.write_rtp(&out).await.is_ok() {
                 RTP_FORWARDED_PACKETS.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut history) = history.lock() {
-                    // A completed write from a retired publisher must not
-                    // rebind the history of the replacement stream.
-                    if history.owner.as_ref().is_some_and(|(id, owner)| {
-                        id == &key(&source) && owner.ptr_eq(&Arc::downgrade(&own))
-                    }) && route_allowed(&key(&source), &own, target_id, target, kind)
-                    {
-                        history.record(&out);
-                    }
+                // A late completion cannot populate a replacement stream's history.
+                if let Ok(mut history) = history.lock()
+                    && history.bound_to(&source_id, &own, generations)
+                    && generations == own.leg_generations(target)
+                    && route_allowed(&source_id, &own, target_id, target, kind)
+                {
+                    history.record(&out, now_ms());
+                }
+                if rebound
+                    && kind == RtpRouteKind::Video
+                    && route_allowed(&source_id, &own, target_id, target, kind)
+                {
+                    // The cached recipients can be identical across a long
+                    // outage. Use the same rate-limited PLI as route admission.
+                    request_keyframe(&own).await;
                 }
             }
         }
@@ -1063,6 +1223,11 @@ impl RtpEndpoint {
         };
         Self {
             peer,
+            failed: AtomicBool::new(false),
+            transport_generation: AtomicU64::new(0),
+            last_ice_restart_ms: AtomicU64::new(0),
+            audio_received: AtomicU32::new(0),
+            last_audio_ms: AtomicU64::new(0),
             audio: track(opus_capability(), "audio"),
             video: track(vp8_capability(), "video"),
             audio_feedback: StreamFeedback::default(),
@@ -1070,6 +1235,27 @@ impl RtpEndpoint {
             last_pli_ms: AtomicU64::new(0),
             audio_history: Mutex::new(PacketHistory::new()),
             video_history: Mutex::new(PacketHistory::new()),
+        }
+    }
+
+    fn leg_generations(&self, subscriber: &Self) -> (u64, u64) {
+        (
+            self.transport_generation.load(Ordering::Relaxed),
+            subscriber.transport_generation.load(Ordering::Relaxed),
+        )
+    }
+
+    fn observe_ingress(&self, kind: RtpRouteKind, packet: &webrtc::rtp::packet::Packet) {
+        if kind == RtpRouteKind::Audio && !packet.payload.is_empty() {
+            self.last_audio_ms.store(now_ms(), Ordering::Relaxed);
+            self.audio_received.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn outbound(&self, kind: RtpRouteKind) -> (&Mutex<PacketHistory>, &Arc<TrackLocalStaticRTP>) {
+        match kind {
+            RtpRouteKind::Audio => (&self.audio_history, &self.audio),
+            RtpRouteKind::Video => (&self.video_history, &self.video),
         }
     }
 
@@ -1162,12 +1348,10 @@ fn record_subscriber_loss(
         RtpRouteKind::Audio => &endpoint.audio_history,
         RtpRouteKind::Video => &endpoint.video_history,
     };
-    let source = history.lock().ok().and_then(|history| {
-        history
-            .owner
-            .as_ref()
-            .and_then(|(id, weak)| weak.upgrade().map(|owner| (id.clone(), owner)))
-    });
+    let source = history
+        .lock()
+        .ok()
+        .and_then(|history| history.publisher(endpoint));
     // Only a publisher currently routed to this subscriber receives it.
     if let Some((id, publisher)) = source
         && route_allowed(&id, &publisher, subscriber, endpoint, kind)
@@ -1217,9 +1401,30 @@ fn take_feedback(
     (ssrc != 0).then(|| loss_feedback_report(ssrc, seq, fraction))
 }
 
-async fn relay_subscriber_loss(id: String, weak: Weak<RtpEndpoint>) {
+// An advancing browser packetsSent counter can describe a dead uplink.
+// Return the actual ingress count, only to the same publisher on a live,
+// authorized audio route. Missing reports carry no failure information.
+fn receipt_allowed(id: &str, publisher: &Arc<RtpEndpoint>) -> bool {
+    let target = ROUTES
+        .lock()
+        .ok()
+        .and_then(|routes| routes.get(id)?.audio.first().cloned());
+    target.is_some_and(|(subscriber, recipient)| {
+        recipient.upgrade().is_some_and(|target| {
+            route_allowed(id, publisher, &subscriber, &target, RtpRouteKind::Audio)
+        })
+    })
+}
+
+async fn relay_subscriber_loss(
+    id: String,
+    weak: Weak<RtpEndpoint>,
+    receipts: Option<crate::e2ee_bridge::AudioReceipts>,
+) {
     let mut tick = tokio::time::interval(RTP_LOSS_FEEDBACK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ticks = 0_u8;
+    let mut sample = 0_u32;
     loop {
         tick.tick().await;
         let Some(publisher) = weak.upgrade() else {
@@ -1233,6 +1438,21 @@ async fn relay_subscriber_loss(id: String, weak: Weak<RtpEndpoint>) {
                 && peer.write_rtcp(&[Box::new(report)]).await.is_ok()
             {
                 RTP_RELAYED_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // Four 250 ms ticks. Avoid accumulating a whole extra tick of
+        // drift each time a report callback runs just after its deadline.
+        ticks = (ticks + 1) % 4;
+        if let Some(ref receipts) = receipts
+            && ticks == 0
+            && receipts.enabled()
+        {
+            sample = sample.wrapping_add(1);
+            if receipt_allowed(&id, &publisher) {
+                let count = publisher.audio_received.load(Ordering::Acquire);
+                let last = publisher.last_audio_ms.load(Ordering::Relaxed);
+                let quiet_ms = u16::try_from(now_ms().saturating_sub(last)).unwrap_or(u16::MAX);
+                receipts.report(sample, count, quiet_ms).await;
             }
         }
     }
@@ -1351,11 +1571,14 @@ mod tests {
             (p.header.sequence_number, p.header.timestamp),
             (1, 1_960 + 24_000 + 960)
         );
-        // A late retransmission of the new stream maps with the same offset,
-        // so a subscriber NACK for the leg sequence finds it in history.
+        // A delayed packet *before* the first forwarded packet of the new
+        // stream overlaps the previous media and cannot be sent on this leg.
         let mut late = packet(2, 29_999, 0);
-        leg.map(&mut late, 48_000, 10_560);
+        assert!(!leg.map(&mut late, 48_000, 10_560));
         assert_eq!(late.header.sequence_number, 65_535);
+        let mut repair = packet(2, 30_000, 7);
+        assert!(leg.map(&mut repair, 48_000, 10_561));
+        assert_eq!(repair.header.sequence_number, 0);
         assert_eq!(leg.map_seq(30_005), 5);
         // Resetting history (new owner / revoked route) never rewinds the leg.
         let mut history = PacketHistory::new();
@@ -1364,6 +1587,124 @@ mod tests {
         let mut p = packet(2, 30_002, 1_927);
         history.numbering.map(&mut p, 48_000, 10_580);
         assert_eq!(p.header.sequence_number, 2);
+    }
+
+    #[test]
+    fn recovered_ice_rebases_same_ssrc_without_replaying_the_outage() {
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = RtpEndpoint::new(Weak::new());
+        let mut history = PacketHistory::new();
+        let packet = |seq: u16| webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                ssrc: 17,
+                sequence_number: seq,
+                timestamp: u32::from(seq) * 960,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(history.bind("source", &publisher, &subscriber, 65_535, 1_000));
+        let mut first = packet(65_535);
+        assert!(history.numbering.map(&mut first, 48_000, 1_000));
+        history.record(&first, 1_000);
+        publisher
+            .transport_generation
+            .fetch_add(1, Ordering::Relaxed);
+        assert!(history.publisher(&subscriber).is_none());
+        assert!(history.bind("source", &publisher, &subscriber, 1_600, 33_000));
+        let mut resumed = packet(1_600);
+        assert!(history.numbering.map(&mut resumed, 48_000, 33_000));
+        assert_eq!(resumed.header.sequence_number, 0);
+        assert_eq!(
+            resumed.header.timestamp,
+            first.header.timestamp + 32 * 48_000
+        );
+        assert!(history.answer_nack(&[65_535], 33_010, 0).0.is_empty());
+        assert!(!history.numbering.map(&mut packet(1599), 48_000, 33_020));
+        assert!(!history.bind("source", &publisher, &subscriber, 1_602, 33_040));
+        let mut gap = packet(1_602);
+        assert!(history.numbering.map(&mut gap, 48_000, 33_040));
+        assert_eq!(
+            gap.header.sequence_number, 2,
+            "ordinary packet loss stays visible"
+        );
+        let mut repair = packet(1_601);
+        assert!(history.numbering.map(&mut repair, 48_000, 33_050));
+        assert_eq!(repair.header.sequence_number, 1);
+        subscriber
+            .transport_generation
+            .fetch_add(1, Ordering::Relaxed);
+        assert!(history.publisher(&subscriber).is_none());
+        assert!(history.bind("source", &publisher, &subscriber, 2_900, 59_000));
+        let mut next = packet(2_900);
+        assert!(history.numbering.map(&mut next, 48_000, 59_000));
+        assert_eq!(next.header.sequence_number, 3);
+    }
+
+    #[test]
+    fn one_way_restart_collapses_only_a_real_outage_on_the_publisher() {
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = RtpEndpoint::new(Weak::new());
+        let mut history = PacketHistory::new();
+        let packet = |seq| webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                ssrc: 33,
+                sequence_number: seq,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(history.bind("s", &publisher, &subscriber, 65_500, 1000));
+        let mut p = packet(65_500);
+        assert!(history.numbering.map(&mut p, 48_000, 1000));
+        history.record(&p, 5_000);
+        subscriber
+            .last_ice_restart_ms
+            .store(1100, Ordering::Relaxed);
+        assert!(!history.bind("s", &publisher, &subscriber, 200, 6000));
+        publisher.last_ice_restart_ms.store(1200, Ordering::Relaxed);
+        assert!(!history.bind("s", &publisher, &subscriber, 200, 1300));
+        assert!(!history.bind("s", &publisher, &subscriber, 65_499, 6000));
+        assert!(!history.bind("s", &publisher, &subscriber, 65_502, 6000));
+        assert_eq!(history.answer_nack(&[65_500], 6000, 0).0.len(), 1);
+        assert!(history.bind("s", &publisher, &subscriber, 200, 6000));
+        let mut resumed = packet(200);
+        assert!(history.numbering.map(&mut resumed, 48_000, 6000));
+        assert_eq!(resumed.header.sequence_number, 65_501);
+        assert!(history.answer_nack(&[65_500], 6050, 0).0.is_empty());
+        assert!(!history.numbering.map(&mut packet(199), 48_000, 6070));
+        assert!(!history.bind("s", &publisher, &subscriber, 300, 9000));
+    }
+
+    #[test]
+    fn downlink_restart_repairs_current_media_without_replaying_the_outage() {
+        let mut history = PacketHistory::new();
+        let mut add = |seq, at| {
+            let mut packet = webrtc::rtp::packet::Packet::default();
+            packet.header.sequence_number = seq;
+            history.record(&packet, at);
+        };
+        add(65_534, 1_000);
+        add(65_535, 2_500);
+        add(0, 4_900);
+        add(1, 5_001);
+        let all = [65_534, 65_535, 0, 1];
+        // Age alone cannot distinguish a network change from ordinary loss.
+        assert_eq!(history.answer_nack(&all, 5_050, 0).0.len(), 4);
+        let (sent, refresh) = history.answer_nack(&all, 5_100, 5_000);
+        assert!(refresh);
+        assert_eq!(
+            sent.iter()
+                .map(|p| p.header.sequence_number)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        let (sent, refresh) = history.answer_nack(&all, 6_500, 5_000);
+        assert!(!refresh, "one keyframe hint per outage");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].header.sequence_number, 1);
+        let (sent, refresh) = history.answer_nack(&[1], 9_000, 8_500);
+        assert!(sent.is_empty() && refresh);
     }
 
     #[test]
@@ -1378,32 +1719,32 @@ mod tests {
         let mut history = PacketHistory::new();
         for seq in 100..110 {
             if seq != 104 {
-                history.record(&packet(seq));
+                history.record(&packet(seq), 800);
             }
         }
         // Publisher retransmission of 104 arrives late (older sequence).
-        history.record(&packet(104));
-        history.record(&packet(110));
-        let (resend, unrecoverable) = history.answer_nack(&[101, 104, 109], 1_000);
+        history.record(&packet(104), 900);
+        history.record(&packet(110), 950);
+        let (resend, unrecoverable) = history.answer_nack(&[101, 104, 109], 1_000, 0);
         assert_eq!(resend.len(), 3, "late insert must not erase newer packets");
         assert!(!unrecoverable);
         // Immediate duplicate NACK is throttled.
-        assert!(history.answer_nack(&[101], 1_005).0.is_empty());
+        assert!(history.answer_nack(&[101], 1_005, 0).0.is_empty());
         // Proven padding gap: never tracked, never a keyframe.
         history.mark_padding_gap(300, 2);
-        history.answer_nack(&[300, 301], 3_000);
+        history.answer_nack(&[300, 301], 3_000, 0);
         assert!(
             !history
-                .answer_nack(&[300, 301], 3_000 + RTP_UNRECOVERABLE_AFTER_MS)
+                .answer_nack(&[300, 301], 3_000 + RTP_UNRECOVERABLE_AFTER_MS, 0)
                 .1
         );
         assert_eq!(vp8_picture_id(&[0x90, 0x80, 0x81, 0x02]), Some(0x0102));
         assert_eq!(vp8_picture_id(&[0x90, 0x80, 0x05]), Some(5));
         // Never-forwarded packet: keyframe only after the grace period.
-        assert!(!history.answer_nack(&[200], 2_000).1);
+        assert!(!history.answer_nack(&[200], 2_000, 0).1);
         assert!(
             history
-                .answer_nack(&[200], 2_000 + RTP_UNRECOVERABLE_AFTER_MS)
+                .answer_nack(&[200], 2_000 + RTP_UNRECOVERABLE_AFTER_MS, 0)
                 .1
         );
     }
@@ -1542,6 +1883,83 @@ mod tests {
         assert_eq!(parsed.reports[0].last_sequence_number, 0x0002_0010);
     }
 
+    #[tokio::test]
+    async fn failed_ice_keeps_the_endpoint_but_requires_fresh_routes_in_both_directions() {
+        use RTCPeerConnectionState::{Closed, Connected, Failed};
+        use webrtc::{api::APIBuilder, peer_connection::configuration::RTCConfiguration};
+
+        let api = APIBuilder::new().build();
+        let peer = || api.new_peer_connection(RTCConfiguration::default());
+        let old = Arc::new(peer().await.unwrap());
+        let new = Arc::new(peer().await.unwrap());
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let a = id("handover-publisher");
+        let b = id("handover-subscriber");
+        let first = Arc::new(RtpEndpoint::new(Arc::downgrade(&old)));
+        let other = Arc::new(RtpEndpoint::new(Weak::new()));
+        let insert = |peer: &Arc<RtpEndpoint>| {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(key(&a), Arc::clone(peer));
+            hub.insert(key(&b), Arc::clone(&other));
+        };
+        let admit = || {
+            for (source, target) in [(&a, &b), (&b, &a)] {
+                let recipients = Some(vec![target.clone()]);
+                set_rtp_routes(
+                    source,
+                    recipients.clone(),
+                    recipients,
+                    Some(Arc::new(|_| true)),
+                );
+            }
+        };
+        let expect_routes = |count: usize| {
+            for source in [&a, &b] {
+                let owner = HUB.lock().unwrap().get(&key(source)).cloned();
+                if let Some(owner) = owner {
+                    assert_eq!(receipt_allowed(&key(source), &owner), count == 1);
+                }
+                for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+                    assert_eq!(resolve_routes(source, kind).len(), count);
+                }
+            }
+        };
+        insert(&first);
+        admit();
+        expect_routes(1);
+        update_endpoint_transport(&key(&a), &first, Failed);
+        assert!(endpoint_is_current(&key(&a), &first));
+        expect_routes(0);
+        admit();
+        expect_routes(0);
+        update_endpoint_transport(&key(&a), &first, Connected);
+        expect_routes(0);
+        admit();
+        expect_routes(1);
+        let replacement = Arc::new(RtpEndpoint::new(Arc::downgrade(&new)));
+        insert(&replacement);
+        assert!(!receipt_allowed(&key(&a), &first));
+        expect_routes(0);
+        admit();
+        for state in [Failed, Connected, Closed] {
+            update_endpoint_transport(&key(&a), &first, state);
+            expect_routes(1);
+        }
+        retire_rtp_peer(&key(&a), &old);
+        expect_routes(1);
+        retire_rtp_peer(&key(&a), &new);
+        admit();
+        expect_routes(0);
+        update_endpoint_transport(&key(&a), &replacement, Connected);
+        assert!(!endpoint_is_current(&key(&a), &replacement));
+        expect_routes(0);
+        update_endpoint_transport(&key(&b), &other, Closed);
+        assert!(!ROUTES.lock().unwrap().contains_key(&key(&a)));
+        assert!(!ROUTES.lock().unwrap().contains_key(&key(&b)));
+        old.close().await.unwrap();
+        new.close().await.unwrap();
+    }
+
     #[test]
     fn queued_loss_requires_the_same_authorized_subscriber_at_flush() {
         let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
@@ -1555,7 +1973,10 @@ mod tests {
         let src = key(&source);
         let dst = key(&target);
         let history = &subscriber.video_history;
-        history.lock().unwrap().bind(&src, &publisher);
+        history
+            .lock()
+            .unwrap()
+            .bind(&src, &publisher, &subscriber, 1, 0);
         {
             let mut hub = HUB.lock().unwrap();
             hub.insert(src.clone(), Arc::clone(&publisher));
