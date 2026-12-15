@@ -446,6 +446,12 @@ where
             .poll_events(&actor.scope, integration_id, cursor, limit)
             .map_err(map_poll_failure)?;
         validate_bridge_event_page(&page)?;
+        if !page.events.is_empty()
+            && (page.next_cursor.is_none()
+                || cursor.is_some_and(|previous| page.next_cursor.as_ref() == Some(previous)))
+        {
+            return Err(BridgeError::EventBindingMismatch);
+        }
         if page.events.len() > limit
             || page.events.iter().any(|event| {
                 event.scope != actor.scope

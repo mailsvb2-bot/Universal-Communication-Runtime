@@ -12,6 +12,8 @@ export interface ConferenceBranding {
 
 export interface ConferenceMountOptions {
   readonly joinUrl: string;
+  /** Trusted conference server origin, configured independently of the join grant. */
+  readonly expectedOrigin?: string;
   readonly mode?: ConferenceMountMode;
   readonly container?: HTMLElement;
   readonly title?: string;
@@ -98,7 +100,7 @@ function normalizedLogoUrl(
   throw new Error("logoUrl must use https, except same-origin loopback development");
 }
 
-export function normalizeConferenceJoinUrl(joinUrl: string): string {
+export function normalizeConferenceJoinUrl(joinUrl: string, expectedOrigin?: string): string {
   const trimmed = joinUrl.trim();
   if (trimmed.length === 0) {
     throw new Error("conference join URL is required");
@@ -108,10 +110,24 @@ export function normalizeConferenceJoinUrl(joinUrl: string): string {
   if (url.protocol !== "https:" && url.protocol !== "http:") {
     throw new Error("conference join URL must use http or https");
   }
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if (url.protocol !== "https:" && !loopback) {
+    throw new Error("conference join URL must use HTTPS outside loopback");
+  }
+  if (url.username || url.password) {
+    throw new Error("conference join URL must not contain credentials");
+  }
 
   const fragment = new URLSearchParams(url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
-  if (!fragment.get("ucr_join")) {
-    throw new Error("conference join URL must contain #ucr_join");
+  if (expectedOrigin !== undefined) {
+    const expected = new URL(expectedOrigin);
+    if (expected.username || expected.password || expected.pathname !== "/" || expected.search || expected.hash || expected.origin !== url.origin) {
+      throw new Error("conference join origin mismatch");
+    }
+  }
+  const grants = fragment.getAll("ucr_join");
+  if (grants.length !== 1 || !grants[0]) {
+    throw new Error("conference join URL must contain exactly one #ucr_join");
   }
 
   return url.toString();
@@ -191,8 +207,19 @@ export function withConferenceBranding(
   return url.toString();
 }
 
+export function normalizeConferenceFramePermissions(value?: string): string {
+  if (value === undefined) return DEFAULT_ALLOW;
+  const allowed = new Set(DEFAULT_ALLOW.split("; "));
+  const requested = value.split(";").map((part) => part.trim()).filter(Boolean);
+  if (requested.some((part) => !allowed.has(part)) || new Set(requested).size !== requested.length) {
+    throw new Error("unsupported conference frame permission");
+  }
+  return requested.join("; ");
+}
+
 export function mountConference(options: ConferenceMountOptions): MountedConference {
-  const joinUrl = withConferenceBranding(options.joinUrl, options.branding);
+  const validated = normalizeConferenceJoinUrl(options.joinUrl, options.expectedOrigin);
+  const joinUrl = withConferenceBranding(validated, options.branding);
   const mode = options.mode ?? "iframe";
 
   if (mode === "headless") {
@@ -214,7 +241,7 @@ export function mountConference(options: ConferenceMountOptions): MountedConfere
   const frame = document.createElement("iframe");
   frame.src = joinUrl;
   frame.title = options.title ?? options.branding?.name ?? "UCR conference";
-  frame.allow = options.allow ?? DEFAULT_ALLOW;
+  frame.allow = normalizeConferenceFramePermissions(options.allow);
   frame.referrerPolicy = "no-referrer";
   frame.setAttribute(
     "sandbox",

@@ -736,6 +736,33 @@ fn inbound_page_is_bounded_and_provider_cannot_spoof_scope_or_integration() {
         .poll_events(&actor(), &integration(), &provider, None, 10)
         .expect("valid page");
     assert_eq!(page.events.len(), 1);
+    let cursor = page.next_cursor.clone().expect("checkpoint");
+    for next_cursor in [None, Some(cursor.clone())] {
+        provider.set_page(BridgeEventPage {
+            events: page.events.clone(),
+            next_cursor,
+        });
+        assert_eq!(
+            runtime.poll_events(&actor(), &integration(), &provider, Some(&cursor), 10),
+            Err(BridgeError::EventBindingMismatch)
+        );
+    }
+    let mut duplicates = page.clone();
+    duplicates.events.push(page.events[0].clone());
+    provider.set_page(duplicates);
+    assert!(matches!(
+        runtime.poll_events(&actor(), &integration(), &provider, None, 10),
+        Err(BridgeError::Protocol(_))
+    ));
+    provider.set_page(BridgeEventPage {
+        events: vec![],
+        next_cursor: Some(cursor.clone()),
+    });
+    assert!(
+        runtime
+            .poll_events(&actor(), &integration(), &provider, Some(&cursor), 10)
+            .is_ok()
+    );
 
     let mut wrong_scope = scope();
     wrong_scope.namespace_id = Some(NamespaceId::from_opaque(oid("spoofed")));
