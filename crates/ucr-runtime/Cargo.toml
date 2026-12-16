@@ -31,6 +31,9 @@ rusqlite = { version = "=0.41.1", features = ["bundled"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 ucr-api-grpc = { path = "../ucr-api-grpc" }
 ucr-bridge = { path = "../ucr-bridge" }
+ucr-bridge-max = { path = "../ucr-bridge-max" }
+ucr-bridge-telegram = { path = "../ucr-bridge-telegram" }
+ucr-bridge-vk = { path = "../ucr-bridge-vk" }
 ucr-core = { path = "../ucr-core" }
 ucr-crypto = { path = "../ucr-crypto" }
 ucr-group-mls = { path = "../ucr-group-mls" }
