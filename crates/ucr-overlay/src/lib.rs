@@ -391,6 +391,13 @@ where
             &event.scope,
             ucr_protocol::MESSAGE_WRITE_PERMISSION,
         )?;
+        // Identity binding is evidence, not permission to import as this Principal.
+        authorize(
+            self.authorization,
+            sender,
+            &event.scope,
+            ucr_protocol::BRIDGE_INGRESS_AUTHOR_PERMISSION,
+        )?;
         let device = self.inbound_sender_device(sender, event, external_namespace, device_id)?;
         let kind = match sender.principal.kind {
             PrincipalKind::Person => ActorKind::Person,

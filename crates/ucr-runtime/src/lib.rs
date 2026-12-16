@@ -6079,6 +6079,276 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[derive(Debug)]
+    struct IngressAcceptanceProvider {
+        page: ucr_model::BridgeEventPage,
+        manifest: ucr_model::BridgeProviderManifest,
+    }
+
+    impl ucr_bridge::BridgeProvider for IngressAcceptanceProvider {
+        fn manifest(&self) -> ucr_model::BridgeProviderManifest {
+            self.manifest.clone()
+        }
+
+        fn execute(
+            &self,
+            _: &ucr_model::BridgeAction,
+        ) -> Result<ucr_model::BridgeProviderAcceptance, ucr_bridge::BridgeProviderFailure> {
+            panic!("ingress must not execute outbound actions")
+        }
+
+        fn poll_events(
+            &self,
+            _: &TenantScope,
+            _: &ucr_model::IntegrationId,
+            _: Option<&ucr_model::BridgeEventCursor>,
+            _: usize,
+        ) -> Result<ucr_model::BridgeEventPage, ucr_bridge::BridgeProviderFailure> {
+            Ok(self.page.clone())
+        }
+    }
+
+    fn ingress_grant(
+        store: &SqliteLocalStore,
+        subject: &ucr_model::ScopedPrincipal,
+        permission: &str,
+    ) {
+        use ucr_core::PermissionGrantStore;
+        store
+            .grant_permission(&ucr_model::PermissionGrant {
+                grantee: subject.clone(),
+                permission: permission.to_owned(),
+                scope: ucr_model::PermissionScope::Exact(subject.scope.clone()),
+            })
+            .expect("grant");
+    }
+
+    fn ingress_acceptance_provider(
+        scope: &TenantScope,
+        integration: &ucr_model::IntegrationId,
+    ) -> IngressAcceptanceProvider {
+        use ucr_model::{
+            BridgeCapability, BridgeDataPermission, BridgeEventCursor, BridgeEventPage,
+            BridgeInboundEvent, BridgeProviderManifest, ProtocolVersion,
+        };
+        IngressAcceptanceProvider {
+            manifest: BridgeProviderManifest {
+                provider_id: "vendor.test.ingress".to_owned(),
+                sdk_min: ucr_protocol::BRIDGE_SDK_VERSION,
+                sdk_max: ucr_protocol::BRIDGE_SDK_VERSION,
+                protocol_min: ProtocolVersion::new(1, 0),
+                protocol_max: ProtocolVersion::new(1, 0),
+                capabilities: vec![BridgeCapability::Text],
+                permissions: vec![
+                    BridgeDataPermission::MessageContent,
+                    BridgeDataPermission::ExternalIdentityReferences,
+                    BridgeDataPermission::InboundEvents,
+                ],
+                extensions: vec![],
+            },
+            page: BridgeEventPage {
+                events: vec![BridgeInboundEvent {
+                    scope: scope.clone(),
+                    integration_id: integration.clone(),
+                    external_event_id: b"event".to_vec(),
+                    external_conversation_id: b"room".to_vec(),
+                    external_actor_id: Some(b"actor".to_vec()),
+                    capability: BridgeCapability::Text,
+                    payload: b"hello".to_vec(),
+                    occurred_at_unix_ms: 1_700_000_000_001,
+                }],
+                next_cursor: Some(BridgeEventCursor {
+                    token: b"cursor-1".to_vec(),
+                }),
+            },
+        }
+    }
+
+    fn provision_ingress_sender(
+        store: &SqliteLocalStore,
+        sender: &ucr_model::ScopedPrincipal,
+        integration: &ucr_model::IntegrationId,
+    ) {
+        use ucr_core::{
+            DeviceLifecycleStore, ExternalIdentityBindingStore, GroupStore, IdentityStore,
+            PrincipalIdentityBindingStore,
+        };
+        use ucr_model::{
+            ConversationId, ConversationKind, ConversationRecord, ConversationRef, DeliveryPolicy,
+            DeviceId, DeviceLifecycleState, ExternalIdentityBinding, GroupBridgeMapping,
+            GroupCryptoState, GroupHistoryPolicy, GroupId, GroupMediaState, GroupOwnership,
+            GroupRecord, IdentityEvidence, IdentityId, IdentityOwnership, IdentityRecord,
+            PrincipalIdentityBinding,
+        };
+        let scope = sender.scope.clone();
+        let identity_id = IdentityId::from_opaque(OpaqueId::new("identity").expect("id"));
+        store
+            .persist_identity(&IdentityRecord {
+                scope: scope.clone(),
+                identity_id: identity_id.clone(),
+                ownership: IdentityOwnership::PlatformManaged,
+                evidence: IdentityEvidence::ExternalProviderVerified,
+                expires_at_unix_ms: None,
+            })
+            .expect("identity");
+        store
+            .persist_external_identity_binding(&ExternalIdentityBinding {
+                scope: scope.clone(),
+                integration_id: integration.clone(),
+                external_namespace: "test".to_owned(),
+                external_entity_id: b"actor".to_vec(),
+                identity_id: identity_id.clone(),
+            })
+            .expect("external binding");
+        store
+            .persist_principal_identity_binding(&PrincipalIdentityBinding {
+                scope: scope.clone(),
+                principal: sender.principal.clone(),
+                identity_id: identity_id.clone(),
+            })
+            .expect("principal binding");
+        store
+            .register_device(
+                &scope,
+                &DeviceDescriptor {
+                    device_id: DeviceId::from_opaque(OpaqueId::new("device").expect("id")),
+                    identity_id,
+                    state: DeviceLifecycleState::Active,
+                },
+            )
+            .expect("device");
+        let conversation = ConversationRef {
+            conversation_id: ConversationId::from_opaque(OpaqueId::new("conv").expect("id")),
+            kind: ConversationKind::PrivateGroup,
+        };
+        store
+            .create_group(
+                &ConversationRecord {
+                    scope: scope.clone(),
+                    conversation: conversation.clone(),
+                    parent_conversation_id: None,
+                },
+                &GroupRecord {
+                    scope,
+                    group_id: GroupId::from_opaque(OpaqueId::new("group").expect("id")),
+                    conversation,
+                    ownership: GroupOwnership::PersonOwned(sender.principal.clone()),
+                    history_policy: GroupHistoryPolicy::FullHistory,
+                    delivery_policy: DeliveryPolicy::Durable,
+                    crypto_state: GroupCryptoState {
+                        capability_id: None,
+                        epoch: 0,
+                        state_ref: None,
+                    },
+                    public_policy: None,
+                    media_state: GroupMediaState::Idle,
+                    bridge_mappings: vec![GroupBridgeMapping {
+                        integration_id: integration.clone(),
+                        external_group_id: b"room".to_vec(),
+                    }],
+                    replication_generation: 0,
+                    revision: 0,
+                },
+                sender,
+            )
+            .expect("group");
+    }
+
+    #[test]
+    fn production_bridge_ingress_requires_author_grant_and_replays_after_reopen() {
+        use ucr_core::{BridgeIngressStore, BridgeRegistrationStore, MessageStore};
+        use ucr_model::{
+            BridgeEventCursor, BridgeRegistration, BridgeRegistrationState, IntegrationId,
+            PrincipalId, PrincipalKind, PrincipalRef, ScopedPrincipal,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "ucr-bridge-acceptance-{}.sqlite",
+            generate_opaque_id().expect("id").as_str()
+        ));
+        ProductionRuntime::initialize_database(&path).expect("initialize");
+        let runtime = ProductionRuntime::open_existing(&path).expect("runtime");
+        let scope = TenantScope {
+            tenant_id: TenantId::from_opaque(OpaqueId::new("tenant").expect("id")),
+            namespace_id: None,
+        };
+        let sender = ScopedPrincipal {
+            scope: scope.clone(),
+            principal: PrincipalRef {
+                principal_id: PrincipalId::from_opaque(OpaqueId::new("sender").expect("id")),
+                kind: PrincipalKind::Person,
+            },
+        };
+        let poller = ScopedPrincipal {
+            scope: scope.clone(),
+            principal: PrincipalRef {
+                principal_id: PrincipalId::from_opaque(OpaqueId::new("poller").expect("id")),
+                kind: PrincipalKind::ServiceAccount,
+            },
+        };
+        let integration = IntegrationId::from_opaque(OpaqueId::new("integration").expect("id"));
+        let mut provider = ingress_acceptance_provider(&scope, &integration);
+        let store = runtime.store.as_ref();
+        store
+            .install_bridge_registration(&BridgeRegistration {
+                scope: scope.clone(),
+                integration_id: integration.clone(),
+                manifest: provider.manifest.clone(),
+                state: BridgeRegistrationState::Active,
+                generation: 1,
+            })
+            .expect("registration");
+        provision_ingress_sender(store, &sender, &integration);
+        for permission in [
+            ucr_protocol::BRIDGE_EVENTS_READ_PERMISSION,
+            ucr_protocol::BRIDGE_REGISTRATION_READ_PERMISSION,
+            ucr_protocol::EXTERNAL_IDENTITY_BINDING_READ_PERMISSION,
+            ucr_protocol::IDENTITY_READ_PERMISSION,
+            ucr_protocol::DEVICE_READ_PERMISSION,
+        ] {
+            ingress_grant(store, &poller, permission);
+        }
+        for permission in [
+            ucr_protocol::BRIDGE_EVENTS_READ_PERMISSION,
+            ucr_protocol::GROUP_READ_PERMISSION,
+            ucr_protocol::MESSAGE_WRITE_PERMISSION,
+        ] {
+            ingress_grant(store, &sender, permission);
+        }
+        let id = ucr_protocol::bridge_inbound_message_id(&provider.page.events[0]).expect("id");
+        let initial = store
+            .bridge_ingress_checkpoint(&scope, &integration)
+            .expect("checkpoint");
+        assert!(
+            runtime
+                .dispatch_bridge_ingress_once(&poller, &integration, &provider, "test")
+                .is_err()
+        );
+        assert_eq!(store.message(&scope, &id), Ok(None));
+        assert_eq!(
+            store.bridge_ingress_checkpoint(&scope, &integration),
+            Ok(initial)
+        );
+        ingress_grant(store, &sender, ucr_protocol::BRIDGE_INGRESS_AUTHOR_PERMISSION);
+        assert_eq!(
+            runtime.dispatch_bridge_ingress_once(&poller, &integration, &provider, "test"),
+            Ok(Some(1))
+        );
+        let message = store.message(&scope, &id).expect("read").expect("message");
+        assert_eq!(message.content, b"hello");
+        drop(runtime);
+        let runtime = ProductionRuntime::open_existing(&path).expect("reopen");
+        provider.page.next_cursor = Some(BridgeEventCursor {
+            token: b"cursor-2".to_vec(),
+        });
+        assert_eq!(
+            runtime.dispatch_bridge_ingress_once(&poller, &integration, &provider, "test"),
+            Ok(Some(0))
+        );
+        assert_eq!(runtime.store.message(&scope, &id), Ok(Some(message)));
+        drop(runtime);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn bridge_ingress_retries_only_transient_provider_failures() {
         use ucr_bridge::{BridgeError, BridgeProviderFailureKind};
