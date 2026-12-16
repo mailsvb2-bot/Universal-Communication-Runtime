@@ -1500,7 +1500,7 @@ impl ProductionRuntime {
         integration: &ucr_model::IntegrationId,
         provider: &dyn ucr_bridge::BridgeProvider,
         namespace: &str,
-    ) -> Result<usize, String> {
+    ) -> Result<Option<usize>, String> {
         use ucr_core::{
             ExternalIdentityBindingStore, IdentityDeviceLookupStore, PrincipalIdentityLookupStore,
         };
@@ -1586,9 +1586,7 @@ impl ProductionRuntime {
         if !released {
             return Err("bridge ingress worker lease lost".to_owned());
         }
-        result
-            .map(|page| page.events.len())
-            .map_err(|error| format!("bridge ingress: {error:?}"))
+        bridge_ingress_attempt_outcome(result)
     }
 
     fn authorize_bridge_identity_reads(
@@ -4230,6 +4228,21 @@ fn runtime_opaque(value: &str, label: &str) -> Result<OpaqueId, String> {
     OpaqueId::new(value.to_owned()).map_err(|_| format!("invalid {label}"))
 }
 
+fn bridge_ingress_attempt_outcome(
+    result: Result<ucr_model::BridgeEventPage, ucr_bridge::BridgeError>,
+) -> Result<Option<usize>, String> {
+    use ucr_bridge::{BridgeError, BridgeProviderFailureKind};
+    match result {
+        Ok(page) => Ok(Some(page.events.len())),
+        Err(BridgeError::Provider(
+            BridgeProviderFailureKind::Unavailable
+            | BridgeProviderFailureKind::Backpressure
+            | BridgeProviderFailureKind::RateLimited,
+        )) => Ok(None),
+        Err(error) => Err(format!("bridge ingress: {error:?}")),
+    }
+}
+
 fn bridge_ingress_lease_active(store: &SqliteLocalStore, now_unix_ms: i64) -> Result<bool, String> {
     store
         .runtime_worker_lease("bridge_ingress")
@@ -6064,6 +6077,37 @@ mod tests {
         drop(basic);
         drop(store);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn bridge_ingress_retries_only_transient_provider_failures() {
+        use ucr_bridge::{BridgeError, BridgeProviderFailureKind};
+        for kind in [
+            BridgeProviderFailureKind::Unavailable,
+            BridgeProviderFailureKind::Backpressure,
+            BridgeProviderFailureKind::RateLimited,
+        ] {
+            assert_eq!(
+                bridge_ingress_attempt_outcome(Err(BridgeError::Provider(kind))),
+                Ok(None)
+            );
+        }
+        for error in [
+            BridgeError::Provider(BridgeProviderFailureKind::Rejected),
+            BridgeError::EventBindingMismatch,
+            BridgeError::Store(DurableStoreError::Conflict),
+            BridgeError::Store(DurableStoreError::Unavailable),
+            BridgeError::RegistrationInactive,
+        ] {
+            assert!(bridge_ingress_attempt_outcome(Err(error)).is_err());
+        }
+        assert_eq!(
+            bridge_ingress_attempt_outcome(Ok(ucr_model::BridgeEventPage {
+                events: vec![],
+                next_cursor: None,
+            })),
+            Ok(Some(0))
+        );
     }
 
     #[test]

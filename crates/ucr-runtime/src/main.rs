@@ -937,6 +937,7 @@ async fn run_bridge_worker(
     println!("UCR_BRIDGE_WORKER_READY");
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
+    let mut retry_delay = Duration::from_secs(2);
     loop {
         let runtime = Arc::clone(&runtime);
         let provider = Arc::clone(&provider);
@@ -955,24 +956,39 @@ async fn run_bridge_worker(
             result = &mut attempt => result,
             signal = &mut shutdown => {
                 signal.map_err(|error| format!("bridge worker shutdown signal: {error}"))?;
-                attempt.await.map_err(|_| "bridge worker task failed".to_owned())??;
+                let _ = attempt.await.map_err(|_| "bridge worker task failed".to_owned())??;
                 println!("UCR_BRIDGE_WORKER_STOPPED");
                 return Ok(());
             }
         };
-        let count = result.map_err(|_| "bridge worker task failed".to_owned())??;
-        if count > 0 {
-            println!("UCR_BRIDGE_INGRESS accepted={count}");
-        }
+        let outcome = result.map_err(|_| "bridge worker task failed".to_owned())??;
+        let delay = bridge_retry_delay(outcome, &mut retry_delay);
         tokio::select! {
             signal = &mut shutdown => {
                 signal.map_err(|error| format!("bridge worker shutdown signal: {error}"))?;
                 println!("UCR_BRIDGE_WORKER_STOPPED");
                 return Ok(());
             }
-            () = tokio::time::sleep(Duration::from_secs(2)) => {}
+            () = tokio::time::sleep(delay) => {}
         }
     }
+}
+
+fn bridge_retry_delay(outcome: Option<usize>, retry_delay: &mut Duration) -> Duration {
+    if let Some(count) = outcome {
+        if count > 0 {
+            println!("UCR_BRIDGE_INGRESS accepted={count}");
+        }
+        *retry_delay = Duration::from_secs(2);
+        return *retry_delay;
+    }
+    let delay = *retry_delay;
+    eprintln!(
+        "UCR_BRIDGE_INGRESS_PROVIDER_RETRY delay_ms={}",
+        delay.as_millis()
+    );
+    *retry_delay = (delay * 2).min(Duration::from_secs(60));
+    delay
 }
 
 fn bridge_provider_from_env() -> Result<Box<dyn ucr_bridge::BridgeProvider>, String> {
