@@ -505,6 +505,34 @@ where
         Ok((expected, page))
     }
 
+    /// Processes one bounded ingress page through a trusted, idempotent host consumer.
+    ///
+    /// The consumer must return success only after its canonical processing outcome is
+    /// durable, using the scoped external event identity as its idempotency key.
+    /// A failed consumer leaves the checkpoint unchanged; already processed events
+    /// can therefore be replayed after a crash or a competing checkpoint update.
+    ///
+    /// # Errors
+    /// Returns provider, authorization, consumer or checkpoint errors.
+    pub fn process_ingress_page<F>(
+        &self,
+        actor: &ScopedPrincipal,
+        integration_id: &IntegrationId,
+        provider: &dyn BridgeProvider,
+        limit: usize,
+        mut consume: F,
+    ) -> Result<BridgeEventPage, BridgeError>
+    where
+        S: ucr_core::BridgeIngressStore,
+        F: FnMut(&ucr_model::BridgeInboundEvent) -> Result<(), BridgeError>,
+    {
+        let (expected, page) = self.poll_ingress(actor, integration_id, provider, limit)?;
+        for event in &page.events {
+            consume(event)?;
+        }
+        self.acknowledge_ingress(actor, integration_id, provider, &expected, &page)
+    }
+
     /// Commit the checkpoint only after the trusted host has durably processed this exact page.
     /// This does not claim delivery, and callers must use stable external event identities
     /// for idempotent downstream processing across a crash before acknowledgement.
