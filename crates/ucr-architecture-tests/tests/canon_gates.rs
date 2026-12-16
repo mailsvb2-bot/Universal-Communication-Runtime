@@ -1892,6 +1892,7 @@ const AUTHORIZED_DURABLE_METHODS: &[&str] = &[
     "group_memberships",
     "apply_group_change",
     "persist_group_message",
+    "persist_group_message_with_next_logical_order",
     "group_message",
     "create_call",
     "call",

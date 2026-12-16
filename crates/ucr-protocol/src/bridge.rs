@@ -444,7 +444,10 @@ pub fn bridge_inbound_message_id(
 ) -> Result<ucr_model::MessageId, BridgeProtocolError> {
     validate_bridge_inbound_event(event)?;
     let mut bytes = Vec::new();
-    push_bytes(&mut bytes, event.scope.tenant_id.as_opaque().as_wire_bytes())?;
+    push_bytes(
+        &mut bytes,
+        event.scope.tenant_id.as_opaque().as_wire_bytes(),
+    )?;
     if let Some(namespace) = &event.scope.namespace_id {
         bytes.push(1);
         push_bytes(&mut bytes, namespace.as_opaque().as_wire_bytes())?;

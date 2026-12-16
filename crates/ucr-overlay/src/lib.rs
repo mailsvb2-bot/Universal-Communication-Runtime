@@ -565,8 +565,12 @@ where
             ucr_bridge::BridgeError,
         >,
     {
-        ucr_bridge::BridgeRuntime::new(self.authorization, self.store)
-            .process_ingress_page(poller, integration_id, provider, limit, |event| {
+        ucr_bridge::BridgeRuntime::new(self.authorization, self.store).process_ingress_page(
+            poller,
+            integration_id,
+            provider,
+            limit,
+            |event| {
                 let (sender, namespace, message) = prepare(event)?;
                 self.persist_inbound_message(&sender, event, &namespace, &message)
                     .map_err(|error| match error {
@@ -577,7 +581,8 @@ where
                         _ => ucr_bridge::BridgeError::EventBindingMismatch,
                     })?;
                 Ok(())
-            })
+            },
+        )
     }
 }
 
