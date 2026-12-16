@@ -931,38 +931,7 @@ async fn run_bridge_worker(
     };
     let integration = IntegrationId::from_opaque(opaque(required("UCR_BRIDGE_INTEGRATION_ID")?)?);
     let namespace = required("UCR_BRIDGE_EXTERNAL_NAMESPACE")?;
-    let token_path = required("UCR_BRIDGE_TOKEN_FILE")?;
-    let token = Zeroizing::new(
-        fs::read_to_string(token_path).map_err(|_| "read bridge token file".to_owned())?,
-    );
-    let provider: Box<dyn ucr_bridge::BridgeProvider> =
-        match required("UCR_BRIDGE_PROVIDER")?.as_str() {
-            "telegram" => Box::new(ucr_bridge_telegram::TelegramProvider::new(
-                ucr_bridge_telegram::TelegramBotApiClient::new(
-                    ucr_bridge_telegram::TelegramBotToken::new(token.trim())
-                        .map_err(|_| "invalid Telegram token".to_owned())?,
-                ),
-            )),
-            "vk" => Box::new(ucr_bridge_vk::VkProvider::new(
-                ucr_bridge_vk::VkHttpApiClient::new(
-                    ucr_bridge_vk::VkAccessToken::new(token.trim())
-                        .map_err(|_| "invalid VK token".to_owned())?,
-                    ucr_bridge_vk::VkGroupId::new(
-                        required("UCR_BRIDGE_VK_GROUP_ID")?
-                            .parse()
-                            .map_err(|_| "invalid VK group id".to_owned())?,
-                    )
-                    .map_err(|_| "invalid VK group id".to_owned())?,
-                ),
-            )),
-            "max" => Box::new(ucr_bridge_max::MaxProvider::new(
-                ucr_bridge_max::MaxBotApiClient::new(
-                    ucr_bridge_max::MaxBotToken::new(token.trim())
-                        .map_err(|_| "invalid MAX token".to_owned())?,
-                ),
-            )),
-            _ => return Err("unsupported bridge provider".to_owned()),
-        };
+    let provider = bridge_provider_from_env()?;
     let runtime = Arc::new(ProductionRuntime::open_existing(database)?);
     let provider: Arc<dyn ucr_bridge::BridgeProvider> = Arc::from(provider);
     println!("UCR_BRIDGE_WORKER_READY");
@@ -1004,6 +973,45 @@ async fn run_bridge_worker(
             () = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
     }
+}
+
+fn bridge_provider_from_env() -> Result<Box<dyn ucr_bridge::BridgeProvider>, String> {
+    fn required(name: &str) -> Result<String, String> {
+        std::env::var(name).map_err(|_| format!("{name} is required"))
+    }
+    let token_path = required("UCR_BRIDGE_TOKEN_FILE")?;
+    let token = Zeroizing::new(
+        fs::read_to_string(token_path).map_err(|_| "read bridge token file".to_owned())?,
+    );
+    let provider: Box<dyn ucr_bridge::BridgeProvider> =
+        match required("UCR_BRIDGE_PROVIDER")?.as_str() {
+            "telegram" => Box::new(ucr_bridge_telegram::TelegramProvider::new(
+                ucr_bridge_telegram::TelegramBotApiClient::new(
+                    ucr_bridge_telegram::TelegramBotToken::new(token.trim())
+                        .map_err(|_| "invalid Telegram token".to_owned())?,
+                ),
+            )),
+            "vk" => Box::new(ucr_bridge_vk::VkProvider::new(
+                ucr_bridge_vk::VkHttpApiClient::new(
+                    ucr_bridge_vk::VkAccessToken::new(token.trim())
+                        .map_err(|_| "invalid VK token".to_owned())?,
+                    ucr_bridge_vk::VkGroupId::new(
+                        required("UCR_BRIDGE_VK_GROUP_ID")?
+                            .parse()
+                            .map_err(|_| "invalid VK group id".to_owned())?,
+                    )
+                    .map_err(|_| "invalid VK group id".to_owned())?,
+                ),
+            )),
+            "max" => Box::new(ucr_bridge_max::MaxProvider::new(
+                ucr_bridge_max::MaxBotApiClient::new(
+                    ucr_bridge_max::MaxBotToken::new(token.trim())
+                        .map_err(|_| "invalid MAX token".to_owned())?,
+                ),
+            )),
+            _ => return Err("unsupported bridge provider".to_owned()),
+        };
+    Ok(provider)
 }
 
 async fn run_webhook_worker(database: &PathBuf) -> Result<(), String> {
