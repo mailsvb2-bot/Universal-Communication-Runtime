@@ -750,16 +750,18 @@ pub struct RuntimeDiagnostics {
     pub schema_version: u32,
     pub storage_health: StorageHealth,
     pub runtime_mode: &'static str,
+    pub bridge_ingress_lease_active: bool,
 }
 
 impl RuntimeDiagnostics {
     #[must_use]
     pub fn json(&self) -> String {
         format!(
-            "{{\"runtime_mode\":\"{}\",\"schema_version\":{},\"storage_health\":\"{}\"}}",
+            "{{\"runtime_mode\":\"{}\",\"schema_version\":{},\"storage_health\":\"{}\",\"bridge_ingress_lease_active\":{}}}",
             self.runtime_mode,
             self.schema_version,
-            health_label(self.storage_health)
+            health_label(self.storage_health),
+            self.bridge_ingress_lease_active
         )
     }
 
@@ -772,8 +774,12 @@ impl RuntimeDiagnostics {
              # TYPE ucr_storage_schema_version gauge\n\
              ucr_storage_schema_version {}\n\
              # TYPE ucr_storage_healthy gauge\n\
-             ucr_storage_healthy {}\n",
-            self.schema_version, healthy
+             ucr_storage_healthy {}\n\
+             # TYPE ucr_bridge_ingress_lease_active gauge\n\
+             ucr_bridge_ingress_lease_active {}\n",
+            self.schema_version,
+            healthy,
+            u8::from(self.bridge_ingress_lease_active)
         )
     }
 }
@@ -4224,6 +4230,13 @@ fn runtime_opaque(value: &str, label: &str) -> Result<OpaqueId, String> {
     OpaqueId::new(value.to_owned()).map_err(|_| format!("invalid {label}"))
 }
 
+fn bridge_ingress_lease_active(store: &SqliteLocalStore, now_unix_ms: i64) -> Result<bool, String> {
+    store
+        .runtime_worker_lease("bridge_ingress")
+        .map(|lease| lease.is_some_and(|lease| lease.lease_expires_unix_ms > now_unix_ms))
+        .map_err(|error| format!("read bridge ingress lease: {error:?}"))
+}
+
 fn diagnostics_for(store: &SqliteLocalStore) -> Result<RuntimeDiagnostics, String> {
     let schema_version = store
         .schema_version()
@@ -4235,6 +4248,7 @@ fn diagnostics_for(store: &SqliteLocalStore) -> Result<RuntimeDiagnostics, Strin
         schema_version,
         storage_health,
         runtime_mode: RUNTIME_MODE,
+        bridge_ingress_lease_active: bridge_ingress_lease_active(store, runtime_now_unix_ms()?)?,
     })
 }
 
@@ -6058,6 +6072,7 @@ mod tests {
             schema_version: 31,
             storage_health: StorageHealth::Healthy,
             runtime_mode: RUNTIME_MODE,
+            bridge_ingress_lease_active: false,
         };
         let json = diagnostics.json();
         let metrics = diagnostics.prometheus();
