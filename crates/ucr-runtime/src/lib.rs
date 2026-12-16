@@ -1496,14 +1496,13 @@ impl ProductionRuntime {
         namespace: &str,
     ) -> Result<usize, String> {
         use ucr_core::{
-            ExternalIdentityBindingStore, IdentityDeviceLookupStore,
-            PrincipalIdentityLookupStore,
+            ExternalIdentityBindingStore, IdentityDeviceLookupStore, PrincipalIdentityLookupStore,
         };
         use ucr_model::{PrincipalKind, ScopedPrincipal};
         const LEASE_KIND: &str = "bridge_ingress";
         const LEASE_MS: i64 = 120_000;
-        let holder = generate_opaque_id()
-            .map_err(|_| "generate bridge worker lease holder".to_owned())?;
+        let holder =
+            generate_opaque_id().map_err(|_| "generate bridge worker lease holder".to_owned())?;
         let store = self.store.as_ref();
         if !store
             .try_acquire_runtime_worker_lease(
@@ -1519,6 +1518,11 @@ impl ProductionRuntime {
         let overlay = ucr_overlay::OverlayRuntime::new(store, store);
         let result = overlay.process_inbound_page(poller, integration, provider, 100, |event| {
             use ucr_bridge::BridgeError;
+            let now = runtime_now_unix_ms()
+                .map_err(|_| BridgeError::Store(DurableStoreError::Unavailable))?;
+            if !store.renew_runtime_worker_lease(LEASE_KIND, holder.as_str(), now, LEASE_MS)? {
+                return Err(BridgeError::Store(DurableStoreError::Conflict));
+            }
             let external = event
                 .external_actor_id
                 .as_deref()

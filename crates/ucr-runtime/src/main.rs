@@ -929,8 +929,7 @@ async fn run_bridge_worker(
             kind: PrincipalKind::ServiceAccount,
         },
     };
-    let integration =
-        IntegrationId::from_opaque(opaque(required("UCR_BRIDGE_INTEGRATION_ID")?)?);
+    let integration = IntegrationId::from_opaque(opaque(required("UCR_BRIDGE_INTEGRATION_ID")?)?);
     let namespace = required("UCR_BRIDGE_EXTERNAL_NAMESPACE")?;
     let token_path = required("UCR_BRIDGE_TOKEN_FILE")?;
     let token = Zeroizing::new(
