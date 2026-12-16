@@ -1482,6 +1482,90 @@ impl ProductionRuntime {
         diagnostics_for(self.store.as_ref())
     }
 
+    /// Execute one bounded bridge ingress page against the production durable store.
+    ///
+    /// The caller supplies an authorized polling principal and an explicitly configured
+    /// external identity namespace. Ambiguous identities or devices fail closed.
+    /// # Errors
+    /// Returns provider, mapping, authorization, lease or durable storage failures.
+    pub fn dispatch_bridge_ingress_once(
+        &self,
+        poller: &ucr_model::ScopedPrincipal,
+        integration: &ucr_model::IntegrationId,
+        provider: &dyn ucr_bridge::BridgeProvider,
+        namespace: &str,
+    ) -> Result<usize, String> {
+        use ucr_core::{
+            ExternalIdentityBindingStore, IdentityDeviceLookupStore,
+            PrincipalIdentityLookupStore,
+        };
+        use ucr_model::{PrincipalKind, ScopedPrincipal};
+        const LEASE_KIND: &str = "bridge_ingress";
+        const LEASE_MS: i64 = 120_000;
+        let holder = generate_opaque_id()
+            .map_err(|_| "generate bridge worker lease holder".to_owned())?;
+        let store = self.store.as_ref();
+        if !store
+            .try_acquire_runtime_worker_lease(
+                LEASE_KIND,
+                holder.as_str(),
+                runtime_now_unix_ms()?,
+                LEASE_MS,
+            )
+            .map_err(|error| format!("bridge lease: {error:?}"))?
+        {
+            return Err("bridge ingress worker already active".to_owned());
+        }
+        let overlay = ucr_overlay::OverlayRuntime::new(store, store);
+        let result = overlay.process_inbound_page(poller, integration, provider, 100, |event| {
+            use ucr_bridge::BridgeError;
+            let external = event
+                .external_actor_id
+                .as_deref()
+                .ok_or(BridgeError::EventBindingMismatch)?;
+            let identity = store
+                .external_identity_binding(&event.scope, integration, namespace, external)?
+                .ok_or(BridgeError::EventBindingMismatch)?;
+            let principals = store.principal_identity_bindings_for_identity_kind(
+                &event.scope,
+                &identity.identity_id,
+                PrincipalKind::Person,
+                2,
+            )?;
+            let [principal] = principals.as_slice() else {
+                return Err(BridgeError::EventBindingMismatch);
+            };
+            let devices =
+                store.active_devices_for_identity(&event.scope, &identity.identity_id, 2)?;
+            let [device] = devices.as_slice() else {
+                return Err(BridgeError::EventBindingMismatch);
+            };
+            let sender = ScopedPrincipal {
+                scope: event.scope.clone(),
+                principal: principal.principal.clone(),
+            };
+            let message = overlay
+                .prepare_inbound_message(&sender, event, namespace, &device.device_id)
+                .map_err(|error| match error {
+                    ucr_overlay::OverlayError::Authorization(error) => {
+                        BridgeError::Authorization(error)
+                    }
+                    ucr_overlay::OverlayError::Store(error) => BridgeError::Store(error),
+                    _ => BridgeError::EventBindingMismatch,
+                })?;
+            Ok((sender, namespace.to_owned(), message))
+        });
+        let released = store
+            .release_runtime_worker_lease(LEASE_KIND, holder.as_str())
+            .map_err(|error| format!("release bridge lease: {error:?}"))?;
+        if !released {
+            return Err("bridge ingress worker lease lost".to_owned());
+        }
+        result
+            .map(|page| page.events.len())
+            .map_err(|error| format!("bridge ingress: {error:?}"))
+    }
+
     /// Executes one durable webhook-delivery attempt for an existing Event subscription.
     ///
     /// The canonical Event subscription remains the sole owner of retry/cursor/DLQ state. The
