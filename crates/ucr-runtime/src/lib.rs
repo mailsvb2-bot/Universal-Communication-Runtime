@@ -6093,7 +6093,8 @@ mod tests {
         fn execute(
             &self,
             _: &ucr_model::BridgeAction,
-        ) -> Result<ucr_model::BridgeProviderAcceptance, ucr_bridge::BridgeProviderFailure> {
+        ) -> Result<ucr_model::BridgeProviderAcceptance, ucr_bridge::BridgeProviderFailure>
+        {
             panic!("ingress must not execute outbound actions")
         }
 
@@ -6195,7 +6196,7 @@ mod tests {
             .persist_external_identity_binding(&ExternalIdentityBinding {
                 scope: scope.clone(),
                 integration_id: integration.clone(),
-                external_namespace: "test".to_owned(),
+                external_namespace: "vendor.test.actor".to_owned(),
                 external_entity_id: b"actor".to_vec(),
                 identity_id: identity_id.clone(),
             })
@@ -6320,7 +6321,7 @@ mod tests {
             .expect("checkpoint");
         assert!(
             runtime
-                .dispatch_bridge_ingress_once(&poller, &integration, &provider, "test")
+                .dispatch_bridge_ingress_once(&poller, &integration, &provider, "vendor.test.actor")
                 .is_err()
         );
         assert_eq!(store.message(&scope, &id), Ok(None));
@@ -6328,20 +6329,42 @@ mod tests {
             store.bridge_ingress_checkpoint(&scope, &integration),
             Ok(initial)
         );
-        ingress_grant(store, &sender, ucr_protocol::BRIDGE_INGRESS_AUTHOR_PERMISSION);
+        ingress_grant(
+            store,
+            &sender,
+            ucr_protocol::BRIDGE_INGRESS_AUTHOR_PERMISSION,
+        );
         assert_eq!(
-            runtime.dispatch_bridge_ingress_once(&poller, &integration, &provider, "test"),
+            runtime.dispatch_bridge_ingress_once(
+                &poller,
+                &integration,
+                &provider,
+                "vendor.test.actor"
+            ),
             Ok(Some(1))
         );
         let message = store.message(&scope, &id).expect("read").expect("message");
         assert_eq!(message.content, b"hello");
+        assert_eq!(message.logical_order, 1);
+        assert_eq!(
+            store
+                .bridge_ingress_checkpoint(&scope, &integration)
+                .expect("checkpoint")
+                .cursor,
+            provider.page.next_cursor
+        );
         drop(runtime);
         let runtime = ProductionRuntime::open_existing(&path).expect("reopen");
         provider.page.next_cursor = Some(BridgeEventCursor {
             token: b"cursor-2".to_vec(),
         });
         assert_eq!(
-            runtime.dispatch_bridge_ingress_once(&poller, &integration, &provider, "test"),
+            runtime.dispatch_bridge_ingress_once(
+                &poller,
+                &integration,
+                &provider,
+                "vendor.test.actor"
+            ),
             Ok(Some(0))
         );
         assert_eq!(runtime.store.message(&scope, &id), Ok(Some(message)));
