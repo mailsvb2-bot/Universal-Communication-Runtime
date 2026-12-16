@@ -3981,6 +3981,7 @@ dependencies = [
 name = "ucr-overlay"
 version = "0.0.1"
 dependencies = [
+ "ucr-bridge",
  "ucr-core",
  "ucr-model",
  "ucr-protocol",
