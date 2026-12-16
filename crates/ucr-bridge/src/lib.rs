@@ -514,22 +514,25 @@ where
     ///
     /// # Errors
     /// Returns provider, authorization, consumer or checkpoint errors.
-    pub fn process_ingress_page<F>(
+    pub fn process_ingress_page<F, G>(
         &self,
         actor: &ScopedPrincipal,
         integration_id: &IntegrationId,
         provider: &dyn BridgeProvider,
         limit: usize,
         mut consume: F,
+        before_ack: G,
     ) -> Result<BridgeEventPage, BridgeError>
     where
         S: ucr_core::BridgeIngressStore,
         F: FnMut(&ucr_model::BridgeInboundEvent) -> Result<(), BridgeError>,
+        G: FnOnce() -> Result<(), BridgeError>,
     {
         let (expected, page) = self.poll_ingress(actor, integration_id, provider, limit)?;
         for event in &page.events {
             consume(event)?;
         }
+        before_ack()?;
         self.acknowledge_ingress(actor, integration_id, provider, &expected, &page)
     }
 

@@ -390,33 +390,7 @@ where
             &event.scope,
             ucr_protocol::MESSAGE_WRITE_PERMISSION,
         )?;
-        let external_actor = event
-            .external_actor_id
-            .as_deref()
-            .ok_or(OverlayError::InvalidEvent)?;
-        let identity = self
-            .store
-            .external_identity_binding(
-                &event.scope,
-                &event.integration_id,
-                external_namespace,
-                external_actor,
-            )?
-            .ok_or(OverlayError::InvalidEvent)?;
-        let principal = self
-            .store
-            .principal_identity_binding(&event.scope, &sender.principal)?
-            .ok_or(OverlayError::InvalidEvent)?;
-        let device = self
-            .store
-            .device(&event.scope, device_id)?
-            .ok_or(OverlayError::InvalidEvent)?;
-        if identity.identity_id != principal.identity_id
-            || device.identity_id != identity.identity_id
-            || device.state != ucr_model::DeviceLifecycleState::Active
-        {
-            return Err(OverlayError::InvalidEvent);
-        }
+        let device = self.inbound_sender_device(sender, event, external_namespace, device_id)?;
         let kind = match sender.principal.kind {
             PrincipalKind::Person => ActorKind::Person,
             PrincipalKind::Bot => ActorKind::Bot,
@@ -472,6 +446,48 @@ where
                 }
                 ucr_core::AuthorizedMutationError::Store(error) => OverlayError::Store(error),
             })
+    }
+
+    fn inbound_sender_device(
+        &self,
+        sender: &ScopedPrincipal,
+        event: &BridgeInboundEvent,
+        external_namespace: &str,
+        device_id: &ucr_model::DeviceId,
+    ) -> Result<ucr_model::DeviceDescriptor, OverlayError>
+    where
+        S: ucr_core::ExternalIdentityBindingStore
+            + ucr_core::DeviceLifecycleStore
+            + ucr_core::PrincipalIdentityBindingStore,
+    {
+        let external_actor = event
+            .external_actor_id
+            .as_deref()
+            .ok_or(OverlayError::InvalidEvent)?;
+        let identity = self
+            .store
+            .external_identity_binding(
+                &event.scope,
+                &event.integration_id,
+                external_namespace,
+                external_actor,
+            )?
+            .ok_or(OverlayError::InvalidEvent)?;
+        let principal = self
+            .store
+            .principal_identity_binding(&event.scope, &sender.principal)?
+            .ok_or(OverlayError::InvalidEvent)?;
+        let device = self
+            .store
+            .device(&event.scope, device_id)?
+            .ok_or(OverlayError::InvalidEvent)?;
+        if identity.identity_id != principal.identity_id
+            || device.identity_id != identity.identity_id
+            || device.state != ucr_model::DeviceLifecycleState::Active
+        {
+            return Err(OverlayError::InvalidEvent);
+        }
+        Ok(device)
     }
 }
 

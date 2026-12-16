@@ -909,30 +909,44 @@ fn ingress_processing_failure_preserves_checkpoint_and_retry_is_idempotent() {
     let initial = store
         .bridge_ingress_checkpoint(&scope(), &integration())
         .expect("checkpoint");
-    let result = runtime.process_ingress_page(&actor(), &integration(), &provider, 10, |event| {
-        if event.external_event_id == b"second" {
-            return Err(BridgeError::MessageUnavailable);
-        }
-        let value = message("ingress-first", &event.payload, DeliveryPolicy::Durable);
-        store.persist_message(&value)?;
-        Ok(())
-    });
+    let result = runtime.process_ingress_page(
+        &actor(),
+        &integration(),
+        &provider,
+        10,
+        |event| {
+            if event.external_event_id == b"second" {
+                return Err(BridgeError::MessageUnavailable);
+            }
+            let value = message("ingress-first", &event.payload, DeliveryPolicy::Durable);
+            store.persist_message(&value)?;
+            Ok(())
+        },
+        || Ok(()),
+    );
     assert_eq!(result, Err(BridgeError::MessageUnavailable));
     assert_eq!(
         store.bridge_ingress_checkpoint(&scope(), &integration()),
         Ok(initial)
     );
     let result = runtime
-        .process_ingress_page(&actor(), &integration(), &provider, 10, |event| {
-            let id = if event.external_event_id == b"first" {
-                "ingress-first"
-            } else {
-                "ingress-second"
-            };
-            let value = message(id, &event.payload, DeliveryPolicy::Durable);
-            store.persist_message(&value)?;
-            Ok(())
-        })
+        .process_ingress_page(
+            &actor(),
+            &integration(),
+            &provider,
+            10,
+            |event| {
+                let id = if event.external_event_id == b"first" {
+                    "ingress-first"
+                } else {
+                    "ingress-second"
+                };
+                let value = message(id, &event.payload, DeliveryPolicy::Durable);
+                store.persist_message(&value)?;
+                Ok(())
+            },
+            || Ok(()),
+        )
         .expect("retry");
     assert_eq!(result, page);
     assert_eq!(

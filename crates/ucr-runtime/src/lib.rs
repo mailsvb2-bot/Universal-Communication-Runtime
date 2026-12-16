@@ -1564,6 +1564,14 @@ impl ProductionRuntime {
                     })?;
                 Ok(())
             },
+            || {
+                let now = runtime_now_unix_ms()
+                    .map_err(|_| ucr_bridge::BridgeError::Store(DurableStoreError::Unavailable))?;
+                if !store.renew_runtime_worker_lease(LEASE_KIND, holder.as_str(), now, LEASE_MS)? {
+                    return Err(ucr_bridge::BridgeError::Store(DurableStoreError::Conflict));
+                }
+                Ok(())
+            },
         );
         let released = store
             .release_runtime_worker_lease(LEASE_KIND, holder.as_str())
