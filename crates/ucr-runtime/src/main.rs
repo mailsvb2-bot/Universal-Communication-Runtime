@@ -987,7 +987,7 @@ fn bridge_retry_delay(outcome: Option<usize>, retry_delay: &mut Duration) -> Dur
         "UCR_BRIDGE_INGRESS_PROVIDER_RETRY delay_ms={}",
         delay.as_millis()
     );
-    *retry_delay = (delay * 2).min(Duration::from_secs(60));
+    *retry_delay = (delay * 2).min(Duration::from_mins(1));
     delay
 }
 
