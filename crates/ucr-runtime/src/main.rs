@@ -963,21 +963,47 @@ async fn run_bridge_worker(
             )),
             _ => return Err("unsupported bridge provider".to_owned()),
         };
-    let runtime = ProductionRuntime::open_existing(database)?;
-    tokio::task::spawn_blocking(move || {
-        loop {
-            let count = runtime.dispatch_bridge_ingress_once(
+    let runtime = Arc::new(ProductionRuntime::open_existing(database)?);
+    let provider: Arc<dyn ucr_bridge::BridgeProvider> = Arc::from(provider);
+    println!("UCR_BRIDGE_WORKER_READY");
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
+    loop {
+        let runtime = Arc::clone(&runtime);
+        let provider = Arc::clone(&provider);
+        let poller = poller.clone();
+        let integration = integration.clone();
+        let namespace = namespace.clone();
+        let mut attempt = tokio::task::spawn_blocking(move || {
+            runtime.dispatch_bridge_ingress_once(
                 &poller,
                 &integration,
                 provider.as_ref(),
                 &namespace,
-            )?;
+            )
+        });
+        let result = tokio::select! {
+            result = &mut attempt => result,
+            signal = &mut shutdown => {
+                signal.map_err(|error| format!("bridge worker shutdown signal: {error}"))?;
+                attempt.await.map_err(|_| "bridge worker task failed".to_owned())??;
+                println!("UCR_BRIDGE_WORKER_STOPPED");
+                return Ok(());
+            }
+        };
+        let count = result.map_err(|_| "bridge worker task failed".to_owned())??;
+        if count > 0 {
             println!("UCR_BRIDGE_INGRESS accepted={count}");
-            std::thread::sleep(Duration::from_secs(2));
         }
-    })
-    .await
-    .map_err(|_| "bridge worker task failed".to_owned())?
+        tokio::select! {
+            signal = &mut shutdown => {
+                signal.map_err(|error| format!("bridge worker shutdown signal: {error}"))?;
+                println!("UCR_BRIDGE_WORKER_STOPPED");
+                return Ok(());
+            }
+            () = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
 }
 
 async fn run_webhook_worker(database: &PathBuf) -> Result<(), String> {
