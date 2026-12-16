@@ -1553,17 +1553,8 @@ impl ProductionRuntime {
                     scope: event.scope.clone(),
                     principal: principal.principal.clone(),
                 };
-                let message = overlay
-                    .prepare_inbound_message(&sender, event, namespace, &device.device_id)
-                    .map_err(|error| match error {
-                        ucr_overlay::OverlayError::Authorization(error) => {
-                            BridgeError::Authorization(error)
-                        }
-                        ucr_overlay::OverlayError::Store(error) => BridgeError::Store(error),
-                        _ => BridgeError::EventBindingMismatch,
-                    })?;
                 overlay
-                    .persist_inbound_message(&sender, event, namespace, &message)
+                    .persist_inbound_message(&sender, event, namespace, &device.device_id)
                     .map_err(|error| match error {
                         ucr_overlay::OverlayError::Authorization(error) => {
                             BridgeError::Authorization(error)

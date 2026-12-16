@@ -341,121 +341,22 @@ where
         }))
     }
 
-    /// Validate a host-prepared canonical text envelope against its external event.
-    /// No identity or device is provisioned implicitly.
-    ///
+    /// Persist one deterministic, unsigned external text envelope for an explicitly
+    /// provisioned sender and device. Never claim endpoint encryption or a device signature.
     /// # Errors
-    /// Rejects missing mappings, unauthorized writes and mismatched canonical bindings.
-    pub fn validate_inbound_message(
-        &self,
-        actor: &ScopedPrincipal,
-        event: &BridgeInboundEvent,
-        external_namespace: &str,
-        message: &ucr_model::MessageEnvelope,
-    ) -> Result<(), OverlayError>
-    where
-        S: ucr_core::ExternalIdentityBindingStore
-            + ucr_core::DeviceLifecycleStore
-            + ucr_core::PrincipalIdentityBindingStore,
-    {
-        let resolution = self
-            .resolve_inbound_text(actor, event)?
-            .ok_or(OverlayError::InvalidEvent)?;
-        authorize(
-            self.authorization,
-            actor,
-            &event.scope,
-            ucr_protocol::MESSAGE_WRITE_PERMISSION,
-        )?;
-        let external_actor = event
-            .external_actor_id
-            .as_deref()
-            .ok_or(OverlayError::InvalidEvent)?;
-        let identity = self
-            .store
-            .external_identity_binding(
-                &event.scope,
-                &event.integration_id,
-                external_namespace,
-                external_actor,
-            )?
-            .ok_or(OverlayError::InvalidEvent)?;
-        let principal = self
-            .store
-            .principal_identity_binding(&event.scope, &actor.principal)?
-            .ok_or(OverlayError::InvalidEvent)?;
-        let device = self
-            .store
-            .device(&event.scope, &message.author_device.device_id)?
-            .ok_or(OverlayError::InvalidEvent)?;
-        if message.message_id
-            != ucr_protocol::bridge_inbound_message_id(event)
-                .map_err(|_| OverlayError::InvalidEvent)?
-            || message.scope != event.scope
-            || message.conversation != resolution.conversation
-            || identity.identity_id != principal.identity_id
-            || identity.identity_id != message.author_device.identity_id
-            || device.identity_id != identity.identity_id
-            || device.state != ucr_model::DeviceLifecycleState::Active
-            || message.author.on_behalf_of.as_ref() != Some(&actor.principal.principal_id)
-            || message.origin.principal_id.as_ref() != Some(&actor.principal.principal_id)
-            || message.origin.integration_id.as_ref() != Some(&event.integration_id)
-            || message.created_at_unix_ms != event.occurred_at_unix_ms
-            || message.content != event.payload
-            || message.external_mappings.len() != 1
-            || message.external_mappings[0].integration_id != event.integration_id
-            || message.external_mappings[0].external_message_id != event.external_event_id
-        {
-            return Err(OverlayError::InvalidEvent);
-        }
-        Ok(())
-    }
-
-    /// Persist a validated external text through the canonical authorized group owner.
-    ///
-    /// The host must reuse the same prepared envelope across retries.
-    /// # Errors
-    /// Returns mapping, authorization, membership, conflict or storage failures.
+    /// Rejects missing mappings, incompatible group policy or invalid sender bindings.
     pub fn persist_inbound_message(
         &self,
-        actor: &ScopedPrincipal,
+        sender: &ScopedPrincipal,
         event: &BridgeInboundEvent,
         external_namespace: &str,
-        message: &ucr_model::MessageEnvelope,
+        device_id: &ucr_model::DeviceId,
     ) -> Result<DurableRecordStatus, OverlayError>
     where
         S: ucr_core::ExternalIdentityBindingStore
             + ucr_core::DeviceLifecycleStore
             + ucr_core::PrincipalIdentityBindingStore
             + ucr_core::GroupMessageStore,
-    {
-        self.validate_inbound_message(actor, event, external_namespace, message)?;
-        ucr_core::AuthorizedDurableRuntime::new(self.authorization, self.store)
-            .persist_group_message_with_next_logical_order(actor, message)
-            .map(|(status, _)| status)
-            .map_err(|error| match error {
-                ucr_core::AuthorizedMutationError::Authorization(error) => {
-                    OverlayError::Authorization(error)
-                }
-                ucr_core::AuthorizedMutationError::Store(error) => OverlayError::Store(error),
-            })
-    }
-
-    /// Build a deterministic, unsigned external text envelope for an explicitly
-    /// provisioned sender and device. Never claim endpoint encryption or a device signature.
-    /// # Errors
-    /// Rejects missing mappings, incompatible group policy or invalid sender bindings.
-    pub fn prepare_inbound_message(
-        &self,
-        sender: &ScopedPrincipal,
-        event: &BridgeInboundEvent,
-        external_namespace: &str,
-        device_id: &ucr_model::DeviceId,
-    ) -> Result<ucr_model::MessageEnvelope, OverlayError>
-    where
-        S: ucr_core::ExternalIdentityBindingStore
-            + ucr_core::DeviceLifecycleStore
-            + ucr_core::PrincipalIdentityBindingStore,
     {
         use ucr_model::{
             ActorId, ActorKind, ActorRef, CorrelationContext, DeliveryPolicy, DeliveryState,
@@ -483,10 +384,39 @@ where
         {
             return Err(OverlayError::DataPermissionDenied);
         }
+        authorize(
+            self.authorization,
+            sender,
+            &event.scope,
+            ucr_protocol::MESSAGE_WRITE_PERMISSION,
+        )?;
+        let external_actor = event
+            .external_actor_id
+            .as_deref()
+            .ok_or(OverlayError::InvalidEvent)?;
+        let identity = self
+            .store
+            .external_identity_binding(
+                &event.scope,
+                &event.integration_id,
+                external_namespace,
+                external_actor,
+            )?
+            .ok_or(OverlayError::InvalidEvent)?;
+        let principal = self
+            .store
+            .principal_identity_binding(&event.scope, &sender.principal)?
+            .ok_or(OverlayError::InvalidEvent)?;
         let device = self
             .store
             .device(&event.scope, device_id)?
             .ok_or(OverlayError::InvalidEvent)?;
+        if identity.identity_id != principal.identity_id
+            || device.identity_id != identity.identity_id
+            || device.state != ucr_model::DeviceLifecycleState::Active
+        {
+            return Err(OverlayError::InvalidEvent);
+        }
         let kind = match sender.principal.kind {
             PrincipalKind::Person => ActorKind::Person,
             PrincipalKind::Bot => ActorKind::Bot,
@@ -533,8 +463,15 @@ where
             }],
             signature: None,
         };
-        self.validate_inbound_message(sender, event, external_namespace, &message)?;
-        Ok(message)
+        ucr_core::AuthorizedDurableRuntime::new(self.authorization, self.store)
+            .persist_group_message_with_next_logical_order(sender, &message)
+            .map(|(status, _)| status)
+            .map_err(|error| match error {
+                ucr_core::AuthorizedMutationError::Authorization(error) => {
+                    OverlayError::Authorization(error)
+                }
+                ucr_core::AuthorizedMutationError::Store(error) => OverlayError::Store(error),
+            })
     }
 }
 
