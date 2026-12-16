@@ -408,6 +408,34 @@ where
         Ok(())
     }
 
+    /// Persist a validated external text through the canonical authorized group owner.
+    ///
+    /// The host must reuse the same prepared envelope across retries.
+    /// # Errors
+    /// Returns mapping, authorization, membership, conflict or storage failures.
+    pub fn persist_inbound_message(
+        &self,
+        actor: &ScopedPrincipal,
+        event: &BridgeInboundEvent,
+        external_namespace: &str,
+        message: &ucr_model::MessageEnvelope,
+    ) -> Result<DurableRecordStatus, OverlayError>
+    where
+        S: ucr_core::ExternalIdentityBindingStore
+            + ucr_core::DeviceLifecycleStore
+            + ucr_core::PrincipalIdentityBindingStore
+            + ucr_core::GroupMessageStore,
+    {
+        self.validate_inbound_message(actor, event, external_namespace, message)?;
+        ucr_core::AuthorizedDurableRuntime::new(self.authorization, self.store)
+            .persist_group_message(actor, message)
+            .map_err(|error| match error {
+                ucr_core::AuthorizedMutationError::Authorization(error) => {
+                    OverlayError::Authorization(error)
+                }
+                ucr_core::AuthorizedMutationError::Store(error) => OverlayError::Store(error),
+            })
+    }
 }
 
 fn group_visible_to<S: GroupStore>(
