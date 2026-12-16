@@ -353,7 +353,8 @@ where
         device_id: &ucr_model::DeviceId,
     ) -> Result<DurableRecordStatus, OverlayError>
     where
-        S: ucr_core::ExternalIdentityBindingStore
+        S: ucr_core::IdentityStore
+            + ucr_core::ExternalIdentityBindingStore
             + ucr_core::DeviceLifecycleStore
             + ucr_core::PrincipalIdentityBindingStore
             + ucr_core::GroupMessageStore,
@@ -456,7 +457,8 @@ where
         device_id: &ucr_model::DeviceId,
     ) -> Result<ucr_model::DeviceDescriptor, OverlayError>
     where
-        S: ucr_core::ExternalIdentityBindingStore
+        S: ucr_core::IdentityStore
+            + ucr_core::ExternalIdentityBindingStore
             + ucr_core::DeviceLifecycleStore
             + ucr_core::PrincipalIdentityBindingStore,
     {
@@ -473,6 +475,16 @@ where
                 external_actor,
             )?
             .ok_or(OverlayError::InvalidEvent)?;
+        let root = self
+            .store
+            .identity(&event.scope, &identity.identity_id)?
+            .ok_or(OverlayError::InvalidEvent)?;
+        if root.evidence != ucr_model::IdentityEvidence::ExternalProviderVerified
+            || root.ownership != ucr_model::IdentityOwnership::PlatformManaged
+            || root.expires_at_unix_ms.is_some()
+        {
+            return Err(OverlayError::DataPermissionDenied);
+        }
         let principal = self
             .store
             .principal_identity_binding(&event.scope, &sender.principal)?

@@ -957,3 +957,37 @@ fn ingress_processing_failure_preserves_checkpoint_and_retry_is_idempotent() {
         page.next_cursor
     );
 }
+
+
+#[test]
+fn ingress_before_ack_failure_preserves_empty_page_checkpoint() {
+    use ucr_core::BridgeIngressStore;
+    let store = MemoryLocalStore::default();
+    let runtime = BridgeRuntime::new(&AllowAll, &store);
+    let provider = TestProvider::new(manifest(vec![BridgeCapability::Text]), vec![]);
+    runtime
+        .register(&actor(), &integration(), &provider)
+        .expect("register");
+    provider.set_page(BridgeEventPage {
+        events: vec![],
+        next_cursor: Some(BridgeEventCursor {
+            token: b"next".to_vec(),
+        }),
+    });
+    let initial = store
+        .bridge_ingress_checkpoint(&scope(), &integration())
+        .expect("checkpoint");
+    let result = runtime.process_ingress_page(
+        &actor(),
+        &integration(),
+        &provider,
+        10,
+        |_| panic!("empty page must not invoke consumer"),
+        || Err(BridgeError::Store(DurableStoreError::Conflict)),
+    );
+    assert_eq!(result, Err(BridgeError::Store(DurableStoreError::Conflict)));
+    assert_eq!(
+        store.bridge_ingress_checkpoint(&scope(), &integration()),
+        Ok(initial)
+    );
+}

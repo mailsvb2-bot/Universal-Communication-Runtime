@@ -1528,6 +1528,21 @@ impl ProductionRuntime {
                 if !store.renew_runtime_worker_lease(LEASE_KIND, holder.as_str(), now, LEASE_MS)? {
                     return Err(BridgeError::Store(DurableStoreError::Conflict));
                 }
+                for permission in [
+                    ucr_protocol::EXTERNAL_IDENTITY_BINDING_READ_PERMISSION,
+                    ucr_protocol::IDENTITY_READ_PERMISSION,
+                    ucr_protocol::DEVICE_READ_PERMISSION,
+                ] {
+                    ucr_core::AuthorizationEvaluator::authorize(
+                        store,
+                        &ucr_model::AuthorizationRequest {
+                            subject: poller.clone(),
+                            permission: permission.to_owned(),
+                            resource_scope: event.scope.clone(),
+                        },
+                    )
+                    .map_err(BridgeError::Authorization)?;
+                }
                 let external = event
                     .external_actor_id
                     .as_deref()
