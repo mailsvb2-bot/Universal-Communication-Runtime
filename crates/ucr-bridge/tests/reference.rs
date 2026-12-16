@@ -873,3 +873,73 @@ fn ingress_acknowledgement_is_explicit_and_conflicts_are_atomic() {
         Ok(current)
     );
 }
+
+#[test]
+fn ingress_processing_failure_preserves_checkpoint_and_retry_is_idempotent() {
+    use ucr_core::BridgeIngressStore;
+    let store = MemoryLocalStore::default();
+    let runtime = BridgeRuntime::new(&AllowAll, &store);
+    let provider = TestProvider::new(manifest(vec![BridgeCapability::Text]), vec![]);
+    runtime
+        .register(&actor(), &integration(), &provider)
+        .expect("register");
+    store
+        .persist_conversation(&conversation())
+        .expect("conversation");
+    let event = BridgeInboundEvent {
+        scope: scope(),
+        integration_id: integration(),
+        external_event_id: b"first".to_vec(),
+        external_conversation_id: b"chat".to_vec(),
+        external_actor_id: None,
+        capability: BridgeCapability::Text,
+        payload: b"first".to_vec(),
+        occurred_at_unix_ms: 1_700_000_000_001,
+    };
+    let mut second = event.clone();
+    second.external_event_id = b"second".to_vec();
+    second.payload = b"second".to_vec();
+    let page = BridgeEventPage {
+        events: vec![event, second],
+        next_cursor: Some(BridgeEventCursor {
+            token: b"next".to_vec(),
+        }),
+    };
+    provider.set_page(page.clone());
+    let initial = store
+        .bridge_ingress_checkpoint(&scope(), &integration())
+        .expect("checkpoint");
+    let result = runtime.process_ingress_page(&actor(), &integration(), &provider, 10, |event| {
+        if event.external_event_id == b"second" {
+            return Err(BridgeError::MessageUnavailable);
+        }
+        let value = message("ingress-first", &event.payload, DeliveryPolicy::Durable);
+        store.persist_message(&value)?;
+        Ok(())
+    });
+    assert_eq!(result, Err(BridgeError::MessageUnavailable));
+    assert_eq!(
+        store.bridge_ingress_checkpoint(&scope(), &integration()),
+        Ok(initial)
+    );
+    let result = runtime
+        .process_ingress_page(&actor(), &integration(), &provider, 10, |event| {
+            let id = if event.external_event_id == b"first" {
+                "ingress-first"
+            } else {
+                "ingress-second"
+            };
+            let value = message(id, &event.payload, DeliveryPolicy::Durable);
+            store.persist_message(&value)?;
+            Ok(())
+        })
+        .expect("retry");
+    assert_eq!(result, page);
+    assert_eq!(
+        store
+            .bridge_ingress_checkpoint(&scope(), &integration())
+            .expect("checkpoint")
+            .cursor,
+        page.next_cursor
+    );
+}
