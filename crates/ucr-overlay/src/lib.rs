@@ -536,54 +536,6 @@ where
         self.validate_inbound_message(sender, event, external_namespace, &message)?;
         Ok(message)
     }
-
-    /// Poll and persist one bounded page using the existing Bridge and Group owners.
-    ///
-    /// The trusted host supplies an authenticated sender and a deterministic canonical
-    /// envelope; neither provider data nor the polling principal grants sender authority.
-    /// # Errors
-    /// Any preparation, authorization, persistence or checkpoint failure stops the page.
-    pub fn process_inbound_page<F>(
-        &self,
-        poller: &ScopedPrincipal,
-        integration_id: &IntegrationId,
-        provider: &dyn ucr_bridge::BridgeProvider,
-        limit: usize,
-        mut prepare: F,
-    ) -> Result<ucr_model::BridgeEventPage, ucr_bridge::BridgeError>
-    where
-        S: ucr_core::BridgeIngressStore
-            + ucr_core::BridgeActionStore
-            + ucr_core::ExternalIdentityBindingStore
-            + ucr_core::DeviceLifecycleStore
-            + ucr_core::PrincipalIdentityBindingStore
-            + ucr_core::GroupMessageStore,
-        F: FnMut(
-            &BridgeInboundEvent,
-        ) -> Result<
-            (ScopedPrincipal, String, ucr_model::MessageEnvelope),
-            ucr_bridge::BridgeError,
-        >,
-    {
-        ucr_bridge::BridgeRuntime::new(self.authorization, self.store).process_ingress_page(
-            poller,
-            integration_id,
-            provider,
-            limit,
-            |event| {
-                let (sender, namespace, message) = prepare(event)?;
-                self.persist_inbound_message(&sender, event, &namespace, &message)
-                    .map_err(|error| match error {
-                        OverlayError::Authorization(error) => {
-                            ucr_bridge::BridgeError::Authorization(error)
-                        }
-                        OverlayError::Store(error) => ucr_bridge::BridgeError::Store(error),
-                        _ => ucr_bridge::BridgeError::EventBindingMismatch,
-                    })?;
-                Ok(())
-            },
-        )
-    }
 }
 
 fn group_visible_to<S: GroupStore>(
