@@ -958,7 +958,6 @@ fn ingress_processing_failure_preserves_checkpoint_and_retry_is_idempotent() {
     );
 }
 
-
 #[test]
 fn ingress_before_ack_failure_preserves_empty_page_checkpoint() {
     use ucr_core::BridgeIngressStore;
