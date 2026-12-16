@@ -204,4 +204,24 @@ try:
 except ValueError:
     pass
 
+from io import BytesIO
+
+for unsafe_url in ("https://user:pass@ucr.example", "https://ucr.example?x=1",
+                   "https://ucr.example/#fragment", "https://ucr.example:99999",
+                   "https://ucr.example\\other"):
+    try:
+        UniversalConferenceClient(unsafe_url, "token")
+        raise SystemExit("unsafe base URL was accepted")
+    except ValueError:
+        pass
+
+for malformed in (b'{"ok":true,"ok":false}', b'[]', b'{"x":NaN}', b'x' * (2 * 1024 * 1024 + 1)):
+    try:
+        UniversalConferenceClient._read_json_response(BytesIO(malformed), 200)
+        raise SystemExit("invalid response was accepted")
+    except UniversalConferenceHttpError:
+        pass
+require(UniversalConferenceClient._read_json_response(BytesIO(b'{"ok":true}'), 200)["ok"] is True,
+        "valid response rejected")
+
 print("UCR_PYTHON_CONFERENCE_CLIENT_OK")

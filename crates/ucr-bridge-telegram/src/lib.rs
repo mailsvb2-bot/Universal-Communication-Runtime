@@ -240,10 +240,20 @@ impl TelegramBotApiClient {
 fn classify_http_status(status: u16) -> Result<(), TelegramApiFailure> {
     match status {
         200..=299 => Ok(()),
+        408 => Err(TelegramApiFailure::Ambiguous),
         429 => Err(TelegramApiFailure::RateLimited),
         400..=499 => Err(TelegramApiFailure::Rejected),
         _ => Err(TelegramApiFailure::Ambiguous),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn timeout_does_not_prove_provider_non_acceptance() {
+    assert_eq!(
+        classify_http_status(408),
+        Err(TelegramApiFailure::Ambiguous)
+    );
 }
 
 fn read_bounded_body(reader: &mut impl Read) -> Result<Vec<u8>, TelegramApiFailure> {
@@ -263,6 +273,7 @@ fn decode_api_envelope<R: DeserializeOwned>(bytes: &[u8]) -> Result<R, TelegramA
         .map_err(|_| TelegramApiFailure::MalformedResponse)?;
     if !envelope.ok {
         return Err(match envelope.error_code {
+            Some(408) => TelegramApiFailure::Ambiguous,
             Some(429) => TelegramApiFailure::RateLimited,
             Some(400..=499) => TelegramApiFailure::Rejected,
             _ => TelegramApiFailure::Ambiguous,
@@ -297,16 +308,21 @@ impl TelegramApiClient for TelegramBotApiClient {
         offset: Option<i64>,
         limit: usize,
     ) -> Result<TelegramUpdateBatch, TelegramApiFailure> {
-        let limit = limit.clamp(1, TELEGRAM_MAX_UPDATES_PER_POLL);
+        if limit == 0 || limit > TELEGRAM_MAX_UPDATES_PER_POLL {
+            return Err(TelegramApiFailure::Rejected);
+        }
         let response: Vec<TelegramUpdateWire> = self.post_json(
             "getUpdates",
             &TelegramGetUpdatesRequest {
                 offset,
                 limit,
                 timeout: TELEGRAM_LONG_POLL_TIMEOUT_SECS,
-                allowed_updates: ["message"],
+                allowed_updates: ["message", "channel_post"],
             },
         )?;
+        if response.len() > limit {
+            return Err(TelegramApiFailure::MalformedResponse);
+        }
         map_update_batch(response, offset).map_err(|_| TelegramApiFailure::MalformedResponse)
     }
 }
@@ -470,7 +486,10 @@ fn map_update_batch(
             .checked_add(1)
             .ok_or(TelegramBoundaryError::InvalidProviderResponse)?;
         next_offset = Some(next_offset.map_or(candidate, |current| current.max(candidate)));
-        let Some(message) = update.message else {
+        if update.message.is_some() && update.channel_post.is_some() {
+            return Err(TelegramBoundaryError::InvalidProviderResponse);
+        }
+        let Some(message) = update.message.or(update.channel_post) else {
             continue;
         };
         let Some(text) = message.text else {
@@ -546,13 +565,14 @@ struct TelegramGetUpdatesRequest {
     offset: Option<i64>,
     limit: usize,
     timeout: u8,
-    allowed_updates: [&'static str; 1],
+    allowed_updates: [&'static str; 2],
 }
 
 #[derive(Debug, Deserialize)]
 struct TelegramUpdateWire {
     update_id: i64,
     message: Option<TelegramMessageWire>,
+    channel_post: Option<TelegramMessageWire>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -620,10 +640,12 @@ mod tests {
                         from: Some(TelegramActorWire { id: 7 }),
                         text: Some("hello".to_owned()),
                     }),
+                    channel_post: None,
                 },
                 TelegramUpdateWire {
                     update_id: 41,
                     message: None,
+                    channel_post: None,
                 },
             ],
             Some(40),
@@ -644,11 +666,24 @@ mod tests {
                     from: Some(TelegramActorWire { id: 0 }),
                     text: Some("hello".to_owned()),
                 }),
+                channel_post: None,
             }],
             Some(50),
         )
         .expect_err("zero actor must fail closed");
         assert_eq!(error, TelegramBoundaryError::InvalidProviderResponse);
+    }
+
+    #[test]
+    fn channel_post_maps_without_inventing_actor() {
+        let wire: TelegramUpdateWire = serde_json::from_str(
+            r#"{"update_id":60,"channel_post":{"date":1700000000,"chat":{"id":-10},"text":"post"}}"#,
+        ).expect("wire");
+        let batch = map_update_batch(vec![wire], Some(60)).expect("batch");
+        assert_eq!(batch.next_offset, Some(61));
+        assert_eq!(batch.updates.len(), 1);
+        assert_eq!(batch.updates[0].actor_id, None);
+        assert_eq!(batch.updates[0].text, "post");
     }
 
     #[test]

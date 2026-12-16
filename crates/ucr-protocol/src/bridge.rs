@@ -436,6 +436,68 @@ const fn map_extension_error(error: ExtensionError) -> BridgeProtocolError {
     }
 }
 
+/// Fingerprint an admitted provider event without persisting its plaintext.
+/// # Errors
+/// Returns an error for an invalid event.
+pub fn bridge_inbound_fingerprint(
+    event: &BridgeInboundEvent,
+) -> Result<[u8; 32], BridgeProtocolError> {
+    validate_bridge_inbound_event(event)?;
+    let mut bytes = Vec::new();
+    push_bytes(&mut bytes, &event.external_event_id)?;
+    push_bytes(&mut bytes, &event.external_conversation_id)?;
+    if let Some(actor) = &event.external_actor_id {
+        bytes.push(1);
+        push_bytes(&mut bytes, actor)?;
+    } else {
+        bytes.push(0);
+    }
+    bytes.push(capability_code(event.capability));
+    push_bytes(&mut bytes, &event.payload)?;
+    bytes.extend_from_slice(&event.occurred_at_unix_ms.to_be_bytes());
+    let mut hash = Sha256::new();
+    hash.update(b"UCR-BRIDGE-INBOUND-V1");
+    hash.update(bytes);
+    Ok(hash.finalize().into())
+}
+
+/// Validate a checkpoint transition at both storage implementations.
+/// # Errors
+/// Rejects invalid page, scope, capability, cursor or generation.
+pub fn bridge_ingress_transition(
+    registration: &BridgeRegistration,
+    expected: &ucr_model::BridgeIngressCheckpoint,
+    page: &BridgeEventPage,
+    gap: bool,
+) -> Result<ucr_model::BridgeIngressCheckpoint, BridgeProtocolError> {
+    validate_bridge_event_page(page)?;
+    if let Some(cursor) = &expected.cursor {
+        validate_bridge_event_cursor(cursor)?;
+    }
+    if (!page.events.is_empty() || gap)
+        && (page.next_cursor.is_none() || page.next_cursor == expected.cursor)
+        || gap && (!page.events.is_empty() || expected.cursor.is_none())
+        || page.events.iter().any(|e| {
+            e.scope != registration.scope
+                || e.integration_id != registration.integration_id
+                || !bridge_manifest_supports(&registration.manifest, e.capability)
+        })
+    {
+        return Err(BridgeProtocolError::InvalidCursor);
+    }
+    Ok(ucr_model::BridgeIngressCheckpoint {
+        cursor: page.next_cursor.clone().or_else(|| expected.cursor.clone()),
+        generation: expected
+            .generation
+            .checked_add(1)
+            .ok_or(BridgeProtocolError::InvalidCursor)?,
+        history_gaps: expected
+            .history_gaps
+            .checked_add(u64::from(gap))
+            .ok_or(BridgeProtocolError::InvalidCursor)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use ucr_model::{

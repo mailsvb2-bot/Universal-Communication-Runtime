@@ -161,6 +161,13 @@ pub struct VkEventBatch {
 }
 
 pub trait VkApiClient: fmt::Debug + Send + Sync {
+    /// Obtain a provider-confirmed recovery position.
+    /// # Errors
+    /// Unsupported implementations fail closed.
+    fn history_gap_recovery_cursor(&self, _cursor: &str) -> Result<String, VkApiFailure> {
+        Err(VkApiFailure::Rejected)
+    }
+
     /// Sends plain text through VK `messages.send` semantics.
     ///
     /// `random_id` must remain stable for the same canonical bridge action.
@@ -243,6 +250,29 @@ impl VkHttpApiClient {
         decode_api_envelope(&bytes)
     }
 
+    /// Read a provider-proposed recovery cursor after history loss. This does not
+    /// acknowledge the gap, change the caller's durable cursor, or replay events.
+    /// The caller must record the loss and explicitly choose whether to resume.
+    ///
+    /// # Errors
+    /// Returns provider failure or rejection if no history gap is present.
+    pub fn history_gap_recovery_cursor(&self, cursor: &str) -> Result<String, VkApiFailure> {
+        let requested = parse_poll_cursor_text(cursor).map_err(|_| VkApiFailure::Rejected)?;
+        let session = self.fetch_long_poll_server()?;
+        let wire = Self::check_long_poll(&session, &requested.ts)?;
+        if wire.failed != Some(1) || !wire.updates.is_empty() {
+            return Err(VkApiFailure::Rejected);
+        }
+        let next = wire.ts.ok_or(VkApiFailure::MalformedResponse)?;
+        validate_long_poll_ts(&next).map_err(|_| VkApiFailure::MalformedResponse)?;
+        let previous = requested.ts.trim_start_matches('0');
+        let proposed = next.trim_start_matches('0');
+        if (proposed.len(), proposed) <= (previous.len(), previous) {
+            return Err(VkApiFailure::MalformedResponse);
+        }
+        Ok(next)
+    }
+
     fn fetch_long_poll_server(&self) -> Result<VkLongPollSession, VkApiFailure> {
         let response: VkLongPollServerWire = self.post_api(
             "groups.getLongPollServer",
@@ -284,6 +314,10 @@ impl VkHttpApiClient {
 }
 
 impl VkApiClient for VkHttpApiClient {
+    fn history_gap_recovery_cursor(&self, cursor: &str) -> Result<String, VkApiFailure> {
+        VkHttpApiClient::history_gap_recovery_cursor(self, cursor)
+    }
+
     fn send_text(
         &self,
         target: VkPeerTarget,
@@ -328,18 +362,12 @@ impl VkApiClient for VkHttpApiClient {
         let wire = Self::check_long_poll(&session, &poll_cursor.ts)?;
 
         if let Some(failed) = wire.failed {
+            if !wire.updates.is_empty() {
+                return Err(VkApiFailure::MalformedResponse);
+            }
             match failed {
-                1 if poll_cursor.offset == 0 => {
-                    let ts = wire.ts.ok_or(VkApiFailure::MalformedResponse)?;
-                    validate_long_poll_ts(&ts).map_err(|_| VkApiFailure::MalformedResponse)?;
-                    if let Some(session) = guard.as_mut() {
-                        session.ts.clone_from(&ts);
-                    }
-                    return Ok(VkEventBatch {
-                        events: vec![],
-                        next_cursor: ts,
-                    });
-                }
+                // The provider discarded history for the requested timestamp.
+                // Do not advance a durable consumer cursor across an unverified gap.
                 1 => return Err(VkApiFailure::Ambiguous),
                 2..=4 => {
                     *guard = None;
@@ -391,6 +419,31 @@ impl<C> BridgeProvider for VkProvider<C>
 where
     C: VkApiClient,
 {
+    fn history_gap_recovery_cursor(
+        &self,
+        cursor: &BridgeEventCursor,
+    ) -> Result<BridgeEventCursor, BridgeProviderFailure> {
+        let requested = parse_cursor(Some(cursor))
+            .map_err(|_| not_accepted(BridgeProviderFailureKind::Rejected))?
+            .ok_or_else(|| not_accepted(BridgeProviderFailureKind::Rejected))?;
+        let next = self
+            .client
+            .history_gap_recovery_cursor(requested)
+            .map_err(map_poll_failure)?;
+        validate_long_poll_ts(&next)
+            .map_err(|_| not_accepted(BridgeProviderFailureKind::Rejected))?;
+        let old = parse_poll_cursor_text(requested)
+            .map_err(|_| not_accepted(BridgeProviderFailureKind::Rejected))?;
+        let a = old.ts.trim_start_matches('0');
+        let b = next.trim_start_matches('0');
+        if (b.len(), b) <= (a.len(), a) {
+            return Err(not_accepted(BridgeProviderFailureKind::Rejected));
+        }
+        Ok(BridgeEventCursor {
+            token: next.into_bytes(),
+        })
+    }
+
     fn manifest(&self) -> BridgeProviderManifest {
         BridgeProviderManifest {
             provider_id: VK_PROVIDER_ID.to_owned(),
@@ -584,8 +637,20 @@ fn validate_long_poll_server(value: &str) -> Result<(), VkBoundaryError> {
         .strip_prefix("https://")
         .and_then(|rest| rest.split('/').next())
         .ok_or(VkBoundaryError::InvalidLongPollServer)?;
-    let host = authority.split(':').next().unwrap_or_default();
-    if host != "vk.com" && !host.ends_with(".vk.com") {
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    if !host.is_ascii()
+        || host.len() > 253
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || (host != "vk.com" && !host.ends_with(".vk.com"))
+    {
         return Err(VkBoundaryError::InvalidLongPollServer);
     }
     Ok(())
@@ -623,10 +688,17 @@ fn map_long_poll_updates(updates: Vec<VkUpdateWire>) -> Result<Vec<VkTextEvent>,
         if message.text.chars().count() > VK_MAX_TEXT_CHARS {
             return Err(VkApiFailure::MalformedResponse);
         }
-        let event_id = update
-            .event_id
-            .filter(|value| !value.is_empty() && value.len() <= 256)
-            .unwrap_or_else(|| format!("message_new:{}:{}", message.peer_id, message.id));
+        let event_id = match update.event_id {
+            Some(value)
+                if !value.is_empty()
+                    && value.len() <= 256
+                    && !value.chars().any(char::is_control) =>
+            {
+                value
+            }
+            Some(_) => return Err(VkApiFailure::MalformedResponse),
+            None => format!("message_new:{}:{}", message.peer_id, message.id),
+        };
         if !seen.insert(event_id.clone()) {
             return Err(VkApiFailure::MalformedResponse);
         }
@@ -651,6 +723,11 @@ fn page_long_poll_events(
     if cursor.offset > events.len() {
         return Err(VkApiFailure::MalformedResponse);
     }
+    // Never return events with an unchanged provider timestamp: the next poll
+    // would replay a batch whose acknowledgement cannot be represented.
+    if !events.is_empty() && provider_next_ts == cursor.ts.as_str() {
+        return Err(VkApiFailure::Ambiguous);
+    }
     let end = cursor.offset.saturating_add(limit).min(events.len());
     let has_more = end < events.len();
     let page = events
@@ -674,10 +751,17 @@ fn page_long_poll_events(
 fn classify_http_status(status: u16) -> Result<(), VkApiFailure> {
     match status {
         200..=299 => Ok(()),
+        408 => Err(VkApiFailure::Ambiguous),
         429 => Err(VkApiFailure::RateLimited),
         400..=499 => Err(VkApiFailure::Rejected),
         _ => Err(VkApiFailure::Ambiguous),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn timeout_does_not_prove_provider_non_acceptance() {
+    assert_eq!(classify_http_status(408), Err(VkApiFailure::Ambiguous));
 }
 
 fn read_bounded_body(reader: &mut impl Read) -> Result<Vec<u8>, VkApiFailure> {
@@ -695,10 +779,11 @@ fn read_bounded_body(reader: &mut impl Read) -> Result<Vec<u8>, VkApiFailure> {
 fn decode_api_envelope<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, VkApiFailure> {
     let envelope = serde_json::from_slice::<VkApiEnvelope<T>>(bytes)
         .map_err(|_| VkApiFailure::MalformedResponse)?;
-    if let Some(error) = envelope.error {
-        return Err(classify_vk_api_error(error.error_code));
+    match (envelope.error, envelope.response) {
+        (Some(error), None) => Err(classify_vk_api_error(error.error_code)),
+        (None, Some(response)) => Ok(response),
+        _ => Err(VkApiFailure::MalformedResponse),
     }
-    envelope.response.ok_or(VkApiFailure::MalformedResponse)
 }
 
 const fn classify_vk_api_error(error_code: i64) -> VkApiFailure {
@@ -911,6 +996,12 @@ mod tests {
         assert!(validate_long_poll_server("http://lp.vk.com/wh123").is_err());
         assert!(validate_long_poll_server("https://evil.example/wh123").is_err());
         assert!(validate_long_poll_server("https://vk.com@evil.example/wh123").is_err());
+        assert!(validate_long_poll_server("https://lp.vk.com:bad/wh123").is_err());
+        assert!(validate_long_poll_server("https://lp.vk.com:443/wh123").is_ok());
+        assert!(validate_long_poll_server("https://lp.vk.com:444/wh123").is_err());
+        assert!(validate_long_poll_server("https://bad..vk.com/wh123").is_err());
+        assert!(validate_long_poll_server("https://-bad.vk.com/wh123").is_err());
+        assert!(validate_long_poll_server("https://bad%2e.vk.com/wh123").is_err());
     }
 
     #[test]

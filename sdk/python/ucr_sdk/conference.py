@@ -33,12 +33,17 @@ def _metadata_json(metadata: Sequence[Mapping[str, Any]]) -> list[dict[str, str]
 
 def _validated_base_url(value: str) -> str:
     trimmed = value.strip().rstrip("/")
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in trimmed) or "\\" in trimmed:
+        raise ValueError("UCR base URL contains invalid characters")
     parsed = urllib.parse.urlsplit(trimmed)
+    _ = parsed.port
     loopback = parsed.hostname in {"127.0.0.1", "localhost", "::1"}
     if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
         raise ValueError("UCR base URL must use HTTPS outside loopback development")
-    if not parsed.netloc:
+    if not parsed.hostname:
         raise ValueError("UCR base URL must be absolute")
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        raise ValueError("UCR base URL must not contain credentials, query or fragment")
     return trimmed
 
 
@@ -93,7 +98,7 @@ class UniversalConferenceClient:
     def _http_post(self, path: str, token: str, body: Mapping[str, Any]) -> Mapping[str, Any]:
         request = urllib.request.Request(
             self._base_url + path,
-            data=json.dumps(body, separators=(",", ":")).encode("utf-8"),
+            data=json.dumps(body, separators=(",", ":"), allow_nan=False).encode("utf-8"),
             headers={
                 "authorization": "Bearer " + token,
                 "content-type": "application/json",
@@ -103,15 +108,68 @@ class UniversalConferenceClient:
         opener = urllib.request.build_opener(_NoRedirect)
         try:
             with opener.open(request, timeout=15) as response:
-                payload = json.load(response)
                 status = response.status
+                payload = self._read_json_response(response, status)
         except urllib.error.HTTPError as exc:
             status = exc.code
-            try:
-                payload = json.load(exc)
-            except Exception:
-                payload = {"error": {"message": "UCR request failed"}}
+            with exc:
+                try:
+                    payload = self._read_json_response(exc, status)
+                except UniversalConferenceHttpError:
+                    payload = {"error": {"message": "UCR request failed"}}
         self._raise_for_error(status, payload)
+        return payload
+
+    @staticmethod
+    def _read_json_response(response: Any, status: int) -> Mapping[str, Any]:
+        limit = 2 * 1024 * 1024
+        raw = response.read(limit + 1)
+        if len(raw) > limit:
+            raise UniversalConferenceHttpError(status, "UCR response exceeds size limit")
+
+        def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate key")
+                result[key] = value
+            return result
+
+        def reject_constant(value: str) -> Any:
+            raise ValueError("non-finite JSON constant")
+
+        def safe_int(value: str) -> int:
+            number = int(value)
+            if abs(number) > 2**53 - 1:
+                raise ValueError("unsafe JSON integer")
+            return number
+
+        def finite_float(value: str) -> float:
+            import math
+            number = float(value)
+            if not math.isfinite(number) or (number.is_integer() and abs(number) > 2**53 - 1):
+                raise ValueError("non-finite JSON number")
+            return number
+
+        try:
+            payload = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                                 parse_constant=reject_constant, parse_float=finite_float,
+                                 parse_int=safe_int)
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            raise UniversalConferenceHttpError(status, "Invalid UCR JSON response") from exc
+        if not isinstance(payload, dict):
+            raise UniversalConferenceHttpError(status, "Invalid UCR response envelope")
+        stack = [(payload, 0)]
+        while stack:
+            value, depth = stack.pop()
+            if depth > 64:
+                raise UniversalConferenceHttpError(status, "UCR JSON nesting exceeds limit")
+            if isinstance(value, dict):
+                stack.extend((item, depth + 1) for item in value.values())
+            elif isinstance(value, list):
+                stack.extend((item, depth + 1) for item in value)
+        if "error" in payload and payload["error"] is not None and not isinstance(payload["error"], dict):
+            raise UniversalConferenceHttpError(status, "Invalid UCR error envelope")
         return payload
 
     @staticmethod

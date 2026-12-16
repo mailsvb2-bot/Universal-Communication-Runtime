@@ -160,11 +160,20 @@ export class UniversalConferenceHttpError extends Error {
   }
 }
 
+import { readConferenceJson, encodeConferenceJson } from "./conference_json.ts";
+
 const trimBaseUrl = (value: string): string => {
   const trimmed = value.trim().replace(/\/+$/, "");
+  if (/[\s\\\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error("UCR base URL contains invalid characters");
+  }
   const url = new URL(trimmed);
-  if (url.protocol !== "https:" && url.hostname !== "127.0.0.1" && url.hostname !== "localhost") {
+  const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
     throw new Error("UCR base URL must use HTTPS outside loopback development");
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new Error("UCR base URL must not contain credentials, query or fragment");
   }
   return trimmed;
 };
@@ -208,15 +217,23 @@ export class UniversalConferenceClient {
   }
 
   async #post(path: string, body: unknown): Promise<any> {
-    const response = await this.#fetch(this.#baseUrl + path, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${this.#accessToken}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(body),
-    });
-    const value = await response.json() as any;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15_000);
+    let response: Response;
+    let value: any;
+    try {
+      response = await this.#fetch(this.#baseUrl + path, {
+        method: "POST",
+        redirect: "error",
+        signal: controller.signal,
+        headers: {
+          authorization: `Bearer ${this.#accessToken}`,
+          "content-type": "application/json",
+        },
+        body: encodeConferenceJson(body),
+      });
+      value = await readConferenceJson(response);
+    } finally { clearTimeout(timeout); }
     if (!response.ok || value?.error) {
       const error = value?.error;
       throw new UniversalConferenceHttpError(

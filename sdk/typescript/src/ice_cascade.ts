@@ -19,14 +19,16 @@ export type UcrIceCascadeOptions = {
 
 function assertDnsHost(host: string): string {
   const value = host.trim().toLowerCase();
-  if (!/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(value) || value.includes("..")) {
+  if (value.length > 253 || value.split(".").some(label =>
+    label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)
+  )) {
     throw new Error("ICE cascade host must be a DNS hostname");
   }
   if (value === "localhost" || value.endsWith(".localhost")) {
     throw new Error("ICE cascade host cannot be localhost");
   }
   // Reject IPv4/IPv6 literals — operators must use DNS names for public ICE.
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(value) || value.includes(":")) {
+  if (!value.includes(".") || /^\d+$/.test(value.split(".").at(-1) ?? "") || value.includes(":")) {
     throw new Error("ICE cascade host must be a DNS hostname");
   }
   return value;

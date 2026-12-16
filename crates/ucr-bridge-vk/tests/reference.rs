@@ -10,7 +10,7 @@ use ucr_bridge_vk::{
     VK_PROVIDER_ID, VkApiClient, VkApiFailure, VkEventBatch, VkPeerTarget, VkProvider,
     VkSentMessage, VkTextEvent,
 };
-use ucr_core::{AuthorizationEvaluator, ConversationStore, MessageStore};
+use ucr_core::{AuthorizationEvaluator, BridgeIngressStore, ConversationStore, MessageStore};
 use ucr_model::{
     ActorId, ActorKind, ActorRef, AuthorizationRequest, BridgeAction, BridgeActionId,
     BridgeCapability, BridgeDataPermission, BridgeEventCursor, ConversationId, ConversationKind,
@@ -37,6 +37,8 @@ struct ScriptedClient {
     random_ids: Mutex<Vec<i32>>,
     send_steps: Mutex<Vec<Result<VkSentMessage, VkApiFailure>>>,
     poll_steps: Mutex<Vec<Result<VkEventBatch, VkApiFailure>>>,
+    recovery_steps: Mutex<Vec<Result<String, VkApiFailure>>>,
+    recoveries: AtomicUsize,
 }
 
 impl ScriptedClient {
@@ -50,11 +52,26 @@ impl ScriptedClient {
             random_ids: Mutex::new(vec![]),
             send_steps: Mutex::new(send_steps.into_iter().rev().collect()),
             poll_steps: Mutex::new(poll_steps.into_iter().rev().collect()),
+            recovery_steps: Mutex::new(vec![]),
+            recoveries: AtomicUsize::new(0),
         }
+    }
+
+    fn set_recovery_steps(&self, steps: Vec<Result<String, VkApiFailure>>) {
+        *self.recovery_steps.lock().expect("recovery steps") = steps.into_iter().rev().collect();
     }
 }
 
 impl VkApiClient for ScriptedClient {
+    fn history_gap_recovery_cursor(&self, _cursor: &str) -> Result<String, VkApiFailure> {
+        self.recoveries.fetch_add(1, Ordering::SeqCst);
+        self.recovery_steps
+            .lock()
+            .expect("recovery steps")
+            .pop()
+            .unwrap_or(Err(VkApiFailure::Rejected))
+    }
+
     fn send_text(
         &self,
         _target: VkPeerTarget,
@@ -343,4 +360,88 @@ fn vk_runtime_reuses_core_policy_and_phase31_dedup_ledger() {
             .delivery_state,
         DeliveryState::Persisted
     );
+}
+
+#[test]
+fn vk_runtime_records_history_gap_only_after_forward_provider_confirmation() {
+    let store = MemoryLocalStore::default();
+    let provider = VkProvider::new(ScriptedClient::new(
+        vec![],
+        vec![Ok(VkEventBatch {
+            events: vec![VkTextEvent {
+                event_id: "event-before-gap".to_owned(),
+                peer_id: 2_000_000_001,
+                actor_id: 77,
+                text: "inbound".to_owned(),
+                occurred_at_unix_seconds: 1_700_000_000,
+            }],
+            next_cursor: "50".to_owned(),
+        })],
+    ));
+    provider
+        .client()
+        .set_recovery_steps(vec![Ok("52".to_owned()), Ok("52".to_owned())]);
+    let runtime = BridgeRuntime::new(&AllowAll, &store);
+    runtime
+        .register(&actor(), &integration(), &provider)
+        .expect("register");
+
+    let (initial, page) = runtime
+        .poll_ingress(&actor(), &integration(), &provider, 10)
+        .expect("poll ingress");
+    assert_eq!(page.events.len(), 1);
+    runtime
+        .acknowledge_ingress(&actor(), &integration(), &provider, &initial, &page)
+        .expect("acknowledge processed page");
+
+    let checkpoint = store
+        .bridge_ingress_checkpoint(&scope(), &integration())
+        .expect("checkpoint");
+    assert_eq!(
+        checkpoint
+            .cursor
+            .as_ref()
+            .map(|value| value.token.as_slice()),
+        Some(b"50".as_slice())
+    );
+    assert_eq!(checkpoint.generation, 1);
+
+    let gap = runtime
+        .acknowledge_history_gap(&actor(), &integration(), &provider, &checkpoint)
+        .expect("provider-confirmed gap");
+    assert!(gap.events.is_empty());
+    assert_eq!(
+        gap.next_cursor.as_ref().map(|value| value.token.as_slice()),
+        Some(b"52".as_slice())
+    );
+
+    let advanced = store
+        .bridge_ingress_checkpoint(&scope(), &integration())
+        .expect("advanced checkpoint");
+    assert_eq!(advanced.cursor, gap.next_cursor);
+    assert_eq!(advanced.generation, 2);
+    assert_eq!(advanced.history_gaps, 1);
+    assert_eq!(provider.client().recoveries.load(Ordering::SeqCst), 1);
+
+    assert!(
+        runtime
+            .acknowledge_history_gap(&actor(), &integration(), &provider, &checkpoint)
+            .is_err(),
+        "a stale checkpoint must not trigger a second provider recovery"
+    );
+    assert_eq!(provider.client().recoveries.load(Ordering::SeqCst), 1);
+
+    assert!(
+        runtime
+            .acknowledge_history_gap(&actor(), &integration(), &provider, &advanced)
+            .is_err(),
+        "a provider cursor that does not advance must fail closed"
+    );
+    assert_eq!(
+        store
+            .bridge_ingress_checkpoint(&scope(), &integration())
+            .expect("unchanged checkpoint"),
+        advanced
+    );
+    assert_eq!(provider.client().recoveries.load(Ordering::SeqCst), 2);
 }

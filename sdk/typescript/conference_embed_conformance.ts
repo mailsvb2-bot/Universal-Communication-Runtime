@@ -11,6 +11,11 @@ const joinUrl =
   "https://conference.example.test/join#ucr_join=signed-test-grant";
 
 assert.equal(normalizeConferenceJoinUrl(joinUrl), joinUrl);
+assert.equal(normalizeConferenceJoinUrl("http://localhost:8080/join#ucr_join=x"),
+             "http://localhost:8080/join#ucr_join=x");
+assert.throws(() => normalizeConferenceJoinUrl("http://conference.example.test/join#ucr_join=x"), /HTTPS/);
+assert.throws(() => normalizeConferenceJoinUrl("https://user:secret@conference.example.test/join#ucr_join=x"), /credentials/);
+assert.throws(() => normalizeConferenceJoinUrl("https://conference.example.test/join#ucr_join=x&ucr_join=y"), /exactly one/);
 assert.throws(
   () => normalizeConferenceJoinUrl("javascript:alert(1)#ucr_join=x"),
   /http or https/,

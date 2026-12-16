@@ -909,6 +909,165 @@ fn decode_degradation_reason(value: &str) -> Result<BridgeDegradationReason, Dur
     }
 }
 
+const V60_OBJECTS_SQL: &str = r"
+CREATE TABLE bridge_ingress_checkpoints (
+ tenant_id TEXT NOT NULL, namespace_present INTEGER NOT NULL, namespace_id TEXT NOT NULL,
+ integration_id TEXT NOT NULL, cursor BLOB CHECK(cursor IS NULL OR length(cursor) BETWEEN 1 AND 512),
+ generation BLOB NOT NULL CHECK(length(generation)=8),
+ history_gaps BLOB NOT NULL CHECK(length(history_gaps)=8),
+ PRIMARY KEY(tenant_id,namespace_present,namespace_id,integration_id),
+ FOREIGN KEY(tenant_id,namespace_present,namespace_id,integration_id)
+ REFERENCES bridge_registrations(tenant_id,namespace_present,namespace_id,integration_id)
+) WITHOUT ROWID;
+CREATE TABLE bridge_inbound_seen (
+ tenant_id TEXT NOT NULL, namespace_present INTEGER NOT NULL, namespace_id TEXT NOT NULL,
+ integration_id TEXT NOT NULL, external_event_id BLOB NOT NULL CHECK(length(external_event_id) BETWEEN 1 AND 2048),
+ fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
+ PRIMARY KEY(tenant_id,namespace_present,namespace_id,integration_id,external_event_id),
+ FOREIGN KEY(tenant_id,namespace_present,namespace_id,integration_id)
+ REFERENCES bridge_ingress_checkpoints(tenant_id,namespace_present,namespace_id,integration_id)
+) WITHOUT ROWID;
+";
+
+pub(super) fn create_v60_objects(transaction: &Transaction<'_>) -> Result<(), DurableStoreError> {
+    transaction
+        .execute_batch(V60_OBJECTS_SQL)
+        .map_err(|e| map_schema_change_error(&e))
+}
+pub(super) fn verify_v60_objects(connection: &Connection) -> Result<(), DurableStoreError> {
+    verify_table_columns(
+        connection,
+        "bridge_ingress_checkpoints",
+        &[
+            ("tenant_id", "TEXT", 1, 1),
+            ("namespace_present", "INTEGER", 1, 2),
+            ("namespace_id", "TEXT", 1, 3),
+            ("integration_id", "TEXT", 1, 4),
+            ("cursor", "BLOB", 0, 0),
+            ("generation", "BLOB", 1, 0),
+            ("history_gaps", "BLOB", 1, 0),
+        ],
+    )?;
+    verify_table_columns(
+        connection,
+        "bridge_inbound_seen",
+        &[
+            ("tenant_id", "TEXT", 1, 1),
+            ("namespace_present", "INTEGER", 1, 2),
+            ("namespace_id", "TEXT", 1, 3),
+            ("integration_id", "TEXT", 1, 4),
+            ("external_event_id", "BLOB", 1, 5),
+            ("fingerprint", "BLOB", 1, 0),
+        ],
+    )
+}
+fn load_ingress(
+    connection: &Connection,
+    scope: &TenantScope,
+    integration: &IntegrationId,
+) -> Result<ucr_model::BridgeIngressCheckpoint, DurableStoreError> {
+    let ns = namespace_storage_key(scope);
+    let row=connection.query_row("SELECT cursor,generation,history_gaps FROM bridge_ingress_checkpoints WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND integration_id=?4",
+        params![scope.tenant_id.as_opaque().as_str(),ns.present,ns.value,integration.as_opaque().as_str()],
+        |r|Ok((r.get::<_,Option<Vec<u8>>>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Vec<u8>>(2)?)))
+        .optional().map_err(|e|map_sqlite_error(&e))?;
+    let Some((cursor, generation, gaps)) = row else {
+        return Ok(ucr_model::BridgeIngressCheckpoint::default());
+    };
+    let checkpoint = ucr_model::BridgeIngressCheckpoint {
+        cursor: cursor.map(|token| ucr_model::BridgeEventCursor { token }),
+        generation: decode_u64(&generation)?,
+        history_gaps: decode_u64(&gaps)?,
+    };
+    if checkpoint.generation == 0 || checkpoint.history_gaps > checkpoint.generation {
+        return Err(DurableStoreError::Corrupt);
+    }
+    if let Some(cursor) = &checkpoint.cursor {
+        ucr_protocol::validate_bridge_event_cursor(cursor)
+            .map_err(|_| DurableStoreError::Corrupt)?;
+    }
+    Ok(checkpoint)
+}
+impl ucr_core::BridgeIngressStore for SqliteLocalStore {
+    fn bridge_ingress_checkpoint(
+        &self,
+        scope: &TenantScope,
+        integration: &IntegrationId,
+    ) -> Result<ucr_model::BridgeIngressCheckpoint, DurableStoreError> {
+        let connection = self.lock_connection()?;
+        if load_registration_from(&connection, scope, integration)?.is_none() {
+            return Err(DurableStoreError::PermissionDenied);
+        }
+        load_ingress(&connection, scope, integration)
+    }
+    fn commit_bridge_ingress(
+        &self,
+        registration: &BridgeRegistration,
+        expected: &ucr_model::BridgeIngressCheckpoint,
+        page: &ucr_model::BridgeEventPage,
+        history_gap: bool,
+    ) -> Result<ucr_model::BridgeEventPage, DurableStoreError> {
+        let next =
+            ucr_protocol::bridge_ingress_transition(registration, expected, page, history_gap)
+                .map_err(|_| DurableStoreError::InvalidRecord)?;
+        let mut connection = self.lock_connection()?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| map_sqlite_error(&e))?;
+        let scope = &registration.scope;
+        let integration = &registration.integration_id;
+        if load_registration_from(&tx, scope, integration)?.as_ref() != Some(registration)
+            || registration.state != BridgeRegistrationState::Active
+            || !ucr_protocol::bridge_manifest_allows_data(
+                &registration.manifest,
+                BridgeDataPermission::InboundEvents,
+            )
+        {
+            return Err(DurableStoreError::PermissionDenied);
+        }
+        if load_ingress(&tx, scope, integration)? != *expected {
+            return Err(DurableStoreError::Conflict);
+        }
+        let ns = namespace_storage_key(scope);
+        let tenant = scope.tenant_id.as_opaque().as_str();
+        let id = integration.as_opaque().as_str();
+        tx.execute("INSERT INTO bridge_ingress_checkpoints VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(tenant_id,namespace_present,namespace_id,integration_id) DO UPDATE SET cursor=excluded.cursor,generation=excluded.generation,history_gaps=excluded.history_gaps",
+            params![tenant,ns.present,ns.value,id,next.cursor.as_ref().map(|c|c.token.as_slice()),encode_u64(next.generation),encode_u64(next.history_gaps)])
+            .map_err(|e|map_sqlite_error(&e))?;
+        let mut events = Vec::new();
+        for event in &page.events {
+            let hash = ucr_protocol::bridge_inbound_fingerprint(event)
+                .map_err(|_| DurableStoreError::InvalidRecord)?;
+            let previous=tx.query_row("SELECT fingerprint FROM bridge_inbound_seen WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND integration_id=?4 AND external_event_id=?5",
+                params![tenant,ns.present,ns.value,id,event.external_event_id],|r|r.get::<_,Vec<u8>>(0)).optional().map_err(|e|map_sqlite_error(&e))?;
+            if let Some(previous) = previous {
+                if previous.as_slice() != hash {
+                    return Err(DurableStoreError::Conflict);
+                }
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO bridge_inbound_seen VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    tenant,
+                    ns.present,
+                    ns.value,
+                    id,
+                    event.external_event_id,
+                    hash.as_slice()
+                ],
+            )
+            .map_err(|e| map_sqlite_error(&e))?;
+            events.push(event.clone());
+        }
+        tx.commit().map_err(|e| map_sqlite_error(&e))?;
+        Ok(ucr_model::BridgeEventPage {
+            events,
+            next_cursor: next.cursor,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,6 +1143,74 @@ mod tests {
             external_message_id: Some(id.to_vec()),
             degradation: None,
         }
+    }
+
+    #[test]
+    fn ingress_checkpoint_reopens_and_rejects_redefined_event() {
+        use ucr_core::BridgeIngressStore;
+        use ucr_model::{BridgeEventCursor, BridgeEventPage, BridgeInboundEvent};
+        let db = TestDb::new();
+        let reg = registration("ingress-restart", vec![BridgeCapability::Text]);
+        let page = BridgeEventPage {
+            events: vec![BridgeInboundEvent {
+                scope: reg.scope.clone(),
+                integration_id: reg.integration_id.clone(),
+                external_event_id: b"event".to_vec(),
+                external_conversation_id: b"chat".to_vec(),
+                external_actor_id: None,
+                capability: BridgeCapability::Text,
+                payload: b"hello".to_vec(),
+                occurred_at_unix_ms: 1_700_000_000_000,
+            }],
+            next_cursor: Some(BridgeEventCursor {
+                token: b"1".to_vec(),
+            }),
+        };
+        {
+            let store = SqliteLocalStore::open(db.path()).expect("open");
+            store.install_bridge_registration(&reg).expect("register");
+            let initial = store
+                .bridge_ingress_checkpoint(&reg.scope, &reg.integration_id)
+                .expect("initial");
+            assert_eq!(
+                store.commit_bridge_ingress(&reg, &initial, &page, false),
+                Ok(page.clone())
+            );
+        }
+        let store = SqliteLocalStore::open(db.path()).expect("reopen");
+        let checkpoint = store
+            .bridge_ingress_checkpoint(&reg.scope, &reg.integration_id)
+            .expect("checkpoint");
+        assert_eq!(checkpoint.cursor, page.next_cursor);
+        let mut changed = page.clone();
+        changed.events[0].payload = b"changed".to_vec();
+        changed.next_cursor = Some(BridgeEventCursor {
+            token: b"2".to_vec(),
+        });
+        assert_eq!(
+            store.commit_bridge_ingress(&reg, &checkpoint, &changed, false),
+            Err(DurableStoreError::Conflict)
+        );
+        assert_eq!(
+            store.bridge_ingress_checkpoint(&reg.scope, &reg.integration_id),
+            Ok(checkpoint.clone())
+        );
+        let gap = BridgeEventPage {
+            events: vec![],
+            next_cursor: Some(BridgeEventCursor {
+                token: b"3".to_vec(),
+            }),
+        };
+        store
+            .commit_bridge_ingress(&reg, &checkpoint, &gap, true)
+            .expect("gap");
+        assert_eq!(
+            store
+                .bridge_ingress_checkpoint(&reg.scope, &reg.integration_id)
+                .expect("gap checkpoint")
+                .history_gaps,
+            1
+        );
     }
 
     #[test]
