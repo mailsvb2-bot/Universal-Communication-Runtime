@@ -340,6 +340,74 @@ where
             integration_id: event.integration_id.clone(),
         }))
     }
+
+    /// Validate a host-prepared canonical text envelope against its external event.
+    /// No identity or device is provisioned implicitly.
+    ///
+    /// # Errors
+    /// Rejects missing mappings, unauthorized writes and mismatched canonical bindings.
+    pub fn validate_inbound_message(
+        &self,
+        actor: &ScopedPrincipal,
+        event: &BridgeInboundEvent,
+        external_namespace: &str,
+        message: &ucr_model::MessageEnvelope,
+    ) -> Result<(), OverlayError>
+    where
+        S: ucr_core::ExternalIdentityBindingStore
+            + ucr_core::DeviceLifecycleStore
+            + ucr_core::PrincipalIdentityBindingStore,
+    {
+        let resolution = self
+            .resolve_inbound_text(actor, event)?
+            .ok_or(OverlayError::InvalidEvent)?;
+        authorize(
+            self.authorization,
+            actor,
+            &event.scope,
+            ucr_protocol::MESSAGE_WRITE_PERMISSION,
+        )?;
+        let external_actor = event
+            .external_actor_id
+            .as_deref()
+            .ok_or(OverlayError::InvalidEvent)?;
+        let identity = self
+            .store
+            .external_identity_binding(
+                &event.scope,
+                &event.integration_id,
+                external_namespace,
+                external_actor,
+            )?
+            .ok_or(OverlayError::InvalidEvent)?;
+        let principal = self
+            .store
+            .principal_identity_binding(&event.scope, &actor.principal)?
+            .ok_or(OverlayError::InvalidEvent)?;
+        let device = self
+            .store
+            .device(&event.scope, &message.author_device.device_id)?
+            .ok_or(OverlayError::InvalidEvent)?;
+        if message.scope != event.scope
+            || message.conversation != resolution.conversation
+            || identity.identity_id != principal.identity_id
+            || identity.identity_id != message.author_device.identity_id
+            || device.identity_id != identity.identity_id
+            || device.state != ucr_model::DeviceLifecycleState::Active
+            || message.author.on_behalf_of.as_ref() != Some(&actor.principal.principal_id)
+            || message.origin.principal_id.as_ref() != Some(&actor.principal.principal_id)
+            || message.origin.integration_id.as_ref() != Some(&event.integration_id)
+            || message.created_at_unix_ms != event.occurred_at_unix_ms
+            || message.content != event.payload
+            || message.external_mappings.len() != 1
+            || message.external_mappings[0].integration_id != event.integration_id
+            || message.external_mappings[0].external_message_id != event.external_event_id
+        {
+            return Err(OverlayError::InvalidEvent);
+        }
+        Ok(())
+    }
+
 }
 
 fn group_visible_to<S: GroupStore>(
