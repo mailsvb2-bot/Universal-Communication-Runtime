@@ -58,8 +58,7 @@ impl ScriptedClient {
     }
 
     fn set_recovery_steps(&self, steps: Vec<Result<String, VkApiFailure>>) {
-        *self.recovery_steps.lock().expect("recovery steps") =
-            steps.into_iter().rev().collect();
+        *self.recovery_steps.lock().expect("recovery steps") = steps.into_iter().rev().collect();
     }
 }
 
@@ -399,7 +398,10 @@ fn vk_runtime_records_history_gap_only_after_forward_provider_confirmation() {
         .bridge_ingress_checkpoint(&scope(), &integration())
         .expect("checkpoint");
     assert_eq!(
-        checkpoint.cursor.as_ref().map(|value| value.token.as_slice()),
+        checkpoint
+            .cursor
+            .as_ref()
+            .map(|value| value.token.as_slice()),
         Some(b"50".as_slice())
     );
     assert_eq!(checkpoint.generation, 1);
@@ -443,4 +445,3 @@ fn vk_runtime_records_history_gap_only_after_forward_provider_confirmation() {
     );
     assert_eq!(provider.client().recoveries.load(Ordering::SeqCst), 2);
 }
-
