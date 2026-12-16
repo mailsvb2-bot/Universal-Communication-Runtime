@@ -6255,6 +6255,29 @@ mod tests {
             .expect("group");
     }
 
+    fn grant_ingress_prerequisites(
+        store: &SqliteLocalStore,
+        poller: &ucr_model::ScopedPrincipal,
+        sender: &ucr_model::ScopedPrincipal,
+    ) {
+        for permission in [
+            ucr_protocol::BRIDGE_EVENTS_READ_PERMISSION,
+            ucr_protocol::BRIDGE_REGISTRATION_READ_PERMISSION,
+            ucr_protocol::EXTERNAL_IDENTITY_BINDING_READ_PERMISSION,
+            ucr_protocol::IDENTITY_READ_PERMISSION,
+            ucr_protocol::DEVICE_READ_PERMISSION,
+        ] {
+            ingress_grant(store, poller, permission);
+        }
+        for permission in [
+            ucr_protocol::BRIDGE_EVENTS_READ_PERMISSION,
+            ucr_protocol::GROUP_READ_PERMISSION,
+            ucr_protocol::MESSAGE_WRITE_PERMISSION,
+        ] {
+            ingress_grant(store, sender, permission);
+        }
+    }
+
     #[test]
     fn production_bridge_ingress_requires_author_grant_and_replays_after_reopen() {
         use ucr_core::{BridgeIngressStore, BridgeRegistrationStore, MessageStore};
@@ -6299,22 +6322,7 @@ mod tests {
             })
             .expect("registration");
         provision_ingress_sender(store, &sender, &integration);
-        for permission in [
-            ucr_protocol::BRIDGE_EVENTS_READ_PERMISSION,
-            ucr_protocol::BRIDGE_REGISTRATION_READ_PERMISSION,
-            ucr_protocol::EXTERNAL_IDENTITY_BINDING_READ_PERMISSION,
-            ucr_protocol::IDENTITY_READ_PERMISSION,
-            ucr_protocol::DEVICE_READ_PERMISSION,
-        ] {
-            ingress_grant(store, &poller, permission);
-        }
-        for permission in [
-            ucr_protocol::BRIDGE_EVENTS_READ_PERMISSION,
-            ucr_protocol::GROUP_READ_PERMISSION,
-            ucr_protocol::MESSAGE_WRITE_PERMISSION,
-        ] {
-            ingress_grant(store, &sender, permission);
-        }
+        grant_ingress_prerequisites(store, &poller, &sender);
         let id = ucr_protocol::bridge_inbound_message_id(&provider.page.events[0]).expect("id");
         let initial = store
             .bridge_ingress_checkpoint(&scope, &integration)
