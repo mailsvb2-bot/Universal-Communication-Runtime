@@ -10,9 +10,7 @@ use ucr_bridge_vk::{
     VK_PROVIDER_ID, VkApiClient, VkApiFailure, VkEventBatch, VkPeerTarget, VkProvider,
     VkSentMessage, VkTextEvent,
 };
-use ucr_core::{
-    AuthorizationEvaluator, BridgeIngressStore, ConversationStore, MessageStore,
-};
+use ucr_core::{AuthorizationEvaluator, BridgeIngressStore, ConversationStore, MessageStore};
 use ucr_model::{
     ActorId, ActorKind, ActorRef, AuthorizationRequest, BridgeAction, BridgeActionId,
     BridgeCapability, BridgeDataPermission, BridgeEventCursor, ConversationId, ConversationKind,
@@ -66,10 +64,7 @@ impl ScriptedClient {
 }
 
 impl VkApiClient for ScriptedClient {
-    fn history_gap_recovery_cursor(
-        &self,
-        _cursor: &str,
-    ) -> Result<String, VkApiFailure> {
+    fn history_gap_recovery_cursor(&self, _cursor: &str) -> Result<String, VkApiFailure> {
         self.recoveries.fetch_add(1, Ordering::SeqCst);
         self.recovery_steps
             .lock()
@@ -403,7 +398,10 @@ fn vk_runtime_records_history_gap_only_after_forward_provider_confirmation() {
     let checkpoint = store
         .bridge_ingress_checkpoint(&scope(), &integration())
         .expect("checkpoint");
-    assert_eq!(checkpoint.cursor.as_ref().map(|value| value.token.as_slice()), Some(b"50".as_slice()));
+    assert_eq!(
+        checkpoint.cursor.as_ref().map(|value| value.token.as_slice()),
+        Some(b"50".as_slice())
+    );
     assert_eq!(checkpoint.generation, 1);
 
     let gap = runtime
