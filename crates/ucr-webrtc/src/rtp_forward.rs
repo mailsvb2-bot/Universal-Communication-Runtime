@@ -1252,13 +1252,27 @@ impl StreamFeedback {
     }
 }
 
+/// Media stream id of the forwarded E2EE video and screen tracks. Browsers
+/// detect native E2EE RTP by the "a=msid:ucr-e2ee " prefix (unchanged).
+pub(crate) const RTP_VIDEO_STREAM_ID: &str = "ucr-e2ee";
+/// r12: separate stream id for audio, so speech is not lip-synced to video.
+pub(crate) const RTP_AUDIO_STREAM_ID: &str = "ucr-e2ee-audio";
+
 impl RtpEndpoint {
     fn new(peer: Weak<RTCPeerConnection>) -> Self {
-        let track = |codec, name: &str| {
+        // r12: audio is its own media stream (msid "ucr-e2ee-audio audio").
+        // A shared stream id puts Opus into the browser's lip-sync group with
+        // the E2EE video (and screen): every change of the video delay (decode,
+        // WASM open, jitter after a route change) then moves the audio playout
+        // delay, and NetEq time-stretches speech to follow it (field dumps
+        // 2026-12-17: jitter buffer target 600-880 ms, 5-10 % accelerate,
+        // "quacking" voice). Conversational audio plays at its own minimum
+        // delay; video/screen keep "ucr-e2ee" (native-RTP detection, screen mid).
+        let track = |codec, name: &str, stream: &str| {
             Arc::new(TrackLocalStaticRTP::new(
                 codec,
                 name.to_owned(),
-                "ucr-e2ee".to_owned(),
+                stream.to_owned(),
             ))
         };
         Self {
@@ -1268,9 +1282,9 @@ impl RtpEndpoint {
             last_ice_restart_ms: AtomicU64::new(0),
             audio_received: AtomicU32::new(0),
             last_audio_ms: AtomicU64::new(0),
-            audio: track(opus_capability(), "audio"),
-            video: track(vp8_capability(), "video"),
-            screen: track(vp8_capability(), "screen"),
+            audio: track(opus_capability(), "audio", RTP_AUDIO_STREAM_ID),
+            video: track(vp8_capability(), "video", RTP_VIDEO_STREAM_ID),
+            screen: track(vp8_capability(), "screen", RTP_VIDEO_STREAM_ID),
             audio_feedback: StreamFeedback::default(),
             video_feedback: StreamFeedback::default(),
             screen_feedback: StreamFeedback::default(),
@@ -1580,6 +1594,20 @@ async fn relay_keyframe_request_to_publishers_of(subscriber: &str, kind: RtpRout
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_is_not_lip_synced_to_video() {
+        // Browsers lip-sync tracks that share an msid stream id; speech must
+        // not be time-stretched to follow the E2EE video delay.
+        let endpoint = RtpEndpoint::new(Weak::new());
+        assert_eq!(endpoint.audio.stream_id(), RTP_AUDIO_STREAM_ID);
+        assert_eq!(endpoint.video.stream_id(), RTP_VIDEO_STREAM_ID);
+        assert_eq!(endpoint.screen.stream_id(), RTP_VIDEO_STREAM_ID);
+        assert_ne!(RTP_AUDIO_STREAM_ID, RTP_VIDEO_STREAM_ID);
+        // Native-RTP detection in the client keys on "a=msid:ucr-e2ee ".
+        assert_eq!(RTP_VIDEO_STREAM_ID, "ucr-e2ee");
+        assert!(!RTP_AUDIO_STREAM_ID.contains(char::is_whitespace));
+    }
 
     #[test]
     fn flag_value_parsing_is_strict() {
