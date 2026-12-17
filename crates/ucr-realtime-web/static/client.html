@@ -829,14 +829,20 @@ async function ucrCaptureIceStats(pc,verifyOnly=false){
     ucrArchiveDiagnostics("ice-snapshot");
   }catch(_){}
 }
-function ucrPersistMediaDiagnostics(){
+// The /start session report shows this record after the call. It was written
+// only on ICE events, so a call that ended during an ICE restart stayed
+// "Reconnecting" forever (2026-12-11, phone after the PC hung up). Leave
+// writes the terminal state once; the last live state is kept beside it.
+function ucrPersistMediaDiagnostics(ended=false){
   if(ui.joinedPrivacyMode==="private")return;
   try{
     const report=ucrDiagnosticReport();
     sessionStorage.setItem("ucrSessionMediaDiagnostics",JSON.stringify({
       schema:"ucr-local-diagnostics-v1",
       capturedAt:report.capturedAt,
-      webrtc:report.webrtc,
+      webrtc:ended?"ended":report.webrtc,
+      lastLiveWebrtc:report.webrtc,
+      endedAt:ended?report.capturedAt:null,
       grantPresent:report.grantPresent===true,
       ice:report.ice||null
     }));
@@ -1347,7 +1353,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-14-r16media-r2";
+const UCR_CLIENT_BUILD="2026-12-17-r10audit-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -4428,6 +4434,11 @@ function policyAllows(kind){
   return false;
 }
 function screenShareSupported(){
+  // Native E2EE RTP publishes only the camera and microphone senders:
+  // endpointMediaSources() hands the adapter screenStream:null there, so a
+  // "shared" screen would show locally and never reach anyone. Keep the
+  // control disabled until a screen sender exists on that transport.
+  try{if(ucrNativeRtpMode)return false;}catch(_){}
   const adapter=e2eeAdapter();
   return !!(navigator.mediaDevices&&typeof navigator.mediaDevices.getDisplayMedia==="function"&&adapter&&typeof adapter.updateSources==="function");
 }
@@ -6101,6 +6112,14 @@ async function restartIce(){
     let firstAudioProgress=null;
     const expectVideo=subscribed.some(s=>s.media_kind===2)&&!document.hidden;
     const native=pc.__ucrNativeRtpTransforms===true;
+    // Audio RTP counters right after negotiation tell "remote sender silent"
+    // (offline / suspended peer: nothing to verify, a rebuild cannot help)
+    // from "packets arrive but never authenticate" (rebuild as before).
+    const rtpAudio=async()=>{let aIn=0,aOut=0;try{(await pc.getStats()).forEach(r=>{
+      if(r.kind==="audio"&&r.type==="inbound-rtp")aIn+=r.packetsReceived||0;
+      if(r.kind==="audio"&&r.type==="outbound-rtp")aOut+=r.packetsSent||0;});}catch(_){return null;}return {aIn,aOut};};
+    const rtp0=native&&expectAudio?await Promise.race([rtpAudio(),new Promise(r=>setTimeout(()=>r(null),500))]):null;
+    ensureCurrent();
     const after=Date.now(),deadline=after+5000;
     let path=null,probing=false;
     if(native)pc.__ucrIceProof=null;
@@ -6154,6 +6173,31 @@ async function restartIce(){
         return true;
       }
       await new Promise(resolve=>setTimeout(resolve,200));
+    }
+    ensureCurrent();
+    // The selected pair is proven and our audio leaves, but nothing arrives.
+    const proofNow=pc.__ucrIceProof;
+    const routeUp=proof=>native&&pc.connectionState==="connected"&&e2eeAdapterReady&&
+      (pc.iceConnectionState==="connected"||pc.iceConnectionState==="completed")&&
+      proof&&proof.at>=after&&Date.now()-proof.at>=0&&Date.now()-proof.at<=1250&&
+      !(typeof webrtcNeedsPeerRebuild!=="undefined"&&webrtcNeedsPeerRebuild);
+    if(rtp0&&routeUp(proofNow)){
+      const rtp1=await Promise.race([rtpAudio(),new Promise(r=>setTimeout(()=>r(null),500))]);
+      ensureCurrent();
+      const latest=pc.__ucrIceProof;
+      // Stats collection is asynchronous: do not certify a changed route or
+      // override a rebuild requested while the counters were being read.
+      if(routeUp(latest)&&latest.pairId===proofNow.pairId&&
+         rtp1&&rtp1.aOut>rtp0.aOut&&rtp1.aIn===rtp0.aIn){
+        // Field 2026-12-11 14:54:23Z: the PC rebuilt its peer while the phone
+        // was offline. Our leg is verified (consent on the selected pair) and
+        // sending; keep it. The receive-stall owner keeps watching the remote.
+        ui.state.textContent=typeof ucrConnectedLabel==="function"?ucrConnectedLabel():"Connected";ui.webrtcState.textContent="connected";
+        ui.status.textContent="Encrypted media transport connected; waiting for the other participant's media.";
+        if(typeof ucrCountRecovery==="function")ucrCountRecovery("remoteSilentKept","ice-restart");
+        ucrRecordDiagnostic("ICE restart: own leg up, remote sender silent - transport kept, no rebuild","webrtc");
+        return true;
+      }
     }
     ensureCurrent();
     ucrRecordDiagnostic("ICE restart media verification timed out","webrtc");
@@ -6366,7 +6410,8 @@ function suspendDirectNetworkMedia(generation){
   stopBackgroundCallPolls();
   stopActiveSpeakerMonitoring();stopAdaptiveMediaMonitoring();
   stopLocalCapture();
-  if(screenStream){screenStream.getTracks().forEach(track=>track.stop());screenStream=null;}
+  // MediaStreamTrack.stop() fires no "ended": reset the screen UI here too.
+  if(screenStream){screenStream.getTracks().forEach(track=>track.stop());screenStream=null;setScreenUi(false);}
   teardownPeer({keepAdapter:true});
   refreshLocalMediaControls();
   ui.state.textContent="Reconnecting";ui.webrtcState.textContent="Reconnecting";
@@ -6407,12 +6452,36 @@ async function recoverSuspendedDirectMedia(generation,data,request){
   return true;
 }
 let ucrLastHeartbeatOkAt=0;
+let ucrHeartbeatController=null;
+// Network evidence (browser "online", interface change) while suspended: the
+// probe in flight may sit on the dead route until its 12 s watchdog, and the
+// fast-resume backoff has already grown to 4 s (field 2026-12-11: resumed
+// 35 s after "online"). Supersede that request and probe NOW through the same
+// heartbeat owner and failure classification; restart the backoff.
+function ucrReprobeSuspendedNow(reason){
+  const generation=sessionLifecycleGeneration;
+  if(!sessionActive||suspendDirectNetworkMedia.generation!==generation||
+     (typeof navigator!=="undefined"&&!navigator.onLine))return false;
+  if(heartbeatInFlight){
+    // Once the response has arrived, the owner may be applying policy or
+    // closing the exact old offer. Do not start a competing restoration.
+    if(!ucrHeartbeatController)return true;
+    const previous=ucrHeartbeatController;ucrHeartbeatController=null;
+    ++heartbeatRequestGeneration;clearTimeout(heartbeatWatchdog);heartbeatWatchdog=null;heartbeatInFlight=false;
+    previous.abort();
+  }
+  ucrRecordDiagnostic("Re-probing admission now ("+reason+")","lifecycle");
+  if(typeof ucrCountRecovery==="function")ucrCountRecovery("networkReprobes",reason);
+  ucrHeartbeatTick();
+  if(typeof ucrScheduleSuspendedResume==="function")ucrScheduleSuspendedResume(generation,0);
+  return true;
+}
 async function heartbeat(){
   if(!sessionActive||heartbeatInFlight)return;
   if(typeof navigator!=="undefined"&&!navigator.onLine&&joinedDirectMediaLifetime())return;
   heartbeatInFlight=true;
   const generation=sessionLifecycleGeneration,request=++heartbeatRequestGeneration;
-  const controller=new AbortController();
+  const controller=new AbortController();ucrHeartbeatController=controller;
   // Local watchdog is independent of fetch: a hung control plane cannot
   // silently extend permission to capture or publish media indefinitely.
   heartbeatWatchdog=setTimeout(()=>{
@@ -6444,6 +6513,7 @@ async function heartbeat(){
     if(!current())return;
     const data=await r.json();
     if(!current())return;
+    ucrHeartbeatController=null;
     ucrLastHeartbeatOkAt=Date.now();
     // The response has arrived: a slow local device must not be reported as
     // a failed HTTP authorization. Bound restoration separately, using the
@@ -6503,6 +6573,7 @@ async function heartbeat(){
     }
     if(current())throw error;
   }finally{
+    if(ucrHeartbeatController===controller)ucrHeartbeatController=null;
     if(generation===sessionLifecycleGeneration&&request===heartbeatRequestGeneration){
       clearTimeout(heartbeatWatchdog);heartbeatWatchdog=null;heartbeatInFlight=false;
     }
@@ -6986,6 +7057,7 @@ async function confirmFirstPartyDirectCallStop(callId,terminalOnly){
 async function leave(){
   if(typeof ucrRecordDiagnostic==="function")ucrRecordDiagnostic("Leave requested","lifecycle");
   ucrRecordDiagnostic(arguments[0]?.retireGrant===false?"Media-only retirement":"Explicit or terminal Leave","lifecycle");
+  if(sessionActive&&arguments[0]?.retireGrant!==false)ucrPersistMediaDiagnostics(true);
   cancelSoftNetworkGrace();
   const wasActive=sessionActive;
   // DOM click events must never opt out of grant retirement.
@@ -8918,7 +8990,7 @@ ucrNetworkConnection?.addEventListener?.("change",()=>{
   ucrRecordDiagnostic("Network interface changed; revalidating media route","webrtc");
   if(!navigator.onLine)return;
   if(suspendDirectNetworkMedia.generation===sessionLifecycleGeneration){
-    ucrHeartbeatTick();
+    ucrReprobeSuspendedNow("network interface changed");
   }else if(mediaActive){
     const live=typeof peer!=="undefined"&&peer?.__ucrVerifiedHandover;
     const age=live?Date.now()-live.at:Infinity;
@@ -8952,7 +9024,7 @@ window.addEventListener("online",()=>{
   resumeRoomAudio(window.ucrLocalRoomAudioContext);
   ui.status.textContent="Network restored. Reconnecting media…";
   const generation=sessionLifecycleGeneration;
-  heartbeat().catch(e=>ucrHandleHeartbeatFailure(generation,e));
+  if(!ucrReprobeSuspendedNow("browser online"))heartbeat().catch(e=>ucrHandleHeartbeatFailure(generation,e));
   scheduleStreamRetry();
   scheduleWebRtcRetry(true);
 });
