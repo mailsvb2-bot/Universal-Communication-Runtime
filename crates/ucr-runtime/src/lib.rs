@@ -6622,6 +6622,37 @@ mod tests {
         })
     }
 
+    fn assert_bridge_ingress_order(
+        store: &SqliteLocalStore,
+        scope: &TenantScope,
+        events: &[ucr_model::BridgeInboundEvent],
+    ) {
+        use ucr_core::MessageStore;
+
+        let telegram_id = ucr_protocol::bridge_inbound_message_id(&events[0]).expect("id");
+        let mut orders = Vec::new();
+        for event in events {
+            let id = ucr_protocol::bridge_inbound_message_id(event).expect("id");
+            let message = store.message(scope, &id).expect("read").expect("message");
+            assert_eq!(message.content, event.payload);
+            assert_eq!(
+                message.origin.integration_id.as_ref(),
+                Some(&event.integration_id)
+            );
+            orders.push(message.logical_order);
+        }
+        orders.sort_unstable();
+        assert_eq!(orders, vec![1, 2, 3]);
+        assert_eq!(
+            store
+                .message(scope, &telegram_id)
+                .expect("read")
+                .expect("message")
+                .logical_order,
+            3
+        );
+    }
+
     #[test]
     fn production_bridge_ingress_runs_three_real_adapters_concurrently_and_recovers() {
         use ucr_core::{BridgeIngressStore, BridgeRegistrationStore, MessageStore};
@@ -6716,27 +6747,7 @@ mod tests {
             ),
             Ok(Some(1))
         );
-        let mut orders = Vec::new();
-        for event in &events {
-            let id = ucr_protocol::bridge_inbound_message_id(event).expect("id");
-            let message = store.message(&scope, &id).expect("read").expect("message");
-            assert_eq!(message.content, event.payload);
-            assert_eq!(
-                message.origin.integration_id.as_ref(),
-                Some(&event.integration_id)
-            );
-            orders.push(message.logical_order);
-        }
-        orders.sort_unstable();
-        assert_eq!(orders, vec![1, 2, 3]);
-        assert_eq!(
-            store
-                .message(&scope, &telegram_id)
-                .expect("read")
-                .expect("message")
-                .logical_order,
-            3
-        );
+        assert_bridge_ingress_order(store, &scope, &events);
         drop(observer);
         let _ = std::fs::remove_file(path);
     }
