@@ -3803,6 +3803,7 @@ impl ucr_core::BridgeIngressStore for MemoryLocalStore {
         &self,
         scope: &TenantScope,
         integration: &IntegrationId,
+        expected: &ucr_model::BridgeIngressCheckpoint,
         reason: ucr_model::BridgeIngressHaltReason,
         now_unix_ms: i64,
     ) -> Result<(), DurableStoreError> {
@@ -3812,6 +3813,9 @@ impl ucr_core::BridgeIngressStore for MemoryLocalStore {
             .map_err(|_| DurableStoreError::Internal)?;
         if !state.bridge_registrations.contains_key(&key) {
             return Err(DurableStoreError::PermissionDenied);
+        }
+        if state.bridge_ingress.get(&key).cloned().unwrap_or_default() != *expected {
+            return Err(DurableStoreError::Conflict);
         }
         state
             .bridge_ingress_halts

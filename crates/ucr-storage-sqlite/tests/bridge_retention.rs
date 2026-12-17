@@ -157,10 +157,14 @@ fn history_gap_halt_requires_explicit_acknowledgement() {
             None
         );
         commit(&store, &page(vec![event(b"event-1")], b"c0"));
+        let checkpoint = store
+            .bridge_ingress_checkpoint(&scope(), &integration())
+            .expect("checkpoint");
         store
             .record_bridge_ingress_halt(
                 &scope(),
                 &integration(),
+                &checkpoint,
                 BridgeIngressHaltReason::HistoryGapRequiresAcknowledgement,
                 1_000,
             )
@@ -171,6 +175,7 @@ fn history_gap_halt_requires_explicit_acknowledgement() {
             .record_bridge_ingress_halt(
                 &scope(),
                 &integration(),
+                &checkpoint,
                 BridgeIngressHaltReason::HistoryGapRequiresAcknowledgement,
                 2_000,
             )
@@ -205,6 +210,16 @@ fn history_gap_halt_requires_explicit_acknowledgement() {
             .commit_bridge_ingress(&registration(), &expected, &page(vec![], b"c1"), true)
             .expect("acknowledge gap");
         commit(&store, &page(vec![event(b"event-2")], b"c2"));
+        assert_eq!(
+            store.record_bridge_ingress_halt(
+                &scope(),
+                &integration(),
+                &checkpoint,
+                BridgeIngressHaltReason::HistoryGapRequiresAcknowledgement,
+                3_000
+            ),
+            Err(ucr_core::DurableStoreError::Conflict)
+        );
         assert_eq!(
             store
                 .bridge_ingress_halt(&scope(), &integration())

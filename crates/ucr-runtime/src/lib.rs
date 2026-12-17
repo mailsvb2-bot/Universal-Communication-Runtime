@@ -1667,29 +1667,6 @@ impl ProductionRuntime {
                 Ok(())
             },
         );
-        let halt_result = (|| {
-            if matches!(
-                &result,
-                Err(ucr_bridge::BridgeError::Provider(
-                    ucr_bridge::BridgeProviderFailureKind::HistoryGap
-                ))
-            ) {
-                if !store
-                    .renew_runtime_worker_lease(
-                        &lease_kind,
-                        holder.as_str(),
-                        runtime_now_unix_ms()?,
-                        LEASE_MS,
-                    )
-                    .map_err(|error| format!("renew bridge lease: {error:?}"))?
-                {
-                    lease_lost.set(true);
-                    return Ok(());
-                }
-                Self::record_history_gap_halt(store, poller, integration, &result)?;
-            }
-            Ok::<(), String>(())
-        })();
         let released = store
             .release_runtime_worker_lease(&lease_kind, holder.as_str())
             .map_err(|error| format!("release bridge lease: {error:?}"))?;
@@ -1698,41 +1675,7 @@ impl ProductionRuntime {
             // reacquires the scoped lease and resumes from the durable checkpoint.
             return Ok(None);
         }
-        halt_result?;
         bridge_ingress_attempt_outcome(result)
-    }
-
-    /// Provider history loss is never skipped automatically: make the stop
-    /// visible in the status API (idempotent; no write when already halted)
-    /// and keep the durable cursor where it is.
-    fn record_history_gap_halt(
-        store: &SqliteLocalStore,
-        poller: &ucr_model::ScopedPrincipal,
-        integration: &ucr_model::IntegrationId,
-        result: &Result<ucr_model::BridgeEventPage, ucr_bridge::BridgeError>,
-    ) -> Result<(), String> {
-        if matches!(
-            result,
-            Err(ucr_bridge::BridgeError::Provider(
-                ucr_bridge::BridgeProviderFailureKind::HistoryGap
-            ))
-        ) {
-            // Provider history loss is never skipped automatically. Make the
-            // stop visible in the status API (idempotent; no write when already
-            // halted) and keep the durable cursor where it is.
-            ucr_core::BridgeIngressStore::record_bridge_ingress_halt(
-                store,
-                &poller.scope,
-                integration,
-                ucr_model::BridgeIngressHaltReason::HistoryGapRequiresAcknowledgement,
-                runtime_now_unix_ms()?,
-            )
-            .map_err(|error| format!("record bridge ingress halt: {error:?}"))?;
-            eprintln!(
-                "UCR_BRIDGE_INGRESS_HALTED reason=history_gap_requires_ack action=acknowledge-bridge-history-gap"
-            );
-        }
-        Ok(())
     }
 
     fn authorize_bridge_identity_reads(
@@ -4394,7 +4337,7 @@ fn bridge_ingress_attempt_outcome(
             BridgeProviderFailureKind::Unavailable
             | BridgeProviderFailureKind::Backpressure
             | BridgeProviderFailureKind::RateLimited
-            // Halt already recorded by the caller; the worker keeps a slow,
+            // Halt already recorded by BridgeRuntime; the worker keeps a slow,
             // bounded re-check and resumes on its own once an operator
             // acknowledges the gap.
             | BridgeProviderFailureKind::HistoryGap,

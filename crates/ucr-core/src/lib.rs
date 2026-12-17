@@ -871,11 +871,13 @@ pub trait BridgeIngressStore: StorageProvider {
     /// Record an operator-visible halt for a registered integration. Idempotent:
     /// an existing halt is kept (no write) so a halted poller cannot churn the disk.
     /// # Errors
-    /// Returns permission denial for an unknown integration, or storage errors.
+    /// Returns conflict for a stale checkpoint, permission denial for an unknown integration,
+    /// or storage errors.
     fn record_bridge_ingress_halt(
         &self,
         scope: &TenantScope,
         integration: &IntegrationId,
+        expected: &ucr_model::BridgeIngressCheckpoint,
         reason: ucr_model::BridgeIngressHaltReason,
         now_unix_ms: i64,
     ) -> Result<(), DurableStoreError>;

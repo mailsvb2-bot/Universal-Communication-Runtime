@@ -512,8 +512,25 @@ where
             provider,
             expected.cursor.as_ref(),
             limit,
-        )?;
-        Ok((expected, page))
+        );
+        if matches!(
+            &page,
+            Err(BridgeError::Provider(BridgeProviderFailureKind::HistoryGap))
+        ) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+                .unwrap_or(0);
+            self.store.record_bridge_ingress_halt(
+                &actor.scope,
+                integration_id,
+                &expected,
+                ucr_model::BridgeIngressHaltReason::HistoryGapRequiresAcknowledgement,
+                now,
+            )?;
+        }
+        Ok((expected, page?))
     }
 
     /// Processes one bounded ingress page through a trusted, idempotent host consumer.

@@ -1225,14 +1225,21 @@ impl ucr_core::BridgeIngressStore for SqliteLocalStore {
         &self,
         scope: &TenantScope,
         integration: &IntegrationId,
+        expected: &ucr_model::BridgeIngressCheckpoint,
         reason: ucr_model::BridgeIngressHaltReason,
         now_unix_ms: i64,
     ) -> Result<(), DurableStoreError> {
         let mut connection = self.lock_connection()?;
-        if load_registration_from(&connection, scope, integration)?.is_none() {
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| map_sqlite_error(&e))?;
+        if load_registration_from(&tx, scope, integration)?.is_none() {
             return Err(DurableStoreError::PermissionDenied);
         }
-        if load_halt(&connection, scope, integration)?.is_some() {
+        if load_ingress(&tx, scope, integration)? != *expected {
+            return Err(DurableStoreError::Conflict);
+        }
+        if load_halt(&tx, scope, integration)?.is_some() {
             return Ok(());
         }
         let ns = namespace_storage_key(scope);
@@ -1241,9 +1248,6 @@ impl ucr_core::BridgeIngressStore for SqliteLocalStore {
                 "history_gap_requires_ack"
             }
         };
-        let tx = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| map_sqlite_error(&e))?;
         tx.execute(
             "INSERT OR IGNORE INTO bridge_ingress_halts VALUES(?1,?2,?3,?4,?5,?6)",
             params![
