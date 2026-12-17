@@ -3275,7 +3275,7 @@ function ucrStartNativeRtpHealth(pc){
   // r13: bounded upward probe from the lowest picture tier (single owner:
   // this controller). Audio first: any loss, queue, concealment or RTT rise
   // ends it at once and doubles the back-off (30 s .. 5 min).
-  const upProbe={until:0,nextAt:0,backoffMs:30000,cap:0,startBwe:0,startRtt:null,startConceal:null,applied:0,hist:[]};
+  const upProbe={until:0,nextAt:0,backoffMs:30000,cap:0,startBwe:0,startVoiceReserve:0,startRtt:null,startConceal:null,applied:0,hist:[]};
   // Intermediate caps use spare bandwidth between the existing tiers.
   // Never raise capture constraints or create another sender.
   const detailCaps=[null,
@@ -3564,10 +3564,17 @@ function ucrStartNativeRtpHealth(pc){
     const upRtt=Number.isFinite(cur.rtt)?cur.rtt*1000:null;
     const upPathReady=pathReady&&!health.pairChanged&&!decisionGap&&videoProgress&&cur.vRemoteLoss!==null&&
       cur.aRemoteLoss===0;
-    const upVoiceFits=validBwe&&bwe>=reserve(audioCap)+Math.min(64000,0.8*upBase);
+    const upVoiceReserve=reserve(audioCap);
+    const upVoiceFits=validBwe&&bwe>=upVoiceReserve+Math.min(64000,0.8*upBase);
+    const upCandidateCap=Math.min(tierFloors[2]||300000,Math.round(upBase*1.5/8000)*8000);
+    // Admission may spend limited speculative video headroom, but never
+    // retain it when a shorter audio cadence raises the voice reservation
+    // or the live residual base shrinks. Revoke before applying parameters.
+    const upVoiceIncreased=upProbe.until>0&&upVoiceReserve>upProbe.startVoiceReserve;
+    const upCapShrank=upProbe.until>0&&upCandidateCap<upProbe.cap;
     if(!upPathReady||!upVoiceFits)upProbe.hist.length=0;
     else{upProbe.hist.push({at:now,bwe});while(upProbe.hist.length&&now-upProbe.hist[0].at>20000)upProbe.hist.shift();}
-    const upAdverse=!validBwe||!upPathReady||!upVoiceFits||outboundLevel>0||videoLossCap!==4||health.audio.queuePressure||health.audio.outboundLossPressure||
+    const upAdverse=!validBwe||!upPathReady||!upVoiceFits||upVoiceIncreased||upCapShrank||outboundLevel>0||videoLossCap!==4||health.audio.queuePressure||health.audio.outboundLossPressure||
       cur.videoCpuLimited||(cur.aRemoteFresh&&cur.aRemoteLoss>0)||(cur.vRemoteLoss!==null&&cur.vRemoteLoss>=0.01)||
       target!==1||(videoCap!==null&&!upResidual)||probing||thumbnail||improve||
       (upProbe.until>0&&((upConceal!==null&&upProbe.startConceal!==null&&upConceal>upProbe.startConceal+1)||
@@ -3581,7 +3588,8 @@ function ucrStartNativeRtpHealth(pc){
         if(upAdverse){health.quality.upProbeAborts=(health.quality.upProbeAborts||0)+1;
           health.quality.upProbeAbortReason=!validBwe?"bwe":outboundLevel>0||videoLossCap!==4||health.audio.outboundLossPressure||(cur.aRemoteFresh&&cur.aRemoteLoss>0)||(cur.vRemoteLoss!==null&&cur.vRemoteLoss>=0.01)?"loss":
             health.audio.queuePressure?"queue":cur.videoCpuLimited?"cpu":target!==1||improve||probing||thumbnail||(videoCap!==null&&!upResidual)?"tier":
-            upConceal===null||(upProbe.startConceal!==null&&upConceal>upProbe.startConceal+1)?"concealment":bwe<upProbe.startBwe*0.9?"bwe-drop":!upVoiceFits?"budget":!upPathReady?"path":"rtt";}
+            upVoiceIncreased?"voice-reserve":!upVoiceFits||upCapShrank?"budget":!upPathReady?"path":
+            (upProbe.startConceal!==null&&(upConceal===null||upConceal>upProbe.startConceal+1))?"concealment":bwe<upProbe.startBwe*0.9?"bwe-drop":"rtt";}
         if(grew)health.quality.upProbeWins=(health.quality.upProbeWins||0)+1;
         upProbe.backoffMs=grew?30000:Math.min(300000,upProbe.backoffMs*2);
         upProbe.nextAt=now+upProbe.backoffMs;upProbe.until=0;upProbe.cap=0;
@@ -3590,9 +3598,9 @@ function ucrStartNativeRtpHealth(pc){
     const upFlat=upProbe.hist.length>1&&now-upProbe.hist[0].at>=15000&&Math.max(...upProbe.hist.map(h=>h.bwe))<=Math.min(...upProbe.hist.map(h=>h.bwe))*1.1;
     if(!upProbe.until&&!upAdverse&&quality===1&&pathReady&&videoProgress&&now>=upProbe.nextAt&&upFlat&&
        (upConceal===null||upConceal<1)&&cur.aRemoteFresh&&cur.aRemoteLoss===0&&!canImprove&&
-       (upResidual||detailFailed?.[0]==="budget")&&upBase>=32000&&bwe>=reserve(audioCap)+Math.min(64000,0.8*upBase)){
-      upProbe.until=now+8000;upProbe.cap=Math.min(tierFloors[2]||300000,Math.round(upBase*1.5/8000)*8000);
-      upProbe.startBwe=bwe;upProbe.startRtt=upRtt;upProbe.startConceal=upConceal;
+       (upResidual||detailFailed?.[0]==="budget")&&upBase>=32000&&upVoiceFits){
+      upProbe.until=now+8000;upProbe.cap=upCandidateCap;
+      upProbe.startBwe=bwe;upProbe.startVoiceReserve=upVoiceReserve;upProbe.startRtt=upRtt;upProbe.startConceal=upConceal;
       health.quality.upProbes=(health.quality.upProbes||0)+1;
     }
     const upCap=upProbe.until?upProbe.cap:0;

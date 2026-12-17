@@ -932,6 +932,30 @@ await check("R13 low-tier probe aborts on a missing receiver report or a failed 
     assert.ok(videoChanges(st).at(-1).maxBitrate<=100000);
   }
 });
+await check("R13 active low-tier probe releases immediately when voice wire reserve grows",async()=>{
+  const st=senderWithFeedback(214000);
+  for(let i=0;i<60&&!H(st).quality.upProbeCapBps;i++)await st.step(1);
+  const h=H(st),before=videoChanges(st).at(-1).maxBitrate;
+  assert.ok(h.quality.upProbeCapBps&&before>100000,"probe starts");
+  const wire=h.voice.measuredWireBps;
+  // Actual audio cadence changes from 40 ms to 20 ms while probing.
+  await st.step(1,s=>s.fixedPackets=true);
+  assert.ok(h.voice.measuredWireBps>wire,"voice reserve grows");
+  assert.equal(h.quality.upProbeCapBps,0,"optional video cannot retain the old allocation");
+  assert.ok(videoChanges(st).at(-1).maxBitrate<before);
+  assert.equal(h.quality.upProbeAbortReason,"voice-reserve");
+});
+await check("R13 active low-tier probe releases when the live residual cap shrinks",async()=>{
+  const st=senderWithFeedback(214000);
+  for(let i=0;i<60&&!H(st).quality.upProbeCapBps;i++)await st.step(1);
+  const h=H(st),before=videoChanges(st).at(-1).maxBitrate;
+  assert.ok(h.quality.upProbeCapBps&&before>100000);
+  // Less than the independent 10% BWE abort threshold, but the live
+  // residual falls below the old tier floor.
+  await st.step(1,s=>s.bwe=198000);
+  assert.equal(h.quality.upProbeCapBps,0);
+  assert.ok(videoChanges(st).at(-1).maxBitrate<before);
+});
 await check("R13 detail grace expires six seconds after last evidence",async()=>{
   const st=senderWithFeedback(467000);await st.step(25);
   assert.ok(H(st).quality.extraDetail);
