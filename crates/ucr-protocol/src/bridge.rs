@@ -436,6 +436,40 @@ const fn map_extension_error(error: ExtensionError) -> BridgeProtocolError {
     }
 }
 
+/// Stable canonical Message identity for one scoped external event, independent of payload.
+/// # Errors
+/// Rejects invalid event data.
+pub fn bridge_inbound_message_id(
+    event: &BridgeInboundEvent,
+) -> Result<ucr_model::MessageId, BridgeProtocolError> {
+    validate_bridge_inbound_event(event)?;
+    let mut bytes = Vec::new();
+    push_bytes(
+        &mut bytes,
+        event.scope.tenant_id.as_opaque().as_wire_bytes(),
+    )?;
+    if let Some(namespace) = &event.scope.namespace_id {
+        bytes.push(1);
+        push_bytes(&mut bytes, namespace.as_opaque().as_wire_bytes())?;
+    } else {
+        bytes.push(0);
+    }
+    push_bytes(&mut bytes, event.integration_id.as_opaque().as_wire_bytes())?;
+    push_bytes(&mut bytes, &event.external_event_id)?;
+    let mut hash = Sha256::new();
+    hash.update(b"UCR-BRIDGE-MESSAGE-ID-V1");
+    hash.update(bytes);
+    let mut id = String::from("bridge-");
+    for byte in hash.finalize() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        id.push(char::from(HEX[usize::from(byte >> 4)]));
+        id.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    ucr_model::OpaqueId::new(id)
+        .map(ucr_model::MessageId::from_opaque)
+        .map_err(|_| BridgeProtocolError::InvalidInboundEvent)
+}
+
 /// Fingerprint an admitted provider event without persisting its plaintext.
 /// # Errors
 /// Returns an error for an invalid event.

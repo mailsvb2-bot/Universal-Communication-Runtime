@@ -98,6 +98,9 @@ async fn run() -> Result<(), String> {
             namespace_id.as_deref(),
             subscription_id,
         ),
+        "run-bridge-worker" => {
+            run_bridge_worker(&database, tenant_id, namespace_id.as_deref()).await
+        }
         "run-webhook-worker" => run_webhook_worker(&database).await,
         "run-recording-retention-worker" => run_recording_retention_worker(&database).await,
         _ => Err(usage()),
@@ -896,6 +899,137 @@ fn dispatch_webhook_once(
     Ok(())
 }
 
+async fn run_bridge_worker(
+    database: &PathBuf,
+    tenant_id: Option<String>,
+    namespace_id: Option<&str>,
+) -> Result<(), String> {
+    use ucr_model::{
+        IntegrationId, NamespaceId, PrincipalId, PrincipalKind, PrincipalRef, ScopedPrincipal,
+        TenantId, TenantScope,
+    };
+    fn required(name: &str) -> Result<String, String> {
+        std::env::var(name).map_err(|_| format!("{name} is required"))
+    }
+    fn opaque(value: String) -> Result<OpaqueId, String> {
+        OpaqueId::new(value).map_err(|_| "invalid bridge identifier".to_owned())
+    }
+    let scope = TenantScope {
+        tenant_id: TenantId::from_opaque(opaque(
+            tenant_id.ok_or_else(|| "--tenant-id is required".to_owned())?,
+        )?),
+        namespace_id: namespace_id
+            .map(|value| opaque(value.to_owned()).map(NamespaceId::from_opaque))
+            .transpose()?,
+    };
+    let poller = ScopedPrincipal {
+        scope,
+        principal: PrincipalRef {
+            principal_id: PrincipalId::from_opaque(opaque(required("UCR_BRIDGE_POLLER_ID")?)?),
+            kind: PrincipalKind::ServiceAccount,
+        },
+    };
+    let integration = IntegrationId::from_opaque(opaque(required("UCR_BRIDGE_INTEGRATION_ID")?)?);
+    let namespace = required("UCR_BRIDGE_EXTERNAL_NAMESPACE")?;
+    let provider = bridge_provider_from_env()?;
+    let runtime = Arc::new(ProductionRuntime::open_existing(database)?);
+    let provider: Arc<dyn ucr_bridge::BridgeProvider> = Arc::from(provider);
+    println!("UCR_BRIDGE_WORKER_READY");
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
+    let mut retry_delay = Duration::from_secs(2);
+    loop {
+        let runtime = Arc::clone(&runtime);
+        let provider = Arc::clone(&provider);
+        let poller = poller.clone();
+        let integration = integration.clone();
+        let namespace = namespace.clone();
+        let mut attempt = tokio::task::spawn_blocking(move || {
+            runtime.dispatch_bridge_ingress_once(
+                &poller,
+                &integration,
+                provider.as_ref(),
+                &namespace,
+            )
+        });
+        let result = tokio::select! {
+            result = &mut attempt => result,
+            signal = &mut shutdown => {
+                signal.map_err(|error| format!("bridge worker shutdown signal: {error}"))?;
+                let _ = attempt.await.map_err(|_| "bridge worker task failed".to_owned())??;
+                println!("UCR_BRIDGE_WORKER_STOPPED");
+                return Ok(());
+            }
+        };
+        let outcome = result.map_err(|_| "bridge worker task failed".to_owned())??;
+        let delay = bridge_retry_delay(outcome, &mut retry_delay);
+        tokio::select! {
+            signal = &mut shutdown => {
+                signal.map_err(|error| format!("bridge worker shutdown signal: {error}"))?;
+                println!("UCR_BRIDGE_WORKER_STOPPED");
+                return Ok(());
+            }
+            () = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+fn bridge_retry_delay(outcome: Option<usize>, retry_delay: &mut Duration) -> Duration {
+    if let Some(count) = outcome {
+        if count > 0 {
+            println!("UCR_BRIDGE_INGRESS accepted={count}");
+        }
+        *retry_delay = Duration::from_secs(2);
+        return *retry_delay;
+    }
+    let delay = *retry_delay;
+    eprintln!(
+        "UCR_BRIDGE_INGRESS_PROVIDER_RETRY delay_ms={}",
+        delay.as_millis()
+    );
+    *retry_delay = (delay * 2).min(Duration::from_mins(1));
+    delay
+}
+
+fn bridge_provider_from_env() -> Result<Box<dyn ucr_bridge::BridgeProvider>, String> {
+    fn required(name: &str) -> Result<String, String> {
+        std::env::var(name).map_err(|_| format!("{name} is required"))
+    }
+    let token_path = required("UCR_BRIDGE_TOKEN_FILE")?;
+    let token = Zeroizing::new(
+        fs::read_to_string(token_path).map_err(|_| "read bridge token file".to_owned())?,
+    );
+    let provider: Box<dyn ucr_bridge::BridgeProvider> =
+        match required("UCR_BRIDGE_PROVIDER")?.as_str() {
+            "telegram" => Box::new(ucr_bridge_telegram::TelegramProvider::new(
+                ucr_bridge_telegram::TelegramBotApiClient::new(
+                    ucr_bridge_telegram::TelegramBotToken::new(token.trim())
+                        .map_err(|_| "invalid Telegram token".to_owned())?,
+                ),
+            )),
+            "vk" => Box::new(ucr_bridge_vk::VkProvider::new(
+                ucr_bridge_vk::VkHttpApiClient::new(
+                    ucr_bridge_vk::VkAccessToken::new(token.trim())
+                        .map_err(|_| "invalid VK token".to_owned())?,
+                    ucr_bridge_vk::VkGroupId::new(
+                        required("UCR_BRIDGE_VK_GROUP_ID")?
+                            .parse()
+                            .map_err(|_| "invalid VK group id".to_owned())?,
+                    )
+                    .map_err(|_| "invalid VK group id".to_owned())?,
+                ),
+            )),
+            "max" => Box::new(ucr_bridge_max::MaxProvider::new(
+                ucr_bridge_max::MaxBotApiClient::new(
+                    ucr_bridge_max::MaxBotToken::new(token.trim())
+                        .map_err(|_| "invalid MAX token".to_owned())?,
+                ),
+            )),
+            _ => return Err("unsupported bridge provider".to_owned()),
+        };
+    Ok(provider)
+}
+
 async fn run_webhook_worker(database: &PathBuf) -> Result<(), String> {
     let poll_interval = std::env::var("UCR_WEBHOOK_POLL_INTERVAL_MS")
         .ok()
@@ -1007,6 +1141,6 @@ fn hex_nibble(byte: u8) -> Result<u8, String> {
 }
 
 fn usage() -> String {
-    "usage: ucr-runtime <init|check|metrics|serve|serve-auth|serve-realtime|dispatch-webhook-once|run-webhook-worker|run-recording-retention-worker> --database PATH [--bind ADDR] [--operator-bind LOOPBACK_ADDR] [...] | ucr-runtime reconcile-turn-secrets --turn-database PATH --turn-realm REALM --exclusive-turn-realm"
+    "usage: ucr-runtime <init|check|metrics|serve|serve-auth|serve-realtime|dispatch-webhook-once|run-webhook-worker|run-bridge-worker|run-recording-retention-worker> --database PATH [--bind ADDR] [--operator-bind LOOPBACK_ADDR] [...] | ucr-runtime reconcile-turn-secrets --turn-database PATH --turn-realm REALM --exclusive-turn-realm"
         .to_owned()
 }

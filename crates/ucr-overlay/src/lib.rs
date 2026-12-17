@@ -340,6 +340,174 @@ where
             integration_id: event.integration_id.clone(),
         }))
     }
+
+    /// Persist one deterministic, unsigned external text envelope for an explicitly
+    /// provisioned sender and device. Never claim endpoint encryption or a device signature.
+    /// # Errors
+    /// Rejects missing mappings, incompatible group policy or invalid sender bindings.
+    pub fn persist_inbound_message(
+        &self,
+        sender: &ScopedPrincipal,
+        event: &BridgeInboundEvent,
+        external_namespace: &str,
+        device_id: &ucr_model::DeviceId,
+    ) -> Result<DurableRecordStatus, OverlayError>
+    where
+        S: ucr_core::IdentityStore
+            + ucr_core::ExternalIdentityBindingStore
+            + ucr_core::DeviceLifecycleStore
+            + ucr_core::PrincipalIdentityBindingStore
+            + ucr_core::GroupMessageStore,
+    {
+        use ucr_model::{
+            ActorId, ActorKind, ActorRef, CorrelationContext, DeliveryPolicy, DeliveryState,
+            DeviceRef, ExternalMessageMapping, MessageEnvelope, OriginRef, PrincipalKind,
+        };
+        let resolution = self
+            .resolve_inbound_text(sender, event)?
+            .ok_or(OverlayError::InvalidEvent)?;
+        let group = self
+            .store
+            .group_for_bridge_mapping(
+                &event.scope,
+                &event.integration_id,
+                &event.external_conversation_id,
+            )?
+            .ok_or(OverlayError::InvalidEvent)?;
+        if group.group_id != resolution.group_id
+            || group.crypto_state.capability_id.is_some()
+            || matches!(
+                group.delivery_policy,
+                DeliveryPolicy::LocalOnly
+                    | DeliveryPolicy::PrivateNetworkOnly
+                    | DeliveryPolicy::NoExternalBridge
+            )
+        {
+            return Err(OverlayError::DataPermissionDenied);
+        }
+        authorize(
+            self.authorization,
+            sender,
+            &event.scope,
+            ucr_protocol::MESSAGE_WRITE_PERMISSION,
+        )?;
+        // Identity binding is evidence, not permission to import as this Principal.
+        authorize(
+            self.authorization,
+            sender,
+            &event.scope,
+            ucr_protocol::BRIDGE_INGRESS_AUTHOR_PERMISSION,
+        )?;
+        let device = self.inbound_sender_device(sender, event, external_namespace, device_id)?;
+        let kind = match sender.principal.kind {
+            PrincipalKind::Person => ActorKind::Person,
+            PrincipalKind::Bot => ActorKind::Bot,
+            _ => return Err(OverlayError::InvalidEvent),
+        };
+        let message_id = ucr_protocol::bridge_inbound_message_id(event)
+            .map_err(|_| OverlayError::InvalidEvent)?;
+        let message = MessageEnvelope {
+            correlation: CorrelationContext {
+                correlation_id: message_id.as_opaque().clone(),
+                causation_id: None,
+                idempotency_key: Some(message_id.as_opaque().as_str().to_owned()),
+            },
+            message_id,
+            scope: event.scope.clone(),
+            conversation: resolution.conversation,
+            author: ActorRef {
+                actor_id: ActorId::from_opaque(sender.principal.principal_id.as_opaque().clone()),
+                kind,
+                on_behalf_of: Some(sender.principal.principal_id.clone()),
+            },
+            author_device: DeviceRef {
+                device_id: device.device_id,
+                identity_id: device.identity_id,
+            },
+            created_at_unix_ms: event.occurred_at_unix_ms,
+            logical_order: 0,
+            content: event.payload.clone(),
+            attachment_ids: vec![],
+            reply_to: None,
+            relations: vec![],
+            crypto_metadata: None,
+            delivery_policy: group.delivery_policy,
+            delivery_state: DeliveryState::Created,
+            origin: OriginRef {
+                principal_id: Some(sender.principal.principal_id.clone()),
+                endpoint_id: None,
+                integration_id: Some(event.integration_id.clone()),
+            },
+            extensions: vec![],
+            external_mappings: vec![ExternalMessageMapping {
+                integration_id: event.integration_id.clone(),
+                external_message_id: event.external_event_id.clone(),
+            }],
+            signature: None,
+        };
+        ucr_core::AuthorizedDurableRuntime::new(self.authorization, self.store)
+            .persist_group_message_with_next_logical_order(sender, &message)
+            .map(|(status, _)| status)
+            .map_err(|error| match error {
+                ucr_core::AuthorizedMutationError::Authorization(error) => {
+                    OverlayError::Authorization(error)
+                }
+                ucr_core::AuthorizedMutationError::Store(error) => OverlayError::Store(error),
+            })
+    }
+
+    fn inbound_sender_device(
+        &self,
+        sender: &ScopedPrincipal,
+        event: &BridgeInboundEvent,
+        external_namespace: &str,
+        device_id: &ucr_model::DeviceId,
+    ) -> Result<ucr_model::DeviceDescriptor, OverlayError>
+    where
+        S: ucr_core::IdentityStore
+            + ucr_core::ExternalIdentityBindingStore
+            + ucr_core::DeviceLifecycleStore
+            + ucr_core::PrincipalIdentityBindingStore,
+    {
+        let external_actor = event
+            .external_actor_id
+            .as_deref()
+            .ok_or(OverlayError::InvalidEvent)?;
+        let identity = self
+            .store
+            .external_identity_binding(
+                &event.scope,
+                &event.integration_id,
+                external_namespace,
+                external_actor,
+            )?
+            .ok_or(OverlayError::InvalidEvent)?;
+        let root = self
+            .store
+            .identity(&event.scope, &identity.identity_id)?
+            .ok_or(OverlayError::InvalidEvent)?;
+        if root.evidence != ucr_model::IdentityEvidence::ExternalProviderVerified
+            || root.ownership != ucr_model::IdentityOwnership::PlatformManaged
+            || root.expires_at_unix_ms.is_some()
+        {
+            return Err(OverlayError::DataPermissionDenied);
+        }
+        let principal = self
+            .store
+            .principal_identity_binding(&event.scope, &sender.principal)?
+            .ok_or(OverlayError::InvalidEvent)?;
+        let device = self
+            .store
+            .device(&event.scope, device_id)?
+            .ok_or(OverlayError::InvalidEvent)?;
+        if identity.identity_id != principal.identity_id
+            || device.identity_id != identity.identity_id
+            || device.state != ucr_model::DeviceLifecycleState::Active
+        {
+            return Err(OverlayError::InvalidEvent);
+        }
+        Ok(device)
+    }
 }
 
 fn group_visible_to<S: GroupStore>(

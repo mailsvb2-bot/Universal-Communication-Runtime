@@ -169,25 +169,25 @@ def boot_simulator(udid: str) -> None:
     boot = run(["xcrun", "simctl", "boot", udid], timeout=60, check=False)
     if boot.returncode != 0:
         raise RuntimeError(f"simctl boot failed: {boot.stdout[-2000:]}")
-    try:
-        status = run(
-            ["xcrun", "simctl", "bootstatus", udid, "-b"],
-            timeout=300,
-            check=False,
-        )
-        if status.returncode != 0:
-            raise RuntimeError(f"bootstatus failed: {status.stdout[-4000:]}")
-    except subprocess.TimeoutExpired as error:
-        # bootstatus also waits for post-boot setup tasks. On hosted Intel
-        # macOS those can hang. Do not recycle an OS that is already booted.
-        # This is NOT passing browser evidence: openurl and the authenticated
-        # Safari self-probe remain mandatory, with their original budgets.
-        state = simulator_state(udid)
-        print(f"bootstatus timed out; selected simulator state={state}", flush=True)
-        if state != "Booted":
-            raise RuntimeError(
-                f"bootstatus timed out and simulator is not Booted: {state}"
-            ) from error
+    # bootstatus -b waits for first-run setup, which can monopolize the Intel
+    # runner even after the guest is running. Observe the selected device
+    # instead; only the real Safari probe can certify browser readiness.
+    deadline = time.monotonic() + 300
+    state = "unknown"
+    while time.monotonic() < deadline:
+        remaining = max(1, int(deadline - time.monotonic()))
+        try:
+            state = simulator_state(udid, timeout=min(120, remaining))
+        except subprocess.TimeoutExpired:
+            print("simctl state query timed out; waiting for selected guest", flush=True)
+            continue
+        if state == "Booted":
+            break
+        if state not in ("Booting", "Shutdown"):
+            raise RuntimeError(f"unexpected simulator state: {state}")
+        time.sleep(min(5, max(0, deadline - time.monotonic())))
+    else:
+        raise RuntimeError(f"simulator did not reach Booted: {state}")
     print(f"Simulator boot confirmed on {udid}; awaiting real Safari evidence", flush=True)
 
 

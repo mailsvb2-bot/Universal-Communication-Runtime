@@ -66,6 +66,12 @@ jobs:
               node --experimental-strip-types sdk/typescript/first_party_account_conformance.ts
               node --experimental-strip-types sdk/typescript/conference_embed_conformance.ts
               node --experimental-strip-types sdk/typescript/conference_client_conformance.ts
+              node --experimental-strip-types sdk/typescript/conference_transport_security_conformance.ts
+              node --experimental-strip-types sdk/typescript/conference_json_conformance.ts
+              node --experimental-strip-types sdk/typescript/ice_cascade_validation_conformance.ts
+              node --experimental-strip-types sdk/typescript/conference_envelope_conformance.ts
+              node --experimental-strip-types sdk/typescript/conference_origin_conformance.ts
+              node --experimental-strip-types sdk/typescript/conference_frame_permissions_conformance.ts
               node --experimental-strip-types sdk/typescript/browser_media_path_conformance.ts
               ;;
             kotlin)

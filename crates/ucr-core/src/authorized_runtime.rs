@@ -1461,6 +1461,27 @@ where
             .map_err(AuthorizedMutationError::Store)
     }
 
+    /// Persist a Group Message with atomically allocated canonical logical order.
+    /// # Errors
+    /// Returns authorization, membership, validation, conflict or storage failures.
+    pub fn persist_group_message_with_next_logical_order(
+        &self,
+        subject: &ScopedPrincipal,
+        message: &MessageEnvelope,
+    ) -> Result<(DurableRecordStatus, MessageEnvelope), AuthorizedMutationError> {
+        self.require(subject, &message.scope, MESSAGE_WRITE_PERMISSION)?;
+        if message.origin.principal_id.as_ref() != Some(&subject.principal.principal_id) {
+            return Err(AuthorizedMutationError::Authorization(
+                ucr_protocol::CanonicalError::new(
+                    ucr_protocol::CanonicalErrorCode::PermissionDenied,
+                ),
+            ));
+        }
+        self.store
+            .persist_group_message_with_next_logical_order(subject, message)
+            .map_err(AuthorizedMutationError::Store)
+    }
+
     /// Reads one Group Message through the membership/history-gated canonical Message owner.
     ///
     /// # Errors
