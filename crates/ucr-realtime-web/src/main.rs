@@ -4364,7 +4364,13 @@ mod tests {
         // rejection diagnostic) changed client.html again.
         // r9: suspended heartbeat outcomes and starved-video evidence are recorded.
         assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-11-seqfloor-r1\";"));
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-14-r16media-r2\";"));
+        // r10 audit: network re-probe while suspended, remote-silent ICE restart
+        // keeps the transport, Leave persists a terminal media state.
+        assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-14-r16media-r2\";"));
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-17-r10audit-r1\";"));
+        assert!(html.contains("function ucrReprobeSuspendedNow(reason){"));
+        assert!(html.contains("own leg up, remote sender silent - transport kept, no rebuild"));
+        assert!(html.contains("webrtc:ended?\"ended\":report.webrtc,"));
         assert!(html.contains("Heartbeat still failing while suspended: "));
         assert!(html.contains(" payload bytes) - keyframe only and no local rebuild"));
         assert!(html.contains("Inbound stale frames rejected by anti-replay"));

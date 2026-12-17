@@ -490,7 +490,10 @@ function readPersistedMediaDiagnostics(){
       remoteCandidateType:typeof raw.ice.remoteCandidateType==="string"?raw.ice.remoteCandidateType:null
     }:null;
     return {schema:raw.schema==="ucr-local-diagnostics-v1"?"ucr-local-diagnostics-v1":null,
-      grantPresent:raw.grantPresent===true,webrtc:typeof raw.webrtc==="string"?raw.webrtc:null,ice};
+      grantPresent:raw.grantPresent===true,webrtc:typeof raw.webrtc==="string"?raw.webrtc:null,
+      lastLiveWebrtc:typeof raw.lastLiveWebrtc==="string"?raw.lastLiveWebrtc:null,
+      capturedAt:typeof raw.capturedAt==="string"?raw.capturedAt:null,
+      endedAt:typeof raw.endedAt==="string"?raw.endedAt:null,ice};
   }catch{return null;}
 }
 function authRenderDiagnostics(){

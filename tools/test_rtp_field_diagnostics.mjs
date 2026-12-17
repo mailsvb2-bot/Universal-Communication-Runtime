@@ -71,7 +71,7 @@ c.ui={joinedPrivacyMode:"private"};
 c.localStorage={getItem:()=>{reads++;return previous;},setItem:()=>{writes++;}};
 c.sessionStorage={setItem:()=>{writes++;}};
 vm.runInNewContext(part("function ucrDiagnosticJson()","setInterval(()=>{if(sessionActive)ucrArchiveDiagnostics")+
-  part("function ucrPersistMediaDiagnostics()","function ucrDiagnosticReason(")+
+  part("function ucrPersistMediaDiagnostics(","function ucrDiagnosticReason(")+
   part("function ucrPrivacyRouteSnapshot()","let ucrLastFailure=")+
   part("function ucrShortHash(","const ucrInputLevelState=")+
   part("function ucrRecordDiagnostic(","// Rendering is the real user-visible success boundary")+

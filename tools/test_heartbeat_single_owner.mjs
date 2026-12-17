@@ -163,6 +163,9 @@ await check("R9: interface change wakes suspended canonical heartbeat",async()=>
   let listener,routeRetries=0;
   c.navigator.connection={type:"wifi",addEventListener:(name,fn)=>{assert.equal(name,"change");listener=fn;}};
   c.mediaActive=false;c.scheduleWebRtcRetry=()=>routeRetries++;
+  // r10: a suspended interface change re-probes through ucrReprobeSuspendedNow,
+  // which supersedes a hung probe and still runs the ONE heartbeat tick.
+  vm.runInNewContext(section("function ucrReprobeSuspendedNow(reason){","\nasync function heartbeat(){"),c);
   vm.runInNewContext(section("const ucrNetworkConnection=","window.addEventListener(\"offline\""),c);
   c.suspendDirectNetworkMedia.generation=7;
   c.navigator.connection.type="cellular";listener();assert.equal(st.ticks,1);
