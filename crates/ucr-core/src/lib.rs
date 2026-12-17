@@ -868,6 +868,27 @@ pub trait BridgeIngressStore: StorageProvider {
         page: &ucr_model::BridgeEventPage,
         history_gap: bool,
     ) -> Result<ucr_model::BridgeEventPage, DurableStoreError>;
+    /// Record an operator-visible halt for a registered integration. Idempotent:
+    /// an existing halt is kept (no write) so a halted poller cannot churn the disk.
+    /// # Errors
+    /// Returns conflict for a stale checkpoint, permission denial for an unknown integration,
+    /// or storage errors.
+    fn record_bridge_ingress_halt(
+        &self,
+        scope: &TenantScope,
+        integration: &IntegrationId,
+        expected: &ucr_model::BridgeIngressCheckpoint,
+        reason: ucr_model::BridgeIngressHaltReason,
+        now_unix_ms: i64,
+    ) -> Result<(), DurableStoreError>;
+    /// Current halt, if any. Read-only.
+    /// # Errors
+    /// Returns permission denial for an unknown integration, or storage errors.
+    fn bridge_ingress_halt(
+        &self,
+        scope: &TenantScope,
+        integration: &IntegrationId,
+    ) -> Result<Option<ucr_model::BridgeIngressHalt>, DurableStoreError>;
 }
 
 /// Metadata-only crash/idempotency ledger for bridge provider side effects.

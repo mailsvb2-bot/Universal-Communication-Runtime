@@ -209,6 +209,28 @@ for (let i = 0; i < 15; i++) {
 }
 assert.ok(canonicalSeen >= 1, "audio must periodically send a canonical frame");
 
+// 11. r11 screen-share route: a separate sender sealed as video source
+// "screen_share" with its own stream/anti-replay; cross-route substitution
+// (screen <-> camera) is rejected before any replay reservation.
+const screenKey = new Uint8Array((await ucrSealNativeRtpFrame(sender, "screen", frame(keyPlain, "key", 7000)))!);
+assert.equal(contains(screenKey, marker), false, "screen plaintext must not appear on the wire");
+assert.equal(await ucrOpenNativeRtpFrame(receiver, "video", frame(screenKey, "key", 7000)), null,
+  "screen frame must not open on the camera route");
+const screenBefore = counters.openedScreen;
+assert.deepEqual(new Uint8Array((await ucrOpenNativeRtpFrame(receiver, "screen", frame(screenKey, "key", 7000)))!), keyPlain);
+assert.equal(counters.openedScreen, screenBefore + 1);
+assert.equal(await ucrOpenNativeRtpFrame(receiver, "screen", frame(screenKey, "key", 7000)), null,
+  "replayed screen frame must be rejected");
+const cameraOnScreen = new Uint8Array((await ucrSealNativeRtpFrame(sender, "video", frame(keyPlain, "key", 9600)))!);
+assert.equal(await ucrOpenNativeRtpFrame(receiver, "screen", frame(cameraOnScreen, "key", 9600)), null,
+  "camera frame must not open on the screen route");
+const screenDelta = new Uint8Array((await ucrSealNativeRtpFrame(sender, "screen", frame(delta, "delta", 7100)))!);
+assert.equal(screenDelta[3], 0xa0, "screen deltas use their own compact context");
+assert.ok(await ucrOpenNativeRtpFrame(receiver, "screen", frame(screenDelta, "delta", 7100)));
+assert.ok(await ucrOpenNativeRtpFrame(receiver, "video", frame(cameraOnScreen, "key", 9600)),
+  "camera stream is unaffected by the screen stream");
+report.screenRoute = "ok";
+
 // 8. Fail closed: no endpoint => drop, never plaintext.
 assert.equal(await ucrSealNativeRtpFrame(null, "video", frame(keyPlain, "key", 1)), null);
 assert.equal(await ucrOpenNativeRtpFrame(null, "video", frame(sealedKey, "key", 1)), null);

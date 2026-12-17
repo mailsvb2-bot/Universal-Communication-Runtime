@@ -93,11 +93,14 @@ await check("Leave persists a terminal media state",async()=>{
   assert.ok(html.includes("if(sessionActive&&arguments[0]?.retireGrant!==false)ucrPersistMediaDiagnostics(true);"));
 });
 
-await check("screen sharing is not offered on native E2EE RTP",async()=>{
+// r11: native E2EE RTP has its own screen sender (separate m-line); offered only when it exists.
+await check("native E2EE RTP offers screen sharing only with its separate screen sender",async()=>{
+  let screen=null;
   const fn=slice("function screenShareSupported(){","\n}\n");
-  const c={navigator:{mediaDevices:{getDisplayMedia(){}}},e2eeAdapter:()=>({updateSources(){}})};
+  const c={navigator:{mediaDevices:{getDisplayMedia(){}}},e2eeAdapter:()=>({updateSources(){}}),ucrScreenTransceiver:()=>screen};
   vm.runInNewContext("let ucrNativeRtpMode=false;"+fn+"\n}\nthis.f=screenShareSupported;this.set=v=>{ucrNativeRtpMode=v;};",c);
   assert.equal(c.f(),true);c.set(true);assert.equal(c.f(),false);
+  screen={mid:"2"};assert.equal(c.f(),true);
 });
 await check("network suspension resets the screen-share UI it stopped",async()=>{
   assert.ok(html.includes("if(screenStream){screenStream.getTracks().forEach(track=>track.stop());screenStream=null;setScreenUi(false);}\n  teardownPeer({keepAdapter:true});"));

@@ -23,6 +23,11 @@ enum RealtimeAdmissionState {
   REALTIME_ADMISSION_STATE_WAITING_ROOM = 1;
   REALTIME_ADMISSION_STATE_ADMITTED = 2;
   REALTIME_ADMISSION_STATE_CLOSED = 3;
+  // Only on a rejected heartbeat: the exact authenticated session's Call was
+  // explicitly ended by a participant (canonical Terminate/Completed). Lets the
+  // remaining side show "call ended" instead of starting network recovery.
+  // Never sent for network loss, heartbeat timeout or policy revocation.
+  REALTIME_ADMISSION_STATE_CALL_ENDED = 4;
 }
 
 message RealtimeMediaPolicy {

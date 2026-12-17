@@ -102,10 +102,16 @@ async fn run() -> Result<(), String> {
             let (scope, integration) = bridge_worker_target(tenant_id, namespace_id.as_deref())?;
             let runtime = ProductionRuntime::open_existing(&database)?;
             println!(
-                "{{\"bridge_ingress_lease_active\":{}}}",
-                runtime.bridge_ingress_lease_active_for(&scope, &integration)?
+                "{}",
+                bridge_worker_status_json(
+                    runtime.bridge_ingress_lease_active_for(&scope, &integration)?,
+                    runtime.bridge_ingress_halt_for(&scope, &integration)?,
+                )
             );
             Ok(())
+        }
+        "acknowledge-bridge-history-gap" => {
+            acknowledge_bridge_history_gap(&database, tenant_id, namespace_id.as_deref())
         }
         "run-bridge-worker" => {
             run_bridge_worker(&database, tenant_id, namespace_id.as_deref()).await
@@ -959,6 +965,10 @@ async fn run_bridge_worker(
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
     let mut retry_delay = Duration::from_secs(2);
+    let mut halted_delay = Duration::from_mins(1);
+    let runtime_status = Arc::clone(&runtime);
+    let status_scope = poller.scope.clone();
+    let status_integration = integration.clone();
     loop {
         let runtime = Arc::clone(&runtime);
         let provider = Arc::clone(&provider);
@@ -983,7 +993,18 @@ async fn run_bridge_worker(
             }
         };
         let outcome = result.map_err(|_| "bridge worker task failed".to_owned())??;
-        let delay = bridge_retry_delay(outcome, &mut retry_delay);
+        let mut delay = bridge_retry_delay(outcome, &mut retry_delay);
+        if outcome.is_none()
+            && runtime_status
+                .bridge_ingress_halt_for(&status_scope, &status_integration)?
+                .is_some()
+        {
+            delay = halted_delay;
+            eprintln!("UCR_BRIDGE_INGRESS_HALTED recheck_ms={}", delay.as_millis());
+            halted_delay = (halted_delay * 2).min(BRIDGE_HALTED_RETRY_CAP);
+        } else {
+            halted_delay = Duration::from_mins(1);
+        }
         tokio::select! {
             signal = &mut shutdown => {
                 signal.map_err(|error| format!("bridge worker shutdown signal: {error}"))?;
@@ -994,6 +1015,59 @@ async fn run_bridge_worker(
         }
     }
 }
+
+/// Status API for one integration: lease plus an operator-visible halt with
+/// a clear reason and the exact command that resumes it.
+fn bridge_worker_status_json(
+    lease_active: bool,
+    halt: Option<ucr_model::BridgeIngressHalt>,
+) -> String {
+    match halt {
+        None => format!(
+            "{{\"bridge_ingress_lease_active\":{lease_active},\"ingress_state\":\"running\"}}"
+        ),
+        Some(halt) => {
+            let reason = match halt.reason {
+                ucr_model::BridgeIngressHaltReason::HistoryGapRequiresAcknowledgement => {
+                    "history_gap_requires_ack"
+                }
+            };
+            format!(
+                "{{\"bridge_ingress_lease_active\":{lease_active},\"ingress_state\":\"halted\",\"halt_reason\":\"{reason}\",\"halted_since_unix_ms\":{},\"resume_with\":\"acknowledge-bridge-history-gap\"}}",
+                halt.since_unix_ms
+            )
+        }
+    }
+}
+
+fn acknowledge_bridge_history_gap(
+    database: &PathBuf,
+    tenant_id: Option<String>,
+    namespace_id: Option<&str>,
+) -> Result<(), String> {
+    use ucr_model::{PrincipalId, PrincipalKind, PrincipalRef, ScopedPrincipal};
+    let (scope, integration) = bridge_worker_target(tenant_id, namespace_id)?;
+    let operator_id = std::env::var("UCR_BRIDGE_OPERATOR_ID")
+        .map_err(|_| "UCR_BRIDGE_OPERATOR_ID is required".to_owned())?;
+    let operator = ScopedPrincipal {
+        scope,
+        principal: PrincipalRef {
+            principal_id: PrincipalId::from_opaque(
+                OpaqueId::new(operator_id).map_err(|_| "invalid bridge identifier".to_owned())?,
+            ),
+            kind: PrincipalKind::ServiceAccount,
+        },
+    };
+    let provider = bridge_provider_from_env()?;
+    let runtime = ProductionRuntime::open_existing(database)?;
+    runtime.acknowledge_bridge_history_gap(&operator, &integration, provider.as_ref())?;
+    println!("UCR_BRIDGE_HISTORY_GAP_ACKNOWLEDGED");
+    Ok(())
+}
+
+/// Halted ingress (history gap awaiting an operator) is re-checked slowly
+/// with bounded backoff up to 5 minutes instead of the 1 minute transient cap.
+const BRIDGE_HALTED_RETRY_CAP: Duration = Duration::from_mins(5);
 
 fn bridge_retry_delay(outcome: Option<usize>, retry_delay: &mut Duration) -> Duration {
     if let Some(count) = outcome {
@@ -1159,6 +1233,6 @@ fn hex_nibble(byte: u8) -> Result<u8, String> {
 }
 
 fn usage() -> String {
-    "usage: ucr-runtime <init|check|metrics|serve|serve-auth|serve-realtime|dispatch-webhook-once|run-webhook-worker|check-bridge-worker|run-bridge-worker|run-recording-retention-worker> --database PATH [--bind ADDR] [--operator-bind LOOPBACK_ADDR] [...] | ucr-runtime reconcile-turn-secrets --turn-database PATH --turn-realm REALM --exclusive-turn-realm"
+    "usage: ucr-runtime <init|check|metrics|serve|serve-auth|serve-realtime|dispatch-webhook-once|run-webhook-worker|check-bridge-worker|run-bridge-worker|acknowledge-bridge-history-gap|run-recording-retention-worker> --database PATH [--bind ADDR] [--operator-bind LOOPBACK_ADDR] [...] | ucr-runtime reconcile-turn-secrets --turn-database PATH --turn-realm REALM --exclusive-turn-realm"
         .to_owned()
 }

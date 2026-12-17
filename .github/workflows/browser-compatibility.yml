@@ -57,6 +57,9 @@ jobs:
           wasm-bindgen             "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/ucr_endpoint_wasm.wasm"             --target web             --out-dir crates/ucr-realtime-web/static/endpoint-wasm             --out-name ucr_endpoint_wasm
           test -s crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm.js
           test -s crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm_bg.wasm
+      - name: Verify native RTP E2EE against built endpoint WASM
+        if: matrix.browser == 'chrome'
+        run: node --experimental-strip-types sdk/typescript/native_rtp_e2ee_conformance.ts
       - name: Bundle canonical browser endpoint media installer
         shell: bash
         run: |

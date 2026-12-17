@@ -215,6 +215,24 @@ pub struct BridgeEventPage {
     pub next_cursor: Option<BridgeEventCursor>,
 }
 
+/// Why an integration's ingress is stopped and needs an operator. Only reasons
+/// that must NOT be auto-resumed are recorded: resuming would skip provider
+/// history that may contain messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeIngressHaltReason {
+    /// The provider discarded history for the durable cursor (e.g. a long-poll
+    /// failed:1). Resuming needs an explicit, recorded history-gap acknowledgement.
+    HistoryGapRequiresAcknowledgement,
+}
+
+/// Durable, operator-visible ingress halt. Cleared only by an explicitly
+/// acknowledged history gap committed against the current checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeIngressHalt {
+    pub reason: BridgeIngressHaltReason,
+    pub since_unix_ms: i64,
+}
+
 /// Durable provider ingress position. A recorded gap is not delivery evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BridgeIngressCheckpoint {

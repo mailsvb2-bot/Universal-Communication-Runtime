@@ -1509,6 +1509,68 @@ impl ProductionRuntime {
             .map_err(|error| format!("read scoped bridge lease: {error:?}"))
     }
 
+    /// Operator-visible ingress halt for one integration (status API).
+    ///
+    /// # Errors
+    /// Returns durable storage failures or permission denial for unknown integrations.
+    pub fn bridge_ingress_halt_for(
+        &self,
+        scope: &TenantScope,
+        integration: &ucr_model::IntegrationId,
+    ) -> Result<Option<ucr_model::BridgeIngressHalt>, String> {
+        ucr_core::BridgeIngressStore::bridge_ingress_halt(self.store.as_ref(), scope, integration)
+            .map_err(|error| format!("read bridge ingress halt: {error:?}"))
+    }
+
+    /// Explicit operator acknowledgement of provider-confirmed history loss.
+    /// Uses the canonical `acknowledge_history_gap` (management + read
+    /// permission, exact checkpoint, live provider confirmation); the commit
+    /// clears the halt and the worker resumes on its next attempt.
+    ///
+    /// # Errors
+    /// Returns authorization, provider, conflict or storage failures.
+    pub fn acknowledge_bridge_history_gap(
+        &self,
+        operator: &ucr_model::ScopedPrincipal,
+        integration: &ucr_model::IntegrationId,
+        provider: &dyn ucr_bridge::BridgeProvider,
+    ) -> Result<(), String> {
+        let store = self.store.as_ref();
+        let lease_kind = bridge_ingress_worker_kind(&operator.scope, integration);
+        let holder =
+            generate_opaque_id().map_err(|_| "generate bridge worker lease holder".to_owned())?;
+        if !store
+            .try_acquire_runtime_worker_lease(
+                &lease_kind,
+                holder.as_str(),
+                runtime_now_unix_ms()?,
+                120_000,
+            )
+            .map_err(|error| format!("bridge lease: {error:?}"))?
+        {
+            return Err("bridge integration is busy".to_owned());
+        }
+        let result = (|| {
+            let expected = ucr_core::BridgeIngressStore::bridge_ingress_checkpoint(
+                store,
+                &operator.scope,
+                integration,
+            )
+            .map_err(|error| format!("read bridge checkpoint: {error:?}"))?;
+            ucr_bridge::BridgeRuntime::new(store, store)
+                .acknowledge_history_gap(operator, integration, provider, &expected)
+                .map(|_| ())
+                .map_err(|error| format!("acknowledge bridge history gap: {error:?}"))
+        })();
+        let released = store
+            .release_runtime_worker_lease(&lease_kind, holder.as_str())
+            .map_err(|error| format!("release bridge lease: {error:?}"))?;
+        if !released {
+            return Err("bridge lease lost; check durable checkpoint".to_owned());
+        }
+        result
+    }
+
     /// Execute one bounded bridge ingress page against the production durable store.
     ///
     /// The caller supplies an authorized polling principal and an explicitly configured
@@ -3694,16 +3756,16 @@ fn evaluate_encrypted_rtp_routes(
             .iter()
             .filter(|claims| claims.session_id == publisher);
         let (Some(claims), None) = (own.next(), own.next()) else {
-            ucr_webrtc::set_rtp_routes(&publisher, None, None, None);
+            ucr_webrtc::set_rtp_routes(&publisher, None, None, None, None);
             continue;
         };
         // Experimental path supports exactly one other participant and no group mixing.
         if !claims.uses_joined_connection_lifetime() {
-            ucr_webrtc::set_rtp_routes(&publisher, None, None, None);
+            ucr_webrtc::set_rtp_routes(&publisher, None, None, None, None);
             continue;
         }
         let Some(recipient) = encrypted_rtp_route_recipient(&active, claims, &live) else {
-            ucr_webrtc::set_rtp_routes(&publisher, None, None, None);
+            ucr_webrtc::set_rtp_routes(&publisher, None, None, None, None);
             continue;
         };
         let targets = vec![recipient.session_id.clone()];
@@ -3718,10 +3780,20 @@ fn evaluate_encrypted_rtp_routes(
                     .is_ok())
             .then(|| targets.clone())
         };
+        // Screen share: canonical screen-share publish policy (not camera)
+        // plus the recipient's video receive permission, as on DataChannel.
+        let screen = (service
+            .authorize_encrypted_rtp_screen_publish(claims)
+            .is_ok()
+            && service
+                .authorize_encrypted_rtp_receive(recipient, ucr_model::MediaKind::Video)
+                .is_ok())
+        .then(|| targets.clone());
         ucr_webrtc::set_rtp_routes(
             &publisher,
             allowed(ucr_model::MediaKind::Audio),
             allowed(ucr_model::MediaKind::Video),
+            screen,
             service.encrypted_rtp_bandwidth_charge(claims).ok(),
         );
     }
@@ -4264,7 +4336,11 @@ fn bridge_ingress_attempt_outcome(
         Err(BridgeError::Provider(
             BridgeProviderFailureKind::Unavailable
             | BridgeProviderFailureKind::Backpressure
-            | BridgeProviderFailureKind::RateLimited,
+            | BridgeProviderFailureKind::RateLimited
+            // Halt already recorded by BridgeRuntime; the worker keeps a slow,
+            // bounded re-check and resumes on its own once an operator
+            // acknowledges the gap.
+            | BridgeProviderFailureKind::HistoryGap,
         )) => Ok(None),
         Err(error) => Err(format!("bridge ingress: {error:?}")),
     }

@@ -100,6 +100,7 @@ fn two_chromium_clients_survive_turn_handover() {
                     &session(side),
                     recipients.clone(),
                     recipients,
+                    None,
                     Some(Arc::new(|_| true)),
                 );
             }

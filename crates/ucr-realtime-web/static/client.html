@@ -29,6 +29,7 @@ p{color:var(--ucr-muted);line-height:1.45}
 .video-card{background:var(--ucr-panel-deep);border:1px solid var(--ucr-border);border-radius:14px;overflow:hidden}
 /* Keep decoding and video frame callbacks active under the status overlay. */
 .video-card:has(#ucr-remote-video-note:not([hidden])) #remote-video{filter:brightness(0)}
+.ucr-call-banner{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:6px 0}.ucr-call-banner[hidden]{display:none}#ucr-call-reason:empty{display:none}.ucr-badge{font-size:.85em;padding:1px 6px;border-radius:8px;border:1px solid currentColor;opacity:.85}.ucr-badge[hidden]{display:none}
 #ucr-remote-video-note:not([hidden]){position:absolute;inset:36px 0 0;display:grid;place-items:center;z-index:1;pointer-events:none;text-align:center;padding:16px;color:#deecfc;line-height:1.45}
 .video-card header{padding:8px 10px;color:var(--ucr-muted);font-size:.85rem}
 video{display:block;width:100%;aspect-ratio:16/9;background:#000;object-fit:contain}
@@ -125,10 +126,12 @@ button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visi
 <div class="metric"><span id="expires-label">Expires</span><b id="expires">—</b></div>
 </div>
 </details>
+<div id="ucr-call-banner" class="ucr-call-banner" role="status" aria-live="polite" hidden><b id="ucr-call-state"></b><span id="ucr-call-reason"></span><span id="ucr-e2ee-verified" class="ucr-badge" hidden title="Каждый принятый кадр проверен: подпись устройства собеседника, ключ MLS и защита от повтора (в WASM)">🔒 шифрование проверено</span><span id="ucr-relay-only" class="ucr-badge" hidden title="Режим приватности: медиа идут только через TURN-relay, прямой маршрут запрещён">только через relay</span></div>
 <div id="status" role="status" aria-live="polite">Reading signed join grant…</div>
 <div class="media">
 <div class="video-card"><header id="local-label">You</header><video id="local-video" autoplay muted playsinline></video></div>
 <div id="screen-card" class="video-card hidden"><header id="screen-label">Your screen</header><video id="screen-video" autoplay muted playsinline></video></div>
+<div id="ucr-remote-screen-card" class="video-card hidden"><header>Экран собеседника</header><video id="ucr-remote-screen" autoplay muted playsinline></video></div>
 <div class="video-card"><header><span id="remote-label">Remote</span><span id="ucr-remote-video-note" role="status" hidden></span></header><video id="remote-video" autoplay muted playsinline webkit-playsinline></video><canvas id="remote-e2ee-canvas" class="remote-media hidden" width="640" height="360" aria-label="Decrypted endpoint-only video"></canvas></div>
 </div>
 <div id="pl-call-primary" role="toolbar" aria-label="Управление звонком">
@@ -1353,7 +1356,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-17-r10audit-r1";
+const UCR_CLIENT_BUILD="2026-12-17-r11-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -3103,6 +3106,7 @@ function ucrRtpReceipt(pc,now,reset){
   return row&&now>=row.at&&now-row.at<=1500?row:null;
 }
 function ucrStartNativeRtpHealth(pc){
+  if(typeof ucrStartCallStateOwner==="function")ucrStartCallStateOwner();
   const health=window.__ucrNativeRtpHealth={samples:0,sendStalls:0,recvStalls:0,bweZero:0,
     loopPauses:0,maxLoopPauseMs:0,pairStates:{},last:null,
     audio:{outPackets:0,inPackets:0,captureEnergy:null,captureLevel:null,inEnergy:0,inLevel:null,inRms:0,inRmsAt:0,
@@ -3267,7 +3271,7 @@ function ucrStartNativeRtpHealth(pc){
   const thumbnailBps=16000,thumbnailWireBps=20000;
   function canSendCamera(){
     return (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&
-      pc.getSenders().some(s=>s.track?.kind==="video"&&s.track.enabled&&!s.track.muted&&s.track.readyState==="live");
+      pc.getSenders().some(s=>s.track?.kind==="video"&&!s.__ucrScreen&&s.track.enabled&&!s.track.muted&&s.track.readyState==="live");
   }
   health.quality.probes=0;health.quality.probeFailures=0;
   async function adaptNativeSender(cur,now,outboundLevel){
@@ -3481,7 +3485,9 @@ function ucrStartNativeRtpHealth(pc){
     const improve=detailSince>0&&now-detailSince>=10000;
     // A permission grant or switch can attach a track after we already
     // reached a stable tier. Empty sender encodings are not applied caps.
-    const senders=pc.getSenders().filter(s=>s.track?.kind==="audio"||s.track?.kind==="video");
+    // The screen sender has its own parameter owner (applyScreenParams).
+    const senders=pc.getSenders().filter(s=>!s.__ucrScreen&&(s.track?.kind==="audio"||s.track?.kind==="video"));
+    const screenOn=pc.getSenders().some(s=>s.__ucrScreen&&s.track&&s.track.readyState==="live");
     const configured=senders.every(sender=>configuredTracks.get(sender)===sender.track);
     if(configured&&!cameraDirty&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&
        videoCap===qualityVideoCap&&probing===qualityProbing&&improve===detailActive)return;
@@ -3508,7 +3514,11 @@ function ucrStartNativeRtpHealth(pc){
         const params=sender.getParameters();
         if(!params.encodings?.length)continue;
         for(const enc of params.encodings){
-          if(kind==="video")Object.assign(enc,{active:target!==0&&(typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())},caps[target],{priority:"low",networkPriority:"low"});
+          if(kind==="video"){
+            Object.assign(enc,{active:target!==0&&(typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())},caps[target],{priority:"low",networkPriority:"low"});
+            // Priority under constraint: audio > screen > camera.
+            if(screenOn&&enc.maxBitrate)enc.maxBitrate=Math.max(12000,Math.round(enc.maxBitrate/2));
+          }
           else Object.assign(enc,{maxBitrate:audioCap,priority:"high",networkPriority:"high"});
         }
         try{await sender.setParameters(params);}
@@ -3526,7 +3536,7 @@ function ucrStartNativeRtpHealth(pc){
         }
         if(owned()&&sender.track===track)configuredTracks.set(sender,track);
       }
-      if(owned()){quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;qualityProbing=probing;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.audioTier=audioTier;health.quality.audioCapBps=audioCap;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
+      if(owned()){if(quality!==target)void Promise.resolve().then(applyScreenParams).catch(()=>{});quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;qualityProbing=probing;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.audioTier=audioTier;health.quality.audioCapBps=audioCap;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
         smallPicture=thumbnail;retiredSmall=false;health.quality.videoProbe=probing;health.quality.thumbnail=thumbnail;
         detailActive=health.quality.extraDetail=improve;
         if(probing){tierProbe.until=now+8000;tierProbe.small=thumbnail;health.quality.probes++;}
@@ -3548,7 +3558,7 @@ function ucrStartNativeRtpHealth(pc){
     const run=(async()=>{
       for(const sender of pc.getSenders()){
         if(!owned())return;
-        if(sender.track?.kind!=="video")continue;
+        if(sender.track?.kind!=="video"||sender.__ucrScreen)continue;
         const params=sender.getParameters();
         if(!params.encodings?.length)continue;
         const on=sender.track.enabled&&sender.track.readyState==="live"&&
@@ -3562,6 +3572,34 @@ function ucrStartNativeRtpHealth(pc){
     if(cameraDirty&&owned())await applyCameraIntent();
   }
   window.__ucrApplyNativeCameraIntent=applyCameraIntent;
+  // r11: the ONE owner of the separate E2EE screen sender's encoding. Text
+  // and UI detail first: full resolution, low frame rate, medium priority
+  // (audio high > screen medium > camera low). Audio-only tier (0) pauses it:
+  // never force video onto a link that cannot carry audio.
+  async function applyScreenParams(){
+    if(!owned())return;
+    const sender=pc.getSenders().find(s=>s.__ucrScreen);
+    if(!sender?.track)return;
+    const caps=[null,{maxBitrate:150000,maxFramerate:2},{maxBitrate:400000,maxFramerate:3},
+      {maxBitrate:800000,maxFramerate:5},{maxBitrate:1200000,maxFramerate:5}];
+    const cap=quality===null?caps[4]:caps[Math.max(0,Math.min(4,quality))];
+    const build=full=>{
+      const params=sender.getParameters();
+      if(!params.encodings?.length)return null;
+      for(const enc of params.encodings){
+        Object.assign(enc,{active:!!cap,scaleResolutionDownBy:1,priority:"medium"},cap||{});
+        if(full)enc.networkPriority="medium";
+      }
+      if(full)params.degradationPreference="maintain-resolution";
+      return params;
+    };
+    try{const params=build(true);if(params)await sender.setParameters(params);}
+    catch(_){
+      try{const params=build(false);if(params&&owned())await sender.setParameters(params);}
+      catch(__){if(owned())health.quality.failures++;}
+    }
+  }
+  window.__ucrApplyNativeScreenParams=applyScreenParams;
   function adaptVoicePacketization(cur,now){
     const n=window.__ucrNativeRtpE2ee;
     if(!owned()||voice.busy||pc.connectionState!=="connected"||!n||typeof ucrVoicePtimeOf!=="function")return;
@@ -3586,7 +3624,7 @@ function ucrStartNativeRtpHealth(pc){
       typeof ucrNativeVideoBudget==="function"&&
       ucrNativeVideoBudget(cur.bwe,audioTierBps[0],overhead,20)<(current===20?100000:120000)&&
       ucrNativeVideoBudget(cur.bwe,audioTierBps[0],overhead,40)>=(current===20?(quality===0?40000:64000):32000)&&
-      pc.getSenders().some(s=>s.track?.kind==="video"&&s.track.enabled&&s.track.readyState==="live");
+      pc.getSenders().some(s=>s.track?.kind==="video"&&!s.__ucrScreen&&s.track.enabled&&s.track.readyState==="live");
     if(shareVideo)budgetPtime=40;
     if(voice.shared!==shareVideo){voice.overCount=0;voice.shared=shareVideo;}
     // Relayed subscriber loss (SFU RR, audit P1-7) on our audio.
@@ -4274,7 +4312,7 @@ function ucrStartNativeRtpHealth(pc){
       freezes:v?.freezeCount??null,freezeMs:Number.isFinite(v?.totalFreezesDuration)?Math.round(v.totalFreezesDuration*1000):null};
     const delta=key=>prev&&elapsed>0&&elapsed<=3000&&Number.isFinite(cur[key])&&
       Number.isFinite(prev[key])&&cur[key]>=prev[key]?cur[key]-prev[key]:null;
-    const camera=pc.getSenders().find(sender=>sender.track?.kind==="video")?.track;
+    const camera=pc.getSenders().find(sender=>sender.track?.kind==="video"&&!sender.__ucrScreen)?.track;
     health.last={outBytes:cur.outBytes,framesEncoded:cur.framesEncoded,inBytes:cur.inBytes,framesDecoded:cur.framesDecoded,
       audioReportFresh:cur.aRemoteFresh,videoReportFresh:cur.vRemoteFresh,
       sfuAudioDelta:receipt?.delta??null,sfuAudioStallMs:receipt?.quietMs||null,
@@ -4421,11 +4459,10 @@ function ucrResumeVisibleNativeVideo(){
     window.ucrRequestRemoteVideoKeyframe?.();
 }
 function policyAllows(kind){
-  // A Direct Call explicitly accepted as AUDIO never permits camera capture,
-  // even if a generic conference policy would allow video and the saved local
-  // preference says video=true. This is checked before getUserMedia and on
-  // every subsequent camera toggle/source replacement.
-  if(kind==="camera"&&claims?.call_id?.startsWith("fp-m-")&&
+  // First-party Direct Calls require a verified VIDEO acceptance for every
+  // video source, including screen sharing. This restriction precedes any
+  // generic conference policy, device picker, or native RTP publication.
+  if((kind==="camera"||kind==="screen")&&claims?.call_id?.startsWith("fp-m-")&&
      firstPartyAcceptedMediaKind!=="video")return false;
   if(!mediaPolicy)return true;
   if(kind==="audio")return mediaPolicy.publish_audio_allowed===true;
@@ -4433,12 +4470,43 @@ function policyAllows(kind){
   if(kind==="screen")return mediaPolicy.screen_share_allowed===true;
   return false;
 }
+function ucrScreenTransceiver(){
+  const mid=peer?.__ucrScreenMid;
+  if(!(typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode)||!peer||!peer.__ucrNativeRtpTransforms||mid==null)return null;
+  return peer.getTransceivers().find(t=>t.mid===mid&&!t.stopped&&t.direction!=="stopped")||null;
+}
+// r11: native E2EE RTP publishes the screen on its OWN sender (the server's
+// third m-line, msid "ucr-e2ee screen"): own SSRC and track, sealed in WASM
+// as video source screen_share. The camera track is never replaced.
+async function ucrPublishScreenTrack(){
+  const transceiver=ucrScreenTransceiver();
+  if(!transceiver)return 0;
+  transceiver.sender.__ucrScreen=true;
+  const track=policyAllows("screen")?(screenStream?.getVideoTracks()[0]||null):null;
+  if(track&&track.contentHint!=="detail")track.contentHint="detail";
+  if(transceiver.sender.track!==track)await transceiver.sender.replaceTrack(track);
+  if(track)await window.__ucrApplyNativeScreenParams?.();
+  return 1;
+}
+function ucrScreenMidOf(sdp){
+  let mid=null,found=null;
+  for(const line of String(sdp||"").split(/\r?\n/)){
+    if(line.startsWith("m="))mid=null;
+    else if(line.startsWith("a=mid:"))mid=line.slice(6).trim();
+    else if(/^a=msid:ucr-e2ee screen(\s|$)/.test(line)&&mid!==null)found=mid;
+    if(found!==null)return found;
+  }
+  return null;
+}
+async function ucrSyncScreenSource(){
+  if((typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode)){
+    if(!await ucrPublishScreenTrack()&&screenStream)throw new Error("Native RTP screen sender is unavailable on this transport");
+    return;
+  }
+  await syncEndpointMediaSources();
+}
 function screenShareSupported(){
-  // Native E2EE RTP publishes only the camera and microphone senders:
-  // endpointMediaSources() hands the adapter screenStream:null there, so a
-  // "shared" screen would show locally and never reach anyone. Keep the
-  // control disabled until a screen sender exists on that transport.
-  try{if(ucrNativeRtpMode)return false;}catch(_){}
+  if((typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode))return !!(navigator.mediaDevices&&typeof navigator.mediaDevices.getDisplayMedia==="function"&&ucrScreenTransceiver());
   const adapter=e2eeAdapter();
   return !!(navigator.mediaDevices&&typeof navigator.mediaDevices.getDisplayMedia==="function"&&adapter&&typeof adapter.updateSources==="function");
 }
@@ -4493,7 +4561,7 @@ async function stopScreenShare(notifyAdapter=true,alreadyBusy=false){
     if(!current){setScreenUi(false);return;}
     screenStream=null;setScreenUi(false);
     current.getTracks().forEach(track=>track.stop());
-    if(notifyAdapter)await syncEndpointMediaSources();
+    if(notifyAdapter)await (typeof ucrSyncScreenSource==="function"?ucrSyncScreenSource():syncEndpointMediaSources());
   }finally{
     if(!alreadyBusy){screenShareBusy=false;refreshScreenShareControl();}
   }
@@ -4510,15 +4578,19 @@ async function startScreenShare(){
   const current=()=>permission===screenPolicyEpoch&&lifecycle===sessionLifecycleGeneration&&capture===mediaCaptureGeneration;
   let captured=null;
   try{
-    captured=await navigator.mediaDevices.getDisplayMedia({video:true,audio:false});
+    // Screen content: detail over motion (higher resolution, low frame rate).
+    captured=await navigator.mediaDevices.getDisplayMedia((typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode)
+      ?{video:{frameRate:{ideal:5,max:15},width:{max:1920},height:{max:1080}},audio:false}
+      :{video:true,audio:false});
     if(!current()||!sessionActive||!mediaActive||!policyAllows("screen")){
       throw new Error("Screen sharing authorization changed while choosing capture");
     }
     if(!e2eeChannel||e2eeChannel.readyState!=="open")throw new Error("Encrypted media transport changed while screen capture was being selected");
     const track=captured.getVideoTracks()[0];
     if(!track)throw new Error("Screen capture returned no video track");
+    try{track.contentHint="detail";}catch(_){}
     screenStream=captured;setScreenUi(true);
-    await syncEndpointMediaSources();
+    await (typeof ucrSyncScreenSource==="function"?ucrSyncScreenSource():syncEndpointMediaSources());
     if(!current()||track.readyState==="ended"||screenStream!==captured||
        !sessionActive||!mediaActive||!policyAllows("screen")||
        !e2eeChannel||e2eeChannel.readyState!=="open"){
@@ -4529,7 +4601,7 @@ async function startScreenShare(){
   }catch(e){
     if(captured&&screenStream===captured){
       screenStream=null;setScreenUi(false);
-      try{await syncEndpointMediaSources();}catch(_){}
+      try{await (typeof ucrSyncScreenSource==="function"?ucrSyncScreenSource():syncEndpointMediaSources());}catch(_){}
     }
     if(captured)captured.getTracks().forEach(value=>value.stop());
     throw e;
@@ -5297,7 +5369,8 @@ function ucrCaptureConstraint(kind){
 }
 function ucrNativeRtpTransceivers(kind){
   if(!ucrNativeRtpMode||!peer||!peer.__ucrNativeRtpTransforms)return [];
-  return peer.getTransceivers().filter(t=>t.receiver.track?.kind===kind&&!t.stopped&&t.direction!=="stopped");
+  return peer.getTransceivers().filter(t=>t.receiver.track?.kind===kind&&!t.stopped&&t.direction!=="stopped"&&
+    (peer.__ucrScreenMid==null||t.mid!==peer.__ucrScreenMid));
 }
 async function ucrPublishLocalTracks(kind){
   const rtpKind=kind==="audio"?"audio":"video";
@@ -5848,6 +5921,11 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       // Remote tracks appear at setRemoteDescription; the receiver E2EE
       // transforms are installed before the answer, i.e. before any media
       // can flow, and a failed installation tears this peer down.
+      if(pc.__ucrScreenMid!=null&&event.transceiver?.mid===pc.__ucrScreenMid){
+        const el=document.getElementById("ucr-remote-screen");
+        if(el){el.srcObject=new MediaStream([event.track]);el.play?.().catch(()=>{});}
+        return;
+      }
       remoteStream.addTrack(event.track);
       if(event.track.kind==="video"){ui.remoteVideo.srcObject=remoteStream;ui.remoteVideo.play?.().catch(()=>{});ucrWatchNativeRtpVideo();}
       else{
@@ -5961,6 +6039,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     // A rebuilt peer of the same joined session starts with the voice packet
     // duration last chosen by the native RTP quality owner (local only).
     const voicePtime=typeof ucrVoiceCarriedPtime==="function"&&ucrNativeRtpMode&&offer.sdp_type==="offer"?ucrVoiceCarriedPtime():20;
+    if(ucrNativeRtpMode)pc.__ucrScreenMid=ucrScreenMidOf(offer.sdp);
     await pc.setRemoteDescription({type:offer.sdp_type,sdp:voicePtime!==20?ucrVoicePtimeSdp(offer.sdp,voicePtime):offer.sdp});
     ensureOwnedPeer();
     if(typeof ucrRecordDiagnostic==="function")
@@ -5969,12 +6048,24 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       // Sender AND receiver E2EE transforms first; only then attach tracks.
       const module=await import("./endpoint-media/reference_browser_media_installer.js");
       ensureOwnedPeer();
-      if(module.installUcrNativeRtpE2ee(pc,()=>peer===pc&&generation===mediaCaptureGeneration?ucrNativeRtpEndpoint():null)<2)throw new Error("Native E2EE RTP transforms incomplete; refusing plaintext RTP");
+      const mediaTransceivers=pc.getTransceivers().filter(t=>["audio","video"].includes(t.receiver.track?.kind));
+      if(pc.__ucrScreenMid!=null&&mediaTransceivers.filter(t=>t.mid===pc.__ucrScreenMid&&t.receiver.track.kind==="video").length!==1)throw new Error("Invalid screen transceiver");
+      if(mediaTransceivers.length<2||module.installUcrNativeRtpE2ee(pc,()=>peer===pc&&generation===mediaCaptureGeneration?ucrNativeRtpEndpoint():null,{screenMid:pc.__ucrScreenMid})!==mediaTransceivers.length)throw new Error("Native E2EE RTP transforms incomplete; refusing plaintext RTP");
       pc.__ucrNativeRtpTransforms=true;
       ucrStartNativeRtpHealth(pc);
       for(const transceiver of pc.getTransceivers()){
         const kind=transceiver.receiver.track?.kind;
         if(kind!=="audio"&&kind!=="video")continue;
+        if(pc.__ucrScreenMid!=null&&transceiver.mid===pc.__ucrScreenMid){
+          // Separate screen sender: sendrecv only when policy allows it; an
+          // active share (e.g. across a peer rebuild) is re-attached here.
+          transceiver.sender.__ucrScreen=true;
+          const screenAllowed=policyAllows("screen");
+          const screen=screenAllowed?(screenStream?.getVideoTracks()[0]||null):null;
+          transceiver.direction=screenAllowed?"sendrecv":"recvonly";
+          if(screen){try{screen.contentHint="detail";}catch(_){}await transceiver.sender.replaceTrack(screen);ensureOwnedPeer();}
+          continue;
+        }
         const track=ucrLocalTrackFor(kind);
         // A permitted kind stays sendrecv even without a track (sender with
         // a null track sends nothing). A later microphone/camera start or
@@ -6608,6 +6699,10 @@ let ucrLocalMediaFailureGeneration=null;
 const UCR_LOCAL_MEDIA_FAILURE_LIMIT=3;
 function ucrHandleHeartbeatFailure(generation,e){
   if(!sessionActive||generation!==sessionLifecycleGeneration)return;
+  // r11: the server confirmed (over this session's authenticated heartbeat)
+  // that the other participant explicitly hung up. Terminal: no network
+  // recovery, no fresh admission. Timeouts/network loss never carry this code.
+  if(e?.code==="call_ended"){void ucrPeerEndedCall(generation);return;}
   // Re-authorize before a rejected heartbeat when the room's grant expired.
   // Never allow an old response to retain capture after a newer Leave.
   const expired=claims&&typeof claims.expires==="number"&&Date.now()>=claims.expires;
@@ -6947,6 +7042,17 @@ function scheduleEntryRetry(){
   if(entryRetryTimer)clearTimeout(entryRetryTimer);
   entryRetryTimer=setTimeout(()=>{entryRetryTimer=null;join();},ENTRY_RETRY_MS);
 }
+async function ucrPeerEndedCall(generation){
+  if(!sessionActive||generation!==sessionLifecycleGeneration)return;
+  ucrRecordDiagnostic("Server reported call_ended (explicit hangup by the other participant)","lifecycle");
+  if(typeof ucrCallStateOwner!=="undefined")ucrCallStateOwner.peerEnded=true;
+  signedGrantRetired=true;
+  // Media-only retirement: the parent Call is already terminal on the server;
+  // leave() confirms it through the canonical BFF owner and stops capture.
+  try{await leave({retireGrant:false});}catch(_){}
+  if(generation+1!==sessionLifecycleGeneration)return;
+  if(typeof ucrMarkCallEnded==="function")ucrMarkCallEnded(true);
+}
 async function endUnverifiedMedia(generation,message,autoRecover=false){
   if(!sessionActive||generation!==sessionLifecycleGeneration)return;
   const grantExpired=claims&&typeof claims.expires==="number"&&Date.now()>=claims.expires;
@@ -7204,6 +7310,9 @@ async function leave(){
       ui.status.textContent="Вызов завершён. Камера и микрофон выключены. Серверная очистка ещё не подтверждена.";
     }
     ui.join.disabled=signedGrantRetired;
+    // A terminal Call this side did not hang up was ended by the peer.
+    if((retireGrant||terminalCall)&&typeof ucrMarkCallEnded==="function")
+      ucrMarkCallEnded(!retireGrant&&(terminalCall||ucrCallStateOwner.peerEnded));
   }
   return terminalOutcome;
 }
@@ -7224,6 +7333,93 @@ function scheduleWaitingRoom(){
 // (media-only retirement, network recovery) leaves an empty roster: this
 // side must not keep showing a bare "Connected" with zero inbound media.
 // Field dump 2026-12-09: PC showed "Connected" for ~167 s after the phone left.
+// r11: the ONE owner of the user-facing call state (#ucr-call-state). Local
+// only, never sent anywhere. Computed from authenticated, decrypted media
+// counters (frames that passed WASM signature/AEAD/anti-replay), never from
+// ICE state alone. At most four states. Existing #state/#status writers stay
+// as detailed diagnostics; this owner does not write them (except the
+// final peer-ended status line in ucrMarkCallEnded).
+const UCR_CALL_STATE_TEXT={connected:"Подключено",videoLimited:"Звук в порядке, видео ограничено сетью",
+  recovering:"Восстанавливаем связь…",ended:"Звонок завершён"};
+const UCR_CALL_MEDIA_FRESH_MS=1500;
+const ucrCallStateOwner={state:null,reason:"",e2ee:false,relay:false,screen:false,timer:null,session:null,
+  audio:0,video:0,screenFrames:0,lastAudioAt:0,lastVideoAt:0,lastScreenAt:0,generation:-1,videoSeen:false,mediaSeen:false,
+  ended:false,endedLifecycle:-1,peerEnded:false};
+function ucrMarkCallEnded(byPeer){
+  const o=ucrCallStateOwner;
+  o.ended=true;o.endedLifecycle=sessionLifecycleGeneration;
+  o.peerEnded=!!byPeer;
+  if(byPeer){
+    ucrRecordDiagnostic("Call ended by the other participant","lifecycle");
+    ui.status.textContent="Собеседник завершил звонок.";
+  }
+  ucrCallStateTick();
+}
+function ucrComputeCallState(now){
+  const o=ucrCallStateOwner;
+  if(o.ended)return {state:"ended",reason:o.peerEnded?"Собеседник завершил звонок":""};
+  if(!sessionActive||!ucrNativeRtpMode)return {state:null,reason:""};
+  const n=window.__ucrNativeRtpE2ee||{};
+  const audio=Number(n.openedAudio)||0,video=Math.max(0,(Number(n.openedVideo)||0)-(Number(n.openedScreen)||0));
+  const screenFrames=Number(n.openedScreen)||0;
+  if(o.session!==claims||o.generation!==sessionLifecycleGeneration){
+    o.session=claims;o.generation=sessionLifecycleGeneration;o.audio=audio;o.video=video;o.screenFrames=screenFrames;o.lastAudioAt=0;o.lastVideoAt=0;o.lastScreenAt=0;o.videoSeen=false;o.mediaSeen=false;
+  }
+  if(audio>o.audio){o.lastAudioAt=now;o.mediaSeen=true;}
+  if(video>o.video){o.lastVideoAt=now;o.videoSeen=true;o.mediaSeen=true;}
+  if(screenFrames>o.screenFrames){o.lastScreenAt=now;o.mediaSeen=true;}
+  o.audio=audio;o.video=video;o.screenFrames=screenFrames;
+  // Before the first authenticated frame the call is still connecting; the
+  // detailed #state owns that phase.
+  if(!o.mediaSeen)return {state:null,reason:""};
+  const suspended=typeof suspendDirectNetworkMedia!=="undefined"&&suspendDirectNetworkMedia.generation===sessionLifecycleGeneration;
+  const audioOk=o.lastAudioAt>0&&now-o.lastAudioAt<UCR_CALL_MEDIA_FRESH_MS;
+  const videoOk=o.lastVideoAt>0&&now-o.lastVideoAt<UCR_CALL_MEDIA_FRESH_MS;
+  const screenOk=o.lastScreenAt>0&&now-o.lastScreenAt<UCR_CALL_MEDIA_FRESH_MS;
+  if(suspended||(!audioOk&&!videoOk&&!screenOk))return {state:"recovering",reason:""};
+  const h=window.__ucrNativeRtpHealth;
+  const remoteVideo=h?.recovery?.videoState;
+  const ownCameraWanted=(typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&!!ucrLocalTrackFor("video");
+  // Network-limited video: our sender is in the audio-only tier, or the
+  // remote video we were receiving stalled with packets/decoder evidence
+  // (a paused remote camera is "remote-video-paused" and is not a network limit).
+  const limited=audioOk&&((h?.quality?.target===0&&ownCameraWanted)||
+    (o.videoSeen&&!videoOk&&["sender-starved","decode-stalled","source-unconfirmed"].includes(remoteVideo)));
+  return {state:limited?"videoLimited":"connected",reason:""};
+}
+function ucrCallStateTick(){
+  const o=ucrCallStateOwner,now=Date.now();
+  if(o.ended&&sessionActive&&sessionLifecycleGeneration!==o.endedLifecycle){o.ended=false;o.peerEnded=false;o.session=null;}
+  const {state,reason}=ucrComputeCallState(now);
+  // Shown only while frames are actually being authenticated end to end.
+  const e2ee=(state==="connected"||state==="videoLimited")&&now-Math.max(o.lastAudioAt,o.lastVideoAt,o.lastScreenAt)<3000;
+  const relay=sessionActive&&ui.joinedPrivacyMode==="private"&&!!peer&&
+    peer.getConfiguration?.().iceTransportPolicy==="relay";
+  const screen=sessionActive&&ucrNativeRtpMode&&o.lastScreenAt>0&&now-o.lastScreenAt<2500;
+  if(state!==o.state||reason!==o.reason){
+    o.state=state;o.reason=reason;
+    const banner=document.getElementById("ucr-call-banner");
+    const label=document.getElementById("ucr-call-state"),why=document.getElementById("ucr-call-reason");
+    if(label)label.textContent=state?UCR_CALL_STATE_TEXT[state]:"";
+    if(why)why.textContent=reason;
+    if(banner)banner.hidden=!state;
+    if(state&&typeof ucrRecordDiagnostic==="function")ucrRecordDiagnostic("Call state "+state,"lifecycle");
+  }
+  if(e2ee!==o.e2ee){o.e2ee=e2ee;const el=document.getElementById("ucr-e2ee-verified");if(el)el.hidden=!e2ee;}
+  if(relay!==o.relay){o.relay=relay;const el=document.getElementById("ucr-relay-only");if(el)el.hidden=!relay;}
+  if(screen!==o.screen){
+    o.screen=screen;
+    document.getElementById("ucr-remote-screen-card")?.classList.toggle("hidden",!screen);
+    if(!screen){const el=document.getElementById("ucr-remote-screen");if(el&&!sessionActive)el.srcObject=null;}
+  }
+  // One timer; it stops itself once the call is over and idle.
+  if(!sessionActive&&o.timer){clearInterval(o.timer);o.timer=null;}
+}
+function ucrStartCallStateOwner(){
+  const o=ucrCallStateOwner;
+  if(!o.timer)o.timer=setInterval(ucrCallStateTick,500);
+  ucrCallStateTick();
+}
 let ucrRemoteAbsentSince=0,ucrRemoteAbsentSession=null;
 const UCR_REMOTE_ABSENT_STATE="Ожидание собеседника";
 function ucrConnectedLabel(){

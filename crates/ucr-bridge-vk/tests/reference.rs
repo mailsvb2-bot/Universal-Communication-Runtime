@@ -278,6 +278,22 @@ fn vk_failure_classification_prevents_blind_duplicate_retry() {
 }
 
 #[test]
+fn vk_long_poll_history_gap_is_a_distinct_operator_visible_failure() {
+    // r11: failed:1 (history discarded) must not be retried as a transient
+    // outage forever; it maps to HistoryGap so the runtime records a halt.
+    let provider = VkProvider::new(ScriptedClient::new(
+        vec![],
+        vec![Err(VkApiFailure::HistoryGap)],
+    ));
+    assert_eq!(
+        provider.poll_events(&scope(), &integration(), None, 10),
+        Err(BridgeProviderFailure::NotAccepted(
+            BridgeProviderFailureKind::HistoryGap
+        ))
+    );
+}
+
+#[test]
 fn vk_poll_maps_text_and_opaque_ts_cursor() {
     let provider = VkProvider::new(ScriptedClient::new(
         vec![],
