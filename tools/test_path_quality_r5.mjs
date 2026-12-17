@@ -831,13 +831,17 @@ await check("R14 use stable spare bandwidth between tiers, release on CPU or los
     await st.step(8);assert.ok(videoChanges(st).at(-1).maxBitrate<cap);
     await st.step(12);
     const v=videoChanges(st).at(-1);
-    assert.equal(v.maxBitrate,cap,"stable link "+bwe);
-    assert.equal(v.maxFramerate,fps);
-    assert.ok(cap+H(st).voice.wireKbps*1000<=bwe*.85);
+    // r12: between tiers the detail cap follows the measured budget (never
+    // below the fixed detail cap, never above the next tier's floor).
+    const next={144000:[300000,15],450000:[700000,24],1050000:[1500000,30]}[cap];
+    const isDetail=x=>next?x.maxBitrate>=cap&&x.maxBitrate<=next[0]&&[fps,next[1]].includes(x.maxFramerate):
+      x.maxBitrate===cap&&x.maxFramerate===fps;
+    assert.ok(isDetail(v),"stable link "+bwe+" "+JSON.stringify(v));
+    assert.ok(v.maxBitrate+H(st).voice.wireKbps*1000<=bwe*.85+8000);
     await st.step(1,s=>s.cpuLimited=true);
     assert.ok(videoChanges(st).at(-1).maxBitrate<cap);
     st.cpuLimited=false;
-    await st.step(12);assert.equal(videoChanges(st).at(-1).maxBitrate,cap);
+    await st.step(12);assert.ok(isDetail(videoChanges(st).at(-1)));
     await st.step(1,s=>s.remoteLoss=.01);
     assert.ok(videoChanges(st).at(-1).maxBitrate<cap);
     assert.equal(H(st).quality.extraDetail,false);
@@ -849,6 +853,28 @@ await check("R14 use stable spare bandwidth between tiers, release on CPU or los
   assert.equal(videoChanges(st).at(-1).maxBitrate,100000);
   st.bwe=324000;st.noFeedback=true;await st.step(30);
   assert.equal(videoChanges(st).at(-1).maxBitrate,100000);
+});
+await check("R12 a clean estimate between tiers is used, not locked at the fixed detail cap (field dumps 2026-12-17)",async()=>{
+  // PC: 12 min at tier 1 (100-144k) with a clean 400-500k estimate.
+  const st=senderWithFeedback(467000);
+  await st.step(25);
+  const v=videoChanges(st).at(-1);
+  assert.ok(v.maxBitrate>144000&&v.maxBitrate<=300000,JSON.stringify(v));
+  assert.ok(v.maxBitrate+H(st).voice.wireKbps*1000<=467000*.85+8000);
+  await st.step(1,s=>s.remoteLoss=.02);
+  assert.ok(videoChanges(st).at(-1).maxBitrate<=144000);
+});
+await check("R12 detail allocation falls immediately with a still-clean lower estimate",async()=>{
+  const st=senderWithFeedback(467000);
+  for(let i=0;i<30&&!H(st)?.quality.extraDetail;i++)await st.step(1);
+  assert.equal(H(st).quality.extraDetail,true);
+  const old=videoChanges(st).at(-1).maxBitrate;
+  assert.ok(old>144000);
+  // Drop the bandwidth without a packet loss or a change of quality tier.
+  await st.step(1,s=>s.bwe=350000);
+  const reduced=videoChanges(st).at(-1).maxBitrate;
+  assert.ok(reduced<old,JSON.stringify({old,reduced}));
+  assert.ok(reduced+H(st).voice.wireKbps*1000<=350000*.85+8000);
 });
 await check("R14 synthetic silence cannot refresh output or hide an eight-second outage",async()=>{
   const st=harness(),raw=st.c.peer.getStats;
