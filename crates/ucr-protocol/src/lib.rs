@@ -133,12 +133,11 @@ pub use bridge::{
     BRIDGE_SDK_VERSION, BridgeProtocolError, MAX_BRIDGE_ATTACHMENTS, MAX_BRIDGE_EVENT_CURSOR_LEN,
     MAX_BRIDGE_EVENT_PAGE_ITEMS, MAX_BRIDGE_EXTERNAL_ID_LEN, bridge_action_fingerprint,
     bridge_inbound_dedupe_key, bridge_inbound_fingerprint, bridge_inbound_message_id,
-    bridge_ingress_is_noop,
-    bridge_ingress_transition, bridge_manifest_allows_data, bridge_manifest_supports,
-    canonical_bridge_manifest, canonical_bridge_registration, validate_bridge_action,
-    validate_bridge_action_record, validate_bridge_action_transition, validate_bridge_event_cursor,
-    validate_bridge_event_page, validate_bridge_inbound_event, validate_bridge_provider_acceptance,
-    validate_bridge_registration_transition,
+    bridge_ingress_is_noop, bridge_ingress_transition, bridge_manifest_allows_data,
+    bridge_manifest_supports, canonical_bridge_manifest, canonical_bridge_registration,
+    validate_bridge_action, validate_bridge_action_record, validate_bridge_action_transition,
+    validate_bridge_event_cursor, validate_bridge_event_page, validate_bridge_inbound_event,
+    validate_bridge_provider_acceptance, validate_bridge_registration_transition,
 };
 
 pub use broadcast::{
