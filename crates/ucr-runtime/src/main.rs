@@ -1004,10 +1004,7 @@ fn bridge_retry_delay(outcome: Option<usize>, retry_delay: &mut Duration) -> Dur
         return *retry_delay;
     }
     let delay = *retry_delay;
-    eprintln!(
-        "UCR_BRIDGE_INGRESS_RETRY delay_ms={}",
-        delay.as_millis()
-    );
+    eprintln!("UCR_BRIDGE_INGRESS_RETRY delay_ms={}", delay.as_millis());
     *retry_delay = (delay * 2).min(Duration::from_mins(1));
     delay
 }

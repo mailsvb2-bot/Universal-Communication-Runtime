@@ -6557,6 +6557,71 @@ mod tests {
         ]
     }
 
+    fn run_concurrent_bridge_polls(
+        path: &Path,
+        observer: &ProductionRuntime,
+        poller: &ucr_model::ScopedPrincipal,
+        integrations: &[ucr_model::IntegrationId; 3],
+        healthy: &[Box<dyn ucr_bridge::BridgeProvider>; 3],
+    ) -> Vec<Result<Option<usize>, String>> {
+        let runners: Vec<_> = (0..3)
+            .map(|_| ProductionRuntime::open_existing(path).expect("independent runtime"))
+            .collect();
+        let (entered, receiver) = std::sync::mpsc::channel();
+        let gate = Arc::new(BridgePollGate {
+            entered,
+            released: Mutex::new(false),
+            wake: std::sync::Condvar::new(),
+        });
+        let providers = bridge_test_providers(Some(&gate), true);
+        std::thread::scope(|threads| {
+            let handles: Vec<_> = runners
+                .iter()
+                .zip(integrations)
+                .zip(&providers)
+                .map(|((runner, integration), provider)| {
+                    threads.spawn(move || {
+                        runner.dispatch_bridge_ingress_once(
+                            poller,
+                            integration,
+                            provider.as_ref(),
+                            "vendor.test.actor",
+                        )
+                    })
+                })
+                .collect();
+            let all_entered =
+                (0..3).all(|_| receiver.recv_timeout(Duration::from_secs(10)).is_ok());
+            let diagnostics = observer.diagnostics();
+            let scoped: Vec<_> = integrations
+                .iter()
+                .map(|integration| {
+                    observer.bridge_ingress_lease_active_for(&poller.scope, integration)
+                })
+                .collect();
+            let contender = observer.dispatch_bridge_ingress_once(
+                poller,
+                &integrations[0],
+                healthy[0].as_ref(),
+                "vendor.test.actor",
+            );
+            gate.release();
+            assert!(all_entered, "three provider polls must overlap");
+            assert_eq!(
+                diagnostics
+                    .expect("diagnostics")
+                    .bridge_ingress_active_leases,
+                3
+            );
+            assert_eq!(scoped, vec![Ok(true), Ok(true), Ok(true)]);
+            assert_eq!(contender, Ok(None), "same integration must not poll twice");
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("worker"))
+                .collect::<Vec<_>>()
+        })
+    }
+
     #[test]
     fn production_bridge_ingress_runs_three_real_adapters_concurrently_and_recovers() {
         use ucr_core::{BridgeIngressStore, BridgeRegistrationStore, MessageStore};
@@ -6617,65 +6682,17 @@ mod tests {
         let initial = store
             .bridge_ingress_checkpoint(&scope, &integrations[0])
             .expect("checkpoint");
-        let runners: Vec<_> = (0..3)
-            .map(|_| ProductionRuntime::open_existing(&path).expect("independent runtime"))
-            .collect();
-        let (entered, receiver) = std::sync::mpsc::channel();
-        let gate = Arc::new(BridgePollGate {
-            entered,
-            released: Mutex::new(false),
-            wake: std::sync::Condvar::new(),
-        });
-        let providers = bridge_test_providers(Some(&gate), true);
-        let results = std::thread::scope(|threads| {
-            let handles: Vec<_> = runners
-                .iter()
-                .zip(&integrations)
-                .zip(&providers)
-                .map(|((runner, integration), provider)| {
-                    let poller = &poller;
-                    threads.spawn(move || {
-                        runner.dispatch_bridge_ingress_once(
-                            poller,
-                            integration,
-                            provider.as_ref(),
-                            "vendor.test.actor",
-                        )
-                    })
-                })
-                .collect();
-            let all_entered = (0..3).all(|_| receiver.recv_timeout(Duration::from_secs(10)).is_ok());
-            let diagnostics = observer.diagnostics();
-            let scoped: Vec<_> = integrations
-                .iter()
-                .map(|integration| observer.bridge_ingress_lease_active_for(&scope, integration))
-                .collect();
-            let contender = observer.dispatch_bridge_ingress_once(
-                &poller,
-                &integrations[0],
-                healthy[0].as_ref(),
-                "vendor.test.actor",
-            );
-            gate.release();
-            assert!(all_entered, "three provider polls must overlap");
-            assert_eq!(
-                diagnostics.expect("diagnostics").bridge_ingress_active_leases,
-                3
-            );
-            assert_eq!(scoped, vec![Ok(true), Ok(true), Ok(true)]);
-            assert_eq!(contender, Ok(None), "same integration must not poll twice");
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("worker"))
-                .collect::<Vec<_>>()
-        });
+        let results = run_concurrent_bridge_polls(&path, &observer, &poller, &integrations, &healthy);
         assert_eq!(results, vec![Ok(None), Ok(Some(1)), Ok(Some(1))]);
         assert_eq!(
             store.bridge_ingress_checkpoint(&scope, &integrations[0]),
             Ok(initial)
         );
         assert_eq!(
-            observer.diagnostics().expect("diagnostics").bridge_ingress_active_leases,
+            observer
+                .diagnostics()
+                .expect("diagnostics")
+                .bridge_ingress_active_leases,
             0
         );
         for (integration, page) in integrations.iter().zip(&pages).skip(1) {
@@ -6719,7 +6736,6 @@ mod tests {
                 .logical_order,
             3
         );
-        drop(runners);
         drop(observer);
         let _ = std::fs::remove_file(path);
     }

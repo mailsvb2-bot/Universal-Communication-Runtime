@@ -168,7 +168,11 @@ impl SqliteLocalStore {
             .query_row(
                 "SELECT COUNT(*) FROM runtime_worker_leases
                  WHERE lease_expires_unix_ms > ?1 AND (worker_kind GLOB ?2 OR worker_kind = ?3)",
-                params![now_unix_ms, BRIDGE_INGRESS_PATTERN, LEGACY_BRIDGE_INGRESS_KIND],
+                params![
+                    now_unix_ms,
+                    BRIDGE_INGRESS_PATTERN,
+                    LEGACY_BRIDGE_INGRESS_KIND
+                ],
                 |row| row.get(0),
             )
             .map_err(|error| map_sqlite_error(&error))?;
