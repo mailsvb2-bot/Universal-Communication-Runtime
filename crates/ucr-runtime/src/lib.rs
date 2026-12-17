@@ -6682,7 +6682,8 @@ mod tests {
         let initial = store
             .bridge_ingress_checkpoint(&scope, &integrations[0])
             .expect("checkpoint");
-        let results = run_concurrent_bridge_polls(&path, &observer, &poller, &integrations, &healthy);
+        let results =
+            run_concurrent_bridge_polls(&path, &observer, &poller, &integrations, &healthy);
         assert_eq!(results, vec![Ok(None), Ok(Some(1)), Ok(Some(1))]);
         assert_eq!(
             store.bridge_ingress_checkpoint(&scope, &integrations[0]),
