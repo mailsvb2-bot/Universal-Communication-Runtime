@@ -876,6 +876,110 @@ await check("R12 detail allocation falls immediately with a still-clean lower es
   assert.ok(reduced<old,JSON.stringify({old,reduced}));
   assert.ok(reduced+H(st).voice.wireKbps*1000<=350000*.85+8000);
 });
+await check("R13 a one-tick evidence gap keeps the detail cap; adverse evidence still ends it",async()=>{
+  // r12 run after-rc3: cap 224k -> 100k for 18 s at a clean 482k estimate.
+  const st=senderWithFeedback(467000);
+  await st.step(25);
+  const before=videoChanges(st).at(-1).maxBitrate;
+  assert.ok(before>144000,String(before));
+  const n=videoChanges(st).length;
+  await st.step(1,s=>s.pair="in-progress");
+  st.pair="succeeded";st.noFeedback=true;await st.step(2);st.noFeedback=false;
+  await st.step(3);
+  assert.ok(videoChanges(st).slice(n).every(v=>v.maxBitrate>144000),JSON.stringify(videoChanges(st).slice(n)));
+  assert.equal(H(st).quality.detailDrops||0,0);
+  await st.step(1,s=>s.remoteLoss=.02);
+  assert.ok(videoChanges(st).at(-1).maxBitrate<=144000);
+  assert.ok(H(st).quality.detailDrops>=1);
+});
+await check("R13 bounded low-tier probe: audio first, aborts on loss, backs off",async()=>{
+  // r12 run after-ns: 214k estimate flat for 90 s at the 100k cap.
+  const st=senderWithFeedback(214000);
+  await st.step(45);
+  const h=H(st);
+  assert.equal(h.quality.target,1);
+  assert.ok(h.quality.upProbes>=1,JSON.stringify({q:h.quality,fp:h.audio.freshPlayout,ne:h.neteq?.last,v:h.voice}));
+  const audioCap=h.quality.audioCapBps;
+  const probed=videoChanges(st).filter(v=>v.maxBitrate>100000&&v.maxBitrate<=152000);
+  assert.ok(probed.length>=1,JSON.stringify(videoChanges(st).slice(-4)));
+  // Start a probe, then report loss: the cap returns on the same tick.
+  for(let i=0;i<330&&!h.quality.upProbeCapBps;i++)await st.step(1);
+  assert.ok(h.quality.upProbeCapBps,"next probe starts");
+  await st.step(1,s=>s.remoteLoss=.02);
+  assert.equal(videoChanges(st).at(-1).maxBitrate,100000);
+  assert.ok(h.quality.upProbeAborts>=1);
+  assert.equal(h.quality.audioCapBps,audioCap);
+  const probes=h.quality.upProbes;
+  await st.step(30);
+  assert.equal(h.quality.upProbes,probes,"back-off after an abort");
+});
+await check("R13 missing evidence cannot raise detail, and a failed path drops it",async()=>{
+  const st=senderWithFeedback(467000);await st.step(25);
+  const old=videoChanges(st).at(-1).maxBitrate;
+  assert.ok(old>144000);
+  await st.step(1,s=>{s.pair="in-progress";s.bwe=520000;});
+  assert.ok(videoChanges(st).at(-1).maxBitrate<=old,"missing evidence cannot increase detail");
+  await st.step(1,s=>s.pair="failed");
+  assert.ok(videoChanges(st).at(-1).maxBitrate<=144000,"failed path must release detail");
+});
+await check("R13 low-tier probe aborts on a missing receiver report or a failed path",async()=>{
+  for(const lose of [s=>s.noFeedback=true,s=>s.pair="failed",s=>s.c.peer.iceConnectionState="disconnected"]){
+    const st=senderWithFeedback(214000);
+    for(let i=0;i<60&&!H(st).quality.upProbeCapBps;i++)await st.step(1);
+    assert.ok(H(st).quality.upProbeCapBps,"probe starts");
+    await st.step(1,lose);
+    assert.equal(H(st).quality.upProbeCapBps,0);
+    assert.ok(videoChanges(st).at(-1).maxBitrate<=100000);
+  }
+});
+await check("R13 active low-tier probe releases immediately when voice wire reserve grows",async()=>{
+  const st=senderWithFeedback(214000);
+  for(let i=0;i<60&&!H(st).quality.upProbeCapBps;i++)await st.step(1);
+  const h=H(st),before=videoChanges(st).at(-1).maxBitrate;
+  assert.ok(h.quality.upProbeCapBps&&before>100000,"probe starts");
+  const wire=h.voice.measuredWireBps;
+  // Actual audio cadence changes from 40 ms to 20 ms while probing.
+  await st.step(1,s=>s.fixedPackets=true);
+  assert.ok(h.voice.measuredWireBps>wire,"voice reserve grows");
+  assert.equal(h.quality.upProbeCapBps,0,"optional video cannot retain the old allocation");
+  assert.ok(videoChanges(st).at(-1).maxBitrate<before);
+  assert.equal(h.quality.upProbeAbortReason,"voice-reserve");
+});
+await check("R13 active low-tier probe releases when the live residual cap shrinks",async()=>{
+  const st=senderWithFeedback(214000);
+  for(let i=0;i<60&&!H(st).quality.upProbeCapBps;i++)await st.step(1);
+  const h=H(st),before=videoChanges(st).at(-1).maxBitrate;
+  assert.ok(h.quality.upProbeCapBps&&before>100000);
+  // Less than the independent 10% BWE abort threshold, but the live
+  // residual falls below the old tier floor.
+  await st.step(1,s=>s.bwe=198000);
+  assert.equal(h.quality.upProbeCapBps,0);
+  assert.ok(videoChanges(st).at(-1).maxBitrate<before);
+});
+await check("R13 detail grace expires six seconds after last evidence",async()=>{
+  const st=senderWithFeedback(467000);await st.step(25);
+  assert.ok(H(st).quality.extraDetail);
+  await st.step(5,s=>s.noFeedback=true);
+  assert.ok(H(st).quality.extraDetail,"short report gap holds allocation");
+  await st.step(1);
+  assert.equal(H(st).quality.extraDetail,false);
+  assert.ok(videoChanges(st).at(-1).maxBitrate<=144000);
+});
+await check("R13 bounded probe tolerates sparse but current RTCP evidence",async()=>{
+  const st=senderWithFeedback(214000);
+  await st.step(45,(s,i)=>{
+    if(i%3===0){s.reportTimestamp=s.now;s.videoTimestamp=s.now;}
+  });
+  assert.ok(H(st).quality.upProbes>=1,"fresh reports need not arrive every stats tick");
+});
+await check("R13 TURN diagnostics omit host and credentials",async()=>{
+  const c={};
+  vm.runInNewContext(section("function ucrIceUrlKind(url){","function ucrResetIceGather(")+"\nthis.f=ucrIceUrlKind;",c);
+  assert.equal(c.f("turn:private.example:443?transport=udp"),"turn/udp/443");
+  assert.equal(c.f("turns:[2001:db8::1]:443?transport=tcp"),"turns/tcp/443");
+  assert.equal(c.f("turn:private.example"),"turn/udp/3478");
+  assert.equal(c.f("https://private.example"),null);
+});
 await check("R14 synthetic silence cannot refresh output or hide an eight-second outage",async()=>{
   const st=harness(),raw=st.c.peer.getStats;
   const totals=st.c.window.__ucrRecoveryTotals={};
