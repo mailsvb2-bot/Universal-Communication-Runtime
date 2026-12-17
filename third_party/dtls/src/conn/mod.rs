@@ -38,7 +38,16 @@ use crate::record_layer::*;
 use crate::signature_hash_algorithm::parse_signature_schemes;
 use crate::state::*;
 
-pub(crate) const INITIAL_TICKER_INTERVAL: Duration = Duration::from_secs(1);
+/// First handshake-flight retransmit. UCR r11: 300 ms instead of 1 s so a
+/// lost flight on a lossy mobile/VPN path is repaired in about a third of the
+/// time. Only timing changes; DTLS messages, ciphers and keys are unchanged.
+pub(crate) const INITIAL_TICKER_INTERVAL: Duration = Duration::from_millis(300);
+/// Exponential backoff ceiling for one flight (300, 600, 1200, 2400, 2400 ...).
+pub(crate) const MAX_RETRANSMIT_INTERVAL: Duration = Duration::from_millis(2400);
+/// Retransmits of one flight before this side stops sending it and only waits
+/// (the peer can still retransmit and the handshake timeout still applies).
+/// 0.3+0.6+1.2+2.4*5 = 14.1 s of active repair, then silence: no storm.
+pub(crate) const MAX_FLIGHT_RETRANSMITS: u32 = 8;
 const LAST_FLIGHT_RESEND_MIN_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) const COOKIE_LENGTH: usize = 20;
 pub(crate) const DEFAULT_NAMED_CURVE: NamedCurve = NamedCurve::X25519;
@@ -104,6 +113,9 @@ pub struct DTLSConn {
     pub(crate) last_flight: Arc<std::sync::Mutex<Option<Vec<Packet>>>>,
     pub(crate) cfg: HandshakeConfig,
     pub(crate) retransmit: bool,
+    /// Current backoff interval and retransmits of the current flight.
+    pub(crate) retransmit_backoff: Duration,
+    pub(crate) retransmit_attempts: u32,
     // use additional oneshot sender to mimic rendezvous channel behavior
     pub(crate) handshake_rx: mpsc::Receiver<(oneshot::Sender<()>, mpsc::Sender<()>)>,
 
@@ -328,6 +340,8 @@ impl DTLSConn {
             last_flight,
             cfg,
             retransmit: false,
+            retransmit_backoff: Duration::from_secs(0),
+            retransmit_attempts: 0,
             handshake_rx,
             packet_tx,
             handle_queue_tx,

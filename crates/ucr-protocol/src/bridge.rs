@@ -495,6 +495,29 @@ pub fn bridge_inbound_fingerprint(
     Ok(hash.finalize().into())
 }
 
+/// Domain-separated SHA-256 of a provider event id. Stores keep only this key
+/// for inbound deduplication, never the raw external id.
+#[must_use]
+pub fn bridge_inbound_dedupe_key(external_event_id: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"UCR-BRIDGE-INBOUND-KEY-V1");
+    hash.update((external_event_id.len() as u64).to_be_bytes());
+    hash.update(external_event_id);
+    hash.finalize().into()
+}
+
+/// True when committing this page would change nothing durable: no events,
+/// no gap and the same cursor. Stores must not write for such an empty poll.
+#[must_use]
+pub fn bridge_ingress_is_noop(
+    expected: &ucr_model::BridgeIngressCheckpoint,
+    page: &BridgeEventPage,
+    gap: bool,
+) -> bool {
+    !gap && page.events.is_empty()
+        && (page.next_cursor.is_none() || page.next_cursor == expected.cursor)
+}
+
 /// Validate a checkpoint transition at both storage implementations.
 /// # Errors
 /// Rejects invalid page, scope, capability, cursor or generation.
@@ -518,6 +541,11 @@ pub fn bridge_ingress_transition(
         })
     {
         return Err(BridgeProtocolError::InvalidCursor);
+    }
+    // An empty poll at the same cursor is not a transition: the checkpoint
+    // (and its generation fence) stays exactly as it was, so no write occurs.
+    if bridge_ingress_is_noop(expected, page, gap) {
+        return Ok(expected.clone());
     }
     Ok(ucr_model::BridgeIngressCheckpoint {
         cursor: page.next_cursor.clone().or_else(|| expected.cursor.clone()),
@@ -579,5 +607,39 @@ mod tests {
             canonical_bridge_manifest(&value),
             Err(BridgeProtocolError::IncompatibleSdk)
         );
+    }
+
+    #[test]
+    fn r11_empty_poll_is_noop_and_dedupe_key_is_hashed() {
+        use super::{bridge_inbound_dedupe_key, bridge_ingress_is_noop};
+        let expected = ucr_model::BridgeIngressCheckpoint {
+            cursor: Some(ucr_model::BridgeEventCursor {
+                token: b"c1".to_vec(),
+            }),
+            generation: 3,
+            history_gaps: 0,
+        };
+        let empty = super::BridgeEventPage {
+            events: vec![],
+            next_cursor: None,
+        };
+        assert!(bridge_ingress_is_noop(&expected, &empty, false));
+        assert!(!bridge_ingress_is_noop(&expected, &empty, true));
+        let same = super::BridgeEventPage {
+            events: vec![],
+            next_cursor: expected.cursor.clone(),
+        };
+        assert!(bridge_ingress_is_noop(&expected, &same, false));
+        let moved = super::BridgeEventPage {
+            events: vec![],
+            next_cursor: Some(ucr_model::BridgeEventCursor {
+                token: b"c2".to_vec(),
+            }),
+        };
+        assert!(!bridge_ingress_is_noop(&expected, &moved, false));
+        let key = bridge_inbound_dedupe_key(b"event-1");
+        assert_ne!(key.to_vec(), b"event-1".to_vec());
+        assert_eq!(key, bridge_inbound_dedupe_key(b"event-1"));
+        assert_ne!(key, bridge_inbound_dedupe_key(b"event-2"));
     }
 }

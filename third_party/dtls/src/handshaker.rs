@@ -210,6 +210,22 @@ impl HandshakeConfig {
     }
 }
 
+/// Bounded exponential retransmit schedule for one handshake flight:
+/// returns (send now, next interval, attempts so far). Doubling up to
+/// MAX_RETRANSMIT_INTERVAL; after MAX_FLIGHT_RETRANSMITS this side only waits.
+pub(crate) fn next_retransmit(
+    retransmit: bool,
+    interval: tokio::time::Duration,
+    attempts: u32,
+) -> (bool, tokio::time::Duration, u32) {
+    use crate::conn::{MAX_FLIGHT_RETRANSMITS, MAX_RETRANSMIT_INTERVAL};
+    let next = interval.saturating_mul(2).min(MAX_RETRANSMIT_INTERVAL.max(interval));
+    if !retransmit || attempts >= MAX_FLIGHT_RETRANSMITS {
+        return (false, next, attempts);
+    }
+    (true, next, attempts + 1)
+}
+
 pub(crate) fn srv_cli_str(is_client: bool) -> String {
     if is_client {
         return "client".to_owned();
@@ -248,6 +264,9 @@ impl DTLSConn {
 
         // Prepare flights
         self.retransmit = self.current_flight.has_retransmit();
+        // A new flight restarts its own bounded backoff.
+        self.retransmit_backoff = self.cfg.retransmit_interval;
+        self.retransmit_attempts = 0;
 
         let result = self
             .current_flight
@@ -330,7 +349,10 @@ impl DTLSConn {
         }
     }
     async fn wait(&mut self) -> Result<HandshakeState> {
-        let retransmit_timer = tokio::time::sleep(self.cfg.retransmit_interval);
+        if self.retransmit_backoff.is_zero() {
+            self.retransmit_backoff = self.cfg.retransmit_interval;
+        }
+        let retransmit_timer = tokio::time::sleep(self.retransmit_backoff);
         tokio::pin!(retransmit_timer);
 
         loop {
@@ -380,7 +402,14 @@ impl DTLSConn {
                 _ = retransmit_timer.as_mut() =>{
                     trace!("[handshake:{}] {} retransmit_timer", srv_cli_str(self.state.is_client), self.current_flight);
 
-                    if !self.retransmit {
+                    let (send, next, attempts) = next_retransmit(
+                        self.retransmit,
+                        self.retransmit_backoff,
+                        self.retransmit_attempts,
+                    );
+                    self.retransmit_backoff = next;
+                    self.retransmit_attempts = attempts;
+                    if !send {
                         return Ok(HandshakeState::Waiting);
                     }
                     return Ok(HandshakeState::Sending);
@@ -431,5 +460,44 @@ impl DTLSConn {
         }
 
         Ok(HandshakeState::Finished)
+    }
+}
+
+#[cfg(test)]
+mod retransmit_schedule_tests {
+    use super::next_retransmit;
+    use crate::conn::{INITIAL_TICKER_INTERVAL, MAX_FLIGHT_RETRANSMITS, MAX_RETRANSMIT_INTERVAL};
+    use tokio::time::Duration;
+
+    #[test]
+    fn first_retransmit_is_300ms_then_bounded_exponential() {
+        assert_eq!(INITIAL_TICKER_INTERVAL, Duration::from_millis(300));
+        let mut waits = vec![INITIAL_TICKER_INTERVAL];
+        let (mut interval, mut attempts, mut sends) = (INITIAL_TICKER_INTERVAL, 0, 0);
+        for _ in 0..20 {
+            let (send, next, n) = next_retransmit(true, interval, attempts);
+            if send {
+                sends += 1;
+            }
+            interval = next;
+            attempts = n;
+            waits.push(interval);
+        }
+        assert_eq!(sends, MAX_FLIGHT_RETRANSMITS);
+        assert_eq!(&waits[..5], &[300, 600, 1200, 2400, 2400].map(Duration::from_millis));
+        assert!(waits.iter().all(|w| *w <= MAX_RETRANSMIT_INTERVAL));
+    }
+
+    #[test]
+    fn non_retransmitting_flight_never_sends() {
+        let (send, _, attempts) = next_retransmit(false, INITIAL_TICKER_INTERVAL, 0);
+        assert!(!send);
+        assert_eq!(attempts, 0);
+    }
+
+    #[test]
+    fn configured_interval_above_cap_is_not_shortened() {
+        let big = Duration::from_secs(5);
+        assert_eq!(next_retransmit(true, big, 0).1, big);
     }
 }

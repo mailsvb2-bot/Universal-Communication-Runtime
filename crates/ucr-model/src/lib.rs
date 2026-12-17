@@ -36,8 +36,8 @@ pub use audio::{
 pub use bridge::{
     BridgeAction, BridgeActionRecord, BridgeActionState, BridgeCapability, BridgeDataPermission,
     BridgeDegradation, BridgeDegradationReason, BridgeEventCursor, BridgeEventPage,
-    BridgeInboundEvent, BridgeIngressCheckpoint, BridgeProviderAcceptance, BridgeProviderManifest,
-    BridgeRegistration, BridgeRegistrationState,
+    BridgeInboundEvent, BridgeIngressCheckpoint, BridgeIngressHalt, BridgeIngressHaltReason,
+    BridgeProviderAcceptance, BridgeProviderManifest, BridgeRegistration, BridgeRegistrationState,
 };
 pub use call::{
     CallParticipant, CallParticipantState, CallParticipantUpdateKind, CallReconnectPhase,

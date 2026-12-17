@@ -1167,6 +1167,8 @@ where
         let request = request.into_inner();
         let lookup =
             decode_realtime_lookup_fields(request.scope, request.call_id, request.session_id);
+        let heartbeat_token = token.as_ref().ok().cloned();
+        let heartbeat_lookup = lookup.as_ref().ok().cloned();
         let result = match (token, lookup) {
             (Ok(token), Ok((scope, call_id, session_id))) => self
                 .authenticated_claims(&token, &scope, &call_id, &session_id)
@@ -1218,7 +1220,17 @@ where
             ),
             Err(error) => (
                 pb::realtime_heartbeat_response::Result::Error(pb_error(error)),
-                pb::RealtimeAdmissionState::Unspecified as i32,
+                // The rejection itself is unchanged. Only when the exact
+                // authenticated session's Call was explicitly ended is the
+                // reason attached, so the peer stops instead of recovering.
+                if self.call_explicitly_ended_for_bearer(
+                    heartbeat_token.as_ref(),
+                    heartbeat_lookup.as_ref(),
+                ) {
+                    pb::RealtimeAdmissionState::CallEnded as i32
+                } else {
+                    pb::RealtimeAdmissionState::Unspecified as i32
+                },
                 None,
             ),
         };
@@ -2931,6 +2943,34 @@ where
         self.claim_universal_publisher_quota(claims)
     }
 
+    /// r11 native RTP screen share: the same live Join/Device/Call, session,
+    /// video send permission and publisher quota as the camera route, but the
+    /// canonical screen-share policy (`screen_share_allowed`) instead of the
+    /// camera policy. Frames on this route are still E2EE-sealed in WASM with
+    /// video source kind `screen_share`; receivers reject cross-source frames.
+    ///
+    /// # Errors
+    /// Fails closed exactly where the `DataChannel` screen route would refuse.
+    pub fn authorize_encrypted_rtp_screen_publish(
+        &self,
+        claims: &RealtimeSessionClaims,
+    ) -> Result<(), CanonicalError> {
+        self.require_live_transport_claims(claims)?;
+        self.registry
+            .require_active_session(claims, self.now()?)
+            .map_err(map_registry_error)?;
+        self.require_universal_publish_allowed(
+            claims,
+            MediaKind::Video,
+            Some(VideoSourceKind::ScreenShare),
+        )?;
+        self.authorize_encrypted_rtp_permission(
+            claims,
+            encrypted_rtp_permissions(MediaKind::Video).0,
+        )?;
+        self.claim_universal_publisher_quota(claims)
+    }
+
     /// Resolve the durable bandwidth policy outside the packet loop. The returned
     /// meter charges the same registry window as the canonical `DataChannel` sink.
     ///
@@ -3155,6 +3195,45 @@ where
             return Err(CanonicalError::new(CanonicalErrorCode::Unauthenticated));
         }
         Ok(claims)
+    }
+
+    /// r11: true only if the bearer is a validly signed Join token for exactly
+    /// this (scope, call, session), its durable Join grant was redeemed by that
+    /// participant, and the canonical Call is Terminated with reason Completed
+    /// (an explicit Hangup or host end). Heartbeat timeout, network loss and
+    /// policy revocation never produce Completed. Read-only; no new storage.
+    fn call_explicitly_ended_for_bearer(
+        &self,
+        token: Option<&String>,
+        lookup: Option<&(TenantScope, CallId, SessionId)>,
+    ) -> bool {
+        let (Some(token), Some((scope, call_id, session_id))) = (token, lookup) else {
+            return false;
+        };
+        let Ok(claims) = self.join_issuer.verify_identity_for_terminal_reason(token) else {
+            return false;
+        };
+        if claims.scope != *scope || claims.call_id != *call_id || claims.session_id != *session_id
+        {
+            return false;
+        }
+        let Ok(Some(record)) = self.store.conference_join_grant(scope, session_id) else {
+            return false;
+        };
+        if require_durable_grant_matches_claims(&record, &claims).is_err() || !record.redeemed {
+            return false;
+        }
+        let Ok(snapshot) = conference_runtime(self).snapshot(&actor_for(&claims), scope, call_id)
+        else {
+            return false;
+        };
+        snapshot.call.signalling_state == CallSignallingState::Terminated
+            && snapshot.call.termination_reason == Some(ucr_model::CallTerminationReason::Completed)
+            && snapshot
+                .call
+                .participants
+                .iter()
+                .any(|participant| participant.principal == claims.participant)
     }
 
     fn ensure_accepted_conference_participant_for_join(
@@ -3630,7 +3709,9 @@ where
             pb::RealtimeAdmissionState::WaitingRoom => {
                 Err(CanonicalError::new(CanonicalErrorCode::PolicyDenied).with_retry_after(2_000))
             }
-            pb::RealtimeAdmissionState::Closed | pb::RealtimeAdmissionState::Unspecified => {
+            pb::RealtimeAdmissionState::Closed
+            | pb::RealtimeAdmissionState::CallEnded
+            | pb::RealtimeAdmissionState::Unspecified => {
                 Err(CanonicalError::new(CanonicalErrorCode::PolicyDenied))
             }
         }

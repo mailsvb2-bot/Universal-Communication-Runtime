@@ -1,0 +1,58 @@
+// r11: canonical call-state owner (4 states from authenticated media only),
+// server call_ended is terminal, screen m-line detection.
+import fs from "node:fs";
+import vm from "node:vm";
+import assert from "node:assert/strict";
+const html=fs.readFileSync(new URL("../crates/ucr-realtime-web/static/client.html",import.meta.url),"utf8");
+const slice=(start,end)=>{const i=html.indexOf(start);assert.ok(i>=0,"missing "+start);const j=html.indexOf(end,i);assert.ok(j>i,"unterminated "+start);return html.slice(i,j+end.length);};
+const failures=[];
+async function check(name,fn){try{await fn();console.log("ok",name);}catch(e){failures.push(name);console.log("FAIL",name+":",e.message);}}
+
+await check("call state comes from authenticated media, at most four states",async()=>{
+  const src=slice("const UCR_CALL_STATE_TEXT=","};\n")+slice("const UCR_CALL_MEDIA_FRESH_MS=","\n")+
+    slice("const ucrCallStateOwner=","};\n")+slice("function ucrComputeCallState(now){","\n}\n");
+  const n={openedAudio:0,openedVideo:0,openedScreen:0};
+  const c={window:{__ucrNativeRtpE2ee:n,__ucrNativeRtpHealth:{quality:{target:4},recovery:{videoState:"flowing"}}},
+    sessionActive:true,ucrNativeRtpMode:true,claims:{},sessionLifecycleGeneration:1,suspendDirectNetworkMedia:{generation:null},
+    ucrNativeCameraIntent:()=>true,ucrLocalTrackFor:()=>({})};
+  vm.runInNewContext(src+"\nthis.f=ucrComputeCallState;this.o=ucrCallStateOwner;this.T=UCR_CALL_STATE_TEXT;",c);
+  assert.equal(Object.keys(c.T).length,4);
+  assert.equal(c.f(1000).state,null,"no state before the first authenticated frame (ICE alone is not 'connected')");
+  n.openedAudio=10;n.openedVideo=10;assert.equal(c.f(1100).state,"connected");
+  n.openedAudio=20;assert.equal(c.f(2000).state,"connected","audio fresh, video within window");
+  n.openedAudio=30;c.window.__ucrNativeRtpHealth.recovery.videoState="sender-starved";
+  assert.equal(c.f(3000).state,"videoLimited","audio ok, video stalled by the network");
+  n.openedAudio=40;c.window.__ucrNativeRtpHealth.recovery.videoState="remote-video-paused";
+  assert.equal(c.f(3500).state,"connected","a paused remote camera is not a network limit");
+  assert.equal(c.f(6000).state,"recovering","no authenticated media for >=1.5 s");
+  n.openedAudio=50;c.suspendDirectNetworkMedia.generation=1;assert.equal(c.f(6100).state,"recovering");
+  c.sessionLifecycleGeneration=2;c.suspendDirectNetworkMedia.generation=null;
+  assert.equal(c.f(6150).state,null,"old authenticated counters cannot prove a new session");
+  n.openedVideo+=1;n.openedScreen+=1;assert.equal(c.f(6170).state,"connected","screen-only authenticated media is sufficient");
+  c.o.ended=true;c.o.peerEnded=true;const e=c.f(6200);
+  assert.equal(e.state,"ended");assert.equal(e.reason,"Собеседник завершил звонок");
+});
+
+await check("server call_ended is terminal and precedes network recovery",async()=>{
+  const fn=slice("function ucrHandleHeartbeatFailure(generation,e){","\n}\n");
+  const calls=[];
+  const c={sessionActive:true,sessionLifecycleGeneration:3,claims:null,
+    ucrPeerEndedCall:g=>calls.push("ended:"+g),suspendDirectNetworkMedia:()=>{calls.push("suspend");return true;},
+    ucrTransientControlFailure:()=>true,endUnverifiedMedia:()=>calls.push("end"),joinedDirectMediaLifetime:()=>true,
+    scheduleWebRtcRetry:()=>calls.push("retry")};
+  vm.runInNewContext(fn+"\nthis.f=ucrHandleHeartbeatFailure;",c);
+  c.f(3,{code:"call_ended",status:409});assert.deepEqual(calls,["ended:3"]);
+  calls.length=0;c.f(3,{name:"TimeoutError"});assert.ok(!calls.includes("ended:3"),"a timeout is never call_ended");
+  assert.ok(calls.includes("suspend"),"network loss still goes through recovery");
+});
+
+await check("screen m-line is found by its msid, never the camera",async()=>{
+  const fn=slice("function ucrScreenMidOf(sdp){","\n}\n");
+  const c={};vm.runInNewContext(fn+"\nthis.f=ucrScreenMidOf;",c);
+  const sdp=["v=0","m=audio 9 UDP/TLS/RTP/SAVPF 111","a=mid:0","a=msid:ucr-e2ee audio","m=video 9 UDP/TLS/RTP/SAVPF 96","a=mid:1","a=msid:ucr-e2ee video",
+    "m=video 9 UDP/TLS/RTP/SAVPF 96","a=mid:2","a=msid:ucr-e2ee screen",""].join("\r\n");
+  assert.equal(c.f(sdp),"2");assert.equal(c.f(sdp.replace("ucr-e2ee screen","ucr-e2ee video2")),null);
+});
+
+assert.deepEqual(failures,[],"failed: "+failures.join(", "));
+console.log("r11 call state: all checks passed");

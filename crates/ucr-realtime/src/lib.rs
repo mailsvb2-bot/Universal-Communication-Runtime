@@ -527,6 +527,21 @@ impl JoinTokenIssuer {
         Ok(claims)
     }
 
+    /// Signature and immutable claim shape only, for scoping a TERMINAL reason
+    /// (r11 `call_ended`) to the exact session that holds this bearer. It is
+    /// NOT authorization: callers must still bind the claims to the durable
+    /// redeemed Join grant and the canonical Call before revealing anything,
+    /// and must never grant media, liveness or any mutation from it.
+    ///
+    /// # Errors
+    /// Rejects malformed or tampered tokens.
+    pub fn verify_identity_for_terminal_reason(
+        &self,
+        token: &str,
+    ) -> Result<RealtimeSessionClaims, JoinTokenError> {
+        self.verify_signed_identity(token)
+    }
+
     // Signature and immutable claim shape are independent of admission time.
     // This is private: no caller can treat an expired bearer as authorization.
     fn verify_signed_identity(&self, token: &str) -> Result<RealtimeSessionClaims, JoinTokenError> {

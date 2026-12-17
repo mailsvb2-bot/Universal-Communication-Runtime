@@ -202,7 +202,10 @@ struct MemoryState {
     bridge_registrations: HashMap<BridgeRegistrationKey, BridgeRegistration>,
     bridge_actions: HashMap<BridgeActionKey, BridgeActionRecord>,
     bridge_ingress: HashMap<BridgeRegistrationKey, ucr_model::BridgeIngressCheckpoint>,
-    bridge_inbound: HashMap<(BridgeRegistrationKey, Vec<u8>), [u8; 32]>,
+    /// Hashed provider event key -> (fingerprint, first/last seen ms). Same
+    /// bounded-retention contract as the `SQLite` v61 table.
+    bridge_inbound: HashMap<(BridgeRegistrationKey, [u8; 32]), ([u8; 32], i64)>,
+    bridge_ingress_halts: HashMap<BridgeRegistrationKey, ucr_model::BridgeIngressHalt>,
     identities: HashMap<IdentityKey, IdentityRecord>,
     external_identity_bindings: HashMap<ExternalIdentityBindingKey, ExternalIdentityBinding>,
     principal_identity_bindings: HashMap<PrincipalIdentityBindingKey, PrincipalIdentityBinding>,
@@ -3756,28 +3759,89 @@ impl ucr_core::BridgeIngressStore for MemoryLocalStore {
         if state.bridge_ingress.get(&key).cloned().unwrap_or_default() != *expected {
             return Err(DurableStoreError::Conflict);
         }
+        let now = memory_now_unix_ms();
+        if !history_gap && state.bridge_ingress_halts.contains_key(&key) {
+            return Err(DurableStoreError::Conflict);
+        }
+        if next == *expected {
+            return Ok(ucr_model::BridgeEventPage {
+                events: vec![],
+                next_cursor: next.cursor,
+            });
+        }
         let mut pending = Vec::new();
         let mut events = Vec::new();
         for event in &page.events {
-            let id = (key.clone(), event.external_event_id.clone());
+            let id = (
+                key.clone(),
+                ucr_protocol::bridge_inbound_dedupe_key(&event.external_event_id),
+            );
             let hash = ucr_protocol::bridge_inbound_fingerprint(event)
                 .map_err(|_| DurableStoreError::InvalidRecord)?;
             match state.bridge_inbound.get(&id) {
-                Some(previous) if previous != &hash => return Err(DurableStoreError::Conflict),
-                Some(_) => (),
+                Some((previous, _)) if previous != &hash => {
+                    return Err(DurableStoreError::Conflict);
+                }
+                Some(_) => {}
                 None => {
-                    pending.push((id, hash));
+                    pending.push((id, (hash, now)));
                     events.push(event.clone());
                 }
             }
         }
         state.bridge_inbound.extend(pending);
+        if history_gap {
+            state.bridge_ingress_halts.remove(&key);
+        }
         state.bridge_ingress.insert(key, next.clone());
         Ok(ucr_model::BridgeEventPage {
             events,
             next_cursor: next.cursor,
         })
     }
+    fn record_bridge_ingress_halt(
+        &self,
+        scope: &TenantScope,
+        integration: &IntegrationId,
+        reason: ucr_model::BridgeIngressHaltReason,
+        now_unix_ms: i64,
+    ) -> Result<(), DurableStoreError> {
+        let key = bridge_registration_key(scope, integration);
+        let mut state = self
+            .lock_state_mut()
+            .map_err(|_| DurableStoreError::Internal)?;
+        if !state.bridge_registrations.contains_key(&key) {
+            return Err(DurableStoreError::PermissionDenied);
+        }
+        state
+            .bridge_ingress_halts
+            .entry(key)
+            .or_insert(ucr_model::BridgeIngressHalt {
+                reason,
+                since_unix_ms: now_unix_ms.max(0),
+            });
+        Ok(())
+    }
+    fn bridge_ingress_halt(
+        &self,
+        scope: &TenantScope,
+        integration: &IntegrationId,
+    ) -> Result<Option<ucr_model::BridgeIngressHalt>, DurableStoreError> {
+        let state = self.state.lock().map_err(|_| DurableStoreError::Internal)?;
+        let key = bridge_registration_key(scope, integration);
+        if !state.bridge_registrations.contains_key(&key) {
+            return Err(DurableStoreError::PermissionDenied);
+        }
+        Ok(state.bridge_ingress_halts.get(&key).copied())
+    }
+}
+
+fn memory_now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

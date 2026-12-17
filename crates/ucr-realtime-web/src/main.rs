@@ -1157,6 +1157,17 @@ async fn heartbeat(state: &AppState, token: &str, input: HeartbeatRequest) -> Ht
                         },
                     )
                 }
+                // Same 409 rejection; only the code says WHY when the server
+                // confirmed an explicit end of this session's Call.
+                Some(pb::realtime_heartbeat_response::Result::Error(_))
+                    if response.admission_state == pb::RealtimeAdmissionState::CallEnded as i32 =>
+                {
+                    api_error(
+                        StatusCode::CONFLICT,
+                        "call_ended",
+                        "realtime call ended by a participant",
+                    )
+                }
                 Some(pb::realtime_heartbeat_response::Result::Error(_)) | None => api_error(
                     StatusCode::CONFLICT,
                     "heartbeat_rejected",
@@ -2805,7 +2816,8 @@ fn admission_state_name(value: i32) -> Option<&'static str> {
         pb::RealtimeAdmissionState::WaitingRoom => Some("waiting_room"),
         pb::RealtimeAdmissionState::Admitted => Some("admitted"),
         pb::RealtimeAdmissionState::Closed => Some("closed"),
-        pb::RealtimeAdmissionState::Unspecified => None,
+        // Terminal reason of a rejected heartbeat, never an admission state.
+        pb::RealtimeAdmissionState::CallEnded | pb::RealtimeAdmissionState::Unspecified => None,
     }
 }
 
@@ -4367,7 +4379,7 @@ mod tests {
         // r10 audit: network re-probe while suspended, remote-silent ICE restart
         // keeps the transport, Leave persists a terminal media state.
         assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-14-r16media-r2\";"));
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-17-r10audit-r1\";"));
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-17-r11-r1\";"));
         assert!(html.contains("function ucrReprobeSuspendedNow(reason){"));
         assert!(html.contains("own leg up, remote sender silent - transport kept, no rebuild"));
         assert!(html.contains("webrtc:ended?\"ended\":report.webrtc,"));

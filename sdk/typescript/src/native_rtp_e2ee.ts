@@ -46,6 +46,23 @@ export interface UcrNativeRtpE2eeEndpoint {
   openFromNativeRtp(wire: Uint8Array): Promise<Uint8Array | null>;
 }
 
+/**
+ * r11: native RTP route of one transceiver. "screen" is a SEPARATE video
+ * sender (own SSRC/track/transceiver) for screen share: sealed by the same
+ * WASM endpoint with video source kind `screen_share`, its own stream id and
+ * anti-replay window, and rejected on the camera route (and vice versa).
+ */
+export type UcrNativeRtpRoute = "audio" | "video" | "screen";
+export function ucrNativeRtpRouteMediaKind(route: UcrNativeRtpRoute): "audio" | "video" {
+  return route === "audio" ? "audio" : "video";
+}
+function routeSource(route: UcrNativeRtpRoute): "camera" | "screen_share" | undefined {
+  return route === "audio" ? undefined : route === "screen" ? "screen_share" : "camera";
+}
+function routeStreamId(route: UcrNativeRtpRoute): string {
+  return route === "audio" ? "rtp-microphone" : route === "screen" ? "rtp-screen" : "rtp-camera";
+}
+
 import {
   decodeSfuForwardEnvelopeWire,
   encodeSfuForwardEnvelopeWire,
@@ -64,6 +81,7 @@ interface EncodedStreamsLike {
   writable: WritableStream<EncodedFrameLike>;
 }
 interface TransceiverLike {
+  mid?: string | null;
   sender: object;
   receiver: {track?: {kind?: string} | null};
 }
@@ -73,6 +91,8 @@ export const ucrNativeRtpE2eeCounters = {
   openedAudio: 0, openedVideo: 0, openRejected: 0, clearPrefixMismatch: 0,
   sealedBytes: 0, plainBytes: 0, sealedCompact: 0, sealedCanonical: 0,
   openedCompact: 0, compactUnknownContext: 0,
+  // r11 screen-share route (subset of sealedVideo/openedVideo).
+  sealedScreen: 0, openedScreen: 0, lastScreenOpenAt: 0,
   // Content-free pipeline health (counts and local clock only): an encoder
   // that stops emitting frames, or a transform that stops completing, is
   // visible in a dump without any network capture.
@@ -110,7 +130,7 @@ function noteGap(lastFrameAt: Map<string, number>, key: string, now: number, sen
 }
 /** Measures one transform step; never changes its result. */
 export async function ucrTimedNativeRtpStep<T>(
-  send: boolean, kind: "audio" | "video", step: () => Promise<T>, lastFrameAt: Map<string, number>,
+  send: boolean, kind: UcrNativeRtpRoute, step: () => Promise<T>, lastFrameAt: Map<string, number>,
 ): Promise<T> {
   const c = ucrNativeRtpE2eeCounters;
   const started = performance.now();
@@ -172,7 +192,7 @@ type Header = SfuForwardEnvelopeWire["frame"]["header"];
 interface StreamContext { readonly header: Header; readonly keyId: string }
 interface SendState { ctxKey: string; ctxId: Uint8Array; sinceFull: number; sent: number }
 interface WireState {
-  readonly send: Map<"audio" | "video", SendState>;
+  readonly send: Map<UcrNativeRtpRoute, SendState>;
   readonly contexts: Map<string, StreamContext>;
 }
 const wireStates = new WeakMap<object, WireState>();
@@ -231,7 +251,7 @@ function getVarint(bytes: Uint8Array, at: {i: number}): bigint {
 
 /** Canonical sealed wire -> wire to put on RTP (canonical or compact). */
 export async function ucrCompactNativeRtpWire(
-  endpoint: object, kind: "audio" | "video", canonical: Uint8Array,
+  endpoint: object, kind: UcrNativeRtpRoute, canonical: Uint8Array,
 ): Promise<Uint8Array> {
   const envelope = decodeSfuForwardEnvelopeWire(canonical);
   const state = wireState(endpoint);
@@ -315,9 +335,10 @@ async function learnContext(endpoint: object, canonical: Uint8Array): Promise<vo
 
 /** Seal one outgoing encoded frame. Returns the new payload or null (drop). */
 export async function ucrSealNativeRtpFrame(
-  endpoint: UcrNativeRtpE2eeEndpoint | null, kind: "audio" | "video", frame: EncodedFrameLike,
+  endpoint: UcrNativeRtpE2eeEndpoint | null, route: UcrNativeRtpRoute, frame: EncodedFrameLike,
 ): Promise<ArrayBuffer | null> {
   if (!endpoint) { ucrNativeRtpE2eeCounters.noEndpointDropped++; return null; }
+  const kind = ucrNativeRtpRouteMediaKind(route);
   const data = new Uint8Array(frame.data);
   if (data.length === 0) return null;
   const keyframe = kind === "video" && frame.type === "key";
@@ -325,8 +346,8 @@ export async function ucrSealNativeRtpFrame(
   if (data.length < clear) { ucrNativeRtpE2eeCounters.sealDropped++; return null; }
   const wire = await endpoint.sealForNativeRtp({
     mediaKind: kind,
-    videoSourceKind: kind === "video" ? "camera" : undefined,
-    streamId: kind === "video" ? "rtp-camera" : "rtp-microphone",
+    videoSourceKind: routeSource(route),
+    streamId: routeStreamId(route),
     timestamp: rtpTimestamp(frame),
     keyframe,
     bytes: data,
@@ -337,7 +358,7 @@ export async function ucrSealNativeRtpFrame(
   }
   let onRtp: Uint8Array;
   try {
-    onRtp = await ucrCompactNativeRtpWire(endpoint, kind, wire);
+    onRtp = await ucrCompactNativeRtpWire(endpoint, route, wire);
   } catch {
     ucrNativeRtpE2eeCounters.sealDropped++;
     return null;
@@ -349,7 +370,10 @@ export async function ucrSealNativeRtpFrame(
     ucrNativeRtpE2eeCounters.sealedAudio++;
     ucrNativeRtpE2eeCounters.sealedAudioBytes += out.length;
     ucrNativeRtpE2eeCounters.plainAudioBytes += data.length;
-  } else ucrNativeRtpE2eeCounters.sealedVideo++;
+  } else {
+    ucrNativeRtpE2eeCounters.sealedVideo++;
+    if (route === "screen") ucrNativeRtpE2eeCounters.sealedScreen++;
+  }
   ucrNativeRtpE2eeCounters.sealedBytes += out.length;
   ucrNativeRtpE2eeCounters.plainBytes += data.length;
   return out.buffer;
@@ -357,9 +381,10 @@ export async function ucrSealNativeRtpFrame(
 
 /** Open one received frame. Returns the authenticated plaintext or null (drop). */
 export async function ucrOpenNativeRtpFrame(
-  endpoint: UcrNativeRtpE2eeEndpoint | null, kind: "audio" | "video", frame: EncodedFrameLike,
+  endpoint: UcrNativeRtpE2eeEndpoint | null, route: UcrNativeRtpRoute, frame: EncodedFrameLike,
 ): Promise<ArrayBuffer | null> {
   if (!endpoint) { ucrNativeRtpE2eeCounters.noEndpointDropped++; return null; }
+  const kind = ucrNativeRtpRouteMediaKind(route);
   const data = new Uint8Array(frame.data);
   const clear = kind === "video" ? ucrVp8ClearBytes(frame.type === "key") : 0;
   if (data.length <= clear) { ucrNativeRtpE2eeCounters.openRejected++; return null; }
@@ -367,10 +392,11 @@ export async function ucrOpenNativeRtpFrame(
   let canonical: Uint8Array | null;
   try { canonical = ucrExpandNativeRtpWire(endpoint, onRtp); } catch { canonical = null; }
   if (!canonical) { ucrNativeRtpE2eeCounters.openRejected++; return null; }
-  // Reject cross-kind substitution before the canonical replay reservation.
+  // Reject cross-kind AND cross-source (camera <-> screen) substitution
+  // before the canonical replay reservation.
   try {
     const header = decodeSfuForwardEnvelopeWire(canonical).frame.header;
-    if (header.mediaKind !== kind || (kind === "video" && header.videoSourceKind !== "camera")) return null;
+    if (header.mediaKind !== kind || (kind === "video" && header.videoSourceKind !== routeSource(route))) return null;
   } catch { return null; }
   const plain = await endpoint.openFromNativeRtp(canonical);
   if (!(plain instanceof Uint8Array)) { ucrNativeRtpE2eeCounters.openRejected++; return null; }
@@ -387,12 +413,16 @@ export async function ucrOpenNativeRtpFrame(
   if (kind === "audio") ucrNativeRtpE2eeCounters.openedAudio++;
   else ucrNativeRtpE2eeCounters.openedVideo++;
   ucrNativeRtpE2eeCounters.lastAuthenticatedOpenAt = Date.now();
+  if (route === "screen") {
+    ucrNativeRtpE2eeCounters.openedScreen++;
+    ucrNativeRtpE2eeCounters.lastScreenOpenAt = ucrNativeRtpE2eeCounters.lastAuthenticatedOpenAt;
+  }
   return plain.byteOffset === 0 && plain.byteLength === plain.buffer.byteLength
     ? plain.buffer as ArrayBuffer : plain.slice().buffer;
 }
 
 function pipe(
-  streams: EncodedStreamsLike, kind: "audio" | "video",
+  streams: EncodedStreamsLike, kind: UcrNativeRtpRoute,
   step: (frame: EncodedFrameLike) => Promise<ArrayBuffer | null>,
 ): void {
   void streams.readable.pipeThrough(new TransformStream<EncodedFrameLike, EncodedFrameLike>({
@@ -416,12 +446,17 @@ function pipe(
 export function installUcrNativeRtpE2ee(
   peer: {getTransceivers(): TransceiverLike[]},
   endpoint: () => UcrNativeRtpE2eeEndpoint | null,
+  // r11: the m-line (mid) the server offered for the separate screen-share
+  // sender; that transceiver uses the "screen" route, never the camera's.
+  options: {screenMid?: string | null} = {},
 ): number {
   let installed = 0;
   const lastFrameAt = new Map<string, number>();
   for (const transceiver of peer.getTransceivers()) {
-    const kind = transceiver.receiver.track?.kind;
-    if (kind !== "audio" && kind !== "video") continue;
+    const trackKind = transceiver.receiver.track?.kind;
+    if (trackKind !== "audio" && trackKind !== "video") continue;
+    const kind: UcrNativeRtpRoute = trackKind === "video" && options.screenMid != null &&
+      transceiver.mid === options.screenMid ? "screen" : trackKind;
     const sender = transceiver.sender as {createEncodedStreams?: () => EncodedStreamsLike};
     const receiver = transceiver.receiver as {createEncodedStreams?: () => EncodedStreamsLike};
     if (typeof sender.createEncodedStreams !== "function" ||

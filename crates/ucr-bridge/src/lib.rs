@@ -26,6 +26,10 @@ pub enum BridgeProviderFailureKind {
     Backpressure,
     RateLimited,
     Rejected,
+    /// The provider discarded event history for the durable cursor. Never
+    /// retried as transient: resuming would skip history that may contain
+    /// messages, so the host records an operator-visible halt instead.
+    HistoryGap,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,6 +496,13 @@ where
     {
         authorize(self.authorization, actor, BRIDGE_EVENTS_READ_PERMISSION)?;
         self.admit_provider(&actor.scope, integration_id, provider)?;
+        if self
+            .store
+            .bridge_ingress_halt(&actor.scope, integration_id)?
+            .is_some()
+        {
+            return Err(BridgeError::Provider(BridgeProviderFailureKind::HistoryGap));
+        }
         let expected = self
             .store
             .bridge_ingress_checkpoint(&actor.scope, integration_id)?;

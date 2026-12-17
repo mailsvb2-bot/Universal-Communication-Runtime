@@ -124,6 +124,8 @@ pub enum VkApiFailure {
     RateLimited,
     Ambiguous,
     MalformedResponse,
+    /// Long poll `failed:1`: history for the requested ts was discarded.
+    HistoryGap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,8 +369,9 @@ impl VkApiClient for VkHttpApiClient {
             }
             match failed {
                 // The provider discarded history for the requested timestamp.
-                // Do not advance a durable consumer cursor across an unverified gap.
-                1 => return Err(VkApiFailure::Ambiguous),
+                // Do not advance a durable consumer cursor across an unverified gap;
+                // report it as a gap (operator-visible halt), not as a transient error.
+                1 => return Err(VkApiFailure::HistoryGap),
                 2..=4 => {
                     *guard = None;
                     return Err(VkApiFailure::Ambiguous);
@@ -861,6 +864,8 @@ const fn map_send_failure(error: VkApiFailure) -> BridgeProviderFailure {
         VkApiFailure::Ambiguous | VkApiFailure::MalformedResponse => {
             BridgeProviderFailure::AcceptanceUnknown(BridgeProviderFailureKind::Unavailable)
         }
+        // Only the long-poll reader reports a gap; a send never does.
+        VkApiFailure::HistoryGap => not_accepted(BridgeProviderFailureKind::Unavailable),
     }
 }
 
@@ -871,6 +876,7 @@ const fn map_poll_failure(error: VkApiFailure) -> BridgeProviderFailure {
         VkApiFailure::Ambiguous | VkApiFailure::MalformedResponse => {
             not_accepted(BridgeProviderFailureKind::Unavailable)
         }
+        VkApiFailure::HistoryGap => not_accepted(BridgeProviderFailureKind::HistoryGap),
     }
 }
 
