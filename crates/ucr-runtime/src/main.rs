@@ -98,6 +98,15 @@ async fn run() -> Result<(), String> {
             namespace_id.as_deref(),
             subscription_id,
         ),
+        "check-bridge-worker" => {
+            let (scope, integration) = bridge_worker_target(tenant_id, namespace_id.as_deref())?;
+            let runtime = ProductionRuntime::open_existing(&database)?;
+            println!(
+                "{{\"bridge_ingress_lease_active\":{}}}",
+                runtime.bridge_ingress_lease_active_for(&scope, &integration)?
+            );
+            Ok(())
+        }
         "run-bridge-worker" => {
             run_bridge_worker(&database, tenant_id, namespace_id.as_deref()).await
         }
@@ -899,18 +908,11 @@ fn dispatch_webhook_once(
     Ok(())
 }
 
-async fn run_bridge_worker(
-    database: &PathBuf,
+fn bridge_worker_target(
     tenant_id: Option<String>,
     namespace_id: Option<&str>,
-) -> Result<(), String> {
-    use ucr_model::{
-        IntegrationId, NamespaceId, PrincipalId, PrincipalKind, PrincipalRef, ScopedPrincipal,
-        TenantId, TenantScope,
-    };
-    fn required(name: &str) -> Result<String, String> {
-        std::env::var(name).map_err(|_| format!("{name} is required"))
-    }
+) -> Result<(ucr_model::TenantScope, ucr_model::IntegrationId), String> {
+    use ucr_model::{IntegrationId, NamespaceId, TenantId, TenantScope};
     fn opaque(value: String) -> Result<OpaqueId, String> {
         OpaqueId::new(value).map_err(|_| "invalid bridge identifier".to_owned())
     }
@@ -922,14 +924,33 @@ async fn run_bridge_worker(
             .map(|value| opaque(value.to_owned()).map(NamespaceId::from_opaque))
             .transpose()?,
     };
+    let integration = IntegrationId::from_opaque(opaque(
+        std::env::var("UCR_BRIDGE_INTEGRATION_ID")
+            .map_err(|_| "UCR_BRIDGE_INTEGRATION_ID is required".to_owned())?,
+    )?);
+    Ok((scope, integration))
+}
+
+async fn run_bridge_worker(
+    database: &PathBuf,
+    tenant_id: Option<String>,
+    namespace_id: Option<&str>,
+) -> Result<(), String> {
+    use ucr_model::{PrincipalId, PrincipalKind, PrincipalRef, ScopedPrincipal};
+    fn required(name: &str) -> Result<String, String> {
+        std::env::var(name).map_err(|_| format!("{name} is required"))
+    }
+    let (scope, integration) = bridge_worker_target(tenant_id, namespace_id)?;
     let poller = ScopedPrincipal {
         scope,
         principal: PrincipalRef {
-            principal_id: PrincipalId::from_opaque(opaque(required("UCR_BRIDGE_POLLER_ID")?)?),
+            principal_id: PrincipalId::from_opaque(
+                OpaqueId::new(required("UCR_BRIDGE_POLLER_ID")?)
+                    .map_err(|_| "invalid bridge identifier".to_owned())?,
+            ),
             kind: PrincipalKind::ServiceAccount,
         },
     };
-    let integration = IntegrationId::from_opaque(opaque(required("UCR_BRIDGE_INTEGRATION_ID")?)?);
     let namespace = required("UCR_BRIDGE_EXTERNAL_NAMESPACE")?;
     let provider = bridge_provider_from_env()?;
     let runtime = Arc::new(ProductionRuntime::open_existing(database)?);
@@ -983,10 +1004,7 @@ fn bridge_retry_delay(outcome: Option<usize>, retry_delay: &mut Duration) -> Dur
         return *retry_delay;
     }
     let delay = *retry_delay;
-    eprintln!(
-        "UCR_BRIDGE_INGRESS_PROVIDER_RETRY delay_ms={}",
-        delay.as_millis()
-    );
+    eprintln!("UCR_BRIDGE_INGRESS_RETRY delay_ms={}", delay.as_millis());
     *retry_delay = (delay * 2).min(Duration::from_mins(1));
     delay
 }
@@ -1141,6 +1159,6 @@ fn hex_nibble(byte: u8) -> Result<u8, String> {
 }
 
 fn usage() -> String {
-    "usage: ucr-runtime <init|check|metrics|serve|serve-auth|serve-realtime|dispatch-webhook-once|run-webhook-worker|run-bridge-worker|run-recording-retention-worker> --database PATH [--bind ADDR] [--operator-bind LOOPBACK_ADDR] [...] | ucr-runtime reconcile-turn-secrets --turn-database PATH --turn-realm REALM --exclusive-turn-realm"
+    "usage: ucr-runtime <init|check|metrics|serve|serve-auth|serve-realtime|dispatch-webhook-once|run-webhook-worker|check-bridge-worker|run-bridge-worker|run-recording-retention-worker> --database PATH [--bind ADDR] [--operator-bind LOOPBACK_ADDR] [...] | ucr-runtime reconcile-turn-secrets --turn-database PATH --turn-realm REALM --exclusive-turn-realm"
         .to_owned()
 }

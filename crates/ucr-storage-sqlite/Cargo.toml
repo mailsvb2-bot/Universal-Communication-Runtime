@@ -14,7 +14,6 @@ ucr-core = { path = "../ucr-core" }
 ucr-model = { path = "../ucr-model" }
 ucr-protocol = { path = "../ucr-protocol" }
 
-[dev-dependencies]
 sha2 = "=0.11.0"
 
 [lints]

@@ -45,7 +45,7 @@ pub use first_party_session_store::{FirstPartySessionRecord, NewFirstPartySessio
 
 pub use runtime_worker_store::{
     RECORDING_PROVIDER_WORKER_KIND, RECORDING_RETENTION_WORKER_KIND, RuntimeWorkerLease,
-    WEBHOOK_DELIVERY_WORKER_KIND,
+    WEBHOOK_DELIVERY_WORKER_KIND, bridge_ingress_worker_kind,
 };
 
 use std::{fmt, path::Path, sync::Mutex, time::Duration};

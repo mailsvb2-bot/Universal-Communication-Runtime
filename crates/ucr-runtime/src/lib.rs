@@ -74,7 +74,7 @@ use ucr_sfu::{
 };
 use ucr_storage_sqlite::{
     RECORDING_PROVIDER_WORKER_KIND, RECORDING_RETENTION_WORKER_KIND, SqliteLocalStore,
-    WEBHOOK_DELIVERY_WORKER_KIND,
+    WEBHOOK_DELIVERY_WORKER_KIND, bridge_ingress_worker_kind,
 };
 use ucr_webhook::{
     HardenedWebhookSink, NativeTlsWebhookExecutor, SystemWebhookDnsResolver, WebhookSigningSecret,
@@ -751,17 +751,19 @@ pub struct RuntimeDiagnostics {
     pub storage_health: StorageHealth,
     pub runtime_mode: &'static str,
     pub bridge_ingress_lease_active: bool,
+    pub bridge_ingress_active_leases: usize,
 }
 
 impl RuntimeDiagnostics {
     #[must_use]
     pub fn json(&self) -> String {
         format!(
-            "{{\"runtime_mode\":\"{}\",\"schema_version\":{},\"storage_health\":\"{}\",\"bridge_ingress_lease_active\":{}}}",
+            "{{\"runtime_mode\":\"{}\",\"schema_version\":{},\"storage_health\":\"{}\",\"bridge_ingress_lease_active\":{},\"bridge_ingress_active_leases\":{}}}",
             self.runtime_mode,
             self.schema_version,
             health_label(self.storage_health),
-            self.bridge_ingress_lease_active
+            self.bridge_ingress_lease_active,
+            self.bridge_ingress_active_leases
         )
     }
 
@@ -776,10 +778,13 @@ impl RuntimeDiagnostics {
              # TYPE ucr_storage_healthy gauge\n\
              ucr_storage_healthy {}\n\
              # TYPE ucr_bridge_ingress_lease_active gauge\n\
-             ucr_bridge_ingress_lease_active {}\n",
+             ucr_bridge_ingress_lease_active {}\n\
+             # TYPE ucr_bridge_ingress_active_leases gauge\n\
+             ucr_bridge_ingress_active_leases {}\n",
             self.schema_version,
             healthy,
-            u8::from(self.bridge_ingress_lease_active)
+            u8::from(self.bridge_ingress_lease_active),
+            self.bridge_ingress_active_leases
         )
     }
 }
@@ -1488,10 +1493,27 @@ impl ProductionRuntime {
         diagnostics_for(self.store.as_ref())
     }
 
+    /// Returns only the live lease status for an explicitly selected integration.
+    ///
+    /// # Errors
+    /// Returns durable storage or runtime clock failures.
+    pub fn bridge_ingress_lease_active_for(
+        &self,
+        scope: &TenantScope,
+        integration: &ucr_model::IntegrationId,
+    ) -> Result<bool, String> {
+        let now = runtime_now_unix_ms()?;
+        self.store
+            .runtime_worker_lease(&bridge_ingress_worker_kind(scope, integration))
+            .map(|lease| lease.is_some_and(|lease| lease.lease_expires_unix_ms > now))
+            .map_err(|error| format!("read scoped bridge lease: {error:?}"))
+    }
+
     /// Execute one bounded bridge ingress page against the production durable store.
     ///
     /// The caller supplies an authorized polling principal and an explicitly configured
     /// external identity namespace. Ambiguous identities or devices fail closed.
+    /// A busy integration or transient provider error returns `Ok(None)` for bounded retry.
     /// # Errors
     /// Returns provider, mapping, authorization, lease or durable storage failures.
     pub fn dispatch_bridge_ingress_once(
@@ -1505,22 +1527,23 @@ impl ProductionRuntime {
             ExternalIdentityBindingStore, IdentityDeviceLookupStore, PrincipalIdentityLookupStore,
         };
         use ucr_model::{PrincipalKind, ScopedPrincipal};
-        const LEASE_KIND: &str = "bridge_ingress";
         const LEASE_MS: i64 = 120_000;
+        let lease_kind = bridge_ingress_worker_kind(&poller.scope, integration);
         let holder =
             generate_opaque_id().map_err(|_| "generate bridge worker lease holder".to_owned())?;
         let store = self.store.as_ref();
         if !store
             .try_acquire_runtime_worker_lease(
-                LEASE_KIND,
+                &lease_kind,
                 holder.as_str(),
                 runtime_now_unix_ms()?,
                 LEASE_MS,
             )
             .map_err(|error| format!("bridge lease: {error:?}"))?
         {
-            return Err("bridge ingress worker already active".to_owned());
+            return Ok(None);
         }
+        let lease_lost = std::cell::Cell::new(false);
         let overlay = ucr_overlay::OverlayRuntime::new(store, store);
         let result = ucr_bridge::BridgeRuntime::new(store, store).process_ingress_page(
             poller,
@@ -1531,7 +1554,8 @@ impl ProductionRuntime {
                 use ucr_bridge::BridgeError;
                 let now = runtime_now_unix_ms()
                     .map_err(|_| BridgeError::Store(DurableStoreError::Unavailable))?;
-                if !store.renew_runtime_worker_lease(LEASE_KIND, holder.as_str(), now, LEASE_MS)? {
+                if !store.renew_runtime_worker_lease(&lease_kind, holder.as_str(), now, LEASE_MS)? {
+                    lease_lost.set(true);
                     return Err(BridgeError::Store(DurableStoreError::Conflict));
                 }
                 Self::authorize_bridge_identity_reads(store, poller, &event.scope)?;
@@ -1574,17 +1598,20 @@ impl ProductionRuntime {
             || {
                 let now = runtime_now_unix_ms()
                     .map_err(|_| ucr_bridge::BridgeError::Store(DurableStoreError::Unavailable))?;
-                if !store.renew_runtime_worker_lease(LEASE_KIND, holder.as_str(), now, LEASE_MS)? {
+                if !store.renew_runtime_worker_lease(&lease_kind, holder.as_str(), now, LEASE_MS)? {
+                    lease_lost.set(true);
                     return Err(ucr_bridge::BridgeError::Store(DurableStoreError::Conflict));
                 }
                 Ok(())
             },
         );
         let released = store
-            .release_runtime_worker_lease(LEASE_KIND, holder.as_str())
+            .release_runtime_worker_lease(&lease_kind, holder.as_str())
             .map_err(|error| format!("release bridge lease: {error:?}"))?;
-        if !released {
-            return Err("bridge ingress worker lease lost".to_owned());
+        if !released || lease_lost.get() {
+            // No checkpoint is advanced after failed renewal. The next attempt
+            // reacquires the scoped lease and resumes from the durable checkpoint.
+            return Ok(None);
         }
         bridge_ingress_attempt_outcome(result)
     }
@@ -4243,13 +4270,6 @@ fn bridge_ingress_attempt_outcome(
     }
 }
 
-fn bridge_ingress_lease_active(store: &SqliteLocalStore, now_unix_ms: i64) -> Result<bool, String> {
-    store
-        .runtime_worker_lease("bridge_ingress")
-        .map(|lease| lease.is_some_and(|lease| lease.lease_expires_unix_ms > now_unix_ms))
-        .map_err(|error| format!("read bridge ingress lease: {error:?}"))
-}
-
 fn diagnostics_for(store: &SqliteLocalStore) -> Result<RuntimeDiagnostics, String> {
     let schema_version = store
         .schema_version()
@@ -4257,11 +4277,15 @@ fn diagnostics_for(store: &SqliteLocalStore) -> Result<RuntimeDiagnostics, Strin
     let storage_health = store
         .health()
         .map_err(|error| format!("read durable storage health: {error:?}"))?;
+    let bridge_ingress_active_leases = store
+        .active_bridge_ingress_lease_count(runtime_now_unix_ms()?)
+        .map_err(|error| format!("read bridge ingress leases: {error:?}"))?;
     Ok(RuntimeDiagnostics {
         schema_version,
         storage_health,
         runtime_mode: RUNTIME_MODE,
-        bridge_ingress_lease_active: bridge_ingress_lease_active(store, runtime_now_unix_ms()?)?,
+        bridge_ingress_lease_active: bridge_ingress_active_leases > 0,
+        bridge_ingress_active_leases,
     })
 }
 
@@ -6168,7 +6192,7 @@ mod tests {
     fn provision_ingress_sender(
         store: &SqliteLocalStore,
         sender: &ucr_model::ScopedPrincipal,
-        integration: &ucr_model::IntegrationId,
+        events: &[ucr_model::BridgeInboundEvent],
     ) {
         use ucr_core::{
             DeviceLifecycleStore, ExternalIdentityBindingStore, GroupStore, IdentityStore,
@@ -6192,15 +6216,17 @@ mod tests {
                 expires_at_unix_ms: None,
             })
             .expect("identity");
-        store
-            .persist_external_identity_binding(&ExternalIdentityBinding {
-                scope: scope.clone(),
-                integration_id: integration.clone(),
-                external_namespace: "vendor.test.actor".to_owned(),
-                external_entity_id: b"actor".to_vec(),
-                identity_id: identity_id.clone(),
-            })
-            .expect("external binding");
+        for event in events {
+            store
+                .persist_external_identity_binding(&ExternalIdentityBinding {
+                    scope: scope.clone(),
+                    integration_id: event.integration_id.clone(),
+                    external_namespace: "vendor.test.actor".to_owned(),
+                    external_entity_id: event.external_actor_id.clone().expect("external actor"),
+                    identity_id: identity_id.clone(),
+                })
+                .expect("external binding");
+        }
         store
             .persist_principal_identity_binding(&PrincipalIdentityBinding {
                 scope: scope.clone(),
@@ -6243,10 +6269,13 @@ mod tests {
                     },
                     public_policy: None,
                     media_state: GroupMediaState::Idle,
-                    bridge_mappings: vec![GroupBridgeMapping {
-                        integration_id: integration.clone(),
-                        external_group_id: b"room".to_vec(),
-                    }],
+                    bridge_mappings: events
+                        .iter()
+                        .map(|event| GroupBridgeMapping {
+                            integration_id: event.integration_id.clone(),
+                            external_group_id: event.external_conversation_id.clone(),
+                        })
+                        .collect(),
                     replication_generation: 0,
                     revision: 0,
                 },
@@ -6321,7 +6350,7 @@ mod tests {
                 generation: 1,
             })
             .expect("registration");
-        provision_ingress_sender(store, &sender, &integration);
+        provision_ingress_sender(store, &sender, &provider.page.events);
         grant_ingress_prerequisites(store, &poller, &sender);
         let id = ucr_protocol::bridge_inbound_message_id(&provider.page.events[0]).expect("id");
         let initial = store
@@ -6380,6 +6409,349 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[derive(Debug)]
+    struct BridgePollGate {
+        entered: std::sync::mpsc::Sender<()>,
+        released: Mutex<bool>,
+        wake: std::sync::Condvar,
+    }
+
+    impl BridgePollGate {
+        fn enter(&self) {
+            self.entered.send(()).expect("poll entered");
+            let (released, _) = self
+                .wake
+                .wait_timeout_while(
+                    self.released.lock().expect("gate"),
+                    Duration::from_secs(30),
+                    |released| !*released,
+                )
+                .expect("wait for concurrent polls");
+            assert!(*released, "concurrent polls did not release");
+        }
+
+        fn release(&self) {
+            *self.released.lock().expect("gate") = true;
+            self.wake.notify_all();
+        }
+    }
+
+    #[derive(Debug)]
+    struct BridgeTestClient {
+        gate: Option<Arc<BridgePollGate>>,
+        fail: bool,
+    }
+
+    impl BridgeTestClient {
+        fn enter(&self) {
+            if let Some(gate) = &self.gate {
+                gate.enter();
+            }
+        }
+    }
+
+    impl ucr_bridge_telegram::TelegramApiClient for BridgeTestClient {
+        fn send_text(
+            &self,
+            _: &ucr_bridge_telegram::TelegramChatTarget,
+            _: &str,
+        ) -> Result<ucr_bridge_telegram::TelegramSentMessage, ucr_bridge_telegram::TelegramApiFailure>
+        {
+            panic!("ingress must not send")
+        }
+
+        fn poll_text_updates(
+            &self,
+            _: Option<i64>,
+            _: usize,
+        ) -> Result<ucr_bridge_telegram::TelegramUpdateBatch, ucr_bridge_telegram::TelegramApiFailure>
+        {
+            self.enter();
+            if self.fail {
+                return Err(ucr_bridge_telegram::TelegramApiFailure::RateLimited);
+            }
+            Ok(ucr_bridge_telegram::TelegramUpdateBatch {
+                updates: vec![ucr_bridge_telegram::TelegramTextUpdate {
+                    update_id: 1,
+                    chat_id: 42,
+                    actor_id: Some(7),
+                    text: "telegram".to_owned(),
+                    occurred_at_unix_seconds: 1_700_000_000,
+                }],
+                next_offset: Some(2),
+            })
+        }
+    }
+
+    impl ucr_bridge_vk::VkApiClient for BridgeTestClient {
+        fn send_text(
+            &self,
+            _: ucr_bridge_vk::VkPeerTarget,
+            _: i32,
+            _: &str,
+        ) -> Result<ucr_bridge_vk::VkSentMessage, ucr_bridge_vk::VkApiFailure> {
+            panic!("ingress must not send")
+        }
+
+        fn poll_text_events(
+            &self,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<ucr_bridge_vk::VkEventBatch, ucr_bridge_vk::VkApiFailure> {
+            self.enter();
+            Ok(ucr_bridge_vk::VkEventBatch {
+                events: vec![ucr_bridge_vk::VkTextEvent {
+                    event_id: "1".to_owned(),
+                    peer_id: 42,
+                    actor_id: 7,
+                    text: "vk".to_owned(),
+                    occurred_at_unix_seconds: 1_700_000_000,
+                }],
+                next_cursor: "2".to_owned(),
+            })
+        }
+    }
+
+    impl ucr_bridge_max::MaxApiClient for BridgeTestClient {
+        fn send_text(
+            &self,
+            _: ucr_bridge_max::MaxTarget,
+            _: &str,
+        ) -> Result<ucr_bridge_max::MaxSentMessage, ucr_bridge_max::MaxApiFailure> {
+            panic!("ingress must not send")
+        }
+
+        fn poll_text_updates(
+            &self,
+            _: Option<i64>,
+            _: usize,
+        ) -> Result<ucr_bridge_max::MaxUpdateBatch, ucr_bridge_max::MaxApiFailure> {
+            self.enter();
+            Ok(ucr_bridge_max::MaxUpdateBatch {
+                updates: vec![ucr_bridge_max::MaxTextUpdate {
+                    event_id: "1".to_owned(),
+                    chat_id: 42,
+                    actor_id: Some(7),
+                    text: "max".to_owned(),
+                    occurred_at_unix_ms: 1_700_000_000_000,
+                }],
+                next_marker: Some(2),
+            })
+        }
+    }
+
+    fn bridge_test_providers(
+        gate: Option<&Arc<BridgePollGate>>,
+        fail_telegram: bool,
+    ) -> [Box<dyn ucr_bridge::BridgeProvider>; 3] {
+        let client = |fail| BridgeTestClient {
+            gate: gate.cloned(),
+            fail,
+        };
+        [
+            Box::new(ucr_bridge_telegram::TelegramProvider::new(client(
+                fail_telegram,
+            ))),
+            Box::new(ucr_bridge_vk::VkProvider::new(client(false))),
+            Box::new(ucr_bridge_max::MaxProvider::new(client(false))),
+        ]
+    }
+
+    fn run_concurrent_bridge_polls(
+        path: &Path,
+        observer: &ProductionRuntime,
+        poller: &ucr_model::ScopedPrincipal,
+        integrations: &[ucr_model::IntegrationId; 3],
+        healthy: &[Box<dyn ucr_bridge::BridgeProvider>; 3],
+    ) -> Vec<Result<Option<usize>, String>> {
+        let runners: Vec<_> = (0..3)
+            .map(|_| ProductionRuntime::open_existing(path).expect("independent runtime"))
+            .collect();
+        let (entered, receiver) = std::sync::mpsc::channel();
+        let gate = Arc::new(BridgePollGate {
+            entered,
+            released: Mutex::new(false),
+            wake: std::sync::Condvar::new(),
+        });
+        let providers = bridge_test_providers(Some(&gate), true);
+        std::thread::scope(|threads| {
+            let handles: Vec<_> = runners
+                .iter()
+                .zip(integrations)
+                .zip(&providers)
+                .map(|((runner, integration), provider)| {
+                    threads.spawn(move || {
+                        runner.dispatch_bridge_ingress_once(
+                            poller,
+                            integration,
+                            provider.as_ref(),
+                            "vendor.test.actor",
+                        )
+                    })
+                })
+                .collect();
+            let all_entered =
+                (0..3).all(|_| receiver.recv_timeout(Duration::from_secs(10)).is_ok());
+            let diagnostics = observer.diagnostics();
+            let scoped: Vec<_> = integrations
+                .iter()
+                .map(|integration| {
+                    observer.bridge_ingress_lease_active_for(&poller.scope, integration)
+                })
+                .collect();
+            let contender = observer.dispatch_bridge_ingress_once(
+                poller,
+                &integrations[0],
+                healthy[0].as_ref(),
+                "vendor.test.actor",
+            );
+            gate.release();
+            assert!(all_entered, "three provider polls must overlap");
+            assert_eq!(
+                diagnostics
+                    .expect("diagnostics")
+                    .bridge_ingress_active_leases,
+                3
+            );
+            assert_eq!(scoped, vec![Ok(true), Ok(true), Ok(true)]);
+            assert_eq!(contender, Ok(None), "same integration must not poll twice");
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("worker"))
+                .collect::<Vec<_>>()
+        })
+    }
+
+    fn assert_bridge_ingress_order(
+        store: &SqliteLocalStore,
+        scope: &TenantScope,
+        events: &[ucr_model::BridgeInboundEvent],
+    ) {
+        use ucr_core::MessageStore;
+
+        let telegram_id = ucr_protocol::bridge_inbound_message_id(&events[0]).expect("id");
+        let mut orders = Vec::new();
+        for event in events {
+            let id = ucr_protocol::bridge_inbound_message_id(event).expect("id");
+            let message = store.message(scope, &id).expect("read").expect("message");
+            assert_eq!(message.content, event.payload);
+            assert_eq!(
+                message.origin.integration_id.as_ref(),
+                Some(&event.integration_id)
+            );
+            orders.push(message.logical_order);
+        }
+        orders.sort_unstable();
+        assert_eq!(orders, vec![1, 2, 3]);
+        assert_eq!(
+            store
+                .message(scope, &telegram_id)
+                .expect("read")
+                .expect("message")
+                .logical_order,
+            3
+        );
+    }
+
+    #[test]
+    fn production_bridge_ingress_runs_three_real_adapters_concurrently_and_recovers() {
+        use ucr_core::{BridgeIngressStore, BridgeRegistrationStore, MessageStore};
+        use ucr_model::{
+            BridgeRegistration, BridgeRegistrationState, IntegrationId, PrincipalId, PrincipalKind,
+            PrincipalRef, ScopedPrincipal,
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "ucr-bridge-concurrent-{}.sqlite",
+            generate_opaque_id().expect("id").as_str()
+        ));
+        ProductionRuntime::initialize_database(&path).expect("initialize");
+        let observer = ProductionRuntime::open_existing(&path).expect("runtime");
+        let store = observer.store.as_ref();
+        let scope = TenantScope {
+            tenant_id: TenantId::from_opaque(OpaqueId::new("tenant").expect("id")),
+            namespace_id: None,
+        };
+        let principal = |name, kind| ScopedPrincipal {
+            scope: scope.clone(),
+            principal: PrincipalRef {
+                principal_id: PrincipalId::from_opaque(OpaqueId::new(name).expect("id")),
+                kind,
+            },
+        };
+        let sender = principal("sender", PrincipalKind::Person);
+        let poller = principal("poller", PrincipalKind::ServiceAccount);
+        let integrations = ["telegram", "vk", "max"]
+            .map(|name| IntegrationId::from_opaque(OpaqueId::new(name).expect("id")));
+        let healthy = bridge_test_providers(None, false);
+        let mut pages = Vec::new();
+        for (integration, provider) in integrations.iter().zip(&healthy) {
+            store
+                .install_bridge_registration(&BridgeRegistration {
+                    scope: scope.clone(),
+                    integration_id: integration.clone(),
+                    manifest: provider.manifest(),
+                    state: BridgeRegistrationState::Active,
+                    generation: 1,
+                })
+                .expect("registration");
+            pages.push(
+                provider
+                    .poll_events(&scope, integration, None, 100)
+                    .expect("page"),
+            );
+        }
+        let events: Vec<_> = pages.iter().flat_map(|page| page.events.clone()).collect();
+        provision_ingress_sender(store, &sender, &events);
+        grant_ingress_prerequisites(store, &poller, &sender);
+        ingress_grant(
+            store,
+            &sender,
+            ucr_protocol::BRIDGE_INGRESS_AUTHOR_PERMISSION,
+        );
+
+        let initial = store
+            .bridge_ingress_checkpoint(&scope, &integrations[0])
+            .expect("checkpoint");
+        let results =
+            run_concurrent_bridge_polls(&path, &observer, &poller, &integrations, &healthy);
+        assert_eq!(results, vec![Ok(None), Ok(Some(1)), Ok(Some(1))]);
+        assert_eq!(
+            store.bridge_ingress_checkpoint(&scope, &integrations[0]),
+            Ok(initial)
+        );
+        assert_eq!(
+            observer
+                .diagnostics()
+                .expect("diagnostics")
+                .bridge_ingress_active_leases,
+            0
+        );
+        for (integration, page) in integrations.iter().zip(&pages).skip(1) {
+            assert_eq!(
+                store
+                    .bridge_ingress_checkpoint(&scope, integration)
+                    .expect("checkpoint")
+                    .cursor,
+                page.next_cursor
+            );
+        }
+        let telegram_id = ucr_protocol::bridge_inbound_message_id(&events[0]).expect("id");
+        assert_eq!(store.message(&scope, &telegram_id), Ok(None));
+        assert_eq!(
+            observer.dispatch_bridge_ingress_once(
+                &poller,
+                &integrations[0],
+                healthy[0].as_ref(),
+                "vendor.test.actor",
+            ),
+            Ok(Some(1))
+        );
+        assert_bridge_ingress_order(store, &scope, &events);
+        drop(observer);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn bridge_ingress_retries_only_transient_provider_failures() {
         use ucr_bridge::{BridgeError, BridgeProviderFailureKind};
@@ -6418,6 +6790,7 @@ mod tests {
             storage_health: StorageHealth::Healthy,
             runtime_mode: RUNTIME_MODE,
             bridge_ingress_lease_active: false,
+            bridge_ingress_active_leases: 0,
         };
         let json = diagnostics.json();
         let metrics = diagnostics.prometheus();
