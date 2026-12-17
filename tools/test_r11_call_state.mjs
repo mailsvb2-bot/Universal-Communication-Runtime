@@ -54,5 +54,38 @@ await check("screen m-line is found by its msid, never the camera",async()=>{
   assert.equal(c.f(sdp),"2");assert.equal(c.f(sdp.replace("ucr-e2ee screen","ucr-e2ee video2")),null);
 });
 
+await check("audio-only direct call blocks screen capture and native publication",async()=>{
+  const policy=slice("function policyAllows(kind){","\n}\n");
+  const publish=slice("async function ucrPublishScreenTrack(){","\n}\n");
+  const start=slice("async function startScreenShare(){","\n}\n");
+  let picker=0;
+  const track={contentHint:"detail"};
+  const sender={track,async replaceTrack(t){this.track=t;}};
+  const c={claims:{call_id:"fp-m-test"},firstPartyAcceptedMediaKind:"audio",mediaPolicy:null,
+    sessionActive:true,mediaActive:true,navigator:{mediaDevices:{getDisplayMedia(){picker++;}}},
+    screenStream:{getVideoTracks:()=>[track]},ucrScreenTransceiver:()=>({sender}),window:{}};
+  vm.runInNewContext(policy+publish+start+"\nthis.allow=policyAllows;this.start=startScreenShare;this.publish=ucrPublishScreenTrack;",c);
+  assert.equal(c.allow("audio"),true);
+  assert.equal(c.allow("camera"),false);
+  assert.equal(c.allow("screen"),false);
+  await assert.rejects(c.start(),/Screen sharing is not allowed/);
+  assert.equal(picker,0);
+  await c.publish();
+  assert.equal(sender.track,null,"revoked screen must not be reattached");
+  c.firstPartyAcceptedMediaKind=null;
+  assert.equal(c.allow("screen"),false,"unverified acceptance also fails closed");
+  c.firstPartyAcceptedMediaKind="video";
+  assert.equal(c.allow("screen"),true);
+  await c.publish();
+  assert.equal(sender.track,track);
+  c.mediaPolicy={screen_share_allowed:false};
+  assert.equal(c.allow("screen"),false);
+  await c.publish();
+  assert.equal(sender.track,null);
+  c.claims={call_id:"conference-test"};
+  c.mediaPolicy={screen_share_allowed:true};
+  assert.equal(c.allow("screen"),true,"conference policy remains authoritative");
+});
+
 assert.deepEqual(failures,[],"failed: "+failures.join(", "));
 console.log("r11 call state: all checks passed");

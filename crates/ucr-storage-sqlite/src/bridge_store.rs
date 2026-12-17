@@ -1066,7 +1066,6 @@ fn verify_checkpoint_table(connection: &Connection) -> Result<(), DurableStoreEr
     )
 }
 
-/// Remove at most one bounded batch of expired dedupe keys of one integration.
 pub(super) fn create_v60_objects(transaction: &Transaction<'_>) -> Result<(), DurableStoreError> {
     transaction
         .execute_batch(V60_OBJECTS_SQL)

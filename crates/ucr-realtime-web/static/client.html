@@ -4459,11 +4459,10 @@ function ucrResumeVisibleNativeVideo(){
     window.ucrRequestRemoteVideoKeyframe?.();
 }
 function policyAllows(kind){
-  // A Direct Call explicitly accepted as AUDIO never permits camera capture,
-  // even if a generic conference policy would allow video and the saved local
-  // preference says video=true. This is checked before getUserMedia and on
-  // every subsequent camera toggle/source replacement.
-  if(kind==="camera"&&claims?.call_id?.startsWith("fp-m-")&&
+  // First-party Direct Calls require a verified VIDEO acceptance for every
+  // video source, including screen sharing. This restriction precedes any
+  // generic conference policy, device picker, or native RTP publication.
+  if((kind==="camera"||kind==="screen")&&claims?.call_id?.startsWith("fp-m-")&&
      firstPartyAcceptedMediaKind!=="video")return false;
   if(!mediaPolicy)return true;
   if(kind==="audio")return mediaPolicy.publish_audio_allowed===true;
@@ -4483,7 +4482,7 @@ async function ucrPublishScreenTrack(){
   const transceiver=ucrScreenTransceiver();
   if(!transceiver)return 0;
   transceiver.sender.__ucrScreen=true;
-  const track=screenStream?.getVideoTracks()[0]||null;
+  const track=policyAllows("screen")?(screenStream?.getVideoTracks()[0]||null):null;
   if(track&&track.contentHint!=="detail")track.contentHint="detail";
   if(transceiver.sender.track!==track)await transceiver.sender.replaceTrack(track);
   if(track)await window.__ucrApplyNativeScreenParams?.();
@@ -6061,8 +6060,9 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
           // Separate screen sender: sendrecv only when policy allows it; an
           // active share (e.g. across a peer rebuild) is re-attached here.
           transceiver.sender.__ucrScreen=true;
-          const screen=screenStream?.getVideoTracks()[0]||null;
-          transceiver.direction=screen||policyAllows("screen")?"sendrecv":"recvonly";
+          const screenAllowed=policyAllows("screen");
+          const screen=screenAllowed?(screenStream?.getVideoTracks()[0]||null):null;
+          transceiver.direction=screenAllowed?"sendrecv":"recvonly";
           if(screen){try{screen.contentHint="detail";}catch(_){}await transceiver.sender.replaceTrack(screen);ensureOwnedPeer();}
           continue;
         }

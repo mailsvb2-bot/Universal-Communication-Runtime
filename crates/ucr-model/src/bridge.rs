@@ -225,8 +225,8 @@ pub enum BridgeIngressHaltReason {
     HistoryGapRequiresAcknowledgement,
 }
 
-/// Durable, operator-visible ingress halt. Cleared by the next committed
-/// checkpoint advance (including an acknowledged gap).
+/// Durable, operator-visible ingress halt. Cleared only by an explicitly
+/// acknowledged history gap committed against the current checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BridgeIngressHalt {
     pub reason: BridgeIngressHaltReason,
