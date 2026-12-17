@@ -30,6 +30,27 @@ The SDK also exposes bounded provider event pages. Polling requires `ucr.bridge.
 
 Provider events do not automatically become canonical Messages or Identities in Phase 31. Concrete provider adapters in later phases normalize them through existing UCR owners; Overlay Conversation composition remains a later phase.
 
+## Durable ingress worker composition
+
+The production runtime's `run-bridge-worker` command uses the existing SQLite
+runtime-worker lease table. Its lease is scoped to the exact tenant, optional
+namespace and IntegrationId, not the provider name or polling Principal.
+Distinct integrations may poll concurrently; two workers for the same
+integration cannot hold a live lease. Contention and transient provider
+failures back off; lost leases retry from the canonical durable checkpoint.
+Only the existing Overlay/authorized Group Message and Bridge checkpoint
+owners persist outcomes. A provider poll is not delivery evidence.
+
+Operators may run one process per explicitly configured integration. The
+existing `check` and `metrics` commands expose an aggregate active lease count
+and the existing boolean; `check-bridge-worker --database PATH --tenant-id ID
+[--namespace-id ID]` with `UCR_BRIDGE_INTEGRATION_ID` reports the selected
+lease, without requiring the provider token. A lease is an in-flight poll
+indicator, not a guarantee of upstream connectivity. Stop all old
+global-lease bridge workers before starting scoped workers during an upgrade;
+an unexpired legacy lease blocks new scoped acquisitions. No database schema
+migration is required. Do not mix old and new runtime binaries.
+
 ## Permissions and privacy
 
 Bridge registration read/manage, outbound execute and inbound event read use independent permissions: `ucr.bridge.registration.read`, `ucr.bridge.registration.manage`, `ucr.bridge.execute`, and `ucr.bridge.events.read`.

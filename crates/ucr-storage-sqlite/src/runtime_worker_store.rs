@@ -1,11 +1,16 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use sha2::{Digest, Sha256};
 use ucr_core::DurableStoreError;
+use ucr_model::{IntegrationId, TenantScope};
 
 use super::{SqliteLocalStore, map_schema_change_error, map_sqlite_error, verify_table_columns};
 
 pub const WEBHOOK_DELIVERY_WORKER_KIND: &str = "webhook_delivery";
 pub const RECORDING_RETENTION_WORKER_KIND: &str = "recording_retention";
 pub const RECORDING_PROVIDER_WORKER_KIND: &str = "recording_provider";
+const LEGACY_BRIDGE_INGRESS_KIND: &str = "bridge_ingress";
+const BRIDGE_INGRESS_PREFIX: &str = "bridge_ingress:";
+const BRIDGE_INGRESS_PATTERN: &str = "bridge_ingress:*";
 const MAX_WORKER_KIND_BYTES: usize = 64;
 const MAX_HOLDER_ID_BYTES: usize = 128;
 const MAX_WORKER_LEASE_MS: i64 = 10 * 60 * 1000;
@@ -21,6 +26,34 @@ CREATE TABLE runtime_worker_leases (
         CHECK(lease_expires_unix_ms > heartbeat_unix_ms)
 ) WITHOUT ROWID;
 ";
+
+/// Stable, bounded lease key for one exact tenant/namespace/integration.
+/// The 192-bit domain-separated digest avoids ambiguous concatenation and keeps the
+/// existing schema's 64-byte limit without exposing tenant or integration identifiers.
+#[must_use]
+pub fn bridge_ingress_worker_kind(scope: &TenantScope, integration: &IntegrationId) -> String {
+    fn push(hash: &mut Sha256, bytes: &[u8]) {
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hash = Sha256::new();
+    hash.update(b"UCR-BRIDGE-INGRESS-LEASE-V1");
+    push(&mut hash, scope.tenant_id.as_opaque().as_wire_bytes());
+    if let Some(namespace) = &scope.namespace_id {
+        hash.update([1]);
+        push(&mut hash, namespace.as_opaque().as_wire_bytes());
+    } else {
+        hash.update([0]);
+    }
+    push(&mut hash, integration.as_opaque().as_wire_bytes());
+    let mut key = String::from(BRIDGE_INGRESS_PREFIX);
+    for byte in hash.finalize().into_iter().take(24) {
+        key.push(char::from(HEX[usize::from(byte >> 4)]));
+        key.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    key
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeWorkerLease {
@@ -73,6 +106,7 @@ pub(super) fn verify_v43_objects(connection: &Connection) -> Result<(), DurableS
 impl SqliteLocalStore {
     /// Atomically acquires one deployment worker lease when it is absent, expired, or already
     /// owned by the same holder. Another live holder is never overwritten.
+    /// A legacy global bridge lease fences scoped bridge acquisitions and vice versa.
     ///
     /// # Errors
     /// Rejects invalid identifiers/timestamps and returns explicit storage failures.
@@ -90,17 +124,55 @@ impl SqliteLocalStore {
             .execute(
                 "INSERT INTO runtime_worker_leases (
                     worker_kind, holder_id, heartbeat_unix_ms, lease_expires_unix_ms
-                 ) VALUES (?1, ?2, ?3, ?4)
+                 ) SELECT ?1, ?2, ?3, ?4
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM runtime_worker_leases
+                     WHERE lease_expires_unix_ms > ?3 AND (
+                         (?1 GLOB ?5 AND worker_kind = ?6)
+                         OR (?1 = ?6 AND worker_kind GLOB ?5)
+                     )
+                 )
                  ON CONFLICT(worker_kind) DO UPDATE SET
                     holder_id = excluded.holder_id,
                     heartbeat_unix_ms = excluded.heartbeat_unix_ms,
                     lease_expires_unix_ms = excluded.lease_expires_unix_ms
                  WHERE runtime_worker_leases.holder_id = excluded.holder_id
                     OR runtime_worker_leases.lease_expires_unix_ms <= excluded.heartbeat_unix_ms",
-                params![worker_kind, holder_id, now_unix_ms, lease_expires_unix_ms],
+                params![
+                    worker_kind,
+                    holder_id,
+                    now_unix_ms,
+                    lease_expires_unix_ms,
+                    BRIDGE_INGRESS_PATTERN,
+                    LEGACY_BRIDGE_INGRESS_KIND,
+                ],
             )
             .map_err(|error| map_sqlite_error(&error))?;
         Ok(changed == 1)
+    }
+
+    /// Counts live bridge ingress leases, including a legacy deployment lease during upgrade.
+    /// No scope, integration, or holder identifiers are returned.
+    ///
+    /// # Errors
+    /// Returns explicit storage errors or rejects a negative timestamp.
+    pub fn active_bridge_ingress_lease_count(
+        &self,
+        now_unix_ms: i64,
+    ) -> Result<usize, DurableStoreError> {
+        if now_unix_ms < 0 {
+            return Err(DurableStoreError::InvalidRecord);
+        }
+        let connection = self.lock_connection()?;
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM runtime_worker_leases
+                 WHERE lease_expires_unix_ms > ?1 AND (worker_kind GLOB ?2 OR worker_kind = ?3)",
+                params![now_unix_ms, BRIDGE_INGRESS_PATTERN, LEGACY_BRIDGE_INGRESS_KIND],
+                |row| row.get(0),
+            )
+            .map_err(|error| map_sqlite_error(&error))?;
+        usize::try_from(count).map_err(|_| DurableStoreError::Corrupt)
     }
 
     /// Renews an unexpired lease held by the exact same worker.
@@ -377,6 +449,97 @@ mod tests {
                 .expect("read migrated lease"),
             None
         );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn bridge_leases_isolate_scope_and_integration_and_fence_legacy_workers() {
+        use ucr_model::{NamespaceId, OpaqueId, TenantId};
+
+        let oid = |value: &str| OpaqueId::new(value).expect("id");
+        let scope = TenantScope {
+            tenant_id: TenantId::from_opaque(oid("tenant")),
+            namespace_id: None,
+        };
+        let namespace_scope = TenantScope {
+            namespace_id: Some(NamespaceId::from_opaque(oid("namespace"))),
+            ..scope.clone()
+        };
+        let other_tenant = TenantScope {
+            tenant_id: TenantId::from_opaque(oid("other")),
+            ..scope.clone()
+        };
+        let integration = IntegrationId::from_opaque(oid("telegram"));
+        let keys = [
+            bridge_ingress_worker_kind(&scope, &integration),
+            bridge_ingress_worker_kind(&scope, &IntegrationId::from_opaque(oid("vk"))),
+            bridge_ingress_worker_kind(&namespace_scope, &integration),
+            bridge_ingress_worker_kind(&other_tenant, &integration),
+        ];
+        assert_eq!(keys[0], bridge_ingress_worker_kind(&scope, &integration));
+        for (index, key) in keys.iter().enumerate() {
+            assert!(key.len() <= MAX_WORKER_KIND_BYTES);
+            assert!(!keys[..index].contains(key));
+        }
+
+        let path = temp_db();
+        let first = SqliteLocalStore::open(&path).expect("open");
+        let second = SqliteLocalStore::open(&path).expect("open independent connection");
+        assert!(
+            first
+                .try_acquire_runtime_worker_lease(LEGACY_BRIDGE_INGRESS_KIND, "legacy", 1_000, 100)
+                .expect("legacy lease")
+        );
+        assert!(
+            !second
+                .try_acquire_runtime_worker_lease(&keys[0], "worker-a", 1_050, 100)
+                .expect("legacy fences scoped")
+        );
+        assert_eq!(second.active_bridge_ingress_lease_count(1_050), Ok(1));
+        for key in &keys {
+            assert!(
+                first
+                    .try_acquire_runtime_worker_lease(key, "worker-a", 1_100, 100)
+                    .expect("independent lease after legacy expiry")
+            );
+        }
+        assert_eq!(second.active_bridge_ingress_lease_count(1_100), Ok(4));
+        assert!(
+            !second
+                .try_acquire_runtime_worker_lease(&keys[0], "worker-b", 1_150, 100)
+                .expect("same integration exclusive")
+        );
+        assert!(
+            !second
+                .try_acquire_runtime_worker_lease(LEGACY_BRIDGE_INGRESS_KIND, "legacy", 1_150, 100)
+                .expect("scoped fences legacy")
+        );
+        assert!(
+            first
+                .renew_runtime_worker_lease(&keys[1], "worker-a", 1_150, 100)
+                .expect("renew unrelated")
+        );
+        drop(first);
+        let reopened = SqliteLocalStore::open(&path).expect("reopen");
+        assert_eq!(reopened.active_bridge_ingress_lease_count(1_200), Ok(1));
+        assert!(
+            second
+                .try_acquire_runtime_worker_lease(&keys[0], "worker-b", 1_200, 100)
+                .expect("takeover after expiry")
+        );
+        assert!(
+            !reopened
+                .renew_runtime_worker_lease(&keys[0], "worker-a", 1_201, 100)
+                .expect("stale holder cannot renew")
+        );
+        assert!(
+            !reopened
+                .release_runtime_worker_lease(&keys[0], "worker-a")
+                .expect("stale holder cannot release")
+        );
+        assert_eq!(reopened.active_bridge_ingress_lease_count(1_201), Ok(2));
+        drop(second);
+        drop(reopened);
         let _ = fs::remove_file(path);
     }
 
