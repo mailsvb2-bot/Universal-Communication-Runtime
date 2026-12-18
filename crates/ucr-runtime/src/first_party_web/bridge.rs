@@ -129,8 +129,7 @@ pub(super) fn dispatch(
     }
     let supervisor =
         PersonalBridgeSessionSupervisor::from_env().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let registry =
-        BridgeDriverRegistry::from_env().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let registry = BridgeDriverRegistry::from_env().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let owner = owner_from_auth(auth)?;
     let now = now_unix_ms()?;
 

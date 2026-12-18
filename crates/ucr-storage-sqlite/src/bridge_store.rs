@@ -1531,7 +1531,8 @@ fn decode_scope(
     namespace_present: i64,
     namespace_id: String,
 ) -> Result<TenantScope, DurableStoreError> {
-    let tenant_id = TenantId::from_opaque(OpaqueId::new(tenant).map_err(|_| DurableStoreError::Corrupt)?);
+    let tenant_id =
+        TenantId::from_opaque(OpaqueId::new(tenant).map_err(|_| DurableStoreError::Corrupt)?);
     let namespace_id = match namespace_present {
         0 => None,
         1 => Some(NamespaceId::from_opaque(
@@ -1608,7 +1609,8 @@ fn build_account_session(raw: SessionRowTuple) -> Result<BridgeAccountSession, D
         updated_at_unix_ms: updated_at,
         generation: decode_u64(&generation)?,
     };
-    ucr_protocol::validate_bridge_account_session(&session).map_err(|_| DurableStoreError::Corrupt)?;
+    ucr_protocol::validate_bridge_account_session(&session)
+        .map_err(|_| DurableStoreError::Corrupt)?;
     Ok(session)
 }
 
@@ -1621,7 +1623,10 @@ impl BridgeAccountSessionStore for SqliteLocalStore {
         ucr_protocol::validate_bridge_account_session(session)
             .map_err(|_| DurableStoreError::InvalidRecord)?;
         let namespace = namespace_storage_key(&session.scope);
-        let mut guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let mut guard = self
+            .connection
+            .lock()
+            .map_err(|_| DurableStoreError::Internal)?;
         let tx = guard
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| map_sqlite_error(&e))?;
@@ -1717,7 +1722,10 @@ impl BridgeAccountSessionStore for SqliteLocalStore {
         integration_id: &IntegrationId,
     ) -> Result<Option<BridgeAccountSession>, DurableStoreError> {
         let namespace = namespace_storage_key(scope);
-        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let guard = self
+            .connection
+            .lock()
+            .map_err(|_| DurableStoreError::Internal)?;
         guard
             .query_row(
                 "SELECT tenant_id,namespace_present,namespace_id,owner_principal_id,integration_id,account_mode,auth_state,key_version,encrypted_session_blob,external_account_id,updated_at_unix_ms,generation FROM bridge_account_sessions WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND owner_principal_id=?4 AND integration_id=?5",
@@ -1742,7 +1750,10 @@ impl BridgeAccountSessionStore for SqliteLocalStore {
         owner_principal_id: &PrincipalId,
     ) -> Result<Vec<BridgeAccountSession>, DurableStoreError> {
         let namespace = namespace_storage_key(scope);
-        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let guard = self
+            .connection
+            .lock()
+            .map_err(|_| DurableStoreError::Internal)?;
         let mut stmt = guard
             .prepare("SELECT tenant_id,namespace_present,namespace_id,owner_principal_id,integration_id,account_mode,auth_state,key_version,encrypted_session_blob,external_account_id,updated_at_unix_ms,generation FROM bridge_account_sessions WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND owner_principal_id=?4 ORDER BY integration_id")
             .map_err(|e| map_sqlite_error(&e))?;
@@ -1759,7 +1770,9 @@ impl BridgeAccountSessionStore for SqliteLocalStore {
             .map_err(|e| map_sqlite_error(&e))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(build_account_session(row.map_err(|e| map_sqlite_error(&e))?)?);
+            out.push(build_account_session(
+                row.map_err(|e| map_sqlite_error(&e))?,
+            )?);
         }
         Ok(out)
     }
@@ -1769,7 +1782,10 @@ impl BridgeAccountSessionStore for SqliteLocalStore {
         limit: usize,
     ) -> Result<Vec<BridgeAccountSession>, DurableStoreError> {
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let guard = self
+            .connection
+            .lock()
+            .map_err(|_| DurableStoreError::Internal)?;
         let mut stmt = guard
             .prepare("SELECT tenant_id,namespace_present,namespace_id,owner_principal_id,integration_id,account_mode,auth_state,key_version,encrypted_session_blob,external_account_id,updated_at_unix_ms,generation FROM bridge_account_sessions WHERE account_mode='personal' AND auth_state='active' ORDER BY tenant_id,namespace_present,namespace_id,owner_principal_id,integration_id LIMIT ?1")
             .map_err(|e| map_sqlite_error(&e))?;
@@ -1778,7 +1794,9 @@ impl BridgeAccountSessionStore for SqliteLocalStore {
             .map_err(|e| map_sqlite_error(&e))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(build_account_session(row.map_err(|e| map_sqlite_error(&e))?)?);
+            out.push(build_account_session(
+                row.map_err(|e| map_sqlite_error(&e))?,
+            )?);
         }
         Ok(out)
     }
@@ -1793,7 +1811,10 @@ impl BridgeExternalContactStore for SqliteLocalStore {
             .map_err(|_| DurableStoreError::InvalidRecord)?;
         let namespace = namespace_storage_key(&contact.scope);
         let peer_key = ucr_protocol::bridge_external_peer_key(&contact.external_peer_id);
-        let mut guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let mut guard = self
+            .connection
+            .lock()
+            .map_err(|_| DurableStoreError::Internal)?;
         let tx = guard
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| map_sqlite_error(&e))?;
@@ -1870,7 +1891,10 @@ impl BridgeExternalContactStore for SqliteLocalStore {
     ) -> Result<Option<BridgeExternalContact>, DurableStoreError> {
         let namespace = namespace_storage_key(scope);
         let peer_key = ucr_protocol::bridge_external_peer_key(external_peer_id);
-        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let guard = self
+            .connection
+            .lock()
+            .map_err(|_| DurableStoreError::Internal)?;
         let row: Option<(Vec<u8>, Option<String>, i64)> = guard
             .query_row(
                 "SELECT external_peer_id, display_name, updated_at_unix_ms FROM bridge_external_contacts WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND owner_principal_id=?4 AND integration_id=?5 AND external_peer_key=?6",
@@ -1886,14 +1910,16 @@ impl BridgeExternalContactStore for SqliteLocalStore {
             )
             .optional()
             .map_err(|e| map_sqlite_error(&e))?;
-        Ok(row.map(|(peer_id, display_name, updated_at_unix_ms)| BridgeExternalContact {
-            scope: scope.clone(),
-            owner_principal_id: owner_principal_id.clone(),
-            integration_id: integration_id.clone(),
-            external_peer_id: peer_id,
-            display_name,
-            updated_at_unix_ms,
-        }))
+        Ok(row.map(
+            |(peer_id, display_name, updated_at_unix_ms)| BridgeExternalContact {
+                scope: scope.clone(),
+                owner_principal_id: owner_principal_id.clone(),
+                integration_id: integration_id.clone(),
+                external_peer_id: peer_id,
+                display_name,
+                updated_at_unix_ms,
+            },
+        ))
     }
 
     fn list_bridge_external_contacts(
@@ -1905,7 +1931,10 @@ impl BridgeExternalContactStore for SqliteLocalStore {
     ) -> Result<Vec<BridgeExternalContact>, DurableStoreError> {
         let namespace = namespace_storage_key(scope);
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let guard = self
+            .connection
+            .lock()
+            .map_err(|_| DurableStoreError::Internal)?;
         let mut stmt = guard
             .prepare("SELECT external_peer_id, display_name, updated_at_unix_ms FROM bridge_external_contacts WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND owner_principal_id=?4 AND integration_id=?5 ORDER BY external_peer_id LIMIT ?6")
             .map_err(|e| map_sqlite_error(&e))?;
@@ -1919,7 +1948,13 @@ impl BridgeExternalContactStore for SqliteLocalStore {
                     integration_id.as_opaque().as_str(),
                     limit_i64
                 ],
-                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
             )
             .map_err(|e| map_sqlite_error(&e))?;
         let mut out = Vec::new();

@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-mod first_party_media;
 pub mod bridge_registry;
 pub mod bridge_rpc;
 pub mod bridge_supervisor;
+mod first_party_media;
 mod first_party_web;
 
 use std::{
@@ -1613,8 +1613,8 @@ impl ProductionRuntime {
     ) -> Result<Option<usize>, String> {
         use ucr_core::{
             BridgeAccountSessionStore, BridgeExternalContactStore, BridgeRegistrationStore,
-            ExternalIdentityBindingStore, IdentityDeviceLookupStore,
-            PrincipalIdentityBindingStore, PrincipalIdentityLookupStore,
+            ExternalIdentityBindingStore, IdentityDeviceLookupStore, PrincipalIdentityBindingStore,
+            PrincipalIdentityLookupStore,
         };
         use ucr_model::{
             AccountMode, BridgeAuthState, BridgeExternalContact, PrincipalKind, PrincipalRef,
@@ -1662,7 +1662,12 @@ impl ProductionRuntime {
                             .as_deref()
                             .ok_or(BridgeError::EventBindingMismatch)?;
                         let identity = store
-                            .external_identity_binding(&event.scope, integration, namespace, external)?
+                            .external_identity_binding(
+                                &event.scope,
+                                integration,
+                                namespace,
+                                external,
+                            )?
                             .ok_or(BridgeError::EventBindingMismatch)?;
                         let principals = store.principal_identity_bindings_for_identity_kind(
                             &event.scope,
@@ -1673,8 +1678,11 @@ impl ProductionRuntime {
                         let [principal] = principals.as_slice() else {
                             return Err(BridgeError::EventBindingMismatch);
                         };
-                        let devices =
-                            store.active_devices_for_identity(&event.scope, &identity.identity_id, 2)?;
+                        let devices = store.active_devices_for_identity(
+                            &event.scope,
+                            &identity.identity_id,
+                            2,
+                        )?;
                         let [device] = devices.as_slice() else {
                             return Err(BridgeError::EventBindingMismatch);
                         };
@@ -1688,7 +1696,9 @@ impl ProductionRuntime {
                                 ucr_overlay::OverlayError::Authorization(error) => {
                                     BridgeError::Authorization(error)
                                 }
-                                ucr_overlay::OverlayError::Store(error) => BridgeError::Store(error),
+                                ucr_overlay::OverlayError::Store(error) => {
+                                    BridgeError::Store(error)
+                                }
                                 _ => BridgeError::EventBindingMismatch,
                             })?;
                         Ok(())
@@ -1748,7 +1758,9 @@ impl ProductionRuntime {
                                 ucr_overlay::OverlayError::Authorization(error) => {
                                     BridgeError::Authorization(error)
                                 }
-                                ucr_overlay::OverlayError::Store(error) => BridgeError::Store(error),
+                                ucr_overlay::OverlayError::Store(error) => {
+                                    BridgeError::Store(error)
+                                }
                                 _ => BridgeError::EventBindingMismatch,
                             })?;
                         Ok(())
@@ -6522,8 +6534,8 @@ mod tests {
                 manifest: provider.manifest.clone(),
                 state: BridgeRegistrationState::Active,
                 generation: 1,
-            account_mode: ucr_model::AccountMode::Bot,
-            owner_principal_id: None,
+                account_mode: ucr_model::AccountMode::Bot,
+                owner_principal_id: None,
             })
             .expect("registration");
         provision_ingress_sender(store, &sender, &provider.page.events);
@@ -6869,8 +6881,8 @@ mod tests {
                     manifest: provider.manifest(),
                     state: BridgeRegistrationState::Active,
                     generation: 1,
-            account_mode: ucr_model::AccountMode::Bot,
-            owner_principal_id: None,
+                    account_mode: ucr_model::AccountMode::Bot,
+                    owner_principal_id: None,
                 })
                 .expect("registration");
             pages.push(

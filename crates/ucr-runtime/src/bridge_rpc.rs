@@ -14,9 +14,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq as _;
-use ucr_bridge::{
-    BridgeDriver, BridgeProvider, BridgeProviderFailure, BridgeProviderFailureKind,
-};
+use ucr_bridge::{BridgeDriver, BridgeProvider, BridgeProviderFailure, BridgeProviderFailureKind};
 use ucr_model::{
     BridgeAction, BridgeAuthChallengeKind, BridgeAuthStartRequest, BridgeAuthStartResponse,
     BridgeAuthState, BridgeAuthSubmitRequest, BridgeAuthSubmitResponse, BridgeCapability,
@@ -64,17 +62,24 @@ impl RpcBridgeTransport {
         if let Some(rest) = trimmed.strip_prefix("http://") {
             let host_port = rest.trim_end_matches('/');
             if host_port.contains('/') || host_port.contains('@') || host_port.contains('?') {
-                return Err("loopback driver endpoint must not contain path or credentials".to_owned());
+                return Err(
+                    "loopback driver endpoint must not contain path or credentials".to_owned(),
+                );
             }
-            let addr: SocketAddr = host_port
-                .parse()
-                .map_err(|_| "loopback driver endpoint must be an IPv4/IPv6 loopback socket address".to_owned())?;
+            let addr: SocketAddr = host_port.parse().map_err(|_| {
+                "loopback driver endpoint must be an IPv4/IPv6 loopback socket address".to_owned()
+            })?;
             if !addr.ip().is_loopback() {
-                return Err("bridge driver endpoint must be loopback-only (127.0.0.1 or [::1])".to_owned());
+                return Err(
+                    "bridge driver endpoint must be loopback-only (127.0.0.1 or [::1])".to_owned(),
+                );
             }
             return Ok(Self::LoopbackTcp(addr));
         }
-        Err("bridge driver endpoint must use unix:// or loopback http://127.0.0.1:<port>".to_owned())
+        Err(
+            "bridge driver endpoint must use unix:// or loopback http://127.0.0.1:<port>"
+                .to_owned(),
+        )
     }
 }
 
@@ -215,11 +220,7 @@ impl RpcBridgeProvider {
         })
     }
 
-    fn exchange(
-        &self,
-        header: &[u8],
-        body: &[u8],
-    ) -> Result<Vec<u8>, BridgeProviderFailureKind> {
+    fn exchange(&self, header: &[u8], body: &[u8]) -> Result<Vec<u8>, BridgeProviderFailureKind> {
         match &self.transport {
             #[cfg(unix)]
             RpcBridgeTransport::UnixSocket(path) => {
@@ -322,7 +323,11 @@ fn verify_driver_response(
     provided_hex: &str,
 ) -> Result<(), &'static str> {
     let expected = sign_driver_response(secret, status, request_signature, body)?;
-    if expected.as_bytes().ct_eq(provided_hex.trim().as_bytes()).into() {
+    if expected
+        .as_bytes()
+        .ct_eq(provided_hex.trim().as_bytes())
+        .into()
+    {
         Ok(())
     } else {
         Err("response signature mismatch")
@@ -395,16 +400,15 @@ impl From<&TenantScope> for WireScope {
 
 impl WireScope {
     fn into_model(self) -> Result<TenantScope, BridgeProviderFailure> {
-        let tenant_id = TenantId::from_opaque(
-            OpaqueId::new(self.tenant_id)
-                .map_err(|_| BridgeProviderFailure::NotAccepted(BridgeProviderFailureKind::Rejected))?,
-        );
+        let tenant_id = TenantId::from_opaque(OpaqueId::new(self.tenant_id).map_err(|_| {
+            BridgeProviderFailure::NotAccepted(BridgeProviderFailureKind::Rejected)
+        })?);
         let namespace_id = self
             .namespace_id
             .map(|n| {
-                OpaqueId::new(n)
-                    .map(NamespaceId::from_opaque)
-                    .map_err(|_| BridgeProviderFailure::NotAccepted(BridgeProviderFailureKind::Rejected))
+                OpaqueId::new(n).map(NamespaceId::from_opaque).map_err(|_| {
+                    BridgeProviderFailure::NotAccepted(BridgeProviderFailureKind::Rejected)
+                })
             })
             .transpose()?;
         Ok(TenantScope {
@@ -646,11 +650,9 @@ fn decode_event_page(wire: WireEventPage) -> Result<BridgeEventPage, BridgeProvi
     for e in wire.events {
         events.push(BridgeInboundEvent {
             scope: e.scope.into_model()?,
-            integration_id: IntegrationId::from_opaque(
-                OpaqueId::new(e.integration_id).map_err(|_| {
-                    BridgeProviderFailure::NotAccepted(BridgeProviderFailureKind::Rejected)
-                })?,
-            ),
+            integration_id: IntegrationId::from_opaque(OpaqueId::new(e.integration_id).map_err(
+                |_| BridgeProviderFailure::NotAccepted(BridgeProviderFailureKind::Rejected),
+            )?),
             external_event_id: b64_dec(&e.external_event_id_b64)?,
             external_conversation_id: b64_dec(&e.external_conversation_id_b64)?,
             external_actor_id: e
@@ -677,7 +679,8 @@ fn decode_event_page(wire: WireEventPage) -> Result<BridgeEventPage, BridgeProvi
 
 impl BridgeProvider for RpcBridgeProvider {
     fn manifest(&self) -> BridgeProviderManifest {
-        if let Ok(wire) = self.call_json::<_, WireManifest>("/v1/driver/manifest", &WireEmpty {}, false)
+        if let Ok(wire) =
+            self.call_json::<_, WireManifest>("/v1/driver/manifest", &WireEmpty {}, false)
             && wire.provider_id == self.provider_id
             && let (Ok(capabilities), Ok(permissions), Ok(extensions)) = (
                 wire.capabilities

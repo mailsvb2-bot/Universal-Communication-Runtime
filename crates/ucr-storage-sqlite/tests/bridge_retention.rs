@@ -46,8 +46,8 @@ fn registration() -> BridgeRegistration {
         },
         state: BridgeRegistrationState::Active,
         generation: 1,
-            account_mode: ucr_model::AccountMode::Bot,
-            owner_principal_id: None,
+        account_mode: ucr_model::AccountMode::Bot,
+        owner_principal_id: None,
     }
 }
 fn event(id: &[u8]) -> BridgeInboundEvent {

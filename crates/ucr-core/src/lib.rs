@@ -17,22 +17,21 @@ mod store_forward;
 mod universal_conference;
 
 use ucr_model::{
-    BridgeAccountSession, BridgeExternalContact, PrincipalId,
     AntiEntropyCursor, AntiEntropyPage, AttachmentChunk, AttachmentDescriptor, AttachmentId,
-    AuthorizationRequest, BridgeActionId, BridgeActionRecord, BridgeActionState,
-    BridgeProviderAcceptance, BridgeRegistration, BridgeRegistrationState, CallId,
-    CapabilityDescriptor, CommandEnvelope, CommandId, CommunicationIntent, ConversationId,
-    ConversationRecord, DeliveryAttempt, DeliveryEvidence, DeliveryId, DeliveryState,
-    DeviceDescriptor, DeviceId, EndpointAddress, EndpointId, EventConsumerCursor, EventDeadLetter,
-    EventDeliveryFailureKind, EventEnvelope, EventId, EventPollResult, EventReconciliation,
-    EventSubscription, EventSubscriptionId, EventSummary, ExternalIdentityBinding,
-    FederationPeerRecord, FederationTrustState, IdentityId, IdentityRecord, IntegrationId,
-    IntentId, KeyId, MessageEnvelope, MessageId, PermissionGrant, PrincipalIdentityBinding,
-    PrincipalKind, PrincipalRef, PublicKeyDescriptor, RecoveryPlan, RecoveryPlanId,
-    ScopedPrincipal, ServiceAuditOperationRef, ServiceAuditRecord, ServiceCredentialId,
-    ServiceCredentialRecord, ServiceQuotaPolicy, ServiceRateLimitPolicy, ServiceRequestRateClass,
-    ServiceResourceQuotaPolicy, SessionId, SyncCheckpoint, SyncSession, SyncState, TenantScope,
-    TrustedSigningKeyRecord,
+    AuthorizationRequest, BridgeAccountSession, BridgeActionId, BridgeActionRecord,
+    BridgeActionState, BridgeExternalContact, BridgeProviderAcceptance, BridgeRegistration,
+    BridgeRegistrationState, CallId, CapabilityDescriptor, CommandEnvelope, CommandId,
+    CommunicationIntent, ConversationId, ConversationRecord, DeliveryAttempt, DeliveryEvidence,
+    DeliveryId, DeliveryState, DeviceDescriptor, DeviceId, EndpointAddress, EndpointId,
+    EventConsumerCursor, EventDeadLetter, EventDeliveryFailureKind, EventEnvelope, EventId,
+    EventPollResult, EventReconciliation, EventSubscription, EventSubscriptionId, EventSummary,
+    ExternalIdentityBinding, FederationPeerRecord, FederationTrustState, IdentityId,
+    IdentityRecord, IntegrationId, IntentId, KeyId, MessageEnvelope, MessageId, PermissionGrant,
+    PrincipalId, PrincipalIdentityBinding, PrincipalKind, PrincipalRef, PublicKeyDescriptor,
+    RecoveryPlan, RecoveryPlanId, ScopedPrincipal, ServiceAuditOperationRef, ServiceAuditRecord,
+    ServiceCredentialId, ServiceCredentialRecord, ServiceQuotaPolicy, ServiceRateLimitPolicy,
+    ServiceRequestRateClass, ServiceResourceQuotaPolicy, SessionId, SyncCheckpoint, SyncSession,
+    SyncState, TenantScope, TrustedSigningKeyRecord,
 };
 use ucr_protocol::{CanonicalError, CommandReceipt};
 

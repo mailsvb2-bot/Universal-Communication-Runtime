@@ -105,7 +105,8 @@ pub fn seal_bridge_session_blob(
         .map_err(|_| BridgeSessionCryptoError::EncryptionFailed)?;
     let ciphertext = cipher
         .encrypt(
-            &XNonce::try_from(&nonce[..]).map_err(|_| BridgeSessionCryptoError::EncryptionFailed)?,
+            &XNonce::try_from(&nonce[..])
+                .map_err(|_| BridgeSessionCryptoError::EncryptionFailed)?,
             Payload {
                 msg: plaintext,
                 aad,

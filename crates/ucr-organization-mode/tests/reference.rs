@@ -248,8 +248,8 @@ fn bridge_registration(state: BridgeRegistrationState) -> BridgeRegistration {
         },
         state,
         generation: 1,
-            account_mode: ucr_model::AccountMode::Bot,
-            owner_principal_id: None,
+        account_mode: ucr_model::AccountMode::Bot,
+        owner_principal_id: None,
     }
 }
 

@@ -79,13 +79,15 @@ impl BridgeDriverRegistry {
     /// # Errors
     /// Fails closed on invalid config, non-local endpoints, or disabled personal-bridge mode.
     pub fn load_config_file(&mut self, path: &Path) -> Result<(), String> {
-        let raw = fs::read_to_string(path)
-            .map_err(|_| "read bridge drivers config file".to_owned())?;
+        let raw =
+            fs::read_to_string(path).map_err(|_| "read bridge drivers config file".to_owned())?;
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Config {
             Entries(Vec<ExternalDriverConfigEntry>),
-            Object { drivers: Vec<ExternalDriverConfigEntry> },
+            Object {
+                drivers: Vec<ExternalDriverConfigEntry>,
+            },
         }
         let config: Config = serde_json::from_str(&raw)
             .map_err(|_| "parse bridge drivers config JSON".to_owned())?;
@@ -198,8 +200,7 @@ impl BridgeDriverRegistry {
             let raw = fs::read(&secret_file)
                 .map_err(|_| "read UCR_BRIDGE_DRIVER_HMAC_SECRET_FILE".to_owned())?;
             let secret = Zeroizing::new(
-                String::from_utf8(raw.clone())
-                    .map_or(raw, |s| s.trim().as_bytes().to_vec()),
+                String::from_utf8(raw.clone()).map_or(raw, |s| s.trim().as_bytes().to_vec()),
             );
             let rpc = RpcBridgeProvider::new(provider_name.to_owned(), transport, secret)?;
             return Ok(Box::new(rpc));

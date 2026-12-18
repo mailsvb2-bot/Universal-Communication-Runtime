@@ -595,7 +595,11 @@ pub const fn validate_bridge_registration_account_mode(
 pub fn bridge_external_peer_key(external_peer_id: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(BRIDGE_EXTERNAL_PEER_KEY_V1_DOMAIN);
-    hasher.update(u64::try_from(external_peer_id.len()).unwrap_or(u64::MAX).to_be_bytes());
+    hasher.update(
+        u64::try_from(external_peer_id.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
     hasher.update(external_peer_id);
     hasher.finalize().into()
 }
@@ -629,7 +633,8 @@ pub fn validate_bridge_account_session(
     {
         return Err(BridgeProtocolError::InvalidAccountSession);
     }
-    if session.auth_state == BridgeAuthState::Revoked && !session.encrypted_session_blob.is_empty() {
+    if session.auth_state == BridgeAuthState::Revoked && !session.encrypted_session_blob.is_empty()
+    {
         return Err(BridgeProtocolError::InvalidAccountSession);
     }
     Ok(())
@@ -653,21 +658,17 @@ pub const fn validate_bridge_auth_transition(
         | (
             BridgeAuthState::AwaitingPhone,
             BridgeAuthState::AwaitingOtp
-                | BridgeAuthState::Awaiting2fa
-                | BridgeAuthState::Active
-                | BridgeAuthState::AwaitingPhone,
+            | BridgeAuthState::Awaiting2fa
+            | BridgeAuthState::Active
+            | BridgeAuthState::AwaitingPhone,
         )
         | (
             BridgeAuthState::AwaitingQr,
-            BridgeAuthState::Awaiting2fa
-                | BridgeAuthState::Active
-                | BridgeAuthState::AwaitingQr,
+            BridgeAuthState::Awaiting2fa | BridgeAuthState::Active | BridgeAuthState::AwaitingQr,
         )
         | (
             BridgeAuthState::AwaitingOtp,
-            BridgeAuthState::Awaiting2fa
-                | BridgeAuthState::Active
-                | BridgeAuthState::AwaitingOtp,
+            BridgeAuthState::Awaiting2fa | BridgeAuthState::Active | BridgeAuthState::AwaitingOtp,
         )
         | (BridgeAuthState::Awaiting2fa, BridgeAuthState::Active | BridgeAuthState::Awaiting2fa)
         | (BridgeAuthState::Active, BridgeAuthState::Active) => Ok(()),

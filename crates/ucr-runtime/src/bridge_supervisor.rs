@@ -3,8 +3,8 @@ use std::{fs, path::Path};
 use ucr_bridge::{BridgeDriver, BridgeProviderFailure, BridgeProviderFailureKind};
 use ucr_core::{BridgeAccountSessionStore, BridgeRegistrationStore};
 use ucr_crypto::{
-    BRIDGE_SESSION_KEY_LEN, BridgeSessionWrappingKey, bridge_session_aad,
-    open_bridge_session_blob, seal_bridge_session_blob,
+    BRIDGE_SESSION_KEY_LEN, BridgeSessionWrappingKey, bridge_session_aad, open_bridge_session_blob,
+    seal_bridge_session_blob,
 };
 use ucr_model::{
     AccountMode, BridgeAccountSession, BridgeAuthChallengeKind, BridgeAuthStartRequest,
@@ -47,8 +47,9 @@ impl PersonalBridgeSessionSupervisor {
     /// # Errors
     /// Fails closed if the file is missing, unreadable, malformed, or all-zero.
     pub fn from_env() -> Result<Self, String> {
-        let path = std::env::var(BRIDGE_SESSION_KEY_FILE_ENV)
-            .map_err(|_| format!("{BRIDGE_SESSION_KEY_FILE_ENV} is required for personal bridges"))?;
+        let path = std::env::var(BRIDGE_SESSION_KEY_FILE_ENV).map_err(|_| {
+            format!("{BRIDGE_SESSION_KEY_FILE_ENV} is required for personal bridges")
+        })?;
         let key_version = std::env::var(BRIDGE_SESSION_KEY_VERSION_ENV)
             .ok()
             .map(|v| {
@@ -86,7 +87,13 @@ impl PersonalBridgeSessionSupervisor {
     where
         S: BridgeRegistrationStore + BridgeAccountSessionStore,
     {
-        verify_personal_registration_owner(store, scope, owner_principal_id, integration_id, Some(driver))?;
+        verify_personal_registration_owner(
+            store,
+            scope,
+            owner_principal_id,
+            integration_id,
+            Some(driver),
+        )?;
         let existing = store
             .bridge_account_session(scope, owner_principal_id, integration_id)
             .map_err(|e| format!("load bridge session: {e:?}"))?;
@@ -143,7 +150,13 @@ impl PersonalBridgeSessionSupervisor {
     where
         S: BridgeRegistrationStore + BridgeAccountSessionStore,
     {
-        verify_personal_registration_owner(store, scope, owner_principal_id, integration_id, Some(driver))?;
+        verify_personal_registration_owner(
+            store,
+            scope,
+            owner_principal_id,
+            integration_id,
+            Some(driver),
+        )?;
         let existing = store
             .bridge_account_session(scope, owner_principal_id, integration_id)
             .map_err(|e| format!("load bridge session: {e:?}"))?
@@ -160,7 +173,9 @@ impl PersonalBridgeSessionSupervisor {
             })
             .map_err(|e| format!("driver auth.submit failed: {e:?}"))?;
         let next_encrypted = match resp.driver_session_blob.as_deref() {
-            Some(raw) => self.seal_optional_blob(scope, owner_principal_id, integration_id, Some(raw))?,
+            Some(raw) => {
+                self.seal_optional_blob(scope, owner_principal_id, integration_id, Some(raw))?
+            }
             None => existing.encrypted_session_blob.clone(),
         };
         let record = BridgeAccountSession {
@@ -199,7 +214,13 @@ impl PersonalBridgeSessionSupervisor {
     where
         S: BridgeRegistrationStore + BridgeAccountSessionStore,
     {
-        verify_personal_registration_owner(store, scope, owner_principal_id, integration_id, driver)?;
+        verify_personal_registration_owner(
+            store,
+            scope,
+            owner_principal_id,
+            integration_id,
+            driver,
+        )?;
         let existing = store
             .bridge_account_session(scope, owner_principal_id, integration_id)
             .map_err(|e| format!("load bridge session: {e:?}"))?;
@@ -235,7 +256,13 @@ impl PersonalBridgeSessionSupervisor {
     where
         S: BridgeRegistrationStore + BridgeAccountSessionStore,
     {
-        verify_personal_registration_owner(store, scope, owner_principal_id, integration_id, driver)?;
+        verify_personal_registration_owner(
+            store,
+            scope,
+            owner_principal_id,
+            integration_id,
+            driver,
+        )?;
         let existing = store
             .bridge_account_session(scope, owner_principal_id, integration_id)
             .map_err(|e| format!("load bridge session: {e:?}"))?
@@ -243,7 +270,8 @@ impl PersonalBridgeSessionSupervisor {
         if existing.auth_state == BridgeAuthState::Revoked {
             return Ok(existing);
         }
-        let drv = driver.ok_or_else(|| "registered bridge driver is required for revocation".to_owned())?;
+        let drv = driver
+            .ok_or_else(|| "registered bridge driver is required for revocation".to_owned())?;
         let decrypted = self.open_optional_blob(&existing)?;
         drv.session_revoke(
             scope,
@@ -287,7 +315,13 @@ impl PersonalBridgeSessionSupervisor {
     where
         S: BridgeRegistrationStore + BridgeAccountSessionStore,
     {
-        verify_personal_registration_owner(store, scope, owner_principal_id, integration_id, Some(driver))?;
+        verify_personal_registration_owner(
+            store,
+            scope,
+            owner_principal_id,
+            integration_id,
+            Some(driver),
+        )?;
         let existing = store
             .bridge_account_session(scope, owner_principal_id, integration_id)
             .map_err(|e| format!("load bridge session: {e:?}"))?
@@ -406,7 +440,8 @@ fn verify_personal_registration_owner<S: BridgeRegistrationStore>(
 }
 
 fn load_wrapping_key_file(path: &Path) -> Result<BridgeSessionWrappingKey, String> {
-    let raw = Zeroizing::new(fs::read(path).map_err(|_| "read bridge session key file".to_owned())?);
+    let raw =
+        Zeroizing::new(fs::read(path).map_err(|_| "read bridge session key file".to_owned())?);
     let key_bytes: [u8; BRIDGE_SESSION_KEY_LEN] = if raw.len() == BRIDGE_SESSION_KEY_LEN {
         raw.as_slice()
             .try_into()

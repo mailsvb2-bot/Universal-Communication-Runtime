@@ -296,8 +296,14 @@ impl fmt::Debug for BridgeAccountSession {
             .field("account_mode", &self.account_mode)
             .field("auth_state", &self.auth_state)
             .field("key_version", &self.key_version)
-            .field("encrypted_session_blob_len", &self.encrypted_session_blob.len())
-            .field("has_external_account_id", &self.external_account_id.is_some())
+            .field(
+                "encrypted_session_blob_len",
+                &self.encrypted_session_blob.len(),
+            )
+            .field(
+                "has_external_account_id",
+                &self.external_account_id.is_some(),
+            )
             .field("updated_at_unix_ms", &self.updated_at_unix_ms)
             .field("generation", &self.generation)
             .finish()
@@ -363,7 +369,10 @@ impl fmt::Debug for BridgeAuthStartResponse {
             .field("auth_state", &self.auth_state)
             .field("challenge_kind", &self.challenge_kind)
             .field("has_challenge_payload", &self.challenge_payload.is_some())
-            .field("has_driver_session_blob", &self.driver_session_blob.is_some())
+            .field(
+                "has_driver_session_blob",
+                &self.driver_session_blob.is_some(),
+            )
             .finish()
     }
 }
@@ -387,7 +396,10 @@ impl fmt::Debug for BridgeAuthSubmitRequest {
             .field("owner_principal_id", &self.owner_principal_id)
             .field("step", &self.step)
             .field("secret_input", &"<redacted>")
-            .field("has_driver_session_blob", &self.driver_session_blob.is_some())
+            .field(
+                "has_driver_session_blob",
+                &self.driver_session_blob.is_some(),
+            )
             .finish()
     }
 }
@@ -408,8 +420,14 @@ impl fmt::Debug for BridgeAuthSubmitResponse {
             .field("auth_state", &self.auth_state)
             .field("next_challenge", &self.next_challenge)
             .field("has_challenge_payload", &self.challenge_payload.is_some())
-            .field("has_driver_session_blob", &self.driver_session_blob.is_some())
-            .field("has_external_account_id", &self.external_account_id.is_some())
+            .field(
+                "has_driver_session_blob",
+                &self.driver_session_blob.is_some(),
+            )
+            .field(
+                "has_external_account_id",
+                &self.external_account_id.is_some(),
+            )
             .finish()
     }
 }
@@ -426,7 +444,10 @@ impl fmt::Debug for BridgeSessionStatus {
         formatter
             .debug_struct("BridgeSessionStatus")
             .field("auth_state", &self.auth_state)
-            .field("has_external_account_id", &self.external_account_id.is_some())
+            .field(
+                "has_external_account_id",
+                &self.external_account_id.is_some(),
+            )
             .field("detail", &self.detail)
             .finish()
     }
@@ -444,7 +465,10 @@ impl fmt::Debug for BridgeDialogSummary {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("BridgeDialogSummary")
-            .field("external_conversation_id_len", &self.external_conversation_id.len())
+            .field(
+                "external_conversation_id_len",
+                &self.external_conversation_id.len(),
+            )
             .field("has_title", &self.title.is_some())
             .field("is_group", &self.is_group)
             .field("last_activity_unix_ms", &self.last_activity_unix_ms)
@@ -473,7 +497,10 @@ impl fmt::Debug for BridgeHistoryBackfillRequest {
             .debug_struct("BridgeHistoryBackfillRequest")
             .field("scope", &self.scope)
             .field("integration_id", &self.integration_id)
-            .field("external_conversation_id_len", &self.external_conversation_id.len())
+            .field(
+                "external_conversation_id_len",
+                &self.external_conversation_id.len(),
+            )
             .field("cursor", &self.cursor)
             .field("limit", &self.limit)
             .finish()

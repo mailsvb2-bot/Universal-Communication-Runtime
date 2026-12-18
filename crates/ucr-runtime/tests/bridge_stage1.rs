@@ -214,7 +214,7 @@ impl BridgeProvider for StaticPersonalProvider {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn personal_ingress_allows_multi_device_owner_and_external_peer_without_ucr_account_and_marks_bridged_external()
-{
+ {
     let db_path = temp_db_path("personal-ingress");
     let _ = ProductionRuntime::initialize_database(&db_path).expect("init db");
     let runtime = ProductionRuntime::open_existing(&db_path).expect("open runtime");
@@ -565,7 +565,8 @@ fn rpc_bridge_driver_full_interactive_lifecycle_over_loopback_http_hmac() {
                 other => panic!("unexpected path {other}"),
             };
             let resp_body = serde_json::to_vec(&resp_val).expect("serialize");
-            let resp_sig = sign_driver_response(&secret_clone, 200, &sig, &resp_body).expect("sign resp");
+            let resp_sig =
+                sign_driver_response(&secret_clone, 200, &sig, &resp_body).expect("sign resp");
             let http = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-UCR-Driver-Signature: {resp_sig}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 resp_body.len()
@@ -611,10 +612,20 @@ fn rpc_bridge_driver_full_interactive_lifecycle_over_loopback_http_hmac() {
         Zeroizing::new(vec![0x42; 32]),
     )
     .expect("wrong provider");
-    assert!(supervisor
-        .start_auth(&store, &wrong_driver, &scope, &owner_id, &integration_id, None, 1)
-        .expect_err("wrong provider must fail before RPC")
-        .contains("does not match registered provider"));
+    assert!(
+        supervisor
+            .start_auth(
+                &store,
+                &wrong_driver,
+                &scope,
+                &owner_id,
+                &integration_id,
+                None,
+                1
+            )
+            .expect_err("wrong provider must fail before RPC")
+            .contains("does not match registered provider")
+    );
 
     let (s1, start_resp) = supervisor
         .start_auth(
@@ -716,12 +727,29 @@ fn rpc_bridge_driver_full_interactive_lifecycle_over_loopback_http_hmac() {
     assert_eq!(hist.events.len(), 1);
     assert_eq!(hist.events[0].payload, b"older message");
 
-    assert!(supervisor
-        .session_status(&store, Some(&wrong_driver), &scope, &owner_id, &integration_id)
-        .is_err());
-    assert!(supervisor
-        .revoke_session(&store, None, &scope, &owner_id, &integration_id, 1_700_000_005_000)
-        .is_err());
+    assert!(
+        supervisor
+            .session_status(
+                &store,
+                Some(&wrong_driver),
+                &scope,
+                &owner_id,
+                &integration_id
+            )
+            .is_err()
+    );
+    assert!(
+        supervisor
+            .revoke_session(
+                &store,
+                None,
+                &scope,
+                &owner_id,
+                &integration_id,
+                1_700_000_005_000
+            )
+            .is_err()
+    );
 
     let revoked = supervisor
         .revoke_session(
