@@ -155,7 +155,7 @@ fn v28_migration_adds_empty_federation_state_without_inference() {
         let connection = rusqlite::Connection::open(&path).expect("open raw sqlite");
         connection
             .execute_batch(
-                "DROP TABLE IF EXISTS bridge_ingress_halts; DROP TABLE IF EXISTS bridge_inbound_seen_v61; DROP TABLE IF EXISTS bridge_inbound_seen;
+                "DROP TABLE IF EXISTS bridge_external_contacts; DROP TABLE IF EXISTS bridge_account_sessions; DROP TABLE IF EXISTS bridge_registration_accounts; DROP TABLE IF EXISTS bridge_ingress_halts; DROP TABLE IF EXISTS bridge_inbound_seen_v61; DROP TABLE IF EXISTS bridge_inbound_seen;
                  DROP TABLE IF EXISTS bridge_ingress_checkpoints;
                  DROP TABLE IF EXISTS endpoint_mls_key_package_offers;\n                 DROP TABLE IF EXISTS first_party_recovery_credentials;
                  DROP INDEX IF EXISTS group_mls_transition_admissions_device;

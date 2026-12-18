@@ -1,12 +1,14 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use ucr_core::{
-    BridgeActionStore, BridgeRegistrationStore, DurableRecordStatus, DurableStoreError,
+    BridgeAccountSessionStore, BridgeActionStore, BridgeExternalContactStore,
+    BridgeRegistrationStore, DurableRecordStatus, DurableStoreError,
 };
 use ucr_model::{
-    BridgeActionId, BridgeActionRecord, BridgeActionState, BridgeCapability, BridgeDataPermission,
-    BridgeDegradation, BridgeDegradationReason, BridgeProviderAcceptance, BridgeProviderManifest,
-    BridgeRegistration, BridgeRegistrationState, IntegrationId, NamespaceId, OpaqueId,
-    ProtocolExtension, ProtocolVersion, TenantId, TenantScope,
+    AccountMode, BridgeAccountSession, BridgeActionId, BridgeActionRecord, BridgeActionState,
+    BridgeAuthState, BridgeCapability, BridgeDataPermission, BridgeDegradation,
+    BridgeDegradationReason, BridgeExternalContact, BridgeProviderAcceptance,
+    BridgeProviderManifest, BridgeRegistration, BridgeRegistrationState, IntegrationId,
+    NamespaceId, OpaqueId, PrincipalId, ProtocolExtension, ProtocolVersion, TenantId, TenantScope,
 };
 use ucr_protocol::{
     bridge_manifest_supports, canonical_bridge_registration, validate_bridge_action_record,
@@ -538,6 +540,24 @@ fn insert_registration(
             )
             .map_err(|error| map_sqlite_error(&error))?;
     }
+    if has_table(transaction, "bridge_registration_accounts")? {
+        transaction
+            .execute(
+                "INSERT INTO bridge_registration_accounts VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    registration.scope.tenant_id.as_opaque().as_str(),
+                    namespace.present,
+                    namespace.value,
+                    registration.integration_id.as_opaque().as_str(),
+                    encode_account_mode(registration.account_mode),
+                    registration
+                        .owner_principal_id
+                        .as_ref()
+                        .map(|id| id.as_opaque().as_str()),
+                ],
+            )
+            .map_err(|error| map_sqlite_error(&error))?;
+    }
     Ok(())
 }
 
@@ -571,6 +591,8 @@ pub(super) fn load_registration_from(
     else {
         return Ok(None);
     };
+    let (account_mode, owner_principal_id) =
+        load_registration_account_meta(connection, scope, integration_id)?;
     let registration = BridgeRegistration {
         scope: scope.clone(),
         integration_id: integration_id.clone(),
@@ -586,6 +608,8 @@ pub(super) fn load_registration_from(
         },
         state: decode_registration_state(&state)?,
         generation: decode_u64(&generation)?,
+        account_mode,
+        owner_principal_id,
     };
     canonical_bridge_registration(&registration)
         .map_err(|_| DurableStoreError::Corrupt)
@@ -1303,6 +1327,618 @@ fn load_halt(
     .transpose()
 }
 
+// v62: additive personal-account bridge tables: registration account mode & owner,
+// AEAD-encrypted personal sessions isolated by (tenant, namespace, owner, integration),
+// and external bridged contacts bound to the session owner.
+const V62_OBJECTS_SQL: &str = r"
+CREATE TABLE bridge_registration_accounts (
+    tenant_id TEXT NOT NULL,
+    namespace_present INTEGER NOT NULL CHECK(namespace_present IN (0,1)),
+    namespace_id TEXT NOT NULL,
+    integration_id TEXT NOT NULL,
+    account_mode TEXT NOT NULL CHECK(account_mode IN ('bot','personal')),
+    owner_principal_id TEXT,
+    PRIMARY KEY(tenant_id, namespace_present, namespace_id, integration_id),
+    FOREIGN KEY(tenant_id, namespace_present, namespace_id, integration_id)
+      REFERENCES bridge_registrations(tenant_id, namespace_present, namespace_id, integration_id),
+    CHECK((namespace_present=0 AND namespace_id='') OR
+          (namespace_present=1 AND namespace_id<>'')),
+    CHECK((account_mode='bot' AND owner_principal_id IS NULL) OR
+          (account_mode='personal' AND owner_principal_id IS NOT NULL AND owner_principal_id<>''))
+) WITHOUT ROWID;
+CREATE TABLE bridge_account_sessions (
+    tenant_id TEXT NOT NULL,
+    namespace_present INTEGER NOT NULL CHECK(namespace_present IN (0,1)),
+    namespace_id TEXT NOT NULL,
+    owner_principal_id TEXT NOT NULL CHECK(owner_principal_id<>''),
+    integration_id TEXT NOT NULL,
+    account_mode TEXT NOT NULL CHECK(account_mode IN ('bot','personal')),
+    auth_state TEXT NOT NULL CHECK(auth_state IN ('unlinked','awaiting_phone','awaiting_qr','awaiting_otp','awaiting_2fa','active','reauth_required','revoked')),
+    key_version INTEGER NOT NULL CHECK(key_version BETWEEN 1 AND 4294967295),
+    encrypted_session_blob BLOB NOT NULL,
+    external_account_id BLOB,
+    updated_at_unix_ms INTEGER NOT NULL CHECK(updated_at_unix_ms>=0),
+    generation BLOB NOT NULL CHECK(length(generation)=8),
+    PRIMARY KEY(tenant_id, namespace_present, namespace_id, owner_principal_id, integration_id),
+    FOREIGN KEY(tenant_id, namespace_present, namespace_id, integration_id)
+      REFERENCES bridge_registrations(tenant_id, namespace_present, namespace_id, integration_id),
+    CHECK((namespace_present=0 AND namespace_id='') OR
+          (namespace_present=1 AND namespace_id<>''))
+) WITHOUT ROWID;
+CREATE TABLE bridge_external_contacts (
+    tenant_id TEXT NOT NULL,
+    namespace_present INTEGER NOT NULL CHECK(namespace_present IN (0,1)),
+    namespace_id TEXT NOT NULL,
+    owner_principal_id TEXT NOT NULL CHECK(owner_principal_id<>''),
+    integration_id TEXT NOT NULL,
+    external_peer_key BLOB NOT NULL CHECK(length(external_peer_key)=32),
+    external_peer_id BLOB NOT NULL CHECK(length(external_peer_id)>0),
+    display_name TEXT,
+    updated_at_unix_ms INTEGER NOT NULL CHECK(updated_at_unix_ms>=0),
+    PRIMARY KEY(tenant_id, namespace_present, namespace_id, owner_principal_id, integration_id, external_peer_key),
+    FOREIGN KEY(tenant_id, namespace_present, namespace_id, integration_id)
+      REFERENCES bridge_registrations(tenant_id, namespace_present, namespace_id, integration_id),
+    CHECK((namespace_present=0 AND namespace_id='') OR
+          (namespace_present=1 AND namespace_id<>''))
+) WITHOUT ROWID;
+";
+
+pub(super) fn create_v62_objects(transaction: &Transaction<'_>) -> Result<(), DurableStoreError> {
+    transaction
+        .execute_batch(V62_OBJECTS_SQL)
+        .map_err(|e| map_schema_change_error(&e))
+}
+
+pub(super) fn verify_v62_objects(connection: &Connection) -> Result<(), DurableStoreError> {
+    verify_table_columns(
+        connection,
+        "bridge_registration_accounts",
+        &[
+            ("tenant_id", "TEXT", 1, 1),
+            ("namespace_present", "INTEGER", 1, 2),
+            ("namespace_id", "TEXT", 1, 3),
+            ("integration_id", "TEXT", 1, 4),
+            ("account_mode", "TEXT", 1, 0),
+            ("owner_principal_id", "TEXT", 0, 0),
+        ],
+    )?;
+    verify_table_columns(
+        connection,
+        "bridge_account_sessions",
+        &[
+            ("tenant_id", "TEXT", 1, 1),
+            ("namespace_present", "INTEGER", 1, 2),
+            ("namespace_id", "TEXT", 1, 3),
+            ("owner_principal_id", "TEXT", 1, 4),
+            ("integration_id", "TEXT", 1, 5),
+            ("account_mode", "TEXT", 1, 0),
+            ("auth_state", "TEXT", 1, 0),
+            ("key_version", "INTEGER", 1, 0),
+            ("encrypted_session_blob", "BLOB", 1, 0),
+            ("external_account_id", "BLOB", 0, 0),
+            ("updated_at_unix_ms", "INTEGER", 1, 0),
+            ("generation", "BLOB", 1, 0),
+        ],
+    )?;
+    verify_table_columns(
+        connection,
+        "bridge_external_contacts",
+        &[
+            ("tenant_id", "TEXT", 1, 1),
+            ("namespace_present", "INTEGER", 1, 2),
+            ("namespace_id", "TEXT", 1, 3),
+            ("owner_principal_id", "TEXT", 1, 4),
+            ("integration_id", "TEXT", 1, 5),
+            ("external_peer_key", "BLOB", 1, 6),
+            ("external_peer_id", "BLOB", 1, 0),
+            ("display_name", "TEXT", 0, 0),
+            ("updated_at_unix_ms", "INTEGER", 1, 0),
+        ],
+    )
+}
+
+fn has_table(connection: &Connection, table: &str) -> Result<bool, DurableStoreError> {
+    connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+            params![table],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|row| row.is_some())
+        .map_err(|e| map_sqlite_error(&e))
+}
+
+fn encode_account_mode(mode: AccountMode) -> &'static str {
+    match mode {
+        AccountMode::Bot => "bot",
+        AccountMode::Personal => "personal",
+    }
+}
+
+fn decode_account_mode(raw: &str) -> Result<AccountMode, DurableStoreError> {
+    match raw {
+        "bot" => Ok(AccountMode::Bot),
+        "personal" => Ok(AccountMode::Personal),
+        _ => Err(DurableStoreError::Corrupt),
+    }
+}
+
+fn encode_auth_state(state: BridgeAuthState) -> &'static str {
+    match state {
+        BridgeAuthState::Unlinked => "unlinked",
+        BridgeAuthState::AwaitingPhone => "awaiting_phone",
+        BridgeAuthState::AwaitingQr => "awaiting_qr",
+        BridgeAuthState::AwaitingOtp => "awaiting_otp",
+        BridgeAuthState::Awaiting2fa => "awaiting_2fa",
+        BridgeAuthState::Active => "active",
+        BridgeAuthState::ReauthRequired => "reauth_required",
+        BridgeAuthState::Revoked => "revoked",
+    }
+}
+
+fn decode_auth_state(raw: &str) -> Result<BridgeAuthState, DurableStoreError> {
+    match raw {
+        "unlinked" => Ok(BridgeAuthState::Unlinked),
+        "awaiting_phone" => Ok(BridgeAuthState::AwaitingPhone),
+        "awaiting_qr" => Ok(BridgeAuthState::AwaitingQr),
+        "awaiting_otp" => Ok(BridgeAuthState::AwaitingOtp),
+        "awaiting_2fa" => Ok(BridgeAuthState::Awaiting2fa),
+        "active" => Ok(BridgeAuthState::Active),
+        "reauth_required" => Ok(BridgeAuthState::ReauthRequired),
+        "revoked" => Ok(BridgeAuthState::Revoked),
+        _ => Err(DurableStoreError::Corrupt),
+    }
+}
+
+fn load_registration_account_meta(
+    connection: &Connection,
+    scope: &TenantScope,
+    integration_id: &IntegrationId,
+) -> Result<(AccountMode, Option<PrincipalId>), DurableStoreError> {
+    if !has_table(connection, "bridge_registration_accounts")? {
+        return Ok((AccountMode::Bot, None));
+    }
+    let namespace = namespace_storage_key(scope);
+    let row = connection
+        .query_row(
+            "SELECT account_mode, owner_principal_id FROM bridge_registration_accounts WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND integration_id=?4",
+            params![
+                scope.tenant_id.as_opaque().as_str(),
+                namespace.present,
+                namespace.value,
+                integration_id.as_opaque().as_str()
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_error(&e))?;
+    match row {
+        None => Ok((AccountMode::Bot, None)),
+        Some((mode_str, owner_opt)) => {
+            let mode = decode_account_mode(&mode_str)?;
+            let owner = owner_opt
+                .map(|raw| OpaqueId::new(raw).map(PrincipalId::from_opaque))
+                .transpose()
+                .map_err(|_| DurableStoreError::Corrupt)?;
+            Ok((mode, owner))
+        }
+    }
+}
+
+fn decode_scope(
+    tenant: String,
+    namespace_present: i64,
+    namespace_id: String,
+) -> Result<TenantScope, DurableStoreError> {
+    let tenant_id = TenantId::from_opaque(OpaqueId::new(tenant).map_err(|_| DurableStoreError::Corrupt)?);
+    let namespace_id = match namespace_present {
+        0 => None,
+        1 => Some(NamespaceId::from_opaque(
+            OpaqueId::new(namespace_id).map_err(|_| DurableStoreError::Corrupt)?,
+        )),
+        _ => return Err(DurableStoreError::Corrupt),
+    };
+    Ok(TenantScope {
+        tenant_id,
+        namespace_id,
+    })
+}
+
+type SessionRowTuple = (
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Vec<u8>,
+    Option<Vec<u8>>,
+    i64,
+    Vec<u8>,
+);
+
+fn decode_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRowTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+    ))
+}
+
+fn build_account_session(raw: SessionRowTuple) -> Result<BridgeAccountSession, DurableStoreError> {
+    let (
+        tenant,
+        ns_present,
+        ns_id,
+        owner,
+        integration,
+        mode,
+        auth_state,
+        key_version,
+        blob,
+        external_account_id,
+        updated_at,
+        generation,
+    ) = raw;
+    let session = BridgeAccountSession {
+        scope: decode_scope(tenant, ns_present, ns_id)?,
+        owner_principal_id: PrincipalId::from_opaque(
+            OpaqueId::new(owner).map_err(|_| DurableStoreError::Corrupt)?,
+        ),
+        integration_id: IntegrationId::from_opaque(
+            OpaqueId::new(integration).map_err(|_| DurableStoreError::Corrupt)?,
+        ),
+        account_mode: decode_account_mode(&mode)?,
+        auth_state: decode_auth_state(&auth_state)?,
+        key_version: u32::try_from(key_version).map_err(|_| DurableStoreError::Corrupt)?,
+        encrypted_session_blob: blob,
+        external_account_id,
+        updated_at_unix_ms: updated_at,
+        generation: decode_u64(&generation)?,
+    };
+    ucr_protocol::validate_bridge_account_session(&session).map_err(|_| DurableStoreError::Corrupt)?;
+    Ok(session)
+}
+
+impl BridgeAccountSessionStore for SqliteLocalStore {
+    fn upsert_bridge_account_session(
+        &self,
+        session: &BridgeAccountSession,
+        expected_generation: Option<u64>,
+    ) -> Result<BridgeAccountSession, DurableStoreError> {
+        ucr_protocol::validate_bridge_account_session(session)
+            .map_err(|_| DurableStoreError::InvalidRecord)?;
+        let namespace = namespace_storage_key(&session.scope);
+        let mut guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| map_sqlite_error(&e))?;
+        if load_registration_from(&tx, &session.scope, &session.integration_id)?.is_none() {
+            return Err(DurableStoreError::PermissionDenied);
+        }
+        let existing_row = tx
+            .query_row(
+                "SELECT tenant_id,namespace_present,namespace_id,owner_principal_id,integration_id,account_mode,auth_state,key_version,encrypted_session_blob,external_account_id,updated_at_unix_ms,generation FROM bridge_account_sessions WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND owner_principal_id=?4 AND integration_id=?5",
+                params![
+                    session.scope.tenant_id.as_opaque().as_str(),
+                    namespace.present,
+                    namespace.value,
+                    session.owner_principal_id.as_opaque().as_str(),
+                    session.integration_id.as_opaque().as_str()
+                ],
+                decode_session_row,
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error(&e))?
+            .map(build_account_session)
+            .transpose()?;
+
+        let stored = match (existing_row, expected_generation) {
+            (None, None) => {
+                if session.generation != 1 {
+                    return Err(DurableStoreError::InvalidRecord);
+                }
+                tx.execute(
+                    "INSERT INTO bridge_account_sessions VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    params![
+                        session.scope.tenant_id.as_opaque().as_str(),
+                        namespace.present,
+                        namespace.value,
+                        session.owner_principal_id.as_opaque().as_str(),
+                        session.integration_id.as_opaque().as_str(),
+                        encode_account_mode(session.account_mode),
+                        encode_auth_state(session.auth_state),
+                        i64::from(session.key_version),
+                        session.encrypted_session_blob,
+                        session.external_account_id,
+                        session.updated_at_unix_ms,
+                        encode_u64(1),
+                    ],
+                )
+                .map_err(|e| map_sqlite_error(&e))?;
+                session.clone()
+            }
+            (Some(existing), Some(expected)) => {
+                if existing.generation != expected {
+                    return Err(DurableStoreError::Conflict);
+                }
+                ucr_protocol::validate_bridge_auth_transition(
+                    existing.auth_state,
+                    session.auth_state,
+                )
+                .map_err(|_| DurableStoreError::InvalidRecord)?;
+                let next_gen = expected
+                    .checked_add(1)
+                    .ok_or(DurableStoreError::InvalidRecord)?;
+                tx.execute(
+                    "UPDATE bridge_account_sessions SET account_mode=?6, auth_state=?7, key_version=?8, encrypted_session_blob=?9, external_account_id=?10, updated_at_unix_ms=?11, generation=?12 WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND owner_principal_id=?4 AND integration_id=?5",
+                    params![
+                        session.scope.tenant_id.as_opaque().as_str(),
+                        namespace.present,
+                        namespace.value,
+                        session.owner_principal_id.as_opaque().as_str(),
+                        session.integration_id.as_opaque().as_str(),
+                        encode_account_mode(session.account_mode),
+                        encode_auth_state(session.auth_state),
+                        i64::from(session.key_version),
+                        session.encrypted_session_blob,
+                        session.external_account_id,
+                        session.updated_at_unix_ms,
+                        encode_u64(next_gen),
+                    ],
+                )
+                .map_err(|e| map_sqlite_error(&e))?;
+                let mut updated = session.clone();
+                updated.generation = next_gen;
+                updated
+            }
+            (Some(_), None) | (None, Some(_)) => return Err(DurableStoreError::Conflict),
+        };
+        tx.commit().map_err(|e| map_sqlite_error(&e))?;
+        Ok(stored)
+    }
+
+    fn bridge_account_session(
+        &self,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+        integration_id: &IntegrationId,
+    ) -> Result<Option<BridgeAccountSession>, DurableStoreError> {
+        let namespace = namespace_storage_key(scope);
+        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        guard
+            .query_row(
+                "SELECT tenant_id,namespace_present,namespace_id,owner_principal_id,integration_id,account_mode,auth_state,key_version,encrypted_session_blob,external_account_id,updated_at_unix_ms,generation FROM bridge_account_sessions WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND owner_principal_id=?4 AND integration_id=?5",
+                params![
+                    scope.tenant_id.as_opaque().as_str(),
+                    namespace.present,
+                    namespace.value,
+                    owner_principal_id.as_opaque().as_str(),
+                    integration_id.as_opaque().as_str()
+                ],
+                decode_session_row,
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error(&e))?
+            .map(build_account_session)
+            .transpose()
+    }
+
+    fn list_bridge_account_sessions_for_owner(
+        &self,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+    ) -> Result<Vec<BridgeAccountSession>, DurableStoreError> {
+        let namespace = namespace_storage_key(scope);
+        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let mut stmt = guard
+            .prepare("SELECT tenant_id,namespace_present,namespace_id,owner_principal_id,integration_id,account_mode,auth_state,key_version,encrypted_session_blob,external_account_id,updated_at_unix_ms,generation FROM bridge_account_sessions WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND owner_principal_id=?4 ORDER BY integration_id")
+            .map_err(|e| map_sqlite_error(&e))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    scope.tenant_id.as_opaque().as_str(),
+                    namespace.present,
+                    namespace.value,
+                    owner_principal_id.as_opaque().as_str()
+                ],
+                decode_session_row,
+            )
+            .map_err(|e| map_sqlite_error(&e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(build_account_session(row.map_err(|e| map_sqlite_error(&e))?)?);
+        }
+        Ok(out)
+    }
+
+    fn list_active_personal_bridge_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<BridgeAccountSession>, DurableStoreError> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let mut stmt = guard
+            .prepare("SELECT tenant_id,namespace_present,namespace_id,owner_principal_id,integration_id,account_mode,auth_state,key_version,encrypted_session_blob,external_account_id,updated_at_unix_ms,generation FROM bridge_account_sessions WHERE account_mode='personal' AND auth_state='active' ORDER BY tenant_id,namespace_present,namespace_id,owner_principal_id,integration_id LIMIT ?1")
+            .map_err(|e| map_sqlite_error(&e))?;
+        let rows = stmt
+            .query_map(params![limit_i64], decode_session_row)
+            .map_err(|e| map_sqlite_error(&e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(build_account_session(row.map_err(|e| map_sqlite_error(&e))?)?);
+        }
+        Ok(out)
+    }
+}
+
+impl BridgeExternalContactStore for SqliteLocalStore {
+    fn upsert_bridge_external_contact(
+        &self,
+        contact: &BridgeExternalContact,
+    ) -> Result<DurableRecordStatus, DurableStoreError> {
+        ucr_protocol::validate_bridge_external_contact(contact)
+            .map_err(|_| DurableStoreError::InvalidRecord)?;
+        let namespace = namespace_storage_key(&contact.scope);
+        let peer_key = ucr_protocol::bridge_external_peer_key(&contact.external_peer_id);
+        let mut guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| map_sqlite_error(&e))?;
+        if load_registration_from(&tx, &contact.scope, &contact.integration_id)?.is_none() {
+            return Err(DurableStoreError::PermissionDenied);
+        }
+        let existing: Option<(Vec<u8>, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT external_peer_id, display_name, updated_at_unix_ms FROM bridge_external_contacts WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND owner_principal_id=?4 AND integration_id=?5 AND external_peer_key=?6",
+                params![
+                    contact.scope.tenant_id.as_opaque().as_str(),
+                    namespace.present,
+                    namespace.value,
+                    contact.owner_principal_id.as_opaque().as_str(),
+                    contact.integration_id.as_opaque().as_str(),
+                    peer_key.as_slice()
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error(&e))?;
+        let status = if let Some((existing_id, existing_name, existing_ts)) = existing {
+            if existing_id == contact.external_peer_id
+                && existing_name == contact.display_name
+                && existing_ts == contact.updated_at_unix_ms
+            {
+                DurableRecordStatus::Duplicate
+            } else {
+                tx.execute(
+                    "UPDATE bridge_external_contacts SET external_peer_id=?7, display_name=?8, updated_at_unix_ms=?9 WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND owner_principal_id=?4 AND integration_id=?5 AND external_peer_key=?6",
+                    params![
+                        contact.scope.tenant_id.as_opaque().as_str(),
+                        namespace.present,
+                        namespace.value,
+                        contact.owner_principal_id.as_opaque().as_str(),
+                        contact.integration_id.as_opaque().as_str(),
+                        peer_key.as_slice(),
+                        contact.external_peer_id,
+                        contact.display_name,
+                        contact.updated_at_unix_ms,
+                    ],
+                )
+                .map_err(|e| map_sqlite_error(&e))?;
+                DurableRecordStatus::Persisted
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO bridge_external_contacts VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    contact.scope.tenant_id.as_opaque().as_str(),
+                    namespace.present,
+                    namespace.value,
+                    contact.owner_principal_id.as_opaque().as_str(),
+                    contact.integration_id.as_opaque().as_str(),
+                    peer_key.as_slice(),
+                    contact.external_peer_id,
+                    contact.display_name,
+                    contact.updated_at_unix_ms,
+                ],
+            )
+            .map_err(|e| map_sqlite_error(&e))?;
+            DurableRecordStatus::Persisted
+        };
+        tx.commit().map_err(|e| map_sqlite_error(&e))?;
+        Ok(status)
+    }
+
+    fn bridge_external_contact(
+        &self,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+        integration_id: &IntegrationId,
+        external_peer_id: &[u8],
+    ) -> Result<Option<BridgeExternalContact>, DurableStoreError> {
+        let namespace = namespace_storage_key(scope);
+        let peer_key = ucr_protocol::bridge_external_peer_key(external_peer_id);
+        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let row: Option<(Vec<u8>, Option<String>, i64)> = guard
+            .query_row(
+                "SELECT external_peer_id, display_name, updated_at_unix_ms FROM bridge_external_contacts WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND owner_principal_id=?4 AND integration_id=?5 AND external_peer_key=?6",
+                params![
+                    scope.tenant_id.as_opaque().as_str(),
+                    namespace.present,
+                    namespace.value,
+                    owner_principal_id.as_opaque().as_str(),
+                    integration_id.as_opaque().as_str(),
+                    peer_key.as_slice()
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_error(&e))?;
+        Ok(row.map(|(peer_id, display_name, updated_at_unix_ms)| BridgeExternalContact {
+            scope: scope.clone(),
+            owner_principal_id: owner_principal_id.clone(),
+            integration_id: integration_id.clone(),
+            external_peer_id: peer_id,
+            display_name,
+            updated_at_unix_ms,
+        }))
+    }
+
+    fn list_bridge_external_contacts(
+        &self,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+        integration_id: &IntegrationId,
+        limit: usize,
+    ) -> Result<Vec<BridgeExternalContact>, DurableStoreError> {
+        let namespace = namespace_storage_key(scope);
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let mut stmt = guard
+            .prepare("SELECT external_peer_id, display_name, updated_at_unix_ms FROM bridge_external_contacts WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND owner_principal_id=?4 AND integration_id=?5 ORDER BY external_peer_id LIMIT ?6")
+            .map_err(|e| map_sqlite_error(&e))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    scope.tenant_id.as_opaque().as_str(),
+                    namespace.present,
+                    namespace.value,
+                    owner_principal_id.as_opaque().as_str(),
+                    integration_id.as_opaque().as_str(),
+                    limit_i64
+                ],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?)),
+            )
+            .map_err(|e| map_sqlite_error(&e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (external_peer_id, display_name, updated_at_unix_ms) =
+                row.map_err(|e| map_sqlite_error(&e))?;
+            out.push(BridgeExternalContact {
+                scope: scope.clone(),
+                owner_principal_id: owner_principal_id.clone(),
+                integration_id: integration_id.clone(),
+                external_peer_id,
+                display_name,
+                updated_at_unix_ms,
+            });
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1353,6 +1989,8 @@ mod tests {
             manifest: manifest(capabilities),
             state: BridgeRegistrationState::Active,
             generation: 1,
+            account_mode: AccountMode::Bot,
+            owner_principal_id: None,
         }
     }
 

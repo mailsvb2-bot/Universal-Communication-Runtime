@@ -52,6 +52,7 @@ use ucr_storage_sqlite::{EndpointMlsKeyPackageOffer, NewFirstPartySession, Sqlit
 
 use crate::first_party_media;
 
+mod bridge;
 mod room;
 
 const MAX_BODY: usize = 16 * 1024;
@@ -2552,6 +2553,8 @@ fn dispatch_post(
         call_route(state, auth, path, body)?
     } else if path.starts_with("/v1/first-party/room/") {
         room::dispatch(state, auth, path, body)?
+    } else if path.starts_with("/v1/first-party/bridge/") {
+        bridge::dispatch(state, auth, path, body)?
     } else {
         return Err(StatusCode::NOT_FOUND);
     };

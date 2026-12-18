@@ -1,0 +1,308 @@
+use hyper::StatusCode;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use ucr_model::{
+    BridgeAuthChallengeKind, BridgeAuthState, BridgeEventCursor, IntegrationId, NamespaceId,
+    OpaqueId, PrincipalId, TenantId, TenantScope,
+};
+
+use crate::{
+    bridge_registry::{BridgeDriverRegistry, personal_bridges_enabled_from_env},
+    bridge_supervisor::PersonalBridgeSessionSupervisor,
+};
+
+use super::{Binding, Session, State, ensure_binding, now_unix_ms, parse};
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BridgeStartRequest {
+    binding: Binding,
+    provider_id: String,
+    integration_id: String,
+    preferred_method: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BridgeSubmitRequest {
+    binding: Binding,
+    provider_id: String,
+    integration_id: String,
+    step: String,
+    secret_input: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BridgeIntegrationRequest {
+    binding: Binding,
+    provider_id: Option<String>,
+    integration_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BridgeDialogsRequest {
+    binding: Binding,
+    provider_id: String,
+    integration_id: String,
+    cursor_b64: Option<String>,
+    limit: Option<usize>,
+}
+
+fn scope_from_binding(binding: &Binding) -> Result<TenantScope, StatusCode> {
+    let tenant_id = TenantId::from_opaque(
+        OpaqueId::new(binding.tenant_id.clone()).map_err(|_| StatusCode::BAD_REQUEST)?,
+    );
+    let namespace_id = binding
+        .namespace_id
+        .as_ref()
+        .map(|ns| {
+            OpaqueId::new(ns.clone())
+                .map(NamespaceId::from_opaque)
+                .map_err(|_| StatusCode::BAD_REQUEST)
+        })
+        .transpose()?;
+    Ok(TenantScope {
+        tenant_id,
+        namespace_id,
+    })
+}
+
+fn owner_from_auth(auth: &Session) -> Result<PrincipalId, StatusCode> {
+    OpaqueId::new(auth.binding.participant_id.clone())
+        .map(PrincipalId::from_opaque)
+        .map_err(|_| StatusCode::UNAUTHORIZED)
+}
+
+fn integration_id_from_str(raw: &str) -> Result<IntegrationId, StatusCode> {
+    OpaqueId::new(raw.to_owned())
+        .map(IntegrationId::from_opaque)
+        .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+fn parse_challenge_kind(raw: &str) -> Result<BridgeAuthChallengeKind, StatusCode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(BridgeAuthChallengeKind::None),
+        "phone" => Ok(BridgeAuthChallengeKind::Phone),
+        "qr" => Ok(BridgeAuthChallengeKind::Qr),
+        "otp" => Ok(BridgeAuthChallengeKind::Otp),
+        "2fa" | "two_factor" => Ok(BridgeAuthChallengeKind::TwoFactor),
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+fn auth_state_label(state: BridgeAuthState) -> &'static str {
+    match state {
+        BridgeAuthState::Unlinked => "unlinked",
+        BridgeAuthState::AwaitingPhone => "awaiting_phone",
+        BridgeAuthState::AwaitingQr => "awaiting_qr",
+        BridgeAuthState::AwaitingOtp => "awaiting_otp",
+        BridgeAuthState::Awaiting2fa => "awaiting_2fa",
+        BridgeAuthState::Active => "active",
+        BridgeAuthState::ReauthRequired => "reauth_required",
+        BridgeAuthState::Revoked => "revoked",
+    }
+}
+
+fn challenge_label(kind: BridgeAuthChallengeKind) -> &'static str {
+    match kind {
+        BridgeAuthChallengeKind::None => "none",
+        BridgeAuthChallengeKind::Phone => "phone",
+        BridgeAuthChallengeKind::Qr => "qr",
+        BridgeAuthChallengeKind::Otp => "otp",
+        BridgeAuthChallengeKind::TwoFactor => "2fa",
+    }
+}
+
+/// Dispatches authenticated `/v1/first-party/bridge/*` routes behind server-bound session
+/// verification. Strictly gated off by default unless `UCR_ENABLE_PERSONAL_BRIDGES=1`.
+#[allow(clippy::too_many_lines)]
+pub(super) fn dispatch(
+    state: &State,
+    auth: &Session,
+    path: &str,
+    body: &[u8],
+) -> Result<Value, StatusCode> {
+    if !personal_bridges_enabled_from_env() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let supervisor =
+        PersonalBridgeSessionSupervisor::from_env().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let registry =
+        BridgeDriverRegistry::from_env().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let owner = owner_from_auth(auth)?;
+    let now = now_unix_ms()?;
+
+    match path {
+        "/v1/first-party/bridge/session/start" => {
+            let input: BridgeStartRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let scope = scope_from_binding(&auth.binding)?;
+            let integration_id = integration_id_from_str(&input.integration_id)?;
+            let preferred = input
+                .preferred_method
+                .as_deref()
+                .map(parse_challenge_kind)
+                .transpose()?;
+            let driver = registry
+                .external_driver(&input.provider_id)
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            let (stored, resp) = supervisor
+                .start_auth(
+                    state.store.as_ref(),
+                    driver.as_ref(),
+                    &scope,
+                    &owner,
+                    &integration_id,
+                    preferred,
+                    now,
+                )
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            Ok(json!({
+                "integrationId": stored.integration_id.as_opaque().as_str(),
+                "authState": auth_state_label(stored.auth_state),
+                "challengeKind": challenge_label(resp.challenge_kind),
+                "challengePayload": resp.challenge_payload,
+                "generation": stored.generation,
+            }))
+        }
+        "/v1/first-party/bridge/session/submit" => {
+            let input: BridgeSubmitRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let scope = scope_from_binding(&auth.binding)?;
+            let integration_id = integration_id_from_str(&input.integration_id)?;
+            let step = parse_challenge_kind(&input.step)?;
+            let driver = registry
+                .external_driver(&input.provider_id)
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            let (stored, resp) = supervisor
+                .submit_auth(
+                    state.store.as_ref(),
+                    driver.as_ref(),
+                    &scope,
+                    &owner,
+                    &integration_id,
+                    step,
+                    input.secret_input,
+                    now,
+                )
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            Ok(json!({
+                "integrationId": stored.integration_id.as_opaque().as_str(),
+                "authState": auth_state_label(stored.auth_state),
+                "nextChallenge": challenge_label(resp.next_challenge),
+                "challengePayload": resp.challenge_payload,
+                "generation": stored.generation,
+            }))
+        }
+        "/v1/first-party/bridge/session/status" => {
+            let input: BridgeIntegrationRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let scope = scope_from_binding(&auth.binding)?;
+            let integration_id = integration_id_from_str(&input.integration_id)?;
+            let driver = input
+                .provider_id
+                .as_deref()
+                .map(|id| registry.external_driver(id).ok_or(StatusCode::BAD_REQUEST))
+                .transpose()?;
+            let (stored, live) = supervisor
+                .session_status(
+                    state.store.as_ref(),
+                    driver.as_deref(),
+                    &scope,
+                    &owner,
+                    &integration_id,
+                )
+                .map_err(|_| StatusCode::FORBIDDEN)?;
+            Ok(json!({
+                "integrationId": integration_id.as_opaque().as_str(),
+                "linked": stored.is_some(),
+                "authState": stored.as_ref().map_or("unlinked", |s| auth_state_label(s.auth_state)),
+                "keyVersion": stored.as_ref().map(|s| s.key_version),
+                "updatedAtUnixMs": stored.as_ref().map(|s| s.updated_at_unix_ms),
+                "generation": stored.as_ref().map(|s| s.generation),
+                "liveDetail": live.and_then(|l| l.detail),
+            }))
+        }
+        "/v1/first-party/bridge/session/revoke" => {
+            let input: BridgeIntegrationRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let scope = scope_from_binding(&auth.binding)?;
+            let integration_id = integration_id_from_str(&input.integration_id)?;
+            let driver = input
+                .provider_id
+                .as_deref()
+                .map(|id| registry.external_driver(id).ok_or(StatusCode::BAD_REQUEST))
+                .transpose()?;
+            let revoked = supervisor
+                .revoke_session(
+                    state.store.as_ref(),
+                    driver.as_deref(),
+                    &scope,
+                    &owner,
+                    &integration_id,
+                    now,
+                )
+                .map_err(|_| StatusCode::FORBIDDEN)?;
+            Ok(json!({
+                "integrationId": revoked.integration_id.as_opaque().as_str(),
+                "authState": auth_state_label(revoked.auth_state),
+                "generation": revoked.generation,
+            }))
+        }
+        "/v1/first-party/bridge/dialogs/list" => {
+            let input: BridgeDialogsRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let scope = scope_from_binding(&auth.binding)?;
+            let integration_id = integration_id_from_str(&input.integration_id)?;
+            let driver = registry
+                .external_driver(&input.provider_id)
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            let cursor = input
+                .cursor_b64
+                .as_deref()
+                .map(|raw| {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(raw)
+                        .map(|token| BridgeEventCursor { token })
+                        .map_err(|_| StatusCode::BAD_REQUEST)
+                })
+                .transpose()?;
+            let limit = input.limit.unwrap_or(50).clamp(1, 200);
+            let page = supervisor
+                .list_dialogs(
+                    state.store.as_ref(),
+                    driver.as_ref(),
+                    &scope,
+                    &owner,
+                    &integration_id,
+                    cursor.as_ref(),
+                    limit,
+                )
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let dialogs: Vec<Value> = page
+                .dialogs
+                .into_iter()
+                .map(|d| {
+                    use base64::Engine as _;
+                    json!({
+                        "externalConversationIdB64": base64::engine::general_purpose::STANDARD.encode(d.external_conversation_id),
+                        "title": d.title,
+                        "isGroup": d.is_group,
+                        "lastActivityUnixMs": d.last_activity_unix_ms,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "dialogs": dialogs,
+                "nextCursorB64": page.next_cursor.map(|c| {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD.encode(c.token)
+                }),
+            }))
+        }
+        _ => Err(StatusCode::NOT_FOUND),
+    }
+}

@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 mod first_party_media;
+pub mod bridge_registry;
+pub mod bridge_rpc;
+pub mod bridge_supervisor;
 mod first_party_web;
 
 use std::{
@@ -1585,10 +1588,38 @@ impl ProductionRuntime {
         provider: &dyn ucr_bridge::BridgeProvider,
         namespace: &str,
     ) -> Result<Option<usize>, String> {
+        self.dispatch_bridge_ingress_once_with_personal_enabled(
+            poller,
+            integration,
+            provider,
+            namespace,
+            bridge_registry::personal_bridges_enabled_from_env(),
+        )
+    }
+
+    /// Same as `dispatch_bridge_ingress_once`, with explicit control over the personal-bridge
+    /// feature flag so callers and tests can verify fail-closed gating deterministically.
+    ///
+    /// # Errors
+    /// Returns provider, mapping, authorization, lease or durable storage failures.
+    #[allow(clippy::too_many_lines)]
+    pub fn dispatch_bridge_ingress_once_with_personal_enabled(
+        &self,
+        poller: &ucr_model::ScopedPrincipal,
+        integration: &ucr_model::IntegrationId,
+        provider: &dyn ucr_bridge::BridgeProvider,
+        namespace: &str,
+        personal_bridges_enabled: bool,
+    ) -> Result<Option<usize>, String> {
         use ucr_core::{
-            ExternalIdentityBindingStore, IdentityDeviceLookupStore, PrincipalIdentityLookupStore,
+            BridgeAccountSessionStore, BridgeExternalContactStore, BridgeRegistrationStore,
+            ExternalIdentityBindingStore, IdentityDeviceLookupStore,
+            PrincipalIdentityBindingStore, PrincipalIdentityLookupStore,
         };
-        use ucr_model::{PrincipalKind, ScopedPrincipal};
+        use ucr_model::{
+            AccountMode, BridgeAuthState, BridgeExternalContact, PrincipalKind, PrincipalRef,
+            ScopedPrincipal,
+        };
         const LEASE_MS: i64 = 120_000;
         let lease_kind = bridge_ingress_worker_kind(&poller.scope, integration);
         let holder =
@@ -1621,41 +1652,108 @@ impl ProductionRuntime {
                     return Err(BridgeError::Store(DurableStoreError::Conflict));
                 }
                 Self::authorize_bridge_identity_reads(store, poller, &event.scope)?;
-                let external = event
-                    .external_actor_id
-                    .as_deref()
-                    .ok_or(BridgeError::EventBindingMismatch)?;
-                let identity = store
-                    .external_identity_binding(&event.scope, integration, namespace, external)?
-                    .ok_or(BridgeError::EventBindingMismatch)?;
-                let principals = store.principal_identity_bindings_for_identity_kind(
-                    &event.scope,
-                    &identity.identity_id,
-                    PrincipalKind::Person,
-                    2,
-                )?;
-                let [principal] = principals.as_slice() else {
-                    return Err(BridgeError::EventBindingMismatch);
-                };
-                let devices =
-                    store.active_devices_for_identity(&event.scope, &identity.identity_id, 2)?;
-                let [device] = devices.as_slice() else {
-                    return Err(BridgeError::EventBindingMismatch);
-                };
-                let sender = ScopedPrincipal {
-                    scope: event.scope.clone(),
-                    principal: principal.principal.clone(),
-                };
-                overlay
-                    .persist_inbound_message(&sender, event, namespace, &device.device_id)
-                    .map_err(|error| match error {
-                        ucr_overlay::OverlayError::Authorization(error) => {
-                            BridgeError::Authorization(error)
+                let registration = store
+                    .bridge_registration(&event.scope, integration)?
+                    .ok_or(BridgeError::RegistrationUnavailable)?;
+                match registration.account_mode {
+                    AccountMode::Bot => {
+                        let external = event
+                            .external_actor_id
+                            .as_deref()
+                            .ok_or(BridgeError::EventBindingMismatch)?;
+                        let identity = store
+                            .external_identity_binding(&event.scope, integration, namespace, external)?
+                            .ok_or(BridgeError::EventBindingMismatch)?;
+                        let principals = store.principal_identity_bindings_for_identity_kind(
+                            &event.scope,
+                            &identity.identity_id,
+                            PrincipalKind::Person,
+                            2,
+                        )?;
+                        let [principal] = principals.as_slice() else {
+                            return Err(BridgeError::EventBindingMismatch);
+                        };
+                        let devices =
+                            store.active_devices_for_identity(&event.scope, &identity.identity_id, 2)?;
+                        let [device] = devices.as_slice() else {
+                            return Err(BridgeError::EventBindingMismatch);
+                        };
+                        let sender = ScopedPrincipal {
+                            scope: event.scope.clone(),
+                            principal: principal.principal.clone(),
+                        };
+                        overlay
+                            .persist_inbound_message(&sender, event, namespace, &device.device_id)
+                            .map_err(|error| match error {
+                                ucr_overlay::OverlayError::Authorization(error) => {
+                                    BridgeError::Authorization(error)
+                                }
+                                ucr_overlay::OverlayError::Store(error) => BridgeError::Store(error),
+                                _ => BridgeError::EventBindingMismatch,
+                            })?;
+                        Ok(())
+                    }
+                    AccountMode::Personal => {
+                        if !personal_bridges_enabled {
+                            return Err(BridgeError::ExternalBridgeForbidden);
                         }
-                        ucr_overlay::OverlayError::Store(error) => BridgeError::Store(error),
-                        _ => BridgeError::EventBindingMismatch,
-                    })?;
-                Ok(())
+                        let owner_id = registration
+                            .owner_principal_id
+                            .as_ref()
+                            .ok_or(BridgeError::EventBindingMismatch)?;
+                        let session = store
+                            .bridge_account_session(&event.scope, owner_id, integration)?
+                            .ok_or(BridgeError::RegistrationInactive)?;
+                        if session.auth_state != BridgeAuthState::Active {
+                            return Err(BridgeError::RegistrationInactive);
+                        }
+                        let owner_principal = PrincipalRef {
+                            principal_id: owner_id.clone(),
+                            kind: PrincipalKind::Person,
+                        };
+                        let owner_binding = store
+                            .principal_identity_binding(&event.scope, &owner_principal)?
+                            .ok_or(BridgeError::EventBindingMismatch)?;
+                        let mut owner_devices = store.active_devices_for_identity(
+                            &event.scope,
+                            &owner_binding.identity_id,
+                            64,
+                        )?;
+                        owner_devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+                        let owner_device = owner_devices
+                            .first()
+                            .ok_or(BridgeError::EventBindingMismatch)?;
+                        if let Some(external_peer) = event.external_actor_id.as_deref() {
+                            let contact = BridgeExternalContact {
+                                scope: event.scope.clone(),
+                                owner_principal_id: owner_id.clone(),
+                                integration_id: integration.clone(),
+                                external_peer_id: external_peer.to_vec(),
+                                display_name: None,
+                                updated_at_unix_ms: now,
+                            };
+                            store.upsert_bridge_external_contact(&contact)?;
+                        }
+                        let owner_scoped = ScopedPrincipal {
+                            scope: event.scope.clone(),
+                            principal: owner_principal,
+                        };
+                        overlay
+                            .persist_personal_inbound_message(
+                                &owner_scoped,
+                                event,
+                                &owner_device.device_id,
+                            )
+                            .map_err(|error| match error {
+                                ucr_overlay::OverlayError::Authorization(error) => {
+                                    BridgeError::Authorization(error)
+                                }
+                                ucr_overlay::OverlayError::Store(error) => BridgeError::Store(error),
+                                _ => BridgeError::EventBindingMismatch,
+                            })?;
+                        Ok(())
+                    }
+                }
             },
             || {
                 let now = runtime_now_unix_ms()
@@ -6424,6 +6522,8 @@ mod tests {
                 manifest: provider.manifest.clone(),
                 state: BridgeRegistrationState::Active,
                 generation: 1,
+            account_mode: ucr_model::AccountMode::Bot,
+            owner_principal_id: None,
             })
             .expect("registration");
         provision_ingress_sender(store, &sender, &provider.page.events);
@@ -6769,6 +6869,8 @@ mod tests {
                     manifest: provider.manifest(),
                     state: BridgeRegistrationState::Active,
                     generation: 1,
+            account_mode: ucr_model::AccountMode::Bot,
+            owner_principal_id: None,
                 })
                 .expect("registration");
             pages.push(

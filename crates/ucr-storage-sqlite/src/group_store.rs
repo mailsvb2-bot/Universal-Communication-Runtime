@@ -2941,6 +2941,8 @@ mod phase35_overlay_sqlite_tests {
             },
             state: BridgeRegistrationState::Active,
             generation: 1,
+            account_mode: ucr_model::AccountMode::Bot,
+            owner_principal_id: None,
         }
     }
 

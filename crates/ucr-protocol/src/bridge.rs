@@ -2,9 +2,10 @@ use std::collections::BTreeSet;
 
 use sha2::{Digest, Sha256};
 use ucr_model::{
-    BridgeAction, BridgeActionRecord, BridgeActionState, BridgeCapability, BridgeDataPermission,
-    BridgeEventCursor, BridgeEventPage, BridgeInboundEvent, BridgeProviderAcceptance,
-    BridgeProviderManifest, BridgeRegistration, BridgeRegistrationState, ProtocolVersion,
+    AccountMode, BridgeAccountSession, BridgeAction, BridgeActionRecord, BridgeActionState,
+    BridgeAuthState, BridgeCapability, BridgeDataPermission, BridgeEventCursor, BridgeEventPage,
+    BridgeExternalContact, BridgeInboundEvent, BridgeProviderAcceptance, BridgeProviderManifest,
+    BridgeRegistration, BridgeRegistrationState, PrincipalId, ProtocolExtension, ProtocolVersion,
 };
 
 use crate::{
@@ -17,6 +18,11 @@ pub const MAX_BRIDGE_EXTERNAL_ID_LEN: usize = 2_048;
 pub const MAX_BRIDGE_EVENT_CURSOR_LEN: usize = 512;
 pub const MAX_BRIDGE_EVENT_PAGE_ITEMS: usize = 256;
 pub const MAX_BRIDGE_ATTACHMENTS: usize = 128;
+pub const MAX_BRIDGE_SESSION_BLOB_LEN: usize = 256 * 1024;
+pub const MAX_BRIDGE_CONTACT_DISPLAY_NAME_LEN: usize = 256;
+pub const BRIDGE_PROVENANCE_EXTENSION_NAME: &str = "ucr.bridge.provenance.v1";
+pub const BRIDGE_PROVENANCE_BRIDGED_EXTERNAL: &[u8] = b"BridgedExternal";
+const BRIDGE_EXTERNAL_PEER_KEY_V1_DOMAIN: &[u8] = b"UCR-BRIDGE-EXTERNAL-PEER-V1";
 const BRIDGE_ACTION_FINGERPRINT_V1_DOMAIN: &[u8] = b"UCR-BRIDGE-ACTION-V1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +40,10 @@ pub enum BridgeProtocolError {
     TooManyExtensions,
     ExtensionPayloadTooLarge,
     InvalidRegistrationGeneration,
+    InvalidAccountModeOwner,
+    InvalidAccountSession,
+    InvalidAuthStateTransition,
+    InvalidExternalContact,
     InvalidRegistrationTransition,
     InvalidActionGeneration,
     InvalidActionResult,
@@ -112,6 +122,10 @@ pub fn canonical_bridge_registration(
     if registration.generation == 0 {
         return Err(BridgeProtocolError::InvalidRegistrationGeneration);
     }
+    validate_bridge_registration_account_mode(
+        registration.account_mode,
+        registration.owner_principal_id.as_ref(),
+    )?;
     let mut canonical = registration.clone();
     canonical.manifest = canonical_bridge_manifest(&registration.manifest)?;
     Ok(canonical)
@@ -558,6 +572,127 @@ pub fn bridge_ingress_transition(
             .checked_add(u64::from(gap))
             .ok_or(BridgeProtocolError::InvalidCursor)?,
     })
+}
+
+/// Validates that `AccountMode::Bot` has no owner principal and `AccountMode::Personal` has one.
+///
+/// # Errors
+/// Returns `InvalidAccountModeOwner` on mismatch.
+pub const fn validate_bridge_registration_account_mode(
+    mode: AccountMode,
+    owner: Option<&PrincipalId>,
+) -> Result<(), BridgeProtocolError> {
+    match (mode, owner) {
+        (AccountMode::Bot, None) | (AccountMode::Personal, Some(_)) => Ok(()),
+        (AccountMode::Bot, Some(_)) | (AccountMode::Personal, None) => {
+            Err(BridgeProtocolError::InvalidAccountModeOwner)
+        }
+    }
+}
+
+/// Domain-separated SHA-256 key for an external peer identifier.
+#[must_use]
+pub fn bridge_external_peer_key(external_peer_id: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(BRIDGE_EXTERNAL_PEER_KEY_V1_DOMAIN);
+    hasher.update(u64::try_from(external_peer_id.len()).unwrap_or(u64::MAX).to_be_bytes());
+    hasher.update(external_peer_id);
+    hasher.finalize().into()
+}
+
+/// Protocol extension tagging an inbound bridged message as `BridgedExternal`.
+#[must_use]
+pub fn bridge_external_provenance_extension() -> ProtocolExtension {
+    ProtocolExtension {
+        name: BRIDGE_PROVENANCE_EXTENSION_NAME.to_owned(),
+        critical: false,
+        payload: BRIDGE_PROVENANCE_BRIDGED_EXTERNAL.to_vec(),
+    }
+}
+
+/// Validates a durable `BridgeAccountSession` record before storage or use.
+///
+/// # Errors
+/// Rejects invalid key versions, oversized encrypted blobs, invalid external account ids,
+/// negative timestamps, or zero generation.
+pub fn validate_bridge_account_session(
+    session: &BridgeAccountSession,
+) -> Result<(), BridgeProtocolError> {
+    if session.key_version == 0
+        || session.generation == 0
+        || session.updated_at_unix_ms < 0
+        || session.encrypted_session_blob.len() > MAX_BRIDGE_SESSION_BLOB_LEN
+        || session
+            .external_account_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > MAX_BRIDGE_EXTERNAL_ID_LEN)
+    {
+        return Err(BridgeProtocolError::InvalidAccountSession);
+    }
+    if session.auth_state == BridgeAuthState::Revoked && !session.encrypted_session_blob.is_empty() {
+        return Err(BridgeProtocolError::InvalidAccountSession);
+    }
+    Ok(())
+}
+
+/// Validates interactive auth state transitions for a personal-account bridge session.
+///
+/// # Errors
+/// Rejects invalid transitions out of `Revoked` except explicit re-linking via `Unlinked` or
+/// starting a fresh auth flow.
+pub const fn validate_bridge_auth_transition(
+    from: BridgeAuthState,
+    to: BridgeAuthState,
+) -> Result<(), BridgeProtocolError> {
+    match (from, to) {
+        (_, BridgeAuthState::Revoked | BridgeAuthState::ReauthRequired)
+        | (
+            BridgeAuthState::Unlinked | BridgeAuthState::ReauthRequired | BridgeAuthState::Revoked,
+            BridgeAuthState::AwaitingPhone | BridgeAuthState::AwaitingQr | BridgeAuthState::Active,
+        )
+        | (
+            BridgeAuthState::AwaitingPhone,
+            BridgeAuthState::AwaitingOtp
+                | BridgeAuthState::Awaiting2fa
+                | BridgeAuthState::Active
+                | BridgeAuthState::AwaitingPhone,
+        )
+        | (
+            BridgeAuthState::AwaitingQr,
+            BridgeAuthState::Awaiting2fa
+                | BridgeAuthState::Active
+                | BridgeAuthState::AwaitingQr,
+        )
+        | (
+            BridgeAuthState::AwaitingOtp,
+            BridgeAuthState::Awaiting2fa
+                | BridgeAuthState::Active
+                | BridgeAuthState::AwaitingOtp,
+        )
+        | (BridgeAuthState::Awaiting2fa, BridgeAuthState::Active | BridgeAuthState::Awaiting2fa)
+        | (BridgeAuthState::Active, BridgeAuthState::Active) => Ok(()),
+        _ => Err(BridgeProtocolError::InvalidAuthStateTransition),
+    }
+}
+
+/// Validates one bridged external contact record.
+///
+/// # Errors
+/// Rejects empty/oversized external peer ids, oversized display names, or negative timestamps.
+pub fn validate_bridge_external_contact(
+    contact: &BridgeExternalContact,
+) -> Result<(), BridgeProtocolError> {
+    if contact.external_peer_id.is_empty()
+        || contact.external_peer_id.len() > MAX_BRIDGE_EXTERNAL_ID_LEN
+        || contact
+            .display_name
+            .as_ref()
+            .is_some_and(|name| name.len() > MAX_BRIDGE_CONTACT_DISPLAY_NAME_LEN)
+        || contact.updated_at_unix_ms < 0
+    {
+        return Err(BridgeProtocolError::InvalidExternalContact);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

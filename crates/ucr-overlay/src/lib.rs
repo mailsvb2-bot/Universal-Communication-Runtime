@@ -456,6 +456,132 @@ where
             })
     }
 
+    /// Persist one deterministic, unsigned external text envelope received via a personal-account
+    /// bridge session. The external peer does not require a UCR account or device; the message is
+    /// attributed under the session owner's active device, explicitly tagged as `BridgedExternal`,
+    /// and never claims UCR MLS/E2EE or a device signature.
+    ///
+    /// # Errors
+    /// Rejects missing mappings, E2EE/restricted group policies, unauthorized owners, or inactive
+    /// owner devices.
+    #[allow(clippy::too_many_lines)]
+    pub fn persist_personal_inbound_message(
+        &self,
+        owner: &ScopedPrincipal,
+        event: &BridgeInboundEvent,
+        owner_device_id: &ucr_model::DeviceId,
+    ) -> Result<DurableRecordStatus, OverlayError>
+    where
+        S: ucr_core::DeviceLifecycleStore
+            + ucr_core::PrincipalIdentityBindingStore
+            + ucr_core::GroupMessageStore,
+    {
+        use ucr_model::{
+            ActorId, ActorKind, ActorRef, CorrelationContext, DeliveryPolicy, DeliveryState,
+            DeviceRef, ExternalMessageMapping, MessageEnvelope, OriginRef, PrincipalKind,
+        };
+        if owner.principal.kind != PrincipalKind::Person {
+            return Err(OverlayError::InvalidEvent);
+        }
+        let resolution = self
+            .resolve_inbound_text(owner, event)?
+            .ok_or(OverlayError::InvalidEvent)?;
+        let group = self
+            .store
+            .group_for_bridge_mapping(
+                &event.scope,
+                &event.integration_id,
+                &event.external_conversation_id,
+            )?
+            .ok_or(OverlayError::InvalidEvent)?;
+        if group.group_id != resolution.group_id
+            || group.crypto_state.capability_id.is_some()
+            || matches!(
+                group.delivery_policy,
+                DeliveryPolicy::LocalOnly
+                    | DeliveryPolicy::PrivateNetworkOnly
+                    | DeliveryPolicy::NoExternalBridge
+            )
+        {
+            return Err(OverlayError::DataPermissionDenied);
+        }
+        authorize(
+            self.authorization,
+            owner,
+            &event.scope,
+            ucr_protocol::MESSAGE_WRITE_PERMISSION,
+        )?;
+        authorize(
+            self.authorization,
+            owner,
+            &event.scope,
+            ucr_protocol::BRIDGE_INGRESS_AUTHOR_PERMISSION,
+        )?;
+        let principal_binding = self
+            .store
+            .principal_identity_binding(&event.scope, &owner.principal)?
+            .ok_or(OverlayError::InvalidEvent)?;
+        let device = self
+            .store
+            .device(&event.scope, owner_device_id)?
+            .ok_or(OverlayError::InvalidEvent)?;
+        if device.identity_id != principal_binding.identity_id
+            || device.state != ucr_model::DeviceLifecycleState::Active
+        {
+            return Err(OverlayError::InvalidEvent);
+        }
+        let message_id = ucr_protocol::bridge_inbound_message_id(event)
+            .map_err(|_| OverlayError::InvalidEvent)?;
+        let message = MessageEnvelope {
+            correlation: CorrelationContext {
+                correlation_id: message_id.as_opaque().clone(),
+                causation_id: None,
+                idempotency_key: Some(message_id.as_opaque().as_str().to_owned()),
+            },
+            message_id,
+            scope: event.scope.clone(),
+            conversation: resolution.conversation,
+            author: ActorRef {
+                actor_id: ActorId::from_opaque(owner.principal.principal_id.as_opaque().clone()),
+                kind: ActorKind::Person,
+                on_behalf_of: Some(owner.principal.principal_id.clone()),
+            },
+            author_device: DeviceRef {
+                device_id: device.device_id,
+                identity_id: device.identity_id,
+            },
+            created_at_unix_ms: event.occurred_at_unix_ms,
+            logical_order: 0,
+            content: event.payload.clone(),
+            attachment_ids: vec![],
+            reply_to: None,
+            relations: vec![],
+            crypto_metadata: None,
+            delivery_policy: group.delivery_policy,
+            delivery_state: DeliveryState::Created,
+            origin: OriginRef {
+                principal_id: Some(owner.principal.principal_id.clone()),
+                endpoint_id: None,
+                integration_id: Some(event.integration_id.clone()),
+            },
+            extensions: vec![ucr_protocol::bridge_external_provenance_extension()],
+            external_mappings: vec![ExternalMessageMapping {
+                integration_id: event.integration_id.clone(),
+                external_message_id: event.external_event_id.clone(),
+            }],
+            signature: None,
+        };
+        ucr_core::AuthorizedDurableRuntime::new(self.authorization, self.store)
+            .persist_group_message_with_next_logical_order(owner, &message)
+            .map(|(status, _)| status)
+            .map_err(|error| match error {
+                ucr_core::AuthorizedMutationError::Authorization(error) => {
+                    OverlayError::Authorization(error)
+                }
+                ucr_core::AuthorizedMutationError::Store(error) => OverlayError::Store(error),
+            })
+    }
+
     fn inbound_sender_device(
         &self,
         sender: &ScopedPrincipal,

@@ -34,10 +34,14 @@ pub use audio::{
     EncodedAudioFrame,
 };
 pub use bridge::{
-    BridgeAction, BridgeActionRecord, BridgeActionState, BridgeCapability, BridgeDataPermission,
-    BridgeDegradation, BridgeDegradationReason, BridgeEventCursor, BridgeEventPage,
+    AccountMode, BridgeAccountSession, BridgeAction, BridgeActionRecord, BridgeActionState,
+    BridgeAuthChallengeKind, BridgeAuthStartRequest, BridgeAuthStartResponse, BridgeAuthState,
+    BridgeAuthSubmitRequest, BridgeAuthSubmitResponse, BridgeCapability, BridgeDataPermission,
+    BridgeDegradation, BridgeDegradationReason, BridgeDialogPage, BridgeDialogSummary,
+    BridgeEventCursor, BridgeEventPage, BridgeExternalContact, BridgeHistoryBackfillRequest,
     BridgeInboundEvent, BridgeIngressCheckpoint, BridgeIngressHalt, BridgeIngressHaltReason,
-    BridgeProviderAcceptance, BridgeProviderManifest, BridgeRegistration, BridgeRegistrationState,
+    BridgeMessageProvenance, BridgeProviderAcceptance, BridgeProviderManifest, BridgeRegistration,
+    BridgeRegistrationState, BridgeSessionStatus,
 };
 pub use call::{
     CallParticipant, CallParticipantState, CallParticipantUpdateKind, CallReconnectPhase,
@@ -998,7 +1002,6 @@ pub enum EventDeliveryFailureKind {
     Retryable,
     Permanent,
 }
-
 #[derive(Clone, PartialEq, Eq)]
 pub struct EventDeliveryBatch {
     pub subscription_id: EventSubscriptionId,

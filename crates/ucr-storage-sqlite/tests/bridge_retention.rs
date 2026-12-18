@@ -46,6 +46,8 @@ fn registration() -> BridgeRegistration {
         },
         state: BridgeRegistrationState::Active,
         generation: 1,
+            account_mode: ucr_model::AccountMode::Bot,
+            owner_principal_id: None,
     }
 }
 fn event(id: &[u8]) -> BridgeInboundEvent {
@@ -261,7 +263,7 @@ fn v60_dedupe_rows_migrate_hashed_to_v61() {
         )
         .expect("v60 row");
         raw.execute_batch(
-            "DROP TABLE bridge_ingress_halts; DROP TABLE bridge_inbound_seen_v61; PRAGMA user_version=60;",
+            "DROP TABLE bridge_external_contacts; DROP TABLE bridge_account_sessions; DROP TABLE bridge_registration_accounts; DROP TABLE bridge_ingress_halts; DROP TABLE bridge_inbound_seen_v61; PRAGMA user_version=60;",
         )
         .expect("downgrade to v60 shape");
     }
