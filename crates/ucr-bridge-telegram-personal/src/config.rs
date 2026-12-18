@@ -185,9 +185,8 @@ pub fn env_flag_enabled(name: &str) -> bool {
 /// # Errors
 /// Fails closed if the file cannot be read or contains fewer than 32 secret bytes.
 pub fn read_hmac_secret_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
-    let raw = Zeroizing::new(
-        fs::read(path).map_err(|_| "failed to read HMAC secret file".to_owned())?,
-    );
+    let raw =
+        Zeroizing::new(fs::read(path).map_err(|_| "failed to read HMAC secret file".to_owned())?);
     normalize_hmac_secret(&raw)
 }
 
@@ -208,7 +207,9 @@ mod tests {
         let hex = "0123456789abcdef".repeat(4);
         let padded = format!(" \t{hex}\r\n");
         assert_eq!(
-            normalize_hmac_secret(padded.as_bytes()).expect("hex text").as_slice(),
+            normalize_hmac_secret(padded.as_bytes())
+                .expect("hex text")
+                .as_slice(),
             hex.as_bytes()
         );
         let raw = [0xff; 32];
