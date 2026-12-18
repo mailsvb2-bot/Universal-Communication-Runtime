@@ -20,16 +20,14 @@ use ucr_bridge_telegram_personal::{
     config::{ListenEndpoint, TelegramDriverConfig},
     server::run_local_server,
 };
-use ucr_core::{
-    BridgeAccountSessionStore, GroupStore, MessageStore, PermissionGrantStore,
-};
+use ucr_core::{BridgeAccountSessionStore, GroupStore, MessageStore, PermissionGrantStore};
 use ucr_crypto::BridgeSessionWrappingKey;
 use ucr_model::{
-    BridgeAuthChallengeKind, BridgeAuthState, BridgeCapability, ConversationId,
-    ConversationKind, ConversationRecord, ConversationRef, DeliveryPolicy, GroupCryptoState,
-    GroupHistoryPolicy, GroupId, GroupMediaState, GroupOwnership, GroupRecord, IntegrationId,
-    NamespaceId, OpaqueId, PermissionGrant, PrincipalId, PrincipalKind, PrincipalRef,
-    ScopedPrincipal, TenantId, TenantScope,
+    BridgeAuthChallengeKind, BridgeAuthState, BridgeCapability, ConversationId, ConversationKind,
+    ConversationRecord, ConversationRef, DeliveryPolicy, GroupCryptoState, GroupHistoryPolicy,
+    GroupId, GroupMediaState, GroupOwnership, GroupRecord, IntegrationId, NamespaceId, OpaqueId,
+    PermissionGrant, PrincipalId, PrincipalKind, PrincipalRef, ScopedPrincipal, TenantId,
+    TenantScope,
 };
 use ucr_protocol::{
     BRIDGE_EVENTS_READ_PERMISSION, BRIDGE_EXECUTE_PERMISSION, BRIDGE_INGRESS_AUTHOR_PERMISSION,
@@ -246,7 +244,7 @@ impl TelegramBackend for E2eFakeTelegramBackend {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn personal_telegram_sidecar_e2e_overlay_bind_honest_authorship_outbound_idempotency_and_loop_guard()
-{
+ {
     // Pick a free loopback port and spawn the real DriverService sidecar on a background tokio runtime.
     let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe");
     let addr = probe.local_addr().expect("local addr");
@@ -271,7 +269,8 @@ fn personal_telegram_sidecar_e2e_overlay_bind_honest_authorship_outbound_idempot
         .build()
         .expect("tokio runtime");
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let server_handle = rt.spawn(async move { run_local_server(&cfg, backend_for_server, shutdown_rx).await });
+    let server_handle =
+        rt.spawn(async move { run_local_server(&cfg, backend_for_server, shutdown_rx).await });
 
     // Wait briefly for loopback listener to come up.
     for _ in 0..50 {
@@ -430,27 +429,37 @@ fn personal_telegram_sidecar_e2e_overlay_bind_honest_authorship_outbound_idempot
         .bridge_account_session(&scope, &owner_id, &integration_id)
         .expect("load session")
         .expect("session exists");
-    assert!(!stored
-        .encrypted_session_blob
-        .windows(b"authorized-secret".len())
-        .any(|w| w == b"authorized-secret"));
+    assert!(
+        !stored
+            .encrypted_session_blob
+            .windows(b"authorized-secret".len())
+            .any(|w| w == b"authorized-secret")
+    );
 
     // 2. List dialogs & bind external dialog to canonical ucr-overlay group
     let dialogs = supervisor
-        .list_dialogs(&store, &driver, &scope, &owner_id, &integration_id, None, 20)
+        .list_dialogs(
+            &store,
+            &driver,
+            &scope,
+            &owner_id,
+            &integration_id,
+            None,
+            20,
+        )
         .expect("list dialogs");
     assert_eq!(dialogs.dialogs.len(), 1);
     let ext_conv_id = dialogs.dialogs[0].external_conversation_id.clone();
 
     PersonalBridgeSessionSupervisor::bind_personal_dialog(
-            &store,
-            &scope,
-            &owner_id,
-            &integration_id,
-            &group_id,
-            ext_conv_id.clone(),
-        )
-        .expect("bind dialog in ucr-overlay");
+        &store,
+        &scope,
+        &owner_id,
+        &integration_id,
+        &group_id,
+        ext_conv_id.clone(),
+    )
+    .expect("bind dialog in ucr-overlay");
 
     // 3. Canonical lease-guarded ingress poll
     let ingested = supervisor
@@ -522,7 +531,10 @@ fn personal_telegram_sidecar_e2e_overlay_bind_honest_authorship_outbound_idempot
         None,
         true,
     );
-    assert!(matches!(loop_err, Err(BridgeError::ExternalBridgeForbidden)));
+    assert!(matches!(
+        loop_err,
+        Err(BridgeError::ExternalBridgeForbidden)
+    ));
 
     // 6. Feature flag off fails closed
     let disabled_err = ProductionRuntime::dispatch_personal_bridge_outbound_text_with_flag(
@@ -537,7 +549,10 @@ fn personal_telegram_sidecar_e2e_overlay_bind_honest_authorship_outbound_idempot
         None,
         false,
     );
-    assert!(matches!(disabled_err, Err(BridgeError::ExternalBridgeForbidden)));
+    assert!(matches!(
+        disabled_err,
+        Err(BridgeError::ExternalBridgeForbidden)
+    ));
 
     // 7. Outbound reply via BridgeRuntime::execute + bridge_actions idempotency
     let first = supervisor
@@ -586,9 +601,11 @@ fn personal_telegram_sidecar_e2e_overlay_bind_honest_authorship_outbound_idempot
         )
         .expect("revoke");
     assert_eq!(revoked.auth_state, BridgeAuthState::Revoked);
-    assert!(supervisor
-        .poll_personal_ingress_once(&store, &driver, &scope, &owner_id, &integration_id)
-        .is_err());
+    assert!(
+        supervisor
+            .poll_personal_ingress_once(&store, &driver, &scope, &owner_id, &integration_id)
+            .is_err()
+    );
 
     let (re_qr, _) = supervisor
         .start_auth(

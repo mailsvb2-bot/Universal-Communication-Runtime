@@ -82,7 +82,9 @@ impl GrammersTelegramBackend {
                 ..InitParams::default()
             },
         };
-        Client::connect(config).await.map_err(|_| BackendError::Unavailable)
+        Client::connect(config)
+            .await
+            .map_err(|_| BackendError::Unavailable)
     }
 
     async fn sweep_pending(&self) {
@@ -256,9 +258,7 @@ impl TelegramBackend for GrammersTelegramBackend {
                             })
                         }
                         Ok(_) => Err(BackendError::Unauthorized),
-                        Err(InvocationError::Rpc(rpc))
-                            if rpc.name == "SESSION_PASSWORD_NEEDED" =>
-                        {
+                        Err(InvocationError::Rpc(rpc)) if rpc.name == "SESSION_PASSWORD_NEEDED" => {
                             let tl::enums::account::Password::Password(pw) = client
                                 .invoke(&tl::functions::account::GetPassword {})
                                 .await
@@ -416,8 +416,15 @@ impl TelegramBackend for GrammersTelegramBackend {
                 && !blob.is_empty()
             {
                 let client = self.connect_session(Some(blob)).await?;
-                if client.is_authorized().await.map_err(|e| map_invocation_error(&e))? {
-                    client.sign_out_disconnect().await.map_err(|_| BackendError::Unavailable)?;
+                if client
+                    .is_authorized()
+                    .await
+                    .map_err(|e| map_invocation_error(&e))?
+                {
+                    client
+                        .sign_out_disconnect()
+                        .await
+                        .map_err(|_| BackendError::Unavailable)?;
                 }
             }
             Ok(())

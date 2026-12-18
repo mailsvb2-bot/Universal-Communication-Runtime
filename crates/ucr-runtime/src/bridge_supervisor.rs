@@ -48,13 +48,15 @@ impl PersonalBridgeSessionSupervisor {
     /// Fails closed if the file is missing, unreadable, malformed, or all-zero.
     pub fn from_env() -> Result<Self, String> {
         #[cfg(test)]
-        if let Some(path) = crate::bridge_registry::test_override::get().and_then(|o| o.session_key_file)
+        if let Some(path) =
+            crate::bridge_registry::test_override::get().and_then(|o| o.session_key_file)
         {
             let key = load_wrapping_key_file(&path)?;
             return Self::new(key, 1);
         }
-        let path = std::env::var(BRIDGE_SESSION_KEY_FILE_ENV)
-            .map_err(|_| format!("{BRIDGE_SESSION_KEY_FILE_ENV} is required for personal bridges"))?;
+        let path = std::env::var(BRIDGE_SESSION_KEY_FILE_ENV).map_err(|_| {
+            format!("{BRIDGE_SESSION_KEY_FILE_ENV} is required for personal bridges")
+        })?;
         let key_version = std::env::var(BRIDGE_SESSION_KEY_VERSION_ENV)
             .ok()
             .map(|v| {
@@ -98,7 +100,13 @@ impl PersonalBridgeSessionSupervisor {
         if let Some(existing) =
             resolve_personal_integration(store, scope, &owner.principal.principal_id, slot)?
         {
-            verify_personal_registration_owner(store, scope, &owner.principal.principal_id, &existing, Some(driver))?;
+            verify_personal_registration_owner(
+                store,
+                scope,
+                &owner.principal.principal_id,
+                &existing,
+                Some(driver),
+            )?;
             return Ok(existing);
         }
         let derived = ucr_protocol::personal_bridge_integration_id(
@@ -121,7 +129,13 @@ impl PersonalBridgeSessionSupervisor {
             Ok(_) | Err(ucr_core::DurableStoreError::Conflict) => {}
             Err(e) => return Err(format!("install personal bridge registration: {e:?}")),
         }
-        verify_personal_registration_owner(store, scope, &owner.principal.principal_id, &derived, Some(driver))?;
+        verify_personal_registration_owner(
+            store,
+            scope,
+            &owner.principal.principal_id,
+            &derived,
+            Some(driver),
+        )?;
         Ok(derived)
     }
 
@@ -447,7 +461,6 @@ impl PersonalBridgeSessionSupervisor {
             .map_err(|e| format!("seal bridge session blob: {e:?}"))
     }
 
-
     /// Hydrates an external sidecar driver with the decrypted active session blob from `SQLite`
     /// so `events.poll` and `actions.execute` work even after a sidecar restart.
     ///
@@ -465,7 +478,13 @@ impl PersonalBridgeSessionSupervisor {
     where
         S: BridgeAccountSessionStore + BridgeRegistrationStore,
     {
-        verify_personal_registration_owner(store, scope, owner_principal_id, integration_id, Some(driver))?;
+        verify_personal_registration_owner(
+            store,
+            scope,
+            owner_principal_id,
+            integration_id,
+            Some(driver),
+        )?;
         let stored = store
             .bridge_account_session(scope, owner_principal_id, integration_id)
             .map_err(|e| format!("load bridge account session: {e:?}"))?
@@ -529,18 +548,19 @@ impl PersonalBridgeSessionSupervisor {
         );
         let event_id = ucr_model::EventId::from_opaque(
             ucr_protocol::bridge_outbound_action_id(scope, integration_id, &event_key)
-                .as_opaque().clone(),
+                .as_opaque()
+                .clone(),
         );
         let mapping = ucr_model::GroupBridgeMapping {
             integration_id: integration_id.clone(),
             external_group_id: external_conversation_id,
         };
         ucr_overlay::OverlayRuntime::new(
-                &PersonalBridgeOwnerAuthorization::new(store, owner.clone()),
-                store,
-            )
-            .bind_endpoint(&owner, event_id, group_id.clone(), group.revision, mapping)
-            .map_err(|e| format!("overlay bind_endpoint failed: {e:?}"))
+            &PersonalBridgeOwnerAuthorization::new(store, owner.clone()),
+            store,
+        )
+        .bind_endpoint(&owner, event_id, group_id.clone(), group.revision, mapping)
+        .map_err(|e| format!("overlay bind_endpoint failed: {e:?}"))
     }
 
     /// Finds or creates the canonical overlay group of one external personal dialog and binds the
@@ -604,12 +624,17 @@ impl PersonalBridgeSessionSupervisor {
             conversation_id: ConversationId::from_opaque(group_id.as_opaque().clone()),
             kind: ConversationKind::PrivateGroup,
         };
-        match store.group(scope, &group_id).map_err(|e| format!("load group: {e:?}"))? {
+        match store
+            .group(scope, &group_id)
+            .map_err(|e| format!("load group: {e:?}"))?
+        {
             Some(existing) => {
                 if existing.ownership != GroupOwnership::PersonOwned(owner.principal.clone())
                     || existing.crypto_state.capability_id.is_some()
                 {
-                    return Err("derived external dialog group conflicts with existing group".to_owned());
+                    return Err(
+                        "derived external dialog group conflicts with existing group".to_owned(),
+                    );
                 }
             }
             None => {
@@ -894,7 +919,11 @@ pub fn resolve_personal_integration<S: BridgeRegistrationStore>(
     owner_principal_id: &PrincipalId,
     slot: &IntegrationId,
 ) -> Result<Option<IntegrationId>, String> {
-    let derived = ucr_protocol::personal_bridge_integration_id(scope, owner_principal_id, slot.as_opaque().as_str());
+    let derived = ucr_protocol::personal_bridge_integration_id(
+        scope,
+        owner_principal_id,
+        slot.as_opaque().as_str(),
+    );
     if let Some(reg) = store
         .bridge_registration(scope, &derived)
         .map_err(|e| format!("load bridge registration: {e:?}"))?
@@ -917,7 +946,6 @@ pub fn resolve_personal_integration<S: BridgeRegistrationStore>(
     }
     Ok(None)
 }
-
 
 /// Reads saved canonical messages of one bound external personal dialog for its owner only.
 ///

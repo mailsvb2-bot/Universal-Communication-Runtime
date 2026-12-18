@@ -1814,7 +1814,10 @@ impl SqliteLocalStore {
         owner_principal_id: &PrincipalId,
     ) -> Result<bool, DurableStoreError> {
         let namespace = namespace_storage_key(scope);
-        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let guard = self
+            .connection
+            .lock()
+            .map_err(|_| DurableStoreError::Internal)?;
         guard
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM bridge_registrations r JOIN bridge_registration_accounts a USING(tenant_id,namespace_present,namespace_id,integration_id) WHERE r.tenant_id=?1 AND r.namespace_present=?2 AND r.namespace_id=?3 AND a.account_mode='personal' AND a.owner_principal_id=?4 AND r.state='active')",
@@ -1842,7 +1845,10 @@ impl SqliteLocalStore {
         external_message_id: &[u8],
     ) -> Result<bool, DurableStoreError> {
         let namespace = namespace_storage_key(scope);
-        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        let guard = self
+            .connection
+            .lock()
+            .map_err(|_| DurableStoreError::Internal)?;
         guard
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM bridge_actions WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND integration_id=?4 AND state='accepted' AND external_message_id=?5)",

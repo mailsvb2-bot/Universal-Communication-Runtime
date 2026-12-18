@@ -1,18 +1,16 @@
 use std::{collections::HashMap, fmt, sync::Arc};
 
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
     sync::{Mutex, oneshot},
 };
-#[cfg(unix)]
-use tokio::net::UnixListener;
 use zeroize::Zeroizing;
 
 use crate::{
-    backend::{
-        BackendError, CodeSignInOutcome, QrPollOutcome, TelegramBackend,
-    },
+    backend::{BackendError, CodeSignInOutcome, QrPollOutcome, TelegramBackend},
     config::{ListenEndpoint, TelegramDriverConfig},
     wire::{
         CAPABILITY_GROUP, CAPABILITY_TEXT, CHALLENGE_NONE, CHALLENGE_OTP, CHALLENGE_PHONE,
@@ -118,11 +116,25 @@ impl<B: TelegramBackend + 'static> DriverService<B> {
     /// Handles one local HTTP/1.1 connection after verifying HMAC-SHA256.
     pub async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: &mut S) {
         let Ok(req) = read_http_request(stream).await else {
-            let _ = write_http_response(stream, &self.hmac_secret, 400, "", br#"{"error":"bad_request"}"#).await;
+            let _ = write_http_response(
+                stream,
+                &self.hmac_secret,
+                400,
+                "",
+                br#"{"error":"bad_request"}"#,
+            )
+            .await;
             return;
         };
         let (status, body) = self.handle_request(&req).await;
-        let _ = write_http_response(stream, &self.hmac_secret, status, req.signature_hex.as_deref().unwrap_or("").trim(), &body).await;
+        let _ = write_http_response(
+            stream,
+            &self.hmac_secret,
+            status,
+            req.signature_hex.as_deref().unwrap_or("").trim(),
+            &body,
+        )
+        .await;
     }
 
     /// Verifies and dispatches a single Driver ABI v1 request.
@@ -218,7 +230,10 @@ impl<B: TelegramBackend + 'static> DriverService<B> {
                         driver_session_blob_b64: Some(b64_enc(&res.session_blob)),
                         external_account_id_b64: None,
                     }),
-                    Err(e) => (e.http_status(), br#"{"error":"code_request_failed"}"#.to_vec()),
+                    Err(e) => (
+                        e.http_status(),
+                        br#"{"error":"code_request_failed"}"#.to_vec(),
+                    ),
                 }
             }
             CHALLENGE_OTP => {
@@ -252,7 +267,10 @@ impl<B: TelegramBackend + 'static> DriverService<B> {
                             external_account_id_b64: None,
                         })
                     }
-                    Err(e) => (e.http_status(), br#"{"error":"otp_sign_in_failed"}"#.to_vec()),
+                    Err(e) => (
+                        e.http_status(),
+                        br#"{"error":"otp_sign_in_failed"}"#.to_vec(),
+                    ),
                 }
             }
             CHALLENGE_TWO_FACTOR => {
@@ -366,15 +384,21 @@ impl<B: TelegramBackend + 'static> DriverService<B> {
             return (400, br#"{"error":"invalid_json"}"#.to_vec());
         };
         let key = pending_key(&req.scope, &req.integration_id, &req.owner_principal_id);
-        let blob = match req.driver_session_blob_b64.as_deref().map(b64_dec).transpose() {
+        let blob = match req
+            .driver_session_blob_b64
+            .as_deref()
+            .map(b64_dec)
+            .transpose()
+        {
             Ok(blob) => blob,
             Err(_) => return (400, br#"{"error":"invalid_session_blob"}"#.to_vec()),
         };
         match self.backend.session_revoke(&key, blob.as_deref()).await {
             Ok(()) => {
-                self.clear_cached_session(&req.scope, &req.integration_id).await;
+                self.clear_cached_session(&req.scope, &req.integration_id)
+                    .await;
                 json_ok(&WireOkResp { revoked: true })
-            },
+            }
             Err(e) => (e.http_status(), br#"{"error":"revoke_failed"}"#.to_vec()),
         }
     }
@@ -593,8 +617,9 @@ pub async fn run_local_server<B: TelegramBackend + 'static>(
                 std::fs::create_dir_all(parent)
                     .map_err(|_| "failed to create parent dir for unix socket".to_owned())?;
             }
-            let listener = UnixListener::bind(path)
-                .map_err(|_| "failed to bind unix socket for telegram personal driver".to_owned())?;
+            let listener = UnixListener::bind(path).map_err(|_| {
+                "failed to bind unix socket for telegram personal driver".to_owned()
+            })?;
             {
                 use std::os::unix::fs::PermissionsExt as _;
                 let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));

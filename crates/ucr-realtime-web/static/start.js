@@ -1,3 +1,4 @@
+import {mountPersonalBridgesPanel} from "/bridges.js";
 import {pickSystemContact,readSelectedVcard,smsDraftHref,PhonebookUnavailable} from "/phonebook.js";
 import {friendlyCallError,sharePublicInvite} from "/consumer-actions.js";
 // Report a missing generated browser bundle instead of hanging at login.

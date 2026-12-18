@@ -63,7 +63,9 @@ impl fmt::Debug for QrPollOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Pending { .. } => f.write_str("QrPollOutcome::Pending(<redacted>)"),
-            Self::PasswordRequired { .. } => f.write_str("QrPollOutcome::PasswordRequired(<redacted>)"),
+            Self::PasswordRequired { .. } => {
+                f.write_str("QrPollOutcome::PasswordRequired(<redacted>)")
+            }
             Self::Authorized { .. } => f.write_str("QrPollOutcome::Authorized(<redacted>)"),
         }
     }
@@ -98,7 +100,9 @@ impl fmt::Debug for CodeSignInOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Authorized { .. } => f.write_str("CodeSignInOutcome::Authorized(<redacted>)"),
-            Self::PasswordRequired { .. } => f.write_str("CodeSignInOutcome::PasswordRequired(<redacted>)"),
+            Self::PasswordRequired { .. } => {
+                f.write_str("CodeSignInOutcome::PasswordRequired(<redacted>)")
+            }
         }
     }
 }

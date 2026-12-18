@@ -3639,7 +3639,6 @@ impl TelegramBackend for UserPathFakeTelegramBackend {
     }
 }
 
-
 fn session_for(state: &State, binding: &Binding) -> Session {
     state
         .sessions
@@ -3823,11 +3822,16 @@ fn personal_bridge_full_user_path_without_preregistration_or_manual_group() {
     )
     .expect("automatic bind");
     assert_eq!(bound["e2ee"], false);
-    let group_id = ucr_model::GroupId::from_opaque(
-        OpaqueId::new(bound["groupId"].as_str().unwrap()).unwrap(),
+    let group_id =
+        ucr_model::GroupId::from_opaque(OpaqueId::new(bound["groupId"].as_str().unwrap()).unwrap());
+    let group = store
+        .group(&alice_scope, &group_id)
+        .unwrap()
+        .expect("group");
+    assert!(
+        group.crypto_state.capability_id.is_none(),
+        "external dialog group is not MLS"
     );
-    let group = store.group(&alice_scope, &group_id).unwrap().expect("group");
-    assert!(group.crypto_state.capability_id.is_none(), "external dialog group is not MLS");
     assert_eq!(group.bridge_mappings.len(), 1);
     let again = call(
         &alice_session,
@@ -3866,7 +3870,10 @@ fn personal_bridge_full_user_path_without_preregistration_or_manual_group() {
     )
     .expect("send reply");
     assert_eq!(sent["replayed"], false);
-    assert_eq!(backend.sent_texts.lock().unwrap().as_slice(), ["Hi Bob from PetrelLink"]);
+    assert_eq!(
+        backend.sent_texts.lock().unwrap().as_slice(),
+        ["Hi Bob from PetrelLink"]
+    );
     let messages = read(&alice_session, &alice).expect("owner reads messages");
     let list = messages["messages"].as_array().unwrap();
     assert_eq!(list.len(), 2, "{messages}");
@@ -3882,7 +3889,10 @@ fn personal_bridge_full_user_path_without_preregistration_or_manual_group() {
     let reply = ucr_core::MessageStore::message(store.as_ref(), &alice_scope, &reply_id)
         .unwrap()
         .unwrap();
-    assert_eq!(reply.author_device.device_id.as_opaque().as_str(), alice.device);
+    assert_eq!(
+        reply.author_device.device_id.as_opaque().as_str(),
+        alice.device
+    );
 
     // Owner writes from the Telegram app; the echo of the UCR reply must not be duplicated.
     *backend.owner_outgoing.lock().unwrap() = Some("Sent from my phone".to_owned());
@@ -3890,10 +3900,22 @@ fn personal_bridge_full_user_path_without_preregistration_or_manual_group() {
     let messages = read(&alice_session, &alice).expect("owner reads messages");
     let list = messages["messages"].as_array().unwrap();
     let texts: Vec<&str> = list.iter().map(|m| m["text"].as_str().unwrap()).collect();
-    assert_eq!(texts, ["Hello from Telegram Bob", "Hi Bob from PetrelLink", "Sent from my phone"], "{messages}");
+    assert_eq!(
+        texts,
+        [
+            "Hello from Telegram Bob",
+            "Hi Bob from PetrelLink",
+            "Sent from my phone"
+        ],
+        "{messages}"
+    );
     assert_eq!(list[2]["fromOwner"], true);
     assert_eq!(list[2]["provenance"], "BridgedExternal");
-    assert_eq!(backend.sent_texts.lock().unwrap().len(), 1, "no echo back to Telegram");
+    assert_eq!(
+        backend.sent_texts.lock().unwrap().len(),
+        1,
+        "no echo back to Telegram"
+    );
 
     // Foreign user: same slot name yields the foreign user's own integration, never Alice's.
     let m_status = call(
@@ -3936,8 +3958,14 @@ fn personal_bridge_full_user_path_without_preregistration_or_manual_group() {
         json!({"binding": binding_json(&mallory), "providerId": provider, "integrationId": direct, "preferredMethod": "phone"}),
     )
     .expect("mallory gets her own integration");
-    assert_ne!(m_start["integrationId"], direct, "foreign user cannot occupy Alice's integration");
-    let after = store.bridge_registration(&alice_scope, &derived).unwrap().unwrap();
+    assert_ne!(
+        m_start["integrationId"], direct,
+        "foreign user cannot occupy Alice's integration"
+    );
+    let after = store
+        .bridge_registration(&alice_scope, &derived)
+        .unwrap()
+        .unwrap();
     assert_eq!(after.owner_principal_id.as_ref(), Some(&alice_owner));
     assert_eq!(backend.sent_texts.lock().unwrap().len(), 1);
 

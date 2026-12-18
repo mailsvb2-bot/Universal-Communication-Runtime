@@ -10,6 +10,7 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 HTML = (ROOT / "crates/ucr-realtime-web/static/start.html").read_text(encoding="utf-8")
 JS = (ROOT / "crates/ucr-realtime-web/static/start.js").read_text(encoding="utf-8")
+BRIDGES_JS = (ROOT / "crates/ucr-realtime-web/static/bridges.js").read_text(encoding="utf-8")
 
 class Controls(HTMLParser):
     def __init__(self):
@@ -98,6 +99,23 @@ assert '#contacts li' not in locale_body, (
 )
 
 assert parser.controls, "no visible forms/buttons found"
+assert 'import {mountPersonalBridgesPanel} from "/bridges.js";' in JS, (
+    "personal bridge module is not imported"
+)
+assert 'mountPersonalBridgesPanel(document.getElementById("pl-personal-bridges"))' in JS, (
+    "personal bridge panel is not mounted"
+)
+assert 'void plBridges.setVerifiedSession(user, verifiedGeneration)' in JS and (
+    'plBridges.reset();' in JS
+), "personal bridge panel lacks authenticated session lifecycle"
+bridge_controls = dict(re.findall(
+    r'const (\w+) = byId\("(pl-bridge-[^"]+)"\);', BRIDGES_JS
+))
+bridge_clicks = {
+    ident for variable, ident in bridge_controls.items()
+    if re.search(r'\b' + re.escape(variable) + r'\.addEventListener\("click",', BRIDGES_JS)
+}
+
 
 for tag, element in parser.controls:
     ident = element.get("id")
@@ -109,7 +127,7 @@ for tag, element in parser.controls:
         if element.get("type") == "submit":
             # Belongs to a form with a validated submit listener.
             continue
-        assert ident and re.search(r'el\(["\']' + re.escape(ident) + r'["\']\)\.addEventListener\(["\']click', JS), (
+        assert ident and (ident in bridge_clicks or re.search(r'el\(["\']' + re.escape(ident) + r'["\']\)\.addEventListener\(["\']click', JS)), (
             "button lacks click handler: " + str(ident)
         )
 

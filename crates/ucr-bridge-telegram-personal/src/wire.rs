@@ -477,7 +477,10 @@ impl fmt::Debug for WireAuthSubmitResp {
             .field("next_challenge", &self.next_challenge)
             .field("has_payload", &self.challenge_payload.is_some())
             .field("has_session_blob", &self.driver_session_blob_b64.is_some())
-            .field("has_external_account_id", &self.external_account_id_b64.is_some())
+            .field(
+                "has_external_account_id",
+                &self.external_account_id_b64.is_some(),
+            )
             .finish()
     }
 }

@@ -585,9 +585,8 @@ impl SqliteLocalStore {
     ) -> Result<Vec<MessageEnvelope>, DurableStoreError> {
         let namespace = namespace_storage_key(scope);
         let limit = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
-        let before = before_logical_order.map_or([0xff; 8], |value| {
-            value.min(u64::MAX >> 1).to_be_bytes()
-        });
+        let before =
+            before_logical_order.map_or([0xff; 8], |value| value.min(u64::MAX >> 1).to_be_bytes());
         let connection = self.lock_connection()?;
         let ids: Vec<String> = {
             let mut statement = connection

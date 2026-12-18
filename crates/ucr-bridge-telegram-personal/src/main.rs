@@ -4,8 +4,7 @@ use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
 use tokio::sync::oneshot;
 use ucr_bridge_telegram_personal::{
-    config::TelegramDriverConfig,
-    grammers_backend::GrammersTelegramBackend,
+    config::TelegramDriverConfig, grammers_backend::GrammersTelegramBackend,
     server::run_local_server,
 };
 
@@ -70,7 +69,5 @@ fn resolve_config_path() -> Result<PathBuf, String> {
     }
     std::env::var("UCR_TELEGRAM_PERSONAL_CONFIG_FILE")
         .map(PathBuf::from)
-        .map_err(|_| {
-            "pass --config <path> or set UCR_TELEGRAM_PERSONAL_CONFIG_FILE".to_owned()
-        })
+        .map_err(|_| "pass --config <path> or set UCR_TELEGRAM_PERSONAL_CONFIG_FILE".to_owned())
 }

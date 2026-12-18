@@ -40,8 +40,8 @@ pub use bridge::{
     BridgeDegradation, BridgeDegradationReason, BridgeDialogPage, BridgeDialogSummary,
     BridgeEventCursor, BridgeEventPage, BridgeExternalContact, BridgeHistoryBackfillRequest,
     BridgeInboundEvent, BridgeIngressCheckpoint, BridgeIngressHalt, BridgeIngressHaltReason,
-    BridgeMessageProvenance, PERSONAL_BRIDGE_OWNER_OUTGOING_ACTOR, BridgeProviderAcceptance, BridgeProviderManifest, BridgeRegistration,
-    BridgeRegistrationState, BridgeSessionStatus,
+    BridgeMessageProvenance, BridgeProviderAcceptance, BridgeProviderManifest, BridgeRegistration,
+    BridgeRegistrationState, BridgeSessionStatus, PERSONAL_BRIDGE_OWNER_OUTGOING_ACTOR,
 };
 pub use call::{
     CallParticipant, CallParticipantState, CallParticipantUpdateKind, CallReconnectPhase,

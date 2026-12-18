@@ -289,7 +289,11 @@ async fn driver_service_full_phone_otp_2fa_qr_dialogs_poll_execute_and_hmac_guar
 
     // 2. Manifest
     let (st, body) = svc
-        .handle_request(&signed_req(&secret, "/v1/driver/manifest", serde_json::json!({})))
+        .handle_request(&signed_req(
+            &secret,
+            "/v1/driver/manifest",
+            serde_json::json!({}),
+        ))
         .await;
     assert_eq!(st, 200);
     let manifest: serde_json::Value = serde_json::from_slice(&body).expect("json");
@@ -580,10 +584,8 @@ async fn driver_service_full_phone_otp_2fa_qr_dialogs_poll_execute_and_hmac_guar
 async fn unix_socket_server_sets_0600_permissions() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let sock_path = std::env::temp_dir().join(format!(
-        "ucr-tg-personal-test-{}.sock",
-        std::process::id()
-    ));
+    let sock_path =
+        std::env::temp_dir().join(format!("ucr-tg-personal-test-{}.sock", std::process::id()));
     let cfg = TelegramDriverConfig {
         enabled: true,
         provider_id: "vendor.telegram.personal".to_owned(),

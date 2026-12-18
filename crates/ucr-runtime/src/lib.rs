@@ -1476,7 +1476,6 @@ fn personal_owner_poll_authorization<'a>(
     }
 }
 
-
 /// Persists a message that the personal-account owner sent from the external messenger itself
 /// (for example from the Telegram app). The author is the owner, the author device is the
 /// non-device external sentinel (the message did not come from a UCR device), origin names the
@@ -1503,12 +1502,18 @@ fn persist_personal_owner_external_message(
         .map_err(map_overlay)?
         .ok_or(BridgeError::EventBindingMismatch)?;
     let group = store
-        .group_for_bridge_mapping(&event.scope, &event.integration_id, &event.external_conversation_id)?
+        .group_for_bridge_mapping(
+            &event.scope,
+            &event.integration_id,
+            &event.external_conversation_id,
+        )?
         .ok_or(BridgeError::EventBindingMismatch)?;
     if group.crypto_state.capability_id.is_some()
         || matches!(
             group.delivery_policy,
-            DeliveryPolicy::LocalOnly | DeliveryPolicy::PrivateNetworkOnly | DeliveryPolicy::NoExternalBridge
+            DeliveryPolicy::LocalOnly
+                | DeliveryPolicy::PrivateNetworkOnly
+                | DeliveryPolicy::NoExternalBridge
         )
     {
         return Err(BridgeError::ExternalBridgeForbidden);
@@ -1525,8 +1530,8 @@ fn persist_personal_owner_external_message(
             })
             .map_err(BridgeError::Authorization)?;
     }
-    let message_id =
-        ucr_protocol::bridge_inbound_message_id(event).map_err(|_| BridgeError::EventBindingMismatch)?;
+    let message_id = ucr_protocol::bridge_inbound_message_id(event)
+        .map_err(|_| BridgeError::EventBindingMismatch)?;
     let message = ucr_model::MessageEnvelope {
         correlation: ucr_model::CorrelationContext {
             correlation_id: message_id.as_opaque().clone(),
@@ -1537,7 +1542,9 @@ fn persist_personal_owner_external_message(
         scope: event.scope.clone(),
         conversation: group.conversation.clone(),
         author: ucr_model::ActorRef {
-            actor_id: ucr_model::ActorId::from_opaque(owner.principal.principal_id.as_opaque().clone()),
+            actor_id: ucr_model::ActorId::from_opaque(
+                owner.principal.principal_id.as_opaque().clone(),
+            ),
             kind: ucr_model::ActorKind::Person,
             on_behalf_of: None,
         },
@@ -1570,7 +1577,9 @@ fn persist_personal_owner_external_message(
         .persist_group_message_with_next_logical_order(owner, &message)
         .map(|(status, _)| status)
         .map_err(|error| match error {
-            ucr_core::AuthorizedMutationError::Authorization(error) => BridgeError::Authorization(error),
+            ucr_core::AuthorizedMutationError::Authorization(error) => {
+                BridgeError::Authorization(error)
+            }
             ucr_core::AuthorizedMutationError::Store(error) => BridgeError::Store(error),
         })
 }
@@ -1784,8 +1793,7 @@ impl ProductionRuntime {
     ) -> Result<Option<usize>, String> {
         use ucr_core::{
             BridgeAccountSessionStore, BridgeExternalContactStore, BridgeRegistrationStore,
-            ExternalIdentityBindingStore, IdentityDeviceLookupStore,
-            PrincipalIdentityLookupStore,
+            ExternalIdentityBindingStore, IdentityDeviceLookupStore, PrincipalIdentityLookupStore,
         };
         use ucr_model::{
             AccountMode, BridgeAuthState, BridgeExternalContact, PrincipalKind, PrincipalRef,
@@ -1993,7 +2001,6 @@ impl ProductionRuntime {
         bridge_ingress_attempt_outcome(result)
     }
 
-
     /// Loop and cross-channel echo guard for outbound bridge delivery.
     ///
     /// Returns `true` (must skip outbound delivery) when:
@@ -2145,10 +2152,12 @@ impl ProductionRuntime {
                     // record that session's confirmed device. It stays unsigned (signature None),
                     // so it is never presented as a device-signed message. Without a confirmed
                     // device the non-device external sentinel is used instead of guessing one.
-                    author_device: owner_device.cloned().unwrap_or_else(|| ucr_model::DeviceRef {
-                        device_id: ucr_protocol::bridge_external_device_id(integration),
-                        identity_id: ucr_protocol::bridge_external_identity_id(integration),
-                    }),
+                    author_device: owner_device
+                        .cloned()
+                        .unwrap_or_else(|| ucr_model::DeviceRef {
+                            device_id: ucr_protocol::bridge_external_device_id(integration),
+                            identity_id: ucr_protocol::bridge_external_identity_id(integration),
+                        }),
                     created_at_unix_ms: now,
                     logical_order: 0,
                     content: text.as_bytes().to_vec(),
@@ -2168,7 +2177,10 @@ impl ProductionRuntime {
                     signature: None,
                 };
                 let owner_authorization =
-                    crate::bridge_supervisor::PersonalBridgeOwnerAuthorization::new(store, owner.clone());
+                    crate::bridge_supervisor::PersonalBridgeOwnerAuthorization::new(
+                        store,
+                        owner.clone(),
+                    );
                 ucr_core::AuthorizedDurableRuntime::new(&owner_authorization, store)
                     .persist_group_message_with_next_logical_order(owner, &envelope)
                     .map_err(|err| match err {
@@ -2197,7 +2209,8 @@ impl ProductionRuntime {
         };
         let owner_authorization =
             crate::bridge_supervisor::PersonalBridgeOwnerAuthorization::new(store, owner.clone());
-        ucr_bridge::BridgeRuntime::new(&owner_authorization, store).execute(owner, &action, provider)
+        ucr_bridge::BridgeRuntime::new(&owner_authorization, store)
+            .execute(owner, &action, provider)
     }
 
     /// Exposes the underlying durable `SQLite` store for canonical runtime workers.

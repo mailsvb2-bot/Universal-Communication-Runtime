@@ -34,9 +34,7 @@ impl ListenEndpoint {
         if let Some(rest) = trimmed.strip_prefix("unix://") {
             let path = PathBuf::from(rest);
             if !path.is_absolute() || rest.contains("..") {
-                return Err(
-                    "unix listen_endpoint must be an absolute normalized path".to_owned(),
-                );
+                return Err("unix listen_endpoint must be an absolute normalized path".to_owned());
             }
             return Ok(Self::UnixSocket(path));
         }
@@ -51,15 +49,11 @@ impl ListenEndpoint {
                 "loopback listen_endpoint must be an IPv4/IPv6 loopback socket address".to_owned()
             })?;
             if !addr.ip().is_loopback() {
-                return Err(
-                    "listen_endpoint must be loopback-only (127.0.0.1 or [::1])".to_owned(),
-                );
+                return Err("listen_endpoint must be loopback-only (127.0.0.1 or [::1])".to_owned());
             }
             return Ok(Self::LoopbackTcp(addr));
         }
-        Err(
-            "listen_endpoint must use unix:// or loopback http://127.0.0.1:<port>".to_owned(),
-        )
+        Err("listen_endpoint must use unix:// or loopback http://127.0.0.1:<port>".to_owned())
     }
 }
 

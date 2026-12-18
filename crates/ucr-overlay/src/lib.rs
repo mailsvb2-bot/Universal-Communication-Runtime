@@ -474,8 +474,8 @@ where
         S: ucr_core::GroupMessageStore,
     {
         use ucr_model::{
-            ActorKind, ActorRef, CorrelationContext, DeliveryPolicy, DeliveryState,
-            DeviceRef, ExternalMessageMapping, MessageEnvelope, OriginRef, PrincipalKind,
+            ActorKind, ActorRef, CorrelationContext, DeliveryPolicy, DeliveryState, DeviceRef,
+            ExternalMessageMapping, MessageEnvelope, OriginRef, PrincipalKind,
         };
         if owner.principal.kind != PrincipalKind::Person {
             return Err(OverlayError::InvalidEvent);
