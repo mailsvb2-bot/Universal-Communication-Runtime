@@ -26,6 +26,10 @@ test("logout during contact load cannot restore old account widgets or start pol
   const scope={
     uiAuthGeneration:1,accountScope:null,active:null,knownContacts:[],
     idempotency:new Map(),timer:null,authDiagnostic(){},clearInterval(){},
+    plBridges:{setVerifiedSession:async (user,generation)=>{
+      assert.equal(user.participantId,"alice");
+      assert.equal(generation,scope.uiAuthGeneration);
+    }},
     message:text=>displayed.push(text),restoreSession:async()=>({
       tenantId:"tenant",namespaceId:null,participantId:"alice",deviceId:"device",
     }),

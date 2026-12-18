@@ -319,7 +319,13 @@ def main() -> None:
         and "SQLITE_SCHEMA_V59: u32 = 59" in sqlite_store
         and "SQLITE_SCHEMA_V60: u32 = 60" in sqlite_store
         and "SQLITE_SCHEMA_V61: u32 = 61" in sqlite_store
-        and "SQLITE_SCHEMA_VERSION: u32 = 61" in sqlite_store
+        and "SQLITE_SCHEMA_V62: u32 = 62" in sqlite_store
+        and "SQLITE_SCHEMA_V63: u32 = 63" in sqlite_store
+        and "SQLITE_SCHEMA_VERSION: u32 = 63" in sqlite_store
+        and "migrate_v62_to_v63" in sqlite_store
+        and "verify_schema_v63" in sqlite_store
+        and "migrate_v61_to_v62" in sqlite_store
+        and "verify_schema_v62" in sqlite_store
         and "migrate_v60_to_v61" in sqlite_store
         and "verify_schema_v61" in sqlite_store
         and "migrate_v59_to_v60" in sqlite_store

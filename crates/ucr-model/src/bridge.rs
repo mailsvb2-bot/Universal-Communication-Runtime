@@ -1,8 +1,8 @@
 use core::fmt;
 
 use crate::{
-    AttachmentId, BridgeActionId, CorrelationContext, IntegrationId, MessageId, ProtocolExtension,
-    ProtocolVersion, TenantScope,
+    AttachmentId, BridgeActionId, CorrelationContext, IntegrationId, MessageId, PrincipalId,
+    ProtocolExtension, ProtocolVersion, TenantScope,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,6 +67,33 @@ impl fmt::Debug for BridgeProviderManifest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum AccountMode {
+    #[default]
+    Bot = 1,
+    Personal = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BridgeAuthState {
+    Unlinked = 1,
+    AwaitingPhone = 2,
+    AwaitingQr = 3,
+    AwaitingOtp = 4,
+    Awaiting2fa = 5,
+    Active = 6,
+    ReauthRequired = 7,
+    Revoked = 8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BridgeMessageProvenance {
+    BridgedExternal = 1,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeRegistration {
     pub scope: TenantScope,
@@ -74,6 +101,8 @@ pub struct BridgeRegistration {
     pub manifest: BridgeProviderManifest,
     pub state: BridgeRegistrationState,
     pub generation: u64,
+    pub account_mode: AccountMode,
+    pub owner_principal_id: Option<PrincipalId>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -165,6 +194,12 @@ impl fmt::Debug for BridgeActionRecord {
     }
 }
 
+/// Reserved `external_actor_id` marker set by a personal-account driver on events that the
+/// account owner sent from the external messenger itself. It is not a provider peer id; the
+/// runtime imports such events as unsigned owner messages with external provenance and never
+/// relays them back to the same integration.
+pub const PERSONAL_BRIDGE_OWNER_OUTGOING_ACTOR: &[u8] = b"ucr:personal-owner-outgoing";
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct BridgeInboundEvent {
     pub scope: TenantScope,
@@ -239,4 +274,241 @@ pub struct BridgeIngressCheckpoint {
     pub cursor: Option<BridgeEventCursor>,
     pub generation: u64,
     pub history_gaps: u64,
+}
+
+/// Durable personal-account bridge session record. The opaque driver session blob is
+/// AEAD-encrypted at rest and isolated by `(scope, owner_principal_id, integration_id)`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BridgeAccountSession {
+    pub scope: TenantScope,
+    pub owner_principal_id: PrincipalId,
+    pub integration_id: IntegrationId,
+    pub account_mode: AccountMode,
+    pub auth_state: BridgeAuthState,
+    pub key_version: u32,
+    pub encrypted_session_blob: Vec<u8>,
+    pub external_account_id: Option<Vec<u8>>,
+    pub updated_at_unix_ms: i64,
+    pub generation: u64,
+}
+
+impl fmt::Debug for BridgeAccountSession {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BridgeAccountSession")
+            .field("scope", &self.scope)
+            .field("owner_principal_id", &self.owner_principal_id)
+            .field("integration_id", &self.integration_id)
+            .field("account_mode", &self.account_mode)
+            .field("auth_state", &self.auth_state)
+            .field("key_version", &self.key_version)
+            .field(
+                "encrypted_session_blob_len",
+                &self.encrypted_session_blob.len(),
+            )
+            .field(
+                "has_external_account_id",
+                &self.external_account_id.is_some(),
+            )
+            .field("updated_at_unix_ms", &self.updated_at_unix_ms)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+/// External peer observed via a personal-account bridge session, bound to the UCR session owner
+/// without requiring a UCR account or device for the external peer.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BridgeExternalContact {
+    pub scope: TenantScope,
+    pub owner_principal_id: PrincipalId,
+    pub integration_id: IntegrationId,
+    pub external_peer_id: Vec<u8>,
+    pub display_name: Option<String>,
+    pub updated_at_unix_ms: i64,
+}
+
+impl fmt::Debug for BridgeExternalContact {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BridgeExternalContact")
+            .field("scope", &self.scope)
+            .field("owner_principal_id", &self.owner_principal_id)
+            .field("integration_id", &self.integration_id)
+            .field("external_peer_id_len", &self.external_peer_id.len())
+            .field("has_display_name", &self.display_name.is_some())
+            .field("updated_at_unix_ms", &self.updated_at_unix_ms)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BridgeAuthChallengeKind {
+    None = 0,
+    Phone = 1,
+    Qr = 2,
+    Otp = 3,
+    TwoFactor = 4,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeAuthStartRequest {
+    pub scope: TenantScope,
+    pub integration_id: IntegrationId,
+    pub owner_principal_id: PrincipalId,
+    pub preferred_method: Option<BridgeAuthChallengeKind>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct BridgeAuthStartResponse {
+    pub auth_state: BridgeAuthState,
+    pub challenge_kind: BridgeAuthChallengeKind,
+    pub challenge_payload: Option<String>,
+    pub driver_session_blob: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for BridgeAuthStartResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BridgeAuthStartResponse")
+            .field("auth_state", &self.auth_state)
+            .field("challenge_kind", &self.challenge_kind)
+            .field("has_challenge_payload", &self.challenge_payload.is_some())
+            .field(
+                "has_driver_session_blob",
+                &self.driver_session_blob.is_some(),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct BridgeAuthSubmitRequest {
+    pub scope: TenantScope,
+    pub integration_id: IntegrationId,
+    pub owner_principal_id: PrincipalId,
+    pub step: BridgeAuthChallengeKind,
+    pub secret_input: String,
+    pub driver_session_blob: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for BridgeAuthSubmitRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BridgeAuthSubmitRequest")
+            .field("scope", &self.scope)
+            .field("integration_id", &self.integration_id)
+            .field("owner_principal_id", &self.owner_principal_id)
+            .field("step", &self.step)
+            .field("secret_input", &"<redacted>")
+            .field(
+                "has_driver_session_blob",
+                &self.driver_session_blob.is_some(),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct BridgeAuthSubmitResponse {
+    pub auth_state: BridgeAuthState,
+    pub next_challenge: BridgeAuthChallengeKind,
+    pub challenge_payload: Option<String>,
+    pub driver_session_blob: Option<Vec<u8>>,
+    pub external_account_id: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for BridgeAuthSubmitResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BridgeAuthSubmitResponse")
+            .field("auth_state", &self.auth_state)
+            .field("next_challenge", &self.next_challenge)
+            .field("has_challenge_payload", &self.challenge_payload.is_some())
+            .field(
+                "has_driver_session_blob",
+                &self.driver_session_blob.is_some(),
+            )
+            .field(
+                "has_external_account_id",
+                &self.external_account_id.is_some(),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct BridgeSessionStatus {
+    pub auth_state: BridgeAuthState,
+    pub external_account_id: Option<Vec<u8>>,
+    pub detail: Option<String>,
+}
+
+impl fmt::Debug for BridgeSessionStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BridgeSessionStatus")
+            .field("auth_state", &self.auth_state)
+            .field(
+                "has_external_account_id",
+                &self.external_account_id.is_some(),
+            )
+            .field("detail", &self.detail)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct BridgeDialogSummary {
+    pub external_conversation_id: Vec<u8>,
+    pub title: Option<String>,
+    pub is_group: bool,
+    pub last_activity_unix_ms: Option<i64>,
+}
+
+impl fmt::Debug for BridgeDialogSummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BridgeDialogSummary")
+            .field(
+                "external_conversation_id_len",
+                &self.external_conversation_id.len(),
+            )
+            .field("has_title", &self.title.is_some())
+            .field("is_group", &self.is_group)
+            .field("last_activity_unix_ms", &self.last_activity_unix_ms)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeDialogPage {
+    pub dialogs: Vec<BridgeDialogSummary>,
+    pub next_cursor: Option<BridgeEventCursor>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct BridgeHistoryBackfillRequest {
+    pub scope: TenantScope,
+    pub integration_id: IntegrationId,
+    pub external_conversation_id: Vec<u8>,
+    pub cursor: Option<BridgeEventCursor>,
+    pub limit: usize,
+}
+
+impl fmt::Debug for BridgeHistoryBackfillRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BridgeHistoryBackfillRequest")
+            .field("scope", &self.scope)
+            .field("integration_id", &self.integration_id)
+            .field(
+                "external_conversation_id_len",
+                &self.external_conversation_id.len(),
+            )
+            .field("cursor", &self.cursor)
+            .field("limit", &self.limit)
+            .finish()
+    }
 }

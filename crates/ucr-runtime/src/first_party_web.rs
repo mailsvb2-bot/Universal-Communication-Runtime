@@ -52,6 +52,7 @@ use ucr_storage_sqlite::{EndpointMlsKeyPackageOffer, NewFirstPartySession, Sqlit
 
 use crate::first_party_media;
 
+mod bridge;
 mod room;
 
 const MAX_BODY: usize = 16 * 1024;
@@ -434,6 +435,32 @@ pub(super) async fn serve(
         "UCR_FIRST_PARTY_READY loopback={} https_edge=required",
         config.bind
     );
+    // Server-owned background receive for personal bridges: only when the feature flag is on.
+    // One scheduler per first-party process; the per-integration lease serializes it with any
+    // operator worker or manual poll.
+    if crate::bridge_registry::personal_bridges_enabled_from_env() {
+        let poll_store = Arc::clone(&state.store);
+        tokio::spawn(async move {
+            loop {
+                let store = Arc::clone(&poll_store);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let (Ok(supervisor), Ok(registry)) = (
+                        crate::bridge_supervisor::PersonalBridgeSessionSupervisor::from_env(),
+                        crate::bridge_registry::BridgeDriverRegistry::from_env(),
+                    ) else {
+                        return;
+                    };
+                    crate::bridge_supervisor::poll_active_personal_sessions_once(
+                        store.as_ref(),
+                        &supervisor,
+                        &registry,
+                    );
+                })
+                .await;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+    }
     loop {
         let (stream, _) = listener
             .accept()
@@ -2552,6 +2579,8 @@ fn dispatch_post(
         call_route(state, auth, path, body)?
     } else if path.starts_with("/v1/first-party/room/") {
         room::dispatch(state, auth, path, body)?
+    } else if path.starts_with("/v1/first-party/bridge/") {
+        bridge::dispatch(state, auth, path, body)?
     } else {
         return Err(StatusCode::NOT_FOUND);
     };

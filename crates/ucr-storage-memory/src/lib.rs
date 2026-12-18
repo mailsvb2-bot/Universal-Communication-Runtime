@@ -15,15 +15,15 @@ use std::{
 
 use ucr_core::{
     AntiEntropyStore, AtomicTrustedDeviceEnrollmentStore, AttachmentStore, AuthorizationEvaluator,
-    BridgeActionStore, BridgeRegistrationStore, CommandAcceptanceStore, CommandOutcomeStore,
-    CommunicationIntentStore, ConferenceJoinGrantStore, ConversationStore, DeliveryStore,
-    DeviceLifecycleStore, DeviceReverificationProof, DurableRecordStatus, DurableStoreError,
-    EventAppendStatus, EventJournalStore, EventSubscriptionStore, ExternalIdentityBindingStore,
-    FederationPeerStore, IdentityDeviceLookupStore, IdentityStore,
-    LEGACY_IDEMPOTENCY_RESERVATION_COMMAND_TYPE, LEGACY_IDEMPOTENCY_RESERVATION_PAYLOAD,
-    MAX_ACTIVE_RECORDINGS_PER_CALL, MAX_ATOMIC_EVENT_BATCH, MAX_RECORDING_PROVIDER_OPERATION_BATCH,
-    MAX_RECORDING_RETENTION_BATCH, MessageStore, PermissionGrantStore,
-    PrincipalIdentityBindingStore, PrincipalIdentityLookupStore,
+    BridgeAccountSessionStore, BridgeActionStore, BridgeExternalContactStore,
+    BridgeRegistrationStore, CommandAcceptanceStore, CommandOutcomeStore, CommunicationIntentStore,
+    ConferenceJoinGrantStore, ConversationStore, DeliveryStore, DeviceLifecycleStore,
+    DeviceReverificationProof, DurableRecordStatus, DurableStoreError, EventAppendStatus,
+    EventJournalStore, EventSubscriptionStore, ExternalIdentityBindingStore, FederationPeerStore,
+    IdentityDeviceLookupStore, IdentityStore, LEGACY_IDEMPOTENCY_RESERVATION_COMMAND_TYPE,
+    LEGACY_IDEMPOTENCY_RESERVATION_PAYLOAD, MAX_ACTIVE_RECORDINGS_PER_CALL, MAX_ATOMIC_EVENT_BATCH,
+    MAX_RECORDING_PROVIDER_OPERATION_BATCH, MAX_RECORDING_RETENTION_BATCH, MessageStore,
+    PermissionGrantStore, PrincipalIdentityBindingStore, PrincipalIdentityLookupStore,
     RecordingConsentProviderStopRequest, RecordingProviderOperation,
     RecordingProviderOperationRecord, RecordingProviderOperationState,
     RecordingProviderOperationStore, RecordingProviderRequest, RecordingStore,
@@ -39,27 +39,28 @@ use ucr_crypto::{
 };
 use ucr_model::{
     AntiEntropyCursor, AntiEntropyPage, AttachmentChunk, AttachmentDescriptor, AttachmentId,
-    AuthorizationRequest, BridgeActionId, BridgeActionRecord, BridgeActionState,
-    BridgeProviderAcceptance, BridgeRegistration, BridgeRegistrationState, CallId, CallSession,
-    CommandEnvelope, CommandId, CommunicationIntent, ConferenceJoinGrantRecord,
-    ConferenceJoinGrantUsePolicy, ConferenceParticipantRole, ConversationId, ConversationRecord,
-    DeliveryAttempt, DeliveryEvidence, DeliveryId, DeliveryState, DeviceDescriptor, DeviceId,
-    DeviceLifecycleState, EndpointId, EventConsumerCursor, EventDeadLetter, EventDeliveryBatch,
-    EventDeliveryFailureKind, EventEnvelope, EventId, EventPollResult, EventReconciliation,
-    EventReplicaState, EventSubscription, EventSubscriptionId, EventSubscriptionStart,
-    EventSummary, ExternalIdentityBinding, FederationPeerRecord, FederationTrustState,
-    GroupMembership, GroupRecord, IdentityId, IdentityRecord, IntegrationId, IntentId, KeyId,
-    MessageEnvelope, MessageId, OfflineGroupChangeReplica, OfflineGroupMessageReplica, OpaqueId,
+    AuthorizationRequest, BridgeAccountSession, BridgeActionId, BridgeActionRecord,
+    BridgeActionState, BridgeAuthState, BridgeExternalContact, BridgeProviderAcceptance,
+    BridgeRegistration, BridgeRegistrationState, CallId, CallSession, CommandEnvelope, CommandId,
+    CommunicationIntent, ConferenceJoinGrantRecord, ConferenceJoinGrantUsePolicy,
+    ConferenceParticipantRole, ConversationId, ConversationRecord, DeliveryAttempt,
+    DeliveryEvidence, DeliveryId, DeliveryState, DeviceDescriptor, DeviceId, DeviceLifecycleState,
+    EndpointId, EventConsumerCursor, EventDeadLetter, EventDeliveryBatch, EventDeliveryFailureKind,
+    EventEnvelope, EventId, EventPollResult, EventReconciliation, EventReplicaState,
+    EventSubscription, EventSubscriptionId, EventSubscriptionStart, EventSummary,
+    ExternalIdentityBinding, FederationPeerRecord, FederationTrustState, GroupMembership,
+    GroupRecord, IdentityId, IdentityRecord, IntegrationId, IntentId, KeyId, MessageEnvelope,
+    MessageId, OfflineGroupChangeReplica, OfflineGroupMessageReplica, OpaqueId,
     OrganizationManagedDeviceBinding, OrganizationManagedIdentityBinding, OrganizationModeProfile,
-    PermissionGrant, PersonalNodeObject, PersonalNodeProfile, PrincipalIdentityBinding,
-    PrincipalKind, PrincipalRef, PublicKeyDescriptor, RecordingConsentState, RecordingId,
-    RecordingSession, RecordingState, RecoveryPlan, RecoveryPlanId, ScopedPrincipal,
-    ServiceAuditOperationRef, ServiceAuditRecord, ServiceCredentialId, ServiceCredentialRecord,
-    ServiceCredentialState, ServiceQuotaPolicy, ServiceRateLimitPolicy, ServiceRequestRateClass,
-    ServiceResourceQuotaPolicy, SessionId, StoreForwardId, StoreForwardJob, StoreForwardLeaseId,
-    SyncCheckpoint, SyncSession, SyncState, TenantScope, TrustedSigningKeyRecord,
-    TrustedSigningKeyState, UniversalConferenceLifecycle, UniversalConferenceParticipantProfile,
-    UniversalConferenceProfile,
+    PermissionGrant, PersonalNodeObject, PersonalNodeProfile, PrincipalId,
+    PrincipalIdentityBinding, PrincipalKind, PrincipalRef, PublicKeyDescriptor,
+    RecordingConsentState, RecordingId, RecordingSession, RecordingState, RecoveryPlan,
+    RecoveryPlanId, ScopedPrincipal, ServiceAuditOperationRef, ServiceAuditRecord,
+    ServiceCredentialId, ServiceCredentialRecord, ServiceCredentialState, ServiceQuotaPolicy,
+    ServiceRateLimitPolicy, ServiceRequestRateClass, ServiceResourceQuotaPolicy, SessionId,
+    StoreForwardId, StoreForwardJob, StoreForwardLeaseId, SyncCheckpoint, SyncSession, SyncState,
+    TenantScope, TrustedSigningKeyRecord, TrustedSigningKeyState, UniversalConferenceLifecycle,
+    UniversalConferenceParticipantProfile, UniversalConferenceProfile,
 };
 use ucr_protocol::{
     AntiEntropyError, CanonicalError, CanonicalErrorCode, CommandError, CommandReceipt, EventError,
@@ -206,6 +207,9 @@ struct MemoryState {
     /// bounded-retention contract as the `SQLite` v61 table.
     bridge_inbound: HashMap<(BridgeRegistrationKey, [u8; 32]), ([u8; 32], i64)>,
     bridge_ingress_halts: HashMap<BridgeRegistrationKey, ucr_model::BridgeIngressHalt>,
+    bridge_account_sessions: HashMap<(BridgeRegistrationKey, PrincipalId), BridgeAccountSession>,
+    bridge_external_contacts:
+        HashMap<(BridgeRegistrationKey, PrincipalId, [u8; 32]), BridgeExternalContact>,
     identities: HashMap<IdentityKey, IdentityRecord>,
     external_identity_bindings: HashMap<ExternalIdentityBindingKey, ExternalIdentityBinding>,
     principal_identity_bindings: HashMap<PrincipalIdentityBindingKey, PrincipalIdentityBinding>,
@@ -2036,6 +2040,180 @@ impl BridgeRegistrationStore for MemoryLocalStore {
         canonical_bridge_registration(&next).map_err(|_| DurableStoreError::InvalidRecord)?;
         state.bridge_registrations.insert(key, next);
         Ok(DurableRecordStatus::Persisted)
+    }
+}
+
+impl BridgeAccountSessionStore for MemoryLocalStore {
+    fn upsert_bridge_account_session(
+        &self,
+        session: &BridgeAccountSession,
+        expected_generation: Option<u64>,
+    ) -> Result<BridgeAccountSession, DurableStoreError> {
+        ucr_protocol::validate_bridge_account_session(session)
+            .map_err(|_| DurableStoreError::InvalidRecord)?;
+        let reg_key = bridge_registration_key(&session.scope, &session.integration_id);
+        let key = (reg_key.clone(), session.owner_principal_id.clone());
+        let mut state = self
+            .lock_state_mut()
+            .map_err(|_| DurableStoreError::Internal)?;
+        if !state.bridge_registrations.contains_key(&reg_key) {
+            return Err(DurableStoreError::PermissionDenied);
+        }
+        let next = match (state.bridge_account_sessions.get(&key), expected_generation) {
+            (None, None) => {
+                if session.generation != 1 {
+                    return Err(DurableStoreError::InvalidRecord);
+                }
+                session.clone()
+            }
+            (Some(existing), Some(expected)) => {
+                if existing.generation != expected {
+                    return Err(DurableStoreError::Conflict);
+                }
+                ucr_protocol::validate_bridge_auth_transition(
+                    existing.auth_state,
+                    session.auth_state,
+                )
+                .map_err(|_| DurableStoreError::InvalidRecord)?;
+                let mut updated = session.clone();
+                updated.generation = expected
+                    .checked_add(1)
+                    .ok_or(DurableStoreError::InvalidRecord)?;
+                updated
+            }
+            (Some(_), None) | (None, Some(_)) => return Err(DurableStoreError::Conflict),
+        };
+        state.bridge_account_sessions.insert(key, next.clone());
+        Ok(next)
+    }
+
+    fn bridge_account_session(
+        &self,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+        integration_id: &IntegrationId,
+    ) -> Result<Option<BridgeAccountSession>, DurableStoreError> {
+        let state = self.state.lock().map_err(|_| DurableStoreError::Internal)?;
+        Ok(state
+            .bridge_account_sessions
+            .get(&(
+                bridge_registration_key(scope, integration_id),
+                owner_principal_id.clone(),
+            ))
+            .cloned())
+    }
+
+    fn list_bridge_account_sessions_for_owner(
+        &self,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+    ) -> Result<Vec<BridgeAccountSession>, DurableStoreError> {
+        let state = self.state.lock().map_err(|_| DurableStoreError::Internal)?;
+        let mut out: Vec<BridgeAccountSession> = state
+            .bridge_account_sessions
+            .values()
+            .filter(|s| &s.scope == scope && &s.owner_principal_id == owner_principal_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.integration_id.cmp(&b.integration_id));
+        Ok(out)
+    }
+
+    fn list_active_personal_bridge_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<BridgeAccountSession>, DurableStoreError> {
+        let state = self.state.lock().map_err(|_| DurableStoreError::Internal)?;
+        let mut out: Vec<BridgeAccountSession> = state
+            .bridge_account_sessions
+            .values()
+            .filter(|s| {
+                s.account_mode == ucr_model::AccountMode::Personal
+                    && s.auth_state == BridgeAuthState::Active
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.scope
+                .tenant_id
+                .cmp(&b.scope.tenant_id)
+                .then_with(|| a.owner_principal_id.cmp(&b.owner_principal_id))
+                .then_with(|| a.integration_id.cmp(&b.integration_id))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
+}
+
+impl BridgeExternalContactStore for MemoryLocalStore {
+    fn upsert_bridge_external_contact(
+        &self,
+        contact: &BridgeExternalContact,
+    ) -> Result<DurableRecordStatus, DurableStoreError> {
+        ucr_protocol::validate_bridge_external_contact(contact)
+            .map_err(|_| DurableStoreError::InvalidRecord)?;
+        let reg_key = bridge_registration_key(&contact.scope, &contact.integration_id);
+        let peer_key = ucr_protocol::bridge_external_peer_key(&contact.external_peer_id);
+        let key = (
+            reg_key.clone(),
+            contact.owner_principal_id.clone(),
+            peer_key,
+        );
+        let mut state = self
+            .lock_state_mut()
+            .map_err(|_| DurableStoreError::Internal)?;
+        if !state.bridge_registrations.contains_key(&reg_key) {
+            return Err(DurableStoreError::PermissionDenied);
+        }
+        let status = if state.bridge_external_contacts.get(&key) == Some(contact) {
+            DurableRecordStatus::Duplicate
+        } else {
+            state.bridge_external_contacts.insert(key, contact.clone());
+            DurableRecordStatus::Persisted
+        };
+        Ok(status)
+    }
+
+    fn bridge_external_contact(
+        &self,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+        integration_id: &IntegrationId,
+        external_peer_id: &[u8],
+    ) -> Result<Option<BridgeExternalContact>, DurableStoreError> {
+        let peer_key = ucr_protocol::bridge_external_peer_key(external_peer_id);
+        let state = self.state.lock().map_err(|_| DurableStoreError::Internal)?;
+        Ok(state
+            .bridge_external_contacts
+            .get(&(
+                bridge_registration_key(scope, integration_id),
+                owner_principal_id.clone(),
+                peer_key,
+            ))
+            .cloned())
+    }
+
+    fn list_bridge_external_contacts(
+        &self,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+        integration_id: &IntegrationId,
+        limit: usize,
+    ) -> Result<Vec<BridgeExternalContact>, DurableStoreError> {
+        let state = self.state.lock().map_err(|_| DurableStoreError::Internal)?;
+        let mut out: Vec<BridgeExternalContact> = state
+            .bridge_external_contacts
+            .values()
+            .filter(|c| {
+                &c.scope == scope
+                    && &c.owner_principal_id == owner_principal_id
+                    && &c.integration_id == integration_id
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.external_peer_id.cmp(&b.external_peer_id));
+        out.truncate(limit);
+        Ok(out)
     }
 }
 

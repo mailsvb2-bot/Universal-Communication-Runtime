@@ -18,20 +18,20 @@ mod universal_conference;
 
 use ucr_model::{
     AntiEntropyCursor, AntiEntropyPage, AttachmentChunk, AttachmentDescriptor, AttachmentId,
-    AuthorizationRequest, BridgeActionId, BridgeActionRecord, BridgeActionState,
-    BridgeProviderAcceptance, BridgeRegistration, BridgeRegistrationState, CallId,
-    CapabilityDescriptor, CommandEnvelope, CommandId, CommunicationIntent, ConversationId,
-    ConversationRecord, DeliveryAttempt, DeliveryEvidence, DeliveryId, DeliveryState,
-    DeviceDescriptor, DeviceId, EndpointAddress, EndpointId, EventConsumerCursor, EventDeadLetter,
-    EventDeliveryFailureKind, EventEnvelope, EventId, EventPollResult, EventReconciliation,
-    EventSubscription, EventSubscriptionId, EventSummary, ExternalIdentityBinding,
-    FederationPeerRecord, FederationTrustState, IdentityId, IdentityRecord, IntegrationId,
-    IntentId, KeyId, MessageEnvelope, MessageId, PermissionGrant, PrincipalIdentityBinding,
-    PrincipalKind, PrincipalRef, PublicKeyDescriptor, RecoveryPlan, RecoveryPlanId,
-    ScopedPrincipal, ServiceAuditOperationRef, ServiceAuditRecord, ServiceCredentialId,
-    ServiceCredentialRecord, ServiceQuotaPolicy, ServiceRateLimitPolicy, ServiceRequestRateClass,
-    ServiceResourceQuotaPolicy, SessionId, SyncCheckpoint, SyncSession, SyncState, TenantScope,
-    TrustedSigningKeyRecord,
+    AuthorizationRequest, BridgeAccountSession, BridgeActionId, BridgeActionRecord,
+    BridgeActionState, BridgeExternalContact, BridgeProviderAcceptance, BridgeRegistration,
+    BridgeRegistrationState, CallId, CapabilityDescriptor, CommandEnvelope, CommandId,
+    CommunicationIntent, ConversationId, ConversationRecord, DeliveryAttempt, DeliveryEvidence,
+    DeliveryId, DeliveryState, DeviceDescriptor, DeviceId, EndpointAddress, EndpointId,
+    EventConsumerCursor, EventDeadLetter, EventDeliveryFailureKind, EventEnvelope, EventId,
+    EventPollResult, EventReconciliation, EventSubscription, EventSubscriptionId, EventSummary,
+    ExternalIdentityBinding, FederationPeerRecord, FederationTrustState, IdentityId,
+    IdentityRecord, IntegrationId, IntentId, KeyId, MessageEnvelope, MessageId, PermissionGrant,
+    PrincipalId, PrincipalIdentityBinding, PrincipalKind, PrincipalRef, PublicKeyDescriptor,
+    RecoveryPlan, RecoveryPlanId, ScopedPrincipal, ServiceAuditOperationRef, ServiceAuditRecord,
+    ServiceCredentialId, ServiceCredentialRecord, ServiceQuotaPolicy, ServiceRateLimitPolicy,
+    ServiceRequestRateClass, ServiceResourceQuotaPolicy, SessionId, SyncCheckpoint, SyncSession,
+    SyncState, TenantScope, TrustedSigningKeyRecord,
 };
 use ucr_protocol::{CanonicalError, CommandReceipt};
 
@@ -845,6 +845,87 @@ pub trait BridgeRegistrationStore: StorageProvider {
         expected_generation: u64,
         next_state: BridgeRegistrationState,
     ) -> Result<DurableRecordStatus, DurableStoreError>;
+}
+
+/// Durable AEAD-encrypted session store for personal-account bridge integrations,
+/// strictly isolated by `(scope, owner_principal_id, integration_id)`.
+pub trait BridgeAccountSessionStore: StorageProvider {
+    /// Inserts or updates a personal-account bridge session using optimistic generation.
+    ///
+    /// # Errors
+    /// Returns validation, conflict, permission, or storage failures.
+    fn upsert_bridge_account_session(
+        &self,
+        session: &BridgeAccountSession,
+        expected_generation: Option<u64>,
+    ) -> Result<BridgeAccountSession, DurableStoreError>;
+
+    /// Loads one personal-account bridge session for the exact owner and integration.
+    ///
+    /// # Errors
+    /// Returns storage or corruption failures.
+    fn bridge_account_session(
+        &self,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+        integration_id: &IntegrationId,
+    ) -> Result<Option<BridgeAccountSession>, DurableStoreError>;
+
+    /// Lists all personal-account bridge sessions owned by `owner_principal_id` in `scope`.
+    ///
+    /// # Errors
+    /// Returns storage or corruption failures.
+    fn list_bridge_account_sessions_for_owner(
+        &self,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+    ) -> Result<Vec<BridgeAccountSession>, DurableStoreError>;
+
+    /// Lists bounded active personal-account sessions for the runtime session supervisor.
+    ///
+    /// # Errors
+    /// Returns storage or corruption failures.
+    fn list_active_personal_bridge_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<BridgeAccountSession>, DurableStoreError>;
+}
+
+/// Durable store of external peers observed through personal-account bridges, bound to the
+/// UCR session owner without requiring a UCR account or device for the external peer.
+pub trait BridgeExternalContactStore: StorageProvider {
+    /// Upserts one external contact bound to `(scope, owner_principal_id, integration_id, external_peer_id)`.
+    ///
+    /// # Errors
+    /// Returns validation, permission, or storage failures.
+    fn upsert_bridge_external_contact(
+        &self,
+        contact: &BridgeExternalContact,
+    ) -> Result<DurableRecordStatus, DurableStoreError>;
+
+    /// Loads one exact external contact for the owner and integration.
+    ///
+    /// # Errors
+    /// Returns storage or corruption failures.
+    fn bridge_external_contact(
+        &self,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+        integration_id: &IntegrationId,
+        external_peer_id: &[u8],
+    ) -> Result<Option<BridgeExternalContact>, DurableStoreError>;
+
+    /// Lists external contacts for one owner and integration, bounded by limit.
+    ///
+    /// # Errors
+    /// Returns storage or corruption failures.
+    fn list_bridge_external_contacts(
+        &self,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+        integration_id: &IntegrationId,
+        limit: usize,
+    ) -> Result<Vec<BridgeExternalContact>, DurableStoreError>;
 }
 
 /// Durable provider checkpoint and acknowledged-event identity ledger.

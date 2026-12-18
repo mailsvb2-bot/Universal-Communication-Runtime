@@ -566,6 +566,65 @@ impl MessageStore for SqliteLocalStore {
     }
 }
 
+impl SqliteLocalStore {
+    /// Lists canonical Messages of one Conversation in ascending logical order.
+    ///
+    /// Read-only projection of the canonical message table for owner-facing views; it does not
+    /// authorize by itself, so callers must verify that the requester may read the conversation.
+    /// `limit` is clamped to `1..=500`; when `before_logical_order` is set only older messages
+    /// are returned (backwards pagination).
+    ///
+    /// # Errors
+    /// Returns explicit storage or corrupt-state failures.
+    pub fn conversation_messages(
+        &self,
+        scope: &TenantScope,
+        conversation_id: &ConversationId,
+        before_logical_order: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<MessageEnvelope>, DurableStoreError> {
+        let namespace = namespace_storage_key(scope);
+        let limit = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
+        let before =
+            before_logical_order.map_or([0xff; 8], |value| value.min(u64::MAX >> 1).to_be_bytes());
+        let connection = self.lock_connection()?;
+        let ids: Vec<String> = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT message_id FROM messages
+                     WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3
+                       AND conversation_id=?4 AND logical_order < ?5
+                     ORDER BY logical_order DESC LIMIT ?6",
+                )
+                .map_err(|error| map_sqlite_error(&error))?;
+            let rows = statement
+                .query_map(
+                    params![
+                        scope.tenant_id.as_opaque().as_str(),
+                        namespace.present,
+                        namespace.value,
+                        conversation_id.as_opaque().as_str(),
+                        before.as_slice(),
+                        limit,
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| map_sqlite_error(&error))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| map_sqlite_error(&error))?
+        };
+        let mut messages = Vec::with_capacity(ids.len());
+        for id in ids {
+            let message_id = MessageId::from_opaque(parse_opaque(id)?);
+            let message = load_message_from(&connection, scope, &message_id)?
+                .ok_or(DurableStoreError::Corrupt)?;
+            messages.push(message);
+        }
+        messages.reverse();
+        Ok(messages)
+    }
+}
+
 pub(super) fn insert_message_row(
     transaction: &Transaction<'_>,
     message: &MessageEnvelope,

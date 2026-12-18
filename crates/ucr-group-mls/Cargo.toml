@@ -26,7 +26,7 @@ openmls = "=0.9.0"
 openmls_basic_credential = { version = "=0.6.0", features = ["clonable"] }
 openmls_rust_crypto = "=0.6.0"
 openmls_traits = "=0.6.0"
-sha2 = "=0.11.0"
+sha2 = "=0.11.3"
 ucr-crypto = { path = "../ucr-crypto" }
 ucr-model = { path = "../ucr-model" }
 ucr-protocol = { path = "../ucr-protocol" }

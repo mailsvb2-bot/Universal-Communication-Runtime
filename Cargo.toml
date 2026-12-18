@@ -39,6 +39,7 @@ members = [
     "crates/ucr-conference",
     "crates/ucr-bridge",
     "crates/ucr-bridge-telegram",
+    "crates/ucr-bridge-telegram-personal",
     "crates/ucr-bridge-vk",
     "crates/ucr-bridge-max",
     "crates/ucr-overlay",
