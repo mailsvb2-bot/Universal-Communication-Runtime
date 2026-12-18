@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -96,7 +98,7 @@ func ParseConfigJSON(data []byte) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read hmac_secret_file: %w", err)
 	}
-	secret := trimSecretNewlines(secretBytes)
+	secret := normalizeHMACSecret(secretBytes)
 	if len(secret) < MinHMACSecretBytes {
 		return nil, fmt.Errorf("hmac secret must be at least %d bytes", MinHMACSecretBytes)
 	}
@@ -137,9 +139,11 @@ func ParseConfigJSON(data []byte) (*Config, error) {
 	}, nil
 }
 
-func trimSecretNewlines(b []byte) []byte {
-	for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == '\r') {
-		b = b[:len(b)-1]
+// Match the runtime registry: trim valid UTF-8, preserve binary keys,
+// and treat hex/base64 text as literal bytes.
+func normalizeHMACSecret(b []byte) []byte {
+	if utf8.Valid(b) {
+		return bytes.TrimSpace(b)
 	}
 	return b
 }
