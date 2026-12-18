@@ -60,9 +60,7 @@ pub struct PersonalBridgeDialogUnread {
 }
 
 fn decode_order(bytes: Vec<u8>) -> Result<u64, DurableStoreError> {
-    let array: [u8; 8] = bytes
-        .try_into()
-        .map_err(|_| DurableStoreError::Corrupt)?;
+    let array: [u8; 8] = bytes.try_into().map_err(|_| DurableStoreError::Corrupt)?;
     Ok(u64::from_be_bytes(array))
 }
 
@@ -240,9 +238,7 @@ mod tests {
         {
             let connection = rusqlite::Connection::open(db.path()).expect("open raw sqlite");
             connection
-                .execute_batch(
-                    "DROP TABLE personal_bridge_dialog_reads; PRAGMA user_version=62;",
-                )
+                .execute_batch("DROP TABLE personal_bridge_dialog_reads; PRAGMA user_version=62;")
                 .expect("rewind to v62");
         }
         let migrated = SqliteLocalStore::open(db.path()).expect("migrate v62 to v63");

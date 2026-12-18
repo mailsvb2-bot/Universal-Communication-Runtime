@@ -4005,7 +4005,8 @@ fn stage2b_user_path_setup(
         .build()
         .expect("tokio runtime");
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let _server_handle = rt.spawn(async move { run_local_server(&cfg, backend, shutdown_rx).await });
+    let _server_handle =
+        rt.spawn(async move { run_local_server(&cfg, backend, shutdown_rx).await });
     for _ in 0..100 {
         if std::net::TcpStream::connect(addr).is_ok() {
             break;
@@ -4084,12 +4085,26 @@ fn personal_bridge_dialog_list_marks_unread_until_owner_opens_dialog() {
     let provider = "vendor.telegram.personal";
     let slot = "tg-personal-primary";
     let call = |path: &str, body: Value| {
-        bridge::dispatch(&server, &alice_session, path, &serde_json::to_vec(&body).unwrap())
+        bridge::dispatch(
+            &server,
+            &alice_session,
+            path,
+            &serde_json::to_vec(&body).unwrap(),
+        )
     };
-    let list = || call("/v1/first-party/bridge/dialogs/list", json!({"binding": binding_json(&alice), "providerId": provider, "integrationId": slot})).expect("list dialogs");
+    let list = || {
+        call(
+            "/v1/first-party/bridge/dialogs/list",
+            json!({"binding": binding_json(&alice), "providerId": provider, "integrationId": slot}),
+        )
+        .expect("list dialogs")
+    };
 
     let dialogs = list();
-    let ext = dialogs["dialogs"][0]["externalConversationIdB64"].as_str().unwrap().to_owned();
+    let ext = dialogs["dialogs"][0]["externalConversationIdB64"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(b64.decode(&ext).unwrap(), b"tg:user:4242");
     assert_eq!(dialogs["dialogs"][0]["unreadCount"], 0, "{dialogs}");
 
@@ -4154,7 +4169,12 @@ fn personal_bridge_outbound_holds_ingress_lease_until_acceptance_recorded() {
     let provider = "vendor.telegram.personal";
     let slot = "tg-personal-primary";
     let call = |path: &str, body: Value| {
-        bridge::dispatch(&server, &alice_session, path, &serde_json::to_vec(&body).unwrap())
+        bridge::dispatch(
+            &server,
+            &alice_session,
+            path,
+            &serde_json::to_vec(&body).unwrap(),
+        )
     };
     let ext_b64 = {
         use base64::Engine as _;
@@ -4172,20 +4192,46 @@ fn personal_bridge_outbound_holds_ingress_lease_until_acceptance_recorded() {
     // A concurrent ingress poll owns the lease: the reply waits and sends nothing meanwhile.
     let lease_kind = ucr_storage_sqlite::bridge_ingress_worker_kind(&scope, &derived);
     let now = i64::try_from(
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
     )
     .unwrap();
-    assert!(store.try_acquire_runtime_worker_lease(&lease_kind, "test-poller", now, 600_000).unwrap());
+    assert!(
+        store
+            .try_acquire_runtime_worker_lease(&lease_kind, "test-poller", now, 600_000)
+            .unwrap()
+    );
     let supervisor = crate::bridge_supervisor::PersonalBridgeSessionSupervisor::from_env().unwrap();
     let registry = crate::bridge_registry::BridgeDriverRegistry::from_env().unwrap();
     let driver = registry.external_driver(provider).unwrap();
     let busy = supervisor.send_personal_text(
-        &store, driver.as_ref(), &scope, &owner, &derived, b"tg:user:4242", "blocked reply", "race-0", None, None,
+        &store,
+        driver.as_ref(),
+        &scope,
+        &owner,
+        &derived,
+        b"tg:user:4242",
+        "blocked reply",
+        "race-0",
+        None,
+        None,
     );
     // Waiting is bounded (30 s); the lease is still held by the simulated poller.
-    assert!(busy.is_err(), "send must report busy while the ingress lease is held");
-    assert!(backend.sent_texts.lock().unwrap().is_empty(), "nothing sent while busy");
-    assert!(store.release_runtime_worker_lease(&lease_kind, "test-poller").unwrap());
+    assert!(
+        busy.is_err(),
+        "send must report busy while the ingress lease is held"
+    );
+    assert!(
+        backend.sent_texts.lock().unwrap().is_empty(),
+        "nothing sent while busy"
+    );
+    assert!(
+        store
+            .release_runtime_worker_lease(&lease_kind, "test-poller")
+            .unwrap()
+    );
 
     // Normal reply: after it returns, the lease is free again and the echo is recognised.
     call(
@@ -4193,17 +4239,35 @@ fn personal_bridge_outbound_holds_ingress_lease_until_acceptance_recorded() {
         json!({"binding": binding_json(&alice), "providerId": provider, "integrationId": slot, "externalConversationIdB64": ext_b64, "text": "Hi Bob", "idempotencyKey": "race-1"}),
     )
     .expect("send");
-    assert!(store.runtime_worker_lease(&lease_kind).unwrap().is_none(), "lease released after send");
+    assert!(
+        store.runtime_worker_lease(&lease_kind).unwrap().is_none(),
+        "lease released after send"
+    );
     crate::bridge_supervisor::poll_active_personal_sessions_once(&store, &supervisor, &registry);
     let messages = call(
         "/v1/first-party/bridge/dialogs/messages",
         json!({"binding": binding_json(&alice), "integrationId": slot, "externalConversationIdB64": ext_b64}),
     )
     .expect("read");
-    let texts: Vec<String> = messages["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap().to_owned()).collect();
-    assert_eq!(texts.iter().filter(|t| *t == "Hi Bob").count(), 1, "{messages}");
-    assert!(!texts.iter().any(|t| t.starts_with("echo-")), "echo not imported: {messages}");
-    let _ = store.group_for_bridge_mapping(&scope, &derived, b"tg:user:4242").unwrap().expect("bound");
+    let texts: Vec<String> = messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        texts.iter().filter(|t| *t == "Hi Bob").count(),
+        1,
+        "{messages}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.starts_with("echo-")),
+        "echo not imported: {messages}"
+    );
+    let _ = store
+        .group_for_bridge_mapping(&scope, &derived, b"tg:user:4242")
+        .unwrap()
+        .expect("bound");
 
     crate::bridge_registry::test_override::set(None);
     let _ = shutdown_tx.send(());
@@ -4228,7 +4292,12 @@ fn personal_bridge_late_echo_of_ucr_send_is_hidden_but_real_telegram_owner_messa
     let provider = "vendor.telegram.personal";
     let slot = "tg-personal-primary";
     let call = |path: &str, body: Value| {
-        bridge::dispatch(&server, &alice_session, path, &serde_json::to_vec(&body).unwrap())
+        bridge::dispatch(
+            &server,
+            &alice_session,
+            path,
+            &serde_json::to_vec(&body).unwrap(),
+        )
     };
     let ext_b64 = {
         use base64::Engine as _;
@@ -4267,12 +4336,19 @@ fn personal_bridge_late_echo_of_ucr_send_is_hidden_but_real_telegram_owner_messa
     let derived = ucr_protocol::personal_bridge_integration_id(&scope, &owner, slot);
     let group = {
         use ucr_core::GroupStore as _;
-        store.group_for_bridge_mapping(&scope, &derived, b"tg:user:4242").unwrap().unwrap()
+        store
+            .group_for_bridge_mapping(&scope, &derived, b"tg:user:4242")
+            .unwrap()
+            .unwrap()
     };
     let stored = store
         .conversation_messages(&scope, &group.conversation.conversation_id, None, 100)
         .unwrap();
-    assert_eq!(stored.len(), 4, "echo was imported during the simulated crash window");
+    assert_eq!(
+        stored.len(),
+        4,
+        "echo was imported during the simulated crash window"
+    );
 
     // The action is later recorded as accepted with the provider's external id.
     raw.execute(
@@ -4285,8 +4361,17 @@ fn personal_bridge_late_echo_of_ucr_send_is_hidden_but_real_telegram_owner_messa
         json!({"binding": binding_json(&alice), "integrationId": slot, "externalConversationIdB64": ext_b64}),
     )
     .expect("read");
-    let texts: Vec<String> = messages["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap().to_owned()).collect();
-    assert_eq!(texts, ["Hello from Telegram Bob", "Hi Bob", "Sent from my phone"], "{messages}");
+    let texts: Vec<String> = messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        texts,
+        ["Hello from Telegram Bob", "Hi Bob", "Sent from my phone"],
+        "{messages}"
+    );
 
     crate::bridge_registry::test_override::set(None);
     let _ = shutdown_tx.send(());

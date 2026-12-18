@@ -922,7 +922,8 @@ fn bot_ingress_imports_bound_sender_with_several_devices_without_attributing_a_d
         payload: b"hello from bound sender with three devices".to_vec(),
         occurred_at_unix_ms: 1_700_000_000_300,
     };
-    let expected_msg_id = ucr_protocol::bridge_inbound_message_id(&bound_event).expect("message id");
+    let expected_msg_id =
+        ucr_protocol::bridge_inbound_message_id(&bound_event).expect("message id");
     let provider = StaticPersonalProvider {
         manifest: test_manifest("vendor.telegram.bot"),
         events: vec![bound_event],
@@ -930,7 +931,11 @@ fn bot_ingress_imports_bound_sender_with_several_devices_without_attributing_a_d
     let accepted = runtime
         .dispatch_bridge_ingress_once(&poller, &integration_id, &provider, "vendor.telegram")
         .expect("bot ingress dispatch");
-    assert_eq!(accepted, Some(1), "bound sender with 3 devices must be imported");
+    assert_eq!(
+        accepted,
+        Some(1),
+        "bound sender with 3 devices must be imported"
+    );
 
     let msg = store
         .message(&scope, &expected_msg_id)
@@ -1006,8 +1011,21 @@ fn bot_ingress_still_rejects_unknown_sender_without_binding() {
         manifest: test_manifest("vendor.telegram.bot"),
         events: vec![unknown_event],
     };
-    let result = runtime.dispatch_bridge_ingress_once(&poller, &integration_id, &provider, "vendor.telegram");
-    assert!(result.is_err(), "unknown sender must fail closed: {result:?}");
-    assert!(store.message(&scope, &expected_msg_id).expect("load").is_none());
+    let result = runtime.dispatch_bridge_ingress_once(
+        &poller,
+        &integration_id,
+        &provider,
+        "vendor.telegram",
+    );
+    assert!(
+        result.is_err(),
+        "unknown sender must fail closed: {result:?}"
+    );
+    assert!(
+        store
+            .message(&scope, &expected_msg_id)
+            .expect("load")
+            .is_none()
+    );
     let _ = std::fs::remove_file(&db_path);
 }

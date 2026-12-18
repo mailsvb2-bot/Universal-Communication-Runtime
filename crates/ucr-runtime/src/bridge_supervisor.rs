@@ -1004,8 +1004,7 @@ pub fn read_personal_dialog_messages(
     }
     let mut visible = Vec::with_capacity(messages.len());
     for message in messages {
-        let from_owner =
-            message.author.actor_id.as_opaque() == owner_principal_id.as_opaque();
+        let from_owner = message.author.actor_id.as_opaque() == owner_principal_id.as_opaque();
         // An echo of a UCR send that was imported before its action became `accepted` (for
         // example after a crash between provider acceptance and the ledger update) is the same
         // owner message that already exists canonically. Hide it by external id, never by text;
@@ -1013,7 +1012,11 @@ pub fn read_personal_dialog_messages(
         if from_owner
             && message.origin.integration_id.as_ref() == Some(integration_id)
             && store
-                .message_is_echo_of_accepted_bridge_action(scope, integration_id, &message.message_id)
+                .message_is_echo_of_accepted_bridge_action(
+                    scope,
+                    integration_id,
+                    &message.message_id,
+                )
                 .map_err(|e| format!("check echo of bridge action: {e:?}"))?
         {
             continue;

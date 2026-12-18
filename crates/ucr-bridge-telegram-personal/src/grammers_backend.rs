@@ -632,8 +632,7 @@ impl TelegramBackend for GrammersTelegramBackend {
                 // Emit oldest first and advance the mark only up to the last message actually
                 // emitted; anything that did not fit into this page is read again next time.
                 let capacity = max_events.saturating_sub(events.len());
-                let (emitted, mark, complete) =
-                    take_dialog_batch(last_seen, batch, capacity);
+                let (emitted, mark, complete) = take_dialog_batch(last_seen, batch, capacity);
                 events.extend(emitted);
                 if mark > last_seen {
                     state.dialog_last_ids.insert(peer_key, mark);
@@ -696,7 +695,12 @@ mod poll_batch_tests {
 
     #[test]
     fn page_limit_never_advances_past_unemitted_messages() {
-        let batch = vec![(11, Some(ev(11))), (12, Some(ev(12))), (13, Some(ev(13))), (14, Some(ev(14)))];
+        let batch = vec![
+            (11, Some(ev(11))),
+            (12, Some(ev(12))),
+            (13, Some(ev(13))),
+            (14, Some(ev(14))),
+        ];
         let (emitted, mark, complete) = take_dialog_batch(10, batch, 2);
         assert_eq!(emitted.len(), 2);
         assert_eq!(emitted[0].text, "m11");
@@ -712,7 +716,8 @@ mod poll_batch_tests {
 
     #[test]
     fn burst_larger_than_previous_fixed_window_is_fully_delivered_across_polls() {
-        let all: Vec<(i32, Option<BackendMessageEvent>)> = (1..=25).map(|id| (id, Some(ev(id)))).collect();
+        let all: Vec<(i32, Option<BackendMessageEvent>)> =
+            (1..=25).map(|id| (id, Some(ev(id)))).collect();
         let (first, mark, complete) = take_dialog_batch(0, all.clone(), 100);
         assert_eq!(first.len(), 25, "no 20-message window truncation");
         assert_eq!(mark, 25);

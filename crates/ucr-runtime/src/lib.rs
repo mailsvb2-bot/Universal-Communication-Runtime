@@ -1842,8 +1842,7 @@ impl ProductionRuntime {
     ) -> Result<Option<usize>, String> {
         use ucr_core::{
             BridgeAccountSessionStore, BridgeExternalContactStore, BridgeRegistrationStore,
-            ExternalIdentityBindingStore,
-            PrincipalIdentityLookupStore,
+            ExternalIdentityBindingStore, PrincipalIdentityLookupStore,
         };
         use ucr_model::{
             AccountMode, BridgeAuthState, BridgeExternalContact, PrincipalKind, PrincipalRef,
@@ -2262,8 +2261,8 @@ impl ProductionRuntime {
         };
         let owner_authorization =
             crate::bridge_supervisor::PersonalBridgeOwnerAuthorization::new(store, owner.clone());
-        let outcome =
-            ucr_bridge::BridgeRuntime::new(&owner_authorization, store).execute(owner, &action, provider);
+        let outcome = ucr_bridge::BridgeRuntime::new(&owner_authorization, store)
+            .execute(owner, &action, provider);
         // `lease` is released here, after the ledger records the acceptance and its external id.
         drop(lease);
         outcome
