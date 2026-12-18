@@ -1566,6 +1566,17 @@ await check("R2026-14 spare capacity at the current picture goes to speech first
   await narrow.step(20);
   assert.ok(H(narrow).quality.audioCapBps<=40000,String(H(narrow).quality.audioCapBps));
 });
+await check("R2026-14 a first capacity dip revokes optional audio uplift even during video hold",async()=>{
+  const st=audioQueue(senderWithFeedback(467000));
+  const h=H(st);
+  await st.step(8);
+  assert.equal(h.quality.target,1);
+  assert.equal(h.quality.audioCapBps,64000);
+  assert.equal(h.quality.detailBps||0,0);
+  await st.step(1,s=>s.bwe=130000);
+  assert.equal(h.quality.target,1,"hold the picture for one tick");
+  assert.ok(h.quality.audioCapBps<=40000,"revoke optional audio uplift on this tick");
+});
 await check("R2026-14 a proven detail phase returns after 3 s on the same pair, a quick relapse forgets it",async()=>{
   const st=audioQueue(senderWithFeedback(467000));
   await st.step(30);

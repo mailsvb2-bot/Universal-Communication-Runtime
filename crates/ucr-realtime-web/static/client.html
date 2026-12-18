@@ -3486,8 +3486,8 @@ function ucrStartNativeRtpHealth(pc){
         cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&health.voice.measuredWireBps>0&&health.voice.measuredWireBps<=0.85*bwe&&canSendCamera();
       if(quality===null||target<quality){
         if((target!==0||dipHold)&&!retainLow&&!(lowVideo&&flowingPicture)&&(prior===null||(quality!==null&&prior>=quality))){
-          if(!detailActive&&!upProbe.applied)return;
-          target=quality; // release optional headroom while confirming the downshift
+          if(!detailActive&&!upProbe.applied&&!upliftNow)return;
+          target=quality; // release optional headroom (including speech uplift) while confirming the downshift
         }
         if(prior!==null)target=Math.min(target,prior);
       }
