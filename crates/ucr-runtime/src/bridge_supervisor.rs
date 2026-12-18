@@ -168,6 +168,13 @@ impl PersonalBridgeSessionSupervisor {
         let existing = store
             .bridge_account_session(scope, owner_principal_id, integration_id)
             .map_err(|e| format!("load bridge session: {e:?}"))?;
+        // Explicit restart is a durable reset, not a backwards submit transition.
+        // Disable use of the old session before asking the sidecar to replace its challenge.
+        // Keep its encrypted blob until the fresh start succeeds, allowing revocation on failure.
+        let existing = match existing {
+            Some(session) => Some(self.mark_reauth_required(store, &session, now_unix_ms)?),
+            None => None,
+        };
         let resp = driver
             .auth_start(&BridgeAuthStartRequest {
                 scope: scope.clone(),
@@ -176,6 +183,11 @@ impl PersonalBridgeSessionSupervisor {
                 preferred_method,
             })
             .map_err(|e| format!("driver auth.start failed: {e:?}"))?;
+        ucr_protocol::validate_bridge_auth_transition(
+            BridgeAuthState::ReauthRequired,
+            resp.auth_state,
+        )
+        .map_err(|e| format!("invalid fresh auth state: {e:?}"))?;
         let encrypted_blob = self.seal_optional_blob(
             scope,
             owner_principal_id,
@@ -327,7 +339,7 @@ impl PersonalBridgeSessionSupervisor {
     where
         S: BridgeRegistrationStore + BridgeAccountSessionStore,
     {
-        verify_personal_registration_owner(
+        load_personal_registration_for_owner(
             store,
             scope,
             owner_principal_id,
@@ -1056,6 +1068,27 @@ fn verify_personal_registration_owner<S: BridgeRegistrationStore>(
     integration_id: &IntegrationId,
     driver: Option<&dyn BridgeDriver>,
 ) -> Result<(), String> {
+    let reg = load_personal_registration_for_owner(
+        store,
+        scope,
+        owner_principal_id,
+        integration_id,
+        driver,
+    )?;
+    if reg.state != ucr_model::BridgeRegistrationState::Active {
+        return Err("personal bridge registration is not active".to_owned());
+    }
+    Ok(())
+}
+
+// Ownership and provider checks also apply to revocation, even for an inactive registration.
+fn load_personal_registration_for_owner<S: BridgeRegistrationStore>(
+    store: &S,
+    scope: &TenantScope,
+    owner_principal_id: &PrincipalId,
+    integration_id: &IntegrationId,
+    driver: Option<&dyn BridgeDriver>,
+) -> Result<ucr_model::BridgeRegistration, String> {
     let reg = store
         .bridge_registration(scope, integration_id)
         .map_err(|e| format!("load bridge registration: {e:?}"))?
@@ -1071,7 +1104,7 @@ fn verify_personal_registration_owner<S: BridgeRegistrationStore>(
     {
         return Err("bridge driver does not match registered provider".to_owned());
     }
-    Ok(())
+    Ok(reg)
 }
 
 fn load_wrapping_key_file(path: &Path) -> Result<BridgeSessionWrappingKey, String> {

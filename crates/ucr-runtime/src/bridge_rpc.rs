@@ -583,6 +583,46 @@ struct WireBackfillReq {
     limit: usize,
 }
 
+fn decode_execute_response(
+    resp: WireExecuteResp,
+) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
+    let external_message_id = resp
+        .external_message_id_b64
+        .as_deref()
+        .map(b64_dec)
+        .transpose()
+        .map_err(|_| {
+            BridgeProviderFailure::AcceptanceUnknown(BridgeProviderFailureKind::Rejected)
+        })?;
+    let degradation = resp
+        .degradation
+        .map(|d| {
+            let reason = match d.reason.as_str() {
+                "unsupported_capability" => BridgeDegradationReason::UnsupportedCapability,
+                "policy_restricted" => BridgeDegradationReason::PolicyRestricted,
+                "provider_limited" => BridgeDegradationReason::ProviderLimited,
+                _ => {
+                    return Err(BridgeProviderFailure::NotAccepted(
+                        BridgeProviderFailureKind::Rejected,
+                    ));
+                }
+            };
+            Ok(BridgeDegradation {
+                requested: decode_capability(d.requested)?,
+                fallback: d.fallback.map(decode_capability).transpose()?,
+                reason,
+            })
+        })
+        .transpose()
+        .map_err(|_| {
+            BridgeProviderFailure::AcceptanceUnknown(BridgeProviderFailureKind::Rejected)
+        })?;
+    Ok(BridgeProviderAcceptance {
+        external_message_id,
+        degradation,
+    })
+}
+
 fn decode_capability(raw: u8) -> Result<BridgeCapability, BridgeProviderFailure> {
     match raw {
         1 => Ok(BridgeCapability::Text),
@@ -748,35 +788,7 @@ impl BridgeProvider for RpcBridgeProvider {
                 .collect(),
         };
         let resp: WireExecuteResp = self.call_json("/v1/driver/actions/execute", &req, true)?;
-        let external_message_id = resp
-            .external_message_id_b64
-            .as_deref()
-            .map(b64_dec)
-            .transpose()?;
-        let degradation = resp
-            .degradation
-            .map(|d| {
-                let reason = match d.reason.as_str() {
-                    "unsupported_capability" => BridgeDegradationReason::UnsupportedCapability,
-                    "policy_restricted" => BridgeDegradationReason::PolicyRestricted,
-                    "provider_limited" => BridgeDegradationReason::ProviderLimited,
-                    _ => {
-                        return Err(BridgeProviderFailure::NotAccepted(
-                            BridgeProviderFailureKind::Rejected,
-                        ));
-                    }
-                };
-                Ok(BridgeDegradation {
-                    requested: decode_capability(d.requested)?,
-                    fallback: d.fallback.map(decode_capability).transpose()?,
-                    reason,
-                })
-            })
-            .transpose()?;
-        Ok(BridgeProviderAcceptance {
-            external_message_id,
-            degradation,
-        })
+        decode_execute_response(resp)
     }
 
     fn poll_events(
@@ -960,5 +972,36 @@ impl BridgeDriver for RpcBridgeProvider {
         };
         let resp: WireEventPage = self.call_json("/v1/driver/history/backfill", &req, false)?;
         decode_event_page(resp)
+    }
+}
+
+#[cfg(test)]
+mod execute_response_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_success_payload_is_acceptance_unknown() {
+        for raw in [
+            r#"{"external_message_id_b64":"!","degradation":null}"#,
+            r#"{"degradation":{"requested":1,"fallback":null,"reason":"invalid"}}"#,
+            r#"{"degradation":{"requested":255,"fallback":null,"reason":"provider_limited"}}"#,
+            r#"{"degradation":{"requested":1,"fallback":255,"reason":"provider_limited"}}"#,
+        ] {
+            let response = serde_json::from_str::<WireExecuteResp>(raw).expect("wire response");
+            assert!(matches!(
+                decode_execute_response(response),
+                Err(BridgeProviderFailure::AcceptanceUnknown(_))
+            ));
+        }
+        let valid = serde_json::from_str::<WireExecuteResp>(
+            r#"{"external_message_id_b64":"aWQ=","degradation":null}"#,
+        )
+        .expect("wire response");
+        assert_eq!(
+            decode_execute_response(valid)
+                .expect("accepted")
+                .external_message_id,
+            Some(b"id".to_vec())
+        );
     }
 }

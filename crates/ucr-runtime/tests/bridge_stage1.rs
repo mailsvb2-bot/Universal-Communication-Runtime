@@ -437,7 +437,7 @@ fn rpc_bridge_driver_full_interactive_lifecycle_over_loopback_http_hmac() {
     let secret_clone = secret.clone();
 
     let server = thread::spawn(move || {
-        for _ in 0..9 {
+        for _ in 0..11 {
             let (mut stream, _) = listener.accept().expect("accept");
             let mut raw = Vec::new();
             let mut chunk = [0_u8; 4096];
@@ -656,6 +656,34 @@ fn rpc_bridge_driver_full_interactive_lifecycle_over_loopback_http_hmac() {
         .expect("submit phone");
     assert_eq!(s2.auth_state, BridgeAuthState::AwaitingOtp);
 
+    // An expired OTP must not strand the owner in the old durable challenge state.
+    let (restarted, _) = supervisor
+        .start_auth(
+            &store,
+            &driver,
+            &scope,
+            &owner_id,
+            &integration_id,
+            Some(BridgeAuthChallengeKind::Phone),
+            1_700_000_002_100,
+        )
+        .expect("restart expired OTP");
+    assert_eq!(restarted.auth_state, BridgeAuthState::AwaitingPhone);
+    assert!(restarted.generation > s2.generation);
+    let (new_otp, _) = supervisor
+        .submit_auth(
+            &store,
+            &driver,
+            &scope,
+            &owner_id,
+            &integration_id,
+            BridgeAuthChallengeKind::Phone,
+            "+79990001122".to_owned(),
+            1_700_000_002_200,
+        )
+        .expect("submit fresh phone challenge");
+    assert_eq!(new_otp.auth_state, BridgeAuthState::AwaitingOtp);
+
     let (s3, _) = supervisor
         .submit_auth(
             &store,
@@ -751,6 +779,71 @@ fn rpc_bridge_driver_full_interactive_lifecycle_over_loopback_http_hmac() {
             .is_err()
     );
 
+    // Administrative disable must block all live uses, without preventing credential revocation.
+    store
+        .transition_bridge_registration(
+            &scope,
+            &integration_id,
+            1,
+            BridgeRegistrationState::Disabled,
+        )
+        .expect("disable registration");
+    assert!(
+        supervisor
+            .list_dialogs(
+                &store,
+                &driver,
+                &scope,
+                &owner_id,
+                &integration_id,
+                None,
+                20
+            )
+            .expect_err("disabled registration cannot list")
+            .contains("registration is not active")
+    );
+    assert!(
+        supervisor
+            .start_auth(&store, &driver, &scope, &owner_id, &integration_id, None, 1)
+            .expect_err("disabled registration cannot start")
+            .contains("registration is not active")
+    );
+    assert!(
+        supervisor
+            .submit_auth(
+                &store,
+                &driver,
+                &scope,
+                &owner_id,
+                &integration_id,
+                BridgeAuthChallengeKind::Otp,
+                "12345".to_owned(),
+                1,
+            )
+            .expect_err("disabled registration cannot submit")
+            .contains("registration is not active")
+    );
+    assert!(
+        supervisor
+            .hydrate_driver_session(&store, &driver, &scope, &owner_id, &integration_id)
+            .expect_err("disabled registration cannot hydrate")
+            .contains("registration is not active")
+    );
+    store
+        .transition_bridge_registration(
+            &scope,
+            &integration_id,
+            2,
+            BridgeRegistrationState::Revoked,
+        )
+        .expect("revoke registration");
+    assert!(
+        supervisor
+            .session_status(&store, Some(&driver), &scope, &owner_id, &integration_id)
+            .expect_err("revoked registration cannot query live status")
+            .contains("registration is not active")
+    );
+
     let revoked = supervisor
         .revoke_session(
             &store,
@@ -765,7 +858,7 @@ fn rpc_bridge_driver_full_interactive_lifecycle_over_loopback_http_hmac() {
     assert!(revoked.encrypted_session_blob.is_empty());
 
     server.join().expect("mock server thread");
-    assert_eq!(observed_paths.lock().expect("lock").len(), 9);
+    assert_eq!(observed_paths.lock().expect("lock").len(), 11);
 
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(db_path.with_extension("sqlite-wal"));
