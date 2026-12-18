@@ -201,7 +201,7 @@ function ucrRecordRtpSample(now,h){
       "freshPlayout","concealedTotalPct","silentConcealedPct","audioGapMs","audioCapBps","audioWireKbps","videoProbe","staleFrames","pairChanged","localCandidateType","relayProtocol","relayEvidence","networkType","interfaceType","iceRestarting",
       "pairState","consentAgeMs","audioReportFresh","videoReportFresh","measuredAudioWireKbps","sealedVideoDelta","openedAudioDelta","openedVideoDelta",
       "cameraIntent","cameraSourceMuted","videoEncodingActive","sourceVideoDelta","encodedVideoDelta",
-      "sfuAudioDelta","sfuAudioStallMs"]};
+      "sfuAudioDelta","sfuAudioStallMs","fecPackets","detailBlock","upProbeBlock","captureLevel","inAudioRms"]};
   const w=h.neteq?.last;
   ucrTimeline.rows.push([now,h.samples,h.last.bweKbps,h.last.rttMs,h.quality.target,h.quality.videoCapBps,
     h.voice.ptime,h.voice.remoteLoss,h.video.remoteLoss,h.audio.freshPlayout?w.concealedPct:null,
@@ -218,7 +218,10 @@ function ucrRecordRtpSample(now,h){
     h.last.sealedVideoDelta??null,h.last.openedAudioDelta??null,h.last.openedVideoDelta??null,
     h.last.cameraIntent??null,h.last.cameraSourceMuted??null,h.last.videoEncodingActive??null,
     h.last.sourceVideoDelta??null,h.last.encodedVideoDelta??null,
-    h.last.sfuAudioDelta??null,h.last.sfuAudioStallMs??null]);
+    h.last.sfuAudioDelta??null,h.last.sfuAudioStallMs??null,
+    h.audio.sampledNetEq?w.fec??null:null,h.quality.detailBlock??null,h.quality.upProbeBlock??null,
+    Number.isFinite(h.audio.captureLevel)?Math.round(h.audio.captureLevel*10000)/10000:null,
+    Number.isFinite(h.audio.inRms)?Math.round(h.audio.inRms*10000)/10000:null]);
   if(ucrTimeline.rows.length>1200){ucrTimeline.rows.shift();ucrTimeline.dropped++;}
 }
 async function ucrBindDiagnosticHistory(){
@@ -1367,7 +1370,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-17-r13-r1";
+const UCR_CLIENT_BUILD="2026-12-17-r14-r1";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -3271,7 +3274,9 @@ function ucrStartNativeRtpHealth(pc){
   // Reserve the larger of measured and configured speech, including headers.
   // Only keep the picture with fresh receiver feedback and actual output.
   let smallPicture=false,retiredSmall=false,lastCleanVideoAt=0,lastSentVideoAt=0;
-  let detailSince=0,detailActive=false,detailBps=0,detailLastProofAt=0;
+  let detailSince=0,detailActive=false,detailBps=0,detailLastProofAt=0,detailProvenAt=0,severeLossTicks=0;
+  // r14: a detail phase that held >=10 s on the selected pair and tier.
+  const detailMemory={pairId:null,target:0,at:0};
   // r13: bounded upward probe from the lowest picture tier (single owner:
   // this controller). Audio first: any loss, queue, concealment or RTT rise
   // ends it at once and doubles the back-off (30 s .. 5 min).
@@ -3304,6 +3309,8 @@ function ucrStartNativeRtpHealth(pc){
       health.quality.decisionGaps=(health.quality.decisionGaps||0)+1;
     }
     lastDecisionAt=now;
+    // Independent receiver reports only; a cached RR is not a second one.
+    if(cur.aRemoteFresh)severeLossTicks=cur.aRemoteLoss>=0.05?severeLossTicks+1:0;
     const validBwe=Number.isFinite(bwe)&&bwe>=0;
     // Loss must still abort an active probe when the estimate disappears.
     if(!validBwe){
@@ -3317,7 +3324,8 @@ function ucrStartNativeRtpHealth(pc){
       Math.max(health.voice.measuredWireBps??0,ucrVoiceWireBps(
         Math.max(cap,health.voice.encoderBps||0),health.voice.overheadBytes??160,packetMs)):Infinity;
     const tierFor=!validBwe&&detailActive?quality:typeof ucrNativeTierFor==="function"?
-      ucrNativeTierFor(bwe,health.voice?.overheadBytes,packetMs,health.voice.measuredWireBps)
+      ucrNativeTierFor(bwe,health.voice?.overheadBytes,packetMs,Number.isFinite(health.voice.measuredWireBps)?
+        Math.max(0,health.voice.measuredWireBps-(health.quality.audioUpliftWireBps||0)):health.voice.measuredWireBps)
       :bwe<160000?0:bwe<400000?1:bwe<900000?2:bwe<1800000?3:4;
     // Severe outbound audio loss caps video at tier 1 but never takes
     // voice below the tier the link fits: random loss is not cured by a lower
@@ -3337,10 +3345,13 @@ function ucrStartNativeRtpHealth(pc){
     // still reflects the old, higher Opus cap. Reduce audio FIRST and keep
     // just 24k of a working picture. Even the old cap must fit, including
     // 4k of framing. Once audio is at its floor this cannot repeat.
+    const upliftNow=health.quality.audioUpliftWireBps||0;
     const lowerBothCaps=healthyPicture&&tierFor===0&&residual<24000&&voiceCap>audioTierBps[0]&&
       repaired?.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=8000&&
       cur.aRemoteFresh&&health.audio.freshPlayout&&!health.audio.queuePressure&&
-      reserve(voiceCap)+28000<=bwe&&health.voice.measuredWireBps+28000<=0.95*bwe&&
+      // r14: an optional speech uplift is revoked on this same tick; the
+      // measured traffic must still fit.
+      reserve(voiceCap)-upliftNow+28000<=bwe&&health.voice.measuredWireBps+28000<=0.95*bwe&&
       ucrVoiceWireBps(audioTierBps[0],health.voice.overheadBytes??160,packetMs)+28000<=0.85*bwe;
     const flowingPicture=healthyPicture&&(lowerBothCaps||bwe*0.85>=reserve(audioTierBps[0])+24000);
     const established=!qualityProbing&&!smallPicture&&
@@ -3378,8 +3389,22 @@ function ucrStartNativeRtpHealth(pc){
       // The 100k tier may not fit even though this 24k picture does.
       bwe*0.75>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000&&
       (now-lastOutboundLossPressureAt<=2000||cleanReports>0);
+    // r14 (field dump r13b 23:05:38: one 10.5 % report at a 299k estimate
+    // switched the PC camera off; the report also carries the far
+    // receiver's downlink loss through the SFU): outbound audio loss alone,
+    // while local playout is healthy and the estimate still fits a picture,
+    // keeps a 24k picture instead of black at any tier. A second
+    // independent report >=5 %, >=20 % loss, video loss, local audio harm,
+    // a failing estimate or a checking pair still turn video off. Right
+    // after a path repair or handover the R16 rules below own the decision.
+    const settledPath=!(repaired&&now-repaired.at<=10000)&&!(lastHandoverAt!==null&&now-lastHandoverAt<=10000);
+    const lossLowHold=settledPath&&outboundLevel>=2&&severeLossTicks<2&&cur.aRemoteLoss<0.20&&tierFor===1&&
+      quality!==null&&quality>=1&&videoProgress&&canSendCamera()&&!cur.videoCpuLimited&&health.audio.freshPlayout&&
+      !health.audio.queuePressure&&!health.audio.lossPressure&&!health.pairChanged&&cur.pair==="succeeded"&&
+      cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
+      cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&health.voice.measuredWireBps>0;
     const retainLow=!qualityProbing&&!smallPicture&&residual>=32000&&
-      (recoveringPicture||((outboundLevel===2||keepPicture)&&quality===1&&tierFor<=1));
+      (recoveringPicture||lossLowHold||((outboundLevel===2||keepPicture)&&quality===1&&tierFor<=1));
     if(outboundLevel>=2)target=retainLow?1:Math.min(target,Math.max(0,tierFor-1));
     if(outboundLevel>=4)target=Math.min(target,1);
     if(outboundLevel>=1&&quality!==null)target=Math.min(target,quality);
@@ -3451,10 +3476,18 @@ function ucrStartNativeRtpHealth(pc){
       // oscillation can still sustain 3 for ten seconds.
       for(let i=1;i<tierReadySince.length;i++)
         tierReadySince[i]=i<=target?(tierReadySince[i]||now):0;
+      // r14 (field dump r13b 23:05:06: one 132k estimate between 1687k
+      // samples switched the PC camera off for 8 s): with healthy speech
+      // a single low estimate is no proof either; the second successive
+      // one, any loss, queue or transport change still turns video off.
+      const dipHold=target===0&&validBwe&&settledPath&&quality!==null&&quality>=1&&!qualityProbing&&!smallPicture&&
+        outboundLevel===0&&videoLossCap===4&&videoProgress&&!cur.videoCpuLimited&&health.audio.freshPlayout&&
+        !health.audio.queuePressure&&!health.audio.lossPressure&&!health.pairChanged&&cur.pair==="succeeded"&&
+        cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&health.voice.measuredWireBps>0&&health.voice.measuredWireBps<=0.85*bwe&&canSendCamera();
       if(quality===null||target<quality){
-        if(target!==0&&!retainLow&&!(lowVideo&&flowingPicture)&&(prior===null||(quality!==null&&prior>=quality))){
-          if(!detailActive&&!upProbe.applied)return;
-          target=quality; // release optional headroom while confirming the downshift
+        if((target!==0||dipHold)&&!retainLow&&!(lowVideo&&flowingPicture)&&(prior===null||(quality!==null&&prior>=quality))){
+          if(!detailActive&&!upProbe.applied&&!upliftNow)return;
+          target=quality; // release optional headroom (including speech uplift) while confirming the downshift
         }
         if(prior!==null)target=Math.min(target,prior);
       }
@@ -3491,6 +3524,30 @@ function ucrStartNativeRtpHealth(pc){
     // With 60 ms packets and ~158 B of envelope, even the lowest regular
     // Opus tier consumes ~51 kbit/s. Reserve speech headroom on the mobile
     // tail. Release the emergency cap with hysteresis before enabling video.
+    // r14 audio first (field dumps r13b: the PC sent 40k Opus for 224 of
+    // 281 s at a 385k median estimate because the Opus tier followed the
+    // picture tier; the phone sent up to 64k): spare capacity at the
+    // CURRENT picture tier goes to speech before optional detail. The
+    // tier's minimum detail rate must still fit and a higher Opus tier needs
+    // 16k of margin. Outbound loss
+    // never raises it (loss is not cured by a lower Opus rate either, so an
+    // applied tier that still fits is kept); queue, probes and residual
+    // pictures keep the regular tier.
+    let upliftWire=0;
+    if(validBwe&&target>=1&&!lowVideo&&!probing&&!thumbnail&&videoLossCap===4&&
+       health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
+       typeof ucrVoiceWireBps==="function"&&typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"){
+      const over=health.voice.overheadBytes??160,hold=outboundLevel>0||retainLow;
+      const excess=Math.max(0,(health.voice.measuredWireBps??0)-ucrVoiceWireBps(Math.max(voiceCap,health.voice.encoderBps||0),over,packetMs));
+      const keep=retainLow?24000:Math.round((UCR_VIDEO_TIER_FLOOR_BPS[target]||0)*1.15);
+      const base=audioTier;
+      for(let a=audioTierBps.length-1;a>base;a--){
+        if(hold&&a>(qualityAudioTier??0))continue;
+        if(0.85*bwe-(ucrVoiceWireBps(audioTierBps[a],over,packetMs)+excess)>=keep+(a>(qualityAudioTier??0)?16000:0)){
+          audioTier=a;upliftWire=Math.max(0,ucrVoiceWireBps(audioTierBps[a],over,packetMs)-ucrVoiceWireBps(audioTierBps[base],over,packetMs));break;
+        }
+      }
+    }
     const speechOnly=target===0&&validBwe&&bwe>0&&bwe<(health.quality.audioCapBps===16000?80000:64000);
     const audioCap=thumbnail?voiceCap:speechOnly?16000:audioTierBps[audioTier];
     const videoCap=target===0?0:thumbnail?thumbnailBps:retainLow||lowerBothCaps?24000:lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):null;
@@ -3527,9 +3584,18 @@ function ucrStartNativeRtpHealth(pc){
     health.quality.detailBlock=detailFailed?detailFailed[0]:null;
     if(detailActive&&!canImprove&&!keepDetail&&detailSince&&!(quality!==null&&target>quality)){
       health.quality.detailDrops=(health.quality.detailDrops||0)+1;health.quality.detailDropReason=detailFailed[0];
+      // A phase that held >=10 s may return quickly on this pair; a quick
+      // relapse forgets it (no oscillation every few seconds).
+      if(!health.pairChanged&&detailProvenAt&&now-detailProvenAt>=10000)Object.assign(detailMemory,{pairId:selectedPairId,target:quality,at:now});
+      else detailMemory.pairId=null;
     }
     detailSince=canImprove||keepDetail?(detailSince||now):0;
-    const improve=detailSince>0&&now-detailSince>=10000;
+    // r14 (field dumps r13b: detail ran 49 of 281 s in five short phases,
+    // each hiccup cost another 10 s at 8 fps): re-earn a proven phase on the
+    // same selected pair and tier within 60 s after 3 s of passing checks.
+    const detailRemembered=detailMemory.pairId!==null&&detailMemory.pairId===selectedPairId&&
+      detailMemory.target===target&&now-detailMemory.at<=60000;
+    const improve=detailSince>0&&now-detailSince>=(detailRemembered?3000:10000);
     // r12 (field dumps 2026-12-17): the PC sat 12 min at tier 1 (100-144k
     // video, 8-12 fps on the phone) with a clean 400-500k estimate. Chrome's
     // estimate does not grow far above what is actually sent, and the next
@@ -3603,6 +3669,11 @@ function ucrStartNativeRtpHealth(pc){
       upProbe.startBwe=bwe;upProbe.startVoiceReserve=upVoiceReserve;upProbe.startRtt=upRtt;upProbe.startConceal=upConceal;
       health.quality.upProbes=(health.quality.upProbes||0)+1;
     }
+    // r14: the first reason a low-tier probe did not start (names only).
+    health.quality.upProbeBlock=upProbe.until||quality!==1?null:upAdverse?"adverse":!pathReady?"path":
+      !videoProgress?"video-progress":now<upProbe.nextAt?"backoff":!upFlat?"bwe-not-flat":canImprove?"detail":
+      !(upResidual||detailFailed?.[0]==="budget")?"not-budget-limited":upBase<32000?"base":!upVoiceFits?"voice":
+      upConceal!==null&&upConceal>=1?"concealment":!(cur.aRemoteFresh&&cur.aRemoteLoss===0)?"no-fresh-clean-rr":null;
     const upCap=upProbe.until?upProbe.cap:0;
     const upChanged=upCap!==upProbe.applied;
     // A permission grant or switch can attach a track after we already
@@ -3667,7 +3738,9 @@ function ucrStartNativeRtpHealth(pc){
       }
       if(owned()){if(quality!==target)void Promise.resolve().then(applyScreenParams).catch(()=>{});quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;qualityProbing=probing;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.audioTier=audioTier;health.quality.audioCapBps=audioCap;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
         smallPicture=thumbnail;retiredSmall=false;health.quality.videoProbe=probing;health.quality.thumbnail=thumbnail;
+        if(improve&&!detailActive)detailProvenAt=now;else if(!improve)detailProvenAt=0;
         detailActive=health.quality.extraDetail=improve;detailBps=improve?extraBps:0;health.quality.detailBps=detailBps;
+        health.quality.audioUpliftWireBps=upliftWire;
         upProbe.applied=upApplies?upCap:0;health.quality.upProbeCapBps=upProbe.applied;
         if(probing){tierProbe.until=now+8000;tierProbe.small=thumbnail;health.quality.probes++;}
         // Changes to the Opus cap or track while already audio-only must
@@ -3842,7 +3915,7 @@ function ucrStartNativeRtpHealth(pc){
       sealedAudio:Number(window.__ucrNativeRtpE2ee?.sealedAudio)||0,
       sealedAudioBytes:Number(window.__ucrNativeRtpE2ee?.sealedAudioBytes)||0,
       sealedVideo:Number(window.__ucrNativeRtpE2ee?.sealedVideo)||0,
-      video:null,videoBytes:new Map(),aTarget:null,aRemoteLoss:null,aRemoteFresh:false,
+      video:null,videoBytes:new Map(),aTarget:null,aRemoteLoss:null,aRemoteFresh:false,aRemoteEcho:false,
       neteq:{samples:0,silentConcealed:0,events:0,inserted:0,removed:0,jbDelay:0,jbTarget:0,jbEmitted:0,discarded:0,fec:null,jitterMs:0}};
     cur.vRemoteLoss=null;cur.vRemoteFresh=false;cur.pli=null;cur.videoSender=null;
     const seenReports=new Set();
@@ -3853,8 +3926,15 @@ function ucrStartNativeRtpHealth(pc){
         const id=r.kind+":"+(r.id??r.localId??r.ssrc??"default"),prior=remoteReports.get(id);
         seenReports.add(id);
         if(!prior||r.timestamp>prior.timestamp){
-          remoteReports.set(id,{kind:r.kind,timestamp:r.timestamp,observed:now,at:now,loss:Math.max(0,Math.min(1,r.fractionLost))});
-          if(r.kind==="audio")cur.aRemoteFresh=true;else cur.vRemoteFresh=true;
+          const raw=Math.max(0,Math.min(1,r.fractionLost)),lost=Number.isFinite(r.packetsLost)?r.packetsLost:null;
+          // A repeated audio fraction with unchanged cumulative loss may
+          // be the SFU's held downlink report. It is neither independent
+          // adverse evidence nor a clean report. Video has no such hold.
+          const echo=r.kind==="audio"&&!!prior&&raw>0&&raw===prior.raw&&lost!==null&&lost===prior.lost;
+          remoteReports.set(id,{kind:r.kind,timestamp:r.timestamp,observed:now,at:now,loss:raw,raw,lost});
+          if(r.kind==="audio"){
+            if(echo)cur.aRemoteEcho=true;else cur.aRemoteFresh=true;
+          }else cur.vRemoteFresh=true;
         }
       }
       if(r.kind==="audio"){
@@ -3946,7 +4026,8 @@ function ucrStartNativeRtpHealth(pc){
           // pair neither proves a recovery nor invalidates NetEq playout.
           resetVideoEvidence();lastVideoOpenAt=0;visibleAt=now;
           lastConsentAt=0;prevConsentResponses=null;ownAliveStallMs=20000;
-          cleanReports=outboundModerateSamples=0;
+          cleanReports=outboundModerateSamples=severeLossTicks=0;
+          detailMemory.pairId=null;detailProvenAt=0;
           isolatedAudioLoss=firstAdverseReport=false;
           videoLossCap=4;videoLossUntil=lastVideoPressure=0;repairBursts.length=0;
           lastOutboundLossPressureAt=lastOutboundReductionAt=lastOutboundProbeAbortAt=lastOutboundSevereAt=0;
@@ -4031,6 +4112,12 @@ function ucrStartNativeRtpHealth(pc){
       if(remoteLoss>=0.01)lastOutboundLossPressureAt=now;
       outboundModerateSamples=remoteLoss>=0.02?outboundModerateSamples+1:0;
       if(outboundModerateSamples>=2)lastOutboundReductionAt=now;
+      if(remoteLoss>=0.03)lastOutboundProbeAbortAt=now;
+      if(remoteLoss>=0.05)lastOutboundSevereAt=now;
+    }else if(cur.aRemoteEcho&&remoteLoss>=0.01){
+      // Sustained loss still blocks optional video and promotion, but does
+      // not increment the independent-report counters or prove recovery.
+      cleanReports=0;lastOutboundLossPressureAt=now;
       if(remoteLoss>=0.03)lastOutboundProbeAbortAt=now;
       if(remoteLoss>=0.05)lastOutboundSevereAt=now;
     }else if(remoteLoss===null){outboundModerateSamples=0;cleanReports=0;}

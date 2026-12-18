@@ -2291,6 +2291,7 @@ fn live_webrtc_ice_configuration(config: &WebRtcSessionConfig) -> RTCConfigurati
 
 async fn create_live_peer_engine(
     config: &WebRtcSessionConfig,
+    audio_feedback: rtp_forward::AudioDownlinkFeedback,
 ) -> Result<Arc<RTCPeerConnection>, LiveWebRtcCreateFailure> {
     let mut media_engine = MediaEngine::default();
     if rtp_media_transport_enabled_from_env() {
@@ -2300,7 +2301,7 @@ async fn create_live_peer_engine(
     }
     .map_err(|_| LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::Internal))?;
     let registry = if rtp_media_transport_enabled_from_env() {
-        rtp_forward::register_rtp_interceptors(Registry::new(), &mut media_engine)
+        rtp_forward::register_rtp_interceptors(Registry::new(), &mut media_engine, audio_feedback)
     } else {
         register_default_interceptors(Registry::new(), &mut media_engine)
     }
@@ -2318,11 +2319,47 @@ async fn create_live_peer_engine(
     ))
 }
 
+async fn create_initial_live_offer(
+    peer_connection: &RTCPeerConnection,
+    config: &WebRtcSessionConfig,
+) -> Result<WebRtcSessionDescription, WebRtcProviderError> {
+    let offer = peer_connection
+        .create_offer(None)
+        .await
+        .map_err(|_| WebRtcProviderError::Internal)?;
+    let mut gathering_complete = peer_connection.gathering_complete_promise().await;
+    peer_connection
+        .set_local_description(offer)
+        .await
+        .map_err(|_| WebRtcProviderError::Internal)?;
+    // No server-to-browser trickle channel exists. Return at complete
+    // gathering or the first policy-eligible candidate; do not hold a
+    // usable offer for an unreachable STUN/TURN server.
+    await_offer_candidates(
+        peer_connection,
+        &mut gathering_complete,
+        config.ice_transport_policy,
+        Duration::from_secs(LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS),
+        ice_servers_include_turn(config),
+    )
+    .await?;
+    let local = peer_connection
+        .local_description()
+        .await
+        .ok_or(WebRtcProviderError::Internal)?;
+    Ok(WebRtcSessionDescription {
+        session_id: config.session_id.clone(),
+        sdp_type: ucr_model::WebRtcSdpType::Offer,
+        sdp: local.sdp,
+    })
+}
+
 async fn create_live_peer_connection(
     config: &WebRtcSessionConfig,
     e2ee_ingress: Option<tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>>,
 ) -> Result<(LiveWebRtcSession, WebRtcSessionDescription), LiveWebRtcCreateFailure> {
-    let peer_connection = create_live_peer_engine(config).await?;
+    let audio_feedback = rtp_forward::AudioDownlinkFeedback::default();
+    let peer_connection = create_live_peer_engine(config, audio_feedback.clone()).await?;
     let mut audio_channel = None;
     let mut audio_receipts = None;
     let e2ee_channel = match e2ee_ingress {
@@ -2354,9 +2391,14 @@ async fn create_live_peer_connection(
     let result = async {
         if rtp_media_transport_enabled_from_env() {
             // PROTOTYPE: E2EE-transformed RTP media (default off).
-            rtp_forward::prepare_rtp_session(&peer_connection, &config.session_id, audio_receipts)
-                .await
-                .map_err(|_| WebRtcProviderError::Internal)?;
+            rtp_forward::prepare_rtp_session(
+                &peer_connection,
+                &config.session_id,
+                audio_receipts,
+                &audio_feedback,
+            )
+            .await
+            .map_err(|_| WebRtcProviderError::Internal)?;
         } else {
             peer_connection
                 .add_transceiver_from_kind(RTPCodecType::Audio, None)
@@ -2367,35 +2409,7 @@ async fn create_live_peer_connection(
                 .await
                 .map_err(|_| WebRtcProviderError::Internal)?;
         }
-        let offer = peer_connection
-            .create_offer(None)
-            .await
-            .map_err(|_| WebRtcProviderError::Internal)?;
-        let mut gathering_complete = peer_connection.gathering_complete_promise().await;
-        peer_connection
-            .set_local_description(offer)
-            .await
-            .map_err(|_| WebRtcProviderError::Internal)?;
-        // No server-to-browser trickle channel exists. Return at complete
-        // gathering or the first policy-eligible candidate; do not hold a
-        // usable offer for an unreachable STUN/TURN server.
-        await_offer_candidates(
-            &peer_connection,
-            &mut gathering_complete,
-            config.ice_transport_policy,
-            Duration::from_secs(LIVE_WEBRTC_ICE_GATHER_TIMEOUT_SECONDS),
-            ice_servers_include_turn(config),
-        )
-        .await?;
-        let local = peer_connection
-            .local_description()
-            .await
-            .ok_or(WebRtcProviderError::Internal)?;
-        Ok(WebRtcSessionDescription {
-            session_id: config.session_id.clone(),
-            sdp_type: ucr_model::WebRtcSdpType::Offer,
-            sdp: local.sdp,
-        })
+        create_initial_live_offer(&peer_connection, config).await
     }
     .await;
 

@@ -4381,7 +4381,7 @@ mod tests {
         // r10 audit: network re-probe while suspended, remote-silent ICE restart
         // keeps the transport, Leave persists a terminal media state.
         assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-14-r16media-r2\";"));
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-17-r13-r1\";"));
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-17-r14-r1\";"));
         assert!(html.contains("function ucrReprobeSuspendedNow(reason){"));
         assert!(html.contains("own leg up, remote sender silent - transport kept, no rebuild"));
         assert!(html.contains("webrtc:ended?\"ended\":report.webrtc,"));
