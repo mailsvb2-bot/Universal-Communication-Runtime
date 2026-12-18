@@ -226,12 +226,14 @@ main>section[role="status"]>h2{font-size:1rem}
     <label for="pl-bridge-provider">Мессенджер
       <select id="pl-bridge-provider">
         <option value="vendor.telegram.personal">Telegram (личный аккаунт)</option>
+        <option value="vendor.whatsapp.personal">WhatsApp (Linked Devices, QR)</option>
       </select>
     </label>
     <label for="pl-bridge-integration">Идентификатор интеграции
       <input type="text" id="pl-bridge-integration" value="tg-personal-primary" maxlength="120">
     </label>
     <p>Состояние: <strong id="pl-bridge-state">Не подключён</strong></p>
+    <p id="pl-bridge-provider-note" class="small" hidden></p>
   </div>
   <div class="actions">
     <button type="button" id="pl-bridge-start-phone">Войти по номеру</button>
@@ -245,7 +247,8 @@ main>section[role="status"]>h2{font-size:1rem}
     <button type="button" id="pl-bridge-step-submit">Отправить</button>
   </div>
   <div id="pl-bridge-qr-box" hidden>
-    <p>Откройте или отсканируйте ссылку в Telegram:</p>
+    <p>Откройте или отсканируйте QR-данные / код привязки в приложении мессенджера:</p>
+    <img id="pl-bridge-qr-image" alt="QR-код привязки мессенджера" width="256" height="256" hidden>
     <code id="pl-bridge-qr-uri"></code>
     <button type="button" id="pl-bridge-qr-check">Проверить QR</button>
   </div>

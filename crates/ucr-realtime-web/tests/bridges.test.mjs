@@ -196,3 +196,51 @@ test("unread marks from dialog list are kept and cleared after the owner opens t
   assert.equal(calls.at(-1).url, "/v1/first-party/bridge/dialogs/list");
   assert.equal(ctrl.state.dialogs[0].unreadCount, 2, "background refresh updates unread marks");
 });
+
+test("switching provider to WhatsApp Linked Devices updates default slot and completes QR login", async () => {
+  const { fetchImpl, calls } = mockFetchSequence([
+    async () => ({ status: 200, json: { authState: "unlinked", linked: false } }),
+    async () => ({
+      status: 200,
+      json: { authState: "awaiting_qr", challengeKind: "qr", challengePayload: "2@mock-wa-qr" },
+    }),
+    async () => ({
+      status: 200,
+      json: { authState: "active", nextChallenge: "none", challengePayload: null },
+    }),
+    async () => ({
+      status: 200,
+      json: {
+        dialogs: [
+          {
+            externalConversationIdB64: "d2E6amlkOjc5MDAxMTExMTExQHMud2hhdHNhcHAubmV0",
+            title: "Bob WhatsApp",
+            isGroup: false,
+            lastActivityUnixMs: 1700000000000,
+            unreadCount: 1,
+            bound: true,
+          },
+        ],
+        nextCursorB64: null,
+      },
+    }),
+  ]);
+  const ctrl = new PersonalBridgesController(createBridgeApiClient(fetchImpl));
+  await ctrl.setVerifiedSession(VERIFIED_BINDING, 1);
+  ctrl.setTarget("vendor.whatsapp.personal", ctrl.state.integrationId);
+  assert.equal(ctrl.state.providerId, "vendor.whatsapp.personal");
+  assert.equal(ctrl.state.integrationId, "wa-personal-primary");
+
+  await ctrl.startAuth("qr");
+  assert.equal(ctrl.state.authState, "awaiting_qr");
+  assert.equal(ctrl.state.challengePayload, "2@mock-wa-qr");
+
+  await ctrl.submitStep("qr", "");
+  assert.equal(ctrl.state.authState, "active");
+
+  await ctrl.loadDialogs();
+  assert.equal(ctrl.state.dialogs.length, 1);
+  assert.equal(ctrl.state.dialogs[0].title, "Bob WhatsApp");
+  assert.equal(calls[1].body.providerId, "vendor.whatsapp.personal");
+  assert.equal(calls[1].body.integrationId, "wa-personal-primary");
+});

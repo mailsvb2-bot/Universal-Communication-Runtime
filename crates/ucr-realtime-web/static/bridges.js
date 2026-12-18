@@ -4,6 +4,14 @@
 
 export const DEFAULT_PERSONAL_PROVIDER_ID = "vendor.telegram.personal";
 export const DEFAULT_PERSONAL_INTEGRATION_ID = "tg-personal-primary";
+export const DEFAULT_INTEGRATION_BY_PROVIDER = Object.freeze({
+  "vendor.telegram.personal": "tg-personal-primary",
+  "vendor.whatsapp.personal": "wa-personal-primary",
+});
+export const PROVIDER_NOTES = Object.freeze({
+  "vendor.whatsapp.personal":
+    "WhatsApp Linked Devices использует неофициальный протокол: возможен бан аккаунта со стороны Meta, а из РФ может потребоваться HTTP/SOCKS5-прокси в конфиге sidecar-драйвера.",
+});
 
 export const AUTH_STATE_LABELS = Object.freeze({
   unlinked: "Не подключён",
@@ -220,10 +228,25 @@ export class PersonalBridgesController {
   }
 
   setTarget(providerId, integrationId) {
+    const prevProvider = this.state.providerId;
     const p = String(providerId || "").trim() || DEFAULT_PERSONAL_PROVIDER_ID;
-    const i = String(integrationId || "").trim() || DEFAULT_PERSONAL_INTEGRATION_ID;
+    const rawInt = String(integrationId || "").trim();
+    const prevDefault = DEFAULT_INTEGRATION_BY_PROVIDER[prevProvider] || DEFAULT_PERSONAL_INTEGRATION_ID;
+    const nextDefault = DEFAULT_INTEGRATION_BY_PROVIDER[p] || DEFAULT_PERSONAL_INTEGRATION_ID;
+    const i = !rawInt || (p !== prevProvider && rawInt === prevDefault) ? nextDefault : rawInt;
+    const changed = p !== prevProvider || i !== this.state.integrationId;
     this.state.providerId = p;
     this.state.integrationId = i;
+    if (changed) {
+      this.state.dialogs = [];
+      this.state.openDialogB64 = null;
+      this.state.openDialogGroupId = null;
+      this.state.messages = [];
+      this.state.nextCursorB64 = null;
+      this.state.challengePayload = null;
+      this.state.error = "";
+      this.state.notice = "";
+    }
     this._emit();
   }
 
@@ -310,7 +333,9 @@ export class PersonalBridgesController {
       this.state.challengePayload = res.challengePayload || null;
       this.state.notice =
         preferredMethod === "qr"
-          ? "Отсканируйте QR-ссылку в Telegram и нажмите «Проверить QR»."
+          ? (this.state.providerId === "vendor.whatsapp.personal"
+            ? "В WhatsApp откройте «Связанные устройства», отсканируйте QR-код и нажмите «Проверить QR»."
+            : "Отсканируйте QR-ссылку в Telegram и нажмите «Проверить QR».")
           : "Введите номер телефона в международном формате (+7…).";
       return res;
     } catch (err) {
@@ -632,6 +657,7 @@ export function mountPersonalBridgesPanel(section) {
   const providerEl = byId("pl-bridge-provider");
   const integrationEl = byId("pl-bridge-integration");
   const stateBadgeEl = byId("pl-bridge-state");
+  const providerNoteEl = byId("pl-bridge-provider-note");
   const noticeEl = byId("pl-bridge-notice");
   const errorEl = byId("pl-bridge-error");
   const startPhoneBtn = byId("pl-bridge-start-phone");
@@ -644,6 +670,7 @@ export function mountPersonalBridgesPanel(section) {
   const stepSubmitBtn = byId("pl-bridge-step-submit");
   const qrBoxEl = byId("pl-bridge-qr-box");
   const qrUriEl = byId("pl-bridge-qr-uri");
+  const qrImageEl = byId("pl-bridge-qr-image");
   const qrCheckBtn = byId("pl-bridge-qr-check");
   const activeBoxEl = byId("pl-bridge-active-box");
   const loadDialogsBtn = byId("pl-bridge-load-dialogs");
@@ -657,12 +684,22 @@ export function mountPersonalBridgesPanel(section) {
     const signedIn = st.binding !== null;
     section.hidden = !signedIn;
     if (!signedIn) {
+      if (qrImageEl) { qrImageEl.hidden = true; qrImageEl.removeAttribute("src"); }
+      if (qrUriEl) qrUriEl.textContent = "";
       if (stepInputEl) stepInputEl.value = "";
       if (dialogsListEl) dialogsListEl.replaceChildren();
       return;
     }
 
     stateBadgeEl.textContent = AUTH_STATE_LABELS[st.authState] || st.authState;
+    if (providerNoteEl) {
+      const note = PROVIDER_NOTES[st.providerId] || "";
+      providerNoteEl.textContent = note;
+      providerNoteEl.hidden = !note;
+    }
+    if (integrationEl && integrationEl.value !== st.integrationId) {
+      integrationEl.value = st.integrationId;
+    }
     noticeEl.textContent = st.notice || (st.liveDetail ? `Детали: ${st.liveDetail}` : "");
     noticeEl.hidden = !noticeEl.textContent;
     errorEl.textContent = st.error || "";
@@ -699,7 +736,16 @@ export function mountPersonalBridgesPanel(section) {
     stepSubmitBtn.disabled = disabled;
 
     qrBoxEl.hidden = st.authState !== "awaiting_qr" || st.featureDisabled;
-    qrUriEl.textContent = st.challengePayload || "";
+    const challenge = st.challengePayload || "";
+    const png = st.authState === "awaiting_qr" && !st.featureDisabled &&
+      st.providerId === "vendor.whatsapp.personal" && challenge.length <= 65536 &&
+      /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(challenge);
+    if (qrImageEl) {
+      qrImageEl.hidden = !png;
+      if (png) qrImageEl.src = challenge;
+      else qrImageEl.removeAttribute("src");
+    }
+    qrUriEl.textContent = !qrBoxEl.hidden && !png ? challenge : "";
     qrCheckBtn.disabled = disabled;
 
     activeBoxEl.hidden = st.authState !== "active" || st.featureDisabled;
@@ -801,7 +847,10 @@ export function mountPersonalBridgesPanel(section) {
   }, 5000);
 
   const syncTarget = () => controller.setTarget(providerEl.value, integrationEl.value);
-  providerEl.addEventListener("change", syncTarget);
+  providerEl.addEventListener("change", () => {
+    syncTarget();
+    void controller.refreshStatus();
+  });
   integrationEl.addEventListener("change", syncTarget);
   refreshBtn.addEventListener("click", () => {
     syncTarget();
