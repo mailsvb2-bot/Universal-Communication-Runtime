@@ -1,15 +1,18 @@
 #![forbid(unsafe_code)]
 
+mod driver;
+
 use core::fmt;
+pub use driver::BridgeDriver;
 use ucr_core::{
     AuthorizationEvaluator, BridgeActionStore, BridgeRegistrationStore, DurableRecordStatus,
     DurableStoreError, MessageStore,
 };
 use ucr_model::{
-    AuthorizationRequest, BridgeAction, BridgeActionRecord, BridgeActionState, BridgeCapability,
-    BridgeDataPermission, BridgeEventCursor, BridgeEventPage, BridgeProviderAcceptance,
-    BridgeProviderManifest, BridgeRegistration, BridgeRegistrationState, DeliveryPolicy,
-    IntegrationId, ScopedPrincipal, TenantScope,
+    AccountMode, AuthorizationRequest, BridgeAction, BridgeActionRecord, BridgeActionState,
+    BridgeCapability, BridgeDataPermission, BridgeEventCursor, BridgeEventPage,
+    BridgeProviderAcceptance, BridgeProviderManifest, BridgeRegistration, BridgeRegistrationState,
+    DeliveryPolicy, IntegrationId, PrincipalId, ScopedPrincipal, TenantScope,
 };
 use ucr_protocol::{
     BRIDGE_EVENTS_READ_PERMISSION, BRIDGE_EXECUTE_PERMISSION,
@@ -164,6 +167,39 @@ where
             manifest,
             state: BridgeRegistrationState::Active,
             generation: 1,
+            account_mode: AccountMode::Bot,
+            owner_principal_id: None,
+        };
+        self.store
+            .install_bridge_registration(&registration)
+            .map_err(BridgeError::Store)
+    }
+
+    /// Installs a personal-account bridge registration bound to `owner_principal_id`.
+    ///
+    /// # Errors
+    /// Returns authorization, protocol validation, conflict, permission, or storage failures.
+    pub fn register_personal(
+        &self,
+        actor: &ScopedPrincipal,
+        integration_id: &IntegrationId,
+        owner_principal_id: PrincipalId,
+        provider: &dyn BridgeProvider,
+    ) -> Result<DurableRecordStatus, BridgeError> {
+        authorize(
+            self.authorization,
+            actor,
+            BRIDGE_REGISTRATION_MANAGE_PERMISSION,
+        )?;
+        let manifest = canonical_bridge_manifest(&provider.manifest())?;
+        let registration = BridgeRegistration {
+            scope: actor.scope.clone(),
+            integration_id: integration_id.clone(),
+            manifest,
+            state: BridgeRegistrationState::Active,
+            generation: 1,
+            account_mode: AccountMode::Personal,
+            owner_principal_id: Some(owner_principal_id),
         };
         self.store
             .install_bridge_registration(&registration)

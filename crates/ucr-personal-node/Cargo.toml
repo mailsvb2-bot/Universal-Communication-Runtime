@@ -13,7 +13,7 @@ ucr-protocol = { path = "../ucr-protocol" }
 
 [dev-dependencies]
 ucr-storage-memory = { path = "../ucr-storage-memory" }
-sha2 = "=0.11.0"
+sha2 = "=0.11.3"
 
 [lints]
 workspace = true

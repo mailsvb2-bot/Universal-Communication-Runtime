@@ -1,0 +1,639 @@
+#![forbid(unsafe_code)]
+
+use std::{
+    net::TcpListener,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use tokio::sync::oneshot;
+use ucr_bridge::{BridgeError, BridgeRuntime};
+use ucr_bridge_telegram_personal::{
+    backend::{
+        AuthorizedSession, BackendDialogPage, BackendDialogSummary, BackendError, BackendEventPage,
+        BackendMessageEvent, BackendSessionStatus, BoxFuture, CodeRequestResult, CodeSignInOutcome,
+        QrPollOutcome, QrStartResult, TelegramBackend,
+    },
+    config::{ListenEndpoint, TelegramDriverConfig},
+    server::run_local_server,
+};
+use ucr_core::{BridgeAccountSessionStore, GroupStore, MessageStore, PermissionGrantStore};
+use ucr_crypto::BridgeSessionWrappingKey;
+use ucr_model::{
+    BridgeAuthChallengeKind, BridgeAuthState, BridgeCapability, ConversationId, ConversationKind,
+    ConversationRecord, ConversationRef, DeliveryPolicy, GroupCryptoState, GroupHistoryPolicy,
+    GroupId, GroupMediaState, GroupOwnership, GroupRecord, IntegrationId, NamespaceId, OpaqueId,
+    PermissionGrant, PrincipalId, PrincipalKind, PrincipalRef, ScopedPrincipal, TenantId,
+    TenantScope,
+};
+use ucr_protocol::{
+    BRIDGE_EVENTS_READ_PERMISSION, BRIDGE_EXECUTE_PERMISSION, BRIDGE_INGRESS_AUTHOR_PERMISSION,
+    BRIDGE_PROVENANCE_BRIDGED_EXTERNAL, BRIDGE_PROVENANCE_EXTENSION_NAME,
+    BRIDGE_REGISTRATION_MANAGE_PERMISSION, BRIDGE_REGISTRATION_READ_PERMISSION,
+    DEVICE_READ_PERMISSION, EXTERNAL_IDENTITY_BINDING_READ_PERMISSION, GROUP_MANAGE_PERMISSION,
+    GROUP_READ_PERMISSION, IDENTITY_READ_PERMISSION, MESSAGE_WRITE_PERMISSION,
+    bridge_external_actor_id, bridge_external_device_id, bridge_external_identity_id,
+    bridge_inbound_message_id,
+};
+use ucr_runtime::{
+    ProductionRuntime,
+    bridge_rpc::{RpcBridgeProvider, RpcBridgeTransport},
+    bridge_supervisor::PersonalBridgeSessionSupervisor,
+};
+use ucr_storage_sqlite::SqliteLocalStore;
+use zeroize::Zeroizing;
+
+fn oid(raw: &str) -> OpaqueId {
+    OpaqueId::new(raw).expect("valid opaque id")
+}
+
+fn temp_db_path(label: &str) -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "ucr-stage2-{label}-{}-{nanos}.sqlite",
+        std::process::id()
+    ))
+}
+
+fn grant(store: &SqliteLocalStore, principal: &ScopedPrincipal, permission: &str) {
+    store
+        .grant_permission(&PermissionGrant {
+            scope: ucr_model::PermissionScope::Exact(principal.scope.clone()),
+            grantee: principal.clone(),
+            permission: permission.to_owned(),
+        })
+        .expect("install permission grant");
+}
+
+#[derive(Default)]
+struct E2eFakeTelegramBackend {
+    sent_texts: std::sync::Mutex<Vec<String>>,
+    polled: AtomicUsize,
+}
+
+impl TelegramBackend for E2eFakeTelegramBackend {
+    fn start_qr_login<'a>(
+        &'a self,
+        _pending_key: &'a str,
+    ) -> BoxFuture<'a, Result<QrStartResult, BackendError>> {
+        Box::pin(async {
+            Ok(QrStartResult {
+                qr_uri: "tg://login?token=relogin-qr".to_owned(),
+                session_blob: Zeroizing::new(b"qr-pending".to_vec()),
+            })
+        })
+    }
+
+    fn poll_qr_login<'a>(
+        &'a self,
+        _pending_key: &'a str,
+        _session_blob: &'a [u8],
+    ) -> BoxFuture<'a, Result<QrPollOutcome, BackendError>> {
+        Box::pin(async {
+            Ok(QrPollOutcome::Authorized {
+                external_account_id: b"tg-relogin-77".to_vec(),
+                session_blob: Zeroizing::new(b"authorized-qr-blob".to_vec()),
+            })
+        })
+    }
+
+    fn request_login_code<'a>(
+        &'a self,
+        _pending_key: &'a str,
+        _phone: &'a str,
+    ) -> BoxFuture<'a, Result<CodeRequestResult, BackendError>> {
+        Box::pin(async {
+            Ok(CodeRequestResult {
+                session_blob: Zeroizing::new(b"otp-pending".to_vec()),
+            })
+        })
+    }
+
+    fn sign_in_code<'a>(
+        &'a self,
+        _pending_key: &'a str,
+        _session_blob: &'a [u8],
+        _code: &'a str,
+    ) -> BoxFuture<'a, Result<CodeSignInOutcome, BackendError>> {
+        Box::pin(async {
+            Ok(CodeSignInOutcome::PasswordRequired {
+                hint: Some("hint-2fa".to_owned()),
+                session_blob: Zeroizing::new(b"2fa-pending".to_vec()),
+            })
+        })
+    }
+
+    fn check_password<'a>(
+        &'a self,
+        _pending_key: &'a str,
+        _session_blob: &'a [u8],
+        _password: &'a str,
+    ) -> BoxFuture<'a, Result<AuthorizedSession, BackendError>> {
+        Box::pin(async {
+            Ok(AuthorizedSession {
+                external_account_id: b"tg-owner-900".to_vec(),
+                session_blob: Zeroizing::new(b"authorized-secret-mtproto-blob".to_vec()),
+            })
+        })
+    }
+
+    fn session_status<'a>(
+        &'a self,
+        session_blob: &'a [u8],
+    ) -> BoxFuture<'a, Result<BackendSessionStatus, BackendError>> {
+        let ok = session_blob.starts_with(b"authorized-");
+        Box::pin(async move {
+            Ok(BackendSessionStatus {
+                authorized: ok,
+                external_account_id: ok.then(|| b"tg-owner-900".to_vec()),
+                detail: Some("active-mock".to_owned()),
+            })
+        })
+    }
+
+    fn session_revoke<'a>(
+        &'a self,
+        _pending_key: &'a str,
+        _session_blob: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list_dialogs<'a>(
+        &'a self,
+        _session_blob: &'a [u8],
+        _cursor: Option<&'a [u8]>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<BackendDialogPage, BackendError>> {
+        Box::pin(async {
+            Ok(BackendDialogPage {
+                dialogs: vec![BackendDialogSummary {
+                    external_conversation_id: b"tg:user:4242".to_vec(),
+                    title: Some("Bob Telegram".to_owned()),
+                    is_group: false,
+                    last_activity_unix_ms: Some(1_700_000_000_000),
+                }],
+                next_cursor: None,
+            })
+        })
+    }
+
+    fn history_backfill<'a>(
+        &'a self,
+        _session_blob: &'a [u8],
+        _external_conversation_id: &'a [u8],
+        _cursor: Option<&'a [u8]>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<BackendEventPage, BackendError>> {
+        Box::pin(async {
+            Ok(BackendEventPage {
+                events: vec![],
+                next_cursor: None,
+            })
+        })
+    }
+
+    fn poll_events<'a>(
+        &'a self,
+        _session_blob: &'a [u8],
+        _cursor: Option<&'a [u8]>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<BackendEventPage, BackendError>> {
+        Box::pin(async {
+            let n = self.polled.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(BackendEventPage {
+                    events: vec![BackendMessageEvent {
+                        external_event_id: b"tg:msg:4242:10".to_vec(),
+                        external_conversation_id: b"tg:user:4242".to_vec(),
+                        external_actor_id: Some(b"tg:user:4242".to_vec()),
+                        text: "Hello from Telegram Bob".to_owned(),
+                        occurred_at_unix_ms: 1_700_000_000_500,
+                    }],
+                    next_cursor: Some(b"cur-10".to_vec()),
+                })
+            } else {
+                Ok(BackendEventPage {
+                    events: vec![],
+                    next_cursor: Some(b"cur-10".to_vec()),
+                })
+            }
+        })
+    }
+
+    fn send_text<'a>(
+        &'a self,
+        _session_blob: &'a [u8],
+        _external_target: &'a [u8],
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>, BackendError>> {
+        let text = text.to_owned();
+        Box::pin(async move {
+            self.sent_texts.lock().expect("lock").push(text);
+            Ok(b"tg:msg:4242:11".to_vec())
+        })
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn personal_telegram_sidecar_e2e_overlay_bind_honest_authorship_outbound_idempotency_and_loop_guard()
+ {
+    // Pick a free loopback port and spawn the real DriverService sidecar on a background tokio runtime.
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    let addr = probe.local_addr().expect("local addr");
+    drop(probe);
+
+    let secret = b"stage2-hmac-secret-32-bytes-long!".to_vec();
+    let backend = Arc::new(E2eFakeTelegramBackend::default());
+    let backend_for_server = Arc::clone(&backend);
+    let cfg = TelegramDriverConfig {
+        enabled: true,
+        provider_id: "vendor.telegram.personal".to_owned(),
+        listen_endpoint: ListenEndpoint::LoopbackTcp(addr),
+        hmac_secret: Zeroizing::new(secret.clone()),
+        api_id: 99999,
+        api_hash: Zeroizing::new("test-api-hash".to_owned()),
+        request_timeout: Duration::from_secs(5),
+        max_clock_skew_ms: 300_000,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server_handle =
+        rt.spawn(async move { run_local_server(&cfg, backend_for_server, shutdown_rx).await });
+
+    // Wait briefly for loopback listener to come up.
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(addr).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let db_path = temp_db_path("e2e");
+    let _ = ProductionRuntime::initialize_database(&db_path).expect("init db");
+    let store = SqliteLocalStore::open(&db_path).expect("open sqlite");
+
+    let scope = TenantScope {
+        tenant_id: TenantId::from_opaque(oid("tenant-s2")),
+        namespace_id: Some(NamespaceId::from_opaque(oid("ns-s2"))),
+    };
+    let owner_id = PrincipalId::from_opaque(oid("user-sergei"));
+    let owner = ScopedPrincipal {
+        scope: scope.clone(),
+        principal: PrincipalRef {
+            principal_id: owner_id.clone(),
+            kind: PrincipalKind::Person,
+        },
+    };
+    let integration_id = IntegrationId::from_opaque(oid("tg-personal-1"));
+
+    for perm in [
+        BRIDGE_REGISTRATION_MANAGE_PERMISSION,
+        BRIDGE_REGISTRATION_READ_PERMISSION,
+        BRIDGE_EVENTS_READ_PERMISSION,
+        BRIDGE_EXECUTE_PERMISSION,
+        BRIDGE_INGRESS_AUTHOR_PERMISSION,
+        EXTERNAL_IDENTITY_BINDING_READ_PERMISSION,
+        IDENTITY_READ_PERMISSION,
+        DEVICE_READ_PERMISSION,
+        GROUP_MANAGE_PERMISSION,
+        GROUP_READ_PERMISSION,
+        MESSAGE_WRITE_PERMISSION,
+    ] {
+        grant(&store, &owner, perm);
+    }
+
+    let driver = RpcBridgeProvider::new(
+        "vendor.telegram.personal".to_owned(),
+        RpcBridgeTransport::LoopbackTcp(addr),
+        Zeroizing::new(secret),
+    )
+    .expect("rpc driver");
+
+    // Register personal integration via BridgeRuntime::register_personal
+    BridgeRuntime::new(&store, &store)
+        .register_personal(&owner, &integration_id, owner_id.clone(), &driver)
+        .expect("register personal telegram integration");
+
+    // Create canonical non-E2EE overlay group
+    let group_id = GroupId::from_opaque(oid("group-tg-bob"));
+    let conversation = ConversationRef {
+        conversation_id: ConversationId::from_opaque(oid("conv-tg-bob")),
+        kind: ConversationKind::PrivateGroup,
+    };
+    store
+        .create_group(
+            &ConversationRecord {
+                scope: scope.clone(),
+                conversation: conversation.clone(),
+                parent_conversation_id: None,
+            },
+            &GroupRecord {
+                scope: scope.clone(),
+                group_id: group_id.clone(),
+                conversation,
+                ownership: GroupOwnership::PersonOwned(owner.principal.clone()),
+                history_policy: GroupHistoryPolicy::FullHistory,
+                delivery_policy: DeliveryPolicy::Durable,
+                crypto_state: GroupCryptoState {
+                    capability_id: None,
+                    epoch: 0,
+                    state_ref: None,
+                },
+                public_policy: None,
+                media_state: GroupMediaState::Idle,
+                bridge_mappings: vec![],
+                replication_generation: 0,
+                revision: 0,
+            },
+            &owner,
+        )
+        .expect("create overlay group");
+
+    let supervisor = PersonalBridgeSessionSupervisor::new(
+        BridgeSessionWrappingKey::import([0x77_u8; 32]).expect("key"),
+        1,
+    )
+    .expect("supervisor");
+
+    // 1. Phone -> OTP -> 2FA -> Active
+    let (s, _) = supervisor
+        .start_auth(
+            &store,
+            &driver,
+            &scope,
+            &owner_id,
+            &integration_id,
+            Some(BridgeAuthChallengeKind::Phone),
+            1_700_000_000_001,
+        )
+        .expect("start phone auth");
+    assert_eq!(s.auth_state, BridgeAuthState::AwaitingPhone);
+
+    let (s, _) = supervisor
+        .submit_auth(
+            &store,
+            &driver,
+            &scope,
+            &owner_id,
+            &integration_id,
+            BridgeAuthChallengeKind::Phone,
+            "+79001234567".to_owned(),
+            1_700_000_000_002,
+        )
+        .expect("submit phone");
+    assert_eq!(s.auth_state, BridgeAuthState::AwaitingOtp);
+
+    let (s, resp_2fa) = supervisor
+        .submit_auth(
+            &store,
+            &driver,
+            &scope,
+            &owner_id,
+            &integration_id,
+            BridgeAuthChallengeKind::Otp,
+            "12345".to_owned(),
+            1_700_000_000_003,
+        )
+        .expect("submit otp");
+    assert_eq!(s.auth_state, BridgeAuthState::Awaiting2fa);
+    assert_eq!(resp_2fa.challenge_payload.as_deref(), Some("hint-2fa"));
+
+    let (s, _) = supervisor
+        .submit_auth(
+            &store,
+            &driver,
+            &scope,
+            &owner_id,
+            &integration_id,
+            BridgeAuthChallengeKind::TwoFactor,
+            "secret-2fa".to_owned(),
+            1_700_000_000_004,
+        )
+        .expect("submit 2fa");
+    assert_eq!(s.auth_state, BridgeAuthState::Active);
+
+    // Verify SQLite stores encrypted blob, NOT plaintext
+    let stored = store
+        .bridge_account_session(&scope, &owner_id, &integration_id)
+        .expect("load session")
+        .expect("session exists");
+    assert!(
+        !stored
+            .encrypted_session_blob
+            .windows(b"authorized-secret".len())
+            .any(|w| w == b"authorized-secret")
+    );
+
+    // 2. List dialogs & bind external dialog to canonical ucr-overlay group
+    let dialogs = supervisor
+        .list_dialogs(
+            &store,
+            &driver,
+            &scope,
+            &owner_id,
+            &integration_id,
+            None,
+            20,
+        )
+        .expect("list dialogs");
+    assert_eq!(dialogs.dialogs.len(), 1);
+    let ext_conv_id = dialogs.dialogs[0].external_conversation_id.clone();
+
+    PersonalBridgeSessionSupervisor::bind_personal_dialog(
+        &store,
+        &scope,
+        &owner_id,
+        &integration_id,
+        &group_id,
+        ext_conv_id.clone(),
+    )
+    .expect("bind dialog in ucr-overlay");
+
+    // 3. Canonical lease-guarded ingress poll
+    let ingested = supervisor
+        .poll_personal_ingress_once(&store, &driver, &scope, &owner_id, &integration_id)
+        .expect("poll personal ingress");
+    assert_eq!(ingested, Some(1));
+
+    // 4. Verify honest external authorship (no fake owner authorship, no arbitrary owner device!)
+    let expected_event = ucr_model::BridgeInboundEvent {
+        scope: scope.clone(),
+        integration_id: integration_id.clone(),
+        external_event_id: b"tg:msg:4242:10".to_vec(),
+        external_conversation_id: ext_conv_id.clone(),
+        external_actor_id: Some(b"tg:user:4242".to_vec()),
+        capability: BridgeCapability::Text,
+        payload: b"Hello from Telegram Bob".to_vec(),
+        occurred_at_unix_ms: 1_700_000_000_500,
+    };
+    let expected_msg_id = bridge_inbound_message_id(&expected_event).expect("msg id");
+    let persisted_msg = store
+        .message(&scope, &expected_msg_id)
+        .expect("read message")
+        .expect("message persisted");
+
+    assert_ne!(
+        persisted_msg.author.actor_id.as_opaque().as_str(),
+        owner_id.as_opaque().as_str()
+    );
+    assert_eq!(
+        persisted_msg.author.actor_id,
+        bridge_external_actor_id(&integration_id, Some(b"tg:user:4242"))
+    );
+    assert_eq!(persisted_msg.author.on_behalf_of, None);
+    assert_eq!(
+        persisted_msg.author_device.device_id,
+        bridge_external_device_id(&integration_id)
+    );
+    assert_eq!(
+        persisted_msg.author_device.identity_id,
+        bridge_external_identity_id(&integration_id)
+    );
+    assert!(persisted_msg.crypto_metadata.is_none());
+    assert!(persisted_msg.signature.is_none());
+    assert!(persisted_msg.extensions.iter().any(|ext| {
+        ext.name == BRIDGE_PROVENANCE_EXTENSION_NAME
+            && ext.payload == BRIDGE_PROVENANCE_BRIDGED_EXTERNAL
+    }));
+
+    // 5. Loop & cross-channel echo protection
+    assert!(ProductionRuntime::should_skip_bridge_outbound_for_loop(
+        &persisted_msg,
+        &integration_id
+    ));
+    let other_integration = IntegrationId::from_opaque(oid("vk-personal-2"));
+    assert!(ProductionRuntime::should_skip_bridge_outbound_for_loop(
+        &persisted_msg,
+        &other_integration
+    ));
+
+    let loop_err = ProductionRuntime::dispatch_personal_bridge_outbound_text_with_flag(
+        &store,
+        &owner,
+        &integration_id,
+        &driver,
+        &ext_conv_id,
+        "Should never echo",
+        "idem-loop-1",
+        Some(&expected_msg_id),
+        None,
+        true,
+    );
+    assert!(matches!(
+        loop_err,
+        Err(BridgeError::ExternalBridgeForbidden)
+    ));
+
+    // 6. Feature flag off fails closed
+    let disabled_err = ProductionRuntime::dispatch_personal_bridge_outbound_text_with_flag(
+        &store,
+        &owner,
+        &integration_id,
+        &driver,
+        &ext_conv_id,
+        "Blocked when disabled",
+        "idem-disabled-1",
+        None,
+        None,
+        false,
+    );
+    assert!(matches!(
+        disabled_err,
+        Err(BridgeError::ExternalBridgeForbidden)
+    ));
+
+    // 7. Outbound reply via BridgeRuntime::execute + bridge_actions idempotency
+    let first = supervisor
+        .send_personal_text(
+            &store,
+            &driver,
+            &scope,
+            &owner_id,
+            &integration_id,
+            &ext_conv_id,
+            "Hi Bob from PetrelLink!",
+            "idem-reply-1",
+            None,
+            None,
+        )
+        .expect("send personal reply");
+    assert!(!first.replayed);
+    assert_eq!(backend.sent_texts.lock().expect("lock").len(), 1);
+
+    let second = supervisor
+        .send_personal_text(
+            &store,
+            &driver,
+            &scope,
+            &owner_id,
+            &integration_id,
+            &ext_conv_id,
+            "Hi Bob from PetrelLink!",
+            "idem-reply-1",
+            None,
+            None,
+        )
+        .expect("idempotent replay");
+    assert!(second.replayed);
+    assert_eq!(backend.sent_texts.lock().expect("lock").len(), 1);
+
+    // 8. Revoke & QR re-login
+    let revoked = supervisor
+        .revoke_session(
+            &store,
+            Some(&driver),
+            &scope,
+            &owner_id,
+            &integration_id,
+            1_700_000_001_000,
+        )
+        .expect("revoke");
+    assert_eq!(revoked.auth_state, BridgeAuthState::Revoked);
+    assert!(
+        supervisor
+            .poll_personal_ingress_once(&store, &driver, &scope, &owner_id, &integration_id)
+            .is_err()
+    );
+
+    let (re_qr, _) = supervisor
+        .start_auth(
+            &store,
+            &driver,
+            &scope,
+            &owner_id,
+            &integration_id,
+            Some(BridgeAuthChallengeKind::Qr),
+            1_700_000_001_100,
+        )
+        .expect("re-login qr start");
+    assert_eq!(re_qr.auth_state, BridgeAuthState::AwaitingQr);
+    let (re_active, _) = supervisor
+        .submit_auth(
+            &store,
+            &driver,
+            &scope,
+            &owner_id,
+            &integration_id,
+            BridgeAuthChallengeKind::Qr,
+            String::new(),
+            1_700_000_001_200,
+        )
+        .expect("re-login qr confirm");
+    assert_eq!(re_active.auth_state, BridgeAuthState::Active);
+
+    let _ = shutdown_tx.send(());
+    let _ = rt.block_on(server_handle);
+    let _ = std::fs::remove_file(&db_path);
+}

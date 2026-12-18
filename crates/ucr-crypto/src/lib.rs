@@ -2,6 +2,7 @@
 
 mod aead;
 mod agreement;
+mod bridge_session;
 mod confirmation;
 mod endpoint_state;
 mod group_media;
@@ -19,6 +20,11 @@ mod trusted_key;
 
 pub use aead::{AeadError, Ciphertext, TrafficKey};
 pub use agreement::{AgreementError, AgreementKeyPair, AgreementPublicKey};
+pub use bridge_session::{
+    BRIDGE_SESSION_KEY_LEN, BRIDGE_SESSION_NONCE_LEN, BridgeSessionCryptoError,
+    BridgeSessionWrappingKey, MAX_BRIDGE_SESSION_PLAINTEXT_LEN, bridge_session_aad,
+    open_bridge_session_blob, seal_bridge_session_blob,
+};
 pub use confirmation::{ConfirmationError, ConfirmationKey, ConfirmationTag};
 pub use endpoint_state::{
     ENDPOINT_STATE_KEY_LEN, ENDPOINT_STATE_NONCE_LEN, EndpointStateError, EndpointStateWrappingKey,

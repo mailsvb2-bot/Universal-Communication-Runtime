@@ -14,6 +14,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  whatsapp-driver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: drivers/ucr-bridge-whatsapp-personal
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Install checked Go 1.27.3 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --show-error --silent --location --retry 3 https://go.dev/dl/go1.27.3.linux-amd64.tar.gz -o "$RUNNER_TEMP/go.tar.gz"
+          echo "65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40  $RUNNER_TEMP/go.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/go.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+      - name: Format and verify dependencies
+        run: |
+          go version
+          test -z "$(gofmt -l *.go)"
+          go mod download
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+      - name: Test and build provider
+        run: |
+          go vet -mod=readonly ./...
+          go test -mod=readonly -count=1 ./...
+          go build -mod=readonly -o "$RUNNER_TEMP/ucr-bridge-whatsapp-personal" .
+          GOOS=windows GOARCH=amd64 go build -mod=readonly -o "$RUNNER_TEMP/ucr-bridge-whatsapp-personal.exe" .
+
   rust-lints:
     runs-on: ubuntu-24.04
     # This job intentionally runs the full workspace, public SDK, reference app, and fuzz checks.

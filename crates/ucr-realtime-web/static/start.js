@@ -1,3 +1,4 @@
+import {mountPersonalBridgesPanel} from "/bridges.js";
 import {pickSystemContact,readSelectedVcard,smsDraftHref,PhonebookUnavailable} from "/phonebook.js";
 import {friendlyCallError,sharePublicInvite} from "/consumer-actions.js";
 // Report a missing generated browser bundle instead of hanging at login.
@@ -280,6 +281,7 @@ const HINT_KEY = "ucr.first-party.last-device.v1";
 const ACTIVE_CALL_HINT_KEY = "ucr.first-party.active-call.v1";
 const authDiagnostics=[];
 let plOwnIdentity=null;
+const plBridges=mountPersonalBridgesPanel(document.getElementById("pl-personal-bridges"));
 function plSetSignedIn(identity){
   const nextIdentity=identity||null;
   if(plOwnIdentity!==nextIdentity){
@@ -335,6 +337,7 @@ function plClearAuthenticatedView(preserveRecoveryCode=false){
   renderIncoming([]);
   el("devices").replaceChildren();
   showActive();
+  plBridges.reset();
   plSetSignedIn(null);
   el("who").textContent="Нет подтверждённой сессии.";
   el("new-contact").reset();
@@ -2102,6 +2105,7 @@ async function initialize() {
   // contacts/devices reads. Do not leave a registered user on the signup screen.
   el("who").textContent = "Устройство подтверждено";
   plSetSignedIn(user.participantId);
+  void plBridges.setVerifiedSession(user, verifiedGeneration);
   const optionalErrors=[];
   try {await authTrace("list_contacts",()=>updateContacts());}
   catch(error) {

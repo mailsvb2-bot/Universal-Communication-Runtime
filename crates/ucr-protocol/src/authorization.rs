@@ -84,6 +84,8 @@ pub const BRIDGE_REGISTRATION_MANAGE_PERMISSION: &str = "ucr.bridge.registration
 pub const BRIDGE_EXECUTE_PERMISSION: &str = "ucr.bridge.execute";
 pub const BRIDGE_EVENTS_READ_PERMISSION: &str = "ucr.bridge.events.read";
 pub const BRIDGE_INGRESS_AUTHOR_PERMISSION: &str = "ucr.bridge.ingress.author";
+pub const BRIDGE_PERSONAL_SESSION_READ_PERMISSION: &str = "ucr.bridge.personal_session.read";
+pub const BRIDGE_PERSONAL_SESSION_MANAGE_PERMISSION: &str = "ucr.bridge.personal_session.manage";
 pub const FEDERATION_PEER_READ_PERMISSION: &str = "ucr.federation.peer.read";
 pub const FEDERATION_PEER_MANAGE_PERMISSION: &str = "ucr.federation.peer.manage";
 pub const FEDERATION_SYNC_PERMISSION: &str = "ucr.federation.sync";
@@ -179,6 +181,8 @@ pub const RUNTIME_PERMISSION_IDS: &[&str] = &[
     BRIDGE_EXECUTE_PERMISSION,
     BRIDGE_EVENTS_READ_PERMISSION,
     BRIDGE_INGRESS_AUTHOR_PERMISSION,
+    BRIDGE_PERSONAL_SESSION_READ_PERMISSION,
+    BRIDGE_PERSONAL_SESSION_MANAGE_PERMISSION,
     FEDERATION_PEER_READ_PERMISSION,
     FEDERATION_PEER_MANAGE_PERMISSION,
     FEDERATION_SYNC_PERMISSION,

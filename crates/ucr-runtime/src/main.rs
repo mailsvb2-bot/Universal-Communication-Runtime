@@ -976,6 +976,28 @@ async fn run_bridge_worker(
         let integration = integration.clone();
         let namespace = namespace.clone();
         let mut attempt = tokio::task::spawn_blocking(move || {
+            if ucr_runtime::bridge_registry::personal_bridges_enabled_from_env()
+                && let Ok(provider_id) = std::env::var("UCR_BRIDGE_PROVIDER")
+                && let Ok(registry) = ucr_runtime::bridge_registry::BridgeDriverRegistry::from_env()
+                && let Some(driver) = registry.external_driver(&provider_id)
+                && let Ok(supervisor) =
+                    ucr_runtime::bridge_supervisor::PersonalBridgeSessionSupervisor::from_env()
+                && let Ok(Some(reg)) = ucr_core::BridgeRegistrationStore::bridge_registration(
+                    runtime.sqlite_store(),
+                    &poller.scope,
+                    &integration,
+                )
+                && reg.account_mode == ucr_model::AccountMode::Personal
+                && let Some(owner_id) = reg.owner_principal_id.as_ref()
+            {
+                let _ = supervisor.hydrate_driver_session(
+                    runtime.sqlite_store(),
+                    driver.as_ref(),
+                    &poller.scope,
+                    owner_id,
+                    &integration,
+                );
+            }
             runtime.dispatch_bridge_ingress_once(
                 &poller,
                 &integration,
@@ -1084,42 +1106,10 @@ fn bridge_retry_delay(outcome: Option<usize>, retry_delay: &mut Duration) -> Dur
 }
 
 fn bridge_provider_from_env() -> Result<Box<dyn ucr_bridge::BridgeProvider>, String> {
-    fn required(name: &str) -> Result<String, String> {
-        std::env::var(name).map_err(|_| format!("{name} is required"))
-    }
-    let token_path = required("UCR_BRIDGE_TOKEN_FILE")?;
-    let token = Zeroizing::new(
-        fs::read_to_string(token_path).map_err(|_| "read bridge token file".to_owned())?,
-    );
-    let provider: Box<dyn ucr_bridge::BridgeProvider> =
-        match required("UCR_BRIDGE_PROVIDER")?.as_str() {
-            "telegram" => Box::new(ucr_bridge_telegram::TelegramProvider::new(
-                ucr_bridge_telegram::TelegramBotApiClient::new(
-                    ucr_bridge_telegram::TelegramBotToken::new(token.trim())
-                        .map_err(|_| "invalid Telegram token".to_owned())?,
-                ),
-            )),
-            "vk" => Box::new(ucr_bridge_vk::VkProvider::new(
-                ucr_bridge_vk::VkHttpApiClient::new(
-                    ucr_bridge_vk::VkAccessToken::new(token.trim())
-                        .map_err(|_| "invalid VK token".to_owned())?,
-                    ucr_bridge_vk::VkGroupId::new(
-                        required("UCR_BRIDGE_VK_GROUP_ID")?
-                            .parse()
-                            .map_err(|_| "invalid VK group id".to_owned())?,
-                    )
-                    .map_err(|_| "invalid VK group id".to_owned())?,
-                ),
-            )),
-            "max" => Box::new(ucr_bridge_max::MaxProvider::new(
-                ucr_bridge_max::MaxBotApiClient::new(
-                    ucr_bridge_max::MaxBotToken::new(token.trim())
-                        .map_err(|_| "invalid MAX token".to_owned())?,
-                ),
-            )),
-            _ => return Err("unsupported bridge provider".to_owned()),
-        };
-    Ok(provider)
+    let provider_name = std::env::var("UCR_BRIDGE_PROVIDER")
+        .map_err(|_| "UCR_BRIDGE_PROVIDER is required".to_owned())?;
+    let registry = ucr_runtime::bridge_registry::BridgeDriverRegistry::from_env()?;
+    registry.resolve_provider_from_env(&provider_name)
 }
 
 async fn run_webhook_worker(database: &PathBuf) -> Result<(), String> {
