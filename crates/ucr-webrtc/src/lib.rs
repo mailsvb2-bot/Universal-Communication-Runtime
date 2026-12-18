@@ -2301,11 +2301,7 @@ async fn create_live_peer_engine(
     }
     .map_err(|_| LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::Internal))?;
     let registry = if rtp_media_transport_enabled_from_env() {
-        rtp_forward::register_rtp_interceptors(
-            Registry::new(),
-            &mut media_engine,
-            audio_feedback,
-        )
+        rtp_forward::register_rtp_interceptors(Registry::new(), &mut media_engine, audio_feedback)
     } else {
         register_default_interceptors(Registry::new(), &mut media_engine)
     }

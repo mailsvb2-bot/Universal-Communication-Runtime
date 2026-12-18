@@ -1689,9 +1689,8 @@ impl webrtc::interceptor::RTCPWriter for DownlinkLossWriter {
     {
         Box::pin(async move {
             if let Some((audio_ssrc, fraction)) = self.feedback.held(now_ms())
-                && let Some(merged) = merge_downlink_loss(pkts, |ssrc| {
-                    (ssrc == audio_ssrc).then_some(fraction)
-                })
+                && let Some(merged) =
+                    merge_downlink_loss(pkts, |ssrc| (ssrc == audio_ssrc).then_some(fraction))
             {
                 RTP_RELAYED_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
                 self.inner.write(&merged, attributes).await
@@ -2415,10 +2414,7 @@ mod tests {
         };
         admit();
         queue(200, 10_000);
-        assert_eq!(
-            feedback.held(10_100),
-            Some((ssrc, RTP_AUDIO_LOSS_HOLD_MAX))
-        );
+        assert_eq!(feedback.held(10_100), Some((ssrc, RTP_AUDIO_LOSS_HOLD_MAX)));
         assert_eq!(
             other_feedback.held(10_100),
             None,
