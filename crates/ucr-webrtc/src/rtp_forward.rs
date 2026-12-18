@@ -2379,7 +2379,7 @@ mod tests {
         let other_publisher = Arc::new(RtpEndpoint::new(Weak::new()));
         let src = key(&source);
         let dst = key(&target);
-        let other = key(&unrelated);
+        let other_id = key(&unrelated);
         let feedback = AudioDownlinkFeedback::default();
         let other_feedback = AudioDownlinkFeedback::default();
         let ssrc = 0x0A0B_0C0D;
@@ -2387,13 +2387,13 @@ mod tests {
         other_publisher.audio_feedback.bind(ssrc);
         feedback.bind(src.clone(), &publisher).unwrap();
         other_feedback
-            .bind(other.clone(), &other_publisher)
+            .bind(other_id.clone(), &other_publisher)
             .unwrap();
         {
             let mut hub = HUB.lock().unwrap();
             hub.insert(src.clone(), Arc::clone(&publisher));
             hub.insert(dst.clone(), Arc::clone(&subscriber));
-            hub.insert(other.clone(), Arc::clone(&other_publisher));
+            hub.insert(other_id.clone(), Arc::clone(&other_publisher));
         }
         let admit = || {
             set_rtp_routes(
@@ -2479,7 +2479,7 @@ mod tests {
         assert_eq!(feedback.held(15_400), None, "peer retired");
         let mut hub = HUB.lock().unwrap();
         hub.remove(&dst);
-        hub.remove(&other);
+        hub.remove(&other_id);
         drop(hub);
         ROUTES.lock().unwrap().remove(&src);
     }
