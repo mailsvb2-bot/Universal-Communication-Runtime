@@ -1,19 +1,24 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
+    net::{SocketAddrV4, SocketAddrV6},
+    ops::Deref,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use base64::Engine as _;
 use grammers_client::{
-    Client, Config, InitParams, InvocationError, SignInError,
-    types::{Chat, LoginToken, PasswordToken},
+    Client, InvocationError, SenderPool, SignInError,
+    client::{LoginToken, PasswordToken},
+    peer::Peer,
+    sender::ConnectionParams,
 };
-use grammers_session::Session;
+use grammers_session::{Session, SessionData, storages::MemorySession, types::DcOption};
 use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::{
     BackendDialogPage, BackendDialogSummary, BackendError, BackendEventPage, BackendMessageEvent,
@@ -93,27 +98,31 @@ impl GrammersTelegramBackend {
         }
     }
 
-    async fn connect_session(&self, session_blob: Option<&[u8]>) -> Result<Client, BackendError> {
-        let session = match session_blob {
-            Some(bytes) if !bytes.is_empty() => {
-                Session::load(bytes).map_err(|_| BackendError::Unauthorized)?
-            }
-            _ => Session::new(),
-        };
-        let config = Config {
-            session,
-            api_id: self.api_id,
-            api_hash: self.api_hash.as_str().to_owned(),
-            params: InitParams {
+    fn connect_session(
+        &self,
+        session_blob: Option<&[u8]>,
+    ) -> Result<ConnectedSession, BackendError> {
+        let session = Arc::new(match session_blob {
+            Some(bytes) if !bytes.is_empty() => restore_session(bytes)?,
+            _ => MemorySession::default(),
+        });
+        let pool = SenderPool::with_configuration(
+            Arc::clone(&session),
+            self.api_id,
+            ConnectionParams {
                 device_model: "PetrelLink UCR Sidecar".to_owned(),
                 system_version: "Linux".to_owned(),
                 app_version: env!("CARGO_PKG_VERSION").to_owned(),
-                ..InitParams::default()
+                ..ConnectionParams::default()
             },
-        };
-        Client::connect(config)
-            .await
-            .map_err(|_| BackendError::Unavailable)
+        );
+        let client = Client::new(pool.handle);
+        let runner = tokio::spawn(pool.runner.run());
+        Ok(ConnectedSession {
+            client,
+            session,
+            runner,
+        })
     }
 
     async fn sweep_pending(&self) {
@@ -169,13 +178,142 @@ impl GrammersTelegramBackend {
     }
 }
 
-fn encode_peer_id(chat: &Chat) -> Vec<u8> {
-    let prefix = match chat {
-        Chat::User(_) => "tg:user:",
-        Chat::Group(_) => "tg:chat:",
-        Chat::Channel(_) => "tg:channel:",
+// The driver already owns an encrypted, opaque session blob. Persist only the
+// permanent DC keys and primary DC here; the runtime's durable poll cursor
+// remains the sole owner of history progress. Never create plaintext session files.
+#[derive(Serialize, Deserialize)]
+struct StoredSession {
+    version: u8,
+    home_dc: i32,
+    dc_options: Vec<StoredDc>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredDc {
+    id: i32,
+    ipv4: SocketAddrV4,
+    ipv6: SocketAddrV6,
+    auth_key: Vec<u8>,
+}
+
+impl Drop for StoredDc {
+    fn drop(&mut self) {
+        self.auth_key.zeroize();
+    }
+}
+
+fn restore_session(bytes: &[u8]) -> Result<MemorySession, BackendError> {
+    let saved: StoredSession =
+        serde_json::from_slice(bytes).map_err(|_| BackendError::Unauthorized)?;
+    if saved.version != 1
+        || saved.home_dc <= 0
+        || saved.dc_options.len() > 6
+        || !saved
+            .dc_options
+            .iter()
+            .any(|d| d.id == saved.home_dc && d.auth_key.len() == 256)
+    {
+        return Err(BackendError::Unauthorized);
+    }
+    let mut data = SessionData {
+        home_dc: saved.home_dc,
+        ..SessionData::default()
     };
-    format!("{prefix}{}", chat.id()).into_bytes()
+    let mut ids = std::collections::BTreeSet::new();
+    for dc in saved.dc_options {
+        if dc.id <= 0 || !ids.insert(dc.id) || (!(1..=5).contains(&dc.id) && dc.id != saved.home_dc)
+        {
+            return Err(BackendError::Unauthorized);
+        }
+        let auth_key = dc
+            .auth_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| BackendError::Unauthorized)?;
+        data.dc_options.insert(
+            dc.id,
+            DcOption {
+                id: dc.id,
+                ipv4: dc.ipv4,
+                ipv6: dc.ipv6,
+                auth_key: Some(auth_key),
+            },
+        );
+    }
+    Ok(MemorySession::from(data))
+}
+
+struct ConnectedSession {
+    client: Client,
+    session: Arc<MemorySession>,
+    runner: tokio::task::JoinHandle<()>,
+}
+
+impl Deref for ConnectedSession {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        &self.client
+    }
+}
+
+impl Drop for ConnectedSession {
+    fn drop(&mut self) {
+        self.client.disconnect();
+        self.runner.abort();
+    }
+}
+
+impl ConnectedSession {
+    fn save(&self) -> Result<Zeroizing<Vec<u8>>, BackendError> {
+        save_session(&self.session)
+    }
+}
+
+fn save_session(session: &MemorySession) -> Result<Zeroizing<Vec<u8>>, BackendError> {
+    let home_dc = session
+        .home_dc_id()
+        .map_err(|_| BackendError::Unavailable)?;
+    let mut dc_options = Vec::new();
+    // Five standard DCs plus the account's home DC (if different).
+    let mut dc_ids = vec![1, 2, 3, 4, 5];
+    if !dc_ids.contains(&home_dc) {
+        dc_ids.push(home_dc);
+    }
+    for id in dc_ids {
+        if let Some(dc) = session
+            .dc_option(id)
+            .map_err(|_| BackendError::Unavailable)?
+            && let Some(key) = dc.auth_key
+        {
+            dc_options.push(StoredDc {
+                id: dc.id,
+                ipv4: dc.ipv4,
+                ipv6: dc.ipv6,
+                auth_key: key.to_vec(),
+            });
+        }
+    }
+    if !dc_options.iter().any(|dc| dc.id == home_dc) {
+        return Err(BackendError::Unauthorized);
+    }
+    serde_json::to_vec(&StoredSession {
+        version: 1,
+        home_dc,
+        dc_options,
+    })
+    .map(Zeroizing::new)
+    .map_err(|_| BackendError::Unavailable)
+}
+
+fn encode_peer_id(chat: &Peer) -> Vec<u8> {
+    // Preserve the wire IDs used by the original adapter, including megagroups.
+    let prefix = match chat {
+        Peer::User(_) => "tg:user:",
+        Peer::Group(_) => "tg:chat:",
+        Peer::Channel(_) | Peer::Community(_) => "tg:channel:",
+    };
+    format!("{prefix}{}", chat.id().bare_id_unchecked()).into_bytes()
 }
 
 fn map_invocation_error(err: &InvocationError) -> BackendError {
@@ -192,7 +330,7 @@ fn map_invocation_error(err: &InvocationError) -> BackendError {
                 BackendError::Rejected
             }
         }
-        InvocationError::Read(_) | InvocationError::Dropped => BackendError::Unavailable,
+        _ => BackendError::Unavailable,
     }
 }
 
@@ -214,13 +352,13 @@ fn extract_auth_user_id(auth: &tl::enums::auth::Authorization) -> Option<Vec<u8>
 async fn resolve_chat_by_external_id(
     client: &Client,
     external_id: &[u8],
-) -> Result<Chat, BackendError> {
+) -> Result<Peer, BackendError> {
     let mut dialogs = client.iter_dialogs();
     let mut scanned = 0usize;
     while let Some(dialog) = dialogs.next().await.map_err(|e| map_invocation_error(&e))? {
         scanned += 1;
-        if encode_peer_id(dialog.chat()) == external_id {
-            return Ok(dialog.chat().clone());
+        if encode_peer_id(dialog.peer()) == external_id {
+            return Ok(dialog.peer().clone());
         }
         if scanned >= MAX_DIALOGS_SCAN {
             break;
@@ -236,7 +374,7 @@ impl TelegramBackend for GrammersTelegramBackend {
     ) -> BoxFuture<'a, Result<QrStartResult, BackendError>> {
         Box::pin(async move {
             self.clear_pending(pending_key).await;
-            let client = self.connect_session(None).await?;
+            let client = self.connect_session(None)?;
             let req = tl::functions::auth::ExportLoginToken {
                 api_id: self.api_id,
                 api_hash: self.api_hash.as_str().to_owned(),
@@ -246,7 +384,7 @@ impl TelegramBackend for GrammersTelegramBackend {
                 .invoke(&req)
                 .await
                 .map_err(|e| map_invocation_error(&e))?;
-            let session_blob = Zeroizing::new(client.session().save());
+            let session_blob = client.save()?;
             match resp {
                 tl::enums::auth::LoginToken::Token(tok) => Ok(QrStartResult {
                     qr_uri: qr_uri_from_token(&tok.token),
@@ -264,7 +402,7 @@ impl TelegramBackend for GrammersTelegramBackend {
         session_blob: &'a [u8],
     ) -> BoxFuture<'a, Result<QrPollOutcome, BackendError>> {
         Box::pin(async move {
-            let client = self.connect_session(Some(session_blob)).await?;
+            let client = self.connect_session(Some(session_blob))?;
             let req = tl::functions::auth::ExportLoginToken {
                 api_id: self.api_id,
                 api_hash: self.api_hash.as_str().to_owned(),
@@ -273,17 +411,22 @@ impl TelegramBackend for GrammersTelegramBackend {
             match client.invoke(&req).await {
                 Ok(tl::enums::auth::LoginToken::Token(tok)) => Ok(QrPollOutcome::Pending {
                     qr_uri: qr_uri_from_token(&tok.token),
-                    session_blob: Zeroizing::new(client.session().save()),
+                    session_blob: client.save()?,
                 }),
                 Ok(tl::enums::auth::LoginToken::MigrateTo(mig)) => {
                     let import = tl::functions::auth::ImportLoginToken { token: mig.token };
-                    match client.invoke_in_dc(&import, mig.dc_id).await {
+                    client
+                        .session
+                        .set_home_dc_id(mig.dc_id)
+                        .await
+                        .map_err(|_| BackendError::Unavailable)?;
+                    match client.invoke_in_dc(mig.dc_id, &import).await {
                         Ok(tl::enums::auth::LoginToken::Success(ok)) => {
                             let account_id = extract_auth_user_id(&ok.authorization)
                                 .ok_or(BackendError::Unauthorized)?;
                             Ok(QrPollOutcome::Authorized {
                                 external_account_id: account_id,
-                                session_blob: Zeroizing::new(client.session().save()),
+                                session_blob: client.save()?,
                             })
                         }
                         Ok(_) => Err(BackendError::Unauthorized),
@@ -297,7 +440,7 @@ impl TelegramBackend for GrammersTelegramBackend {
                                 .await;
                             Ok(QrPollOutcome::PasswordRequired {
                                 hint,
-                                session_blob: Zeroizing::new(client.session().save()),
+                                session_blob: client.save()?,
                             })
                         }
                         Err(e) => Err(map_invocation_error(&e)),
@@ -308,7 +451,7 @@ impl TelegramBackend for GrammersTelegramBackend {
                         .ok_or(BackendError::Unauthorized)?;
                     Ok(QrPollOutcome::Authorized {
                         external_account_id: account_id,
-                        session_blob: Zeroizing::new(client.session().save()),
+                        session_blob: client.save()?,
                     })
                 }
                 Err(InvocationError::Rpc(rpc)) if rpc.name == "SESSION_PASSWORD_NEEDED" => {
@@ -321,7 +464,7 @@ impl TelegramBackend for GrammersTelegramBackend {
                         .await;
                     Ok(QrPollOutcome::PasswordRequired {
                         hint,
-                        session_blob: Zeroizing::new(client.session().save()),
+                        session_blob: client.save()?,
                     })
                 }
                 Err(e) => Err(map_invocation_error(&e)),
@@ -335,14 +478,14 @@ impl TelegramBackend for GrammersTelegramBackend {
         phone: &'a str,
     ) -> BoxFuture<'a, Result<CodeRequestResult, BackendError>> {
         Box::pin(async move {
-            let client = self.connect_session(None).await?;
+            let client = self.connect_session(None)?;
             let token = client
-                .request_login_code(phone)
+                .request_login_code(phone, self.api_hash.as_str())
                 .await
                 .map_err(|_| BackendError::Rejected)?;
             self.store_login_token(pending_key, token).await;
             Ok(CodeRequestResult {
-                session_blob: Zeroizing::new(client.session().save()),
+                session_blob: client.save()?,
             })
         })
     }
@@ -358,24 +501,24 @@ impl TelegramBackend for GrammersTelegramBackend {
                 .take_login_token(pending_key)
                 .await
                 .ok_or(BackendError::Unauthorized)?;
-            let client = self.connect_session(Some(session_blob)).await?;
+            let client = self.connect_session(Some(session_blob))?;
             match client.sign_in(&token, code).await {
                 Ok(user) => Ok(CodeSignInOutcome::Authorized {
-                    external_account_id: user.id().to_string().into_bytes(),
-                    session_blob: Zeroizing::new(client.session().save()),
+                    external_account_id: user.id().bare_id_unchecked().to_string().into_bytes(),
+                    session_blob: client.save()?,
                 }),
                 Err(SignInError::PasswordRequired(pw_token)) => {
                     let hint = pw_token.hint().map(str::to_owned);
                     self.store_password_token(pending_key, pw_token).await;
                     Ok(CodeSignInOutcome::PasswordRequired {
                         hint,
-                        session_blob: Zeroizing::new(client.session().save()),
+                        session_blob: client.save()?,
                     })
                 }
-                Err(SignInError::InvalidCode | SignInError::SignUpRequired { .. }) => {
+                Err(SignInError::InvalidCode | SignInError::SignUpRequired) => {
                     Err(BackendError::InvalidInput)
                 }
-                Err(SignInError::InvalidPassword) => Err(BackendError::Unauthorized),
+                Err(SignInError::InvalidPassword(_)) => Err(BackendError::Unauthorized),
                 Err(SignInError::Other(e)) => Err(map_invocation_error(&e)),
             }
         })
@@ -392,13 +535,13 @@ impl TelegramBackend for GrammersTelegramBackend {
                 .take_password_token(pending_key)
                 .await
                 .ok_or(BackendError::Unauthorized)?;
-            let client = self.connect_session(Some(session_blob)).await?;
+            let client = self.connect_session(Some(session_blob))?;
             match client.check_password(token, password).await {
                 Ok(user) => Ok(crate::backend::AuthorizedSession {
-                    external_account_id: user.id().to_string().into_bytes(),
-                    session_blob: Zeroizing::new(client.session().save()),
+                    external_account_id: user.id().bare_id_unchecked().to_string().into_bytes(),
+                    session_blob: client.save()?,
                 }),
-                Err(SignInError::InvalidPassword) => Err(BackendError::Unauthorized),
+                Err(SignInError::InvalidPassword(_)) => Err(BackendError::Unauthorized),
                 Err(SignInError::Other(e)) => Err(map_invocation_error(&e)),
                 Err(_) => Err(BackendError::Rejected),
             }
@@ -410,7 +553,7 @@ impl TelegramBackend for GrammersTelegramBackend {
         session_blob: &'a [u8],
     ) -> BoxFuture<'a, Result<BackendSessionStatus, BackendError>> {
         Box::pin(async move {
-            let client = self.connect_session(Some(session_blob)).await?;
+            let client = self.connect_session(Some(session_blob))?;
             let authorized = client
                 .is_authorized()
                 .await
@@ -428,7 +571,7 @@ impl TelegramBackend for GrammersTelegramBackend {
                 .map_err(|e| map_invocation_error(&e))?;
             Ok(BackendSessionStatus {
                 authorized: true,
-                external_account_id: Some(me.id().to_string().into_bytes()),
+                external_account_id: Some(me.id().bare_id_unchecked().to_string().into_bytes()),
                 detail: Some("telegram personal session active".to_owned()),
             })
         })
@@ -444,14 +587,14 @@ impl TelegramBackend for GrammersTelegramBackend {
             if let Some(blob) = session_blob
                 && !blob.is_empty()
             {
-                let client = self.connect_session(Some(blob)).await?;
+                let client = self.connect_session(Some(blob))?;
                 if client
                     .is_authorized()
                     .await
                     .map_err(|e| map_invocation_error(&e))?
                 {
                     client
-                        .sign_out_disconnect()
+                        .sign_out()
                         .await
                         .map_err(|_| BackendError::Unavailable)?;
                 }
@@ -467,7 +610,7 @@ impl TelegramBackend for GrammersTelegramBackend {
         limit: usize,
     ) -> BoxFuture<'a, Result<BackendDialogPage, BackendError>> {
         Box::pin(async move {
-            let client = self.connect_session(Some(session_blob)).await?;
+            let client = self.connect_session(Some(session_blob))?;
             let offset: usize = cursor
                 .and_then(|c| std::str::from_utf8(c).ok())
                 .and_then(|s| s.parse().ok())
@@ -476,10 +619,10 @@ impl TelegramBackend for GrammersTelegramBackend {
             let mut iter = client.iter_dialogs();
             let mut all = Vec::new();
             while let Some(dialog) = iter.next().await.map_err(|e| map_invocation_error(&e))? {
-                let chat = dialog.chat();
-                let is_group = matches!(chat, Chat::Group(_) | Chat::Channel(_));
+                let chat = dialog.peer();
+                let is_group = !matches!(chat, Peer::User(_));
                 let title = {
-                    let name = chat.name().trim();
+                    let name = chat.name().unwrap_or_default().trim();
                     if name.is_empty() {
                         None
                     } else {
@@ -489,7 +632,7 @@ impl TelegramBackend for GrammersTelegramBackend {
                 let last_activity_unix_ms = dialog
                     .last_message
                     .as_ref()
-                    .map(|m| m.date().timestamp_millis());
+                    .map(|m| m.date().as_millisecond());
                 all.push(BackendDialogSummary {
                     external_conversation_id: encode_peer_id(chat),
                     title,
@@ -522,14 +665,21 @@ impl TelegramBackend for GrammersTelegramBackend {
         limit: usize,
     ) -> BoxFuture<'a, Result<BackendEventPage, BackendError>> {
         Box::pin(async move {
-            let client = self.connect_session(Some(session_blob)).await?;
+            let client = self.connect_session(Some(session_blob))?;
             let chat = resolve_chat_by_external_id(&client, external_conversation_id).await?;
             let page_limit = limit.clamp(1, MAX_MESSAGES_PER_CALL);
             let offset_id: i32 = cursor
                 .and_then(|c| std::str::from_utf8(c).ok())
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
-            let mut iter = client.iter_messages(chat.pack()).limit(page_limit);
+            let mut iter = client
+                .iter_messages(
+                    chat.to_ref()
+                        .await
+                        .map_err(|_| BackendError::Unavailable)?
+                        .ok_or(BackendError::InvalidInput)?,
+                )
+                .limit(page_limit);
             if offset_id > 0 {
                 iter = iter.offset_id(offset_id);
             }
@@ -541,13 +691,18 @@ impl TelegramBackend for GrammersTelegramBackend {
                 if text.is_empty() {
                     continue;
                 }
-                let actor_id = msg.sender().as_ref().map(encode_peer_id);
+                let actor_id = msg.sender().map(encode_peer_id);
                 events.push(BackendMessageEvent {
-                    external_event_id: format!("tg:msg:{}:{}", chat.id(), msg.id()).into_bytes(),
+                    external_event_id: format!(
+                        "tg:msg:{}:{}",
+                        chat.id().bare_id_unchecked(),
+                        msg.id()
+                    )
+                    .into_bytes(),
                     external_conversation_id: external_conversation_id.to_vec(),
                     external_actor_id: actor_id,
                     text: text.to_owned(),
-                    occurred_at_unix_ms: msg.date().timestamp_millis(),
+                    occurred_at_unix_ms: msg.date().as_millisecond(),
                 });
             }
             let next_cursor = oldest_id.map(|id| id.to_string().into_bytes());
@@ -565,7 +720,7 @@ impl TelegramBackend for GrammersTelegramBackend {
         limit: usize,
     ) -> BoxFuture<'a, Result<BackendEventPage, BackendError>> {
         Box::pin(async move {
-            let client = self.connect_session(Some(session_blob)).await?;
+            let client = self.connect_session(Some(session_blob))?;
             let mut state: PollHighWaterCursor = cursor
                 .and_then(|raw| serde_json::from_slice(raw).ok())
                 .unwrap_or_default();
@@ -575,8 +730,12 @@ impl TelegramBackend for GrammersTelegramBackend {
             let mut all_dialogs = Vec::new();
             let mut dialogs = client.iter_dialogs();
             while let Some(dialog) = dialogs.next().await.map_err(|e| map_invocation_error(&e))? {
-                let chat = dialog.chat();
-                all_dialogs.push((encode_peer_id(chat), chat.pack(), chat.id()));
+                let chat = dialog.peer();
+                all_dialogs.push((
+                    encode_peer_id(chat),
+                    dialog.peer_ref(),
+                    chat.id().bare_id_unchecked(),
+                ));
                 if all_dialogs.len() >= MAX_DIALOGS_SCAN {
                     break;
                 }
@@ -615,7 +774,7 @@ impl TelegramBackend for GrammersTelegramBackend {
                         let external_actor_id = if msg.outgoing() {
                             Some(b"ucr:personal-owner-outgoing".to_vec())
                         } else {
-                            msg.sender().as_ref().map(encode_peer_id)
+                            msg.sender().map(encode_peer_id)
                         };
                         Some(BackendMessageEvent {
                             external_event_id: format!("tg:msg:{}:{}", chat_id, msg.id())
@@ -623,7 +782,7 @@ impl TelegramBackend for GrammersTelegramBackend {
                             external_conversation_id: peer_bytes.clone(),
                             external_actor_id,
                             text: msg.text().to_owned(),
-                            occurred_at_unix_ms: msg.date().timestamp_millis(),
+                            occurred_at_unix_ms: msg.date().as_millisecond(),
                         })
                     };
                     batch.push((msg.id(), event));
@@ -668,13 +827,20 @@ impl TelegramBackend for GrammersTelegramBackend {
             if text.is_empty() || text.chars().count() > 4_096 {
                 return Err(BackendError::InvalidInput);
             }
-            let client = self.connect_session(Some(session_blob)).await?;
+            let client = self.connect_session(Some(session_blob))?;
             let chat = resolve_chat_by_external_id(&client, external_target).await?;
-            let sent = client
-                .send_message(chat.pack(), text)
-                .await
-                .map_err(|e| map_invocation_error(&e))?;
-            Ok(format!("tg:msg:{}:{}", chat.id(), sent.id()).into_bytes())
+            let sent = Box::pin(
+                client.send_message(
+                    chat.to_ref()
+                        .await
+                        .map_err(|_| BackendError::Unavailable)?
+                        .ok_or(BackendError::InvalidInput)?,
+                    text,
+                ),
+            )
+            .await
+            .map_err(|e| map_invocation_error(&e))?;
+            Ok(format!("tg:msg:{}:{}", chat.id().bare_id_unchecked(), sent.id()).into_bytes())
         })
     }
 }
@@ -691,6 +857,31 @@ mod poll_batch_tests {
             text: format!("m{id}"),
             occurred_at_unix_ms: 0,
         }
+    }
+
+    #[test]
+    fn encrypted_blob_payload_preserves_pending_and_migrated_dc_keys() {
+        let mut data = SessionData {
+            home_dc: 4,
+            ..SessionData::default()
+        };
+        data.dc_options.get_mut(&2).unwrap().auth_key = Some([42; 256]);
+        data.dc_options.get_mut(&4).unwrap().auth_key = Some([17; 256]);
+        let original = MemorySession::from(data);
+        let blob = save_session(&original).unwrap();
+        let restored = restore_session(&blob).unwrap();
+        assert_eq!(restored.home_dc_id().unwrap(), 4);
+        assert_eq!(
+            restored.dc_option(2).unwrap().unwrap().auth_key,
+            Some([42; 256])
+        );
+        assert_eq!(
+            restored.dc_option(4).unwrap().unwrap().auth_key,
+            Some([17; 256])
+        );
+        assert!(restore_session(b"invalid").is_err());
+        assert!(restore_session(br#"{"version":2,"home_dc":4,"dc_options":[]}"#).is_err());
+        assert!(save_session(&MemorySession::default()).is_err());
     }
 
     #[test]

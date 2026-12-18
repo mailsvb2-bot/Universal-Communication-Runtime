@@ -13,7 +13,7 @@ fuzzing = []
 
 [dependencies]
 prost = "=0.14.4"
-sha2 = "=0.11.0"
+sha2 = "=0.11.3"
 ucr-core = { path = "../ucr-core" }
 ucr-crypto = { path = "../ucr-crypto" }
 ucr-model = { path = "../ucr-model" }

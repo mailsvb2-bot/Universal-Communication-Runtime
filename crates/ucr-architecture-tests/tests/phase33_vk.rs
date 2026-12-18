@@ -44,7 +44,7 @@ fn phase33_vk_https_idempotency_and_acceptance_semantics_are_locked() {
     assert!(source.contains("action.scope.tenant_id.as_opaque().as_wire_bytes()"));
     assert!(source.contains("action.integration_id.as_opaque().as_wire_bytes()"));
     assert!(source.contains("action.action_id.as_opaque().as_wire_bytes()"));
-    assert!(manifest.contains("sha2 = \"=0.11.0\""));
+    assert!(manifest.contains("sha2 = \"=0.11.3\""));
     assert!(source.contains("host.ends_with(\".vk.com\")"));
     assert!(source.contains("BridgeProviderFailure::AcceptanceUnknown"));
     assert!(source.contains("classify_vk_api_error"));
