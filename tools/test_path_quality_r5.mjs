@@ -46,7 +46,7 @@ function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
     getSenders:()=>senders,getTransceivers:()=>[{receiver:{track:{kind:"audio"}},sender:senders[0]}],
     getStats:async()=>new Map([
       ["oa",{type:"outbound-rtp",kind:"audio",bytesSent:st.outBytes,packetsSent:st.aOut,targetBitrate:24000}],
-      ["ra",{type:"remote-inbound-rtp",kind:"audio",fractionLost:st.remoteLoss,timestamp:st.reportTimestamp??st.now}],
+      ["ra",{type:"remote-inbound-rtp",kind:"audio",fractionLost:st.remoteLoss,packetsLost:st.remoteLost,timestamp:st.reportTimestamp??st.now}],
       ["ms",{type:"media-source",kind:"audio",totalAudioEnergy:st.energy,audioLevel:0}],
       ["ia",{type:"inbound-rtp",kind:"audio",bytesReceived:st.inBytes,packetsReceived:st.aIn,totalSamplesReceived:st.samples,concealedSamples:st.concealed,
         silentConcealedSamples:0,removedSamplesForAcceleration:0,insertedSamplesForDeceleration:0,jitterBufferDelay:0,jitterBufferEmittedCount:0}],
@@ -1061,6 +1061,8 @@ await check("R16 a clean full-size picture can shrink directly into a 25k residu
     if(mode==="loss")s.remoteLoss=.05;
     if(mode==="overspend")s.overhead=180;
     await s.step(1);
+    // r14: with healthy speech one low estimate is held for one tick only.
+    if(mode==="overspend"){assert.equal(H(s).quality.target,4,"one-tick dip hold");await s.step(1);}
     const keep=mode==="live"||mode==="small";
     assert.equal(H(s).quality.target,keep?1:0,mode);
     if(keep){
@@ -1075,7 +1077,8 @@ await check("R16 a delayed 740k to 159k contraction on a repaired route lowers b
     const s=audioQueue(senderWithFeedback(740371)),pc=s.c.peer;
     await s.step(12);
     assert.equal(H(s).quality.target,2);
-    assert.equal(H(s).quality.audioCapBps,48000);
+    // r14: spare capacity at the current picture tier goes to speech first.
+    assert.ok(H(s).quality.audioCapBps>=48000,String(H(s).quality.audioCapBps));
     pc.__ucrRecoveredPath={at:s.now-(mode==="stale"?10000:3000),pairId:mode==="other"?"old":"p"};
     if(mode==="no-video")s.noFeedback=true;
     if(mode==="queue"){s.bufferMs=500;await s.step(1);}
@@ -1087,6 +1090,9 @@ await check("R16 a delayed 740k to 159k contraction on a repaired route lowers b
     const payload=mode==="overrun"?3100:2000;
     s.sealedBytes+=payload;s.plainBytes+=payload;
     await s.step(1);
+    // r14: outside the repair window this is an ordinary first low estimate
+    // with healthy speech: held for one tick, the second one turns video off.
+    if(mode==="stale"){assert.equal(H(s).quality.target,2,"one-tick dip hold");await s.step(1);}
     assert.equal(H(s).quality.target,mode==="live"?1:0,mode);
     if(mode!=="live")continue;
     assert.equal(H(s).quality.videoCapBps,24000);
@@ -1487,6 +1493,96 @@ await check("R15 moving a live thumbnail between networks cannot penalize the ne
     assert.equal(H(st).quality.thumbnail,mode==="viable");
     assert.equal(H(st).quality.probes,mode==="weak"?1:2);
   }
+});
+// r14 field dumps (R13b, 2026-12-17): one 132k estimate between 1687k
+// samples and one 10.5 % report each switched the PC camera off for ~8 s;
+// the PC sent 40k Opus at a 385k estimate; detail re-earned 10 s per hiccup.
+await check("R2026-14 one low estimate with healthy speech is held one tick; the second turns video off",async()=>{
+  const st=audioQueue(senderWithFeedback(467000));
+  await st.step(15);
+  const h=H(st);
+  assert.ok(h.quality.target>=1);
+  const tier=h.quality.target,n=videoChanges(st).length;
+  await st.step(1,s=>s.bwe=130000);
+  assert.equal(h.quality.target,tier,"single dip");
+  await st.step(1,s=>s.bwe=467000);
+  assert.equal(h.quality.target,tier);
+  assert.ok(videoChanges(st).slice(n).every(v=>v.active),"never black");
+  await st.step(2,s=>s.bwe=130000);
+  assert.equal(h.quality.target,0,"second successive low estimate");
+  // Loss evidence is not held: a dip together with loss acts at once.
+  const lossy=audioQueue(senderWithFeedback(467000));
+  await lossy.step(15);
+  await lossy.step(1,s=>{s.bwe=130000;s.remoteLoss=.05;});
+  assert.equal(H(lossy).quality.target,0);
+});
+await check("R2026-14 one outbound loss report keeps a 24k picture at any tier; a second one protects speech",async()=>{
+  const st=audioQueue(senderWithFeedback(330000));
+  await st.step(14);
+  const h=H(st);
+  assert.equal(h.quality.target,1);
+  await st.step(1,s=>s.remoteLoss=.08);
+  await st.step(1,s=>s.remoteLoss=0);
+  // Not "isolated" (a recent loss), still a single independent report.
+  await st.step(1,s=>s.remoteLoss=.105);
+  assert.equal(h.quality.target,1);
+  assert.equal(h.quality.videoCapBps,24000);
+  await st.step(1,s=>s.remoteLoss=.08);
+  assert.equal(h.quality.target,0,"second independent report >=5 %");
+});
+await check("R2026-14 a held downlink loss repeated by the SFU is neither new loss nor clean proof",async()=>{
+  const st=audioQueue(senderWithFeedback(330000));
+  st.remoteLost=0;
+  await st.step(14);
+  const h=H(st);
+  assert.equal(h.quality.target,1);
+  await st.step(1,s=>s.remoteLoss=.08);
+  assert.equal(h.quality.videoCapBps,24000,"one report keeps a small picture");
+  // The same subscriber measurement echoed by the SFU, no new loss on our leg.
+  await st.step(1,s=>s.remoteLoss=.08);
+  assert.equal(h.quality.target,1,"an echo is not a second independent report");
+  assert.equal(h.audio.outboundLossLevel,4);
+  await st.step(4,s=>s.remoteLoss=.08);
+  assert.equal(h.audio.outboundLossLevel,4,"echoes are not clean intervals");
+  assert.equal(h.quality.target,1,"do not repeatedly cut on the same measurement");
+  assert.equal(h.quality.videoCapBps,24000,"no growth on repeated loss");
+  await st.step(4,s=>s.remoteLoss=0);
+  assert.equal(h.audio.outboundLossLevel,0,"only actual clean reports release the hold");
+  // Loss on the sender's own leg moves the cumulative counter.
+  await st.step(1,s=>{s.remoteLoss=.105;s.remoteLost=6;});
+  assert.equal(h.audio.outboundLossLevel,4,"new cumulative loss is new evidence");
+});
+await check("R2026-14 spare capacity at the current picture goes to speech first and survives loss",async()=>{
+  const st=audioQueue(senderWithFeedback(467000));
+  await st.step(20);
+  const h=H(st);
+  assert.equal(h.quality.target,1);
+  assert.equal(h.quality.audioCapBps,64000,JSON.stringify(h.quality));
+  assert.ok(h.quality.videoCapBps>=100000,"the picture keeps its cap");
+  await st.step(1,s=>s.remoteLoss=.03);
+  assert.equal(h.quality.audioCapBps,64000,"loss is not cured by a lower Opus rate");
+  // A narrow link keeps the regular tier.
+  const narrow=audioQueue(senderWithFeedback(220000));
+  await narrow.step(20);
+  assert.ok(H(narrow).quality.audioCapBps<=40000,String(H(narrow).quality.audioCapBps));
+});
+await check("R2026-14 a proven detail phase returns after 3 s on the same pair, a quick relapse forgets it",async()=>{
+  const st=audioQueue(senderWithFeedback(467000));
+  await st.step(30);
+  const h=H(st);
+  assert.ok(h.quality.detailBps>144000,JSON.stringify(h.quality));
+  await st.step(1,s=>s.remoteLoss=.02);
+  assert.equal(h.quality.detailBps,0);
+  st.remoteLoss=0;
+  let back=null;
+  for(let i=1;i<=12&&back===null;i++){await st.step(1);if(h.quality.detailBps>0)back=i;}
+  assert.ok(back!==null&&back<=8,"returned after "+back+" s");
+  // Relapse within 10 s of the return: the next return waits the full window.
+  await st.step(1,s=>s.remoteLoss=.02);
+  st.remoteLoss=0;
+  let again=null;
+  for(let i=1;i<=20&&again===null;i++){await st.step(1);if(h.quality.detailBps>0)again=i;}
+  assert.ok(again===null||again>=10,"full window after a relapse: "+again);
 });
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");

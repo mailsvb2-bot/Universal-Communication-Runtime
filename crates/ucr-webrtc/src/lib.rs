@@ -2291,6 +2291,7 @@ fn live_webrtc_ice_configuration(config: &WebRtcSessionConfig) -> RTCConfigurati
 
 async fn create_live_peer_engine(
     config: &WebRtcSessionConfig,
+    audio_feedback: rtp_forward::AudioDownlinkFeedback,
 ) -> Result<Arc<RTCPeerConnection>, LiveWebRtcCreateFailure> {
     let mut media_engine = MediaEngine::default();
     if rtp_media_transport_enabled_from_env() {
@@ -2300,7 +2301,11 @@ async fn create_live_peer_engine(
     }
     .map_err(|_| LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::Internal))?;
     let registry = if rtp_media_transport_enabled_from_env() {
-        rtp_forward::register_rtp_interceptors(Registry::new(), &mut media_engine)
+        rtp_forward::register_rtp_interceptors(
+            Registry::new(),
+            &mut media_engine,
+            audio_feedback,
+        )
     } else {
         register_default_interceptors(Registry::new(), &mut media_engine)
     }
@@ -2322,7 +2327,8 @@ async fn create_live_peer_connection(
     config: &WebRtcSessionConfig,
     e2ee_ingress: Option<tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>>,
 ) -> Result<(LiveWebRtcSession, WebRtcSessionDescription), LiveWebRtcCreateFailure> {
-    let peer_connection = create_live_peer_engine(config).await?;
+    let audio_feedback = rtp_forward::AudioDownlinkFeedback::default();
+    let peer_connection = create_live_peer_engine(config, audio_feedback.clone()).await?;
     let mut audio_channel = None;
     let mut audio_receipts = None;
     let e2ee_channel = match e2ee_ingress {
@@ -2354,9 +2360,14 @@ async fn create_live_peer_connection(
     let result = async {
         if rtp_media_transport_enabled_from_env() {
             // PROTOTYPE: E2EE-transformed RTP media (default off).
-            rtp_forward::prepare_rtp_session(&peer_connection, &config.session_id, audio_receipts)
-                .await
-                .map_err(|_| WebRtcProviderError::Internal)?;
+            rtp_forward::prepare_rtp_session(
+                &peer_connection,
+                &config.session_id,
+                audio_receipts,
+                &audio_feedback,
+            )
+            .await
+            .map_err(|_| WebRtcProviderError::Internal)?;
         } else {
             peer_connection
                 .add_transceiver_from_kind(RTPCodecType::Audio, None)

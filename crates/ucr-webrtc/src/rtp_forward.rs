@@ -16,7 +16,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, LazyLock, Mutex, Weak,
+        Arc, LazyLock, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -55,6 +55,17 @@ const RTP_LOSS_FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
 /// Drop old observations if a feedback tick was delayed. This is a maximum
 /// age, not a license to resend one observation on every relay tick.
 const RTP_LOSS_REPORT_TTL_MS: u64 = 11_000;
+/// r14 (field dumps r13b: the phone received 27 Opus FEC packets, the PC
+/// 501): Chrome reports receive-side audio loss only every few seconds, and
+/// the SFU's own 1 s RR for the publisher leg says 0 %. A relayed one-shot
+/// sample is smoothed away by the publisher's Opus encoder, so in-band FEC
+/// never protected a lossy subscriber DOWNLINK. Audio keeps each
+/// subscriber's latest loss until that subscriber reports again (0 % clears
+/// it) or this hold passes, and merges it into the SFU's regular RR.
+const RTP_AUDIO_LOSS_HOLD_MS: u64 = 5_000;
+/// 20 %: Opus FEC gains nothing above this; a hole-counting report after an
+/// outage must not look like a lasting outage to the publisher.
+const RTP_AUDIO_LOSS_HOLD_MAX: u8 = 51;
 
 /// Which encrypted media kind a publisher wants to forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -671,9 +682,10 @@ pub fn register_rtp_codecs(engine: &mut MediaEngine) -> Result<(), webrtc::Error
 ///
 /// # Errors
 /// Propagates registry configuration failures.
-pub fn register_rtp_interceptors(
+pub(crate) fn register_rtp_interceptors(
     mut registry: webrtc::interceptor::registry::Registry,
     engine: &mut MediaEngine,
+    audio_feedback: AudioDownlinkFeedback,
 ) -> Result<webrtc::interceptor::registry::Registry, webrtc::Error> {
     for codec in [RTPCodecType::Audio, RTPCodecType::Video] {
         engine.register_feedback(feedback("nack", ""), codec);
@@ -682,6 +694,8 @@ pub fn register_rtp_interceptors(
     registry.add(Box::new(
         webrtc::interceptor::nack::generator::Generator::builder(),
     ));
+    // Must precede the report interceptor: it writes through this writer.
+    registry.add(Box::new(DownlinkLossMergeBuilder(audio_feedback)));
     registry = webrtc::api::interceptor_registry::configure_rtcp_reports(registry);
     webrtc::api::interceptor_registry::configure_twcc_receiver_only(registry, engine)
 }
@@ -695,6 +709,7 @@ pub(crate) async fn prepare_rtp_session(
     peer: &Arc<RTCPeerConnection>,
     session_id: &SessionId,
     receipts: Option<crate::e2ee_bridge::AudioReceipts>,
+    audio_feedback: &AudioDownlinkFeedback,
 ) -> Result<(), webrtc::Error> {
     let endpoint = Arc::new(RtpEndpoint::new(Arc::downgrade(peer)));
     let init = || {
@@ -732,6 +747,7 @@ pub(crate) async fn prepare_rtp_session(
         }
         hub.insert(own.clone(), Arc::clone(&endpoint));
     }
+    audio_feedback.bind(own.clone(), &endpoint)?;
     // Subscriber -> SFU keyframe requests (PLI/FIR) are relayed to the
     // publishers routed to this subscriber. RTCP must also be drained so the
     // NACK responder and report interceptors keep working.
@@ -1343,6 +1359,18 @@ impl SubscriberLoss {
         }
     }
 
+    /// r14, audio only: the latest report of each subscriber remains the
+    /// current estimate of its downlink until that subscriber reports again
+    /// (a 0 % report clears it) or `hold_ms` passes. Never drains.
+    fn worst_held(&mut self, now: u64, hold_ms: u64) -> Option<u8> {
+        self.reports
+            .retain(|_, (fraction, at, _)| *fraction > 0 && now.saturating_sub(*at) < hold_ms);
+        self.reports
+            .values()
+            .map(|(fraction, _, _)| *fraction)
+            .max()
+    }
+
     /// Coalesce one batch per tick. Replaying a single lossy RR at 4 Hz
     /// makes the publisher count it as a series of independent observations.
     fn take_worst(&mut self, now: u64) -> Option<u8> {
@@ -1462,6 +1490,218 @@ fn take_feedback(
     (ssrc != 0).then(|| loss_feedback_report(ssrc, seq, fraction))
 }
 
+/// A peer-local handle to the canonical forwarding endpoint. SSRCs are
+/// unique only inside one RTP session, never across peer connections. A
+/// weak reference prevents a retired peer or its interceptor from owning
+/// the endpoint; no second loss cache or periodic replay is needed.
+#[derive(Clone, Default)]
+pub(crate) struct AudioDownlinkFeedback(Arc<OnceLock<(String, Weak<RtpEndpoint>)>>);
+
+impl AudioDownlinkFeedback {
+    fn bind(&self, id: String, endpoint: &Arc<RtpEndpoint>) -> Result<(), webrtc::Error> {
+        self.0
+            .set((id, Arc::downgrade(endpoint)))
+            .map_err(|_| webrtc::Error::ErrConnectionClosed)
+    }
+
+    fn held(&self, now: u64) -> Option<(u32, u8)> {
+        let (id, weak) = self.0.get()?;
+        let publisher = weak.upgrade()?;
+        let stream = publisher.feedback(RtpRouteKind::Audio);
+        // Bind/track replacement clears loss under this same lock.
+        let mut loss = stream.loss.lock().ok()?;
+        let ssrc = stream.ssrc.load(Ordering::Relaxed);
+        if ssrc == 0 {
+            return None;
+        }
+        loss.reports.retain(|subscriber, (_, _, owner)| {
+            owner.upgrade().is_some_and(|target| {
+                route_allowed(id, &publisher, subscriber, &target, RtpRouteKind::Audio)
+            })
+        });
+        let fraction = loss.worst_held(now, RTP_AUDIO_LOSS_HOLD_MS)?;
+        Some((ssrc, fraction.min(RTP_AUDIO_LOSS_HOLD_MAX)))
+    }
+}
+
+type RtcpBatch = [Box<dyn rtcp::packet::Packet + Send + Sync>];
+
+/// Raise `fraction_lost` of RR blocks about a publisher audio SSRC to the
+/// held downlink loss. Everything else (sequence, cumulative loss, jitter,
+/// LSR/DLSR for RTT) stays the SFU's own measurement. None = unchanged.
+fn merge_downlink_loss(
+    packets: &RtcpBatch,
+    held: impl Fn(u32) -> Option<u8>,
+) -> Option<Vec<Box<dyn rtcp::packet::Packet + Send + Sync>>> {
+    let mut changed = false;
+    let merged = packets
+        .iter()
+        .map(|packet| {
+            if let Some(rr) = packet.as_any().downcast_ref::<ReceiverReport>() {
+                let mut copy = rr.clone();
+                let mut touched = false;
+                for report in &mut copy.reports {
+                    if let Some(fraction) = held(report.ssrc)
+                        && fraction > report.fraction_lost
+                    {
+                        report.fraction_lost = fraction;
+                        touched = true;
+                    }
+                }
+                if touched {
+                    changed = true;
+                    let boxed: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(copy);
+                    return boxed;
+                }
+            }
+            packet.cloned()
+        })
+        .collect();
+    changed.then_some(merged)
+}
+
+type BoxedFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+type InterceptorResult<T> = Result<T, webrtc::interceptor::Error>;
+type RtcpWriterArc = Arc<dyn webrtc::interceptor::RTCPWriter + Send + Sync>;
+type RtcpReaderArc = Arc<dyn webrtc::interceptor::RTCPReader + Send + Sync>;
+type RtpWriterArc = Arc<dyn webrtc::interceptor::RTPWriter + Send + Sync>;
+type RtpReaderArc = Arc<dyn webrtc::interceptor::RTPReader + Send + Sync>;
+type StreamInfo = webrtc::interceptor::stream_info::StreamInfo;
+
+struct DownlinkLossMergeBuilder(AudioDownlinkFeedback);
+
+impl webrtc::interceptor::InterceptorBuilder for DownlinkLossMergeBuilder {
+    fn build(
+        &self,
+        _id: &str,
+    ) -> InterceptorResult<Arc<dyn webrtc::interceptor::Interceptor + Send + Sync>> {
+        Ok(Arc::new(DownlinkLossMerge(self.0.clone())))
+    }
+}
+
+/// Wraps only the RTCP writer; RTP and incoming RTCP pass through untouched.
+struct DownlinkLossMerge(AudioDownlinkFeedback);
+
+impl webrtc::interceptor::Interceptor for DownlinkLossMerge {
+    fn bind_rtcp_reader<'a, 'async_trait>(
+        &'a self,
+        reader: RtcpReaderArc,
+    ) -> BoxedFuture<'async_trait, RtcpReaderArc>
+    where
+        'a: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { reader })
+    }
+
+    fn bind_rtcp_writer<'a, 'async_trait>(
+        &'a self,
+        writer: RtcpWriterArc,
+    ) -> BoxedFuture<'async_trait, RtcpWriterArc>
+    where
+        'a: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let merged: RtcpWriterArc = Arc::new(DownlinkLossWriter {
+                inner: writer,
+                feedback: self.0.clone(),
+            });
+            merged
+        })
+    }
+
+    fn bind_local_stream<'a, 'b, 'async_trait>(
+        &'a self,
+        _info: &'b StreamInfo,
+        writer: RtpWriterArc,
+    ) -> BoxedFuture<'async_trait, RtpWriterArc>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { writer })
+    }
+
+    fn unbind_local_stream<'a, 'b, 'async_trait>(
+        &'a self,
+        _info: &'b StreamInfo,
+    ) -> BoxedFuture<'async_trait, ()>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {})
+    }
+
+    fn bind_remote_stream<'a, 'b, 'async_trait>(
+        &'a self,
+        _info: &'b StreamInfo,
+        reader: RtpReaderArc,
+    ) -> BoxedFuture<'async_trait, RtpReaderArc>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { reader })
+    }
+
+    fn unbind_remote_stream<'a, 'b, 'async_trait>(
+        &'a self,
+        _info: &'b StreamInfo,
+    ) -> BoxedFuture<'async_trait, ()>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {})
+    }
+
+    fn close<'a, 'async_trait>(&'a self) -> BoxedFuture<'async_trait, InterceptorResult<()>>
+    where
+        'a: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+struct DownlinkLossWriter {
+    inner: RtcpWriterArc,
+    feedback: AudioDownlinkFeedback,
+}
+
+impl webrtc::interceptor::RTCPWriter for DownlinkLossWriter {
+    fn write<'a, 'b, 'c, 'async_trait>(
+        &'a self,
+        pkts: &'b RtcpBatch,
+        attributes: &'c webrtc::interceptor::Attributes,
+    ) -> BoxedFuture<'async_trait, InterceptorResult<usize>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if let Some((audio_ssrc, fraction)) = self.feedback.held(now_ms())
+                && let Some(merged) = merge_downlink_loss(pkts, |ssrc| {
+                    (ssrc == audio_ssrc).then_some(fraction)
+                })
+            {
+                RTP_RELAYED_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
+                self.inner.write(&merged, attributes).await
+            } else {
+                self.inner.write(pkts, attributes).await
+            }
+        })
+    }
+}
+
 // An advancing browser packetsSent counter can describe a dead uplink.
 // Return the actual ingress count, only to the same publisher on a live,
 // authorized audio route. Missing reports carry no failure information.
@@ -1494,11 +1734,9 @@ async fn relay_subscriber_loss(
         let Some(peer) = publisher.peer.upgrade() else {
             break;
         };
-        for kind in [
-            RtpRouteKind::Audio,
-            RtpRouteKind::Video,
-            RtpRouteKind::Screen,
-        ] {
+        // r14: audio loss is merged into the SFU's own RR (see
+        // RTP_AUDIO_LOSS_HOLD_MS); video and screen keep one-shot relays.
+        for kind in [RtpRouteKind::Video, RtpRouteKind::Screen] {
             if let Some(report) = take_feedback(&id, &publisher, kind)
                 && peer.write_rtcp(&[Box::new(report)]).await.is_ok()
             {
@@ -2106,6 +2344,148 @@ mod tests {
         let mut hub = HUB.lock().unwrap();
         hub.remove(&src);
         hub.remove(&dst);
+    }
+
+    #[test]
+    fn audio_downlink_loss_is_held_until_the_subscriber_reports_again() {
+        // r14 field dumps: one subscriber RR every few seconds, smoothed away
+        // by the publisher's Opus encoder when relayed once.
+        let mut loss = SubscriberLoss::default();
+        loss.record("phone", 26, 1_000, Weak::new()); // ~10 %
+        assert_eq!(loss.worst_held(1_000, RTP_AUDIO_LOSS_HOLD_MS), Some(26));
+        assert_eq!(
+            loss.worst_held(3_500, RTP_AUDIO_LOSS_HOLD_MS),
+            Some(26),
+            "held, not drained"
+        );
+        loss.record("phone", 0, 4_000, Weak::new());
+        assert_eq!(
+            loss.worst_held(4_000, RTP_AUDIO_LOSS_HOLD_MS),
+            None,
+            "a clean report clears it"
+        );
+        loss.record("phone", 13, 5_000, Weak::new());
+        assert_eq!(
+            loss.worst_held(5_000 + RTP_AUDIO_LOSS_HOLD_MS, RTP_AUDIO_LOSS_HOLD_MS),
+            None,
+            "bounded hold"
+        );
+
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("r14-audio-feedback-source");
+        let target = id("r14-audio-feedback-target");
+        let unrelated = id("r14-audio-feedback-unrelated");
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        let other_publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let src = key(&source);
+        let dst = key(&target);
+        let other = key(&unrelated);
+        let feedback = AudioDownlinkFeedback::default();
+        let other_feedback = AudioDownlinkFeedback::default();
+        let ssrc = 0x0A0B_0C0D;
+        publisher.audio_feedback.bind(ssrc);
+        other_publisher.audio_feedback.bind(ssrc);
+        feedback.bind(src.clone(), &publisher).unwrap();
+        other_feedback
+            .bind(other.clone(), &other_publisher)
+            .unwrap();
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), Arc::clone(&publisher));
+            hub.insert(dst.clone(), Arc::clone(&subscriber));
+            hub.insert(other.clone(), Arc::clone(&other_publisher));
+        }
+        let admit = || {
+            set_rtp_routes(
+                &source,
+                Some(vec![target.clone()]),
+                None,
+                None,
+                Some(Arc::new(|_| true)),
+            );
+        };
+        let queue = |fraction, now| {
+            publisher.audio_feedback.loss.lock().unwrap().record(
+                &dst,
+                fraction,
+                now,
+                Arc::downgrade(&subscriber),
+            );
+        };
+        admit();
+        queue(200, 10_000);
+        assert_eq!(
+            feedback.held(10_100),
+            Some((ssrc, RTP_AUDIO_LOSS_HOLD_MAX))
+        );
+        assert_eq!(
+            other_feedback.held(10_100),
+            None,
+            "same SSRC in another peer"
+        );
+        assert_eq!(feedback.held(15_000), None, "original observation expires");
+        queue(5, 15_100);
+        let rr = |ssrc: u32, fraction_lost: u8| -> Box<dyn rtcp::packet::Packet + Send + Sync> {
+            Box::new(ReceiverReport {
+                ssrc: 7,
+                reports: vec![ReceptionReport {
+                    ssrc,
+                    fraction_lost,
+                    total_lost: 3,
+                    last_sequence_number: 900,
+                    jitter: 11,
+                    last_sender_report: 0x1234,
+                    delay: 99,
+                }],
+                profile_extensions: bytes::Bytes::new(),
+            })
+        };
+        let lookup = |report_ssrc: u32| {
+            feedback
+                .held(15_200)
+                .and_then(|(ssrc, fraction)| (ssrc == report_ssrc).then_some(fraction))
+        };
+        let merged = merge_downlink_loss(&[rr(ssrc, 0), rr(0x0101_0101, 0)], lookup)
+            .expect("the publisher's RR is raised");
+        let first = merged[0]
+            .as_any()
+            .downcast_ref::<ReceiverReport>()
+            .expect("rr");
+        assert_eq!(first.reports[0].fraction_lost, 5);
+        assert_eq!(
+            (
+                first.reports[0].total_lost,
+                first.reports[0].jitter,
+                first.reports[0].last_sender_report,
+                first.reports[0].delay
+            ),
+            (3, 11, 0x1234, 99),
+            "own leg stats kept"
+        );
+        let other = merged[1]
+            .as_any()
+            .downcast_ref::<ReceiverReport>()
+            .expect("rr");
+        assert_eq!(other.reports[0].fraction_lost, 0, "other streams untouched");
+        assert!(
+            merge_downlink_loss(&[rr(ssrc, 30)], lookup).is_none(),
+            "own higher loss wins"
+        );
+        publisher.audio_feedback.bind(ssrc + 1);
+        assert_eq!(feedback.held(15_200), None, "track replaced");
+        queue(5, 15_300);
+        set_rtp_routes(&source, None, None, None, None);
+        assert_eq!(feedback.held(15_300), None, "route revoked");
+        admit();
+        queue(5, 15_400);
+        HUB.lock().unwrap().remove(&src);
+        assert_eq!(feedback.held(15_400), None, "peer retired");
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&dst);
+        hub.remove(&other);
+        drop(hub);
+        ROUTES.lock().unwrap().remove(&src);
     }
 
     #[test]
