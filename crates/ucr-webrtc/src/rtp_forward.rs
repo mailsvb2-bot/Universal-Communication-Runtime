@@ -2369,7 +2369,10 @@ mod tests {
             None,
             "bounded hold"
         );
+    }
 
+    #[test]
+    fn audio_downlink_feedback_is_scoped_to_authorized_live_peer() {
         let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
         let source = id("r14-audio-feedback-source");
         let target = id("r14-audio-feedback-target");
@@ -2422,6 +2425,26 @@ mod tests {
         );
         assert_eq!(feedback.held(15_000), None, "original observation expires");
         queue(5, 15_100);
+        assert_eq!(feedback.held(15_200), Some((ssrc, 5)));
+        publisher.audio_feedback.bind(ssrc + 1);
+        assert_eq!(feedback.held(15_200), None, "track replaced");
+        queue(5, 15_300);
+        set_rtp_routes(&source, None, None, None, None);
+        assert_eq!(feedback.held(15_300), None, "route revoked");
+        admit();
+        queue(5, 15_400);
+        HUB.lock().unwrap().remove(&src);
+        assert_eq!(feedback.held(15_400), None, "peer retired");
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&dst);
+        hub.remove(&other_id);
+        drop(hub);
+        ROUTES.lock().unwrap().remove(&src);
+    }
+
+    #[test]
+    fn audio_downlink_merge_preserves_own_leg_stats() {
+        let ssrc = 0x0A0B_0C0D;
         let rr = |ssrc: u32, fraction_lost: u8| -> Box<dyn rtcp::packet::Packet + Send + Sync> {
             Box::new(ReceiverReport {
                 ssrc: 7,
@@ -2437,11 +2460,7 @@ mod tests {
                 profile_extensions: bytes::Bytes::new(),
             })
         };
-        let lookup = |report_ssrc: u32| {
-            feedback
-                .held(15_200)
-                .and_then(|(ssrc, fraction)| (ssrc == report_ssrc).then_some(fraction))
-        };
+        let lookup = |report_ssrc: u32| (report_ssrc == ssrc).then_some(5);
         let merged = merge_downlink_loss(&[rr(ssrc, 0), rr(0x0101_0101, 0)], lookup)
             .expect("the publisher's RR is raised");
         let first = merged[0]
@@ -2468,20 +2487,6 @@ mod tests {
             merge_downlink_loss(&[rr(ssrc, 30)], lookup).is_none(),
             "own higher loss wins"
         );
-        publisher.audio_feedback.bind(ssrc + 1);
-        assert_eq!(feedback.held(15_200), None, "track replaced");
-        queue(5, 15_300);
-        set_rtp_routes(&source, None, None, None, None);
-        assert_eq!(feedback.held(15_300), None, "route revoked");
-        admit();
-        queue(5, 15_400);
-        HUB.lock().unwrap().remove(&src);
-        assert_eq!(feedback.held(15_400), None, "peer retired");
-        let mut hub = HUB.lock().unwrap();
-        hub.remove(&dst);
-        hub.remove(&other_id);
-        drop(hub);
-        ROUTES.lock().unwrap().remove(&src);
     }
 
     #[test]
