@@ -2380,7 +2380,7 @@ mod tests {
         let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
         let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
         let other_publisher = Arc::new(RtpEndpoint::new(Weak::new()));
-        let src = key(&source);
+        let route_owner = key(&source);
         let dst = key(&target);
         let other_id = key(&unrelated);
         let feedback = AudioDownlinkFeedback::default();
@@ -2388,13 +2388,13 @@ mod tests {
         let ssrc = 0x0A0B_0C0D;
         publisher.audio_feedback.bind(ssrc);
         other_publisher.audio_feedback.bind(ssrc);
-        feedback.bind(src.clone(), &publisher).unwrap();
+        feedback.bind(route_owner.clone(), &publisher).unwrap();
         other_feedback
             .bind(other_id.clone(), &other_publisher)
             .unwrap();
         {
             let mut hub = HUB.lock().unwrap();
-            hub.insert(src.clone(), Arc::clone(&publisher));
+            hub.insert(route_owner.clone(), Arc::clone(&publisher));
             hub.insert(dst.clone(), Arc::clone(&subscriber));
             hub.insert(other_id.clone(), Arc::clone(&other_publisher));
         }
@@ -2433,13 +2433,13 @@ mod tests {
         assert_eq!(feedback.held(15_300), None, "route revoked");
         admit();
         queue(5, 15_400);
-        HUB.lock().unwrap().remove(&src);
+        HUB.lock().unwrap().remove(&route_owner);
         assert_eq!(feedback.held(15_400), None, "peer retired");
         let mut hub = HUB.lock().unwrap();
         hub.remove(&dst);
         hub.remove(&other_id);
         drop(hub);
-        ROUTES.lock().unwrap().remove(&src);
+        ROUTES.lock().unwrap().remove(&route_owner);
     }
 
     #[test]
