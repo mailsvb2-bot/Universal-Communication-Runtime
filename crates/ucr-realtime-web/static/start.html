@@ -158,6 +158,17 @@ main>section[role="status"]>h2{font-size:1rem}
 #pl-entry-nav #pl-entry-broadcast{color:#08282c;background:#65ead5;border-color:#65ead5}
 #pl-entry-nav a:focus-visible{outline:3px solid white;outline-offset:3px}
 @media(max-width:640px){#pl-entry-nav{order:3;width:100%}#pl-entry-nav a{flex:1;min-width:110px}}
+
+#pl-personal-bridges{margin-top:20px;padding:18px;border-radius:16px;background:#102c3b;border:1px solid #2c5c6b}
+.pl-bridge-warning{padding:10px 12px;border-radius:10px;background:#2e2412;border:1px solid #e7bf70;color:#ffe9b8;font-size:.9rem;margin:10px 0}
+.pl-bridge-ext-badge{display:inline-block;margin-left:8px;padding:2px 8px;border-radius:999px;background:#3a2c12;border:1px solid #e7bf70;color:#ffe9b8;font-size:.78rem}
+.pl-bridge-dialog-item{list-style:none;padding:10px;margin:8px 0;border-radius:12px;background:#0c2230;border:1px solid #234958}
+.pl-bridge-reply-row{display:flex;gap:8px;margin-top:8px}
+.pl-bridge-reply-row input{flex:1}
+#pl-bridge-error{color:#ff9aa2;font-weight:600}
+#pl-bridge-notice{color:#9df2e3}
+#pl-bridge-qr-uri{display:block;word-break:break-all;padding:8px;border-radius:8px;background:#081822;margin:8px 0}
+
 </style>
 
 <script defer src="/readiness.js"></script>
@@ -206,6 +217,49 @@ main>section[role="status"]>h2{font-size:1rem}
   <small id="video-readiness">Проверка готовности соединения…</small>
   </details>
 </section>
+
+<section id="pl-personal-bridges" aria-label="Подключение личных мессенджеров" hidden>
+  <h2>Личные мессенджеры</h2>
+  <p class="pl-bridge-warning">Внешние диалоги помечаются <strong>BridgedExternal</strong> и не используют сквозное шифрование MLS PetrelLink. Собственные звонки и группы PetrelLink остаются защищёнными отдельно.</p>
+  <div class="pl-bridge-controls">
+    <label for="pl-bridge-provider">Мессенджер
+      <select id="pl-bridge-provider">
+        <option value="vendor.telegram.personal">Telegram (личный аккаунт)</option>
+      </select>
+    </label>
+    <label for="pl-bridge-integration">Идентификатор интеграции
+      <input type="text" id="pl-bridge-integration" value="tg-personal-primary" maxlength="120">
+    </label>
+    <p>Состояние: <strong id="pl-bridge-state">Не подключён</strong></p>
+  </div>
+  <div class="actions">
+    <button type="button" id="pl-bridge-start-phone">Войти по номеру</button>
+    <button type="button" id="pl-bridge-start-qr" class="secondary">Войти по QR</button>
+    <button type="button" id="pl-bridge-refresh" class="secondary">Проверить статус</button>
+    <button type="button" id="pl-bridge-revoke" class="secondary">Отозвать сессию</button>
+  </div>
+  <div id="pl-bridge-step-box" hidden>
+    <label id="pl-bridge-step-label" for="pl-bridge-step-input">Введите значение</label>
+    <input type="text" id="pl-bridge-step-input" autocomplete="off">
+    <button type="button" id="pl-bridge-step-submit">Отправить</button>
+  </div>
+  <div id="pl-bridge-qr-box" hidden>
+    <p>Откройте или отсканируйте ссылку в Telegram:</p>
+    <code id="pl-bridge-qr-uri"></code>
+    <button type="button" id="pl-bridge-qr-check">Проверить QR</button>
+  </div>
+  <p id="pl-bridge-notice" aria-live="polite" hidden></p>
+  <p id="pl-bridge-error" role="alert" hidden></p>
+  <div id="pl-bridge-active-box" hidden>
+    <div class="actions">
+      <button type="button" id="pl-bridge-load-dialogs">Загрузить диалоги</button>
+      <button type="button" id="pl-bridge-poll" class="secondary">Проверить входящие</button>
+      <button type="button" id="pl-bridge-more-dialogs" class="secondary" hidden>Загрузить ещё</button>
+    </div>
+    <ul id="pl-bridge-dialogs"></ul>
+  </div>
+</section>
+
 <details id="pl-advanced"><summary>Настройки безопасности и восстановление доступа</summary>
 <section aria-label="Учётная запись">
   <h2>Моё устройство</h2>

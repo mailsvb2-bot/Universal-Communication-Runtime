@@ -457,27 +457,24 @@ where
     }
 
     /// Persist one deterministic, unsigned external text envelope received via a personal-account
-    /// bridge session. The external peer does not require a UCR account or device; the message is
-    /// attributed under the session owner's active device, explicitly tagged as `BridgedExternal`,
-    /// and never claims UCR MLS/E2EE or a device signature.
+    /// bridge session. The external peer does not require a UCR account or device; authorship uses
+    /// a deterministic non-UCR external actor/device sentinel (never attributing an external peer's
+    /// message to the UCR owner or an arbitrary owner device), explicitly tagged as
+    /// `BridgedExternal`, with empty `crypto_metadata` and `signature`.
     ///
     /// # Errors
-    /// Rejects missing mappings, E2EE/restricted group policies, unauthorized owners, or inactive
-    /// owner devices.
+    /// Rejects missing mappings, E2EE/restricted group policies, or unauthorized owners.
     #[allow(clippy::too_many_lines)]
     pub fn persist_personal_inbound_message(
         &self,
         owner: &ScopedPrincipal,
         event: &BridgeInboundEvent,
-        owner_device_id: &ucr_model::DeviceId,
     ) -> Result<DurableRecordStatus, OverlayError>
     where
-        S: ucr_core::DeviceLifecycleStore
-            + ucr_core::PrincipalIdentityBindingStore
-            + ucr_core::GroupMessageStore,
+        S: ucr_core::GroupMessageStore,
     {
         use ucr_model::{
-            ActorId, ActorKind, ActorRef, CorrelationContext, DeliveryPolicy, DeliveryState,
+            ActorKind, ActorRef, CorrelationContext, DeliveryPolicy, DeliveryState,
             DeviceRef, ExternalMessageMapping, MessageEnvelope, OriginRef, PrincipalKind,
         };
         if owner.principal.kind != PrincipalKind::Person {
@@ -517,19 +514,6 @@ where
             &event.scope,
             ucr_protocol::BRIDGE_INGRESS_AUTHOR_PERMISSION,
         )?;
-        let principal_binding = self
-            .store
-            .principal_identity_binding(&event.scope, &owner.principal)?
-            .ok_or(OverlayError::InvalidEvent)?;
-        let device = self
-            .store
-            .device(&event.scope, owner_device_id)?
-            .ok_or(OverlayError::InvalidEvent)?;
-        if device.identity_id != principal_binding.identity_id
-            || device.state != ucr_model::DeviceLifecycleState::Active
-        {
-            return Err(OverlayError::InvalidEvent);
-        }
         let message_id = ucr_protocol::bridge_inbound_message_id(event)
             .map_err(|_| OverlayError::InvalidEvent)?;
         let message = MessageEnvelope {
@@ -542,13 +526,16 @@ where
             scope: event.scope.clone(),
             conversation: resolution.conversation,
             author: ActorRef {
-                actor_id: ActorId::from_opaque(owner.principal.principal_id.as_opaque().clone()),
+                actor_id: ucr_protocol::bridge_external_actor_id(
+                    &event.integration_id,
+                    event.external_actor_id.as_deref(),
+                ),
                 kind: ActorKind::Person,
-                on_behalf_of: Some(owner.principal.principal_id.clone()),
+                on_behalf_of: None,
             },
             author_device: DeviceRef {
-                device_id: device.device_id,
-                identity_id: device.identity_id,
+                device_id: ucr_protocol::bridge_external_device_id(&event.integration_id),
+                identity_id: ucr_protocol::bridge_external_identity_id(&event.integration_id),
             },
             created_at_unix_ms: event.occurred_at_unix_ms,
             logical_order: 0,

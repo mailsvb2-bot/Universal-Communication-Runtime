@@ -3441,3 +3441,507 @@ async fn call_wait_wakes_immediately_after_bff_write() {
     };
     assert_eq!(woke.unwrap()["changed"], true);
 }
+
+// ---- full first-party user path for personal bridges ----
+use tokio::sync::oneshot;
+use ucr_bridge_telegram_personal::backend::*;
+use zeroize::Zeroizing;
+
+#[derive(Default)]
+struct UserPathFakeTelegramBackend {
+    sent_texts: std::sync::Mutex<Vec<String>>,
+    sent_ids: std::sync::Mutex<Vec<Vec<u8>>>,
+    owner_outgoing: std::sync::Mutex<Option<String>>,
+    polled: AtomicUsize,
+}
+
+impl TelegramBackend for UserPathFakeTelegramBackend {
+    fn start_qr_login<'a>(
+        &'a self,
+        _pending_key: &'a str,
+    ) -> BoxFuture<'a, Result<QrStartResult, BackendError>> {
+        Box::pin(async {
+            Ok(QrStartResult {
+                qr_uri: "tg://login?token=relogin-qr".to_owned(),
+                session_blob: Zeroizing::new(b"qr-pending".to_vec()),
+            })
+        })
+    }
+
+    fn poll_qr_login<'a>(
+        &'a self,
+        _pending_key: &'a str,
+        _session_blob: &'a [u8],
+    ) -> BoxFuture<'a, Result<QrPollOutcome, BackendError>> {
+        Box::pin(async {
+            Ok(QrPollOutcome::Authorized {
+                external_account_id: b"tg-relogin-77".to_vec(),
+                session_blob: Zeroizing::new(b"authorized-qr-blob".to_vec()),
+            })
+        })
+    }
+
+    fn request_login_code<'a>(
+        &'a self,
+        _pending_key: &'a str,
+        _phone: &'a str,
+    ) -> BoxFuture<'a, Result<CodeRequestResult, BackendError>> {
+        Box::pin(async {
+            Ok(CodeRequestResult {
+                session_blob: Zeroizing::new(b"otp-pending".to_vec()),
+            })
+        })
+    }
+
+    fn sign_in_code<'a>(
+        &'a self,
+        _pending_key: &'a str,
+        _session_blob: &'a [u8],
+        _code: &'a str,
+    ) -> BoxFuture<'a, Result<CodeSignInOutcome, BackendError>> {
+        Box::pin(async {
+            Ok(CodeSignInOutcome::PasswordRequired {
+                hint: Some("hint-2fa".to_owned()),
+                session_blob: Zeroizing::new(b"2fa-pending".to_vec()),
+            })
+        })
+    }
+
+    fn check_password<'a>(
+        &'a self,
+        _pending_key: &'a str,
+        _session_blob: &'a [u8],
+        _password: &'a str,
+    ) -> BoxFuture<'a, Result<AuthorizedSession, BackendError>> {
+        Box::pin(async {
+            Ok(AuthorizedSession {
+                external_account_id: b"tg-owner-900".to_vec(),
+                session_blob: Zeroizing::new(b"authorized-secret-mtproto-blob".to_vec()),
+            })
+        })
+    }
+
+    fn session_status<'a>(
+        &'a self,
+        session_blob: &'a [u8],
+    ) -> BoxFuture<'a, Result<BackendSessionStatus, BackendError>> {
+        let ok = session_blob.starts_with(b"authorized-");
+        Box::pin(async move {
+            Ok(BackendSessionStatus {
+                authorized: ok,
+                external_account_id: ok.then(|| b"tg-owner-900".to_vec()),
+                detail: Some("active-mock".to_owned()),
+            })
+        })
+    }
+
+    fn session_revoke<'a>(
+        &'a self,
+        _pending_key: &'a str,
+        _session_blob: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn list_dialogs<'a>(
+        &'a self,
+        _session_blob: &'a [u8],
+        _cursor: Option<&'a [u8]>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<BackendDialogPage, BackendError>> {
+        Box::pin(async {
+            Ok(BackendDialogPage {
+                dialogs: vec![BackendDialogSummary {
+                    external_conversation_id: b"tg:user:4242".to_vec(),
+                    title: Some("Bob Telegram".to_owned()),
+                    is_group: false,
+                    last_activity_unix_ms: Some(1_700_000_000_000),
+                }],
+                next_cursor: None,
+            })
+        })
+    }
+
+    fn history_backfill<'a>(
+        &'a self,
+        _session_blob: &'a [u8],
+        _external_conversation_id: &'a [u8],
+        _cursor: Option<&'a [u8]>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<BackendEventPage, BackendError>> {
+        Box::pin(async {
+            Ok(BackendEventPage {
+                events: vec![],
+                next_cursor: None,
+            })
+        })
+    }
+
+    fn poll_events<'a>(
+        &'a self,
+        _session_blob: &'a [u8],
+        _cursor: Option<&'a [u8]>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<BackendEventPage, BackendError>> {
+        Box::pin(async {
+            let n = self.polled.fetch_add(1, Ordering::SeqCst);
+            let mut events = Vec::new();
+            if n == 0 {
+                events.push(BackendMessageEvent {
+                    external_event_id: b"tg:msg:4242:10".to_vec(),
+                    external_conversation_id: b"tg:user:4242".to_vec(),
+                    external_actor_id: Some(b"tg:user:4242".to_vec()),
+                    text: "Hello from Telegram Bob".to_owned(),
+                    occurred_at_unix_ms: 1_700_000_000_500,
+                });
+            }
+            // The echo of what UCR sent, as Telegram reports it back (outgoing).
+            for (i, id) in self.sent_ids.lock().expect("lock").iter().enumerate() {
+                events.push(BackendMessageEvent {
+                    external_event_id: id.clone(),
+                    external_conversation_id: b"tg:user:4242".to_vec(),
+                    external_actor_id: Some(b"ucr:personal-owner-outgoing".to_vec()),
+                    text: format!("echo-{i}"),
+                    occurred_at_unix_ms: 1_700_000_000_600,
+                });
+            }
+            if let Some(text) = self.owner_outgoing.lock().expect("lock").clone() {
+                events.push(BackendMessageEvent {
+                    external_event_id: b"tg:msg:4242:20".to_vec(),
+                    external_conversation_id: b"tg:user:4242".to_vec(),
+                    external_actor_id: Some(b"ucr:personal-owner-outgoing".to_vec()),
+                    text,
+                    occurred_at_unix_ms: 1_700_000_000_700,
+                });
+            }
+            Ok(BackendEventPage {
+                events,
+                next_cursor: Some(format!("cur-{n}").into_bytes()),
+            })
+        })
+    }
+
+    fn send_text<'a>(
+        &'a self,
+        _session_blob: &'a [u8],
+        _external_target: &'a [u8],
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>, BackendError>> {
+        let text = text.to_owned();
+        Box::pin(async move {
+            let mut ids = self.sent_ids.lock().expect("lock");
+            let id = format!("tg:msg:4242:{}", 11 + ids.len()).into_bytes();
+            ids.push(id.clone());
+            drop(ids);
+            self.sent_texts.lock().expect("lock").push(text);
+            Ok(id)
+        })
+    }
+}
+
+
+fn session_for(state: &State, binding: &Binding) -> Session {
+    state
+        .sessions
+        .lock()
+        .expect("sessions")
+        .sessions
+        .iter()
+        .find(|s| s.binding == *binding)
+        .map(|s| Session {
+            token: s.token.clone(),
+            binding: s.binding.clone(),
+            subject: s.subject.clone(),
+            signer_key_id: s.signer_key_id.clone(),
+            signer_public_key: s.signer_public_key,
+            until: s.until,
+        })
+        .expect("logged-in session")
+}
+
+fn binding_json(binding: &Binding) -> Value {
+    json!({
+        "tenantId": binding.tenant_id,
+        "namespaceId": binding.namespace_id,
+        "participantId": binding.participant_id,
+        "deviceId": binding.device,
+    })
+}
+
+/// Full first-party user path over the real BFF bridge routes and a real local driver sidecar
+/// with a fake Telegram backend: signup + signed device login, own personal integration created
+/// on first connect (no pre-created registration), phone/OTP/2FA, dialogs, automatic canonical
+/// binding (no manual group id), server-side background receive, owner-only message reading,
+/// reply through `BridgeRuntime::execute`, owner messages sent from Telegram imported without echo,
+/// and a foreign user that can neither see nor take the integration.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn personal_bridge_full_user_path_without_preregistration_or_manual_group() {
+    use base64::Engine as _;
+    use ucr_bridge_telegram_personal::{
+        config::{ListenEndpoint, TelegramDriverConfig},
+        server::run_local_server,
+    };
+    use ucr_core::{BridgeRegistrationStore, GroupStore};
+    let b64 = base64::engine::general_purpose::STANDARD;
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    let addr = probe.local_addr().expect("local addr");
+    drop(probe);
+    let secret = b"userpath-hmac-secret-32-bytes!!!".to_vec();
+    let backend = Arc::new(UserPathFakeTelegramBackend::default());
+    let backend_for_server = Arc::clone(&backend);
+    let cfg = TelegramDriverConfig {
+        enabled: true,
+        provider_id: "vendor.telegram.personal".to_owned(),
+        listen_endpoint: ListenEndpoint::LoopbackTcp(addr),
+        hmac_secret: Zeroizing::new(secret.clone()),
+        api_id: 99999,
+        api_hash: Zeroizing::new("test-api-hash".to_owned()),
+        request_timeout: std::time::Duration::from_secs(5),
+        max_clock_skew_ms: 300_000,
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let _server_handle =
+        rt.spawn(async move { run_local_server(&cfg, backend_for_server, shutdown_rx).await });
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(addr).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "ucr-userpath-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let db = dir.join("ucr.sqlite3");
+    let _ = crate::ProductionRuntime::initialize_database(&db).expect("init db");
+    let secret_file = dir.join("driver-hmac");
+    fs::write(&secret_file, &secret).expect("secret file");
+    let key_file = dir.join("session-key");
+    fs::write(&key_file, [0x5a_u8; 32]).expect("key file");
+    let drivers_file = dir.join("drivers.json");
+    fs::write(
+        &drivers_file,
+        json!([{
+            "provider_id": "vendor.telegram.personal",
+            "account_mode": "personal",
+            "endpoint": format!("http://{addr}"),
+            "hmac_secret_file": secret_file,
+        }])
+        .to_string(),
+    )
+    .expect("drivers config");
+    // SAFETY: this test owns these process env vars for its duration; other tests in this
+    // module do not read bridge configuration.
+    crate::bridge_registry::test_override::set(Some(
+        crate::bridge_registry::test_override::BridgeTestConfig {
+            personal_enabled: true,
+            drivers_config_file: Some(drivers_file.clone()),
+            session_key_file: Some(key_file.clone()),
+        },
+    ));
+
+    let server = state(&db);
+    let store = Arc::clone(&server.store);
+    let (alice, alice_signer, _) = signup(&server, 41);
+    let (mallory, mallory_signer, _) = signup(&server, 42);
+    signed_login(&server, &alice, &alice_signer);
+    signed_login(&server, &mallory, &mallory_signer);
+    let alice_session = session_for(&server, &alice);
+    let mallory_session = session_for(&server, &mallory);
+    let provider = "vendor.telegram.personal";
+    let slot = "tg-personal-primary";
+    let call = |session: &Session, path: &str, body: Value| {
+        bridge::dispatch(&server, session, path, &serde_json::to_vec(&body).unwrap())
+    };
+
+    // No registration exists before the first connect.
+    let status = call(
+        &alice_session,
+        "/v1/first-party/bridge/session/status",
+        json!({"binding": binding_json(&alice), "providerId": provider, "integrationId": slot}),
+    )
+    .expect("status before connect");
+    assert_eq!(status["authState"], "unlinked");
+
+    let started = call(
+        &alice_session,
+        "/v1/first-party/bridge/session/start",
+        json!({"binding": binding_json(&alice), "providerId": provider, "integrationId": slot, "preferredMethod": "phone"}),
+    )
+    .expect("start phone auth creates own integration");
+    assert_eq!(started["authState"], "awaiting_phone");
+    let alice_scope = scope(&alice).unwrap();
+    let alice_owner = alice_session.subject.principal.principal_id.clone();
+    let derived = ucr_protocol::personal_bridge_integration_id(&alice_scope, &alice_owner, slot);
+    assert_eq!(started["integrationId"], derived.as_opaque().as_str());
+    let registration = store
+        .bridge_registration(&alice_scope, &derived)
+        .unwrap()
+        .expect("personal registration created");
+    assert_eq!(registration.owner_principal_id.as_ref(), Some(&alice_owner));
+
+    for (step, value, expect) in [
+        ("phone", "+79001234567", "awaiting_otp"),
+        ("otp", "12345", "awaiting_2fa"),
+        ("2fa", "pw", "active"),
+    ] {
+        let res = call(
+            &alice_session,
+            "/v1/first-party/bridge/session/submit",
+            json!({"binding": binding_json(&alice), "providerId": provider, "integrationId": slot, "step": step, "secretInput": value}),
+        )
+        .unwrap_or_else(|e| panic!("submit {step}: {e}"));
+        assert_eq!(res["authState"], expect, "step {step}");
+    }
+
+    let dialogs = call(
+        &alice_session,
+        "/v1/first-party/bridge/dialogs/list",
+        json!({"binding": binding_json(&alice), "providerId": provider, "integrationId": slot}),
+    )
+    .expect("list dialogs");
+    let ext = dialogs["dialogs"][0]["externalConversationIdB64"]
+        .as_str()
+        .expect("dialog")
+        .to_owned();
+    assert_eq!(b64.decode(&ext).unwrap(), b"tg:user:4242");
+
+    // Selecting the dialog binds it automatically; no group id from the client.
+    let bound = call(
+        &alice_session,
+        "/v1/first-party/bridge/dialogs/bind",
+        json!({"binding": binding_json(&alice), "integrationId": slot, "externalConversationIdB64": ext}),
+    )
+    .expect("automatic bind");
+    assert_eq!(bound["e2ee"], false);
+    let group_id = ucr_model::GroupId::from_opaque(
+        OpaqueId::new(bound["groupId"].as_str().unwrap()).unwrap(),
+    );
+    let group = store.group(&alice_scope, &group_id).unwrap().expect("group");
+    assert!(group.crypto_state.capability_id.is_none(), "external dialog group is not MLS");
+    assert_eq!(group.bridge_mappings.len(), 1);
+    let again = call(
+        &alice_session,
+        "/v1/first-party/bridge/dialogs/bind",
+        json!({"binding": binding_json(&alice), "integrationId": slot, "externalConversationIdB64": ext}),
+    )
+    .expect("re-select finds same group");
+    assert_eq!(again["groupId"], bound["groupId"]);
+
+    // Server-side background receive (no UI poll), through the canonical lease-guarded path.
+    let supervisor = crate::bridge_supervisor::PersonalBridgeSessionSupervisor::from_env().unwrap();
+    let registry = crate::bridge_registry::BridgeDriverRegistry::from_env().unwrap();
+    crate::bridge_supervisor::poll_active_personal_sessions_once(&store, &supervisor, &registry);
+
+    let read = |session: &Session, binding: &Binding| {
+        call(
+            session,
+            "/v1/first-party/bridge/dialogs/messages",
+            json!({"binding": binding_json(binding), "integrationId": slot, "externalConversationIdB64": ext}),
+        )
+    };
+    let messages = read(&alice_session, &alice).expect("owner reads messages");
+    let list = messages["messages"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{messages}");
+    assert_eq!(list[0]["text"], "Hello from Telegram Bob");
+    assert_eq!(list[0]["provenance"], "BridgedExternal");
+    assert_eq!(list[0]["fromOwner"], false);
+    assert_eq!(list[0]["signed"], false);
+    assert_eq!(list[0]["authorDeviceIsExternalSentinel"], true);
+
+    // Reply from the verified session goes out through BridgeRuntime::execute.
+    let sent = call(
+        &alice_session,
+        "/v1/first-party/bridge/messages/send",
+        json!({"binding": binding_json(&alice), "providerId": provider, "integrationId": slot, "externalConversationIdB64": ext, "text": "Hi Bob from PetrelLink", "idempotencyKey": "reply-1"}),
+    )
+    .expect("send reply");
+    assert_eq!(sent["replayed"], false);
+    assert_eq!(backend.sent_texts.lock().unwrap().as_slice(), ["Hi Bob from PetrelLink"]);
+    let messages = read(&alice_session, &alice).expect("owner reads messages");
+    let list = messages["messages"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{messages}");
+    assert_eq!(list[1]["fromOwner"], true);
+    assert_eq!(list[1]["signed"], false);
+    assert_eq!(
+        list[1]["authorDeviceIsExternalSentinel"], false,
+        "owner reply records the owner's verified session device"
+    );
+    let reply_id = ucr_model::MessageId::from_opaque(
+        OpaqueId::new(list[1]["messageId"].as_str().unwrap()).unwrap(),
+    );
+    let reply = ucr_core::MessageStore::message(store.as_ref(), &alice_scope, &reply_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.author_device.device_id.as_opaque().as_str(), alice.device);
+
+    // Owner writes from the Telegram app; the echo of the UCR reply must not be duplicated.
+    *backend.owner_outgoing.lock().unwrap() = Some("Sent from my phone".to_owned());
+    crate::bridge_supervisor::poll_active_personal_sessions_once(&store, &supervisor, &registry);
+    let messages = read(&alice_session, &alice).expect("owner reads messages");
+    let list = messages["messages"].as_array().unwrap();
+    let texts: Vec<&str> = list.iter().map(|m| m["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["Hello from Telegram Bob", "Hi Bob from PetrelLink", "Sent from my phone"], "{messages}");
+    assert_eq!(list[2]["fromOwner"], true);
+    assert_eq!(list[2]["provenance"], "BridgedExternal");
+    assert_eq!(backend.sent_texts.lock().unwrap().len(), 1, "no echo back to Telegram");
+
+    // Foreign user: same slot name yields the foreign user's own integration, never Alice's.
+    let m_status = call(
+        &mallory_session,
+        "/v1/first-party/bridge/session/status",
+        json!({"binding": binding_json(&mallory), "providerId": provider, "integrationId": slot}),
+    )
+    .expect("mallory status");
+    assert_eq!(m_status["authState"], "unlinked");
+    assert!(
+        call(
+            &mallory_session,
+            "/v1/first-party/bridge/dialogs/list",
+            json!({"binding": binding_json(&mallory), "providerId": provider, "integrationId": slot}),
+        )
+        .is_err()
+    );
+    assert!(read(&mallory_session, &mallory).is_err());
+    // Naming Alice's derived integration id directly does not grant access either.
+    let direct = derived.as_opaque().as_str().to_owned();
+    assert!(
+        call(
+            &mallory_session,
+            "/v1/first-party/bridge/dialogs/messages",
+            json!({"binding": binding_json(&mallory), "integrationId": direct, "externalConversationIdB64": ext}),
+        )
+        .is_err()
+    );
+    assert!(
+        call(
+            &mallory_session,
+            "/v1/first-party/bridge/messages/send",
+            json!({"binding": binding_json(&mallory), "providerId": provider, "integrationId": direct, "externalConversationIdB64": ext, "text": "hijack", "idempotencyKey": "m-1"}),
+        )
+        .is_err()
+    );
+    let m_start = call(
+        &mallory_session,
+        "/v1/first-party/bridge/session/start",
+        json!({"binding": binding_json(&mallory), "providerId": provider, "integrationId": direct, "preferredMethod": "phone"}),
+    )
+    .expect("mallory gets her own integration");
+    assert_ne!(m_start["integrationId"], direct, "foreign user cannot occupy Alice's integration");
+    let after = store.bridge_registration(&alice_scope, &derived).unwrap().unwrap();
+    assert_eq!(after.owner_principal_id.as_ref(), Some(&alice_owner));
+    assert_eq!(backend.sent_texts.lock().unwrap().len(), 1);
+
+    crate::bridge_registry::test_override::set(None);
+    let _ = shutdown_tx.send(());
+    let _ = fs::remove_dir_all(&dir);
+}

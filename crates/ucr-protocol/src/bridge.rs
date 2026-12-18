@@ -592,6 +592,7 @@ pub const fn validate_bridge_registration_account_mode(
 
 /// Domain-separated SHA-256 key for an external peer identifier.
 #[must_use]
+#[allow(clippy::missing_panics_doc)]
 pub fn bridge_external_peer_key(external_peer_id: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(BRIDGE_EXTERNAL_PEER_KEY_V1_DOMAIN);
@@ -606,6 +607,7 @@ pub fn bridge_external_peer_key(external_peer_id: &[u8]) -> [u8; 32] {
 
 /// Protocol extension tagging an inbound bridged message as `BridgedExternal`.
 #[must_use]
+#[allow(clippy::missing_panics_doc)]
 pub fn bridge_external_provenance_extension() -> ProtocolExtension {
     ProtocolExtension {
         name: BRIDGE_PROVENANCE_EXTENSION_NAME.to_owned(),
@@ -694,6 +696,187 @@ pub fn validate_bridge_external_contact(
         return Err(BridgeProtocolError::InvalidExternalContact);
     }
     Ok(())
+}
+
+fn hex_sha256_prefix(domain: &[u8], parts: &[&[u8]], hex_bytes: usize) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    for part in parts {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    let digest = hash.finalize();
+    let count = hex_bytes.min(digest.len());
+    let mut out = String::with_capacity(count * 2);
+    for &byte in &digest[..count] {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// Deterministic, non-UCR `ActorId` for an external peer imported through a personal bridge.
+/// Never reuses the UCR owner's `PrincipalId` or any verified UCR principal.
+#[must_use]
+#[allow(clippy::missing_panics_doc)]
+pub fn bridge_external_actor_id(
+    integration_id: &ucr_model::IntegrationId,
+    external_actor_id: Option<&[u8]>,
+) -> ucr_model::ActorId {
+    let raw = match external_actor_id {
+        Some(peer) if !peer.is_empty() => format!(
+            "ext-peer-{}",
+            hex_sha256_prefix(
+                b"UCR-BRIDGE-EXT-ACTOR-V1",
+                &[integration_id.as_opaque().as_wire_bytes(), peer],
+                16,
+            )
+        ),
+        _ => format!(
+            "ext-bridge-{}",
+            hex_sha256_prefix(
+                b"UCR-BRIDGE-EXT-ACTOR-ANON-V1",
+                &[integration_id.as_opaque().as_wire_bytes()],
+                16,
+            )
+        ),
+    };
+    ucr_model::ActorId::from_opaque(
+        ucr_model::OpaqueId::new(raw).expect("hex-derived external actor id is valid"),
+    )
+}
+
+/// Deterministic non-device sentinel `DeviceId` for unsigned external bridge messages.
+/// Never substitutes an arbitrary real UCR device of the owner.
+#[must_use]
+#[allow(clippy::missing_panics_doc)]
+pub fn bridge_external_device_id(integration_id: &ucr_model::IntegrationId) -> ucr_model::DeviceId {
+    let raw = format!(
+        "ext-dev-{}",
+        hex_sha256_prefix(
+            b"UCR-BRIDGE-EXT-DEVICE-V1",
+            &[integration_id.as_opaque().as_wire_bytes()],
+            16,
+        )
+    );
+    ucr_model::DeviceId::from_opaque(
+        ucr_model::OpaqueId::new(raw).expect("hex-derived external device id is valid"),
+    )
+}
+
+/// Deterministic non-UCR `IdentityId` sentinel for unsigned external bridge messages.
+#[must_use]
+#[allow(clippy::missing_panics_doc)]
+pub fn bridge_external_identity_id(
+    integration_id: &ucr_model::IntegrationId,
+) -> ucr_model::IdentityId {
+    let raw = format!(
+        "ext-id-{}",
+        hex_sha256_prefix(
+            b"UCR-BRIDGE-EXT-IDENTITY-V1",
+            &[integration_id.as_opaque().as_wire_bytes()],
+            16,
+        )
+    );
+    ucr_model::IdentityId::from_opaque(
+        ucr_model::OpaqueId::new(raw).expect("hex-derived external identity id is valid"),
+    )
+}
+
+fn scope_namespace_bytes(scope: &ucr_model::TenantScope) -> &[u8] {
+    scope
+        .namespace_id
+        .as_ref()
+        .map_or(&[][..], |n| n.as_opaque().as_wire_bytes())
+}
+
+/// Server-derived `IntegrationId` of the personal bridge integration owned by exactly one
+/// first-party `Person`. Derived from scope, owner and the client-visible slot name, so two
+/// users that type the same slot never share or occupy each other's integration.
+#[must_use]
+#[allow(clippy::missing_panics_doc)]
+pub fn personal_bridge_integration_id(
+    scope: &ucr_model::TenantScope,
+    owner_principal_id: &ucr_model::PrincipalId,
+    slot: &str,
+) -> ucr_model::IntegrationId {
+    let raw = format!(
+        "pbridge-{}",
+        hex_sha256_prefix(
+            b"UCR-PERSONAL-BRIDGE-INTEGRATION-V1",
+            &[
+                scope.tenant_id.as_opaque().as_wire_bytes(),
+                scope_namespace_bytes(scope),
+                owner_principal_id.as_opaque().as_wire_bytes(),
+                slot.as_bytes(),
+            ],
+            16,
+        )
+    );
+    ucr_model::IntegrationId::from_opaque(
+        ucr_model::OpaqueId::new(raw).expect("hex-derived personal integration id is valid"),
+    )
+}
+
+/// Server-derived canonical `GroupId` of the external overlay dialog for one
+/// `(owner, integration, external conversation)` triple. Deterministic so repeated selection
+/// finds the same canonical group instead of creating a parallel one.
+#[must_use]
+#[allow(clippy::missing_panics_doc)]
+pub fn personal_bridge_dialog_group_id(
+    scope: &ucr_model::TenantScope,
+    owner_principal_id: &ucr_model::PrincipalId,
+    integration_id: &ucr_model::IntegrationId,
+    external_conversation_id: &[u8],
+) -> ucr_model::GroupId {
+    let raw = format!(
+        "pbdialog-{}",
+        hex_sha256_prefix(
+            b"UCR-PERSONAL-BRIDGE-DIALOG-GROUP-V1",
+            &[
+                scope.tenant_id.as_opaque().as_wire_bytes(),
+                scope_namespace_bytes(scope),
+                owner_principal_id.as_opaque().as_wire_bytes(),
+                integration_id.as_opaque().as_wire_bytes(),
+                external_conversation_id,
+            ],
+            16,
+        )
+    );
+    ucr_model::GroupId::from_opaque(
+        ucr_model::OpaqueId::new(raw).expect("hex-derived personal dialog group id is valid"),
+    )
+}
+
+/// Deterministic `BridgeActionId` for idempotent outbound delivery via `BridgeRuntime::execute`.
+#[must_use]
+#[allow(clippy::missing_panics_doc)]
+pub fn bridge_outbound_action_id(
+    scope: &ucr_model::TenantScope,
+    integration_id: &ucr_model::IntegrationId,
+    idempotency_key: &str,
+) -> ucr_model::BridgeActionId {
+    let ns = scope
+        .namespace_id
+        .as_ref()
+        .map_or(&[][..], |n| n.as_opaque().as_wire_bytes());
+    let raw = format!(
+        "bact-{}",
+        hex_sha256_prefix(
+            b"UCR-BRIDGE-OUTBOUND-ACTION-V1",
+            &[
+                scope.tenant_id.as_opaque().as_wire_bytes(),
+                ns,
+                integration_id.as_opaque().as_wire_bytes(),
+                idempotency_key.as_bytes(),
+            ],
+            20,
+        )
+    );
+    ucr_model::BridgeActionId::from_opaque(
+        ucr_model::OpaqueId::new(raw).expect("hex-derived bridge action id is valid"),
+    )
 }
 
 #[cfg(test)]

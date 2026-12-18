@@ -50,6 +50,48 @@ struct BridgeDialogsRequest {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BridgeBindDialogRequest {
+    binding: Binding,
+    integration_id: String,
+    /// Optional legacy explicit group. Absent: the server finds or creates the canonical
+    /// external overlay group for this dialog.
+    #[serde(default)]
+    group_id: Option<String>,
+    external_conversation_id_b64: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BridgeMessagesRequest {
+    binding: Binding,
+    integration_id: String,
+    external_conversation_id_b64: String,
+    before_logical_order: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BridgePollRequest {
+    binding: Binding,
+    provider_id: String,
+    integration_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BridgeSendTextRequest {
+    binding: Binding,
+    provider_id: String,
+    integration_id: String,
+    external_conversation_id_b64: String,
+    text: String,
+    idempotency_key: String,
+    canonical_message_id: Option<String>,
+}
+
 fn scope_from_binding(binding: &Binding) -> Result<TenantScope, StatusCode> {
     let tenant_id = TenantId::from_opaque(
         OpaqueId::new(binding.tenant_id.clone()).map_err(|_| StatusCode::BAD_REQUEST)?,
@@ -131,6 +173,18 @@ pub(super) fn dispatch(
         PersonalBridgeSessionSupervisor::from_env().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let registry = BridgeDriverRegistry::from_env().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let owner = owner_from_auth(auth)?;
+    // The session binding was revalidated against the active device and its trusted signing key.
+    let session_device = ucr_core::DeviceLifecycleStore::device(
+        state.store.as_ref(),
+        &scope_from_binding(&auth.binding)?,
+        &super::device(&auth.binding)?,
+    )
+    .ok()
+    .flatten()
+    .map(|descriptor| ucr_model::DeviceRef {
+        device_id: descriptor.device_id,
+        identity_id: descriptor.identity_id,
+    });
     let now = now_unix_ms()?;
 
     match path {
@@ -147,6 +201,16 @@ pub(super) fn dispatch(
             let driver = registry
                 .external_driver(&input.provider_id)
                 .ok_or(StatusCode::BAD_REQUEST)?;
+            // First connect: the verified owner gets its own personal integration for this slot.
+            let integration_id = supervisor
+                .ensure_personal_integration(
+                    state.store.as_ref(),
+                    driver.as_ref(),
+                    &scope,
+                    &auth.subject,
+                    &integration_id,
+                )
+                .map_err(|_| StatusCode::FORBIDDEN)?;
             let (stored, resp) = supervisor
                 .start_auth(
                     state.store.as_ref(),
@@ -171,6 +235,16 @@ pub(super) fn dispatch(
             ensure_binding(&input.binding, auth)?;
             let scope = scope_from_binding(&auth.binding)?;
             let integration_id = integration_id_from_str(&input.integration_id)?;
+            let Some(integration_id) = crate::bridge_supervisor::resolve_personal_integration(
+                state.store.as_ref(),
+                &scope,
+                &owner,
+                &integration_id,
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            else {
+                return Err(StatusCode::FORBIDDEN);
+            };
             let step = parse_challenge_kind(&input.step)?;
             let driver = registry
                 .external_driver(&input.provider_id)
@@ -200,6 +274,24 @@ pub(super) fn dispatch(
             ensure_binding(&input.binding, auth)?;
             let scope = scope_from_binding(&auth.binding)?;
             let integration_id = integration_id_from_str(&input.integration_id)?;
+            let Some(integration_id) = crate::bridge_supervisor::resolve_personal_integration(
+                state.store.as_ref(),
+                &scope,
+                &owner,
+                &integration_id,
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            else {
+                return Ok(json!({
+                    "integrationId": integration_id.as_opaque().as_str(),
+                    "linked": false,
+                    "authState": "unlinked",
+                    "keyVersion": null,
+                    "updatedAtUnixMs": null,
+                    "generation": null,
+                    "liveDetail": null,
+                }));
+            };
             let driver = input
                 .provider_id
                 .as_deref()
@@ -229,6 +321,16 @@ pub(super) fn dispatch(
             ensure_binding(&input.binding, auth)?;
             let scope = scope_from_binding(&auth.binding)?;
             let integration_id = integration_id_from_str(&input.integration_id)?;
+            let Some(integration_id) = crate::bridge_supervisor::resolve_personal_integration(
+                state.store.as_ref(),
+                &scope,
+                &owner,
+                &integration_id,
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            else {
+                return Err(StatusCode::FORBIDDEN);
+            };
             let driver = input
                 .provider_id
                 .as_deref()
@@ -255,6 +357,16 @@ pub(super) fn dispatch(
             ensure_binding(&input.binding, auth)?;
             let scope = scope_from_binding(&auth.binding)?;
             let integration_id = integration_id_from_str(&input.integration_id)?;
+            let Some(integration_id) = crate::bridge_supervisor::resolve_personal_integration(
+                state.store.as_ref(),
+                &scope,
+                &owner,
+                &integration_id,
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            else {
+                return Err(StatusCode::FORBIDDEN);
+            };
             let driver = registry
                 .external_driver(&input.provider_id)
                 .ok_or(StatusCode::BAD_REQUEST)?;
@@ -299,6 +411,188 @@ pub(super) fn dispatch(
                 "nextCursorB64": page.next_cursor.map(|c| {
                     use base64::Engine as _;
                     base64::engine::general_purpose::STANDARD.encode(c.token)
+                }),
+            }))
+        }
+        "/v1/first-party/bridge/dialogs/bind" => {
+            let input: BridgeBindDialogRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let scope = scope_from_binding(&auth.binding)?;
+            let integration_id = integration_id_from_str(&input.integration_id)?;
+            let Some(integration_id) = crate::bridge_supervisor::resolve_personal_integration(
+                state.store.as_ref(),
+                &scope,
+                &owner,
+                &integration_id,
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            else {
+                return Err(StatusCode::FORBIDDEN);
+            };
+            let ext_conv_id = {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(&input.external_conversation_id_b64)
+                    .map_err(|_| StatusCode::BAD_REQUEST)?
+            };
+            let (group_id, bound) = if let Some(group_id) = input.group_id {
+                let group_id = ucr_model::GroupId::from_opaque(
+                    OpaqueId::new(group_id).map_err(|_| StatusCode::BAD_REQUEST)?,
+                );
+                let bound = PersonalBridgeSessionSupervisor::bind_personal_dialog(
+                    state.store.as_ref(),
+                    &scope,
+                    &owner,
+                    &integration_id,
+                    &group_id,
+                    ext_conv_id,
+                )
+                .map_err(|_| StatusCode::FORBIDDEN)?;
+                (group_id, bound)
+            } else {
+                let group_id = PersonalBridgeSessionSupervisor::ensure_personal_dialog_binding(
+                    state.store.as_ref(),
+                    &scope,
+                    &owner,
+                    &integration_id,
+                    &ext_conv_id,
+                )
+                .map_err(|_| StatusCode::FORBIDDEN)?;
+                (group_id, ucr_core::DurableRecordStatus::Persisted)
+            };
+            let status_label = match bound {
+                ucr_core::DurableRecordStatus::Persisted => "persisted",
+                ucr_core::DurableRecordStatus::Duplicate => "duplicate",
+            };
+            Ok(json!({
+                "groupId": group_id.as_opaque().as_str(),
+                "integrationId": integration_id.as_opaque().as_str(),
+                "status": status_label,
+                "external": true,
+                "e2ee": false,
+            }))
+        }
+        "/v1/first-party/bridge/dialogs/messages" => {
+            let input: BridgeMessagesRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let scope = scope_from_binding(&auth.binding)?;
+            let integration_id = integration_id_from_str(&input.integration_id)?;
+            let Some(integration_id) = crate::bridge_supervisor::resolve_personal_integration(
+                state.store.as_ref(),
+                &scope,
+                &owner,
+                &integration_id,
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            else {
+                return Err(StatusCode::FORBIDDEN);
+            };
+            let ext_conv_id = {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(&input.external_conversation_id_b64)
+                    .map_err(|_| StatusCode::BAD_REQUEST)?
+            };
+            let messages = crate::bridge_supervisor::read_personal_dialog_messages(
+                state.store.as_ref(),
+                &scope,
+                &owner,
+                &integration_id,
+                &ext_conv_id,
+                input.before_logical_order,
+                input.limit.unwrap_or(100),
+            )
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+            Ok(json!({
+                "integrationId": integration_id.as_opaque().as_str(),
+                "messages": messages,
+                "external": true,
+                "e2ee": false,
+            }))
+        }
+        "/v1/first-party/bridge/ingress/poll" => {
+            let input: BridgePollRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let scope = scope_from_binding(&auth.binding)?;
+            let integration_id = integration_id_from_str(&input.integration_id)?;
+            let Some(integration_id) = crate::bridge_supervisor::resolve_personal_integration(
+                state.store.as_ref(),
+                &scope,
+                &owner,
+                &integration_id,
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            else {
+                return Err(StatusCode::FORBIDDEN);
+            };
+            let driver = registry
+                .external_driver(&input.provider_id)
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            let ingested = supervisor
+                .poll_personal_ingress_once(
+                    state.store.as_ref(),
+                    driver.as_ref(),
+                    &scope,
+                    &owner,
+                    &integration_id,
+                )
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            Ok(json!({
+                "integrationId": integration_id.as_opaque().as_str(),
+                "ingestedCount": ingested,
+            }))
+        }
+        "/v1/first-party/bridge/messages/send" => {
+            let input: BridgeSendTextRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let scope = scope_from_binding(&auth.binding)?;
+            let integration_id = integration_id_from_str(&input.integration_id)?;
+            let Some(integration_id) = crate::bridge_supervisor::resolve_personal_integration(
+                state.store.as_ref(),
+                &scope,
+                &owner,
+                &integration_id,
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            else {
+                return Err(StatusCode::FORBIDDEN);
+            };
+            let driver = registry
+                .external_driver(&input.provider_id)
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            let ext_conv_id = {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(&input.external_conversation_id_b64)
+                    .map_err(|_| StatusCode::BAD_REQUEST)?
+            };
+            let canonical_msg_id = input
+                .canonical_message_id
+                .map(|raw| {
+                    OpaqueId::new(raw)
+                        .map(ucr_model::MessageId::from_opaque)
+                        .map_err(|_| StatusCode::BAD_REQUEST)
+                })
+                .transpose()?;
+            let outcome = supervisor
+                .send_personal_text(
+                    state.store.as_ref(),
+                    driver.as_ref(),
+                    &scope,
+                    &owner,
+                    &integration_id,
+                    &ext_conv_id,
+                    &input.text,
+                    &input.idempotency_key,
+                    canonical_msg_id.as_ref(),
+                    session_device.as_ref(),
+                )
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            Ok(json!({
+                "replayed": outcome.replayed,
+                "externalMessageIdB64": outcome.acceptance.external_message_id.map(|id| {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD.encode(id)
                 }),
             }))
         }

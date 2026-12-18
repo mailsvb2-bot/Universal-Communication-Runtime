@@ -976,6 +976,28 @@ async fn run_bridge_worker(
         let integration = integration.clone();
         let namespace = namespace.clone();
         let mut attempt = tokio::task::spawn_blocking(move || {
+            if ucr_runtime::bridge_registry::personal_bridges_enabled_from_env()
+                && let Ok(provider_id) = std::env::var("UCR_BRIDGE_PROVIDER")
+                && let Ok(registry) = ucr_runtime::bridge_registry::BridgeDriverRegistry::from_env()
+                && let Some(driver) = registry.external_driver(&provider_id)
+                && let Ok(supervisor) =
+                    ucr_runtime::bridge_supervisor::PersonalBridgeSessionSupervisor::from_env()
+                && let Ok(Some(reg)) = ucr_core::BridgeRegistrationStore::bridge_registration(
+                    runtime.sqlite_store(),
+                    &poller.scope,
+                    &integration,
+                )
+                && reg.account_mode == ucr_model::AccountMode::Personal
+                && let Some(owner_id) = reg.owner_principal_id.as_ref()
+            {
+                let _ = supervisor.hydrate_driver_session(
+                    runtime.sqlite_store(),
+                    driver.as_ref(),
+                    &poller.scope,
+                    owner_id,
+                    &integration,
+                );
+            }
             runtime.dispatch_bridge_ingress_once(
                 &poller,
                 &integration,

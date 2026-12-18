@@ -1,0 +1,26 @@
+[package]
+name = "ucr-bridge-telegram-personal"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Local sidecar Driver ABI v1 for Telegram personal accounts on grammers (pure Rust)"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.22"
+grammers-client = { version = "0.7.0", default-features = false }
+grammers-session = "0.7.0"
+grammers-tl-types = "0.7.0"
+hmac = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+zeroize = { version = "1", features = ["zeroize_derive"] }
+
+[dev-dependencies]
+ucr-bridge = { path = "../ucr-bridge" }
+ucr-model = { path = "../ucr-model" }

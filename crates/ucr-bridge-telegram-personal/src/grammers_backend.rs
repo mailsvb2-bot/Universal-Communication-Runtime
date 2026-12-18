@@ -1,0 +1,618 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    time::{Duration, Instant},
+};
+
+use base64::Engine as _;
+use grammers_client::{
+    Client, Config, InitParams, InvocationError, SignInError,
+    types::{Chat, LoginToken, PasswordToken},
+};
+use grammers_session::Session;
+use grammers_tl_types as tl;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use zeroize::Zeroizing;
+
+use crate::backend::{
+    BackendDialogPage, BackendDialogSummary, BackendError, BackendEventPage, BackendMessageEvent,
+    BackendSessionStatus, BoxFuture, CodeRequestResult, CodeSignInOutcome, QrPollOutcome,
+    QrStartResult, TelegramBackend,
+};
+
+const PENDING_TOKEN_TTL: Duration = Duration::from_mins(10);
+const MAX_PENDING_TOKENS: usize = 256;
+const MAX_DIALOGS_SCAN: usize = 200;
+const MAX_MESSAGES_PER_CALL: usize = 100;
+
+struct PendingAuthEntry {
+    created_at: Instant,
+    login_token: Option<LoginToken>,
+    password_token: Option<PasswordToken>,
+}
+
+/// Pure-Rust Telegram personal-account backend built on `grammers-client`.
+/// `api_id` and `api_hash` come exclusively from operator config and are never hardcoded or logged.
+pub struct GrammersTelegramBackend {
+    api_id: i32,
+    api_hash: Zeroizing<String>,
+    pending: Mutex<HashMap<String, PendingAuthEntry>>,
+}
+
+impl fmt::Debug for GrammersTelegramBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrammersTelegramBackend")
+            .field("api_id", &self.api_id)
+            .field("api_hash", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PollHighWaterCursor {
+    dialog_last_ids: BTreeMap<String, i32>,
+}
+
+impl GrammersTelegramBackend {
+    #[must_use]
+    pub fn new(api_id: i32, api_hash: Zeroizing<String>) -> Self {
+        Self {
+            api_id,
+            api_hash,
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn connect_session(&self, session_blob: Option<&[u8]>) -> Result<Client, BackendError> {
+        let session = match session_blob {
+            Some(bytes) if !bytes.is_empty() => {
+                Session::load(bytes).map_err(|_| BackendError::Unauthorized)?
+            }
+            _ => Session::new(),
+        };
+        let config = Config {
+            session,
+            api_id: self.api_id,
+            api_hash: self.api_hash.as_str().to_owned(),
+            params: InitParams {
+                device_model: "PetrelLink UCR Sidecar".to_owned(),
+                system_version: "Linux".to_owned(),
+                app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                ..InitParams::default()
+            },
+        };
+        Client::connect(config).await.map_err(|_| BackendError::Unavailable)
+    }
+
+    async fn sweep_pending(&self) {
+        let mut map = self.pending.lock().await;
+        let now = Instant::now();
+        map.retain(|_, entry| now.duration_since(entry.created_at) < PENDING_TOKEN_TTL);
+        if map.len() > MAX_PENDING_TOKENS {
+            map.clear();
+        }
+    }
+
+    async fn store_login_token(&self, key: &str, token: LoginToken) {
+        self.sweep_pending().await;
+        let mut map = self.pending.lock().await;
+        map.insert(
+            key.to_owned(),
+            PendingAuthEntry {
+                created_at: Instant::now(),
+                login_token: Some(token),
+                password_token: None,
+            },
+        );
+    }
+
+    async fn take_login_token(&self, key: &str) -> Option<LoginToken> {
+        self.sweep_pending().await;
+        let mut map = self.pending.lock().await;
+        map.remove(key).and_then(|entry| entry.login_token)
+    }
+
+    async fn store_password_token(&self, key: &str, token: PasswordToken) {
+        self.sweep_pending().await;
+        let mut map = self.pending.lock().await;
+        map.insert(
+            key.to_owned(),
+            PendingAuthEntry {
+                created_at: Instant::now(),
+                login_token: None,
+                password_token: Some(token),
+            },
+        );
+    }
+
+    async fn take_password_token(&self, key: &str) -> Option<PasswordToken> {
+        self.sweep_pending().await;
+        let mut map = self.pending.lock().await;
+        map.remove(key).and_then(|entry| entry.password_token)
+    }
+
+    async fn clear_pending(&self, key: &str) {
+        let mut map = self.pending.lock().await;
+        map.remove(key);
+    }
+}
+
+fn encode_peer_id(chat: &Chat) -> Vec<u8> {
+    let prefix = match chat {
+        Chat::User(_) => "tg:user:",
+        Chat::Group(_) => "tg:chat:",
+        Chat::Channel(_) => "tg:channel:",
+    };
+    format!("{prefix}{}", chat.id()).into_bytes()
+}
+
+fn map_invocation_error(err: &InvocationError) -> BackendError {
+    match err {
+        InvocationError::Rpc(rpc) => {
+            if rpc.code == 420 || rpc.name.contains("FLOOD") {
+                BackendError::RateLimited
+            } else if rpc.code == 401
+                || rpc.name.contains("AUTH_KEY")
+                || rpc.name.contains("SESSION_REVOKED")
+            {
+                BackendError::Unauthorized
+            } else {
+                BackendError::Rejected
+            }
+        }
+        InvocationError::Read(_) | InvocationError::Dropped => BackendError::Unavailable,
+    }
+}
+
+fn qr_uri_from_token(token: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
+    format!("tg://login?token={encoded}")
+}
+
+fn extract_auth_user_id(auth: &tl::enums::auth::Authorization) -> Option<Vec<u8>> {
+    match auth {
+        tl::enums::auth::Authorization::Authorization(inner) => match &inner.user {
+            tl::enums::User::User(u) => Some(u.id.to_string().into_bytes()),
+            tl::enums::User::Empty(u) => Some(u.id.to_string().into_bytes()),
+        },
+        tl::enums::auth::Authorization::SignUpRequired(_) => None,
+    }
+}
+
+async fn resolve_chat_by_external_id(
+    client: &Client,
+    external_id: &[u8],
+) -> Result<Chat, BackendError> {
+    let mut dialogs = client.iter_dialogs();
+    let mut scanned = 0usize;
+    while let Some(dialog) = dialogs.next().await.map_err(|e| map_invocation_error(&e))? {
+        scanned += 1;
+        if encode_peer_id(dialog.chat()) == external_id {
+            return Ok(dialog.chat().clone());
+        }
+        if scanned >= MAX_DIALOGS_SCAN {
+            break;
+        }
+    }
+    Err(BackendError::InvalidInput)
+}
+
+impl TelegramBackend for GrammersTelegramBackend {
+    fn start_qr_login<'a>(
+        &'a self,
+        pending_key: &'a str,
+    ) -> BoxFuture<'a, Result<QrStartResult, BackendError>> {
+        Box::pin(async move {
+            self.clear_pending(pending_key).await;
+            let client = self.connect_session(None).await?;
+            let req = tl::functions::auth::ExportLoginToken {
+                api_id: self.api_id,
+                api_hash: self.api_hash.as_str().to_owned(),
+                except_ids: Vec::new(),
+            };
+            let resp = client
+                .invoke(&req)
+                .await
+                .map_err(|e| map_invocation_error(&e))?;
+            let session_blob = Zeroizing::new(client.session().save());
+            match resp {
+                tl::enums::auth::LoginToken::Token(tok) => Ok(QrStartResult {
+                    qr_uri: qr_uri_from_token(&tok.token),
+                    session_blob,
+                }),
+                tl::enums::auth::LoginToken::MigrateTo(_)
+                | tl::enums::auth::LoginToken::Success(_) => Err(BackendError::Rejected),
+            }
+        })
+    }
+
+    fn poll_qr_login<'a>(
+        &'a self,
+        pending_key: &'a str,
+        session_blob: &'a [u8],
+    ) -> BoxFuture<'a, Result<QrPollOutcome, BackendError>> {
+        Box::pin(async move {
+            let client = self.connect_session(Some(session_blob)).await?;
+            let req = tl::functions::auth::ExportLoginToken {
+                api_id: self.api_id,
+                api_hash: self.api_hash.as_str().to_owned(),
+                except_ids: Vec::new(),
+            };
+            match client.invoke(&req).await {
+                Ok(tl::enums::auth::LoginToken::Token(tok)) => Ok(QrPollOutcome::Pending {
+                    qr_uri: qr_uri_from_token(&tok.token),
+                    session_blob: Zeroizing::new(client.session().save()),
+                }),
+                Ok(tl::enums::auth::LoginToken::MigrateTo(mig)) => {
+                    let import = tl::functions::auth::ImportLoginToken { token: mig.token };
+                    match client.invoke_in_dc(&import, mig.dc_id).await {
+                        Ok(tl::enums::auth::LoginToken::Success(ok)) => {
+                            let account_id = extract_auth_user_id(&ok.authorization)
+                                .ok_or(BackendError::Unauthorized)?;
+                            Ok(QrPollOutcome::Authorized {
+                                external_account_id: account_id,
+                                session_blob: Zeroizing::new(client.session().save()),
+                            })
+                        }
+                        Ok(_) => Err(BackendError::Unauthorized),
+                        Err(InvocationError::Rpc(rpc))
+                            if rpc.name == "SESSION_PASSWORD_NEEDED" =>
+                        {
+                            let tl::enums::account::Password::Password(pw) = client
+                                .invoke(&tl::functions::account::GetPassword {})
+                                .await
+                                .map_err(|e| map_invocation_error(&e))?;
+                            let hint = pw.hint.clone();
+                            self.store_password_token(pending_key, PasswordToken::new(pw))
+                                .await;
+                            Ok(QrPollOutcome::PasswordRequired {
+                                hint,
+                                session_blob: Zeroizing::new(client.session().save()),
+                            })
+                        }
+                        Err(e) => Err(map_invocation_error(&e)),
+                    }
+                }
+                Ok(tl::enums::auth::LoginToken::Success(ok)) => {
+                    let account_id = extract_auth_user_id(&ok.authorization)
+                        .ok_or(BackendError::Unauthorized)?;
+                    Ok(QrPollOutcome::Authorized {
+                        external_account_id: account_id,
+                        session_blob: Zeroizing::new(client.session().save()),
+                    })
+                }
+                Err(InvocationError::Rpc(rpc)) if rpc.name == "SESSION_PASSWORD_NEEDED" => {
+                    let tl::enums::account::Password::Password(pw) = client
+                        .invoke(&tl::functions::account::GetPassword {})
+                        .await
+                        .map_err(|e| map_invocation_error(&e))?;
+                    let hint = pw.hint.clone();
+                    self.store_password_token(pending_key, PasswordToken::new(pw))
+                        .await;
+                    Ok(QrPollOutcome::PasswordRequired {
+                        hint,
+                        session_blob: Zeroizing::new(client.session().save()),
+                    })
+                }
+                Err(e) => Err(map_invocation_error(&e)),
+            }
+        })
+    }
+
+    fn request_login_code<'a>(
+        &'a self,
+        pending_key: &'a str,
+        phone: &'a str,
+    ) -> BoxFuture<'a, Result<CodeRequestResult, BackendError>> {
+        Box::pin(async move {
+            let client = self.connect_session(None).await?;
+            let token = client
+                .request_login_code(phone)
+                .await
+                .map_err(|_| BackendError::Rejected)?;
+            self.store_login_token(pending_key, token).await;
+            Ok(CodeRequestResult {
+                session_blob: Zeroizing::new(client.session().save()),
+            })
+        })
+    }
+
+    fn sign_in_code<'a>(
+        &'a self,
+        pending_key: &'a str,
+        session_blob: &'a [u8],
+        code: &'a str,
+    ) -> BoxFuture<'a, Result<CodeSignInOutcome, BackendError>> {
+        Box::pin(async move {
+            let token = self
+                .take_login_token(pending_key)
+                .await
+                .ok_or(BackendError::Unauthorized)?;
+            let client = self.connect_session(Some(session_blob)).await?;
+            match client.sign_in(&token, code).await {
+                Ok(user) => Ok(CodeSignInOutcome::Authorized {
+                    external_account_id: user.id().to_string().into_bytes(),
+                    session_blob: Zeroizing::new(client.session().save()),
+                }),
+                Err(SignInError::PasswordRequired(pw_token)) => {
+                    let hint = pw_token.hint().map(str::to_owned);
+                    self.store_password_token(pending_key, pw_token).await;
+                    Ok(CodeSignInOutcome::PasswordRequired {
+                        hint,
+                        session_blob: Zeroizing::new(client.session().save()),
+                    })
+                }
+                Err(SignInError::InvalidCode | SignInError::SignUpRequired { .. }) => {
+                    Err(BackendError::InvalidInput)
+                }
+                Err(SignInError::InvalidPassword) => Err(BackendError::Unauthorized),
+                Err(SignInError::Other(e)) => Err(map_invocation_error(&e)),
+            }
+        })
+    }
+
+    fn check_password<'a>(
+        &'a self,
+        pending_key: &'a str,
+        session_blob: &'a [u8],
+        password: &'a str,
+    ) -> BoxFuture<'a, Result<crate::backend::AuthorizedSession, BackendError>> {
+        Box::pin(async move {
+            let token = self
+                .take_password_token(pending_key)
+                .await
+                .ok_or(BackendError::Unauthorized)?;
+            let client = self.connect_session(Some(session_blob)).await?;
+            match client.check_password(token, password).await {
+                Ok(user) => Ok(crate::backend::AuthorizedSession {
+                    external_account_id: user.id().to_string().into_bytes(),
+                    session_blob: Zeroizing::new(client.session().save()),
+                }),
+                Err(SignInError::InvalidPassword) => Err(BackendError::Unauthorized),
+                Err(SignInError::Other(e)) => Err(map_invocation_error(&e)),
+                Err(_) => Err(BackendError::Rejected),
+            }
+        })
+    }
+
+    fn session_status<'a>(
+        &'a self,
+        session_blob: &'a [u8],
+    ) -> BoxFuture<'a, Result<BackendSessionStatus, BackendError>> {
+        Box::pin(async move {
+            let client = self.connect_session(Some(session_blob)).await?;
+            let authorized = client
+                .is_authorized()
+                .await
+                .map_err(|e| map_invocation_error(&e))?;
+            if !authorized {
+                return Ok(BackendSessionStatus {
+                    authorized: false,
+                    external_account_id: None,
+                    detail: Some("telegram session requires re-authentication".to_owned()),
+                });
+            }
+            let me = client
+                .get_me()
+                .await
+                .map_err(|e| map_invocation_error(&e))?;
+            Ok(BackendSessionStatus {
+                authorized: true,
+                external_account_id: Some(me.id().to_string().into_bytes()),
+                detail: Some("telegram personal session active".to_owned()),
+            })
+        })
+    }
+
+    fn session_revoke<'a>(
+        &'a self,
+        pending_key: &'a str,
+        session_blob: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            self.clear_pending(pending_key).await;
+            if let Some(blob) = session_blob
+                && !blob.is_empty()
+            {
+                let client = self.connect_session(Some(blob)).await?;
+                if client.is_authorized().await.map_err(|e| map_invocation_error(&e))? {
+                    client.sign_out_disconnect().await.map_err(|_| BackendError::Unavailable)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn list_dialogs<'a>(
+        &'a self,
+        session_blob: &'a [u8],
+        cursor: Option<&'a [u8]>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<BackendDialogPage, BackendError>> {
+        Box::pin(async move {
+            let client = self.connect_session(Some(session_blob)).await?;
+            let offset: usize = cursor
+                .and_then(|c| std::str::from_utf8(c).ok())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let page_limit = limit.clamp(1, 100);
+            let mut iter = client.iter_dialogs();
+            let mut all = Vec::new();
+            while let Some(dialog) = iter.next().await.map_err(|e| map_invocation_error(&e))? {
+                let chat = dialog.chat();
+                let is_group = matches!(chat, Chat::Group(_) | Chat::Channel(_));
+                let title = {
+                    let name = chat.name().trim();
+                    if name.is_empty() {
+                        None
+                    } else {
+                        Some(name.to_owned())
+                    }
+                };
+                let last_activity_unix_ms = dialog
+                    .last_message
+                    .as_ref()
+                    .map(|m| m.date().timestamp_millis());
+                all.push(BackendDialogSummary {
+                    external_conversation_id: encode_peer_id(chat),
+                    title,
+                    is_group,
+                    last_activity_unix_ms,
+                });
+                if all.len() >= offset.saturating_add(page_limit).saturating_add(1)
+                    || all.len() >= MAX_DIALOGS_SCAN
+                {
+                    break;
+                }
+            }
+            let slice_start = offset.min(all.len());
+            let slice_end = slice_start.saturating_add(page_limit).min(all.len());
+            let has_more = all.len() > slice_end;
+            let dialogs = all[slice_start..slice_end].to_vec();
+            let next_cursor = has_more.then(|| slice_end.to_string().into_bytes());
+            Ok(BackendDialogPage {
+                dialogs,
+                next_cursor,
+            })
+        })
+    }
+
+    fn history_backfill<'a>(
+        &'a self,
+        session_blob: &'a [u8],
+        external_conversation_id: &'a [u8],
+        cursor: Option<&'a [u8]>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<BackendEventPage, BackendError>> {
+        Box::pin(async move {
+            let client = self.connect_session(Some(session_blob)).await?;
+            let chat = resolve_chat_by_external_id(&client, external_conversation_id).await?;
+            let page_limit = limit.clamp(1, MAX_MESSAGES_PER_CALL);
+            let offset_id: i32 = cursor
+                .and_then(|c| std::str::from_utf8(c).ok())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let mut iter = client.iter_messages(chat.pack()).limit(page_limit);
+            if offset_id > 0 {
+                iter = iter.offset_id(offset_id);
+            }
+            let mut events = Vec::new();
+            let mut oldest_id: Option<i32> = None;
+            while let Some(msg) = iter.next().await.map_err(|e| map_invocation_error(&e))? {
+                oldest_id = Some(msg.id());
+                let text = msg.text();
+                if text.is_empty() {
+                    continue;
+                }
+                let actor_id = msg.sender().as_ref().map(encode_peer_id);
+                events.push(BackendMessageEvent {
+                    external_event_id: format!("tg:msg:{}:{}", chat.id(), msg.id()).into_bytes(),
+                    external_conversation_id: external_conversation_id.to_vec(),
+                    external_actor_id: actor_id,
+                    text: text.to_owned(),
+                    occurred_at_unix_ms: msg.date().timestamp_millis(),
+                });
+            }
+            let next_cursor = oldest_id.map(|id| id.to_string().into_bytes());
+            Ok(BackendEventPage {
+                events,
+                next_cursor,
+            })
+        })
+    }
+
+    fn poll_events<'a>(
+        &'a self,
+        session_blob: &'a [u8],
+        cursor: Option<&'a [u8]>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<BackendEventPage, BackendError>> {
+        Box::pin(async move {
+            let client = self.connect_session(Some(session_blob)).await?;
+            let mut state: PollHighWaterCursor = cursor
+                .and_then(|raw| serde_json::from_slice(raw).ok())
+                .unwrap_or_default();
+            let max_events = limit.clamp(1, MAX_MESSAGES_PER_CALL);
+            let mut dialogs = client.iter_dialogs();
+            let mut events = Vec::new();
+            let mut scanned_dialogs = 0usize;
+
+            while let Some(dialog) = dialogs.next().await.map_err(|e| map_invocation_error(&e))? {
+                scanned_dialogs += 1;
+                let chat = dialog.chat();
+                let peer_bytes = encode_peer_id(chat);
+                let peer_key = String::from_utf8_lossy(&peer_bytes).into_owned();
+                let last_seen = state.dialog_last_ids.get(&peer_key).copied().unwrap_or(0);
+                let mut newest_seen = last_seen;
+
+                let mut msgs = client.iter_messages(chat.pack()).limit(20);
+                let mut batch = Vec::new();
+                while let Some(msg) = msgs.next().await.map_err(|e| map_invocation_error(&e))? {
+                    if msg.id() <= last_seen {
+                        break;
+                    }
+                    if msg.id() > newest_seen {
+                        newest_seen = msg.id();
+                    }
+                    if msg.text().is_empty() {
+                        continue;
+                    }
+                    // Messages the owner sent from Telegram itself are imported too, marked with the
+                    // reserved owner-outgoing actor so the runtime attributes them to the owner.
+                    let external_actor_id = if msg.outgoing() {
+                        Some(b"ucr:personal-owner-outgoing".to_vec())
+                    } else {
+                        msg.sender().as_ref().map(encode_peer_id)
+                    };
+                    batch.push(BackendMessageEvent {
+                        external_event_id: format!("tg:msg:{}:{}", chat.id(), msg.id())
+                            .into_bytes(),
+                        external_conversation_id: peer_bytes.clone(),
+                        external_actor_id,
+                        text: msg.text().to_owned(),
+                        occurred_at_unix_ms: msg.date().timestamp_millis(),
+                    });
+                }
+                batch.reverse();
+                for ev in batch {
+                    if events.len() < max_events {
+                        events.push(ev);
+                    }
+                }
+                if newest_seen > last_seen {
+                    state.dialog_last_ids.insert(peer_key, newest_seen);
+                }
+                if events.len() >= max_events || scanned_dialogs >= 32 {
+                    break;
+                }
+            }
+
+            let next_cursor = serde_json::to_vec(&state).ok();
+            Ok(BackendEventPage {
+                events,
+                next_cursor,
+            })
+        })
+    }
+
+    fn send_text<'a>(
+        &'a self,
+        session_blob: &'a [u8],
+        external_target: &'a [u8],
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>, BackendError>> {
+        Box::pin(async move {
+            if text.is_empty() || text.chars().count() > 4_096 {
+                return Err(BackendError::InvalidInput);
+            }
+            let client = self.connect_session(Some(session_blob)).await?;
+            let chat = resolve_chat_by_external_id(&client, external_target).await?;
+            let sent = client
+                .send_message(chat.pack(), text)
+                .await
+                .map_err(|e| map_invocation_error(&e))?;
+            Ok(format!("tg:msg:{}:{}", chat.id(), sent.id()).into_bytes())
+        })
+    }
+}

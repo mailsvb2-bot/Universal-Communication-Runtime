@@ -194,6 +194,12 @@ impl fmt::Debug for BridgeActionRecord {
     }
 }
 
+/// Reserved `external_actor_id` marker set by a personal-account driver on events that the
+/// account owner sent from the external messenger itself. It is not a provider peer id; the
+/// runtime imports such events as unsigned owner messages with external provenance and never
+/// relays them back to the same integration.
+pub const PERSONAL_BRIDGE_OWNER_OUTGOING_ACTOR: &[u8] = b"ucr:personal-owner-outgoing";
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct BridgeInboundEvent {
     pub scope: TenantScope,

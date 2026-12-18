@@ -1802,6 +1802,63 @@ impl BridgeAccountSessionStore for SqliteLocalStore {
     }
 }
 
+impl SqliteLocalStore {
+    /// Returns `true` when `owner_principal_id` owns at least one active personal-account bridge
+    /// registration in `scope`.
+    ///
+    /// # Errors
+    /// Returns explicit storage failures.
+    pub fn personal_bridge_registration_owned_by(
+        &self,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+    ) -> Result<bool, DurableStoreError> {
+        let namespace = namespace_storage_key(scope);
+        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        guard
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM bridge_registrations r JOIN bridge_registration_accounts a USING(tenant_id,namespace_present,namespace_id,integration_id) WHERE r.tenant_id=?1 AND r.namespace_present=?2 AND r.namespace_id=?3 AND a.account_mode='personal' AND a.owner_principal_id=?4 AND r.state='active')",
+                params![
+                    scope.tenant_id.as_opaque().as_str(),
+                    namespace.present,
+                    namespace.value,
+                    owner_principal_id.as_opaque().as_str(),
+                ],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|e| map_sqlite_error(&e))
+    }
+
+    /// Returns `true` when an accepted outbound bridge action of `integration_id` was assigned
+    /// exactly `external_message_id` by the provider. Used to recognise the echo of a message
+    /// that UCR itself sent, so it is not imported a second time.
+    ///
+    /// # Errors
+    /// Returns explicit storage failures.
+    pub fn bridge_action_accepted_external_message(
+        &self,
+        scope: &TenantScope,
+        integration_id: &IntegrationId,
+        external_message_id: &[u8],
+    ) -> Result<bool, DurableStoreError> {
+        let namespace = namespace_storage_key(scope);
+        let guard = self.connection.lock().map_err(|_| DurableStoreError::Internal)?;
+        guard
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM bridge_actions WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND integration_id=?4 AND state='accepted' AND external_message_id=?5)",
+                params![
+                    scope.tenant_id.as_opaque().as_str(),
+                    namespace.present,
+                    namespace.value,
+                    integration_id.as_opaque().as_str(),
+                    external_message_id,
+                ],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|e| map_sqlite_error(&e))
+    }
+}
+
 impl BridgeExternalContactStore for SqliteLocalStore {
     fn upsert_bridge_external_contact(
         &self,

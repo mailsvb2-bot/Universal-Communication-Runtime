@@ -15,6 +15,10 @@ pub const BRIDGE_DRIVERS_CONFIG_FILE_ENV: &str = "UCR_BRIDGE_DRIVERS_CONFIG_FILE
 /// Returns true only when `UCR_ENABLE_PERSONAL_BRIDGES` is explicitly set to `1` or `true`.
 #[must_use]
 pub fn personal_bridges_enabled_from_env() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = test_override::get().map(|o| o.personal_enabled) {
+        return enabled;
+    }
     std::env::var(PERSONAL_BRIDGES_FEATURE_ENV)
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
@@ -66,6 +70,11 @@ impl BridgeDriverRegistry {
     pub fn from_env() -> Result<Self, String> {
         let personal_enabled = personal_bridges_enabled_from_env();
         let mut registry = Self::new(personal_enabled);
+        #[cfg(test)]
+        if let Some(config_path) = test_override::get().and_then(|o| o.drivers_config_file) {
+            registry.load_config_file(Path::new(&config_path))?;
+            return Ok(registry);
+        }
         if let Ok(config_path) = std::env::var(BRIDGE_DRIVERS_CONFIG_FILE_ENV)
             && !config_path.trim().is_empty()
         {
@@ -79,8 +88,6 @@ impl BridgeDriverRegistry {
     /// # Errors
     /// Fails closed on invalid config, non-local endpoints, or disabled personal-bridge mode.
     pub fn load_config_file(&mut self, path: &Path) -> Result<(), String> {
-        let raw =
-            fs::read_to_string(path).map_err(|_| "read bridge drivers config file".to_owned())?;
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Config {
@@ -89,6 +96,8 @@ impl BridgeDriverRegistry {
                 drivers: Vec<ExternalDriverConfigEntry>,
             },
         }
+        let raw =
+            fs::read_to_string(path).map_err(|_| "read bridge drivers config file".to_owned())?;
         let config: Config = serde_json::from_str(&raw)
             .map_err(|_| "parse bridge drivers config JSON".to_owned())?;
         let entries = match config {
@@ -272,5 +281,32 @@ impl BridgeProvider for ArcDriverAdapter {
         limit: usize,
     ) -> Result<ucr_model::BridgeEventPage, ucr_bridge::BridgeProviderFailure> {
         self.0.poll_events(scope, integration_id, cursor, limit)
+    }
+}
+
+/// Test-only, thread-local configuration override (the crate forbids unsafe env mutation).
+#[cfg(test)]
+pub mod test_override {
+    use std::path::PathBuf;
+
+    #[derive(Clone, Debug, Default)]
+    pub struct BridgeTestConfig {
+        pub personal_enabled: bool,
+        pub drivers_config_file: Option<PathBuf>,
+        pub session_key_file: Option<PathBuf>,
+    }
+
+    thread_local! {
+        static CONFIG: std::cell::RefCell<Option<BridgeTestConfig>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub fn set(config: Option<BridgeTestConfig>) {
+        CONFIG.with(|c| *c.borrow_mut() = config);
+    }
+
+    #[must_use]
+    pub fn get() -> Option<BridgeTestConfig> {
+        CONFIG.with(|c| c.borrow().clone())
     }
 }
