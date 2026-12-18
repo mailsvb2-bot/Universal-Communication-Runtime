@@ -618,3 +618,17 @@ func TestProviderReferenceBindsMutableStore(t *testing.T) {
 		t.Fatal("missing state accepted")
 	}
 }
+
+func TestHMACSecretMatchesRuntimeLiteralBytes(t *testing.T) {
+	hexText := strings.Repeat("0123456789abcdef", 4)
+	if got := normalizeHMACSecret([]byte(" \t" + hexText + "\r\n")); string(got) != hexText {
+		t.Fatal("hex text must remain literal and surrounding whitespace must be removed")
+	}
+	raw := bytes.Repeat([]byte{0xff}, 32)
+	if !bytes.Equal(normalizeHMACSecret(raw), raw) {
+		t.Fatal("binary key must be preserved")
+	}
+	if len(normalizeHMACSecret(bytes.Repeat([]byte{' '}, 64))) >= MinHMACSecretBytes {
+		t.Fatal("whitespace-only key must fail length validation")
+	}
+}

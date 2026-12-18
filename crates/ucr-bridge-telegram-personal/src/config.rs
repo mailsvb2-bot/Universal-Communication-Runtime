@@ -178,52 +178,45 @@ pub fn env_flag_enabled(name: &str) -> bool {
     })
 }
 
-/// Reads an HMAC secret file (raw >=32 bytes or >=64 hex characters).
+/// Reads an HMAC secret file using the runtime registry's literal-byte convention.
+/// Valid UTF-8 is trimmed; non-UTF-8 bytes are preserved. Hex and base64 text
+/// are literal HMAC key bytes, not implicitly decoded.
 ///
 /// # Errors
 /// Fails closed if the file cannot be read or contains fewer than 32 secret bytes.
 pub fn read_hmac_secret_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
-    let raw = fs::read(path).map_err(|_| "failed to read HMAC secret file".to_owned())?;
-    if let Ok(text) = std::str::from_utf8(&raw) {
-        let trimmed = text.trim();
-        if trimmed.len() >= MIN_HMAC_SECRET_BYTES * 2
-            && trimmed.len().is_multiple_of(2)
-            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-            && let Ok(decoded) = decode_hex(trimmed)
-            && decoded.len() >= MIN_HMAC_SECRET_BYTES
-        {
-            return Ok(Zeroizing::new(decoded));
-        }
-        let trimmed_bytes = trimmed.as_bytes();
-        if trimmed_bytes.len() >= MIN_HMAC_SECRET_BYTES {
-            return Ok(Zeroizing::new(trimmed_bytes.to_vec()));
-        }
-    }
-    if raw.len() >= MIN_HMAC_SECRET_BYTES {
-        return Ok(Zeroizing::new(raw));
-    }
-    Err("HMAC secret must be at least 32 bytes".to_owned())
+    let raw =
+        Zeroizing::new(fs::read(path).map_err(|_| "failed to read HMAC secret file".to_owned())?);
+    normalize_hmac_secret(&raw)
 }
 
-fn decode_hex(hex: &str) -> Result<Vec<u8>, ()> {
-    let bytes = hex.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return Err(());
+fn normalize_hmac_secret(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    let bytes = std::str::from_utf8(raw).map_or(raw, |text| text.trim().as_bytes());
+    if bytes.len() < MIN_HMAC_SECRET_BYTES {
+        return Err("HMAC secret must be at least 32 bytes".to_owned());
     }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
+    Ok(Zeroizing::new(bytes.to_vec()))
 }
 
-const fn hex_nibble(b: u8) -> Result<u8, ()> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(()),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_secret_matches_runtime_registry_literal_bytes() {
+        let hex = "0123456789abcdef".repeat(4);
+        let padded = format!(" \t{hex}\r\n");
+        assert_eq!(
+            normalize_hmac_secret(padded.as_bytes())
+                .expect("hex text")
+                .as_slice(),
+            hex.as_bytes()
+        );
+        let raw = [0xff; 32];
+        assert_eq!(
+            normalize_hmac_secret(&raw).expect("binary key").as_slice(),
+            raw
+        );
+        assert!(normalize_hmac_secret(&[b' '; 64]).is_err());
     }
 }
