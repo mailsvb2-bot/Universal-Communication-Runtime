@@ -67,7 +67,9 @@ export function createBridgeApiClient(fetchImpl = globalThis.fetch.bind(globalTh
       response = await fetchImpl(path, {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
+        // Match the canonical first-party POST guard; the browser supplies Origin
+        // and the independent HttpOnly device cookie.
+        headers: { "Content-Type": "application/json", "X-UCR-First-Party-Request": "v1" },
         body: JSON.stringify(payload),
       });
     } catch {
