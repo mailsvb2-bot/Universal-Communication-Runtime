@@ -393,19 +393,26 @@ pub(super) fn dispatch(
                     limit,
                 )
                 .map_err(|_| StatusCode::BAD_GATEWAY)?;
-            let dialogs: Vec<Value> = page
-                .dialogs
-                .into_iter()
-                .map(|d| {
-                    use base64::Engine as _;
-                    json!({
-                        "externalConversationIdB64": base64::engine::general_purpose::STANDARD.encode(d.external_conversation_id),
-                        "title": d.title,
-                        "isGroup": d.is_group,
-                        "lastActivityUnixMs": d.last_activity_unix_ms,
-                    })
-                })
-                .collect();
+            let mut dialogs: Vec<Value> = Vec::with_capacity(page.dialogs.len());
+            for d in page.dialogs {
+                use base64::Engine as _;
+                let unread = crate::bridge_supervisor::personal_dialog_unread(
+                    state.store.as_ref(),
+                    &scope,
+                    &owner,
+                    &integration_id,
+                    &d.external_conversation_id,
+                )
+                .map_err(|_| StatusCode::FORBIDDEN)?;
+                dialogs.push(json!({
+                    "externalConversationIdB64": base64::engine::general_purpose::STANDARD.encode(d.external_conversation_id),
+                    "title": d.title,
+                    "isGroup": d.is_group,
+                    "lastActivityUnixMs": d.last_activity_unix_ms,
+                    "unreadCount": unread.unread_count,
+                    "bound": unread.bound,
+                }));
+            }
             Ok(json!({
                 "dialogs": dialogs,
                 "nextCursorB64": page.next_cursor.map(|c| {

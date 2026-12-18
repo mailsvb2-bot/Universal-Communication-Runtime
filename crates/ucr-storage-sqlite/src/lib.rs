@@ -26,6 +26,7 @@ mod message_store;
 mod offline_group_store;
 mod organization_store;
 mod permission_store;
+mod personal_bridge_read_store;
 mod personal_node_store;
 mod principal_identity_binding_store;
 mod recording_provider_store;
@@ -126,7 +127,8 @@ const SQLITE_SCHEMA_V59: u32 = 59;
 const SQLITE_SCHEMA_V60: u32 = 60;
 const SQLITE_SCHEMA_V61: u32 = 61;
 const SQLITE_SCHEMA_V62: u32 = 62;
-pub const SQLITE_SCHEMA_VERSION: u32 = 62;
+const SQLITE_SCHEMA_V63: u32 = 63;
+pub const SQLITE_SCHEMA_VERSION: u32 = 63;
 pub const UCR_SQLITE_APPLICATION_ID: u32 = 0x5543_5231;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const V2_OBJECTS_SQL: &str = "
@@ -725,7 +727,7 @@ fn initialize_or_validate_schema(connection: &mut Connection) -> Result<(), Dura
         return Err(DurableStoreError::UnsupportedSchemaVersion);
     }
     if version == SQLITE_SCHEMA_VERSION {
-        return verify_schema_v62(connection);
+        return verify_schema_v63(connection);
     }
     migrate_known_schema_to_current(connection, version)
 }
@@ -797,16 +799,36 @@ fn migrate_known_schema_to_current(
             SQLITE_SCHEMA_V59 => migrate_v59_to_v60(connection)?,
             SQLITE_SCHEMA_V60 => migrate_v60_to_v61(connection)?,
             SQLITE_SCHEMA_V61 => migrate_v61_to_v62(connection)?,
+            SQLITE_SCHEMA_V62 => migrate_v62_to_v63(connection)?,
             _ => return Err(DurableStoreError::UnsupportedSchemaVersion),
         }
         version += 1;
     }
-    verify_schema_v62(connection)
+    verify_schema_v63(connection)
 }
 
 fn verify_schema_v62(connection: &Connection) -> Result<(), DurableStoreError> {
     verify_schema_v61(connection)?;
     bridge_store::verify_v62_objects(connection)
+}
+
+fn verify_schema_v63(connection: &Connection) -> Result<(), DurableStoreError> {
+    verify_schema_v62(connection)?;
+    personal_bridge_read_store::verify_v63_objects(connection)
+}
+
+/// Additive migration: owner read markers for personal-bridge external dialogs.
+fn migrate_v62_to_v63(connection: &mut Connection) -> Result<(), DurableStoreError> {
+    verify_schema_v62(connection)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| map_sqlite_error(&e))?;
+    personal_bridge_read_store::create_v63_objects(&transaction)?;
+    transaction
+        .pragma_update(None, "user_version", SQLITE_SCHEMA_V63)
+        .map_err(|e| map_sqlite_error(&e))?;
+    transaction.commit().map_err(|e| map_sqlite_error(&e))?;
+    verify_schema_v63(connection)
 }
 
 fn migrate_v61_to_v62(connection: &mut Connection) -> Result<(), DurableStoreError> {
@@ -1272,6 +1294,7 @@ fn initialize_schema_v23(connection: &mut Connection) -> Result<(), DurableStore
     bridge_store::create_v60_objects(&transaction)?;
     bridge_store::create_v61_objects(&transaction)?;
     bridge_store::create_v62_objects(&transaction)?;
+    personal_bridge_read_store::create_v63_objects(&transaction)?;
     transaction
         .pragma_update(None, "application_id", UCR_SQLITE_APPLICATION_ID)
         .map_err(|error| map_sqlite_error(&error))?;
@@ -1283,7 +1306,7 @@ fn initialize_schema_v23(connection: &mut Connection) -> Result<(), DurableStore
         .map_err(|error| map_sqlite_error(&error))?;
     // Verify the FULL current shape, so a fresh database can never be stamped
     // current while missing a newer object.
-    verify_schema_v62(connection)
+    verify_schema_v63(connection)
 }
 
 fn migrate_v1_to_v2(connection: &mut Connection) -> Result<(), DurableStoreError> {
@@ -2359,7 +2382,7 @@ fn test_restore_v49_mls_transition_shape(connection: &Connection) -> Result<(), 
 #[cfg(test)]
 fn test_remove_v60_objects(connection: &Connection) -> Result<(), rusqlite::Error> {
     connection.execute_batch(
-        "DROP TABLE IF EXISTS bridge_external_contacts; DROP TABLE IF EXISTS bridge_account_sessions; DROP TABLE IF EXISTS bridge_registration_accounts; DROP TABLE IF EXISTS bridge_ingress_halts; DROP TABLE IF EXISTS bridge_inbound_seen_v61;",
+        "DROP TABLE IF EXISTS personal_bridge_dialog_reads; DROP TABLE IF EXISTS bridge_external_contacts; DROP TABLE IF EXISTS bridge_account_sessions; DROP TABLE IF EXISTS bridge_registration_accounts; DROP TABLE IF EXISTS bridge_ingress_halts; DROP TABLE IF EXISTS bridge_inbound_seen_v61;",
     )
 }
 

@@ -342,7 +342,15 @@ where
     }
 
     /// Persist one deterministic, unsigned external text envelope for an explicitly
-    /// provisioned sender and device. Never claim endpoint encryption or a device signature.
+    /// provisioned sender. Never claim endpoint encryption or a device signature.
+    ///
+    /// The sender arrives through the external bridge, not from any UCR device, so
+    /// `author_device` is the deterministic non-device external sentinel of the integration.
+    /// No UCR device of the bound identity is chosen or required: the number of the sender's
+    /// devices must not decide whether an external message is imported, and no device may be
+    /// recorded as the author of a message it did not send. The binding checks are unchanged:
+    /// the external identity binding must exist, its identity must be provider-verified and
+    /// platform-managed and not expired, and the sender principal must be bound to it.
     /// # Errors
     /// Rejects missing mappings, incompatible group policy or invalid sender bindings.
     pub fn persist_inbound_message(
@@ -350,12 +358,10 @@ where
         sender: &ScopedPrincipal,
         event: &BridgeInboundEvent,
         external_namespace: &str,
-        device_id: &ucr_model::DeviceId,
     ) -> Result<DurableRecordStatus, OverlayError>
     where
         S: ucr_core::IdentityStore
             + ucr_core::ExternalIdentityBindingStore
-            + ucr_core::DeviceLifecycleStore
             + ucr_core::PrincipalIdentityBindingStore
             + ucr_core::GroupMessageStore,
     {
@@ -398,7 +404,7 @@ where
             &event.scope,
             ucr_protocol::BRIDGE_INGRESS_AUTHOR_PERMISSION,
         )?;
-        let device = self.inbound_sender_device(sender, event, external_namespace, device_id)?;
+        self.verify_inbound_sender_binding(sender, event, external_namespace)?;
         let kind = match sender.principal.kind {
             PrincipalKind::Person => ActorKind::Person,
             PrincipalKind::Bot => ActorKind::Bot,
@@ -421,8 +427,8 @@ where
                 on_behalf_of: Some(sender.principal.principal_id.clone()),
             },
             author_device: DeviceRef {
-                device_id: device.device_id,
-                identity_id: device.identity_id,
+                device_id: ucr_protocol::bridge_external_device_id(&event.integration_id),
+                identity_id: ucr_protocol::bridge_external_identity_id(&event.integration_id),
             },
             created_at_unix_ms: event.occurred_at_unix_ms,
             logical_order: 0,
@@ -569,17 +575,15 @@ where
             })
     }
 
-    fn inbound_sender_device(
+    fn verify_inbound_sender_binding(
         &self,
         sender: &ScopedPrincipal,
         event: &BridgeInboundEvent,
         external_namespace: &str,
-        device_id: &ucr_model::DeviceId,
-    ) -> Result<ucr_model::DeviceDescriptor, OverlayError>
+    ) -> Result<(), OverlayError>
     where
         S: ucr_core::IdentityStore
             + ucr_core::ExternalIdentityBindingStore
-            + ucr_core::DeviceLifecycleStore
             + ucr_core::PrincipalIdentityBindingStore,
     {
         let external_actor = event
@@ -609,17 +613,10 @@ where
             .store
             .principal_identity_binding(&event.scope, &sender.principal)?
             .ok_or(OverlayError::InvalidEvent)?;
-        let device = self
-            .store
-            .device(&event.scope, device_id)?
-            .ok_or(OverlayError::InvalidEvent)?;
-        if identity.identity_id != principal.identity_id
-            || device.identity_id != identity.identity_id
-            || device.state != ucr_model::DeviceLifecycleState::Active
-        {
+        if identity.identity_id != principal.identity_id {
             return Err(OverlayError::InvalidEvent);
         }
-        Ok(device)
+        Ok(())
     }
 }
 

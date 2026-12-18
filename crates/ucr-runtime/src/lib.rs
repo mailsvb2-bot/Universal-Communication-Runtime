@@ -1603,6 +1603,55 @@ impl ucr_core::AuthorizationEvaluator for AuthRef<'_> {
     }
 }
 
+/// Holds the per-integration bridge ingress lease for one personal outbound send and releases it
+/// on drop, including on every error path.
+struct PersonalOutboundIngressLease<'a> {
+    store: &'a SqliteLocalStore,
+    lease_kind: String,
+    holder: String,
+}
+
+impl<'a> PersonalOutboundIngressLease<'a> {
+    fn acquire(
+        store: &'a SqliteLocalStore,
+        scope: &ucr_model::TenantScope,
+        integration: &ucr_model::IntegrationId,
+    ) -> Result<Self, ucr_bridge::BridgeError> {
+        use ucr_bridge::BridgeError;
+        let lease_kind = bridge_ingress_worker_kind(scope, integration);
+        let holder = generate_opaque_id()
+            .map_err(|_| BridgeError::Store(ucr_core::DurableStoreError::Unavailable))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let now = runtime_now_unix_ms()
+                .map_err(|_| BridgeError::Store(ucr_core::DurableStoreError::Unavailable))?;
+            if store
+                .try_acquire_runtime_worker_lease(&lease_kind, holder.as_str(), now, 300_000)
+                .map_err(BridgeError::Store)?
+            {
+                return Ok(Self {
+                    store,
+                    lease_kind,
+                    holder: holder.as_str().to_owned(),
+                });
+            }
+            if std::time::Instant::now() >= deadline {
+                // Nothing was sent or stored; the caller may retry with the same idempotency key.
+                return Err(BridgeError::ActionInFlight);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for PersonalOutboundIngressLease<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .store
+            .release_runtime_worker_lease(&self.lease_kind, &self.holder);
+    }
+}
+
 impl ProductionRuntime {
     /// Initializes a durable UCR `SQLite` database without creating credentials, identities,
     /// permissions, test transports, or other development bootstrap state.
@@ -1793,7 +1842,8 @@ impl ProductionRuntime {
     ) -> Result<Option<usize>, String> {
         use ucr_core::{
             BridgeAccountSessionStore, BridgeExternalContactStore, BridgeRegistrationStore,
-            ExternalIdentityBindingStore, IdentityDeviceLookupStore, PrincipalIdentityLookupStore,
+            ExternalIdentityBindingStore,
+            PrincipalIdentityLookupStore,
         };
         use ucr_model::{
             AccountMode, BridgeAuthState, BridgeExternalContact, PrincipalKind, PrincipalRef,
@@ -1865,20 +1915,17 @@ impl ProductionRuntime {
                         let [principal] = principals.as_slice() else {
                             return Err(BridgeError::EventBindingMismatch);
                         };
-                        let devices = store.active_devices_for_identity(
-                            &event.scope,
-                            &identity.identity_id,
-                            2,
-                        )?;
-                        let [device] = devices.as_slice() else {
-                            return Err(BridgeError::EventBindingMismatch);
-                        };
+                        // The message came from the external bridge, not from a UCR device of the
+                        // sender. Requiring exactly one active device dropped messages of users
+                        // with several devices (or none), and picking one device would attribute
+                        // the message to a device that did not send it. The overlay records the
+                        // non-device external sentinel and keeps every binding check.
                         let sender = ScopedPrincipal {
                             scope: event.scope.clone(),
                             principal: principal.principal.clone(),
                         };
                         overlay
-                            .persist_inbound_message(&sender, event, namespace, &device.device_id)
+                            .persist_inbound_message(&sender, event, namespace)
                             .map_err(|error| match error {
                                 ucr_overlay::OverlayError::Authorization(error) => {
                                     BridgeError::Authorization(error)
@@ -2117,6 +2164,12 @@ impl ProductionRuntime {
                 return Err(BridgeError::MessageBindingMismatch);
             }
         }
+        // Hold the per-integration ingress lease from before the canonical reply is stored until
+        // the ledger transition to `accepted`. The provider can expose the echo of this send as
+        // soon as it accepts it, but no ingress poll of this integration can run until the
+        // external message id is recorded as accepted, so the echo is recognised and not imported
+        // a second time. Taking the lease first also means a busy reply stores nothing.
+        let lease = PersonalOutboundIngressLease::acquire(store, &owner.scope, integration)?;
         let action_id =
             ucr_protocol::bridge_outbound_action_id(&owner.scope, integration, idempotency_key);
         let resolved_message_id = if let Some(msg_id) = canonical_message_id {
@@ -2209,8 +2262,11 @@ impl ProductionRuntime {
         };
         let owner_authorization =
             crate::bridge_supervisor::PersonalBridgeOwnerAuthorization::new(store, owner.clone());
-        ucr_bridge::BridgeRuntime::new(&owner_authorization, store)
-            .execute(owner, &action, provider)
+        let outcome =
+            ucr_bridge::BridgeRuntime::new(&owner_authorization, store).execute(owner, &action, provider);
+        // `lease` is released here, after the ledger records the acceptance and its external id.
+        drop(lease);
+        outcome
     }
 
     /// Exposes the underlying durable `SQLite` store for canonical runtime workers.

@@ -25,6 +25,7 @@ const PENDING_TOKEN_TTL: Duration = Duration::from_mins(10);
 const MAX_PENDING_TOKENS: usize = 256;
 const MAX_DIALOGS_SCAN: usize = 200;
 const MAX_MESSAGES_PER_CALL: usize = 100;
+const MAX_DIALOGS_PER_POLL: usize = 32;
 
 struct PendingAuthEntry {
     created_at: Instant,
@@ -49,9 +50,37 @@ impl fmt::Debug for GrammersTelegramBackend {
     }
 }
 
+/// Emits the oldest messages of one dialog first and returns the new high-water mark.
+///
+/// `batch` holds every message newer than `last_seen`, oldest first; `None` is a message without
+/// text, which produces no event. The mark advances only up to the last message actually emitted
+/// (or passed as textless), and `complete` is false when the page capacity stopped emission, so
+/// the remaining messages are read again on the next poll instead of being skipped.
+fn take_dialog_batch(
+    last_seen: i32,
+    batch: Vec<(i32, Option<BackendMessageEvent>)>,
+    capacity: usize,
+) -> (Vec<BackendMessageEvent>, i32, bool) {
+    let mut emitted = Vec::new();
+    let mut mark = last_seen;
+    for (id, event) in batch {
+        if let Some(event) = event {
+            if emitted.len() >= capacity {
+                return (emitted, mark, false);
+            }
+            emitted.push(event);
+        }
+        mark = id;
+    }
+    (emitted, mark, true)
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PollHighWaterCursor {
     dialog_last_ids: BTreeMap<String, i32>,
+    /// Dialog index to start the next poll from (round-robin scan).
+    #[serde(default)]
+    next_dialog_index: usize,
 }
 
 impl GrammersTelegramBackend {
@@ -541,59 +570,86 @@ impl TelegramBackend for GrammersTelegramBackend {
                 .and_then(|raw| serde_json::from_slice(raw).ok())
                 .unwrap_or_default();
             let max_events = limit.clamp(1, MAX_MESSAGES_PER_CALL);
+            // Start where the previous poll stopped, so dialogs beyond the per-poll scan window
+            // are eventually reached instead of being starved by the first dialogs.
+            let mut all_dialogs = Vec::new();
             let mut dialogs = client.iter_dialogs();
+            while let Some(dialog) = dialogs.next().await.map_err(|e| map_invocation_error(&e))? {
+                let chat = dialog.chat();
+                all_dialogs.push((encode_peer_id(chat), chat.pack(), chat.id()));
+                if all_dialogs.len() >= MAX_DIALOGS_SCAN {
+                    break;
+                }
+            }
+            let total = all_dialogs.len();
+            let start = if total == 0 {
+                0
+            } else {
+                state.next_dialog_index % total
+            };
             let mut events = Vec::new();
             let mut scanned_dialogs = 0usize;
+            let mut next_index = start;
 
-            while let Some(dialog) = dialogs.next().await.map_err(|e| map_invocation_error(&e))? {
-                scanned_dialogs += 1;
-                let chat = dialog.chat();
-                let peer_bytes = encode_peer_id(chat);
+            while scanned_dialogs < total && scanned_dialogs < MAX_DIALOGS_PER_POLL {
+                let index = (start + scanned_dialogs) % total;
+                let (peer_bytes, peer, chat_id) = all_dialogs[index].clone();
                 let peer_key = String::from_utf8_lossy(&peer_bytes).into_owned();
                 let last_seen = state.dialog_last_ids.get(&peer_key).copied().unwrap_or(0);
-                let mut newest_seen = last_seen;
 
-                let mut msgs = client.iter_messages(chat.pack()).limit(20);
-                let mut batch = Vec::new();
+                // Read every message newer than the high-water mark (newest first), not a fixed
+                // window, so a burst larger than the window is not skipped.
+                let mut msgs = client.iter_messages(peer);
+                let mut batch: Vec<(i32, Option<BackendMessageEvent>)> = Vec::new();
                 while let Some(msg) = msgs.next().await.map_err(|e| map_invocation_error(&e))? {
                     if msg.id() <= last_seen {
                         break;
                     }
-                    if msg.id() > newest_seen {
-                        newest_seen = msg.id();
-                    }
-                    if msg.text().is_empty() {
-                        continue;
-                    }
                     // Messages the owner sent from Telegram itself are imported too, marked with the
                     // reserved owner-outgoing actor so the runtime attributes them to the owner.
-                    let external_actor_id = if msg.outgoing() {
-                        Some(b"ucr:personal-owner-outgoing".to_vec())
+                    // Messages without text (media, service messages) carry no event but still
+                    // advance the mark once every older message has been emitted.
+                    let event = if msg.text().is_empty() {
+                        None
                     } else {
-                        msg.sender().as_ref().map(encode_peer_id)
+                        let external_actor_id = if msg.outgoing() {
+                            Some(b"ucr:personal-owner-outgoing".to_vec())
+                        } else {
+                            msg.sender().as_ref().map(encode_peer_id)
+                        };
+                        Some(BackendMessageEvent {
+                            external_event_id: format!("tg:msg:{}:{}", chat_id, msg.id())
+                                .into_bytes(),
+                            external_conversation_id: peer_bytes.clone(),
+                            external_actor_id,
+                            text: msg.text().to_owned(),
+                            occurred_at_unix_ms: msg.date().timestamp_millis(),
+                        })
                     };
-                    batch.push(BackendMessageEvent {
-                        external_event_id: format!("tg:msg:{}:{}", chat.id(), msg.id())
-                            .into_bytes(),
-                        external_conversation_id: peer_bytes.clone(),
-                        external_actor_id,
-                        text: msg.text().to_owned(),
-                        occurred_at_unix_ms: msg.date().timestamp_millis(),
-                    });
+                    batch.push((msg.id(), event));
                 }
                 batch.reverse();
-                for ev in batch {
-                    if events.len() < max_events {
-                        events.push(ev);
-                    }
+                // Emit oldest first and advance the mark only up to the last message actually
+                // emitted; anything that did not fit into this page is read again next time.
+                let capacity = max_events.saturating_sub(events.len());
+                let (emitted, mark, complete) =
+                    take_dialog_batch(last_seen, batch, capacity);
+                events.extend(emitted);
+                if mark > last_seen {
+                    state.dialog_last_ids.insert(peer_key, mark);
                 }
-                if newest_seen > last_seen {
-                    state.dialog_last_ids.insert(peer_key, newest_seen);
+                scanned_dialogs += 1;
+                if !complete {
+                    // Continue with this dialog on the next poll.
+                    next_index = index;
+                    break;
                 }
-                if events.len() >= max_events || scanned_dialogs >= 32 {
+                next_index = (index + 1) % total;
+                if events.len() >= max_events {
                     break;
                 }
             }
+            state.next_dialog_index = next_index;
 
             let next_cursor = serde_json::to_vec(&state).ok();
             Ok(BackendEventPage {
@@ -621,5 +677,65 @@ impl TelegramBackend for GrammersTelegramBackend {
                 .map_err(|e| map_invocation_error(&e))?;
             Ok(format!("tg:msg:{}:{}", chat.id(), sent.id()).into_bytes())
         })
+    }
+}
+
+#[cfg(test)]
+mod poll_batch_tests {
+    use super::*;
+
+    fn ev(id: i32) -> BackendMessageEvent {
+        BackendMessageEvent {
+            external_event_id: format!("tg:msg:1:{id}").into_bytes(),
+            external_conversation_id: b"tg:user:1".to_vec(),
+            external_actor_id: None,
+            text: format!("m{id}"),
+            occurred_at_unix_ms: 0,
+        }
+    }
+
+    #[test]
+    fn page_limit_never_advances_past_unemitted_messages() {
+        let batch = vec![(11, Some(ev(11))), (12, Some(ev(12))), (13, Some(ev(13))), (14, Some(ev(14)))];
+        let (emitted, mark, complete) = take_dialog_batch(10, batch, 2);
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].text, "m11");
+        assert_eq!(mark, 12, "mark stops at the last emitted message");
+        assert!(!complete);
+        // Next poll reads 13 and 14.
+        let batch = vec![(13, Some(ev(13))), (14, Some(ev(14)))];
+        let (emitted, mark, complete) = take_dialog_batch(mark, batch, 2);
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(mark, 14);
+        assert!(complete);
+    }
+
+    #[test]
+    fn burst_larger_than_previous_fixed_window_is_fully_delivered_across_polls() {
+        let all: Vec<(i32, Option<BackendMessageEvent>)> = (1..=25).map(|id| (id, Some(ev(id)))).collect();
+        let (first, mark, complete) = take_dialog_batch(0, all.clone(), 100);
+        assert_eq!(first.len(), 25, "no 20-message window truncation");
+        assert_eq!(mark, 25);
+        assert!(complete);
+        let (second, mark2, _) = take_dialog_batch(0, all, 10);
+        assert_eq!(second.len(), 10);
+        assert_eq!(mark2, 10);
+    }
+
+    #[test]
+    fn textless_messages_advance_mark_without_events() {
+        let batch = vec![(5, None), (6, Some(ev(6))), (7, None)];
+        let (emitted, mark, complete) = take_dialog_batch(4, batch, 10);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(mark, 7);
+        assert!(complete);
+    }
+
+    #[test]
+    fn old_cursor_without_rotation_index_still_parses() {
+        let parsed: PollHighWaterCursor =
+            serde_json::from_slice(br#"{"dialog_last_ids":{"tg:user:1":9}}"#).expect("parse");
+        assert_eq!(parsed.next_dialog_index, 0);
+        assert_eq!(parsed.dialog_last_ids.get("tg:user:1"), Some(&9));
     }
 }

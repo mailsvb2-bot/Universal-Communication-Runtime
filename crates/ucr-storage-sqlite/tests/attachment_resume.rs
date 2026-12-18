@@ -128,7 +128,7 @@ fn sqlite_v44_migrates_to_v45_without_inventing_attachment_state() {
         connection
             .execute_batch(
                 "PRAGMA foreign_keys=OFF;
-                 DROP TABLE IF EXISTS bridge_external_contacts; DROP TABLE IF EXISTS bridge_account_sessions; DROP TABLE IF EXISTS bridge_registration_accounts; DROP TABLE IF EXISTS bridge_ingress_halts; DROP TABLE IF EXISTS bridge_inbound_seen_v61; DROP TABLE IF EXISTS bridge_inbound_seen;
+                 DROP TABLE IF EXISTS personal_bridge_dialog_reads; DROP TABLE IF EXISTS bridge_external_contacts; DROP TABLE IF EXISTS bridge_account_sessions; DROP TABLE IF EXISTS bridge_registration_accounts; DROP TABLE IF EXISTS bridge_ingress_halts; DROP TABLE IF EXISTS bridge_inbound_seen_v61; DROP TABLE IF EXISTS bridge_inbound_seen;
                  DROP TABLE IF EXISTS bridge_ingress_checkpoints;
                  -- Remove newer objects when constructing the v44 fixture.
                  -- This is an authentic pre-v52 historical database. A recovery

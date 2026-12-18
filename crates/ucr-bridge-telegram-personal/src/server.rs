@@ -384,14 +384,13 @@ impl<B: TelegramBackend + 'static> DriverService<B> {
             return (400, br#"{"error":"invalid_json"}"#.to_vec());
         };
         let key = pending_key(&req.scope, &req.integration_id, &req.owner_principal_id);
-        let blob = match req
+        let Ok(blob) = req
             .driver_session_blob_b64
             .as_deref()
             .map(b64_dec)
             .transpose()
-        {
-            Ok(blob) => blob,
-            Err(_) => return (400, br#"{"error":"invalid_session_blob"}"#.to_vec()),
+        else {
+            return (400, br#"{"error":"invalid_session_blob"}"#.to_vec());
         };
         match self.backend.session_revoke(&key, blob.as_deref()).await {
             Ok(()) => {

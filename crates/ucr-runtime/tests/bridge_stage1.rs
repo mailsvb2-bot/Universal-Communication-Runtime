@@ -771,3 +771,243 @@ fn rpc_bridge_driver_full_interactive_lifecycle_over_loopback_http_hmac() {
     let _ = std::fs::remove_file(db_path.with_extension("sqlite-wal"));
     let _ = std::fs::remove_file(db_path.with_extension("sqlite-shm"));
 }
+
+/// Bot path: an external sender bound to a UCR person is imported regardless of how many active
+/// devices that person has, and the imported message never names one of those devices. An
+/// unbound (unknown) sender is still rejected and no account is created for it.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bot_ingress_imports_bound_sender_with_several_devices_without_attributing_a_device() {
+    use ucr_core::ExternalIdentityBindingStore as _;
+    use ucr_model::ExternalIdentityBinding;
+    let db_path = temp_db_path("bot-ingress-multidevice");
+    let _ = ProductionRuntime::initialize_database(&db_path).expect("init db");
+    let runtime = ProductionRuntime::open_existing(&db_path).expect("open runtime");
+    let store = SqliteLocalStore::open(&db_path).expect("open store");
+
+    let scope = test_scope();
+    let sender_id = PrincipalId::from_opaque(oid("person-bot-peer"));
+    let sender = ScopedPrincipal {
+        scope: scope.clone(),
+        principal: PrincipalRef {
+            principal_id: sender_id.clone(),
+            kind: PrincipalKind::Person,
+        },
+    };
+    let poller = ScopedPrincipal {
+        scope: scope.clone(),
+        principal: PrincipalRef {
+            principal_id: PrincipalId::from_opaque(oid("svc-bot-poller")),
+            kind: PrincipalKind::ServiceAccount,
+        },
+    };
+    let integration_id = IntegrationId::from_opaque(oid("integ-tg-bot-1"));
+
+    let identity_id = IdentityId::from_opaque(oid("id-bot-peer"));
+    store
+        .persist_identity(&IdentityRecord {
+            scope: scope.clone(),
+            identity_id: identity_id.clone(),
+            evidence: IdentityEvidence::ExternalProviderVerified,
+            ownership: IdentityOwnership::PlatformManaged,
+            expires_at_unix_ms: None,
+        })
+        .expect("install external identity");
+    store
+        .persist_principal_identity_binding(&PrincipalIdentityBinding {
+            scope: scope.clone(),
+            principal: sender.principal.clone(),
+            identity_id: identity_id.clone(),
+        })
+        .expect("bind principal to identity");
+    let device_ids: Vec<DeviceId> = ["dev-bot-desktop", "dev-bot-phone", "dev-bot-tablet"]
+        .iter()
+        .map(|dev| DeviceId::from_opaque(oid(dev)))
+        .collect();
+    for device_id in &device_ids {
+        store
+            .register_device(
+                &scope,
+                &DeviceDescriptor {
+                    device_id: device_id.clone(),
+                    identity_id: identity_id.clone(),
+                    state: DeviceLifecycleState::Active,
+                },
+            )
+            .expect("install device");
+    }
+    store
+        .persist_external_identity_binding(&ExternalIdentityBinding {
+            scope: scope.clone(),
+            integration_id: integration_id.clone(),
+            external_namespace: "vendor.telegram".to_owned(),
+            external_entity_id: b"tg-user-777".to_vec(),
+            identity_id: identity_id.clone(),
+        })
+        .expect("bind external sender");
+
+    for perm in [
+        BRIDGE_EVENTS_READ_PERMISSION,
+        BRIDGE_REGISTRATION_READ_PERMISSION,
+        EXTERNAL_IDENTITY_BINDING_READ_PERMISSION,
+        IDENTITY_READ_PERMISSION,
+        DEVICE_READ_PERMISSION,
+    ] {
+        grant(&store, &poller, perm);
+    }
+    for perm in [
+        BRIDGE_EVENTS_READ_PERMISSION,
+        GROUP_READ_PERMISSION,
+        MESSAGE_WRITE_PERMISSION,
+        BRIDGE_INGRESS_AUTHOR_PERMISSION,
+    ] {
+        grant(&store, &sender, perm);
+    }
+
+    store
+        .install_bridge_registration(&BridgeRegistration {
+            scope: scope.clone(),
+            integration_id: integration_id.clone(),
+            manifest: test_manifest("vendor.telegram.bot"),
+            state: BridgeRegistrationState::Active,
+            generation: 1,
+            account_mode: AccountMode::Bot,
+            owner_principal_id: None,
+        })
+        .expect("install bot registration");
+
+    let conversation = ConversationRef {
+        conversation_id: ConversationId::from_opaque(oid("conv-bot-dm")),
+        kind: ConversationKind::PrivateGroup,
+    };
+    store
+        .create_group(
+            &ConversationRecord {
+                scope: scope.clone(),
+                conversation: conversation.clone(),
+                parent_conversation_id: None,
+            },
+            &GroupRecord {
+                scope: scope.clone(),
+                group_id: GroupId::from_opaque(oid("grp-bot-dm")),
+                conversation: conversation.clone(),
+                ownership: GroupOwnership::PersonOwned(sender.principal.clone()),
+                history_policy: GroupHistoryPolicy::FullHistory,
+                delivery_policy: DeliveryPolicy::Durable,
+                crypto_state: GroupCryptoState {
+                    capability_id: None,
+                    epoch: 0,
+                    state_ref: None,
+                },
+                public_policy: None,
+                media_state: GroupMediaState::Idle,
+                bridge_mappings: vec![GroupBridgeMapping {
+                    integration_id: integration_id.clone(),
+                    external_group_id: b"tg-bot-chat-777".to_vec(),
+                }],
+                replication_generation: 0,
+                revision: 0,
+            },
+            &sender,
+        )
+        .expect("create group");
+
+    let bound_event = BridgeInboundEvent {
+        scope: scope.clone(),
+        integration_id: integration_id.clone(),
+        external_event_id: b"tg-bot-msg-1".to_vec(),
+        external_conversation_id: b"tg-bot-chat-777".to_vec(),
+        external_actor_id: Some(b"tg-user-777".to_vec()),
+        capability: BridgeCapability::Text,
+        payload: b"hello from bound sender with three devices".to_vec(),
+        occurred_at_unix_ms: 1_700_000_000_300,
+    };
+    let expected_msg_id = ucr_protocol::bridge_inbound_message_id(&bound_event).expect("message id");
+    let provider = StaticPersonalProvider {
+        manifest: test_manifest("vendor.telegram.bot"),
+        events: vec![bound_event],
+    };
+    let accepted = runtime
+        .dispatch_bridge_ingress_once(&poller, &integration_id, &provider, "vendor.telegram")
+        .expect("bot ingress dispatch");
+    assert_eq!(accepted, Some(1), "bound sender with 3 devices must be imported");
+
+    let msg = store
+        .message(&scope, &expected_msg_id)
+        .expect("load message")
+        .expect("persisted message");
+    assert_eq!(msg.author.actor_id.as_opaque(), sender_id.as_opaque());
+    assert_eq!(
+        msg.author_device.device_id,
+        ucr_protocol::bridge_external_device_id(&integration_id),
+        "external message must not be attributed to a UCR device"
+    );
+    assert_eq!(
+        msg.author_device.identity_id,
+        ucr_protocol::bridge_external_identity_id(&integration_id)
+    );
+    assert!(!device_ids.contains(&msg.author_device.device_id));
+    assert!(msg.signature.is_none());
+
+    let _ = std::fs::remove_file(&db_path);
+}
+
+/// Bot path: an unknown external sender without an explicit binding is still rejected, even
+/// though device count no longer matters.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bot_ingress_still_rejects_unknown_sender_without_binding() {
+    let db_path = temp_db_path("bot-ingress-unknown");
+    let _ = ProductionRuntime::initialize_database(&db_path).expect("init db");
+    let runtime = ProductionRuntime::open_existing(&db_path).expect("open runtime");
+    let store = SqliteLocalStore::open(&db_path).expect("open store");
+    let scope = test_scope();
+    let poller = ScopedPrincipal {
+        scope: scope.clone(),
+        principal: PrincipalRef {
+            principal_id: PrincipalId::from_opaque(oid("svc-bot-poller")),
+            kind: PrincipalKind::ServiceAccount,
+        },
+    };
+    let integration_id = IntegrationId::from_opaque(oid("integ-tg-bot-2"));
+    for perm in [
+        BRIDGE_EVENTS_READ_PERMISSION,
+        BRIDGE_REGISTRATION_READ_PERMISSION,
+        EXTERNAL_IDENTITY_BINDING_READ_PERMISSION,
+        IDENTITY_READ_PERMISSION,
+        DEVICE_READ_PERMISSION,
+    ] {
+        grant(&store, &poller, perm);
+    }
+    store
+        .install_bridge_registration(&BridgeRegistration {
+            scope: scope.clone(),
+            integration_id: integration_id.clone(),
+            manifest: test_manifest("vendor.telegram.bot"),
+            state: BridgeRegistrationState::Active,
+            generation: 1,
+            account_mode: AccountMode::Bot,
+            owner_principal_id: None,
+        })
+        .expect("install bot registration");
+    let unknown_event = BridgeInboundEvent {
+        scope: scope.clone(),
+        integration_id: integration_id.clone(),
+        external_event_id: b"tg-bot-msg-unknown".to_vec(),
+        external_conversation_id: b"tg-bot-chat-unknown".to_vec(),
+        external_actor_id: Some(b"tg-user-unknown".to_vec()),
+        capability: BridgeCapability::Text,
+        payload: b"hello from stranger".to_vec(),
+        occurred_at_unix_ms: 1_700_000_000_400,
+    };
+    let expected_msg_id =
+        ucr_protocol::bridge_inbound_message_id(&unknown_event).expect("message id");
+    let provider = StaticPersonalProvider {
+        manifest: test_manifest("vendor.telegram.bot"),
+        events: vec![unknown_event],
+    };
+    let result = runtime.dispatch_bridge_ingress_once(&poller, &integration_id, &provider, "vendor.telegram");
+    assert!(result.is_err(), "unknown sender must fail closed: {result:?}");
+    assert!(store.message(&scope, &expected_msg_id).expect("load").is_none());
+    let _ = std::fs::remove_file(&db_path);
+}

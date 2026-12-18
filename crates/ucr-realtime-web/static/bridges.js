@@ -458,6 +458,8 @@ export class PersonalBridgesController {
       this.state.openDialogB64 = externalConversationIdB64;
       this.state.openDialogGroupId = bound.groupId || null;
       this.state.messages = Array.isArray(res.messages) ? res.messages : [];
+      // The server marked the newest page as read while returning it.
+      this._clearUnread(externalConversationIdB64);
       return res;
     } catch (err) {
       if (!this._isCurrent(gen)) return null;
@@ -484,7 +486,47 @@ export class PersonalBridgesController {
       );
       if (!this._isCurrent(gen) || this.state.openDialogB64 !== open) return null;
       this.state.messages = Array.isArray(res.messages) ? res.messages : [];
+      this._clearUnread(open);
       this._emit();
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  _clearUnread(externalConversationIdB64) {
+    for (const dlg of this.state.dialogs) {
+      if (dlg.externalConversationIdB64 === externalConversationIdB64) dlg.unreadCount = 0;
+    }
+  }
+
+  // Re-reads the already loaded dialog list from the provider to update unread marks.
+  // Does nothing while no list is loaded, and never replaces pages loaded with "more".
+  async refreshDialogUnread() {
+    if (!this.state.binding || this.state.dialogs.length === 0 || this.state.busy) return null;
+    if (this.state.authState !== "active" || this.state.featureDisabled) return null;
+    const gen = this.state.generation;
+    try {
+      const res = await this.api.listDialogs(
+        this.state.binding,
+        this.state.providerId,
+        this.state.integrationId,
+        null,
+        Math.max(50, this.state.dialogs.length),
+      );
+      if (!this._isCurrent(gen)) return null;
+      const fresh = new Map(
+        (Array.isArray(res.dialogs) ? res.dialogs : []).map((d) => [d.externalConversationIdB64, d]),
+      );
+      let changed = false;
+      for (const dlg of this.state.dialogs) {
+        const next = fresh.get(dlg.externalConversationIdB64);
+        if (next && next.unreadCount !== dlg.unreadCount) {
+          dlg.unreadCount = next.unreadCount;
+          changed = true;
+        }
+      }
+      if (changed) this._emit();
       return res;
     } catch {
       return null;
@@ -711,7 +753,15 @@ export function mountPersonalBridgesPanel(section) {
         void controller.openDialog(dlg.externalConversationIdB64);
       });
 
-      li.append(title, badge, openBtn);
+      const unreadCount = Number(dlg.unreadCount) || 0;
+      if (unreadCount > 0 && st.openDialogB64 !== dlg.externalConversationIdB64) {
+        const unread = document.createElement("span");
+        unread.className = "pl-bridge-unread";
+        unread.textContent = `Новые: ${unreadCount}`;
+        li.append(title, badge, unread, openBtn);
+      } else {
+        li.append(title, badge, openBtn);
+      }
       if (st.openDialogB64 === dlg.externalConversationIdB64) {
         const history = document.createElement("ol");
         history.className = "pl-bridge-messages";
@@ -747,6 +797,7 @@ export function mountPersonalBridgesPanel(section) {
   setInterval(() => {
     if (typeof document !== "undefined" && document.hidden) return;
     void controller.refreshOpenDialog();
+    void controller.refreshDialogUnread();
   }, 5000);
 
   const syncTarget = () => controller.setTarget(providerEl.value, integrationEl.value);

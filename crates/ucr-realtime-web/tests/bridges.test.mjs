@@ -166,3 +166,33 @@ test("reset on logout fences in-flight status response", async () => {
   assert.equal(ctrl.state.binding, null);
   assert.equal(ctrl.state.authState, "unlinked");
 });
+
+test("unread marks from dialog list are kept and cleared after the owner opens the dialog", async () => {
+  const dialog = (unread) => ({
+    externalConversationIdB64: "dGc6dXNlcjo5OTk=",
+    title: "Alice",
+    isGroup: false,
+    lastActivityUnixMs: 1700000000000,
+    unreadCount: unread,
+    bound: true,
+  });
+  const { fetchImpl, calls } = mockFetchSequence([
+    async () => ({ status: 200, json: { authState: "active", linked: true } }),
+    async () => ({ status: 200, json: { dialogs: [dialog(3)], nextCursorB64: null } }),
+    async () => ({ status: 200, json: { groupId: "g-1", status: "persisted", external: true, e2ee: false } }),
+    async () => ({ status: 200, json: { messages: [], external: true, e2ee: false } }),
+    async () => ({ status: 200, json: { dialogs: [dialog(2)], nextCursorB64: null } }),
+  ]);
+  const ctrl = new PersonalBridgesController(createBridgeApiClient(fetchImpl));
+  await ctrl.setVerifiedSession(VERIFIED_BINDING, 1);
+  await ctrl.loadDialogs();
+  assert.equal(ctrl.state.dialogs[0].unreadCount, 3);
+
+  await ctrl.openDialog("dGc6dXNlcjo5OTk=");
+  assert.equal(ctrl.state.dialogs[0].unreadCount, 0, "opening marks the dialog read");
+
+  ctrl.state.openDialogB64 = null;
+  await ctrl.refreshDialogUnread();
+  assert.equal(calls.at(-1).url, "/v1/first-party/bridge/dialogs/list");
+  assert.equal(ctrl.state.dialogs[0].unreadCount, 2, "background refresh updates unread marks");
+});

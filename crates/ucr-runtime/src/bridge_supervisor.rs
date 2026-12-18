@@ -983,7 +983,44 @@ pub fn read_personal_dialog_messages(
         )
         .map_err(|e| format!("read conversation messages: {e:?}"))?;
     let external_device = ucr_protocol::bridge_external_device_id(integration_id);
-    Ok(messages
+    // Only the newest page is what the owner sees when opening the dialog; reading an older
+    // page must not mark newer, unseen messages as read.
+    if before_logical_order.is_none()
+        && let Some(latest) = messages.iter().map(|message| message.logical_order).max()
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        store
+            .mark_personal_bridge_dialog_read(
+                scope,
+                owner_principal_id,
+                integration_id,
+                external_conversation_id,
+                latest,
+                now,
+            )
+            .map_err(|e| format!("mark external dialog read: {e:?}"))?;
+    }
+    let mut visible = Vec::with_capacity(messages.len());
+    for message in messages {
+        let from_owner =
+            message.author.actor_id.as_opaque() == owner_principal_id.as_opaque();
+        // An echo of a UCR send that was imported before its action became `accepted` (for
+        // example after a crash between provider acceptance and the ledger update) is the same
+        // owner message that already exists canonically. Hide it by external id, never by text;
+        // messages the owner really sent from the external messenger have other ids.
+        if from_owner
+            && message.origin.integration_id.as_ref() == Some(integration_id)
+            && store
+                .message_is_echo_of_accepted_bridge_action(scope, integration_id, &message.message_id)
+                .map_err(|e| format!("check echo of bridge action: {e:?}"))?
+        {
+            continue;
+        }
+        visible.push(message);
+    }
+    Ok(visible
         .into_iter()
         .map(|message| {
             let bridged = message.origin.integration_id.is_some()
@@ -1072,4 +1109,45 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
         b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => Err("invalid hex character in bridge session key".to_owned()),
     }
+}
+
+/// Unread state of one external dialog for its owner, derived from canonical storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PersonalDialogUnreadView {
+    pub unread_count: u64,
+    pub bound: bool,
+}
+
+/// Returns how many peer messages of an external dialog the owner has not seen yet.
+/// A dialog that has no canonical group yet has nothing stored and reports zero.
+///
+/// # Errors
+/// Fails closed if the integration is not the owner's personal registration or storage fails.
+pub fn personal_dialog_unread(
+    store: &ucr_storage_sqlite::SqliteLocalStore,
+    scope: &TenantScope,
+    owner_principal_id: &PrincipalId,
+    integration_id: &IntegrationId,
+    external_conversation_id: &[u8],
+) -> Result<PersonalDialogUnreadView, String> {
+    use ucr_core::GroupStore as _;
+    verify_personal_registration_owner(store, scope, owner_principal_id, integration_id, None)?;
+    let Some(group) = store
+        .group_for_bridge_mapping(scope, integration_id, external_conversation_id)
+        .map_err(|e| format!("lookup bridge mapping: {e:?}"))?
+    else {
+        return Ok(PersonalDialogUnreadView::default());
+    };
+    let unread = store
+        .personal_bridge_dialog_unread(
+            scope,
+            owner_principal_id,
+            integration_id,
+            &group.conversation.conversation_id,
+        )
+        .map_err(|e| format!("count unread external messages: {e:?}"))?;
+    Ok(PersonalDialogUnreadView {
+        unread_count: unread.unread_count,
+        bound: true,
+    })
 }
