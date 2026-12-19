@@ -275,6 +275,20 @@ finishMls(true);
 await pendingMls;
 assert.equal(preflightJoinAttempts,0,"a late successful MLS preflight cannot bypass Hangup");
 context.active.terminating=false;
+const originalHint=values.get(hintKey);
+values.set(hintKey,JSON.stringify({...JSON.parse(originalHint),stopRequested:true}));
+context.prepareFirstPartyEndpointMls=async()=>{throw new Error("persisted stop cannot begin media");};
+await beginMedia(call.callId);
+assert.equal(preflightJoinAttempts,0);
+values.set(hintKey,originalHint);
+
+let finishReauthMls;
+context.prepareFirstPartyEndpointMls=()=>new Promise(resolve=>{finishReauthMls=resolve;});
+const staleMls=beginMedia(call.callId);
+context.uiAuthGeneration++;
+finishReauthMls(true);
+await staleMls;
+assert.equal(preflightJoinAttempts,0,"same-scope re-authentication fences stale MLS before issuing Join");
 context.prepareFirstPartyEndpointMls=async()=>true;
 
 // A delayed accepted-Call Join cannot navigate to an ended/replaced Call.

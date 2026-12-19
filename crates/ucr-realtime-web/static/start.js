@@ -1746,6 +1746,13 @@ async function beginMedia(callId) {
   const selectedScope = accountScope;
   const selectedGeneration = uiAuthGeneration;
   const selectedLocator = activeCallLocator();
+  const stillSelected=()=>uiAuthGeneration===selectedGeneration&&accountScope===selectedScope&&
+    active?.call?.callId===callId&&!active.terminating&&active.call.state==="active"&&
+    activeCallLocator()===selectedLocator;
+  if(selectedLocator){
+    try{if(JSON.parse(selectedLocator)?.stopRequested===true)return;}
+    catch(_){return;}
+  }
   // This coordinator permits Join ONLY after the recipient has accepted
   // and the canonical owner reports ACTIVE. It never creates trust or keys.
   // A real endpoint-owned MLS group and the recipient's independently
@@ -1768,6 +1775,7 @@ async function beginMedia(callId) {
     throw error;
   }
   finally{if(mlsPreparation===preparation)mlsPreparation=null;}
+  if(!stillSelected())return;
   if(!mlsReady){
     let conferenceActive=false;
     try{conferenceActive=sessionStorage.getItem("ucrConferenceMediaActive")==="1";}catch(_){}
@@ -1798,9 +1806,7 @@ async function beginMedia(callId) {
   }
   // A slow MLS preflight can outlive Hangup or a Device switch. Revalidate
   // immediately before the irreversible signed Join request.
-  if(navigating||accountScope!==selectedScope||!active||
-     active.terminating||active.call.callId!==callId||
-     active.call.state!=="active"||activeCallLocator()!==selectedLocator)return;
+  if(navigating||!stillSelected())return;
   navigating = true;
   let handoffComplete=false;
   try {
@@ -1815,11 +1821,7 @@ async function beginMedia(callId) {
   if (!grant || grant.callId !== callId) throw Error("Call admission mismatch");
   // Periodic inspection may replace the object for the SAME active Call.
   // Fence by canonical Call/Device state, not mutable UI object identity.
-  if (uiAuthGeneration !== selectedGeneration ||
-      accountScope !== selectedScope || !active ||
-      active.terminating || active.call.callId !== callId ||
-      active.call.state !== "active" ||
-      activeCallLocator() !== selectedLocator) return;
+  if (!stillSelected()) return;
   setCallStage(3, active?.call.media === "video" ? "Допуск подтверждён. Открывается защищённый видеоэкран…" : "Допуск подтверждён. Открывается защищённый экран аудиосвязи…");
   const next = new URL("/client.html",location.origin);
   // The signed media Join names the derived Group Call. Preserve only the

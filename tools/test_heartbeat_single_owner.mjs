@@ -125,6 +125,20 @@ await check("P1-1 owner: server verdicts unchanged",async()=>{
   assert.match(html,/heartbeatTimer=setInterval\(ucrHeartbeatTick,interval\);/);
   assert.equal((html.match(/heartbeat\(\)\.catch\(e=>ucrHandleHeartbeatFailure\(generation,e\)\)/g)||[]).length,3);
 });
+await check("C04: only confirmed lost admission permits fresh Join",async()=>{
+  for(const [code,auto] of [["heartbeat_session_lost",true],["heartbeat_join_superseded",false],
+                           ["heartbeat_rejected",false],["request_failed",false]]){
+    const st=ownerContext();
+    st.c.fail(7,{status:409,code});
+    assert.equal(st.ended.length,1);
+    assert.equal(st.ended[0].auto,auto,code);
+  }
+  const st=ownerContext();
+  st.c.fail(7,{status:503,code:"heartbeat_unavailable"});
+  assert.equal(st.ended.length,0,"backend unavailability is not session expiry");
+  assert.equal(st.suspended,1);
+});
+
 await check("P1-2 fast resume 1/2/4 s",async()=>{
   const st=ownerContext();
   st.c.suspendDirectNetworkMedia.generation=7;

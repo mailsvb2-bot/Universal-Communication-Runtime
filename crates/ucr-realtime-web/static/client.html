@@ -7178,8 +7178,11 @@ function ucrHandleHeartbeatFailure(generation,e){
   }
   if(suspendDirectNetworkMedia.generation===generation&&transient)ucrNoteSuspendedHeartbeatFailure(e);
   if(transient&&suspendDirectNetworkMedia(generation))return;
-  const fresh=joinedDirectMediaLifetime()&&[401,409].includes(e?.status);
-  void endUnverifiedMedia(generation,e?.code==="heartbeat_rejected"?"Conference access ended by host or server policy.":"Conference authorization could not be verified; media capture stopped.",transient||fresh);
+  const fresh=joinedDirectMediaLifetime()&&e?.code==="heartbeat_session_lost";
+  const reason=e?.code==="heartbeat_join_superseded"?"This call is already open in another session.":
+    e?.code==="heartbeat_rejected"?"Conference access ended by host or server policy.":
+    fresh?"The previous media connection has expired.":"Conference authorization could not be verified; media capture stopped.";
+  void endUnverifiedMedia(generation,reason,transient||fresh);
 }
 // Bounded fast resume after a network suspension: probe the SAME heartbeat
 // tick at 1, 2, 4, 4, ... s instead of waiting up to a full interval (15 s).

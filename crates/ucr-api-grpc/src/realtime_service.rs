@@ -1169,11 +1169,11 @@ where
             decode_realtime_lookup_fields(request.scope, request.call_id, request.session_id);
         let heartbeat_token = token.as_ref().ok().cloned();
         let heartbeat_lookup = lookup.as_ref().ok().cloned();
+        let mut failure_reason = None;
         let result = match (token, lookup) {
             (Ok(token), Ok((scope, call_id, session_id))) => self
-                .authenticated_claims(&token, &scope, &call_id, &session_id)
+                .authenticated_heartbeat_claims(&token, &scope, &call_id, &session_id)
                 .and_then(|claims| {
-                    self.require_accepted_conference_participant(&claims)?;
                     let now = self.now()?;
                     // A first-party media Call must echo the exact Join lease.
                     // A zero generation is legacy compatibility only for other
@@ -1192,12 +1192,24 @@ where
                             request.expected_session_sequence,
                             now,
                         )
-                        .map_err(map_registry_error)?
+                        .map_err(|error| {
+                            if claims.uses_joined_connection_lifetime()
+                                && error == RealtimeRegistryError::HeartbeatSessionMissing
+                            {
+                                failure_reason =
+                                    Some(pb::RealtimeHeartbeatFailureReason::SessionLost as i32);
+                            }
+                            map_registry_error(error)
+                        })?
                         .is_none()
                     {
                         // Check and liveness update happen atomically in the
                         // canonical registry; a stale heartbeat cannot revive
                         // a newer Join's live receive roster.
+                        if claims.uses_joined_connection_lifetime() {
+                            failure_reason =
+                                Some(pb::RealtimeHeartbeatFailureReason::JoinSuperseded as i32);
+                        }
                         return Err(CanonicalError::new(CanonicalErrorCode::Conflict));
                     }
                     let admission = self.realtime_admission_state(&claims)?;
@@ -1238,6 +1250,11 @@ where
             result: Some(result),
             admission_state,
             media_policy,
+            failure_reason: if admission_state == pb::RealtimeAdmissionState::CallEnded as i32 {
+                None
+            } else {
+                failure_reason
+            },
         }))
     }
 
@@ -2901,6 +2918,14 @@ where
         self.registry
             .require_active_session(claims, now)
             .map_err(map_registry_error)?;
+        self.require_redeemed_direct_claims(claims, now)
+    }
+
+    fn require_redeemed_direct_claims(
+        &self,
+        claims: &RealtimeSessionClaims,
+        now: i64,
+    ) -> Result<(), CanonicalError> {
         let record = self
             .store
             .conference_join_grant(&claims.scope, &claims.session_id)
@@ -3194,6 +3219,33 @@ where
         {
             return Err(CanonicalError::new(CanonicalErrorCode::Unauthenticated));
         }
+        Ok(claims)
+    }
+
+    // Heartbeat still requires the live registry entry to *succeed*. Check
+    // the same durable Call and Device permission first so only the exact
+    // authorized caller can learn that its own entry no longer exists.
+    fn authenticated_heartbeat_claims(
+        &self,
+        token: &str,
+        scope: &TenantScope,
+        call_id: &CallId,
+        session_id: &SessionId,
+    ) -> Result<RealtimeSessionClaims, CanonicalError> {
+        if !call_id.as_opaque().as_str().starts_with("fp-m-") {
+            let claims = self.authenticated_claims(token, scope, call_id, session_id)?;
+            self.require_accepted_conference_participant(&claims)?;
+            return Ok(claims);
+        }
+        let claims = self
+            .join_issuer
+            .verify_identity_for_terminal_reason(token)
+            .map_err(map_join_token_error)?;
+        if claims.scope != *scope || claims.call_id != *call_id || claims.session_id != *session_id
+        {
+            return Err(CanonicalError::new(CanonicalErrorCode::Unauthenticated));
+        }
+        self.require_redeemed_direct_claims(&claims, self.now()?)?;
         Ok(claims)
     }
 
@@ -5513,10 +5565,12 @@ fn map_registry_error(error: RealtimeRegistryError) -> CanonicalError {
         RealtimeRegistryError::CapacityExceeded => {
             CanonicalError::new(CanonicalErrorCode::ResourceExhausted)
         }
-        RealtimeRegistryError::ClockRollback => {
+        RealtimeRegistryError::ClockRollback
+        | RealtimeRegistryError::HeartbeatBackendUnavailable => {
             CanonicalError::new(CanonicalErrorCode::TemporarilyUnavailable)
         }
-        RealtimeRegistryError::SessionUnavailable => {
+        RealtimeRegistryError::SessionUnavailable
+        | RealtimeRegistryError::HeartbeatSessionMissing => {
             CanonicalError::new(CanonicalErrorCode::NotFound)
         }
         RealtimeRegistryError::SequenceOverflow => {
