@@ -202,8 +202,11 @@ function ucrRecordRtpSample(now,h){
       "pairState","consentAgeMs","audioReportFresh","videoReportFresh","measuredAudioWireKbps","sealedVideoDelta","openedAudioDelta","openedVideoDelta",
       "cameraIntent","cameraSourceMuted","videoEncodingActive","sourceVideoDelta","encodedVideoDelta",
       "sfuAudioDelta","sfuAudioStallMs","fecPackets","detailBlock","upProbeBlock","captureLevel","inAudioRms",
-      "appliedCameraCapBps","appliedScreenCapBps"]};
+      "appliedCameraCapBps","appliedScreenCapBps","transportRecoveryPhase","routeTrafficAdvancing","jitterOutput"]};
   const w=h.neteq?.last;
+  const recovery=typeof restarting!=="undefined"?restarting:null;
+  const recoveryPhase=recovery?(recovery.ice===true?"ice-restart":"peer-rebuild"):
+    typeof webrtcRetryTimer!=="undefined"&&webrtcRetryTimer?"backoff":"idle";
   ucrTimeline.rows.push([now,h.samples,h.last.bweKbps,h.last.rttMs,h.quality.target,h.quality.videoCapBps,
     h.voice.ptime,h.voice.remoteLoss,h.video.remoteLoss,h.audio.freshPlayout?w.concealedPct:null,
     h.audio.freshPlayout?w.jbMs:null,h.video.decodedFps,h.video.receivedKbps,h.recovery.videoState,!!document.hidden,
@@ -213,7 +216,7 @@ function ucrRecordRtpSample(now,h){
     window.__ucrIceSnapshot?.relayProtocol??null,window.__ucrIceSnapshot?.relayEvidence??null,
     h.path?.networkType??null,typeof ucrNetworkType==="function"&&typeof navigator!=="undefined"?
       ucrNetworkType((navigator.connection||navigator.mozConnection||navigator.webkitConnection)?.type):null,
-    typeof restarting!=="undefined"&&!!restarting,h.last.pair??null,h.last.consentAgeMs??null,
+    recoveryPhase==="ice-restart",h.last.pair??null,h.last.consentAgeMs??null,
     h.last.audioReportFresh??null,h.last.videoReportFresh??null,
     Number.isFinite(h.voice.measuredWireBps)?Math.ceil(h.voice.measuredWireBps/1000):null,
     h.last.sealedVideoDelta??null,h.last.openedAudioDelta??null,h.last.openedVideoDelta??null,
@@ -223,7 +226,8 @@ function ucrRecordRtpSample(now,h){
     h.audio.sampledNetEq?w.fec??null:null,h.quality.detailBlock??null,h.quality.upProbeBlock??null,
     Number.isFinite(h.audio.captureLevel)?Math.round(h.audio.captureLevel*10000)/10000:null,
     Number.isFinite(h.audio.inRms)?Math.round(h.audio.inRms*10000)/10000:null,
-    h.quality.appliedCameraCapBps??null,h.quality.appliedScreenCapBps??null]);
+    h.quality.appliedCameraCapBps??null,h.quality.appliedScreenCapBps??null,
+    recoveryPhase,window.__ucrIceSnapshot?.routeTrafficAdvancing??null,h.audio.jitterOutput??null]);
   if(ucrTimeline.rows.length>1200){ucrTimeline.rows.shift();ucrTimeline.dropped++;}
 }
 async function ucrBindDiagnosticHistory(){
@@ -322,7 +326,12 @@ const ucrDiagnosticAllowedPaths=new Set([
 ]);
 function ucrRecordDiagnostic(event,category="runtime"){
   const safe=String(event).replace(/[^a-zA-Z0-9_ .:()/-]/g,"?").slice(0,180);
-  const entry={time:new Date().toISOString(),category,safe};
+  const monotonic=typeof performance!=="undefined"?performance.now():null;
+  if(event==="Join requested"||!Number.isFinite(ucrRecordDiagnostic.origin))
+    ucrRecordDiagnostic.origin=monotonic;
+  const elapsedMs=Number.isFinite(monotonic)&&Number.isFinite(ucrRecordDiagnostic.origin)?
+    Math.max(0,Math.round(monotonic-ucrRecordDiagnostic.origin)):null;
+  const entry={time:new Date().toISOString(),elapsedMs,category,safe};
   if(event==="Join requested"){
     ucrDiagnosticsHead.length=0;ucrDiagnosticsEvents.length=0;ucrPreLeaveSnapshot=null;
     ucrHistoryIdentity=ucrHistoryAttempt=ucrTimeline=null;ucrHistoryLastWrite=0;
@@ -816,18 +825,33 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
     localType==="relay"?"relay":localType==="prflx"&&relayProtocol?"turn-reported":"unverified";
   pc.__ucrIceProof=live&&current&&(!elevated||route==="relay"||route==="turn-reported")
     ?{at,pairId:transport.selectedCandidatePairId,emitted}:null;
+  // Byte progression only proves traffic on the browser-selected pair:
+  // it is not E2EE playout or verified TURN. Never export the pair identifier.
+  const sent=pair?.bytesSent,received=pair?.bytesReceived;
+  const countable=live&&current&&[sent,received].every(n=>Number.isSafeInteger(n)&&n>=0);
+  const previous=pc.__ucrIceTraffic;
+  const same=previous?.gather===ucrIceGather&&previous.pairId===transport?.selectedCandidatePairId;
+  const comparable=countable&&same&&sent>=previous.sent&&received>=previous.received;
+  const traffic=comparable?(sent>previous.sent||received>previous.received):null;
+  pc.__ucrIceTraffic=countable?{gather:ucrIceGather,pairId:transport.selectedCandidatePairId,sent,received}:null;
   window.__ucrIceSnapshot={
     connectionState:pc.connectionState||null,iceConnectionState:pc.iceConnectionState||null,
     iceGatheringState:pc.iceGatheringState||null,sdpComplete:!!(pc.localDescription&&pc.remoteDescription),
     iceServerKinds:kinds,offeredIceServerKinds:ucrOfferedIceKinds||"pending",
     localCandidateType:localType,remoteCandidateType:ucrSanitizeCandidateType(remote?.candidateType),
     gatheredLocalTypes:gathered,relayProtocol,observedPolicy:policy,selectedAt:at,
-    relayEvidence:elevated?route:null,...ucrPrivacyRouteSnapshot()
+    relayEvidence:elevated?route:null,routeTrafficAdvancing:traffic,...ucrPrivacyRouteSnapshot()
   };
   const totals=window.__ucrRecoveryTotals;
   if(elevated&&totals&&(pc.connectionState==="connected"||blocked)){
     totals.relaySamples=(totals.relaySamples||0)+1;
+    // Keep the release check conservative for old and new dashboards: all
+    // non-verified samples still count against relay-only certification.
     totals.unverifiedRelaySamples=(totals.unverifiedRelaySamples||0)+(route==="relay"?0:1);
+    const key={relay:"confirmedRelaySamples","turn-reported":"turnReportedSamples",
+      unverified:"unknownRelaySamples",blocked:"blockedRelaySamples"}[route];
+    totals[key]=(totals[key]||0)+1;
+    if(route!=="relay"&&traffic===true)totals.unverifiedRelayTrafficSamples=(totals.unverifiedRelayTrafficSamples||0)+1;
   }
   ucrShowRelayRoute(elevated?route:null,relayProtocol);
   if(blocked&&typeof peer!=="undefined"&&peer===pc&&sessionActive&&mediaActive){
@@ -3063,12 +3087,15 @@ async function ucrApplyVoicePtime(pc,ptime){
 // to the remote voice. Rates in percent of received samples; keeps the worst
 // of the last 30 windows plus totals. Counts only, no audio content.
 function ucrRecordNetEqWindow(health,prev,cur){
-  const a=prev.neteq,b=cur.neteq,samples=b.samples-a.samples;
-  if(!(samples>0)||b.jbEmitted<a.jbEmitted||b.jbDelay<a.jbDelay||b.discarded<a.discarded||
+  const a=prev.neteq,b=cur.neteq,samples=b.samples-a.samples,elapsed=cur.at-prev.at;
+  if(!(elapsed>0&&elapsed<=3000&&samples>0)||b.jbEmitted<a.jbEmitted||b.jbDelay<a.jbDelay||
+     b.jbTarget<a.jbTarget||b.discarded<a.discarded||b.removed<a.removed||b.inserted<a.inserted||
      b.events<a.events||cur.aConcealed<prev.aConcealed||b.silentConcealed<a.silentConcealed)return;
   const pct=x=>Math.round(10000*Math.max(0,x)/samples)/100;
   const emitted=b.jbEmitted-a.jbEmitted;
   const concealed=cur.aConcealed-prev.aConcealed,silent=b.silentConcealed-a.silentConcealed;
+  // Different reporting generations can otherwise manufacture clean speech.
+  if(silent>concealed||concealed>samples)return;
   // NetEq may keep accounting for synthetic silence with no audio leaving
   // the jitter buffer. Preserve speech distortion and total outage separately.
   const w={concealedPct:pct(concealed-silent),concealedTotalPct:pct(concealed),silentConcealedPct:pct(silent),
@@ -3166,6 +3193,7 @@ function ucrStartNativeRtpHealth(pc){
     if(prev&&typeof ucrRecordNetEqWindow==="function")ucrRecordNetEqWindow(health,prev,cur);
     a.sampledNetEq=before!==health.neteq?.last;
     a.freshPlayout=false;
+    a.jitterOutput=null;
     a.gapMs=null;
     if(lastConfirmedPlayoutAt!==null&&cur.at<lastConfirmedPlayoutAt)lastConfirmedPlayoutAt=null;
     if(!prev||!w||cur.at<=prev.at||cur.at-prev.at>3000||cur.oA<prev.oA||cur.aIn<prev.aIn||
@@ -3177,6 +3205,8 @@ function ucrStartNativeRtpHealth(pc){
     }
     const packets=cur.aIn-prev.aIn,samples=cur.neteq.samples-prev.neteq.samples;
     const opened=cur.oA-prev.oA,emitted=cur.neteq.jbEmitted-prev.neteq.jbEmitted;
+    if(prev.neteq.outputAvailable&&cur.neteq.outputAvailable)
+      a.jitterOutput=emitted>0?"advancing":"flat";
     // Estimate the remote packet duration per interval, including a change
     // between 20/40/60 ms. Unknown intervals only earn the minimum duration.
     const concealed=cur.aConcealed-prev.aConcealed;
