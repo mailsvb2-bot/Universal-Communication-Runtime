@@ -51,10 +51,17 @@ await check("video stays available while a subscribed audio stream fails to open
     assert.equal(state.state,now<5000?"connected":"recovering");
     if(now===5000)assert.equal(state.reason,"Восстанавливаем звук");
   }
+  audio.playoutCounterAvailable=true;audio.playout={lastPlayoutAt:2000};
   audio.inPackets+=50;frames.openedAudio+=50;frames.openedVideo+=10;
-  assert.equal(c.f(6000).state,"connected","fresh authenticated audio clears the gap");
+  assert.equal(c.f(6000).state,"recovering","opened frames alone cannot confirm playout");
+  audio.playout.lastPlayoutAt=7000;
+  audio.inPackets+=50;frames.openedAudio+=50;frames.openedVideo+=10;
+  assert.equal(c.f(7000).state,"recovering","a short burst cannot confirm recovery");
+  audio.playout.lastPlayoutAt=8000;
+  audio.inPackets+=50;frames.openedAudio+=50;frames.openedVideo+=10;
+  assert.equal(c.f(8000).state,"connected","one continuous second of audio output confirms recovery");
   c.receiveSubscriptionFingerprint="[]";
-  for(const now of [7000,8000,9000,10000]){
+  for(const now of [9000,10000,11000,12000]){
     audio.inPackets+=50;frames.openedVideo+=10;
     assert.equal(c.f(now).state,"connected","a video-only subscriber does not expect audio");
   }

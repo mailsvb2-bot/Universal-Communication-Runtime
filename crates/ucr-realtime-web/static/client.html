@@ -1026,6 +1026,7 @@ function ucrDiagnosticReport(){
     },
     state:document.getElementById("state")?.textContent||"unknown",
     webrtc:document.getElementById("webrtc-state")?.textContent||"unknown",
+    conversation:window.__ucrNativeCallState??null,
     encryptedPackets:Number(document.getElementById("packets")?.textContent)||0,
     authorization:{sessionActive:typeof sessionActive!=="undefined"&&sessionActive,
       mediaActive:typeof mediaActive!=="undefined"&&mediaActive,
@@ -4016,7 +4017,7 @@ function ucrStartNativeRtpHealth(pc){
       sealedAudioBytes:Number(window.__ucrNativeRtpE2ee?.sealedAudioBytes)||0,
       sealedVideo:Number(window.__ucrNativeRtpE2ee?.sealedVideo)||0,
       video:null,videoBytes:new Map(),aTarget:null,aRemoteLoss:null,aRemoteFresh:false,aRemoteEcho:false,
-      neteq:{samples:0,silentConcealed:0,events:0,inserted:0,removed:0,jbDelay:0,jbTarget:0,jbEmitted:0,discarded:0,fec:null,jitterMs:0}};
+      neteq:{samples:0,silentConcealed:0,events:0,inserted:0,removed:0,jbDelay:0,jbTarget:0,jbEmitted:0,outputAvailable:false,discarded:0,fec:null,jitterMs:0}};
     cur.vRemoteLoss=null;cur.vRemoteFresh=false;cur.pli=null;cur.videoSender=null;
     const seenReports=new Set();
     let bestDelta=-1;
@@ -4050,6 +4051,7 @@ function ucrStartNativeRtpHealth(pc){
           const q=cur.neteq;q.samples+=r.totalSamplesReceived||0;q.silentConcealed+=r.silentConcealedSamples||0;q.events+=r.concealmentEvents||0;
           q.inserted+=r.insertedSamplesForDeceleration||0;q.removed+=r.removedSamplesForAcceleration||0;q.jbDelay+=r.jitterBufferDelay||0;
           q.jbTarget+=r.jitterBufferTargetDelay||0;q.jbEmitted+=r.jitterBufferEmittedCount||0;q.discarded+=r.packetsDiscarded||0;
+          if(Number.isFinite(r.jitterBufferEmittedCount))q.outputAvailable=true;
           if(Number.isFinite(r.fecPacketsReceived))q.fec=(q.fec??0)+r.fecPacketsReceived;
           q.jitterMs=Math.max(q.jitterMs,Math.round((r.jitter||0)*1000));}
       }
@@ -4240,6 +4242,7 @@ function ucrStartNativeRtpHealth(pc){
     health.audio.outboundLossPressure=outboundPressure;
     health.audio.outboundLossLevel=outboundLevel;
     health.audio.packetsLost=cur.aLost;
+    health.audio.playoutCounterAvailable=cur.neteq.outputAvailable;
     const observedAudioPtime=recordAudioPlayout(cur);
     const bufferMs=health.audio.freshPlayout?health.neteq.last.jbMs:null;
     if(health.pairChanged||!prev||now<=prev.at||now-prev.at>3000)queuedAudioWindows=0;
@@ -4340,7 +4343,8 @@ function ucrStartNativeRtpHealth(pc){
     // receiving packets does not imply they authenticated. Ask once per
     // episode while video is opening, without touching replay state or ICE.
     const audioBaseline=Math.max(startedAt,lastAudioOpenAt);
-    const missingBehindVideo=ackedVideo&&videoOpened>0&&now-audioBaseline>=4000&&
+    const incomingAudio=prev&&cur.aIn>prev.aIn;
+    const missingBehindVideo=ackedVideo&&videoOpened>0&&now-audioBaseline>=(incomingAudio?2000:4000)&&
       lastAudioRepairAt<audioBaseline;
     const stoppedAudio=lastAudioOpenAt&&now-lastAudioOpenAt>=2000&&prev&&cur.aIn===prev.aIn;
     if(ackedAudio&&!absent&&(stoppedAudio||missingBehindVideo)&&
@@ -7730,7 +7734,8 @@ const UCR_CALL_STATE_TEXT={connected:"Подключено",videoLimited:"Зву
 const UCR_CALL_MEDIA_FRESH_MS=1500;
 const ucrCallStateOwner={state:null,reason:"",e2ee:false,relay:false,screen:false,timer:null,session:null,
   audio:0,video:0,screenFrames:0,lastAudioAt:0,lastVideoAt:0,lastScreenAt:0,generation:-1,videoSeen:false,mediaSeen:false,
-  peer:null,audioIngress:0,lastIngressAt:0,audioBlockedSince:0,
+  peer:null,route:0,gather:null,audioIngress:0,lastIngressAt:0,audioBlockedSince:0,
+  recoverAudio:false,outputProofSince:0,outputProofAt:0,audioEvidence:"unknown",
   ended:false,endedLifecycle:-1,peerEnded:false};
 function ucrMarkCallEnded(byPeer){
   const o=ucrCallStateOwner;
@@ -7751,20 +7756,40 @@ function ucrComputeCallState(now){
   const screenFrames=Number(n.openedScreen)||0;
   const h=window.__ucrNativeRtpHealth;
   const currentPeer=typeof peer==="undefined"?null:peer;
+  const route=Number(h?.path?.changes)||0,gather=typeof ucrIceGather==="undefined"?null:ucrIceGather;
   const ingress=Number(h?.audio?.inPackets)||0;
-  if(o.session!==claims||o.generation!==sessionLifecycleGeneration||o.peer!==currentPeer){
-    o.session=claims;o.generation=sessionLifecycleGeneration;o.peer=currentPeer;
-    o.audio=audio;o.video=video;o.screenFrames=screenFrames;o.lastAudioAt=0;o.lastVideoAt=0;o.lastScreenAt=0;o.videoSeen=false;o.mediaSeen=false;
+  const sameCall=o.session===claims&&o.generation===sessionLifecycleGeneration;
+  if(!sameCall||o.peer!==currentPeer||o.route!==route||o.gather!==gather){
+    const wasPlaying=sameCall&&o.mediaSeen;
+    o.session=claims;o.generation=sessionLifecycleGeneration;o.peer=currentPeer;o.route=route;o.gather=gather;
+    o.audio=audio;o.video=video;o.screenFrames=screenFrames;o.lastAudioAt=0;o.lastVideoAt=0;o.lastScreenAt=0;o.videoSeen=false;o.mediaSeen=wasPlaying;
     o.audioIngress=ingress;o.lastIngressAt=0;o.audioBlockedSince=0;
+    o.recoverAudio=wasPlaying;o.outputProofSince=0;o.outputProofAt=0;o.audioEvidence="unknown";
   }
   const expectedAudio=typeof receiveSubscriptionFingerprint==="string"&&
     JSON.parse(receiveSubscriptionFingerprint).some(s=>s.media_kind===1);
-  if(!expectedAudio||audio>o.audio||h?.audio?.freshPlayout===true||ingress<o.audioIngress||now-o.lastIngressAt>=2500){
-    o.audioBlockedSince=0;
-  }
+  const outputCounter=h?.audio?.playoutCounterAvailable===true;
+  const outputAt=Number(h?.audio?.playout?.lastPlayoutAt)||0;
+  const sink=typeof ucrNativeRtpAudio==="undefined"?null:ucrNativeRtpAudio;
+  const paused=!!sink?.srcObject&&sink.paused===true;
+  const outputFresh=outputAt>0&&now>=outputAt&&now-outputAt<UCR_CALL_MEDIA_FRESH_MS&&!paused;
+  const opened=audio>o.audio;
+  const outputBlocked=paused||(outputCounter&&!outputFresh);
+  if(!expectedAudio||opened&&!outputBlocked||ingress<o.audioIngress||now-o.lastIngressAt>=2500)o.audioBlockedSince=0;
   if(ingress>o.audioIngress){
     o.lastIngressAt=now;
-    if(expectedAudio&&audio===o.audio&&h?.audio?.freshPlayout!==true&&!o.audioBlockedSince)o.audioBlockedSince=now;
+    if(expectedAudio&&(!opened||outputBlocked)&&!o.audioBlockedSince)o.audioBlockedSince=now;
+  }
+  if(!expectedAudio){o.recoverAudio=false;o.outputProofAt=o.outputProofSince=0;}
+  o.audioEvidence=outputFresh?"jitter-buffer":!outputCounter&&!paused&&(opened||o.lastAudioAt>0&&now-o.lastAudioAt<UCR_CALL_MEDIA_FRESH_MS)?"authenticated-only":"unknown";
+  if(o.recoverAudio){
+    const sample=opened&&!outputBlocked?(outputCounter?outputAt:now):0;
+    if(outputBlocked||now-o.outputProofAt>UCR_CALL_MEDIA_FRESH_MS)o.outputProofSince=o.outputProofAt=0;
+    if(sample>o.outputProofAt){
+      if(!o.outputProofSince)o.outputProofSince=sample;
+      o.outputProofAt=sample;
+      if(sample-o.outputProofSince>=1000)o.recoverAudio=false;
+    }
   }
   o.audioIngress=ingress;
   if(audio>o.audio){o.lastAudioAt=now;o.mediaSeen=true;}
@@ -7778,9 +7803,13 @@ function ucrComputeCallState(now){
   const audioOk=o.lastAudioAt>0&&now-o.lastAudioAt<UCR_CALL_MEDIA_FRESH_MS;
   const videoOk=o.lastVideoAt>0&&now-o.lastVideoAt<UCR_CALL_MEDIA_FRESH_MS;
   const screenOk=o.lastScreenAt>0&&now-o.lastScreenAt<UCR_CALL_MEDIA_FRESH_MS;
-  if(suspended||(!audioOk&&!videoOk&&!screenOk))return {state:"recovering",reason:""};
-  if(expectedAudio&&!audioOk&&o.audioBlockedSince&&now-o.audioBlockedSince>=2000)
-    return {state:"recovering",reason:"Восстанавливаем звук"};
+  if(suspended||(!audioOk&&!videoOk&&!screenOk)){
+    if(expectedAudio)o.recoverAudio=true;
+    return {state:"recovering",reason:""};
+  }
+  if(expectedAudio&&(!audioOk||outputBlocked)&&o.audioBlockedSince&&now-o.audioBlockedSince>=2000)
+    o.recoverAudio=true;
+  if(o.recoverAudio)return {state:"recovering",reason:"Восстанавливаем звук"};
   const remoteVideo=h?.recovery?.videoState;
   const ownCameraWanted=(typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&!!ucrLocalTrackFor("video");
   // Network-limited video: our sender is in the audio-only tier, or the
@@ -7794,6 +7823,7 @@ function ucrCallStateTick(){
   const o=ucrCallStateOwner,now=Date.now();
   if(o.ended&&sessionActive&&sessionLifecycleGeneration!==o.endedLifecycle){o.ended=false;o.peerEnded=false;o.session=null;}
   const {state,reason}=ucrComputeCallState(now);
+  window.__ucrNativeCallState=state?{state,reason,audioEvidence:o.audioEvidence}:null;
   // Shown only while frames are actually being authenticated end to end.
   const e2ee=(state==="connected"||state==="videoLimited")&&now-Math.max(o.lastAudioAt,o.lastVideoAt,o.lastScreenAt)<3000;
   const relay=sessionActive&&ui.joinedPrivacyMode==="private"&&!!peer&&
@@ -8053,8 +8083,9 @@ async function syncReceiveSubscriptions(preparedRoster=null,recoverStalledVideo=
       // every liveness retry into a no-op while the receiver stays black.
       // The existing generation/channel fences and 8s cooldown remain intact.
       const force=flight.force;flight.force=false;
-      await applyReceiveSubscriptions(sources,receiveSpeakerId,generation,session,channel,force);
-      if(flight.force)await applyReceiveSubscriptions(receiveRosterSources,receiveSpeakerId,generation,session,channel,true);
+      await applyReceiveSubscriptions(sources,receiveSpeakerId,generation,session,channel,force&&sources.length>0);
+      if(flight.force&&receiveRosterSources.length>0)
+        await applyReceiveSubscriptions(receiveRosterSources,receiveSpeakerId,generation,session,channel,true);
       if(peerArrived&&sessionActive&&mediaActive&&e2eeAdapterReady&&
           generation===receiveRosterGeneration&&claims===session&&
           e2eeChannel===channel&&channel?.readyState==="open"){
