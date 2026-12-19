@@ -6,6 +6,9 @@ async ({side,relays,holdMs})=>{
   const counters=media.ucrNativeRtpE2eeCounters;
   const state=new wasm.EndpointMlsState("tenant","namespace","fp-mg-handover","device-"+side);
   let relay=0,original,fragment,bridge,ctx,timer,accepted=false,verified=0,uplinkRequests=0;
+  let measureAttempt=0,measurePath=0,measureKey=null,measureTimer=null,collecting=null;
+  const samples=[];
+
   const ufrag=()=>/^a=ice-ufrag:(.+)$/m.exec(peer.localDescription?.sdp||"")?.[1];
   window.handover={
     invite(pack){
@@ -91,6 +94,12 @@ async ({side,relays,holdMs})=>{
       };
       await startWebRtc(false);
       original=peer;
+      // Measure delivery on each browser's clock, independent of how fast
+      // Python alternates between its two pages.
+      measureTimer=setInterval(()=>{void this.stats().catch(()=>{});},100);
+    },
+    beginMeasurement(attempt){
+      measureAttempt=attempt;
     },
     switchRelay(){fragment=ufrag();relay++;},
     notify(){
@@ -99,7 +108,14 @@ async ({side,relays,holdMs})=>{
       if(!restarting&&fragment===ufrag())scheduleWebRtcRetry(true);
     },
     async stats(){
+      if(!collecting)collecting=this.collect().finally(()=>{collecting=null;});
+      const row=await collecting;
+      return {...row,samples:samples.slice()};
+    },
+    async collect(){
       if(!peer||peer!==original)throw Error("peer was rebuilt");
+      const attempt=measureAttempt;
+
       const stats=await peer.getStats(),transport=ucrSelectedIceTransport(stats);
       const pair=stats.get(transport?.selectedCandidatePairId),local=stats.get(pair?.localCandidateId);
       const rows=[...stats.values()].filter(r=>r.type==="inbound-rtp");
@@ -112,7 +128,9 @@ async ({side,relays,holdMs})=>{
       if(counters.clearPrefixMismatch)throw Error("transform prefix mismatch");
       const authenticated=window.__ucrMediaStageMetrics;
       const health=window.__ucrNativeRtpHealth;
-      return {ready:current&&pair.state==="succeeded",checking:current&&pair.state==="in-progress",
+      const key=pair?.id??transport?.selectedCandidatePairId??null;
+      if(key!==measureKey){measureKey=key;measurePath++;}
+      const row={ready:current&&pair.state==="succeeded",checking:current&&pair.state==="in-progress",
         played:audio?.jitterBufferEmittedCount||0,energy:audio?.totalAudioEnergy||0,
         decoded:video?.framesDecoded||0,painted:window.__ucrVideoCounters.rendered,
         audio:authenticated.audioAuthenticatedFrames,video:authenticated.videoAuthenticatedFrames,
@@ -125,9 +143,16 @@ async ({side,relays,holdMs})=>{
         wire:health?.voice.measuredWireBps,ptime:health?.voice.budgetPtime,
         pressure:health?.audio.outboundLossLevel,queue:health?.audio.queuePressure,playout:health?.audio.freshPlayout,
         recovering:!!restarting,repairAge:peer.__ucrRecoveredPath?Date.now()-peer.__ucrRecoveredPath.at:null};
+      const sample={attempt,path:measurePath,t:performance.now(),played:row.played,camera:row.painted,
+        energy:row.energy,openedAudio:row.openedAudio,ready:row.ready||row.checking};
+      if(attempt===measureAttempt&&(samples.length===0||sample.t-samples.at(-1).t>=70)){
+        samples.push(sample);
+        if(samples.length>800)samples.shift();
+      }
+      return {...row,attempt,path:measurePath,t:sample.t};
     },
     async close(){
-      clearInterval(timer);sessionActive=mediaActive=false;
+      clearInterval(timer);clearInterval(measureTimer);sessionActive=mediaActive=false;
       peer?.close();peer=null;
       for(const track of localStream.getTracks())track.stop();
       await window.ucrE2eeEndpoint.stop();

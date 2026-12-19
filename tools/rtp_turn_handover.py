@@ -5,6 +5,7 @@ import contextlib
 import functools
 import http.server
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -117,6 +118,66 @@ def flowing(before, after, *, monitoring=False):
             and all(after[key] - before[key] >= 8 for key in ("audio", "openedAudio")))
 
 
+def continuity(rows, attempt, path, *, window_ms=1000):
+    """Prove bounded receive gaps on the current route, not one late burst."""
+    # A reset, route change, or missing/unready interval breaks evidence.
+    latest = []
+    for row in rows:
+        if row.get("attempt") != attempt or row.get("path") != path or not row.get("ready"):
+            latest.clear()
+            continue
+        if not all(isinstance(row.get(key), (int, float)) and math.isfinite(row[key])
+                   for key in ("t", "played", "camera", "energy", "openedAudio")):
+            latest.clear()
+            continue
+        if latest and (not 0 < row["t"] - latest[-1]["t"] <= 230
+                       or any(row[k] < latest[-1][k] for k in ("played", "camera", "energy", "openedAudio"))):
+            latest.clear()
+        latest.append(row)
+    if not latest or latest[-1]["t"] - latest[0]["t"] < window_ms:
+        return None
+    # Use one complete rolling second, including its initial sample.
+    cut = latest[-1]["t"] - window_ms
+    start = max(i for i, row in enumerate(latest) if row["t"] <= cut)
+    rows = latest[start:]
+    duration = rows[-1]["t"] - rows[0]["t"]
+    a_gap, v_gap = bounded_gaps(rows)
+    ratio = (rows[-1]["played"] - rows[0]["played"]) / (48 * duration)
+    opened = rows[-1]["openedAudio"] - rows[0]["openedAudio"]
+    return dict(audio_gap_ms=a_gap, camera_gap_ms=v_gap, audio_playout_ratio=ratio,
+                duration_ms=duration, passed=a_gap <= 350 and v_gap <= 500 and ratio >= .8 and opened >= 8)
+
+
+def bounded_gaps(rows):
+    last_audio = last_video = rows[0]["t"]
+    a_gap = v_gap = 0
+    for before, after in zip(rows, rows[1:]):
+        if after["played"] > before["played"] and after["energy"] > before["energy"]:
+            a_gap = max(a_gap, after["t"] - last_audio)
+            last_audio = after["t"]
+        if after["camera"] > before["camera"]:
+            v_gap = max(v_gap, after["t"] - last_video)
+            last_video = after["t"]
+    a_gap = max(a_gap, rows[-1]["t"] - last_audio)
+    v_gap = max(v_gap, rows[-1]["t"] - last_video)
+    return a_gap, v_gap
+
+
+def observed_transition_gaps(row, attempt):
+    rows = [r for r in row.get("samples", []) if r.get("attempt") == attempt]
+    if len(rows) < 2 or any(not 0 < b["t"] - a["t"] <= 230 for a, b in zip(rows, rows[1:])):
+        return None
+    audio, camera = bounded_gaps(rows)
+    return dict(observed_audio_gap_ms=round(audio), observed_camera_gap_ms=round(camera))
+
+
+
+def confirmed(rows, attempt):
+    return [continuity(row.get("samples", []), attempt, row.get("path")) for row in rows]
+
+
+def all_continuous(results):
+    return len(results) == 2 and all(r is not None and r["passed"] for r in results)
 def run():
     # Optional long mode delays only the local signalling fixture past the
     # webrtc-ice failed timeout. It does not change application deadlines.
@@ -180,6 +241,8 @@ def run():
             page.evaluate("key=>handover.connect(key)", keys[1 - side])
 
         for turn, changed in enumerate([(), *changes]):
+            for page in pages:
+                page.evaluate("async turn=>{handover.beginMeasurement(turn);await handover.stats();}", turn)
             start = time.monotonic()
             if changed:
                 for side in changed:
@@ -209,32 +272,43 @@ def run():
                     previous = stats
                     if os.getenv("UCR_TEST_TRACE") == "1":
                         print(f"t={traced} sender={stats[0]} received_audio={stats[1]['audio']}", file=sys.stderr)
+                if baseline and any(
+                    a["path"] != b["path"] or a["attempt"] != b["attempt"]
+                    or any(b[k] < a[k] for k in ("played", "painted", "openedAudio"))
+                    for a, b in zip(baseline, stats)
+                ):
+                    baseline = None
                 if baseline is None and all(row["ready"] for row in stats):
                     baseline = stats
                 if elapsed > 15000 + (hold if changed else 0):
-                    raise TimeoutError(f"protected media did not recover: {stats}")
-                if baseline and all(map(flowing, baseline, stats)):
+                    raise TimeoutError(f"protected media did not recover: {confirmed(stats, turn)}")
+                continuity_proof = confirmed(stats, turn)
+                if baseline and all(map(flowing, baseline, stats)) and all_continuous(continuity_proof):
                     if silent and changed and not (one_way and stats[0]["uplinkRequests"] == (turn if uplink else 0)):
                         raise AssertionError("silent one-way outage or automatic recovery not observed")
                     print(f"switched={list(changed)} passive={passive} silent={silent} downlink={downlink} "
                           f"hold_ms={hold if changed else 0} "
-                          f"rtt_added_ms={rtt_ms} confirmed_av_ms={elapsed}", file=sys.stderr)
+                          f"rtt_added_ms={rtt_ms} confirmed_av_ms={elapsed} "
+                          f"direction_proof={json.dumps(continuity_proof)} "
+                          f"transition_observed={json.dumps([observed_transition_gaps(row, turn) for row in stats])}",
+                          file=sys.stderr)
                     break
                 pages[0].wait_for_timeout(60)
-            if changed:
-                # The first RR after this transition can still count the
-                # old outage. Catch a second, self-inflicted video freeze.
-                for _ in range(5):
-                    pages[0].wait_for_timeout(1200)
-                    after = [page.evaluate("handover.stats()") for page in pages]
-                    if os.getenv("UCR_TEST_TRACE") == "1":
-                        print(f"stable sender={after[0]} remote={after[1]}", file=sys.stderr)
-                    if not all(flowing(a, b, monitoring=True) for a, b in zip(stats, after)):
-                        raise AssertionError(f"media stalled again after recovery: before={stats}, after={after}")
-                    stats = after
-                print("post_recovery_av_ms=6000", file=sys.stderr)
-            else:
-                pages[0].wait_for_timeout(8000 if silent else 1600)
+            # Observe the entire stable period continuously on both sides.
+            # A large buffer jump must not hide a preceding freeze.
+            observe_ms = 6000 if changed else 1600
+            observed_at = time.monotonic()
+            maxima = [{"audio_gap_ms": 0, "camera_gap_ms": 0} for _ in pages]
+            while (time.monotonic() - observed_at) * 1000 < observe_ms:
+                pages[0].wait_for_timeout(200)
+                after = [page.evaluate("handover.stats()") for page in pages]
+                measured = confirmed(after, turn)
+                if not all_continuous(measured):
+                    raise AssertionError(f"media stalled again after recovery: {measured}")
+                for maximum, result in zip(maxima, measured):
+                    for stream in maximum:
+                        maximum[stream] = max(maximum[stream], result[stream])
+            print(f"post_recovery_av_ms={observe_ms} direction_maxima={json.dumps(maxima)}", file=sys.stderr)
         for page in pages:
             page.evaluate("handover.close()")
 

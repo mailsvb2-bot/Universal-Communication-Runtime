@@ -329,6 +329,7 @@ jobs:
           export PYTHONPATH="$RUNNER_TEMP/driver"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           command -v turnserver
+          python3 -m unittest tools.test_rtp_turn_handover
           run_handover() {
             cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
               --test rtp_turn_handover -- --ignored --nocapture
