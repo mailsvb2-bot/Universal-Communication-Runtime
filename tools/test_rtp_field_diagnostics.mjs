@@ -51,6 +51,43 @@ for(const [field,value] of Object.entries({cameraIntent:true,cameraSourceMuted:f
 }
 assert.equal(b.timeline,undefined,"a new attempt must not inherit another's timeline");
 
+// Prove that the actual HTTP owner records headers, a local timeout and a
+// server refusal independently of media; never serialize request/error text.
+let now=10,status=200,fetchError=null,fetchPending=null;
+const controls={performance:{now:()=>now},Date,token:"test-bearer",sessionActive:false,
+  AbortSignal, ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic(){},
+  fetch:async()=>{
+    if(fetchPending)await fetchPending;
+    now+=25;
+    if(fetchError)throw fetchError;
+    return {ok:status<300,status,clone:()=>({json:async()=>({message:"private-denial"})})};
+  }};
+vm.runInNewContext(part("const UCR_HISTORY_PREFIX=","function ucrRecordRtpSample(")+
+  part("async function api(","function endpointStateKey(")+
+  'this.bind=id=>{ucrHistoryAttempt=id;};this.trace=ucrControlTraceSnapshot;this.request=api;',controls);
+controls.bind("first");
+await controls.request("/v1/realtime/heartbeat",{payload:"private-payload"});
+const before=controls.trace();
+fetchError=Object.assign(new Error("https://private.example/path"),{name:"TimeoutError"});
+await assert.rejects(controls.request("/v1/realtime/webrtc/restart",{}),/private.example/);
+fetchError=null;status=403;
+await assert.rejects(controls.request("/v1/realtime/webrtc/start",{}),/private-denial/);
+status=200;await controls.request("/not-recorded/secret?token=313", {});
+assert.deepEqual(Array.from(controls.trace().rows.map(r=>r.result)),["headers-ok","timeout","http-denied"]);
+assert.equal(before.rows.length,1,"saved reports must not mutate on later requests");
+assert.equal(controls.trace().rows[0].durationMs,25);
+assert.equal(controls.trace().rows[2].httpStatus,403);
+assert.doesNotMatch(JSON.stringify(controls.trace()),/private|bearer|secret|https/);
+let release;fetchPending=new Promise(resolve=>release=resolve);
+const pending=controls.request("/v1/realtime/webrtc/close",{});
+assert.equal(controls.trace().rows.at(-1).result,"pending");
+controls.bind("second");fetchPending=null;
+await controls.request("/v1/realtime/subscriptions",{});
+release();await pending;
+assert.deepEqual(Array.from(controls.trace().rows.map(r=>r.operation)),["subscriptions"],"retired request cannot write into new attempt");
+for(let i=0;i<100;i++)await controls.request("/v1/realtime/heartbeat",{});
+assert.equal(controls.trace().rows.length,96);
+assert.equal(controls.trace().dropped,5);
 for(let i=0;i<30;i++)c.ucrNoteIceCandidateError({url:"turn:secret@relay.invalid?transport=tcp&token=secret",errorCode:701,errorText:"private"});
 assert.equal(c.ucrIceGather.errors[0].count,30);
 assert.equal(events.length,1);

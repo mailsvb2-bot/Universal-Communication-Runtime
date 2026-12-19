@@ -194,6 +194,43 @@ let ucrPreLeaveSnapshot=null;
 const UCR_HISTORY_PREFIX="ucr.call-diagnostics.v1:";
 let ucrHistoryIdentity=null, ucrHistoryAttempt=null, ucrHistoryLastWrite=0;
 let ucrTimeline=null;
+// The RTP sampler and this control-plane log share performance.now(), so a
+// diagnosis can distinguish a failed HTTPS request from stopped media output.
+const ucrControlRoutes=new Map([
+  ["/v1/realtime/heartbeat","heartbeat"],["/v1/realtime/webrtc/start","start"],
+  ["/v1/realtime/webrtc/restart","restart"],["/v1/realtime/webrtc/remote-description","answer"],
+  ["/v1/realtime/webrtc/close","close"],["/v1/realtime/receive-roster","roster"],
+  ["/v1/realtime/subscriptions","subscriptions"]
+]);
+let ucrControlTimeline=null;
+function ucrBeginControlTrace(path){
+  const operation=ucrControlRoutes.get(path);
+  if(!ucrHistoryAttempt||!operation||typeof performance==="undefined")return null;
+  if(ucrControlTimeline?.attempt!==ucrHistoryAttempt)
+    ucrControlTimeline={attempt:ucrHistoryAttempt,next:0,dropped:0,rows:[]};
+  const trace=ucrControlTimeline;
+  const row={n:++trace.next,operation,startedMs:Math.round(performance.now()),result:"pending"};
+  trace.rows.push(row);
+  if(trace.rows.length>96){trace.rows.shift();trace.dropped++;}
+  return row;
+}
+function ucrFinishControlTrace(row,result){
+  if(!row||ucrControlTimeline?.attempt!==ucrHistoryAttempt||!ucrControlTimeline.rows.includes(row))return;
+  row.durationMs=Math.max(0,Math.round(performance.now())-row.startedMs);
+  if(typeof result==="number"){
+    row.httpStatus=Number.isInteger(result)&&result>=100&&result<=599?result:null;
+    row.result=result>=200&&result<300?"headers-ok":
+      result===401||result===403?"http-denied":result>=500?"http-server-error":"http-rejected";
+    return;
+  }
+  row.result=result?.name==="TimeoutError"?"timeout":
+    result?.name==="AbortError"?"cancelled":"transport-error";
+}
+function ucrControlTraceSnapshot(){
+  const trace=ucrControlTimeline;
+  if(!trace||trace.attempt!==ucrHistoryAttempt)return null;
+  return {clock:"navigation-monotonic-ms",dropped:trace.dropped,rows:trace.rows.map(row=>({...row}))};
+}
 function ucrRecordRtpSample(now,h){
   if(!ucrHistoryAttempt)return;
   if(ucrTimeline?.attempt!==ucrHistoryAttempt)
@@ -1243,6 +1280,7 @@ function ucrDiagnosticReport(){
     remoteVideo:{hasStream:!!document.getElementById("remote-video")?.srcObject,
       canvasVisible:!document.getElementById("remote-e2ee-canvas")?.classList.contains("hidden")},
     firstEvents:ucrDiagnosticsHead.slice(),
+    controlPlane:ucrControlTraceSnapshot(),
     recentEvents:ucrDiagnosticsEvents.slice()
   };
 }
@@ -1397,7 +1435,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-17-r14-r1";
+const UCR_CLIENT_BUILD="2026-12-19-r15-e01-control-trace";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -1598,7 +1636,15 @@ async function api(path,payload,signal,keepalive=false,bearerToken=token){
   // Caller cancellation must remain effective during negotiation.
   const deadline=AbortSignal.timeout(cleanup?5000:10000);
   const requestSignal=signal?AbortSignal.any([signal,deadline]):deadline;
-  const r=await fetch(path,{method:"POST",headers:{"Authorization":"Bearer "+bearerToken,"Content-Type":"application/json"},body:JSON.stringify(payload),signal:requestSignal,keepalive});
+  const trace=typeof ucrBeginControlTrace==="function"?ucrBeginControlTrace(path):null;
+  let r;
+  try{
+    r=await fetch(path,{method:"POST",headers:{"Authorization":"Bearer "+bearerToken,"Content-Type":"application/json"},body:JSON.stringify(payload),signal:requestSignal,keepalive});
+  }catch(error){
+    if(trace)ucrFinishControlTrace(trace,error);
+    throw error;
+  }
+  if(trace)ucrFinishControlTrace(trace,r.status);
   if(!r.ok){
     if(ucrDiagnosticAllowedPaths.has(path))ucrRecordDiagnostic(path+" HTTP "+r.status,"http");
     let detail=null;try{detail=await r.clone().json();}catch(_){}
