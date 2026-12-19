@@ -7583,6 +7583,7 @@ const UCR_CALL_STATE_TEXT={connected:"Подключено",videoLimited:"Зву
 const UCR_CALL_MEDIA_FRESH_MS=1500;
 const ucrCallStateOwner={state:null,reason:"",e2ee:false,relay:false,screen:false,timer:null,session:null,
   audio:0,video:0,screenFrames:0,lastAudioAt:0,lastVideoAt:0,lastScreenAt:0,generation:-1,videoSeen:false,mediaSeen:false,
+  peer:null,audioIngress:0,lastIngressAt:0,audioBlockedSince:0,
   ended:false,endedLifecycle:-1,peerEnded:false};
 function ucrMarkCallEnded(byPeer){
   const o=ucrCallStateOwner;
@@ -7601,9 +7602,24 @@ function ucrComputeCallState(now){
   const n=window.__ucrNativeRtpE2ee||{};
   const audio=Number(n.openedAudio)||0,video=Math.max(0,(Number(n.openedVideo)||0)-(Number(n.openedScreen)||0));
   const screenFrames=Number(n.openedScreen)||0;
-  if(o.session!==claims||o.generation!==sessionLifecycleGeneration){
-    o.session=claims;o.generation=sessionLifecycleGeneration;o.audio=audio;o.video=video;o.screenFrames=screenFrames;o.lastAudioAt=0;o.lastVideoAt=0;o.lastScreenAt=0;o.videoSeen=false;o.mediaSeen=false;
+  const h=window.__ucrNativeRtpHealth;
+  const currentPeer=typeof peer==="undefined"?null:peer;
+  const ingress=Number(h?.audio?.inPackets)||0;
+  if(o.session!==claims||o.generation!==sessionLifecycleGeneration||o.peer!==currentPeer){
+    o.session=claims;o.generation=sessionLifecycleGeneration;o.peer=currentPeer;
+    o.audio=audio;o.video=video;o.screenFrames=screenFrames;o.lastAudioAt=0;o.lastVideoAt=0;o.lastScreenAt=0;o.videoSeen=false;o.mediaSeen=false;
+    o.audioIngress=ingress;o.lastIngressAt=0;o.audioBlockedSince=0;
   }
+  const expectedAudio=typeof receiveSubscriptionFingerprint==="string"&&
+    JSON.parse(receiveSubscriptionFingerprint).some(s=>s.media_kind===1);
+  if(!expectedAudio||audio>o.audio||h?.audio?.freshPlayout===true||ingress<o.audioIngress||now-o.lastIngressAt>=2500){
+    o.audioBlockedSince=0;
+  }
+  if(ingress>o.audioIngress){
+    o.lastIngressAt=now;
+    if(expectedAudio&&audio===o.audio&&h?.audio?.freshPlayout!==true&&!o.audioBlockedSince)o.audioBlockedSince=now;
+  }
+  o.audioIngress=ingress;
   if(audio>o.audio){o.lastAudioAt=now;o.mediaSeen=true;}
   if(video>o.video){o.lastVideoAt=now;o.videoSeen=true;o.mediaSeen=true;}
   if(screenFrames>o.screenFrames){o.lastScreenAt=now;o.mediaSeen=true;}
@@ -7616,7 +7632,8 @@ function ucrComputeCallState(now){
   const videoOk=o.lastVideoAt>0&&now-o.lastVideoAt<UCR_CALL_MEDIA_FRESH_MS;
   const screenOk=o.lastScreenAt>0&&now-o.lastScreenAt<UCR_CALL_MEDIA_FRESH_MS;
   if(suspended||(!audioOk&&!videoOk&&!screenOk))return {state:"recovering",reason:""};
-  const h=window.__ucrNativeRtpHealth;
+  if(expectedAudio&&!audioOk&&o.audioBlockedSince&&now-o.audioBlockedSince>=2000)
+    return {state:"recovering",reason:"Восстанавливаем звук"};
   const remoteVideo=h?.recovery?.videoState;
   const ownCameraWanted=(typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&!!ucrLocalTrackFor("video");
   // Network-limited video: our sender is in the audio-only tier, or the

@@ -33,6 +33,33 @@ await check("call state comes from authenticated media, at most four states",asy
   assert.equal(e.state,"ended");assert.equal(e.reason,"Собеседник завершил звонок");
 });
 
+await check("video stays available while a subscribed audio stream fails to open",async()=>{
+  const src=slice("const UCR_CALL_STATE_TEXT=","};\n")+slice("const UCR_CALL_MEDIA_FRESH_MS=","\n")+
+    slice("const ucrCallStateOwner=","};\n")+slice("function ucrComputeCallState(now){","\n}\n");
+  const frames={openedAudio:0,openedVideo:0,openedScreen:0},audio={inPackets:0,freshPlayout:false};
+  const c={window:{__ucrNativeRtpE2ee:frames,__ucrNativeRtpHealth:{audio}},
+    sessionActive:true,ucrNativeRtpMode:true,claims:{},peer:{},sessionLifecycleGeneration:1,
+    suspendDirectNetworkMedia:{generation:null},receiveSubscriptionFingerprint:'[{"media_kind":1}]',
+    ucrNativeCameraIntent:()=>true,ucrLocalTrackFor:()=>({})};
+  vm.runInNewContext(src+"\nthis.f=ucrComputeCallState;",c);
+  c.f(1000);
+  audio.inPackets=50;frames.openedAudio=50;frames.openedVideo=10;
+  assert.equal(c.f(2000).state,"connected");
+  for(const now of [3000,4000,5000]){
+    audio.inPackets+=50;frames.openedVideo+=10;
+    const state=c.f(now);
+    assert.equal(state.state,now<5000?"connected":"recovering");
+    if(now===5000)assert.equal(state.reason,"Восстанавливаем звук");
+  }
+  audio.inPackets+=50;frames.openedAudio+=50;frames.openedVideo+=10;
+  assert.equal(c.f(6000).state,"connected","fresh authenticated audio clears the gap");
+  c.receiveSubscriptionFingerprint="[]";
+  for(const now of [7000,8000,9000,10000]){
+    audio.inPackets+=50;frames.openedVideo+=10;
+    assert.equal(c.f(now).state,"connected","a video-only subscriber does not expect audio");
+  }
+});
+
 await check("server call_ended is terminal and precedes network recovery",async()=>{
   const fn=slice("function ucrHandleHeartbeatFailure(generation,e){","\n}\n");
   const calls=[];
