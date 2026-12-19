@@ -90,6 +90,41 @@ await check("ucrOwnLegAlive (pure)",async()=>{
   assert.equal(c.f(null),false);
 });
 
+await check("only ICE checks after verified flow accelerate a full receive stall",async()=>{
+  for(const mode of ["none","old","current"]){
+    const st=privateEndpoint("wifi");
+    await st.step(12);
+    if(mode==="old"){
+      await st.step(1,s=>s.pair="in-progress");
+      await st.step(1,s=>s.pair="succeeded");
+      assert.equal(st.c.window.__ucrNativeRtpHealth?.audio?.freshPlayout,true,"fixture must restore audio");
+    }
+    await st.step(3,(s,i)=>{
+      s.stalled=true;
+      s.pair=mode==="current"&&i!==1?"in-progress":"succeeded";
+    });
+    assert.equal(st.requests,mode==="current"?1:0,mode);
+  }
+});
+
+await check("local receipt enqueue failures retry with bounded backoff",async()=>{
+  for(const mode of ["three-failures","always-fails"]){
+    const s=privateEndpoint("wifi"),attempts=[],queued=[];
+    Object.assign(s.c,{ucrNativeRtpMode:true,e2eeAdapterReady:true,TextEncoder,
+      e2eeChannelV2:{readyState:"open",bufferedAmount:0,send(data){
+        attempts.push(s.now);
+        if(mode==="always-fails"||attempts.length<=3)throw new Error("local send failed");
+        queued.push(new TextDecoder().decode(data));
+      }}});
+    await s.step(14);
+    assert.deepEqual(attempts.slice(0,4).map(t=>t-attempts[0]),[0,1000,3000,7000],mode);
+    assert.equal(queued.length,mode==="always-fails"?0:3,mode);
+    assert.equal(attempts.length,mode==="always-fails"?4:6,mode);
+    assert.ok(queued.every(s=>s==="UCRMON01"));
+    assert.equal(s.requests,0,"absent telemetry is not a stun/receive stall");
+  }
+});
+
 await check("remote goes silent, own leg alive: no rebuild churn, deferred with backoff",async()=>{
   const st=harness();
   await st.step(12);

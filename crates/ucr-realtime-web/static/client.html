@@ -3109,12 +3109,21 @@ function ucrRtpReceipt(pc,now,reset){
   }
   const channel=e2eeChannelV2;
   if(pc.__ucrReceipts?.channel!==channel)
-    pc.__ucrReceipts={channel,serial:null,last:null,requests:0};
+    pc.__ucrReceipts={channel,serial:null,last:null,requests:0,sendFailures:0,nextRequestAt:0};
   const state=pc.__ucrReceipts;
   if(reset||restarting){state.last=null;return null;}
-  if(state.serial===null&&state.requests<3&&!channel.bufferedAmount){
-    state.requests++;
-    try{channel.send(new TextEncoder().encode("UCRMON01"));}catch(_){}
+  if(state.serial===null&&state.requests<3&&state.sendFailures<4&&
+     now>=state.nextRequestAt&&!channel.bufferedAmount){
+    try{
+      channel.send(new TextEncoder().encode("UCRMON01"));
+      // A local enqueue is not a receipt. Failures must not consume the
+      // negotiation allowance, or turn absent telemetry into a loss sample.
+      state.requests++;
+      state.sendFailures=0;state.nextRequestAt=0;
+    }catch(_){
+      state.sendFailures++;
+      state.nextRequestAt=now+1000*2**(state.sendFailures-1);
+    }
   }
   const row=state.last;
   return row&&now>=row.at&&now-row.at<=1500?row:null;
@@ -4379,11 +4388,6 @@ function ucrStartNativeRtpHealth(pc){
         audioIn:cur.aIn>prev.aIn,concealedPct:w&&w!==pathTicks.lastNetEq?w.concealedPct:null});
       pathTicks.lastNetEq=w;
       if(pathTicks.length>10)pathTicks.shift();
-      // Sticky: a pair that flips succeeded/in-progress is unhealthy for 5
-      // ticks (r5: the flip reset this every other tick, so a full stall
-      // waited 6 s for authenticatedMissing instead of 2 s).
-      const unhealthy=cur.ice==="disconnected"||cur.ice==="failed"||
-        cur.pair==="failed"||pathTicks.slice(-5).some(t=>t.inProgress)||(cur.rtt!==null&&cur.rtt>=3);
       const authenticatedMissing=now-Math.max(startedAt,lastAuthenticatedAt)>=6000;
       if(Number.isFinite(cur.resp)){
         if(prevConsentResponses!==null&&cur.resp>prevConsentResponses)lastConsentAt=now;
@@ -4397,6 +4401,12 @@ function ucrStartNativeRtpHealth(pc){
       const verifiedFlow=ownLegAlive&&inb>0&&health.audio.freshPlayout&&cur.aOut>prev.aOut&&
         cur.sealedAudioBytes>prev.sealedAudioBytes&&!restarting;
       pathTicks.at(-1).verifiedFlow=verifiedFlow;
+      // Keep the full history for degraded-path decisions. For a full stall,
+      // only slow ICE checks since the last verified flow on this route count.
+      const recentPath=pathTicks.slice(-5);
+      const verifiedAt=recentPath.findLastIndex(t=>t.verifiedFlow);
+      const unhealthy=cur.ice==="disconnected"||cur.ice==="failed"||
+        cur.pair==="failed"||recentPath.slice(verifiedAt+1).some(t=>t.inProgress)||(cur.rtt!==null&&cur.rtt>=3);
       pc.__ucrVerifiedHandover=verifiedFlow&&lastHandoverAt!==null&&now>lastHandoverAt&&
         now-lastHandoverAt<=3000?{at:now,networkType}:null;
       if(inb>0){ownAliveStallMs=20000;ownAliveNoted=false;}
