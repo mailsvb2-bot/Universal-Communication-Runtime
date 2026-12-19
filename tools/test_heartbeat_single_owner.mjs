@@ -31,7 +31,7 @@ function heartbeatContext({restoreError=null,policyError=null,apiError=null}={})
     ui:{status:{}},body:()=>({}),setTimeout:()=>0,clearTimeout(){},AbortController,Date,Error,
     suspendDirectNetworkMedia:Object.assign(()=>false,{generation:null}),
     joinedDirectMediaLifetime:()=>true,
-    api:async()=>{if(apiError)throw apiError;return {json:async()=>({admission_state:"admitted",media_policy:{}})};},
+    api:async()=>{if(apiError)throw apiError;return {json:async()=>({ok:true,code:"alive",admission_state:"admitted",media_policy:{}})};},
     applyMediaPolicy:async()=>{if(policyError)throw policyError;},
     recoverSuspendedDirectMedia:async()=>{if(restoreError)throw restoreError;return true;},
     applyAdmissionState:async()=>{}};
@@ -58,6 +58,24 @@ await check("P1-1 nested server status stays a server verdict",async()=>{
   assert.equal(t2.status,401);assert.notEqual(t2.code,"local_media_failure");
 });
 
+await check("E01: incomplete gateway response never completes the heartbeat",async()=>{
+  for(const response of [
+    new Response("<html>Temporarily unavailable</html>"),
+    Response.json({ok:true,code:"alive"}),
+    Response.json({ok:true,code:"alive",admission_state:"unknown"}),
+  ]){
+    const c=heartbeatContext(),states=[];
+    c.ucrRecordDiagnostic=()=>{};
+    c.api=async()=>response;
+    c.applyMediaPolicy=async()=>states.push("policy");
+    c.applyAdmissionState=async state=>states.push(state);
+    await assert.rejects(c.hb(),error=>error.code==="heartbeat_response_unavailable");
+    assert.equal(c.ok(),0);
+    assert.deepEqual(states,[]);
+    assert.equal(c.heartbeatInFlight,false);
+  }
+});
+
 await check("R12: local restore deadline is independent of HTTP authorization",async()=>{
   const c=heartbeatContext();const timers=new Map();let id=0,release,failures=[];
   c.setTimeout=(fn,ms)=>{timers.set(++id,{fn,ms});return id;};c.clearTimeout=id=>timers.delete(id);
@@ -71,7 +89,7 @@ await check("R12: local restore deadline is independent of HTTP authorization",a
 });
 await check("R12: withdrawal precedes asynchronous policy publication",async()=>{
   const c=heartbeatContext();const order=[];
-  c.api=async()=>({json:async()=>({admission_state:"closed",media_policy:{}})});
+  c.api=async()=>({json:async()=>({ok:true,code:"alive",admission_state:"closed",media_policy:{}})});
   c.applyAdmissionState=async()=>{order.push("closed");};c.applyMediaPolicy=async()=>{order.push("policy");};
   await c.hb();assert.deepEqual(order,["closed","policy"]);
 });
@@ -197,7 +215,7 @@ await check("B02: an active route change fences a hung fetch without interruptin
   const runs=[];c.ucrHeartbeatTick=()=>{runs.push(c.hb());};
   c.api=async(_path,_body,signal)=>new Promise(resolve=>requests.push({resolve,signal}));
   c.applyMediaPolicy=async()=>{applied++;};
-  const admitted={json:async()=>({admission_state:"admitted",media_policy:{}})};
+  const admitted={json:async()=>({ok:true,code:"alive",admission_state:"admitted",media_policy:{}})};
   const older=c.hb();
   assert.equal(requests.length,1);
   assert.equal(c.reprobe("network interface changed"),true);
@@ -250,8 +268,9 @@ await check("B02: bounded failed HTTPS attempts do not tear down still-authorize
   c.suspendDirectNetworkMedia=Object.assign(()=>{stops++;return true;},{generation:null});
   c.applyMediaPolicy=async()=>{applied++;};
   c.api=async()=>{
-    if(++writes<=3)throw Object.assign(new Error("network timeout"),{name:"TimeoutError"});
-    return {json:async()=>({admission_state:"admitted",media_policy:{}})};
+    if(++writes===2)return new Response("<html>Gateway restarting</html>");
+    if(writes<=3)throw Object.assign(new Error("network timeout"),{name:"TimeoutError"});
+    return {json:async()=>({ok:true,code:"alive",admission_state:"admitted",media_policy:{}})};
   };
   vm.runInNewContext(section("function ucrHeartbeatTick(){","// Canonical Device registration"),c);
   c.reprobe("network interface changed");await settle();

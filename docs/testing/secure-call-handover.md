@@ -150,3 +150,9 @@ and the remote report. Check selected relay evidence, actual rendered video,
 audible gaps, delayed second freezes, repeated retries and capture teardown.
 Usable video requires capacity above the encrypted voice budget. Record any
 period without a usable network separately from recovery after it returns.
+
+A control-plane trace row labeled `headers-ok` records HTTP headers only.
+For heartbeat, admission is processed only after the runtime returns its
+complete acknowledgement. The call report records an incomplete response
+as a control-plane failure, not a local device or media-path failure;
+the original recovery deadline and explicit server rejection still apply.

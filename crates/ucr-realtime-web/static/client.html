@@ -1628,7 +1628,7 @@ function stopBackgroundCallPolls(){
 function ucrTransientControlFailure(e){
   if(!e||e.code==="heartbeat_rejected")return false;
   if(typeof e.status==="number")return [408,429,500,502,503,504].includes(e.status);
-  return e instanceof TypeError||e.name==="AbortError"||e.name==="TimeoutError";
+  return e.code==="heartbeat_response_unavailable"||e instanceof TypeError||e.name==="AbortError"||e.name==="TimeoutError";
 }
 async function api(path,payload,signal,keepalive=false,bearerToken=token){
   const cleanup=path==="/v1/realtime/leave"||path==="/v1/realtime/webrtc/close";
@@ -7125,8 +7125,18 @@ async function heartbeat(){
     if(!current())return;
     const r=await api("/v1/realtime/heartbeat",{...body(),expected_session_sequence:activeSessionSequence},controller.signal);
     if(!current())return;
-    const data=await r.json();
+    // Headers alone are not a heartbeat. A restarting gateway can return a
+    // generic page or incomplete body despite HTTP 200. Keep the existing
+    // probe budget and do not publish policy until the runtime acknowledges.
+    let data;
+    try{data=await r.json();}catch(error){
+      if(error?.name!=="SyntaxError")throw error;
+    }
     if(!current())return;
+    if(data?.ok!==true||data.code!=="alive"||
+       !["admitted","waiting_room","closed"].includes(data.admission_state)){
+      throw Object.assign(new Error("Incomplete runtime heartbeat response"),{code:"heartbeat_response_unavailable"});
+    }
     ucrHeartbeatController=null;ucrHeartbeatDeadlineAt=0;
     if(routeProbe&&ucrActiveHeartbeatProbe===routeProbe)ucrActiveHeartbeatProbe=null;
     ucrLastHeartbeatOkAt=Date.now();
@@ -7259,6 +7269,8 @@ function ucrHandleHeartbeatFailure(generation,e){
     return;
   }
   const transient=ucrTransientControlFailure(e);
+  if(e?.code==="heartbeat_response_unavailable")
+    ucrRecordDiagnostic("HTTPS heartbeat response incomplete","http");
   if(e?.status===429&&Number.isFinite(e.retryAfterMs)&&e.retryAfterMs>0)
     ucrHeartbeatBackoff={generation,until:Date.now()+e.retryAfterMs};
   const probe=ucrActiveHeartbeatProbe?.generation===generation?ucrActiveHeartbeatProbe:null;
