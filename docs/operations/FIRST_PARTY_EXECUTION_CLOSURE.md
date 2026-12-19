@@ -59,3 +59,33 @@ Initial acceptance targets (not current achievements): Join→E2EE ≤10s, visib
 ## Closure map
 
 PR may merge after required code/security checks pass. RELEASE-INTEGRITY requires byte-matched public browser assets and Rust executable for one source SHA. USER-CALL-READY requires a real PC+phone call with measured A/V quality. Missing measurements remain BLOCKED; never report success from simulated browser tests or HTTP 200 alone.
+
+### Measured handover series (separate from ordinary call evidence)
+
+Run `python3 tools/check_first_party_real_call_evidence.py --handover-series measurements.json`
+on the local two-device fixture's manifest. Keep the two original diagnostics exports next
+to the manifest. Do not copy Call identifiers, addresses, credentials or SDP into it.
+This checker validates the fixture's records; it does not generate endpoint measurements.
+
+* At the top level, provide `schema: "ucr.handover-measurements.v1"`, the 40-character
+  build `revision`, one `profile` (`overlap`, `restored-path`, `restored-path-no-hint`,
+  `tls-fallback` or `fresh-admission`), `started` and the complete `trials` list.
+* For every start, record a unique external `marker`, an independent fixture
+  `independent_session` label and the `status` (`recovered`, `failed` or `missing`).
+  Do not omit timed-out attempts or count repeated switches on one session as independent.
+* For a recovered attempt, record the stand's ISO UTC `stand_capture_utc` around the time
+  both active snapshots are taken. Include `path_available_ms` from the external network
+  observer except in the `overlap` profile. Supply an `endpoints` object containing
+  `computer` and `phone`. Each has the same `marker`, its `role`, a distinct device
+  label, the local `diagnostics` JSON filename, the exact `export_sha256` of that file
+  and `device_clock_correction_ms` (stand time minus device time, measured at capture).
+* Each endpoint has `audio` and `video` measurements of its **received** stream:
+  `last_good_end_ms`, `first_good_start_ms` and `continuous_until_ms` on the single
+  external measurement clock. The end of the last good unit and start of the next
+  sustained second define the gap; the confirmation second is never added to it.
+
+The result gives per-direction totals and median/P95/P99. Failed attempts have infinite
+duration; missing measurements block a pass, and fewer than 100 attempts are insufficient.
+The ordinary call's latency and steady-state thresholds remain unchanged. The series
+result does not independently certify the stand, perceived quality, 99.5% reliability,
+or production readiness.
