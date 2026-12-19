@@ -117,6 +117,38 @@ def flowing(before, after, *, monitoring=False):
             and all(after[key] - before[key] >= 8 for key in ("audio", "openedAudio")))
 
 
+
+class ContinuousMedia:
+    """Conservative sampled evidence; missing or delayed samples reset the window."""
+    def __init__(self):
+        self.previous = None
+        self.since = None
+        self.origin = None
+
+    def observe(self, now, rows):
+        valid = len(rows) == 2 and all(r.get("ready") for r in rows)
+        previous = self.previous
+        self.previous = (now, rows) if valid else None
+        if not valid or previous is None:
+            self.since = self.origin = None
+            return False
+        then, before = previous
+        dt = now - then
+        keys = ("played", "painted", "decoded", "audio", "video", "openedAudio", "openedVideo", "energy")
+        if not 0 < dt <= .35 or any(
+            any(b.get(k) is None or a.get(k) is None or b[k] < a[k] for k in keys)
+            or b["played"] - a["played"] < 48000 * dt * .65
+            or b["painted"] <= a["painted"]
+            or b["energy"] <= a["energy"]
+            for a, b in zip(before, rows)
+        ):
+            self.since = self.origin = None
+            return False
+        if self.since is None:
+            self.since, self.origin = then, before
+        return now - self.since >= 1 and all(map(flowing, self.origin, rows))
+
+
 def run():
     # Optional long mode delays only the local signalling fixture past the
     # webrtc-ice failed timeout. It does not change application deadlines.
@@ -193,6 +225,7 @@ def run():
                     for side in changed:
                         pages[side].evaluate("handover.notify()")
             baseline = None
+            continuity = ContinuousMedia()
             traced = -1
             one_way = False
             previous = None
@@ -213,14 +246,14 @@ def run():
                     baseline = stats
                 if elapsed > 15000 + (hold if changed else 0):
                     raise TimeoutError(f"protected media did not recover: {stats}")
-                if baseline and all(map(flowing, baseline, stats)):
+                if continuity.observe(time.monotonic(), stats):
                     if silent and changed and not (one_way and stats[0]["uplinkRequests"] == (turn if uplink else 0)):
                         raise AssertionError("silent one-way outage or automatic recovery not observed")
                     print(f"switched={list(changed)} passive={passive} silent={silent} downlink={downlink} "
                           f"hold_ms={hold if changed else 0} "
                           f"rtt_added_ms={rtt_ms} confirmed_av_ms={elapsed}", file=sys.stderr)
                     break
-                pages[0].wait_for_timeout(60)
+                pages[0].wait_for_timeout(120)
             if silent and changed:
                 # The first RR after this transition can still count the
                 # old outage. Catch a second, self-inflicted video freeze.
