@@ -1095,7 +1095,7 @@ async fn serve_subscriber_rtcp(
             }
         }
         if wants_keyframe && endpoint_is_current(&subscriber, &endpoint) {
-            relay_keyframe_request_to_publishers_of(&subscriber, kind).await;
+            relay_keyframe_request_to_publishers_of(&subscriber, &endpoint, kind).await;
         }
     }
 }
@@ -2005,11 +2005,23 @@ async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) {
     }
 }
 
-pub(crate) async fn request_subscriber_keyframe(session: &SessionId) {
-    relay_keyframe_request_to_publishers_of(&key(session), RtpRouteKind::Video).await;
+pub(crate) async fn request_subscriber_keyframe(session: &SessionId, peer: &RTCPeerConnection) {
+    let subscriber = key(session);
+    let recipient = HUB.lock().ok().and_then(|hub| {
+        hub.get(&subscriber)
+            .filter(|endpoint| std::ptr::eq(endpoint.peer.as_ptr(), peer))
+            .cloned()
+    });
+    if let Some(recipient) = recipient {
+        relay_keyframe_request_to_publishers_of(&subscriber, &recipient, RtpRouteKind::Video).await;
+    }
 }
 
-async fn relay_keyframe_request_to_publishers_of(subscriber: &str, kind: RtpRouteKind) {
+async fn relay_keyframe_request_to_publishers_of(
+    subscriber: &str,
+    recipient: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+) {
     let kind = if kind == RtpRouteKind::Screen {
         kind
     } else {
@@ -2023,9 +2035,6 @@ async fn relay_keyframe_request_to_publishers_of(subscriber: &str, kind: RtpRout
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let Some((_, recipient)) = endpoints.iter().find(|(id, _)| id == subscriber) else {
-        return;
-    };
     for (id, publisher) in &endpoints {
         if route_allowed(id, publisher, subscriber, recipient, kind) {
             request_keyframe(publisher, kind).await;
@@ -2343,6 +2352,83 @@ mod tests {
         assert!(!reserve_keyframe(&last, RTP_PLI_INTERVAL_MS - 1));
         assert!(reserve_keyframe(&last, RTP_PLI_INTERVAL_MS + 1));
         assert!(!reserve_keyframe(&last, RTP_PLI_INTERVAL_MS + 2));
+    }
+
+    #[tokio::test]
+    async fn stale_subscriber_keyframe_requests_do_not_follow_replacement_routes() {
+        use webrtc::peer_connection::configuration::RTCConfiguration;
+
+        let session = |name| SessionId::from_opaque(ucr_model::OpaqueId::new(name).unwrap());
+        let camera = session("r15-pli-camera");
+        let screen = session("r15-pli-screen");
+        let viewer = session("r15-pli-viewer");
+        let api = webrtc::api::APIBuilder::new().build();
+        let old_peer = Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let new_peer = Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let old_viewer = Arc::new(RtpEndpoint::new(Arc::downgrade(&old_peer)));
+        let new_viewer = Arc::new(RtpEndpoint::new(Arc::downgrade(&new_peer)));
+        let camera_publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        camera_publisher.video_feedback.bind(7);
+        let screen_publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        // This peer publishes both kinds, but only its screen is now routed.
+        screen_publisher.video_feedback.bind(8);
+        screen_publisher.screen_feedback.bind(19);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(key(&camera), Arc::clone(&camera_publisher));
+            hub.insert(key(&screen), Arc::clone(&screen_publisher));
+            hub.insert(key(&viewer), Arc::clone(&old_viewer));
+        }
+        let charge: RtpBandwidthCharge = Arc::new(|_| true);
+        let target = || Some(vec![viewer.clone()]);
+        set_rtp_routes(&screen, None, target(), target(), Some(charge.clone()));
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(key(&viewer), Arc::clone(&new_viewer));
+        }
+        set_rtp_routes(&screen, None, None, target(), Some(charge.clone()));
+        set_rtp_routes(&camera, None, target(), None, Some(charge.clone()));
+
+        // Both existing feedback entry points must reject the retired viewer
+        // even though the same session key has current, authorized routes.
+        request_subscriber_keyframe(&viewer, &old_peer).await;
+        relay_keyframe_request_to_publishers_of(&key(&viewer), &old_viewer, RtpRouteKind::Screen)
+            .await;
+        let stamp = |t: &AtomicU64| t.load(Ordering::Relaxed);
+        assert_eq!(stamp(&camera_publisher.last_pli_ms), 0);
+        assert_eq!(stamp(&screen_publisher.last_screen_pli_ms), 0);
+
+        request_subscriber_keyframe(&viewer, &new_peer).await;
+        assert_ne!(stamp(&camera_publisher.last_pli_ms), 0);
+        assert_eq!(stamp(&screen_publisher.last_pli_ms), 0);
+        assert_eq!(stamp(&screen_publisher.last_screen_pli_ms), 0);
+        relay_keyframe_request_to_publishers_of(&key(&viewer), &new_viewer, RtpRouteKind::Screen)
+            .await;
+        assert_ne!(stamp(&screen_publisher.last_screen_pli_ms), 0);
+        assert_eq!(stamp(&screen_publisher.last_pli_ms), 0);
+
+        // A live peer cannot act on a revoked camera route either.
+        set_rtp_routes(&camera, None, None, None, Some(charge));
+        camera_publisher.last_pli_ms.store(0, Ordering::Relaxed);
+        request_subscriber_keyframe(&viewer, &new_peer).await;
+        assert_eq!(stamp(&camera_publisher.last_pli_ms), 0);
+        {
+            let mut hub = HUB.lock().unwrap();
+            for id in [key(&camera), key(&screen), key(&viewer)] {
+                hub.remove(&id);
+                invalidate_routes(&id);
+            }
+        }
+        old_peer.close().await.unwrap();
+        new_peer.close().await.unwrap();
     }
 
     #[test]
