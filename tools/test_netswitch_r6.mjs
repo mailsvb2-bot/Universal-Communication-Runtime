@@ -337,6 +337,7 @@ await check("connect watchdog stays quiet while offline or restarting",async()=>
 function privateEndpoint(initial){
   const s=harness(),c=s.c,pc=c.peer,raw=pc.getStats;
   c.sessionLifecycleGeneration=7;c.suspendDirectNetworkMedia=()=>{};
+  c.ucrReprobeSuspendedNow=()=>false; // HTTPS owner exercised in test_heartbeat_single_owner.mjs.
   c.navigator.connection={type:initial,addEventListener:(name,fn)=>{s.notify=fn;}};
   c.ui={joinedPrivacyMode:"private"};c.ucrIceGather.privacyMode="private";
   c.ucrOfferedIceKinds="turn";

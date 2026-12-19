@@ -608,6 +608,7 @@ console.log("PASS: terminal-only Device reconciliation never hangs up an active 
   const c={sessionActive:true,mediaActive:true,claims:{call_id:"fp-m-call"},
     sessionLifecycleGeneration:5,heartbeatRequestGeneration:10,
     heartbeatWatchdog:null,heartbeatInFlight:true,webrtcRetryTimer:null,
+    ucrHeartbeatController:null,ucrHeartbeatDeadlineAt:0,ucrActiveHeartbeatProbe:null,
     streamRetryTimer:null,streamAbort:null,navigator:{onLine:false},
     clearTimeout(){},stopBackgroundCallPolls(){},stopActiveSpeakerMonitoring(){},
     stopAdaptiveMediaMonitoring(){},screenStream:null,ucrArchiveDiagnostics(){},teardownPeer(options){assert.equal(options.keepAdapter,true,"network suspension must retain sequence owner");events.push("teardown");},

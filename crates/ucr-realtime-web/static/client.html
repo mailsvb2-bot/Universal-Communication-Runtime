@@ -1606,6 +1606,11 @@ async function api(path,payload,signal,keepalive=false,bearerToken=token){
     const error=new Error(detail&&detail.message?detail.message:"Request failed: "+r.status);
     error.code=detail&&detail.code?detail.code:"request_failed";
     error.status=r.status;
+    if(path==="/v1/realtime/heartbeat"&&r.status===429){
+      const retry=r.headers.get("Retry-After")?.trim();
+      const until=retry&&/^\d+$/.test(retry)?Date.now()+Number(retry)*1000:Date.parse(retry);
+      if(Number.isFinite(until))error.retryAfterMs=Math.max(0,until-Date.now());
+    }
     throw error;
   }
   return r;
@@ -6880,6 +6885,8 @@ function suspendDirectNetworkMedia(generation){
   const alreadySuspended=suspendDirectNetworkMedia.generation===generation;
   suspendDirectNetworkMedia.generation=generation;
   ++heartbeatRequestGeneration;
+  ucrHeartbeatController?.abort();ucrHeartbeatController=null;ucrHeartbeatDeadlineAt=0;
+  ucrActiveHeartbeatProbe=null;
   clearTimeout(heartbeatWatchdog);heartbeatWatchdog=null;heartbeatInFlight=false;
   if(alreadySuspended&&!mediaActive)return true;
   ucrArchiveDiagnostics("network-suspension",true);
@@ -6934,15 +6941,18 @@ async function recoverSuspendedDirectMedia(generation,data,request){
 }
 let ucrLastHeartbeatOkAt=0;
 let ucrHeartbeatController=null;
-// Network evidence (browser "online", interface change) while suspended: the
-// probe in flight may sit on the dead route until its 12 s watchdog, and the
-// fast-resume backoff has already grown to 4 s (field 2026-12-11: resumed
-// 35 s after "online"). Supersede that request and probe NOW through the same
-// heartbeat owner and failure classification; restart the backoff.
+let ucrHeartbeatDeadlineAt=0;
+let ucrActiveHeartbeatProbe=null;
+let ucrHeartbeatBackoff={generation:-1,until:0};
+const UCR_ROUTE_PROBE_MS=2500;
 function ucrReprobeSuspendedNow(reason){
   const generation=sessionLifecycleGeneration;
-  if(!sessionActive||suspendDirectNetworkMedia.generation!==generation||
-     (typeof navigator!=="undefined"&&!navigator.onLine))return false;
+  if(!sessionActive||(typeof navigator!=="undefined"&&!navigator.onLine))return false;
+  const suspended=suspendDirectNetworkMedia.generation===generation;
+  if(!suspended&&(!mediaActive||!joinedDirectMediaLifetime()))return false;
+  if(ucrHeartbeatBackoff.generation===generation&&Date.now()<ucrHeartbeatBackoff.until)return true;
+  const activeProbe=ucrActiveHeartbeatProbe?.generation===generation?ucrActiveHeartbeatProbe:null;
+  if(!suspended&&activeProbe&&(reason!=="network interface changed"||!heartbeatInFlight))return true;
   if(heartbeatInFlight){
     // Once the response has arrived, the owner may be applying policy or
     // closing the exact old offer. Do not start a competing restoration.
@@ -6951,22 +6961,49 @@ function ucrReprobeSuspendedNow(reason){
     ++heartbeatRequestGeneration;clearTimeout(heartbeatWatchdog);heartbeatWatchdog=null;heartbeatInFlight=false;
     previous.abort();
   }
+  // An old in-flight authorization budget is never restarted by a route hint.
+  if(!suspended&&!activeProbe){
+    const now=Date.now();
+    ucrActiveHeartbeatProbe={generation,attempt:0,deadline:Math.min(now+HEARTBEAT_AUTH_TIMEOUT_MS,
+      ucrHeartbeatDeadlineAt>0?ucrHeartbeatDeadlineAt:Infinity),retryAt:now};
+  }
   ucrRecordDiagnostic("Re-probing admission now ("+reason+")","lifecycle");
   if(typeof ucrCountRecovery==="function")ucrCountRecovery("networkReprobes",reason);
   ucrHeartbeatTick();
-  if(typeof ucrScheduleSuspendedResume==="function")ucrScheduleSuspendedResume(generation,0);
+  if(suspended)ucrScheduleSuspendedResume(generation,0);
   return true;
 }
 async function heartbeat(){
   if(!sessionActive||heartbeatInFlight)return;
   if(typeof navigator!=="undefined"&&!navigator.onLine&&joinedDirectMediaLifetime())return;
+  const generation=sessionLifecycleGeneration,now=Date.now();
+  if(ucrHeartbeatBackoff.generation===generation&&now<ucrHeartbeatBackoff.until)return;
+  const routeProbe=ucrActiveHeartbeatProbe?.generation===generation?ucrActiveHeartbeatProbe:null;
+  if(routeProbe&&now<routeProbe.retryAt)return;
+  const suspended=suspendDirectNetworkMedia.generation===generation;
+  if(routeProbe&&now>=routeProbe.deadline){
+    ucrActiveHeartbeatProbe=null;
+    if(!suspendDirectNetworkMedia(generation))
+      void endUnverifiedMedia(generation,"Conference authorization timed out; media capture stopped.",true);
+    return;
+  }
   heartbeatInFlight=true;
-  const generation=sessionLifecycleGeneration,request=++heartbeatRequestGeneration;
+  const request=++heartbeatRequestGeneration;
   const controller=new AbortController();ucrHeartbeatController=controller;
+  const networkBudget=routeProbe?Math.min(UCR_ROUTE_PROBE_MS,routeProbe.deadline-now):
+    suspended?UCR_ROUTE_PROBE_MS:HEARTBEAT_AUTH_TIMEOUT_MS;
+  ucrHeartbeatDeadlineAt=now+networkBudget;
   // Local watchdog is independent of fetch: a hung control plane cannot
   // silently extend permission to capture or publish media indefinitely.
   heartbeatWatchdog=setTimeout(()=>{
     if(sessionActive&&generation===sessionLifecycleGeneration&&request===heartbeatRequestGeneration){
+      if(routeProbe){
+        // Abort only transport, after fencing any late result (including admitted).
+        ++heartbeatRequestGeneration;ucrHeartbeatController=null;ucrHeartbeatDeadlineAt=0;
+        heartbeatWatchdog=null;heartbeatInFlight=false;controller.abort();
+        ucrHandleHeartbeatFailure(generation,{name:"TimeoutError"});
+        return;
+      }
       controller.abort();
       if(suspendDirectNetworkMedia.generation===generation){
         ucrNoteSuspendedHeartbeatFailure({name:"TimeoutError"});
@@ -6980,7 +7017,7 @@ async function heartbeat(){
         heartbeatWatchdog=null;heartbeatInFlight=false;
       }
     }
-  },HEARTBEAT_AUTH_TIMEOUT_MS);
+  },networkBudget);
   // Ignore out-of-order concurrent heartbeats: an older "admitted" response
   // must not override newer waiting-room / revoked admission.
   const current=()=>sessionActive&&generation===sessionLifecycleGeneration&&
@@ -6994,7 +7031,8 @@ async function heartbeat(){
     if(!current())return;
     const data=await r.json();
     if(!current())return;
-    ucrHeartbeatController=null;
+    ucrHeartbeatController=null;ucrHeartbeatDeadlineAt=0;
+    if(routeProbe&&ucrActiveHeartbeatProbe===routeProbe)ucrActiveHeartbeatProbe=null;
     ucrLastHeartbeatOkAt=Date.now();
     // The response has arrived: a slow local device must not be reported as
     // a failed HTTP authorization. Bound restoration separately, using the
@@ -7054,7 +7092,7 @@ async function heartbeat(){
     }
     if(current())throw error;
   }finally{
-    if(ucrHeartbeatController===controller)ucrHeartbeatController=null;
+    if(ucrHeartbeatController===controller){ucrHeartbeatController=null;ucrHeartbeatDeadlineAt=0;}
     if(generation===sessionLifecycleGeneration&&request===heartbeatRequestGeneration){
       clearTimeout(heartbeatWatchdog);heartbeatWatchdog=null;heartbeatInFlight=false;
     }
@@ -7124,8 +7162,21 @@ function ucrHandleHeartbeatFailure(generation,e){
     void endUnverifiedMedia(generation,"Media could not be restored on this device; reopening the call.",true);
     return;
   }
-  if(suspendDirectNetworkMedia.generation===generation&&ucrTransientControlFailure(e))ucrNoteSuspendedHeartbeatFailure(e);
   const transient=ucrTransientControlFailure(e);
+  if(e?.status===429&&Number.isFinite(e.retryAfterMs)&&e.retryAfterMs>0)
+    ucrHeartbeatBackoff={generation,until:Date.now()+e.retryAfterMs};
+  const probe=ucrActiveHeartbeatProbe?.generation===generation?ucrActiveHeartbeatProbe:null;
+  if(probe){
+    if(transient&&Date.now()<probe.deadline){
+      const delay=UCR_RESUME_PROBE_MS[Math.min(probe.attempt++,UCR_RESUME_PROBE_MS.length-1)];
+      const notBefore=ucrHeartbeatBackoff.generation===generation?ucrHeartbeatBackoff.until:0;
+      probe.retryAt=Math.max(Date.now()+delay+Math.floor(Math.random()*121),notBefore);
+      ucrScheduleSuspendedResume(generation,0,probe);
+      return;
+    }
+    ucrActiveHeartbeatProbe=null;
+  }
+  if(suspendDirectNetworkMedia.generation===generation&&transient)ucrNoteSuspendedHeartbeatFailure(e);
   if(transient&&suspendDirectNetworkMedia(generation))return;
   const fresh=joinedDirectMediaLifetime()&&[401,409].includes(e?.status);
   void endUnverifiedMedia(generation,e?.code==="heartbeat_rejected"?"Conference access ended by host or server policy.":"Conference authorization could not be verified; media capture stopped.",transient||fresh);
@@ -7136,8 +7187,23 @@ function ucrHandleHeartbeatFailure(generation,e){
 // request is sent while the browser reports offline.
 const UCR_RESUME_PROBE_MS=[1000,2000,4000];
 let ucrResumeTimer=null;
-function ucrScheduleSuspendedResume(generation,attempt=0){
+function ucrScheduleSuspendedResume(generation,attempt=0,probe=null){
   if(ucrResumeTimer){clearTimeout(ucrResumeTimer);ucrResumeTimer=null;}
+  if(probe){
+    ucrResumeTimer=setTimeout(()=>{
+      ucrResumeTimer=null;
+      if(!sessionActive||generation!==sessionLifecycleGeneration||ucrActiveHeartbeatProbe!==probe)return;
+      if(Date.now()>=probe.deadline){
+        ucrActiveHeartbeatProbe=null;
+        if(!suspendDirectNetworkMedia(generation))
+          void endUnverifiedMedia(generation,"Conference authorization timed out; media capture stopped.",true);
+      }else if(typeof navigator!=="undefined"&&!navigator.onLine){
+        probe.retryAt=probe.deadline;
+        ucrScheduleSuspendedResume(generation,0,probe);
+      }else if(!heartbeatInFlight)ucrHeartbeatTick();
+    },Math.max(0,Math.min(probe.deadline,probe.retryAt)-Date.now()));
+    return;
+  }
   ucrResumeTimer=setTimeout(()=>{
     ucrResumeTimer=null;
     if(!sessionActive||generation!==sessionLifecycleGeneration||
@@ -7590,6 +7656,9 @@ async function leave(){
   // Invalidate late joins, heartbeats and permission prompts synchronously.
   ++sessionLifecycleGeneration;++mediaCaptureGeneration;++heartbeatRequestGeneration;mediaActive=false;
   const leaveGeneration=sessionLifecycleGeneration;
+  ucrHeartbeatController?.abort();ucrHeartbeatController=null;ucrHeartbeatDeadlineAt=0;
+  ucrActiveHeartbeatProbe=null;
+  clearTimeout(ucrResumeTimer);ucrResumeTimer=null;
   clearTimeout(heartbeatWatchdog);heartbeatWatchdog=null;heartbeatInFlight=false;
   // Stop session-bound polls before any await so a peer Hangup cannot 409
   // in-flight telemetry or start a second retirement.
@@ -9640,9 +9709,8 @@ ucrNetworkConnection?.addEventListener?.("change",()=>{
   ucrNetworkFingerprint=next;
   if(!sessionActive||!navigator.onLine)return;
   if(changed)ucrRecordDiagnostic("Network interface changed; revalidating media route","webrtc");
-  if(suspendDirectNetworkMedia.generation===sessionLifecycleGeneration){
-    if(changed)ucrReprobeSuspendedNow("network interface changed");
-  }else if(mediaActive){
+  if(changed)ucrReprobeSuspendedNow("network interface changed");
+  if(suspendDirectNetworkMedia.generation!==sessionLifecycleGeneration&&mediaActive){
     const hint={revision:++ucrNetworkRevision,generation:sessionLifecycleGeneration,networkType:next};
     if(typeof restarting!=="undefined"&&restarting){
       restarting.routeHint=hint;

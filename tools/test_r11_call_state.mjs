@@ -70,7 +70,7 @@ await check("video stays available while a subscribed audio stream fails to open
 await check("server call_ended is terminal and precedes network recovery",async()=>{
   const fn=slice("function ucrHandleHeartbeatFailure(generation,e){","\n}\n");
   const calls=[];
-  const c={sessionActive:true,sessionLifecycleGeneration:3,claims:null,
+  const c={sessionActive:true,sessionLifecycleGeneration:3,claims:null,ucrActiveHeartbeatProbe:null,
     ucrPeerEndedCall:g=>calls.push("ended:"+g),suspendDirectNetworkMedia:()=>{calls.push("suspend");return true;},
     ucrTransientControlFailure:()=>true,endUnverifiedMedia:()=>calls.push("end"),joinedDirectMediaLifetime:()=>true,
     scheduleWebRtcRetry:()=>calls.push("retry")};
