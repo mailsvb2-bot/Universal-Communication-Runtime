@@ -27,7 +27,7 @@ c.bind("first");
 for(let i=0;i<1204;i++){
   c.ucrRecordRtpSample(i,{samples:i%600,last:{bweKbps:127,rttMs:83,cameraIntent:true,
     cameraSourceMuted:false,videoEncodingActive:false,sourceVideoDelta:28,encodedVideoDelta:0,
-    sealedVideoDelta:0,openedVideoDelta:3,pair:"succeeded",consentAgeMs:32},quality:{target:0},
+    sealedVideoDelta:0,openedVideoDelta:3,pair:"succeeded",consentAgeMs:32},quality:{target:0,videoCapBps:1500000,appliedCameraCapBps:750000,appliedScreenCapBps:0},
     voice:{ptime:60},audio:{freshPlayout:false},video:{decodedFps:0},recovery:{videoState:"remote-video-paused"}});
 }
 c.ucrArchiveDiagnostics("rebuild",true);
@@ -40,7 +40,7 @@ assert.equal(a.timeline.rows.at(-1)[1],3);
 assert.equal(a.timeline.rows[0].length,a.timeline.columns.length);
 for(const [field,value] of Object.entries({cameraIntent:true,cameraSourceMuted:false,videoEncodingActive:false,
   sourceVideoDelta:28,encodedVideoDelta:0,sealedVideoDelta:0,openedVideoDelta:3,pairState:"succeeded",
-  consentAgeMs:32,measuredAudioWireKbps:null})){
+  consentAgeMs:32,measuredAudioWireKbps:null,videoCapBps:1500000,appliedCameraCapBps:750000,appliedScreenCapBps:0})){
   assert.equal(a.timeline.rows[0][a.timeline.columns.indexOf(field)],value,field);
 }
 assert.equal(b.timeline,undefined,"a new attempt must not inherit another's timeline");

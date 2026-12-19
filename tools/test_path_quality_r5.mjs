@@ -1213,6 +1213,55 @@ await check("R16 a verified switch can keep a 40 ms sender only with matching en
     assert.equal(H(s).quality.target,mode==="live"?1:0,mode);
   }
 });
+await check("camera and screen share one budget across track changes and parameter fallback",async()=>{
+  for(const bandwidth of [4000000,2000000]){
+    const s=harness({bwe:bandwidth}),read=s.c.peer.getSenders;
+    let share=null,screenParams={encodings:[{}]};
+    const camera=read().find(x=>x.track===s.camera),baseSet=camera.setParameters;
+    let fallback=false;
+    camera.setParameters=async p=>{
+      if(fallback&&p.encodings[0].networkPriority)throw Error("priority unsupported");
+      return baseSet(p);
+    };
+    s.c.peer.getSenders=()=>share?[...read(),share]:read();
+    await s.step(12);
+    assert.equal(videoChanges(s).at(-1).maxBitrate,1500000);
+    fallback=true;
+    share={__ucrScreen:true,track:{kind:"video",enabled:true,readyState:"live"},
+      getParameters:()=>structuredClone(screenParams),
+      setParameters:async p=>{screenParams=structuredClone(p);}};
+    await s.step(3);
+    const cap=videoChanges(s).at(-1).maxBitrate;
+    assert.equal(screenParams.encodings[0].maxBitrate,1200000);
+    if(bandwidth===4000000)assert.equal(cap,750000,"fallback must keep the same effective camera cap");
+    else assert.ok(cap+screenParams.encodings[0].maxBitrate<=1553000,"reserve speech before dividing video");
+    share=null;
+    await s.step(3);
+    assert.equal(videoChanges(s).at(-1).maxBitrate,1500000,"detaching the screen restores the camera cap");
+  }
+});
+
+await check("screen preferences survive empty encodings and bounded transient failures",async()=>{
+  for(const mode of ["missing","transient","permanent"]){
+    const s=harness({bwe:4000000}),read=s.c.peer.getSenders;
+    let encodable=mode!=="missing",writes=0,accepted=null;
+    const screen={__ucrScreen:true,track:{kind:"video",enabled:true,readyState:"live"},
+      getParameters:()=>({encodings:encodable?[{}]:[]}),
+      setParameters:async p=>{
+        writes++;
+        if(mode==="permanent"||mode==="transient"&&writes<=4)throw Error("temporary rejection");
+        accepted=p.encodings[0].maxBitrate;
+      }};
+    await s.step(12);
+    s.c.peer.getSenders=()=>[...read(),screen];
+    await s.step(3);
+    if(mode==="missing"){assert.equal(writes,0);encodable=true;}
+    await s.step(12);
+    if(mode==="permanent"){assert.equal(accepted,null);assert.equal(writes,8,"one write plus three retry windows");}
+    else assert.equal(accepted,1200000,mode);
+  }
+});
+
 await check("during ICE verification only sustained voice pressure may pause video",async()=>{
   for(const mode of ["sustained","single","unknown","negotiating"]){
     const s=harness({bwe:4000000});
