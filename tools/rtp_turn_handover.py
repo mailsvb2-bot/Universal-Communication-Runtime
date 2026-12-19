@@ -211,6 +211,8 @@ def run():
                         print(f"t={traced} sender={stats[0]} received_audio={stats[1]['audio']}", file=sys.stderr)
                 if baseline is None and all(row["ready"] for row in stats):
                     baseline = stats
+                if elapsed > 15000 + (hold if changed else 0):
+                    raise TimeoutError(f"protected media did not recover: {stats}")
                 if baseline and all(map(flowing, baseline, stats)):
                     if silent and changed and not (one_way and stats[0]["uplinkRequests"] == (turn if uplink else 0)):
                         raise AssertionError("silent one-way outage or automatic recovery not observed")
@@ -218,8 +220,6 @@ def run():
                           f"hold_ms={hold if changed else 0} "
                           f"rtt_added_ms={rtt_ms} confirmed_av_ms={elapsed}", file=sys.stderr)
                     break
-                if elapsed > 15000 + (hold if changed else 0):
-                    raise TimeoutError(f"protected media did not recover: {stats}")
                 pages[0].wait_for_timeout(60)
             if silent and changed:
                 # The first RR after this transition can still count the
