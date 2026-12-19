@@ -1746,9 +1746,11 @@ async function beginMedia(callId) {
   const selectedScope = accountScope;
   const selectedGeneration = uiAuthGeneration;
   const selectedLocator = activeCallLocator();
-  const stillSelected=()=>uiAuthGeneration===selectedGeneration&&accountScope===selectedScope&&
-    active?.call?.callId===callId&&!active.terminating&&active.call.state==="active"&&
-    activeCallLocator()===selectedLocator;
+  const stillSelected = () => {
+    if (!active?.call || active.terminating || active.call.callId !== callId) return false;
+    return uiAuthGeneration === selectedGeneration && accountScope === selectedScope &&
+      active.call.state === "active" && activeCallLocator() === selectedLocator;
+  };
   if(selectedLocator){
     try{if(JSON.parse(selectedLocator)?.stopRequested===true)return;}
     catch(_){return;}
