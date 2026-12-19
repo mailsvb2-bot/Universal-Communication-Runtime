@@ -7753,13 +7753,16 @@ function planReceiveSubscriptions(sources,preferredId,adapter=e2eeAdapter()){
   }
   return audio;
 }
-async function applyReceiveSubscriptions(sources,preferredId,generation,session,channel){
+async function applyReceiveSubscriptions(sources,preferredId,generation,session,channel,force=false){
   if(!sessionActive||!mediaActive||!e2eeAdapterReady||generation!==receiveRosterGeneration||
       claims!==session||e2eeChannel!==channel||channel?.readyState!=="open")return;
   const subscriptions=planReceiveSubscriptions(sources,preferredId);
   const fingerprint=JSON.stringify(subscriptions);
-  if(fingerprint===receiveSubscriptionFingerprint&&!receiveSubscriptionInFlight)return;
-  if(receiveSubscriptionInFlight){receiveSubscriptionDirty=true;return;}
+  if(receiveSubscriptionInFlight){
+    if(force||!receiveSubscriptionDirty)receiveSubscriptionDirty=force?"forced":true;
+    return;
+  }
+  if(!force&&fingerprint===receiveSubscriptionFingerprint)return;
   receiveSubscriptionInFlight=true;
   try{
     const response=await api("/v1/realtime/subscriptions",{...body(),subscriptions});
@@ -7772,12 +7775,13 @@ async function applyReceiveSubscriptions(sources,preferredId,generation,session,
     if(generation===receiveRosterGeneration){
       receiveSubscriptionInFlight=false;
       if(receiveSubscriptionDirty){
+        const forcePending=receiveSubscriptionDirty==="forced";
         receiveSubscriptionDirty=false;
         // Recompute latest speaker + roster; never submit an older preference
         // concurrently and overwrite the new participant's subscriptions.
         Promise.resolve().then(()=>{
           if(generation!==receiveRosterGeneration||claims!==session||e2eeChannel!==channel)return;
-          return applyReceiveSubscriptions(receiveRosterSources,receiveSpeakerId,generation,session,channel);
+          return applyReceiveSubscriptions(receiveRosterSources,receiveSpeakerId,generation,session,channel,forcePending);
         }).catch(e=>{if(generation===receiveRosterGeneration&&claims===session&&e2eeChannel===channel&&sessionActive&&e2eeAdapterReady)ui.status.textContent="Protected subscription synchronization failed: "+e.message;});
       }
     }
@@ -7870,8 +7874,7 @@ async function syncReceiveSubscriptions(preparedRoster=null,recoverStalledVideo=
     // SFU subscription. The ordinary fingerprint fast-path otherwise turns
     // every liveness retry into a no-op while the receiver stays black.
     // The existing generation/channel fences and 8s cooldown remain intact.
-    if(recoverStalledVideo)receiveSubscriptionFingerprint=null;
-    await applyReceiveSubscriptions(sources,receiveSpeakerId,generation,session,channel);
+    await applyReceiveSubscriptions(sources,receiveSpeakerId,generation,session,channel,recoverStalledVideo);
     if(peerArrived&&sessionActive&&mediaActive&&e2eeAdapterReady&&
         generation===receiveRosterGeneration&&claims===session&&
         e2eeChannel===channel&&channel?.readyState==="open"){

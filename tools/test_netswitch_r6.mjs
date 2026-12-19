@@ -125,6 +125,35 @@ await check("local receipt enqueue failures retry with bounded backoff",async()=
   }
 });
 
+await check("receiver keeps one forced refresh behind an in-flight subscription write",async()=>{
+  for(const retire of [false,true]){
+    const sources=[{source_id:"fixture-remote",source_kind:1}];
+    const channel={readyState:"open"};
+    const queued=[];
+    let release;
+    const c={sessionActive:true,mediaActive:true,e2eeAdapterReady:true,claims:{participant_id:"fixture-local"},
+      receiveRosterGeneration:1,receiveRosterInFlight:false,receiveSubscriptionInFlight:false,
+      receiveSubscriptionDirty:false,receiveSubscriptionFingerprint:null,receiveRosterSources:sources,
+      receiveSpeakerId:null,e2eeChannel:channel,e2eeAdapter:()=>null,appliedAdaptiveQuality:null,TextEncoder,
+      ui:{status:{}},body:()=>({}),api:async(path,payload)=>{
+        assert.equal(path,"/v1/realtime/subscriptions");
+        queued.push(payload.subscriptions);
+        if(queued.length===1)await new Promise(resolve=>{release=resolve;});
+        return {ok:true};
+      }};
+    vm.runInNewContext(section("function resetReceiveRoster(){","function updateReceiveActiveSpeaker(")+
+      "\nthis.apply=applyReceiveSubscriptions;this.sync=syncReceiveSubscriptions;",c);
+    const first=c.apply(sources,null,1,c.claims,channel);
+    await c.sync({ok:true,sources},true);
+    if(retire)c.receiveRosterGeneration++;
+    release();
+    await first;
+    for(let i=0;i<8;i++)await Promise.resolve();
+    assert.equal(queued.length,retire?1:2);
+    if(!retire)assert.equal(JSON.stringify(queued[1]),JSON.stringify(queued[0]));
+  }
+});
+
 await check("remote goes silent, own leg alive: no rebuild churn, deferred with backoff",async()=>{
   const st=harness();
   await st.step(12);
