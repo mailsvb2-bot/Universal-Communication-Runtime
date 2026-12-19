@@ -1407,14 +1407,7 @@ async fn forward_track(
             } else {
                 continue;
             }
-            let write = local.write_rtp(&out).await;
-            if write.as_ref().is_ok_and(|bytes| *bytes > 0) {
-                flow.egress.fetch_add(1, Ordering::Relaxed);
-            } else {
-                flow.write_failures.fetch_add(1, Ordering::Relaxed);
-            }
-            if write.is_ok() {
-                RTP_FORWARDED_PACKETS.fetch_add(1, Ordering::Relaxed);
+            if write_counted_rtp(local, &out, flow).await {
                 // A late completion cannot populate a replacement stream's history.
                 if let Ok(mut history) = history.lock()
                     && history.bound_to(&source_id, &own, generations)
@@ -1434,6 +1427,25 @@ async fn forward_track(
             }
         }
     }
+}
+
+/// SFU transmission is distinct from valid ingress and from receiver playout.
+async fn write_counted_rtp(
+    local: &TrackLocalStaticRTP,
+    packet: &webrtc::rtp::packet::Packet,
+    flow: &StreamFlow,
+) -> bool {
+    let write = local.write_rtp(packet).await;
+    if write.as_ref().is_ok_and(|bytes| *bytes > 0) {
+        flow.egress.fetch_add(1, Ordering::Relaxed);
+    } else {
+        flow.write_failures.fetch_add(1, Ordering::Relaxed);
+    }
+    let accepted = write.is_ok();
+    if accepted {
+        RTP_FORWARDED_PACKETS.fetch_add(1, Ordering::Relaxed);
+    }
+    accepted
 }
 
 /// The publisher has separate RTP sequence spaces and downstream loss
@@ -2774,7 +2786,8 @@ mod route_age_tests {
         );
         {
             let mut routes = ROUTES.lock().unwrap();
-            routes.get_mut(&ka).unwrap().at = Instant::now() - RTP_ROUTE_MAX_AGE;
+            routes.get_mut(&ka).unwrap().at =
+                Instant::now().checked_sub(RTP_ROUTE_MAX_AGE).unwrap();
         }
         for _ in 0..3 {
             flow.ingress.fetch_add(1, Ordering::Relaxed);
