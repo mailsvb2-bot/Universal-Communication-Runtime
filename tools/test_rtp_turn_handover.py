@@ -1,6 +1,9 @@
 import unittest
 
-from tools.rtp_turn_handover import all_continuous, confirmed, continuity, handover_changes, observed_transition_gaps
+from tools.rtp_turn_handover import (
+    all_continuous, browser_relay_protocols, browser_turn_url, confirmed, continuity,
+    handover_changes, observed_transition_gaps,
+)
 
 
 def samples(kind="steady", *, attempt=1, path=2):
@@ -27,6 +30,16 @@ class HandoverTransportTests(unittest.TestCase):
                 handover_changes("udp", **(default | {field: 1}))
         with self.assertRaises(ValueError):
             handover_changes("unsupported", **default)
+
+    def test_tls_switches_only_the_affected_browser_to_udp_and_back(self):
+        default = dict(hold=0, silent=False, rtt_ms=0, passive=False, repeat=False)
+        self.assertEqual(handover_changes("tls", **default), [(0,), (0,)])
+        self.assertEqual(browser_relay_protocols("tls", 3), ["tls", "udp", "tls"])
+        self.assertEqual(browser_relay_protocols("tls", 1), ["tls"])
+        self.assertEqual(browser_turn_url(1234, "tls"), "turns:127.0.0.1:1234?transport=tcp")
+        self.assertEqual(browser_turn_url(1234, "udp"), "turn:127.0.0.1:1234?transport=udp")
+        with self.assertRaises(ValueError):
+            handover_changes("tls", **(default | {"silent": True}))
 
 
 class HandoverContinuityTests(unittest.TestCase):

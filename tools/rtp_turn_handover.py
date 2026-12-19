@@ -13,6 +13,7 @@ import select
 import shutil
 import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -26,19 +27,62 @@ WEB = HERE.parent / "crates/ucr-realtime-web/static"
 LOCAL = "127.0.0.1"
 
 
+def create_test_tls(home):
+    """Create a temporary CA usable only by this browser process and test services."""
+    ca, cert, key = (home / name for name in ("ca.pem", "relay.pem", "relay.key"))
+
+    def quiet(*command):
+        subprocess.run(command, cwd=home, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE, check=True)
+
+    quiet("openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
+          "-subj", "/CN=PetrelLink loopback test CA", "-keyout", "ca.key", "-out", str(ca),
+          "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
+    quiet("openssl", "req", "-new", "-nodes", "-newkey", "rsa:2048",
+          "-subj", f"/CN={LOCAL}", "-keyout", str(key), "-out", "relay.csr")
+    (home / "relay.ext").write_text(
+        f"basicConstraints=critical,CA:FALSE\nsubjectAltName=IP:{LOCAL}\nextendedKeyUsage=serverAuth\n",
+        encoding="utf-8")
+    quiet("openssl", "x509", "-req", "-in", "relay.csr", "-CA", str(ca), "-CAkey", "ca.key",
+          "-CAcreateserial", "-out", str(cert), "-days", "1", "-extfile", "relay.ext")
+    # Chromium uses an existing legacy NSS DB even on versions with a new default.
+    nss = home / ".pki/nssdb"
+    nss.mkdir(parents=True)
+    quiet("certutil", "-N", "--empty-password", "-d", f"sql:{nss}")
+    quiet("certutil", "-A", "-d", f"sql:{nss}", "-t", "C,,", "-n", "loopback TURN CA", "-i", str(ca))
+    return cert, key, ssl.create_default_context(cafile=str(ca))
+
+
+def browser_relay_protocols(profile, allocation_count):
+    return ["tls", "udp", "tls"] if profile == "tls" and allocation_count == 3 else [profile] * allocation_count
+
+
+def browser_turn_url(port, protocol):
+    if protocol == "tls":
+        return f"turns:{LOCAL}:{port}?transport=tcp"
+    if protocol in ("tcp", "udp"):
+        return f"turn:{LOCAL}:{port}?transport={protocol}"
+    raise ValueError("unexpected TURN protocol")
+
+
 @contextlib.contextmanager
-def relay(index):
+def relay(index, tls=None):
     """Each allocation lives only on loopback with a single-use test password."""
     with tempfile.TemporaryDirectory() as tmp:
         secret = secrets.token_urlsafe(24)
-        with socket.socket() as sock:
+        with socket.socket() as sock, socket.socket() as tls_sock:
             sock.bind((LOCAL, 0))
             port = sock.getsockname()[1]
+            if tls:
+                tls_sock.bind((LOCAL, 0))
+                tls_port = tls_sock.getsockname()[1]
+        tls_config = [f"tls-listening-port={tls_port}", f"cert={tls[0]}", f"pkey={tls[1]}"] if tls else ["no-tls"]
+        client_port = tls_port if tls else port
         config = Path(tmp) / "turn.conf"
         low = 46000 + index * 64
         config.write_text("\n".join([
             f"listening-ip={LOCAL}", f"relay-ip={LOCAL}", f"listening-port={port}",
-            f"min-port={low}", f"max-port={low + 63}", "no-cli", "no-dtls", "no-tls",
+            f"min-port={low}", f"max-port={low + 63}", "no-cli", "no-dtls", *tls_config,
             "no-multicast-peers", "allow-loopback-peers", "no-tcp-relay",
             "denied-peer-ip=0.0.0.0-255.255.255.255", f"allowed-peer-ip={LOCAL}",
             "denied-peer-ip=::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
@@ -52,13 +96,18 @@ def relay(index):
             limit = time.monotonic() + 5
             while True:
                 try:
-                    with socket.create_connection((LOCAL, port), timeout=.1):
+                    with socket.create_connection((LOCAL, client_port), timeout=.5) as conn:
+                        if tls:
+                            with tls[2].wrap_socket(conn, server_hostname=LOCAL):
+                                pass
                         break
+                except ssl.SSLCertVerificationError:
+                    raise
                 except OSError:
                     if proc.poll() is not None or time.monotonic() > limit:
                         raise RuntimeError("local coturn did not start") from None
                     time.sleep(.05)
-            yield port, secret
+            yield client_port, secret
         finally:
             proc.terminate()
             try:
@@ -181,14 +230,14 @@ def all_continuous(results):
 
 
 def handover_changes(transport, *, hold, silent, rtt_ms, passive, repeat):
-    if transport == "udp":
+    if transport in ("udp", "tls"):
         # This short profile actually retires one allocation. The existing
         # TCP stream shim is not a UDP loss simulator.
         if hold or silent or rtt_ms or passive or repeat:
-            raise ValueError("the UDP profile only runs hard allocation loss")
-        return [(0,)]
+            raise ValueError("UDP and TLS profiles only run hard allocation loss")
+        return [(0,), (0,)] if transport == "tls" else [(0,)]
     if transport != "tcp":
-        raise ValueError("UCR_TEST_BROWSER_RELAY must be tcp or udp")
+        raise ValueError("UCR_TEST_BROWSER_RELAY must be tcp, udp or tls")
     if silent:
         return [(0,), (0,)] if repeat else [(0,)]
     return [(0, 1)] if hold else [(0,), (1,), (0, 1)]
@@ -226,7 +275,14 @@ def run():
         stack.callback(server.shutdown)
         pw = stack.enter_context(sync_playwright())
         executable = shutil.which("chromium") or shutil.which("google-chrome")
-        browser = pw.chromium.launch(executable_path=executable, headless=True,
+        browser_env = dict(os.environ)
+        tls = None
+        if transport == "tls":
+            home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            tls = create_test_tls(home)
+            browser_env |= {"HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share"),
+                            "XDG_CONFIG_HOME": str(home / ".config")}
+        browser = pw.chromium.launch(executable_path=executable, headless=True, env=browser_env,
                                      args=["--autoplay-policy=no-user-gesture-required",
                                            "--disable-background-timer-throttling",
                                            "--disable-renderer-backgrounding"])
@@ -237,20 +293,21 @@ def run():
         allocations = [[], []]
         for side, page in enumerate(pages):
             urls = []
-            for n in range(1 + sum(side in pair for pair in changes)):
+            protocols = browser_relay_protocols(transport, 1 + sum(side in pair for pair in changes))
+            for n, protocol in enumerate(protocols):
                 allocation = stack.enter_context(contextlib.ExitStack())
-                port, password = allocation.enter_context(relay(1 + 4 * side + n))
+                port, password = allocation.enter_context(relay(1 + 4 * side + n, tls if protocol == "tls" else None))
                 if side == 0 and (rtt_ms or (silent and n < len(changes))):
                     drop = drops[n] if silent and n < len(changes) else threading.Event()
                     port = test_link(allocation, port, drop, rtt_ms / 2000, downlink=downlink)
                 allocations[side].append(allocation)
-                urls.append(dict(urls=f"turn:{LOCAL}:{port}?transport={transport}",
+                urls.append(dict(urls=browser_turn_url(port, protocol),
                                  username="test", credential=password))
             page.route("**/*", lambda route: route.continue_()
                        if route.request.url.startswith(origin + "/") else route.abort())
             page.goto(origin + "/client.html")
             page.expose_function("signalLocal", signal)
-            package = page.evaluate(script, dict(side=side, relays=urls, holdMs=hold, expectedRelay=transport))
+            package = page.evaluate(script, dict(side=side, relays=urls, holdMs=hold, expectedRelays=protocols))
         welcome = pages[0].evaluate("pack=>handover.invite(pack)", package)
         keys = [page.evaluate("w=>handover.bind(w)", welcome) for page in pages]
         for side, page in enumerate(pages):
@@ -302,7 +359,8 @@ def run():
                 if baseline and all(map(flowing, baseline, stats)) and all_continuous(continuity_proof):
                     if silent and changed and not (one_way and stats[0]["uplinkRequests"] == (turn if uplink else 0)):
                         raise AssertionError("silent one-way outage or automatic recovery not observed")
-                    print(f"switched={list(changed)} relay_transport={transport} passive={passive} silent={silent} downlink={downlink} "
+                    selected = [row["relayProtocol"] for row in stats]
+                    print(f"switched={list(changed)} relay_transport={transport} selected_relay={selected} passive={passive} silent={silent} downlink={downlink} "
                           f"hold_ms={hold if changed else 0} "
                           f"rtt_added_ms={rtt_ms} confirmed_av_ms={elapsed} "
                           f"direction_proof={json.dumps(continuity_proof)} "

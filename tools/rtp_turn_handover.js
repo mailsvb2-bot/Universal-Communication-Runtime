@@ -1,7 +1,8 @@
 // Evaluated by the opt-in Playwright test on a disposable loopback origin.
 // Each page has an independent OpenMLS store, device key and synthetic tracks.
-async ({side,relays,holdMs,expectedRelay})=>{
-  if(expectedRelay!=="tcp"&&expectedRelay!=="udp")throw Error("unsupported TURN fixture transport");
+async ({side,relays,holdMs,expectedRelays})=>{
+  if(expectedRelays.length!==relays.length||expectedRelays.some(p=>!["tcp","udp","tls"].includes(p)))
+    throw Error("unsupported TURN fixture transport");
   const wasm=await window.ucrEndpointWasm.load();
   const media=await import("/endpoint-media/reference_browser_media_installer.js");
   const counters=media.ucrNativeRtpE2eeCounters;
@@ -124,7 +125,7 @@ async ({side,relays,holdMs,expectedRelay})=>{
       const report=[...stats.values()].find(r=>r.type==="remote-inbound-rtp"&&r.kind==="audio");
       const current=peer.connectionState==="connected"&&e2eeChannel?.readyState==="open"&&e2eeAdapterReady&&
         ["connected","completed"].includes(peer.iceConnectionState)&&transport?.dtlsState==="connected"&&
-        local?.candidateType==="relay"&&local.relayProtocol===expectedRelay&&
+        local?.candidateType==="relay"&&local.relayProtocol===expectedRelays[relay]&&
         local.usernameFragment===ufrag()&&verified===relay&&(!relay||fragment!==ufrag());
       if(counters.clearPrefixMismatch)throw Error("transform prefix mismatch");
       const authenticated=window.__ucrMediaStageMetrics;
@@ -137,7 +138,7 @@ async ({side,relays,holdMs,expectedRelay})=>{
         audio:authenticated.audioAuthenticatedFrames,video:authenticated.videoAuthenticatedFrames,
         openedAudio:counters.openedAudio,openedVideo:counters.openedVideo,verified,uplinkRequests,
         checks:pair?.consentRequestsSent,answers:pair?.responsesReceived,pair:pair?.state,
-        ice:peer.iceConnectionState,bwe:pair?.availableOutgoingBitrate,mediaLoss:report?.fractionLost,
+        relayProtocol:local?.relayProtocol??null,ice:peer.iceConnectionState,bwe:pair?.availableOutgoingBitrate,mediaLoss:report?.fractionLost,
         rttMs:Math.round(1000*pair?.currentRoundTripTime),
         receipts:peer.__ucrReceipts?.last?.delta,flat:peer.__ucrReceipts?.last?.windows,
         tier:health?.quality.target,cap:health?.quality.videoCapBps,rr:health?.last?.audioReportFresh,
