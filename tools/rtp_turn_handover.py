@@ -257,6 +257,9 @@ def run():
         raise ValueError("UCR_TEST_RTT_MS must be between 0 and 400")
     passive = silent or os.getenv("UCR_TEST_PASSIVE_HANDOVER") == "1"
     transport = os.getenv("UCR_TEST_BROWSER_RELAY", "tcp")
+    lose_sdp = os.getenv("UCR_TEST_LOST_SDP_REPLY") == "1"
+    if lose_sdp and transport != "udp":
+        raise ValueError("use the short UDP profile for a lost SDP acknowledgement")
     repeat = os.getenv("UCR_TEST_REPEAT_LOSS") == "1" or (uplink and os.getenv("UCR_TEST_REPEAT_UPLINK") == "1")
     changes = handover_changes(transport, hold=hold, silent=silent, rtt_ms=rtt_ms,
                                passive=passive, repeat=repeat)
@@ -307,7 +310,7 @@ def run():
                        if route.request.url.startswith(origin + "/") else route.abort())
             page.goto(origin + "/client.html")
             page.expose_function("signalLocal", signal)
-            package = page.evaluate(script, dict(side=side, relays=urls, holdMs=hold, expectedRelays=protocols))
+            package = page.evaluate(script, dict(side=side, relays=urls, holdMs=hold, expectedRelays=protocols, loseSdpReply=lose_sdp))
         welcome = pages[0].evaluate("pack=>handover.invite(pack)", package)
         keys = [page.evaluate("w=>handover.bind(w)", welcome) for page in pages]
         for side, page in enumerate(pages):
@@ -359,6 +362,8 @@ def run():
                 if baseline and all(map(flowing, baseline, stats)) and all_continuous(continuity_proof):
                     if silent and changed and not (one_way and stats[0]["uplinkRequests"] == (turn if uplink else 0)):
                         raise AssertionError("silent one-way outage or automatic recovery not observed")
+                    if lose_sdp and changed and stats[0]["answerRetries"] != 1:
+                        raise AssertionError("answer acknowledgement loss or exact retry not observed")
                     selected = [row["relayProtocol"] for row in stats]
                     print(f"switched={list(changed)} relay_transport={transport} selected_relay={selected} passive={passive} silent={silent} downlink={downlink} "
                           f"hold_ms={hold if changed else 0} "

@@ -6197,6 +6197,21 @@ async function startWebRtc(forceMedia=false,prefetchedOffer=null){
     release();
   }
 }
+async function ucrPostRemoteAnswer(payload,bearer,ensureCurrent){
+  const path="/v1/realtime/webrtc/remote-description";
+  ensureCurrent();
+  try{
+    await api(path,payload,AbortSignal.timeout(6500),false,bearer);
+  }catch(error){
+    ensureCurrent();
+    // One exact retry only when the reply is ambiguous. Explicit rejections
+    // still follow the existing retirement path, not another SDP mutation.
+    if(!([408,502,503,504].includes(error?.status)||
+         (error?.status==null&&["TypeError","TimeoutError","AbortError"].includes(error?.name))))throw error;
+    await api(path,payload,AbortSignal.timeout(3000),false,bearer);
+  }
+  ensureCurrent();
+}
 async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
   if(!sessionActive||!mediaActive||!navigator.onLine){
     if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);
@@ -6507,11 +6522,10 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     if(mode==="private")ucrRequireRelay(pc,pc.localDescription.sdp);
     if(typeof ucrRecordDiagnostic==="function")
       ucrRecordDiagnostic("WebRTC local answer ready","webrtc");
-    await api("/v1/realtime/webrtc/remote-description",
+    await ucrPostRemoteAnswer(
       {...startingClaims,offer_id:offer.offer_id,
        sdp_type:pc.localDescription.type,sdp:pc.localDescription.sdp},
-      undefined,false,startingToken);
-    ensureOwnedPeer();
+      startingToken,ensureOwnedPeer);
     if(typeof ucrRecordDiagnostic==="function")
       ucrRecordDiagnostic("WebRTC remote SDP accepted","webrtc");
     ucrSetMediaActivationStage("ICE_CONNECTING");
@@ -6604,11 +6618,10 @@ async function restartIce(){
     await pc.setLocalDescription(answer);
     ensureCurrent();
     if(mode==="private")ucrRequireRelay(pc,pc.localDescription.sdp);
-    await api("/v1/realtime/webrtc/remote-description",
+    await ucrPostRemoteAnswer(
       {...owner.claims,offer_id:owner.offerId,
        sdp_type:pc.localDescription.type,sdp:pc.localDescription.sdp},
-      undefined,false,owner.token);
-    ensureCurrent();
+      owner.token,ensureCurrent);
     await pc.__ucrAcceptIceGather?.(owner.offerId,ensureCurrent);
     ensureCurrent();
     ui.webrtcState.textContent="Reconnecting";

@@ -344,6 +344,7 @@ jobs:
           UCR_TEST_PASSIVE_HANDOVER=1 UCR_TEST_LONG_HANDOVER=1 run_handover
           UCR_TEST_BROWSER_RELAY=udp run_handover
           UCR_TEST_BROWSER_RELAY=tls run_handover
+          UCR_TEST_BROWSER_RELAY=udp UCR_TEST_LOST_SDP_REPLY=1 run_handover
 
   desktop-safari:
     name: desktop-safari

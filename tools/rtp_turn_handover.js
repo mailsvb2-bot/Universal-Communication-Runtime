@@ -1,6 +1,6 @@
 // Evaluated by the opt-in Playwright test on a disposable loopback origin.
 // Each page has an independent OpenMLS store, device key and synthetic tracks.
-async ({side,relays,holdMs,expectedRelays})=>{
+async ({side,relays,holdMs,expectedRelays,loseSdpReply})=>{
   if(expectedRelays.length!==relays.length||expectedRelays.some(p=>!["tcp","udp","tls"].includes(p)))
     throw Error("unsupported TURN fixture transport");
   const wasm=await window.ucrEndpointWasm.load();
@@ -10,6 +10,7 @@ async ({side,relays,holdMs,expectedRelays})=>{
   let relay=0,original,fragment,bridge,ctx,timer,accepted=false,verified=0,uplinkRequests=0;
   let measureAttempt=0,measurePath=0,measureKey=null,measureTimer=null,collecting=null;
   const samples=[];
+  let droppedAnswer=null,answerRetries=0;
 
   const ufrag=()=>/^a=ice-ufrag:(.+)$/m.exec(peer.localDescription?.sdp||"")?.[1];
   window.handover={
@@ -86,7 +87,16 @@ async ({side,relays,holdMs,expectedRelays})=>{
         if(op==="ice"&&(!accepted||!ucrRelayCandidate(payload.candidate)))throw Error("ICE ownership violation");
         const response=await signalLocal(side,op,payload);
         if(response.error)throw Error("local provider rejected "+op);
-        if(op==="remote-description")accepted=true;
+        if(op==="remote-description"){
+          if(side===0&&relay===1&&loseSdpReply){
+            // The real owner committed the answer. Drop only the response
+            // seen by the browser; leave the TURN allocation/peer intact.
+            const exact=JSON.stringify(payload);
+            if(droppedAnswer===null){droppedAnswer=exact;throw new TypeError("simulated lost SDP confirmation");}
+            if(exact!==droppedAnswer||++answerRetries!==1)throw Error("SDP retry changed identity or exceeded limit");
+          }
+          accepted=true;
+        }
         if(op==="start"||op==="restart"){
           accepted=false;
           if(!ucrOfferUsesNativeRtp(response.sdp))throw Error("missing native RTP offer");
@@ -136,7 +146,7 @@ async ({side,relays,holdMs,expectedRelays})=>{
         played:audio?.jitterBufferEmittedCount||0,energy:audio?.totalAudioEnergy||0,
         decoded:video?.framesDecoded||0,painted:window.__ucrVideoCounters.rendered,
         audio:authenticated.audioAuthenticatedFrames,video:authenticated.videoAuthenticatedFrames,
-        openedAudio:counters.openedAudio,openedVideo:counters.openedVideo,verified,uplinkRequests,
+        openedAudio:counters.openedAudio,openedVideo:counters.openedVideo,verified,uplinkRequests,answerRetries,
         checks:pair?.consentRequestsSent,answers:pair?.responsesReceived,pair:pair?.state,
         relayProtocol:local?.relayProtocol??null,ice:peer.iceConnectionState,bwe:pair?.availableOutgoingBitrate,mediaLoss:report?.fractionLost,
         rttMs:Math.round(1000*pair?.currentRoundTripTime),
