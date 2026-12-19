@@ -86,6 +86,14 @@ impl RtpRouteKind {
         }
     }
 
+    const fn index(self) -> usize {
+        match self {
+            Self::Audio => 0,
+            Self::Video => 1,
+            Self::Screen => 2,
+        }
+    }
+
     const fn is_video(self) -> bool {
         matches!(self, Self::Video | Self::Screen)
     }
@@ -94,6 +102,13 @@ impl RtpRouteKind {
 /// Route snapshot older than this is treated as revoked (fail closed).
 pub const RTP_ROUTE_MAX_AGE: Duration = Duration::from_secs(1);
 
+/// Earlier warning threshold for diagnostics only. It never authorizes forwarding.
+pub const RTP_ROUTE_WARN_AGE: Duration = Duration::from_millis(750);
+
+fn route_snapshot_expired(age: Duration) -> bool {
+    age >= RTP_ROUTE_MAX_AGE
+}
+
 /// Admission supplies the canonical shared quota meter; the transport owns no budget.
 pub type RtpBandwidthCharge = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
@@ -101,6 +116,7 @@ struct RouteSnapshot {
     at: Instant,
     publisher: Weak<RtpEndpoint>,
     charge: Option<RtpBandwidthCharge>,
+    denied: [bool; 3],
     audio: Vec<(String, Weak<RtpEndpoint>)>,
     video: Vec<(String, Weak<RtpEndpoint>)>,
     screen: Vec<(String, Weak<RtpEndpoint>)>,
@@ -159,6 +175,7 @@ pub fn set_rtp_routes(
         at: Instant::now(),
         publisher: Arc::downgrade(owner),
         charge,
+        denied: [audio.is_none(), video.is_none(), screen.is_none()],
         audio: convert(audio),
         video: convert(video),
         screen: convert(screen),
@@ -168,6 +185,19 @@ pub fn set_rtp_routes(
             routes.retain(|_, snapshot| snapshot.at.elapsed() < RTP_ROUTE_MAX_AGE);
         }
         if routes.len() < RTP_MAX_SESSIONS || routes.contains_key(&publisher_key) {
+            if let Some(previous) = routes.get(&publisher_key)
+                && previous.publisher.ptr_eq(&snapshot.publisher)
+            {
+                let elapsed = snapshot.at.saturating_duration_since(previous.at);
+                let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                RTP_ROUTE_PUBLISH_MAX_MS.fetch_max(millis, Ordering::Relaxed);
+                if elapsed >= RTP_ROUTE_WARN_AGE {
+                    RTP_ROUTE_PUBLISH_LATE.fetch_add(1, Ordering::Relaxed);
+                }
+                if route_snapshot_expired(elapsed) {
+                    RTP_ROUTE_PUBLISH_EXPIRED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             routes.insert(publisher_key, snapshot);
         }
     }
@@ -182,6 +212,9 @@ pub fn rtp_media_transport_enabled_from_env() -> bool {
             .is_ok_and(|value| value.trim().eq_ignore_ascii_case("rtp"))
 }
 
+static RTP_ROUTE_PUBLISH_MAX_MS: AtomicU64 = AtomicU64::new(0);
+static RTP_ROUTE_PUBLISH_LATE: AtomicU64 = AtomicU64::new(0);
+static RTP_ROUTE_PUBLISH_EXPIRED: AtomicU64 = AtomicU64::new(0);
 static RTP_FORWARDED_PACKETS: AtomicU64 = AtomicU64::new(0);
 static RTP_UNROUTED_PACKETS: AtomicU64 = AtomicU64::new(0);
 static RTP_RELAYED_KEYFRAME_REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -296,10 +329,92 @@ fn vp8_frame_start_payload_offset(payload: &[u8]) -> Option<usize> {
     (offset < payload.len()).then_some(offset)
 }
 
+/// Content-free original-packet counters. An accepted SFU write is not playout.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RtpStreamFlowCounters {
+    pub ingress_packets: u64,
+    pub authorized_packets: u64,
+    pub egress_packets: u64,
+    pub write_failures: u64,
+    pub stale_routes: u64,
+    pub missing_recipients: u64,
+    pub replaced_endpoints: u64,
+    pub denied_routes: u64,
+    pub quota_drops: u64,
+}
+
+#[derive(Default)]
+struct StreamFlow {
+    ingress: AtomicU64,
+    authorized: AtomicU64,
+    egress: AtomicU64,
+    write_failures: AtomicU64,
+    stale: AtomicU64,
+    missing: AtomicU64,
+    replaced: AtomicU64,
+    denied: AtomicU64,
+    quota: AtomicU64,
+}
+
+impl StreamFlow {
+    fn record_drop(&self, reason: RouteDrop) {
+        let count = match reason {
+            RouteDrop::Stale => &self.stale,
+            RouteDrop::NoRecipient => &self.missing,
+            RouteDrop::PeerReplaced => &self.replaced,
+            RouteDrop::Denied => &self.denied,
+            RouteDrop::Quota => &self.quota,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> RtpStreamFlowCounters {
+        RtpStreamFlowCounters {
+            ingress_packets: self.ingress.load(Ordering::Relaxed),
+            authorized_packets: self.authorized.load(Ordering::Relaxed),
+            egress_packets: self.egress.load(Ordering::Relaxed),
+            write_failures: self.write_failures.load(Ordering::Relaxed),
+            stale_routes: self.stale.load(Ordering::Relaxed),
+            missing_recipients: self.missing.load(Ordering::Relaxed),
+            replaced_endpoints: self.replaced.load(Ordering::Relaxed),
+            denied_routes: self.denied.load(Ordering::Relaxed),
+            quota_drops: self.quota.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Content-free aggregate for live endpoints. Order: audio, camera, screen.
+fn active_stream_flows() -> [RtpStreamFlowCounters; 3] {
+    let mut flows = [RtpStreamFlowCounters::default(); 3];
+    let Ok(hub) = HUB.lock() else { return flows };
+    for endpoint in hub
+        .values()
+        .filter(|e| !e.failed.load(Ordering::Relaxed) && e.peer.strong_count() > 0)
+    {
+        for (total, stream) in flows.iter_mut().zip(&endpoint.flow) {
+            let item = stream.snapshot();
+            total.ingress_packets += item.ingress_packets;
+            total.authorized_packets += item.authorized_packets;
+            total.egress_packets += item.egress_packets;
+            total.write_failures += item.write_failures;
+            total.stale_routes += item.stale_routes;
+            total.missing_recipients += item.missing_recipients;
+            total.replaced_endpoints += item.replaced_endpoints;
+            total.denied_routes += item.denied_routes;
+            total.quota_drops += item.quota_drops;
+        }
+    }
+    flows
+}
+
 /// Content-free counters for diagnostics/tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtpForwardCounters {
     pub forwarded_packets: u64,
+    pub active_stream_flows: [RtpStreamFlowCounters; 3],
+    pub route_publish_max_ms: u64,
+    pub route_publish_late: u64,
+    pub route_publish_expired: u64,
     pub unrouted_packets: u64,
     pub relayed_keyframe_requests: u64,
     pub audio_packets: u64,
@@ -320,6 +435,10 @@ pub struct RtpForwardCounters {
 pub fn rtp_forward_counters() -> RtpForwardCounters {
     RtpForwardCounters {
         forwarded_packets: RTP_FORWARDED_PACKETS.load(Ordering::Relaxed),
+        active_stream_flows: active_stream_flows(),
+        route_publish_max_ms: RTP_ROUTE_PUBLISH_MAX_MS.load(Ordering::Relaxed),
+        route_publish_late: RTP_ROUTE_PUBLISH_LATE.load(Ordering::Relaxed),
+        route_publish_expired: RTP_ROUTE_PUBLISH_EXPIRED.load(Ordering::Relaxed),
         unrouted_packets: RTP_UNROUTED_PACKETS.load(Ordering::Relaxed),
         relayed_keyframe_requests: RTP_RELAYED_KEYFRAME_REQUESTS.load(Ordering::Relaxed),
         audio_packets: RTP_AUDIO_PACKETS.load(Ordering::Relaxed),
@@ -344,6 +463,7 @@ struct RtpEndpoint {
     transport_generation: AtomicU64,
     last_ice_restart_ms: AtomicU64,
     audio_received: AtomicU32,
+    flow: [StreamFlow; 3],
     last_audio_ms: AtomicU64,
     audio: Arc<TrackLocalStaticRTP>,
     video: Arc<TrackLocalStaticRTP>,
@@ -958,6 +1078,7 @@ async fn serve_subscriber_rtcp(
                                 kind,
                                 packet.marshal_size(),
                             )
+                            .is_ok()
                     }) {
                         break;
                     }
@@ -974,7 +1095,7 @@ async fn serve_subscriber_rtcp(
             }
         }
         if wants_keyframe && endpoint_is_current(&subscriber, &endpoint) {
-            relay_keyframe_request_to_publishers_of(&subscriber, kind).await;
+            relay_keyframe_request_to_publishers_of(&subscriber, &endpoint, kind).await;
         }
     }
 }
@@ -986,16 +1107,27 @@ fn endpoint_is_current(id: &str, endpoint: &Arc<RtpEndpoint>) -> bool {
     })
 }
 
-fn route_meter(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteDrop {
+    Stale,
+    NoRecipient,
+    PeerReplaced,
+    Denied,
+    Quota,
+}
+
+fn route_meter_result(
     source: &str,
     owner: &Arc<RtpEndpoint>,
     target: &str,
     recipient: &Arc<RtpEndpoint>,
     kind: RtpRouteKind,
-) -> Option<RtpBandwidthCharge> {
-    let Ok(hub) = HUB.lock() else { return None };
-    if source == target
-        || owner.failed.load(Ordering::Relaxed)
+) -> Result<RtpBandwidthCharge, RouteDrop> {
+    let hub = HUB.lock().map_err(|_| RouteDrop::Denied)?;
+    if source == target {
+        return Err(RouteDrop::Denied);
+    }
+    if owner.failed.load(Ordering::Relaxed)
         || recipient.failed.load(Ordering::Relaxed)
         || !hub
             .get(source)
@@ -1004,27 +1136,67 @@ fn route_meter(
             .get(target)
             .is_some_and(|entry| Arc::ptr_eq(entry, recipient))
     {
-        return None;
+        return Err(RouteDrop::PeerReplaced);
     }
-    ROUTES.lock().ok().and_then(|routes| {
-        routes.get(source).and_then(|snapshot| {
-            if snapshot.at.elapsed() >= RTP_ROUTE_MAX_AGE
-                || !snapshot.publisher.ptr_eq(&Arc::downgrade(owner))
-            {
-                return None;
-            }
-            let targets = match kind {
-                RtpRouteKind::Audio => &snapshot.audio,
-                RtpRouteKind::Video => &snapshot.video,
-                RtpRouteKind::Screen => &snapshot.screen,
-            };
-            targets
-                .iter()
-                .any(|(id, endpoint)| id == target && endpoint.ptr_eq(&Arc::downgrade(recipient)))
-                .then(|| snapshot.charge.clone())
-                .flatten()
-        })
-    })
+    let routes = ROUTES.lock().map_err(|_| RouteDrop::Denied)?;
+    let snapshot = routes.get(source).ok_or(RouteDrop::NoRecipient)?;
+    if route_snapshot_expired(snapshot.at.elapsed()) {
+        return Err(RouteDrop::Stale);
+    }
+    if !snapshot.publisher.ptr_eq(&Arc::downgrade(owner)) {
+        return Err(RouteDrop::PeerReplaced);
+    }
+    let targets = match kind {
+        RtpRouteKind::Audio => &snapshot.audio,
+        RtpRouteKind::Video => &snapshot.video,
+        RtpRouteKind::Screen => &snapshot.screen,
+    };
+    if !targets
+        .iter()
+        .any(|(id, endpoint)| id == target && endpoint.ptr_eq(&Arc::downgrade(recipient)))
+    {
+        return Err(RouteDrop::Denied);
+    }
+    snapshot.charge.clone().ok_or(RouteDrop::Quota)
+}
+
+fn route_meter(
+    source: &str,
+    owner: &Arc<RtpEndpoint>,
+    target: &str,
+    recipient: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+) -> Option<RtpBandwidthCharge> {
+    route_meter_result(source, owner, target, recipient, kind).ok()
+}
+
+fn empty_route_reason(source: &str, owner: &Arc<RtpEndpoint>, kind: RtpRouteKind) -> RouteDrop {
+    let Ok(routes) = ROUTES.lock() else {
+        return RouteDrop::Denied;
+    };
+    let Some(snapshot) = routes.get(source) else {
+        return RouteDrop::NoRecipient;
+    };
+    if route_snapshot_expired(snapshot.at.elapsed()) {
+        return RouteDrop::Stale;
+    }
+    if !snapshot.publisher.ptr_eq(&Arc::downgrade(owner)) {
+        return RouteDrop::PeerReplaced;
+    }
+    let targets = match kind {
+        RtpRouteKind::Audio => &snapshot.audio,
+        RtpRouteKind::Video => &snapshot.video,
+        RtpRouteKind::Screen => &snapshot.screen,
+    };
+    if snapshot.denied[kind.index()] {
+        RouteDrop::Denied
+    } else if targets.is_empty() {
+        RouteDrop::NoRecipient
+    } else if snapshot.charge.is_none() {
+        RouteDrop::Quota
+    } else {
+        RouteDrop::Denied
+    }
 }
 
 fn route_allowed(
@@ -1045,8 +1217,13 @@ fn charge_route(
     recipient: &Arc<RtpEndpoint>,
     kind: RtpRouteKind,
     bytes: usize,
-) -> bool {
-    route_meter(source, owner, target, recipient, kind).is_some_and(|charge| charge(bytes))
+) -> Result<(), RouteDrop> {
+    let charge = route_meter_result(source, owner, target, recipient, kind)?;
+    if charge(bytes) {
+        Ok(())
+    } else {
+        Err(RouteDrop::Quota)
+    }
 }
 
 fn resolve_routes(source: &SessionId, kind: RtpRouteKind) -> Vec<(String, Arc<RtpEndpoint>)> {
@@ -1142,10 +1319,12 @@ async fn forward_track(
 ) {
     let feedback = own.feedback(kind);
     let source_id = key(&source);
+    let flow = &own.flow[kind.index()];
     feedback.bind(track.ssrc());
     let mut routes: Vec<(String, Arc<RtpEndpoint>)> = Vec::new();
     let mut refreshed: Option<Instant> = None;
     let mut sequence = PublisherSequence::default();
+    let mut empty_reason = RouteDrop::NoRecipient;
     while let Ok((mut packet, _)) = track.read_rtp().await {
         observe_sealed_payload(kind, &packet.payload);
         if feedback.ssrc.load(Ordering::Relaxed) != track.ssrc() {
@@ -1157,6 +1336,7 @@ async fn forward_track(
             break;
         }
         own.observe_ingress(kind, &packet);
+        flow.ingress.fetch_add(1, Ordering::Relaxed);
         let padding_gap = sequence.observe(kind, &packet);
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
             let next = resolve_routes(&source, kind);
@@ -1166,6 +1346,9 @@ async fn forward_track(
                     .any(|(old, prior)| old == target && Arc::ptr_eq(prior, endpoint))
             });
             routes = next;
+            if routes.is_empty() {
+                empty_reason = empty_route_reason(&source_id, &own, kind);
+            }
             refreshed = Some(Instant::now());
             // A newly admitted subscriber needs a reference frame now.
             if kind.is_video() && added {
@@ -1173,6 +1356,7 @@ async fn forward_track(
             }
         }
         if routes.is_empty() {
+            flow.record_drop(empty_reason);
             RTP_UNROUTED_PACKETS.fetch_add(1, Ordering::Relaxed);
             continue;
         }
@@ -1183,7 +1367,7 @@ async fn forward_track(
         packet.header.extensions.clear();
         packet.header.extension_profile = 0;
         for (target_id, target) in &routes {
-            if !charge_route(
+            if let Err(reason) = charge_route(
                 &source_id,
                 &own,
                 target_id,
@@ -1191,8 +1375,10 @@ async fn forward_track(
                 kind,
                 ingress_bytes.saturating_add(packet.marshal_size()),
             ) {
+                flow.record_drop(reason);
                 continue;
             }
+            flow.authorized.fetch_add(1, Ordering::Relaxed);
             let (history, local) = target.outbound(kind);
             // Subscriber-leg numbering (see `LegNumbering`); padding gaps are
             // recorded in the same leg space the subscriber NACKs in.
@@ -1221,8 +1407,7 @@ async fn forward_track(
             } else {
                 continue;
             }
-            if local.write_rtp(&out).await.is_ok() {
-                RTP_FORWARDED_PACKETS.fetch_add(1, Ordering::Relaxed);
+            if write_counted_rtp(local, &out, flow).await {
                 // A late completion cannot populate a replacement stream's history.
                 if let Ok(mut history) = history.lock()
                     && history.bound_to(&source_id, &own, generations)
@@ -1242,6 +1427,25 @@ async fn forward_track(
             }
         }
     }
+}
+
+/// SFU transmission is distinct from valid ingress and from receiver playout.
+async fn write_counted_rtp(
+    local: &TrackLocalStaticRTP,
+    packet: &webrtc::rtp::packet::Packet,
+    flow: &StreamFlow,
+) -> bool {
+    let write = local.write_rtp(packet).await;
+    if write.as_ref().is_ok_and(|bytes| *bytes > 0) {
+        flow.egress.fetch_add(1, Ordering::Relaxed);
+    } else {
+        flow.write_failures.fetch_add(1, Ordering::Relaxed);
+    }
+    let accepted = write.is_ok();
+    if accepted {
+        RTP_FORWARDED_PACKETS.fetch_add(1, Ordering::Relaxed);
+    }
+    accepted
 }
 
 /// The publisher has separate RTP sequence spaces and downstream loss
@@ -1297,6 +1501,7 @@ impl RtpEndpoint {
             transport_generation: AtomicU64::new(0),
             last_ice_restart_ms: AtomicU64::new(0),
             audio_received: AtomicU32::new(0),
+            flow: std::array::from_fn(|_| StreamFlow::default()),
             last_audio_ms: AtomicU64::new(0),
             audio: track(opus_capability(), "audio", RTP_AUDIO_STREAM_ID),
             video: track(vp8_capability(), "video", RTP_VIDEO_STREAM_ID),
@@ -1800,11 +2005,23 @@ async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) {
     }
 }
 
-pub(crate) async fn request_subscriber_keyframe(session: &SessionId) {
-    relay_keyframe_request_to_publishers_of(&key(session), RtpRouteKind::Video).await;
+pub(crate) async fn request_subscriber_keyframe(session: &SessionId, peer: &RTCPeerConnection) {
+    let subscriber = key(session);
+    let recipient = HUB.lock().ok().and_then(|hub| {
+        hub.get(&subscriber)
+            .filter(|endpoint| std::ptr::eq(endpoint.peer.as_ptr(), peer))
+            .cloned()
+    });
+    if let Some(recipient) = recipient {
+        relay_keyframe_request_to_publishers_of(&subscriber, &recipient, RtpRouteKind::Video).await;
+    }
 }
 
-async fn relay_keyframe_request_to_publishers_of(subscriber: &str, kind: RtpRouteKind) {
+async fn relay_keyframe_request_to_publishers_of(
+    subscriber: &str,
+    recipient: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+) {
     let kind = if kind == RtpRouteKind::Screen {
         kind
     } else {
@@ -1818,9 +2035,6 @@ async fn relay_keyframe_request_to_publishers_of(subscriber: &str, kind: RtpRout
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let Some((_, recipient)) = endpoints.iter().find(|(id, _)| id == subscriber) else {
-        return;
-    };
     for (id, publisher) in &endpoints {
         if route_allowed(id, publisher, subscriber, recipient, kind) {
             request_keyframe(publisher, kind).await;
@@ -2138,6 +2352,83 @@ mod tests {
         assert!(!reserve_keyframe(&last, RTP_PLI_INTERVAL_MS - 1));
         assert!(reserve_keyframe(&last, RTP_PLI_INTERVAL_MS + 1));
         assert!(!reserve_keyframe(&last, RTP_PLI_INTERVAL_MS + 2));
+    }
+
+    #[tokio::test]
+    async fn stale_subscriber_keyframe_requests_do_not_follow_replacement_routes() {
+        use webrtc::peer_connection::configuration::RTCConfiguration;
+
+        let session = |name| SessionId::from_opaque(ucr_model::OpaqueId::new(name).unwrap());
+        let camera = session("r15-pli-camera");
+        let screen = session("r15-pli-screen");
+        let viewer = session("r15-pli-viewer");
+        let api = webrtc::api::APIBuilder::new().build();
+        let old_peer = Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let new_peer = Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let old_viewer = Arc::new(RtpEndpoint::new(Arc::downgrade(&old_peer)));
+        let new_viewer = Arc::new(RtpEndpoint::new(Arc::downgrade(&new_peer)));
+        let camera_publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        camera_publisher.video_feedback.bind(7);
+        let screen_publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        // This peer publishes both kinds, but only its screen is now routed.
+        screen_publisher.video_feedback.bind(8);
+        screen_publisher.screen_feedback.bind(19);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(key(&camera), Arc::clone(&camera_publisher));
+            hub.insert(key(&screen), Arc::clone(&screen_publisher));
+            hub.insert(key(&viewer), Arc::clone(&old_viewer));
+        }
+        let charge: RtpBandwidthCharge = Arc::new(|_| true);
+        let target = || Some(vec![viewer.clone()]);
+        set_rtp_routes(&screen, None, target(), target(), Some(charge.clone()));
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(key(&viewer), Arc::clone(&new_viewer));
+        }
+        set_rtp_routes(&screen, None, None, target(), Some(charge.clone()));
+        set_rtp_routes(&camera, None, target(), None, Some(charge.clone()));
+
+        // Both existing feedback entry points must reject the retired viewer
+        // even though the same session key has current, authorized routes.
+        request_subscriber_keyframe(&viewer, &old_peer).await;
+        relay_keyframe_request_to_publishers_of(&key(&viewer), &old_viewer, RtpRouteKind::Screen)
+            .await;
+        let stamp = |t: &AtomicU64| t.load(Ordering::Relaxed);
+        assert_eq!(stamp(&camera_publisher.last_pli_ms), 0);
+        assert_eq!(stamp(&screen_publisher.last_screen_pli_ms), 0);
+
+        request_subscriber_keyframe(&viewer, &new_peer).await;
+        assert_ne!(stamp(&camera_publisher.last_pli_ms), 0);
+        assert_eq!(stamp(&screen_publisher.last_pli_ms), 0);
+        assert_eq!(stamp(&screen_publisher.last_screen_pli_ms), 0);
+        relay_keyframe_request_to_publishers_of(&key(&viewer), &new_viewer, RtpRouteKind::Screen)
+            .await;
+        assert_ne!(stamp(&screen_publisher.last_screen_pli_ms), 0);
+        assert_eq!(stamp(&screen_publisher.last_pli_ms), 0);
+
+        // A live peer cannot act on a revoked camera route either.
+        set_rtp_routes(&camera, None, None, None, Some(charge));
+        camera_publisher.last_pli_ms.store(0, Ordering::Relaxed);
+        request_subscriber_keyframe(&viewer, &new_peer).await;
+        assert_eq!(stamp(&camera_publisher.last_pli_ms), 0);
+        {
+            let mut hub = HUB.lock().unwrap();
+            for id in [key(&camera), key(&screen), key(&viewer)] {
+                hub.remove(&id);
+                invalidate_routes(&id);
+            }
+        }
+        old_peer.close().await.unwrap();
+        new_peer.close().await.unwrap();
     }
 
     #[test]
@@ -2528,5 +2819,100 @@ mod tests {
         set_rtp_routes(&id, None, None, None, None);
         assert!(resolve_routes(&id, RtpRouteKind::Audio).is_empty());
         assert!(resolve_routes(&id, RtpRouteKind::Video).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod route_age_tests {
+    use super::*;
+
+    #[test]
+    fn warning_does_not_extend_snapshot_lifetime() {
+        for (ms, warned, expired) in [
+            (749, false, false),
+            (750, true, false),
+            (999, true, false),
+            (1000, true, true),
+            (1300, true, true),
+            (2100, true, true),
+        ] {
+            let age = Duration::from_millis(ms);
+            assert_eq!(age >= RTP_ROUTE_WARN_AGE, warned, "{ms}");
+            assert_eq!(route_snapshot_expired(age), expired, "{ms}");
+        }
+    }
+
+    #[test]
+    fn stalled_refresh_preserves_ingress_but_stops_charge_and_egress() {
+        let session = |name| SessionId::from_opaque(ucr_model::OpaqueId::new(name).unwrap());
+        let a = session("r15-flow-a");
+        let b = session("r15-flow-b");
+        let (ka, kb) = (key(&a), key(&b));
+        let source = Arc::new(RtpEndpoint::new(Weak::new()));
+        let target = Arc::new(RtpEndpoint::new(Weak::new()));
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(ka.clone(), Arc::clone(&source));
+            hub.insert(kb.clone(), Arc::clone(&target));
+        }
+        let charged = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&charged);
+        let meter = Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        let kind = RtpRouteKind::Audio;
+        let flow = &source.flow[kind.index()];
+        set_rtp_routes(&a, Some(vec![b.clone()]), None, None, Some(meter.clone()));
+        assert!(charge_route(&ka, &source, &kb, &target, kind, 120).is_ok());
+        assert_eq!(charged.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            empty_route_reason(&ka, &source, RtpRouteKind::Video),
+            RouteDrop::Denied
+        );
+        {
+            let mut routes = ROUTES.lock().unwrap();
+            routes.get_mut(&ka).unwrap().at =
+                Instant::now().checked_sub(RTP_ROUTE_MAX_AGE).unwrap();
+        }
+        for _ in 0..3 {
+            flow.ingress.fetch_add(1, Ordering::Relaxed);
+            let dropped = charge_route(&ka, &source, &kb, &target, kind, 120).unwrap_err();
+            assert_eq!(dropped, RouteDrop::Stale);
+            flow.record_drop(dropped);
+        }
+        let snapshot = flow.snapshot();
+        assert_eq!(
+            (
+                snapshot.ingress_packets,
+                snapshot.egress_packets,
+                snapshot.stale_routes
+            ),
+            (3, 0, 3)
+        );
+        assert_eq!(
+            charged.load(Ordering::Relaxed),
+            1,
+            "stale packets never touch quota"
+        );
+        set_rtp_routes(&a, Some(vec![b.clone()]), None, None, Some(meter));
+        assert!(charge_route(&ka, &source, &kb, &target, kind, 120).is_ok());
+        assert_eq!(charged.load(Ordering::Relaxed), 2);
+        let new_target = Arc::new(RtpEndpoint::new(Weak::new()));
+        HUB.lock()
+            .unwrap()
+            .insert(kb.clone(), Arc::clone(&new_target));
+        assert_eq!(
+            charge_route(&ka, &source, &kb, &target, kind, 120),
+            Err(RouteDrop::PeerReplaced)
+        );
+        assert_eq!(
+            new_target.flow[kind.index()].snapshot(),
+            RtpStreamFlowCounters::default()
+        );
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&ka);
+        hub.remove(&kb);
+        ROUTES.lock().unwrap().remove(&ka);
     }
 }

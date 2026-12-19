@@ -813,7 +813,7 @@ impl LiveWebRtcE2eeChannel {
 }
 
 pub(crate) async fn create_live_e2ee_data_channel(
-    peer_connection: &RTCPeerConnection,
+    peer_connection: &Arc<RTCPeerConnection>,
     session_id: &SessionId,
     ingress_tx: mpsc::Sender<WebRtcE2eeIngressFrame>,
 ) -> Result<LiveWebRtcE2eeChannel, crate::WebRtcProviderError> {
@@ -982,7 +982,7 @@ fn audio_channel_init(
 }
 
 async fn create_unordered_channel(
-    peer_connection: &RTCPeerConnection,
+    peer_connection: &Arc<RTCPeerConnection>,
     session_id: &SessionId,
     ingress_tx: mpsc::Sender<WebRtcE2eeIngressFrame>,
 ) -> Result<UnorderedE2eeChannel, crate::WebRtcProviderError> {
@@ -1004,6 +1004,7 @@ async fn create_unordered_channel(
         Arc::clone(&subscriber_wants_keyframe),
         session_id.clone(),
     );
+    let peer = Arc::downgrade(peer_connection);
     channel.on_message(Box::new(move |message| {
         if !message.is_string && message.data.as_ref() == b"UCRMON01" {
             receipt_opt_in.store(true, Ordering::Relaxed);
@@ -1013,6 +1014,7 @@ async fn create_unordered_channel(
         let ingress_tx = ingress_tx.clone();
         let session_id = cb_session.clone();
         let feedback = feedback.clone();
+        let peer = peer.clone();
         let (peer_speaks_v2, keyframe_wanted, subscriber_wants_keyframe) =
             (Arc::clone(&cb_v2), Arc::clone(&cb_key), Arc::clone(&cb_sub));
         Box::pin(async move {
@@ -1027,7 +1029,9 @@ async fn create_unordered_channel(
                 // Native RTP has no DataChannel video envelopes to drain this
                 // flag. Resolve the same subscriber through the current
                 // canonical RTP route snapshot and send a bounded RTCP PLI.
-                crate::rtp_forward::request_subscriber_keyframe(&session_id).await;
+                if let Some(peer) = peer.upgrade() {
+                    crate::rtp_forward::request_subscriber_keyframe(&session_id, &peer).await;
+                }
                 return;
             }
             let (decoded, wants_keyframe) = {

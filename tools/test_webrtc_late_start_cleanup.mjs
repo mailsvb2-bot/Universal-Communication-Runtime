@@ -64,7 +64,7 @@ const functions=[
   section("async function api(","function endpointStateKey("),
   section("async function closeServerPeer(","function scheduleWebRtcRetry("),
   section("function rtcNetworkConfiguration(","// First-party accepted Direct Call may overlap"),
-  section("async function startWebRtcOnce(","async function restartIce("),
+  section("async function ucrPostRemoteAnswer(","async function restartIce("),
   section("async function restartIce(","async function recoverWebRtc(")
 ].join("\n");
 
@@ -454,3 +454,24 @@ await exerciseIceOwnership({rotatedOffer:true});
 await exerciseIceOwnership({missingMedia:true});
 await exerciseIceOwnership({replace:true,rotatedOffer:true});
 console.log("PASS: rotated ICE restart fence follows the original grant for SDP/Leave; late responses close only their own offer after replacement (MOCK HTTP, NOT live media)");
+
+const retrySource=section("async function ucrPostRemoteAnswer(","async function startWebRtcOnce(");
+for(const scenario of ["lost","retired","denied","twice"]){
+  const payload=Object.freeze({offer_id:"exact",session_id:"original",sdp_type:"answer",sdp:"original SDP"});
+  const calls=[];
+  let current=true;
+  const context={AbortSignal,api:async(path,body,signal,keepalive,token)=>{
+    calls.push({path,body,signal,keepalive,token});
+    if(calls.length===1||scenario==="twice"){
+      if(scenario==="retired")current=false;
+      if(scenario==="denied")throw Object.assign(Error("denied"),{status:403});
+      throw new TypeError("response lost");
+    }
+  }};
+  runInNewContext(retrySource,context);
+  const use=context.ucrPostRemoteAnswer(payload,"original grant",()=>{if(!current)throw Error("retired")});
+  if(scenario==="lost")await use;else await assert.rejects(use);
+  assert.equal(calls.length,["lost","twice"].includes(scenario)?2:1);
+  assert.ok(calls.every(call=>call.body===payload&&call.token==="original grant"&&!call.keepalive));
+}
+console.log("PASS: lost SDP answer confirmation retries the exact proposal once, not after revocation or peer replacement");

@@ -11,9 +11,9 @@ pub use e2ee_bridge::{
     ingress_drop_counters, keyframe_feedback_counters, media_retransmit_deadline_from_env,
 };
 pub use rtp_forward::{
-    RTP_ROUTE_MAX_AGE, RTP_ROUTE_REFRESH, RtpBandwidthCharge, RtpForwardCounters, RtpRouteKind,
-    rtp_forward_counters, rtp_media_transport_enabled_from_env, rtp_publisher_sessions,
-    set_rtp_routes,
+    RTP_ROUTE_MAX_AGE, RTP_ROUTE_REFRESH, RTP_ROUTE_WARN_AGE, RtpBandwidthCharge,
+    RtpForwardCounters, RtpRouteKind, RtpStreamFlowCounters, rtp_forward_counters,
+    rtp_media_transport_enabled_from_env, rtp_publisher_sessions, set_rtp_routes,
 };
 
 use core::fmt;
@@ -1104,6 +1104,8 @@ enum MediaSendLane {
 
 struct LiveWebRtcSession {
     offer_id: String,
+    // Only the last successful, exact offer-bound answer may be acknowledged again.
+    acknowledged_answer: Option<WebRtcSessionDescription>,
     peer_connection: Arc<RTCPeerConnection>,
     e2ee_channel: Option<Arc<tokio::sync::Mutex<LiveWebRtcE2eeChannel>>>,
     audio_channel: Option<Arc<LiveAudioChannel>>,
@@ -1812,6 +1814,7 @@ async fn handle_live_restart(
     if reply.send(reply_result).is_ok() {
         if let (Some(session), Some(new_offer_id)) = (sessions.get_mut(&key), new_offer_id) {
             session.offer_id = new_offer_id;
+            session.acknowledged_answer = None;
         }
         return;
     }
@@ -1853,7 +1856,7 @@ fn restart_requires_peer_retirement<T>(
 }
 
 async fn handle_live_remote_description(
-    sessions: &HashMap<String, LiveWebRtcSession>,
+    sessions: &mut HashMap<String, LiveWebRtcSession>,
     description: WebRtcSessionDescription,
     offer_id: Option<String>,
     deadline: Instant,
@@ -1863,7 +1866,7 @@ async fn handle_live_remote_description(
         let _ = reply.send(Err(WebRtcProviderError::TemporarilyUnavailable));
         return;
     }
-    let result = match sessions.get(&session_key(&description.session_id)) {
+    let result = match sessions.get_mut(&session_key(&description.session_id)) {
         Some(session) if !session.permits_signaling_and_media() => {
             Err(WebRtcProviderError::SessionUnavailable)
         }
@@ -1875,7 +1878,20 @@ async fn handle_live_remote_description(
             if command_expired(deadline) {
                 Err(WebRtcProviderError::TemporarilyUnavailable)
             } else {
-                set_engine_remote_description(&session.peer_connection, &description).await
+                let scoped_answer =
+                    offer_id.is_some() && description.sdp_type == ucr_model::WebRtcSdpType::Answer;
+                if scoped_answer && session.acknowledged_answer.as_ref() == Some(&description) {
+                    // The preceding operation committed even if its HTTPS reply was lost.
+                    Ok(())
+                } else {
+                    session.acknowledged_answer = None;
+                    let result =
+                        set_engine_remote_description(&session.peer_connection, &description).await;
+                    if result.is_ok() && scoped_answer {
+                        session.acknowledged_answer = Some(description);
+                    }
+                    result
+                }
             }
         }
         None => Err(WebRtcProviderError::SessionUnavailable),
@@ -2377,6 +2393,7 @@ async fn create_live_peer_connection(
                         error,
                         retained_peer: Some(LiveWebRtcSession {
                             offer_id: String::new(),
+                            acknowledged_answer: None,
                             peer_connection,
                             e2ee_channel: None,
                             audio_channel: None,
@@ -2417,6 +2434,7 @@ async fn create_live_peer_connection(
         Ok(description) => Ok((
             LiveWebRtcSession {
                 offer_id: String::new(),
+                acknowledged_answer: None,
                 peer_connection,
                 e2ee_channel,
                 audio_channel,
@@ -2428,6 +2446,7 @@ async fn create_live_peer_connection(
             error,
             retained_peer: Some(LiveWebRtcSession {
                 offer_id: String::new(),
+                acknowledged_answer: None,
                 peer_connection,
                 e2ee_channel,
                 audio_channel,
@@ -3514,7 +3533,7 @@ mod tests {
                 Ok(Err(WebRtcProviderError::SessionUnavailable))
             ));
             let (reply, receiver) = std_mpsc::channel();
-            handle_live_remote_description(&sessions, description, None, deadline, reply).await;
+            handle_live_remote_description(&mut sessions, description, None, deadline, reply).await;
             assert!(matches!(
                 receiver.try_recv(),
                 Ok(Err(WebRtcProviderError::SessionUnavailable))
@@ -3818,6 +3837,64 @@ mod tests {
             provider.close_session(&session_id),
             Err(WebRtcProviderError::SessionUnavailable)
         );
+    }
+
+    #[tokio::test]
+    async fn live_provider_acknowledges_answer_when_initial_reply_was_lost() {
+        let provider = LiveWebRtcProvider::new().expect("live provider");
+        let session_id = SessionId::from_opaque(OpaqueId::new("answer-reply-lost").expect("id"));
+        let config = WebRtcSessionConfig {
+            session_id: session_id.clone(),
+            ice_servers: Vec::new(),
+            ice_transport_policy: IceTransportPolicy::All,
+        };
+        let offer = provider.create_session(&config).expect("live offer");
+        let offer_id = webrtc_offer_id(&offer.sdp);
+        let remote =
+            create_live_peer_engine(&config, rtp_forward::AudioDownlinkFeedback::default())
+                .await
+                .expect("answer engine");
+        set_engine_remote_description(&remote, &offer)
+            .await
+            .expect("apply offer");
+        let answer = canonical_webrtc_description(&WebRtcSessionDescription {
+            session_id: session_id.clone(),
+            sdp_type: ucr_model::WebRtcSdpType::Answer,
+            sdp: remote.create_answer(None).await.expect("answer SDP").sdp,
+        })
+        .expect("bounded answer");
+
+        let (reply, receiver) = std_mpsc::channel();
+        drop(receiver);
+        provider
+            .command_tx
+            .as_ref()
+            .expect("command sender")
+            .try_send(LiveWebRtcCommand::SetRemoteDescription {
+                description: answer.clone(),
+                offer_id: Some(offer_id.clone()),
+                deadline: Instant::now() + Duration::from_secs(5),
+                reply,
+            })
+            .expect("queue answer with dropped reply");
+        assert_eq!(
+            provider.set_remote_description_if_offer_matches(&answer, &offer_id),
+            Ok(())
+        );
+        let updated = provider
+            .restart_session_if_offer_matches(&config, &offer_id)
+            .expect("new offer");
+        assert_ne!(webrtc_offer_id(&updated.sdp), offer_id);
+        assert_eq!(
+            provider.set_remote_description_if_offer_matches(&answer, &offer_id),
+            Err(WebRtcProviderError::SessionUnavailable)
+        );
+        assert_eq!(provider.close_session(&session_id), Ok(()));
+        assert_eq!(
+            provider.set_remote_description_if_offer_matches(&answer, &offer_id),
+            Err(WebRtcProviderError::SessionUnavailable)
+        );
+        remote.close().await.expect("close remote");
     }
 
     #[test]

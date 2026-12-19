@@ -1170,6 +1170,35 @@ async fn heartbeat(state: &AppState, token: &str, input: HeartbeatRequest) -> Ht
                         "realtime call ended by a participant",
                     )
                 }
+                Some(pb::realtime_heartbeat_response::Result::Error(_))
+                    if response.failure_reason
+                        == Some(pb::RealtimeHeartbeatFailureReason::SessionLost as i32) =>
+                {
+                    api_error(
+                        StatusCode::CONFLICT,
+                        "heartbeat_session_lost",
+                        "joined media session no longer exists",
+                    )
+                }
+                Some(pb::realtime_heartbeat_response::Result::Error(_))
+                    if response.failure_reason
+                        == Some(pb::RealtimeHeartbeatFailureReason::JoinSuperseded as i32) =>
+                {
+                    api_error(
+                        StatusCode::CONFLICT,
+                        "heartbeat_join_superseded",
+                        "joined media session is no longer current",
+                    )
+                }
+                Some(pb::realtime_heartbeat_response::Result::Error(error))
+                    if error.code == pb::ErrorCode::TemporarilyUnavailable as i32 =>
+                {
+                    api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "heartbeat_unavailable",
+                        "realtime heartbeat temporarily unavailable",
+                    )
+                }
                 Some(pb::realtime_heartbeat_response::Result::Error(_)) | None => api_error(
                     StatusCode::CONFLICT,
                     "heartbeat_rejected",

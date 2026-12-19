@@ -25,9 +25,10 @@ vm.runInNewContext(part("const UCR_HISTORY_PREFIX=","function ucrFreezePreLeaveS
   'this.bind=id=>{ucrHistoryIdentity="test";ucrHistoryAttempt=id;}',c);
 c.bind("first");
 for(let i=0;i<1204;i++){
+  c.restarting=i===4?{}:i===5?{ice:true}:false;
   c.ucrRecordRtpSample(i,{samples:i%600,last:{bweKbps:127,rttMs:83,cameraIntent:true,
     cameraSourceMuted:false,videoEncodingActive:false,sourceVideoDelta:28,encodedVideoDelta:0,
-    sealedVideoDelta:0,openedVideoDelta:3,pair:"succeeded",consentAgeMs:32},quality:{target:0},
+    sealedVideoDelta:0,openedVideoDelta:3,pair:"succeeded",consentAgeMs:32},quality:{target:0,videoCapBps:1500000,appliedCameraCapBps:750000,appliedScreenCapBps:0},
     voice:{ptime:60},audio:{freshPlayout:false},video:{decodedFps:0},recovery:{videoState:"remote-video-paused"}});
 }
 c.ucrArchiveDiagnostics("rebuild",true);
@@ -38,9 +39,14 @@ assert.equal(a.timeline.dropped,4);
 assert.equal(a.timeline.rows[0][0],4);
 assert.equal(a.timeline.rows.at(-1)[1],3);
 assert.equal(a.timeline.rows[0].length,a.timeline.columns.length);
+const phase=a.timeline.columns.indexOf("transportRecoveryPhase"),ice=a.timeline.columns.indexOf("iceRestarting");
+assert.equal(a.timeline.rows[0][phase],"peer-rebuild");
+assert.equal(a.timeline.rows[0][ice],false,"full peer rebuild is not an ICE restart");
+assert.equal(a.timeline.rows[1][phase],"ice-restart");
+assert.equal(a.timeline.rows[1][ice],true);
 for(const [field,value] of Object.entries({cameraIntent:true,cameraSourceMuted:false,videoEncodingActive:false,
   sourceVideoDelta:28,encodedVideoDelta:0,sealedVideoDelta:0,openedVideoDelta:3,pairState:"succeeded",
-  consentAgeMs:32,measuredAudioWireKbps:null})){
+  consentAgeMs:32,measuredAudioWireKbps:null,videoCapBps:1500000,appliedCameraCapBps:750000,appliedScreenCapBps:0})){
   assert.equal(a.timeline.rows[0][a.timeline.columns.indexOf(field)],value,field);
 }
 assert.equal(b.timeline,undefined,"a new attempt must not inherit another's timeline");
@@ -76,6 +82,12 @@ vm.runInNewContext(part("function ucrDiagnosticJson()","setInterval(()=>{if(sess
   part("function ucrShortHash(","const ucrInputLevelState=")+
   part("function ucrRecordDiagnostic(","// Rendering is the real user-visible success boundary")+
   "let ucrPreLeaveSnapshot=null;const ucrDiagnosticsHead=[],ucrDiagnosticsEvents=[];",c);
+let monotonic=200;
+c.performance={now:()=>monotonic};
+c.ucrRecordDiagnostic("Join requested");
+monotonic=480;
+c.ucrRecordDiagnostic("Safe recovery marker","lifecycle");
+assert.equal(vm.runInNewContext("ucrDiagnosticsEvents.at(-1).elapsedMs",c),280);
 c.ucrIceGather.privacyMode="private";
 c.ucrIceGather.servers=[{url:"turn:relay.invalid",errorCodes:[701]}];
 c.ucrRecordDiagnostic("Join requested");
@@ -128,6 +140,30 @@ await c.ucrCaptureIceStats(pc);
 assert.equal(snap().localCandidateType,"prflx");
 assert.equal(snap().relayEvidence,"turn-reported");assert.match(badge.textContent,/prflx/);
 assert.equal(c.window.__ucrRecoveryTotals.unverifiedRelaySamples,2,"missing pair and ambiguous pair");
+const recoveryTotals=c.window.__ucrRecoveryTotals;
+assert.equal(recoveryTotals.confirmedRelaySamples,1);
+assert.equal(recoveryTotals.unknownRelaySamples,1);
+assert.equal(recoveryTotals.turnReportedSamples,1);
+const livePair=stats.get("live");
+Object.assign(livePair,{bytesSent:1024,bytesReceived:2048});
+await c.ucrCaptureIceStats(pc);
+assert.equal(snap().routeTrafficAdvancing,null,"a new data baseline isn't progress");
+livePair.bytesReceived+=480;
+await c.ucrCaptureIceStats(pc);
+assert.equal(snap().routeTrafficAdvancing,true);
+assert.equal(recoveryTotals.unverifiedRelayTrafficSamples,1);
+assert.equal(snap().relayEvidence,"turn-reported","traffic does not certify relay privacy");
+await c.ucrCaptureIceStats(pc);
+assert.equal(snap().routeTrafficAdvancing,false,"repeated sample cannot count twice");
+assert.equal(recoveryTotals.unverifiedRelayTrafficSamples,1);
+livePair.bytesSent=1;livePair.bytesReceived=2;
+await c.ucrCaptureIceStats(pc);
+assert.equal(snap().routeTrafficAdvancing,null,"counter reset isn't a live interval");
+c.ucrIceGather={...c.ucrIceGather};
+livePair.bytesReceived=500;
+await c.ucrCaptureIceStats(pc);
+assert.equal(snap().routeTrafficAdvancing,null,"ICE generation change resets the comparison, not the call totals");
+assert.equal(recoveryTotals.unverifiedRelayTrafficSamples,1);
 stats.get("relay").relayProtocol="untrusted-value";
 await c.ucrCaptureIceStats(pc);
 assert.equal(snap().relayEvidence,"unverified");assert.equal(snap().relayProtocol,null);
@@ -180,6 +216,7 @@ assert.equal(stopped,0);
 direct.get("old").state="succeeded";
 await c.ucrCaptureIceStats(pc);
 assert.equal(stopped,1);assert.equal(snap().relayEvidence,"blocked");
+assert.equal(recoveryTotals.blockedRelaySamples,1);
 direct.get("host").candidateType="srflx";
 await c.ucrCaptureIceStats(pc);
 assert.equal(stopped,2);

@@ -90,6 +90,160 @@ await check("ucrOwnLegAlive (pure)",async()=>{
   assert.equal(c.f(null),false);
 });
 
+await check("only ICE checks after verified flow accelerate a full receive stall",async()=>{
+  for(const mode of ["none","old","current"]){
+    const st=privateEndpoint("wifi");
+    await st.step(12);
+    if(mode==="old"){
+      await st.step(1,s=>s.pair="in-progress");
+      await st.step(1,s=>s.pair="succeeded");
+      assert.equal(st.c.window.__ucrNativeRtpHealth?.audio?.freshPlayout,true,"fixture must restore audio");
+    }
+    await st.step(3,(s,i)=>{
+      s.stalled=true;
+      s.pair=mode==="current"&&i!==1?"in-progress":"succeeded";
+    });
+    assert.equal(st.requests,mode==="current"?1:0,mode);
+  }
+});
+
+await check("local receipt enqueue failures retry with bounded backoff",async()=>{
+  for(const mode of ["three-failures","always-fails"]){
+    const s=privateEndpoint("wifi"),attempts=[],queued=[];
+    Object.assign(s.c,{ucrNativeRtpMode:true,e2eeAdapterReady:true,TextEncoder,
+      e2eeChannelV2:{readyState:"open",bufferedAmount:0,send(data){
+        attempts.push(s.now);
+        if(mode==="always-fails"||attempts.length<=3)throw new Error("local send failed");
+        queued.push(new TextDecoder().decode(data));
+      }}});
+    await s.step(14);
+    assert.deepEqual(attempts.slice(0,4).map(t=>t-attempts[0]),[0,1000,3000,7000],mode);
+    assert.equal(queued.length,mode==="always-fails"?0:3,mode);
+    assert.equal(attempts.length,mode==="always-fails"?4:6,mode);
+    assert.ok(queued.every(s=>s==="UCRMON01"));
+    assert.equal(s.requests,0,"absent telemetry is not a stun/receive stall");
+  }
+});
+
+await check("receiver keeps one forced refresh behind an in-flight subscription write",async()=>{
+  for(const retire of [false,true]){
+    const sources=[{source_id:"fixture-remote",source_kind:1}];
+    const channel={readyState:"open"};
+    const queued=[];
+    let release;
+    const c={sessionActive:true,mediaActive:true,e2eeAdapterReady:true,claims:{participant_id:"fixture-local"},
+      receiveRosterGeneration:1,receiveRosterInFlight:false,receiveSubscriptionInFlight:false,
+      receiveSubscriptionDirty:false,receiveSubscriptionFingerprint:null,receiveRosterSources:sources,
+      receiveSpeakerId:null,e2eeChannel:channel,e2eeAdapter:()=>null,appliedAdaptiveQuality:null,TextEncoder,
+      ui:{status:{}},body:()=>({}),api:async(path,payload)=>{
+        assert.equal(path,"/v1/realtime/subscriptions");
+        queued.push(payload.subscriptions);
+        if(queued.length===1)await new Promise(resolve=>{release=resolve;});
+        return {ok:true};
+      }};
+    vm.runInNewContext(section("function resetReceiveRoster(){","function updateReceiveActiveSpeaker(")+
+      "\nthis.apply=applyReceiveSubscriptions;this.sync=syncReceiveSubscriptions;",c);
+    const first=c.apply(sources,null,1,c.claims,channel);
+    await c.sync({ok:true,sources},true);
+    if(retire)c.receiveRosterGeneration++;
+    release();
+    await first;
+    for(let i=0;i<8;i++)await Promise.resolve();
+    assert.equal(queued.length,retire?1:2);
+    if(!retire)assert.equal(JSON.stringify(queued[1]),JSON.stringify(queued[0]));
+  }
+});
+
+await check("receive recovery waits for the roster instead of treating one second as a reply",async()=>{
+  for(const mode of ["absent","unknown"]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    let probes=0,resolvePresence;
+    c.syncReceiveSubscriptions=()=>{probes++;return new Promise(r=>{resolvePresence=r;});};
+    await s.step(12);
+    s.stalled=true;
+    for(let i=0;i<32&&!probes;i++)await s.step(1);
+    assert.equal(probes,1);
+    await s.step(1);
+    assert.equal(s.requests,0,"the roster is still outstanding");
+    if(mode==="absent"){c.ucrRemoteAbsentSince=s.now;resolvePresence("absent");}
+    await s.step(1);
+    assert.equal(s.requests,mode==="unknown"?1:0,"deadline must not make absence a transport failure");
+  }
+});
+
+await check("roster presence shares one request and does not wait for the subscription ACK",async()=>{
+  const sources=[{source_id:"fixture-remote",source_kind:1}],channel={readyState:"open"};
+  let rosterReads=0,writes=0,answer,ack;
+  const c={sessionActive:true,mediaActive:true,e2eeAdapterReady:true,claims:{participant_id:"fixture-local"},
+    receiveRosterGeneration:1,receiveRosterInFlight:false,receiveSubscriptionInFlight:false,
+    receiveSubscriptionDirty:false,receiveSubscriptionFingerprint:null,receiveRosterSources:sources,
+    receiveSpeakerId:null,e2eeChannel:channel,e2eeAdapter:()=>null,appliedAdaptiveQuality:null,TextEncoder,
+    ui:{status:{}},body:()=>({}),api:async(path)=>{
+      if(path.endsWith("receive-roster")){rosterReads++;return new Promise(resolve=>{answer=resolve;});}
+      writes++;return new Promise(resolve=>{ack=resolve;});
+    }};
+  vm.runInNewContext(section("function resetReceiveRoster(){","function updateReceiveActiveSpeaker(")+
+    "\nthis.sync=syncReceiveSubscriptions;",c);
+  let settled=false;
+  const initial=c.sync().then(()=>{settled=true;});
+  const probe=c.sync(null,false,true);
+  answer({json:async()=>({ok:true,sources})});
+  assert.equal(await probe,"present");
+  assert.equal(rosterReads,1);
+  assert.equal(writes,1);
+  assert.equal(settled,false);
+  ack({ok:true});
+  await initial;
+});
+
+await check("a confirmed recovery can be followed by one independent fast outage",async()=>{
+  for(const mode of ["second","same-route","healthy-route","one-window","hangup"]){
+    const s=privateEndpoint("wifi"),pc=s.c.peer;
+    await s.step(12);
+    await s.step(3,r=>{r.stalled=true;r.pair="in-progress";});
+    assert.equal(s.requests,1);
+    const first=s.requestAt[0];
+    s.route++;s.local.networkType="cellular";
+    pc.__ucrRecoveredPath={at:s.now+500,pairId:"route-2"};
+    await s.step(mode==="one-window"?1:3,r=>{r.stalled=false;r.pair="succeeded";});
+    if(mode!=="same-route"){
+      s.route++;
+      s.local.networkType="vpn";
+    }
+    await s.step(4,(r,i)=>{
+      r.stalled=mode!=="healthy-route";r.pair=r.stalled?"in-progress":"succeeded";
+      if(i===1&&mode==="hangup")r.c.sessionActive=false;
+    });
+    assert.equal(s.requests,mode==="second"?2:1,mode);
+    if(mode==="second"){
+      assert.ok(s.requestAt[1]<=first+8000);
+      await s.step(5);
+      assert.equal(s.requests,2,"do not repeat the same outage");
+    }
+  }
+});
+
+await check("network changes during one SDP exchange leave one latest route to verify",async()=>{
+  for(const retire of [false,true]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    await s.step(12);
+    const attempt=c.restarting={ice:true};
+    s.change("cellular");
+    s.change("wifi");
+    s.change("wifi"); // Same type can mean a different AP; still just a hint.
+    assert.equal(s.requests,0,"an advisory event may not start a parallel exchange");
+    assert.equal(attempt.routeHint.revision,3);
+    c.restarting=false;
+    if(retire)c.sessionLifecycleGeneration++;
+    c.ucrRetainRouteCheck(attempt);
+    assert.equal(c.peer.__ucrPendingRouteCheck?.revision,retire?undefined:3);
+    await s.step(2);
+    assert.equal(s.requests,0,"a functioning route must not be restarted");
+    assert.equal(c.peer.__ucrPendingRouteCheck??null,null);
+    if(!retire)assert.ok(s.events.some(e=>/Network route check verified/.test(e)));
+  }
+});
+
 await check("remote goes silent, own leg alive: no rebuild churn, deferred with backoff",async()=>{
   const st=harness();
   await st.step(12);
@@ -183,6 +337,7 @@ await check("connect watchdog stays quiet while offline or restarting",async()=>
 function privateEndpoint(initial){
   const s=harness(),c=s.c,pc=c.peer,raw=pc.getStats;
   c.sessionLifecycleGeneration=7;c.suspendDirectNetworkMedia=()=>{};
+  c.ucrReprobeSuspendedNow=()=>false; // HTTPS owner exercised in test_heartbeat_single_owner.mjs.
   c.navigator.connection={type:initial,addEventListener:(name,fn)=>{s.notify=fn;}};
   c.ui={joinedPrivacyMode:"private"};c.ucrIceGather.privacyMode="private";
   c.ucrOfferedIceKinds="turn";

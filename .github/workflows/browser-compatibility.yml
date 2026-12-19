@@ -313,10 +313,13 @@ jobs:
           python3 -m pip install --only-binary=:all: --require-hashes --target "$RUNNER_TEMP/driver" \
             -r tools/requirements-turn-probe.txt
           # Extract verified packages without installing or starting a system relay.
-          if ! command -v turnserver; then
+          packages=()
+          command -v turnserver || packages+=(coturn)
+          command -v certutil || packages+=(libnss3-tools)
+          if (( ${#packages[@]} )); then
             mkdir -p "$RUNNER_TEMP/archives/partial"
             bash tools/ci_install_apt_packages.sh --download-only \
-              -o "Dir::Cache::archives=$RUNNER_TEMP/archives" coturn
+              -o "Dir::Cache::archives=$RUNNER_TEMP/archives" "${packages[@]}"
             for package in "$RUNNER_TEMP"/archives/*.deb; do
               dpkg-deb --extract "$package" "$RUNNER_TEMP/turn"
             done
@@ -329,6 +332,8 @@ jobs:
           export PYTHONPATH="$RUNNER_TEMP/driver"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           command -v turnserver
+          command -v certutil
+          python3 -m unittest tools.test_rtp_turn_handover
           run_handover() {
             cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
               --test rtp_turn_handover -- --ignored --nocapture
@@ -337,6 +342,9 @@ jobs:
           UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover
           UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_DOWNLINK=1 run_handover
           UCR_TEST_PASSIVE_HANDOVER=1 UCR_TEST_LONG_HANDOVER=1 run_handover
+          UCR_TEST_BROWSER_RELAY=udp run_handover
+          UCR_TEST_BROWSER_RELAY=tls run_handover
+          UCR_TEST_BROWSER_RELAY=udp UCR_TEST_LOST_SDP_REPLY=1 run_handover
 
   desktop-safari:
     name: desktop-safari

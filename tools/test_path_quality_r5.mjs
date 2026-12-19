@@ -593,6 +593,36 @@ await check("a gap in sampling cannot earn HD promotion",async()=>{
   assert.equal(H(st).quality.target,1);
   await st.step(11);assert.equal(H(st).quality.target,4);
 });
+await check("video promotion cannot borrow hidden, CPU-limited or queued speech seconds",async()=>{
+  for(const reason of ["encoder-cpu","background","speech-buffer"]){
+    const st=harness({bwe:300000});
+    await st.step(6);
+    assert.equal(H(st).quality.target,1);
+    st.bwe=2500000;
+    let constrained=true,played=0,delay=0;
+    st.c.peer.getStats=(original=>async()=>{
+      const rows=await original();
+      rows.set("vo",{type:"outbound-rtp",kind:"video",
+        qualityLimitationReason:constrained&&reason==="encoder-cpu"?"cpu":"none"});
+      if(reason==="speech-buffer"){
+        played+=48000;delay+=48000*(constrained ? 0.35 : 0.06);
+        Object.assign(rows.get("ia"),{jitterBufferEmittedCount:played,jitterBufferDelay:delay});
+      }
+      return rows;
+    })(st.c.peer.getStats);
+    st.c.document.hidden=reason==="background";
+    await st.step(14);
+    assert.equal(H(st).quality.target,1,reason);
+    assert.equal(H(st).quality.promotionBlock,reason);
+    assert.equal(st.requests,0,"a display or playout limit isn't by itself a network outage");
+    constrained=false;st.c.document.hidden=false;
+    await st.step(5);
+    assert.equal(H(st).quality.target,1,"blocked samples cannot carry into a clean promotion");
+    await st.step(6);
+    assert.equal(H(st).quality.target,4);
+    assert.equal(H(st).quality.promotionBlock,null);
+  }
+});
 await check("active video replaces the older high byte count in diagnostics",async()=>{
   const st=harness();let frames=0;
   st.c.peer.getStats=(original=>async()=>{
@@ -1213,6 +1243,81 @@ await check("R16 a verified switch can keep a 40 ms sender only with matching en
     assert.equal(H(s).quality.target,mode==="live"?1:0,mode);
   }
 });
+await check("camera and screen share one budget across track changes and parameter fallback",async()=>{
+  for(const bandwidth of [4000000,2000000]){
+    const s=harness({bwe:bandwidth}),read=s.c.peer.getSenders;
+    let share=null,screenParams={encodings:[{}]};
+    const camera=read().find(x=>x.track===s.camera),baseSet=camera.setParameters;
+    let fallback=false;
+    camera.setParameters=async p=>{
+      if(fallback&&p.encodings[0].networkPriority)throw Error("priority unsupported");
+      return baseSet(p);
+    };
+    s.c.peer.getSenders=()=>share?[...read(),share]:read();
+    await s.step(12);
+    assert.equal(videoChanges(s).at(-1).maxBitrate,1500000);
+    fallback=true;
+    share={__ucrScreen:true,track:{kind:"video",enabled:true,readyState:"live"},
+      getParameters:()=>structuredClone(screenParams),
+      setParameters:async p=>{screenParams=structuredClone(p);}};
+    await s.step(3);
+    const cap=videoChanges(s).at(-1).maxBitrate;
+    assert.equal(screenParams.encodings[0].maxBitrate,1200000);
+    if(bandwidth===4000000)assert.equal(cap,750000,"fallback must keep the same effective camera cap");
+    else assert.ok(cap+screenParams.encodings[0].maxBitrate<=1553000,"reserve speech before dividing video");
+    share=null;
+    await s.step(3);
+    assert.equal(videoChanges(s).at(-1).maxBitrate,1500000,"detaching the screen restores the camera cap");
+  }
+});
+
+await check("screen preferences survive empty encodings and bounded transient failures",async()=>{
+  for(const mode of ["missing","transient","permanent"]){
+    const s=harness({bwe:4000000}),read=s.c.peer.getSenders;
+    let encodable=mode!=="missing",writes=0,accepted=null;
+    const screen={__ucrScreen:true,track:{kind:"video",enabled:true,readyState:"live"},
+      getParameters:()=>({encodings:encodable?[{}]:[]}),
+      setParameters:async p=>{
+        writes++;
+        if(mode==="permanent"||mode==="transient"&&writes<=4)throw Error("temporary rejection");
+        accepted=p.encodings[0].maxBitrate;
+      }};
+    await s.step(12);
+    s.c.peer.getSenders=()=>[...read(),screen];
+    await s.step(3);
+    if(mode==="missing"){assert.equal(writes,0);encodable=true;}
+    await s.step(12);
+    if(mode==="permanent"){assert.equal(accepted,null);assert.equal(writes,8,"one write plus three retry windows");}
+    else assert.equal(accepted,1200000,mode);
+  }
+});
+
+await check("during ICE verification only sustained voice pressure may pause video",async()=>{
+  for(const mode of ["sustained","single","unknown","negotiating"]){
+    const s=harness({bwe:4000000});
+    await s.step(12);
+    assert.ok(videoChanges(s).some(change=>change.active===true));
+    const mark=s.changes.length,screenWrites=[],readSenders=s.c.peer.getSenders;
+    const screen={__ucrScreen:true,track:{kind:"video",enabled:true,readyState:"live"},
+      getParameters:()=>({encodings:[{active:true,maxBitrate:1200000}]}),
+      setParameters:async(params)=>{screenWrites.push(params.encodings[0].active);}};
+    s.c.peer.getSenders=()=>[...readSenders(),screen];
+    s.c.restarting={ice:true,phase:mode==="negotiating"?"sdp":"verify"};
+    s.signaling=mode==="negotiating"?"have-remote-offer":"stable";
+    await s.step(4,(st,i)=>st.bwe=mode==="unknown"?null:mode==="single"&&i>0?4000000:30000);
+    const changed=s.changes.slice(mark);
+    assert.equal(changed.filter(change=>change.kind==="video"&&change.active===false).length,
+      mode==="sustained"?1:0,mode);
+    assert.ok(changed.every(change=>change.kind==="video"&&change.active===false),
+      "never raise a tier or alter the microphone during verification");
+    assert.equal(s.micTrack.enabled,true);
+    assert.equal(s.camera.enabled,true,"pause encoding, not the user's camera intent");
+    assert.deepEqual(screenWrites,mode==="sustained"?[false]:[],mode);
+    assert.equal(screen.track.enabled,true);
+    assert.equal(s.requests,0,"no parallel recovery");
+  }
+});
+
 await check("R16 the loss report can arrive just before ICE verification completes",async()=>{
   for(const mode of ["verified","reduced","wrong-pair","too-late","unconfirmed","another-loss","no-budget"]){
     const s=audioQueue(senderWithFeedback(mode==="reduced"?260000:330000)),pc=s.c.peer;

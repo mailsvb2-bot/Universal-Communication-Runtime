@@ -5,6 +5,7 @@ import contextlib
 import functools
 import http.server
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -12,6 +13,7 @@ import select
 import shutil
 import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -25,19 +27,62 @@ WEB = HERE.parent / "crates/ucr-realtime-web/static"
 LOCAL = "127.0.0.1"
 
 
+def create_test_tls(home):
+    """Create a temporary CA usable only by this browser process and test services."""
+    ca, cert, key = (home / name for name in ("ca.pem", "relay.pem", "relay.key"))
+
+    def quiet(*command):
+        subprocess.run(command, cwd=home, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE, check=True)
+
+    quiet("openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
+          "-subj", "/CN=PetrelLink loopback test CA", "-keyout", "ca.key", "-out", str(ca),
+          "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
+    quiet("openssl", "req", "-new", "-nodes", "-newkey", "rsa:2048",
+          "-subj", f"/CN={LOCAL}", "-keyout", str(key), "-out", "relay.csr")
+    (home / "relay.ext").write_text(
+        f"basicConstraints=critical,CA:FALSE\nsubjectAltName=IP:{LOCAL}\nextendedKeyUsage=serverAuth\n",
+        encoding="utf-8")
+    quiet("openssl", "x509", "-req", "-in", "relay.csr", "-CA", str(ca), "-CAkey", "ca.key",
+          "-CAcreateserial", "-out", str(cert), "-days", "1", "-extfile", "relay.ext")
+    # Chromium uses an existing legacy NSS DB even on versions with a new default.
+    nss = home / ".pki/nssdb"
+    nss.mkdir(parents=True)
+    quiet("certutil", "-N", "--empty-password", "-d", f"sql:{nss}")
+    quiet("certutil", "-A", "-d", f"sql:{nss}", "-t", "C,,", "-n", "loopback TURN CA", "-i", str(ca))
+    return cert, key, ssl.create_default_context(cafile=str(ca))
+
+
+def browser_relay_protocols(profile, allocation_count):
+    return ["tls", "udp", "tls"] if profile == "tls" and allocation_count == 3 else [profile] * allocation_count
+
+
+def browser_turn_url(port, protocol):
+    if protocol == "tls":
+        return f"turns:{LOCAL}:{port}?transport=tcp"
+    if protocol in ("tcp", "udp"):
+        return f"turn:{LOCAL}:{port}?transport={protocol}"
+    raise ValueError("unexpected TURN protocol")
+
+
 @contextlib.contextmanager
-def relay(index):
+def relay(index, tls=None):
     """Each allocation lives only on loopback with a single-use test password."""
     with tempfile.TemporaryDirectory() as tmp:
         secret = secrets.token_urlsafe(24)
-        with socket.socket() as sock:
+        with socket.socket() as sock, socket.socket() as tls_sock:
             sock.bind((LOCAL, 0))
             port = sock.getsockname()[1]
+            if tls:
+                tls_sock.bind((LOCAL, 0))
+                tls_port = tls_sock.getsockname()[1]
+        tls_config = [f"tls-listening-port={tls_port}", f"cert={tls[0]}", f"pkey={tls[1]}"] if tls else ["no-tls"]
+        client_port = tls_port if tls else port
         config = Path(tmp) / "turn.conf"
         low = 46000 + index * 64
         config.write_text("\n".join([
             f"listening-ip={LOCAL}", f"relay-ip={LOCAL}", f"listening-port={port}",
-            f"min-port={low}", f"max-port={low + 63}", "no-cli", "no-dtls", "no-tls",
+            f"min-port={low}", f"max-port={low + 63}", "no-cli", "no-dtls", *tls_config,
             "no-multicast-peers", "allow-loopback-peers", "no-tcp-relay",
             "denied-peer-ip=0.0.0.0-255.255.255.255", f"allowed-peer-ip={LOCAL}",
             "denied-peer-ip=::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
@@ -51,13 +96,18 @@ def relay(index):
             limit = time.monotonic() + 5
             while True:
                 try:
-                    with socket.create_connection((LOCAL, port), timeout=.1):
+                    with socket.create_connection((LOCAL, client_port), timeout=.5) as conn:
+                        if tls:
+                            with tls[2].wrap_socket(conn, server_hostname=LOCAL):
+                                pass
                         break
+                except ssl.SSLCertVerificationError:
+                    raise
                 except OSError:
                     if proc.poll() is not None or time.monotonic() > limit:
                         raise RuntimeError("local coturn did not start") from None
                     time.sleep(.05)
-            yield port, secret
+            yield client_port, secret
         finally:
             proc.terminate()
             try:
@@ -111,10 +161,86 @@ def flowing(before, after, *, monitoring=False):
     # Chromium briefly rechecks consent on a healthy selected pair. Only
     # after initial verification allow one such sample with full A/V proof.
     current = after["ready"] or (monitoring and before["ready"] and after["checking"])
-    return (current and after["played"] - before["played"] >= 12000
+    return (current and after["played"] - before["played"] >= (46080 if monitoring else 12000)
             and after["energy"] > before["energy"]
             and all(after[key] - before[key] >= 3 for key in ("decoded", "painted", "video", "openedVideo"))
             and all(after[key] - before[key] >= 8 for key in ("audio", "openedAudio")))
+
+
+def continuity(rows, attempt, path, *, window_ms=1000):
+    """Prove bounded receive gaps on the current route, not one late burst."""
+    # A reset, route change, or missing/unready interval breaks evidence.
+    latest = []
+    for row in rows:
+        if row.get("attempt") != attempt or row.get("path") != path or not row.get("ready"):
+            latest.clear()
+            continue
+        if not all(isinstance(row.get(key), (int, float)) and math.isfinite(row[key])
+                   for key in ("t", "played", "camera", "energy", "openedAudio")):
+            latest.clear()
+            continue
+        if latest and (not 0 < row["t"] - latest[-1]["t"] <= 230
+                       or any(row[k] < latest[-1][k] for k in ("played", "camera", "energy", "openedAudio"))):
+            latest.clear()
+        latest.append(row)
+    if not latest or latest[-1]["t"] - latest[0]["t"] < window_ms:
+        return None
+    # Use one complete rolling second, including its initial sample.
+    cut = latest[-1]["t"] - window_ms
+    start = max(i for i, row in enumerate(latest) if row["t"] <= cut)
+    rows = latest[start:]
+    duration = rows[-1]["t"] - rows[0]["t"]
+    a_gap, v_gap = bounded_gaps(rows)
+    ratio = (rows[-1]["played"] - rows[0]["played"]) / (48 * duration)
+    opened = rows[-1]["openedAudio"] - rows[0]["openedAudio"]
+    return dict(audio_gap_ms=a_gap, camera_gap_ms=v_gap, audio_playout_ratio=ratio,
+                duration_ms=duration, passed=a_gap <= 350 and v_gap <= 500 and ratio >= .8 and opened >= 8)
+
+
+def bounded_gaps(rows):
+    last_audio = last_video = rows[0]["t"]
+    a_gap = v_gap = 0
+    for before, after in zip(rows, rows[1:]):
+        if after["played"] > before["played"] and after["energy"] > before["energy"]:
+            a_gap = max(a_gap, after["t"] - last_audio)
+            last_audio = after["t"]
+        if after["camera"] > before["camera"]:
+            v_gap = max(v_gap, after["t"] - last_video)
+            last_video = after["t"]
+    a_gap = max(a_gap, rows[-1]["t"] - last_audio)
+    v_gap = max(v_gap, rows[-1]["t"] - last_video)
+    return a_gap, v_gap
+
+
+def observed_transition_gaps(row, attempt):
+    rows = [r for r in row.get("samples", []) if r.get("attempt") == attempt]
+    if len(rows) < 2 or any(not 0 < b["t"] - a["t"] <= 230 for a, b in zip(rows, rows[1:])):
+        return None
+    audio, camera = bounded_gaps(rows)
+    return dict(observed_audio_gap_ms=round(audio), observed_camera_gap_ms=round(camera))
+
+
+
+def confirmed(rows, attempt):
+    return [continuity(row.get("samples", []), attempt, row.get("path")) for row in rows]
+
+
+def all_continuous(results):
+    return len(results) == 2 and all(r is not None and r["passed"] for r in results)
+
+
+def handover_changes(transport, *, hold, silent, rtt_ms, passive, repeat):
+    if transport in ("udp", "tls"):
+        # This short profile actually retires one allocation. The existing
+        # TCP stream shim is not a UDP loss simulator.
+        if hold or silent or rtt_ms or passive or repeat:
+            raise ValueError("UDP and TLS profiles only run hard allocation loss")
+        return [(0,), (0,)] if transport == "tls" else [(0,)]
+    if transport != "tcp":
+        raise ValueError("UCR_TEST_BROWSER_RELAY must be tcp, udp or tls")
+    if silent:
+        return [(0,), (0,)] if repeat else [(0,)]
+    return [(0, 1)] if hold else [(0,), (1,), (0, 1)]
 
 
 def run():
@@ -130,10 +256,13 @@ def run():
     if not 0 <= rtt_ms <= 400:
         raise ValueError("UCR_TEST_RTT_MS must be between 0 and 400")
     passive = silent or os.getenv("UCR_TEST_PASSIVE_HANDOVER") == "1"
-    changes = [(0, 1)] if hold else [(0,), (1,), (0, 1)]
-    if silent:
-        repeat = os.getenv("UCR_TEST_REPEAT_LOSS") == "1" or (uplink and os.getenv("UCR_TEST_REPEAT_UPLINK") == "1")
-        changes = [(0,), (0,)] if repeat else [(0,)]
+    transport = os.getenv("UCR_TEST_BROWSER_RELAY", "tcp")
+    lose_sdp = os.getenv("UCR_TEST_LOST_SDP_REPLY") == "1"
+    if lose_sdp and transport != "udp":
+        raise ValueError("use the short UDP profile for a lost SDP acknowledgement")
+    repeat = os.getenv("UCR_TEST_REPEAT_LOSS") == "1" or (uplink and os.getenv("UCR_TEST_REPEAT_UPLINK") == "1")
+    changes = handover_changes(transport, hold=hold, silent=silent, rtt_ms=rtt_ms,
+                               passive=passive, repeat=repeat)
     drops = [threading.Event() for _ in changes]
     with contextlib.ExitStack() as stack:
         server_port, credential = stack.enter_context(relay(0))
@@ -149,7 +278,14 @@ def run():
         stack.callback(server.shutdown)
         pw = stack.enter_context(sync_playwright())
         executable = shutil.which("chromium") or shutil.which("google-chrome")
-        browser = pw.chromium.launch(executable_path=executable, headless=True,
+        browser_env = dict(os.environ)
+        tls = None
+        if transport == "tls":
+            home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            tls = create_test_tls(home)
+            browser_env |= {"HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share"),
+                            "XDG_CONFIG_HOME": str(home / ".config")}
+        browser = pw.chromium.launch(executable_path=executable, headless=True, env=browser_env,
                                      args=["--autoplay-policy=no-user-gesture-required",
                                            "--disable-background-timer-throttling",
                                            "--disable-renderer-backgrounding"])
@@ -160,26 +296,29 @@ def run():
         allocations = [[], []]
         for side, page in enumerate(pages):
             urls = []
-            for n in range(1 + sum(side in pair for pair in changes)):
+            protocols = browser_relay_protocols(transport, 1 + sum(side in pair for pair in changes))
+            for n, protocol in enumerate(protocols):
                 allocation = stack.enter_context(contextlib.ExitStack())
-                port, password = allocation.enter_context(relay(1 + 4 * side + n))
+                port, password = allocation.enter_context(relay(1 + 4 * side + n, tls if protocol == "tls" else None))
                 if side == 0 and (rtt_ms or (silent and n < len(changes))):
                     drop = drops[n] if silent and n < len(changes) else threading.Event()
                     port = test_link(allocation, port, drop, rtt_ms / 2000, downlink=downlink)
                 allocations[side].append(allocation)
-                urls.append(dict(urls=f"turn:{LOCAL}:{port}?transport=tcp",
+                urls.append(dict(urls=browser_turn_url(port, protocol),
                                  username="test", credential=password))
             page.route("**/*", lambda route: route.continue_()
                        if route.request.url.startswith(origin + "/") else route.abort())
             page.goto(origin + "/client.html")
             page.expose_function("signalLocal", signal)
-            package = page.evaluate(script, dict(side=side, relays=urls, holdMs=hold))
+            package = page.evaluate(script, dict(side=side, relays=urls, holdMs=hold, expectedRelays=protocols, loseSdpReply=lose_sdp))
         welcome = pages[0].evaluate("pack=>handover.invite(pack)", package)
         keys = [page.evaluate("w=>handover.bind(w)", welcome) for page in pages]
         for side, page in enumerate(pages):
             page.evaluate("key=>handover.connect(key)", keys[1 - side])
 
         for turn, changed in enumerate([(), *changes]):
+            for page in pages:
+                page.evaluate("async turn=>{handover.beginMeasurement(turn);await handover.stats();}", turn)
             start = time.monotonic()
             if changed:
                 for side in changed:
@@ -209,32 +348,52 @@ def run():
                     previous = stats
                     if os.getenv("UCR_TEST_TRACE") == "1":
                         print(f"t={traced} sender={stats[0]} received_audio={stats[1]['audio']}", file=sys.stderr)
+                if baseline and any(
+                    a["path"] != b["path"] or a["attempt"] != b["attempt"]
+                    or any(b[k] < a[k] for k in ("played", "painted", "openedAudio"))
+                    for a, b in zip(baseline, stats)
+                ):
+                    baseline = None
                 if baseline is None and all(row["ready"] for row in stats):
                     baseline = stats
-                if baseline and all(map(flowing, baseline, stats)):
+                if elapsed > 15000 + (hold if changed else 0):
+                    summary = [{key: value for key, value in row.items() if key != "samples"}
+                               for row in stats]
+                    raise TimeoutError(
+                        f"protected media did not recover: transport={transport} "
+                        f"turn={turn} changed={changed} lost_sdp={lose_sdp} "
+                        f"continuity={confirmed(stats, turn)} stats={summary}"
+                    )
+                continuity_proof = confirmed(stats, turn)
+                if baseline and all(map(flowing, baseline, stats)) and all_continuous(continuity_proof):
                     if silent and changed and not (one_way and stats[0]["uplinkRequests"] == (turn if uplink else 0)):
                         raise AssertionError("silent one-way outage or automatic recovery not observed")
-                    print(f"switched={list(changed)} passive={passive} silent={silent} downlink={downlink} "
+                    if lose_sdp and changed and stats[0]["answerRetries"] != 1:
+                        raise AssertionError("answer acknowledgement loss or exact retry not observed")
+                    selected = [row["relayProtocol"] for row in stats]
+                    print(f"switched={list(changed)} relay_transport={transport} selected_relay={selected} passive={passive} silent={silent} downlink={downlink} "
                           f"hold_ms={hold if changed else 0} "
-                          f"rtt_added_ms={rtt_ms} confirmed_av_ms={elapsed}", file=sys.stderr)
+                          f"rtt_added_ms={rtt_ms} confirmed_av_ms={elapsed} "
+                          f"direction_proof={json.dumps(continuity_proof)} "
+                          f"transition_observed={json.dumps([observed_transition_gaps(row, turn) for row in stats])}",
+                          file=sys.stderr)
                     break
-                if elapsed > 15000 + (hold if changed else 0):
-                    raise TimeoutError(f"protected media did not recover: {stats}")
                 pages[0].wait_for_timeout(60)
-            if silent and changed:
-                # The first RR after this transition can still count the
-                # old outage. Catch a second, self-inflicted video freeze.
-                for _ in range(5):
-                    pages[0].wait_for_timeout(1200)
-                    after = [page.evaluate("handover.stats()") for page in pages]
-                    if os.getenv("UCR_TEST_TRACE") == "1":
-                        print(f"stable sender={after[0]} remote={after[1]}", file=sys.stderr)
-                    if not all(flowing(a, b, monitoring=True) for a, b in zip(stats, after)):
-                        raise AssertionError(f"media stalled again after recovery: {after}")
-                    stats = after
-                print("post_recovery_av_ms=6000", file=sys.stderr)
-            else:
-                pages[0].wait_for_timeout(8000 if silent else 1600)
+            # Observe the entire stable period continuously on both sides.
+            # A large buffer jump must not hide a preceding freeze.
+            observe_ms = 6000 if changed else 1600
+            observed_at = time.monotonic()
+            maxima = [{"audio_gap_ms": 0, "camera_gap_ms": 0} for _ in pages]
+            while (time.monotonic() - observed_at) * 1000 < observe_ms:
+                pages[0].wait_for_timeout(200)
+                after = [page.evaluate("handover.stats()") for page in pages]
+                measured = confirmed(after, turn)
+                if not all_continuous(measured):
+                    raise AssertionError(f"media stalled again after recovery: {measured}")
+                for maximum, result in zip(maxima, measured):
+                    for stream in maximum:
+                        maximum[stream] = max(maximum[stream], result[stream])
+            print(f"post_recovery_av_ms={observe_ms} direction_maxima={json.dumps(maxima)}", file=sys.stderr)
         for page in pages:
             page.evaluate("handover.close()")
 

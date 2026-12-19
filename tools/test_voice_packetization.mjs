@@ -70,8 +70,9 @@ function harness({bwe=2000000}={}){
       ["oa",{type:"outbound-rtp",kind:"audio",bytesSent:st.aOut*200,packetsSent:st.aOut,targetBitrate:24000}],
       ["ra",{type:"remote-inbound-rtp",kind:"audio",fractionLost:st.remoteLoss,timestamp:st.reportTimestamp??st.now}],
       ["ia",{type:"inbound-rtp",kind:"audio",packetsReceived:st.aOut,totalSamplesReceived:st.samples,concealedSamples:st.concealed,
+        silentConcealedSamples:st.silent??0,
         removedSamplesForAcceleration:st.removed,insertedSamplesForDeceleration:0,jitterBufferDelay:st.samples*0.06,
-        jitterBufferEmittedCount:st.samples,jitterBufferTargetDelay:st.samples*0.05,jitter:0.004}],
+        jitterBufferEmittedCount:st.emitted??st.samples,jitterBufferTargetDelay:st.samples*0.05,jitter:0.004}],
       ["t",{type:"transport",selectedCandidatePairId:"p",dtlsState:"connected"}],
       ["p",{state:"succeeded",availableOutgoingBitrate:st.bwe,currentRoundTripTime:.05}]])};
   const e2ee={get sealedAudio(){return st.sealed;},get sealedAudioBytes(){return st.sealedBytes;},get plainAudioBytes(){return st.plainBytes;},
@@ -145,6 +146,25 @@ await check("NetEq and transform windows in diagnostics",async()=>{
   assert.equal(h.neteq.last.jbMs,60);assert.ok(h.neteq.stretchedWindows>=2);
   assert.equal(h.audioTransform.last.openMaxMs,0,"window maxima are reset by the owner each window");
   assert.equal(h.audioTransform.worst.openMaxMs,45);
+});
+await check("receiver telemetry distinguishes synthetic silence, flat output and counter resets",async()=>{
+  const st=harness();
+  await st.step(3,s=>{s.concealed+=4800;s.silent=(s.silent??0)+3600;s.removed+=960;});
+  let h=health(st);
+  assert.equal(h.neteq.last.concealedPct,2.5,"only non-silent concealment distorts active speech");
+  assert.equal(h.neteq.last.silentConcealedPct,7.5);
+  assert.equal(h.audio.jitterOutput,"advancing");
+  const count=h.neteq.windows;
+  const emitted=st.samples;
+  await st.step(1,s=>{s.emitted=emitted;s.removed=0;});
+  h=health(st);
+  assert.equal(h.neteq.windows,count,"a reset acceleration counter is not a clean window");
+  assert.equal(h.audio.jitterOutput,"flat","an available but frozen output counter differs from missing data");
+  assert.equal(h.audio.freshPlayout,false);
+  await st.step(1,s=>{s.now+=4000;s.emitted+=48000;});
+  assert.equal(health(st).neteq.windows,count,"a background timing gap is not a single quality window");
+  assert.equal(health(st).audio.jitterOutput,null);
+  assert.equal(st.ptime(),20,"receive-side loss and stale windows alone cannot change outgoing packetization");
 });
 await check("ICE restart and peer rebuild keep the chosen duration",async()=>{
   const restart=section("ICE restart refreshed canonical TURN configuration","const answer=await pc.createAnswer();");

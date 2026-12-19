@@ -240,7 +240,8 @@ console.log("PASS: late ICE/close results cannot retire a re-admitted peer or un
 // old scoped close cannot retire. Exercise the real chain through /start.
 async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code="webrtc_start_rejected"}={}){
   const calls=[],admissions=[],delays=[];
-  const grant="joined",old="a".repeat(43),identity={session_id:"same-session"};
+  const grant="joined",old="a".repeat(43),rotated="b".repeat(43),identity={session_id:"same-session"};
+  let providerOffer=old,providerStarts=0;
   const c={sessionActive:true,mediaActive:true,navigator:{onLine:true},restarting:false,
     sessionLifecycleGeneration:8,mediaCaptureGeneration:4,token:grant,body:()=>identity,
     claims:{call_id:direct?"fp-m-joined":"room",expires:Date.now()+60_000},
@@ -256,9 +257,18 @@ async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code=
       assert.equal(bearer,grant);
       const step=path.split("/").pop();
       calls.push(step);
-      if(step==="restart"){assert.equal(payload.offer_id,old);throw new TypeError("response lost");}
-      if(step==="close"){assert.equal(payload.offer_id,old,"no wildcard close");return {};}
+      if(step==="restart"){
+        assert.equal(payload.offer_id,providerOffer);
+        providerOffer=rotated; // Server commits a new offer before the HTTP response is lost.
+        throw new TypeError("response lost");
+      }
+      if(step==="close"){
+        assert.equal(payload.offer_id,old,"no wildcard close");
+        if(payload.offer_id===providerOffer)providerOffer=null;
+        return {}; // Scoped close ACK also covers an already-retired offer.
+      }
       assert.equal(step,"start");
+      if(!providerOffer)providerStarts++;
       throw Object.assign(new Error("conflict"),{status:codes.shift(),code});
     }};
   vm.runInNewContext(lifetime+html.slice(html.indexOf("function teardownPeer("),
@@ -274,6 +284,8 @@ async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code=
   }
   assert.deepEqual(calls.slice(0,3),["restart","close","start"]);
   assert.ok(calls.slice(3).every(step=>step==="start"));
+  assert.equal(providerOffer,rotated,"the stale close must not retire the restarted offer");
+  assert.equal(providerStarts,0,"an occupied provider never starts a duplicate peer");
   return {admissions,delays};
 }
 assert.deepEqual(await lostOffer(),{admissions:[[8,true]],delays:[250,500,1000]});
@@ -386,7 +398,7 @@ const rosterStart=html.indexOf("async function syncReceiveSubscriptions(");
 const rosterEnd=html.indexOf("function updateReceiveActiveSpeaker(",rosterStart);
 assert.ok(rosterStart>=0&&rosterEnd>rosterStart,"canonical roster handler missing");
 const rosterCode=html.slice(rosterStart,rosterEnd);
-let refreshes=0,subscriptions=0,rosterFetches=0;
+let refreshes=0,subscriptions=0,rosterFetches=0,forcedSubscriptions=0;
 const mediaSession={};
 const channel={readyState:"open"};
 const rosterCtx={
@@ -398,7 +410,7 @@ const rosterCtx={
     {source_id:"authenticated-peer",source_kind:1},
   ]})};},
   validReceiveRoster:result=>result.sources,
-  applyReceiveSubscriptions:async()=>{subscriptions++},
+  applyReceiveSubscriptions:async(_sources,_speaker,_generation,_session,_channel,force)=>{subscriptions++;if(force)forcedSubscriptions++;},
   e2eeAdapter:()=>({requestPublishedVideoKeyframes:()=>{refreshes++}}),
 };
 vm.runInNewContext(rosterCode+"\nthis.sync=syncReceiveSubscriptions;",rosterCtx);
@@ -411,8 +423,9 @@ assert.equal(subscriptions,2);
 assert.equal(rosterFetches,2);
 rosterCtx.receiveSubscriptionFingerprint="cached-selection";
 await rosterCtx.sync(null,true);
-assert.equal(rosterCtx.receiveSubscriptionFingerprint,null,
-  "stalled video must invalidate the canonical subscription fingerprint");
+assert.equal(forcedSubscriptions,1,"stalled video must request one forced refresh");
+assert.equal(rosterCtx.receiveSubscriptionFingerprint,"cached-selection",
+  "the last acknowledged subscription remains visible until the replacement ACK");
 assert.equal(subscriptions,3,
   "stalled video must reapply subscriptions even when roster did not change");
 await rosterCtx.sync(Promise.resolve({ok:true,sources:[
@@ -487,6 +500,39 @@ assert.equal(closeCtx.startWebRtc.offerId,null,"revoked offer cannot be reused")
 assert.ok(closeEvents.some(msg=>msg.includes("canonical provider cleanup required")));
 assert.ok(!closeEvents.some(msg=>msg.includes("already retired")));
 console.log("PASS: HTTP 401 close fences stale local offer without claiming server cleanup");
+
+// Losing the HTTP acknowledgment cannot invalidate an exact Close retry.
+// The provider mutates state at most once; a newer recording of the local
+// offer must not be cleared by a late acknowledgment to that retry.
+{
+  const owner={offerId:"a".repeat(43),claims:{session_id:"original"},token:"original-grant"};
+  const newer={offerId:"b".repeat(43),claims:{session_id:"replacement"},token:"replacement-grant"};
+  let active=owner.offerId,providerCloses=0,finishRetry;
+  const requests=[];
+  const ctx={sessionActive:true,startWebRtc:{offerId:owner.offerId,offerOwner:owner},
+    ucrRecordDiagnostic(){},ucrDiagnosticReason:()=> "transport_error",
+    async api(path,payload,_signal,keepalive,token){
+      assert.equal(path,"/v1/realtime/webrtc/close");
+      requests.push({payload,keepalive,token});
+      if(active===payload.offer_id){providerCloses++;active=null;}
+      if(requests.length===1)throw new TypeError("response lost after Close");
+      await new Promise(resolve=>{finishRetry=resolve;});
+      return {};
+    }};
+  vm.runInNewContext(html.slice(closeStart,closeEnd)+"\nthis.close=closeServerPeer;",ctx);
+  assert.equal(await ctx.close(),"retry");
+  assert.equal(providerCloses,1);
+  assert.equal(ctx.startWebRtc.offerId,owner.offerId,"keep original retry coordinates until acknowledged");
+  const pending=ctx.close();
+  assert.deepEqual(requests[0],requests[1],"the second close repeats the exact authenticated operation");
+  ctx.startWebRtc.offerId=newer.offerId;ctx.startWebRtc.offerOwner=newer;active=newer.offerId;
+  finishRetry();
+  assert.equal(await pending,undefined);
+  assert.equal(providerCloses,1);
+  assert.equal(active,newer.offerId);
+  assert.equal(ctx.startWebRtc.offerOwner,newer,"late Close only retires the exact original offer");
+}
+console.log("PASS: lost Close response retries the original offer without clearing its replacement");
 
 // Exercise the existing liveness owner against a stalled, subscribed video.
 {
@@ -607,6 +653,7 @@ console.log("PASS: terminal-only Device reconciliation never hangs up an active 
   const c={sessionActive:true,mediaActive:true,claims:{call_id:"fp-m-call"},
     sessionLifecycleGeneration:5,heartbeatRequestGeneration:10,
     heartbeatWatchdog:null,heartbeatInFlight:true,webrtcRetryTimer:null,
+    ucrHeartbeatController:null,ucrHeartbeatDeadlineAt:0,ucrActiveHeartbeatProbe:null,
     streamRetryTimer:null,streamAbort:null,navigator:{onLine:false},
     clearTimeout(){},stopBackgroundCallPolls(){},stopActiveSpeakerMonitoring(){},
     stopAdaptiveMediaMonitoring(){},screenStream:null,ucrArchiveDiagnostics(){},teardownPeer(options){assert.equal(options.keepAdapter,true,"network suspension must retain sequence owner");events.push("teardown");},

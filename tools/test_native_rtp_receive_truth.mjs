@@ -27,6 +27,7 @@ const healthSrc=voiceSrc+section("function ucrStartNativeRtpHealth(pc){","functi
 const cameraIntentSrc=html.includes("function ucrNativeCameraIntent(){")?section("function ucrNativeCameraIntent(){","function ucrNativeRtpEndpoint(){"):"";
 const videoSelection=JSON.stringify([{participant:"remote",media_kind:1},{participant:"remote",media_kind:2}]);
 
+const bothSelection=JSON.stringify([...JSON.parse(videoSelection),{media_kind:1}]);
 function harness({fingerprint=videoSelection,absentSince=0,cameraEnabled=true}={}){
   const st={now:100000,tick:null,requests:0,syncs:0,events:[],hints:0,changes:[],
     vIn:0,aIn:0,inBytes:0,outBytes:0,openedVideo:0,openedAudio:0,rendered:0,bwe:2000000,note:{textContent:"",hidden:true}};
@@ -65,6 +66,19 @@ async function check(name,fn){
   try{await fn();console.log("ok   "+name);}
   catch(e){failures.push(name);console.log("FAIL "+name+": "+(e.message||e).split("\n")[0]);}
 }
+
+await check("expected audio is checked promptly without disturbing live video",async()=>{
+  for(const absent of [false,true]){
+    const st=harness({fingerprint:bothSelection,absentSince:absent?50000:0});
+    await st.step(12,s=>{s.vIn+=20;s.aIn+=50;s.inBytes+=5000;s.openedVideo+=15;
+      s.openedAudio+=50;s.rendered=s.now;s.lastAuth=s.now;});
+    const syncs=st.syncs;
+    await st.step(2,s=>{s.vIn+=20;s.aIn+=50;s.inBytes+=5000;s.openedVideo+=15;
+      s.rendered=s.now;s.lastAuth=s.now;});
+    assert.equal(st.syncs,syncs+(absent?0:1),"check audio even if aggregate inbound traffic advances");
+    assert.equal(st.requests,0,"audio-specific check does not reset video");
+  }
+});
 
 // ---- P1-3: sender-side bottleneck must not rebuild the receiver's peer.
 await check('P1-3',async()=>{
@@ -251,8 +265,10 @@ await check("R14 live video cannot mask missing audio from the first packet",asy
       s.vIn+=20;s.inBytes+=8000;s.openedVideo+=20;s.rendered=s.lastAuth=s.now;
       if(mode==="unverified")s.aIn+=25;
     };
-    await st.step(3,picture);
+    await st.step(1,picture);
     assert.equal(st.syncs,0,"allow initial delivery");
+    await st.step(2,picture);
+    assert.equal(st.syncs,mode==="unverified"?1:0,"faster repair requires arriving RTP");
     await st.step(1,picture);
     const expected=mode==="missing"||mode==="unverified"?1:0;
     assert.equal(st.syncs,expected,mode);
