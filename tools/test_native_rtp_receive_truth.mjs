@@ -371,5 +371,28 @@ await check("R13 an autoplay block on native audio remains actionable even with 
   audio.srcObject={};audio.paused=false;done();await new Promise(r=>setImmediate(r));
   assert.equal(button.disabled,false,"retired stream cannot claim successful playback");
 });
+await check("R15 returning to a live call retries the existing audio sink once and leaves autoplay to one button",async()=>{
+  let n=0, deny;
+  const audio={paused:true,muted:false,volume:1,srcObject:{getAudioTracks:()=>[{readyState:"live"}]},
+    play(){n++;return new Promise((_done,reject)=>deny=reject);}};
+  const button={addEventListener(_,fn){this.click=fn;}};
+  const c={sessionActive:true,mediaActive:true,ucrNativeRtpMode:true,ucrNativeRtpAudio:audio,
+    claims:{expires:Date.now()+60000},document:{hidden:false},
+    window:{ucrLocalRoomAudioContext:{state:"running"}},ui:{soundUnlock:button},tr:x=>x,ucrRecordDiagnostic(){}};
+  vm.runInNewContext(section("function ucrPlaybackRunning(","function holdRoomPresence(")+
+    section('ui.soundUnlock.addEventListener("click",','ui.micToggle.addEventListener("click",')+
+    "this.resumeVisible=ucrResumeVisibleNativeAudio",c);
+  c.document.hidden=true;c.resumeVisible();assert.equal(n,0,"hidden tab does not resume output");
+  c.document.hidden=false;c.resumeVisible();c.resumeVisible();assert.equal(n,1,"pageshow and visibility share one pending play");
+  deny({name:"NotAllowedError"});await new Promise(r=>setImmediate(r));
+  c.resumeVisible();assert.equal(n,1,"autoplay denial must not be retried behind the user's back");
+  assert.equal(button.textContent,"enableSound");assert.equal(button.disabled,false);
+  audio.play=async()=>{n++;audio.paused=false;};
+  button.click();await new Promise(r=>setImmediate(r));
+  assert.equal(n,2);assert.equal(button.disabled,true);
+  audio.paused=true;audio.muted=true;c.resumeVisible();assert.equal(n,2,"muted sink stays muted");
+  audio.muted=false;c.claims.expires=0;c.resumeVisible();assert.equal(n,2,"expired grant cannot restart playback");
+  c.claims.expires=Date.now()+60000;c.mediaActive=false;c.resumeVisible();assert.equal(n,2,"suspended session cannot restart playback");
+});
 assert.deepEqual(failures,[],"failed: "+failures.join(", "));
 console.log("PASS: sender-starved != local fault; opened video = subscribed; absent peer = no transport recovery; camera off is explicit on both ends; endpoint survives an owned peer rebuild");
