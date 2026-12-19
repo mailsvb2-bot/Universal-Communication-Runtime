@@ -5542,7 +5542,8 @@ function ucrNoteSystemDefaultMic(devices){
   return ucrSystemDefaultMic;
 }
 function preferredMicCapture(explicitId){
-  const id=typeof explicitId==="string"?explicitId:"";
+  // "default" is the browser's moving alias, not a physical input choice.
+  const id=typeof explicitId==="string"&&explicitId!=="default"?explicitId:"";
   return {echoCancellation:true,noiseSuppression:true,autoGainControl:true,
     deviceId:id?{exact:id}:ucrSystemDefaultMic===true?{exact:"default"}:{ideal:"default"}};
 }
@@ -5593,7 +5594,7 @@ ucrPrimeSystemDefaultMic();
 // system default - loudly (diagnostic), never to some other device. Device
 // lists without ids (no permission yet) cannot disprove the id: keep it.
 function ucrResolveMicId(id,devices){
-  if(!id)return "";
+  if(!id||id==="default")return "";
   const inputs=(devices||[]).filter(d=>d&&d.kind==="audioinput");
   if(!inputs.some(d=>d.deviceId))return id;
   if(inputs.some(d=>d.deviceId===id))return id;
@@ -5602,7 +5603,8 @@ function ucrResolveMicId(id,devices){
   return "";
 }
 async function ucrValidatedMicId(id){
-  if(!id||!navigator.mediaDevices?.enumerateDevices)return id||"";
+  if(!id||id==="default")return "";
+  if(!navigator.mediaDevices?.enumerateDevices)return id;
   try{return ucrResolveMicId(id,await navigator.mediaDevices.enumerateDevices());}catch(_){return id;}
 }
 // One click should establish an audio conversation even when a user's camera
@@ -5972,7 +5974,8 @@ async function refreshDevices(){
   ucrMicExplicitId=ucrResolveMicId(ucrMicExplicitId,devices);
   const selectedMic=ucrMicExplicitId,
     selectedCamera=localStream?.getVideoTracks()[0]?.getSettings?.().deviceId||saved?.videoId||ui.camera.value;
-  fillDevices(ui.mic,devices.filter(d=>d.kind==="audioinput"),tr("defaultMicrophone"),selectedMic);
+  // The built-in option already represents the same browser default alias.
+  fillDevices(ui.mic,devices.filter(d=>d.kind==="audioinput"&&d.deviceId!=="default"),tr("defaultMicrophone"),selectedMic);
   fillDevices(ui.camera,devices.filter(d=>d.kind==="videoinput"),tr("defaultCamera"),selectedCamera);
   return devices;
 }
