@@ -221,7 +221,7 @@ def run():
                           f"rtt_added_ms={rtt_ms} confirmed_av_ms={elapsed}", file=sys.stderr)
                     break
                 pages[0].wait_for_timeout(60)
-            if silent and changed:
+            if changed:
                 # The first RR after this transition can still count the
                 # old outage. Catch a second, self-inflicted video freeze.
                 for _ in range(5):
@@ -230,7 +230,7 @@ def run():
                     if os.getenv("UCR_TEST_TRACE") == "1":
                         print(f"stable sender={after[0]} remote={after[1]}", file=sys.stderr)
                     if not all(flowing(a, b, monitoring=True) for a, b in zip(stats, after)):
-                        raise AssertionError(f"media stalled again after recovery: {after}")
+                        raise AssertionError(f"media stalled again after recovery: before={stats}, after={after}")
                     stats = after
                 print("post_recovery_av_ms=6000", file=sys.stderr)
             else:
