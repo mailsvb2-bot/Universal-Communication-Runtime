@@ -6,7 +6,7 @@ from tools.rtp_turn_handover import (
     all_continuous, browser_relay_protocols, browser_turn_url, confirmed, continuity,
     handover_changes, observed_transition_gaps, assert_media_during_https_fault,
     assert_media_blocked_while_https_live, assert_https_code, _turn_rtp_payload,
-    receive_concealment, UdpMediaImpairment, udp_test_link,
+    receive_concealment, UdpMediaImpairment, udp_test_link, camera_stage_trace,
 )
 
 
@@ -30,6 +30,33 @@ def channel_data(body):
 def data_indication(body):
     value = b"\x00\x13" + len(body).to_bytes(2, "big") + body + b"\x00" * ((-len(body)) % 4)
     return b"\x00\x17" + len(value).to_bytes(2, "big") + bytes.fromhex("2112a442") + b"\x00" * 12 + value
+
+
+class CameraStageTraceTests(unittest.TestCase):
+    def test_trace_distinguishes_receive_decode_and_render_from_missing_stats(self):
+        rows = [dict(t=900, path=9, attempt=1, ready=True, sent=2),
+                dict(t=1000, path=2, attempt=1, ready=True, sent=10, senderKey="a", receiverKey="x",
+                     received=7, lost=3, decoded=4, camera=4),
+                dict(t=1100, path=2, attempt=1, ready=True, sent=14, senderKey="a", receiverKey="x",
+                     received=11, lost=2, decoded=6, camera=4),
+                dict(t=1200, path=2, attempt=1, ready=True, sent=18, senderKey="b", receiverKey="x",
+                     received=12, lost=3, decoded=7, camera=6)]
+        trace = camera_stage_trace(dict(t=1200, path=2, samples=rows), 1)
+        self.assertEqual(len(trace), 2)
+        self.assertEqual([trace[0][key] for key in ("sent", "received", "lost", "decoded", "camera")],
+                         [4, 4, -1, 2, 0])
+        self.assertIsNone(trace[0]["captured"])
+        self.assertIsNone(trace[1]["sent"])
+        self.assertEqual(trace[1]["camera"], 2)
+
+    def test_trace_marks_interrupted_windows_and_ignores_old_attempts(self):
+        rows = [dict(t=600, path=2, attempt=1, ready=True, camera=2),
+                dict(t=800, path=2, attempt=2, ready=True, camera=3),
+                dict(t=1050, path=2, attempt=2, ready=True, camera=4),
+                dict(t=1150, path=2, attempt=2, ready=False, camera=5)]
+        trace = camera_stage_trace(dict(t=1150, path=2, samples=rows), 2)
+        self.assertEqual([row["interval_ms"] for row in trace], [250, 100])
+        self.assertEqual([row["camera"] for row in trace], [None, None])
 
 
 class UdpMediaImpairmentTests(unittest.TestCase):

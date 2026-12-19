@@ -419,6 +419,32 @@ def all_continuous(results):
     return len(results) == 2 and all(r is not None and r["passed"] for r in results)
 
 
+def camera_stage_trace(row, attempt, *, horizon_ms=1400):
+    """Report a bounded, same-path timeline; never difference across a reset."""
+    sender = ("captured", "encoded", "sent", "sendNack", "sendPli", "retransmitted")
+    receiver = ("received", "lost", "recvNack", "recvPli", "decoded")
+    fields = (*sender, *receiver, "openedVideo", "camera")
+    end = row["t"]
+    samples = [sample for sample in row.get("samples", [])
+               if sample["attempt"] == attempt and sample["path"] == row["path"]
+               and 0 <= end - sample["t"] <= horizon_ms]
+    trace = []
+    for before, after in zip(samples, samples[1:]):
+        elapsed = after["t"] - before["t"]
+        deltas = {}
+        for field in fields:
+            old, new = before.get(field), after.get(field)
+            valid = (before.get("ready") and after.get("ready") and 0 < elapsed <= 230
+                     and all(isinstance(value, (int, float)) and math.isfinite(value) for value in (old, new)))
+            identity = "senderKey" if field in sender else "receiverKey" if field in receiver else None
+            if identity is not None:
+                valid = valid and before.get(identity) is not None and before.get(identity) == after.get(identity)
+            # The WebRTC total packetsLost may legitimately decrease after repair.
+            deltas[field] = new - old if valid and (new >= old or field == "lost") else None
+        trace.append(dict(end_ms_ago=round(end - after["t"]), interval_ms=round(elapsed), **deltas))
+    return trace
+
+
 def handover_changes(transport, *, hold, silent, rtt_ms, passive, repeat):
     if transport in ("udp", "tls"):
         # This short profile actually retires one allocation. The existing
@@ -605,6 +631,7 @@ def run():
                 assert_https_code(pages, 503)
             impairment_baseline = [page.evaluate("handover.stats()") for page in pages] if impairment else None
             impairment_counts = impairment.snapshot() if impairment is not None else None
+            sfu_before = signal(0, "fixture-counters", {}) if impairment is not None else None
             after = stats
             observed_at = time.monotonic()
             maxima = [{"audio_gap_ms": 0, "camera_gap_ms": 0} for _ in pages]
@@ -613,7 +640,17 @@ def run():
                 after = [page.evaluate("handover.stats()") for page in pages]
                 measured = confirmed(after, turn)
                 if not all_continuous(measured):
-                    raise AssertionError(f"media stalled again after recovery: {measured}")
+                    if impairment is not None:
+                        # Preserve the snapshot while both peers are still live.
+                        # Print individual browser stage deltas, literal proxy loss,
+                        # and the existing SFU counters without any media content.
+                        print("udp_camera_failure=" + json.dumps(dict(
+                            turn=turn, switched=changed, loss_pct=loss_pct, added_rtt_ms=rtt_ms,
+                            udp_before=impairment_counts, udp_at_failure=impairment.snapshot(),
+                            camera=[camera_stage_trace(row, turn) for row in after],
+                            sfu_before=sfu_before, sfu_at_failure=signal(0, "fixture-counters", {}),
+                        )), file=sys.stderr)
+                    raise AssertionError(f"media stalled during continuity observation: {measured}")
                 for maximum, result in zip(maxima, measured):
                     for stream in maximum:
                         maximum[stream] = max(maximum[stream], result[stream])

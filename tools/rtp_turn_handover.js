@@ -148,14 +148,16 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
 
       const stats=await peer.getStats(),transport=ucrSelectedIceTransport(stats);
       const pair=stats.get(transport?.selectedCandidatePairId),local=stats.get(pair?.localCandidateId);
-      const rows=[...stats.values()].filter(r=>r.type==="inbound-rtp");
+      const reports=[...stats.values()];
+      const rows=reports.filter(r=>r.type==="inbound-rtp");
       const audio=rows.find(r=>r.kind==="audio"),video=rows.find(r=>r.kind==="video");
       const audioCounterKey=audio ? JSON.stringify([audio.id,audio.ssrc]) : null;
       if(audioCounterKey!==this.audioCounterKey){
         this.audioCounterKey=audioCounterKey;
         this.audioCounterGeneration=(this.audioCounterGeneration??0)+1;
       }
-      const report=[...stats.values()].find(r=>r.type==="remote-inbound-rtp"&&r.kind==="audio");
+      const report=reports.find(r=>r.type==="remote-inbound-rtp"&&r.kind==="audio");
+      const sendVideo=reports.find(r=>r.type==="outbound-rtp"&&r.kind==="video"&&r.active!==false);
       const current=peer.connectionState==="connected"&&e2eeChannel?.readyState==="open"&&e2eeAdapterReady&&
         ["connected","completed"].includes(peer.iceConnectionState)&&transport?.dtlsState==="connected"&&
         local?.candidateType==="relay"&&local.relayProtocol===expectedRelays[relay]&&
@@ -182,7 +184,17 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         pressure:health?.audio.outboundLossLevel,queue:health?.audio.queuePressure,playout:health?.audio.freshPlayout,
         recovering:!!restarting,repairAge:peer.__ucrRecoveredPath?Date.now()-peer.__ucrRecoveredPath.at:null};
       const sample={attempt,path:measurePath,t:performance.now(),played:row.played,camera:row.painted,
-        energy:row.energy,openedAudio:row.openedAudio,ready:row.ready||row.checking};
+        energy:row.energy,openedAudio:row.openedAudio,ready:row.ready||row.checking,
+        // Diagnose a freeze at the stage it occurs. Missing reporting stays null;
+        // it must never be treated as evidence of zero progress.
+        senderKey:sendVideo?.id??null,receiverKey:video?.id??null,
+        captured:stats.get(sendVideo?.mediaSourceId)?.frames??null,
+        encoded:sendVideo?.framesEncoded??null,sent:sendVideo?.packetsSent??null,
+        sendNack:sendVideo?.nackCount??null,sendPli:sendVideo?.pliCount??null,
+        retransmitted:sendVideo?.retransmittedPacketsSent??null,
+        received:video?.packetsReceived??null,lost:video?.packetsLost??null,
+        recvNack:video?.nackCount??null,recvPli:video?.pliCount??null,
+        openedVideo:row.openedVideo,decoded:video?.framesDecoded??null};
       if(attempt===measureAttempt&&(samples.length===0||sample.t-samples.at(-1).t>=70)){
         samples.push(sample);
         if(samples.length>800)samples.shift();
