@@ -1,6 +1,6 @@
 import unittest
 
-from tools.rtp_turn_handover import all_continuous, confirmed, continuity, observed_transition_gaps
+from tools.rtp_turn_handover import all_continuous, confirmed, continuity, handover_changes, observed_transition_gaps
 
 
 def samples(kind="steady", *, attempt=1, path=2):
@@ -14,6 +14,19 @@ def samples(kind="steady", *, attempt=1, path=2):
         series.append(dict(t=t, attempt=attempt, path=path, ready=True, played=48 * progress,
                            camera=progress // 50, energy=progress / 1000, openedAudio=progress // 20))
     return series
+
+
+class HandoverTransportTests(unittest.TestCase):
+    def test_short_udp_uses_hard_loss_without_tcp_shim(self):
+        default = dict(hold=0, silent=False, rtt_ms=0, passive=False, repeat=False)
+        self.assertEqual(handover_changes("udp", **default), [(0,)])
+        self.assertEqual(handover_changes("tcp", **default), [(0,), (1,), (0, 1)])
+        self.assertEqual(handover_changes("tcp", **(default | {"silent": True, "repeat": True})), [(0,), (0,)])
+        for field in default:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                handover_changes("udp", **(default | {field: 1}))
+        with self.assertRaises(ValueError):
+            handover_changes("unsupported", **default)
 
 
 class HandoverContinuityTests(unittest.TestCase):

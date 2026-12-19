@@ -1,6 +1,7 @@
 // Evaluated by the opt-in Playwright test on a disposable loopback origin.
 // Each page has an independent OpenMLS store, device key and synthetic tracks.
-async ({side,relays,holdMs})=>{
+async ({side,relays,holdMs,expectedRelay})=>{
+  if(expectedRelay!=="tcp"&&expectedRelay!=="udp")throw Error("unsupported TURN fixture transport");
   const wasm=await window.ucrEndpointWasm.load();
   const media=await import("/endpoint-media/reference_browser_media_installer.js");
   const counters=media.ucrNativeRtpE2eeCounters;
@@ -123,7 +124,7 @@ async ({side,relays,holdMs})=>{
       const report=[...stats.values()].find(r=>r.type==="remote-inbound-rtp"&&r.kind==="audio");
       const current=peer.connectionState==="connected"&&e2eeChannel?.readyState==="open"&&e2eeAdapterReady&&
         ["connected","completed"].includes(peer.iceConnectionState)&&transport?.dtlsState==="connected"&&
-        local?.candidateType==="relay"&&local.relayProtocol==="tcp"&&
+        local?.candidateType==="relay"&&local.relayProtocol===expectedRelay&&
         local.usernameFragment===ufrag()&&verified===relay&&(!relay||fragment!==ufrag());
       if(counters.clearPrefixMismatch)throw Error("transform prefix mismatch");
       const authenticated=window.__ucrMediaStageMetrics;

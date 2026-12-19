@@ -178,6 +178,22 @@ def confirmed(rows, attempt):
 
 def all_continuous(results):
     return len(results) == 2 and all(r is not None and r["passed"] for r in results)
+
+
+def handover_changes(transport, *, hold, silent, rtt_ms, passive, repeat):
+    if transport == "udp":
+        # This short profile actually retires one allocation. The existing
+        # TCP stream shim is not a UDP loss simulator.
+        if hold or silent or rtt_ms or passive or repeat:
+            raise ValueError("the UDP profile only runs hard allocation loss")
+        return [(0,)]
+    if transport != "tcp":
+        raise ValueError("UCR_TEST_BROWSER_RELAY must be tcp or udp")
+    if silent:
+        return [(0,), (0,)] if repeat else [(0,)]
+    return [(0, 1)] if hold else [(0,), (1,), (0, 1)]
+
+
 def run():
     # Optional long mode delays only the local signalling fixture past the
     # webrtc-ice failed timeout. It does not change application deadlines.
@@ -191,10 +207,10 @@ def run():
     if not 0 <= rtt_ms <= 400:
         raise ValueError("UCR_TEST_RTT_MS must be between 0 and 400")
     passive = silent or os.getenv("UCR_TEST_PASSIVE_HANDOVER") == "1"
-    changes = [(0, 1)] if hold else [(0,), (1,), (0, 1)]
-    if silent:
-        repeat = os.getenv("UCR_TEST_REPEAT_LOSS") == "1" or (uplink and os.getenv("UCR_TEST_REPEAT_UPLINK") == "1")
-        changes = [(0,), (0,)] if repeat else [(0,)]
+    transport = os.getenv("UCR_TEST_BROWSER_RELAY", "tcp")
+    repeat = os.getenv("UCR_TEST_REPEAT_LOSS") == "1" or (uplink and os.getenv("UCR_TEST_REPEAT_UPLINK") == "1")
+    changes = handover_changes(transport, hold=hold, silent=silent, rtt_ms=rtt_ms,
+                               passive=passive, repeat=repeat)
     drops = [threading.Event() for _ in changes]
     with contextlib.ExitStack() as stack:
         server_port, credential = stack.enter_context(relay(0))
@@ -228,13 +244,13 @@ def run():
                     drop = drops[n] if silent and n < len(changes) else threading.Event()
                     port = test_link(allocation, port, drop, rtt_ms / 2000, downlink=downlink)
                 allocations[side].append(allocation)
-                urls.append(dict(urls=f"turn:{LOCAL}:{port}?transport=tcp",
+                urls.append(dict(urls=f"turn:{LOCAL}:{port}?transport={transport}",
                                  username="test", credential=password))
             page.route("**/*", lambda route: route.continue_()
                        if route.request.url.startswith(origin + "/") else route.abort())
             page.goto(origin + "/client.html")
             page.expose_function("signalLocal", signal)
-            package = page.evaluate(script, dict(side=side, relays=urls, holdMs=hold))
+            package = page.evaluate(script, dict(side=side, relays=urls, holdMs=hold, expectedRelay=transport))
         welcome = pages[0].evaluate("pack=>handover.invite(pack)", package)
         keys = [page.evaluate("w=>handover.bind(w)", welcome) for page in pages]
         for side, page in enumerate(pages):
@@ -286,7 +302,7 @@ def run():
                 if baseline and all(map(flowing, baseline, stats)) and all_continuous(continuity_proof):
                     if silent and changed and not (one_way and stats[0]["uplinkRequests"] == (turn if uplink else 0)):
                         raise AssertionError("silent one-way outage or automatic recovery not observed")
-                    print(f"switched={list(changed)} passive={passive} silent={silent} downlink={downlink} "
+                    print(f"switched={list(changed)} relay_transport={transport} passive={passive} silent={silent} downlink={downlink} "
                           f"hold_ms={hold if changed else 0} "
                           f"rtt_added_ms={rtt_ms} confirmed_av_ms={elapsed} "
                           f"direction_proof={json.dumps(continuity_proof)} "

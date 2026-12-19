@@ -338,6 +338,7 @@ jobs:
           UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover
           UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_DOWNLINK=1 run_handover
           UCR_TEST_PASSIVE_HANDOVER=1 UCR_TEST_LONG_HANDOVER=1 run_handover
+          UCR_TEST_BROWSER_RELAY=udp run_handover
 
   desktop-safari:
     name: desktop-safari
