@@ -154,6 +154,48 @@ await check("receiver keeps one forced refresh behind an in-flight subscription 
   }
 });
 
+await check("receive recovery waits for the roster instead of treating one second as a reply",async()=>{
+  for(const mode of ["absent","unknown"]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    let probes=0,resolvePresence;
+    c.syncReceiveSubscriptions=()=>{probes++;return new Promise(r=>{resolvePresence=r;});};
+    await s.step(12);
+    s.stalled=true;
+    for(let i=0;i<32&&!probes;i++)await s.step(1);
+    assert.equal(probes,1);
+    await s.step(1);
+    assert.equal(s.requests,0,"the roster is still outstanding");
+    if(mode==="absent"){c.ucrRemoteAbsentSince=s.now;resolvePresence("absent");}
+    await s.step(1);
+    assert.equal(s.requests,mode==="unknown"?1:0,"deadline must not make absence a transport failure");
+  }
+});
+
+await check("roster presence shares one request and does not wait for the subscription ACK",async()=>{
+  const sources=[{source_id:"fixture-remote",source_kind:1}],channel={readyState:"open"};
+  let rosterReads=0,writes=0,answer,ack;
+  const c={sessionActive:true,mediaActive:true,e2eeAdapterReady:true,claims:{participant_id:"fixture-local"},
+    receiveRosterGeneration:1,receiveRosterInFlight:false,receiveSubscriptionInFlight:false,
+    receiveSubscriptionDirty:false,receiveSubscriptionFingerprint:null,receiveRosterSources:sources,
+    receiveSpeakerId:null,e2eeChannel:channel,e2eeAdapter:()=>null,appliedAdaptiveQuality:null,TextEncoder,
+    ui:{status:{}},body:()=>({}),api:async(path)=>{
+      if(path.endsWith("receive-roster")){rosterReads++;return new Promise(resolve=>{answer=resolve;});}
+      writes++;return new Promise(resolve=>{ack=resolve;});
+    }};
+  vm.runInNewContext(section("function resetReceiveRoster(){","function updateReceiveActiveSpeaker(")+
+    "\nthis.sync=syncReceiveSubscriptions;",c);
+  let settled=false;
+  const initial=c.sync().then(()=>{settled=true;});
+  const probe=c.sync(null,false,true);
+  answer({json:async()=>({ok:true,sources})});
+  assert.equal(await probe,"present");
+  assert.equal(rosterReads,1);
+  assert.equal(writes,1);
+  assert.equal(settled,false);
+  ack({ok:true});
+  await initial;
+});
+
 await check("remote goes silent, own leg alive: no rebuild churn, deferred with backoff",async()=>{
   const st=harness();
   await st.step(12);

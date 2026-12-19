@@ -386,7 +386,7 @@ const rosterStart=html.indexOf("async function syncReceiveSubscriptions(");
 const rosterEnd=html.indexOf("function updateReceiveActiveSpeaker(",rosterStart);
 assert.ok(rosterStart>=0&&rosterEnd>rosterStart,"canonical roster handler missing");
 const rosterCode=html.slice(rosterStart,rosterEnd);
-let refreshes=0,subscriptions=0,rosterFetches=0;
+let refreshes=0,subscriptions=0,rosterFetches=0,forcedSubscriptions=0;
 const mediaSession={};
 const channel={readyState:"open"};
 const rosterCtx={
@@ -398,7 +398,7 @@ const rosterCtx={
     {source_id:"authenticated-peer",source_kind:1},
   ]})};},
   validReceiveRoster:result=>result.sources,
-  applyReceiveSubscriptions:async()=>{subscriptions++},
+  applyReceiveSubscriptions:async(_sources,_speaker,_generation,_session,_channel,force)=>{subscriptions++;if(force)forcedSubscriptions++;},
   e2eeAdapter:()=>({requestPublishedVideoKeyframes:()=>{refreshes++}}),
 };
 vm.runInNewContext(rosterCode+"\nthis.sync=syncReceiveSubscriptions;",rosterCtx);
@@ -411,8 +411,9 @@ assert.equal(subscriptions,2);
 assert.equal(rosterFetches,2);
 rosterCtx.receiveSubscriptionFingerprint="cached-selection";
 await rosterCtx.sync(null,true);
-assert.equal(rosterCtx.receiveSubscriptionFingerprint,null,
-  "stalled video must invalidate the canonical subscription fingerprint");
+assert.equal(forcedSubscriptions,1,"stalled video must request one forced refresh");
+assert.equal(rosterCtx.receiveSubscriptionFingerprint,"cached-selection",
+  "the last acknowledged subscription remains visible until the replacement ACK");
 assert.equal(subscriptions,3,
   "stalled video must reapply subscriptions even when roster did not change");
 await rosterCtx.sync(Promise.resolve({ok:true,sources:[

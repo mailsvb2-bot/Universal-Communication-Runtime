@@ -3204,6 +3204,7 @@ function ucrStartNativeRtpHealth(pc){
   // Authenticated (opened) frames per kind are the receive truth; the
   // subscription fingerprint is only the acknowledged selection.
   let lastAudioOpenAt=0,lastVideoOpenAt=0,lastPresenceProbeAt=0;
+  let presenceProbe=null;
   let lastAudioRepairAt=0,lastSinkResumeAt=0,queuedAudioWindows=0;
   let lastSelectionResyncAt=0,videoNote=null,starvedNoted=false,absentNoted=false;
   let replayStaleSeen=null,replayNotedAt=0;
@@ -4458,10 +4459,16 @@ function ucrStartNativeRtpHealth(pc){
       // healthy transport for a participant that is not in the call.
       const remoteAbsent=typeof ucrRemoteAbsentSince!=="undefined"&&ucrRemoteAbsentSince>0;
       let presenceKnown=true;
-      if(recoveryWanted&&!uplinkStalled&&!remoteAbsent&&!unhealthy&&typeof syncReceiveSubscriptions==="function"&&now-lastPresenceProbeAt>=10000){
-        lastPresenceProbeAt=now;presenceKnown=false;
-        syncReceiveSubscriptions().catch(()=>{});
-      }else if(recoveryWanted&&!uplinkStalled&&!remoteAbsent&&!unhealthy&&now-lastPresenceProbeAt<1000)presenceKnown=false;
+      if(recoveryWanted&&!uplinkStalled&&!remoteAbsent&&!unhealthy&&typeof syncReceiveSubscriptions==="function"){
+        if(now-lastPresenceProbeAt>=10000){
+          lastPresenceProbeAt=now;
+          const probe=presenceProbe={deadline:now+2000,result:"unknown"};
+          syncReceiveSubscriptions(null,false,true).then(result=>{
+            if(owned()&&presenceProbe===probe&&(result==="present"||result==="absent"))probe.result=result;
+          }).catch(()=>{});
+        }
+        if(presenceProbe&&now<presenceProbe.deadline)presenceKnown=presenceProbe.result==="present";
+      }
       if(recoveryWanted&&remoteAbsent&&!absentNoted){
         absentNoted=true;
         if(typeof ucrCountRecovery==="function")ucrCountRecovery("recoverySkippedRemoteAbsent","receive-stall");
@@ -7847,42 +7854,55 @@ function startInitialVideoRecovery(){
     syncReceiveSubscriptions(null,true).catch(()=>{});
   },350);
 }
-async function syncReceiveSubscriptions(preparedRoster=null,recoverStalledVideo=false){
-  if(!sessionActive||!mediaActive||!e2eeAdapterReady||receiveRosterInFlight||
-      e2eeChannel?.readyState!=="open")return;
+async function syncReceiveSubscriptions(preparedRoster=null,recoverStalledVideo=false,presenceOnly=false){
+  if(!sessionActive||!mediaActive||!e2eeAdapterReady||e2eeChannel?.readyState!=="open")return "unknown";
   const generation=receiveRosterGeneration,session=claims,channel=e2eeChannel;
-  receiveRosterInFlight=true;
-  try{
-    const prepared=preparedRoster?await preparedRoster:null;
-    // Failure of an early read falls back to a freshly authorized roster.
-    const data=prepared??await (await api("/v1/realtime/receive-roster",body())).json();
-    const sources=validReceiveRoster(data);
-    if(!sources)throw new Error("invalid canonical receive roster");
-    if(!sessionActive||!mediaActive||!e2eeAdapterReady||
-        generation!==receiveRosterGeneration||claims!==session||
-        e2eeChannel!==channel||channel?.readyState!=="open")return;
-    // One already-authorized endpoint may have started its camera before
-    // the new recipient completed MLS/subscribe. Do not leave the recipient
-    // waiting for the source's next 3-second periodic reference frame.
-    // A new canonical roster member can request ONE local producer refresh;
-    // frames still pass the existing E2EE signing and publication authority.
-    const peerArrived=sources.some(source=>!receiveRosterSources.some(old=>
-      old.source_id===source.source_id&&old.source_kind===source.source_kind));
-    receiveRosterSources=sources;
-    if(typeof ucrReflectRemotePresence==="function")ucrReflectRemotePresence(sources.length>0);
-    // A stalled call with an unchanged roster must still resend its canonical
-    // SFU subscription. The ordinary fingerprint fast-path otherwise turns
-    // every liveness retry into a no-op while the receiver stays black.
-    // The existing generation/channel fences and 8s cooldown remain intact.
-    await applyReceiveSubscriptions(sources,receiveSpeakerId,generation,session,channel,recoverStalledVideo);
-    if(peerArrived&&sessionActive&&mediaActive&&e2eeAdapterReady&&
-        generation===receiveRosterGeneration&&claims===session&&
-        e2eeChannel===channel&&channel?.readyState==="open"){
-      e2eeAdapter()?.requestPublishedVideoKeyframes?.();
-    }
-  }finally{
-    if(generation===receiveRosterGeneration)receiveRosterInFlight=false;
+  if(receiveRosterInFlight){
+    if(recoverStalledVideo)receiveRosterInFlight.force=true;
+    return presenceOnly?receiveRosterInFlight.presence:receiveRosterInFlight.work;
   }
+  let finishPresence;
+  const flight=receiveRosterInFlight={force:recoverStalledVideo,
+    presence:new Promise(resolve=>{finishPresence=resolve;}),work:null};
+  flight.work=(async()=>{
+    try{
+      const prepared=preparedRoster?await preparedRoster:null;
+      // Failure of an early read falls back to a freshly authorized roster.
+      const data=prepared??await (await api("/v1/realtime/receive-roster",body())).json();
+      const sources=validReceiveRoster(data);
+      if(!sources)throw new Error("invalid canonical receive roster");
+      if(!sessionActive||!mediaActive||!e2eeAdapterReady||
+          generation!==receiveRosterGeneration||claims!==session||
+          e2eeChannel!==channel||channel?.readyState!=="open")return;
+      // One already-authorized endpoint may have started its camera before
+      // the new recipient completed MLS/subscribe. Do not leave the recipient
+      // waiting for the source's next 3-second periodic reference frame.
+      // A new canonical roster member can request ONE local producer refresh;
+      // frames still pass the existing E2EE signing and publication authority.
+      const peerArrived=sources.some(source=>!receiveRosterSources.some(old=>
+        old.source_id===source.source_id&&old.source_kind===source.source_kind));
+      receiveRosterSources=sources;
+      if(typeof ucrReflectRemotePresence==="function")ucrReflectRemotePresence(sources.length>0);
+      finishPresence(sources.length?"present":"absent");
+      // A stalled call with an unchanged roster must still resend its canonical
+      // SFU subscription. The ordinary fingerprint fast-path otherwise turns
+      // every liveness retry into a no-op while the receiver stays black.
+      // The existing generation/channel fences and 8s cooldown remain intact.
+      const force=flight.force;flight.force=false;
+      await applyReceiveSubscriptions(sources,receiveSpeakerId,generation,session,channel,force);
+      if(flight.force)await applyReceiveSubscriptions(receiveRosterSources,receiveSpeakerId,generation,session,channel,true);
+      if(peerArrived&&sessionActive&&mediaActive&&e2eeAdapterReady&&
+          generation===receiveRosterGeneration&&claims===session&&
+          e2eeChannel===channel&&channel?.readyState==="open"){
+        e2eeAdapter()?.requestPublishedVideoKeyframes?.();
+      }
+    }finally{
+      finishPresence("unknown");
+      if(receiveRosterInFlight===flight)receiveRosterInFlight=false;
+    }
+  })();
+  if(presenceOnly){flight.work.catch(()=>{});return flight.presence;}
+  return flight.work;
 }
 function updateReceiveActiveSpeaker(principalId){
   if(typeof principalId!=="string"||!receiveRosterSources.some(s=>s.source_id===principalId)){
