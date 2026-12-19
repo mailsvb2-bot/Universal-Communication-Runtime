@@ -1,6 +1,6 @@
 // Evaluated by the opt-in Playwright test on a disposable loopback origin.
 // Each page has an independent OpenMLS store, device key and synthetic tracks.
-async ({side,relays,holdMs,expectedRelays,loseSdpReply})=>{
+async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
   if(expectedRelays.length!==relays.length||expectedRelays.some(p=>!["tcp","udp","tls"].includes(p)))
     throw Error("unsupported TURN fixture transport");
   const wasm=await window.ucrEndpointWasm.load();
@@ -10,7 +10,9 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply})=>{
   let relay=0,original,fragment,bridge,ctx,timer,accepted=false,verified=0,uplinkRequests=0;
   let measureAttempt=0,measurePath=0,measureKey=null,measureTimer=null,collecting=null;
   const samples=[];
-  let droppedAnswer=null,answerRetries=0;
+  let droppedAnswer=null,answerRetries=0,releaseRtp=null,rtpGate=null;
+  const productionApi=api;
+
 
   const ufrag=()=>/^a=ice-ufrag:(.+)$/m.exec(peer.localDescription?.sdp||"")?.[1];
   window.handover={
@@ -84,6 +86,8 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply})=>{
         if(op==="receive-roster")return {ok:true,json:async()=>({})};
         if(op==="remote-description")await new Promise(resolve=>setTimeout(resolve,100));
         if(op==="restart"&&holdMs)await new Promise(resolve=>setTimeout(resolve,holdMs));
+        if(op==="restart"&&rtpGate)await rtpGate;
+
         if(op==="ice"&&(!accepted||!ucrRelayCandidate(payload.candidate)))throw Error("ICE ownership violation");
         const response=await signalLocal(side,op,payload);
         if(response.error)throw Error("local provider rejected "+op);
@@ -113,7 +117,21 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply})=>{
     beginMeasurement(attempt){
       measureAttempt=attempt;
     },
-    switchRelay(){fragment=ufrag();relay++;},
+    async checkFixtureHttps(){
+      if(!isolateHttps)throw Error("HTTPS isolation fixture not active");
+      try{
+        return (await productionApi("/v1/realtime/heartbeat",{})).status;
+      }catch(error){return error?.status??0;}
+    },
+    switchRelay(){
+      fragment=ufrag();relay++;
+      if(isolateHttps)rtpGate=new Promise(resolve=>releaseRtp=resolve);
+    },
+    allowRtpRecovery(){
+      releaseRtp?.();
+      rtpGate=releaseRtp=null;
+    },
+
     notify(){
       // Some engines report failed immediately, others need the same
       // network-change hint as the application receives from the browser.

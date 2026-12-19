@@ -122,6 +122,50 @@ class QuietFiles(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+def control_handler(directory, outage):
+    class ControlFiles(QuietFiles):
+        def do_POST(self):
+            if self.path != "/v1/realtime/heartbeat":
+                self.send_error(404)
+                return
+            # This is an isolated HTTPS response fixture, not runtime
+            # admission. Never log the body or authorization header.
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= length <= 128:
+                self.send_error(413)
+                return
+            self.rfile.read(length)
+            self.send_response(503 if outage.is_set() else 204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    return functools.partial(ControlFiles, directory=str(directory))
+
+
+def assert_https_code(pages, expected):
+    codes = [page.evaluate("handover.checkFixtureHttps()") for page in pages]
+    if codes != [expected] * len(pages):
+        raise AssertionError(f"independent HTTPS fixture expected {expected}, observed {codes}")
+
+
+def assert_media_during_https_fault(before, after):
+    if len(before) != 2 or len(after) != 2:
+        raise AssertionError("both receiver measurements are required")
+    for old, new in zip(before, after, strict=True):
+        if (not new["ready"] or new["path"] != old["path"] or new["verified"] != old["verified"]
+                or new["openedAudio"] - old["openedAudio"] < 15 or new["painted"] - old["painted"] < 5):
+            raise AssertionError("HTTPS outage did not preserve the same protected A/V path in both directions")
+
+
+def assert_media_blocked_while_https_live(before, after):
+    if len(before) != 2 or len(after) != 2:
+        raise AssertionError("both receiver measurements are required")
+    # Compare newly authenticated frames, not a local audio buffer or ICE label.
+    for old, new in zip(before, after, strict=True):
+        if new["openedAudio"] != old["openedAudio"] or new["openedVideo"] != old["openedVideo"]:
+            raise AssertionError("RTP-only outage not observed while HTTPS fixture was reachable")
+
+
 def test_link(stack, port, drop, delay, *, downlink):
     """Keep TURN open during a one-way outage, optionally emulating latency."""
     stopped = threading.Event()
@@ -258,6 +302,9 @@ def run():
     passive = silent or os.getenv("UCR_TEST_PASSIVE_HANDOVER") == "1"
     transport = os.getenv("UCR_TEST_BROWSER_RELAY", "tcp")
     lose_sdp = os.getenv("UCR_TEST_LOST_SDP_REPLY") == "1"
+    isolate_https = os.getenv("UCR_TEST_HTTPS_ISOLATION") == "1"
+    if isolate_https and (transport != "udp" or lose_sdp or os.getenv("UCR_TEST_PASSIVE_HANDOVER") == "1"):
+        raise ValueError("use active short UDP handover for independent HTTPS isolation")
     if lose_sdp and transport != "udp":
         raise ValueError("use the short UDP profile for a lost SDP acknowledgement")
     repeat = os.getenv("UCR_TEST_REPEAT_LOSS") == "1" or (uplink and os.getenv("UCR_TEST_REPEAT_UPLINK") == "1")
@@ -272,26 +319,31 @@ def run():
             print(json.dumps(request), flush=True)
             return json.loads(sys.stdin.readline())
 
-        files = functools.partial(QuietFiles, directory=str(WEB))
-        server = stack.enter_context(http.server.ThreadingHTTPServer((LOCAL, 0), files))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        stack.callback(server.shutdown)
         pw = stack.enter_context(sync_playwright())
         executable = shutil.which("chromium") or shutil.which("google-chrome")
         browser_env = dict(os.environ)
         tls = None
-        if transport == "tls":
+        if transport == "tls" or isolate_https:
             home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             tls = create_test_tls(home)
             browser_env |= {"HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share"),
                             "XDG_CONFIG_HOME": str(home / ".config")}
+        control_outage = threading.Event()
+        files = control_handler(WEB, control_outage) if isolate_https else functools.partial(QuietFiles, directory=str(WEB))
+        server = stack.enter_context(http.server.ThreadingHTTPServer((LOCAL, 0), files))
+        if isolate_https:
+            web_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            web_tls.load_cert_chain(tls[0], tls[1])
+            server.socket = web_tls.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        stack.callback(server.shutdown)
         browser = pw.chromium.launch(executable_path=executable, headless=True, env=browser_env,
                                      args=["--autoplay-policy=no-user-gesture-required",
                                            "--disable-background-timer-throttling",
                                            "--disable-renderer-backgrounding"])
         stack.callback(browser.close)
         pages = [browser.new_page(), browser.new_page()]
-        origin = f"http://{LOCAL}:{server.server_port}"
+        origin = f"{'https' if isolate_https else 'http'}://{LOCAL}:{server.server_port}"
         script = (HERE / "rtp_turn_handover.js").read_text(encoding="utf-8")
         allocations = [[], []]
         for side, page in enumerate(pages):
@@ -310,7 +362,7 @@ def run():
                        if route.request.url.startswith(origin + "/") else route.abort())
             page.goto(origin + "/client.html")
             page.expose_function("signalLocal", signal)
-            package = page.evaluate(script, dict(side=side, relays=urls, holdMs=hold, expectedRelays=protocols, loseSdpReply=lose_sdp))
+            package = page.evaluate(script, dict(side=side, relays=urls, holdMs=hold, expectedRelays=protocols, loseSdpReply=lose_sdp, isolateHttps=isolate_https))
         welcome = pages[0].evaluate("pack=>handover.invite(pack)", package)
         keys = [page.evaluate("w=>handover.bind(w)", welcome) for page in pages]
         for side, page in enumerate(pages):
@@ -327,6 +379,17 @@ def run():
                         drops[turn - 1].set()
                     else:
                         allocations[side].pop(0).close()
+                if isolate_https:
+                    assert_https_code(pages, 204)
+                    pages[0].wait_for_timeout(450)  # let already queued frames finish
+                    before_gap = [page.evaluate("handover.stats()") for page in pages]
+                    pages[0].wait_for_timeout(750)
+                    after_gap = [page.evaluate("handover.stats()") for page in pages]
+                    assert_https_code(pages, 204)
+                    assert_media_blocked_while_https_live(before_gap, after_gap)
+                    for side in changed:
+                        pages[side].evaluate("handover.allowRtpRecovery()")
+                    print("rtp_blocked_both_directions=true https_during_rtp_fault=204", file=sys.stderr)
                 if not passive:
                     pages[0].wait_for_timeout(160)
                     for side in changed:
@@ -382,6 +445,12 @@ def run():
             # Observe the entire stable period continuously on both sides.
             # A large buffer jump must not hide a preceding freeze.
             observe_ms = 6000 if changed else 1600
+            https_window = isolate_https and not changed
+            if https_window:
+                assert_https_code(pages, 204)
+                before_https = [page.evaluate("handover.stats()") for page in pages]
+                control_outage.set()
+                assert_https_code(pages, 503)
             observed_at = time.monotonic()
             maxima = [{"audio_gap_ms": 0, "camera_gap_ms": 0} for _ in pages]
             while (time.monotonic() - observed_at) * 1000 < observe_ms:
@@ -393,6 +462,12 @@ def run():
                 for maximum, result in zip(maxima, measured):
                     for stream in maximum:
                         maximum[stream] = max(maximum[stream], result[stream])
+            if https_window:
+                assert_https_code(pages, 503)
+                assert_media_during_https_fault(before_https, after)
+                control_outage.clear()
+                assert_https_code(pages, 204)
+                print("https_outage=503 https_recovered=204 av_same_path_both_directions=true", file=sys.stderr)
             print(f"post_recovery_av_ms={observe_ms} direction_maxima={json.dumps(maxima)}", file=sys.stderr)
         for page in pages:
             page.evaluate("handover.close()")

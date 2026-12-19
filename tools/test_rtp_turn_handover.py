@@ -2,7 +2,8 @@ import unittest
 
 from tools.rtp_turn_handover import (
     all_continuous, browser_relay_protocols, browser_turn_url, confirmed, continuity,
-    handover_changes, observed_transition_gaps,
+    handover_changes, observed_transition_gaps, assert_media_during_https_fault,
+    assert_media_blocked_while_https_live, assert_https_code,
 )
 
 
@@ -84,6 +85,38 @@ class HandoverContinuityTests(unittest.TestCase):
         self.assertFalse(result["passed"])
         self.assertGreater(result["audio_gap_ms"], 350)
         self.assertLessEqual(result["camera_gap_ms"], 500)
+
+
+class IndependentHttpsAndRtpTests(unittest.TestCase):
+    def setUp(self):
+        row = dict(ready=True, path=2, verified=0, openedAudio=100, openedVideo=80, painted=70)
+        self.before = [dict(row), dict(row)]
+        self.progress = [dict(row, openedAudio=147, painted=85), dict(row, openedAudio=149, painted=84)]
+
+    def test_https_only_outage_requires_both_media_directions_and_the_same_route(self):
+        assert_media_during_https_fault(self.before, self.progress)
+        for changes in ({"openedAudio": 100}, {"painted": 70}, {"path": 3}, {"verified": 1}, {"ready": False}):
+            with self.subTest(changes=changes), self.assertRaises(AssertionError):
+                assert_media_during_https_fault(self.before, [self.progress[0], self.progress[1] | changes])
+        with self.assertRaises(AssertionError):
+            assert_media_during_https_fault(self.before, self.progress[:1])
+
+    def test_rtp_only_outage_does_not_count_an_ice_label_or_audio_buffer_as_evidence(self):
+        stalled = [row | {"ready": False, "played": 100999} for row in self.before]
+        assert_media_blocked_while_https_live(self.before, stalled)
+        for delta in [{"openedAudio": 101}, {"openedVideo": 81}]:
+            with self.subTest(delta=delta), self.assertRaises(AssertionError):
+                assert_media_blocked_while_https_live(self.before, [stalled[0], stalled[1] | delta])
+
+    def test_https_expected_status_must_be_observed_on_both_clients(self):
+        from unittest.mock import Mock
+        pages = [Mock(), Mock()]
+        pages[0].evaluate.return_value = 204
+        pages[1].evaluate.return_value = 503
+        with self.assertRaises(AssertionError):
+            assert_https_code(pages, 204)
+        pages[1].evaluate.return_value = 204
+        assert_https_code(pages, 204)
 
 
 if __name__ == "__main__":

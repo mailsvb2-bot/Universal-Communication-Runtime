@@ -334,9 +334,14 @@ jobs:
           command -v turnserver
           command -v certutil
           python3 -m unittest tools.test_rtp_turn_handover
+          # Run each case even if an earlier profile fails. Any failed case
+          # still fails this job; no retry or change to media thresholds.
+          result=0
           run_handover() {
-            cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
-              --test rtp_turn_handover -- --ignored --nocapture
+            if ! cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
+                --test rtp_turn_handover -- --ignored --nocapture; then
+              result=1
+            fi
           }
           run_handover
           UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover
@@ -345,6 +350,8 @@ jobs:
           UCR_TEST_BROWSER_RELAY=udp run_handover
           UCR_TEST_BROWSER_RELAY=tls run_handover
           UCR_TEST_BROWSER_RELAY=udp UCR_TEST_LOST_SDP_REPLY=1 run_handover
+          UCR_TEST_BROWSER_RELAY=udp UCR_TEST_HTTPS_ISOLATION=1 run_handover
+          exit "$result"
 
   desktop-safari:
     name: desktop-safari
