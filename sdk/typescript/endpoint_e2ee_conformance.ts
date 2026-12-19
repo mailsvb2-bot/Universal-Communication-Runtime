@@ -1760,6 +1760,11 @@ assert.deepEqual(stoppedPhysical, ["microphone", "camera", "microphone", "camera
 assert.equal(admissionCtx.localStream, null, "closed conference must stop devices");
 assert.equal(protectedTeardowns, 2, "closed conference must not double teardown");
 
+// Mirror the realtime web acknowledgement, not just its admission field.
+const heartbeatAcknowledgement = (state: "admitted" | "waiting_room") => ({
+  json: async () => ({ok: true, code: "alive", admission_state: state, media_policy: null}),
+});
+
 // A heartbeat already in the network must not restore admission after Leave.
 let releaseHeartbeat: ((response: any) => void) | undefined;
 const heartbeatGate = new Promise<any>(resolve => {releaseHeartbeat = resolve;});
@@ -1769,7 +1774,7 @@ admissionCtx.api = async () => heartbeatGate;
 const lateHeartbeat = admissionCtx.heartbeat();
 admissionCtx.sessionLifecycleGeneration++;
 admissionCtx.sessionActive = false;
-releaseHeartbeat?.({json: async () => ({admission_state: "admitted"})});
+releaseHeartbeat?.(heartbeatAcknowledgement("admitted"));
 await lateHeartbeat;
 assert.equal(policyApplications, 0, "late heartbeat cannot change policy after Leave");
 assert.equal(admissionCtx.mediaActive, false);
@@ -1803,9 +1808,9 @@ const ignoredConcurrentHeartbeat = admissionCtx.heartbeat();
 assert.equal(pendingHeartbeatResponses.length, 1,
   "heartbeat must allow at most one in-flight authorization request");
 await ignoredConcurrentHeartbeat;
-pendingHeartbeatResponses[0]({json: async () =>
-  ({admission_state: "waiting_room", media_policy: null})});
+pendingHeartbeatResponses[0](heartbeatAcknowledgement("waiting_room"));
 await olderHeartbeat;
+assert.equal(policyApplications, 1, "the current runtime acknowledgement is processed exactly once");
 assert.equal(admissionCtx.mediaActive, false,
   "completed heartbeat must preserve withdrawn admission");
 
