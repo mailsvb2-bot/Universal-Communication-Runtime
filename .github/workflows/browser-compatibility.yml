@@ -329,6 +329,7 @@ jobs:
           export PYTHONPATH="$RUNNER_TEMP/driver"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           command -v turnserver
+          python3 -m unittest tools.test_rtp_turn_handover
           run_handover() {
             cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
               --test rtp_turn_handover -- --ignored --nocapture
@@ -337,6 +338,7 @@ jobs:
           UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover
           UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_DOWNLINK=1 run_handover
           UCR_TEST_PASSIVE_HANDOVER=1 UCR_TEST_LONG_HANDOVER=1 run_handover
+          UCR_TEST_BROWSER_RELAY=udp run_handover
 
   desktop-safari:
     name: desktop-safari
