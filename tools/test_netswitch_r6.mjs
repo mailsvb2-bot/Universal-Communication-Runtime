@@ -196,6 +196,54 @@ await check("roster presence shares one request and does not wait for the subscr
   await initial;
 });
 
+await check("a confirmed recovery can be followed by one independent fast outage",async()=>{
+  for(const mode of ["second","same-route","healthy-route","one-window","hangup"]){
+    const s=privateEndpoint("wifi"),pc=s.c.peer;
+    await s.step(12);
+    await s.step(3,r=>{r.stalled=true;r.pair="in-progress";});
+    assert.equal(s.requests,1);
+    const first=s.requestAt[0];
+    s.route++;s.local.networkType="cellular";
+    pc.__ucrRecoveredPath={at:s.now+500,pairId:"route-2"};
+    await s.step(mode==="one-window"?1:3,r=>{r.stalled=false;r.pair="succeeded";});
+    if(mode!=="same-route"){
+      s.route++;
+      s.local.networkType="vpn";
+    }
+    await s.step(4,(r,i)=>{
+      r.stalled=mode!=="healthy-route";r.pair=r.stalled?"in-progress":"succeeded";
+      if(i===1&&mode==="hangup")r.c.sessionActive=false;
+    });
+    assert.equal(s.requests,mode==="second"?2:1,mode);
+    if(mode==="second"){
+      assert.ok(s.requestAt[1]<=first+8000);
+      await s.step(5);
+      assert.equal(s.requests,2,"do not repeat the same outage");
+    }
+  }
+});
+
+await check("network changes during one SDP exchange leave one latest route to verify",async()=>{
+  for(const retire of [false,true]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    await s.step(12);
+    const attempt=c.restarting={ice:true};
+    s.change("cellular");
+    s.change("wifi");
+    s.change("wifi"); // Same type can mean a different AP; still just a hint.
+    assert.equal(s.requests,0,"an advisory event may not start a parallel exchange");
+    assert.equal(attempt.routeHint.revision,3);
+    c.restarting=false;
+    if(retire)c.sessionLifecycleGeneration++;
+    c.ucrRetainRouteCheck(attempt);
+    assert.equal(c.peer.__ucrPendingRouteCheck?.revision,retire?undefined:3);
+    await s.step(2);
+    assert.equal(s.requests,0,"a functioning route must not be restarted");
+    assert.equal(c.peer.__ucrPendingRouteCheck??null,null);
+    if(!retire)assert.ok(s.events.some(e=>/Network route check verified/.test(e)));
+  }
+});
+
 await check("remote goes silent, own leg alive: no rebuild churn, deferred with backoff",async()=>{
   const st=harness();
   await st.step(12);

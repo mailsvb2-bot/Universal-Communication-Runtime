@@ -1213,6 +1213,32 @@ await check("R16 a verified switch can keep a 40 ms sender only with matching en
     assert.equal(H(s).quality.target,mode==="live"?1:0,mode);
   }
 });
+await check("during ICE verification only sustained voice pressure may pause video",async()=>{
+  for(const mode of ["sustained","single","unknown","negotiating"]){
+    const s=harness({bwe:4000000});
+    await s.step(12);
+    assert.ok(videoChanges(s).some(change=>change.active===true));
+    const mark=s.changes.length,screenWrites=[],readSenders=s.c.peer.getSenders;
+    const screen={__ucrScreen:true,track:{kind:"video",enabled:true,readyState:"live"},
+      getParameters:()=>({encodings:[{active:true,maxBitrate:1200000}]}),
+      setParameters:async(params)=>{screenWrites.push(params.encodings[0].active);}};
+    s.c.peer.getSenders=()=>[...readSenders(),screen];
+    s.c.restarting={ice:true,phase:mode==="negotiating"?"sdp":"verify"};
+    s.signaling=mode==="negotiating"?"have-remote-offer":"stable";
+    await s.step(4,(st,i)=>st.bwe=mode==="unknown"?null:mode==="single"&&i>0?4000000:30000);
+    const changed=s.changes.slice(mark);
+    assert.equal(changed.filter(change=>change.kind==="video"&&change.active===false).length,
+      mode==="sustained"?1:0,mode);
+    assert.ok(changed.every(change=>change.kind==="video"&&change.active===false),
+      "never raise a tier or alter the microphone during verification");
+    assert.equal(s.micTrack.enabled,true);
+    assert.equal(s.camera.enabled,true,"pause encoding, not the user's camera intent");
+    assert.deepEqual(screenWrites,mode==="sustained"?[false]:[],mode);
+    assert.equal(screen.track.enabled,true);
+    assert.equal(s.requests,0,"no parallel recovery");
+  }
+});
+
 await check("R16 the loss report can arrive just before ICE verification completes",async()=>{
   for(const mode of ["verified","reduced","wrong-pair","too-late","unconfirmed","another-loss","no-budget"]){
     const s=audioQueue(senderWithFeedback(mode==="reduced"?260000:330000)),pc=s.c.peer;
