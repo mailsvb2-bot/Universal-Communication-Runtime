@@ -1914,11 +1914,17 @@ assert.equal(negotiationOfferCloses[0].claims, negotiationClaims,
 assert.equal(negotiationOfferCloses[0].grant, "fixture-signed-join",
   "revoked SDP cleanup must not borrow a renewed grant");
 
+const postRemoteAnswerCode = browser.slice(
+  browser.indexOf("async function ucrPostRemoteAnswer("),
+  browser.indexOf("async function startWebRtcOnce("),
+);
+assert.ok(postRemoteAnswerCode.startsWith("async function ucrPostRemoteAnswer("));
 const restartCode = browser.slice(
   browser.indexOf("async function restartIce(){"),
   browser.indexOf("async function recoverWebRtc(){"),
 );
 assert.ok(restartCode.startsWith("async function restartIce(){"));
+const restartHarness = postRemoteAnswerCode + restartCode + "\nthis.restart = restartIce;";
 let releaseRestartOffer: ((value: any) => void) | undefined;
 const pendingRestartOffer = new Promise<any>(resolve => {
   releaseRestartOffer = resolve;
@@ -1933,6 +1939,7 @@ const restartOwner = Object.freeze({
 const restartRequests: Array<{path: string; claims: unknown; grant: string}> = [];
 const staleRestartCloses: Array<{offerId: string; claims: unknown; grant: string}> = [];
 const iceCtx: Record<string, any> = {
+  AbortSignal,
   sessionActive: true, mediaActive: true, mediaCaptureGeneration: 3,
   navigator: {onLine: true}, restarting: false,
   startWebRtc: {offerId: restartOfferId, offerOwner: restartOwner},
@@ -1953,7 +1960,7 @@ const iceCtx: Record<string, any> = {
   },
   clearTimeout() {},
 };
-runInNewContext(restartCode + "\nthis.restart = restartIce;", iceCtx);
+runInNewContext(restartHarness, iceCtx);
 const staleIce = iceCtx.restart();
 iceCtx.mediaActive = false;
 iceCtx.mediaCaptureGeneration++;
@@ -1984,6 +1991,7 @@ let changedFenceConfigurationWrites = 0;
 const rotatedFence = "B".repeat(43);
 const rotatedRequests: Array<{path: string; payload: any; grant: string}> = [];
 const changedFenceCtx: Record<string, any> = {
+  AbortSignal,
   sessionActive: true, mediaActive: true, mediaCaptureGeneration: 3,
   navigator: {onLine: true}, restarting: false,
   startWebRtc: {offerId: restartOfferId, offerOwner: restartOwner},
@@ -2019,7 +2027,7 @@ const changedFenceCtx: Record<string, any> = {
   ucrResetIceGather() {}, ucrRecordDiagnostic() {},
   clearTimeout() {},
 };
-runInNewContext(restartCode + "\nthis.restart = restartIce;", changedFenceCtx);
+runInNewContext(restartHarness, changedFenceCtx);
 assert.equal(await changedFenceCtx.restart(), true);
 assert.equal(changedFenceConfigurationWrites, 1,
   "valid rotated ICE fence must reconfigure the original peer");
@@ -2044,7 +2052,7 @@ const missingOwnerCtx: Record<string, any> = {
   startWebRtc: {offerId: restartOfferId, offerOwner: null},
   api: async () => {missingOwnerRequests++; throw new Error("unexpected ICE request");},
 };
-runInNewContext(restartCode + "\nthis.restart = restartIce;", missingOwnerCtx);
+runInNewContext(restartHarness, missingOwnerCtx);
 await assert.rejects(missingOwnerCtx.restart(),
   /ICE restart requires the original WebRTC offer authority/);
 assert.equal(missingOwnerRequests, 0,

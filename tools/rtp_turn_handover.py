@@ -357,7 +357,13 @@ def run():
                 if baseline is None and all(row["ready"] for row in stats):
                     baseline = stats
                 if elapsed > 15000 + (hold if changed else 0):
-                    raise TimeoutError(f"protected media did not recover: {confirmed(stats, turn)}")
+                    summary = [{key: value for key, value in row.items() if key != "samples"}
+                               for row in stats]
+                    raise TimeoutError(
+                        f"protected media did not recover: transport={transport} "
+                        f"turn={turn} changed={changed} lost_sdp={lose_sdp} "
+                        f"continuity={confirmed(stats, turn)} stats={summary}"
+                    )
                 continuity_proof = confirmed(stats, turn)
                 if baseline and all(map(flowing, baseline, stats)) and all_continuous(continuity_proof):
                     if silent and changed and not (one_way and stats[0]["uplinkRequests"] == (turn if uplink else 0)):
