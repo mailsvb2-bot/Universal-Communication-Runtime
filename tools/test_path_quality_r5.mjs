@@ -593,6 +593,36 @@ await check("a gap in sampling cannot earn HD promotion",async()=>{
   assert.equal(H(st).quality.target,1);
   await st.step(11);assert.equal(H(st).quality.target,4);
 });
+await check("video promotion cannot borrow hidden, CPU-limited or queued speech seconds",async()=>{
+  for(const reason of ["encoder-cpu","background","speech-buffer"]){
+    const st=harness({bwe:300000});
+    await st.step(6);
+    assert.equal(H(st).quality.target,1);
+    st.bwe=2500000;
+    let constrained=true,played=0,delay=0;
+    st.c.peer.getStats=(original=>async()=>{
+      const rows=await original();
+      rows.set("vo",{type:"outbound-rtp",kind:"video",
+        qualityLimitationReason:constrained&&reason==="encoder-cpu"?"cpu":"none"});
+      if(reason==="speech-buffer"){
+        played+=48000;delay+=48000*(constrained ? 0.35 : 0.06);
+        Object.assign(rows.get("ia"),{jitterBufferEmittedCount:played,jitterBufferDelay:delay});
+      }
+      return rows;
+    })(st.c.peer.getStats);
+    st.c.document.hidden=reason==="background";
+    await st.step(14);
+    assert.equal(H(st).quality.target,1,reason);
+    assert.equal(H(st).quality.promotionBlock,reason);
+    assert.equal(st.requests,0,"a display or playout limit isn't by itself a network outage");
+    constrained=false;st.c.document.hidden=false;
+    await st.step(5);
+    assert.equal(H(st).quality.target,1,"blocked samples cannot carry into a clean promotion");
+    await st.step(6);
+    assert.equal(H(st).quality.target,4);
+    assert.equal(H(st).quality.promotionBlock,null);
+  }
+});
 await check("active video replaces the older high byte count in diagnostics",async()=>{
   const st=harness();let frames=0;
   st.c.peer.getStats=(original=>async()=>{

@@ -3486,9 +3486,12 @@ function ucrStartNativeRtpHealth(pc){
     const beforeVideoLoss=target;
     target=Math.min(target,videoLossCap);
     // No speculative video if even the minimum probe would crowd out speech.
+    const promotionBlock=document.hidden?"background":cur.videoCpuLimited?"encoder-cpu":
+      health.audio.queuePressure?"speech-buffer":null;
+    health.quality.promotionBlock=promotionBlock;
     const probeRoom=validBwe?Math.floor(bwe-reserve(audioTierBps[0])):0;
     const probeFits=probeRoom>=24000&&videoLossCap===4&&(voiceCap!==16000||bwe>=80000);
-    const pathReady=validBwe&&health.voice.measuredWireBps!==null&&cleanReports>=3&&outboundLevel===0&&
+    const pathReady=!promotionBlock&&validBwe&&health.voice.measuredWireBps!==null&&cleanReports>=3&&outboundLevel===0&&
       videoLossCap===4&&cur.dtls==="connected"&&cur.pair==="succeeded"&&
       (cur.ice==="connected"||cur.ice==="completed")&&canSendCamera();
     const roomForSmall=pathReady&&packetMs===60&&bwe>=72000&&bwe*0.98>=reserve(voiceCap)+thumbnailWireBps&&
@@ -3549,7 +3552,10 @@ function ucrStartNativeRtpHealth(pc){
       // Each supported tier earns its own promotion window. A 3/4
       // oscillation can still sustain 3 for ten seconds.
       for(let i=1;i<tierReadySince.length;i++)
-        tierReadySince[i]=i<=target?(tierReadySince[i]||now):0;
+        tierReadySince[i]=!promotionBlock&&i<=target?(tierReadySince[i]||now):0;
+      // Do not bank invisible frames or extra speech latency as upgrading
+      // evidence. Leave the existing audio allocation and downshifts live.
+      if(promotionBlock&&quality!==null&&target>quality)target=quality;
       // r14 (field dump r13b 23:05:06: one 132k estimate between 1687k
       // samples switched the PC camera off for 8 s): with healthy speech
       // a single low estimate is no proof either; the second successive
@@ -3579,12 +3585,12 @@ function ucrStartNativeRtpHealth(pc){
         (cur.ice==="connected"||cur.ice==="completed")&&health.audio.freshPlayout&&
         !health.audio.queuePressure&&cur.aRemoteFresh&&cur.aRemoteLoss<0.01&&
         !cur.videoCpuLimited&&canSendCamera();
-      if(quality===0&&target>0&&!outboundLevel){
+      if(quality===0&&target>0&&!outboundLevel&&!promotionBlock){
         if(!videoReadySince)videoReadySince=now;
         if(now-videoReadySince<3000)return;
         target=1;
       }else{
-        videoReadySince=cleanHandover?(videoReadySince||now):0;
+        videoReadySince=!promotionBlock&&cleanHandover?(videoReadySince||now):0;
         if(quality!==null&&target>quality){
           while(target>quality&&now-tierReadySince[target]<10000)target--;
         }
