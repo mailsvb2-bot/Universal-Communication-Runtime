@@ -201,6 +201,152 @@ def test_link(stack, port, drop, delay, *, downlink):
     return server.server_address[1]
 
 
+def _turn_rtp_payload(packet):
+    """Recognize only visible TURN framing and RTP headers; never open media."""
+    if len(packet) < 4:
+        return False
+    if 0x40 <= packet[0] <= 0x7F:
+        size = int.from_bytes(packet[2:4], "big")
+        if not 0 <= len(packet) - 4 - size <= 3:
+            return False
+        payload = packet[4:4 + size]
+    elif len(packet) >= 20 and packet[:2] in (b"\x00\x16", b"\x00\x17"):
+        if packet[4:8] != b"\x21\x12\xa4\x42":
+            return False
+        end = 20 + int.from_bytes(packet[2:4], "big")
+        if end != len(packet):
+            return False
+        cursor, payload = 20, b""
+        while cursor + 4 <= end:
+            kind = int.from_bytes(packet[cursor:cursor + 2], "big")
+            size = int.from_bytes(packet[cursor + 2:cursor + 4], "big")
+            value = cursor + 4
+            cursor = value + ((size + 3) & ~3)
+            if cursor > end:
+                return False
+            if kind == 0x0013:
+                payload = packet[value:value + size]
+                break
+    else:
+        return False
+    # In multiplexed RTP/RTCP, 192..223 in the second octet is RTCP.
+    return len(payload) >= 12 and payload[0] >> 6 == 2 and not 192 <= payload[1] <= 223
+
+
+class UdpMediaImpairment:
+    """Repeatable spaced loss of RTP only, and one-way delay of all UDP traffic."""
+
+    def __init__(self, loss_pct, rtt_ms):
+        if loss_pct not in (1, 3, 5) or rtt_ms not in (40, 100, 180):
+            raise ValueError("use a 1/3/5% loss and 40/100/180 ms added RTT profile")
+        self.loss_pct = loss_pct
+        self.rtt_ms = rtt_ms
+        self.delay = rtt_ms / 2000
+        self.lock = threading.Lock()
+        self.seen = [0, 0]
+        self.dropped = [0, 0]
+
+    def drop(self, direction, payload):
+        if not _turn_rtp_payload(payload):
+            return False
+        with self.lock:
+            self.seen[direction] += 1
+            n = self.seen[direction]
+            wanted = (n * self.loss_pct + 50 + 13 * direction) // 100
+            if wanted <= self.dropped[direction]:
+                return False
+            self.dropped[direction] += 1
+            return True
+
+    def snapshot(self):
+        with self.lock:
+            return tuple(self.seen), tuple(self.dropped)
+
+    def evidence(self, since=((0, 0), (0, 0))):
+        seen, dropped = self.snapshot()
+        seen = [b - a for a, b in zip(since[0], seen, strict=True)]
+        dropped = [b - a for a, b in zip(since[1], dropped, strict=True)]
+        if min(dropped) <= 0:
+            raise AssertionError("configured UDP loss was not observed on both media directions")
+        return dict(rtp_seen=seen, rtp_dropped=dropped,
+                    configured_loss_pct=self.loss_pct, added_rtt_ms=self.rtt_ms)
+
+
+@contextlib.contextmanager
+def udp_test_link(port, profile):
+    """Loopback datagram link, retaining the browser's TURN allocation identity."""
+    stopped = threading.Event()
+    error = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+        listener.bind((LOCAL, 0))
+
+        def forward():
+            with contextlib.ExitStack() as peers:
+                clients, upstream = {}, {}
+                # All datagrams use the same delay, so queued due times are ordered.
+                pending = deque()
+                try:
+                    while not stopped.is_set():
+                        while pending and pending[0][0] <= time.monotonic():
+                            _, target, host, packet = pending.popleft()
+                            if host is None:
+                                target.send(packet)
+                            else:
+                                target.sendto(packet, host)
+                        timeout = min(.05, max(0, pending[0][0] - time.monotonic())) if pending else .05
+                        for source in select.select([listener, *upstream], [], [], timeout)[0]:
+                            if source is listener:
+                                packet, host = listener.recvfrom(65536)
+                                if host not in clients:
+                                    if len(clients) == 8:
+                                        raise RuntimeError("test UDP client limit exceeded")
+                                    relay_socket = peers.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                                    relay_socket.connect((LOCAL, port))
+                                    clients[host] = relay_socket
+                                    upstream[relay_socket] = host
+                                target, address, direction = clients[host], None, 0
+                            else:
+                                packet = source.recv(65536)
+                                target, address, direction = listener, upstream[source], 1
+                            if not profile.drop(direction, packet):
+                                if len(pending) >= 2048:
+                                    raise RuntimeError("test UDP delay queue overflow")
+                                pending.append((time.monotonic() + profile.delay, target, address, packet))
+                except OSError as exc:
+                    if not stopped.is_set():
+                        error.append(exc)
+                except RuntimeError as exc:
+                    error.append(exc)
+
+        worker = threading.Thread(target=forward, daemon=True)
+        worker.start()
+        try:
+            yield listener.getsockname()[1]
+        finally:
+            stopped.set()
+            worker.join(timeout=2)
+            if worker.is_alive() or error:
+                raise RuntimeError(f"UDP delay fixture did not finish cleanly: {error}")
+
+
+def receive_concealment(before, after):
+    """Use only the current receiver's valid sample-counter interval."""
+    generation = before.get("audioCounterGeneration")
+    if type(generation) is not int or generation != after.get("audioCounterGeneration"):
+        return None
+    diff = []
+    for key in ("audioTotalSamples", "audioConcealedSamples", "audioSilentSamples"):
+        a, b = before.get(key), after.get(key)
+        if type(a) is not int or type(b) is not int or not 0 <= a <= b:
+            return None
+        diff.append(b - a)
+    total, concealed, silent = diff
+    if not 0 < total or not 0 <= silent <= concealed <= total:
+        return None
+    return dict(total_samples=total, active_concealed_samples=concealed - silent,
+                active_concealed_fraction=(concealed - silent) / total)
+
+
 def flowing(before, after, *, monitoring=False):
     # Chromium briefly rechecks consent on a healthy selected pair. Only
     # after initial verification allow one such sample with full A/V proof.
@@ -308,7 +454,11 @@ def run():
     if lose_sdp and transport != "udp":
         raise ValueError("use the short UDP profile for a lost SDP acknowledgement")
     repeat = os.getenv("UCR_TEST_REPEAT_LOSS") == "1" or (uplink and os.getenv("UCR_TEST_REPEAT_UPLINK") == "1")
-    changes = handover_changes(transport, hold=hold, silent=silent, rtt_ms=rtt_ms,
+    loss_pct = int(os.getenv("UCR_TEST_RTP_LOSS_PCT", "0"))
+    if loss_pct and (transport != "udp" or isolate_https or lose_sdp or hold or silent or passive or repeat):
+        raise ValueError("spaced loss requires the isolated active UDP profile")
+    impairment = UdpMediaImpairment(loss_pct, rtt_ms) if loss_pct else None
+    changes = handover_changes(transport, hold=hold, silent=silent, rtt_ms=0 if impairment else rtt_ms,
                                passive=passive, repeat=repeat)
     drops = [threading.Event() for _ in changes]
     with contextlib.ExitStack() as stack:
@@ -352,7 +502,9 @@ def run():
             for n, protocol in enumerate(protocols):
                 allocation = stack.enter_context(contextlib.ExitStack())
                 port, password = allocation.enter_context(relay(1 + 4 * side + n, tls if protocol == "tls" else None))
-                if side == 0 and (rtt_ms or (silent and n < len(changes))):
+                if side == 0 and impairment is not None:
+                    port = allocation.enter_context(udp_test_link(port, impairment))
+                elif side == 0 and (rtt_ms or (silent and n < len(changes))):
                     drop = drops[n] if silent and n < len(changes) else threading.Event()
                     port = test_link(allocation, port, drop, rtt_ms / 2000, downlink=downlink)
                 allocations[side].append(allocation)
@@ -451,6 +603,9 @@ def run():
                 before_https = [page.evaluate("handover.stats()") for page in pages]
                 control_outage.set()
                 assert_https_code(pages, 503)
+            impairment_baseline = [page.evaluate("handover.stats()") for page in pages] if impairment else None
+            impairment_counts = impairment.snapshot() if impairment is not None else None
+            after = stats
             observed_at = time.monotonic()
             maxima = [{"audio_gap_ms": 0, "camera_gap_ms": 0} for _ in pages]
             while (time.monotonic() - observed_at) * 1000 < observe_ms:
@@ -469,6 +624,11 @@ def run():
                 assert_https_code(pages, 204)
                 print("https_outage=503 https_recovered=204 av_same_path_both_directions=true", file=sys.stderr)
             print(f"post_recovery_av_ms={observe_ms} direction_maxima={json.dumps(maxima)}", file=sys.stderr)
+            if impairment_baseline is not None:
+                values = [receive_concealment(old, new) for old, new in zip(impairment_baseline, after, strict=True)]
+                print(f"udp_receiver_trial={turn} active_concealment={json.dumps(values)}", file=sys.stderr)
+            if impairment is not None and changed:
+                print(f"udp_link_evidence={json.dumps(impairment.evidence(impairment_counts))}", file=sys.stderr)
         for page in pages:
             page.evaluate("handover.close()")
 

@@ -150,6 +150,11 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
       const pair=stats.get(transport?.selectedCandidatePairId),local=stats.get(pair?.localCandidateId);
       const rows=[...stats.values()].filter(r=>r.type==="inbound-rtp");
       const audio=rows.find(r=>r.kind==="audio"),video=rows.find(r=>r.kind==="video");
+      const audioCounterKey=audio ? JSON.stringify([audio.id,audio.ssrc]) : null;
+      if(audioCounterKey!==this.audioCounterKey){
+        this.audioCounterKey=audioCounterKey;
+        this.audioCounterGeneration=(this.audioCounterGeneration??0)+1;
+      }
       const report=[...stats.values()].find(r=>r.type==="remote-inbound-rtp"&&r.kind==="audio");
       const current=peer.connectionState==="connected"&&e2eeChannel?.readyState==="open"&&e2eeAdapterReady&&
         ["connected","completed"].includes(peer.iceConnectionState)&&transport?.dtlsState==="connected"&&
@@ -162,6 +167,9 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
       if(key!==measureKey){measureKey=key;measurePath++;}
       const row={ready:current&&pair.state==="succeeded",checking:current&&pair.state==="in-progress",
         played:audio?.jitterBufferEmittedCount||0,energy:audio?.totalAudioEnergy||0,
+        audioCounterGeneration:this.audioCounterGeneration??null,
+        audioTotalSamples:audio?.totalSamplesReceived??null,audioConcealedSamples:audio?.concealedSamples??null,
+        audioSilentSamples:audio?.silentConcealedSamples??null,
         decoded:video?.framesDecoded||0,painted:window.__ucrVideoCounters.rendered,
         audio:authenticated.audioAuthenticatedFrames,video:authenticated.videoAuthenticatedFrames,
         openedAudio:counters.openedAudio,openedVideo:counters.openedVideo,verified,uplinkRequests,answerRetries,

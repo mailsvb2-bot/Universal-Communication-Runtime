@@ -114,3 +114,13 @@ Do not use a delta across an endpoint reset or a changed set of live endpoints.
 A write does not prove delivery or decode. Use the independent receiver measurements
 for useful or late playout and the browser's active concealment for speech quality.
 These counters do not change the repair policy or enable extra error correction.
+
+Browser Compatibility runs the three sentinel profiles (1%/40 ms, 3%/100 ms,
+5%/180 ms) through the same two-Chromium TURN allocation-recovery test. Dispatch the
+workflow with `full_udp_loss_matrix=true` to run all nine combinations. Loss is
+deterministically spaced RTP datagrams on a loopback TURN leg (not random loss and
+not a 256 kbit/s bandwidth profile). Signalling and TURN control aren't dropped;
+configured one-way delay is applied in both directions. Each recovery run requires
+actual RTP loss in both directions during the post-recovery window. The log shows
+counted ingress/drop, sampled continuity and active receiver concealment; a missing
+or reset counter yields null, not zero. This test does not measure LTE or acoustic output.

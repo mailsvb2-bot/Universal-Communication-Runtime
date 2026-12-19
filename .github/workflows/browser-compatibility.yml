@@ -5,6 +5,11 @@ on:
   push:
     branches: [main, cursor/local-room-1b1d]
   workflow_dispatch:
+    inputs:
+      full_udp_loss_matrix:
+        description: Run all nine browser UDP loss/RTT pairs instead of three
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -327,6 +332,8 @@ jobs:
           fi
       - name: Exchange OpenMLS-protected Opus and VP8 across lost TURN allocations
         shell: bash
+        env:
+          UCR_FULL_LOSS_MATRIX: ${{ inputs.full_udp_loss_matrix }}
         run: |
           set -euo pipefail
           export PYTHONPATH="$RUNNER_TEMP/driver"
@@ -351,6 +358,13 @@ jobs:
           UCR_TEST_BROWSER_RELAY=tls run_handover
           UCR_TEST_BROWSER_RELAY=udp UCR_TEST_LOST_SDP_REPLY=1 run_handover
           UCR_TEST_BROWSER_RELAY=udp UCR_TEST_HTTPS_ISOLATION=1 run_handover
+          trials=(1:40 3:100 5:180)
+          if [[ "$UCR_FULL_LOSS_MATRIX" == "true" ]]; then
+            trials=(1:40 1:100 1:180 3:40 3:100 3:180 5:40 5:100 5:180)
+          fi
+          for profile in "${trials[@]}"; do
+            UCR_TEST_BROWSER_RELAY=udp UCR_TEST_RTP_LOSS_PCT="${profile%:*}" UCR_TEST_RTT_MS="${profile#*:}" run_handover
+          done
           exit "$result"
 
   desktop-safari:

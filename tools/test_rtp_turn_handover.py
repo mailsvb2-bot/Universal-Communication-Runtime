@@ -1,9 +1,12 @@
+import socket
+import time
 import unittest
 
 from tools.rtp_turn_handover import (
     all_continuous, browser_relay_protocols, browser_turn_url, confirmed, continuity,
     handover_changes, observed_transition_gaps, assert_media_during_https_fault,
-    assert_media_blocked_while_https_live, assert_https_code,
+    assert_media_blocked_while_https_live, assert_https_code, _turn_rtp_payload,
+    receive_concealment, UdpMediaImpairment, udp_test_link,
 )
 
 
@@ -18,6 +21,91 @@ def samples(kind="steady", *, attempt=1, path=2):
         series.append(dict(t=t, attempt=attempt, path=path, ready=True, played=48 * progress,
                            camera=progress // 50, energy=progress / 1000, openedAudio=progress // 20))
     return series
+
+
+def channel_data(body):
+    return b"\x40\x01" + len(body).to_bytes(2, "big") + body
+
+
+def data_indication(body):
+    value = b"\x00\x13" + len(body).to_bytes(2, "big") + body + b"\x00" * ((-len(body)) % 4)
+    return b"\x00\x17" + len(value).to_bytes(2, "big") + bytes.fromhex("2112a442") + b"\x00" * 12 + value
+
+
+class UdpMediaImpairmentTests(unittest.TestCase):
+    RTP = bytes([0x80, 111]) + bytes(12)
+    RTCP = bytes([0x80, 201]) + bytes(12)
+    STUN = bytes.fromhex("000100002112a442") + bytes(12)
+
+    def test_only_framed_rtp_is_eligible_for_loss(self):
+        for frame in (channel_data, data_indication):
+            self.assertTrue(_turn_rtp_payload(frame(self.RTP)))
+            for miss in (self.RTCP, self.STUN, self.RTP[:8], bytes([22]) + bytes(32)):
+                self.assertFalse(_turn_rtp_payload(frame(miss)))
+        self.assertFalse(_turn_rtp_payload(channel_data(self.RTP)[:-1]))
+        self.assertFalse(_turn_rtp_payload(data_indication(self.RTP)[:-1]))
+        self.assertFalse(_turn_rtp_payload(self.RTP))
+
+    def test_all_profiles_apply_reproducible_independent_direction_counts(self):
+        for loss in (1, 3, 5):
+            for rtt in (40, 100, 180):
+                with self.subTest(loss=loss, rtt=rtt):
+                    link = UdpMediaImpairment(loss, rtt)
+                    with self.assertRaisesRegex(AssertionError, "not observed"):
+                        link.evidence()
+                    phases = []
+                    for direction in (0, 1):
+                        phase = []
+                        for n in range(500):
+                            self.assertFalse(link.drop(direction, self.STUN))
+                            if link.drop(direction, channel_data(self.RTP)):
+                                phase.append(n)
+                        phases.append(phase)
+                    self.assertNotEqual(*phases)
+                    self.assertEqual(link.evidence()["rtp_dropped"], [5 * loss] * 2)
+                    self.assertEqual(link.evidence()["rtp_seen"], [500, 500])
+                    end = link.snapshot()
+                    with self.assertRaisesRegex(AssertionError, "not observed"):
+                        link.evidence(end)
+                    for _ in range(100):
+                        for direction in (0, 1):
+                            link.drop(direction, channel_data(self.RTP))
+                    self.assertEqual(link.evidence(end)["rtp_dropped"], [loss] * 2)
+        for bad in ((0, 40), (1, 1), (6, 40), (3, 181)):
+            with self.assertRaises(ValueError):
+                UdpMediaImpairment(*bad)
+
+    def test_loopback_link_delays_both_directions_without_merging_datagrams(self):
+        profile = UdpMediaImpairment(5, 40)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay, socket.socket(
+                socket.AF_INET, socket.SOCK_DGRAM) as client:
+            relay.bind(("127.0.0.1", 0))
+            client.bind(("127.0.0.1", 0))
+            relay.settimeout(2)
+            client.settimeout(2)
+            with udp_test_link(relay.getsockname()[1], profile) as port:
+                started = time.monotonic()
+                client.sendto(self.STUN, ("127.0.0.1", port))
+                client.sendto(self.STUN + b"other", ("127.0.0.1", port))
+                first, address = relay.recvfrom(1024)
+                second, again = relay.recvfrom(1024)
+                self.assertEqual(address, again)
+                self.assertEqual((first, second), (self.STUN, self.STUN + b"other"))
+                relay.sendto(second, again)
+                returned, source = client.recvfrom(1024)
+                self.assertEqual(returned, second)
+                self.assertEqual(source, ("127.0.0.1", port))
+                self.assertGreaterEqual(time.monotonic() - started, .038)
+
+    def test_receiver_delta_rejects_counter_rotation_reset_and_missing_proof(self):
+        row = dict(audioCounterGeneration=2, audioTotalSamples=1000,
+                   audioConcealedSamples=20, audioSilentSamples=10)
+        newer = row | dict(audioTotalSamples=2000, audioConcealedSamples=70, audioSilentSamples=35)
+        self.assertEqual(receive_concealment(row, newer), dict(
+            total_samples=1000, active_concealed_samples=25, active_concealed_fraction=.025))
+        for bad in (dict(audioCounterGeneration=3), dict(audioTotalSamples=500),
+                    dict(audioSilentSamples=71), dict(audioSilentSamples=None)):
+            self.assertIsNone(receive_concealment(row, newer | bad))
 
 
 class HandoverTransportTests(unittest.TestCase):
