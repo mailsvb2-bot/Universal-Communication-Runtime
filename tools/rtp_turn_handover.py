@@ -441,7 +441,9 @@ def camera_stage_trace(row, attempt, *, horizon_ms=1400):
                 valid = valid and before.get(identity) is not None and before.get(identity) == after.get(identity)
             # The WebRTC total packetsLost may legitimately decrease after repair.
             deltas[field] = new - old if valid and (new >= old or field == "lost") else None
-        trace.append(dict(end_ms_ago=round(end - after["t"]), interval_ms=round(elapsed), **deltas))
+        trace.append(dict(end_ms_ago=round(end - after["t"]), interval_ms=round(elapsed),
+                          tier=after.get("tier"), cap=after.get("cap"), base_picture=after.get("basePicture"),
+                          **deltas))
     return trace
 
 

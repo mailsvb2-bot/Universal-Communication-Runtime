@@ -1079,6 +1079,48 @@ function audioQueue(st){
   };
   return st;
 }
+await check("R15: a wide path permits a bounded base picture with steady speech and sub-severe loss",async()=>{
+  for(const mode of ["healthy","expired-proof","missing-receipt","stale-rr","severe","queue","concealment","narrow","no-intent","screen","non-direct"]){
+    const s=audioQueue(senderWithFeedback(mode==="narrow"?180000:3806769));
+    s.c.ucrRtpReceipt=()=>mode==="missing-receipt"?null:{flowing:3,delta:48,windows:0,at:s.now};
+    if(mode==="no-intent")s.c.ucrNativeCameraIntent=()=>false;
+    if(mode==="non-direct")s.c.claims={call_id:"group-fixture"};
+    if(mode==="screen"){
+      const get=s.c.peer.getSenders;
+      const screen={__ucrScreen:true,track:{kind:"video",enabled:true,readyState:"live"},
+        getParameters:()=>({encodings:[{}]}),setParameters:async()=>{}};
+      s.c.peer.getSenders=()=>[...get(),screen];
+    }
+    if(mode==="queue")s.bufferMs=330;
+    s.remoteLost=0;
+    await s.step(2,st=>{st.remoteLoss=.032;st.remoteLost+=2;});
+    const h=H(s);
+    assert.equal(h.quality.target,0,mode+": no admission on first adverse reports");
+    const speech=h.quality.audioCapBps;
+    if(mode==="stale-rr")s.reportTimestamp=s.now;
+    await s.step(8,st=>{
+      st.remoteLoss=mode==="severe"?.07:.032;st.remoteLost+=2;
+      if(mode==="concealment")st.concealed+=3000;
+    });
+    if(mode==="healthy"||mode==="expired-proof"){
+      assert.equal(h.quality.target,1,"healthy measured speech should not leave a wide path audio-only forever");
+      assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.audioCapBps,speech);
+      assert.equal(h.quality.videoProbe,false);
+      if(mode==="expired-proof"){
+        s.reportTimestamp=s.now;
+        await s.step(3);
+        assert.equal(h.quality.target,0,"stale feedback cannot sustain the transitional picture");
+      }else{
+        await s.step(2,st=>{st.remoteLoss=.08;st.remoteLost+=4;});
+        assert.equal(h.quality.target,0,"fresh severe loss must retire the transitional picture");
+      }
+    }else{
+      assert.equal(h.quality.target,0,mode);
+    }
+  }
+});
+
 await check("R16 a clean full-size picture can shrink directly into a 25k residual",async()=>{
   for(const mode of ["live","small","loss","cpu","no-video","no-feedback","no-consent","overspend"]){
     const s=audioQueue(senderWithFeedback(mode==="small"?330000:2000000));

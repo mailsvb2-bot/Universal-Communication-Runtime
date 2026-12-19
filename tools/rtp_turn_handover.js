@@ -179,7 +179,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         relayProtocol:local?.relayProtocol??null,ice:peer.iceConnectionState,bwe:pair?.availableOutgoingBitrate,mediaLoss:report?.fractionLost,
         rttMs:Math.round(1000*pair?.currentRoundTripTime),
         receipts:peer.__ucrReceipts?.last?.delta,flat:peer.__ucrReceipts?.last?.windows,
-        tier:health?.quality.target,cap:health?.quality.videoCapBps,rr:health?.last?.audioReportFresh,
+        tier:health?.quality.target,cap:health?.quality.videoCapBps,basePicture:health?.quality.voiceFirstBasePicture,rr:health?.last?.audioReportFresh,
         wire:health?.voice.measuredWireBps,ptime:health?.voice.budgetPtime,
         pressure:health?.audio.outboundLossLevel,queue:health?.audio.queuePressure,playout:health?.audio.freshPlayout,
         recovering:!!restarting,repairAge:peer.__ucrRecoveredPath?Date.now()-peer.__ucrRecoveredPath.at:null};
@@ -194,7 +194,8 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         retransmitted:sendVideo?.retransmittedPacketsSent??null,
         received:video?.packetsReceived??null,lost:video?.packetsLost??null,
         recvNack:video?.nackCount??null,recvPli:video?.pliCount??null,
-        openedVideo:row.openedVideo,decoded:video?.framesDecoded??null};
+        openedVideo:row.openedVideo,decoded:video?.framesDecoded??null,
+        tier:row.tier??null,cap:row.cap??null,basePicture:row.basePicture??false};
       if(attempt===measureAttempt&&(samples.length===0||sample.t-samples.at(-1).t>=70)){
         samples.push(sample);
         if(samples.length>800)samples.shift();

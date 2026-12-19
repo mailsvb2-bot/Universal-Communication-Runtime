@@ -2475,6 +2475,110 @@ mod tests {
     }
 
     #[test]
+    fn expired_direct_media_can_receive_again_only_with_a_fresh_single_use_join() {
+        let start = 10_001;
+        let dead = start + CONNECTED_HEARTBEAT_GRACE_MS + 1;
+        let issuer = issuer();
+        let registry = RealtimeSessionRegistry::default();
+        let call_id = CallId::from_opaque(id("fp-m-controlled-outage"));
+        let alice = participant();
+        let bob = PrincipalRef {
+            principal_id: PrincipalId::from_opaque(id("call-peer")),
+            kind: PrincipalKind::Person,
+        };
+        let issue = |person: &PrincipalRef, device, at| {
+            issuer
+                .issue_with_policy(
+                    scope(),
+                    call_id.clone(),
+                    person.clone(),
+                    Some(DeviceId::from_opaque(id(device))),
+                    300,
+                    JoinGrantUsePolicy::SingleUse,
+                    None,
+                    None,
+                    at,
+                )
+                .expect("fresh accepted-call test grant")
+        };
+        let join = |grant: &IssuedJoinGrant, at| {
+            let bearer = token_from_url(&grant.join_url);
+            registry
+                .join(issuer.redeem(bearer, at).expect("redeem only once"), at)
+                .expect("admit exact session")
+        };
+        let old = issue(&alice, "same-device", start - 1);
+        let peer = issue(&bob, "peer-device", start - 1);
+        let former = join(&old, start);
+        let others = join(&peer, start);
+        assert!(
+            registry
+                .heartbeat_if_join_generation(&peer.claims, others.join_generation, dead - 1)
+                .expect("peer stays online")
+                .is_some()
+        );
+        assert_eq!(
+            registry.heartbeat_if_join_generation(&old.claims, former.join_generation, dead),
+            Err(RealtimeRegistryError::HeartbeatSessionMissing)
+        );
+        assert_eq!(
+            registry.active_session_ids_for_recipient(&old.claims.scope, &call_id, &alice, dead),
+            Ok(vec![])
+        );
+        assert_eq!(
+            registry.pending_webrtc_closes().unwrap(),
+            vec![(
+                old.claims.scope.clone(),
+                call_id.clone(),
+                old.claims.session_id.clone()
+            )]
+        );
+        assert_eq!(
+            issuer.redeem(token_from_url(&old.join_url), dead),
+            Err(JoinTokenError::AlreadyUsed)
+        );
+        let fresh = issue(&alice, "same-device", dead);
+        let returned = join(&fresh, dead + 1);
+        assert_ne!(returned.join_generation, former.join_generation);
+        assert_eq!(fresh.claims.device_id, old.claims.device_id);
+        assert_ne!(fresh.claims.session_id, old.claims.session_id);
+        registry
+            .acknowledge_webrtc_close(&old.claims.scope, &call_id, &old.claims.session_id)
+            .unwrap();
+        assert_eq!(
+            registry.heartbeat_if_join_generation(&old.claims, former.join_generation, dead + 2),
+            Ok(None)
+        );
+        assert_eq!(
+            registry.active_session_ids_for_recipient(
+                &fresh.claims.scope,
+                &call_id,
+                &alice,
+                dead + 2
+            ),
+            Ok(vec![fresh.claims.session_id.clone()])
+        );
+        assert_eq!(
+            registry.current_join_generation(&peer.claims, dead + 2),
+            Ok(others.join_generation)
+        );
+        assert!(
+            registry
+                .mark_media_ready(&fresh.claims, dead + 2)
+                .unwrap()
+                .is_some()
+        );
+        let revoked = issue(&alice, "same-device", dead + 2);
+        issuer
+            .revoke(&revoked.claims.scope, &revoked.claims.session_id)
+            .unwrap();
+        assert_eq!(
+            issuer.redeem(token_from_url(&revoked.join_url), dead + 3),
+            Err(JoinTokenError::Revoked)
+        );
+    }
+
+    #[test]
     fn renewal_preserves_join_generation_and_existing_downlink() {
         let registry = RealtimeSessionRegistry::default();
         let current = issuer()

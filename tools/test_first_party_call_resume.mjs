@@ -975,3 +975,60 @@ assert.match(acceptSource,/void mlsWasm\(\)\.catch\(\(\)=>\{\}\)/);
 assert.doesNotMatch(dialSource,/await mlsWasm\(\)/,"prewarm cannot hold outgoing Call creation");
 assert.doesNotMatch(acceptSource,/await mlsWasm\(\)/,"prewarm cannot hold incoming Call acceptance");
 console.log("PASS: public MLS WASM loads in parallel with ringing, without signing or media permissions");
+
+// The real navigation owner and the real /start restoration/Join owners
+// share only a Call locator. HTTP replies are fixtures, not a live media test.
+{
+  const c04Id="fp-v-12345678-2222-4333-8444-123456789abc";
+  const current={...call,callId:c04Id,state:"active",revision:9,media:"video"};
+  const from=mediaPage.indexOf("function ucrShowFreshFirstPartyAdmission(");
+  const to=mediaPage.indexOf("function ucrResumeFirstPartyCallAfterReload(",from);
+  assert.ok(from>=0&&to>from,"canonical re-admission navigation");
+  for(const mode of ["accepted","terminal","revoked","stop","other-device"]){
+    const sameTab=new Map([[hintKey,JSON.stringify({scope,callId:c04Id})],
+                          ["ucrFirstPartyDirectCall",c04Id],["ucrConferenceMediaActive","1"]]);
+    const tabStorage={getItem:k=>sameTab.get(k)??null,setItem:(k,v)=>sameTab.set(k,v),removeItem:k=>sameTab.delete(k)};
+    let scheduled,online,navigations=0,inspections=0,preflights=0,joins=0,client=null;
+    const media={sessionActive:false,sessionLifecycleGeneration:20,navigator:{onLine:false},
+      sessionStorage:tabStorage,document:{createElement:()=>({}),createTextNode:s=>s},
+      ui:{join:{},state:{},status:{replaceChildren(){}}},
+      window:{ucrFirstPartyAuthenticatedBinding:user,addEventListener:(_event,fn)=>{online=fn;},removeEventListener(){}},
+      setTimeout:fn=>{scheduled=fn;},location:{replace:path=>{assert.equal(path,"/start");navigations++;}}};
+    runInNewContext(mediaPage.slice(from,to)+"\nthis.resume=ucrShowFreshFirstPartyAdmission;",media);
+    media.resume(true);scheduled();
+    assert.equal(navigations,0,"offline is not proof of working admission");
+    if(mode==="stop")sameTab.set(hintKey,JSON.stringify({scope,callId:c04Id,stopRequested:true}));
+    if(mode==="other-device")media.window.ucrFirstPartyAuthenticatedBinding={...user,deviceId:"elsewhere"};
+    media.navigator.onLine=true;
+    online();scheduled();
+    const shouldNavigate=mode!=="stop"&&mode!=="other-device";
+    assert.equal(navigations,shouldNavigate?1:0,mode);
+    if(!shouldNavigate)continue;
+    assert.equal(sameTab.has("ucrConferenceMediaActive"),false);
+    const startPage={...context,sessionStorage:tabStorage,active:null,accountScope:scope,
+      uiAuthGeneration:21,navigating:false,restoreSession:async()=>user,
+      sessionCallInfo:{mlsPhase:null},prepareFirstPartyEndpointMls:async id=>{
+        preflights++;assert.equal(id,c04Id);return true;
+      },
+      location:{origin:"https://localhost",replace:url=>{client=url;}},
+      calls:{async inspect(id){
+        inspections++;assert.equal(id,c04Id);
+        if(mode==="revoked")throw Error("HTTP 403: revoked Device");
+        return mode==="terminal"?{...current,state:"terminated"}:current;
+      },async join(id){
+        joins++;assert.equal(id,c04Id);
+        return {callId:c04Id,joinFragment:"#ucr_join=fresh_fixture"};
+      }}};
+    runInNewContext('const ACTIVE_CALL_HINT_KEY="ucr.first-party.active-call.v1";\n'+snippet+mediaSnippet+
+      "\nthis.restore=restoreActiveCall;this.admit=beginMedia;",startPage);
+    if(mode==="revoked")await assert.rejects(startPage.restore(user),/HTTP 403/);
+    else await startPage.restore(user);
+    await startPage.admit(c04Id);
+    await startPage.admit(c04Id);
+    assert.equal(inspections,1,mode);
+    assert.equal(preflights,mode==="accepted"?1:0,mode);
+    assert.equal(joins,mode==="accepted"?1:0,mode);
+    assert.equal(client,mode==="accepted"?"https://localhost/client.html#ucr_join=fresh_fixture":null,mode);
+  }
+  console.log("PASS C04: canonical client → /start → one fresh Join; rejected/ended/stopped and replaced Device do not re-enter");
+}
