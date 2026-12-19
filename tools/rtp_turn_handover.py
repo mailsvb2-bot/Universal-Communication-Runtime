@@ -224,7 +224,6 @@ def run():
                     pages[0].wait_for_timeout(160)
                     for side in changed:
                         pages[side].evaluate("handover.notify()")
-            baseline = None
             continuity = ContinuousMedia()
             traced = -1
             one_way = False
@@ -242,8 +241,6 @@ def run():
                     previous = stats
                     if os.getenv("UCR_TEST_TRACE") == "1":
                         print(f"t={traced} sender={stats[0]} received_audio={stats[1]['audio']}", file=sys.stderr)
-                if baseline is None and all(row["ready"] for row in stats):
-                    baseline = stats
                 if elapsed > 15000 + (hold if changed else 0):
                     raise TimeoutError(f"protected media did not recover: {stats}")
                 if continuity.observe(time.monotonic(), stats):
@@ -257,12 +254,13 @@ def run():
             if silent and changed:
                 # The first RR after this transition can still count the
                 # old outage. Catch a second, self-inflicted video freeze.
-                for _ in range(5):
-                    pages[0].wait_for_timeout(1200)
+                monitor_start = time.monotonic()
+                while time.monotonic() - monitor_start < 6:
+                    pages[0].wait_for_timeout(120)
                     after = [page.evaluate("handover.stats()") for page in pages]
                     if os.getenv("UCR_TEST_TRACE") == "1":
                         print(f"stable sender={after[0]} remote={after[1]}", file=sys.stderr)
-                    if not all(flowing(a, b, monitoring=True) for a, b in zip(stats, after)):
+                    if not continuity.observe(time.monotonic(), after):
                         raise AssertionError(f"media stalled again after recovery: {after}")
                     stats = after
                 print("post_recovery_av_ms=6000", file=sys.stderr)
