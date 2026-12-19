@@ -86,6 +86,13 @@ This checker validates the fixture's records; it does not generate endpoint meas
 
 The result gives per-direction totals and median/P95/P99. Failed attempts have infinite
 duration; missing measurements block a pass, and fewer than 100 attempts are insufficient.
-The ordinary call's latency and steady-state thresholds remain unchanged. The series
-result does not independently certify the stand, perceived quality, 99.5% reliability,
-or production readiness.
+The report includes the fraction meeting both audio/video limits in both directions
+on the same attempt, not the average of the two receiver fractions.
+
+The ordinary call's latency and steady-state thresholds remain unchanged. For a 99.5%
+recovery claim, add `--require-reliability` to the series command. This requires the
+exact one-sided 95% lower confidence bound of the recovery proportion to reach 99.5%.
+For example, 600 independent attempts with no failures are enough for this bound;
+100 successes can pass the preliminary P95 gate but cannot justify that claim.
+Missing outcomes prevent a reliability decision. This check does not validate the
+stand's independence, audible quality, or production readiness.

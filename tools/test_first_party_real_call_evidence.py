@@ -345,6 +345,38 @@ class HandoverSeriesTest(TestCase):
             trials[i] = self.trial(i)
         self.assertEqual(self.evaluate(trials)["series_gate"], "pass")
 
+    def test_reliability_is_separate_from_latency_and_includes_every_started_trial(self):
+        trials = [self.trial(i) for i in range(600)]
+        preliminary = self.evaluate(trials[:100])
+        self.assertEqual(preliminary["series_gate"], "pass")
+        self.assertEqual(preliminary["success_fraction"], 1.0)
+        self.assertEqual(preliminary["reliability"]["gate"], "insufficient_data")
+        self.assertAlmostEqual(preliminary["reliability"]["lower_bound"], .97048695, places=7)
+
+        report = self.evaluate(trials)
+        self.assertEqual(report["reliability"]["gate"], "pass")
+        self.assertGreaterEqual(report["reliability"]["lower_bound"], .995)
+        self.assertEqual(report["both_directions_in_target_attempts"], 600)
+        trials[-1] = self.trial(599, "failed")
+        report = self.evaluate(trials)
+        self.assertEqual(report["series_gate"], "pass")
+        self.assertEqual(report["reliability"]["gate"], "fail")
+        self.assertAlmostEqual(report["reliability"]["lower_bound"], .99211818, places=6)
+        trials[-1] = self.trial(599, "missing")
+        report = self.evaluate(trials)
+        self.assertEqual(report["reliability"]["gate"], "insufficient_data")
+        self.assertIsNone(report["reliability"]["lower_bound"])
+        self.assertEqual(report["both_directions_in_target_fraction"], 599 / 600)
+
+    def test_joint_count_requires_both_receivers_in_the_same_attempt(self):
+        first, second = [self.trial(i) for i in range(2)]
+        for trial, role in [(first, "phone"), (second, "computer")]:
+            trial["endpoints"][role]["audio"].update(first_good_start_ms=5500, continuous_until_ms=6500)
+        report = self.evaluate([first, second])
+        self.assertEqual(report["directions"]["received_by_computer"]["in_target_attempts"], 1)
+        self.assertEqual(report["directions"]["received_by_phone"]["in_target_attempts"], 1)
+        self.assertEqual(report["both_directions_in_target_attempts"], 0)
+
     def test_pairing_missing_device_duplicate_session_and_reused_export_fail_closed(self):
         trial = self.trial(1)
         no_phone = deepcopy(trial)

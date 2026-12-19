@@ -1246,13 +1246,16 @@ await check("R16 a verified switch can keep a 40 ms sender only with matching en
 await check("camera and screen share one budget across track changes and parameter fallback",async()=>{
   for(const bandwidth of [4000000,2000000]){
     const s=harness({bwe:bandwidth}),read=s.c.peer.getSenders;
-    let share=null,screenParams={encodings:[{}]};
+    let share=null,screenParams={encodings:[{}]},cameraParams={encodings:[{}]},recorded=null;
     const camera=read().find(x=>x.track===s.camera),baseSet=camera.setParameters;
     let fallback=false;
+    camera.getParameters=()=>structuredClone(cameraParams);
     camera.setParameters=async p=>{
       if(fallback&&p.encodings[0].networkPriority)throw Error("priority unsupported");
-      return baseSet(p);
+      await baseSet(p);
+      cameraParams=structuredClone(p);
     };
+    s.c.ucrRecordRtpSample=(_now,health)=>{recorded={...health.quality};};
     s.c.peer.getSenders=()=>share?[...read(),share]:read();
     await s.step(12);
     assert.equal(videoChanges(s).at(-1).maxBitrate,1500000);
@@ -1263,11 +1266,16 @@ await check("camera and screen share one budget across track changes and paramet
     await s.step(3);
     const cap=videoChanges(s).at(-1).maxBitrate;
     assert.equal(screenParams.encodings[0].maxBitrate,1200000);
+    assert.equal(recorded.videoCapBps,1500000,"the legacy column is the tier cap");
+    assert.equal(recorded.appliedCameraCapBps,cap,"camera telemetry must use sender readback");
+    assert.equal(recorded.appliedScreenCapBps,1200000);
     if(bandwidth===4000000)assert.equal(cap,750000,"fallback must keep the same effective camera cap");
     else assert.ok(cap+screenParams.encodings[0].maxBitrate<=1553000,"reserve speech before dividing video");
     share=null;
     await s.step(3);
     assert.equal(videoChanges(s).at(-1).maxBitrate,1500000,"detaching the screen restores the camera cap");
+    assert.equal(recorded.appliedCameraCapBps,1500000);
+    assert.equal(recorded.appliedScreenCapBps,null,"no sender is unknown, not a measured zero");
   }
 });
 

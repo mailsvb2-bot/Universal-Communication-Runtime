@@ -322,6 +322,8 @@ HANDOVER_PROFILES = {
     "fresh-admission": (6000, 10000),
 }
 MIN_SERIES_TRIALS = 100
+RELIABILITY_TARGET = 0.995
+RELIABILITY_CONFIDENCE = 0.95
 
 
 def _integer_ms(value: object, label: str) -> int:
@@ -386,6 +388,35 @@ def _distribution(values: list[float]) -> dict[str, int | str | None]:
     return {"median_ms": kth(.5), "p95_ms": kth(.95), "p99_ms": kth(.99)}
 
 
+def _exact_success_floor(successes: int, attempts: int) -> float:
+    """One-sided Clopper-Pearson lower limit, treating every failure as a trial."""
+    if successes == 0:
+        return 0.0
+    alpha = 1.0 - RELIABILITY_CONFIDENCE
+    if successes == attempts:
+        return math.exp(math.log(alpha) / attempts)
+    # P(X >= successes) equals P(at most attempts - successes failures).
+    # Invert the monotone tail, summing probabilities in log space without a
+    # dependency or a large factorial. Round the bound down by using 'low'.
+    failures = attempts - successes
+    lo, hi = 0.0, successes / attempts
+    for _ in range(56):
+        prob = (lo + hi) / 2.0
+        log_mass = attempts * math.log(prob)
+        log_odds = math.log1p(-prob) - math.log(prob)
+        tail = math.exp(log_mass)
+        for k in range(1, failures + 1):
+            log_mass += math.log(attempts - k + 1) - math.log(k) + log_odds
+            tail += math.exp(log_mass)
+            if tail > alpha:
+                break
+        if tail <= alpha:
+            lo = prob
+        else:
+            hi = prob
+    return lo
+
+
 def handover_series(manifest: dict, root: Path) -> dict[str, object]:
     require(isinstance(manifest, dict) and manifest.get("schema") == "ucr.handover-measurements.v1",
             "expected the handover measurement manifest")
@@ -402,6 +433,7 @@ def handover_series(manifest: dict, root: Path) -> dict[str, object]:
     pauses = {d: [[], []] for d in roles}
     counts = dict(recovered=0, failed=0, missing=0)
     on_target = dict.fromkeys(roles, 0)
+    joint_on_target = 0
     protocols = {role: dict(udp=0, tcp=0, tls=0) for role in roles}
     markers, sessions, exports = set(), set(), set()
     for trial in trials:
@@ -431,6 +463,7 @@ def handover_series(manifest: dict, root: Path) -> dict[str, object]:
         require(profile != "tls-fallback" or "tls" in selected, "fallback TLS not observed")
         for role, protocol in zip(roles, selected):
             protocols[role][protocol] += 1
+        attempt_on_target = True
         for role in roles:
             endpoint = endpoints[role]
             measured = []
@@ -440,7 +473,10 @@ def handover_series(manifest: dict, root: Path) -> dict[str, object]:
                 score = pause if since_available is None else since_available
                 evidence[role][i].append(score)
                 measured.append(score)
-            on_target[role] += all(actual <= target for actual, target in zip(measured, limits))
+            within = all(actual <= target for actual, target in zip(measured, limits))
+            on_target[role] += within
+            attempt_on_target = attempt_on_target and within
+        joint_on_target += attempt_on_target
     summary = {}
     in_budget = True
     for role in roles:
@@ -455,11 +491,21 @@ def handover_series(manifest: dict, root: Path) -> dict[str, object]:
         summary[f"received_by_{role}"]["in_target_attempts"] = on_target[role]
         summary[f"received_by_{role}"]["in_target_fraction"] = on_target[role] / started if started else None
     enough = started >= MIN_SERIES_TRIALS and counts["missing"] == 0
+    floor = _exact_success_floor(counts["recovered"], started) if started and not counts["missing"] else None
+    best_possible = _exact_success_floor(started, started) if started else 0.0
+    reliability_gate = "insufficient_data"
+    if floor is not None and best_possible >= RELIABILITY_TARGET:
+        reliability_gate = "pass" if floor >= RELIABILITY_TARGET else "fail"
     return {"schema": "ucr.handover-series-evidence.v1", "revision": revision, "profile": profile,
             "series_gate": ("pass" if in_budget else "fail") if enough else "insufficient_data",
             "started": started, "outcomes": counts, "percentile_samples": started - counts["missing"],
             "success_fraction": counts["recovered"] / started if started else None,
-            "directions": summary, "limitations": "external stand timestamps are inputs; no 99.5% reliability or release certification"}
+            "both_directions_in_target_attempts": joint_on_target,
+            "both_directions_in_target_fraction": joint_on_target / started if started else None,
+            "reliability": {"gate": reliability_gate, "confidence": RELIABILITY_CONFIDENCE,
+                            "target": RELIABILITY_TARGET, "lower_bound": floor},
+            "directions": summary,
+            "limitations": "external stand timestamps and independent trials are inputs; not a release certificate"}
 
 
 def main() -> None:
@@ -467,6 +513,8 @@ def main() -> None:
     parser.add_argument("--pc", type=Path)
     parser.add_argument("--phone", type=Path)
     parser.add_argument("--handover-series", type=Path)
+    parser.add_argument("--require-reliability", action="store_true",
+                        help="also require the 95%% lower success bound to reach 99.5%%")
     parser.add_argument("--audio-one-way-ms", type=float)
     parser.add_argument("--video-glass-to-glass-ms", type=float)
     parser.add_argument("--output", type=Path)
@@ -476,6 +524,8 @@ def main() -> None:
             parser.error("--handover-series is separate from the single-call gate")
         evidence = handover_series(json.loads(args.handover_series.read_text()), args.handover_series.resolve().parent)
     else:
+        if args.require_reliability:
+            parser.error("--require-reliability requires --handover-series")
         if args.pc is None or args.phone is None:
             parser.error("--pc and --phone are required for the single-call gate")
         for value in (args.audio_one_way_ms, args.video_glass_to_glass_ms):
@@ -489,7 +539,8 @@ def main() -> None:
     if args.output:
         args.output.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
     print(json.dumps(evidence, indent=2, sort_keys=True))
-    if args.handover_series and evidence["series_gate"] != "pass":
+    if args.handover_series and (evidence["series_gate"] != "pass" or
+                                  (args.require_reliability and evidence["reliability"]["gate"] != "pass")):
         sys.exit(1)
 
 
