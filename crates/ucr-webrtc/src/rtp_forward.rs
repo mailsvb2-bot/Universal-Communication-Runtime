@@ -329,7 +329,80 @@ fn vp8_frame_start_payload_offset(payload: &[u8]) -> Option<usize> {
     (offset < payload.len()).then_some(offset)
 }
 
-/// Content-free original-packet counters. An accepted SFU write is not playout.
+/// Content-free retransmission observations for an active subscriber leg.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RtpRepairCounters {
+    pub selected: u64,
+    pub cooldown: u64,
+    pub expired_previous_path: u64,
+    pub padding: u64,
+    pub history_miss: u64,
+    pub written: u64,
+    pub written_rtp_bytes: u64,
+    pub write_failures: u64,
+}
+
+impl RtpRepairCounters {
+    fn accumulate(&mut self, other: Self) {
+        self.selected += other.selected;
+        self.cooldown += other.cooldown;
+        self.expired_previous_path += other.expired_previous_path;
+        self.padding += other.padding;
+        self.history_miss += other.history_miss;
+        self.written += other.written;
+        self.written_rtp_bytes += other.written_rtp_bytes;
+        self.write_failures += other.write_failures;
+    }
+}
+
+#[derive(Default)]
+struct RepairFlow {
+    selected: AtomicU64,
+    cooldown: AtomicU64,
+    expired_previous_path: AtomicU64,
+    padding: AtomicU64,
+    history_miss: AtomicU64,
+    written: AtomicU64,
+    written_rtp_bytes: AtomicU64,
+    write_failures: AtomicU64,
+}
+
+impl RepairFlow {
+    fn record_selection(&self, counts: RtpRepairCounters) {
+        self.selected.fetch_add(counts.selected, Ordering::Relaxed);
+        self.cooldown.fetch_add(counts.cooldown, Ordering::Relaxed);
+        self.expired_previous_path
+            .fetch_add(counts.expired_previous_path, Ordering::Relaxed);
+        self.padding.fetch_add(counts.padding, Ordering::Relaxed);
+        self.history_miss
+            .fetch_add(counts.history_miss, Ordering::Relaxed);
+    }
+
+    fn record_write(&self, written: bool, bytes: usize) {
+        if written {
+            self.written.fetch_add(1, Ordering::Relaxed);
+            self.written_rtp_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        } else {
+            self.write_failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> RtpRepairCounters {
+        RtpRepairCounters {
+            selected: self.selected.load(Ordering::Relaxed),
+            cooldown: self.cooldown.load(Ordering::Relaxed),
+            expired_previous_path: self.expired_previous_path.load(Ordering::Relaxed),
+            padding: self.padding.load(Ordering::Relaxed),
+            history_miss: self.history_miss.load(Ordering::Relaxed),
+            written: self.written.load(Ordering::Relaxed),
+            written_rtp_bytes: self.written_rtp_bytes.load(Ordering::Relaxed),
+            write_failures: self.write_failures.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Content-free packet counters. An accepted SFU write is not playout.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RtpStreamFlowCounters {
     pub ingress_packets: u64,
@@ -341,6 +414,7 @@ pub struct RtpStreamFlowCounters {
     pub replaced_endpoints: u64,
     pub denied_routes: u64,
     pub quota_drops: u64,
+    pub repair: RtpRepairCounters,
 }
 
 #[derive(Default)]
@@ -354,6 +428,7 @@ struct StreamFlow {
     replaced: AtomicU64,
     denied: AtomicU64,
     quota: AtomicU64,
+    repair: RepairFlow,
 }
 
 impl StreamFlow {
@@ -379,6 +454,7 @@ impl StreamFlow {
             replaced_endpoints: self.replaced.load(Ordering::Relaxed),
             denied_routes: self.denied.load(Ordering::Relaxed),
             quota_drops: self.quota.load(Ordering::Relaxed),
+            repair: self.repair.snapshot(),
         }
     }
 }
@@ -402,6 +478,7 @@ fn active_stream_flows() -> [RtpStreamFlowCounters; 3] {
             total.replaced_endpoints += item.replaced_endpoints;
             total.denied_routes += item.denied_routes;
             total.quota_drops += item.quota_drops;
+            total.repair.accumulate(item.repair);
         }
     }
     flows
@@ -684,9 +761,10 @@ impl PacketHistory {
         seqs: &[u16],
         now: u64,
         subscriber_restart: u64,
-    ) -> (Vec<webrtc::rtp::packet::Packet>, bool) {
+    ) -> (Vec<webrtc::rtp::packet::Packet>, bool, RtpRepairCounters) {
         let mut resend = Vec::new();
         let mut refresh = false;
+        let mut counts = RtpRepairCounters::default();
         for &seq in seqs {
             match &mut self.slots[usize::from(seq) % RTP_HISTORY_SLOTS] {
                 Some(sent) if sent.packet.header.sequence_number == seq => {
@@ -698,6 +776,7 @@ impl PacketHistory {
                     if sent.sent_at < subscriber_restart
                         && now.saturating_sub(sent.sent_at) >= 1_000
                     {
+                        counts.expired_previous_path += 1;
                         if self.expired_repair_at != subscriber_restart {
                             self.expired_repair_at = subscriber_restart;
                             refresh = true;
@@ -705,12 +784,17 @@ impl PacketHistory {
                     } else if now.saturating_sub(sent.resent_at) >= RTP_RESEND_GAP_MS {
                         sent.resent_at = now;
                         resend.push(sent.packet.clone());
+                        counts.selected += 1;
+                    } else {
+                        counts.cooldown += 1;
                     }
                 }
                 _ if self.padding_gaps[usize::from(seq) % RTP_HISTORY_SLOTS] == Some(seq) => {
                     // Lost padding probe: nothing to decode, never a keyframe.
+                    counts.padding += 1;
                 }
                 _ => {
+                    counts.history_miss += 1;
                     if self.missing.len() < RTP_MISSING_TRACKED {
                         self.missing.entry(seq).or_insert(now);
                     }
@@ -720,7 +804,7 @@ impl PacketHistory {
         let before = self.missing.len();
         self.missing
             .retain(|_, first| now.saturating_sub(*first) < RTP_UNRECOVERABLE_AFTER_MS);
-        (resend, refresh || self.missing.len() != before)
+        (resend, refresh || self.missing.len() != before, counts)
     }
 }
 
@@ -1051,15 +1135,15 @@ async fn serve_subscriber_rtcp(
                     .collect();
                 RTP_SUBSCRIBER_NACKED.fetch_add(seqs.len() as u64, Ordering::Relaxed);
                 let (history, local) = endpoint.outbound(kind);
-                let (resend, unrecoverable, source, generations) = match history.lock() {
+                let ((resend, unrecoverable, counts), source, generations) = match history.lock() {
                     Ok(mut history) => {
                         let source = history.publisher(&endpoint);
                         if source.as_ref().is_some_and(|(id, owner)| {
                             route_allowed(id, owner, &subscriber, &endpoint, kind)
                         }) {
                             let restart = endpoint.last_ice_restart_ms.load(Ordering::Relaxed);
-                            let (packets, missing) = history.answer_nack(&seqs, now_ms(), restart);
-                            (packets, missing, source, history.generations)
+                            let repair = history.answer_nack(&seqs, now_ms(), restart);
+                            (repair, source, history.generations)
                         } else {
                             history.reset_keep_numbering();
                             continue;
@@ -1067,22 +1151,19 @@ async fn serve_subscriber_rtcp(
                     }
                     Err(_) => continue,
                 };
+                let flow = &endpoint.flow[kind.index()].repair;
+                flow.record_selection(counts);
                 for packet in resend {
+                    let bytes = packet.marshal_size();
                     if !source.as_ref().is_some_and(|(id, owner)| {
                         generations == owner.leg_generations(&endpoint)
-                            && charge_route(
-                                id,
-                                owner,
-                                &subscriber,
-                                &endpoint,
-                                kind,
-                                packet.marshal_size(),
-                            )
-                            .is_ok()
+                            && charge_route(id, owner, &subscriber, &endpoint, kind, bytes).is_ok()
                     }) {
                         break;
                     }
-                    if local.write_rtp(&packet).await.is_ok() {
+                    let written = local.write_rtp(&packet).await.is_ok();
+                    flow.record_write(written, bytes);
+                    if written {
                         RTP_RESENT_PACKETS.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -2237,20 +2318,25 @@ mod tests {
         let all = [65_534, 65_535, 0, 1];
         // Age alone cannot distinguish a network change from ordinary loss.
         assert_eq!(history.answer_nack(&all, 5_050, 0).0.len(), 4);
-        let (sent, refresh) = history.answer_nack(&all, 5_100, 5_000);
+        let (sent, refresh, counts) = history.answer_nack(&all, 5_100, 5_000);
         assert!(refresh);
+        assert_eq!(counts.expired_previous_path, 2);
+        assert_eq!(counts.selected, 2);
         assert_eq!(
             sent.iter()
                 .map(|p| p.header.sequence_number)
                 .collect::<Vec<_>>(),
             vec![0, 1]
         );
-        let (sent, refresh) = history.answer_nack(&all, 6_500, 5_000);
+        let (sent, refresh, counts) = history.answer_nack(&all, 6_500, 5_000);
         assert!(!refresh, "one keyframe hint per outage");
+        assert_eq!(counts.expired_previous_path, 3);
+        assert_eq!(counts.selected, 1);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].header.sequence_number, 1);
-        let (sent, refresh) = history.answer_nack(&[1], 9_000, 8_500);
+        let (sent, refresh, counts) = history.answer_nack(&[1], 9_000, 8_500);
         assert!(sent.is_empty() && refresh);
+        assert_eq!(counts.expired_previous_path, 1);
     }
 
     #[test]
@@ -2271,14 +2357,29 @@ mod tests {
         // Publisher retransmission of 104 arrives late (older sequence).
         history.record(&packet(104), 900);
         history.record(&packet(110), 950);
-        let (resend, unrecoverable) = history.answer_nack(&[101, 104, 109], 1_000, 0);
+        let (resend, unrecoverable, counts) = history.answer_nack(&[101, 104, 109], 1_000, 0);
         assert_eq!(resend.len(), 3, "late insert must not erase newer packets");
         assert!(!unrecoverable);
-        // Immediate duplicate NACK is throttled.
-        assert!(history.answer_nack(&[101], 1_005, 0).0.is_empty());
+        assert_eq!(counts.selected, 3);
+        // Same requested media is not counted as another resend.
+        let (throttled, _, rejected) = history.answer_nack(&[101, 101], 1_005, 0);
+        assert!(throttled.is_empty());
+        assert_eq!(rejected.cooldown, 2);
+        assert_eq!(rejected.selected, 0);
+        let flow = RepairFlow::default();
+        flow.record_selection(counts);
+        flow.record_selection(rejected);
+        flow.record_write(true, 180);
+        flow.record_write(false, 220);
+        let snapshot = flow.snapshot();
+        assert_eq!(snapshot.selected, 3);
+        assert_eq!(snapshot.cooldown, 2);
+        assert_eq!(snapshot.written, 1);
+        assert_eq!(snapshot.written_rtp_bytes, 180);
+        assert_eq!(snapshot.write_failures, 1);
         // Proven padding gap: never tracked, never a keyframe.
         history.mark_padding_gap(300, 2);
-        history.answer_nack(&[300, 301], 3_000, 0);
+        assert_eq!(history.answer_nack(&[300, 301], 3_000, 0).2.padding, 2);
         assert!(
             !history
                 .answer_nack(&[300, 301], 3_000 + RTP_UNRECOVERABLE_AFTER_MS, 0)
@@ -2287,7 +2388,9 @@ mod tests {
         assert_eq!(vp8_picture_id(&[0x90, 0x80, 0x81, 0x02]), Some(0x0102));
         assert_eq!(vp8_picture_id(&[0x90, 0x80, 0x05]), Some(5));
         // Never-forwarded packet: keyframe only after the grace period.
-        assert!(!history.answer_nack(&[200], 2_000, 0).1);
+        let (_, refresh, missing) = history.answer_nack(&[200], 2_000, 0);
+        assert!(!refresh);
+        assert_eq!(missing.history_miss, 1);
         assert!(
             history
                 .answer_nack(&[200], 2_000 + RTP_UNRECOVERABLE_AFTER_MS, 0)
@@ -2469,7 +2572,12 @@ mod tests {
         assert_eq!(stream_fraction_lost(&compound, 2), Some(13));
         assert_eq!(stream_fraction_lost(&compound, 3), None);
         assert_eq!(stream_fraction_lost(&compound, 0), None);
-        assert_eq!(stream_fraction_lost(&[sr], 1), Some(9));
+        assert_eq!(stream_fraction_lost(std::slice::from_ref(&sr), 1), Some(9));
+        assert_eq!(
+            stream_fraction_lost(&[compound[0].clone(), sr.clone(), sr], 1),
+            Some(9),
+            "repeated RR/SR blocks in one batch contribute one maximum, not a sum"
+        );
         assert_eq!(stream_fraction_lost(&[pli], 1), None);
 
         // Worst fresh subscriber governs; zero/expired reports relay nothing.

@@ -96,3 +96,21 @@ For example, 600 independent attempts with no failures are enough for this bound
 100 successes can pass the preliminary P95 gate but cannot justify that claim.
 Missing outcomes prevent a reliability decision. This check does not validate the
 stand's independence, audible quality, or production readiness.
+
+
+### Repair observations during loss trials
+
+On a dedicated fixture, compare R14 and the candidate under the same loss (1%, 3%,
+5%) and RTT (40, 100, 180 ms), changing one factor at a time. Record the deltas in
+`live_stream_flows` on each side of the measured interval (audio, camera, screen).
+For each active subscriber stream, `repair` separates:
+
+- selection from actual successful SFU writes and write failures;
+- NACKs withheld by the repeat interval, expired on the old path, padding-only,
+  and absent from the history;
+- RTP bytes of successful retransmission writes, excluding TURN/IP overhead.
+
+Do not use a delta across an endpoint reset or a changed set of live endpoints.
+A write does not prove delivery or decode. Use the independent receiver measurements
+for useful or late playout and the browser's active concealment for speech quality.
+These counters do not change the repair policy or enable extra error correction.

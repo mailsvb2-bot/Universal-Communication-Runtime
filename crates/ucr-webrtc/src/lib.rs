@@ -12,8 +12,9 @@ pub use e2ee_bridge::{
 };
 pub use rtp_forward::{
     RTP_ROUTE_MAX_AGE, RTP_ROUTE_REFRESH, RTP_ROUTE_WARN_AGE, RtpBandwidthCharge,
-    RtpForwardCounters, RtpRouteKind, RtpStreamFlowCounters, rtp_forward_counters,
-    rtp_media_transport_enabled_from_env, rtp_publisher_sessions, set_rtp_routes,
+    RtpForwardCounters, RtpRepairCounters, RtpRouteKind, RtpStreamFlowCounters,
+    rtp_forward_counters, rtp_media_transport_enabled_from_env, rtp_publisher_sessions,
+    set_rtp_routes,
 };
 
 use core::fmt;
