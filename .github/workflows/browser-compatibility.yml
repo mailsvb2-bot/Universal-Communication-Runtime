@@ -341,30 +341,39 @@ jobs:
           command -v turnserver
           command -v certutil
           python3 -m unittest tools.test_rtp_turn_handover
-          # Run each case even if an earlier profile fails. Any failed case
-          # still fails this job; no retry or change to media thresholds.
+          # Run every case even if an earlier trial fails. The two profiles
+          # that previously flapped get two independent calls. This is not a
+          # retry: any failed trial still fails the job.
           result=0
           run_handover() {
-            if ! cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
+            local label="$1"
+            echo "handover_trial=$label started"
+            if cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
                 --test rtp_turn_handover -- --ignored --nocapture; then
+              echo "handover_trial=$label passed"
+            else
+              echo "handover_trial=$label failed"
               result=1
             fi
           }
-          run_handover
-          UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover
-          UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_DOWNLINK=1 run_handover
-          UCR_TEST_PASSIVE_HANDOVER=1 UCR_TEST_LONG_HANDOVER=1 run_handover
-          UCR_TEST_BROWSER_RELAY=udp run_handover
-          UCR_TEST_BROWSER_RELAY=tls run_handover
-          UCR_TEST_BROWSER_RELAY=udp UCR_TEST_LOST_SDP_REPLY=1 run_handover
-          UCR_TEST_BROWSER_RELAY=udp UCR_TEST_HTTPS_ISOLATION=1 run_handover
+          run_handover tcp-default
+          UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover tcp-silent-uplink
+          UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_DOWNLINK=1 run_handover tcp-silent-downlink-140-1
+          UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_DOWNLINK=1 run_handover tcp-silent-downlink-140-2
+          UCR_TEST_PASSIVE_HANDOVER=1 UCR_TEST_LONG_HANDOVER=1 run_handover tcp-passive-long
+          UCR_TEST_BROWSER_RELAY=udp run_handover udp-default
+          UCR_TEST_BROWSER_RELAY=tls run_handover tls-default
+          UCR_TEST_BROWSER_RELAY=udp UCR_TEST_LOST_SDP_REPLY=1 run_handover udp-lost-sdp-reply
+          UCR_TEST_BROWSER_RELAY=udp UCR_TEST_HTTPS_ISOLATION=1 run_handover udp-https-isolation
           trials=(1:40 3:100 5:180)
           if [[ "$UCR_FULL_LOSS_MATRIX" == "true" ]]; then
             trials=(1:40 1:100 1:180 3:40 3:100 3:180 5:40 5:100 5:180)
           fi
           for profile in "${trials[@]}"; do
-            UCR_TEST_BROWSER_RELAY=udp UCR_TEST_RTP_LOSS_PCT="${profile%:*}" UCR_TEST_RTT_MS="${profile#*:}" run_handover
+            UCR_TEST_BROWSER_RELAY=udp UCR_TEST_RTP_LOSS_PCT="${profile%:*}" UCR_TEST_RTT_MS="${profile#*:}" \
+              run_handover "udp-${profile%:*}-${profile#*:}-1"
           done
+          UCR_TEST_BROWSER_RELAY=udp UCR_TEST_RTP_LOSS_PCT=5 UCR_TEST_RTT_MS=180 run_handover udp-5-180-2
           exit "$result"
 
   desktop-safari:
