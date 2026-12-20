@@ -1222,6 +1222,34 @@ await check("R15 keep an already flowing startup camera only while speech remain
   }
 });
 
+await check("R15 one video-only loss report does not blank an already admitted startup picture",async()=>{
+  for(const mode of ["clean-followup","second-report","cached-expiry","no-receipt","speech-loss","video-loss","concealment"]){
+    const s=audioQueue(senderWithFeedback(4012000));
+    s.cameraInitiallyFlowing=true;
+    s.c.ucrRtpReceipt=()=>({flowing:mode==="no-receipt"?0:1,delta:48,at:s.now});
+    await s.step(2,(st,i)=>{st.bwe=i?4012000:NaN;st.remoteLoss=.03515625;st.videoLoss=.02734375;});
+    const h=H(s),speech=h.quality.audioCapBps;
+    assert.equal(h.quality.videoCapBps,24000,mode+": already admitted");
+    await s.step(1,st=>{
+      st.remoteLoss=mode==="speech-loss"?.05078125:.0234375;
+      st.videoLoss=mode==="video-loss"?.0546875:.046875;
+      if(mode==="concealment")st.concealed+=7000;
+    });
+    const holds=["clean-followup","second-report","cached-expiry"].includes(mode);
+    assert.equal(h.quality.videoCapBps,holds?24000:0,mode);
+    if(!holds)continue;
+    assert.equal(h.quality.audioCapBps,speech,mode);
+    if(mode==="clean-followup"){
+      await s.step(1,st=>{st.videoLoss=.025;});
+      assert.equal(h.quality.videoCapBps,24000,mode);
+    }else{
+      if(mode==="cached-expiry")s.videoTimestamp=s.now;
+      await s.step(mode==="cached-expiry"?2:1);
+      assert.equal(h.quality.videoCapBps,0,mode);
+    }
+  }
+});
+
 await check("R16 a clean full-size picture can shrink directly into a 25k residual",async()=>{
   for(const mode of ["live","small","loss","cpu","no-video","no-feedback","no-consent","overspend"]){
     const s=audioQueue(senderWithFeedback(mode==="small"?330000:2000000));
