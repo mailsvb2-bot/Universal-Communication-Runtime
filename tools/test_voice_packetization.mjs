@@ -130,6 +130,23 @@ await check("rate-induced relayed loss lengthens; random loss is reverted",async
   await st2.step(20,s=>{s.remoteLoss=0.12;});
   assert.equal(st2.answers,answers,"no flapping: loss-triggered lengthening is blocked for 60 s");
 });
+await check("R15: don't renegotiate speculatively while the listener's audio is breaking up",async()=>{
+  const st=harness();
+  await st.step(2);
+  await st.step(4,s=>{s.remoteLoss=0.12;s.concealed+=7000;});
+  assert.ok(health(st).neteq.last.concealedPct>=10,"fixture models audible receive-side concealment");
+  assert.equal(st.ptime(),20,"loss alone does not interrupt an already degraded conversation");
+  assert.equal(st.answers,0);
+  await st.step(1,s=>{s.remoteLoss=0.12;});
+  assert.equal(st.answers,0,"old adverse reports do not count as a new healthy-listener window");
+  await st.step(1,s=>{s.remoteLoss=0.12;});
+  assert.equal(st.ptime(),40,"two independent reports can probe again once receive playout is steady");
+
+  const constrained=harness({bwe:56000});
+  await constrained.step(4,s=>{s.remoteLoss=0.12;s.concealed+=7000;});
+  assert.equal(constrained.ptime(),60,"measured wire-budget protection still takes effect");
+  assert.ok(constrained.events.some(e=>/wire-budget/.test(e)));
+});
 await check("failed re-answer rolls back and keeps the previous duration",async()=>{
   const st=harness({bwe:56000});
   st.c.peer.createAnswer=async()=>{throw new Error("boom");};
