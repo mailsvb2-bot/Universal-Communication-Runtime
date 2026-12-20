@@ -462,6 +462,20 @@ def camera_admission_trace(row, attempt, *, horizon_ms=4500):
             }
     return [buckets[key] for key in sorted(buckets, reverse=True)]
 
+def continuity_failure_evidence(rows, attempt, results, *, switched, transport, silent, downlink, rtt_ms):
+    """Snapshot both directions on the measured route for any transport."""
+    return dict(
+        turn=attempt, switched=list(switched), transport=transport,
+        silent=silent, downlink=downlink, added_rtt_ms=rtt_ms,
+        directions=[
+            dict(endpoint=i, path=row["path"], relay=row.get("relayProtocol"),
+                 continuity=proof, camera=camera_stage_trace(row, attempt),
+                 admission=camera_admission_trace(row, attempt))
+            for i, (row, proof) in enumerate(zip(rows, results, strict=True))
+        ],
+    )
+
+
 
 def handover_changes(transport, *, hold, silent, rtt_ms, passive, repeat):
     if transport in ("udp", "tls"):
@@ -658,17 +672,18 @@ def run():
                 after = [page.evaluate("handover.stats()") for page in pages]
                 measured = confirmed(after, turn)
                 if not all_continuous(measured):
+                    # Snapshot browser counters for both transports before peers close.
+                    evidence = continuity_failure_evidence(
+                        after, turn, measured, switched=changed, transport=transport,
+                        silent=silent, downlink=downlink, rtt_ms=rtt_ms,
+                    )
                     if impairment is not None:
-                        # Preserve the snapshot while both peers are still live.
-                        # Print individual browser stage deltas, literal proxy loss,
-                        # and the existing SFU counters without any media content.
-                        print("udp_camera_failure=" + json.dumps(dict(
-                            turn=turn, switched=changed, loss_pct=loss_pct, added_rtt_ms=rtt_ms,
-                            udp_before=impairment_counts, udp_at_failure=impairment.snapshot(),
-                            camera=[camera_stage_trace(row, turn) for row in after],
-                            admission=[camera_admission_trace(row, turn) for row in after],
-                            sfu_before=sfu_before, sfu_at_failure=signal(0, "fixture-counters", {}),
-                        )), file=sys.stderr)
+                        evidence.update(loss_pct=loss_pct, udp_before=impairment_counts,
+                                        udp_at_failure=impairment.snapshot())
+                    evidence["sfu_before"] = sfu_before
+                    evidence["sfu_at_failure"] = signal(0, "fixture-counters", {})
+                    print(("udp_camera_failure=" if impairment is not None else "media_continuity_failure=")
+                          + json.dumps(evidence), file=sys.stderr)
                     raise AssertionError(f"media stalled during continuity observation: {measured}")
                 for maximum, result in zip(maxima, measured):
                     for stream in maximum:

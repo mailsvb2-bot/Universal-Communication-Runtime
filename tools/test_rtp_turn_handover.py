@@ -6,7 +6,7 @@ from tools.rtp_turn_handover import (
     all_continuous, browser_relay_protocols, browser_turn_url, confirmed, continuity,
     handover_changes, observed_transition_gaps, assert_media_during_https_fault,
     assert_media_blocked_while_https_live, assert_https_code, _turn_rtp_payload,
-    receive_concealment, UdpMediaImpairment, udp_test_link, camera_stage_trace, camera_admission_trace,
+    receive_concealment, UdpMediaImpairment, udp_test_link, camera_stage_trace, camera_admission_trace, continuity_failure_evidence,
 )
 
 
@@ -33,6 +33,28 @@ def data_indication(body):
 
 
 class CameraStageTraceTests(unittest.TestCase):
+    def test_silent_tcp_failure_keeps_both_directions_and_the_unrounded_verdict(self):
+        ticks = [0, 100, 200, 300, 400, 500.1, 600, 700, 800, 900, 1000]
+        rows = [dict(t=ticks[-1], path=4, relayProtocol="tcp", samples=[
+            dict(t=t, attempt=1, path=4, ready=True, played=48*t, energy=t, openedAudio=i*4,
+                 camera=i if endpoint == 0 else (0 if i < 5 else i-4),
+                 senderKey="local", receiverKey="remote", sent=i,
+                 decoded=i, admission={"receiptFlow": 0, "playout": True})
+            for i, t in enumerate(ticks)
+        ]) for endpoint in (0, 1)]
+        measured = confirmed(rows, 1)
+        self.assertTrue(measured[0]["passed"])
+        self.assertFalse(measured[1]["passed"])
+        data = continuity_failure_evidence(rows, 1, measured,
+            switched=(0,), transport="tcp", silent=True, downlink=True, rtt_ms=140)
+        self.assertEqual((data["transport"], data["downlink"], data["switched"]), ("tcp", True, [0]))
+        self.assertEqual([x["endpoint"] for x in data["directions"]], [0, 1])
+        receiver = data["directions"][1]
+        self.assertEqual(receiver["continuity"]["camera_gap_ms"], 500.1)
+        self.assertEqual(receiver["camera"][1]["sent"], 1)
+        self.assertEqual(receiver["camera"][1]["camera"], 0)
+        self.assertEqual(receiver["admission"][0]["receiptFlow"], 0)
+
     def test_admission_trace_preserves_known_zero_and_uses_only_current_path(self):
         rows = [dict(t=100, path=2, attempt=3, admission={"receiptFlow": 7}),
                 dict(t=3900, path=9, attempt=3, admission={"receiptFlow": 9}),
