@@ -1121,6 +1121,27 @@ await check("R15: a wide path permits a bounded base picture with steady speech 
   }
 });
 
+await check("R15: a wide estimate does not start HD before verified speech",async()=>{
+  for(const mode of ["clean","concealed","echo","group"]){
+    const s=audioQueue(senderWithFeedback(3795733));
+    if(mode==="group")s.c.claims={call_id:"group-fixture"};
+    await s.step(2,st=>{
+      if(mode==="concealed")st.concealed+=7000;
+      if(mode==="echo")st.reportTimestamp=102000;
+    });
+    const h=H(s), voice=h.quality.audioCapBps;
+    assert.equal(h.quality.target,4,mode+": existing audio and bandwidth tier");
+    assert.equal(voice,64000,mode+": startup camera cap does not reduce Opus allocation");
+    assert.equal(h.quality.videoCapBps,mode==="group"?1500000:100000,mode);
+    await s.step(3,st=>{if(mode==="concealed")st.concealed+=7000;});
+    if(mode==="concealed"||mode==="echo"){
+      assert.equal(h.quality.videoCapBps,100000,mode+": not a fresh clean voice window");
+    }else{
+      assert.equal(h.quality.videoCapBps,1500000,mode+": verified playout admits full quality");
+    }
+  }
+});
+
 await check("R15 keep an already flowing startup camera only while speech remains protected",async()=>{
   for(const mode of ["moderate","expired","bandwidth-drop","video-loss","severe","concealment","no-video","no-feedback","no-intent","narrow"]){
     const s=audioQueue(senderWithFeedback(mode==="narrow"?180000:3795733));

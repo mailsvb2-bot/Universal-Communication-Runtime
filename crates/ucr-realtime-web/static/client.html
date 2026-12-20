@@ -3363,6 +3363,7 @@ function ucrStartNativeRtpHealth(pc){
   const tierReadySince=[0,0,0,0,0];
   let videoReadySince=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,startupBaseUntil=0;
+  let startupCameraProven=false;
   let restartVideoPressure=null,screenParamsBusy=false,screenParamsDirty=false;
   let lastScreenTrack=null,screenCapPlan=null,appliedScreen=null,screenRetry=null;
   const screenCaps=[null,{maxBitrate:150000,maxFramerate:2},{maxBitrate:400000,maxFramerate:3},
@@ -3717,7 +3718,18 @@ function ucrStartNativeRtpHealth(pc){
     }
     const speechOnly=target===0&&validBwe&&bwe>0&&bwe<(health.quality.audioCapBps===16000?80000:64000);
     const audioCap=thumbnail||preserveBaseVoice?voiceCap:speechOnly?16000:audioTierBps[audioTier];
-    const videoCap=target===0?0:thumbnail?thumbnailBps:basePicture||retainLow||lowerBothCaps?24000:lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):null;
+    // A wide estimate alone is not evidence that the first HD burst is
+    // safe. On a direct call, keep the already admitted picture small
+    // until playout and independent speech reports corroborate it.
+    // This is a camera cap, not a change to the Opus tier or the loss rule.
+    const verifyingStartupCamera=directMedia&&now-startedAt<=8000&&lastHandoverAt===null;
+    if(verifyingStartupCamera&&health.pairChanged)startupCameraProven=false;
+    if(verifyingStartupCamera&&outboundLevel===0&&cur.aRemoteFresh&&cleanReports>=3&&!health.pairChanged&&!document.hidden&&
+       cur.pair==="succeeded"&&health.audio.freshPlayout&&!health.audio.queuePressure&&
+       !health.audio.lossPressure&&health.neteq.last?.concealedPct<5)startupCameraProven=true;
+    const startupCameraCap=verifyingStartupCamera&&!startupCameraProven&&!screenSender&&target>=2&&!probing;
+    const videoCap=target===0?0:thumbnail?thumbnailBps:basePicture||retainLow||lowerBothCaps?24000:
+      lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):startupCameraCap?100000:null;
     // A stable 324k link can carry more than 8 fps but cannot yet afford
     // the next full 300k tier. Earn the extra detail on the current peer
     // only, then drop it immediately if CPU, feedback or the budget changes.
