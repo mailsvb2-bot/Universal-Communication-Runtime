@@ -6,7 +6,7 @@ from tools.rtp_turn_handover import (
     all_continuous, browser_relay_protocols, browser_turn_url, confirmed, continuity,
     handover_changes, observed_transition_gaps, assert_media_during_https_fault,
     assert_media_blocked_while_https_live, assert_https_code, _turn_rtp_payload,
-    receive_concealment, UdpMediaImpairment, udp_test_link, camera_stage_trace,
+    receive_concealment, UdpMediaImpairment, udp_test_link, camera_stage_trace, camera_admission_trace,
 )
 
 
@@ -33,6 +33,18 @@ def data_indication(body):
 
 
 class CameraStageTraceTests(unittest.TestCase):
+    def test_admission_trace_preserves_known_zero_and_uses_only_current_path(self):
+        rows = [dict(t=100, path=2, attempt=3, admission={"receiptFlow": 7}),
+                dict(t=3900, path=9, attempt=3, admission={"receiptFlow": 9}),
+                dict(t=4000, path=2, attempt=2, admission={"receiptFlow": 8}),
+                dict(t=4100, path=2, attempt=3, tier=0, cap=0, admission={"receiptFlow": 0, "playout": True}),
+                dict(t=4950, path=2, attempt=3, tier=0, cap=0, admission={"receiptFlow": None, "playout": False}),
+                dict(t=5000, path=2, attempt=3, tier=1, cap=24000, basePicture=True,
+                     admission={"receiptFlow": 2, "playout": True})]
+        trace = camera_admission_trace(dict(t=5000, path=2, samples=rows), 3)
+        self.assertEqual([(x["end_ms_ago"], x["receiptFlow"], x["cap"]) for x in trace],
+                         [(900, 0, 0), (0, 2, 24000)])
+        self.assertTrue(trace[-1]["base_picture"])
     def test_trace_distinguishes_receive_decode_and_render_from_missing_stats(self):
         rows = [dict(t=900, path=9, attempt=1, ready=True, sent=2),
                 dict(t=1000, path=2, attempt=1, ready=True, sent=10, senderKey="a", receiverKey="x",

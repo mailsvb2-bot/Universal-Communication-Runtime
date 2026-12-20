@@ -447,6 +447,22 @@ def camera_stage_trace(row, attempt, *, horizon_ms=1400):
     return trace
 
 
+def camera_admission_trace(row, attempt, *, horizon_ms=4500):
+    """Sample the evidence leading up to a freeze, including the 3s readmission window."""
+    buckets = {}
+    for sample in row.get("samples", ()):
+        age = row["t"] - sample["t"]
+        if sample["attempt"] != attempt or sample["path"] != row["path"] or not 0 <= age <= horizon_ms:
+            continue
+        admission = sample.get("admission")
+        if isinstance(admission, dict):
+            buckets[int(age) // 250] = {
+                "end_ms_ago": round(age), "tier": sample.get("tier"), "cap": sample.get("cap"),
+                "base_picture": sample.get("basePicture"), **admission,
+            }
+    return [buckets[key] for key in sorted(buckets, reverse=True)]
+
+
 def handover_changes(transport, *, hold, silent, rtt_ms, passive, repeat):
     if transport in ("udp", "tls"):
         # This short profile actually retires one allocation. The existing
@@ -650,6 +666,7 @@ def run():
                             turn=turn, switched=changed, loss_pct=loss_pct, added_rtt_ms=rtt_ms,
                             udp_before=impairment_counts, udp_at_failure=impairment.snapshot(),
                             camera=[camera_stage_trace(row, turn) for row in after],
+                            admission=[camera_admission_trace(row, turn) for row in after],
                             sfu_before=sfu_before, sfu_at_failure=signal(0, "fixture-counters", {}),
                         )), file=sys.stderr)
                     raise AssertionError(f"media stalled during continuity observation: {measured}")
