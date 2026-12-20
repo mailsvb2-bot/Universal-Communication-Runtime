@@ -1142,6 +1142,48 @@ await check("R15: a wide estimate does not start HD before verified speech",asyn
   }
 });
 
+await check("R15: a live HD camera returns at base quality on a new path and climbs only on fresh proof",async()=>{
+  for(const mode of ["fresh","cached","concealed","second-switch"]){
+    const s=audioQueue(senderWithFeedback(3795733));
+    let route="wifi";
+    const raw=s.c.peer.getStats;
+    s.c.peer.getStats=async()=>{
+      const rows=await raw();rows.get("t").selectedCandidatePairId=route;
+      rows.set(route,rows.get("p"));return rows;
+    };
+    await s.step(9);
+    const voice=H(s).quality.audioCapBps;
+    assert.equal(videoChanges(s).at(-1).maxBitrate,1500000);
+    route="mobile";
+    if(mode==="cached"){s.reportTimestamp=s.now;s.videoTimestamp=s.now;}
+    if(mode==="concealed")s.concealed+=7000;
+    await s.step(1);
+    assert.equal(videoChanges(s).at(-1).maxBitrate,100000,mode+": old HD cannot transfer to a new pair");
+    assert.equal(videoChanges(s).at(-1).active,true);
+    await s.step(3,st=>{if(mode==="concealed")st.concealed+=7000;});
+    assert.equal(videoChanges(s).at(-1).maxBitrate,100000,"three ticks are not three stable seconds yet");
+    await s.step(1,st=>{if(mode==="concealed")st.concealed+=7000;});
+    if(mode==="fresh"||mode==="second-switch"){
+      assert.equal(videoChanges(s).at(-1).maxBitrate,300000,"first increase is one tier, not HD");
+      if(mode==="second-switch"){
+        route="wifi";
+        await s.step(1);
+        assert.equal(videoChanges(s).at(-1).maxBitrate,100000,"second route starts over");
+      }else{
+        await s.step(3);
+        assert.equal(videoChanges(s).at(-1).maxBitrate,700000);
+        await s.step(3);
+        assert.equal(videoChanges(s).at(-1).maxBitrate,1500000);
+      }
+    }else{
+      await s.step(8,st=>{if(mode==="concealed")st.concealed+=7000;});
+      assert.equal(videoChanges(s).at(-1).maxBitrate,100000,mode+": elapsed wall time alone is not proof");
+    }
+    assert.equal(H(s).quality.audioCapBps,voice,"camera ramp must not lower the audio allocation");
+    assert.equal(s.requests,0,"picture quality does not start another negotiation");
+  }
+});
+
 await check("R15 keep an already flowing startup camera only while speech remains protected",async()=>{
   for(const mode of ["moderate","expired","bandwidth-drop","video-loss","severe","concealment","no-video","no-feedback","no-intent","narrow"]){
     const s=audioQueue(senderWithFeedback(mode==="narrow"?180000:3795733));
