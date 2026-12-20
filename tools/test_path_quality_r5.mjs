@@ -792,7 +792,7 @@ function senderWithFeedback(bwe=38000){
   let frames=0;
   st.c.peer.getStats=async()=>{
     const rows=await raw();
-    if(videoChanges(st).at(-1)?.active){
+    if(videoChanges(st).at(-1)?.active??st.cameraInitiallyFlowing){
       if(!st.noVideo){frames+=2;st.e2ee.sealedVideo=frames;}
       if(!st.noFeedback)rows.set("rv",{type:"remote-inbound-rtp",kind:"video",
         timestamp:st.videoTimestamp??st.now,fractionLost:st.videoLoss??0});
@@ -1117,6 +1117,44 @@ await check("R15: a wide path permits a bounded base picture with steady speech 
       }
     }else{
       assert.equal(h.quality.target,0,mode);
+    }
+  }
+});
+
+await check("R15 keep an already flowing startup camera only while speech remains protected",async()=>{
+  for(const mode of ["moderate","expired","bandwidth-drop","video-loss","severe","concealment","no-video","no-feedback","no-intent","narrow"]){
+    const s=audioQueue(senderWithFeedback(mode==="narrow"?180000:3795733));
+    s.cameraInitiallyFlowing=mode!=="no-video";
+    s.noFeedback=mode==="no-feedback";
+    if(mode==="no-intent")s.c.ucrNativeCameraIntent=()=>false;
+    s.c.ucrRtpReceipt=()=>({flowing:0,delta:0,at:s.now});
+    await s.step(2,(st,i)=>{
+      st.bwe=i?(mode==="narrow"?180000:3795733):NaN;
+      st.remoteLoss=mode==="severe"?.051:.035;
+      st.videoLoss=mode==="video-loss"?.08:.031;
+      if(mode==="concealment")st.concealed+=7000;
+    });
+    const h=H(s);
+    if(!["moderate","expired","bandwidth-drop"].includes(mode)){
+      assert.equal(h.quality.target,0,mode);
+      continue;
+    }
+    assert.equal(h.quality.target,1,"do not switch a proven startup camera off on a wide voice-safe path");
+    assert.equal(h.quality.videoCapBps,24000);
+    assert.equal(h.quality.videoProbe,false);
+    const voice=h.quality.audioCapBps;
+    await s.step(1,st=>{st.remoteLoss=.034;});
+    assert.equal(h.quality.target,1,"retain the same base picture while evidence stays current");
+    assert.equal(h.quality.audioCapBps,voice);
+    if(mode==="expired"){
+      await s.step(6);
+      assert.equal(h.quality.target,0,"startup allowance cannot renew without ordinary receiver proof");
+    }else if(mode==="bandwidth-drop"){
+      await s.step(1,st=>{st.bwe=180000;});
+      assert.equal(h.quality.target,0,"an older wide estimate cannot sustain video");
+    }else{
+      await s.step(1,st=>{st.remoteLoss=.08;});
+      assert.equal(h.quality.target,0,"fresh severe speech loss takes priority immediately");
     }
   }
 });
