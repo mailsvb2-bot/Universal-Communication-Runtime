@@ -3364,7 +3364,6 @@ function ucrStartNativeRtpHealth(pc){
   let videoReadySince=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,startupBaseUntil=0,startupVideoGraceAt=0;
   let startupCameraProven=false;
-  const startupCameraBps=100000;
   const routeCamera={at:null,tier:1,healthySince:0};
   let restartVideoPressure=null,screenParamsBusy=false,screenParamsDirty=false;
   let lastScreenTrack=null,screenCapPlan=null,appliedScreen=null,screenRetry=null;
@@ -3767,7 +3766,7 @@ function ucrStartNativeRtpHealth(pc){
     }
     const routeCameraLimit=directMedia&&routeCamera.at!==null&&routeCamera.tier<4&&!screenSender&&target>=routeCamera.tier&&!probing;
     const requestedCameraCap=target===0?0:thumbnail?thumbnailBps:basePicture||retainLow||lowerBothCaps?24000:
-      lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):startupCameraCap?startupCameraBps:null;
+      lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):startupCameraCap?100000:null;
     const videoCap=routeCameraLimit&&(requestedCameraCap??tierFloors[target])>tierFloors[routeCamera.tier]?
       tierFloors[routeCamera.tier]:requestedCameraCap;
     // A stable 324k link can carry more than 8 fps but cannot yet afford
@@ -4003,13 +4002,8 @@ function ucrStartNativeRtpHealth(pc){
   // A user-disabled camera stops the video encoding instead of sending
   // black frames, so receivers can tell "camera off" (audio continues, no
   // video packets) from lost video. Re-enabling restarts it with a keyframe.
-  async function applyCameraIntent(pauseFor=null,primeStartup=false){
+  async function applyCameraIntent(pauseFor=null){
     if(!owned())return;
-    // The local answer is ready but not yet sent. Avoid transmitting at
-    // browser defaults until the first stats tick on a new direct call.
-    if(primeStartup&&(quality!==null||pc.connectionState==="connected"||
-       typeof claims==="undefined"||!claims?.call_id?.startsWith("fp-m-")||
-       pc.getSenders().some(sender=>sender.__ucrScreen&&sender.track?.readyState==="live")))return;
     cameraDirty=true;
     const verify=()=>restarting===pauseFor&&pauseFor?.phase==="verify"&&pc.signalingState==="stable";
     if(qualityBusy||voice.busy||mediaMutation||(pauseFor?!verify():!!restarting))return;
@@ -4018,22 +4012,12 @@ function ucrStartNativeRtpHealth(pc){
       for(const sender of pc.getSenders()){
         if(!owned()||(pauseFor&&!verify()))return;
         if(sender.track?.kind!=="video"||sender.__ucrScreen)continue;
-        try{
-          const params=sender.getParameters();
-          if(!params.encodings?.length)continue;
-          const on=!pauseFor&&sender.track.enabled&&sender.track.readyState==="live"&&
-            (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&quality!==0;
-          for(const enc of params.encodings){
-            enc.active=on&&(!primeStartup||enc.active!==false);
-            if(primeStartup){
-              const cap=Math.floor(startupCameraBps/params.encodings.length);
-              enc.maxBitrate=Math.min(enc.maxBitrate??cap,cap);
-              enc.maxFramerate=Math.min(enc.maxFramerate??8,8);
-              enc.scaleResolutionDownBy=Math.max(enc.scaleResolutionDownBy??4,4);
-            }
-          }
-          await sender.setParameters(params);
-        }catch(_){if(owned())health.quality.failures++;}
+        const params=sender.getParameters();
+        if(!params.encodings?.length)continue;
+        const on=!pauseFor&&sender.track.enabled&&sender.track.readyState==="live"&&
+          (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&quality!==0;
+        for(const enc of params.encodings)enc.active=on;
+        try{await sender.setParameters(params);}catch(_){if(owned())health.quality.failures++;}
       }
     })();
     mediaMutation=run;
@@ -4902,7 +4886,6 @@ function ucrStartNativeRtpHealth(pc){
       ucrRecordRtpSample(now,health);
     }
   },1000);
-  return ()=>applyCameraIntent(null,true);
 }
 function ucrNetworkType(value){
   return ["bluetooth","cellular","ethernet","wifi","wimax","vpn","none","other","unknown"].includes(value)?value:null;
@@ -6641,7 +6624,6 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     ensureOwnedPeer();
     if(typeof ucrRecordDiagnostic==="function")
       ucrRecordDiagnostic("WebRTC remote offer applied","webrtc");
-    let primeNativeCamera=null;
     if(ucrNativeRtpMode){
       // Sender AND receiver E2EE transforms first; only then attach tracks.
       const module=await import("./endpoint-media/reference_browser_media_installer.js");
@@ -6650,7 +6632,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       if(pc.__ucrScreenMid!=null&&mediaTransceivers.filter(t=>t.mid===pc.__ucrScreenMid&&t.receiver.track.kind==="video").length!==1)throw new Error("Invalid screen transceiver");
       if(mediaTransceivers.length<2||module.installUcrNativeRtpE2ee(pc,()=>peer===pc&&generation===mediaCaptureGeneration?ucrNativeRtpEndpoint():null,{screenMid:pc.__ucrScreenMid})!==mediaTransceivers.length)throw new Error("Native E2EE RTP transforms incomplete; refusing plaintext RTP");
       pc.__ucrNativeRtpTransforms=true;
-      primeNativeCamera=ucrStartNativeRtpHealth(pc);
+      ucrStartNativeRtpHealth(pc);
       for(const transceiver of pc.getTransceivers()){
         const kind=transceiver.receiver.track?.kind;
         if(kind!=="audio"&&kind!=="video")continue;
@@ -6679,10 +6661,6 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     await pc.setLocalDescription(answer);
     ensureOwnedPeer();
     if(mode==="private")ucrRequireRelay(pc,pc.localDescription.sdp);
-    if(primeNativeCamera){
-      await primeNativeCamera();
-      ensureOwnedPeer();
-    }
     if(typeof ucrRecordDiagnostic==="function")
       ucrRecordDiagnostic("WebRTC local answer ready","webrtc");
     await ucrPostRemoteAnswer(

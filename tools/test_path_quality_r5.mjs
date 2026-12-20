@@ -78,38 +78,6 @@ function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
 const H=st=>st.c.window.__ucrNativeRtpHealth;
 const videoChanges=st=>st.changes.filter(x=>x.kind==="video");
 
-await check("R15 the first direct camera packet is bounded before any stats",async()=>{
-  for(const mode of ["direct","muted","group","live","screen","old-peer","lower-cap","inactive","rejected"]){
-    const s=harness({claims:{call_id:mode==="group"?"group-test":"fp-m-test"}});
-    const pc=s.c.peer,prime=s.start();
-    if(mode!=="live")pc.connectionState="new";
-    if(mode==="muted")s.camera.enabled=false;
-    if(mode==="screen"){
-      const get=pc.getSenders;
-      pc.getSenders=()=>[...get(),{__ucrScreen:true,track:{kind:"video",readyState:"live"}}];
-    }
-    if(mode==="old-peer")s.c.peer={};
-    const sender=pc.getSenders()[1];
-    if(mode==="lower-cap")sender.getParameters=()=>({encodings:[{maxBitrate:24000,maxFramerate:3,scaleResolutionDownBy:6}]});
-    if(mode==="inactive")sender.getParameters=()=>({encodings:[{active:false}]});
-    if(mode==="rejected")sender.setParameters=async()=>{throw Error("unsupported");};
-    assert.equal(typeof prime,"function");
-    await prime();
-    const seen=videoChanges(s);
-    assert.equal(H(s).samples,0);
-    assert.equal(s.changes.some(v=>v.kind==="audio"),false);
-    if(["direct","muted","lower-cap","inactive"].includes(mode)){
-      assert.equal(seen.length,1,mode);
-      assert.equal(seen[0].active,mode!=="muted"&&mode!=="inactive",mode);
-      assert.equal(seen[0].maxBitrate,mode==="lower-cap"?24000:100000,mode);
-      assert.equal(seen[0].maxFramerate,mode==="lower-cap"?3:8,mode);
-    }else{
-      assert.equal(seen.length,0,mode);
-      assert.equal(H(s).quality.failures,mode==="rejected"?1:0,mode);
-    }
-  }
-});
-
 await check("degraded-path evidence (pure)",async()=>{
   const c={};vm.runInNewContext(helpers+"\nthis.f=ucrPathDegradedReason;this.g=ucrSlowRecvGapMs;this.t=ucrNativeTierFor;",c);
   const t=(o={})=>({inProgress:false,loss:0,rttMs:50,audioIn:true,concealedPct:0,...o});
