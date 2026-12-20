@@ -197,9 +197,9 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         openedVideo:row.openedVideo,decoded:video?.framesDecoded??null,
         tier:row.tier??null,cap:row.cap??null,basePicture:row.basePicture??false,
         admission:{bwe:row.bwe??null,wire:row.wire??null,rr:row.rr??null,
-          audioLoss:health?.voice.remoteLoss??null,videoLoss:health?.video.remoteLoss??null,
+          audioLoss:health?.voice?.remoteLoss??null,videoLoss:health?.video?.remoteLoss??null,
           pressure:row.pressure??null,playout:row.playout??null,queue:row.queue??null,
-          concealed:health?.neteq.last?.concealedPct??null,receiptFlow:peer.__ucrReceipts?.last?.flowing??null,
+          concealed:health?.neteq?.last?.concealedPct??null,receiptFlow:peer.__ucrReceipts?.last?.flowing??null,
           intent:health?.last?.cameraIntent??null,pair:health?.last?.pair??null}};
       if(attempt===measureAttempt&&(samples.length===0||sample.t-samples.at(-1).t>=70)){
         samples.push(sample);
