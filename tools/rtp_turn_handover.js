@@ -15,6 +15,18 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
 
 
   const ufrag=()=>/^a=ice-ufrag:(.+)$/m.exec(peer.localDescription?.sdp||"")?.[1];
+  function localCameraReport(stats,track){
+    if(!track||track.kind!=="video")return {source:null,rtp:null};
+    const sources=[...stats.values()].filter(r=>r.type==="media-source"&&r.kind==="video"&&r.trackIdentifier===track.id);
+    // A source is identifiable even if no RTP encoder is producing frames.
+    // Unknown report linkage must not masquerade as an idle camera.
+    if(sources.length!==1)return {source:null,rtp:null};
+    const source=sources[0];
+    const linked=[...stats.values()].filter(r=>r.type==="outbound-rtp"&&r.kind==="video"&&r.mediaSourceId===source.id);
+    const active=linked.filter(r=>r.active!==false);
+    return {source,rtp:active.length===1?active[0]:linked.length===1?linked[0]:null};
+  }
+
   window.handover={
     invite(pack){
       state.create_endpoint_group();
@@ -157,7 +169,8 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         this.audioCounterGeneration=(this.audioCounterGeneration??0)+1;
       }
       const report=reports.find(r=>r.type==="remote-inbound-rtp"&&r.kind==="audio");
-      const sendVideo=reports.find(r=>r.type==="outbound-rtp"&&r.kind==="video"&&r.active!==false);
+      const localCamera=localStream?.getVideoTracks()[0]??null;
+      const {source:cameraSource,rtp:sendVideo}=localCameraReport(stats,localCamera);
       const current=peer.connectionState==="connected"&&e2eeChannel?.readyState==="open"&&e2eeAdapterReady&&
         ["connected","completed"].includes(peer.iceConnectionState)&&transport?.dtlsState==="connected"&&
         local?.candidateType==="relay"&&local.relayProtocol===expectedRelays[relay]&&
@@ -187,8 +200,8 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         energy:row.energy,openedAudio:row.openedAudio,ready:row.ready||row.checking,
         // Diagnose a freeze at the stage it occurs. Missing reporting stays null;
         // it must never be treated as evidence of zero progress.
-        senderKey:sendVideo?.id??null,receiverKey:video?.id??null,
-        captured:stats.get(sendVideo?.mediaSourceId)?.frames??null,
+        senderKey:sendVideo?.id??null,sourceKey:cameraSource?.id??null,receiverKey:video?.id??null,
+        captured:cameraSource?.frames??null,
         encoded:sendVideo?.framesEncoded??null,sent:sendVideo?.packetsSent??null,
         sendNack:sendVideo?.nackCount??null,sendPli:sendVideo?.pliCount??null,
         retransmitted:sendVideo?.retransmittedPacketsSent??null,
@@ -200,7 +213,9 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
           audioLoss:health?.voice?.remoteLoss??null,videoLoss:health?.video?.remoteLoss??null,
           pressure:row.pressure??null,playout:row.playout??null,queue:row.queue??null,
           concealed:health?.neteq?.last?.concealedPct??null,receiptFlow:peer.__ucrReceipts?.last?.flowing??null,
-          intent:health?.last?.cameraIntent??null,pair:health?.last?.pair??null}};
+          intent:health?.last?.cameraIntent??null,pair:health?.last?.pair??null,
+          cameraEnabled:localCamera?.enabled??null,cameraMuted:localCamera?.muted??null,
+          rtpActive:sendVideo?.active??null,cameraAppliedCap:health?.quality.appliedCameraCapBps??null}};
       if(attempt===measureAttempt&&(samples.length===0||sample.t-samples.at(-1).t>=70)){
         samples.push(sample);
         if(samples.length>800)samples.shift();

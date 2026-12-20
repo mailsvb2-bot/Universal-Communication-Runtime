@@ -421,9 +421,10 @@ def all_continuous(results):
 
 def camera_stage_trace(row, attempt, *, horizon_ms=1400):
     """Report a bounded, same-path timeline; never difference across a reset."""
-    sender = ("captured", "encoded", "sent", "sendNack", "sendPli", "retransmitted")
+    sender = ("encoded", "sent", "sendNack", "sendPli", "retransmitted")
     receiver = ("received", "lost", "recvNack", "recvPli", "decoded")
-    fields = (*sender, *receiver, "openedVideo", "camera")
+    fields = ("captured", *sender, *receiver, "openedVideo", "camera")
+    identities = {"captured": "sourceKey", **dict.fromkeys(sender, "senderKey"), **dict.fromkeys(receiver, "receiverKey")}
     end = row["t"]
     samples = [sample for sample in row.get("samples", [])
                if sample["attempt"] == attempt and sample["path"] == row["path"]
@@ -436,7 +437,7 @@ def camera_stage_trace(row, attempt, *, horizon_ms=1400):
             old, new = before.get(field), after.get(field)
             valid = (before.get("ready") and after.get("ready") and 0 < elapsed <= 230
                      and all(isinstance(value, (int, float)) and math.isfinite(value) for value in (old, new)))
-            identity = "senderKey" if field in sender else "receiverKey" if field in receiver else None
+            identity = identities.get(field)
             if identity is not None:
                 valid = valid and before.get(identity) is not None and before.get(identity) == after.get(identity)
             # The WebRTC total packetsLost may legitimately decrease after repair.

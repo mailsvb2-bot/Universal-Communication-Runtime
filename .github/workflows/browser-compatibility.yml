@@ -340,6 +340,7 @@ jobs:
           export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           command -v turnserver
           command -v certutil
+          node --test tools/test_turn_camera_report.mjs
           python3 -m unittest tools.test_rtp_turn_handover
           # Run every case even if an earlier trial fails. The two profiles
           # that previously flapped get two independent calls. This is not a

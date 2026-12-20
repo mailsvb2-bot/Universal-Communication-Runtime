@@ -83,6 +83,15 @@ class CameraStageTraceTests(unittest.TestCase):
         self.assertIsNone(trace[1]["sent"])
         self.assertEqual(trace[1]["camera"], 2)
 
+    def test_capture_is_independent_of_replaced_or_unreported_rtp(self):
+        rows = [dict(t=i * 100, path=2, attempt=1, ready=True, captured=10 + i,
+                     sourceKey="capture-1" if i < 3 else "capture-2",
+                     senderKey=key, encoded=i, sent=i * 4)
+                for i, key in enumerate(("rtp-1", None, "rtp-2", "rtp-2", "rtp-2"))]
+        trace = camera_stage_trace(dict(t=400, path=2, samples=rows), 1)
+        self.assertEqual([x["captured"] for x in trace], [1, 1, None, 1])
+        self.assertEqual([x["sent"] for x in trace], [None, None, 4, 4])
+
     def test_trace_marks_interrupted_windows_and_ignores_old_attempts(self):
         rows = [dict(t=600, path=2, attempt=1, ready=True, camera=2),
                 dict(t=800, path=2, attempt=2, ready=True, camera=3),
