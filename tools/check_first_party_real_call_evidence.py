@@ -417,7 +417,11 @@ def _exact_success_floor(successes: int, attempts: int) -> float:
     return lo
 
 
-def handover_series(manifest: dict, root: Path) -> dict[str, object]:
+def handover_series(
+    manifest: dict, root: Path, *,
+    provenance: tuple[set[str], set[str], set[str]] | None = None,
+    device_labels: dict[str, str] | None = None,
+) -> dict[str, object]:
     require(isinstance(manifest, dict) and manifest.get("schema") == "ucr.handover-measurements.v1",
             "expected the handover measurement manifest")
     revision, profile, trials, started = (manifest.get(k) for k in ("revision", "profile", "trials", "started"))
@@ -435,7 +439,7 @@ def handover_series(manifest: dict, root: Path) -> dict[str, object]:
     on_target = dict.fromkeys(roles, 0)
     joint_on_target = 0
     protocols = {role: dict(udp=0, tcp=0, tls=0) for role in roles}
-    markers, sessions, exports = set(), set(), set()
+    markers, sessions, exports = provenance if provenance is not None else (set(), set(), set())
     for trial in trials:
         require(isinstance(trial, dict), "malformed attempt")
         marker, session, status = (trial.get(k) for k in ("marker", "independent_session", "status"))
@@ -460,6 +464,9 @@ def handover_series(manifest: dict, root: Path) -> dict[str, object]:
         devices, selected = zip(*[_paired_export(root, endpoints[role], marker, role, stand_capture, exports)
                                   for role in roles])
         require(devices[0] != devices[1], "the two receiver devices must differ")
+        if device_labels is not None:
+            require(tuple(device_labels[role] for role in roles) == devices,
+                    "receiver devices do not match the paired stand conditions")
         require(profile != "tls-fallback" or "tls" in selected, "fallback TLS not observed")
         for role, protocol in zip(roles, selected):
             protocols[role][protocol] += 1
@@ -508,11 +515,74 @@ def handover_series(manifest: dict, root: Path) -> dict[str, object]:
             "limitations": "external stand timestamps and independent trials are inputs; not a release certificate"}
 
 
+def _paired_conditions(manifest: dict) -> dict:
+    require(isinstance(manifest, dict), "expected a handover measurement manifest")
+    fields = {"scenario_id", "trace_sha256", "computer", "phone"}
+    conditions = manifest.get("measurement_conditions")
+    require(isinstance(conditions, dict) and conditions.keys() == fields,
+            "paired measurement conditions are required")
+    scenario, trace = conditions["scenario_id"], conditions["trace_sha256"]
+    require(isinstance(scenario, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", scenario) is not None
+            and isinstance(trace, str) and re.fullmatch(r"[a-f0-9]{64}", trace) is not None,
+            "expected a safe scenario label and stand trace SHA256")
+    for role in ("computer", "phone"):
+        device = conditions[role]
+        require(isinstance(device, dict) and device.keys() == {"label", "model", "os", "browser"}
+                and all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()/+-]{0,79}", value)
+                        for value in device.values()),
+                f"{role}: report a stand label, device model, OS and browser version")
+    require(conditions["computer"]["label"] != conditions["phone"]["label"],
+            "the two paired stand labels must differ")
+    return conditions
+
+
+def _compare_p95(base: int | str | None, candidate: int | str | None) -> dict:
+    if base is None or candidate is None:
+        relation, delta = "unmeasured", None
+    elif type(base) is int and type(candidate) is int:
+        delta = candidate - base
+        relation = "worse" if delta > 0 else "better" if delta < 0 else "equal"
+    else:
+        delta = None
+        relation = "equal" if candidate == base else "worse" if candidate == "infinite" else "better"
+    return {"baseline_ms": base, "candidate_ms": candidate, "delta_ms": delta, "relation": relation}
+
+
+def compare_handover_series(baseline: dict, baseline_root: Path, candidate: dict, candidate_root: Path) -> dict:
+    conditions = _paired_conditions(baseline)
+    require(conditions == _paired_conditions(candidate) and baseline.get("profile") == candidate.get("profile"),
+            "baseline and candidate require the same scenario, trace, profile and devices")
+    require(baseline.get("revision") != candidate.get("revision"),
+            "baseline and candidate must have different tested revisions")
+    # Reject reuse even across the two input manifests, not just within each arm.
+    used = (set(), set(), set())
+    labels = {role: conditions[role]["label"] for role in ("computer", "phone")}
+    old = handover_series(baseline, baseline_root, provenance=used, device_labels=labels)
+    new = handover_series(candidate, candidate_root, provenance=used, device_labels=labels)
+    complete = all(arm["series_gate"] != "insufficient_data" for arm in (old, new))
+    delta = {}
+    if complete:
+        for role in ("received_by_computer", "received_by_phone"):
+            delta[role] = {}
+            for stream in ("audio", "video"):
+                before, after = old["directions"][role][stream], new["directions"][role][stream]
+                delta[role][stream] = {
+                    "profile_p95": _compare_p95(before["p95_ms"], after["p95_ms"]),
+                    "total_pause_p95": _compare_p95(before["total_pause"]["p95_ms"], after["total_pause"]["p95_ms"]),
+                }
+    return {"schema": "ucr.handover-comparison.v1", "profile": new["profile"],
+            "measurement_conditions": conditions, "comparison": "complete" if complete else "insufficient_data",
+            "baseline": old, "candidate": new, "p95_by_direction": delta,
+            "limitations": "matched stand declarations and measured exports; not physical-device or release certification"}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--pc", type=Path)
     parser.add_argument("--phone", type=Path)
     parser.add_argument("--handover-series", type=Path)
+    parser.add_argument("--baseline-handover-series", type=Path,
+                        help="compare the candidate series against a distinct revision on the identical stand trace")
     parser.add_argument("--require-reliability", action="store_true",
                         help="also require the 95%% lower success bound to reach 99.5%%")
     parser.add_argument("--audio-one-way-ms", type=float)
@@ -522,8 +592,16 @@ def main() -> None:
     if args.handover_series:
         if any(v is not None for v in (args.pc, args.phone, args.audio_one_way_ms, args.video_glass_to_glass_ms)):
             parser.error("--handover-series is separate from the single-call gate")
-        evidence = handover_series(json.loads(args.handover_series.read_text()), args.handover_series.resolve().parent)
+        manifest, root = json.loads(args.handover_series.read_text()), args.handover_series.resolve().parent
+        if args.baseline_handover_series:
+            baseline_path = args.baseline_handover_series.resolve()
+            evidence = compare_handover_series(json.loads(baseline_path.read_text()), baseline_path.parent,
+                                               manifest, root)
+        else:
+            evidence = handover_series(manifest, root)
     else:
+        if args.baseline_handover_series:
+            parser.error("--baseline-handover-series requires --handover-series")
         if args.require_reliability:
             parser.error("--require-reliability requires --handover-series")
         if args.pc is None or args.phone is None:
@@ -539,9 +617,12 @@ def main() -> None:
     if args.output:
         args.output.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
     print(json.dumps(evidence, indent=2, sort_keys=True))
-    if args.handover_series and (evidence["series_gate"] != "pass" or
-                                  (args.require_reliability and evidence["reliability"]["gate"] != "pass")):
-        sys.exit(1)
+    if args.handover_series:
+        current = evidence["candidate"] if args.baseline_handover_series else evidence
+        if (current["series_gate"] != "pass" or
+                (args.baseline_handover_series and evidence["comparison"] != "complete") or
+                (args.require_reliability and current["reliability"]["gate"] != "pass")):
+            sys.exit(1)
 
 
 if __name__ == "__main__":

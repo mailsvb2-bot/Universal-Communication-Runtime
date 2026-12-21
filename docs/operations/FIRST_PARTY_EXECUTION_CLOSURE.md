@@ -124,3 +124,29 @@ configured one-way delay is applied in both directions. Each recovery run requir
 actual RTP loss in both directions during the post-recovery window. The log shows
 counted ingress/drop, sampled continuity and active receiver concealment; a missing
 or reset counter yields null, not zero. This test does not measure LTE or acoustic output.
+
+#### Compare R14 and candidate on the same stand
+
+```bash
+python3 tools/check_first_party_real_call_evidence.py \
+  --handover-series r15/measurements.json \
+  --baseline-handover-series r14/measurements.json \
+  --output comparison.json
+```
+
+Use a distinct verified build SHA for each arm. Both manifests must carry the
+same handover profile and the same `measurement_conditions`: a lower-case,
+non-sensitive `scenario_id`, `trace_sha256` for the actual stand trace recipe
+(controlled network timings and loss pattern), and two objects `computer`
+and `phone` with `label`, `model`, `os` and `browser`. Include versions in the
+OS and browser values; use stand labels, never account or device identifiers.
+The endpoint `device` in each recovered attempt must match its stand label.
+Keep raw diagnostics local with their own manifest. Markers, independent
+session labels and diagnostic exports cannot be reused across builds.
+
+The comparison requires at least 100 complete attempts per arm in a key
+profile. It reports per-direction P95 changes for the profile metric and the
+total pause, keeping failures infinite and missing data non-passing. It
+doesn't turn a failed candidate gate into a pass merely because R14 was worse,
+and doesn't measure subjective intelligibility. The stand declaration and the
+mapping from deployed binaries to revisions still need separate evidence.

@@ -3,6 +3,8 @@
 import hashlib
 import importlib.util
 import json
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -376,6 +378,90 @@ class HandoverSeriesTest(TestCase):
         self.assertEqual(report["directions"]["received_by_computer"]["in_target_attempts"], 1)
         self.assertEqual(report["directions"]["received_by_phone"]["in_target_attempts"], 1)
         self.assertEqual(report["both_directions_in_target_attempts"], 0)
+
+    def paired_manifest(self, trials, revision):
+        return dict(schema="ucr.handover-measurements.v1", profile="restored-path",
+                    revision=revision * 40, started=len(trials), trials=trials, measurement_conditions={
+                        "scenario_id": "wifi-to-lte-uplink", "trace_sha256": "c" * 64,
+                        "computer": {"label": "fixture-computer", "model": "Test Desktop",
+                                     "os": "Windows 11 24H2", "browser": "Chrome 150.0"},
+                        "phone": {"label": "fixture-phone", "model": "Test Phone",
+                                  "os": "Android 15", "browser": "Chrome 150.0"},
+                    })
+
+    def compare(self, baseline, candidate):
+        return gate.compare_handover_series(baseline, self.root, candidate, self.root)
+
+    def test_paired_cli_reports_deltas_by_direction_and_keeps_absolute_gate(self):
+        old = self.paired_manifest(
+            [self.trial(i, "failed" if i >= 94 else "recovered") for i in range(100)], "a",
+        )
+        new = self.paired_manifest([self.trial(i) for i in range(100, 200)], "b")
+        a, b = self.root / "r14.json", self.root / "r15.json"
+        a.write_text(json.dumps(old))
+        b.write_text(json.dumps(new))
+        cmd = [sys.executable, str(FILE), "--handover-series", str(b), "--baseline-handover-series", str(a)]
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["comparison"], "complete")
+        self.assertEqual(report["baseline"]["outcomes"]["failed"], 6)
+        self.assertEqual(report["candidate"]["outcomes"]["failed"], 0)
+        self.assertEqual(report["p95_by_direction"]["received_by_computer"]["audio"]["profile_p95"], {
+            "baseline_ms": "infinite", "candidate_ms": 300, "delta_ms": None, "relation": "better",
+        })
+        slower = deepcopy(new)
+        for trial in slower["trials"]:
+            trial["endpoints"]["phone"]["audio"].update(first_good_start_ms=5500, continuous_until_ms=6500)
+        b.write_text(json.dumps(slower))
+        rejected = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertEqual(json.loads(rejected.stdout)["candidate"]["series_gate"], "fail")
+        b.write_text(json.dumps(new))
+        old = self.paired_manifest([self.trial(i) for i in range(100)], "a")
+        for trial in new["trials"]:
+            trial["endpoints"]["phone"]["audio"].update(first_good_start_ms=2400, continuous_until_ms=3400)
+            trial["endpoints"]["computer"]["video"].update(first_good_start_ms=2400, continuous_until_ms=3400)
+        deltas = self.compare(old, new)["p95_by_direction"]
+        self.assertEqual(deltas["received_by_phone"]["audio"]["profile_p95"]["delta_ms"], 100)
+        self.assertEqual(deltas["received_by_computer"]["video"]["total_pause_p95"]["delta_ms"], -100)
+
+        old["trials"][-1] = self.trial(99, "missing")
+        a.write_text(json.dumps(old))
+        incomplete = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        self.assertEqual(incomplete.returncode, 1)
+        self.assertEqual(json.loads(incomplete.stdout)["comparison"], "insufficient_data")
+        self.assertEqual(json.loads(incomplete.stdout)["p95_by_direction"], {})
+
+    def test_paired_series_rejects_different_stand_and_shared_trials(self):
+        old = self.paired_manifest([self.trial(1)], "a")
+        new = self.paired_manifest([self.trial(2)], "b")
+        for key, replacement in (("trace_sha256", "d" * 64), ("scenario_id", "lte-to-wifi")):
+            mismatch = deepcopy(new)
+            mismatch["measurement_conditions"][key] = replacement
+            with self.assertRaisesRegex(gate.EvidenceError, "same scenario, trace"):
+                self.compare(old, mismatch)
+        with self.assertRaisesRegex(gate.EvidenceError, "same scenario, trace"):
+            self.compare(old, {**new, "profile": "overlap"})
+        wrong_browser = deepcopy(new)
+        wrong_browser["measurement_conditions"]["phone"]["browser"] = "Chrome 151.0"
+        with self.assertRaisesRegex(gate.EvidenceError, "same scenario, trace"):
+            self.compare(old, wrong_browser)
+        wrong_phone = deepcopy(new)
+        wrong_phone["trials"][0]["endpoints"]["phone"]["device"] = "wrong-device"
+        with self.assertRaisesRegex(gate.EvidenceError, "do not match"):
+            self.compare(old, wrong_phone)
+        self.assertEqual(self.compare(old, new)["comparison"], "insufficient_data")
+        with self.assertRaisesRegex(gate.EvidenceError, "different tested revisions"):
+            self.compare(old, {**new, "revision": old["revision"]})
+        repeated_session = deepcopy(new)
+        repeated_session["trials"][0]["independent_session"] = old["trials"][0]["independent_session"]
+        with self.assertRaisesRegex(gate.EvidenceError, "independent sessions"):
+            self.compare(old, repeated_session)
+        reused_export = deepcopy(new)
+        for key in ("diagnostics", "export_sha256"):
+            reused_export["trials"][0]["endpoints"]["phone"][key] = old["trials"][0]["endpoints"]["phone"][key]
+        with self.assertRaisesRegex(gate.EvidenceError, "reused diagnostics"):
+            self.compare(old, reused_export)
 
     def test_pairing_missing_device_duplicate_session_and_reused_export_fail_closed(self):
         trial = self.trial(1)
