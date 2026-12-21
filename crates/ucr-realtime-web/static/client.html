@@ -5001,6 +5001,30 @@ function ucrWatchNativeRtpVideo(){
   if(!video||typeof video.requestVideoFrameCallback!=="function")return;
   const loop=++ucrNativeRtpFrameLoop;
   const counters=window.__ucrVideoCounters||(window.__ucrVideoCounters={rendered:0,received:0,decoded:0});
+  // The one-second health sampling is too late to rescue a missing
+  // reference frame inside a sub-second continuity window. Reuse the
+  // existing throttled hint only when this direct call still receives
+  // picture data and speech is demonstrably playing normally.
+  const owner=typeof peer!=="undefined"?peer:null;
+  const stream=video.srcObject;
+  let lastFrameAt=0,openedAtFrame=0,watchPending=false,hinted=false;
+  const watchGap=()=>{
+    watchPending=false;
+    if(loop!==ucrNativeRtpFrameLoop||peer!==owner||!sessionActive||!mediaActive||!e2eeAdapterReady||
+       restarting||document.hidden||video.srcObject!==stream||video.paused||video.ended||!video.muted||
+       owner.connectionState!=="connected"||hinted)return;
+    const now=Date.now(),gap=now-lastFrameAt;
+    if(gap<0)return;
+    if(gap<300){watchPending=true;setTimeout(watchGap,Math.max(100,300-gap));return;}
+    const health=window.__ucrNativeRtpHealth,a=health?.audio;
+    const playout=a?.playout?.lastPlayoutAt;
+    if(!health?.recovery?.subscriptionAcked||health.pairChanged||!a?.freshPlayout||
+       !Number.isFinite(playout)||now<playout||now-playout>1250||
+       a.lossPressure||a.queuePressure||!(health.neteq?.last?.concealedPct<5)||
+       (window.__ucrNativeRtpE2ee?.openedVideo??0)-openedAtFrame<2)return;
+    hinted=true;
+    window.ucrRequestRemoteVideoKeyframe?.();
+  };
   const step=(_now,meta)=>{
     if(loop!==ucrNativeRtpFrameLoop)return;
     const at=Date.now();
@@ -5020,6 +5044,10 @@ function ucrWatchNativeRtpVideo(){
     if(meta&&meta.width)counters.nativeRtpResolution=meta.width+"x"+meta.height;
     if(ucrActivationStartedAt&&ucrActivationFirstVideoMs===null&&e2eeAdapterReady&&
        window.__ucrNativeRtpE2ee?.openedVideo>0)window.ucrFirstAuthenticatedVideoRendered();
+    if(owner&&stream&&typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")&&!document.hidden){
+      lastFrameAt=at;openedAtFrame=window.__ucrNativeRtpE2ee?.openedVideo??0;hinted=false;
+      if(!watchPending){watchPending=true;setTimeout(watchGap,300);}
+    }
     video.requestVideoFrameCallback(step);
   };
   video.requestVideoFrameCallback(step);
