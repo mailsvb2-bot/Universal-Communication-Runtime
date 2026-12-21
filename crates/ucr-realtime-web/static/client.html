@@ -3363,7 +3363,7 @@ function ucrStartNativeRtpHealth(pc){
   const tierReadySince=[0,0,0,0,0];
   let videoReadySince=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,startupBaseUntil=0,startupVideoGraceAt=0;
-  let startupCameraProven=false;
+  let startupCameraProven=false,startupPrimedTrack=null;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const routeCamera={at:null,tier:1,healthySince:0};
   let restartVideoPressure=null,screenParamsBusy=false,screenParamsDirty=false;
@@ -3549,8 +3549,15 @@ function ucrStartNativeRtpHealth(pc){
     // Before the first bitrate decision the live sender may already be
     // delivering camera frames. A first moderate speech report on a wide
     // path must not treat that camera as a new probe or blank it outright.
+    // A throttled sender already emitting frames can use the same reduced
+    // picture at tier 1 if it has clean video feedback. This is only
+    // initial admission: the larger tier requirement still applies to
+    // an unprimed camera and a repaired or recently switched transport.
+    const primedLowStartup=tierFor===1&&startupPrimedTrack&&settledPath&&
+      pc.getSenders().some(s=>!s.__ucrScreen&&s.track===startupPrimedTrack)&&
+      !repaired&&lastHandoverAt===null&&now-startedAt<=8000&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01;
     const startupFlow=directMedia&&!screenSender&&validBwe&&outboundLevel>0&&outboundLevel<4&&
-      tierFor>=2&&bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000&&
+      (tierFor>=2||primedLowStartup)&&bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&cur.vRemoteLoss!==null&&
       lastSentVideoAt===now&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
       (cur.ice==="connected"||cur.ice==="completed")&&!health.pairChanged&&!document.hidden&&
@@ -3717,7 +3724,9 @@ function ucrStartNativeRtpHealth(pc){
     // applied tier that still fits is kept); queue, probes and residual
     // pictures keep the regular tier.
     let upliftWire=0;
-    const preserveBaseVoice=basePicture||(voiceFirstPicture&&!validBwe);
+    // First low-picture admission must still install the normal voice tier;
+    // a camera cap is not a reason to leave Opus at its startup fallback.
+    const preserveBaseVoice=(basePicture&&(!primedLowStartup||qualityAudioTier!==null))||(voiceFirstPicture&&!validBwe);
     if(preserveBaseVoice)audioTier=qualityAudioTier??audioTier;
     if(!basePicture&&validBwe&&target>=1&&!lowVideo&&!probing&&!thumbnail&&videoLossCap===4&&
        health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
@@ -4012,13 +4021,15 @@ function ucrStartNativeRtpHealth(pc){
     const verify=()=>restarting===pauseFor&&pauseFor?.phase==="verify"&&pc.signalingState==="stable";
     if(qualityBusy||voice.busy||mediaMutation||(pauseFor?!verify():!!restarting))return;
     cameraDirty=false;
+    if(primeStartup)startupPrimedTrack=null;
     const run=(async()=>{
       for(const sender of pc.getSenders()){
         if(!owned()||(pauseFor&&!verify()))return;
         if(sender.track?.kind!=="video"||sender.__ucrScreen)continue;
         const params=sender.getParameters();
         if(!params.encodings?.length)continue;
-        const on=!pauseFor&&sender.track.enabled&&sender.track.readyState==="live"&&
+        const track=sender.track;
+        const on=!pauseFor&&track.enabled&&track.readyState==="live"&&
           (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&quality!==0;
         const startupRate=Math.max(1,Math.floor(
           (typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"?UCR_VIDEO_TIER_FLOOR_BPS[1]:100000)/params.encodings.length));
@@ -4033,7 +4044,10 @@ function ucrStartNativeRtpHealth(pc){
             enc.scaleResolutionDownBy=Math.max(enc.scaleResolutionDownBy??1,boundedCamera.scaleResolutionDownBy);
           }
         }
-        try{await sender.setParameters(params);}catch(_){if(owned())health.quality.failures++;}
+        try{
+          await sender.setParameters(params);
+          if(primeStartup&&on&&owned()&&sender.track===track)startupPrimedTrack=track;
+        }catch(_){if(owned())health.quality.failures++;}
       }
     })();
     mediaMutation=run;

@@ -1253,6 +1253,34 @@ await check("R15 keep an already flowing startup camera only while speech remain
   }
 });
 
+await check("R15 a proven throttled camera can take the low-picture budget on direct startup",async()=>{
+  for(const mode of ["moderate","unprimed","failed-prime","replacement","speech-loss","video-loss","concealment"]){
+    const s=audioQueue(senderWithFeedback(286266));
+    s.cameraInitiallyFlowing=true;
+    s.c.ucrRtpReceipt=()=>({flowing:0,delta:0,at:s.now});
+    const sender=s.c.peer.getSenders()[1],setParams=sender.setParameters;
+    if(mode==="failed-prime")sender.setParameters=async()=>{throw new Error("setParameters rejected");};
+    if(mode!=="unprimed")await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    sender.setParameters=setParams;
+    if(mode==="replacement")sender.track={...sender.track};
+    await s.step(2,(st,i)=>{
+      st.bwe=i?286266:NaN;
+      st.remoteLoss=mode==="speech-loss"?.0547:.0390625;
+      st.videoLoss=mode==="video-loss"?.015:0;
+      if(mode==="concealment")st.concealed+=7000;
+    });
+    const h=H(s);
+    if(mode!=="moderate"){assert.equal(h.quality.target,0,mode);continue;}
+    assert.equal(h.quality.target,1,"retain the already moving, primed picture instead of turning it off");
+    assert.equal(h.quality.videoCapBps,24000);
+    assert.equal(h.quality.videoProbe,false);
+    assert.equal(h.quality.audioCapBps,40000);
+    await s.step(1,st=>{st.remoteLoss=.0547;});
+    assert.equal(h.quality.target,0,"fresh severe speech loss must stop the picture");
+    assert.equal(h.quality.audioCapBps,40000);
+  }
+});
+
 await check("R15 one video-only loss report does not blank an already admitted startup picture",async()=>{
   for(const mode of ["clean-followup","second-report","cached-expiry","no-receipt","speech-loss","video-loss","concealment"]){
     const s=audioQueue(senderWithFeedback(4012000));
