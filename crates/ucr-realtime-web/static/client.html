@@ -6523,6 +6523,8 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
         ucrNativeRtpAudio.onplaying=ucrUpdateSoundControl;
         ucrNativeRtpAudio.onpause=ucrUpdateSoundControl;
         ucrNativeRtpAudio.onvolumechange=ucrUpdateSoundControl;
+        ucrNativeRtpAudio.onended=ucrUpdateSoundControl;
+        ucrNativeRtpAudio.onerror=ucrUpdateSoundControl;
         ucrNativeRtpAudio.srcObject=new MediaStream([event.track]);
         ucrPlayRemoteAudio(false);
       }
@@ -8055,17 +8057,17 @@ function ucrComputeCallState(now){
   const outputCounter=h?.audio?.playoutCounterAvailable===true;
   const outputAt=Number(h?.audio?.playout?.lastPlayoutAt)||0;
   const sink=typeof ucrNativeRtpAudio==="undefined"?null:ucrNativeRtpAudio;
-  const paused=!!sink?.srcObject&&sink.paused===true;
-  const outputFresh=outputAt>0&&now>=outputAt&&now-outputAt<UCR_CALL_MEDIA_FRESH_MS&&!paused;
+  const sinkBlocked=!!sink?.srcObject&&!ucrNativeOutputRunning(sink);
+  const outputFresh=outputAt>0&&now>=outputAt&&now-outputAt<UCR_CALL_MEDIA_FRESH_MS&&!sinkBlocked;
   const opened=audio>o.audio;
-  const outputBlocked=paused||(outputCounter&&!outputFresh);
+  const outputBlocked=sinkBlocked||(outputCounter&&!outputFresh);
   if(!expectedAudio||opened&&!outputBlocked||ingress<o.audioIngress||now-o.lastIngressAt>=2500)o.audioBlockedSince=0;
   if(ingress>o.audioIngress){
     o.lastIngressAt=now;
     if(expectedAudio&&(!opened||outputBlocked)&&!o.audioBlockedSince)o.audioBlockedSince=now;
   }
   if(!expectedAudio){o.recoverAudio=false;o.outputProofAt=o.outputProofSince=0;}
-  o.audioEvidence=outputFresh?"jitter-buffer":!outputCounter&&!paused&&(opened||o.lastAudioAt>0&&now-o.lastAudioAt<UCR_CALL_MEDIA_FRESH_MS)?"authenticated-only":"unknown";
+  o.audioEvidence=outputFresh?"jitter-buffer":!outputCounter&&!sinkBlocked&&(opened||o.lastAudioAt>0&&now-o.lastAudioAt<UCR_CALL_MEDIA_FRESH_MS)?"authenticated-only":"unknown";
   if(o.recoverAudio){
     const sample=opened&&!outputBlocked?(outputCounter?outputAt:now):0;
     if(outputBlocked||now-o.outputProofAt>UCR_CALL_MEDIA_FRESH_MS)o.outputProofSince=o.outputProofAt=0;
@@ -8091,12 +8093,11 @@ function ucrComputeCallState(now){
     if(expectedAudio)o.recoverAudio=true;
     return {state:"recovering",reason:""};
   }
-  // A paused native element is direct output evidence, not a packet-loss
-  // inference. Don't show "audio OK" during its grace window. Keep this on
-  // the existing recovery path so a click alone never confirms sound.
-  if(expectedAudio&&paused&&!sink.muted&&sink.volume>0){
+  // Browser output can stop while the network and jitter buffer still advance.
+  // Never claim audible playback from those counters alone.
+  if(expectedAudio&&sinkBlocked){
     o.recoverAudio=true;
-    const canUnlock=typeof ui!=="undefined"&&ui.soundUnlock&&!ui.soundUnlock.disabled;
+    const canUnlock=!sink.error&&!sink.ended&&typeof ui!=="undefined"&&ui.soundUnlock&&!ui.soundUnlock.disabled;
     return {state:"recovering",reason:canUnlock?'Нажмите «'+tr("enableSound")+'»':"Восстанавливаем звук"};
   }
   if(expectedAudio&&(!audioOk||outputBlocked)&&o.audioBlockedSince&&now-o.audioBlockedSince>=2000)
@@ -8786,8 +8787,11 @@ function resumeRoomAudio(audioContext){
 }
 function ucrPlaybackRunning(context){
   if(typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode&&ucrNativeRtpAudio?.srcObject)
-    return !ucrNativeRtpAudio.paused&&!ucrNativeRtpAudio.muted&&ucrNativeRtpAudio.volume>0&&!ucrNativeRtpAudio.error;
+    return ucrNativeOutputRunning(ucrNativeRtpAudio);
   return context?.state==="running";
+}
+function ucrNativeOutputRunning(audio){
+  return !audio.paused&&!audio.ended&&!audio.muted&&audio.volume>0&&!audio.error;
 }
 function ucrUpdateSoundControl(){
   if(!sessionActive)return;
