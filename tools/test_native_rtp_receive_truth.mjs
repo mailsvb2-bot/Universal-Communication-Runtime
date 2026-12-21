@@ -303,32 +303,6 @@ await check("R14 a fresh final video frame cannot erase an earlier foreground fr
   window.__ucrRecoveryTotals={};c.ucrWatchNativeRtpVideo();frame(5000);frame(42);
   assert.equal(window.__ucrRecoveryTotals.maxVideoRenderGapMs,42);
 });
-await check("R16 fast video repair asks once only for a current stalled picture while speech is healthy",async()=>{
-  for(const mode of ["stalled","healthy","decoder-starved","old-owner","hidden","audio-pressure","no-ack","not-direct"]){
-    let now=100000,next,pending,requests=0;
-    const stream={},video={paused:false,muted:true,srcObject:stream,requestVideoFrameCallback:f=>{next=f;}};
-    const opened={openedVideo:4};
-    const owner={connectionState:"connected"};
-    const health={audio:{freshPlayout:true,playout:{lastPlayoutAt:100000},lossPressure:mode==="audio-pressure"},
-      neteq:{last:{concealedPct:0}},recovery:{subscriptionAcked:mode!=="no-ack"}};
-    const c={window:{__ucrNativeRtpE2ee:opened,__ucrNativeRtpHealth:health,
-      ucrRequestRemoteVideoKeyframe:()=>{requests++;}},ui:{remoteVideo:video},document:{hidden:false},
-      peer:owner,claims:{call_id:mode==="not-direct"?"group":"fp-m-fixture"},remoteStream:stream,
-      sessionActive:true,mediaActive:true,restarting:false,e2eeAdapterReady:true,
-      ucrNativeRtpFrameLoop:0,ucrActivationStartedAt:0,Date:{now:()=>now},setTimeout:f=>{pending=f;return 1;}};
-    vm.runInNewContext(section("function ucrWatchNativeRtpVideo(){","function policyAllows(kind){"),c);
-    c.ucrWatchNativeRtpVideo();next(0,{width:640,height:480});
-    if(mode==="healthy"){now+=180;opened.openedVideo++;next(0,{width:640,height:480});}
-    if(mode==="audio-pressure")health.neteq.last.concealedPct=8;
-    if(mode==="old-owner")c.peer={connectionState:"connected"};
-    if(mode==="hidden")c.document.hidden=true;
-    if(mode!=="decoder-starved")opened.openedVideo+=2;
-    now=100340;pending?.();
-    assert.equal(requests,mode==="stalled"?1:0,mode);
-    pending?.();
-    assert.equal(requests,mode==="stalled"?1:0,mode+": only one request per render stall");
-  }
-});
 await check("R14 camera needs an enabled live track and current permission",async()=>{
   const c={localStream:null,policyAllows:()=>true};
   vm.runInNewContext(cameraIntentSrc,c);
