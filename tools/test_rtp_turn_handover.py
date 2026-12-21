@@ -145,6 +145,25 @@ class UdpMediaImpairmentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 UdpMediaImpairment(*bad)
 
+    def test_payload_accounting_exposes_loss_aliasing_without_changing_loss_schedule(self):
+        link = UdpMediaImpairment(5, 180)
+        video_pt = bytes([0x80, 0x80 | 96]) + bytes(12)
+        for n in range(100):
+            for direction in (0, 1):
+                # 5% link loss can hit only the same interleaved media type.
+                packet = self.RTP if (n + 1) % 20 == 10 else video_pt
+                link.drop(direction, channel_data(packet))
+                self.assertFalse(link.drop(direction, channel_data(self.RTCP)))
+        self.assertEqual(link.snapshot(), ((100, 100), (5, 5)))
+        self.assertEqual(link.effective_loss_by_payload(), [
+            {111: {"seen": 5, "dropped": 5}, 96: {"seen": 95, "dropped": 0}},
+            {111: {"seen": 5, "dropped": 0}, 96: {"seen": 95, "dropped": 5}},
+        ])
+        before = link.snapshot_by_payload()
+        self.assertEqual(link.effective_loss_by_payload(before), [{}, {}])
+        link.drop(0, data_indication(self.RTP))
+        self.assertEqual(link.effective_loss_by_payload(before), [{111: {"seen": 1, "dropped": 0}}, {}])
+
     def test_loopback_link_delays_both_directions_without_merging_datagrams(self):
         profile = UdpMediaImpairment(5, 40)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay, socket.socket(

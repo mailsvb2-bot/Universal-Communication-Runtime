@@ -201,21 +201,21 @@ def test_link(stack, port, drop, delay, *, downlink):
     return server.server_address[1]
 
 
-def _turn_rtp_payload(packet):
+def _turn_rtp_payload_type(packet):
     """Recognize only visible TURN framing and RTP headers; never open media."""
     if len(packet) < 4:
-        return False
+        return None
     if 0x40 <= packet[0] <= 0x7F:
         size = int.from_bytes(packet[2:4], "big")
         if not 0 <= len(packet) - 4 - size <= 3:
-            return False
+            return None
         payload = packet[4:4 + size]
     elif len(packet) >= 20 and packet[:2] in (b"\x00\x16", b"\x00\x17"):
         if packet[4:8] != b"\x21\x12\xa4\x42":
-            return False
+            return None
         end = 20 + int.from_bytes(packet[2:4], "big")
         if end != len(packet):
-            return False
+            return None
         cursor, payload = 20, b""
         while cursor + 4 <= end:
             kind = int.from_bytes(packet[cursor:cursor + 2], "big")
@@ -223,14 +223,20 @@ def _turn_rtp_payload(packet):
             value = cursor + 4
             cursor = value + ((size + 3) & ~3)
             if cursor > end:
-                return False
+                return None
             if kind == 0x0013:
                 payload = packet[value:value + size]
                 break
     else:
-        return False
+        return None
     # In multiplexed RTP/RTCP, 192..223 in the second octet is RTCP.
-    return len(payload) >= 12 and payload[0] >> 6 == 2 and not 192 <= payload[1] <= 223
+    if len(payload) < 12 or payload[0] >> 6 != 2 or 192 <= payload[1] <= 223:
+        return None
+    return payload[1] & 0x7F
+
+
+def _turn_rtp_payload(packet):
+    return _turn_rtp_payload_type(packet) is not None
 
 
 class UdpMediaImpairment:
@@ -245,18 +251,36 @@ class UdpMediaImpairment:
         self.lock = threading.Lock()
         self.seen = [0, 0]
         self.dropped = [0, 0]
+        self.by_payload = [{}, {}]
 
     def drop(self, direction, payload):
-        if not _turn_rtp_payload(payload):
+        pt = _turn_rtp_payload_type(payload)
+        if pt is None:
             return False
         with self.lock:
             self.seen[direction] += 1
             n = self.seen[direction]
             wanted = (n * self.loss_pct + 50 + 13 * direction) // 100
-            if wanted <= self.dropped[direction]:
-                return False
-            self.dropped[direction] += 1
-            return True
+            drop = wanted > self.dropped[direction]
+            self.dropped[direction] += int(drop)
+            # RTP payload type is session-local; keep raw counts, not a
+            # codec-name guess. This never changes the impairment schedule.
+            counts = self.by_payload[direction].setdefault(pt, [0, 0])
+            counts[0] += 1
+            counts[1] += int(drop)
+            return drop
+
+    def snapshot_by_payload(self):
+        with self.lock:
+            return tuple({pt: tuple(counts) for pt, counts in leg.items()} for leg in self.by_payload)
+
+    def effective_loss_by_payload(self, since=({}, {})):
+        return [
+            {pt: {"seen": n - previous.get(pt, (0, 0))[0],
+                  "dropped": lost - previous.get(pt, (0, 0))[1]}
+             for pt, (n, lost) in current.items() if n > previous.get(pt, (0, 0))[0]}
+            for previous, current in zip(since, self.snapshot_by_payload(), strict=True)
+        ]
 
     def snapshot(self):
         with self.lock:
@@ -664,6 +688,7 @@ def run():
                 assert_https_code(pages, 503)
             impairment_baseline = [page.evaluate("handover.stats()") for page in pages] if impairment else None
             impairment_counts = impairment.snapshot() if impairment is not None else None
+            impairment_payloads = impairment.snapshot_by_payload() if impairment is not None else None
             sfu_before = signal(0, "fixture-counters", {}) if impairment is not None else None
             after = stats
             observed_at = time.monotonic()
@@ -680,7 +705,9 @@ def run():
                     )
                     if impairment is not None:
                         evidence.update(loss_pct=loss_pct, udp_before=impairment_counts,
-                                        udp_at_failure=impairment.snapshot())
+                                        udp_at_failure=impairment.snapshot(),
+                                        udp_rtp_by_payload_since_start=impairment.effective_loss_by_payload(),
+                                        udp_rtp_by_payload_since_baseline=impairment.effective_loss_by_payload(impairment_payloads))
                     evidence["sfu_before"] = sfu_before
                     evidence["sfu_at_failure"] = signal(0, "fixture-counters", {})
                     print(("udp_camera_failure=" if impairment is not None else "media_continuity_failure=")
@@ -699,6 +726,9 @@ def run():
             if impairment_baseline is not None:
                 values = [receive_concealment(old, new) for old, new in zip(impairment_baseline, after, strict=True)]
                 print(f"udp_receiver_trial={turn} active_concealment={json.dumps(values)}", file=sys.stderr)
+            if impairment is not None:
+                print(f"udp_rtp_by_payload trial={turn} " + json.dumps(
+                    impairment.effective_loss_by_payload(impairment_payloads)), file=sys.stderr)
             if impairment is not None and changed:
                 print(f"udp_link_evidence={json.dumps(impairment.evidence(impairment_counts))}", file=sys.stderr)
         for page in pages:
