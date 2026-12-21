@@ -1879,5 +1879,27 @@ await check("R2026-14 a proven detail phase returns after 3 s on the same pair, 
   for(let i=1;i<=20&&again===null;i++){await st.step(1);if(h.quality.detailBps>0)again=i;}
   assert.ok(again===null||again>=10,"full window after a relapse: "+again);
 });
+
+await check("R16 foreground video recovers when its first authenticated media arrives after visibility",async()=>{
+  for(const mode of ["resume","hidden","old-element","unmuted","ended","absent","no-frames"]){
+    const s=harness();
+    const stream={},events=[];
+    const video={srcObject:mode==="old-element"?{}:stream,muted:mode!=="unmuted",paused:true,
+      ended:mode==="ended",async play(){events.push("play");}};
+    // The visibility callback ran while the recovering route had no media.
+    Object.assign(s.c,{ui:{remoteVideo:video},remoteStream:stream,ucrNativeRtpMode:true,e2eeAdapterReady:true,
+      ucrRemoteAbsentSince:mode==="absent"?90_000:0});
+    s.c.document.hidden=mode==="hidden";
+    s.c.receiveSubscriptionFingerprint=JSON.stringify([{media_kind:2}]);
+    vm.runInNewContext(section("function ucrResumeVisibleNativeVideo(","function policyAllows("),s.c);
+    s.c.ucrResumeVisibleNativeVideo();
+    assert.deepEqual(events,[],mode+": visibility alone cannot prove transport returned");
+    await s.step(2,st=>{if(mode!=="no-frames")st.e2ee.openedVideo+=1;});
+    assert.deepEqual(events,mode==="resume"?["play"]:[],mode+": first current frame should resume exactly once");
+    await s.step(3,st=>{if(mode!=="no-frames")st.e2ee.openedVideo+=1;});
+    assert.deepEqual(events,mode==="resume"?["play"]:[],mode+": no repeated attempt at sample rate");
+    assert.equal(s.requests,0,"resuming the display must not restart the call");
+  }
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");

@@ -4592,6 +4592,15 @@ function ucrStartNativeRtpHealth(pc){
       if(el){el.textContent=note||"";el.hidden=!note;}
       ucrRecordDiagnostic("Remote video state "+health.recovery.videoState,"media");
     }
+    // Visibility can return before the route does. The first current
+    // authenticated frame can arrive later while the same muted sink is
+    // still paused. Resume that sink without a second roster or ICE action.
+    if(owned()&&!absent&&!health.pairChanged&&videoOpened>0&&element?.paused&&
+       now-lastRenderRepairAt>=6000&&typeof ucrResumeVisibleNativeVideo==="function"&&
+       ucrResumeVisibleNativeVideo(false)){
+      lastRenderRepairAt=now;
+      health.recovery.renderRepairs=(health.recovery.renderRepairs||0)+1;
+    }
     // Repair just the muted video sink while native audio and DTLS continue.
     if(owned()&&renderStalled&&element?.srcObject&&now-lastRenderRepairAt>=6000){
       lastRenderRepairAt=now;
@@ -5018,15 +5027,17 @@ function ucrWatchNativeRtpVideo(){
 // Mobile browsers may suspend the muted video element while switching to
 // the VPN app. Resume only this Join's existing authenticated receive path.
 // Neither device permissions nor the local camera are touched here.
-function ucrResumeVisibleNativeVideo(){
+function ucrResumeVisibleNativeVideo(requestHint=true){
   const video=ui.remoteVideo;
   if(document.hidden||!sessionActive||!mediaActive||!ucrNativeRtpMode||!e2eeAdapterReady||
      restarting||peer?.connectionState!=="connected"||!remoteStream||video?.srcObject!==remoteStream||
-     !video.muted||video.ended||!window.__ucrNativeRtpE2ee?.openedVideo)return;
-  if(video.paused)video.play?.().catch(()=>{});
+     !video.muted||video.ended||!window.__ucrNativeRtpE2ee?.openedVideo)return false;
+  const resume=video.paused&&typeof video.play==="function";
+  if(resume)video.play().catch(()=>{});
   const last=window.__ucrVideoCounters?.lastRenderedAt;
-  if(last&&Date.now()-last>=1500&&window.__ucrNativeRtpHealth?.last?.openedVideoDelta>0)
+  if(requestHint&&last&&Date.now()-last>=1500&&window.__ucrNativeRtpHealth?.last?.openedVideoDelta>0)
     window.ucrRequestRemoteVideoKeyframe?.();
+  return resume;
 }
 function policyAllows(kind){
   // First-party Direct Calls require a verified VIDEO acceptance for every
