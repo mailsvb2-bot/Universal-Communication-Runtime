@@ -1582,6 +1582,38 @@ await check("R16 the loss report can arrive just before ICE verification complet
     if(keep)assert.equal(H(s).quality.videoCapBps,24000);
   }
 });
+await check("R15 verified new path keeps a flowing small picture through the old loss hold",async()=>{
+  for(const mode of ["live","cached","new-loss","video-loss","under-budget","unverified","other-pair","frozen","queue","camera-off"]){
+    const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
+    await s.step(10);
+    assert.equal(H(s).quality.target,1,mode);
+    const speech=H(s).quality.audioCapBps;
+    s.c.restarting={ice:true};
+    s.remoteLoss=.55;
+    if(mode==="queue")s.bufferMs=500;
+    await s.step(2);
+    s.remoteLoss=0;
+    await s.step(1);
+    if(mode!=="unverified")pc.__ucrRecoveredPath={at:s.now+200,pairId:mode==="other-pair"?"old":"p"};
+    s.c.restarting=false;
+    if(mode==="cached")s.reportTimestamp=s.now;
+    if(mode==="new-loss")s.remoteLoss=.06;
+    if(mode==="video-loss")s.videoLoss=.08;
+    if(mode==="under-budget")s.bwe=95000;
+    if(mode==="frozen")s.noVideo=true;
+    if(mode==="camera-off")s.camera.enabled=false;
+    await s.step(1);
+    const keep=mode==="live";
+    assert.equal(H(s).quality.videoCapBps,keep?24000:0,mode);
+    if(keep){
+      assert.equal(H(s).quality.audioCapBps,speech,mode);
+      assert.equal(H(s).audio.outboundLossPressure,true,"the speech protection stays active");
+      s.remoteLoss=.06;
+      await s.step(1);
+      assert.equal(H(s).quality.target,0,"fresh loss still protects speech");
+    }
+  }
+});
 await check("R14 recover a queued mobile call when Opus cap changes keep resetting the loss window",async()=>{
   for(const mode of ["combined","cached","short-queue","missing-output","late-poll"]){
     const st=audioQueue(harness({bwe:56000}));

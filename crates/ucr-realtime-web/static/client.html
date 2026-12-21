@@ -3506,7 +3506,19 @@ function ucrStartNativeRtpHealth(pc){
     // The health sampler may see that RR one tick *before* restartIce
     // finishes checking playout. Match it only after verification, on the
     // same route, and never extend the allowance to a second bad report.
-    const recoveringPicture=firstAdverseReport&&outboundLevel>=3&&quality>=1&&
+    const directMedia=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true;
+    // Two clean independent speech reports can straddle verification while
+    // the old loss hold is still running. On the verified pair, keep only
+    // an already advancing camera at the same reduced cap. Do not clear
+    // the speech hold or readmit a stopped camera on that evidence.
+    const screenSender=pc.getSenders().find(s=>s.__ucrScreen&&s.track?.readyState==="live");
+    const cleanAfterRepair=directMedia&&!screenSender&&cur.aRemoteFresh&&cur.aRemoteLoss<0.01&&cleanReports>=2&&
+      repaired&&repaired.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=2500&&
+      !health.pairChanged&&!document.hidden&&videoProgress&&lastSentVideoAt===now&&
+      cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&!health.audio.lossPressure&&
+      health.neteq.last?.concealedPct<5&&health.voice.measuredWireBps>0&&
+      pc.getSenders().some(s=>!s.__ucrScreen&&s.track?.kind==="video"&&configuredTracks.get(s)===s.track);
+    const recoveringPicture=(firstAdverseReport||cleanAfterRepair)&&outboundLevel>=3&&quality>=1&&
       repaired?.pairId===selectedPairId&&(cur.pair==="succeeded"||checking)&&
       lastOutboundLossPressureAt>=repaired.at-1250&&lastOutboundLossPressureAt<=repaired.at+2500&&
       (cur.ice==="connected"||cur.ice==="completed")&&cur.dtls==="connected"&&
@@ -3531,8 +3543,6 @@ function ucrStartNativeRtpHealth(pc){
     // A wide, proven voice path can stay stuck on tier zero when each
     // fresh report has modest packet loss. Readmit only the bounded base
     // picture: never use this evidence for ordinary promotion or probing.
-    const screenSender=pc.getSenders().find(s=>s.__ucrScreen&&s.track?.readyState==="live");
-    const directMedia=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true;
     const voiceFirstCandidate=directMedia&&!screenSender&&(quality===0||voiceFirstPicture)&&outboundLevel>0&&outboundLevel<4&&
       tierFor>=2&&bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
