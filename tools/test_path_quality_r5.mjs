@@ -78,6 +78,22 @@ function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
 const H=st=>st.c.window.__ucrNativeRtpHealth;
 const videoChanges=st=>st.changes.filter(x=>x.kind==="video");
 
+await check("R15 first direct camera encoding is capped before the first stats sample",async()=>{
+  const direct=harness();
+  await direct.c.window.__ucrApplyNativeCameraIntent(null,true);
+  assert.equal(videoChanges(direct).at(-1)?.maxBitrate,100000);
+  assert.equal(videoChanges(direct).at(-1)?.active,true);
+  assert.equal(direct.changes.some(change=>change.kind==="audio"),false);
+  assert.equal(H(direct).quality.target,null,"priming does not pretend a tier was proven");
+  direct.camera.enabled=false;
+  await direct.c.window.__ucrApplyNativeCameraIntent(null,true);
+  assert.equal(videoChanges(direct).at(-1)?.active,false);
+
+  const group=harness({claims:{call_id:"group-call"}});
+  await group.c.window.__ucrApplyNativeCameraIntent(null,true);
+  assert.equal(videoChanges(group).at(-1)?.maxBitrate,undefined,"group sender policy is unchanged");
+});
+
 await check("degraded-path evidence (pure)",async()=>{
   const c={};vm.runInNewContext(helpers+"\nthis.f=ucrPathDegradedReason;this.g=ucrSlowRecvGapMs;this.t=ucrNativeTierFor;",c);
   const t=(o={})=>({inProgress:false,loss:0,rttMs:50,audioIn:true,concealedPct:0,...o});

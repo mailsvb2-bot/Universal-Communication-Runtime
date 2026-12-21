@@ -4002,8 +4002,11 @@ function ucrStartNativeRtpHealth(pc){
   // A user-disabled camera stops the video encoding instead of sending
   // black frames, so receivers can tell "camera off" (audio continues, no
   // video packets) from lost video. Re-enabling restarts it with a keyframe.
-  async function applyCameraIntent(pauseFor=null){
+  async function applyCameraIntent(pauseFor=null,primeStartup=false){
     if(!owned())return;
+    if(primeStartup&&(quality!==null||typeof claims==="undefined"||
+       claims?.call_id?.startsWith("fp-m-")!==true||
+       pc.getSenders().some(s=>s.__ucrScreen&&s.track?.readyState==="live")))return;
     cameraDirty=true;
     const verify=()=>restarting===pauseFor&&pauseFor?.phase==="verify"&&pc.signalingState==="stable";
     if(qualityBusy||voice.busy||mediaMutation||(pauseFor?!verify():!!restarting))return;
@@ -4016,7 +4019,12 @@ function ucrStartNativeRtpHealth(pc){
         if(!params.encodings?.length)continue;
         const on=!pauseFor&&sender.track.enabled&&sender.track.readyState==="live"&&
           (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&quality!==0;
-        for(const enc of params.encodings)enc.active=on;
+        const startupRate=Math.max(1,Math.floor(
+          (typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"?UCR_VIDEO_TIER_FLOOR_BPS[1]:100000)/params.encodings.length));
+        for(const enc of params.encodings){
+          enc.active=on;
+          if(primeStartup)enc.maxBitrate=Math.min(enc.maxBitrate??startupRate,startupRate);
+        }
         try{await sender.setParameters(params);}catch(_){if(owned())health.quality.failures++;}
       }
     })();
@@ -6683,6 +6691,9 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     if(typeof ucrIceGather!=="undefined"&&!ucrIceGather.startedAt)ucrIceGather.startedAt=performance.now();
     await pc.setLocalDescription(answer);
     ensureOwnedPeer();
+    // Bound the already attached direct-call camera before remote answer
+    // acceptance, rather than letting it burst until the first stats tick.
+    if(ucrNativeRtpMode){await window.__ucrApplyNativeCameraIntent?.(null,true);ensureOwnedPeer();}
     if(mode==="private")ucrRequireRelay(pc,pc.localDescription.sdp);
     if(typeof ucrRecordDiagnostic==="function")
       ucrRecordDiagnostic("WebRTC local answer ready","webrtc");
