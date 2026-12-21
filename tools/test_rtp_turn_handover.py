@@ -83,6 +83,39 @@ class CameraStageTraceTests(unittest.TestCase):
         self.assertIsNone(trace[1]["sent"])
         self.assertEqual(trace[1]["camera"], 2)
 
+    def test_late_video_repair_separates_buffer_emit_decode_and_paint(self):
+        # Reproduce the shape of the 5%/+180 ms incident: a NACK and
+        # arriving RTP, then a late burst of frames, still no presentation.
+        common = dict(path=2, attempt=0, ready=True, receiverKey="video-1")
+        before = common | dict(t=0, received=40, recvNack=1, decoded=8, camera=8,
+                               jbEmitted=8, jbDelay=0.8, jbTarget=0.64,
+                               procDelay=0.96, decodeTime=0.08, framesDropped=0)
+        waiting = before | dict(t=100, received=41, recvNack=2)
+        release = waiting | dict(t=200, received=43, decoded=12,
+                                  jbEmitted=12, jbDelay=2.2, jbTarget=1.36,
+                                  procDelay=2.56, decodeTime=0.12, framesDropped=1)
+        rows = [before, waiting, release]
+        trace = camera_stage_trace(dict(t=200, path=2, samples=rows), 0)
+        first, last = trace
+        self.assertEqual((first["received"], first["recvNack"], first["jbEmitted"], first["decoded"]),
+                         (1, 1, 0, 0))
+        self.assertIsNone(first["receiver_mean_ms"]["jitter_buffer"])
+        self.assertEqual((last["jbEmitted"], last["decoded"], last["camera"], last["framesDropped"]),
+                         (4, 4, 0, 1))
+        self.assertEqual(last["receiver_mean_ms"],
+                         dict(jitter_buffer=350.0, jitter_target=180.0, processing=400.0, decode=10.0))
+
+    def test_video_latency_is_unknown_after_stream_rotation_or_counter_reset(self):
+        before = dict(t=0, attempt=1, path=2, ready=True, receiverKey="old",
+                      jbEmitted=8, jbDelay=0.8, decoded=8, decodeTime=0.08)
+        after = before | dict(t=100, jbEmitted=10, jbDelay=0.1, decoded=10, decodeTime=0.12)
+        for override in ({}, {"receiverKey": "new"}, {"ready": False}, {"jbDelay": None},
+                         {"jbEmitted": 8, "jbDelay": 1.0}):
+            with self.subTest(override=override):
+                rows = [before, after | override]
+                trace = camera_stage_trace(dict(t=100, path=2, samples=rows), 1)
+                self.assertIsNone(trace[0]["receiver_mean_ms"]["jitter_buffer"])
+
     def test_capture_is_independent_of_replaced_or_unreported_rtp(self):
         rows = [dict(t=i * 100, path=2, attempt=1, ready=True, captured=10 + i,
                      sourceKey="capture-1" if i < 3 else "capture-2",

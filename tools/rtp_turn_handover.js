@@ -200,7 +200,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         energy:row.energy,openedAudio:row.openedAudio,ready:row.ready||row.checking,
         // Diagnose a freeze at the stage it occurs. Missing reporting stays null;
         // it must never be treated as evidence of zero progress.
-        senderKey:sendVideo?.id??null,sourceKey:cameraSource?.id??null,receiverKey:video?.id??null,
+        senderKey:sendVideo?.id??null,sourceKey:cameraSource?.id??null,receiverKey:video?JSON.stringify([video.id,video.ssrc]):null,
         captured:cameraSource?.frames??null,
         encoded:sendVideo?.framesEncoded??null,sent:sendVideo?.packetsSent??null,
         sendNack:sendVideo?.nackCount??null,sendPli:sendVideo?.pliCount??null,
@@ -208,6 +208,9 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         received:video?.packetsReceived??null,lost:video?.packetsLost??null,
         recvNack:video?.nackCount??null,recvPli:video?.pliCount??null,
         openedVideo:row.openedVideo,decoded:video?.framesDecoded??null,
+        jbEmitted:video?.jitterBufferEmittedCount??null,jbDelay:video?.jitterBufferDelay??null,
+        jbTarget:video?.jitterBufferTargetDelay??null,procDelay:video?.totalProcessingDelay??null,
+        decodeTime:video?.totalDecodeTime??null,framesDropped:video?.framesDropped??null,
         tier:row.tier??null,cap:row.cap??null,basePicture:row.basePicture??false,
         admission:{bwe:row.bwe??null,wire:row.wire??null,rr:row.rr??null,
           audioLoss:health?.voice?.remoteLoss??null,videoLoss:health?.video?.remoteLoss??null,

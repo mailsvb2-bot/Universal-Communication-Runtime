@@ -446,7 +446,8 @@ def all_continuous(results):
 def camera_stage_trace(row, attempt, *, horizon_ms=1400):
     """Report a bounded, same-path timeline; never difference across a reset."""
     sender = ("encoded", "sent", "sendNack", "sendPli", "retransmitted")
-    receiver = ("received", "lost", "recvNack", "recvPli", "decoded")
+    receiver = ("received", "lost", "recvNack", "recvPli", "decoded", "jbEmitted",
+                "jbDelay", "jbTarget", "procDelay", "decodeTime", "framesDropped")
     fields = ("captured", *sender, *receiver, "openedVideo", "camera")
     identities = {"captured": "sourceKey", **dict.fromkeys(sender, "senderKey"), **dict.fromkeys(receiver, "receiverKey")}
     end = row["t"]
@@ -466,7 +467,18 @@ def camera_stage_trace(row, attempt, *, horizon_ms=1400):
                 valid = valid and before.get(identity) is not None and before.get(identity) == after.get(identity)
             # The WebRTC total packetsLost may legitimately decrease after repair.
             deltas[field] = new - old if valid and (new >= old or field == "lost") else None
+        def mean_ms(total, frames):
+            added, count = deltas[total], deltas[frames]
+            return round(1000 * added / count, 3) if added is not None and count else None
+
+        # Processing includes buffering; these are independent means, not
+        # additive stages. Emit no timing when no new frame finished a stage.
+        receiver_mean_ms = dict(jitter_buffer=mean_ms("jbDelay", "jbEmitted"),
+                                jitter_target=mean_ms("jbTarget", "jbEmitted"),
+                                processing=mean_ms("procDelay", "decoded"),
+                                decode=mean_ms("decodeTime", "decoded"))
         trace.append(dict(end_ms_ago=round(end - after["t"]), interval_ms=round(elapsed),
+                          receiver_mean_ms=receiver_mean_ms,
                           tier=after.get("tier"), cap=after.get("cap"), base_picture=after.get("basePicture"),
                           **deltas))
     return trace
