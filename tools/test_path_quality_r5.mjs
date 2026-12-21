@@ -82,12 +82,27 @@ await check("R15 first direct camera encoding is capped before the first stats s
   const direct=harness();
   await direct.c.window.__ucrApplyNativeCameraIntent(null,true);
   assert.equal(videoChanges(direct).at(-1)?.maxBitrate,100000);
+  assert.equal(videoChanges(direct).at(-1)?.maxFramerate,8);
+  assert.equal(videoChanges(direct).at(-1)?.scaleResolutionDownBy,4);
   assert.equal(videoChanges(direct).at(-1)?.active,true);
   assert.equal(direct.changes.some(change=>change.kind==="audio"),false);
   assert.equal(H(direct).quality.target,null,"priming does not pretend a tier was proven");
   direct.camera.enabled=false;
   await direct.c.window.__ucrApplyNativeCameraIntent(null,true);
   assert.equal(videoChanges(direct).at(-1)?.active,false);
+
+  const narrow=harness(),camera=narrow.c.peer.getSenders()[1];
+  const initial=[{maxBitrate:24000,maxFramerate:5,scaleResolutionDownBy:6},{}];
+  let applied;
+  camera.getParameters=()=>({encodings:initial.map(enc=>({...enc}))});
+  camera.setParameters=async p=>{applied=p.encodings;};
+  await narrow.c.window.__ucrApplyNativeCameraIntent(null,true);
+  assert.equal(applied[0].maxBitrate,24000);
+  assert.equal(applied[0].maxFramerate,5);
+  assert.equal(applied[0].scaleResolutionDownBy,6);
+  assert.equal(applied[1].maxBitrate,50000);
+  assert.equal(applied[1].maxFramerate,8);
+  assert.equal(applied[1].scaleResolutionDownBy,4);
 
   const group=harness({claims:{call_id:"group-call"}});
   await group.c.window.__ucrApplyNativeCameraIntent(null,true);

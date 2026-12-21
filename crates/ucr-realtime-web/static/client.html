@@ -3364,6 +3364,7 @@ function ucrStartNativeRtpHealth(pc){
   let videoReadySince=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,startupBaseUntil=0,startupVideoGraceAt=0;
   let startupCameraProven=false;
+  const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const routeCamera={at:null,tier:1,healthySince:0};
   let restartVideoPressure=null,screenParamsBusy=false,screenParamsDirty=false;
   let lastScreenTrack=null,screenCapPlan=null,appliedScreen=null,screenRetry=null;
@@ -3930,7 +3931,7 @@ function ucrStartNativeRtpHealth(pc){
       // Most of the way to the next tier: its frame rate and resolution.
       if(nextFloor&&extraBps>=0.66*nextFloor)Object.assign(caps[target],{maxFramerate:caps[target+1].maxFramerate,scaleResolutionDownBy:caps[target+1].scaleResolutionDownBy});
     }
-    if(videoCap!==null&&target>0){caps[target].maxBitrate=videoCap;caps[target].maxFramerate=videoCap>=80000?8:5;caps[target].scaleResolutionDownBy=4;}
+    if(videoCap!==null&&target>0)Object.assign(caps[target],boundedCamera,{maxBitrate:videoCap,maxFramerate:videoCap>=80000?boundedCamera.maxFramerate:5});
     const upApplies=upCap>0&&!routeCameraLimit&&target===1&&!improve&&(videoCap===null||upResidual);
     if(upApplies)caps[1].maxBitrate=Math.max(caps[1].maxBitrate,upCap);
     // Bound a probe by the estimate left after the minimum voice allocation.
@@ -4023,7 +4024,14 @@ function ucrStartNativeRtpHealth(pc){
           (typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"?UCR_VIDEO_TIER_FLOOR_BPS[1]:100000)/params.encodings.length));
         for(const enc of params.encodings){
           enc.active=on;
-          if(primeStartup)enc.maxBitrate=Math.min(enc.maxBitrate??startupRate,startupRate);
+          if(primeStartup){
+            // A bitrate cap alone still permits a large first reference frame.
+            // Use the ordinary bounded-picture geometry before the first
+            // adaptation; preserve stricter sender settings in every layer.
+            enc.maxBitrate=Math.min(enc.maxBitrate??startupRate,startupRate);
+            enc.maxFramerate=Math.min(enc.maxFramerate??boundedCamera.maxFramerate,boundedCamera.maxFramerate);
+            enc.scaleResolutionDownBy=Math.max(enc.scaleResolutionDownBy??1,boundedCamera.scaleResolutionDownBy);
+          }
         }
         try{await sender.setParameters(params);}catch(_){if(owned())health.quality.failures++;}
       }
