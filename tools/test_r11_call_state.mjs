@@ -67,6 +67,36 @@ await check("video stays available while a subscribed audio stream fails to open
   }
 });
 
+await check("a paused audio output cannot be mistaken for healthy speech during video fallback",async()=>{
+  const src=slice("const UCR_CALL_STATE_TEXT=","};\n")+slice("const UCR_CALL_MEDIA_FRESH_MS=","\n")+
+    slice("const ucrCallStateOwner=","};\n")+slice("function ucrComputeCallState(now){","\n}\n");
+  const frames={openedAudio:0,openedVideo:0,openedScreen:0};
+  const audio={inPackets:0,playoutCounterAvailable:true,playout:{lastPlayoutAt:0}};
+  const sink={srcObject:{},paused:false,muted:false,volume:1};
+  const c={window:{__ucrNativeRtpE2ee:frames,__ucrNativeRtpHealth:{quality:{target:0},audio}},
+    sessionActive:true,ucrNativeRtpMode:true,claims:{},peer:{},sessionLifecycleGeneration:1,
+    receiveSubscriptionFingerprint:'[{"media_kind":1}]',ucrNativeRtpAudio:sink,
+    ucrNativeCameraIntent:()=>true,ucrLocalTrackFor:()=>({}),ui:{soundUnlock:{disabled:false}},
+    tr:key=>key==="enableSound"?"Включить звук":key};
+  vm.runInNewContext(src+"\nthis.f=ucrComputeCallState;",c);
+  c.f(1000);
+  function tick(now,{sample=true,video=true}={}){
+    audio.inPackets+=50;frames.openedAudio+=50;
+    if(video)frames.openedVideo+=10;
+    if(sample)audio.playout.lastPlayoutAt=now;
+    return c.f(now);
+  }
+  assert.equal(tick(2000).state,"videoLimited");
+  sink.paused=true; // existing output was interrupted while frames still arrive
+  const pause=tick(2500,{sample:false,video:false});
+  assert.equal(pause.state,"recovering");
+  assert.match(pause.reason,/Включить звук/);
+  sink.paused=false;
+  assert.equal(tick(3000,{sample:false}).state,"recovering","click alone does not confirm output");
+  assert.equal(tick(4000).state,"recovering","one sample is not renewed audio continuity");
+  assert.equal(tick(5000).state,"videoLimited","the same call returns to the degraded video state after audio proof");
+});
+
 await check("server call_ended is terminal and precedes network recovery",async()=>{
   const fn=slice("function ucrHandleHeartbeatFailure(generation,e){","\n}\n");
   const calls=[];

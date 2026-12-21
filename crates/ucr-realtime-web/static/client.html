@@ -4584,7 +4584,7 @@ function ucrStartNativeRtpHealth(pc){
     // plays): the other side minimized the browser (mobile browsers stop the
     // camera), turned the camera off, or its sender is protecting voice on a
     // weak link. Say so instead of implying a fault on this side.
-    const note=remoteCameraOff?(english?"Remote video paused (app minimized, camera off or weak network); audio continues":"Видео собеседника приостановлено (свёрнуто приложение, выключена камера или слабая сеть); звук идёт"):
+    const note=remoteCameraOff?(english?"Remote video paused (app minimized, camera off or weak network)":"Видео собеседника приостановлено (свёрнуто приложение, выключена камера или слабая сеть)"):
       videoStalled?(english?"Restoring video…":"Восстанавливаем видео…"):null;
     if(note!==videoNote&&owned()){
       videoNote=note;
@@ -8090,6 +8090,14 @@ function ucrComputeCallState(now){
   if(suspended||(!audioOk&&!videoOk&&!screenOk)){
     if(expectedAudio)o.recoverAudio=true;
     return {state:"recovering",reason:""};
+  }
+  // A paused native element is direct output evidence, not a packet-loss
+  // inference. Don't show "audio OK" during its grace window. Keep this on
+  // the existing recovery path so a click alone never confirms sound.
+  if(expectedAudio&&paused&&!sink.muted&&sink.volume>0){
+    o.recoverAudio=true;
+    const canUnlock=typeof ui!=="undefined"&&ui.soundUnlock&&!ui.soundUnlock.disabled;
+    return {state:"recovering",reason:canUnlock?'Нажмите «'+tr("enableSound")+'»':"Восстанавливаем звук"};
   }
   if(expectedAudio&&(!audioOk||outputBlocked)&&o.audioBlockedSince&&now-o.audioBlockedSince>=2000)
     o.recoverAudio=true;
