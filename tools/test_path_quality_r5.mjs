@@ -1614,6 +1614,37 @@ await check("R15 verified new path keeps a flowing small picture through the old
     }
   }
 });
+await check("R15 verified repair does not blank an already running voice-first picture",async()=>{
+  for(const mode of ["verified","cached","wrong-pair","fresh-loss","no-budget","no-frames"]){
+    const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
+    s.cameraInitiallyFlowing=true;
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,(st,i)=>{st.bwe=i?330000:NaN;st.remoteLoss=.027;st.videoLoss=0;});
+    const h=H(s),voice=h.quality.audioCapBps;
+    assert.equal(h.quality.voiceFirstBasePicture,true,mode);
+    assert.equal(h.quality.videoCapBps,24000,mode);
+    s.c.restarting={ice:true};
+    s.remoteLoss=.06;
+    await s.step(2);
+    s.remoteLoss=0;
+    await s.step(1);
+    pc.__ucrRecoveredPath={at:s.now+200,pairId:mode==="wrong-pair"?"old":"p"};
+    s.c.restarting=false;
+    if(mode==="cached")s.reportTimestamp=s.now;
+    if(mode==="fresh-loss")s.remoteLoss=.08;
+    if(mode==="no-budget")s.bwe=95000;
+    if(mode==="no-frames")s.noVideo=true;
+    await s.step(1);
+    assert.equal(h.quality.videoCapBps,mode==="verified"?24000:0,mode);
+    if(mode==="verified"){
+      assert.equal(h.quality.audioCapBps,voice,"do not steal from voice");
+      assert.equal(h.audio.outboundLossPressure,true,"the loss hold is still active");
+      s.remoteLoss=.08;
+      await s.step(1);
+      assert.equal(h.quality.videoCapBps,0,"fresh loss still shuts the camera allocation");
+    }
+  }
+});
 await check("R14 recover a queued mobile call when Opus cap changes keep resetting the loss window",async()=>{
   for(const mode of ["combined","cached","short-queue","missing-output","late-poll"]){
     const st=audioQueue(harness({bwe:56000}));

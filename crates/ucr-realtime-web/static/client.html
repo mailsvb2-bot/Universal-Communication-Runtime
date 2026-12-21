@@ -3592,9 +3592,13 @@ function ucrStartNativeRtpHealth(pc){
     else if(quality===null&&cur.aRemoteFresh&&now-startedAt<=8000&&!startupBaseUntil)startupBaseUntil=now+6000;
     const startupBase=admitStartupVideo&&now<startupBaseUntil;
     const resumeBase=voiceFirstCandidate&&voiceFirstSince>0&&now-voiceFirstSince>=3000;
-    const basePicture=startupBase||resumeBase;
     const retainLow=!qualityProbing&&!smallPicture&&residual>=32000&&
       (recoveringPicture||lossLowHold||((outboundLevel===2||keepPicture)&&quality===1&&tierFor<=1));
+    // The existing voice-first 24k picture must not bypass the verified
+    // repair exception and fall straight to audio-only. Keep that same
+    // picture without clearing the speech hold or permitting promotion.
+    const retainRepairedBase=voiceFirstPicture&&cleanAfterRepair&&recoveringPicture&&retainLow;
+    const basePicture=startupBase||resumeBase||retainRepairedBase;
     if(basePicture)target=1;
     else if(voiceFirstPicture&&outboundLevel>0)target=0;
     else if(outboundLevel>=2)target=retainLow?1:Math.min(target,Math.max(0,tierFor-1));
