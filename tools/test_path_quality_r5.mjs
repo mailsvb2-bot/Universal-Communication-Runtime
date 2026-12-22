@@ -1949,6 +1949,40 @@ await check("R16 independent clean reports separated by cached ticks preserve th
     if(mode==="sparse")assert.equal(videoChanges(s).at(-1).maxBitrate,100000);
   }
 });
+await check("R16 verified repaired route uses the completed speech hold for its first bounded picture",async()=>{
+  for(const mode of ["verified","unverified","wrong-pair","cached","renewed-loss","queue","concealment","new-route","narrow","hidden","camera-off"]){
+    const s=audioQueue(harness({bwe:56000}));
+    await s.step(12);
+    const raw=s.c.peer.getStats,pc=s.c.peer;
+    let route="mobile";
+    pc.getStats=async()=>{
+      const m=await raw();m.set(route,m.get("p"));m.get("t").selectedCandidatePairId=route;return m;
+    };
+    s.bwe=470000;s.remoteLoss=.06;await s.step(2);
+    const voice=H(s).quality.audioCapBps;
+    assert.equal(H(s).quality.target,0,mode);
+    if(mode!=="unverified")pc.__ucrRecoveredPath={at:s.now,pairId:mode==="wrong-pair"?"old":route,kind:"handover"};
+    s.remoteLoss=0;
+    await s.step(2);
+    assert.equal(H(s).quality.target,0,"no picture with only two reports: "+mode);
+    if(mode==="cached")s.reportTimestamp=s.now;
+    if(mode==="renewed-loss")s.remoteLoss=.06;
+    if(mode==="queue")s.bufferMs=500;
+    if(mode==="concealment")s.concealed+=7000;
+    if(mode==="new-route")route="second";
+    if(mode==="narrow")s.bwe=138000;
+    if(mode==="hidden")s.c.document.hidden=true;
+    if(mode==="camera-off")s.camera.enabled=false;
+    await s.step(1);
+    assert.equal(H(s).quality.target,mode==="verified"?1:0,mode);
+    if(mode==="verified"){
+      assert.equal(H(s).quality.videoCapBps,100000,"only the base tier comes back");
+      assert.ok(H(s).quality.audioCapBps>=voice,"never reduce existing voice to start camera");
+      s.remoteLoss=.08;s.bwe=138000;await s.step(1);
+      assert.equal(H(s).quality.target,0,"renewed severe loss with insufficient budget still sheds video");
+    }
+  }
+});
 await check("R15 moving a live thumbnail between networks cannot penalize the new route",async()=>{
   for(const mode of ["weak","viable"]){
     const st=senderWithFeedback(52000);st.overhead=154;

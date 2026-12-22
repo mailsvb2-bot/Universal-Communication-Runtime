@@ -3397,7 +3397,7 @@ function ucrStartNativeRtpHealth(pc){
       pc.getSenders().some(s=>s.track?.kind==="video"&&!s.__ucrScreen&&s.track.enabled&&!s.track.muted&&s.track.readyState==="live");
   }
   health.quality.probes=0;health.quality.probeFailures=0;
-  async function adaptNativeSender(cur,now,outboundLevel,receipt){
+  async function adaptNativeSender(cur,now,outboundLevel,receipt,speechHoldReleased){
     let bwe=cur.bwe;
     if(!owned()||qualityBusy||voice.busy||mediaMutation)return;
     if(restarting){
@@ -3462,7 +3462,7 @@ function ucrStartNativeRtpHealth(pc){
     // Opus rate, and tier 0 (24 kbit/s Opus) measurably hurt speech under loss.
     const residual=typeof ucrNativeVideoBudget==="function"?ucrNativeVideoBudget(
       bwe,audioTierBps[0],health.voice.overheadBytes,packetMs,health.voice.measuredWireBps):0;
-    let target=tierFor,probing=false,abortProbe=false,thumbnail=false;
+    let target=tierFor,probing=false,abortProbe=false,thumbnail=false,completedHoldPicture=false;
     const videoProgress=lastSentVideoAt>0&&lastCleanVideoAt>0&&now-lastSentVideoAt<3000&&now-lastCleanVideoAt<6000;
     // Retaining a flowing picture at 24k needs less than starting one.
     // Permit a direct step down from HD as well as an existing low cap.
@@ -3734,7 +3734,18 @@ function ucrStartNativeRtpHealth(pc){
           else if(!cur.aRemoteFresh)return;
         }
         if(!videoReadySince)videoReadySince=now;
-        if(now-videoReadySince<3000)return;
+        // The current verified repair already earned three independent clean
+        // speech reports and a three-second quiet loss hold. Do not demand a
+        // second independent three-second wait to admit exactly tier one.
+        // Require the existing overlapping readiness evidence, current
+        // playout (including the first high queue sample), and room for the
+        // full base camera without reducing the applied voice allocation.
+        completedHoldPicture=directMedia&&!screenSender&&speechHoldReleased&&
+          recoverySpeech&&videoReadyReportAt>0&&cur.aRemoteFresh&&cleanReports>=3&&
+          repaired?.pairId===selectedPairId&&repaired.at>=lastHandoverAt-1500&&now>=repaired.at&&now-repaired.at<=15000&&
+          health.neteq.last?.jbMs!==null&&health.neteq.last?.jbMs<300&&
+          videoLossCap===4&&health.voice.measuredWireBps>0&&bwe*0.85>=reserve(voiceCap)+100000;
+        if(now-videoReadySince<3000&&!completedHoldPicture)return;
         videoReadyReportAt=0;
         target=1;
       }else{
@@ -3769,10 +3780,10 @@ function ucrStartNativeRtpHealth(pc){
     let upliftWire=0;
     // First low-picture admission must still install the normal voice tier;
     // a camera cap is not a reason to leave Opus at its startup fallback.
-    const preserveBaseVoice=(basePicture&&(!primedLowStartup||qualityAudioTier!==null))||(voiceFirstPicture&&!validBwe);
+    const preserveBaseVoice=completedHoldPicture||(basePicture&&(!primedLowStartup||qualityAudioTier!==null))||(voiceFirstPicture&&!validBwe);
     const preserveUnmeasuredVoice=lossWithoutBwe&&qualityAudioTier!==null;
     if(preserveBaseVoice||preserveUnmeasuredVoice)audioTier=qualityAudioTier??audioTier;
-    if(!basePicture&&validBwe&&target>=1&&!lowVideo&&!probing&&!thumbnail&&videoLossCap===4&&
+    if(!basePicture&&!completedHoldPicture&&validBwe&&target>=1&&!lowVideo&&!probing&&!thumbnail&&videoLossCap===4&&
        health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
        typeof ucrVoiceWireBps==="function"&&typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"){
       const over=health.voice.overheadBytes??160,hold=outboundLevel>0||retainLow;
@@ -4493,7 +4504,9 @@ function ucrStartNativeRtpHealth(pc){
     const recent=t=>t>0&&now-t<6000;
     // A quiet interval with three distinct clean receiver reports can
     // release the loss hold early. Missing or repeated reports cannot.
-    if(cleanReports>=3&&now-lastOutboundLossPressureAt>=3000){
+    const speechHoldReleased=cur.aRemoteFresh&&cur.aRemoteLoss<0.01&&cleanReports>=3&&
+      lastOutboundLossPressureAt>0&&now-lastOutboundLossPressureAt>=3000;
+    if(speechHoldReleased){
       lastOutboundLossPressureAt=lastOutboundReductionAt=lastOutboundProbeAbortAt=lastOutboundSevereAt=0;
     }
     const outboundLevel=recent(lastOutboundSevereAt)?4:
@@ -4535,7 +4548,7 @@ function ucrStartNativeRtpHealth(pc){
     health.voice.encoderBps=cur.aTarget;
     if(cur.vRemoteFresh&&cur.vRemoteLoss<0.01)lastCleanVideoAt=now;
     if(prev&&!health.pairChanged&&cur.sealedVideo>prev.sealedVideo&&cur.framesEncoded>prev.framesEncoded)lastSentVideoAt=now;
-    void adaptNativeSender(cur,now,outboundLevel,receipt);
+    void adaptNativeSender(cur,now,outboundLevel,receipt,speechHoldReleased);
     // A user toggle may have arrived mid-restart. Even when the estimate
     // disappears or a promotion is waiting, apply the current camera intent.
     if(cameraDirty)void applyCameraIntent();
