@@ -1057,6 +1057,7 @@ function ucrDiagnosticReport(){
     // Which client a field dump came from. Public, no secrets; bump with
     // every client change so a dump can be matched to a patch series.
     clientBuild:UCR_CLIENT_BUILD,
+    releaseEvidence:ucrReleaseEvidence(),
     capturedAt:new Date().toISOString(),
     preDisconnect:ucrPreLeaveSnapshot,
     page:"conference",
@@ -1435,7 +1436,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-19-r15-e01-control-trace";
+const UCR_CLIENT_BUILD="2026-12-22-r15-source-bound-residual";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -1444,6 +1445,17 @@ const ENDPOINT_WASM_MODULE_URL="./endpoint-wasm/ucr_endpoint_wasm.js";
 // Revision-addressed E2EE assets (see /start): the gateway's import map
 // remaps and SRI-pins the modules; the WASM binary is fetched with SRI from
 // its immutable revision URL. Absent: the no-store logical URLs.
+// Public source/asset binding comes only from the gateway's verified release
+// metadata, not a local browser flag or the handover manifest.
+function ucrReleaseEvidence(){
+  try{
+    const node=document.getElementById("ucr-asset-revision");
+    const value=node?JSON.parse(node.textContent||"null"):null;
+    const assetRevision=/^[a-f0-9]{32}$/.test(value?.revision||"")?value.revision:null;
+    const sourceSha=/^[a-f0-9]{40}$/.test(value?.sourceSha||"")?value.sourceSha:null;
+    return {assetRevision,sourceSha:assetRevision?sourceSha:null};
+  }catch(_){return {assetRevision:null,sourceSha:null};}
+}
 function revisionedAsset(route){
   try{
     const node=document.getElementById("ucr-asset-revision");
@@ -3579,10 +3591,13 @@ function ucrStartNativeRtpHealth(pc){
     // delivering camera frames. A first moderate speech report on a wide
     // path must not treat that camera as a new probe or blank it outright.
     // A throttled sender already emitting frames can use the same reduced
-    // picture at tier 1 if it has clean video feedback. This is only
-    // initial admission: the larger tier requirement still applies to
-    // an unprimed camera and a repaired or recently switched transport.
-    const primedLowStartup=tierFor===1&&startupPrimedTrack&&settledPath&&
+    // picture at tier 1 or in a measured 32k residual at tier zero if it
+    // has clean video feedback. A 230k path can afford the existing 24k
+    // picture after ~109k encrypted speech, but cannot afford the regular
+    // 100k tier. This is only initial admission: unprimed cameras and
+    // repaired paths still need their own proof. Severe speech loss
+    // continues to stop the picture.
+    const primedLowStartup=(tierFor===1||(tierFor===0&&lowVideo))&&startupPrimedTrack&&settledPath&&
       pc.getSenders().some(s=>!s.__ucrScreen&&s.track===startupPrimedTrack)&&
       !repaired&&lastHandoverAt===null&&now-startedAt<=8000&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01;
     // A throttled encoder and independent receiver report need not advance

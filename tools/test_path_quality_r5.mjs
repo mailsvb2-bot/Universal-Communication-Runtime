@@ -2285,3 +2285,30 @@ await check("R15 a reduced camera cannot jump to a wider old allocation during h
 });
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");
+
+await check("R15 keep a proven startup camera within measured residual capacity without a full 100k tier",async()=>{
+  for(const mode of ["moderate","severe","narrow","missing-feedback"]){
+    const s=audioQueue(senderWithFeedback(230668));
+    s.cameraInitiallyFlowing=true;
+    s.fixedPackets=true;
+    s.c.ucrRtpReceipt=()=>({flowing:0,delta:0,at:s.now});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(1,st=>{st.bwe=NaN;st.remoteLoss=0;st.videoLoss=0;});
+    await s.step(1,st=>{
+      st.bwe=mode==="narrow"?150000:230668;
+      st.remoteLoss=mode==="severe"?.05078125:.0390625;
+      st.videoLoss=0;
+      st.noFeedback=mode==="missing-feedback";
+    });
+    const h=H(s);
+    if(mode==="moderate"){
+      assert.equal(s.c.ucrNativeTierFor(230668,h.voice.overheadBytes,h.voice.budgetPtime,h.voice.measuredWireBps),0);
+      assert.equal(h.quality.target,1,"current voice plus 24k camera fits despite no regular 100k video tier");
+      assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.videoProbe,false);
+      assert.ok(h.voice.measuredWireBps+32000<=230668*.8);
+    }else{
+      assert.equal(h.quality.target,0,mode);
+    }
+  }
+});

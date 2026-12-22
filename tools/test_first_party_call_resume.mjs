@@ -1032,3 +1032,19 @@ console.log("PASS: public MLS WASM loads in parallel with ringing, without signi
   }
   console.log("PASS C04: canonical client → /start → one fresh Join; rejected/ended/stopped and replaced Device do not re-enter");
 }
+
+// A field export must never substitute a declared client/build label for the
+// server's verified source-bound asset metadata.
+{
+  const html = readFileSync(new URL("../crates/ucr-realtime-web/static/client.html", import.meta.url), "utf8");
+  const helper = html.slice(html.indexOf("function ucrReleaseEvidence(){"), html.indexOf("function revisionedAsset(route){"));
+  const observed = (metadata) => {
+    const context = {document:{getElementById:()=>metadata ? {textContent:JSON.stringify(metadata)} : null}};
+    runInNewContext(helper + "\nthis.result=ucrReleaseEvidence();", context);
+    return JSON.parse(JSON.stringify(context.result));
+  };
+  assert.deepEqual(observed({revision:"a".repeat(32),sourceSha:"b".repeat(40)}),{assetRevision:"a".repeat(32),sourceSha:"b".repeat(40)});
+  assert.deepEqual(observed({sourceSha:"b".repeat(40)}),{assetRevision:null,sourceSha:null});
+  assert.deepEqual(observed({revision:"a".repeat(32),sourceSha:"fake"}),{assetRevision:"a".repeat(32),sourceSha:null});
+  assert.deepEqual(observed(null),{assetRevision:null,sourceSha:null});
+}

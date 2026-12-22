@@ -343,7 +343,7 @@ def _measured_gap(clock_row: dict, available: int | None, label: str) -> tuple[i
 
 
 def _paired_export(root: Path, endpoint: dict, marker: str, expected: str,
-                   stand_capture: datetime, seen_digests: set[str]) -> tuple[str, str]:
+                   stand_capture: datetime, seen_digests: set[str], revision: str) -> tuple[str, str, str | None]:
     require(isinstance(endpoint, dict) and endpoint.get("marker") == marker and
             endpoint.get("role") == expected, f"{expected}: no matching fixture marker")
     device = endpoint.get("device")
@@ -375,7 +375,18 @@ def _paired_export(root: Path, endpoint: dict, marker: str, expected: str,
     _require_relay(report, expected)
     protocol = ice.get("relayProtocol")
     require(protocol in ("udp", "tcp", "tls"), f"{expected}: selected TURN protocol unverified")
-    return device.strip(), protocol
+    release = report.get("releaseEvidence")
+    asset_revision = None
+    if release is not None:
+        require(isinstance(release, dict), f"{expected}: invalid release metadata")
+        source_sha, asset_revision = release.get("sourceSha"), release.get("assetRevision")
+        if source_sha is not None:
+            require(source_sha == revision, f"{expected}: export belongs to another source revision")
+            require(isinstance(asset_revision, str) and re.fullmatch(r"[a-f0-9]{32}", asset_revision) is not None,
+                    f"{expected}: source-bound asset revision missing")
+        else:
+            asset_revision = None
+    return device.strip(), protocol, asset_revision
 
 
 def _distribution(values: list[float]) -> dict[str, int | str | None]:
@@ -438,6 +449,8 @@ def handover_series(
     counts = dict(recovered=0, failed=0, missing=0)
     on_target = dict.fromkeys(roles, 0)
     joint_on_target = 0
+    bound_endpoints = 0
+    observed_asset_revisions: set[str] = set()
     protocols = {role: dict(udp=0, tcp=0, tls=0) for role in roles}
     markers, sessions, exports = provenance if provenance is not None else (set(), set(), set())
     for trial in trials:
@@ -461,9 +474,14 @@ def handover_series(
         endpoints = trial.get("endpoints")
         require(isinstance(endpoints, dict) and set(endpoints) == set(roles), "two marked device exports are required")
         stand_capture = _timestamp(trial.get("stand_capture_utc"))
-        devices, selected = zip(*[_paired_export(root, endpoints[role], marker, role, stand_capture, exports)
+        devices, selected, revisions = zip(*[_paired_export(root, endpoints[role], marker, role, stand_capture, exports, revision)
                                   for role in roles])
         require(devices[0] != devices[1], "the two receiver devices must differ")
+        for bound in revisions:
+            if bound is not None:
+                bound_endpoints += 1
+                observed_asset_revisions.add(bound)
+        require(len(observed_asset_revisions) <= 1, "mixed source-bound assets in one measurement series")
         if device_labels is not None:
             require(tuple(device_labels[role] for role in roles) == devices,
                     "receiver devices do not match the paired stand conditions")
@@ -507,6 +525,10 @@ def handover_series(
             "series_gate": ("pass" if in_budget else "fail") if enough else "insufficient_data",
             "started": started, "outcomes": counts, "percentile_samples": started - counts["missing"],
             "success_fraction": counts["recovered"] / started if started else None,
+            "release_binding": {"gate": "pass" if counts["recovered"] and bound_endpoints == 2 * counts["recovered"] else "unverified",
+                                "bound_recovered_endpoints": bound_endpoints,
+                                "recovered_endpoints": 2 * counts["recovered"],
+                                "asset_revision": next(iter(observed_asset_revisions), None)},
             "both_directions_in_target_attempts": joint_on_target,
             "both_directions_in_target_fraction": joint_on_target / started if started else None,
             "reliability": {"gate": reliability_gate, "confidence": RELIABILITY_CONFIDENCE,
@@ -583,6 +605,8 @@ def main() -> None:
     parser.add_argument("--handover-series", type=Path)
     parser.add_argument("--baseline-handover-series", type=Path,
                         help="compare the candidate series against a distinct revision on the identical stand trace")
+    parser.add_argument("--require-revision-binding", action="store_true",
+                        help="require source-bound browser assets in every recovered endpoint export")
     parser.add_argument("--require-reliability", action="store_true",
                         help="also require the 95%% lower success bound to reach 99.5%%")
     parser.add_argument("--audio-one-way-ms", type=float)
@@ -602,8 +626,8 @@ def main() -> None:
     else:
         if args.baseline_handover_series:
             parser.error("--baseline-handover-series requires --handover-series")
-        if args.require_reliability:
-            parser.error("--require-reliability requires --handover-series")
+        if args.require_reliability or args.require_revision_binding:
+            parser.error("series-specific requirements require --handover-series")
         if args.pc is None or args.phone is None:
             parser.error("--pc and --phone are required for the single-call gate")
         for value in (args.audio_one_way_ms, args.video_glass_to_glass_ms):
@@ -621,7 +645,9 @@ def main() -> None:
         current = evidence["candidate"] if args.baseline_handover_series else evidence
         if (current["series_gate"] != "pass" or
                 (args.baseline_handover_series and evidence["comparison"] != "complete") or
-                (args.require_reliability and current["reliability"]["gate"] != "pass")):
+                (args.require_reliability and current["reliability"]["gate"] != "pass") or
+                (args.require_revision_binding and any(arm["release_binding"]["gate"] != "pass"
+                 for arm in ([evidence["baseline"], current] if args.baseline_handover_series else [current])))):
             sys.exit(1)
 
 

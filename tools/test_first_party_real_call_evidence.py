@@ -319,6 +319,49 @@ class HandoverSeriesTest(TestCase):
         return gate.handover_series(dict(schema="ucr.handover-measurements.v1", profile=profile,
             revision="ab" * 20, started=len(trials), trials=trials), self.root)
 
+    def _bind(self, trial, revision="ab" * 20, assets="cd" * 16, role=None):
+        for who, endpoint in trial["endpoints"].items():
+            if role and role != who:
+                continue
+            path = self.root / endpoint["diagnostics"]
+            data = json.loads(path.read_bytes())
+            data["releaseEvidence"] = {"sourceSha":revision,"assetRevision":assets}
+            blob = json.dumps(data).encode()
+            path.write_bytes(blob)
+            endpoint["export_sha256"] = hashlib.sha256(blob).hexdigest()
+
+    def test_binding_detects_wrong_source_mixed_assets_and_absent_metadata(self):
+        a,b = self.trial(1),self.trial(2)
+        self._bind(a)
+        self.assertEqual(self.evaluate([a,b])["release_binding"]["gate"],"unverified")
+        self._bind(b)
+        proof = self.evaluate([a,b])["release_binding"]
+        self.assertEqual(proof,{"gate":"pass","bound_recovered_endpoints":4,
+                                "recovered_endpoints":4,"asset_revision":"cd"*16})
+        self._bind(b,revision="12"*20,role="phone")
+        with self.assertRaisesRegex(gate.EvidenceError,"another source revision"):
+            self.evaluate([a,b])
+        self._bind(b,assets="34"*16)
+        with self.assertRaisesRegex(gate.EvidenceError,"mixed source-bound assets"):
+            self.evaluate([a,b])
+
+    def test_release_binding_required_by_cli_never_uses_declared_sha_alone(self):
+        trials = [self.trial(i) for i in range(100)]
+        path = self.root / "series.json"
+        manifest = dict(schema="ucr.handover-measurements.v1", profile="restored-path",
+                        revision="ab"*20, started=len(trials), trials=trials)
+        path.write_text(json.dumps(manifest))
+        cmd = [sys.executable,str(FILE),"--handover-series",str(path),"--require-revision-binding"]
+        result = subprocess.run(cmd,check=False,capture_output=True,text=True)
+        self.assertEqual(result.returncode,1)
+        self.assertEqual(json.loads(result.stdout)["release_binding"]["gate"],"unverified")
+        for trial in trials:
+            self._bind(trial)
+        path.write_text(json.dumps(manifest))
+        result = subprocess.run(cmd,check=False,capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(json.loads(result.stdout)["release_binding"]["bound_recovered_endpoints"],200)
+
     def test_short_series_reports_total_and_after_availability_but_is_insufficient(self):
         report = self.evaluate([self.trial(1)])
         self.assertEqual(report["series_gate"], "insufficient_data")

@@ -66,6 +66,13 @@ Run `python3 tools/check_first_party_real_call_evidence.py --handover-series mea
 on the local two-device fixture's manifest. Keep the two original diagnostics exports next
 to the manifest. Do not copy Call identifiers, addresses, credentials or SDP into it.
 This checker validates the fixture's records; it does not generate endpoint measurements.
+The conference export includes public `releaseEvidence` from the gateway's
+source-bound asset manifest. Use `--require-revision-binding` for release
+comparison: every recovered endpoint must identify the declared source SHA
+and one consistent asset revision. Mismatched source or mixed assets are
+rejected even without this option. Older or local unbound exports may be
+inspected, but cannot establish a source-bound R14/R15 comparison. This
+metadata is not a cryptographic attestation of the physical stand.
 
 * At the top level, provide `schema: "ucr.handover-measurements.v1"`, the 40-character
   build `revision`, one `profile` (`overlap`, `restored-path`, `restored-path-no-hint`,
@@ -131,6 +138,7 @@ or reset counter yields null, not zero. This test does not measure LTE or acoust
 python3 tools/check_first_party_real_call_evidence.py \
   --handover-series r15/measurements.json \
   --baseline-handover-series r14/measurements.json \
+  --require-revision-binding \
   --output comparison.json
 ```
 
