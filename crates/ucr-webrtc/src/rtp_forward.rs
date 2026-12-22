@@ -539,6 +539,9 @@ struct RtpEndpoint {
     failed: AtomicBool,
     transport_generation: AtomicU64,
     last_ice_restart_ms: AtomicU64,
+    // Feedback evidence expires on every successful ICE restart, even if
+    // Connected never transitioned through Failed. RTP route numbering is unchanged.
+    feedback_epoch: AtomicU64,
     audio_received: AtomicU32,
     flow: [StreamFlow; 3],
     last_audio_ms: AtomicU64,
@@ -1033,6 +1036,7 @@ pub(crate) fn note_ice_restart(session: &SessionId, peer: &RTCPeerConnection) {
         endpoint
             .last_ice_restart_ms
             .store(now_ms(), Ordering::Relaxed);
+        endpoint.feedback_epoch.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -1642,6 +1646,7 @@ impl RtpEndpoint {
             failed: AtomicBool::new(false),
             transport_generation: AtomicU64::new(0),
             last_ice_restart_ms: AtomicU64::new(0),
+            feedback_epoch: AtomicU64::new(0),
             audio_received: AtomicU32::new(0),
             flow: std::array::from_fn(|_| StreamFlow::default()),
             last_audio_ms: AtomicU64::new(0),
@@ -1663,6 +1668,13 @@ impl RtpEndpoint {
         (
             self.transport_generation.load(Ordering::Relaxed),
             subscriber.transport_generation.load(Ordering::Relaxed),
+        )
+    }
+
+    fn feedback_epochs(&self, subscriber: &Self) -> (u64, u64) {
+        (
+            self.feedback_epoch.load(Ordering::Acquire),
+            subscriber.feedback_epoch.load(Ordering::Acquire),
         )
     }
 
@@ -1697,6 +1709,7 @@ struct LossObservation {
     at: u64,
     owner: Weak<RtpEndpoint>,
     generations: (u64, u64),
+    feedback_epochs: (u64, u64),
 }
 
 #[derive(Default)]
@@ -1712,6 +1725,7 @@ impl SubscriberLoss {
         now: u64,
         owner: Weak<RtpEndpoint>,
         generations: (u64, u64),
+        feedback_epochs: (u64, u64),
     ) {
         self.reports
             .retain(|_, report| now.saturating_sub(report.at) < RTP_LOSS_REPORT_TTL_MS);
@@ -1723,18 +1737,21 @@ impl SubscriberLoss {
                     at: now,
                     owner,
                     generations,
+                    feedback_epochs,
                 },
             );
         }
     }
 
-    /// Re-admission of the same endpoint after Failed ICE must never apply
-    /// observations measured on an earlier transport. Route identity alone
-    /// cannot distinguish the two incarnations.
+    /// Re-admission after Failed ICE, or an in-place restart that never
+    /// reports Failed, must not reissue observations queued on an earlier
+    /// path. Only feedback is invalidated on in-place restarts; do not
+    /// revoke canonical routes or reset packet numbering as a side effect.
     fn retain_current(&mut self, id: &str, publisher: &Arc<RtpEndpoint>, kind: RtpRouteKind) {
         self.reports.retain(|subscriber, report| {
             report.owner.upgrade().is_some_and(|target| {
                 report.generations == publisher.leg_generations(&target)
+                    && report.feedback_epochs == publisher.feedback_epochs(&target)
                     && route_allowed(id, publisher, subscriber, &target, kind)
             })
         });
@@ -1816,18 +1833,28 @@ fn record_subscriber_loss(
         RtpRouteKind::Screen => &endpoint.screen_history,
     };
     let source = history.lock().ok().and_then(|history| {
-        history
-            .publisher(endpoint)
-            .map(|(id, owner)| (id, owner, history.generations))
+        history.publisher(endpoint).map(|(id, owner)| {
+            let epochs = owner.feedback_epochs(endpoint);
+            (id, owner, history.generations, epochs)
+        })
     });
     // Only a publisher currently routed to this subscriber receives it.
-    if let Some((id, publisher, generations)) = source
+    if let Some((id, publisher, generations, epochs)) = source
         && route_allowed(&id, &publisher, subscriber, endpoint, kind)
         && let Ok(mut loss) = publisher.feedback(kind).loss.lock()
     {
         let owner = Arc::downgrade(endpoint);
-        if generations == publisher.leg_generations(endpoint) {
-            loss.record(subscriber, fraction_lost, now_ms(), owner, generations);
+        if generations == publisher.leg_generations(endpoint)
+            && epochs == publisher.feedback_epochs(endpoint)
+        {
+            loss.record(
+                subscriber,
+                fraction_lost,
+                now_ms(),
+                owner,
+                generations,
+                epochs,
+            );
         }
     }
 }
@@ -2719,24 +2746,24 @@ mod tests {
         // Worst fresh subscriber governs; zero/expired reports relay nothing.
         let mut loss = SubscriberLoss::default();
         assert_eq!(loss.take_worst(1_000), None);
-        loss.record("a", 0, 1_000, Weak::new(), (0, 0));
+        loss.record("a", 0, 1_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(loss.take_worst(1_000), None);
-        loss.record("b", 6, 1_000, Weak::new(), (0, 0)); // ~2.3 % on subscriber b's downlink
-        loss.record("c", 3, 2_000, Weak::new(), (0, 0));
+        loss.record("b", 6, 1_000, Weak::new(), (0, 0), (0, 0)); // ~2.3 % on subscriber b's downlink
+        loss.record("c", 3, 2_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(loss.take_worst(2_000), Some(6));
         assert_eq!(loss.take_worst(2_250), None, "never replay one sample");
-        loss.record("b", 6, 2_500, Weak::new(), (0, 0));
-        loss.record("c", 3, 2_500, Weak::new(), (0, 0));
-        loss.record("b", 0, 3_000, Weak::new(), (0, 0));
+        loss.record("b", 6, 2_500, Weak::new(), (0, 0), (0, 0));
+        loss.record("c", 3, 2_500, Weak::new(), (0, 0), (0, 0));
+        loss.record("b", 0, 3_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(loss.take_worst(3_000), Some(3));
-        loss.record("c", 3, 2_000, Weak::new(), (0, 0));
+        loss.record("c", 3, 2_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(
             loss.take_worst(2_000 + RTP_LOSS_REPORT_TTL_MS),
             None,
             "stale reports expire"
         );
-        loss.record("c", 3, 20_000, Weak::new(), (0, 0));
-        loss.record("d", 1, 50_000, Weak::new(), (0, 0));
+        loss.record("c", 3, 20_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("d", 1, 50_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(loss.reports.len(), 1, "expired subscribers are pruned");
 
         // The relayed report addresses the publisher's own audio SSRC and
@@ -2902,25 +2929,122 @@ mod tests {
         // r14 field dumps: one subscriber RR every few seconds, smoothed away
         // by the publisher's Opus encoder when relayed once.
         let mut loss = SubscriberLoss::default();
-        loss.record("phone", 26, 1_000, Weak::new(), (0, 0)); // ~10 %
+        loss.record("phone", 26, 1_000, Weak::new(), (0, 0), (0, 0)); // ~10 %
         assert_eq!(loss.worst_held(1_000, RTP_AUDIO_LOSS_HOLD_MS), Some(26));
         assert_eq!(
             loss.worst_held(3_500, RTP_AUDIO_LOSS_HOLD_MS),
             Some(26),
             "held, not drained"
         );
-        loss.record("phone", 0, 4_000, Weak::new(), (0, 0));
+        loss.record("phone", 0, 4_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(
             loss.worst_held(4_000, RTP_AUDIO_LOSS_HOLD_MS),
             None,
             "a clean report clears it"
         );
-        loss.record("phone", 13, 5_000, Weak::new(), (0, 0));
+        loss.record("phone", 13, 5_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(
             loss.worst_held(5_000 + RTP_AUDIO_LOSS_HOLD_MS, RTP_AUDIO_LOSS_HOLD_MS),
             None,
             "bounded hold"
         );
+    }
+
+    #[tokio::test]
+    async fn in_place_ice_restart_expires_feedback_without_revoking_live_routes() {
+        use webrtc::{api::APIBuilder, peer_connection::configuration::RTCConfiguration};
+
+        let api = APIBuilder::new().build();
+        let a_peer = Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let b_peer = Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let a = id("same-peer-restart-feedback-a");
+        let b = id("same-peer-restart-feedback-b");
+        let src = key(&a);
+        let dst = key(&b);
+        let publisher = Arc::new(RtpEndpoint::new(Arc::downgrade(&a_peer)));
+        let subscriber = Arc::new(RtpEndpoint::new(Arc::downgrade(&b_peer)));
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), Arc::clone(&publisher));
+            hub.insert(dst.clone(), Arc::clone(&subscriber));
+        }
+        let audio = RtpRouteKind::Audio;
+        let video = RtpRouteKind::Video;
+        let kinds = Some(vec![b.clone()]);
+        set_rtp_routes(&a, kinds.clone(), kinds, None, Some(Arc::new(|_| true)));
+        let feedback = AudioDownlinkFeedback::default();
+        feedback.bind(src.clone(), &publisher).unwrap();
+        publisher.audio_feedback.bind(17);
+        publisher.video_feedback.bind(19);
+        for kind in [audio, video] {
+            subscriber.outbound(kind).0.lock().unwrap().bind(
+                &src,
+                &publisher,
+                &subscriber,
+                20,
+                now_ms(),
+            );
+        }
+        for (session, peer) in [(&a, &a_peer), (&b, &b_peer)] {
+            let old = publisher.leg_generations(&subscriber);
+            record_subscriber_loss(&dst, &subscriber, audio, 26);
+            record_subscriber_loss(&dst, &subscriber, video, 30);
+            assert_eq!(feedback.held(now_ms()), Some((17, 26)));
+            note_ice_restart(session, peer);
+            assert_eq!(
+                publisher.leg_generations(&subscriber),
+                old,
+                "same peer restart must not invalidate RTP numbering or routes"
+            );
+            assert_eq!(resolve_routes(&a, audio).len(), 1);
+            assert!(
+                subscriber
+                    .outbound(audio)
+                    .0
+                    .lock()
+                    .unwrap()
+                    .publisher(&subscriber)
+                    .is_some()
+            );
+            assert!(
+                feedback.held(now_ms()).is_none(),
+                "old audio RR must not echo onto new path"
+            );
+            assert!(
+                take_feedback(&src, &publisher, video).is_none(),
+                "queued old video RR must not flush"
+            );
+            record_subscriber_loss(&dst, &subscriber, audio, 26);
+            record_subscriber_loss(&dst, &subscriber, video, 30);
+            assert_eq!(
+                feedback.held(now_ms()),
+                Some((17, 26)),
+                "new genuine loss still reaches Opus"
+            );
+            assert_eq!(
+                take_feedback(&src, &publisher, video).unwrap().reports[0].fraction_lost,
+                30
+            );
+            record_subscriber_loss(&dst, &subscriber, audio, 0);
+            assert!(feedback.held(now_ms()).is_none());
+        }
+        ROUTES.lock().unwrap().remove(&src);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.remove(&src);
+            hub.remove(&dst);
+        }
+        a_peer.close().await.unwrap();
+        b_peer.close().await.unwrap();
     }
 
     #[test]
@@ -2966,6 +3090,7 @@ mod tests {
                 now,
                 Arc::downgrade(&subscriber),
                 publisher.leg_generations(&subscriber),
+                publisher.feedback_epochs(&subscriber),
             );
         };
         admit();
@@ -3067,7 +3192,7 @@ mod tests {
             stream.observe_sequence(65535);
             stream.observe_sequence(3);
             let mut loss = stream.loss.lock().unwrap();
-            loss.record("a", 9, 1000, Weak::new(), (0, 0));
+            loss.record("a", 9, 1000, Weak::new(), (0, 0), (0, 0));
         }
         video.bind(8);
         assert_eq!(video.ext_seq.load(Ordering::Relaxed), 0);
