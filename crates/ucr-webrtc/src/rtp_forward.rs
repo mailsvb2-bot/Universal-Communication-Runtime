@@ -1485,6 +1485,22 @@ impl PublisherSequence {
             .is_none_or(|high| seq.wrapping_sub(high).cast_signed() > 0)
     }
 
+    /// One publisher ingress boundary for receipt freshness, ingress counters,
+    /// and subscriber padding metadata. Check freshness before advancing the
+    /// sequence window, so duplicates cannot masquerade as fresh media.
+    fn observe_forwarded_packet(
+        &mut self,
+        endpoint: &RtpEndpoint,
+        kind: RtpRouteKind,
+        packet: &webrtc::rtp::packet::Packet,
+    ) -> Option<(u16, u16)> {
+        endpoint.observe_ingress(kind, packet, self.advances(packet.header.sequence_number));
+        endpoint.flow[kind.index()]
+            .ingress
+            .fetch_add(1, Ordering::Relaxed);
+        self.observe(kind, packet)
+    }
+
     fn observe(
         &mut self,
         kind: RtpRouteKind,
@@ -1558,15 +1574,7 @@ async fn forward_track(
         if !endpoint_is_current(&source_id, &own) {
             break;
         }
-        // V2 counts only fresh increasing audio sequence numbers. Late or
-        // duplicate packets must not manufacture clean current uplink proof.
-        own.observe_ingress(
-            kind,
-            &packet,
-            sequence.advances(packet.header.sequence_number),
-        );
-        flow.ingress.fetch_add(1, Ordering::Relaxed);
-        let padding_gap = sequence.observe(kind, &packet);
+        let padding_gap = sequence.observe_forwarded_packet(&own, kind, &packet);
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
             let next = resolve_routes(&source, kind);
             if kind.is_video() {
@@ -3903,13 +3911,25 @@ mod fast_audio_receipt_tests {
                 },
                 payload: bytes::Bytes::from_static(&[1]),
             };
-            endpoint.observe_ingress(RtpRouteKind::Audio, &packet, sequence.advances(seq));
-            sequence.observe(RtpRouteKind::Audio, &packet);
+            assert_eq!(
+                sequence.observe_forwarded_packet(&endpoint, RtpRouteKind::Audio, &packet),
+                None
+            );
         }
         assert_eq!(endpoint.audio_received.load(Ordering::Acquire), 8);
         assert_eq!(endpoint.audio_unique_received.load(Ordering::Acquire), 5);
         let empty = webrtc::rtp::packet::Packet::default();
-        endpoint.observe_ingress(RtpRouteKind::Audio, &empty, true);
+        assert_eq!(
+            sequence.observe_forwarded_packet(&endpoint, RtpRouteKind::Audio, &empty),
+            None
+        );
         assert_eq!(endpoint.audio_unique_received.load(Ordering::Acquire), 5);
+        assert_eq!(endpoint.audio_received.load(Ordering::Acquire), 8);
+        assert_eq!(
+            endpoint.flow[RtpRouteKind::Audio.index()]
+                .ingress
+                .load(Ordering::Relaxed),
+            9
+        );
     }
 }
