@@ -1740,6 +1740,56 @@ await check("R16 the loss report can arrive just before ICE verification complet
     if(keep)assert.equal(H(s).quality.videoCapBps,24000);
   }
 });
+await check("R15 only verified fresh uplink progress can retain a small picture over a handover-spanning RR",async()=>{
+  for(const mode of ["fresh","no-proof","late-proof","old-window","new-rr-only","downlink-ambiguous","wrong-pair","video-loss","queue","concealment","narrow","camera-off","screen","changed-sender","second-loss"]){
+    const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
+    s.remoteLost=0;
+    const getStats=pc.getStats;
+    let senderId="proof-sender";
+    pc.getStats=async()=>{const rows=await getStats();Object.assign(rows.get("oa"),{id:senderId,ssrc:17});return rows;};
+    await s.step(10);
+    assert.equal(H(s).quality.target,1,mode);
+    const speech=H(s).quality.audioCapBps;
+    if(mode==="changed-sender")senderId="replacement";
+    pc.__ucrRecoveredPath={at:mode==="new-rr-only"?s.now-300:s.now+200,pairId:mode==="wrong-pair"?"other":"p",kind:"handover"};
+    const at=pc.__ucrRecoveredPath.at;
+    s.c.ucrRtpReceipt=()=>({
+      flowing:0,delta:0,at:s.now,
+      fast:mode==="no-proof"?undefined:{since:mode==="old-window"?at-100:s.now-600,at:mode==="late-proof"?s.now-500:s.now,
+        windows:2,sent:8,received:8},
+    });
+    if(mode==="queue")s.bufferMs=500;
+    if(mode==="narrow")s.bwe=95000;
+    if(mode==="camera-off")s.camera.enabled=false;
+    if(mode==="screen"){
+      const get=pc.getSenders;
+      pc.getSenders=()=>[...get(),{__ucrScreen:true,track:{kind:"video",enabled:true,readyState:"live"},
+        getParameters:()=>({encodings:[{}]}),setParameters:async()=>{}}];
+    }
+    await s.step(1,st=>{
+      st.remoteLoss=mode==="downlink-ambiguous"?.125:.55;st.remoteLost+=28;
+      if(mode==="video-loss")st.videoLoss=.10;
+      if(mode==="concealment")st.concealed+=5000;
+    });
+    const h=H(s),keep=mode==="fresh"||mode==="second-loss";
+    if(mode==="downlink-ambiguous"){
+      // The preexisting isolated moderate report rule can retain a small
+      // picture; the new uplink receipt must NOT classify it as historical.
+      assert.equal(h.quality.historicHandoverReceipt,false,mode);
+      continue;
+    }
+    assert.equal(h.quality.target,keep?1:0,mode);
+    assert.equal(h.quality.historicHandoverReceipt,keep,mode);
+    if(keep){
+      assert.equal(h.quality.videoCapBps,24000,mode);
+      assert.equal(h.quality.audioCapBps,speech,mode);
+      assert.equal(h.audio.outboundLossPressure,true,"speech hold never released by the receipt");
+      await s.step(1,st=>{st.remoteLoss=.07;st.remoteLost+=4;});
+      assert.equal(h.quality.target,0,"a second fresh loss is not old-path evidence");
+    }
+  }
+});
+
 await check("R15 verified new path keeps a flowing small picture through the old loss hold",async()=>{
   for(const mode of ["live","handover","cached","new-loss","video-loss","under-budget","unverified","other-pair","frozen","queue","camera-off"]){
     const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;

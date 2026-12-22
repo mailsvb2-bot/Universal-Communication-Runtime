@@ -3,7 +3,7 @@ use std::{
     future::Future,
     sync::{
         Arc, LazyLock, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -528,7 +528,7 @@ async fn create_audio_channel(
 struct UnorderedE2eeChannel {
     channel: Arc<RTCDataChannel>,
     peer_speaks_v2: Arc<AtomicBool>,
-    wants_audio_receipts: Arc<AtomicBool>,
+    wants_audio_receipts: Arc<AtomicU8>,
     keyframe_wanted: Arc<AtomicBool>,
     /// This subscriber lost a video frame and asked for a fresh keyframe.
     subscriber_wants_keyframe: Arc<AtomicBool>,
@@ -539,7 +539,7 @@ impl LiveWebRtcE2eeChannel {
     pub(crate) fn audio_receipts(&self) -> Option<AudioReceipts> {
         self.unordered.as_ref().map(|u| AudioReceipts {
             channel: Arc::downgrade(&u.channel),
-            enabled: Arc::clone(&u.wants_audio_receipts),
+            mode: Arc::clone(&u.wants_audio_receipts),
         })
     }
 
@@ -558,15 +558,21 @@ impl LiveWebRtcE2eeChannel {
 // this boundary. A control hint never selects the v2 media transport.
 pub(crate) struct AudioReceipts {
     channel: Weak<RTCDataChannel>,
-    enabled: Arc<AtomicBool>,
+    mode: Arc<AtomicU8>,
 }
 
 impl AudioReceipts {
-    pub(crate) fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+    pub(crate) fn mode(&self) -> u8 {
+        self.mode.load(Ordering::Relaxed)
     }
 
-    pub(crate) async fn report(&self, sample: u32, received: u32, quiet_ms: u16) {
+    pub(crate) async fn report(&self, mode: u8, sample: u32, received: u32, quiet_ms: u16) {
+        let Some(wire) = audio_receipt_wire(mode, sample, received, quiet_ms) else {
+            return;
+        };
+        if self.mode() != mode {
+            return; // a negotiated upgrade cannot send an old-version sample
+        }
         let Some(channel) = self.channel.upgrade() else {
             return;
         };
@@ -574,17 +580,36 @@ impl AudioReceipts {
         // Allow up to four tiny reports in flight. Never queue a backlog
         // against the media channel or the RTCP timer.
         let _ = tokio::time::timeout(Duration::from_millis(40), async {
-            let mut wire = [0; 18];
-            if channel.buffered_amount().await <= 3 * wire.len() {
-                wire[..8].copy_from_slice(b"UCRRTP01");
-                wire[8..12].copy_from_slice(&sample.to_be_bytes());
-                wire[12..16].copy_from_slice(&received.to_be_bytes());
-                wire[16..].copy_from_slice(&quiet_ms.to_be_bytes());
+            if self.mode() == mode && channel.buffered_amount().await <= 3 * wire.len() {
                 let _ = channel.send(&Bytes::copy_from_slice(&wire)).await;
             }
         })
         .await;
     }
+}
+
+// V1 is unchanged for older peers. V2 is an explicit opt-in to a faster
+// cadence using the same numeric receipt; no new channel or media authority.
+fn audio_receipt_hint(data: &[u8]) -> Option<u8> {
+    match data {
+        b"UCRMON01" => Some(1),
+        b"UCRMON02" => Some(2),
+        _ => None,
+    }
+}
+
+fn audio_receipt_wire(mode: u8, sample: u32, received: u32, quiet_ms: u16) -> Option<[u8; 18]> {
+    let magic = match mode {
+        1 => b"UCRRTP01",
+        2 => b"UCRRTP02",
+        _ => return None,
+    };
+    let mut wire = [0; 18];
+    wire[..8].copy_from_slice(magic);
+    wire[8..12].copy_from_slice(&sample.to_be_bytes());
+    wire[12..16].copy_from_slice(&received.to_be_bytes());
+    wire[16..].copy_from_slice(&quiet_ms.to_be_bytes());
+    Some(wire)
 }
 
 async fn wait_for_matching_close(
@@ -776,9 +801,7 @@ impl LiveWebRtcE2eeChannel {
         deadline: Instant,
     ) -> Result<(), crate::WebRtcProviderError> {
         if let Some(unordered) = &self.unordered {
-            unordered
-                .wants_audio_receipts
-                .store(false, Ordering::Relaxed);
+            unordered.wants_audio_receipts.store(0, Ordering::Relaxed);
         }
         wait_for_buffered_amount_zero(
             || self.channel.buffered_amount(),
@@ -992,7 +1015,7 @@ async fn create_unordered_channel(
         .await
         .map_err(|_| crate::WebRtcProviderError::Internal)?;
     let peer_speaks_v2 = Arc::new(AtomicBool::new(false));
-    let wants_audio_receipts = Arc::new(AtomicBool::new(false));
+    let wants_audio_receipts = Arc::new(AtomicU8::new(0));
     let receipt_opt_in = Arc::clone(&wants_audio_receipts);
     let keyframe_wanted = Arc::new(AtomicBool::new(false));
     let subscriber_wants_keyframe = Arc::new(AtomicBool::new(false));
@@ -1006,8 +1029,12 @@ async fn create_unordered_channel(
     );
     let peer = Arc::downgrade(peer_connection);
     channel.on_message(Box::new(move |message| {
-        if !message.is_string && message.data.as_ref() == b"UCRMON01" {
-            receipt_opt_in.store(true, Ordering::Relaxed);
+        if !message.is_string
+            && let Some(mode) = audio_receipt_hint(message.data.as_ref())
+        {
+            // A legacy fallback sent while the V2 response was in flight
+            // must not downgrade the already negotiated faster cadence.
+            receipt_opt_in.fetch_max(mode, Ordering::Relaxed);
             return Box::pin(async {});
         }
         let reassembler = Arc::clone(&reassembler);
@@ -2365,5 +2392,30 @@ pub(super) mod tests {
             decode_webrtc_e2ee_envelope(&wire),
             Err(WebRtcE2eeWireError::TooLarge)
         );
+    }
+}
+
+#[cfg(test)]
+mod audio_receipt_version_tests {
+    use super::*;
+
+    #[test]
+    fn fast_receipt_requires_exact_opt_in_and_preserves_legacy_wire() {
+        assert_eq!(audio_receipt_hint(b"UCRMON01"), Some(1));
+        assert_eq!(audio_receipt_hint(b"UCRMON02"), Some(2));
+        assert_eq!(audio_receipt_hint(b"UCRMON02extra"), None);
+        let mode = AtomicU8::new(0);
+        mode.fetch_max(2, Ordering::Relaxed);
+        mode.fetch_max(1, Ordering::Relaxed);
+        assert_eq!(mode.load(Ordering::Relaxed), 2);
+        let legacy = audio_receipt_wire(1, u32::MAX, 127, 42).unwrap();
+        let fast = audio_receipt_wire(2, u32::MAX, 127, 42).unwrap();
+        assert_eq!(&legacy[..8], b"UCRRTP01");
+        assert_eq!(&fast[..8], b"UCRRTP02");
+        assert_eq!(&legacy[8..], &fast[8..]);
+        assert_eq!(&fast[8..12], &u32::MAX.to_be_bytes());
+        assert_eq!(&fast[12..16], &127u32.to_be_bytes());
+        assert_eq!(&fast[16..], &42u16.to_be_bytes());
+        assert!(audio_receipt_wire(0, 0, 0, 0).is_none());
     }
 }

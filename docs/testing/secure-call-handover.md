@@ -224,3 +224,23 @@ the blinded speech comparison, 60-minute call/30 switches, access revocation
 and capture teardown, node load, and exact-head CI still require separate
 verified acceptance. Synthetic browser samples cannot be relabeled as physical
 by this fixture path. No new paid external service is required.
+
+### Negotiated rapid uplink receipt (R15)
+
+A direct-call browser may opt in to `UCRMON02` on the existing authenticated,
+unordered media-control channel. A supporting SFU responds with the 18-byte
+`UCRRTP02` numeric receipt every 250 ms, counting advancing, nonempty audio
+RTP packets instead of retransmissions or late duplicates. Older receivers
+and group calls retain the one-second V1 receipt; a legacy fallback cannot
+undo a negotiated V2 upgrade.
+
+The browser requires consecutive fresh receipt windows, matching local sent
+packet deltas and active local playout after the same verified handover.
+A first receiver report whose loss exceeds the held SFU downlink cap can
+span the old outage. Only with this fresh independent evidence may an
+already-running thumbnail retain at most 24 kbit/s for one second. A second
+adverse report, current loss, queue pressure, stale evidence, screen share,
+or sender change cancels retention; the receipt never admits a stopped camera,
+clears speech pressure, or promotes video quality. This does not prove remote
+playout, nor does the synthetic test replace physical Android/Windows handovers
+or the R15 P95 acceptance matrix.

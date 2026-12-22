@@ -546,6 +546,8 @@ struct RtpEndpoint {
     // Connected never transitioned through Failed. RTP route numbering is unchanged.
     feedback_epoch: AtomicU64,
     audio_received: AtomicU32,
+    audio_unique_received: AtomicU32,
+    last_unique_audio_ms: AtomicU64,
     flow: [StreamFlow; 3],
     last_audio_ms: AtomicU64,
     audio: Arc<TrackLocalStaticRTP>,
@@ -1478,6 +1480,11 @@ struct PublisherSequence {
 }
 
 impl PublisherSequence {
+    fn advances(&self, seq: u16) -> bool {
+        self.highest_seq
+            .is_none_or(|high| seq.wrapping_sub(high).cast_signed() > 0)
+    }
+
     fn observe(
         &mut self,
         kind: RtpRouteKind,
@@ -1485,9 +1492,7 @@ impl PublisherSequence {
     ) -> Option<(u16, u16)> {
         let mut padding_gap = None;
         let seq = packet.header.sequence_number;
-        let in_order = self
-            .highest_seq
-            .is_none_or(|high| seq.wrapping_sub(high).cast_signed() > 0);
+        let in_order = self.advances(seq);
         if !in_order && kind.is_video() {
             // Publisher retransmission (NACK) or reordering.
             RTP_VIDEO_LATE_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -1553,7 +1558,13 @@ async fn forward_track(
         if !endpoint_is_current(&source_id, &own) {
             break;
         }
-        own.observe_ingress(kind, &packet);
+        // V2 counts only fresh increasing audio sequence numbers. Late or
+        // duplicate packets must not manufacture clean current uplink proof.
+        own.observe_ingress(
+            kind,
+            &packet,
+            sequence.advances(packet.header.sequence_number),
+        );
         flow.ingress.fetch_add(1, Ordering::Relaxed);
         let padding_gap = sequence.observe(kind, &packet);
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
@@ -1871,6 +1882,8 @@ impl RtpEndpoint {
             last_ice_restart_ms: AtomicU64::new(0),
             feedback_epoch: AtomicU64::new(0),
             audio_received: AtomicU32::new(0),
+            audio_unique_received: AtomicU32::new(0),
+            last_unique_audio_ms: AtomicU64::new(0),
             flow: std::array::from_fn(|_| StreamFlow::default()),
             last_audio_ms: AtomicU64::new(0),
             audio: track(opus_capability(), "audio", RTP_AUDIO_STREAM_ID),
@@ -1901,10 +1914,20 @@ impl RtpEndpoint {
         )
     }
 
-    fn observe_ingress(&self, kind: RtpRouteKind, packet: &webrtc::rtp::packet::Packet) {
+    fn observe_ingress(
+        &self,
+        kind: RtpRouteKind,
+        packet: &webrtc::rtp::packet::Packet,
+        advances: bool,
+    ) {
         if kind == RtpRouteKind::Audio && !packet.payload.is_empty() {
-            self.last_audio_ms.store(now_ms(), Ordering::Relaxed);
+            let at = now_ms();
+            self.last_audio_ms.store(at, Ordering::Relaxed);
             self.audio_received.fetch_add(1, Ordering::Release);
+            if advances {
+                self.last_unique_audio_ms.store(at, Ordering::Relaxed);
+                self.audio_unique_received.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
@@ -2387,16 +2410,26 @@ async fn relay_subscriber_loss(
         // Four 250 ms ticks. Avoid accumulating a whole extra tick of
         // drift each time a report callback runs just after its deadline.
         ticks = (ticks + 1) % 4;
-        if let Some(ref receipts) = receipts
-            && ticks == 0
-            && receipts.enabled()
-        {
+        if let Some(ref receipts) = receipts {
+            let mode = receipts.mode();
+            if mode != 2 && !(mode == 1 && ticks == 0) {
+                continue;
+            }
             sample = sample.wrapping_add(1);
             if receipt_allowed(&id, &publisher) {
-                let count = publisher.audio_received.load(Ordering::Acquire);
-                let last = publisher.last_audio_ms.load(Ordering::Relaxed);
+                let (count, last) = if mode == 2 {
+                    (
+                        publisher.audio_unique_received.load(Ordering::Acquire),
+                        publisher.last_unique_audio_ms.load(Ordering::Relaxed),
+                    )
+                } else {
+                    (
+                        publisher.audio_received.load(Ordering::Acquire),
+                        publisher.last_audio_ms.load(Ordering::Relaxed),
+                    )
+                };
                 let quiet_ms = u16::try_from(now_ms().saturating_sub(last)).unwrap_or(u16::MAX);
-                receipts.report(sample, count, quiet_ms).await;
+                receipts.report(mode, sample, count, quiet_ms).await;
             }
         }
     }
@@ -3851,5 +3884,32 @@ mod route_age_tests {
         hub.remove(&ka);
         hub.remove(&kb);
         ROUTES.lock().unwrap().remove(&ka);
+    }
+}
+
+#[cfg(test)]
+mod fast_audio_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn v2_counts_only_fresh_media_not_duplicates_or_late_packets() {
+        let endpoint = RtpEndpoint::new(Weak::new());
+        let mut sequence = PublisherSequence::default();
+        for seq in [65534u16, 65535, 0, 0, 65535, 1, 3, 2] {
+            let packet = webrtc::rtp::packet::Packet {
+                header: webrtc::rtp::header::Header {
+                    sequence_number: seq,
+                    ..Default::default()
+                },
+                payload: bytes::Bytes::from_static(&[1]),
+            };
+            endpoint.observe_ingress(RtpRouteKind::Audio, &packet, sequence.advances(seq));
+            sequence.observe(RtpRouteKind::Audio, &packet);
+        }
+        assert_eq!(endpoint.audio_received.load(Ordering::Acquire), 8);
+        assert_eq!(endpoint.audio_unique_received.load(Ordering::Acquire), 5);
+        let empty = webrtc::rtp::packet::Packet::default();
+        endpoint.observe_ingress(RtpRouteKind::Audio, &empty, true);
+        assert_eq!(endpoint.audio_unique_received.load(Ordering::Acquire), 5);
     }
 }

@@ -118,9 +118,9 @@ await check("local receipt enqueue failures retry with bounded backoff",async()=
       }}});
     await s.step(14);
     assert.deepEqual(attempts.slice(0,4).map(t=>t-attempts[0]),[0,1000,3000,7000],mode);
-    assert.equal(queued.length,mode==="always-fails"?0:3,mode);
-    assert.equal(attempts.length,mode==="always-fails"?4:6,mode);
-    assert.ok(queued.every(s=>s==="UCRMON01"));
+    assert.equal(queued.length,mode==="always-fails"?0:4,mode);
+    assert.equal(attempts.length,mode==="always-fails"?4:7,mode);
+    assert.deepEqual(queued,mode==="always-fails"?[]:["UCRMON02","UCRMON01","UCRMON01","UCRMON01"]);
     assert.equal(s.requests,0,"absent telemetry is not a stun/receive stall");
   }
 });
@@ -505,6 +505,41 @@ await check("R16 restore a stranded uplink even while authenticated incoming Opu
     assert.equal(s.requests,1);
   }
 });
+await check("R15 fast receipt proof needs contiguous actual ingress and cannot replay a route",async()=>{
+  for(const mode of ["healthy","loss","overshoot","quiet","gap","late","dtx","old-peer","reset","expired","duplicate","legacy"]){
+    const s=privateEndpoint("wifi"),c=s.c,hints=[];
+    const channel={readyState:"open",send:wire=>hints.push(new TextDecoder().decode(wire))};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    await s.step(1);
+    assert.deepEqual(hints,["UCRMON02"]);
+    const inject=(serial,count,quiet=60,version=2,from=channel)=>{
+      const bytes=new Uint8Array(18);
+      bytes.set(new TextEncoder().encode(version===2?"UCRRTP02":"UCRRTP01"));
+      const view=new DataView(bytes.buffer);
+      view.setUint32(8,serial);view.setUint32(12,count);view.setUint16(16,quiet);
+      assert.equal(c.ucrReceiveRtpReceipt(from,bytes.buffer),true);
+    };
+    inject(1,100,60,mode==="legacy"?1:2);
+    s.now+=250;s.sealed+=4;
+    inject(2,104,60,mode==="legacy"?1:2);
+    assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.fast,undefined,"one interval is not enough");
+    s.now+=mode==="late"?800:250;
+    s.sealed+=mode==="dtx"?0:4;
+    inject(mode==="gap"?4:mode==="duplicate"?2:3,mode==="loss"?106:mode==="overshoot"?111:108,
+      mode==="quiet"?200:60,mode==="legacy"?1:2,mode==="old-peer"?{...channel}:channel);
+    if(mode==="reset")c.ucrRtpReceipt(c.peer,s.now,true);
+    if(mode==="expired")s.now+=500;
+    const result=c.ucrRtpReceipt(c.peer,s.now,false);
+    if(mode==="healthy"){
+      assert.equal(result.fast.sent,8);assert.equal(result.fast.received,8);
+      assert.equal(result.fast.windows,2);
+      inject(4,108,60,1);
+      assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).fast.windows,2,"legacy fallback cannot downgrade negotiated V2");
+    }else assert.equal(result?.fast,undefined,mode);
+  }
+});
+
 await check("R16 SFU counts prove one-way loss before ICE notices, missing receipts never do",async()=>{
   for(const mode of ["stalled","early","short","moving","legacy","gap","duplicate","reordered","delayed","replaced","route",
     "restart","inactive","absent","offline","paused","dtx","no-prior-flow","wrap",
@@ -515,7 +550,7 @@ await check("R16 SFU counts prove one-way loss before ICE notices, missing recei
     Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
     vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
     await s.step(5);
-    assert.deepEqual(hints,["UCRMON01","UCRMON01","UCRMON01"],"bounded opt-in with a legacy provider");
+    assert.deepEqual(hints,["UCRMON02","UCRMON01","UCRMON01","UCRMON01"],"fast opt-in plus three bounded legacy attempts");
     const inject=(serial,count,source=channel)=>{
       const bytes=new Uint8Array(18);
       bytes.set(new TextEncoder().encode("UCRRTP01"));
