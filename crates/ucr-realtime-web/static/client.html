@@ -3386,7 +3386,7 @@ function ucrStartNativeRtpHealth(pc){
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const startupCameraBps=24000,startupCameraFps=5;
   const routeCamera={at:null,tier:1,baseCap:100000,healthySince:0};
-  let restartVideoPressure=null,screenParamsBusy=false,screenParamsDirty=false;
+  let restartVideoPressure=null,restartCameraGuard=null,screenParamsBusy=false,screenParamsDirty=false;
   let lastScreenTrack=null,screenCapPlan=null,appliedScreen=null,screenRetry=null;
   const screenCaps=[null,{maxBitrate:150000,maxFramerate:2},{maxBitrate:400000,maxFramerate:3},
     {maxBitrate:800000,maxFramerate:5},{maxBitrate:1200000,maxFramerate:5}];
@@ -3424,8 +3424,24 @@ function ucrStartNativeRtpHealth(pc){
       videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;
       const attempt=restarting;
       const voiceCap=Math.max(health.quality.audioCapBps??audioTierBps[0],health.voice.encoderBps||0);
-      if(!attempt.ice||attempt.phase!=="verify"||pc.signalingState!=="stable"||
-         !Number.isFinite(bwe)||bwe<=0||
+      if(!attempt.ice||attempt.phase!=="verify"||pc.signalingState!=="stable"){
+        restartVideoPressure=null;return;
+      }
+      // The old selected path's HD allocation is not evidence about the
+      // new path. During verification start with the already-existing 24k
+      // direct camera base. Change neither voice nor camera intent; never
+      // wake a stopped encoding or spend a screen share's budget. A real
+      // pressure window still takes precedence and can pause the picture.
+      const direct=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true;
+      const camera=pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video");
+      const screen=pc.getSenders().some(s=>s.__ucrScreen&&s.track?.readyState==="live");
+      if(direct&&!screen&&camera&&canSendCamera()&&quality!==0&&
+         (restartCameraGuard?.attempt!==attempt||restartCameraGuard?.track!==camera.track||!restartCameraGuard.applied)){
+        const guard=restartCameraGuard={attempt,track:camera.track,applied:false};
+        guard.applied=await applyCameraIntent(attempt,false,true)===true;
+        if(!owned()||restarting!==attempt)return;
+      }
+      if(!Number.isFinite(bwe)||bwe<=0||
          ucrNativeVideoBudget(bwe,voiceCap,health.voice.overheadBytes,
            health.voice.budgetPtime??health.voice.ptime,health.voice.measuredWireBps)>0){
         restartVideoPressure=null;return;
@@ -3441,7 +3457,7 @@ function ucrStartNativeRtpHealth(pc){
       }
       return;
     }
-    restartVideoPressure=null;
+    restartVideoPressure=null;restartCameraGuard=null;
     // A throttled tab or a stalled stats request supplies no sustained
     // capacity evidence. Require consecutive observations again.
     const decisionGap=lastDecisionAt&&(now-lastDecisionAt>3000||now<lastDecisionAt);
@@ -4153,8 +4169,8 @@ function ucrStartNativeRtpHealth(pc){
   // A user-disabled camera stops the video encoding instead of sending
   // black frames, so receivers can tell "camera off" (audio continues, no
   // video packets) from lost video. Re-enabling restarts it with a keyframe.
-  async function applyCameraIntent(pauseFor=null,primeStartup=false){
-    if(!owned())return;
+  async function applyCameraIntent(pauseFor=null,primeStartup=false,boundForVerification=false){
+    if(!owned()||(boundForVerification&&(!pauseFor||primeStartup)))return;
     if(primeStartup&&(quality!==null||typeof claims==="undefined"||
        claims?.call_id?.startsWith("fp-m-")!==true||
        pc.getSenders().some(s=>s.__ucrScreen&&s.track?.readyState==="live")))return;
@@ -4164,6 +4180,7 @@ function ucrStartNativeRtpHealth(pc){
     cameraDirty=false;
     if(primeStartup){startupPrimedTrack=null;startupVideoReports=startupVideoReportAt=startupVideoProgressAt=startupPrimeAt=startupPrimeSealed=0;startupPrimeObserved=false;}
     const run=(async()=>{
+      let bounded=false;
       for(const sender of pc.getSenders()){
         if(!owned()||(pauseFor&&!verify()))return;
         if(sender.track?.kind!=="video"||sender.__ucrScreen)continue;
@@ -4172,10 +4189,13 @@ function ucrStartNativeRtpHealth(pc){
         const track=sender.track;
         const on=!pauseFor&&track.enabled&&track.readyState==="live"&&
           (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&quality!==0;
+        if(boundForVerification&&(!track.enabled||track.readyState!=="live"||
+           (typeof ucrNativeCameraIntent==="function"&&!ucrNativeCameraIntent())||
+           params.encodings.every(e=>e.active===false)))continue;
         const startupRate=Math.max(1,Math.floor(startupCameraBps/params.encodings.length));
         for(const enc of params.encodings){
-          enc.active=on;
-          if(primeStartup){
+          if(!boundForVerification)enc.active=on;
+          if(primeStartup||boundForVerification){
             // A bitrate cap alone still permits a large first reference frame.
             // Use the ordinary bounded-picture geometry before the first
             // adaptation; preserve stricter sender settings in every layer.
@@ -4186,17 +4206,29 @@ function ucrStartNativeRtpHealth(pc){
         }
         try{
           await sender.setParameters(params);
+          if(boundForVerification&&owned()&&sender.track===track){
+            // Preserve truthful applied caps; force the normal quality
+            // owner to reapply or promote only with fresh route evidence.
+            configuredTracks.delete(sender);
+            const applied=params.encodings.reduce((sum,e)=>sum+(e.active===false?0:e.maxBitrate),0);
+            health.quality.videoCapBps=applied;
+            qualityVideoCap=applied;
+            bounded=true;
+          }
           if(primeStartup&&on&&owned()&&sender.track===track){
             startupPrimedTrack=track;startupPrimeAt=Date.now();
             startupPrimeSealed=Number(window.__ucrNativeRtpE2ee?.sealedVideo)||0;
           }
         }catch(_){if(owned())health.quality.failures++;}
       }
+      return bounded;
     })();
     mediaMutation=run;
-    try{await run;}finally{if(mediaMutation===run)mediaMutation=null;}
+    let bounded=false;
+    try{bounded=await run;}finally{if(mediaMutation===run)mediaMutation=null;}
     if(pauseFor&&owned())cameraDirty=true;
     else if(cameraDirty&&owned())await applyCameraIntent();
+    return bounded;
   }
   window.__ucrApplyNativeCameraIntent=applyCameraIntent;
   // r11: the ONE owner of the separate E2EE screen sender's encoding. Text

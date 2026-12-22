@@ -1667,6 +1667,53 @@ await check("during ICE verification only sustained voice pressure may pause vid
   }
 });
 
+await check("R15 restarted direct camera is bounded during verification without altering speech or reviving video",async()=>{
+  for(const mode of ["live","camera-off","screen","group","negotiating","failed-write"]){
+    const s=audioQueue(senderWithFeedback(3795733)),pc=s.c.peer;
+    if(mode==="group")s.c.claims={call_id:"group-fixture"};
+    await s.step(12);
+    const voice=H(s).quality.audioCapBps;
+    assert.equal(H(s).quality.videoCapBps,1500000);
+    const camera=pc.getSenders().find(x=>x.track===s.camera);
+    const original=camera.setParameters,read=pc.getSenders;
+    let enc={...videoChanges(s).at(-1)};
+    delete enc.kind;delete enc.at;
+    camera.getParameters=()=>({encodings:[{...enc}]});
+    let writes=0;
+    camera.setParameters=async p=>{
+      writes++;
+      if(mode==="failed-write"&&writes===1)throw Error("transient setParameters");
+      enc={...p.encodings[0]};await original(p);
+    };
+    if(mode==="camera-off"){s.camera.enabled=false;enc.active=false;}
+    if(mode==="screen")pc.getSenders=()=>[...read(),{__ucrScreen:true,track:{kind:"video",enabled:true,readyState:"live"}}];
+    const mark=s.changes.length;
+    const restart={ice:true,phase:mode==="negotiating"?"sdp":"verify"};
+    s.c.restarting=restart;
+    if(mode==="negotiating")s.signaling="have-remote-offer";
+    await s.step(2,st=>{st.bwe=310000;});
+    if(mode==="live"||mode==="failed-write"){
+      assert.equal(enc.maxBitrate,24000,mode+": no unverified HD burst");
+      assert.equal(enc.active,true);
+      assert.equal(enc.maxFramerate,5);
+      assert.equal(enc.scaleResolutionDownBy,4);
+      assert.equal(H(s).quality.videoCapBps,24000,"report the actual encoded cap");
+      assert.equal(writes,mode==="failed-write"?2:1,"retry only a failed write");
+    }else{
+      assert.equal(writes,0,mode+": no camera mutation");
+    }
+    assert.ok(s.changes.slice(mark).every(c=>c.kind==="video"),"do not change speech during verification");
+    assert.equal(H(s).quality.audioCapBps,voice);
+    assert.equal(s.micTrack.enabled,true);
+    if(mode==="live"||mode==="failed-write"){
+      s.c.restarting=false;
+      s.reportTimestamp=s.now;s.videoTimestamp=s.now;
+      await s.step(2);
+      assert.ok(H(s).quality.videoCapBps<=24000,"cached route evidence cannot raise the camera");
+    }
+  }
+});
+
 await check("R16 the loss report can arrive just before ICE verification completes",async()=>{
   for(const mode of ["verified","reduced","wrong-pair","too-late","unconfirmed","another-loss","no-budget"]){
     const s=audioQueue(senderWithFeedback(mode==="reduced"?260000:330000)),pc=s.c.peer;
