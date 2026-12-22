@@ -3363,8 +3363,9 @@ function ucrStartNativeRtpHealth(pc){
   const tierReadySince=[0,0,0,0,0];
   let videoReadySince=0,videoReadyReportAt=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,startupBaseUntil=0,startupVideoGraceAt=0;
-  let startupCameraProven=false,startupPrimedTrack=null;
+  let startupCameraProven=false,startupPrimedTrack=null,startupVideoReports=0,startupVideoReportAt=0;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
+  const startupCameraBps=24000,startupCameraFps=5;
   const routeCamera={at:null,tier:1,healthySince:0};
   let restartVideoPressure=null,screenParamsBusy=false,screenParamsDirty=false;
   let lastScreenTrack=null,screenCapPlan=null,appliedScreen=null,screenRetry=null;
@@ -3803,12 +3804,31 @@ function ucrStartNativeRtpHealth(pc){
     // safe. On a direct call, keep the already admitted picture small
     // until playout and independent speech reports corroborate it.
     // This is a camera cap, not a change to the Opus tier or the loss rule.
-    const verifyingStartupCamera=directMedia&&now-startedAt<=8000&&lastHandoverAt===null;
+    // The primed direct camera starts before the first actual path sample.
+    // CI on 180 ms routes showed that even a 100k first picture can compete
+    // with encrypted Opus during probing. Stay at the existing 24k base
+    // picture until independent speech AND camera receipts agree. Elapsed
+    // setup time alone cannot release that cap.
+    const primedCamera=directMedia&&!!startupPrimedTrack&&
+      pc.getSenders().some(s=>!s.__ucrScreen&&s.track===startupPrimedTrack);
+    const verifyingStartupCamera=directMedia&&lastHandoverAt===null&&(primedCamera||now-startedAt<=8000);
     if(verifyingStartupCamera&&health.pairChanged)startupCameraProven=false;
+    if(!primedCamera||health.pairChanged||decisionGap||document.hidden||!canSendCamera()||
+       cur.vRemoteLoss===null||cur.vRemoteLoss>=0.01||now-startupVideoReportAt>2500){
+      startupVideoReports=startupVideoReportAt=0;
+    }
+    if(primedCamera&&!health.pairChanged&&!document.hidden&&canSendCamera()&&
+       cur.vRemoteFresh&&cur.vRemoteLoss<0.01&&lastSentVideoAt===now){
+      startupVideoReports=Math.min(2,startupVideoReports+1);startupVideoReportAt=now;
+    }
+    const wasStartupProven=startupCameraProven;
     if(verifyingStartupCamera&&outboundLevel===0&&cur.aRemoteFresh&&cleanReports>=3&&!health.pairChanged&&!document.hidden&&
        cur.pair==="succeeded"&&health.audio.freshPlayout&&!health.audio.queuePressure&&
-       !health.audio.lossPressure&&health.neteq.last?.concealedPct<5)startupCameraProven=true;
-    const startupCameraCap=verifyingStartupCamera&&!startupCameraProven&&!screenSender&&target>=2&&!probing;
+       !health.audio.lossPressure&&health.neteq.last?.concealedPct<5&&
+       (!primedCamera||(startupVideoReports>=2&&now-startupVideoReportAt<=2500&&
+         cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&lastSentVideoAt===now)))startupCameraProven=true;
+    const startupProofCompleted=!wasStartupProven&&startupCameraProven&&primedCamera;
+    const startupCameraCap=verifyingStartupCamera&&!startupCameraProven&&!screenSender&&target>=(primedCamera?1:2)&&!probing;
     // ICE readiness and a large estimate do not prove that the *new* path
     // can carry the old HD allocation. Lower an already running direct-call
     // camera first, then earn each step on this path with fresh A/V evidence.
@@ -3831,6 +3851,7 @@ function ucrStartNativeRtpHealth(pc){
     }
     const routeCameraLimit=directMedia&&routeCamera.at!==null&&routeCamera.tier<4&&!screenSender&&target>=routeCamera.tier&&!probing;
     const requestedCameraCap=target===0?0:thumbnail?thumbnailBps:basePicture||retainLow||lowerBothCaps?24000:
+      startupCameraCap&&primedCamera?Math.min(startupCameraBps,lowVideo?Math.floor(residual/8000)*8000:startupCameraBps):
       lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):startupCameraCap?100000:null;
     const videoCap=routeCameraLimit&&(requestedCameraCap??tierFloors[target])>tierFloors[routeCamera.tier]?
       tierFloors[routeCamera.tier]:requestedCameraCap;
@@ -3906,7 +3927,7 @@ function ucrStartNativeRtpHealth(pc){
     // The Opus cap and the audio tier are never touched by the probe.
     // The low tier is capped either at its floor (detail budget not reached)
     // or at the measured residual (lowVideo); both are app-limited.
-    const upResidual=videoCap!==null&&target===1&&lowVideo&&!thumbnail&&!retainLow&&!lowerBothCaps&&!probing;
+    const upResidual=!startupCameraCap&&videoCap!==null&&target===1&&lowVideo&&!thumbnail&&!retainLow&&!lowerBothCaps&&!probing;
     const upBase=upResidual?videoCap:tierFloors[1];
     const upConceal=health.audio.freshPlayout&&Number.isFinite(health.neteq?.last?.concealedPct)?health.neteq.last.concealedPct:null;
     const upRtt=Number.isFinite(cur.rtt)?cur.rtt*1000:null;
@@ -3981,7 +4002,7 @@ function ucrStartNativeRtpHealth(pc){
     if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&
        videoCap===qualityVideoCap&&probing===qualityProbing&&improve===detailActive&&!detailStep&&!upChanged)return;
     // Do not chase noisy residual estimates upward every second.
-    if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!smallPicture&&target===quality&&audioTier===qualityAudioTier&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000&&!upChanged&&!(routeCameraLimit&&videoCap===tierFloors[routeCamera.tier]))return;
+    if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!smallPicture&&target===quality&&audioTier===qualityAudioTier&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000&&!upChanged&&!startupProofCompleted&&!(routeCameraLimit&&videoCap===tierFloors[routeCamera.tier]))return;
     const enteringAudioOnly=target===0&&quality!==0;
     qualityBusy=true;cameraDirty=false;
     const caps=[{active:false,maxBitrate:12000,maxFramerate:3,scaleResolutionDownBy:4},
@@ -4076,7 +4097,7 @@ function ucrStartNativeRtpHealth(pc){
     const verify=()=>restarting===pauseFor&&pauseFor?.phase==="verify"&&pc.signalingState==="stable";
     if(qualityBusy||voice.busy||mediaMutation||(pauseFor?!verify():!!restarting))return;
     cameraDirty=false;
-    if(primeStartup)startupPrimedTrack=null;
+    if(primeStartup){startupPrimedTrack=null;startupVideoReports=startupVideoReportAt=0;}
     const run=(async()=>{
       for(const sender of pc.getSenders()){
         if(!owned()||(pauseFor&&!verify()))return;
@@ -4086,8 +4107,7 @@ function ucrStartNativeRtpHealth(pc){
         const track=sender.track;
         const on=!pauseFor&&track.enabled&&track.readyState==="live"&&
           (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&quality!==0;
-        const startupRate=Math.max(1,Math.floor(
-          (typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"?UCR_VIDEO_TIER_FLOOR_BPS[1]:100000)/params.encodings.length));
+        const startupRate=Math.max(1,Math.floor(startupCameraBps/params.encodings.length));
         for(const enc of params.encodings){
           enc.active=on;
           if(primeStartup){
@@ -4095,7 +4115,7 @@ function ucrStartNativeRtpHealth(pc){
             // Use the ordinary bounded-picture geometry before the first
             // adaptation; preserve stricter sender settings in every layer.
             enc.maxBitrate=Math.min(enc.maxBitrate??startupRate,startupRate);
-            enc.maxFramerate=Math.min(enc.maxFramerate??boundedCamera.maxFramerate,boundedCamera.maxFramerate);
+            enc.maxFramerate=Math.min(enc.maxFramerate??startupCameraFps,startupCameraFps);
             enc.scaleResolutionDownBy=Math.max(enc.scaleResolutionDownBy??1,boundedCamera.scaleResolutionDownBy);
           }
         }

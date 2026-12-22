@@ -81,8 +81,8 @@ const videoChanges=st=>st.changes.filter(x=>x.kind==="video");
 await check("R15 first direct camera encoding is capped before the first stats sample",async()=>{
   const direct=harness();
   await direct.c.window.__ucrApplyNativeCameraIntent(null,true);
-  assert.equal(videoChanges(direct).at(-1)?.maxBitrate,100000);
-  assert.equal(videoChanges(direct).at(-1)?.maxFramerate,8);
+  assert.equal(videoChanges(direct).at(-1)?.maxBitrate,24000);
+  assert.equal(videoChanges(direct).at(-1)?.maxFramerate,5);
   assert.equal(videoChanges(direct).at(-1)?.scaleResolutionDownBy,4);
   assert.equal(videoChanges(direct).at(-1)?.active,true);
   assert.equal(direct.changes.some(change=>change.kind==="audio"),false);
@@ -97,11 +97,11 @@ await check("R15 first direct camera encoding is capped before the first stats s
   camera.getParameters=()=>({encodings:initial.map(enc=>({...enc}))});
   camera.setParameters=async p=>{applied=p.encodings;};
   await narrow.c.window.__ucrApplyNativeCameraIntent(null,true);
-  assert.equal(applied[0].maxBitrate,24000);
+  assert.equal(applied[0].maxBitrate,12000);
   assert.equal(applied[0].maxFramerate,5);
   assert.equal(applied[0].scaleResolutionDownBy,6);
-  assert.equal(applied[1].maxBitrate,50000);
-  assert.equal(applied[1].maxFramerate,8);
+  assert.equal(applied[1].maxBitrate,12000);
+  assert.equal(applied[1].maxFramerate,5);
   assert.equal(applied[1].scaleResolutionDownBy,4);
 
   const group=harness({claims:{call_id:"group-call"}});
@@ -1167,6 +1167,43 @@ await check("R15: a wide path permits a bounded base picture with steady speech 
       }
     }else{
       assert.equal(h.quality.target,0,mode);
+    }
+  }
+});
+
+await check("R15 primed first picture stays bounded until actual speech and camera proof",async()=>{
+  for(const mode of ["healthy","cached-video","missing-video","missing-speech","severe-speech","no-intent"]){
+    const s=audioQueue(senderWithFeedback(286266));
+    if(mode==="no-intent")s.c.ucrNativeCameraIntent=()=>false;
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    if(mode==="no-intent"){assert.equal(videoChanges(s).at(-1).active,false);continue;}
+    await s.step(2,st=>{
+      if(mode==="cached-video")st.videoTimestamp=101000;
+      if(mode==="missing-video")st.noFeedback=true;
+      if(mode==="missing-speech")st.reportTimestamp=101000;
+      if(mode==="severe-speech")st.remoteLoss=.0546875;
+    });
+    const h=H(s);
+    if(mode==="severe-speech"){
+      assert.equal(h.quality.target,0,"actual severe speech loss still has priority");
+      continue;
+    }
+    assert.equal(h.quality.videoCapBps,24000,mode+": large estimate is not admission proof");
+    const voice=h.quality.audioCapBps;
+    await s.step(10);
+    if(mode==="healthy"){
+      assert.equal(h.quality.videoCapBps,100000,"current independent A/V evidence admits the normal base tier");
+      assert.equal(videoChanges(s).at(-1).maxBitrate,100000);
+      assert.equal(videoChanges(s).at(-1).active,true);
+      assert.equal(h.quality.audioCapBps,voice);
+    }else{
+      assert.equal(h.quality.videoCapBps,24000,mode+": elapsed wall time is not proof");
+      assert.equal(videoChanges(s).at(-1).maxBitrate,24000);
+      assert.equal(videoChanges(s).at(-1).active,true);
+      s.videoTimestamp=undefined;s.noFeedback=false;s.reportTimestamp=undefined;
+      await s.step(5);
+      assert.equal(videoChanges(s).at(-1).maxBitrate,100000,mode+": resumed independent receipts allow normal video");
+      assert.equal(h.quality.audioCapBps,voice);
     }
   }
 });
