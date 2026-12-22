@@ -2312,3 +2312,24 @@ await check("R15 keep a proven startup camera within measured residual capacity 
     }
   }
 });
+
+await check("R15 old held severe feedback must not restart the real severe-loss timer",async()=>{
+  for(const current of [.0390625,.078125]){
+    const s=audioQueue(senderWithFeedback(330000));
+    s.remoteLost=0;
+    await s.step(14);
+    await s.step(1,st=>{st.remoteLoss=.078125;st.remoteLost=1;});
+    const h=H(s);
+    assert.equal(h.audio.outboundLossLevel,4);
+    await s.step(8,st=>{st.remoteLoss=.078125;});
+    assert.equal(h.audio.outboundLossLevel,4,"a held report is not clean evidence");
+    assert.equal(h.last.cameraRecovery.feedback,"echo");
+    assert.equal(h.last.cameraRecovery.cleanReportStreak,0);
+    // Independent fresh evidence after the actual severe interval has aged
+    // out. A moderate new report must not inherit the six-second echo timer.
+    await s.step(1,st=>{st.remoteLoss=current;st.remoteLost+=1;});
+    assert.equal(h.last.cameraRecovery.feedback,"independent");
+    assert.equal(h.audio.outboundLossLevel,current>=.05?4:3,"severity belongs to independent current evidence");
+    assert.ok(h.quality.videoCapBps<=100000,"no promotion on adverse feedback");
+  }
+});

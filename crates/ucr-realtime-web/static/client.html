@@ -1436,7 +1436,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-22-r15-source-bound-residual";
+const UCR_CLIENT_BUILD="2026-12-22-r15-feedback-epoch";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -3238,6 +3238,7 @@ function ucrStartNativeRtpHealth(pc){
     videoWindows.length=0;videoRepairAttempts=0;staleVideoSince=0;starvedNoted=false;
   }
   let cleanReports=0,outboundModerateSamples=0,lastOutboundReductionAt=0,lastOutboundSevereAt=0,lastOutboundProbeAbortAt=0;
+  let echoPressureAt=0,echoPressureLevel=0;
   let isolatedAudioLoss=false,firstAdverseReport=false;
   const remoteReports=new Map();
   let videoLossCap=4,videoLossUntil=0,lastVideoPressure=0;
@@ -4493,6 +4494,7 @@ function ucrStartNativeRtpHealth(pc){
           isolatedAudioLoss=firstAdverseReport=false;
           videoLossCap=4;videoLossUntil=lastVideoPressure=0;repairBursts.length=0;
           lastOutboundLossPressureAt=lastOutboundReductionAt=lastOutboundProbeAbortAt=lastOutboundSevereAt=0;
+          echoPressureAt=echoPressureLevel=0;
           for(const report of remoteReports.values())if(report.at!==now)report.at=-Infinity;
           previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=voiceFirstReports=startupBaseUntil=startupVideoGraceAt=0;
           retiredSmall=smallPicture;
@@ -4571,7 +4573,12 @@ function ucrStartNativeRtpHealth(pc){
       if(remoteLoss>=0.01)isolatedAudioLoss=remoteLoss>=0.03&&remoteLoss<0.20&&
         cleanReports>=3&&(!lastOutboundLossPressureAt||now-lastOutboundLossPressureAt>=6000);
       cleanReports=remoteLoss<0.01?cleanReports+1:0;
-      if(remoteLoss>=0.01)lastOutboundLossPressureAt=now;
+      if(remoteLoss>=0.01){
+        lastOutboundLossPressureAt=now;
+        // A new measured RR replaces the echo, but not any independent
+        // severe-loss interval that is still inside its original hold.
+        echoPressureAt=echoPressureLevel=0;
+      }
       outboundModerateSamples=remoteLoss>=0.02?outboundModerateSamples+1:0;
       if(outboundModerateSamples>=2)lastOutboundReductionAt=now;
       if(remoteLoss>=0.03)lastOutboundProbeAbortAt=now;
@@ -4579,9 +4586,11 @@ function ucrStartNativeRtpHealth(pc){
     }else if(cur.aRemoteEcho&&remoteLoss>=0.01){
       // Sustained loss still blocks optional video and promotion, but does
       // not increment the independent-report counters or prove recovery.
-      cleanReports=0;lastOutboundLossPressureAt=now;
-      if(remoteLoss>=0.03)lastOutboundProbeAbortAt=now;
-      if(remoteLoss>=0.05)lastOutboundSevereAt=now;
+      cleanReports=0;echoPressureAt=now;
+      echoPressureLevel=remoteLoss>=0.05?4:remoteLoss>=0.03?3:1;
+      // Do not renew independent loss timers on every echoed RR. Once
+      // a genuinely new, lower-loss report arrives, the old echo must
+      // not keep video black for another full six seconds.
     }else if(remoteLoss===null){outboundModerateSamples=0;cleanReports=0;}
     const recent=t=>t>0&&now-t<6000;
     // A quiet interval with three distinct clean receiver reports can
@@ -4590,10 +4599,12 @@ function ucrStartNativeRtpHealth(pc){
       lastOutboundLossPressureAt>0&&now-lastOutboundLossPressureAt>=3000;
     if(speechHoldReleased){
       lastOutboundLossPressureAt=lastOutboundReductionAt=lastOutboundProbeAbortAt=lastOutboundSevereAt=0;
+      echoPressureAt=echoPressureLevel=0;
     }
-    const outboundLevel=recent(lastOutboundSevereAt)?4:
+    const independentLevel=recent(lastOutboundSevereAt)?4:
       recent(lastOutboundProbeAbortAt)?3:
       recent(lastOutboundReductionAt)?2:recent(lastOutboundLossPressureAt)?1:0;
+    const outboundLevel=Math.max(independentLevel,recent(echoPressureAt)?echoPressureLevel:0);
     const outboundPressure=outboundLevel>0;
     health.audio.lossPressure=audioPressure;
     health.audio.outboundLossPressure=outboundPressure;
@@ -5056,7 +5067,7 @@ function ucrStartNativeRtpHealth(pc){
     const cameraRecovery={
       feedback:cur.aRemoteFresh?"independent":cur.aRemoteEcho?"echo":cur.aRemoteLoss===null?"missing":"cached",
       cleanReportStreak:cleanReports,
-      lossAgeMs:age(lastOutboundLossPressureAt),
+      lossAgeMs:age(lastOutboundLossPressureAt),echoPressureAgeMs:age(echoPressureAt),independentLossLevel:independentLevel,
       repairAgeMs:age(sampledRepair?.at),
       repairOnSampledPair:sampledRepair&&pair&&age(sampledRepair.at)!==null?sampledRepair.pairId===pairId:null,
     };

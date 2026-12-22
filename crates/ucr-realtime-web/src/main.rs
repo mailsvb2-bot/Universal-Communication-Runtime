@@ -4417,7 +4417,7 @@ mod tests {
         assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-14-r16media-r2\";"));
         // R15 adds the monotonic control-plane log to the same diagnostic report.
         assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-17-r14-r1\";"));
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-22-r15-source-bound-residual\";"));
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-22-r15-feedback-epoch\";"));
         assert!(html.contains("controlPlane:ucrControlTraceSnapshot(),"));
         assert!(html.contains("function ucrReprobeSuspendedNow(reason){"));
         assert!(html.contains("own leg up, remote sender silent - transport kept, no rebuild"));
