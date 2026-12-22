@@ -139,7 +139,7 @@ await check("receiver keeps one forced refresh behind an in-flight subscription 
         assert.equal(path,"/v1/realtime/subscriptions");
         queued.push(payload.subscriptions);
         if(queued.length===1)await new Promise(resolve=>{release=resolve;});
-        return {ok:true};
+        return {ok:true,json:async()=>({ok:true})};
       }};
     vm.runInNewContext(section("function resetReceiveRoster(){","function updateReceiveActiveSpeaker(")+
       "\nthis.apply=applyReceiveSubscriptions;this.sync=syncReceiveSubscriptions;",c);
@@ -151,6 +151,54 @@ await check("receiver keeps one forced refresh behind an in-flight subscription 
     for(let i=0;i<8;i++)await Promise.resolve();
     assert.equal(queued.length,retire?1:2);
     if(!retire)assert.equal(JSON.stringify(queued[1]),JSON.stringify(queued[0]));
+  }
+});
+
+await check("N04 audio-only repair remains queued behind the roster and subscription owners, but cancels after recovery",async()=>{
+  for(const barrier of ["roster","subscription"]){
+    for(const mode of ["missing","recovered","retired","absent","failed","denied","missing-ack","rejected-ack"]){
+      const sources=[{source_id:"fixture-remote",source_kind:1}],channel={readyState:"open"};
+      const writes=[],done=[],attempts=[];
+      let release,answer,need=true;
+      const c={sessionActive:true,mediaActive:true,e2eeAdapterReady:true,claims:{participant_id:"fixture-local"},
+        receiveRosterGeneration:1,receiveRosterInFlight:false,receiveSubscriptionInFlight:false,
+        receiveSubscriptionDirty:false,receiveSubscriptionFingerprint:null,receiveRosterSources:sources,
+        receiveSpeakerId:null,e2eeChannel:channel,e2eeAdapter:()=>null,appliedAdaptiveQuality:null,TextEncoder,
+        ui:{status:{}},body:()=>({}),ucrTransientControlFailure:error=>error.status===503,api:async(path,payload)=>{
+          if(path.endsWith("receive-roster"))return new Promise(resolve=>{answer=resolve;});
+          writes.push(payload.subscriptions);
+          if(barrier==="subscription"&&writes.length===1)await new Promise(resolve=>{release=resolve;});
+          if((mode==="failed"||mode==="denied")&&writes.length===(barrier==="subscription"?2:1))
+            return {ok:false,status:mode==="failed"?503:409};
+          if(writes.length===(barrier==="subscription"?2:1)){
+            if(mode==="missing-ack")return {ok:true,json:async()=>{throw Error("truncated");}};
+            if(mode==="rejected-ack")return {ok:true,json:async()=>({ok:false})};
+          }
+          return {ok:true,json:async()=>({ok:true})};
+        }};
+      vm.runInNewContext(section("function resetReceiveRoster(){","function updateReceiveActiveSpeaker(")+
+        "\nthis.apply=applyReceiveSubscriptions;this.sync=syncReceiveSubscriptions;this.reset=resetReceiveRoster;",c);
+      const fingerprint=JSON.stringify([{source_id:"fixture-remote",source_kind:1,media_kind:1,stream_id:null},
+        {source_id:"fixture-remote",source_kind:1,media_kind:2,stream_id:null}]);
+      const first=barrier==="roster"?c.sync():c.apply(sources,null,1,c.claims,channel);
+      c.receiveSubscriptionFingerprint=fingerprint;
+      const repair={needed:()=>need,attempt:()=>attempts.push(1),finish:result=>done.push(result)};
+      const request=barrier==="roster"?c.sync(null,false,false,repair):c.sync({ok:true,sources},false,false,repair);
+      if(mode==="recovered")need=false;
+      if(mode==="retired")c.reset();
+      if(mode==="absent"){need=false;}
+      if(barrier==="roster")answer({json:async()=>({ok:true,sources:mode==="absent"?[]:sources})});
+      else release();
+      await Promise.allSettled([first,request]);
+      for(let i=0;i<16;i++)await Promise.resolve();
+      const shouldRepair=["missing","failed","denied","missing-ack","rejected-ack"].includes(mode);
+      assert.equal(attempts.length,shouldRepair?1:0,barrier+":"+mode);
+      if(mode==="missing")assert.deepEqual(done,["acknowledged"]);
+      if(mode==="failed"||mode==="missing-ack")assert.deepEqual(done,["failed"]);
+      if(mode==="denied"||mode==="rejected-ack")assert.deepEqual(done,["rejected"]);
+      if(shouldRepair)assert.ok(writes.at(-1).some(row=>row.media_kind===1));
+      if(mode==="recovered")assert.equal(writes.length,barrier==="subscription"?1:0);
+    }
   }
 });
 
@@ -192,7 +240,7 @@ await check("roster presence shares one request and does not wait for the subscr
   assert.equal(rosterReads,1);
   assert.equal(writes,1);
   assert.equal(settled,false);
-  ack({ok:true});
+  ack({ok:true,json:async()=>({ok:true})});
   await initial;
 });
 

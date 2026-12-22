@@ -341,7 +341,8 @@ jobs:
           command -v turnserver
           command -v certutil
           node --test tools/test_turn_camera_report.mjs
-          python3 -m unittest tools.test_rtp_turn_handover
+          python3 -m unittest tools.test_rtp_turn_handover tools.test_rtp_qoe_evidence
+          mkdir -p "$RUNNER_TEMP/qoe-raw" "$RUNNER_TEMP/qoe-evidence"
           # Run every case even if an earlier trial fails. The two profiles
           # that previously flapped get two independent calls. This is not a
           # retry: any failed trial still fails the job.
@@ -349,11 +350,18 @@ jobs:
           run_handover() {
             local label="$1"
             echo "handover_trial=$label started"
+            local rc=0
             if cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
-                --test rtp_turn_handover -- --ignored --nocapture; then
+                --test rtp_turn_handover -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/qoe-raw/$label.log"; then
               echo "handover_trial=$label passed"
             else
+              rc=$?
               echo "handover_trial=$label failed"
+              result=1
+            fi
+            if ! python3 tools/rtp_qoe_evidence.py fixture-trial --label "$label" --sha "$GITHUB_SHA" \
+                --exit-code "$rc" --log "$RUNNER_TEMP/qoe-raw/$label.log" \
+                --output "$RUNNER_TEMP/qoe-evidence/$label.json"; then
               result=1
             fi
           }
@@ -376,6 +384,14 @@ jobs:
           done
           UCR_TEST_BROWSER_RELAY=udp UCR_TEST_RTP_LOSS_PCT=5 UCR_TEST_RTT_MS=180 run_handover udp-5-180-2
           exit "$result"
+      - name: Upload numeric fixture evidence (not physical acceptance)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r15-fixture-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/qoe-evidence/*.json
+          if-no-files-found: warn
+
 
   desktop-safari:
     name: desktop-safari

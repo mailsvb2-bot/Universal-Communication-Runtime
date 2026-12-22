@@ -50,7 +50,10 @@ function harness({fingerprint=videoSelection,absentSince=0,cameraEnabled=true}={
     setTimeout,clearTimeout,ucrIceGather:{turnHasUrls:true},
     ucrRecordDiagnostic:m=>st.events.push(m),ucrArchiveDiagnostics(){},
     scheduleWebRtcRetry:()=>st.requests++,ucrLocalTrackFor:()=>null,
-    syncReceiveSubscriptions:async()=>{st.syncs++;},
+    syncReceiveSubscriptions:async(_roster,_force,_presence,repair)=>{
+      st.syncs++;
+      if(repair&&repair.needed()){repair.attempt();repair.finish("acknowledged");}
+    },
     window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:e2ee,
       get __ucrVideoCounters(){return {lastRenderedAt:st.rendered};},ucrRequestRemoteVideoKeyframe:()=>st.hints++},
     Date:{now:()=>st.now},setInterval:fn=>{st.tick=fn;return 1;},clearInterval(){}};
@@ -283,6 +286,39 @@ await check("R14 live video cannot mask missing audio from the first packet",asy
     }
   }
 });
+await check("N04 failed audio repair retries once, and pending intent observes actual audio return",async()=>{
+  for(const mode of ["retry","fails-twice","recovered"]){
+    const st=harness(),attempts=[];let pending;
+    const picture=s=>{s.aIn+=25;s.vIn+=20;s.openedVideo+=20;s.rendered=s.lastAuth=s.now;s.inBytes+=8000;};
+    st.c.syncReceiveSubscriptions=async(_roster,_force,_presence,repair)=>{
+      if(!repair)return;
+      pending=repair;
+      if(mode==="recovered")return;
+      attempts.push(st.now);repair.attempt();
+      repair.finish(mode==="fails-twice"||attempts.length===1?"failed":"acknowledged");
+    };
+    await st.step(5,s=>{voice(s);picture(s);});
+    await st.step(3,picture);
+    assert.ok(pending,mode);
+    if(mode==="recovered"){
+      assert.equal(health(st).recovery.audioRepairAttemptAt,undefined,"queueing is not an actual send");
+      await st.step(1,s=>{voice(s);picture(s);});
+      assert.equal(pending.needed(),false,"authentication recovered while queued");
+      pending.finish("cancelled");
+      assert.equal(health(st).recovery.audioRepairOutcome,"cancelled");
+      await st.step(12,s=>{voice(s);picture(s);});
+      assert.equal(attempts.length,0);
+    }else{
+      await st.step(15,picture);
+      assert.equal(attempts.length,2,mode);
+      assert.ok(attempts[1]-attempts[0]>=2000);
+      assert.equal(health(st).recovery.audioRepairOutcome,mode==="retry"?"acknowledged":"failed");
+      assert.equal(typeof health(st).recovery.audioRepairAckAt,mode==="retry"?"number":"undefined");
+    }
+    assert.equal(st.requests,0,"audio repair uses the existing subscription owner, not ICE");
+  }
+});
+
 await check("R14 a fresh final video frame cannot erase an earlier foreground freeze",async()=>{
   let now=100000,next;
   const totals={},window={__ucrRecoveryTotals:totals};

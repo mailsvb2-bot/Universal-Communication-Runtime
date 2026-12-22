@@ -3308,6 +3308,7 @@ function ucrStartNativeRtpHealth(pc){
   let lastAudioOpenAt=0,lastVideoOpenAt=0,lastPresenceProbeAt=0;
   let presenceProbe=null;
   let lastAudioRepairAt=0,lastSinkResumeAt=0,queuedAudioWindows=0;
+  let audioRepairIntent=null,audioRepairEpisode=null;
   let lastSelectionResyncAt=0,videoNote=null,starvedNoted=false,absentNoted=false;
   let replayStaleSeen=null,replayNotedAt=0;
   const startedAt=Date.now();
@@ -4777,13 +4778,44 @@ function ucrStartNativeRtpHealth(pc){
     const missingBehindVideo=ackedVideo&&videoOpened>0&&now-audioBaseline>=(incomingAudio?2000:4000)&&
       lastAudioRepairAt<audioBaseline;
     const stoppedAudio=lastAudioOpenAt&&now-lastAudioOpenAt>=2000&&prev&&cur.aIn===prev.aIn;
-    if(ackedAudio&&!absent&&(stoppedAudio||missingBehindVideo)&&
-       owned()&&!restarting&&navigator.onLine&&
-       now-lastAudioRepairAt>=12000&&now-lastRosterRetryAt>=6000&&
+    // A deferred request belongs to this still-missing audio episode.
+    // Check authenticated advances again at the actual subscription write,
+    // not merely when the health sample noticed the stall.
+    if(audioRepairEpisode?.baseline!==audioBaseline)audioRepairEpisode=null;
+    const retry=audioRepairEpisode?.failed===true&&audioRepairEpisode.attempts<2&&now>=audioRepairEpisode.nextAt;
+    if(ackedAudio&&!absent&&(stoppedAudio||missingBehindVideo||retry)&&
+       owned()&&!restarting&&navigator.onLine&&!audioRepairIntent&&
+       (retry||now-lastAudioRepairAt>=12000&&now-lastRosterRetryAt>=6000)&&
        !videoRepairPending&&typeof syncReceiveSubscriptions==="function"){
-      lastAudioRepairAt=lastRosterRetryAt=now;
-      if(typeof ucrCountRecovery==="function")ucrCountRecovery("audioResyncs","missing-audio");
-      syncReceiveSubscriptions(null,true).catch(()=>{});
+      const episode=audioRepairEpisode??{baseline:audioBaseline,attempts:0,failed:false,nextAt:0};
+      if(episode.attempts<2&&(!episode.attempts||retry)){
+        audioRepairEpisode=episode;episode.attempts++;episode.failed=false;
+        const queuedOpened=Number(window.__ucrNativeRtpE2ee?.openedAudio)||0;
+        const rosterGeneration=typeof receiveRosterGeneration==="number"?receiveRosterGeneration:null;
+        const intent=audioRepairIntent={
+          needed:()=>owned()&&!restarting&&navigator.onLine&&
+            !(typeof ucrRemoteAbsentSince!=="undefined"&&ucrRemoteAbsentSince>0)&&
+            (rosterGeneration===null||receiveRosterGeneration===rosterGeneration)&&
+            Number(window.__ucrNativeRtpE2ee?.openedAudio||0)===queuedOpened&&lastAudioOpenAt<=audioBaseline,
+          attempt:()=>{
+            if(audioRepairIntent!==intent)return;
+            lastAudioRepairAt=lastRosterRetryAt=Date.now();
+            health.recovery.audioRepairAttemptAt=lastAudioRepairAt;
+            if(typeof ucrCountRecovery==="function")ucrCountRecovery("audioResyncs","missing-audio");
+          },
+          finish:result=>{
+            if(audioRepairIntent!==intent)return;
+            audioRepairIntent=null;
+            if(result==="acknowledged")health.recovery.audioRepairAckAt=Date.now();
+            else if(result==="failed"&&intent.needed()){episode.failed=true;episode.nextAt=Date.now()+2000;}
+            else if(result==="cancelled"&&audioRepairEpisode===episode)audioRepairEpisode=null;
+            health.recovery.audioRepairOutcome=result;
+          }
+        };
+        health.recovery.audioRepairQueuedAt=now;
+        syncReceiveSubscriptions(null,false,false,intent).catch(error=>intent.finish(
+          typeof receiveRepairFailure==="function"?receiveRepairFailure(error):"rejected"));
+      }
     }
     // A previously playing native output can pause after a mobile handoff.
     // Never override a user mute, request new hardware, or retry autoplay
@@ -8453,6 +8485,8 @@ function ucrReflectRemotePresence(present){
   }
 }
 function resetReceiveRoster(){
+  receiveRosterInFlight?.audioRepair?.finish("cancelled");
+  receiveSubscriptionDirty?.audioRepair?.finish("cancelled");
   ++receiveRosterGeneration;receiveRosterInFlight=false;
   receiveSubscriptionInFlight=false;receiveSubscriptionDirty=false;
   receiveSubscriptionFingerprint=null;receiveRosterSources=[];
@@ -8522,36 +8556,60 @@ function planReceiveSubscriptions(sources,preferredId,adapter=e2eeAdapter()){
   }
   return audio;
 }
-async function applyReceiveSubscriptions(sources,preferredId,generation,session,channel,force=false){
-  if(!sessionActive||!mediaActive||!e2eeAdapterReady||generation!==receiveRosterGeneration||
-      claims!==session||e2eeChannel!==channel||channel?.readyState!=="open")return;
+function receiveRepairFailure(error){
+  if(error?.code==="subscription_ack_unavailable")return "failed";
+  // A denied/stale grant is not a temporary transport error. In particular
+  // do not retry an explicit subscription rejection or a provider rate limit.
+  return error?.status!==429&&typeof ucrTransientControlFailure==="function"&&
+    ucrTransientControlFailure(error)?"failed":"rejected";
+}
+async function applyReceiveSubscriptions(sources,preferredId,generation,session,channel,force=false,audioRepair=null){
+  const current=()=>sessionActive&&mediaActive&&e2eeAdapterReady&&generation===receiveRosterGeneration&&
+      claims===session&&e2eeChannel===channel&&channel?.readyState==="open";
+  if(!current()){audioRepair?.finish("cancelled");return;}
   const subscriptions=planReceiveSubscriptions(sources,preferredId);
   const fingerprint=JSON.stringify(subscriptions);
+  if(audioRepair&&(!subscriptions.some(s=>s.media_kind===1)||!audioRepair.needed())){
+    audioRepair.finish("cancelled");audioRepair=null;
+  }
   if(receiveSubscriptionInFlight){
-    if(force||!receiveSubscriptionDirty)receiveSubscriptionDirty=force?"forced":true;
+    const previous=receiveSubscriptionDirty;
+    // The existing dirty bit becomes the single coalesced pending request.
+    // Generic video recovery and cancellable audio repair remain distinct.
+    let priorAudio=previous?.audioRepair;
+    if(priorAudio&&!priorAudio.needed()){priorAudio.finish("cancelled");priorAudio=null;}
+    receiveSubscriptionDirty={force:!!(force||previous?.force),audioRepair:priorAudio||audioRepair};
     return;
   }
-  if(!force&&fingerprint===receiveSubscriptionFingerprint)return;
+  if(!force&&!audioRepair&&fingerprint===receiveSubscriptionFingerprint)return;
   receiveSubscriptionInFlight=true;
   try{
+    audioRepair?.attempt();
     const response=await api("/v1/realtime/subscriptions",{...body(),subscriptions});
-    if(!response.ok)throw new Error("canonical receive subscriptions rejected");
-    if(sessionActive&&mediaActive&&e2eeAdapterReady&&generation===receiveRosterGeneration&&
-       claims===session&&e2eeChannel===channel&&channel?.readyState==="open"){
-      receiveSubscriptionFingerprint=fingerprint;
+    if(!response.ok){
+      const error=new Error("canonical receive subscriptions rejected");error.status=response.status;throw error;
     }
-  }finally{
+    let acknowledgement;
+    try{acknowledgement=await response.json();}
+    catch(_){const error=new Error("canonical subscription acknowledgement unavailable");error.code="subscription_ack_unavailable";throw error;}
+    if(acknowledgement?.ok!==true)throw new Error("canonical subscription acknowledgement rejected");
+    if(current()){
+      receiveSubscriptionFingerprint=fingerprint;
+      audioRepair?.finish("acknowledged");
+    }else audioRepair?.finish("cancelled");
+  }catch(e){audioRepair?.finish(current()?receiveRepairFailure(e):"cancelled");throw e;}
+  finally{
     if(generation===receiveRosterGeneration){
       receiveSubscriptionInFlight=false;
       if(receiveSubscriptionDirty){
-        const forcePending=receiveSubscriptionDirty==="forced";
+        const pending=receiveSubscriptionDirty;
         receiveSubscriptionDirty=false;
         // Recompute latest speaker + roster; never submit an older preference
         // concurrently and overwrite the new participant's subscriptions.
         Promise.resolve().then(()=>{
-          if(generation!==receiveRosterGeneration||claims!==session||e2eeChannel!==channel)return;
-          return applyReceiveSubscriptions(receiveRosterSources,receiveSpeakerId,generation,session,channel,forcePending);
-        }).catch(e=>{if(generation===receiveRosterGeneration&&claims===session&&e2eeChannel===channel&&sessionActive&&e2eeAdapterReady)ui.status.textContent="Protected subscription synchronization failed: "+e.message;});
+          if(!current()){pending.audioRepair?.finish("cancelled");return;}
+          return applyReceiveSubscriptions(receiveRosterSources,receiveSpeakerId,generation,session,channel,pending.force,pending.audioRepair);
+        }).catch(e=>{if(current())ui.status.textContent="Protected subscription synchronization failed: "+e.message;});
       }
     }
   }
@@ -8616,17 +8674,26 @@ function startInitialVideoRecovery(){
     syncReceiveSubscriptions(null,true).catch(()=>{});
   },350);
 }
-async function syncReceiveSubscriptions(preparedRoster=null,recoverStalledVideo=false,presenceOnly=false){
-  if(!sessionActive||!mediaActive||!e2eeAdapterReady||e2eeChannel?.readyState!=="open")return "unknown";
+async function syncReceiveSubscriptions(preparedRoster=null,recoverStalledVideo=false,presenceOnly=false,audioRepair=null){
+  if(!sessionActive||!mediaActive||!e2eeAdapterReady||e2eeChannel?.readyState!=="open"){
+    audioRepair?.finish("cancelled");return "unknown";
+  }
   const generation=receiveRosterGeneration,session=claims,channel=e2eeChannel;
   if(receiveRosterInFlight){
     if(recoverStalledVideo)receiveRosterInFlight.force=true;
+    if(audioRepair){
+      const prior=receiveRosterInFlight.audioRepair;
+      if(prior&&!prior.needed()){prior.finish("cancelled");receiveRosterInFlight.audioRepair=null;}
+      if(!receiveRosterInFlight.audioRepair)receiveRosterInFlight.audioRepair=audioRepair;
+    }
     return presenceOnly?receiveRosterInFlight.presence:receiveRosterInFlight.work;
   }
   let finishPresence;
-  const flight=receiveRosterInFlight={force:recoverStalledVideo,
+  const flight=receiveRosterInFlight={force:recoverStalledVideo,audioRepair,
     presence:new Promise(resolve=>{finishPresence=resolve;}),work:null};
+  const takeAudio=()=>{const intent=flight.audioRepair;flight.audioRepair=null;return intent;};
   flight.work=(async()=>{
+    let validRoster=false;
     try{
       const prepared=preparedRoster?await preparedRoster:null;
       // Failure of an early read falls back to a freshly authorized roster.
@@ -8643,6 +8710,7 @@ async function syncReceiveSubscriptions(preparedRoster=null,recoverStalledVideo=
       // frames still pass the existing E2EE signing and publication authority.
       const peerArrived=sources.some(source=>!receiveRosterSources.some(old=>
         old.source_id===source.source_id&&old.source_kind===source.source_kind));
+      validRoster=true;
       receiveRosterSources=sources;
       if(typeof ucrReflectRemotePresence==="function")ucrReflectRemotePresence(sources.length>0);
       finishPresence(sources.length?"present":"absent");
@@ -8651,17 +8719,27 @@ async function syncReceiveSubscriptions(preparedRoster=null,recoverStalledVideo=
       // every liveness retry into a no-op while the receiver stays black.
       // The existing generation/channel fences and 8s cooldown remain intact.
       const force=flight.force;flight.force=false;
-      await applyReceiveSubscriptions(sources,receiveSpeakerId,generation,session,channel,force&&sources.length>0);
-      if(flight.force&&receiveRosterSources.length>0)
-        await applyReceiveSubscriptions(receiveRosterSources,receiveSpeakerId,generation,session,channel,true);
+      await applyReceiveSubscriptions(sources,receiveSpeakerId,generation,session,channel,force&&sources.length>0,takeAudio());
+      if(flight.force||flight.audioRepair){
+        const extraForce=flight.force;flight.force=false;
+        await applyReceiveSubscriptions(receiveRosterSources,receiveSpeakerId,generation,session,channel,extraForce&&receiveRosterSources.length>0,takeAudio());
+      }
       if(peerArrived&&sessionActive&&mediaActive&&e2eeAdapterReady&&
           generation===receiveRosterGeneration&&claims===session&&
           e2eeChannel===channel&&channel?.readyState==="open"){
         e2eeAdapter()?.requestPublishedVideoKeyframes?.();
       }
+    }catch(error){
+      takeAudio()?.finish(receiveRepairFailure(error));throw error;
     }finally{
       finishPresence("unknown");
       if(receiveRosterInFlight===flight)receiveRosterInFlight=false;
+      const late=takeAudio();
+      if(late){
+        if(validRoster&&generation===receiveRosterGeneration&&claims===session&&e2eeChannel===channel)
+          applyReceiveSubscriptions(receiveRosterSources,receiveSpeakerId,generation,session,channel,false,late).catch(()=>{});
+        else late.finish("cancelled");
+      }
     }
   })();
   if(presenceOnly){flight.work.catch(()=>{});return flight.presence;}

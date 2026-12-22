@@ -46,6 +46,15 @@ check.
   its measured 40 or 60 ms Opus cadence across the switch only when the
   same sender, SSRC and encrypted packet counts confirm it.
 
+* Audio-only subscription recovery (R15 N04) uses the existing roster and
+  subscription request owners. A queued repair is different from a write
+  and a complete positive acknowledgement. Pending audio recovery is
+  rechecked immediately before the canonical subscription POST and is
+  cancelled if audio authenticates again, the roster empties, authorization
+  changes, or the peer retires. One transient retry is allowed after 2 s;
+  denied grants and rate limits do not enter that retry. No ICE, MLS or
+  replay state is reset for this repair.
+
 ## Run the regression tests
 
 Run from the repository root with the workspace toolchain, Node 24 and the
@@ -156,3 +165,62 @@ For heartbeat, admission is processed only after the runtime returns its
 complete acknowledgement. The call report records an incomplete response
 as a control-plane failure, not a local device or media-path failure;
 the original recovery deadline and explicit server rejection still apply.
+
+### R15 F03/F04 quantitative evidence and release boundary
+
+The normal Browser Compatibility job now exports one small JSON record per
+fixture trial, even on a failed job. The record identifies the exact built SHA,
+scenario, completed startup/handover windows, worst receive gaps by direction,
+and failure class. Raw logs remain in the temporary runner directory. The
+existing 350 ms audio / 500 ms camera **post-recovery** fixture gate is
+unchanged. A missing measurement from an otherwise successful fixture fails
+that trial instead of being silently dropped. The JSON is labeled synthetic
+loopback Chromium and cannot prove external device latency.
+
+Use `tools/rtp_qoe_evidence.py compare-physical --plan plan.json
+--observations observations.json --output summary.json` for the separate
+R14/candidate device exercise. The plan must be recorded before the trials;
+do not reconstruct it from successful runs. Its format is:
+
+- `schema: "r15-physical-plan-v1"`, `baseline_sha`, `candidate_sha`
+  (distinct exact 40-character commit IDs), `pairs`: planned independent trial
+  pairs. Each pair has `pair_id`, `profile` (one of `broadband`, `overlap`,
+  `restored_active`, `restored_passive`, `tls_fallback`, `renewed_long`, `constrained`),
+  `transport` (udp/tcp/tls), `network_trace`, `device_a`, `device_b`,
+  `os_a`, `os_b`, `browser_a`, `browser_b`. Use bounded opaque labels,
+  never credentials, IP addresses, names of participants, or session secrets.
+- The observation array contains one record per planned pair and revision.
+  It repeats the profile and device/network/protocol metadata, and includes
+  `sha`, `source: "physical_external"`, `independent_session` (new opaque
+  ID for every independent call), `outcome: "passed" | "failed" | "incomplete"`.
+  For a failed/incomplete attempt include a bounded machine `reason_code`.
+  Preserve all planned entries, even if an observation could not be collected.
+- Successful trials must contain `directions.a_to_b` and
+  `directions.b_to_a`. Use external capture and a common measurement clock as
+  required by F03, not an app's Connected status or a repeated identical frame.
+  Overlap uses `audio_pause_ms`, `video_pause_ms`; restored and TLS/renewed-long use
+  `audio_after_available_ms`, `video_after_available_ms` measured from
+  independently established network availability. Record full outage
+  separately in the stand's redacted trace.
+- Broadband uses `audio_latency_ms`, `video_latency_ms`,
+  `absolute_av_sync_ms`, `frozen_visible_ms`, `visible_ms`,
+  `capable_720p` (bool), and for capable devices `height_px` and
+  `rendered_fps`. Broadband and constrained require `audio_windows`,
+  each with opaque `stream_generation`, unique integer `sample_index`,
+  `concealed_delta`, `silent_concealed_delta`, `total_samples_delta`.
+  Compute deltas only within one SSRC generation; a missing or zero denominator
+  is explicitly incomplete. The tool calculates active replacement with
+  max(0, concealed − silent) over actual observed samples.
+- The stand operator records separate availability, load, privacy and blinded
+  intelligibility/echo/headset evidence. The labels in the JSON are operator
+  supplied, not proof by themselves of physical measurement provenance.
+
+The summary uses nearest-rank median, P95 and P99 per profile and direction,
+separately by exact device/browser/OS/network trace/protocol, including failures as infinity (explicit JSON string) and incomplete trials in
+the denominator. It refuses to pass under 100 independent paired trials or with
+missing observations, and distinguishes measured success fraction from the
+exact one-sided 95% confidence lower bound. It never asserts release readiness:
+the blinded speech comparison, 60-minute call/30 switches, access revocation
+and capture teardown, node load, and exact-head CI still require separate
+verified acceptance. Synthetic browser samples cannot be relabeled as physical
+by this fixture path. No new paid external service is required.
