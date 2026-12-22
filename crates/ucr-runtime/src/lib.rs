@@ -4331,7 +4331,7 @@ fn install_encrypted_rtp_route_authority(
                 let now = ucr_webrtc::rtp_forward_counters();
                 if now != last_report {
                     eprintln!(
-                        "UCR_RTP_PROTO forwarded={} unrouted={} pli_relayed={} audio_sealed={}/{} video_frame_starts_sealed={}/{} padding_only={} video_gap={} video_late={} sub_nacked={} resent={} unrecoverable={} loss_reports={} loss_stale={} loss_relayed={} route_publish_max_ms={} route_publish_late={} route_publish_expired={} live_stream_flows={:?}",
+                        "UCR_RTP_PROTO forwarded={} unrouted={} pli_relayed={} audio_sealed={}/{} video_frame_starts_sealed={}/{} padding_only={} video_gap={} video_late={} sub_nacked={} resent={} unrecoverable={} loss_reports={} loss_stale={} loss_relayed={} loss_relay_timeouts={} route_publish_max_ms={} route_publish_late={} route_publish_expired={} live_stream_flows={:?}",
                         now.forwarded_packets,
                         now.unrouted_packets,
                         now.relayed_keyframe_requests,
@@ -4348,6 +4348,7 @@ fn install_encrypted_rtp_route_authority(
                         now.subscriber_loss_reports,
                         now.stale_loss_reports,
                         now.relayed_loss_reports,
+                        now.loss_relay_timeouts,
                         now.route_publish_max_ms,
                         now.route_publish_late,
                         now.route_publish_expired,

@@ -52,6 +52,9 @@ const RTP_PLI_INTERVAL_MS: u64 = 250;
 const RTP_MAX_SESSIONS: usize = 4096;
 /// Subscriber-leg media loss is relayed to the publisher at most this often.
 const RTP_LOSS_FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
+/// Local RTCP write budget, not network RTT. The ingress receipt has a separate
+/// 40 ms send budget; two optional loss relays must not consume the next tick.
+const RTP_LOSS_RELAY_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 /// Drop old observations if a feedback tick was delayed. This is a maximum
 /// age, not a license to resend one observation on every relay tick.
 const RTP_LOSS_REPORT_TTL_MS: u64 = 11_000;
@@ -230,6 +233,7 @@ static RTP_UNRECOVERABLE_GAPS: AtomicU64 = AtomicU64::new(0);
 static RTP_SUBSCRIBER_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_STALE_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_RELAYED_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
+static RTP_LOSS_RELAY_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 static RTP_VIDEO_FRAME_STARTS: AtomicU64 = AtomicU64::new(0);
 static RTP_VIDEO_FRAME_STARTS_SEALED: AtomicU64 = AtomicU64::new(0);
 
@@ -508,6 +512,7 @@ pub struct RtpForwardCounters {
     pub subscriber_loss_reports: u64,
     pub stale_loss_reports: u64,
     pub relayed_loss_reports: u64,
+    pub loss_relay_timeouts: u64,
 }
 
 #[must_use]
@@ -533,6 +538,7 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
         subscriber_loss_reports: RTP_SUBSCRIBER_LOSS_REPORTS.load(Ordering::Relaxed),
         stale_loss_reports: RTP_STALE_LOSS_REPORTS.load(Ordering::Relaxed),
         relayed_loss_reports: RTP_RELAYED_LOSS_REPORTS.load(Ordering::Relaxed),
+        loss_relay_timeouts: RTP_LOSS_RELAY_TIMEOUTS.load(Ordering::Relaxed),
     }
 }
 
@@ -2386,6 +2392,18 @@ fn receipt_allowed(id: &str, publisher: &Arc<RtpEndpoint>) -> bool {
     })
 }
 
+/// A stuck optional camera/screen RTCP write must not stall the same owner's
+/// fast audio ingress evidence. Take fresh reports once, count success only on
+/// a confirmed write, and never retry an uncertain observation as new feedback.
+async fn bounded_loss_relay<E>(write: impl std::future::Future<Output = Result<usize, E>>) -> bool {
+    if let Ok(result) = tokio::time::timeout(RTP_LOSS_RELAY_WRITE_TIMEOUT, write).await {
+        result.is_ok_and(|bytes| bytes > 0)
+    } else {
+        RTP_LOSS_RELAY_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+}
+
 async fn relay_subscriber_loss(
     id: String,
     weak: Weak<RtpEndpoint>,
@@ -2403,41 +2421,38 @@ async fn relay_subscriber_loss(
         let Some(peer) = publisher.peer.upgrade() else {
             break;
         };
+        // A fresh numeric speech receipt must be sampled first, before optional
+        // video/screen feedback can stall on a changing local transport. Legacy
+        // one-second cadence and every existing route/authority check stay intact.
+        ticks = (ticks + 1) % 4;
+        if let Some(ref receipts) = receipts {
+            let mode = receipts.mode();
+            if mode == 2 || (mode == 1 && ticks == 0) {
+                sample = sample.wrapping_add(1);
+                if receipt_allowed(&id, &publisher) {
+                    let (count, last) = if mode == 2 {
+                        (
+                            publisher.audio_unique_received.load(Ordering::Acquire),
+                            publisher.last_unique_audio_ms.load(Ordering::Relaxed),
+                        )
+                    } else {
+                        (
+                            publisher.audio_received.load(Ordering::Acquire),
+                            publisher.last_audio_ms.load(Ordering::Relaxed),
+                        )
+                    };
+                    let quiet_ms = u16::try_from(now_ms().saturating_sub(last)).unwrap_or(u16::MAX);
+                    receipts.report(mode, sample, count, quiet_ms).await;
+                }
+            }
+        }
         // r14: audio loss is merged into the SFU's own RR (see
         // RTP_AUDIO_LOSS_HOLD_MS); video and screen keep one-shot relays.
         for kind in [RtpRouteKind::Video, RtpRouteKind::Screen] {
             if let Some(report) = take_feedback(&id, &publisher, kind)
-                && peer
-                    .write_rtcp(&[Box::new(report)])
-                    .await
-                    .is_ok_and(|bytes| bytes > 0)
+                && bounded_loss_relay(peer.write_rtcp(&[Box::new(report)])).await
             {
                 RTP_RELAYED_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        // Four 250 ms ticks. Avoid accumulating a whole extra tick of
-        // drift each time a report callback runs just after its deadline.
-        ticks = (ticks + 1) % 4;
-        if let Some(ref receipts) = receipts {
-            let mode = receipts.mode();
-            if mode != 2 && !(mode == 1 && ticks == 0) {
-                continue;
-            }
-            sample = sample.wrapping_add(1);
-            if receipt_allowed(&id, &publisher) {
-                let (count, last) = if mode == 2 {
-                    (
-                        publisher.audio_unique_received.load(Ordering::Acquire),
-                        publisher.last_unique_audio_ms.load(Ordering::Relaxed),
-                    )
-                } else {
-                    (
-                        publisher.audio_received.load(Ordering::Acquire),
-                        publisher.last_audio_ms.load(Ordering::Relaxed),
-                    )
-                };
-                let quiet_ms = u16::try_from(now_ms().saturating_sub(last)).unwrap_or(u16::MAX);
-                receipts.report(mode, sample, count, quiet_ms).await;
             }
         }
     }
@@ -3898,6 +3913,24 @@ mod route_age_tests {
 #[cfg(test)]
 mod fast_audio_receipt_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_optional_loss_write_cannot_consume_the_receipt_tick() {
+        let before = RTP_LOSS_RELAY_TIMEOUTS.load(Ordering::Relaxed);
+        assert!(!bounded_loss_relay(std::future::pending::<Result<usize, ()>>()).await);
+        assert!(!bounded_loss_relay(std::future::pending::<Result<usize, ()>>()).await);
+        assert!(RTP_LOSS_RELAY_TIMEOUTS.load(Ordering::Relaxed) >= before + 2);
+        // The peer's normal writes remain usable, and a timed-out or empty
+        // write is never counted as a relayed RR. Even two stuck optional
+        // writes plus the established AudioReceipts budget fit one tick.
+        assert!(bounded_loss_relay(async { Ok::<usize, ()>(12) }).await);
+        assert!(!bounded_loss_relay(async { Ok::<usize, ()>(0) }).await);
+        assert!(!bounded_loss_relay(async { Err::<usize, ()>(()) }).await);
+        assert!(
+            2 * RTP_LOSS_RELAY_WRITE_TIMEOUT + Duration::from_millis(40)
+                < RTP_LOSS_FEEDBACK_INTERVAL
+        );
+    }
 
     #[test]
     fn v2_counts_only_fresh_media_not_duplicates_or_late_packets() {
