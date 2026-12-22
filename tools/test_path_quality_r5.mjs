@@ -2350,6 +2350,34 @@ await check("R15 primed startup camera tolerates one asynchronous encoder/feedba
     }
   }
 });
+await check("R15 first borderline startup RR retains only the already primed 24k picture with current ingress proof",async()=>{
+  for(const mode of ["fresh","no-proof","stale","large-loss","video-loss","narrow","local-damage","camera-off","second-loss"]){
+    const s=audioQueue(senderWithFeedback(248209));
+    s.cameraInitiallyFlowing=true;
+    const stats=s.c.peer.getStats;
+    s.c.peer.getStats=async()=>{const rows=await stats();Object.assign(rows.get("oa"),{id:"audio",ssrc:17});if(s.noAudioReport)rows.delete("ra");return rows;};
+    s.c.ucrRtpReceipt=()=>({flowing:1,delta:8,at:s.now,
+      fast:mode==="no-proof"?null:{windows:2,sent:25,received:24,since:s.now-700,at:s.now-(mode==="stale"?1000:0)}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;st.remoteLoss=0;st.videoLoss=0;});
+    if(mode==="camera-off")s.camera.enabled=false;
+    await s.step(1,st=>{st.bwe=mode==="narrow"?150000:248209;st.noFeedback=false;st.noAudioReport=false;
+      st.remoteLoss=mode==="large-loss"?.515625:.0546875;st.remoteLost=4;st.videoLoss=mode==="video-loss"?.39:0;
+      if(mode==="local-damage")st.bufferMs=500;
+    });
+    const h=H(s), last=videoChanges(s).at(-1);
+    if(mode==="fresh"||mode==="second-loss"){
+      assert.equal(h.quality.target,1,mode+" first bounded report with current healthy ingress");
+      assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.audio.outboundLossLevel,4,"speech loss hold must stay severe");
+      assert.equal(h.quality.videoProbe,false);
+      assert.ok(last.maxBitrate<=24000);
+      await s.step(1,st=>{st.remoteLoss=mode==="second-loss"?.0625:0;st.remoteLost+=mode==="second-loss"?4:0;});
+      if(mode==="second-loss")assert.equal(H(s).quality.target,0,"second adverse report still stops camera");
+      else assert.equal(H(s).quality.target,1,"new clean report does not restart a second blackout");
+    }else assert.equal(h.quality.target,0,mode+" cannot retain the picture");
+  }
+});
 await check("R15 budgeted low picture cadence improves motion without spending the speech reserve",async()=>{
   for(const mode of ["fresh","no-proof","stale-proof","narrow","loss","queue","camera-off"]){
     const s=audioQueue(senderWithFeedback(262274));
