@@ -2160,7 +2160,7 @@ fn live_webrtc_setting_engine(config: &WebRtcSessionConfig) -> SettingEngine {
 /// - all, no TURN: the first host, server-reflexive or relay candidate is enough;
 /// - all, TURN configured: return immediately on a relay candidate, otherwise
 ///   return once `elapsed` reaches `relay_grace` after a host/srflx line.
-///   An empty offer still waits for the caller's hard limit.
+///   An empty offer is never usable, even if gathering has already ended.
 #[must_use]
 pub fn live_webrtc_offer_candidates_ready(
     sdp: &str,
@@ -2254,8 +2254,9 @@ fn ice_servers_include_turn(config: &WebRtcSessionConfig) -> bool {
     })
 }
 
-/// Wait for complete gathering or the first policy-eligible candidate,
-/// bounded by `hard_limit` either way.
+/// Wait for a policy-eligible candidate, bounded by `hard_limit`.
+/// Completion removes the optional relay grace, but cannot make an empty
+/// (or relay-only host) offer usable.
 async fn await_offer_candidates(
     peer_connection: &RTCPeerConnection,
     gathering_complete: &mut tokio::sync::mpsc::Receiver<()>,
@@ -2271,22 +2272,22 @@ async fn await_offer_candidates(
         }
         let tick = Duration::from_millis(25).min(hard_limit.saturating_sub(elapsed));
         // `None` (closed channel) also means gathering ended.
-        if tokio::time::timeout(tick, gathering_complete.recv())
+        let completed = tokio::time::timeout(tick, gathering_complete.recv())
             .await
-            .is_ok()
-        {
-            return Ok(());
-        }
+            .is_ok();
         if let Some(local) = peer_connection.local_description().await
             && live_webrtc_offer_candidates_ready(
                 &local.sdp,
                 policy,
                 started.elapsed(),
                 LIVE_WEBRTC_OFFER_RELAY_GRACE,
-                turn_configured,
+                turn_configured && !completed,
             )
         {
             return Ok(());
+        }
+        if completed {
+            return Err(WebRtcProviderError::TemporarilyUnavailable);
         }
     }
 }
@@ -2877,6 +2878,25 @@ mod tests {
         assert!(
             Duration::from_millis(LIVE_WEBRTC_OFFER_GATHER_BUDGET_MILLIS) < Duration::from_secs(5)
         );
+    }
+
+    #[tokio::test]
+    async fn completed_gather_without_local_candidates_is_not_a_successful_offer() {
+        let api = APIBuilder::new().build();
+        let peer = api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .expect("peer");
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        drop(sender);
+        for policy in [IceTransportPolicy::All, IceTransportPolicy::RelayOnly] {
+            assert_eq!(
+                await_offer_candidates(&peer, &mut receiver, policy, Duration::from_secs(1), true)
+                    .await,
+                Err(WebRtcProviderError::TemporarilyUnavailable)
+            );
+        }
+        peer.close().await.expect("close peer");
     }
 
     #[test]
