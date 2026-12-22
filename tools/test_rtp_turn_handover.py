@@ -59,13 +59,18 @@ class CameraStageTraceTests(unittest.TestCase):
         rows = [dict(t=100, path=2, attempt=3, admission={"receiptFlow": 7}),
                 dict(t=3900, path=9, attempt=3, admission={"receiptFlow": 9}),
                 dict(t=4000, path=2, attempt=2, admission={"receiptFlow": 8}),
-                dict(t=4100, path=2, attempt=3, tier=0, cap=0, admission={"receiptFlow": 0, "playout": True}),
+                dict(t=4100, path=2, attempt=3, tier=0, cap=0, admission={"receiptFlow": 0, "playout": True,
+                            "recovery": {"feedback": "echo", "cleanReportStreak": 0, "lossAgeMs": 0,
+                                         "repairAgeMs": None, "repairOnSampledPair": None}}),
                 dict(t=4950, path=2, attempt=3, tier=0, cap=0, admission={"receiptFlow": None, "playout": False}),
                 dict(t=5000, path=2, attempt=3, tier=1, cap=24000, basePicture=True,
                      admission={"receiptFlow": 2, "playout": True})]
         trace = camera_admission_trace(dict(t=5000, path=2, samples=rows), 3)
         self.assertEqual([(x["end_ms_ago"], x["receiptFlow"], x["cap"]) for x in trace],
                          [(900, 0, 0), (0, 2, 24000)])
+        self.assertEqual(trace[0]["recovery"], {"feedback": "echo", "cleanReportStreak": 0,
+                                               "lossAgeMs": 0, "repairAgeMs": None,
+                                               "repairOnSampledPair": None})
         self.assertTrue(trace[-1]["base_picture"])
     def test_trace_distinguishes_receive_decode_and_render_from_missing_stats(self):
         rows = [dict(t=900, path=9, attempt=1, ready=True, sent=2),

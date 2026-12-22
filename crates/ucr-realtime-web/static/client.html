@@ -4915,7 +4915,18 @@ function ucrStartNativeRtpHealth(pc){
     const delta=key=>prev&&elapsed>0&&elapsed<=3000&&Number.isFinite(cur[key])&&
       Number.isFinite(prev[key])&&cur[key]>=prev[key]?cur[key]-prev[key]:null;
     const camera=pc.getSenders().find(sender=>sender.track?.kind==="video"&&!sender.__ucrScreen)?.track;
-    health.last={outBytes:cur.outBytes,framesEncoded:cur.framesEncoded,inBytes:cur.inBytes,framesDecoded:cur.framesDecoded,
+    // Use this sampler's clock and pair rather than re-reading mutable
+    // restart globals in the browser test. No addresses or IDs leave it.
+    const sampledRepair=pc.__ucrRecoveredPath;
+    const age=t=>Number.isFinite(t)&&t>0&&now>=t?now-t:null;
+    const cameraRecovery={
+      feedback:cur.aRemoteFresh?"independent":cur.aRemoteEcho?"echo":cur.aRemoteLoss===null?"missing":"cached",
+      cleanReportStreak:cleanReports,
+      lossAgeMs:age(lastOutboundLossPressureAt),
+      repairAgeMs:age(sampledRepair?.at),
+      repairOnSampledPair:sampledRepair&&pair&&age(sampledRepair.at)!==null?sampledRepair.pairId===pairId:null,
+    };
+    health.last={cameraRecovery,outBytes:cur.outBytes,framesEncoded:cur.framesEncoded,inBytes:cur.inBytes,framesDecoded:cur.framesDecoded,
       audioReportFresh:cur.aRemoteFresh,videoReportFresh:cur.vRemoteFresh,
       sfuAudioDelta:receipt?.delta??null,sfuAudioStallMs:receipt?.quietMs||null,
       consentAgeMs:lastConsentAt?Math.max(0,now-lastConsentAt):null,

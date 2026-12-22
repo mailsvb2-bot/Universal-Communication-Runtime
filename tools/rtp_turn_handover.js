@@ -212,7 +212,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         jbTarget:video?.jitterBufferTargetDelay??null,procDelay:video?.totalProcessingDelay??null,
         decodeTime:video?.totalDecodeTime??null,framesDropped:video?.framesDropped??null,
         tier:row.tier??null,cap:row.cap??null,basePicture:row.basePicture??false,
-        admission:{bwe:row.bwe??null,wire:row.wire??null,rr:row.rr??null,
+        admission:{recovery:health?.last?.cameraRecovery??null,bwe:row.bwe??null,wire:row.wire??null,rr:row.rr??null,
           audioLoss:health?.voice?.remoteLoss??null,videoLoss:health?.video?.remoteLoss??null,
           pressure:row.pressure??null,playout:row.playout??null,queue:row.queue??null,
           concealed:health?.neteq?.last?.concealedPct??null,receiptFlow:peer.__ucrReceipts?.last?.flowing??null,

@@ -1636,6 +1636,11 @@ await check("R15 verified repair does not blank an already running voice-first p
     if(mode==="no-frames")s.noVideo=true;
     await s.step(1);
     assert.equal(h.quality.videoCapBps,mode==="verified"?24000:0,mode);
+    assert.equal(h.last.cameraRecovery.repairOnSampledPair,mode!=="wrong-pair",mode);
+    assert.equal(h.last.cameraRecovery.repairAgeMs,800,mode);
+    assert.equal(h.last.cameraRecovery.feedback,mode==="cached"?"cached":"independent",mode);
+    assert.equal(h.last.cameraRecovery.cleanReportStreak,mode==="cached"?1:mode==="fresh-loss"?0:2,mode);
+    assert.equal(h.last.cameraRecovery.lossAgeMs,mode==="fresh-loss"?0:2000,mode);
     if(mode==="verified"){
       assert.equal(h.quality.audioCapBps,voice,"do not steal from voice");
       assert.equal(h.audio.outboundLossPressure,true,"the loss hold is still active");
@@ -1947,6 +1952,9 @@ await check("R2026-14 a held downlink loss repeated by the SFU is neither new lo
   // The same subscriber measurement echoed by the SFU, no new loss on our leg.
   await st.step(1,s=>s.remoteLoss=.08);
   assert.equal(h.quality.target,1,"an echo is not a second independent report");
+  assert.equal(h.last.cameraRecovery.feedback,"echo");
+  assert.equal(h.last.cameraRecovery.cleanReportStreak,0);
+  assert.equal(h.last.cameraRecovery.repairOnSampledPair,null);
   assert.equal(h.audio.outboundLossLevel,4);
   await st.step(4,s=>s.remoteLoss=.08);
   assert.equal(h.audio.outboundLossLevel,4,"echoes are not clean intervals");
