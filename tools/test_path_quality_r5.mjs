@@ -1790,6 +1790,81 @@ await check("R15 only verified fresh uplink progress can retain a small picture 
   }
 });
 
+await check("R15 first clean post-handover RR preserves only a proven running floor picture",async()=>{
+  for(const mode of ["exact","no-receipt","stale-receipt","wrong-pair","sender-changed","queue","severe","narrow","no-video"]){
+    const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
+    s.cameraInitiallyFlowing=true;s.remoteLost=0;
+    let senderId="proof-sender";
+    const raw=pc.getStats;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:senderId,ssrc:17});return rows;};
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,(st,i)=>{st.bwe=i?330000:NaN;st.remoteLoss=.027;st.remoteLost+=1;st.videoLoss=0;});
+    const h=H(s),voice=h.quality.audioCapBps;
+    assert.equal(h.quality.videoCapBps,24000,mode);
+    s.c.restarting={ice:true};
+    await s.step(2,st=>{st.remoteLoss=.55;st.remoteLost+=20;});
+    pc.__ucrRecoveredPath={at:s.now-200,pairId:mode==="wrong-pair"?"old":"p",kind:"handover"};
+    s.c.restarting=false;
+    const at=pc.__ucrRecoveredPath.at;
+    s.c.ucrRtpReceipt=()=>({flowing:0,delta:0,at:s.now,
+      fast:mode==="no-receipt"?null:{since:at,at:s.now-(mode==="stale-receipt"?1000:0),windows:2,sent:25,received:25}});
+    if(mode==="sender-changed")senderId="replacement";
+    if(mode==="queue")s.bufferMs=500;
+    if(mode==="narrow")s.bwe=95000;
+    if(mode==="no-video")s.noVideo=true;
+    await s.step(1,st=>{st.remoteLoss=mode==="severe"?.07:0;st.remoteLost+=1;});
+    const keep=mode==="exact";
+    assert.equal(h.quality.videoCapBps,keep?24000:0,mode);
+    if(keep){
+      assert.equal(h.quality.audioCapBps,voice);
+      assert.ok(h.audio.outboundLossPressure);
+      assert.equal(h.quality.historicHandoverReceipt,true);
+      await s.step(1,st=>{st.remoteLoss=.07;st.remoteLost+=3;});
+      assert.equal(h.quality.target,0,"fresh severe loss still stops the picture");
+    }
+  }
+});
+
+await check("R16 independent proof can survive one bounded quiet echo after verified repair",async()=>{
+  for(const mode of ["interleaved","only-echo","stale-receipt","no-receipt","wrong-sender","severe-echo","local-pressure"]){
+    const s=audioQueue(senderWithFeedback(352010)),pc=s.c.peer;
+    s.remoteLost=0;
+    let senderId="proof-sender";
+    const raw=pc.getStats;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:senderId,ssrc:17});return rows;};
+    await s.step(8);
+    await s.step(2,st=>{st.remoteLoss=.65;st.remoteLost+=33;});
+    const h=H(s),voice=h.quality.audioCapBps;
+    assert.equal(h.quality.target,0,mode);
+    pc.__ucrRecoveredPath={at:s.now,pairId:"p",kind:"handover"};
+    const at=s.now;
+    s.c.ucrRtpReceipt=()=>({flowing:12,delta:48,at:s.now,
+      fast:mode==="no-receipt"?null:{since:at,at:s.now-(mode==="stale-receipt"?900:0),windows:3,sent:37,received:37}});
+    await s.step(1,st=>{st.remoteLoss=.02734375;st.remoteLost+=2;});
+    if(mode==="wrong-sender")senderId="other";
+    await s.step(1,st=>{
+      st.remoteLoss=mode==="severe-echo"?.07:.02734375;
+      if(mode==="local-pressure")st.concealed+=5000;
+    });
+    assert.equal(h.quality.target,0,"not enough independent reports "+mode);
+    await s.step(2,(st,i)=>{
+      st.remoteLoss=.02734375;
+      if(mode!=="only-echo")st.remoteLost+=2;
+      if(mode==="local-pressure")st.concealed+=5000;
+      if(i===0)assert.equal(h.quality.target,0,"two reports cannot admit");
+    });
+    const admitted=mode==="interleaved";
+    assert.equal(h.quality.target,admitted?1:0,mode);
+    if(admitted){
+      assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.audioCapBps,voice);
+      assert.equal(h.audio.outboundLossLevel,4);
+      await s.step(1,st=>{st.remoteLoss=.07;st.remoteLost+=3;});
+      assert.equal(h.quality.target,0,"severe new evidence must stop it");
+    }
+  }
+});
+
 await check("R15 verified new path keeps a flowing small picture through the old loss hold",async()=>{
   for(const mode of ["live","handover","cached","new-loss","video-loss","under-budget","unverified","other-pair","frozen","queue","camera-off"]){
     const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
@@ -2494,7 +2569,7 @@ await check("R15 keep a proven startup camera within measured residual capacity 
 });
 
 await check("R15 old held severe feedback must not restart the real severe-loss timer",async()=>{
-  for(const current of [.0390625,.078125]){
+  for(const current of [0,.0390625,.078125]){
     const s=audioQueue(senderWithFeedback(330000));
     s.remoteLost=0;
     await s.step(14);
@@ -2509,7 +2584,7 @@ await check("R15 old held severe feedback must not restart the real severe-loss 
     // out. A moderate new report must not inherit the six-second echo timer.
     await s.step(1,st=>{st.remoteLoss=current;st.remoteLost+=1;});
     assert.equal(h.last.cameraRecovery.feedback,"independent");
-    assert.equal(h.audio.outboundLossLevel,current>=.05?4:3,"severity belongs to independent current evidence");
+    assert.equal(h.audio.outboundLossLevel,current>=.05?4:current>=.03?3:0,"severity belongs to independent current evidence");
     assert.ok(h.quality.videoCapBps<=100000,"no promotion on adverse feedback");
   }
 });

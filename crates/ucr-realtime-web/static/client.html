@@ -3620,10 +3620,21 @@ function ucrStartNativeRtpHealth(pc){
        Number.isFinite(cur.aRemotePriorAt)&&cur.aRemotePriorAt<=repaired.at){
       handoverLossReceiptHold={repair:repaired,pairId:selectedPairId,reportAt:now,until:now+1000};
     }
+    // When the repair is verified between independent reports, the first
+    // clean report may arrive after an old-path hole. Only an already
+    // advancing floor camera with exact fresh post-repair ingress may
+    // bridge that report interval. No admission of a stopped camera, no
+    // reduction in the required speech reserve, no clearing the speech hold.
+    if(currentUplink&&cur.aRemoteFresh&&cur.aRemoteLoss<0.01&&cleanReports===1&&outboundLevel>=3&&
+       quality===1&&qualityVideoCap===24000&&!qualityProbing&&!smallPicture&&videoProgress&&
+       lastSentVideoAt===now&&fast.received===fast.sent&&lastOutboundLossPressureAt>0){
+      handoverLossReceiptHold={repair:repaired,pairId:selectedPairId,reportAt:lastOutboundLossPressureAt,
+        until:now+1000,cleanOnly:true};
+    }
     const hold=handoverLossReceiptHold;
     const historicHandoverReceipt=!!hold&&!!currentUplink&&hold.repair===repaired&&
-      hold.pairId===selectedPairId&&now<=hold.until&&
-      lastOutboundLossPressureAt===hold.reportAt;
+      hold.pairId===selectedPairId&&now<=hold.until&&lastOutboundLossPressureAt===hold.reportAt&&
+      (!hold.cleanOnly||(cur.aRemoteLoss<0.01&&cleanReports>=1));
     if(!historicHandoverReceipt)handoverLossReceiptHold=null;
     const recoveringPicture=((firstAdverseReport&&repaired?.kind!=="handover")||cleanAfterRepair||historicHandoverReceipt)&&outboundLevel>=3&&quality>=1&&
       repaired?.pairId===selectedPairId&&(cur.pair==="succeeded"||checking)&&
@@ -3656,8 +3667,18 @@ function ucrStartNativeRtpHealth(pc){
     // earn current proof on that same selected route, even at tier one
     // when the measured reserve fits. A fresh severe/echoed report is not
     // such proof; this does not relax the severe-loss cut.
+    // A sub-severe echo neither establishes nor advances a current
+    // repair proof. But it must not erase a preceding independent report
+    // when the same audio sender provides fresh actual uplink receipts
+    // on that verified route. Severe echoes and any lost proof still
+    // discard the window; only fresh independent RR increments it.
+    const calmRepairEcho=cur.aRemoteEcho&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.03&&
+      voiceFirstReports>0&&now>=voiceFirstReportAt&&now-voiceFirstReportAt<=2400&&
+      cur.audioSender&&cur.audioSender===prev?.audioSender&&fast&&fast.windows>=2&&
+      fast.sent>=8&&Math.abs(fast.received-fast.sent)<=1&&fast.since>=repaired?.at&&
+      now>=fast.at&&now-fast.at<=450;
     const repairedModerate=!!repaired&&repaired.pairId===selectedPairId&&now>=repaired.at&&
-      !health.pairChanged&&!cur.aRemoteEcho&&severeLossTicks===0&&
+      !health.pairChanged&&(!cur.aRemoteEcho||calmRepairEcho)&&severeLossTicks===0&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05;
     const voiceFirstCandidate=directMedia&&!screenSender&&(quality===0||voiceFirstPicture)&&outboundLevel>0&&
       (outboundLevel<4||repairedModerate)&&(tierFor>=2||(repairedModerate&&tierFor>=1))&&
@@ -3757,13 +3778,15 @@ function ucrStartNativeRtpHealth(pc){
     const currentRepairProof=repairedModerate&&voiceFirstReports>=3&&
       (voiceFirstPicture||cur.aRemoteFresh)&&(!historicSevere||now-lastOutboundSevereAt>=3000);
     const resumeBase=voiceFirstCandidate&&voiceFirstSince>0&&now-voiceFirstSince>=3000&&
-      (!repairProofNeeded||currentRepairProof);
+      (!calmRepairEcho||voiceFirstPicture)&&(!repairProofNeeded||currentRepairProof);
     const retainLow=!qualityProbing&&!smallPicture&&residual>=32000&&
       (recoveringPicture||lossLowHold||((outboundLevel===2||keepPicture)&&quality===1&&tierFor<=1));
     // The existing voice-first 24k picture must not bypass the verified
     // repair exception and fall straight to audio-only. Keep that same
     // picture without clearing the speech hold or permitting promotion.
     health.quality.historicHandoverReceipt=historicHandoverReceipt&&recoveringPicture&&retainLow;
+    health.quality.firstCleanHandoverReceipt=health.quality.historicHandoverReceipt&&hold?.cleanOnly===true;
+    health.quality.repairEchoCarried=!!calmRepairEcho&&voiceFirstCandidate;
     const retainRepairedBase=voiceFirstPicture&&(cleanAfterRepair||historicHandoverReceipt)&&recoveringPicture&&retainLow;
     const basePicture=startupBase||startupReceiptPicture||resumeBase||retainRepairedBase;
     if(basePicture)target=1;
@@ -4745,15 +4768,16 @@ function ucrStartNativeRtpHealth(pc){
     // audio we receive. Keep probes suppressed for a short quiet window.
     const remoteLoss=cur.aRemoteLoss;
     if(cur.aRemoteFresh){
+      // A genuinely independent measurement supersedes an echoed fraction,
+      // including a clean RR. Keep the original measured loss timers below;
+      // stale echo pressure must not survive a fresh zero-loss report.
+      echoPressureAt=echoPressureLevel=0;
       if(remoteLoss>=0.01)firstAdverseReport=remoteLoss>=0.03&&!lastOutboundLossPressureAt;
       if(remoteLoss>=0.01)isolatedAudioLoss=remoteLoss>=0.03&&remoteLoss<0.20&&
         cleanReports>=3&&(!lastOutboundLossPressureAt||now-lastOutboundLossPressureAt>=6000);
       cleanReports=remoteLoss<0.01?cleanReports+1:0;
       if(remoteLoss>=0.01){
         lastOutboundLossPressureAt=now;
-        // A new measured RR replaces the echo, but not any independent
-        // severe-loss interval that is still inside its original hold.
-        echoPressureAt=echoPressureLevel=0;
       }
       outboundModerateSamples=remoteLoss>=0.02?outboundModerateSamples+1:0;
       if(outboundModerateSamples>=2)lastOutboundReductionAt=now;
@@ -5295,6 +5319,8 @@ function ucrStartNativeRtpHealth(pc){
       priorAudioReportAgeMs:age(cur.aRemotePriorAt),
       fastIngress:receipt?.fast?{windows:receipt.fast.windows,sent:receipt.fast.sent,received:receipt.fast.received,ageMs:age(receipt.fast.at)}:null,
       historicLossRetained:health.quality.historicHandoverReceipt===true,
+      firstCleanReceipt:health.quality.firstCleanHandoverReceipt===true,
+      echoProofCarried:health.quality.repairEchoCarried===true,
       startupBorderlineReceipt:health.quality.startupBorderlineReceipt===true,
     };
     health.last={cameraRecovery,outBytes:cur.outBytes,framesEncoded:cur.framesEncoded,inBytes:cur.inBytes,framesDecoded:cur.framesDecoded,
