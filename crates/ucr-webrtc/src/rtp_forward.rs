@@ -574,6 +574,8 @@ struct PacketHistory {
     padding_gaps: Vec<Option<u16>>,
     owner: Option<(String, Weak<RtpEndpoint>)>,
     generations: (u64, u64),
+    /// A re-bound video leg must request a fresh reference frame once it can actually send.
+    reference_pending: bool,
     /// Subscriber-leg numbering, see [`LegNumbering`]. Survives `bind`.
     numbering: LegNumbering,
 }
@@ -676,6 +678,7 @@ impl PacketHistory {
             padding_gaps: vec![None; RTP_HISTORY_SLOTS],
             owner: None,
             generations: (0, 0),
+            reference_pending: false,
             numbering: LegNumbering::default(),
         }
     }
@@ -734,6 +737,7 @@ impl PacketHistory {
         self.reset_keep_numbering();
         self.owner = Some((source.to_owned(), Arc::downgrade(owner)));
         self.generations = generations;
+        self.reference_pending = true;
         true
     }
 
@@ -753,6 +757,21 @@ impl PacketHistory {
             resent_at: 0,
         });
         self.missing.remove(&seq);
+    }
+
+    /// A valid packet accepted by the local track remains repairable, but
+    /// reference recovery is eligible only after bytes actually leave it.
+    fn observe_write(
+        &mut self,
+        packet: &webrtc::rtp::packet::Packet,
+        now: u64,
+        outcome: &RtpWriteOutcome,
+        kind: RtpRouteKind,
+    ) -> bool {
+        if outcome.accepted {
+            self.record(packet, now);
+        }
+        kind.is_video() && outcome.transmitted && self.reference_pending
     }
 
     /// Packets to resend now, and whether an unrecoverable gap needs a keyframe.
@@ -1161,7 +1180,7 @@ async fn serve_subscriber_rtcp(
                     }) {
                         break;
                     }
-                    let written = local.write_rtp(&packet).await.is_ok();
+                    let written = local.write_rtp(&packet).await.is_ok_and(|bytes| bytes > 0);
                     flow.record_write(written, bytes);
                     if written {
                         RTP_RESENT_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -1421,20 +1440,25 @@ async fn forward_track(
         let padding_gap = sequence.observe(kind, &packet);
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
             let next = resolve_routes(&source, kind);
-            let added = next.iter().any(|(target, endpoint)| {
-                !routes
-                    .iter()
-                    .any(|(old, prior)| old == target && Arc::ptr_eq(prior, endpoint))
-            });
+            if kind.is_video() {
+                for (id, endpoint) in &next {
+                    if !routes
+                        .iter()
+                        .any(|(old, prior)| old == id && Arc::ptr_eq(prior, endpoint))
+                        && let Ok(mut history) = endpoint.outbound(kind).0.lock()
+                    {
+                        // A revoked and re-admitted route can reuse the same
+                        // owner and numbering. The newly admitted viewer still
+                        // needs a reference frame at its first genuine egress.
+                        history.reference_pending = true;
+                    }
+                }
+            }
             routes = next;
             if routes.is_empty() {
                 empty_reason = empty_route_reason(&source_id, &own, kind);
             }
             refreshed = Some(Instant::now());
-            // A newly admitted subscriber needs a reference frame now.
-            if kind.is_video() && added {
-                request_keyframe(&own, kind).await;
-            }
         }
         if routes.is_empty() {
             flow.record_drop(empty_reason);
@@ -1488,45 +1512,82 @@ async fn forward_track(
             } else {
                 continue;
             }
-            if write_counted_rtp(local, &out, flow).await {
-                // A late completion cannot populate a replacement stream's history.
-                if let Ok(mut history) = history.lock()
-                    && history.bound_to(&source_id, &own, generations)
-                    && generations == own.leg_generations(target)
-                    && route_allowed(&source_id, &own, target_id, target, kind)
-                {
-                    history.record(&out, now_ms());
-                }
-                if rebound
-                    && kind.is_video()
-                    && route_allowed(&source_id, &own, target_id, target, kind)
-                {
-                    // The cached recipients can be identical across a long
-                    // outage. Use the same rate-limited PLI as route admission.
-                    request_keyframe(&own, kind).await;
-                }
-            }
+            let write = write_counted_rtp(local, &out, flow).await;
+            record_subscriber_egress(
+                (&source_id, &own),
+                (target_id, target),
+                kind,
+                generations,
+                &out,
+                &write,
+            )
+            .await;
         }
     }
 }
 
+/// Complete a write only on the exact authorized leg that started it.
+/// No lock is held across RTCP I/O.
+async fn record_subscriber_egress(
+    (source_id, owner): (&str, &Arc<RtpEndpoint>),
+    (target_id, target): (&str, &Arc<RtpEndpoint>),
+    kind: RtpRouteKind,
+    generations: (u64, u64),
+    packet: &webrtc::rtp::packet::Packet,
+    write: &RtpWriteOutcome,
+) {
+    let history = target.outbound(kind).0;
+    let valid = |history: &PacketHistory| {
+        history.bound_to(source_id, owner, generations)
+            && generations == owner.leg_generations(target)
+            && route_allowed(source_id, owner, target_id, target, kind)
+    };
+    let reference_pending = if let Ok(mut history) = history.lock()
+        && valid(&history)
+    {
+        history.observe_write(packet, now_ms(), write, kind)
+    } else {
+        false
+    };
+    // Failed or throttled requests remain pending. Retry on later real
+    // writes within the same global per-stream rate limit.
+    if reference_pending
+        && request_keyframe(owner, kind).await
+        && let Ok(mut history) = history.lock()
+        && valid(&history)
+    {
+        history.reference_pending = false;
+    }
+}
+
 /// SFU transmission is distinct from valid ingress and from receiver playout.
+struct RtpWriteOutcome {
+    accepted: bool,
+    transmitted: bool,
+}
+
+impl RtpWriteOutcome {
+    fn from_write(write: Result<usize, webrtc::Error>) -> Self {
+        Self {
+            accepted: write.is_ok(),
+            transmitted: write.is_ok_and(|bytes| bytes > 0),
+        }
+    }
+}
+
 async fn write_counted_rtp(
     local: &TrackLocalStaticRTP,
     packet: &webrtc::rtp::packet::Packet,
     flow: &StreamFlow,
-) -> bool {
-    let write = local.write_rtp(packet).await;
-    if write.as_ref().is_ok_and(|bytes| *bytes > 0) {
+) -> RtpWriteOutcome {
+    let outcome = RtpWriteOutcome::from_write(local.write_rtp(packet).await);
+    if outcome.transmitted {
         flow.egress.fetch_add(1, Ordering::Relaxed);
+        RTP_FORWARDED_PACKETS.fetch_add(1, Ordering::Relaxed);
     } else {
         flow.write_failures.fetch_add(1, Ordering::Relaxed);
     }
-    let accepted = write.is_ok();
-    if accepted {
-        RTP_FORWARDED_PACKETS.fetch_add(1, Ordering::Relaxed);
-    }
-    accepted
+    outcome
 }
 
 /// The publisher has separate RTP sequence spaces and downstream loss
@@ -1631,18 +1692,52 @@ impl RtpEndpoint {
 
 /// The SFU terminates RTCP per leg. Relay only loss fractions, never
 /// subscriber identifiers, media, keys or the subscriber's sequence space.
+struct LossObservation {
+    fraction: u8,
+    at: u64,
+    owner: Weak<RtpEndpoint>,
+    generations: (u64, u64),
+}
+
 #[derive(Default)]
 struct SubscriberLoss {
-    reports: HashMap<String, (u8, u64, Weak<RtpEndpoint>)>,
+    reports: HashMap<String, LossObservation>,
 }
 
 impl SubscriberLoss {
-    fn record(&mut self, id: &str, loss: u8, now: u64, owner: Weak<RtpEndpoint>) {
+    fn record(
+        &mut self,
+        id: &str,
+        loss: u8,
+        now: u64,
+        owner: Weak<RtpEndpoint>,
+        generations: (u64, u64),
+    ) {
         self.reports
-            .retain(|_, (_, at, _)| now.saturating_sub(*at) < RTP_LOSS_REPORT_TTL_MS);
+            .retain(|_, report| now.saturating_sub(report.at) < RTP_LOSS_REPORT_TTL_MS);
         if self.reports.len() < RTP_MAX_SESSIONS || self.reports.contains_key(id) {
-            self.reports.insert(id.to_owned(), (loss, now, owner));
+            self.reports.insert(
+                id.to_owned(),
+                LossObservation {
+                    fraction: loss,
+                    at: now,
+                    owner,
+                    generations,
+                },
+            );
         }
+    }
+
+    /// Re-admission of the same endpoint after Failed ICE must never apply
+    /// observations measured on an earlier transport. Route identity alone
+    /// cannot distinguish the two incarnations.
+    fn retain_current(&mut self, id: &str, publisher: &Arc<RtpEndpoint>, kind: RtpRouteKind) {
+        self.reports.retain(|subscriber, report| {
+            report.owner.upgrade().is_some_and(|target| {
+                report.generations == publisher.leg_generations(&target)
+                    && route_allowed(id, publisher, subscriber, &target, kind)
+            })
+        });
     }
 
     /// r14, audio only: the latest report of each subscriber remains the
@@ -1650,11 +1745,8 @@ impl SubscriberLoss {
     /// (a 0 % report clears it) or `hold_ms` passes. Never drains.
     fn worst_held(&mut self, now: u64, hold_ms: u64) -> Option<u8> {
         self.reports
-            .retain(|_, (fraction, at, _)| *fraction > 0 && now.saturating_sub(*at) < hold_ms);
-        self.reports
-            .values()
-            .map(|(fraction, _, _)| *fraction)
-            .max()
+            .retain(|_, report| report.fraction > 0 && now.saturating_sub(report.at) < hold_ms);
+        self.reports.values().map(|report| report.fraction).max()
     }
 
     /// Coalesce one batch per tick. Replaying a single lossy RR at 4 Hz
@@ -1663,8 +1755,8 @@ impl SubscriberLoss {
         self.reports
             .drain()
             .map(|(_, report)| report)
-            .filter(|(_, at, _)| now.saturating_sub(*at) < RTP_LOSS_REPORT_TTL_MS)
-            .map(|(fraction, _, _)| fraction)
+            .filter(|report| now.saturating_sub(report.at) < RTP_LOSS_REPORT_TTL_MS)
+            .map(|report| report.fraction)
             .max()
             .filter(|fraction| *fraction > 0)
     }
@@ -1723,17 +1815,20 @@ fn record_subscriber_loss(
         RtpRouteKind::Video => &endpoint.video_history,
         RtpRouteKind::Screen => &endpoint.screen_history,
     };
-    let source = history
-        .lock()
-        .ok()
-        .and_then(|history| history.publisher(endpoint));
+    let source = history.lock().ok().and_then(|history| {
+        history
+            .publisher(endpoint)
+            .map(|(id, owner)| (id, owner, history.generations))
+    });
     // Only a publisher currently routed to this subscriber receives it.
-    if let Some((id, publisher)) = source
+    if let Some((id, publisher, generations)) = source
         && route_allowed(&id, &publisher, subscriber, endpoint, kind)
         && let Ok(mut loss) = publisher.feedback(kind).loss.lock()
     {
         let owner = Arc::downgrade(endpoint);
-        loss.record(subscriber, fraction_lost, now_ms(), owner);
+        if generations == publisher.leg_generations(endpoint) {
+            loss.record(subscriber, fraction_lost, now_ms(), owner, generations);
+        }
     }
 }
 
@@ -1765,11 +1860,7 @@ fn take_feedback(
         return None;
     }
     // A subscription can be withdrawn or replaced between RR and flush.
-    loss.reports.retain(|subscriber, (_, _, owner)| {
-        owner
-            .upgrade()
-            .is_some_and(|target| route_allowed(id, publisher, subscriber, &target, kind))
-    });
+    loss.retain_current(id, publisher, kind);
     let fraction = loss.take_worst(now_ms())?;
     let ssrc = stream.ssrc.load(Ordering::Relaxed);
     let seq = stream.ext_seq.load(Ordering::Relaxed);
@@ -1800,11 +1891,7 @@ impl AudioDownlinkFeedback {
         if ssrc == 0 {
             return None;
         }
-        loss.reports.retain(|subscriber, (_, _, owner)| {
-            owner.upgrade().is_some_and(|target| {
-                route_allowed(id, &publisher, subscriber, &target, RtpRouteKind::Audio)
-            })
-        });
+        loss.retain_current(id, &publisher, RtpRouteKind::Audio);
         let fraction = loss.worst_held(now, RTP_AUDIO_LOSS_HOLD_MS)?;
         Some((ssrc, fraction.min(RTP_AUDIO_LOSS_HOLD_MAX)))
     }
@@ -2023,7 +2110,10 @@ async fn relay_subscriber_loss(
         // RTP_AUDIO_LOSS_HOLD_MS); video and screen keep one-shot relays.
         for kind in [RtpRouteKind::Video, RtpRouteKind::Screen] {
             if let Some(report) = take_feedback(&id, &publisher, kind)
-                && peer.write_rtcp(&[Box::new(report)]).await.is_ok()
+                && peer
+                    .write_rtcp(&[Box::new(report)])
+                    .await
+                    .is_ok_and(|bytes| bytes > 0)
             {
                 RTP_RELAYED_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
             }
@@ -2058,7 +2148,7 @@ fn reserve_keyframe(last_ms: &AtomicU64, now: u64) -> bool {
         .is_ok()
 }
 
-async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) {
+async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) -> bool {
     // Camera and screen keep separate SSRCs and separate 250 ms PLI budgets,
     // so a screen viewer cannot starve camera keyframes or vice versa.
     let (ssrc, last) = match kind {
@@ -2072,17 +2162,20 @@ async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) {
         ),
     };
     if ssrc == 0 || !reserve_keyframe(last, now_ms()) {
-        return;
+        return false;
     }
     let Some(peer) = publisher.peer.upgrade() else {
-        return;
+        return false;
     };
     let pli: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(PictureLossIndication {
         sender_ssrc: 0,
         media_ssrc: ssrc,
     });
-    if peer.write_rtcp(&[pli]).await.is_ok() {
+    if peer.write_rtcp(&[pli]).await.is_ok_and(|bytes| bytes > 0) {
         RTP_RELAYED_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
     }
 }
 
@@ -2214,6 +2307,49 @@ mod tests {
         let mut p = packet(2, 30_002, 1_927);
         history.numbering.map(&mut p, 48_000, 10_580);
         assert_eq!(p.header.sequence_number, 2);
+    }
+
+    #[tokio::test]
+    async fn unbound_track_is_not_successful_egress_or_recovery_reference() {
+        let api = webrtc::api::APIBuilder::new().build();
+        let peer = Arc::new(
+            api.new_peer_connection(
+                webrtc::peer_connection::configuration::RTCConfiguration::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let publisher = Arc::new(RtpEndpoint::new(Arc::downgrade(&peer)));
+        publisher.video_feedback.bind(17);
+        let subscriber = RtpEndpoint::new(Weak::new());
+        let mut history = PacketHistory::new();
+        assert!(history.bind("source", &publisher, &subscriber, 1, 0));
+        assert!(history.reference_pending);
+        let flow = StreamFlow::default();
+        let packet = webrtc::rtp::packet::Packet::default();
+        let outcome = write_counted_rtp(&subscriber.video, &packet, &flow).await;
+        assert!(
+            outcome.accepted,
+            "local track with zero bindings may accept the packet"
+        );
+        assert!(!outcome.transmitted);
+        assert_eq!(flow.egress.load(Ordering::Relaxed), 0);
+        assert_eq!(flow.write_failures.load(Ordering::Relaxed), 1);
+        assert!(!history.observe_write(&packet, 0, &outcome, RtpRouteKind::Video));
+        assert!(history.reference_pending);
+        assert!(!request_keyframe(&publisher, RtpRouteKind::Video).await);
+        let sent = RtpWriteOutcome::from_write(Ok(1));
+        assert!(history.observe_write(&packet, 1, &sent, RtpRouteKind::Video));
+        assert!(history.reference_pending, "request not yet confirmed");
+        history.reference_pending = false;
+        assert!(!history.bind("source", &publisher, &subscriber, 2, 1));
+        assert!(!history.reference_pending);
+        subscriber
+            .transport_generation
+            .fetch_add(1, Ordering::Relaxed);
+        assert!(history.bind("source", &publisher, &subscriber, 3, 2));
+        assert!(history.reference_pending);
+        peer.close().await.unwrap();
     }
 
     #[test]
@@ -2583,24 +2719,24 @@ mod tests {
         // Worst fresh subscriber governs; zero/expired reports relay nothing.
         let mut loss = SubscriberLoss::default();
         assert_eq!(loss.take_worst(1_000), None);
-        loss.record("a", 0, 1_000, Weak::new());
+        loss.record("a", 0, 1_000, Weak::new(), (0, 0));
         assert_eq!(loss.take_worst(1_000), None);
-        loss.record("b", 6, 1_000, Weak::new()); // ~2.3 % on subscriber b's downlink
-        loss.record("c", 3, 2_000, Weak::new());
+        loss.record("b", 6, 1_000, Weak::new(), (0, 0)); // ~2.3 % on subscriber b's downlink
+        loss.record("c", 3, 2_000, Weak::new(), (0, 0));
         assert_eq!(loss.take_worst(2_000), Some(6));
         assert_eq!(loss.take_worst(2_250), None, "never replay one sample");
-        loss.record("b", 6, 2_500, Weak::new());
-        loss.record("c", 3, 2_500, Weak::new());
-        loss.record("b", 0, 3_000, Weak::new());
+        loss.record("b", 6, 2_500, Weak::new(), (0, 0));
+        loss.record("c", 3, 2_500, Weak::new(), (0, 0));
+        loss.record("b", 0, 3_000, Weak::new(), (0, 0));
         assert_eq!(loss.take_worst(3_000), Some(3));
-        loss.record("c", 3, 2_000, Weak::new());
+        loss.record("c", 3, 2_000, Weak::new(), (0, 0));
         assert_eq!(
             loss.take_worst(2_000 + RTP_LOSS_REPORT_TTL_MS),
             None,
             "stale reports expire"
         );
-        loss.record("c", 3, 20_000, Weak::new());
-        loss.record("d", 1, 50_000, Weak::new());
+        loss.record("c", 3, 20_000, Weak::new(), (0, 0));
+        loss.record("d", 1, 50_000, Weak::new(), (0, 0));
         assert_eq!(loss.reports.len(), 1, "expired subscribers are pruned");
 
         // The relayed report addresses the publisher's own audio SSRC and
@@ -2729,6 +2865,23 @@ mod tests {
         assert_eq!(rr.reports[0].fraction_lost, 12);
         assert!(flush().is_none());
 
+        for endpoint in [&publisher, &subscriber] {
+            queue();
+            endpoint
+                .transport_generation
+                .fetch_add(1, Ordering::Relaxed);
+            admit();
+            assert!(
+                flush().is_none(),
+                "prior transport loss must not reach recovered camera"
+            );
+            history
+                .lock()
+                .unwrap()
+                .bind(&src, &publisher, &subscriber, 20, now_ms());
+            queue();
+            assert_eq!(flush().unwrap().reports[0].fraction_lost, 12);
+        }
         queue();
         set_rtp_routes(&source, None, None, None, None);
         assert!(flush().is_none());
@@ -2749,20 +2902,20 @@ mod tests {
         // r14 field dumps: one subscriber RR every few seconds, smoothed away
         // by the publisher's Opus encoder when relayed once.
         let mut loss = SubscriberLoss::default();
-        loss.record("phone", 26, 1_000, Weak::new()); // ~10 %
+        loss.record("phone", 26, 1_000, Weak::new(), (0, 0)); // ~10 %
         assert_eq!(loss.worst_held(1_000, RTP_AUDIO_LOSS_HOLD_MS), Some(26));
         assert_eq!(
             loss.worst_held(3_500, RTP_AUDIO_LOSS_HOLD_MS),
             Some(26),
             "held, not drained"
         );
-        loss.record("phone", 0, 4_000, Weak::new());
+        loss.record("phone", 0, 4_000, Weak::new(), (0, 0));
         assert_eq!(
             loss.worst_held(4_000, RTP_AUDIO_LOSS_HOLD_MS),
             None,
             "a clean report clears it"
         );
-        loss.record("phone", 13, 5_000, Weak::new());
+        loss.record("phone", 13, 5_000, Weak::new(), (0, 0));
         assert_eq!(
             loss.worst_held(5_000 + RTP_AUDIO_LOSS_HOLD_MS, RTP_AUDIO_LOSS_HOLD_MS),
             None,
@@ -2812,6 +2965,7 @@ mod tests {
                 fraction,
                 now,
                 Arc::downgrade(&subscriber),
+                publisher.leg_generations(&subscriber),
             );
         };
         admit();
@@ -2825,6 +2979,22 @@ mod tests {
         assert_eq!(feedback.held(15_000), None, "original observation expires");
         queue(5, 15_100);
         assert_eq!(feedback.held(15_200), Some((ssrc, 5)));
+        for endpoint in [&publisher, &subscriber] {
+            endpoint
+                .transport_generation
+                .fetch_add(1, Ordering::Relaxed);
+            assert_eq!(
+                feedback.held(15_200),
+                None,
+                "old path loss must not be held across recovery"
+            );
+            queue(5, 15_100);
+            assert_eq!(
+                feedback.held(15_200),
+                Some((ssrc, 5)),
+                "new loss remains visible"
+            );
+        }
         publisher.audio_feedback.bind(ssrc + 1);
         assert_eq!(feedback.held(15_200), None, "track replaced");
         queue(5, 15_300);
@@ -2897,7 +3067,7 @@ mod tests {
             stream.observe_sequence(65535);
             stream.observe_sequence(3);
             let mut loss = stream.loss.lock().unwrap();
-            loss.record("a", 9, 1000, Weak::new());
+            loss.record("a", 9, 1000, Weak::new(), (0, 0));
         }
         video.bind(8);
         assert_eq!(video.ext_seq.load(Ordering::Relaxed), 0);

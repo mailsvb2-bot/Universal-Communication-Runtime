@@ -935,10 +935,35 @@ async fn first_party_browser_webrtc_peer(
     }));
     answer_first_party_offer(realtime, &lookup, token, &peer, &offer_id, description).await;
 
-    let channel = tokio::time::timeout(std::time::Duration::from_secs(15), channel_rx.recv())
+    let channel = match tokio::time::timeout(std::time::Duration::from_secs(15), channel_rx.recv())
         .await
-        .expect("server-created E2EE DataChannel deadline")
-        .expect("server-created E2EE DataChannel");
+    {
+        Ok(Some(channel)) => channel,
+        failed => {
+            let candidate_count = |description: Option<
+                webrtc::peer_connection::sdp::session_description::RTCSessionDescription,
+            >| {
+                description.map_or(0, |sdp| {
+                    sdp.sdp
+                        .lines()
+                        .filter(|line| line.starts_with("a=candidate:"))
+                        .count()
+                })
+            };
+            // Only metadata: never log SDP, ICE credentials, addresses or tokens.
+            panic!(
+                "server-created E2EE DataChannel deadline: channel_closed={}, local_candidates={}, remote_candidates={}, ice={:?}, peer={:?}, dtls={:?}, sctp={:?}, signaling={:?}",
+                matches!(failed, Ok(None)),
+                candidate_count(peer.local_description().await),
+                candidate_count(peer.remote_description().await),
+                peer.ice_connection_state(),
+                peer.connection_state(),
+                peer.sctp().transport().state(),
+                peer.sctp().state(),
+                peer.signaling_state()
+            );
+        }
+    };
     assert_eq!(channel.label(), WEBRTC_E2EE_DATA_CHANNEL_LABEL);
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         while channel.ready_state() != RTCDataChannelState::Open {
