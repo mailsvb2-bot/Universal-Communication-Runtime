@@ -3593,7 +3593,7 @@ function ucrStartNativeRtpHealth(pc){
     // an already advancing camera at the same reduced cap. Do not clear
     // the speech hold or readmit a stopped camera on that evidence.
     const screenSender=pc.getSenders().find(s=>s.__ucrScreen&&s.track?.readyState==="live");
-    const cleanAfterRepair=directMedia&&!screenSender&&cur.aRemoteFresh&&cur.aRemoteLoss<0.01&&cleanReports>=2&&
+    const earlyCleanAfterRepair=directMedia&&!screenSender&&cur.aRemoteFresh&&cur.aRemoteLoss<0.01&&cleanReports>=2&&
       repaired&&repaired.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=2500&&
       !health.pairChanged&&!document.hidden&&videoProgress&&lastSentVideoAt===now&&
       cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&!health.audio.lossPressure&&
@@ -3605,14 +3605,31 @@ function ucrStartNativeRtpHealth(pc){
     // sequence progress after verification can preserve an EXISTING 24k
     // camera at its floor; no promotion or speech hold release.
     const fast=receipt?.fast;
-    const currentUplink=directMedia&&!screenSender&&repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&
+    const currentUplinkEvidence=directMedia&&!screenSender&&repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&
       cur.audioSender&&cur.audioSender===prev?.audioSender&&
-      now>=repaired.at&&now-repaired.at<=2500&&!health.pairChanged&&fast&&fast.windows>=2&&
+      now>=repaired.at&&now-repaired.at<=6000&&!health.pairChanged&&fast&&fast.windows>=2&&
       fast.sent>=8&&Math.abs(fast.received-fast.sent)<=1&&fast.since>=repaired.at&&
       now>=fast.at&&now-fast.at<=450&&cur.aRemoteLoss!==null&&!cur.aRemoteEcho&&
       health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
       health.neteq.last?.concealedPct<5&&Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
       cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01;
+    const currentUplink=currentUplinkEvidence&&now-repaired.at<=2500;
+    // Transfer the already-running floor from the short recovery grace to
+    // current evidence, not another time-only exception. In the 0% handover
+    // trace the third zero-loss RR arrived at 2999ms (the speech hold
+    // legitimately needs 3000ms), just after the 2500ms repair grace.
+    // The sender blacked out even though all 38 recent uplink packets and
+    // current camera frames were received. Keep only the existing 24k floor
+    // while paired ingress and independent clean RR stay fresh; the ordinary
+    // speech hold still owns promotion. A new loss, missing proof, changed
+    // sender, narrow budget or stalled camera cannot reuse this permission.
+    const continuingCleanFloor=currentUplinkEvidence&&fast.received===fast.sent&&
+      cleanReports>=2&&cur.aRemoteLoss<0.01&&Number.isFinite(cur.aRemoteAgeMs)&&cur.aRemoteAgeMs<=1500&&
+      quality===1&&qualityVideoCap===24000&&!qualityProbing&&!smallPicture&&
+      !decisionGap&&!document.hidden&&videoProgress&&lastSentVideoAt===now&&
+      now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500&&
+      pc.getSenders().some(s=>!s.__ucrScreen&&s.track?.kind==="video"&&configuredTracks.get(s)===s.track);
+    const cleanAfterRepair=earlyCleanAfterRepair||continuingCleanFloor;
     // The SFU's held downlink feedback is capped below 20%. A smaller
     // adverse fraction may instead be current downstream loss and cannot
     // use an uplink-only receipt as exculpatory evidence.
@@ -4738,7 +4755,10 @@ function ucrStartNativeRtpHealth(pc){
       const audio=report.kind==="audio";
       if((audio?cur.aRemoteFresh:cur.vRemoteFresh)&&report.at!==now)report.at=-Infinity;
       const key=audio?"aRemoteLoss":"vRemoteLoss";
-      if(now-report.at<6000)cur[key]=Math.max(cur[key]??0,report.loss);
+      if(now-report.at<6000){
+        cur[key]=Math.max(cur[key]??0,report.loss);
+        if(audio)cur.aRemoteAgeMs=Math.max(cur.aRemoteAgeMs??0,now-report.at);
+      }
     }
     // Loss at the remote video receiver can be high while the sender's
     // link to the SFU looks perfect. One severe or two independent moderate

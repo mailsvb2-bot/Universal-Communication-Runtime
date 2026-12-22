@@ -1858,6 +1858,50 @@ await check("R15 first clean post-handover RR preserves only a proven running fl
   }
 });
 
+await check("R15 complete clean handover proof retains the running floor until the existing speech hold releases",async()=>{
+  for(const mode of ["exact","stale-receipt","new-loss","video-loss","no-video","narrow","sender-changed"]){
+    const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
+    s.cameraInitiallyFlowing=true;s.remoteLost=0;
+    let senderId="proof-sender";
+    const raw=pc.getStats;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:senderId,ssrc:17});return rows;};
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,(st,i)=>{st.bwe=i?330000:NaN;st.remoteLoss=.027;st.remoteLost+=1;st.videoLoss=0;});
+    const h=H(s),voice=h.quality.audioCapBps;
+    assert.equal(h.quality.videoCapBps,24000,mode);
+    s.c.restarting={ice:true};
+    await s.step(2,st=>{st.remoteLoss=.55;st.remoteLost+=20;});
+    const at=s.now+441;
+    pc.__ucrRecoveredPath={at,pairId:"p",kind:"handover"};
+    s.c.restarting=false;
+    let late=false;
+    s.c.ucrRtpReceipt=()=>({flowing:0,delta:0,at:s.now,
+      fast:{since:at,at:s.now-(late&&mode==="stale-receipt"?900:0),windows:3,sent:38,received:38}});
+    await s.step(1,st=>{st.remoteLoss=0;st.remoteLost+=1;});
+    assert.equal(h.quality.videoCapBps,24000,"first clean "+mode);
+    await s.step(1,st=>{st.remoteLoss=0;st.remoteLost+=1;});
+    assert.equal(h.quality.videoCapBps,24000,"second clean "+mode);
+    late=true;
+    if(mode==="sender-changed")senderId="replacement";
+    if(mode==="no-video")s.noVideo=true;
+    if(mode==="narrow")s.bwe=95000;
+    await s.step(1,st=>{
+      st.now-=1; // exact CI observation: last adverse report aged 2999 ms
+      st.remoteLoss=mode==="new-loss"?.07:0;st.remoteLost+=1;
+      if(mode==="video-loss")st.videoLoss=.10;
+    });
+    const admitted=mode==="exact";
+    assert.equal(h.quality.videoCapBps,admitted?24000:0,mode);
+    if(admitted){
+      assert.ok(h.audio.outboundLossPressure,"do not clear the speech hold early");
+      assert.equal(h.quality.audioCapBps,voice);
+      await s.step(1,st=>{st.remoteLoss=0;st.remoteLost+=1;});
+      assert.equal(h.audio.outboundLossPressure,false,"normal clean speech proof releases its own hold");
+      assert.ok(h.quality.videoCapBps>0);
+    }
+  }
+});
+
 await check("R16 independent proof can survive one bounded quiet echo after verified repair",async()=>{
   for(const mode of ["interleaved","only-echo","stale-receipt","no-receipt","wrong-sender","severe-echo","local-pressure"]){
     const s=audioQueue(senderWithFeedback(352010)),pc=s.c.peer;
