@@ -3362,7 +3362,7 @@ function ucrStartNativeRtpHealth(pc){
   const audioTierBps=typeof UCR_AUDIO_TIER_BPS!=="undefined"?UCR_AUDIO_TIER_BPS:[24000,40000,48000,56000,64000];
   const tierReadySince=[0,0,0,0,0];
   let videoReadySince=0,videoReadyReportAt=0,cameraDirty=false,mediaMutation=null;
-  let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,startupBaseUntil=0,startupVideoGraceAt=0;
+  let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
   let startupCameraProven=false,startupPrimedTrack=null,startupVideoReports=0,startupVideoReportAt=0;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const startupCameraBps=24000,startupCameraFps=5;
@@ -3402,7 +3402,7 @@ function ucrStartNativeRtpHealth(pc){
     let bwe=cur.bwe;
     if(!owned()||qualityBusy||voice.busy||mediaMutation)return;
     if(restarting){
-      videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=0;
+      videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;
       const attempt=restarting;
       const voiceCap=Math.max(health.quality.audioCapBps??audioTierBps[0],health.voice.encoderBps||0);
       if(!attempt.ice||attempt.phase!=="verify"||pc.signalingState!=="stable"||
@@ -3428,6 +3428,7 @@ function ucrStartNativeRtpHealth(pc){
     const decisionGap=lastDecisionAt&&(now-lastDecisionAt>3000||now<lastDecisionAt);
     if(decisionGap){
       previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=startupBaseUntil=startupVideoGraceAt=0;
+      voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;
       tierProbe.smallSince=0;tierProbe.retrySmall=false;
       // r13: a late stats tick is missing evidence, not adverse evidence;
       // it must not drop an active detail phase back to the tier cap.
@@ -3549,18 +3550,29 @@ function ucrStartNativeRtpHealth(pc){
     // A wide, proven voice path can stay stuck on tier zero when each
     // fresh report has modest packet loss. Readmit only the bounded base
     // picture: never use this evidence for ordinary promotion or probing.
-    const voiceFirstCandidate=directMedia&&!screenSender&&(quality===0||voiceFirstPicture)&&outboundLevel>0&&outboundLevel<4&&
-      tierFor>=2&&bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000&&
+    // A verified repair can leave a historic severe RR in the speech
+    // hold while current reports have only sub-severe loss. Keep the hold
+    // for voice, probing and HD. The *existing* 24k picture admission may
+    // earn current proof on that same selected route, even at tier one
+    // when the measured reserve fits. A fresh severe/echoed report is not
+    // such proof; this does not relax the severe-loss cut.
+    const repairedModerate=!!repaired&&repaired.pairId===selectedPairId&&now>=repaired.at&&
+      !health.pairChanged&&!cur.aRemoteEcho&&severeLossTicks===0&&
+      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05;
+    const voiceFirstCandidate=directMedia&&!screenSender&&(quality===0||voiceFirstPicture)&&outboundLevel>0&&
+      (outboundLevel<4||repairedModerate)&&(tierFor>=2||(repairedModerate&&tierFor>=1))&&
+      validBwe&&bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
       (cur.ice==="connected"||cur.ice==="completed")&&!health.pairChanged&&!document.hidden&&
       canSendCamera()&&!cur.videoCpuLimited&&!health.audio.queuePressure&&!health.audio.lossPressure&&
       health.audio.freshPlayout&&health.neteq.last?.concealedPct<5&&health.voice.measuredWireBps>0&&
       receipt?.flowing>=2&&videoLossCap===4;
     if(!voiceFirstCandidate||now<voiceFirstReportAt||now-voiceFirstReportAt>2400){
-      voiceFirstSince=voiceFirstReportAt=0;
+      voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;
     }
     if(voiceFirstCandidate&&cur.aRemoteFresh){
       voiceFirstSince=voiceFirstSince||now;voiceFirstReportAt=now;
+      voiceFirstReports=Math.min(4,voiceFirstReports+1);
     }
     // Before the first bitrate decision the live sender may already be
     // delivering camera frames. A first moderate speech report on a wide
@@ -3597,7 +3609,12 @@ function ucrStartNativeRtpHealth(pc){
     if(!admitStartupVideo)startupBaseUntil=0;
     else if(quality===null&&cur.aRemoteFresh&&now-startedAt<=8000&&!startupBaseUntil)startupBaseUntil=now+6000;
     const startupBase=admitStartupVideo&&now<startupBaseUntil;
-    const resumeBase=voiceFirstCandidate&&voiceFirstSince>0&&now-voiceFirstSince>=3000;
+    const historicSevere=outboundLevel>=4;
+    const repairProofNeeded=historicSevere||tierFor<2;
+    const currentRepairProof=repairedModerate&&voiceFirstReports>=3&&
+      (voiceFirstPicture||cur.aRemoteFresh)&&(!historicSevere||now-lastOutboundSevereAt>=3000);
+    const resumeBase=voiceFirstCandidate&&voiceFirstSince>0&&now-voiceFirstSince>=3000&&
+      (!repairProofNeeded||currentRepairProof);
     const retainLow=!qualityProbing&&!smallPicture&&residual>=32000&&
       (recoveringPicture||lossLowHold||((outboundLevel===2||keepPicture)&&quality===1&&tierFor<=1));
     // The existing voice-first 24k picture must not bypass the verified
@@ -4432,7 +4449,7 @@ function ucrStartNativeRtpHealth(pc){
           videoLossCap=4;videoLossUntil=lastVideoPressure=0;repairBursts.length=0;
           lastOutboundLossPressureAt=lastOutboundReductionAt=lastOutboundProbeAbortAt=lastOutboundSevereAt=0;
           for(const report of remoteReports.values())if(report.at!==now)report.at=-Infinity;
-          previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=startupBaseUntil=startupVideoGraceAt=0;
+          previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=voiceFirstReports=startupBaseUntil=startupVideoGraceAt=0;
           retiredSmall=smallPicture;
           tierProbe.until=0;tierProbe.backoffMs=30000;tierProbe.smallSince=0;tierProbe.small=false;tierProbe.retrySmall=false;
           lastSentVideoAt=lastCleanVideoAt=detailSince=detailLastProofAt=0;

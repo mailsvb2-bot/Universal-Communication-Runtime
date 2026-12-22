@@ -1171,6 +1171,39 @@ await check("R15: a wide path permits a bounded base picture with steady speech 
   }
 });
 
+await check("R16 verified route can readmit only a bounded picture after a historic severe report",async()=>{
+  for(const mode of ["moderate","no-repair","wrong-route","new-severe","cached","echo","no-receipt","queue","concealment","narrow","camera-off"]){
+    const s=audioQueue(senderWithFeedback(352010)),pc=s.c.peer;
+    s.remoteLost=0;
+    s.c.ucrRtpReceipt=()=>({flowing:mode==="no-receipt"?0:12,delta:48,windows:0,at:s.now});
+    await s.step(8);
+    await s.step(2,st=>{st.remoteLoss=.65;st.remoteLost+=33;});
+    const h=H(s),voice=h.quality.audioCapBps;
+    assert.equal(h.quality.target,0,mode+": severe loss stops the picture");
+    if(mode!=="no-repair")pc.__ucrRecoveredPath={at:s.now,pairId:mode==="wrong-route"?"retired":"p",kind:"handover"};
+    if(mode==="narrow")s.bwe=120000;
+    if(mode==="queue")s.bufferMs=400;
+    if(mode==="camera-off")s.camera.enabled=false;
+    await s.step(4,(st,i)=>{
+      st.remoteLoss=mode==="new-severe"&&i===3?.07:.02734375;
+      if(mode!=="echo"||i===0)st.remoteLost+=2;
+      if(mode==="cached")st.reportTimestamp??=st.now;
+      if(mode==="concealment")st.concealed+=5000;
+      if(i<3)assert.equal(h.quality.target,0,mode+": no admission before sustained current proof");
+    });
+    const admitted=mode==="moderate";
+    assert.equal(h.quality.target,admitted?1:0,mode);
+    if(admitted){
+      assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.audioCapBps,voice);
+      assert.equal(h.audio.outboundLossLevel,4,"historic loss still guards promotion");
+      assert.equal(h.quality.videoProbe,false);
+      await s.step(1,st=>{st.remoteLoss=.06;st.remoteLost+=4;});
+      assert.equal(h.quality.target,0,"fresh severe speech loss stops video immediately");
+    }
+  }
+});
+
 await check("R15 primed first picture stays bounded until actual speech and camera proof",async()=>{
   for(const mode of ["healthy","cached-video","missing-video","missing-speech","severe-speech","no-intent"]){
     const s=audioQueue(senderWithFeedback(286266));
