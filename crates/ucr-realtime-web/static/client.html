@@ -3437,10 +3437,15 @@ function ucrStartNativeRtpHealth(pc){
     // Independent receiver reports only; a cached RR is not a second one.
     if(cur.aRemoteFresh)severeLossTicks=cur.aRemoteLoss>=0.05?severeLossTicks+1:0;
     const validBwe=Number.isFinite(bwe)&&bwe>=0;
-    // Loss must still abort an active probe when the estimate disappears.
+    // An absent estimate is not adverse evidence by itself. But a severe
+    // independent speech loss report still requires shedding optional video
+    // on this path, including an ordinary camera (not just active probes).
+    // No capacity estimate means no proof that an existing voice rate needs
+    // to change or that any optional video budget remains.
+    const lossWithoutBwe=!validBwe&&outboundLevel>=4;
     if(!validBwe){
       previousDecision=null;tierReadySince.fill(0);videoReadySince=0;tierProbe.smallSince=detailSince=0;
-      if(!tierProbe.until&&!qualityProbing&&!smallPicture&&!detailActive&&!upProbe.applied&&!voiceFirstPicture)return;
+      if(!lossWithoutBwe&&!tierProbe.until&&!qualityProbing&&!smallPicture&&!detailActive&&!upProbe.applied&&!voiceFirstPicture)return;
     }
     const packetMs=health.voice.budgetPtime??health.voice.ptime;
     if(!validBwe)bwe=0;
@@ -3448,7 +3453,7 @@ function ucrStartNativeRtpHealth(pc){
     const reserve=cap=>typeof ucrVoiceWireBps==="function"?
       Math.max(health.voice.measuredWireBps??0,ucrVoiceWireBps(
         Math.max(cap,health.voice.encoderBps||0),health.voice.overheadBytes??160,packetMs)):Infinity;
-    const tierFor=!validBwe&&detailActive?quality:typeof ucrNativeTierFor==="function"?
+    const tierFor=!validBwe&&detailActive&&!lossWithoutBwe?quality:typeof ucrNativeTierFor==="function"?
       ucrNativeTierFor(bwe,health.voice?.overheadBytes,packetMs,Number.isFinite(health.voice.measuredWireBps)?
         Math.max(0,health.voice.measuredWireBps-(health.quality.audioUpliftWireBps||0)):health.voice.measuredWireBps)
       :bwe<160000?0:bwe<400000?1:bwe<900000?2:bwe<1800000?3:4;
@@ -3749,7 +3754,8 @@ function ucrStartNativeRtpHealth(pc){
     // First low-picture admission must still install the normal voice tier;
     // a camera cap is not a reason to leave Opus at its startup fallback.
     const preserveBaseVoice=(basePicture&&(!primedLowStartup||qualityAudioTier!==null))||(voiceFirstPicture&&!validBwe);
-    if(preserveBaseVoice)audioTier=qualityAudioTier??audioTier;
+    const preserveUnmeasuredVoice=lossWithoutBwe&&qualityAudioTier!==null;
+    if(preserveBaseVoice||preserveUnmeasuredVoice)audioTier=qualityAudioTier??audioTier;
     if(!basePicture&&validBwe&&target>=1&&!lowVideo&&!probing&&!thumbnail&&videoLossCap===4&&
        health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
        typeof ucrVoiceWireBps==="function"&&typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"){
@@ -3765,7 +3771,7 @@ function ucrStartNativeRtpHealth(pc){
       }
     }
     const speechOnly=target===0&&validBwe&&bwe>0&&bwe<(health.quality.audioCapBps===16000?80000:64000);
-    const audioCap=thumbnail||preserveBaseVoice?voiceCap:speechOnly?16000:audioTierBps[audioTier];
+    const audioCap=thumbnail||preserveBaseVoice||preserveUnmeasuredVoice?voiceCap:speechOnly?16000:audioTierBps[audioTier];
     // A wide estimate alone is not evidence that the first HD burst is
     // safe. On a direct call, keep the already admitted picture small
     // until playout and independent speech reports corroborate it.

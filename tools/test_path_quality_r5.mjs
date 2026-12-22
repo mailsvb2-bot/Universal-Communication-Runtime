@@ -307,6 +307,25 @@ await check("probe abort does not depend on bandwidth estimate availability",asy
   assert.equal(H(st).quality.target,0);
 });
 
+await check("R15 severe speech loss with missing estimate retires ordinary camera without cutting voice",async()=>{
+  for(const loss of [.051,.15]){
+    const st=harness();
+    await st.step(5);
+    assert.equal(H(st).quality.target,4);
+    const originalVoice=H(st).quality.audioCapBps;
+    await st.step(1,s=>{s.bwe=null;s.remoteLoss=0;});
+    assert.equal(H(st).quality.target,4,"missing estimate alone is not adverse evidence");
+    await st.step(1,s=>{s.remoteLoss=loss;});
+    assert.equal(H(st).quality.target,0,"fresh severe loss must protect speech even if the estimate disappeared");
+    assert.equal(videoChanges(st).at(-1).active,false);
+    assert.equal(H(st).quality.audioCapBps,originalVoice,"unknown capacity is not proof that the Opus cap must fall");
+    await st.step(2,s=>{s.remoteLoss=0;});
+    assert.equal(H(st).quality.target,0,"missing estimate cannot readmit picture");
+    await st.step(20,s=>{s.bwe=2000000;});
+    assert.ok(H(st).quality.target>=1,"fresh clean evidence and restored estimate recover the picture");
+  }
+});
+
 await check("five percent caps video aggressively but preserves fitting audio",async()=>{
   const st=harness();
   await st.step(5);
