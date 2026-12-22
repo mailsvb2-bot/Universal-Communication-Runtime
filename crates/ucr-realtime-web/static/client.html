@@ -3364,6 +3364,7 @@ function ucrStartNativeRtpHealth(pc){
   let videoReadySince=0,videoReadyReportAt=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
   let startupCameraProven=false,startupPrimedTrack=null,startupVideoReports=0,startupVideoReportAt=0;
+  let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const startupCameraBps=24000,startupCameraFps=5;
   const routeCamera={at:null,tier:1,healthySince:0};
@@ -4120,7 +4121,7 @@ function ucrStartNativeRtpHealth(pc){
     const verify=()=>restarting===pauseFor&&pauseFor?.phase==="verify"&&pc.signalingState==="stable";
     if(qualityBusy||voice.busy||mediaMutation||(pauseFor?!verify():!!restarting))return;
     cameraDirty=false;
-    if(primeStartup){startupPrimedTrack=null;startupVideoReports=startupVideoReportAt=0;}
+    if(primeStartup){startupPrimedTrack=null;startupVideoReports=startupVideoReportAt=startupPrimeAt=startupPrimeSealed=0;startupPrimeObserved=false;}
     const run=(async()=>{
       for(const sender of pc.getSenders()){
         if(!owned()||(pauseFor&&!verify()))return;
@@ -4144,7 +4145,10 @@ function ucrStartNativeRtpHealth(pc){
         }
         try{
           await sender.setParameters(params);
-          if(primeStartup&&on&&owned()&&sender.track===track)startupPrimedTrack=track;
+          if(primeStartup&&on&&owned()&&sender.track===track){
+            startupPrimedTrack=track;startupPrimeAt=Date.now();
+            startupPrimeSealed=Number(window.__ucrNativeRtpE2ee?.sealedVideo)||0;
+          }
         }catch(_){if(owned())health.quality.failures++;}
       }
     })();
@@ -4590,6 +4594,15 @@ function ucrStartNativeRtpHealth(pc){
       Math.ceil((wireBytes+packets*UCR_VOICE_HEADER_BYTES)*8000/elapsed):null;
     health.voice.encoderBps=cur.aTarget;
     if(cur.vRemoteFresh&&cur.vRemoteLoss<0.01)lastCleanVideoAt=now;
+    const primeProgress=!startupPrimeObserved&&quality===null&&startupPrimedTrack&&startupPrimeAt>0&&
+      now>=startupPrimeAt&&now-startupPrimeAt<=1500&&!health.pairChanged&&lastHandoverAt===null&&
+      !pc.__ucrRecoveredPath&&cur.sealedVideo>startupPrimeSealed&&cur.hasEncodedCounter&&cur.framesEncoded>0&&
+      pc.getSenders().some(s=>!s.__ucrScreen&&s.track===startupPrimedTrack)&&canSendCamera();
+    // The priming operation provides a genuine counter baseline before the
+    // first sample. One freshly sealed and encoded picture there is proof,
+    // even if the first independent RR comes on the next sampling tick.
+    // Never refresh this proof from lifetime totals or across a new route.
+    if(primeProgress){startupPrimeObserved=true;lastSentVideoAt=now;}
     if(prev&&!health.pairChanged&&cur.sealedVideo>prev.sealedVideo&&cur.framesEncoded>prev.framesEncoded)lastSentVideoAt=now;
     void adaptNativeSender(cur,now,outboundLevel,receipt,speechHoldReleased);
     // A user toggle may have arrived mid-restart. Even when the estimate

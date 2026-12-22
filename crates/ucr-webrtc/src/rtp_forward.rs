@@ -228,6 +228,7 @@ static RTP_SUBSCRIBER_NACKED: AtomicU64 = AtomicU64::new(0);
 static RTP_RESENT_PACKETS: AtomicU64 = AtomicU64::new(0);
 static RTP_UNRECOVERABLE_GAPS: AtomicU64 = AtomicU64::new(0);
 static RTP_SUBSCRIBER_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
+static RTP_STALE_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_RELAYED_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_VIDEO_FRAME_STARTS: AtomicU64 = AtomicU64::new(0);
 static RTP_VIDEO_FRAME_STARTS_SEALED: AtomicU64 = AtomicU64::new(0);
@@ -505,6 +506,7 @@ pub struct RtpForwardCounters {
     pub resent_packets: u64,
     pub unrecoverable_gaps: u64,
     pub subscriber_loss_reports: u64,
+    pub stale_loss_reports: u64,
     pub relayed_loss_reports: u64,
 }
 
@@ -529,6 +531,7 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
         resent_packets: RTP_RESENT_PACKETS.load(Ordering::Relaxed),
         unrecoverable_gaps: RTP_UNRECOVERABLE_GAPS.load(Ordering::Relaxed),
         subscriber_loss_reports: RTP_SUBSCRIBER_LOSS_REPORTS.load(Ordering::Relaxed),
+        stale_loss_reports: RTP_STALE_LOSS_REPORTS.load(Ordering::Relaxed),
         relayed_loss_reports: RTP_RELAYED_LOSS_REPORTS.load(Ordering::Relaxed),
     }
 }
@@ -581,6 +584,9 @@ struct PacketHistory {
     reference_pending: bool,
     /// Subscriber-leg numbering, see [`LegNumbering`]. Survives `bind`.
     numbering: LegNumbering,
+    /// Highest independently observed RTCP report for this continuous leg.
+    /// The receiver's sequence space does not reset on ICE or publisher rebind.
+    receiver_report_highest: Option<u32>,
 }
 
 struct SentPacket {
@@ -683,6 +689,7 @@ impl PacketHistory {
             generations: (0, 0),
             reference_pending: false,
             numbering: LegNumbering::default(),
+            receiver_report_highest: None,
         }
     }
 
@@ -691,8 +698,21 @@ impl PacketHistory {
     fn reset_keep_numbering(&mut self) {
         let mut numbering = std::mem::take(&mut self.numbering);
         numbering.restart();
+        let receiver_report_highest = self.receiver_report_highest;
         *self = Self::new();
         self.numbering = numbering;
+        self.receiver_report_highest = receiver_report_highest;
+    }
+
+    fn accept_receiver_report(&mut self, sequence: u32) -> bool {
+        if self
+            .receiver_report_highest
+            .is_some_and(|prior| sequence.wrapping_sub(prior).cast_signed() <= 0)
+        {
+            return false;
+        }
+        self.receiver_report_highest = Some(sequence);
+        true
     }
 
     fn publisher(&self, subscriber: &RtpEndpoint) -> Option<(String, Arc<RtpEndpoint>)> {
@@ -1158,8 +1178,8 @@ async fn serve_subscriber_rtcp(
         let Some(ssrc) = leg_ssrc else { continue };
         // BUNDLE can deliver a compound RR/SR with both audio and video
         // blocks. Match the subscriber leg's SSRC, never the publisher SSRC.
-        if let Some(loss) = stream_fraction_lost(&packets, ssrc) {
-            record_subscriber_loss(&subscriber, &endpoint, kind, loss);
+        if let Some((loss, highest)) = stream_loss_report(&packets, ssrc) {
+            record_subscriber_loss(&subscriber, &endpoint, kind, loss, highest);
         }
         let mut wants_keyframe = false;
         for packet in &packets {
@@ -1831,12 +1851,12 @@ impl SubscriberLoss {
     }
 }
 
-/// Highest `fraction_lost` in the report blocks of one subscriber RTCP
-/// compound (RR, or SR when the subscriber also sends on that m-line).
-fn stream_fraction_lost(
+/// The newest extended sequence of the matching subscriber RTCP report.
+/// For duplicate blocks at the same sequence, preserve the worst fraction.
+fn stream_loss_report(
     packets: &[Box<dyn rtcp::packet::Packet + Send + Sync>],
     ssrc: u32,
-) -> Option<u8> {
+) -> Option<(u8, u32)> {
     packets
         .iter()
         .flat_map(|packet| {
@@ -1850,8 +1870,14 @@ fn stream_fraction_lost(
                 .unwrap_or_default()
         })
         .filter(|report| ssrc != 0 && report.ssrc == ssrc)
-        .map(|report| report.fraction_lost)
-        .max()
+        .map(|report| (report.fraction_lost, report.last_sequence_number))
+        .reduce(
+            |prior, next| match next.1.wrapping_sub(prior.1).cast_signed().cmp(&0) {
+                std::cmp::Ordering::Greater => next,
+                std::cmp::Ordering::Equal if next.0 > prior.0 => next,
+                _ => prior,
+            },
+        )
 }
 
 /// Extend a 16-bit RTP sequence number with the wrap count of `previous`.
@@ -1877,6 +1903,7 @@ fn record_subscriber_loss(
     endpoint: &Arc<RtpEndpoint>,
     kind: RtpRouteKind,
     fraction_lost: u8,
+    highest: u32,
 ) {
     RTP_SUBSCRIBER_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
     let history = match kind {
@@ -1884,11 +1911,20 @@ fn record_subscriber_loss(
         RtpRouteKind::Video => &endpoint.video_history,
         RtpRouteKind::Screen => &endpoint.screen_history,
     };
-    let source = history.lock().ok().and_then(|history| {
-        history.publisher(endpoint).map(|(id, owner)| {
-            let epochs = owner.feedback_epochs(endpoint);
-            (id, owner, history.generations, epochs)
-        })
+    let source = history.lock().ok().and_then(|mut history| {
+        let (id, owner) = history.publisher(endpoint)?;
+        let epochs = owner.feedback_epochs(endpoint);
+        // Reject repeated/out-of-order RRs even after a route recovery:
+        // the cached fraction is not evidence about the new transport.
+        // Do not turn a repeated zero into proof of good speech either.
+        if !route_allowed(&id, &owner, subscriber, endpoint, kind) {
+            return None;
+        }
+        if !history.accept_receiver_report(highest) {
+            RTP_STALE_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some((id, owner, history.generations, epochs))
     });
     // Only a publisher currently routed to this subscriber receives it.
     if let Some((id, publisher, generations, epochs)) = source
@@ -2815,17 +2851,20 @@ mod tests {
             media_ssrc: 1,
         });
         let compound = [rr];
-        assert_eq!(stream_fraction_lost(&compound, 1), Some(5));
-        assert_eq!(stream_fraction_lost(&compound, 2), Some(13));
-        assert_eq!(stream_fraction_lost(&compound, 3), None);
-        assert_eq!(stream_fraction_lost(&compound, 0), None);
-        assert_eq!(stream_fraction_lost(std::slice::from_ref(&sr), 1), Some(9));
+        assert_eq!(stream_loss_report(&compound, 1).map(|x| x.0), Some(5));
+        assert_eq!(stream_loss_report(&compound, 2).map(|x| x.0), Some(13));
+        assert_eq!(stream_loss_report(&compound, 3).map(|x| x.0), None);
+        assert_eq!(stream_loss_report(&compound, 0).map(|x| x.0), None);
         assert_eq!(
-            stream_fraction_lost(&[compound[0].clone(), sr.clone(), sr], 1),
+            stream_loss_report(std::slice::from_ref(&sr), 1).map(|x| x.0),
+            Some(9)
+        );
+        assert_eq!(
+            stream_loss_report(&[compound[0].clone(), sr.clone(), sr], 1).map(|x| x.0),
             Some(9),
             "repeated RR/SR blocks in one batch contribute one maximum, not a sum"
         );
-        assert_eq!(stream_fraction_lost(&[pli], 1), None);
+        assert_eq!(stream_loss_report(&[pli], 1).map(|x| x.0), None);
 
         // Worst fresh subscriber governs; zero/expired reports relay nothing.
         let mut loss = SubscriberLoss::default();
@@ -2965,7 +3004,12 @@ mod tests {
             let targets = Some(vec![target.clone()]);
             set_rtp_routes(&source, None, targets, None, Some(Arc::new(|_| true)));
         };
-        let queue = || record_subscriber_loss(&dst, &subscriber, video, 12);
+        let sequence = std::cell::Cell::new(1);
+        let queue = || {
+            let current = sequence.get();
+            sequence.set(current + 1);
+            record_subscriber_loss(&dst, &subscriber, video, 12, current);
+        };
         let flush = || take_feedback(&src, &publisher, video);
         admit();
         queue();
@@ -3009,6 +3053,24 @@ mod tests {
     }
 
     #[test]
+    fn independent_receiver_reports_survive_continuous_leg_rebinding() {
+        let mut history = PacketHistory::new();
+        assert!(history.accept_receiver_report(u32::MAX - 1));
+        assert!(!history.accept_receiver_report(u32::MAX - 1));
+        assert!(!history.accept_receiver_report(u32::MAX - 2));
+        history.reset_keep_numbering();
+        assert!(!history.accept_receiver_report(u32::MAX - 1));
+        assert!(history.accept_receiver_report(u32::MAX));
+        assert!(history.accept_receiver_report(0));
+        assert!(!history.accept_receiver_report(u32::MAX));
+        assert!(history.accept_receiver_report(1));
+        assert!(
+            PacketHistory::new().accept_receiver_report(1),
+            "a new subscriber leg owns a new report sequence space"
+        );
+    }
+
+    #[test]
     fn audio_downlink_loss_is_held_until_the_subscriber_reports_again() {
         // r14 field dumps: one subscriber RR every few seconds, smoothed away
         // by the publisher's Opus encoder when relayed once.
@@ -3032,6 +3094,47 @@ mod tests {
             None,
             "bounded hold"
         );
+    }
+
+    fn assert_fresh_feedback_after_restart(
+        src: &str,
+        dst: &str,
+        publisher: &Arc<RtpEndpoint>,
+        subscriber: &Arc<RtpEndpoint>,
+        feedback: &AudioDownlinkFeedback,
+        rr_sequence: &mut u32,
+    ) {
+        let audio = RtpRouteKind::Audio;
+        let video = RtpRouteKind::Video;
+        record_subscriber_loss(dst, subscriber, audio, 26, *rr_sequence);
+        record_subscriber_loss(dst, subscriber, video, 30, *rr_sequence);
+        assert!(
+            feedback.held(now_ms()).is_none(),
+            "late pre-restart report must not contaminate the repaired path"
+        );
+        assert!(take_feedback(src, publisher, video).is_none());
+        *rr_sequence += 1;
+        record_subscriber_loss(dst, subscriber, audio, 26, *rr_sequence);
+        record_subscriber_loss(dst, subscriber, video, 30, *rr_sequence);
+        assert_eq!(
+            feedback.held(now_ms()),
+            Some((17, 26)),
+            "new genuine loss still reaches Opus"
+        );
+        assert_eq!(
+            take_feedback(src, publisher, video).unwrap().reports[0].fraction_lost,
+            30
+        );
+        record_subscriber_loss(dst, subscriber, audio, 0, *rr_sequence);
+        assert_eq!(
+            feedback.held(now_ms()),
+            Some((17, 26)),
+            "duplicate zero cannot erase real loss"
+        );
+        *rr_sequence += 1;
+        record_subscriber_loss(dst, subscriber, audio, 0, *rr_sequence);
+        assert!(feedback.held(now_ms()).is_none());
+        *rr_sequence += 1;
     }
 
     #[tokio::test]
@@ -3078,10 +3181,11 @@ mod tests {
                 now_ms(),
             );
         }
+        let mut rr_sequence = 100;
         for (session, peer) in [(&a, &a_peer), (&b, &b_peer)] {
             let old = publisher.leg_generations(&subscriber);
-            record_subscriber_loss(&dst, &subscriber, audio, 26);
-            record_subscriber_loss(&dst, &subscriber, video, 30);
+            record_subscriber_loss(&dst, &subscriber, audio, 26, rr_sequence);
+            record_subscriber_loss(&dst, &subscriber, video, 30, rr_sequence);
             assert_eq!(feedback.held(now_ms()), Some((17, 26)));
             note_ice_restart(session, peer);
             assert_eq!(
@@ -3107,19 +3211,14 @@ mod tests {
                 take_feedback(&src, &publisher, video).is_none(),
                 "queued old video RR must not flush"
             );
-            record_subscriber_loss(&dst, &subscriber, audio, 26);
-            record_subscriber_loss(&dst, &subscriber, video, 30);
-            assert_eq!(
-                feedback.held(now_ms()),
-                Some((17, 26)),
-                "new genuine loss still reaches Opus"
+            assert_fresh_feedback_after_restart(
+                &src,
+                &dst,
+                &publisher,
+                &subscriber,
+                &feedback,
+                &mut rr_sequence,
             );
-            assert_eq!(
-                take_feedback(&src, &publisher, video).unwrap().reports[0].fraction_lost,
-                30
-            );
-            record_subscriber_loss(&dst, &subscriber, audio, 0);
-            assert!(feedback.held(now_ms()).is_none());
         }
         ROUTES.lock().unwrap().remove(&src);
         {
