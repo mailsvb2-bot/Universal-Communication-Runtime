@@ -1241,6 +1241,28 @@ await check("R15 primed first picture stays bounded until actual speech and came
   }
 });
 
+
+await check("R15 independent staggered camera receipts admit normal picture only with distinct actual frames",async()=>{
+  for(const mode of ["staggered","one-frame","stale-rr","lost-feedback","speech-damage"]){
+    const s=audioQueue(senderWithFeedback(286266));
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.noVideo=true;st.noFeedback=true;});
+    for(let i=0;i<10;i++){
+      await s.step(1,st=>{
+        // Fresh feedback arrives between encoder samples (two independent
+        // reports, each backed by a separately encoded and sealed frame).
+        st.noVideo=i%2===1||(mode==="one-frame"&&i>0);
+        st.noFeedback=mode==="lost-feedback";
+        st.videoTimestamp=mode==="stale-rr"?102000:i%2===0?st.now-1000:st.now;
+        if(mode==="speech-damage")st.concealed+=7000;
+      });
+    }
+    const h=H(s);
+    assert.equal(h.quality.videoCapBps,mode==="staggered"?100000:24000,mode);
+    assert.equal(h.quality.videoProbe,false);
+  }
+});
+
 await check("R15: a wide estimate does not start HD before verified speech",async()=>{
   for(const mode of ["clean","concealed","echo","group"]){
     const s=audioQueue(senderWithFeedback(3795733));
@@ -2203,13 +2225,15 @@ await check("R16 foreground video recovers when its first authenticated media ar
 });
 
 await check("R15 primed startup camera tolerates one asynchronous encoder/feedback sample, never stale proof",async()=>{
-  for(const mode of ["moderate","first-sample","stale","replacement","no-proof","severe","narrow","local-damage","no-video-feedback","echo"]){
+  for(const mode of ["moderate","first-sample","staggered-video-rr","stale-video-rr","stale","replacement","no-proof","severe","narrow","local-damage","no-video-feedback","echo"]){
     const s=audioQueue(senderWithFeedback(262274));
     s.cameraInitiallyFlowing=true;
     s.c.ucrRtpReceipt=()=>({flowing:0,delta:0,at:s.now});
     await s.c.window.__ucrApplyNativeCameraIntent(null,true);
     await s.step(mode==="first-sample"?1:2,st=>{st.bwe=NaN;st.noVideo=mode==="no-proof";st.remoteLoss=mode==="echo"?.0390625:0;st.remoteLost=mode==="echo"?2:0;st.videoLoss=0;});
+    if(mode==="staggered-video-rr"||mode==="stale-video-rr")s.videoTimestamp=s.now;
     if(mode==="stale")await s.step(1,st=>{st.noVideo=true;});
+    if(mode==="stale-video-rr")await s.step(1);
     if(mode==="replacement")s.c.peer.getSenders()[1].track={...s.c.peer.getSenders()[1].track};
     await s.step(1,st=>{
       st.bwe=mode==="narrow"?150000:262274;
@@ -2218,7 +2242,7 @@ await check("R15 primed startup camera tolerates one asynchronous encoder/feedba
       st.noFeedback=mode==="no-video-feedback";
       if(mode==="local-damage")st.concealed+=7000;
     });
-    if(mode==="moderate"||mode==="first-sample"){
+    if(mode==="moderate"||mode==="first-sample"||mode==="staggered-video-rr"){
       assert.equal(H(s).quality.target,1,mode+": recent proven 24k picture must not blank on one sample without a new frame");
       assert.equal(H(s).quality.videoCapBps,24000);
       assert.equal(H(s).quality.videoProbe,false);

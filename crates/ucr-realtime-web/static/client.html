@@ -3363,7 +3363,7 @@ function ucrStartNativeRtpHealth(pc){
   const tierReadySince=[0,0,0,0,0];
   let videoReadySince=0,videoReadyReportAt=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
-  let startupCameraProven=false,startupPrimedTrack=null,startupVideoReports=0,startupVideoReportAt=0;
+  let startupCameraProven=false,startupPrimedTrack=null,startupVideoReports=0,startupVideoReportAt=0,startupVideoProgressAt=0;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const startupCameraBps=24000,startupCameraFps=5;
@@ -3588,9 +3588,14 @@ function ucrStartNativeRtpHealth(pc){
     // A throttled encoder and independent receiver report need not advance
     // in the same getStats sample. One recent same-track picture is evidence
     // for retention, not renewed admission after a stall or route change.
-    const recentPrimedPicture=primedLowStartup&&!decisionGap&&lastSentVideoAt>0&&
-      now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&cur.aRemoteFresh&&cur.vRemoteFresh&&
-      !cur.aRemoteEcho&&!health.pairChanged;
+    // Video and speech reports are independent RTCP streams. A recent
+    // clean video RR on the same live sender may precede the fresh speech
+    // report by one stats interval. Require the RR object still exists
+    // (primedLowStartup), bounded actual progress and the original track;
+    // a missing, adverse or stale video report is never renewed by audio.
+    const recentPrimedPicture=primedLowStartup&&!decisionGap&&lastSentVideoAt>0&&lastCleanVideoAt>0&&
+      now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500&&
+      cur.aRemoteFresh&&!cur.aRemoteEcho&&!health.pairChanged;
     const startupFlow=directMedia&&!screenSender&&validBwe&&outboundLevel>0&&outboundLevel<4&&
       (tierFor>=2||primedLowStartup)&&bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&cur.vRemoteLoss!==null&&
@@ -3841,16 +3846,21 @@ function ucrStartNativeRtpHealth(pc){
        cur.vRemoteLoss===null||cur.vRemoteLoss>=0.01||now-startupVideoReportAt>2500){
       startupVideoReports=startupVideoReportAt=0;
     }
-    if(primedCamera&&!health.pairChanged&&!document.hidden&&canSendCamera()&&
-       cur.vRemoteFresh&&cur.vRemoteLoss<0.01&&lastSentVideoAt===now){
-      startupVideoReports=Math.min(2,startupVideoReports+1);startupVideoReportAt=now;
+    // Each distinct clean video RR must be paired with a newly encoded,
+    // sealed frame since the last counted report. Sender progress and the
+    // receiver RR may arrive on adjacent samples, but a single frame
+    // cannot satisfy two reports or survive a stale feedback interval.
+    const recentStartupFrame=lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500;
+    if(primedCamera&&!health.pairChanged&&!decisionGap&&!document.hidden&&canSendCamera()&&
+       cur.vRemoteFresh&&cur.vRemoteLoss<0.01&&recentStartupFrame&&lastSentVideoAt>startupVideoProgressAt){
+      startupVideoReports=Math.min(2,startupVideoReports+1);startupVideoReportAt=now;startupVideoProgressAt=lastSentVideoAt;
     }
     const wasStartupProven=startupCameraProven;
     if(verifyingStartupCamera&&outboundLevel===0&&cur.aRemoteFresh&&cleanReports>=3&&!health.pairChanged&&!document.hidden&&
        cur.pair==="succeeded"&&health.audio.freshPlayout&&!health.audio.queuePressure&&
        !health.audio.lossPressure&&health.neteq.last?.concealedPct<5&&
        (!primedCamera||(startupVideoReports>=2&&now-startupVideoReportAt<=2500&&
-         cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&lastSentVideoAt===now)))startupCameraProven=true;
+         cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&recentStartupFrame)))startupCameraProven=true;
     const startupProofCompleted=!wasStartupProven&&startupCameraProven&&primedCamera;
     const startupCameraCap=verifyingStartupCamera&&!startupCameraProven&&!screenSender&&target>=(primedCamera?1:2)&&!probing;
     // ICE readiness and a large estimate do not prove that the *new* path
@@ -4121,7 +4131,7 @@ function ucrStartNativeRtpHealth(pc){
     const verify=()=>restarting===pauseFor&&pauseFor?.phase==="verify"&&pc.signalingState==="stable";
     if(qualityBusy||voice.busy||mediaMutation||(pauseFor?!verify():!!restarting))return;
     cameraDirty=false;
-    if(primeStartup){startupPrimedTrack=null;startupVideoReports=startupVideoReportAt=startupPrimeAt=startupPrimeSealed=0;startupPrimeObserved=false;}
+    if(primeStartup){startupPrimedTrack=null;startupVideoReports=startupVideoReportAt=startupVideoProgressAt=startupPrimeAt=startupPrimeSealed=0;startupPrimeObserved=false;}
     const run=(async()=>{
       for(const sender of pc.getSenders()){
         if(!owned()||(pauseFor&&!verify()))return;
