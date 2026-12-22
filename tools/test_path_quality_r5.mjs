@@ -2283,8 +2283,6 @@ await check("R15 a reduced camera cannot jump to a wider old allocation during h
     assert.ok(H(s).quality.audioCapBps>=voice || mode==="severe","video continuity cannot steal voice");
   }
 });
-if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
-console.log("r5 path quality: all checks passed");
 
 await check("R15 keep a proven startup camera within measured residual capacity without a full 100k tier",async()=>{
   for(const mode of ["moderate","severe","narrow","missing-feedback"]){
@@ -2333,3 +2331,41 @@ await check("R15 old held severe feedback must not restart the real severe-loss 
     assert.ok(h.quality.videoCapBps<=100000,"no promotion on adverse feedback");
   }
 });
+
+await check("R15 authenticated camera decode stall gets one early bounded decoder hint",async()=>{
+  for(const mode of ["healthy","no-auth","screen-only","decode-advances","hidden","speech-loss","restart","absent"]){
+    const s=audioQueue(senderWithFeedback(330000));
+    s.remoteLost=0;
+    s.c.receiveSubscriptionFingerprint=JSON.stringify([{participant:"remote",media_kind:1},{participant:"remote",media_kind:2}]);
+    let decoded=0,bytes=0,packets=0;
+    const raw=s.c.peer.getStats;
+    s.c.peer.getStats=async()=>{const rows=await raw();rows.set("video-in",{type:"inbound-rtp",kind:"video",bytesReceived:bytes,packetsReceived:packets,framesDecoded:decoded});return rows;};
+    const hints=[];s.c.window.ucrRequestRemoteVideoKeyframe=reason=>{hints.push(reason);return true;};
+    const progress=st=>{st.e2ee.openedVideo+=3;decoded+=3;bytes+=1000;packets+=3;st.c.window.__ucrVideoCounters.lastRenderedAt=st.now;};
+    await s.step(4,progress);
+    assert.ok(H(s).audio.freshPlayout);
+    const stall=st=>{
+      bytes+=1000;packets+=3;
+      if(mode!=="no-auth")st.e2ee.openedVideo+=3;
+      if(mode==="screen-only")st.e2ee.openedScreen=(st.e2ee.openedScreen||0)+3;
+      if(mode==="decode-advances")decoded+=3;
+      if(mode==="hidden")st.c.document.hidden=true;
+      if(mode==="speech-loss"){st.remoteLoss=.08;st.remoteLost+=1;}
+      if(mode==="restart")st.c.restarting=true;
+      if(mode==="absent")st.c.ucrRemoteAbsentSince=st.now;
+    };
+    await s.step(1,stall);
+    assert.equal(hints.filter(x=>x==="authenticated-decoder-stall").length,mode==="healthy"?1:0,mode);
+    await s.step(1,stall);
+    assert.equal(hints.filter(x=>x==="authenticated-decoder-stall").length,mode==="healthy"?1:0,"one hint per stall");
+    if(mode==="healthy"){
+      await s.step(1,progress);
+      await s.step(1,stall);
+      assert.equal(hints.filter(x=>x==="authenticated-decoder-stall").length,2,"new rendered evidence permits next episode");
+      assert.equal(s.requests,0,"no local peer rebuild or audio mutation for early hint");
+    }
+  }
+});
+
+if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
+console.log("r5 path quality: all checks passed");

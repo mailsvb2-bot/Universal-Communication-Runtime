@@ -2695,14 +2695,19 @@ function noteE2eeKeyframeRequest(){
 // of freezing until its periodic keyframe. 8 public bytes, no keys or ids;
 // at most one per 250 ms, matching the server's per-publisher throttle.
 const E2EE_KEYFRAME_REQUEST_BYTES=new TextEncoder().encode("UCRKFRQ1");
-window.ucrRequestRemoteVideoKeyframe=()=>{
+window.ucrRequestRemoteVideoKeyframe=(reason)=>{
   const channel=e2eeChannelV2;
-  if(!channel||channel.readyState!=="open")return;
+  if(!channel||channel.readyState!=="open")return false;
   const now=Date.now();
-  if(now-(window.ucrRequestRemoteVideoKeyframe.at||0)<(typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode?5000:250))return;
+  const native=typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode;
+  // Independent authenticated decode-stall evidence may need a new picture
+  // before the general 5 s reconnect hint cools down. The receiver owner
+  // admits it once per rendered-picture episode; SFU still enforces 250 ms.
+  const interval=native?(reason==="authenticated-decoder-stall"?1000:5000):250;
+  if(now-(window.ucrRequestRemoteVideoKeyframe.at||0)<interval)return false;
   window.ucrRequestRemoteVideoKeyframe.at=now;
-  try{channel.send(E2EE_KEYFRAME_REQUEST_BYTES);e2eeV2LossCounters.keyframeRequestsSent++;}
-  catch(_){/* a hint; recovery falls back to the periodic keyframe */}
+  try{channel.send(E2EE_KEYFRAME_REQUEST_BYTES);e2eeV2LossCounters.keyframeRequestsSent++;return true;}
+  catch(_){return false;/* a hint; recovery falls back to the periodic keyframe */}
 };
 function receiveE2eeChunkV2(data){
   const bytes=data instanceof Uint8Array?data:new Uint8Array(data);
@@ -3228,7 +3233,7 @@ function ucrStartNativeRtpHealth(pc){
     audio:{outPackets:0,inPackets:0,captureEnergy:null,captureLevel:null,inEnergy:0,inLevel:null,inRms:0,inRmsAt:0,
       concealedSamples:0,sendStalls:0,recvStalls:0,sendStalled:false,recvStalled:false,silentSeconds:0,silentCapture:0}};
   let prev=null,sendStalled=false,recvStalled=false,sampling=false;
-  let receiveStallSince=0,lastRecoveryAt=0,lastVideoHintAt=0;
+  let receiveStallSince=0,lastRecoveryAt=0,lastVideoHintAt=0,lastFastDecoderHintAt=0;
   let lastAuthenticatedAt=0,lastVideoAt=0,staleVideoSince=0,lastRosterRetryAt=0;
   let lastVideoRecoveryAt=0,lastLossPressureAt=0,lastOutboundLossPressureAt=0;
   let lastRenderRepairAt=0,visibleAt=0;
@@ -3307,7 +3312,7 @@ function ucrStartNativeRtpHealth(pc){
   let replayStaleSeen=null,replayNotedAt=0;
   const startedAt=Date.now();
   let quality=null,qualityAudioTier=null,qualityVideoCap=null,qualityProbing=false,previousDecision=null,qualityBusy=false;
-  health.recovery={requests:0,keyframeHints:0,authenticatedStallMs:0,videoStallMs:0};
+  health.recovery={requests:0,keyframeHints:0,fastDecoderHints:0,authenticatedStallMs:0,videoStallMs:0};
   health.quality={target:null,changes:0,failures:0};
   health.turn={checked:false,relayObserved:false};
   // Selected pair, content-free (types, protocols, address family only).
@@ -4369,6 +4374,7 @@ function ucrStartNativeRtpHealth(pc){
     const cur={at:now,outBytes:0,framesEncoded:0,inBytes:0,framesDecoded:0,pair:null,rtt:null,bwe:null,ice:pc.iceConnectionState,dtls:null,
       aOut:0,aSrcEnergy:null,aSrcLevel:null,aIn:0,aInEnergy:0,aInDuration:0,aInLevel:null,aConcealed:0,aLost:0,vIn:0,vPayload:0,
       oA:Number(window.__ucrNativeRtpE2ee?.openedAudio)||0,oV:Number(window.__ucrNativeRtpE2ee?.openedVideo)||0,
+      oScreen:Number(window.__ucrNativeRtpE2ee?.openedScreen)||0,
       sealedAudio:Number(window.__ucrNativeRtpE2ee?.sealedAudio)||0,
       sealedAudioBytes:Number(window.__ucrNativeRtpE2ee?.sealedAudioBytes)||0,
       sealedVideo:Number(window.__ucrNativeRtpE2ee?.sealedVideo)||0,
@@ -4713,6 +4719,21 @@ function ucrStartNativeRtpHealth(pc){
     // Without a presentation callback use decode progress as a fallback.
     if(element&&typeof element.requestVideoFrameCallback!=="function"&&decoded&&!element.paused)lastVideoAt=now;
     const absent=typeof ucrRemoteAbsentSince!=="undefined"&&ucrRemoteAbsentSince>0;
+    // A genuine new authenticated camera frame with a previously working
+    // decoder that now makes no progress is stronger evidence than packets,
+    // a generic reconnect or a user-disabled camera. Ask the same SFU PLI
+    // owner early, once per rendered episode, only while speech is healthy.
+    const openedCamera=prev&&cur.oScreen>=prev.oScreen?videoOpened-(cur.oScreen-prev.oScreen):0;
+    const earlyDecoderStall=prev&&prev.framesDecoded>0&&cur.framesDecoded===prev.framesDecoded&&openedCamera>0&&
+      lastVideoAt>0&&lastVideoAt>=visibleAt&&now-lastVideoAt>=850&&lastVideoAt>lastFastDecoderHintAt&&
+      elapsed>=500&&elapsed<=1500&&ackedVideo&&!absent&&!document.hidden&&owned()&&!restarting&&navigator.onLine&&
+      !health.pairChanged&&cur.pair==="succeeded"&&(cur.ice==="connected"||cur.ice==="completed")&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&outboundLevel===0&&
+      health.neteq.last?.concealedPct<5;
+    if(earlyDecoderStall&&window.ucrRequestRemoteVideoKeyframe?.("authenticated-decoder-stall")===true){
+      lastFastDecoderHintAt=lastVideoHintAt=now;health.recovery.keyframeHints++;health.recovery.fastDecoderHints++;
+      if(typeof ucrCountRecovery==="function")ucrCountRecovery("keyframeHints","authenticated-decoder-stall");
+    }
     // Repair an audio-only outage even when video masks it in aggregate
     // byte counts. Reuse the authorized roster and shared subscription lock.
     // A silent microphone with authenticated Opus packets is healthy.
