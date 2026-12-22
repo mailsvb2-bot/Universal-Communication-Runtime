@@ -1942,6 +1942,51 @@ await check("R16 independent proof can survive one bounded quiet echo after veri
   }
 });
 
+await check("R15 paused camera does not renew old video loss on timestamp-only receiver feedback",async()=>{
+  for(const mode of ["repeated-old-loss","new-independent-loss"]){
+    const s=audioQueue(senderWithFeedback(340000)),pc=s.c.peer;
+    await s.step(8);
+    const raw=pc.getStats;
+    let lost=10, report=.15;
+    pc.getStats=async()=>{
+      const rows=await raw();
+      // Chromium can retain remote-inbound statistics for a paused track.
+      // A newer timestamp with identical positive fraction and cumulative
+      // loss does not prove a new packet loss on a disabled encoder.
+      rows.set("rv",{type:"remote-inbound-rtp",kind:"video",fractionLost:report,packetsLost:lost,timestamp:s.now});
+      return rows;
+    };
+    await s.step(1,st=>{st.remoteLoss=.08;st.remoteLost=4;});
+    assert.equal(H(s).quality.target,0,mode+" initial severe evidence still cuts the camera");
+    assert.equal(H(s).video.lossCap,1,mode);
+    pc.__ucrRecoveredPath={at:s.now,pairId:"p",kind:"handover"};
+    s.c.ucrRtpReceipt=()=>({flowing:10,delta:50,at:s.now});
+    await s.step(7,st=>{
+      st.remoteLoss=.027;st.remoteLost+=2;
+      if(mode==="new-independent-loss")lost++;
+    });
+    assert.equal(H(s).video.lossCap,mode==="repeated-old-loss"?4:1,mode+" only new measured loss may extend the hold");
+    // Re-admission still requires the ordinary independent speech evidence;
+    // it must not clear the quality hold just because stale video RR expired.
+    if(mode==="new-independent-loss")assert.equal(H(s).quality.target,0);
+    else {
+      let recovered=false;
+      for(let i=0;i<6;i++){
+        await s.step(1,st=>{st.remoteLoss=.027;st.remoteLost+=2;});
+        if(H(s).quality.target===1&&H(s).quality.videoCapBps===24000){recovered=true;break;}
+      }
+      assert.ok(recovered,"ordinary voice-first evidence must eventually readmit the bounded picture");
+      assert.equal(videoChanges(s).at(-1).active,true);
+      assert.equal(H(s).quality.videoProbe,false);
+      report=0;
+      await s.step(1,st=>{st.remoteLoss=.027;st.remoteLost+=2;});
+      assert.equal(H(s).quality.videoCapBps,24000);
+      await s.step(1,st=>{st.remoteLoss=.08;st.remoteLost+=5;});
+      assert.equal(H(s).quality.target,0,"new severe speech loss still revokes the camera");
+    }
+  }
+});
+
 await check("R15 verified new path keeps a flowing small picture through the old loss hold",async()=>{
   for(const mode of ["live","handover","cached","new-loss","video-loss","under-budget","unverified","other-pair","frozen","queue","camera-off"]){
     const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;

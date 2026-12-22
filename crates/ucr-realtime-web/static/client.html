@@ -4612,6 +4612,15 @@ function ucrStartNativeRtpHealth(pc){
         seenReports.add(id);
         if(!prior||r.timestamp>prior.timestamp){
           const raw=Math.max(0,Math.min(1,r.fractionLost)),lost=Number.isFinite(r.packetsLost)?r.packetsLost:null;
+          // A paused direct camera can retain a receiver stats object with a
+          // newer timestamp but exactly the same nonzero fraction and loss
+          // count. This is not a new loss interval: advance only the watermark,
+          // not the evidence age. Real changed loss still restarts the hold;
+          // active camera and screen feedback retain their existing rules.
+          const pausedVideoEcho=r.kind==="video"&&quality===0&&!!prior&&raw>0&&raw===prior.raw&&lost!==null&&lost===prior.lost&&
+            typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true&&
+            !pc.getSenders().some(s=>s.__ucrScreen&&s.track?.readyState==="live");
+          if(pausedVideoEcho){remoteReports.set(id,{...prior,timestamp:r.timestamp,observed:now});return;}
           // A repeated audio fraction with unchanged cumulative loss may
           // be the SFU's held downlink report. It is neither independent
           // adverse evidence nor a clean report. Video has no such hold.
