@@ -1431,11 +1431,11 @@ await check("R16 no picture retention on simultaneous damage, insufficient room 
   }
 });
 await check("R16 one mixed report after a verified uplink repair cannot blank a viable picture",async()=>{
-  for(const mode of ["live","repeat","cached","stale-path","wrong-pair","pressure","low","cpu","no-consent"]){
+  for(const mode of ["live","repeat","cached","stale-path","wrong-pair","pressure","low","cpu","no-consent","handover"]){
     const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
     await s.step(12);
     s.c.ucrIceGather={turnHasUrls:true};
-    pc.__ucrRecoveredPath={at:s.now-(mode==="stale-path"?3000:0),pairId:mode==="wrong-pair"?"wrong":"p"};
+    pc.__ucrRecoveredPath={at:s.now-(mode==="stale-path"?3000:0),pairId:mode==="wrong-pair"?"wrong":"p",kind:mode==="handover"?"handover":"stall"};
     if(mode==="low")s.bwe=83000;
     if(mode==="cpu")s.cpuLimited=true;
     if(mode==="no-consent")s.camera.enabled=false;
@@ -1602,7 +1602,7 @@ await check("R16 the loss report can arrive just before ICE verification complet
   }
 });
 await check("R15 verified new path keeps a flowing small picture through the old loss hold",async()=>{
-  for(const mode of ["live","cached","new-loss","video-loss","under-budget","unverified","other-pair","frozen","queue","camera-off"]){
+  for(const mode of ["live","handover","cached","new-loss","video-loss","under-budget","unverified","other-pair","frozen","queue","camera-off"]){
     const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
     await s.step(10);
     assert.equal(H(s).quality.target,1,mode);
@@ -1613,7 +1613,7 @@ await check("R15 verified new path keeps a flowing small picture through the old
     await s.step(2);
     s.remoteLoss=0;
     await s.step(1);
-    if(mode!=="unverified")pc.__ucrRecoveredPath={at:s.now+200,pairId:mode==="other-pair"?"old":"p"};
+    if(mode!=="unverified")pc.__ucrRecoveredPath={at:s.now+200,pairId:mode==="other-pair"?"old":"p",kind:mode==="handover"?"handover":"stall"};
     s.c.restarting=false;
     if(mode==="cached")s.reportTimestamp=s.now;
     if(mode==="new-loss")s.remoteLoss=.06;
@@ -1622,7 +1622,7 @@ await check("R15 verified new path keeps a flowing small picture through the old
     if(mode==="frozen")s.noVideo=true;
     if(mode==="camera-off")s.camera.enabled=false;
     await s.step(1);
-    const keep=mode==="live";
+    const keep=mode==="live"||mode==="handover";
     assert.equal(H(s).quality.videoCapBps,keep?24000:0,mode);
     if(keep){
       assert.equal(H(s).quality.audioCapBps,speech,mode);

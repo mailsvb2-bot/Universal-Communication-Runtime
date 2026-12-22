@@ -3523,7 +3523,7 @@ function ucrStartNativeRtpHealth(pc){
       cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&!health.audio.lossPressure&&
       health.neteq.last?.concealedPct<5&&health.voice.measuredWireBps>0&&
       pc.getSenders().some(s=>!s.__ucrScreen&&s.track?.kind==="video"&&configuredTracks.get(s)===s.track);
-    const recoveringPicture=(firstAdverseReport||cleanAfterRepair)&&outboundLevel>=3&&quality>=1&&
+    const recoveringPicture=((firstAdverseReport&&repaired?.kind!=="handover")||cleanAfterRepair)&&outboundLevel>=3&&quality>=1&&
       repaired?.pairId===selectedPairId&&(cur.pair==="succeeded"||checking)&&
       lastOutboundLossPressureAt>=repaired.at-1250&&lastOutboundLossPressureAt<=repaired.at+2500&&
       (cur.ice==="connected"||cur.ice==="completed")&&cur.dtls==="connected"&&
@@ -6793,6 +6793,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
 async function restartIce(){
   if(restarting||!sessionActive||!mediaActive||!navigator.onLine||!peer)return false;
   const generation=mediaCaptureGeneration,pc=peer;
+  const previousPairId=pc.__ucrIceProof?.pairId;
   let owner=startWebRtc.offerOwner;
   // An ICE restart is not a new Call or Join. It must retain the exact
   // authenticated owner of the original server-side WebRTC offer.
@@ -6927,8 +6928,15 @@ async function restartIce(){
       // peer for nothing. Video starvation has its own keyframe owner.
       const verified=expectAudio?audioFlowing:(!expectVideo||document.hidden||videoFlowing);
       if(connected&&verified){
-        if(native&&audioFlowing&&pc.__ucrPathStallAt&&Date.now()>=pc.__ucrPathStallAt&&Date.now()-pc.__ucrPathStallAt<=10000)
-          pc.__ucrRecoveredPath={at:Date.now(),pairId:proof.pairId};
+        if(native&&audioFlowing){
+          const at=Date.now();
+          const stalled=pc.__ucrPathStallAt&&at>=pc.__ucrPathStallAt&&at-pc.__ucrPathStallAt<=10000;
+          // A verified switch can occur without a prior stall alarm. Record
+          // the new selected pair only after current authenticated playout;
+          // this is not permission to disregard a first adverse report.
+          if(stalled||(previousPairId&&previousPairId!==proof.pairId))
+            pc.__ucrRecoveredPath={at,pairId:proof.pairId,kind:stalled?"stall":"handover"};
+        }
         pc.__ucrPathStallAt=0;
         ui.state.textContent=typeof ucrConnectedLabel==="function"?ucrConnectedLabel():"Connected";ui.webrtcState.textContent="connected";
         ui.status.textContent="Encrypted media transport connected.";
