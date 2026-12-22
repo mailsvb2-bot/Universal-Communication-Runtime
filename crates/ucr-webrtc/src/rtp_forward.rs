@@ -774,7 +774,25 @@ impl PacketHistory {
         if outcome.accepted {
             self.record(packet, now);
         }
-        kind.is_video() && outcome.transmitted && self.reference_pending
+        // An unrepaired gap must also mature on the next genuine media
+        // write, not wait indefinitely for Chrome to send another NACK.
+        // Recording the late original above cancels its request first.
+        if kind.is_video() && outcome.transmitted {
+            if self.expire_missing(now) {
+                RTP_UNRECOVERABLE_GAPS.fetch_add(1, Ordering::Relaxed);
+                self.reference_pending = true;
+            }
+            self.reference_pending
+        } else {
+            false
+        }
+    }
+
+    fn expire_missing(&mut self, now: u64) -> bool {
+        let before = self.missing.len();
+        self.missing
+            .retain(|_, first| now.saturating_sub(*first) < RTP_UNRECOVERABLE_AFTER_MS);
+        self.missing.len() != before
     }
 
     /// Packets to resend now, and whether an unrecoverable gap needs a keyframe.
@@ -823,10 +841,8 @@ impl PacketHistory {
                 }
             }
         }
-        let before = self.missing.len();
-        self.missing
-            .retain(|_, first| now.saturating_sub(*first) < RTP_UNRECOVERABLE_AFTER_MS);
-        (resend, refresh || self.missing.len() != before, counts)
+        let expired = self.expire_missing(now);
+        (resend, refresh || expired, counts)
     }
 }
 
@@ -1166,6 +1182,11 @@ async fn serve_subscriber_rtcp(
                         }) {
                             let restart = endpoint.last_ice_restart_ms.load(Ordering::Relaxed);
                             let repair = history.answer_nack(&seqs, now_ms(), restart);
+                            if repair.1 && kind.is_video() {
+                                // Keep this evidence pending if the PLI is
+                                // throttled or fails while the route recovers.
+                                history.reference_pending = true;
+                            }
                             (repair, source, history.generations)
                         } else {
                             history.reset_keep_numbering();
@@ -1192,7 +1213,15 @@ async fn serve_subscriber_rtcp(
                 }
                 if unrecoverable && kind.is_video() {
                     RTP_UNRECOVERABLE_GAPS.fetch_add(1, Ordering::Relaxed);
-                    wants_keyframe = true;
+                    if let Some((id, owner)) = source.as_ref() {
+                        request_pending_reference(
+                            (id, owner),
+                            (&subscriber, &endpoint),
+                            kind,
+                            generations,
+                        )
+                        .await;
+                    }
                 }
             } else {
                 wants_keyframe = true;
@@ -1530,37 +1559,60 @@ async fn forward_track(
     }
 }
 
+fn valid_history_leg(
+    history: &PacketHistory,
+    (source_id, owner): (&str, &Arc<RtpEndpoint>),
+    (target_id, target): (&str, &Arc<RtpEndpoint>),
+    kind: RtpRouteKind,
+    generations: (u64, u64),
+) -> bool {
+    history.bound_to(source_id, owner, generations)
+        && generations == owner.leg_generations(target)
+        && route_allowed(source_id, owner, target_id, target, kind)
+}
+
+/// Retry a missing reference only on the exact live leg. Failed and
+/// throttled PLI writes leave the request pending for later real egress.
+async fn request_pending_reference(
+    source: (&str, &Arc<RtpEndpoint>),
+    recipient: (&str, &Arc<RtpEndpoint>),
+    kind: RtpRouteKind,
+    generations: (u64, u64),
+) {
+    let history = recipient.1.outbound(kind).0;
+    let pending = history.lock().ok().is_some_and(|history| {
+        history.reference_pending
+            && valid_history_leg(&history, source, recipient, kind, generations)
+    });
+    if pending
+        && request_keyframe(source.1, kind).await
+        && let Ok(mut history) = history.lock()
+        && valid_history_leg(&history, source, recipient, kind, generations)
+    {
+        history.reference_pending = false;
+    }
+}
+
 /// Complete a write only on the exact authorized leg that started it.
 /// No lock is held across RTCP I/O.
 async fn record_subscriber_egress(
-    (source_id, owner): (&str, &Arc<RtpEndpoint>),
-    (target_id, target): (&str, &Arc<RtpEndpoint>),
+    source: (&str, &Arc<RtpEndpoint>),
+    recipient: (&str, &Arc<RtpEndpoint>),
     kind: RtpRouteKind,
     generations: (u64, u64),
     packet: &webrtc::rtp::packet::Packet,
     write: &RtpWriteOutcome,
 ) {
-    let history = target.outbound(kind).0;
-    let valid = |history: &PacketHistory| {
-        history.bound_to(source_id, owner, generations)
-            && generations == owner.leg_generations(target)
-            && route_allowed(source_id, owner, target_id, target, kind)
-    };
+    let history = recipient.1.outbound(kind).0;
     let reference_pending = if let Ok(mut history) = history.lock()
-        && valid(&history)
+        && valid_history_leg(&history, source, recipient, kind, generations)
     {
         history.observe_write(packet, now_ms(), write, kind)
     } else {
         false
     };
-    // Failed or throttled requests remain pending. Retry on later real
-    // writes within the same global per-stream rate limit.
-    if reference_pending
-        && request_keyframe(owner, kind).await
-        && let Ok(mut history) = history.lock()
-        && valid(&history)
-    {
-        history.reference_pending = false;
+    if reference_pending {
+        request_pending_reference(source, recipient, kind, generations).await;
     }
 }
 
@@ -2559,6 +2611,38 @@ mod tests {
                 .answer_nack(&[200], 2_000 + RTP_UNRECOVERABLE_AFTER_MS, 0)
                 .1
         );
+    }
+
+    #[test]
+    fn unrepeated_nack_matures_only_on_real_video_egress_and_late_packet_cancels() {
+        let packet = |seq| {
+            let mut p = webrtc::rtp::packet::Packet::default();
+            p.header.sequence_number = seq;
+            p
+        };
+        let success = RtpWriteOutcome::from_write(Ok(1));
+        let unbound = RtpWriteOutcome::from_write(Ok(0));
+        let mut history = PacketHistory::new();
+        assert!(!history.answer_nack(&[12], 1_000, 0).1);
+        assert!(!history.observe_write(&packet(13), 1_100, &success, RtpRouteKind::Video));
+        let expires = 1_000 + RTP_UNRECOVERABLE_AFTER_MS;
+        assert!(!history.observe_write(&packet(14), expires, &unbound, RtpRouteKind::Video));
+        assert!(history.missing.contains_key(&12));
+        assert!(history.observe_write(&packet(15), expires + 1, &success, RtpRouteKind::Video));
+        assert!(history.reference_pending);
+        assert!(history.missing.is_empty());
+        // A failed/throttled PLI does not clear pending; next true egress retries.
+        assert!(history.observe_write(&packet(16), expires + 2, &success, RtpRouteKind::Video));
+        history.reference_pending = false;
+        assert!(!history.observe_write(&packet(17), expires + 3, &success, RtpRouteKind::Video));
+        let mut late = PacketHistory::new();
+        assert!(!late.answer_nack(&[12], 1_000, 0).1);
+        assert!(!late.observe_write(&packet(12), expires, &success, RtpRouteKind::Video));
+        assert!(late.missing.is_empty());
+        let mut audio = PacketHistory::new();
+        assert!(!audio.answer_nack(&[12], 1_000, 0).1);
+        assert!(!audio.observe_write(&packet(13), expires, &success, RtpRouteKind::Audio));
+        assert!(!audio.reference_pending);
     }
 
     #[test]
