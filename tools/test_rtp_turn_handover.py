@@ -6,7 +6,8 @@ from tools.rtp_turn_handover import (
     all_continuous, browser_relay_protocols, browser_turn_url, confirmed, continuity,
     handover_changes, observed_transition_gaps, assert_media_during_https_fault,
     assert_media_blocked_while_https_live, assert_https_code, _turn_rtp_payload,
-    receive_concealment, UdpMediaImpairment, udp_test_link, camera_stage_trace, camera_admission_trace, continuity_failure_evidence,
+    receive_concealment, UdpMediaImpairment, udp_test_link, camera_stage_trace, camera_admission_trace,
+    continuity_failure_evidence, recovery_timeout_evidence,
 )
 
 
@@ -54,6 +55,27 @@ class CameraStageTraceTests(unittest.TestCase):
         self.assertEqual(receiver["camera"][1]["sent"], 1)
         self.assertEqual(receiver["camera"][1]["camera"], 0)
         self.assertEqual(receiver["admission"][0]["receiptFlow"], 0)
+
+    def test_timeout_keeps_stalled_direction_even_when_control_retry_succeeded(self):
+        rows = [dict(t=1200, path=2, ready=True, played=57600, energy=3,
+                     decoded=i, painted=i, video=i, openedVideo=i, audio=60, openedAudio=60,
+                     answerRetries=1-endpoint, samples=samples(kind))
+                for endpoint, (i, kind) in enumerate([(12, "steady"), (0, "flat")])]
+        baseline = [dict(played=0, energy=0, decoded=0, painted=0, video=0, openedVideo=0,
+                         audio=0, openedAudio=0)] * 2
+        profile = dict(switched=(0,), transport="udp", silent=False, downlink=False,
+                       rtt_ms=0, elapsed_ms=15020, lost_sdp=True)
+        proof = confirmed(rows, 1)
+        evidence = recovery_timeout_evidence(rows, baseline, 1, proof, **profile)
+        self.assertEqual(evidence["phase"], "recovery")
+        self.assertTrue(evidence["lost_sdp"])
+        self.assertEqual([x["ready"] for x in evidence["directions"]], [True, True])
+        self.assertEqual([x["answer_retries"] for x in evidence["directions"]], [1, 0])
+        self.assertEqual([x["media_advanced"] for x in evidence["directions"]], [True, False])
+        self.assertEqual(evidence["directions"][1]["continuity"]["camera_gap_ms"], 1000)
+        unknown = recovery_timeout_evidence(rows, None, 1, [None, None], **profile)
+        self.assertIsNone(unknown["directions"][1]["media_advanced"])
+        self.assertIsNone(unknown["directions"][1]["continuity"])
 
     def test_admission_trace_preserves_known_zero_and_uses_only_current_path(self):
         rows = [dict(t=100, path=2, attempt=3, admission={"receiptFlow": 7}),

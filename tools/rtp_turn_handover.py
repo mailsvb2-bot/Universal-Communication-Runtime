@@ -514,6 +514,19 @@ def continuity_failure_evidence(rows, attempt, results, *, switched, transport, 
 
 
 
+def recovery_timeout_evidence(rows, baseline, attempt, results, *, elapsed_ms, lost_sdp, **profile):
+    evidence = continuity_failure_evidence(rows, attempt, results, **profile)
+    evidence.update(phase="recovery", elapsed_ms=elapsed_ms, lost_sdp=lost_sdp)
+    for i, direction in enumerate(evidence["directions"]):
+        row = rows[i]
+        direction.update(
+            ready=row["ready"],
+            media_advanced=flowing(baseline[i], row) if baseline else None,
+            answer_retries=row.get("answerRetries"),
+        )
+    return evidence
+
+
 def handover_changes(transport, *, hold, silent, rtt_ms, passive, repeat):
     if transport in ("udp", "tls"):
         # This short profile actually retires one allocation. The existing
@@ -666,15 +679,23 @@ def run():
                     baseline = None
                 if baseline is None and all(row["ready"] for row in stats):
                     baseline = stats
+                continuity_proof = confirmed(stats, turn)
                 if elapsed > 15000 + (hold if changed else 0):
+                    evidence = recovery_timeout_evidence(
+                        stats, baseline, turn, continuity_proof, switched=changed, transport=transport,
+                        silent=silent, downlink=downlink, rtt_ms=rtt_ms, elapsed_ms=elapsed, lost_sdp=lose_sdp,
+                    )
+                    if impairment is not None:
+                        evidence.update(loss_pct=loss_pct, udp_at_failure=impairment.snapshot(),
+                                        udp_rtp_by_payload_since_start=impairment.effective_loss_by_payload())
+                    print("media_recovery_timeout=" + json.dumps(evidence), file=sys.stderr)
                     summary = [{key: value for key, value in row.items() if key != "samples"}
                                for row in stats]
                     raise TimeoutError(
                         f"protected media did not recover: transport={transport} "
                         f"turn={turn} changed={changed} lost_sdp={lose_sdp} "
-                        f"continuity={confirmed(stats, turn)} stats={summary}"
+                        f"continuity={continuity_proof} stats={summary}"
                     )
-                continuity_proof = confirmed(stats, turn)
                 if baseline and all(map(flowing, baseline, stats)) and all_continuous(continuity_proof):
                     if silent and changed and not (one_way and stats[0]["uplinkRequests"] == (turn if uplink else 0)):
                         raise AssertionError("silent one-way outage or automatic recovery not observed")
