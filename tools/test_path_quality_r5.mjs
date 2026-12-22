@@ -1883,6 +1883,28 @@ await check("R16 clean capacity after a handover restores a small picture before
     }
   }
 });
+await check("R16 waits for clean speech even when the changed route settles late",async()=>{
+  for(const mode of ["clean","cached","queue","renewed-loss"]){
+    const s=audioQueue(harness({bwe:56000}));
+    await s.step(12);
+    const raw=s.c.peer.getStats;
+    s.c.peer.getStats=async()=>{
+      const m=await raw();m.set("new",m.get("p"));m.get("t").selectedCandidatePairId="new";return m;
+    };
+    s.bwe=470000;s.remoteLoss=.06;
+    await s.step(11);
+    assert.equal(H(s).quality.target,0,mode);
+    s.remoteLoss=0;
+    if(mode==="cached")s.reportTimestamp=s.now+1000;
+    if(mode==="queue")s.bufferMs=500;
+    await s.step(3);
+    assert.equal(H(s).quality.target,0,"still no camera before the full clean window");
+    if(mode==="renewed-loss")s.remoteLoss=.06;
+    await s.step(1);
+    assert.equal(H(s).quality.target,mode==="clean"?1:0,mode);
+    if(mode==="clean")assert.equal(videoChanges(s).at(-1).maxBitrate,100000);
+  }
+});
 await check("R15 moving a live thumbnail between networks cannot penalize the new route",async()=>{
   for(const mode of ["weak","viable"]){
     const st=senderWithFeedback(52000);st.overhead=154;

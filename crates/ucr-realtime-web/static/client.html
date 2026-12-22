@@ -3702,7 +3702,15 @@ function ucrStartNativeRtpHealth(pc){
       // even though it cannot afford the regular 100k video allocation.
       const pictureFits=tierFor>=1||(lowVideo&&health.voice.measuredWireBps>0&&
         bwe*0.8>=reserve(audioTierBps[0])+32000);
-      const cleanHandover=quality===0&&pictureFits&&lastHandoverAt!==null&&now-lastHandoverAt<=10000&&
+      // If the new path kept losing speech beyond the initial handover
+      // window, measure the clean recovery while the loss hold winds down.
+      // This only starts the existing low-picture timer. The active hold
+      // still blocks admission, and this exception never earns an HD tier.
+      const lateHandoverWindow=lastHandoverAt!==null&&now-lastHandoverAt<=15000&&
+        lastOutboundLossPressureAt>=lastHandoverAt&&outboundLevel>0&&
+        !health.audio.lossPressure&&health.neteq.last?.concealedPct<5;
+      const cleanHandover=quality===0&&pictureFits&&lastHandoverAt!==null&&
+        (now-lastHandoverAt<=10000||lateHandoverWindow)&&
         !health.pairChanged&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
         (cur.ice==="connected"||cur.ice==="completed")&&health.audio.freshPlayout&&
         !health.audio.queuePressure&&cur.aRemoteFresh&&cur.aRemoteLoss<0.01&&
