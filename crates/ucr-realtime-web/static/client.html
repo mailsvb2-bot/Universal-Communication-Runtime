@@ -3367,7 +3367,7 @@ function ucrStartNativeRtpHealth(pc){
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const startupCameraBps=24000,startupCameraFps=5;
-  const routeCamera={at:null,tier:1,healthySince:0};
+  const routeCamera={at:null,tier:1,baseCap:100000,healthySince:0};
   let restartVideoPressure=null,screenParamsBusy=false,screenParamsDirty=false;
   let lastScreenTrack=null,screenCapPlan=null,appliedScreen=null,screenRetry=null;
   const screenCaps=[null,{maxBitrate:150000,maxFramerate:2},{maxBitrate:400000,maxFramerate:3},
@@ -3866,8 +3866,15 @@ function ucrStartNativeRtpHealth(pc){
     // ICE readiness and a large estimate do not prove that the *new* path
     // can carry the old HD allocation. Lower an already running direct-call
     // camera first, then earn each step on this path with fresh A/V evidence.
-    if(lastHandoverAt!==routeCamera.at)Object.assign(routeCamera,{at:lastHandoverAt,tier:1,healthySince:0});
     const tierFloors=typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"?UCR_VIDEO_TIER_FLOOR_BPS:[0,100000,300000,700000,1500000];
+    if(lastHandoverAt!==routeCamera.at){
+      // A handover is a downgrade boundary, never evidence for a raise.
+      // Keep the actual reduced picture if it was already below tier 1;
+      // the new route must prove the 100k step before any higher tier.
+      const currentCap=health.quality.videoCapBps;
+      const baseCap=Number.isFinite(currentCap)&&currentCap>0?Math.min(tierFloors[1],currentCap):tierFloors[1];
+      Object.assign(routeCamera,{at:lastHandoverAt,tier:1,baseCap,healthySince:0});
+    }
     if(directMedia&&routeCamera.at!==null&&routeCamera.tier<4){
       const proving=!screenSender&&!health.pairChanged&&!decisionGap&&!document.hidden&&validBwe&&
         health.voice.measuredWireBps>0&&bwe*0.85>=reserve(audioCap)+tierFloors[routeCamera.tier]&&
@@ -3880,15 +3887,18 @@ function ucrStartNativeRtpHealth(pc){
       if(proving&&cur.aRemoteFresh&&cleanReports>=3&&now-routeCamera.healthySince>=3000&&
          health.quality.videoCapBps>0&&health.quality.videoCapBps<=tierFloors[routeCamera.tier]&&
          pc.getSenders().some(s=>!s.__ucrScreen&&s.track?.kind==="video"&&configuredTracks.get(s)===s.track)){
-        routeCamera.tier++;routeCamera.healthySince=now;
+        if(routeCamera.baseCap<tierFloors[1])routeCamera.baseCap=tierFloors[1];
+        else routeCamera.tier++;
+        routeCamera.healthySince=now;
       }
     }
     const routeCameraLimit=directMedia&&routeCamera.at!==null&&routeCamera.tier<4&&!screenSender&&target>=routeCamera.tier&&!probing;
     const requestedCameraCap=target===0?0:thumbnail?thumbnailBps:basePicture||retainLow||lowerBothCaps?24000:
       startupCameraCap&&primedCamera?Math.min(startupCameraBps,lowVideo?Math.floor(residual/8000)*8000:startupCameraBps):
       lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):startupCameraCap?100000:null;
-    const videoCap=routeCameraLimit&&(requestedCameraCap??tierFloors[target])>tierFloors[routeCamera.tier]?
-      tierFloors[routeCamera.tier]:requestedCameraCap;
+    const routeCap=routeCamera.tier===1?routeCamera.baseCap:tierFloors[routeCamera.tier];
+    const videoCap=routeCameraLimit&&(requestedCameraCap??tierFloors[target])>routeCap?
+      routeCap:requestedCameraCap;
     // A stable 324k link can carry more than 8 fps but cannot yet afford
     // the next full 300k tier. Earn the extra detail on the current peer
     // only, then drop it immediately if CPU, feedback or the budget changes.
@@ -4036,7 +4046,7 @@ function ucrStartNativeRtpHealth(pc){
     if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&
        videoCap===qualityVideoCap&&probing===qualityProbing&&improve===detailActive&&!detailStep&&!upChanged)return;
     // Do not chase noisy residual estimates upward every second.
-    if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!smallPicture&&target===quality&&audioTier===qualityAudioTier&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000&&!upChanged&&!startupProofCompleted&&!(routeCameraLimit&&videoCap===tierFloors[routeCamera.tier]))return;
+    if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!smallPicture&&target===quality&&audioTier===qualityAudioTier&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000&&!upChanged&&!startupProofCompleted&&!(routeCameraLimit&&videoCap===routeCap))return;
     const enteringAudioOnly=target===0&&quality!==0;
     qualityBusy=true;cameraDirty=false;
     const caps=[{active:false,maxBitrate:12000,maxFramerate:3,scaleResolutionDownBy:4},

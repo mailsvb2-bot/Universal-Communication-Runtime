@@ -2253,5 +2253,35 @@ await check("R15 primed startup camera tolerates one asynchronous encoder/feedba
     }
   }
 });
+await check("R15 a reduced camera cannot jump to a wider old allocation during handover",async()=>{
+  for(const mode of ["fresh","cached","second-switch","severe"]){
+    const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
+    s.cameraInitiallyFlowing=true;
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,(st,i)=>{st.bwe=i?330000:NaN;st.remoteLoss=.027;st.videoLoss=0;});
+    assert.equal(H(s).quality.videoCapBps,24000,mode+": existing bounded picture");
+    const voice=H(s).quality.audioCapBps;
+    const raw=pc.getStats;let route="mobile";
+    pc.getStats=async()=>{const rows=await raw();rows.get("t").selectedCandidatePairId=route;rows.set(route,rows.get("p"));return rows;};
+    s.bwe=3795733;s.remoteLoss=0;
+    if(mode==="cached"){s.reportTimestamp=s.now;s.videoTimestamp=s.now;}
+    await s.step(1);
+    assert.equal(H(s).quality.videoCapBps,24000,mode+": current cap is not promotion evidence");
+    await s.step(3);
+    assert.equal(H(s).quality.videoCapBps,24000,mode+": still waiting for fresh proof");
+    if(mode==="severe"){s.remoteLoss=.25;s.bwe=95000;}
+    await s.step(1);
+    if(mode==="fresh"||mode==="second-switch"){
+      assert.equal(H(s).quality.videoCapBps,100000,"only one proven step above the former reduced cap");
+      if(mode==="second-switch"){
+        s.remoteLoss=.035;await s.step(1);
+        route="wifi";s.remoteLoss=0;await s.step(1);
+        assert.ok(H(s).quality.videoCapBps<=100000,"second route never starts above the base cap");
+      }
+    }else if(mode==="severe")assert.equal(H(s).quality.target,0,"fresh severe speech loss still has priority");
+    else assert.equal(H(s).quality.videoCapBps,24000,"cached reports cannot promote");
+    assert.ok(H(s).quality.audioCapBps>=voice || mode==="severe","video continuity cannot steal voice");
+  }
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");
