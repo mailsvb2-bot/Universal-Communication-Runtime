@@ -3361,7 +3361,7 @@ function ucrStartNativeRtpHealth(pc){
   // local audio loss ends a probe at once.
   const audioTierBps=typeof UCR_AUDIO_TIER_BPS!=="undefined"?UCR_AUDIO_TIER_BPS:[24000,40000,48000,56000,64000];
   const tierReadySince=[0,0,0,0,0];
-  let videoReadySince=0,cameraDirty=false,mediaMutation=null;
+  let videoReadySince=0,videoReadyReportAt=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,startupBaseUntil=0,startupVideoGraceAt=0;
   let startupCameraProven=false,startupPrimedTrack=null;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
@@ -3401,7 +3401,7 @@ function ucrStartNativeRtpHealth(pc){
     let bwe=cur.bwe;
     if(!owned()||qualityBusy||voice.busy||mediaMutation)return;
     if(restarting){
-      voiceFirstSince=voiceFirstReportAt=0;
+      videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=0;
       const attempt=restarting;
       const voiceCap=Math.max(health.quality.audioCapBps??audioTierBps[0],health.voice.encoderBps||0);
       if(!attempt.ice||attempt.phase!=="verify"||pc.signalingState!=="stable"||
@@ -3426,7 +3426,7 @@ function ucrStartNativeRtpHealth(pc){
     // capacity evidence. Require consecutive observations again.
     const decisionGap=lastDecisionAt&&(now-lastDecisionAt>3000||now<lastDecisionAt);
     if(decisionGap){
-      previousDecision=null;tierReadySince.fill(0);videoReadySince=startupBaseUntil=startupVideoGraceAt=0;
+      previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=startupBaseUntil=startupVideoGraceAt=0;
       tierProbe.smallSince=0;tierProbe.retrySmall=false;
       // r13: a late stats tick is missing evidence, not adverse evidence;
       // it must not drop an active detail phase back to the tier cap.
@@ -3444,7 +3444,7 @@ function ucrStartNativeRtpHealth(pc){
     // to change or that any optional video budget remains.
     const lossWithoutBwe=!validBwe&&outboundLevel>=4;
     if(!validBwe){
-      previousDecision=null;tierReadySince.fill(0);videoReadySince=0;tierProbe.smallSince=detailSince=0;
+      previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=0;tierProbe.smallSince=detailSince=0;
       if(!lossWithoutBwe&&!tierProbe.until&&!qualityProbing&&!smallPicture&&!detailActive&&!upProbe.applied&&!voiceFirstPicture)return;
     }
     const packetMs=health.voice.budgetPtime??health.voice.ptime;
@@ -3714,20 +3714,36 @@ function ucrStartNativeRtpHealth(pc){
       const lateHandoverWindow=lastHandoverAt!==null&&now-lastHandoverAt<=15000&&
         lastOutboundLossPressureAt>=lastHandoverAt&&outboundLevel>0&&
         !health.audio.lossPressure&&health.neteq.last?.concealedPct<5;
-      const cleanHandover=quality===0&&pictureFits&&lastHandoverAt!==null&&
-        (now-lastHandoverAt<=10000||lateHandoverWindow)&&
+      const recoverySpeech=quality===0&&pictureFits&&lastHandoverAt!==null&&
         !health.pairChanged&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
         (cur.ice==="connected"||cur.ice==="completed")&&health.audio.freshPlayout&&
-        !health.audio.queuePressure&&cur.aRemoteFresh&&cur.aRemoteLoss<0.01&&
+        !health.audio.queuePressure&&!health.audio.lossPressure&&health.neteq.last?.concealedPct<5&&
+        cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&!cur.aRemoteEcho&&
         !cur.videoCpuLimited&&canSendCamera();
+      const cleanHandover=recoverySpeech&&(now-lastHandoverAt<=10000||lateHandoverWindow);
+      // Independent reports need not arrive on every stats tick. Preserve
+      // an already started readiness window across short cached intervals,
+      // but never start it or admit video on cached/echoed feedback. The
+      // independent speech loss hold remains the authority for release.
       if(basePicture){
-        videoReadySince=0;
+        videoReadySince=videoReadyReportAt=0;
       }else if(quality===0&&target>0&&!outboundLevel&&!promotionBlock){
+        if(videoReadyReportAt){
+          if(!recoverySpeech||now-lastHandoverAt>15000||now-videoReadyReportAt>2400)
+            videoReadySince=videoReadyReportAt=0;
+          else if(!cur.aRemoteFresh)return;
+        }
         if(!videoReadySince)videoReadySince=now;
         if(now-videoReadySince<3000)return;
+        videoReadyReportAt=0;
         target=1;
       }else{
-        videoReadySince=!promotionBlock&&cleanHandover?(videoReadySince||now):0;
+        if(!promotionBlock&&cleanHandover&&cur.aRemoteFresh){
+          if(!videoReadyReportAt||now-videoReadyReportAt>2400)videoReadySince=now;
+          videoReadyReportAt=now;
+        }else if(promotionBlock||!cleanHandover||!videoReadyReportAt||now-videoReadyReportAt>2400){
+          videoReadySince=videoReadyReportAt=0;
+        }
         if(quality!==null&&target>quality){
           while(target>quality&&now-tierReadySince[target]<10000)target--;
         }
@@ -4385,7 +4401,7 @@ function ucrStartNativeRtpHealth(pc){
           videoLossCap=4;videoLossUntil=lastVideoPressure=0;repairBursts.length=0;
           lastOutboundLossPressureAt=lastOutboundReductionAt=lastOutboundProbeAbortAt=lastOutboundSevereAt=0;
           for(const report of remoteReports.values())if(report.at!==now)report.at=-Infinity;
-          previousDecision=null;tierReadySince.fill(0);videoReadySince=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=startupBaseUntil=startupVideoGraceAt=0;
+          previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=startupBaseUntil=startupVideoGraceAt=0;
           retiredSmall=smallPicture;
           tierProbe.until=0;tierProbe.backoffMs=30000;tierProbe.smallSince=0;tierProbe.small=false;tierProbe.retrySmall=false;
           lastSentVideoAt=lastCleanVideoAt=detailSince=detailLastProofAt=0;

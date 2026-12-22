@@ -1924,6 +1924,31 @@ await check("R16 waits for clean speech even when the changed route settles late
     if(mode==="clean")assert.equal(videoChanges(s).at(-1).maxBitrate,100000);
   }
 });
+await check("R16 independent clean reports separated by cached ticks preserve the low-picture recovery window",async()=>{
+  for(const mode of ["sparse","cached-only","renewed-loss","queue","route-change"]){
+    const s=audioQueue(harness({bwe:56000}));
+    await s.step(12);
+    const raw=s.c.peer.getStats;
+    let route="new";
+    s.c.peer.getStats=async()=>{
+      const m=await raw();m.set(route,m.get("p"));m.get("t").selectedCandidatePairId=route;return m;
+    };
+    s.bwe=470000;s.remoteLoss=.06;await s.step(11);
+    assert.equal(H(s).quality.target,0);
+    s.remoteLoss=0;
+    await s.step(4,(s,i)=>{
+      if(i===0||(i===2&&mode!=="cached-only"))s.reportTimestamp=s.now;
+      if(i===3&&mode==="queue")s.bufferMs=500;
+      if(i===3&&mode==="route-change")route="another";
+      if(i===3&&mode==="renewed-loss"){s.remoteLoss=.06;s.reportTimestamp=s.now;}
+    });
+    assert.equal(H(s).quality.target,0,"cached ticks cannot clear the speech hold: "+mode);
+    if(mode!=="cached-only"&&mode!=="renewed-loss")s.reportTimestamp=s.now+1000;
+    await s.step(1);
+    assert.equal(H(s).quality.target,mode==="sparse"?1:0,mode);
+    if(mode==="sparse")assert.equal(videoChanges(s).at(-1).maxBitrate,100000);
+  }
+});
 await check("R15 moving a live thumbnail between networks cannot penalize the new route",async()=>{
   for(const mode of ["weak","viable"]){
     const st=senderWithFeedback(52000);st.overhead=154;
