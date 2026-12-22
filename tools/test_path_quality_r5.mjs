@@ -1204,6 +1204,39 @@ await check("R16 verified route can readmit only a bounded picture after a histo
   }
 });
 
+await check("R15 video repair cap cannot blank an already admitted floor picture on a proven speech route",async()=>{
+  for(const mode of ["floor","no-progress","new-video-loss","new-speech-loss"]){
+    const s=audioQueue(senderWithFeedback(352010)),pc=s.c.peer;
+    s.remoteLost=0;
+    s.c.ucrRtpReceipt=()=>({flowing:12,delta:48,windows:0,at:s.now});
+    let pli=0;
+    const raw=pc.getStats;
+    pc.getStats=async()=>{const m=await raw();const v=m.get("ov");v.id="camera";v.pliCount=pli;return m;};
+    await s.step(8);
+    await s.step(2,st=>{st.remoteLoss=.65;st.remoteLost+=33;});
+    const h=H(s),voice=h.quality.audioCapBps;
+    pc.__ucrRecoveredPath={at:s.now,pairId:"p",kind:"handover"};
+    await s.step(4,st=>{st.remoteLoss=.02734375;st.remoteLost+=2;});
+    assert.equal(h.quality.target,1,mode+": verified base admitted");
+    assert.equal(h.quality.videoCapBps,24000);
+    await s.step(3,(st,i)=>{
+      pli++;st.remoteLost+=2;
+      if(i===2&&mode==="no-progress")st.noVideo=true;
+      if(i===2&&mode==="new-video-loss")st.videoLoss=.10;
+      if(i===2&&mode==="new-speech-loss")st.remoteLoss=.08;
+    });
+    assert.ok(h.video.lossCap<4,mode+": distinct repair requests impose a video tier ceiling");
+    assert.equal(h.quality.videoCapBps,mode==="floor"?24000:0,mode);
+    if(mode==="floor"){
+      assert.equal(h.quality.audioCapBps,voice);
+      assert.equal(h.quality.videoProbe,false);
+      assert.ok(h.audio.outboundLossPressure);
+      await s.step(1,st=>{st.remoteLoss=.08;st.remoteLost+=4;});
+      assert.equal(h.quality.videoCapBps,0,"severe new speech loss still has priority");
+    }
+  }
+});
+
 await check("R15 primed first picture stays bounded until actual speech and camera proof",async()=>{
   for(const mode of ["healthy","cached-video","missing-video","missing-speech","severe-speech","no-intent"]){
     const s=audioQueue(senderWithFeedback(286266));

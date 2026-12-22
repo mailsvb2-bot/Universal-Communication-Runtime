@@ -3680,6 +3680,16 @@ function ucrStartNativeRtpHealth(pc){
     const repairedModerate=!!repaired&&repaired.pairId===selectedPairId&&now>=repaired.at&&
       !health.pairChanged&&(!cur.aRemoteEcho||calmRepairEcho)&&severeLossTicks===0&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05;
+    // A repair-driven video tier ceiling (1..3) constrains resolution,
+    // not the already admitted 24k floor. Treating every ceiling below
+    // four as a prohibition blacked out a flowing camera even with
+    // sufficient speech reserve. Retain only the exact existing picture
+    // with current encoded progress and recent clean video feedback;
+    // it supplies no new admission or promotion proof.
+    const retainedCappedBase=voiceFirstPicture&&quality===1&&qualityVideoCap===24000&&
+      !qualityProbing&&!smallPicture&&videoLossCap>=1&&videoLossCap<4&&videoProgress&&
+      lastSentVideoAt===now&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500&&
+      cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01;
     const voiceFirstCandidate=directMedia&&!screenSender&&(quality===0||voiceFirstPicture)&&outboundLevel>0&&
       (outboundLevel<4||repairedModerate)&&(tierFor>=2||(repairedModerate&&tierFor>=1))&&
       validBwe&&bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000&&
@@ -3687,7 +3697,7 @@ function ucrStartNativeRtpHealth(pc){
       (cur.ice==="connected"||cur.ice==="completed")&&!health.pairChanged&&!document.hidden&&
       canSendCamera()&&!cur.videoCpuLimited&&!health.audio.queuePressure&&!health.audio.lossPressure&&
       health.audio.freshPlayout&&health.neteq.last?.concealedPct<5&&health.voice.measuredWireBps>0&&
-      receipt?.flowing>=2&&videoLossCap===4;
+      receipt?.flowing>=2&&(videoLossCap===4||retainedCappedBase);
     if(!voiceFirstCandidate||now<voiceFirstReportAt||now-voiceFirstReportAt>2400){
       voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;
     }
@@ -3779,6 +3789,7 @@ function ucrStartNativeRtpHealth(pc){
       (voiceFirstPicture||cur.aRemoteFresh)&&(!historicSevere||now-lastOutboundSevereAt>=3000);
     const resumeBase=voiceFirstCandidate&&voiceFirstSince>0&&now-voiceFirstSince>=3000&&
       (!calmRepairEcho||voiceFirstPicture)&&(!repairProofNeeded||currentRepairProof);
+    health.quality.floorCapRetained=retainedCappedBase&&resumeBase;
     const retainLow=!qualityProbing&&!smallPicture&&residual>=32000&&
       (recoveringPicture||lossLowHold||((outboundLevel===2||keepPicture)&&quality===1&&tierFor<=1));
     // The existing voice-first 24k picture must not bypass the verified
@@ -5322,6 +5333,7 @@ function ucrStartNativeRtpHealth(pc){
       firstCleanReceipt:health.quality.firstCleanHandoverReceipt===true,
       echoProofCarried:health.quality.repairEchoCarried===true,
       startupBorderlineReceipt:health.quality.startupBorderlineReceipt===true,
+      videoLossCap,voiceFirstReports,floorCapRetained:health.quality.floorCapRetained===true,
     };
     health.last={cameraRecovery,outBytes:cur.outBytes,framesEncoded:cur.framesEncoded,inBytes:cur.inBytes,framesDecoded:cur.framesDecoded,
       audioReportFresh:cur.aRemoteFresh,videoReportFresh:cur.vRemoteFresh,
