@@ -2201,5 +2201,33 @@ await check("R16 foreground video recovers when its first authenticated media ar
     assert.equal(s.requests,0,"resuming the display must not restart the call");
   }
 });
+
+await check("R15 primed startup camera tolerates one asynchronous encoder/feedback sample, never stale proof",async()=>{
+  for(const mode of ["moderate","stale","replacement","no-proof","severe","narrow","local-damage","no-video-feedback","echo"]){
+    const s=audioQueue(senderWithFeedback(262274));
+    s.cameraInitiallyFlowing=true;
+    s.c.ucrRtpReceipt=()=>({flowing:0,delta:0,at:s.now});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noVideo=mode==="no-proof";st.remoteLoss=mode==="echo"?.0390625:0;st.remoteLost=mode==="echo"?2:0;st.videoLoss=0;});
+    if(mode==="stale")await s.step(1,st=>{st.noVideo=true;});
+    if(mode==="replacement")s.c.peer.getSenders()[1].track={...s.c.peer.getSenders()[1].track};
+    await s.step(1,st=>{
+      st.bwe=mode==="narrow"?150000:262274;
+      st.noVideo=true;
+      st.remoteLoss=mode==="severe"?.05078:.0390625;
+      st.noFeedback=mode==="no-video-feedback";
+      if(mode==="local-damage")st.concealed+=7000;
+    });
+    if(mode==="moderate"){
+      assert.equal(H(s).quality.target,1,"recent proven 24k picture must not blank on one sample without a new frame");
+      assert.equal(H(s).quality.videoCapBps,24000);
+      assert.equal(H(s).quality.videoProbe,false);
+      await s.step(1,st=>{st.noVideo=true;});
+      assert.equal(H(s).quality.target,0,"absence of fresh progress cannot renew the grace window");
+    }else{
+      assert.equal(H(s).quality.target,0,mode);
+    }
+  }
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");

@@ -3584,10 +3584,16 @@ function ucrStartNativeRtpHealth(pc){
     const primedLowStartup=tierFor===1&&startupPrimedTrack&&settledPath&&
       pc.getSenders().some(s=>!s.__ucrScreen&&s.track===startupPrimedTrack)&&
       !repaired&&lastHandoverAt===null&&now-startedAt<=8000&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01;
+    // A throttled encoder and independent receiver report need not advance
+    // in the same getStats sample. One recent same-track picture is evidence
+    // for retention, not renewed admission after a stall or route change.
+    const recentPrimedPicture=primedLowStartup&&!decisionGap&&lastSentVideoAt>0&&
+      now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&cur.aRemoteFresh&&cur.vRemoteFresh&&
+      !cur.aRemoteEcho&&!health.pairChanged;
     const startupFlow=directMedia&&!screenSender&&validBwe&&outboundLevel>0&&outboundLevel<4&&
       (tierFor>=2||primedLowStartup)&&bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&cur.vRemoteLoss!==null&&
-      lastSentVideoAt===now&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
+      (lastSentVideoAt===now||recentPrimedPicture)&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
       (cur.ice==="connected"||cur.ice==="completed")&&!health.pairChanged&&!document.hidden&&
       canSendCamera()&&!cur.videoCpuLimited&&!health.audio.queuePressure&&!health.audio.lossPressure&&
       health.audio.freshPlayout&&health.neteq.last?.concealedPct<5&&health.voice.measuredWireBps>0;
