@@ -55,6 +55,12 @@ const RTP_LOSS_FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
 /// Local RTCP write budget, not network RTT. The ingress receipt has a separate
 /// 40 ms send budget; two optional loss relays must not consume the next tick.
 const RTP_LOSS_RELAY_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
+/// Local visual I/O budgets. They bound waiting on the SFU's own writer,
+/// not path RTT or the age of an already delivered frame. Speech keeps its
+/// existing independent write path. A repair batch must yield before the
+/// next ordinary RTCP/repair-deadline observation.
+const RTP_VISUAL_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
+const RTP_VISUAL_REPAIR_BATCH_TIMEOUT: Duration = Duration::from_millis(100);
 /// Drop old observations if a feedback tick was delayed. This is a maximum
 /// age, not a license to resend one observation on every relay tick.
 const RTP_LOSS_REPORT_TTL_MS: u64 = 11_000;
@@ -221,6 +227,7 @@ static RTP_ROUTE_PUBLISH_EXPIRED: AtomicU64 = AtomicU64::new(0);
 static RTP_FORWARDED_PACKETS: AtomicU64 = AtomicU64::new(0);
 static RTP_UNROUTED_PACKETS: AtomicU64 = AtomicU64::new(0);
 static RTP_RELAYED_KEYFRAME_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static RTP_KEYFRAME_WRITE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 static RTP_AUDIO_PACKETS: AtomicU64 = AtomicU64::new(0);
 static RTP_AUDIO_SEALED: AtomicU64 = AtomicU64::new(0);
 static RTP_AUDIO_UNSEALED_LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -345,6 +352,8 @@ pub struct RtpRepairCounters {
     pub written: u64,
     pub written_rtp_bytes: u64,
     pub write_failures: u64,
+    pub write_timeouts: u64,
+    pub deferred_budget: u64,
 }
 
 impl RtpRepairCounters {
@@ -357,6 +366,8 @@ impl RtpRepairCounters {
         self.written += other.written;
         self.written_rtp_bytes += other.written_rtp_bytes;
         self.write_failures += other.write_failures;
+        self.write_timeouts += other.write_timeouts;
+        self.deferred_budget += other.deferred_budget;
     }
 }
 
@@ -370,6 +381,8 @@ struct RepairFlow {
     written: AtomicU64,
     written_rtp_bytes: AtomicU64,
     write_failures: AtomicU64,
+    write_timeouts: AtomicU64,
+    deferred_budget: AtomicU64,
 }
 
 impl RepairFlow {
@@ -403,6 +416,8 @@ impl RepairFlow {
             written: self.written.load(Ordering::Relaxed),
             written_rtp_bytes: self.written_rtp_bytes.load(Ordering::Relaxed),
             write_failures: self.write_failures.load(Ordering::Relaxed),
+            write_timeouts: self.write_timeouts.load(Ordering::Relaxed),
+            deferred_budget: self.deferred_budget.load(Ordering::Relaxed),
         }
     }
 }
@@ -414,6 +429,7 @@ pub struct RtpStreamFlowCounters {
     pub authorized_packets: u64,
     pub egress_packets: u64,
     pub write_failures: u64,
+    pub write_timeouts: u64,
     pub stale_routes: u64,
     pub missing_recipients: u64,
     pub replaced_endpoints: u64,
@@ -428,6 +444,7 @@ struct StreamFlow {
     authorized: AtomicU64,
     egress: AtomicU64,
     write_failures: AtomicU64,
+    write_timeouts: AtomicU64,
     stale: AtomicU64,
     missing: AtomicU64,
     replaced: AtomicU64,
@@ -454,6 +471,7 @@ impl StreamFlow {
             authorized_packets: self.authorized.load(Ordering::Relaxed),
             egress_packets: self.egress.load(Ordering::Relaxed),
             write_failures: self.write_failures.load(Ordering::Relaxed),
+            write_timeouts: self.write_timeouts.load(Ordering::Relaxed),
             stale_routes: self.stale.load(Ordering::Relaxed),
             missing_recipients: self.missing.load(Ordering::Relaxed),
             replaced_endpoints: self.replaced.load(Ordering::Relaxed),
@@ -478,6 +496,7 @@ fn active_stream_flows() -> [RtpStreamFlowCounters; 3] {
             total.authorized_packets += item.authorized_packets;
             total.egress_packets += item.egress_packets;
             total.write_failures += item.write_failures;
+            total.write_timeouts += item.write_timeouts;
             total.stale_routes += item.stale_routes;
             total.missing_recipients += item.missing_recipients;
             total.replaced_endpoints += item.replaced_endpoints;
@@ -499,6 +518,7 @@ pub struct RtpForwardCounters {
     pub route_publish_expired: u64,
     pub unrouted_packets: u64,
     pub relayed_keyframe_requests: u64,
+    pub keyframe_write_timeouts: u64,
     pub audio_packets: u64,
     pub audio_packets_sealed: u64,
     pub video_frame_starts: u64,
@@ -525,6 +545,7 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
         route_publish_expired: RTP_ROUTE_PUBLISH_EXPIRED.load(Ordering::Relaxed),
         unrouted_packets: RTP_UNROUTED_PACKETS.load(Ordering::Relaxed),
         relayed_keyframe_requests: RTP_RELAYED_KEYFRAME_REQUESTS.load(Ordering::Relaxed),
+        keyframe_write_timeouts: RTP_KEYFRAME_WRITE_TIMEOUTS.load(Ordering::Relaxed),
         audio_packets: RTP_AUDIO_PACKETS.load(Ordering::Relaxed),
         audio_packets_sealed: RTP_AUDIO_SEALED.load(Ordering::Relaxed),
         video_frame_starts: RTP_VIDEO_FRAME_STARTS.load(Ordering::Relaxed),
@@ -1351,7 +1372,19 @@ async fn serve_subscriber_nack(
     };
     let flow = &endpoint.flow[kind.index()].repair;
     flow.record_selection(counts);
-    for packet in resend {
+    let deadline = kind
+        .is_video()
+        .then(|| tokio::time::Instant::now() + RTP_VISUAL_REPAIR_BATCH_TIMEOUT);
+    let mut resend = resend.into_iter();
+    while let Some(packet) = resend.next() {
+        // Deferred packets were selected from bounded history but never
+        // submitted to the writer or quota meter, so they are not write failures.
+        // Their existing short cooldown has elapsed by the next batch.
+        if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            flow.deferred_budget
+                .fetch_add(1 + resend.len() as u64, Ordering::Relaxed);
+            break;
+        }
         let bytes = packet.marshal_size();
         if !source.as_ref().is_some_and(|(id, owner)| {
             repair_epoch_current(owner, endpoint, generations, epoch)
@@ -1359,7 +1392,11 @@ async fn serve_subscriber_nack(
         }) {
             break;
         }
-        let written = local.write_rtp(&packet).await.is_ok_and(|bytes| bytes > 0);
+        let write = media_write(kind, deadline, local.write_rtp(&packet)).await;
+        if write.timed_out {
+            flow.write_timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+        let written = write.transmitted;
         flow.record_write(written, bytes);
         if written {
             RTP_RESENT_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -1723,7 +1760,7 @@ async fn forward_track(
                 continue;
             }
             let write_epoch = own.feedback_epochs(target);
-            let write = write_counted_rtp(local, &out, flow).await;
+            let write = write_counted_rtp(kind, local, &out, flow).await;
             record_subscriber_egress(
                 (&source_id, &own),
                 (target_id, target),
@@ -1890,6 +1927,7 @@ async fn record_subscriber_egress(
 struct RtpWriteOutcome {
     accepted: bool,
     transmitted: bool,
+    timed_out: bool,
 }
 
 impl RtpWriteOutcome {
@@ -1897,16 +1935,52 @@ impl RtpWriteOutcome {
         Self {
             accepted: write.is_ok(),
             transmitted: write.is_ok_and(|bytes| bytes > 0),
+            timed_out: false,
         }
     }
 }
 
+/// A visual writer that has not completed cannot establish egress or an
+/// epoch. Drop its uncertain result (never reuse the SRTP index for
+/// different bytes); the canonical loss/NACK/PLI owners recover the frame.
+/// One congested visual leg cannot retain media or feedback indefinitely.
+async fn media_write(
+    kind: RtpRouteKind,
+    batch_deadline: Option<tokio::time::Instant>,
+    write: impl std::future::Future<Output = Result<usize, webrtc::Error>>,
+) -> RtpWriteOutcome {
+    if !kind.is_video() {
+        return RtpWriteOutcome::from_write(write.await);
+    }
+    let per_write = tokio::time::Instant::now() + RTP_VISUAL_WRITE_TIMEOUT;
+    let deadline = batch_deadline.map_or(per_write, |at| at.min(per_write));
+    if deadline <= tokio::time::Instant::now() {
+        return RtpWriteOutcome {
+            accepted: false,
+            transmitted: false,
+            timed_out: true,
+        };
+    }
+    match tokio::time::timeout_at(deadline, write).await {
+        Ok(result) => RtpWriteOutcome::from_write(result),
+        Err(_) => RtpWriteOutcome {
+            accepted: false,
+            transmitted: false,
+            timed_out: true,
+        },
+    }
+}
+
 async fn write_counted_rtp(
+    kind: RtpRouteKind,
     local: &TrackLocalStaticRTP,
     packet: &webrtc::rtp::packet::Packet,
     flow: &StreamFlow,
 ) -> RtpWriteOutcome {
-    let outcome = RtpWriteOutcome::from_write(local.write_rtp(packet).await);
+    let outcome = media_write(kind, None, local.write_rtp(packet)).await;
+    if outcome.timed_out {
+        flow.write_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
     if outcome.transmitted {
         flow.egress.fetch_add(1, Ordering::Relaxed);
         RTP_FORWARDED_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -2546,6 +2620,21 @@ fn reserve_keyframe(last_ms: &AtomicU64, now: u64) -> bool {
         .is_ok()
 }
 
+/// PLI shares the canonical keyframe owner and throttle, not the RTP
+/// budget. A stuck RTCP write used to pin both frame forwarding and the
+/// subscriber repair receiver awaiting it. No bytes means no acknowledgement:
+/// the leg's existing `reference_pending` state remains eligible for retry.
+async fn write_keyframe_request<E>(
+    write: impl std::future::Future<Output = Result<usize, E>>,
+) -> bool {
+    if let Ok(result) = tokio::time::timeout(RTP_VISUAL_WRITE_TIMEOUT, write).await {
+        result.is_ok_and(|bytes| bytes > 0)
+    } else {
+        RTP_KEYFRAME_WRITE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+}
+
 async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) -> bool {
     // Camera and screen keep separate SSRCs and separate 250 ms PLI budgets,
     // so a screen viewer cannot starve camera keyframes or vice versa.
@@ -2569,7 +2658,7 @@ async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) -> bool {
         sender_ssrc: 0,
         media_ssrc: ssrc,
     });
-    if peer.write_rtcp(&[pli]).await.is_ok_and(|bytes| bytes > 0) {
+    if write_keyframe_request(peer.write_rtcp(&[pli])).await {
         RTP_RELAYED_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
         true
     } else {
@@ -2725,7 +2814,8 @@ mod tests {
         assert!(history.reference_pending);
         let flow = StreamFlow::default();
         let packet = webrtc::rtp::packet::Packet::default();
-        let outcome = write_counted_rtp(&subscriber.video, &packet, &flow).await;
+        let outcome =
+            write_counted_rtp(RtpRouteKind::Video, &subscriber.video, &packet, &flow).await;
         assert!(
             outcome.accepted,
             "local track with zero bindings may accept the packet"
@@ -4242,6 +4332,81 @@ mod fast_audio_receipt_tests {
             2 * RTP_LOSS_RELAY_WRITE_TIMEOUT + Duration::from_millis(40)
                 < RTP_LOSS_FEEDBACK_INTERVAL
         );
+    }
+
+    #[tokio::test]
+    async fn visual_writer_and_keyframe_control_cannot_pin_the_canonical_media_owner() {
+        let pending = || std::future::pending::<Result<usize, webrtc::Error>>();
+        let outer = Duration::from_millis(300);
+        let epoch = (2, 3);
+        let packet = webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                sequence_number: 71,
+                ..Default::default()
+            },
+            payload: bytes::Bytes::from_static(&[1, 2, 3]),
+        };
+        let mut history = PacketHistory::new();
+        history.reference_pending = true;
+        for kind in [RtpRouteKind::Video, RtpRouteKind::Screen] {
+            let stalled = tokio::time::timeout(outer, media_write(kind, None, pending()))
+                .await
+                .expect("stalled visual writer must yield before next media observation");
+            assert!(stalled.timed_out);
+            assert!(!stalled.accepted && !stalled.transmitted);
+            assert!(!history.observe_write(&packet, 100, &stalled, kind, epoch));
+            assert!(history.slots[71 % RTP_HISTORY_SLOTS].is_none());
+            assert!(history.reference_pending);
+        }
+        let before = RTP_KEYFRAME_WRITE_TIMEOUTS.load(Ordering::Relaxed);
+        assert!(
+            !tokio::time::timeout(outer, write_keyframe_request(pending()))
+                .await
+                .expect("stalled PLI must not pin the media owner")
+        );
+        assert!(RTP_KEYFRAME_WRITE_TIMEOUTS.load(Ordering::Relaxed) > before);
+        assert!(
+            history.reference_pending,
+            "uncertain PLI does not clear pending reference"
+        );
+        assert!(!write_keyframe_request(async { Ok::<usize, webrtc::Error>(0) }).await);
+        assert!(write_keyframe_request(async { Ok::<usize, webrtc::Error>(8) }).await);
+        let written = media_write(RtpRouteKind::Video, None, async { Ok(3) }).await;
+        assert!(history.observe_write(&packet, 150, &written, RtpRouteKind::Video, epoch));
+        let stored = history.slots[71 % RTP_HISTORY_SLOTS].as_ref().unwrap();
+        assert_eq!(stored.transmitted_epoch, Some(epoch));
+        assert_eq!(stored.packet.payload, packet.payload);
+        // Speech is independent: the optional-camera deadline cannot drop a
+        // normally completing speech write, even if a visual batch expired.
+        let speech = media_write(
+            RtpRouteKind::Audio,
+            Some(tokio::time::Instant::now()),
+            async { Ok(5) },
+        )
+        .await;
+        assert!(speech.transmitted && !speech.timed_out);
+    }
+
+    #[tokio::test]
+    async fn visual_repair_batch_does_not_submit_after_its_absolute_deadline() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+        let first = tokio::time::timeout(
+            Duration::from_millis(250),
+            media_write(RtpRouteKind::Video, Some(deadline), std::future::pending()),
+        )
+        .await
+        .expect("repair must yield at the batch deadline");
+        assert!(first.timed_out && !first.transmitted);
+        let submitted = AtomicU64::new(0);
+        let next = media_write(RtpRouteKind::Video, Some(deadline), async {
+            submitted.fetch_add(1, Ordering::Relaxed);
+            Ok(6)
+        })
+        .await;
+        assert!(next.timed_out && !next.accepted);
+        assert_eq!(submitted.load(Ordering::Relaxed), 0);
+        let fresh = media_write(RtpRouteKind::Video, None, async { Ok(6) }).await;
+        assert!(fresh.transmitted);
     }
 
     #[test]
