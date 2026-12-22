@@ -4179,15 +4179,32 @@ function ucrStartNativeRtpHealth(pc){
     const cadenceWire=24000+8*2*8*Math.max(160,health.voice.overheadBytes??160)+4000;
     const currentCadenceReceipt=fast&&fast.windows>=2&&fast.sent>=8&&Math.abs(fast.received-fast.sent)<=1&&
       now>=fast.at&&now-fast.at<=450;
+    // Loss-profile traces after the primed-camera repair show a different
+    // issue: the other sender remained on 5 fps because incoming Opus
+    // concealment was 12–15%, despite 37/37 current outgoing ingress packets,
+    // clean outbound RR, and >312k measured BWE. Two missing/retransmitted
+    // camera frames then left a 530–552 ms receive gap. Incoming concealment
+    // may originate on the *other* sender's path; it cannot by itself prove
+    // congestion on this sender's budget. Do not ignore local loss/queue,
+    // any outbound pressure, or severe playout harm. For this already
+    // primed startup thumbnail only, require same-sender current receipt
+    // and substantially more headroom than the ordinary cadence gate.
+    const concealment=health.neteq?.last?.concealedPct;
+    const directionalCadence=primedCamera&&lastHandoverAt===null&&!pc.__ucrRecoveredPath&&now-startedAt<=8000&&
+      cur.audioSender&&cur.audioSender===prev?.audioSender&&concealment>=5&&concealment<20&&
+      outboundLevel===0&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
+      currentCadenceReceipt&&fast.received===fast.sent&&fast.since>=startupPrimeAt&&
+      health.voice.measuredWireBps>0&&bwe*0.65>=Math.max(reserve(audioCap),health.voice.measuredWireBps)+cadenceWire;
     const fasterLowCamera=directMedia&&!screenOn&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
       validBwe&&(primedCamera||(quality===1&&qualityVideoCap===24000))&&videoProgress&&
       !health.pairChanged&&!decisionGap&&!document.hidden&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
       (cur.ice==="connected"||cur.ice==="completed")&&canSendCamera()&&!cur.videoCpuLimited&&
-      health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&health.neteq.last?.concealedPct<5&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&(concealment<5||directionalCadence)&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&outboundLevel<4&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.04&&
       (currentCadenceReceipt||(cleanReports>=2&&(cur.aRemoteFresh||qualityVideoFps===8)))&&
       health.voice.measuredWireBps>0&&bwe*0.8>=Math.max(reserve(audioCap),health.voice.measuredWireBps)+cadenceWire;
+    health.quality.directionalCadence=fasterLowCamera&&!!directionalCadence;
     const lowCameraFps=fasterLowCamera?8:5;
     const cadenceChanged=target>0&&videoCap!==null&&videoCap<80000&&!probing&&!thumbnail&&qualityVideoFps!==lowCameraFps;
     const configured=senders.every(sender=>configuredTracks.get(sender)===sender.track);

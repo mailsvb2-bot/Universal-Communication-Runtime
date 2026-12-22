@@ -215,6 +215,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         admission:{recovery:health?.last?.cameraRecovery??null,bwe:row.bwe??null,wire:row.wire??null,rr:row.rr??null,
           audioLoss:health?.voice?.remoteLoss??null,videoLoss:health?.video?.remoteLoss??null,
           pressure:row.pressure??null,playout:row.playout??null,queue:row.queue??null,
+          localLossPressure:health?.audio?.lossPressure??null,directionalCadence:health?.quality.directionalCadence??null,
           concealed:health?.neteq?.last?.concealedPct??null,receiptFlow:peer.__ucrReceipts?.last?.flowing??null,
           intent:health?.last?.cameraIntent??null,pair:health?.last?.pair??null,
           cameraEnabled:localCamera?.enabled??null,cameraMuted:localCamera?.muted??null,

@@ -2411,6 +2411,30 @@ await check("R15 budgeted low picture cadence improves motion without spending t
     }
   }
 });
+await check("R15 an isolated incoming concealment does not slow an already primed 24k camera on a strongly proven uplink",async()=>{
+  for(const mode of ["directional","missing-proof","stale-proof","narrow","outbound-loss","local-loss","queue","severe-concealment","changed-sender"]){
+    const s=audioQueue(senderWithFeedback(312622));s.cameraInitiallyFlowing=true;
+    const stats=s.c.peer.getStats;
+    s.c.peer.getStats=async()=>{const rows=await stats();Object.assign(rows.get("oa"),{id:s.changedSender?"changed":"audio",ssrc:17});rows.get("ia").packetsLost=s.localLost??0;return rows;};
+    s.c.ucrRtpReceipt=()=>({flowing:1,delta:8,at:s.now,
+      fast:mode==="missing-proof"?null:{windows:3,sent:37,received:37,since:s.now-750,at:s.now-(mode==="stale-proof"?1000:0)}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=mode==="narrow"?180000:312622;st.remoteLoss=0;st.videoLoss=0;st.concealed+=mode==="severe-concealment"?12000:6000;});
+    if(mode==="queue")s.bufferMs=500;
+    await s.step(1,st=>{st.bwe=mode==="narrow"?180000:312622;st.remoteLoss=mode==="outbound-loss"?.02:0;
+      st.concealed+=mode==="severe-concealment"?12000:6000;
+      if(mode==="local-loss")st.localLost=8;
+      if(mode==="changed-sender")st.changedSender=true;
+    });
+    const h=H(s), last=videoChanges(s).at(-1);
+    if(mode==="directional"){
+      assert.equal(h.quality.target,1);assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.videoFps,8);assert.equal(last.maxBitrate,24000);assert.equal(last.scaleResolutionDownBy,5);
+      await s.step(1,st=>{st.remoteLoss=.07;st.remoteLost=9;st.bufferMs=500;});
+      assert.ok(H(s).quality.videoFps<=5,"real speech risk removes higher cadence immediately");
+    }else assert.ok((h.quality.videoFps??5)<=5,mode+" cannot use directional exception");
+  }
+});
 await check("R15 a reduced camera cannot jump to a wider old allocation during handover",async()=>{
   for(const mode of ["fresh","cached","second-switch","severe"]){
     const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
