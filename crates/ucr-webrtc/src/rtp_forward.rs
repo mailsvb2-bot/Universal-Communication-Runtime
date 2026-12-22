@@ -576,6 +576,10 @@ struct PacketHistory {
     expired_repair_at: u64,
     /// Requested by the subscriber but never forwarded: seq -> first request ms.
     missing: HashMap<u16, u64>,
+    /// Timer-only repair requires actual media egress and feedback from the
+    /// same continuous transport epoch, not just a logically bound track.
+    media_egress_epoch: Option<(u64, u64)>,
+    missing_epoch: Option<(u64, u64)>,
     /// Sequence numbers proven to carry no media (lost padding probes).
     padding_gaps: Vec<Option<u16>>,
     owner: Option<(String, Weak<RtpEndpoint>)>,
@@ -684,6 +688,8 @@ impl PacketHistory {
             slots: (0..RTP_HISTORY_SLOTS).map(|_| None).collect(),
             expired_repair_at: 0,
             missing: HashMap::new(),
+            media_egress_epoch: None,
+            missing_epoch: None,
             padding_gaps: vec![None; RTP_HISTORY_SLOTS],
             owner: None,
             generations: (0, 0),
@@ -806,6 +812,25 @@ impl PacketHistory {
         } else {
             false
         }
+    }
+
+    fn note_nack_epoch(&mut self, epoch: (u64, u64)) {
+        if self.missing_epoch != Some(epoch) {
+            self.missing.clear();
+            self.missing_epoch = Some(epoch);
+        }
+    }
+
+    /// The deadline is set by actual subscriber feedback, never route
+    /// admission. A late packet or proven padding cancels a tracked gap.
+    fn repair_deadline(&self, epoch: (u64, u64)) -> Option<u64> {
+        if self.media_egress_epoch != Some(epoch) || self.missing_epoch != Some(epoch) {
+            return None;
+        }
+        self.missing
+            .values()
+            .min()
+            .map(|first| first.saturating_add(RTP_UNRECOVERABLE_AFTER_MS))
     }
 
     fn expire_missing(&mut self, now: u64) -> bool {
@@ -1150,6 +1175,37 @@ fn repair_for_stream(
         && packet.destination_ssrc().contains(&ssrc)
 }
 
+/// Keep the same RTCP read alive across deadline handling. Cancelling a
+/// read inside an interceptor might discard a compound packet.
+async fn receive_with_video_repair<T>(
+    read: impl std::future::Future<Output = T>,
+    subscriber: &str,
+    weak: &Weak<RtpEndpoint>,
+    kind: RtpRouteKind,
+) -> Option<T> {
+    tokio::pin!(read);
+    loop {
+        let deadline = weak
+            .upgrade()
+            .and_then(|endpoint| video_repair_deadline(subscriber, &endpoint, kind));
+        let wait = async {
+            match deadline {
+                Some(at) => {
+                    tokio::time::sleep(Duration::from_millis(at.saturating_sub(now_ms()))).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            result = &mut read => return Some(result),
+            () = wait => {
+                let endpoint = weak.upgrade()?;
+                service_video_repair_deadline(subscriber, &endpoint, kind).await;
+            }
+        }
+    }
+}
+
 /// Subscriber -> SFU RTCP: answers NACKs from the SFU-owned packet history
 /// and relays keyframe requests (PLI/FIR, unrecoverable gaps) to publishers.
 async fn serve_subscriber_rtcp(
@@ -1159,7 +1215,12 @@ async fn serve_subscriber_rtcp(
     weak: std::sync::Weak<RtpEndpoint>,
 ) {
     let mut leg_ssrc = None;
-    while let Ok((packets, _)) = sender.read_rtcp().await {
+    loop {
+        let Some(Ok((packets, _))) =
+            receive_with_video_repair(sender.read_rtcp(), &subscriber, &weak, kind).await
+        else {
+            break;
+        };
         // One fixed send encoding per SFU transceiver for its lifetime.
         if leg_ssrc.is_none() {
             let params = sender.get_parameters().await;
@@ -1201,6 +1262,9 @@ async fn serve_subscriber_rtcp(
                             route_allowed(id, owner, &subscriber, &endpoint, kind)
                         }) {
                             let restart = endpoint.last_ice_restart_ms.load(Ordering::Relaxed);
+                            if let Some((_, owner)) = source.as_ref().filter(|_| kind.is_video()) {
+                                history.note_nack_epoch(owner.feedback_epochs(&endpoint));
+                            }
                             let repair = history.answer_nack(&seqs, now_ms(), restart);
                             if repair.1 && kind.is_video() {
                                 // Keep this evidence pending if the PLI is
@@ -1239,6 +1303,7 @@ async fn serve_subscriber_rtcp(
                             (&subscriber, &endpoint),
                             kind,
                             generations,
+                            None,
                         )
                         .await;
                     }
@@ -1565,12 +1630,14 @@ async fn forward_track(
             } else {
                 continue;
             }
+            let write_epoch = own.feedback_epochs(target);
             let write = write_counted_rtp(local, &out, flow).await;
             record_subscriber_egress(
                 (&source_id, &own),
                 (target_id, target),
                 kind,
                 generations,
+                write_epoch,
                 &out,
                 &write,
             )
@@ -1591,6 +1658,77 @@ fn valid_history_leg(
         && route_allowed(source_id, owner, target_id, target, kind)
 }
 
+/// Look up the next deadline only for the current authorized video leg.
+fn video_repair_deadline(
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+) -> Option<u64> {
+    if !kind.is_video() {
+        return None;
+    }
+    let history = endpoint.outbound(kind).0.lock().ok()?;
+    let (source, owner) = history.publisher(endpoint)?;
+    if !route_allowed(&source, &owner, subscriber, endpoint, kind) {
+        return None;
+    }
+    history.repair_deadline(owner.feedback_epochs(endpoint))
+}
+
+struct DueVideoRepair {
+    source: String,
+    owner: Arc<RtpEndpoint>,
+    generations: (u64, u64),
+    epoch: (u64, u64),
+}
+
+/// Recheck at the deadline, since egress can cancel the gap or either peer
+/// can restart or leave while the original RTCP receive remains pending.
+fn take_due_video_repair(
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+    now: u64,
+) -> Option<DueVideoRepair> {
+    if !kind.is_video() {
+        return None;
+    }
+    let mut history = endpoint.outbound(kind).0.lock().ok()?;
+    let (source, owner) = history.publisher(endpoint)?;
+    let epoch = owner.feedback_epochs(endpoint);
+    if !route_allowed(&source, &owner, subscriber, endpoint, kind)
+        || history.repair_deadline(epoch).is_none_or(|at| at > now)
+        || !history.expire_missing(now)
+    {
+        return None;
+    }
+    history.reference_pending = true;
+    RTP_UNRECOVERABLE_GAPS.fetch_add(1, Ordering::Relaxed);
+    Some(DueVideoRepair {
+        source,
+        owner,
+        generations: history.generations,
+        epoch,
+    })
+}
+
+async fn service_video_repair_deadline(
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+) {
+    if let Some(repair) = take_due_video_repair(subscriber, endpoint, kind, now_ms()) {
+        request_pending_reference(
+            (&repair.source, &repair.owner),
+            (subscriber, endpoint),
+            kind,
+            repair.generations,
+            Some(repair.epoch),
+        )
+        .await;
+    }
+}
+
 /// Retry a missing reference only on the exact live leg. Failed and
 /// throttled PLI writes leave the request pending for later real egress.
 async fn request_pending_reference(
@@ -1598,15 +1736,20 @@ async fn request_pending_reference(
     recipient: (&str, &Arc<RtpEndpoint>),
     kind: RtpRouteKind,
     generations: (u64, u64),
+    epoch: Option<(u64, u64)>,
 ) {
+    let current_epoch =
+        || epoch.is_none_or(|expected| expected == source.1.feedback_epochs(recipient.1));
     let history = recipient.1.outbound(kind).0;
     let pending = history.lock().ok().is_some_and(|history| {
         history.reference_pending
+            && current_epoch()
             && valid_history_leg(&history, source, recipient, kind, generations)
     });
     if pending
         && request_keyframe(source.1, kind).await
         && let Ok(mut history) = history.lock()
+        && current_epoch()
         && valid_history_leg(&history, source, recipient, kind, generations)
     {
         history.reference_pending = false;
@@ -1620,6 +1763,7 @@ async fn record_subscriber_egress(
     recipient: (&str, &Arc<RtpEndpoint>),
     kind: RtpRouteKind,
     generations: (u64, u64),
+    write_epoch: (u64, u64),
     packet: &webrtc::rtp::packet::Packet,
     write: &RtpWriteOutcome,
 ) {
@@ -1627,12 +1771,19 @@ async fn record_subscriber_egress(
     let reference_pending = if let Ok(mut history) = history.lock()
         && valid_history_leg(&history, source, recipient, kind, generations)
     {
+        if kind.is_video()
+            && write.transmitted
+            && !packet.payload.is_empty()
+            && write_epoch == source.1.feedback_epochs(recipient.1)
+        {
+            history.media_egress_epoch = Some(write_epoch);
+        }
         history.observe_write(packet, now_ms(), write, kind)
     } else {
         false
     };
     if reference_pending {
-        request_pending_reference(source, recipient, kind, generations).await;
+        request_pending_reference(source, recipient, kind, generations, None).await;
     }
 }
 
@@ -2679,6 +2830,206 @@ mod tests {
         assert!(!audio.answer_nack(&[12], 1_000, 0).1);
         assert!(!audio.observe_write(&packet(13), expires, &success, RtpRouteKind::Audio));
         assert!(!audio.reference_pending);
+    }
+
+    #[test]
+    fn video_repair_deadline_without_second_nack_or_egress_is_exact_leg_scoped() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("timer-repair-source");
+        let target = id("timer-repair-target");
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), publisher.clone());
+            hub.insert(dst.clone(), subscriber.clone());
+        }
+        let admit = || {
+            set_rtp_routes(
+                &source,
+                None,
+                Some(vec![target.clone()]),
+                Some(vec![target.clone()]),
+                Some(Arc::new(|_| true)),
+            );
+        };
+        admit();
+        let kind = RtpRouteKind::Video;
+        let epoch = publisher.feedback_epochs(&subscriber);
+        let history = subscriber.outbound(kind).0;
+        let first = 1000;
+        let due = first + RTP_UNRECOVERABLE_AFTER_MS;
+        {
+            let mut h = history.lock().unwrap();
+            h.bind(&src, &publisher, &subscriber, 12, first);
+            h.reference_pending = false;
+            h.note_nack_epoch(epoch);
+            assert!(!h.answer_nack(&[12], first, 0).1);
+        }
+        // A logically bound track alone does not establish real egress.
+        assert_eq!(video_repair_deadline(&dst, &subscriber, kind), None);
+        assert!(take_due_video_repair(&dst, &subscriber, kind, due).is_none());
+        history.lock().unwrap().media_egress_epoch = Some(epoch);
+        assert_eq!(video_repair_deadline(&dst, &subscriber, kind), Some(due));
+        assert!(take_due_video_repair(&dst, &subscriber, kind, due - 1).is_none());
+        // No subsequent NACK or RTP write: the original gap still matures.
+        let repair = take_due_video_repair(&dst, &subscriber, kind, due).unwrap();
+        assert_eq!(repair.source, src);
+        assert!(Arc::ptr_eq(&repair.owner, &publisher));
+        assert_eq!(repair.epoch, epoch);
+        assert!(history.lock().unwrap().reference_pending);
+        assert!(take_due_video_repair(&dst, &subscriber, kind, due + 1).is_none());
+        assert!(take_due_video_repair(&dst, &subscriber, RtpRouteKind::Audio, due).is_none());
+        assert!(take_due_video_repair(&dst, &subscriber, RtpRouteKind::Screen, due).is_none());
+
+        // Exact late packet cancels the scheduled expiry, even without
+        // another subscriber report. Known padding behaves identically.
+        let next = due + 10;
+        {
+            let mut h = history.lock().unwrap();
+            h.reference_pending = false;
+            assert!(!h.answer_nack(&[20, 21], next, 0).1);
+            let mut packet = webrtc::rtp::packet::Packet::default();
+            packet.header.sequence_number = 20;
+            h.record(&packet, next + 1);
+            h.mark_padding_gap(21, 1);
+        }
+        assert!(
+            take_due_video_repair(&dst, &subscriber, kind, next + RTP_UNRECOVERABLE_AFTER_MS)
+                .is_none()
+        );
+        assert!(!history.lock().unwrap().reference_pending);
+
+        // Route withdrawal / in-place restart invalidates queued evidence.
+        {
+            let mut h = history.lock().unwrap();
+            assert!(!h.answer_nack(&[22], next, 0).1);
+        }
+        set_rtp_routes(&source, None, None, None, None);
+        assert!(
+            take_due_video_repair(&dst, &subscriber, kind, next + RTP_UNRECOVERABLE_AFTER_MS)
+                .is_none()
+        );
+        admit();
+        subscriber.feedback_epoch.fetch_add(1, Ordering::Release);
+        assert!(
+            take_due_video_repair(&dst, &subscriber, kind, next + RTP_UNRECOVERABLE_AFTER_MS)
+                .is_none()
+        );
+        {
+            let mut h = history.lock().unwrap();
+            let current = publisher.feedback_epochs(&subscriber);
+            h.note_nack_epoch(current);
+            assert!(h.missing.is_empty());
+            h.media_egress_epoch = Some(current);
+            assert!(!h.answer_nack(&[23], next, 0).1);
+        }
+        assert_eq!(
+            video_repair_deadline(&dst, &subscriber, kind),
+            Some(next + RTP_UNRECOVERABLE_AFTER_MS)
+        );
+        // Replacing an endpoint with the same logical ID cannot inherit a pending repair.
+        HUB.lock()
+            .unwrap()
+            .insert(dst.clone(), Arc::new(RtpEndpoint::new(Weak::new())));
+        assert!(
+            take_due_video_repair(&dst, &subscriber, kind, next + RTP_UNRECOVERABLE_AFTER_MS)
+                .is_none()
+        );
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
+    }
+
+    #[tokio::test]
+    async fn pending_rtcp_read_stays_alive_while_video_repair_deadline_fires() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("timer-repair-read-source");
+        let target = id("timer-repair-read-target");
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), publisher.clone());
+            hub.insert(dst.clone(), subscriber.clone());
+        }
+        set_rtp_routes(
+            &source,
+            None,
+            Some(vec![target]),
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        let kind = RtpRouteKind::Video;
+        let epoch = publisher.feedback_epochs(&subscriber);
+        let generations = publisher.leg_generations(&subscriber);
+        let history = subscriber.outbound(kind).0;
+        {
+            let mut h = history.lock().unwrap();
+            h.bind(&src, &publisher, &subscriber, 12, now_ms());
+            h.reference_pending = false;
+        }
+        // Exercise the real egress-completion owner, not a fake timer flag.
+        let packet = webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                sequence_number: 13,
+                ..Default::default()
+            },
+            payload: bytes::Bytes::from_static(&[0x10, 0x11]),
+        };
+        record_subscriber_egress(
+            (&src, &publisher),
+            (&dst, &subscriber),
+            kind,
+            generations,
+            epoch,
+            &packet,
+            &RtpWriteOutcome::from_write(Ok(1)),
+        )
+        .await;
+        {
+            let mut h = history.lock().unwrap();
+            h.note_nack_epoch(epoch);
+            assert!(!h.answer_nack(&[12], now_ms(), 0).1);
+        }
+        assert!(video_repair_deadline(&dst, &subscriber, kind).is_some());
+        // The modeled RTCP receive remains blocked for longer than the
+        // repair grace period. No subsequent media or feedback is sent.
+        let weak = Arc::downgrade(&subscriber);
+        let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+        let read = receive_with_video_repair(rx, &dst, &weak, kind);
+        tokio::pin!(read);
+        tokio::select! {
+            result = &mut read => panic!("read finished early: {result:?}"),
+            result = tokio::time::timeout(Duration::from_millis(850), async {
+                loop {
+                    if history.lock().unwrap().missing.is_empty() { break; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => result.expect("repair deadline did not mature"),
+        }
+        {
+            let h = history.lock().unwrap();
+            assert!(
+                h.missing.is_empty(),
+                "deadline must mature without new packets"
+            );
+            assert!(h.reference_pending, "failed PLI remains pending");
+        }
+        assert!(
+            tx.send(17).is_ok(),
+            "timer did not cancel the original receive"
+        );
+        assert_eq!(read.await.unwrap().unwrap(), 17);
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
     }
 
     #[test]
