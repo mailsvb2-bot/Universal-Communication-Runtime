@@ -3347,7 +3347,7 @@ function ucrStartNativeRtpHealth(pc){
   let lastSelectionResyncAt=0,videoNote=null,starvedNoted=false,absentNoted=false;
   let replayStaleSeen=null,replayNotedAt=0;
   const startedAt=Date.now();
-  let quality=null,qualityAudioTier=null,qualityVideoCap=null,qualityProbing=false,previousDecision=null,qualityBusy=false;
+  let quality=null,qualityAudioTier=null,qualityVideoCap=null,qualityVideoFps=null,qualityProbing=false,previousDecision=null,qualityBusy=false;
   health.recovery={requests:0,keyframeHints:0,fastDecoderHints:0,authenticatedStallMs:0,videoStallMs:0};
   health.quality={target:null,changes:0,failures:0};
   health.turn={checked:false,relayObserved:false};
@@ -4140,15 +4140,35 @@ function ucrStartNativeRtpHealth(pc){
       cameraRoom=screenCapPlan.remainder;
     const compositionChanged=lastScreenTrack!==screenTrack||screenCapPlan?.cap!==screenBps||
       screenCapPlan?.remainder!==cameraRoom;
+    // A 5 fps thumbnail loses >=600 ms of visible motion if two frames are
+    // lost, even when voice is healthy and the 24k payload cap still fits.
+    // Reallocate that SAME payload to a smaller, faster thumbnail only on
+    // an already advancing direct camera with ample measured voice reserve.
+    // Budget worst-case two RTP packets/frame at the observed framing cost;
+    // do not infer capacity from an Opus cap or increase the video bitrate.
+    const cadenceWire=24000+8*2*8*Math.max(160,health.voice.overheadBytes??160)+4000;
+    const currentCadenceReceipt=fast&&fast.windows>=2&&fast.sent>=8&&Math.abs(fast.received-fast.sent)<=1&&
+      now>=fast.at&&now-fast.at<=450;
+    const fasterLowCamera=directMedia&&!screenOn&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
+      validBwe&&(primedCamera||(quality===1&&qualityVideoCap===24000))&&videoProgress&&
+      !health.pairChanged&&!decisionGap&&!document.hidden&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
+      (cur.ice==="connected"||cur.ice==="completed")&&canSendCamera()&&!cur.videoCpuLimited&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&health.neteq.last?.concealedPct<5&&
+      Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
+      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&outboundLevel<4&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.04&&
+      (currentCadenceReceipt||(cleanReports>=2&&(cur.aRemoteFresh||qualityVideoFps===8)))&&
+      health.voice.measuredWireBps>0&&bwe*0.8>=Math.max(reserve(audioCap),health.voice.measuredWireBps)+cadenceWire;
+    const lowCameraFps=fasterLowCamera?8:5;
+    const cadenceChanged=target>0&&videoCap!==null&&videoCap<80000&&!probing&&!thumbnail&&qualityVideoFps!==lowCameraFps;
     const configured=senders.every(sender=>configuredTracks.get(sender)===sender.track);
-    if(configured&&!compositionChanged&&!cameraDirty&&screenParamsDirty&&target===quality&&
+    if(configured&&!compositionChanged&&!cameraDirty&&!cadenceChanged&&screenParamsDirty&&target===quality&&
        audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&videoCap===qualityVideoCap){
       await applyScreenParams(null,true);return;
     }
-    if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&
+    if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!cadenceChanged&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&
        videoCap===qualityVideoCap&&probing===qualityProbing&&improve===detailActive&&!detailStep&&!upChanged)return;
     // Do not chase noisy residual estimates upward every second.
-    if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!smallPicture&&target===quality&&audioTier===qualityAudioTier&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000&&!upChanged&&!startupProofCompleted&&!(routeCameraLimit&&videoCap===routeCap))return;
+    if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!cadenceChanged&&!smallPicture&&target===quality&&audioTier===qualityAudioTier&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000&&!upChanged&&!startupProofCompleted&&!(routeCameraLimit&&videoCap===routeCap))return;
     const enteringAudioOnly=target===0&&quality!==0;
     qualityBusy=true;cameraDirty=false;
     const caps=[{active:false,maxBitrate:12000,maxFramerate:3,scaleResolutionDownBy:4},
@@ -4162,7 +4182,9 @@ function ucrStartNativeRtpHealth(pc){
       // Most of the way to the next tier: its frame rate and resolution.
       if(nextFloor&&extraBps>=0.66*nextFloor)Object.assign(caps[target],{maxFramerate:caps[target+1].maxFramerate,scaleResolutionDownBy:caps[target+1].scaleResolutionDownBy});
     }
-    if(videoCap!==null&&target>0)Object.assign(caps[target],boundedCamera,{maxBitrate:videoCap,maxFramerate:videoCap>=80000?boundedCamera.maxFramerate:5});
+    if(videoCap!==null&&target>0)Object.assign(caps[target],boundedCamera,{maxBitrate:videoCap,
+      maxFramerate:videoCap>=80000?boundedCamera.maxFramerate:lowCameraFps,
+      scaleResolutionDownBy:fasterLowCamera?5:boundedCamera.scaleResolutionDownBy});
     const upApplies=upCap>0&&!routeCameraLimit&&target===1&&!improve&&(videoCap===null||upResidual);
     if(upApplies)caps[1].maxBitrate=Math.max(caps[1].maxBitrate,upCap);
     // Bound a probe by the estimate left after the minimum voice allocation.
@@ -4216,7 +4238,7 @@ function ucrStartNativeRtpHealth(pc){
            (compositionChanged||screenParamsDirty||quality!==target))await applyScreenParams(null,true);
         else if(!screenOn)appliedScreen=null;
         if(!owned()||restarting)return;
-        quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;qualityProbing=probing;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.audioTier=audioTier;health.quality.audioCapBps=audioCap;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
+        quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;qualityVideoFps=caps[target].maxFramerate;qualityProbing=probing;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.videoFps=target===0?0:qualityVideoFps;health.quality.audioTier=audioTier;health.quality.audioCapBps=audioCap;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
         smallPicture=thumbnail;voiceFirstPicture=basePicture;retiredSmall=false;
         health.quality.voiceFirstBasePicture=basePicture;health.quality.videoProbe=probing;health.quality.thumbnail=thumbnail;
         if(improve&&!detailActive)detailProvenAt=now;else if(!improve)detailProvenAt=0;
@@ -4277,7 +4299,7 @@ function ucrStartNativeRtpHealth(pc){
             configuredTracks.delete(sender);
             const applied=params.encodings.reduce((sum,e)=>sum+(e.active===false?0:e.maxBitrate),0);
             health.quality.videoCapBps=applied;
-            qualityVideoCap=applied;
+            qualityVideoCap=applied;qualityVideoFps=startupCameraFps;
             bounded=true;
           }
           if(primeStartup&&on&&owned()&&sender.track===track){

@@ -218,7 +218,8 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
           concealed:health?.neteq?.last?.concealedPct??null,receiptFlow:peer.__ucrReceipts?.last?.flowing??null,
           intent:health?.last?.cameraIntent??null,pair:health?.last?.pair??null,
           cameraEnabled:localCamera?.enabled??null,cameraMuted:localCamera?.muted??null,
-          rtpActive:sendVideo?.active??null,cameraAppliedCap:health?.quality.appliedCameraCapBps??null}};
+          rtpActive:sendVideo?.active??null,cameraAppliedCap:health?.quality.appliedCameraCapBps??null,
+          cameraTargetFps:health?.quality.videoFps??null,cameraActualFps:sendVideo?.framesPerSecond??null}};
       if(attempt===measureAttempt&&(samples.length===0||sample.t-samples.at(-1).t>=70)){
         samples.push(sample);
         if(samples.length>800)samples.shift();

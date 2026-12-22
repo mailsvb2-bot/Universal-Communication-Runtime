@@ -2350,6 +2350,39 @@ await check("R15 primed startup camera tolerates one asynchronous encoder/feedba
     }
   }
 });
+await check("R15 budgeted low picture cadence improves motion without spending the speech reserve",async()=>{
+  for(const mode of ["fresh","no-proof","stale-proof","narrow","loss","queue","camera-off"]){
+    const s=audioQueue(senderWithFeedback(262274));
+    s.cameraInitiallyFlowing=true;
+    s.c.ucrRtpReceipt=()=>({flowing:0,delta:0,at:s.now,
+      fast:mode==="no-proof"?null:{windows:2,sent:25,received:25,at:s.now-(mode==="stale-proof"?1000:0)}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    assert.equal(videoChanges(s).at(-1)?.maxFramerate,5,"before evidence, keep conservative priming");
+    await s.step(2,st=>{st.bwe=NaN;st.remoteLoss=0;st.videoLoss=0;});
+    if(mode==="camera-off")s.camera.enabled=false;
+    if(mode==="queue")s.bufferMs=500;
+    await s.step(1,st=>{
+      st.bwe=mode==="narrow"?150000:262274;
+      st.remoteLoss=mode==="loss"?.0546875:.0390625;
+      st.videoLoss=0;
+    });
+    const h=H(s), last=videoChanges(s).at(-1);
+    if(mode==="fresh"){
+      assert.equal(h.quality.target,1);
+      assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.videoFps,8);
+      assert.equal(last.maxFramerate,8);
+      assert.equal(last.scaleResolutionDownBy,5);
+      assert.equal(last.maxBitrate,24000,"no payload cap increase to buy motion");
+      const speech=h.quality.audioCapBps;
+      await s.step(1,st=>{st.bwe=262274;st.remoteLoss=.07;st.remoteLost+=5;st.bufferMs=500;});
+      assert.ok(H(s).quality.videoFps<=5,"fresh severe loss/queue revokes high cadence");
+      assert.ok(H(s).quality.audioCapBps>=speech,"cadence must not crowd speech");
+    }else{
+      assert.ok((h.quality.videoFps??5)<=5,mode+" must never gain cadence");
+    }
+  }
+});
 await check("R15 a reduced camera cannot jump to a wider old allocation during handover",async()=>{
   for(const mode of ["fresh","cached","second-switch","severe"]){
     const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
