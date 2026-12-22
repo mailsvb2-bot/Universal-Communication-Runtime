@@ -4577,7 +4577,7 @@ function ucrStartNativeRtpHealth(pc){
     if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed"){releasePlayout();clearInterval(timer);return;}
     if(sampling)return;
     sampling=true;
-    const now=Date.now(),lp=window.__ucrLoopPauses;
+    const sampleStartedAt=Date.now(),lp=window.__ucrLoopPauses;
     health.loopPauses=lp.count-pauseBase;
     if(lp.count!==lastPauseCount){health.maxLoopPauseMs=Math.max(health.maxLoopPauseMs,lp.lastMs);lastPauseCount=lp.count;}
     let stats,statsTimeout;
@@ -4587,7 +4587,12 @@ function ucrStartNativeRtpHealth(pc){
     catch{return;}finally{clearTimeout(statsTimeout);sampling=false;}
     if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed"||
        (sampledGather&&sampledGather!==ucrIceGather)||
-       (sampledSnapshot!==window.__ucrIceSnapshot&&window.__ucrIceSnapshot?.selectedAt>=now))return;
+       (sampledSnapshot!==window.__ucrIceSnapshot&&window.__ucrIceSnapshot?.selectedAt>=sampleStartedAt))return;
+    // Stats are asynchronous; DTLS receipt messages can arrive during the
+    // pending read. Evaluate all evidence against one observation timestamp,
+    // while still rejecting an ICE change since the read started.
+    const now=Date.now();
+    if(now<sampleStartedAt)return;
     const cur={at:now,outBytes:0,framesEncoded:0,inBytes:0,framesDecoded:0,pair:null,rtt:null,bwe:null,ice:pc.iceConnectionState,dtls:null,
       aOut:0,aSrcEnergy:null,aSrcLevel:null,aIn:0,aInEnergy:0,aInDuration:0,aInLevel:null,aConcealed:0,aLost:0,vIn:0,vPayload:0,
       oA:Number(window.__ucrNativeRtpE2ee?.openedAudio)||0,oV:Number(window.__ucrNativeRtpE2ee?.openedVideo)||0,
@@ -4689,7 +4694,7 @@ function ucrStartNativeRtpHealth(pc){
     }
     cur.dtls=transport?.dtlsState??null;
     const receipt=typeof ucrRtpReceipt==="function"?
-      ucrRtpReceipt(pc,Date.now(),health.pairChanged||!pair||cur.dtls!=="connected"):null;
+      ucrRtpReceipt(pc,now,health.pairChanged||!pair||cur.dtls!=="connected"):null;
     if(pair){
       cur.pair=["frozen","waiting","in-progress","failed","succeeded"].includes(pair.state)?pair.state:null;
       cur.rtt=pair.currentRoundTripTime??null;
