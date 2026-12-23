@@ -642,7 +642,7 @@ await check("R15 directional receipt rejects old publisher epochs, gaps and miss
 });
 
 await check("R15 merge provenance is opt-in, exact and invalidated by a new publisher epoch",async()=>{
-  for(const mode of ["valid","unknown","old-version","bad-fraction","bad-held","stale","new-epoch","wrong-peer"]){
+  for(const mode of ["valid","unknown","old-version","bad-fraction","bad-held","stale","new-epoch","wrong-peer","older-periodic","older-periodic-adverse","older-periodic-old-direction","older-periodic-mutated-direction","same-serial-altered"]){
     const s=privateEndpoint("wifi"),c=s.c,hints=[];
     const channel={label:"receipt-channel",readyState:"open",bufferedAmount:0,send:wire=>hints.push(new TextDecoder().decode(wire))};
     let misrouted=0;
@@ -658,7 +658,7 @@ await check("R15 merge provenance is opt-in, exact and invalidated by a new publ
       const wire=new Uint8Array(version===4?55:38);wire.set(new TextEncoder().encode("UCRRTP0"+version));
       const d=new DataView(wire.buffer);
       d.setUint32(8,seq);d.setUint32(12,count);d.setUint16(16,opts.proofOnly?0:60);d.setBigUint64(18,4n);d.setBigUint64(26,opts.epoch??7n);
-      d.setUint8(34,1);d.setUint8(35,20);d.setUint16(36,60);
+      d.setUint8(34,1);d.setUint8(35,opts.downlinkFraction??20);d.setUint16(36,60);
       if(version===4&&!opts.unknown){d.setUint8(38,opts.proofOnly?2:1);d.setUint8(39,opts.raw??2);d.setUint8(40,opts.merged??20);
         d.setUint16(41,opts.age??100);d.setUint32(43,opts.report??17);d.setUint32(47,opts.held??9);}
       if(version===4)d.setUint32(51,opts.downlinkSerial??9);
@@ -683,21 +683,45 @@ await check("R15 merge provenance is opt-in, exact and invalidated by a new publ
     inject(4,0,0,{report:19,proofOnly:true,epoch:8n});
     assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).merge.reportSerial,18);
     s.now+=230;s.sealed+=4;
-    inject(mode==="old-version"?3:4,5,116,{report:18,unknown:mode==="unknown",
-      raw:mode==="bad-fraction"?21:2,held:mode==="bad-held"?0:9,age:mode==="stale"?1501:100,
+    inject(mode==="old-version"?3:4,5,116,{report:mode.startsWith("older-periodic")?17:18,unknown:mode==="unknown",
+      downlinkFraction:mode==="older-periodic-adverse"?70:mode==="older-periodic-old-direction"?0:mode==="older-periodic-mutated-direction"?0:20,downlinkSerial:mode==="older-periodic-adverse"?10:mode==="older-periodic-old-direction"?8:9,
+      raw:mode==="bad-fraction"?21:mode==="same-serial-altered"?3:2,held:mode==="bad-held"?0:9,age:mode==="stale"?1501:100,
       epoch:mode==="new-epoch"?8n:7n,channel:mode==="wrong-peer"?{...channel}:channel});
     const result=c.ucrRtpReceipt(c.peer,s.now,false);
     if(mode==="unknown"){
       assert.ok(!result?.merge);
       inject(4,0,0,{report:20,proofOnly:true});
       assert.ok(!c.ucrRtpReceipt(c.peer,s.now,false)?.merge,"missing periodic proof cannot be resurrected by a delayed event");
+      s.now+=250;s.sealed+=4;inject(4,6,120,{report:18});
+      assert.ok(!c.ucrRtpReceipt(c.peer,s.now,false)?.merge,"unknown cannot be reversed by a duplicate report");
+      s.now+=250;s.sealed+=4;inject(4,7,124,{report:21});
+      assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).merge.reportSerial,21,"new exact report can reestablish evidence");
     }
     else if(mode==="new-epoch"){assert.ok(!result?.fast);assert.equal(result?.merge?.publisherEpoch,8n);}
-    else if(mode==="valid")assert.equal(result.merge.reportSerial,18);
+    else if(mode==="valid"){
+      assert.equal(result.merge.reportSerial,18);
+      assert.ok(result.merge.observedAt<=event.merge.observedAt,"same RR must not appear newer because of transport delivery delay");
+    }
+    else if(mode==="same-serial-altered")assert.ok(!result?.merge,"same serial cannot describe different receiver reports");
+    else if(mode==="older-periodic"){
+      assert.equal(result.merge.reportSerial,18,"older periodic report cannot retire newer write proof");
+      assert.equal(result.merge.observedAt,event.merge.observedAt,"delayed packet cannot extend freshness");
+      assert.equal(result.fast.received,12,"independent numeric receipt remains usable");
+    }
+    else if(mode==="older-periodic-adverse"){
+      assert.ok(!result?.merge,"new downstream loss revokes the conflicting event proof");
+      assert.equal(result.directional.fraction,70,"new adverse direction remains visible");
+    }
+    else if(mode==="older-periodic-old-direction"||mode==="older-periodic-mutated-direction"){
+      assert.ok(!result?.merge,"conflicting direction revokes merge proof");
+      assert.ok(!result?.directional,"a stale or mutated direction cannot certify clean downlink");
+      inject(4,0,0,{report:20,proofOnly:true});
+      assert.ok(!c.ucrRtpReceipt(c.peer,s.now,false)?.merge,"event alone cannot resurrect revoked proof");
+    }
     else assert.equal(result.merge.reportSerial,18,"invalid/delayed feedback cannot replace a current event proof");
     assert.equal(c.peer.__ucrReceipts.version,4,"the actual channel dispatch completed V4 negotiation");
     assert.deepEqual(hints,["UCRMON04"],"modern peer needs no lower-version negotiation before V4");
-    const proof=result?.merge?.reportSerial;
+    const proof=c.ucrRtpReceipt(c.peer,s.now,false)?.merge?.reportSerial;
     channel.onmessage({data:new Uint8Array(55).buffer});
     assert.equal(misrouted,1,"equal-sized non-receipt remains with the existing media parser");
     assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.merge?.reportSerial,proof);

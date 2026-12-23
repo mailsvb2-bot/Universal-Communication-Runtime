@@ -3228,18 +3228,57 @@ function ucrReceiveRtpReceipt(channel,data){
   if(state.version!==version||changedEpoch){
     if(!sameEpochUpgrade){state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];}
     state.version=version;
-    state.publisherGeneration=generation;state.publisherEpoch=epoch;state.directional=null;state.merge=null;state.mergeWatermark=null;
+    state.publisherGeneration=generation;state.publisherEpoch=epoch;state.directional=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;
   }
   const step=(serial-state.serial)>>>0;
   if(state.serial!==null&&(!step||step>=0x80000000))return true;
   state.serial=serial;
-  state.eventProof=null; // a periodic unknown or changed route revokes event proof
-  if(merge&&(state.mergeWatermark==null||((merge.reportSerial-state.mergeWatermark)>>>0)<0x80000000))state.mergeWatermark=merge.reportSerial;
   const now=Date.now(),prev=state.last;
-  // Always replace this observation, including unknown. Never resurrect an
-  // earlier clean subscriber report after a route/epoch or delivery gap.
-  state.directional=direction&&{...direction,at:now};
-  state.merge=merge&&{...merge,at:now};
+  // Numeric ingress samples and actual RR-write proof have independent
+  // sequence spaces on this unordered channel. A delayed periodic sample
+  // may legitimately advance ingress while carrying the *previous* RR.
+  // Never regress the RR watermark or refresh its original observation
+  // time. Preserve newer proof only if the independent subscriber
+  // observation agrees exactly; unknown, changed or conflicting evidence
+  // still revokes it immediately. This is not a new loss/cadence window.
+  const mergeStep=merge&&state.mergeWatermark!=null?((merge.reportSerial-state.mergeWatermark)>>>0):null;
+  const olderMerge=mergeStep!==null&&mergeStep>=0x80000000;
+  if(olderMerge){
+    const newest=state.eventProof??(state.merge?{merge:state.merge,direction:state.directional}:null);
+    const d=newest?.direction;
+    const sameDirection=!!d&&!!direction&&d.serial===direction.serial&&d.fraction===direction.fraction;
+    if(!newest||!sameDirection||newest.merge.reportSerial!==state.mergeWatermark||
+       now<newest.merge.at||now-newest.merge.at>450||newest.merge.ageMs+now-newest.merge.at>1500){
+      state.eventProof=null;state.merge=null;
+      const directionStep=d&&direction?((direction.serial-d.serial)>>>0):0;
+      // A newer independent downstream RR is useful even if this packet's
+      // publisher RR was older. A regressed/mutated observation cannot
+      // supply clean proof (or refresh loss), and absence stays unknown.
+      state.directional=directionStep>0&&directionStep<0x80000000?{...direction,at:now}:null;
+    }
+    // If retained, neither proof nor direction acquires a newer timestamp.
+  }else if(mergeStep===0){
+    // A repeat may confirm delivery of the same immutable RR but cannot
+    // refresh its observation time, change its fractions, or resurrect an
+    // observation that an unknown sample already retired.
+    const newest=state.eventProof??(state.merge?{merge:state.merge,direction:state.directional}:null);
+    const m=newest?.merge,d=newest?.direction;
+    const same=!!m&&m.reportSerial===merge.reportSerial&&m.raw===merge.raw&&m.merged===merge.merged&&m.heldSerial===merge.heldSerial;
+    const sameDirection=!!d&&!!direction&&d.serial===direction.serial&&d.fraction===direction.fraction;
+    const directionStep=d&&direction?((direction.serial-d.serial)>>>0):0;
+    state.eventProof=null;
+    const age=same?Math.max(merge.ageMs,m.ageMs+now-m.at):Infinity;
+    state.merge=same&&now>=m.at&&age<=1500&&(sameDirection||!d&&!direction)?{...merge,ageMs:age,at:now}:null;
+    state.directional=sameDirection&&now>=d.at?{...direction,ageMs:Math.max(direction.ageMs,d.ageMs+now-d.at),at:now}:
+      directionStep>0&&directionStep<0x80000000?{...direction,at:now}:null;
+  }else{
+    state.eventProof=null; // a periodic unknown or changed route revokes event proof
+    if(merge)state.mergeWatermark=merge.reportSerial;
+    // Always replace this observation, including unknown. Never resurrect
+    // earlier clean subscriber feedback after a changed route or gap.
+    state.directional=direction&&{...direction,at:now};
+    state.merge=merge&&{...merge,at:now};
+  }
   const sealed=Number(window.__ucrNativeRtpE2ee?.sealedAudio)||0,quietMs=wire.getUint16(16);
   let contiguous=step===1;
   if(version>=2){
