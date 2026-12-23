@@ -2819,5 +2819,49 @@ await check("R15 visual hold overlaps proven speech recovery instead of imposing
   }
 });
 
+await check("R15 completed clean speech hold admits only a narrow proven camera floor without a second wait",async()=>{
+  for(const mode of ["current","missing-receipt","stale-receipt","sender-changed","wrong-pair","renewed-loss","queue","narrow","hidden","camera-off","video-loss","missing-video"]){
+    const s=audioQueue(harness({bwe:56000})),pc=s.c.peer;
+    let route="p",sender="voice-sender",videoReport=0;s.remoteLost=0;
+    const raw=pc.getStats;
+    pc.getStats=async()=>{const rows=await raw();rows.set(route,rows.get("p"));rows.get("t").selectedCandidatePairId=route;
+      Object.assign(rows.get("oa"),{id:sender,ssrc:17});
+      if(videoReport!==null)rows.set("rv",{type:"remote-inbound-rtp",kind:"video",fractionLost:videoReport,packetsLost:0,timestamp:s.now});return rows;};
+    await s.step(12);
+    route="mobile";s.bwe=470000;s.remoteLoss=.06;await s.step(2,st=>{st.remoteLost+=3;});
+    const h=H(s),voice=h.quality.audioCapBps;
+    assert.equal(h.quality.target,0,mode+" severe speech loss stops picture");
+    const at=s.now;
+    pc.__ucrRecoveredPath={at,pairId:mode==="wrong-pair"?"old":route,kind:"handover"};
+    const over=h.voice.overheadBytes??160,ptime=h.voice.budgetPtime??h.voice.ptime;
+    const reserve=Math.max(h.voice.measuredWireBps||0,s.c.ucrVoiceWireBps(Math.max(voice,h.voice.encoderBps||0),over,ptime));
+    // Enough to add 24k picture + 8k margin but not the normal 100k camera.
+    s.bwe=Math.ceil((reserve+50000)/.8);
+    assert.ok(s.bwe*.85<reserve+100000,mode+" test must be narrow");
+    s.c.ucrRtpReceipt=()=>({flowing:10,delta:50,at:s.now,
+      fast:mode==="missing-receipt"?null:{since:at,at:s.now-(mode==="stale-receipt"?900:0),windows:3,sent:37,received:37}});
+    await s.step(2,st=>{st.remoteLoss=0;st.remoteLost+=1;});
+    assert.equal(h.quality.target,0,mode+" two reports cannot release hold");
+    if(mode==="sender-changed")sender="another";
+    if(mode==="renewed-loss")s.remoteLoss=.08;
+    if(mode==="queue")s.bufferMs=500;
+    if(mode==="narrow")s.bwe=95000;
+    if(mode==="hidden")s.c.document.hidden=true;
+    if(mode==="camera-off")s.camera.enabled=false;
+    if(mode==="video-loss")videoReport=.08;
+    if(mode==="missing-video")videoReport=null;
+    await s.step(1,st=>{st.remoteLost+=1;});
+    if(mode==="current"){
+      assert.equal(h.audio.outboundLossPressure,false,"existing speech hold releases");
+      assert.equal(h.quality.target,1,"do not wait another full window after exact clean recovery proof");
+      assert.equal(h.quality.videoCapBps,24000,"only the base floor, never full tier");
+      assert.equal(h.quality.audioCapBps,voice,"do not take capacity from speech");
+      assert.equal(h.quality.videoProbe,false);
+      await s.step(1,st=>{st.remoteLoss=.08;st.remoteLost+=3;st.bwe=95000;});
+      assert.equal(h.quality.target,0,"fresh severe loss still sheds optional video");
+    }else assert.equal(h.quality.target,0,mode+" cannot use narrow completion");
+  }
+});
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");

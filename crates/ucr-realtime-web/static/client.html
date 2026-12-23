@@ -3417,7 +3417,7 @@ function ucrStartNativeRtpHealth(pc){
   const tierReadySince=[0,0,0,0,0];
   let videoReadySince=0,videoReadyReportAt=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
-  let voiceFirstOverlapOwner=null;
+  let voiceFirstOverlapOwner=null,videoReadyFloorOwner=null;
   let startupCameraProven=false,startupPrimedTrack=null,startupVideoReports=0,startupVideoReportAt=0,startupVideoProgressAt=0;
   let startupBorderlineHold=null;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
@@ -3459,7 +3459,7 @@ function ucrStartNativeRtpHealth(pc){
     let bwe=cur.bwe;
     if(!owned()||qualityBusy||voice.busy||mediaMutation)return;
     if(restarting){
-      videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;
+      videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
       handoverLossReceiptHold=null;startupBorderlineHold=null;health.quality.historicHandoverReceipt=false;
       const attempt=restarting;
       const voiceCap=Math.max(health.quality.audioCapBps??audioTierBps[0],health.voice.encoderBps||0);
@@ -3503,7 +3503,7 @@ function ucrStartNativeRtpHealth(pc){
     if(decisionGap){
       previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=startupBaseUntil=startupVideoGraceAt=0;
       handoverLossReceiptHold=null;startupBorderlineHold=null;
-      voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;
+      voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
       tierProbe.smallSince=0;tierProbe.retrySmall=false;
       // r13: a late stats tick is missing evidence, not adverse evidence;
       // it must not drop an active detail phase back to the tier cap.
@@ -3539,7 +3539,7 @@ function ucrStartNativeRtpHealth(pc){
     // Opus rate, and tier 0 (24 kbit/s Opus) measurably hurt speech under loss.
     const residual=typeof ucrNativeVideoBudget==="function"?ucrNativeVideoBudget(
       bwe,audioTierBps[0],health.voice.overheadBytes,packetMs,health.voice.measuredWireBps):0;
-    let target=tierFor,probing=false,abortProbe=false,thumbnail=false,completedHoldPicture=false;
+    let target=tierFor,probing=false,abortProbe=false,thumbnail=false,completedHoldPicture=false,completedHoldFloor=false;
     const videoProgress=lastSentVideoAt>0&&lastCleanVideoAt>0&&now-lastSentVideoAt<3000&&now-lastCleanVideoAt<6000;
     // Retaining a flowing picture at 24k needs less than starting one.
     // Permit a direct step down from HD as well as an existing low cap.
@@ -3959,12 +3959,37 @@ function ucrStartNativeRtpHealth(pc){
         cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&!cur.aRemoteEcho&&
         !cur.videoCpuLimited&&canSendCamera();
       const cleanHandover=recoverySpeech&&(now-lastHandoverAt<=10000||lateHandoverWindow);
+      // A low-bandwidth verified handover can afford the 24k camera, but
+      // not the full 100k base tier. Use the existing overlapping clean
+      // speech readiness only when all three independent reports belong
+      // to the same sender and verified repair, with current actual SFU
+      // ingress and both speech reserve and 8k framing margin. The normal
+      // speech hold still owns release. A new loss, changed path/sender,
+      // missing receipt or queue pressure retires this proof.
+      const narrowFloorProof=directMedia&&!screenSender&&recoverySpeech&&
+        (cleanHandover||speechHoldReleased)&&repaired?.pairId===selectedPairId&&
+        repaired.at>=lastHandoverAt-1500&&now>=repaired.at&&now-repaired.at<=15000&&
+        cur.audioSender&&cur.audioSender===prev?.audioSender&&fast&&fast.windows>=2&&fast.sent>=8&&
+        fast.received===fast.sent&&fast.since>=repaired.at&&now>=fast.at&&now-fast.at<=450&&
+        Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
+        videoLossCap===4&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
+        !decisionGap&&!document.hidden&&health.voice.measuredWireBps>0&&
+        bwe*0.8>=reserve(voiceCap)+32000;
+      const priorFloor=videoReadyFloorOwner;
+      const sameFloor=priorFloor&&priorFloor.sender===cur.audioSender&&
+        priorFloor.repair===repaired&&priorFloor.pairId===selectedPairId&&
+        now>=priorFloor.reportAt&&now-priorFloor.reportAt<=2400;
+      if(!narrowFloorProof)videoReadyFloorOwner=null;
+      else if(cur.aRemoteFresh)videoReadyFloorOwner={sender:cur.audioSender,repair:repaired,pairId:selectedPairId,
+        reportAt:now,reports:Math.min(3,sameFloor?priorFloor.reports+1:1)};
+      else if(!sameFloor)videoReadyFloorOwner=null;
+
       // Independent reports need not arrive on every stats tick. Preserve
       // an already started readiness window across short cached intervals,
       // but never start it or admit video on cached/echoed feedback. The
       // independent speech loss hold remains the authority for release.
       if(basePicture){
-        videoReadySince=videoReadyReportAt=0;
+        videoReadySince=videoReadyReportAt=0;videoReadyFloorOwner=null;
       }else if(quality===0&&target>0&&!outboundLevel&&!promotionBlock){
         if(videoReadyReportAt){
           if(!recoverySpeech||now-lastHandoverAt>15000||now-videoReadyReportAt>2400)
@@ -3978,13 +4003,16 @@ function ucrStartNativeRtpHealth(pc){
         // Require the existing overlapping readiness evidence, current
         // playout (including the first high queue sample), and room for the
         // full base camera without reducing the applied voice allocation.
-        completedHoldPicture=directMedia&&!screenSender&&speechHoldReleased&&
+        const completedSpeechHold=directMedia&&!screenSender&&speechHoldReleased&&
           recoverySpeech&&videoReadyReportAt>0&&cur.aRemoteFresh&&cleanReports>=3&&
           repaired?.pairId===selectedPairId&&repaired.at>=lastHandoverAt-1500&&now>=repaired.at&&now-repaired.at<=15000&&
           health.neteq.last?.jbMs!==null&&health.neteq.last?.jbMs<300&&
-          videoLossCap===4&&health.voice.measuredWireBps>0&&bwe*0.85>=reserve(voiceCap)+100000;
+          videoLossCap===4&&health.voice.measuredWireBps>0;
+        const fullBaseFits=completedSpeechHold&&bwe*0.85>=reserve(voiceCap)+100000;
+        completedHoldFloor=!!(completedSpeechHold&&!fullBaseFits&&narrowFloorProof&&videoReadyFloorOwner?.reports>=3);
+        completedHoldPicture=!!(fullBaseFits||completedHoldFloor);
         if(now-videoReadySince<3000&&!completedHoldPicture)return;
-        videoReadyReportAt=0;
+        videoReadyReportAt=0;videoReadyFloorOwner=null;
         target=1;
       }else{
         if(!promotionBlock&&cleanHandover&&cur.aRemoteFresh){
@@ -4018,6 +4046,7 @@ function ucrStartNativeRtpHealth(pc){
     let upliftWire=0;
     // First low-picture admission must still install the normal voice tier;
     // a camera cap is not a reason to leave Opus at its startup fallback.
+    health.quality.completedHoldFloor=completedHoldFloor;
     const preserveBaseVoice=completedHoldPicture||(basePicture&&(!primedLowStartup||qualityAudioTier!==null))||(voiceFirstPicture&&!validBwe);
     const preserveUnmeasuredVoice=lossWithoutBwe&&qualityAudioTier!==null;
     if(preserveBaseVoice||preserveUnmeasuredVoice)audioTier=qualityAudioTier??audioTier;
@@ -4101,7 +4130,7 @@ function ucrStartNativeRtpHealth(pc){
       }
     }
     const routeCameraLimit=directMedia&&routeCamera.at!==null&&routeCamera.tier<4&&!screenSender&&target>=routeCamera.tier&&!probing;
-    const requestedCameraCap=target===0?0:thumbnail?thumbnailBps:basePicture||retainLow||lowerBothCaps?24000:
+    const requestedCameraCap=target===0?0:thumbnail?thumbnailBps:basePicture||completedHoldFloor||retainLow||lowerBothCaps?24000:
       startupCameraCap&&primedCamera?Math.min(startupCameraBps,lowVideo?Math.floor(residual/8000)*8000:startupCameraBps):
       lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):startupCameraCap?100000:null;
     const routeCap=routeCamera.tier===1?routeCamera.baseCap:tierFloors[routeCamera.tier];
@@ -4762,7 +4791,7 @@ function ucrStartNativeRtpHealth(pc){
           lastOutboundLossPressureAt=lastOutboundReductionAt=lastOutboundProbeAbortAt=lastOutboundSevereAt=0;
           echoPressureAt=echoPressureLevel=0;
           for(const report of remoteReports.values())if(report.at!==now)report.at=-Infinity;
-          previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=voiceFirstReports=startupBaseUntil=startupVideoGraceAt=0;startupBorderlineHold=null;voiceFirstOverlapOwner=null;
+          previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=voiceFirstReports=startupBaseUntil=startupVideoGraceAt=0;startupBorderlineHold=null;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
           retiredSmall=smallPicture;
           tierProbe.until=0;tierProbe.backoffMs=30000;tierProbe.smallSince=0;tierProbe.small=false;tierProbe.retrySmall=false;
           lastSentVideoAt=lastCleanVideoAt=detailSince=detailLastProofAt=0;
@@ -5392,7 +5421,7 @@ function ucrStartNativeRtpHealth(pc){
       firstCleanReceipt:health.quality.firstCleanHandoverReceipt===true,
       echoProofCarried:health.quality.repairEchoCarried===true,
       startupBorderlineReceipt:health.quality.startupBorderlineReceipt===true,
-      videoLossCap,voiceFirstReports,floorCapRetained:health.quality.floorCapRetained===true,visualHoldSpeechProof:health.quality.visualHoldSpeechProof===true,
+      videoLossCap,voiceFirstReports,completedHoldFloor:health.quality.completedHoldFloor===true,floorCapRetained:health.quality.floorCapRetained===true,visualHoldSpeechProof:health.quality.visualHoldSpeechProof===true,
     };
     health.last={cameraRecovery,outBytes:cur.outBytes,framesEncoded:cur.framesEncoded,inBytes:cur.inBytes,framesDecoded:cur.framesDecoded,
       audioReportFresh:cur.aRemoteFresh,videoReportFresh:cur.vRemoteFresh,
