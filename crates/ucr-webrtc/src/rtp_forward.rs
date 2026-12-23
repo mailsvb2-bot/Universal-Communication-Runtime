@@ -242,6 +242,13 @@ static RTP_SUBSCRIBER_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_STALE_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_RELAYED_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_LOSS_RELAY_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+// Dispatch counts are not peer-delivery counts. No identities or payloads.
+static RTP_RECEIPT_ACCEPTED: AtomicU64 = AtomicU64::new(0);
+static RTP_RECEIPT_BACKLOG: AtomicU64 = AtomicU64::new(0);
+static RTP_RECEIPT_FAILED: AtomicU64 = AtomicU64::new(0);
+static RTP_RECEIPT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static RTP_RECEIPT_ROUTE_UNAVAILABLE: AtomicU64 = AtomicU64::new(0);
+static RTP_RECEIPT_RECOVERY_PROBES: AtomicU64 = AtomicU64::new(0);
 static RTP_VIDEO_FRAME_STARTS: AtomicU64 = AtomicU64::new(0);
 static RTP_VIDEO_FRAME_STARTS_SEALED: AtomicU64 = AtomicU64::new(0);
 
@@ -542,6 +549,12 @@ pub struct RtpForwardCounters {
     pub stale_loss_reports: u64,
     pub relayed_loss_reports: u64,
     pub loss_relay_timeouts: u64,
+    pub receipt_accepted: u64,
+    pub receipt_backlog: u64,
+    pub receipt_failed: u64,
+    pub receipt_timeouts: u64,
+    pub receipt_route_unavailable: u64,
+    pub receipt_recovery_probes: u64,
 }
 
 #[must_use]
@@ -569,6 +582,12 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
         stale_loss_reports: RTP_STALE_LOSS_REPORTS.load(Ordering::Relaxed),
         relayed_loss_reports: RTP_RELAYED_LOSS_REPORTS.load(Ordering::Relaxed),
         loss_relay_timeouts: RTP_LOSS_RELAY_TIMEOUTS.load(Ordering::Relaxed),
+        receipt_accepted: RTP_RECEIPT_ACCEPTED.load(Ordering::Relaxed),
+        receipt_backlog: RTP_RECEIPT_BACKLOG.load(Ordering::Relaxed),
+        receipt_failed: RTP_RECEIPT_FAILED.load(Ordering::Relaxed),
+        receipt_timeouts: RTP_RECEIPT_TIMEOUTS.load(Ordering::Relaxed),
+        receipt_route_unavailable: RTP_RECEIPT_ROUTE_UNAVAILABLE.load(Ordering::Relaxed),
+        receipt_recovery_probes: RTP_RECEIPT_RECOVERY_PROBES.load(Ordering::Relaxed),
     }
 }
 
@@ -3133,12 +3152,38 @@ async fn bounded_loss_relay<E>(write: impl std::future::Future<Output = Result<u
     }
 }
 
+fn record_receipt_dispatch(dispatch: crate::e2ee_bridge::ReceiptDispatch) {
+    use crate::e2ee_bridge::ReceiptDispatch;
+    match dispatch {
+        ReceiptDispatch::Accepted { recovery } => {
+            RTP_RECEIPT_ACCEPTED.fetch_add(1, Ordering::Relaxed);
+            if recovery {
+                RTP_RECEIPT_RECOVERY_PROBES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        ReceiptDispatch::Failed { recovery } => {
+            RTP_RECEIPT_FAILED.fetch_add(1, Ordering::Relaxed);
+            if recovery {
+                RTP_RECEIPT_RECOVERY_PROBES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        ReceiptDispatch::Backlog => {
+            RTP_RECEIPT_BACKLOG.fetch_add(1, Ordering::Relaxed);
+        }
+        ReceiptDispatch::TimedOut => {
+            RTP_RECEIPT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+        ReceiptDispatch::Retired => {}
+    }
+}
+
 async fn relay_subscriber_loss(
     id: String,
     weak: Weak<RtpEndpoint>,
     report_ready: Arc<tokio::sync::Notify>,
-    receipts: Option<crate::e2ee_bridge::AudioReceipts>,
+    mut receipts: Option<crate::e2ee_bridge::AudioReceipts>,
 ) {
+    use crate::e2ee_bridge::ReceiptDispatchContext;
     let mut tick = tokio::time::interval(RTP_LOSS_FEEDBACK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ticks = 0_u8;
@@ -3160,7 +3205,7 @@ async fn relay_subscriber_loss(
         if periodic {
             ticks = (ticks + 1) % 4;
         }
-        if let Some(ref receipts) = receipts {
+        if let Some(ref mut receipts) = receipts {
             let mode = receipts.mode();
             let proof_only = !periodic && mode == 4;
             if proof_only || (periodic && ((2..=4).contains(&mode) || (mode == 1 && ticks == 0))) {
@@ -3199,10 +3244,26 @@ async fn relay_subscriber_loss(
                         || (generation == publisher.transport_generation.load(Ordering::Acquire)
                             && epoch == publisher.feedback_epoch.load(Ordering::Acquire))
                     {
-                        receipts
-                            .report(mode, sample, count, quiet_ms, provenance, proof_only)
+                        let dispatch = receipts
+                            .report(
+                                mode,
+                                sample,
+                                count,
+                                quiet_ms,
+                                provenance,
+                                ReceiptDispatchContext {
+                                    now,
+                                    ice_restart: publisher
+                                        .last_ice_restart_ms
+                                        .load(Ordering::Relaxed),
+                                    proof_only,
+                                },
+                            )
                             .await;
+                        record_receipt_dispatch(dispatch);
                     }
+                } else if periodic {
+                    RTP_RECEIPT_ROUTE_UNAVAILABLE.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }

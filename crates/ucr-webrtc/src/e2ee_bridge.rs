@@ -585,6 +585,7 @@ impl LiveWebRtcE2eeChannel {
             mode: Arc::clone(&u.wants_audio_receipts),
             audio_channel: Arc::downgrade(&self.audio.channel),
             audio_lane: Arc::clone(&self.audio.receipt_lane),
+            recovery: ReceiptRecoveryBudget::default(),
         })
     }
 
@@ -628,6 +629,79 @@ pub(crate) struct AudioReceipts {
     mode: Arc<AtomicU8>,
     audio_channel: Weak<RTCDataChannel>,
     audio_lane: Arc<AtomicBool>,
+    recovery: ReceiptRecoveryBudget,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReceiptDispatch {
+    Retired,
+    Backlog,
+    Accepted { recovery: bool },
+    Failed { recovery: bool },
+    TimedOut,
+}
+
+// A path can regain RTP while SCTP still accounts for expired reports from
+// the previous route. One bounded current-path allowance prevents the old
+// four-report soft budget from indefinitely withholding fresh observations.
+// It never grants media capacity, changes the ordinary backlog limit, or
+// interprets an enqueue as evidence of delivery.
+const RECEIPT_RECOVERY_WINDOW_MS: u64 = 8_000;
+const RECEIPT_RECOVERY_PROBES: u8 = 3;
+#[derive(Default)]
+struct ReceiptRecoveryBudget {
+    restart: u64,
+    armed_at: Option<u64>,
+    remaining: u8,
+    last_count: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReceiptDispatchContext {
+    pub(crate) now: u64,
+    pub(crate) ice_restart: u64,
+    pub(crate) proof_only: bool,
+}
+
+impl ReceiptRecoveryBudget {
+    fn observe(&mut self, context: ReceiptDispatchContext, count: u32, periodic: bool) -> bool {
+        if !periodic {
+            return false;
+        }
+        let ReceiptDispatchContext {
+            now, ice_restart, ..
+        } = context;
+        let delta = count.wrapping_sub(self.last_count.replace(count).unwrap_or(count));
+        if ice_restart > self.restart && ice_restart <= now {
+            self.restart = ice_restart;
+            self.remaining = 0;
+            if now - ice_restart <= RECEIPT_RECOVERY_WINDOW_MS
+                && self
+                    .armed_at
+                    .is_none_or(|at| now.saturating_sub(at) >= RECEIPT_RECOVERY_WINDOW_MS)
+            {
+                self.armed_at = Some(now);
+                self.remaining = RECEIPT_RECOVERY_PROBES;
+            }
+        }
+        if now.saturating_sub(self.restart) > RECEIPT_RECOVERY_WINDOW_MS {
+            self.remaining = 0;
+        }
+        ice_restart == self.restart && ice_restart <= now && delta > 0 && delta < 0x8000_0000
+    }
+
+    fn permit(&mut self, buffered: usize, size: usize, current_ingress: bool) -> Option<bool> {
+        if buffered <= 3 * size {
+            return Some(false);
+        }
+        // At most eight tiny numeric reports may exist even after restart;
+        // the extra allowance cannot be consumed by proof-only RR events.
+        if current_ingress && self.remaining > 0 && buffered <= 7 * size {
+            self.remaining -= 1;
+            return Some(true);
+        }
+        None
+    }
 }
 
 fn receipt_transport(legacy_mode: u8, audio_opted_in: bool, audio_open: bool) -> (u8, bool) {
@@ -667,25 +741,29 @@ impl AudioReceipts {
     }
 
     pub(crate) async fn report(
-        &self,
+        &mut self,
         mode: u8,
         sample: u32,
         received: u32,
         quiet_ms: u16,
         provenance: Option<AudioReceiptProvenance>,
-        proof_only: bool,
-    ) {
+        context: ReceiptDispatchContext,
+    ) -> ReceiptDispatch {
+        let proof_only = context.proof_only;
+        let moving = self.recovery.observe(context, received, !proof_only);
         if proof_only && mode != 4 {
-            return;
+            return ReceiptDispatch::Retired;
         }
         let legacy;
         let directional;
         let merged;
         let wire: &[u8] = if mode == 4 {
-            let Some(provenance) = provenance else { return };
+            let Some(provenance) = provenance else {
+                return ReceiptDispatch::Retired;
+            };
             merged = if proof_only {
                 let Some(wire) = audio_receipt_proof_wire_v4(provenance) else {
-                    return;
+                    return ReceiptDispatch::Retired;
                 };
                 wire
             } else {
@@ -693,36 +771,51 @@ impl AudioReceipts {
             };
             &merged
         } else if mode == 3 {
-            let Some(provenance) = provenance else { return };
+            let Some(provenance) = provenance else {
+                return ReceiptDispatch::Retired;
+            };
             directional = audio_receipt_wire_v3(sample, received, quiet_ms, provenance);
             &directional
         } else {
             let Some(value) = audio_receipt_wire(mode, sample, received, quiet_ms) else {
-                return;
+                return ReceiptDispatch::Retired;
             };
             legacy = value;
             &legacy
         };
         if self.mode() != mode {
-            return; // a negotiated upgrade cannot send an old-version sample
+            return ReceiptDispatch::Retired; // a negotiated upgrade cannot send an old-version sample
         }
         let Some(channel) = self.selected_channel(mode) else {
-            return;
+            return ReceiptDispatch::Retired;
         };
         // One authoritative stream, unchanged V4 wire and serial. The audio
         // lane is unordered, so loss of an older control message on the
         // ordered video lane cannot hold fresh evidence after a handover.
         // Older peers stay on their original stream; never send duplicates.
-        let _ = tokio::time::timeout(Duration::from_millis(40), async {
-            if channel.buffered_amount().await <= 3 * wire.len()
-                && self
-                    .selected_channel(mode)
-                    .is_some_and(|current| Arc::ptr_eq(&channel, &current))
+        let audio_lane = self.selection().1;
+        tokio::time::timeout(Duration::from_millis(40), async {
+            let buffered = channel.buffered_amount().await;
+            if !self
+                .selected_channel(mode)
+                .is_some_and(|current| Arc::ptr_eq(&channel, &current))
             {
-                let _ = channel.send(&Bytes::copy_from_slice(wire)).await;
+                return ReceiptDispatch::Retired;
+            }
+            let Some(recovery) = self.recovery.permit(
+                buffered,
+                wire.len(),
+                audio_lane && mode == 4 && !proof_only && quiet_ms <= 120 && moving,
+            ) else {
+                return ReceiptDispatch::Backlog;
+            };
+            match channel.send(&Bytes::copy_from_slice(wire)).await {
+                Ok(_) => ReceiptDispatch::Accepted { recovery },
+                Err(_) => ReceiptDispatch::Failed { recovery },
             }
         })
-        .await;
+        .await
+        .unwrap_or(ReceiptDispatch::TimedOut)
     }
 }
 
@@ -2017,6 +2110,77 @@ pub(super) mod tests {
                 },
             },
         }
+    }
+
+    #[test]
+    fn recovered_receipt_budget_is_bounded_to_current_ingress_after_restart() {
+        let mut budget = ReceiptRecoveryBudget::default();
+        let context = |now, ice_restart| ReceiptDispatchContext {
+            now,
+            ice_restart,
+            proof_only: false,
+        };
+        assert!(!budget.observe(context(100, 0), 10, true));
+        assert_eq!(
+            budget.permit(220, 55, true),
+            None,
+            "old path budget remains unchanged"
+        );
+        // Fresh RTP on a recovered route, but old control receipts still
+        // occupy more than the ordinary four-report soft budget.
+        assert!(!budget.observe(context(1000, 1000), 10, true));
+        assert_eq!(
+            budget.permit(220, 55, false),
+            None,
+            "quiet route cannot borrow capacity"
+        );
+        assert!(budget.observe(context(1250, 1000), 20, true));
+        assert_eq!(budget.permit(220, 55, true), Some(true));
+        assert_eq!(
+            budget.permit(165, 55, false),
+            Some(false),
+            "ordinary allowance unchanged"
+        );
+        assert!(!budget.observe(context(1300, 1000), 20, false));
+        assert_eq!(
+            budget.permit(275, 55, false),
+            None,
+            "RR-only event has no recovery allowance"
+        );
+        assert!(budget.observe(context(1500, 1000), 30, true));
+        assert_eq!(
+            budget.permit(440, 55, true),
+            None,
+            "absolute bound cannot grow"
+        );
+        assert_eq!(budget.permit(275, 55, true), Some(true));
+        assert!(budget.observe(context(1750, 1000), 40, true));
+        assert_eq!(budget.permit(330, 55, true), Some(true));
+        assert!(budget.observe(context(2000, 1000), 50, true));
+        assert_eq!(
+            budget.permit(385, 55, true),
+            None,
+            "only three extra admissions"
+        );
+        assert!(budget.observe(context(2250, 2200), 60, true));
+        assert_eq!(
+            budget.permit(220, 55, true),
+            None,
+            "rapid restart cannot refill allowance"
+        );
+        assert!(budget.observe(context(11000, 11000), 70, true));
+        assert!(
+            !budget.observe(context(11250, 1000), 80, true),
+            "old restart cannot authorize probe"
+        );
+        assert!(budget.observe(context(11500, 11000), 90, true));
+        assert_eq!(budget.permit(220, 55, true), Some(true));
+        assert!(budget.observe(context(19200, 11000), 100, true));
+        assert_eq!(
+            budget.permit(275, 55, true),
+            None,
+            "recovery allowance expires"
+        );
     }
 
     #[test]
