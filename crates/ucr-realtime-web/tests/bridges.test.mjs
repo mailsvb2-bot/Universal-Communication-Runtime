@@ -17,7 +17,7 @@ function mockFetchSequence(handlers) {
   const calls = [];
   const fetchImpl = async (url, init) => {
     const body = JSON.parse(init.body);
-    calls.push({ url, credentials: init.credentials, body });
+    calls.push({ url, method: init.method, credentials: init.credentials, headers: init.headers, body });
     const handler = handlers.shift();
     assert.ok(handler, `Unexpected fetch call to ${url}`);
     const res = await handler(url, body);
@@ -125,6 +125,12 @@ test("phone -> OTP -> 2FA -> active -> dialogs -> poll -> reply -> revoke -> re-
   assert.equal(ctrl.state.authState, "awaiting_qr");
   assert.equal(ctrl.state.challengePayload, "tg://login?token=abc");
   assert.equal(calls.length, 10);
+  for (const call of calls) {
+    assert.equal(call.method, "POST");
+    assert.equal(call.credentials, "same-origin");
+    assert.equal(call.headers["Content-Type"], "application/json");
+    assert.equal(call.headers["X-UCR-First-Party-Request"], "v1");
+  }
 });
 
 test("network error and server 401 fail closed without localStorage fallback", async () => {
@@ -241,6 +247,7 @@ test("switching provider to WhatsApp Linked Devices updates default slot and com
   await ctrl.loadDialogs();
   assert.equal(ctrl.state.dialogs.length, 1);
   assert.equal(ctrl.state.dialogs[0].title, "Bob WhatsApp");
+  assert.equal(calls[1].headers["X-UCR-First-Party-Request"], "v1");
   assert.equal(calls[1].body.providerId, "vendor.whatsapp.personal");
   assert.equal(calls[1].body.integrationId, "wa-personal-primary");
 });
