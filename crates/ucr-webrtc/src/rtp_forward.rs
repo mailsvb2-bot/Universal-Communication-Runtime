@@ -26,6 +26,7 @@ use ucr_model::SessionId;
 use webrtc::util::MarshalSize as _;
 use webrtc::{
     api::media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine},
+    dtls_transport::dtls_transport_state::RTCDtlsTransportState,
     peer_connection::{RTCPeerConnection, peer_connection_state::RTCPeerConnectionState},
     rtcp::{
         self, payload_feedbacks::full_intra_request::FullIntraRequest,
@@ -34,7 +35,7 @@ use webrtc::{
         sender_report::SenderReport, transport_feedbacks::transport_layer_nack::TransportLayerNack,
     },
     rtp_transceiver::{
-        RTCPFeedback, RTCRtpTransceiverInit,
+        RTCPFeedback, RTCRtpTransceiver, RTCRtpTransceiverInit,
         rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
         rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
@@ -430,6 +431,8 @@ pub struct RtpStreamFlowCounters {
     pub egress_packets: u64,
     pub write_failures: u64,
     pub write_timeouts: u64,
+    pub transport_not_ready: u64,
+    pub direction_not_ready: u64,
     pub stale_routes: u64,
     pub missing_recipients: u64,
     pub replaced_endpoints: u64,
@@ -445,6 +448,8 @@ struct StreamFlow {
     egress: AtomicU64,
     write_failures: AtomicU64,
     write_timeouts: AtomicU64,
+    transport_not_ready: AtomicU64,
+    direction_not_ready: AtomicU64,
     stale: AtomicU64,
     missing: AtomicU64,
     replaced: AtomicU64,
@@ -472,6 +477,8 @@ impl StreamFlow {
             egress_packets: self.egress.load(Ordering::Relaxed),
             write_failures: self.write_failures.load(Ordering::Relaxed),
             write_timeouts: self.write_timeouts.load(Ordering::Relaxed),
+            transport_not_ready: self.transport_not_ready.load(Ordering::Relaxed),
+            direction_not_ready: self.direction_not_ready.load(Ordering::Relaxed),
             stale_routes: self.stale.load(Ordering::Relaxed),
             missing_recipients: self.missing.load(Ordering::Relaxed),
             replaced_endpoints: self.replaced.load(Ordering::Relaxed),
@@ -497,6 +504,8 @@ fn active_stream_flows() -> [RtpStreamFlowCounters; 3] {
             total.egress_packets += item.egress_packets;
             total.write_failures += item.write_failures;
             total.write_timeouts += item.write_timeouts;
+            total.transport_not_ready += item.transport_not_ready;
+            total.direction_not_ready += item.direction_not_ready;
             total.stale_routes += item.stale_routes;
             total.missing_recipients += item.missing_recipients;
             total.replaced_endpoints += item.replaced_endpoints;
@@ -565,6 +574,9 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
 
 struct RtpEndpoint {
     peer: Weak<RTCPeerConnection>,
+    send_transceivers: OnceLock<[Weak<RTCRtpTransceiver>; 3]>,
+    dtls_ready: AtomicBool,
+    audio_direction_ready: AtomicBool,
     // Accessed under HUB alongside the identity and current route snapshot.
     failed: AtomicBool,
     transport_generation: AtomicU64,
@@ -815,6 +827,21 @@ impl PacketHistory {
         self.generations = generations;
         self.reference_pending = true;
         true
+    }
+
+    /// The caller has not attempted a write: no SRTP index was consumed for
+    /// the skipped packet. Before the next authorized send, rebase from the
+    /// last allocated index (including uncertain writes), never from the
+    /// last successful write. The paused leg must not bank old repairs.
+    fn suspend_before_write(
+        &mut self,
+        source: &str,
+        owner: &Arc<RtpEndpoint>,
+        subscriber: &RtpEndpoint,
+    ) {
+        if self.bound_to(source, owner, owner.leg_generations(subscriber)) {
+            self.reset_keep_numbering();
+        }
     }
 
     fn mark_padding_gap(&mut self, first: u16, count: u16) {
@@ -1097,6 +1124,14 @@ pub(crate) async fn prepare_rtp_session(
             init(),
         )
         .await?;
+    endpoint
+        .send_transceivers
+        .set([
+            Arc::downgrade(&audio_transceiver),
+            Arc::downgrade(&video_transceiver),
+            Arc::downgrade(&screen_transceiver),
+        ])
+        .map_err(|_| webrtc::Error::ErrConnectionClosed)?;
     let screen_transceiver_ref = Arc::downgrade(&screen_transceiver);
     let own = key(session_id);
     if let Ok(mut hub) = HUB.lock() {
@@ -1660,6 +1695,44 @@ impl PublisherSequence {
     }
 }
 
+/// A negotiated route can exist before DTLS/SRTP or before a transceiver
+/// may send. Do not allocate a subscriber sequence in a known no-write
+/// interval; every uncertain actual write still consumes its sequence.
+fn admit_before_numbering(
+    source: (&str, &Arc<RtpEndpoint>),
+    recipient: (&str, &Arc<RtpEndpoint>),
+    kind: RtpRouteKind,
+    flow: &StreamFlow,
+) -> bool {
+    let count = match recipient.1.egress_admission(kind) {
+        EgressAdmission::Ready => return true,
+        EgressAdmission::TransportNotReady => &flow.transport_not_ready,
+        EgressAdmission::DirectionNotReady => &flow.direction_not_ready,
+    };
+    count.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut history) = recipient.1.outbound(kind).0.lock()
+        && route_allowed(source.0, source.1, recipient.0, recipient.1, kind)
+    {
+        history.suspend_before_write(source.0, source.1, recipient.1);
+    }
+    false
+}
+
+fn authorize_packet_egress(
+    source: (&str, &Arc<RtpEndpoint>),
+    recipient: (&str, &Arc<RtpEndpoint>),
+    kind: RtpRouteKind,
+    bytes: usize,
+    flow: &StreamFlow,
+) -> bool {
+    if let Err(reason) = charge_route(source.0, source.1, recipient.0, recipient.1, kind, bytes) {
+        flow.record_drop(reason);
+        return false;
+    }
+    flow.authorized.fetch_add(1, Ordering::Relaxed);
+    admit_before_numbering(source, recipient, kind, flow)
+}
+
 async fn forward_track(
     track: Arc<TrackRemote>,
     kind: RtpRouteKind,
@@ -1719,18 +1792,15 @@ async fn forward_track(
         packet.header.extensions.clear();
         packet.header.extension_profile = 0;
         for (target_id, target) in &routes {
-            if let Err(reason) = charge_route(
-                &source_id,
-                &own,
-                target_id,
-                target,
+            if !authorize_packet_egress(
+                (&source_id, &own),
+                (target_id, target),
                 kind,
                 ingress_bytes.saturating_add(packet.marshal_size()),
+                flow,
             ) {
-                flow.record_drop(reason);
                 continue;
             }
-            flow.authorized.fetch_add(1, Ordering::Relaxed);
             let (history, local) = target.outbound(kind);
             // Subscriber-leg numbering (see `LegNumbering`); padding gaps are
             // recorded in the same leg space the subscriber NACKs in.
@@ -2020,7 +2090,56 @@ pub(crate) const RTP_VIDEO_STREAM_ID: &str = "ucr-e2ee";
 /// r12: separate stream id for audio, so speech is not lip-synced to video.
 pub(crate) const RTP_AUDIO_STREAM_ID: &str = "ucr-e2ee-audio";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EgressAdmission {
+    Ready,
+    TransportNotReady,
+    DirectionNotReady,
+}
+
 impl RtpEndpoint {
+    fn egress_admission(&self, kind: RtpRouteKind) -> EgressAdmission {
+        let dtls_ready = self
+            .peer
+            .upgrade()
+            .is_some_and(|peer| peer.dtls_transport().state() == RTCDtlsTransportState::Connected);
+        let direction_ready = self
+            .send_transceivers
+            .get()
+            .and_then(|tracks| tracks[kind.index()].upgrade())
+            .is_some_and(|transceiver| transceiver.current_direction().has_send());
+        self.observe_egress_admission(kind, dtls_ready, direction_ready)
+    }
+
+    fn observe_egress_admission(
+        &self,
+        kind: RtpRouteKind,
+        dtls_ready: bool,
+        direction_ready: bool,
+    ) -> EgressAdmission {
+        // Only a positively observed transition invalidates receipt evidence.
+        // Pausing video/screen alone must not tear down the speech proof.
+        if self.dtls_ready.swap(dtls_ready, Ordering::AcqRel) && !dtls_ready {
+            self.feedback_epoch.fetch_add(1, Ordering::Release);
+        }
+        if kind == RtpRouteKind::Audio
+            && self
+                .audio_direction_ready
+                .swap(dtls_ready && direction_ready, Ordering::AcqRel)
+            && dtls_ready
+            && !direction_ready
+        {
+            self.feedback_epoch.fetch_add(1, Ordering::Release);
+        }
+        if !dtls_ready {
+            EgressAdmission::TransportNotReady
+        } else if !direction_ready {
+            EgressAdmission::DirectionNotReady
+        } else {
+            EgressAdmission::Ready
+        }
+    }
+
     fn new(peer: Weak<RTCPeerConnection>) -> Self {
         // r12: audio is its own media stream (msid "ucr-e2ee-audio audio").
         // A shared stream id puts Opus into the browser's lip-sync group with
@@ -2039,6 +2158,9 @@ impl RtpEndpoint {
         };
         Self {
             peer,
+            send_transceivers: OnceLock::new(),
+            dtls_ready: AtomicBool::new(false),
+            audio_direction_ready: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             transport_generation: AtomicU64::new(0),
             last_ice_restart_ms: AtomicU64::new(0),
@@ -2855,6 +2977,90 @@ mod tests {
         let mut p = packet(2, 30_002, 1_927);
         history.numbering.map(&mut p, 48_000, 10_580);
         assert_eq!(p.header.sequence_number, 2);
+    }
+
+    #[test]
+    fn known_pre_send_suspension_does_not_allocate_indices_or_reuse_uncertain_writes() {
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = RtpEndpoint::new(Weak::new());
+        let packet = |seq: u16, ts: u32| webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                ssrc: 7,
+                sequence_number: seq,
+                timestamp: ts,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut history = PacketHistory::new();
+        assert!(history.bind("source", &publisher, &subscriber, 100, 1_000));
+        let mut first = packet(100, 5_000);
+        assert!(history.numbering.map(&mut first, 48_000, 1_000));
+        let mut uncertain = packet(101, 5_960);
+        assert!(history.numbering.map(&mut uncertain, 48_000, 1_020));
+        // A write could have consumed the index even if no receipt arrived.
+        // Another route cannot suspend the currently bound owner.
+        history.suspend_before_write("unrelated", &publisher, &subscriber);
+        assert!(history.owner.is_some());
+        // Known transport suspension happens before mapping; an arbitrary
+        // number of skipped packets cannot create a new subscriber hole.
+        for _ in 0..50 {
+            history.suspend_before_write("source", &publisher, &subscriber);
+        }
+        assert!(history.owner.is_none());
+        assert_eq!(history.numbering.last.unwrap().0, 101);
+        assert!(history.bind("source", &publisher, &subscriber, 250, 4_000));
+        let mut resumed = packet(250, 150_000);
+        assert!(history.numbering.map(&mut resumed, 48_000, 4_000));
+        assert_eq!(resumed.header.sequence_number, 102);
+        assert!(resumed.header.timestamp > uncertain.header.timestamp);
+        assert!(history.reference_pending);
+        let mut late = packet(249, 149_040);
+        assert!(!history.numbering.map(&mut late, 48_000, 4_020));
+    }
+
+    #[test]
+    fn readiness_revokes_only_current_speech_evidence() {
+        use EgressAdmission::{DirectionNotReady, Ready, TransportNotReady};
+        let endpoint = RtpEndpoint::new(Weak::new());
+        assert_eq!(
+            endpoint.egress_admission(RtpRouteKind::Audio),
+            TransportNotReady
+        );
+        assert_eq!(
+            endpoint.observe_egress_admission(RtpRouteKind::Audio, true, true),
+            Ready
+        );
+        assert_eq!(endpoint.feedback_epoch.load(Ordering::Acquire), 0);
+        assert_eq!(
+            endpoint.observe_egress_admission(RtpRouteKind::Video, true, false),
+            DirectionNotReady
+        );
+        assert_eq!(endpoint.feedback_epoch.load(Ordering::Acquire), 0);
+        assert_eq!(
+            endpoint.observe_egress_admission(RtpRouteKind::Audio, true, false),
+            DirectionNotReady
+        );
+        assert_eq!(endpoint.feedback_epoch.load(Ordering::Acquire), 1);
+        assert_eq!(
+            endpoint.observe_egress_admission(RtpRouteKind::Audio, true, true),
+            Ready
+        );
+        assert_eq!(
+            endpoint.observe_egress_admission(RtpRouteKind::Video, false, false),
+            TransportNotReady
+        );
+        assert_eq!(endpoint.feedback_epoch.load(Ordering::Acquire), 2);
+        assert_eq!(
+            endpoint.observe_egress_admission(RtpRouteKind::Audio, false, false),
+            TransportNotReady
+        );
+        assert_eq!(endpoint.feedback_epoch.load(Ordering::Acquire), 2);
+        assert_eq!(
+            endpoint.observe_egress_admission(RtpRouteKind::Audio, true, true),
+            Ready
+        );
+        assert_eq!(endpoint.feedback_epoch.load(Ordering::Acquire), 2);
     }
 
     #[tokio::test]
