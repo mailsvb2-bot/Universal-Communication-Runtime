@@ -3315,5 +3315,81 @@ await check("R15 release of a completed speech hold survives one busy camera mut
   }
 });
 
+await check("R15 quality transition preserves earned movement before spending extra detail",async()=>{
+  for(const mode of ["current","cached","budget-drop","missing-receipt","changed-sender","speech-pressure"]){
+    const s=audioQueue(senderWithFeedback(312632)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let audioId="speech",videoId="camera",receipt=true;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:audioId,ssrc:17});
+      Object.assign(rows.get("ov"),{id:videoId,pliCount:0});return rows;};
+    s.c.ucrRtpReceipt=()=>receipt?{flowing:4,delta:8,at:s.now,
+      fast:{windows:3,sent:38,received:38,since:s.now-750,at:s.now}}:null;
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.remoteLoss=0;st.videoLoss=0;});
+    await s.step(2,st=>{st.bwe=312632;st.remoteLoss=0;st.videoLoss=0;});
+    const h=H(s),pre=h.quality.videoFps;
+    assert.equal(h.quality.videoCapBps,24000,mode+" initial bounded cap");
+    assert.ok(pre>8,mode+" initial proven movement");
+    await s.step(1,st=>{st.bwe=312632;st.remoteLoss=0;st.videoLoss=0;});
+    assert.equal(h.quality.target,1,mode);
+    assert.ok(h.quality.videoCapBps>24000,mode+" should release detail when the path proves it");
+    assert.equal(h.quality.videoFps,pre,mode+" cap release must not cut earned movement");
+    const before=h.quality.audioCapBps;
+    const reserve=Math.max(h.voice.measuredWireBps,s.c.ucrVoiceWireBps(before,h.voice.overheadBytes,h.voice.budgetPtime));
+    assert.ok(reserve+h.quality.videoCapBps+4000+h.quality.videoFps*2*8*Math.max(160,h.voice.overheadBytes)<=s.bwe*.8);
+    if(mode==="cached"||mode==="missing-receipt"||mode==="changed-sender")s.reportTimestamp=s.now;
+    if(mode==="missing-receipt")receipt=false;
+    if(mode==="changed-sender")videoId="replacement";
+    if(mode==="speech-pressure")s.bufferMs=500;
+    await s.step(mode==="speech-pressure"?2:1,st=>{if(mode==="budget-drop")st.bwe=200000;});
+    if(mode==="current"||mode==="cached")assert.equal(h.quality.videoFps,pre,mode+" no oscillation");
+    else if(mode==="budget-drop")assert.ok(h.quality.videoFps<=pre,mode+" recalculate available wire");
+    else assert.ok(h.quality.videoFps<=8,mode+" invalid evidence revokes high cadence");
+  }
+});
+
+await check("R15 a single proven sparse video packet loss cannot blank an advancing bounded camera",async()=>{
+  for(const mode of ["single","second-loss","two-packets","unknown-counter","stale-motion","wrong-sender","voice-severe","video-severe","camera-off","no-progress"]){
+    const s=audioQueue(senderWithFeedback(232609)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let phase=0,videoId="camera",videoLost=0;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:"speech",ssrc:17});
+      Object.assign(rows.get("ov"),{id:videoId,pliCount:0});if(s.noAudioReport)rows.delete("ra");
+      if(rows.has("rv")&&!(phase&&mode==="unknown-counter"))rows.get("rv").packetsLost=videoLost;
+      return rows;};
+    s.c.ucrRtpReceipt=()=>({flowing:2,delta:8,at:s.now,
+      fast:phase?null:{windows:2,sent:25,received:24,since:s.now-700,at:s.now},
+      motionIngress:{windows:phase?3:2,sent:phase?37:25,received:phase?35:24,since:s.now-750,
+        at:s.now-(phase&&mode==="stale-motion"?1000:0)}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;});
+    await s.step(1,st=>{st.bwe=232609;st.noFeedback=false;st.noAudioReport=false;st.remoteLoss=13/256;st.remoteLost=4;st.videoLoss=0;});
+    const h=H(s),pre=h.quality.videoFps;
+    assert.equal(h.quality.videoCapBps,24000,mode+" first bounded picture");
+    assert.equal(h.quality.target,1,mode);
+    assert.ok(pre>=5&&pre<=15,mode+" already moving picture");
+    const voice=h.quality.audioCapBps;phase=1;
+    if(mode==="wrong-sender")videoId="new-camera";
+    if(mode==="camera-off")s.camera.enabled=false;
+    if(mode==="no-progress")await s.step(2,st=>{st.noVideo=true;st.videoTimestamp=s.now-2000;});
+    videoLost=mode==="two-packets"?2:1;
+    await s.step(1,st=>{st.remoteLoss=mode==="voice-severe"?.12:10/256;st.remoteLost+=2;
+      st.videoLoss=mode==="video-severe"?.39:51/256;});
+    if(mode==="single"||mode==="second-loss"){
+      assert.equal(h.quality.target,1,mode+" already advancing camera must stay visible");
+      assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.video.lossCap,1,"severe percentage still restricts resolution");
+      assert.equal(h.quality.sparseVideoRetained,true);
+      assert.ok(h.quality.videoFps<=Math.min(pre,8),"loss must not earn higher cadence");
+      assert.equal(h.quality.audioCapBps,voice);
+      if(mode==="second-loss")videoLost++;
+      await s.step(1,st=>{st.remoteLoss=10/256;st.videoLoss=mode==="second-loss"?51/256:0;});
+      assert.equal(h.quality.sparseVideoRetained,false,"a second report may not extend the sparse exception");
+      if(mode==="second-loss")assert.equal(h.quality.target,0,"second adverse video report stops the picture");
+    }else{
+      assert.equal(h.quality.sparseVideoRetained,false,mode);
+      assert.equal(h.quality.target,0,mode+" must not retain an unsupported camera");
+    }
+  }
+});
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");
