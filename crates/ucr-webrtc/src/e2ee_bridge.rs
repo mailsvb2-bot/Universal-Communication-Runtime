@@ -558,12 +558,24 @@ impl LiveWebRtcE2eeChannel {
 // this boundary. A control hint never selects the v2 media transport.
 /// Numeric path evidence only: no participant identity, SSRC, media or key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AudioMergeProvenance {
+    pub(crate) raw: u8,
+    pub(crate) merged: u8,
+    pub(crate) age_ms: u16,
+    /// Opaque observation IDs, not RTP sequences or participant identities.
+    pub(crate) report_serial: u32,
+    pub(crate) held_serial: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AudioReceiptProvenance {
     pub(crate) generation: u64,
     pub(crate) epoch: u64,
     /// Latest independent report from the exact single authorized subscriber.
     /// Missing is deliberately distinct from an observed zero-loss interval.
     pub(crate) downlink: Option<(u8, u16)>,
+    pub(crate) downlink_serial: u32,
+    pub(crate) merge: Option<AudioMergeProvenance>,
 }
 
 pub(crate) struct AudioReceipts {
@@ -586,7 +598,12 @@ impl AudioReceipts {
     ) {
         let legacy;
         let directional;
-        let wire: &[u8] = if mode == 3 {
+        let merged;
+        let wire: &[u8] = if mode == 4 {
+            let Some(provenance) = provenance else { return };
+            merged = audio_receipt_wire_v4(sample, received, quiet_ms, provenance);
+            &merged
+        } else if mode == 3 {
             let Some(provenance) = provenance else { return };
             directional = audio_receipt_wire_v3(sample, received, quiet_ms, provenance);
             &directional
@@ -622,6 +639,7 @@ fn audio_receipt_hint(data: &[u8]) -> Option<u8> {
         b"UCRMON01" => Some(1),
         b"UCRMON02" => Some(2),
         b"UCRMON03" => Some(3),
+        b"UCRMON04" => Some(4),
         _ => None,
     }
 }
@@ -660,6 +678,32 @@ fn audio_receipt_wire_v3(
         wire[34] = 1;
         wire[35] = fraction;
         wire[36..38].copy_from_slice(&age_ms.to_be_bytes());
+    }
+    wire
+}
+
+// V4 preserves V3 bytes and identifies the raw/merged RR that actually
+// passed the SFU writer. Repeated held downstream pressure retains one
+// opaque identity. Missing provenance cannot be interpreted as clean.
+fn audio_receipt_wire_v4(
+    sample: u32,
+    received: u32,
+    quiet_ms: u16,
+    provenance: AudioReceiptProvenance,
+) -> [u8; 55] {
+    let mut wire = [0; 55];
+    wire[..38].copy_from_slice(&audio_receipt_wire_v3(
+        sample, received, quiet_ms, provenance,
+    ));
+    wire[..8].copy_from_slice(b"UCRRTP04");
+    wire[51..55].copy_from_slice(&provenance.downlink_serial.to_be_bytes());
+    if let Some(row) = provenance.merge {
+        wire[38] = 1;
+        wire[39] = row.raw;
+        wire[40] = row.merged;
+        wire[41..43].copy_from_slice(&row.age_ms.to_be_bytes());
+        wire[43..47].copy_from_slice(&row.report_serial.to_be_bytes());
+        wire[47..51].copy_from_slice(&row.held_serial.to_be_bytes());
     }
     wire
 }
@@ -2484,6 +2528,8 @@ mod audio_receipt_version_tests {
             generation: 7,
             epoch: 11,
             downlink: None,
+            downlink_serial: 0,
+            merge: None,
         };
         let absent = audio_receipt_wire_v3(5, 80, 31, proof);
         let clean = audio_receipt_wire_v3(
@@ -2514,5 +2560,44 @@ mod audio_receipt_version_tests {
         assert_eq!(&absent[34..], &[0, 0, 0, 0]);
         assert_eq!(&clean[34..], &[1, 0, 0, 88]);
         assert_eq!(&lossy[34..], &[1, 37, 3, 132]);
+    }
+
+    #[test]
+    fn merged_receipt_v4_preserves_legacy_wire_and_distinguishes_held_report_identity() {
+        assert_eq!(audio_receipt_hint(b"UCRMON04"), Some(4));
+        assert_eq!(audio_receipt_hint(b"UCRMON04extra"), None);
+        let proof = AudioReceiptProvenance {
+            generation: 7,
+            epoch: 11,
+            downlink: Some((14, 88)),
+            downlink_serial: 9,
+            merge: Some(AudioMergeProvenance {
+                raw: 0,
+                merged: 14,
+                age_ms: 91,
+                report_serial: 17,
+                held_serial: 9,
+            }),
+        };
+        let modern = audio_receipt_wire_v4(5, 80, 31, proof);
+        let legacy = audio_receipt_wire_v3(5, 80, 31, proof);
+        assert_eq!(&modern[..8], b"UCRRTP04");
+        assert_eq!(&modern[8..38], &legacy[8..]);
+        assert_eq!(&modern[38..43], &[1, 0, 14, 0, 91]);
+        assert_eq!(&modern[43..47], &17u32.to_be_bytes());
+        assert_eq!(&modern[47..51], &9u32.to_be_bytes());
+        assert_eq!(&modern[51..55], &9u32.to_be_bytes());
+        let absent = audio_receipt_wire_v4(
+            5,
+            80,
+            31,
+            AudioReceiptProvenance {
+                merge: None,
+                downlink: None,
+                downlink_serial: 0,
+                ..proof
+            },
+        );
+        assert_eq!(&absent[34..], &[0; 21]);
     }
 }

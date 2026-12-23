@@ -591,9 +591,10 @@ await check("R15 higher receipt negotiation survives loss and V1/V2 fallback wit
     assert.equal(combined.directional.observedAt,s.now-60);
     inject(2,8,212); // exact older version cannot replace the V3 proof
     assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).directional.fraction,0);
-    const negotiated=hints.length;
+    const oldHints=hints.filter(x=>x!=="UCRMON04").length;
     await s.step(8);
-    assert.equal(hints.length,negotiated,"negotiated V3 never sends extra opt-ins");
+    assert.equal(hints.filter(x=>x!=="UCRMON04").length,oldHints,"V4 negotiation must never restart older opt-ins");
+    assert.equal(hints.filter(x=>x==="UCRMON04").length,3,"the new optional proof has bounded retries after V3");
     assert.equal(s.requests,0,"absent receipt is not a transport outage");
   }
 });
@@ -636,6 +637,66 @@ await check("R15 directional receipt rejects old publisher epochs, gaps and miss
       assert.equal(result.fast.received,8,"old or malformed evidence cannot extend the window");
       assert.equal(result.directional.observedAt,s.now-310);
     }else assert.equal(result.directional.fraction,0);
+  }
+});
+
+await check("R15 merge provenance is opt-in, exact and invalidated by a new publisher epoch",async()=>{
+  for(const mode of ["valid","unknown","old-version","bad-fraction","bad-held","stale","new-epoch","wrong-peer"]){
+    const s=privateEndpoint("wifi"),c=s.c,hints=[];
+    const channel={readyState:"open",bufferedAmount:0,send:wire=>hints.push(new TextDecoder().decode(wire))};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    await s.step(1);assert.deepEqual(hints,["UCRMON03"]);
+    const inject=(version,seq,count,opts={})=>{
+      const wire=new Uint8Array(version===4?55:38);wire.set(new TextEncoder().encode("UCRRTP0"+version));
+      const d=new DataView(wire.buffer);
+      d.setUint32(8,seq);d.setUint32(12,count);d.setUint16(16,60);d.setBigUint64(18,4n);d.setBigUint64(26,opts.epoch??7n);
+      d.setUint8(34,1);d.setUint8(35,20);d.setUint16(36,60);
+      if(version===4&&!opts.unknown){d.setUint8(38,1);d.setUint8(39,opts.raw??2);d.setUint8(40,opts.merged??20);
+        d.setUint16(41,opts.age??100);d.setUint32(43,opts.report??17);d.setUint32(47,opts.held??9);}
+      if(version===4)d.setUint32(51,opts.downlinkSerial??9);
+      assert.equal(c.ucrReceiveRtpReceipt(opts.channel??channel,wire.buffer),true);
+    };
+    inject(3,1,100);await s.step(1);
+    assert.equal(hints.at(-1),"UCRMON04");
+    s.now+=250;s.sealed+=4;inject(4,2,104);
+    s.now+=250;s.sealed+=4;inject(4,3,108);
+    s.now+=250;s.sealed+=4;inject(4,4,112);
+    const before=c.ucrRtpReceipt(c.peer,s.now,false);
+    assert.equal(before.merge.reportSerial,17);assert.equal(before.merge.heldSerial,9);assert.equal(before.merge.raw,2);
+    s.now+=250;s.sealed+=4;
+    inject(mode==="old-version"?3:4,5,116,{report:18,unknown:mode==="unknown",
+      raw:mode==="bad-fraction"?21:2,held:mode==="bad-held"?0:9,age:mode==="stale"?1501:100,
+      epoch:mode==="new-epoch"?8n:7n,channel:mode==="wrong-peer"?{...channel}:channel});
+    const result=c.ucrRtpReceipt(c.peer,s.now,false);
+    if(mode==="unknown")assert.ok(!result?.merge);
+    else if(mode==="new-epoch"){assert.ok(!result?.fast);assert.equal(result?.merge?.publisherEpoch,8n);}
+    else if(mode==="valid")assert.equal(result.merge.reportSerial,18);
+    else assert.equal(result.merge.reportSerial,17,"invalid/delayed feedback cannot replace proof");
+    assert.equal(s.requests,0,"numeric proof is not transport authority");
+  }
+});
+
+await check("R15 same-epoch V3 to V4 negotiation preserves only contiguous ingress",async()=>{
+  for(const mode of ["contiguous","gap","epoch","old-serial"]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    const channel={readyState:"open",send:()=>{}};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    await s.step(1);
+    const inject=(version,seq,count,epoch=7n)=>{
+      const wire=new Uint8Array(version===4?55:38);wire.set(new TextEncoder().encode("UCRRTP0"+version));
+      const d=new DataView(wire.buffer);
+      d.setUint32(8,seq);d.setUint32(12,count);d.setUint16(16,60);d.setBigUint64(18,4n);d.setBigUint64(26,epoch);
+      assert.equal(c.ucrReceiveRtpReceipt(channel,wire.buffer),true);
+    };
+    inject(3,1,100);s.now+=250;s.sealed+=4;inject(3,2,104);s.now+=250;s.sealed+=4;inject(3,3,108);
+    assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).fast.received,8);
+    s.now+=250;s.sealed+=4;inject(4,mode==="gap"?5:mode==="old-serial"?2:4,112,mode==="epoch"?8n:7n);
+    const result=c.ucrRtpReceipt(c.peer,s.now,false);
+    if(mode==="contiguous")assert.equal(result.fast.received,12);
+    else if(mode==="old-serial"){assert.equal(result.fast.received,8);assert.equal(c.peer.__ucrReceipts.version,3);}
+    else assert.ok(!result?.fast,mode);
   }
 });
 

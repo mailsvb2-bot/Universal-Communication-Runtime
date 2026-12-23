@@ -1728,6 +1728,13 @@ fn retire_unwritten_leg(
         if exact {
             loss.reports.remove(recipient.0);
         }
+        if loss
+            .transmitted_audio
+            .as_ref()
+            .is_some_and(|row| row.receiver.ptr_eq(&Arc::downgrade(recipient.1)))
+        {
+            loss.transmitted_audio = None;
+        }
     }
 }
 
@@ -2139,6 +2146,7 @@ impl StreamFeedback {
     fn bind(&self, ssrc: u32) {
         if let Ok(mut loss) = self.loss.lock() {
             loss.reports.clear();
+            loss.transmitted_audio = None;
             self.ext_seq.store(0, Ordering::Relaxed);
             self.ssrc.store(ssrc, Ordering::Relaxed);
         }
@@ -2301,6 +2309,8 @@ impl RtpEndpoint {
 /// The SFU terminates RTCP per leg. Relay only loss fractions, never
 /// subscriber identifiers, media, keys or the subscriber's sequence space.
 struct LossObservation {
+    /// Opaque per-publisher observation ID; never an RTP sequence number.
+    serial: u32,
     fraction: u8,
     // Only a receiver report ending on confirmed current-path RTP can
     // make an independent zero into affirmative directional evidence.
@@ -2314,6 +2324,23 @@ struct LossObservation {
 #[derive(Default)]
 struct SubscriberLoss {
     reports: HashMap<String, LossObservation>,
+    next_serial: u32,
+    transmitted_audio: Option<TransmittedAudioReport>,
+    next_report_serial: u32,
+}
+
+struct TransmittedAudioReport {
+    serial: u32,
+    raw: u8,
+    merged: u8,
+    held_serial: u32,
+    at: u64,
+    highest: u32,
+    ssrc: u32,
+    receiver: Weak<RtpEndpoint>,
+    generations: (u64, u64),
+    feedback_epochs: (u64, u64),
+    leg_revision: u64,
 }
 
 impl SubscriberLoss {
@@ -2329,9 +2356,11 @@ impl SubscriberLoss {
         self.reports
             .retain(|_, report| now.saturating_sub(report.at) < RTP_LOSS_REPORT_TTL_MS);
         if self.reports.len() < RTP_MAX_SESSIONS || self.reports.contains_key(id) {
+            self.next_serial = self.next_serial.wrapping_add(1).max(1);
             self.reports.insert(
                 id.to_owned(),
                 LossObservation {
+                    serial: self.next_serial,
                     fraction: observation.0,
                     current_egress: observation.1,
                     at: now,
@@ -2360,14 +2389,19 @@ impl SubscriberLoss {
     /// r14, audio only: the latest report of each subscriber remains the
     /// current estimate of its downlink until that subscriber reports again
     /// (a 0 % report clears it) or `hold_ms` passes. Never drains.
-    fn worst_held(&mut self, now: u64, hold_ms: u64) -> Option<u8> {
+    fn held_observation(&mut self, now: u64, hold_ms: u64) -> Option<&LossObservation> {
         self.reports
             .retain(|_, report| now.saturating_sub(report.at) < hold_ms);
         self.reports
             .values()
+            .filter(|report| report.fraction > 0)
+            .max_by_key(|report| (report.fraction, report.at))
+    }
+
+    #[cfg(test)]
+    fn worst_held(&mut self, now: u64, hold_ms: u64) -> Option<u8> {
+        self.held_observation(now, hold_ms)
             .map(|report| report.fraction)
-            .filter(|fraction| *fraction > 0)
-            .max()
     }
 
     /// Coalesce one batch per tick. Replaying a single lossy RR at 4 Hz
@@ -2535,6 +2569,85 @@ fn take_feedback(
 #[derive(Clone, Default)]
 pub(crate) struct AudioDownlinkFeedback(Arc<OnceLock<(String, Weak<RtpEndpoint>)>>);
 
+struct AudioLossSnapshot {
+    id: String,
+    publisher: Arc<RtpEndpoint>,
+    ssrc: u32,
+    held: Option<(u8, u32)>,
+    direct: Option<AudioReportLeg>,
+}
+
+struct AudioReportLeg {
+    subscriber: String,
+    target: Arc<RtpEndpoint>,
+    generations: (u64, u64),
+    feedback_epochs: (u64, u64),
+    revision: u64,
+}
+
+impl AudioReportLeg {
+    fn current(&self, id: &str, publisher: &Arc<RtpEndpoint>) -> bool {
+        direct_audio_route(id, publisher).is_some_and(|(subscriber, target)| {
+            subscriber == self.subscriber && Arc::ptr_eq(&target, &self.target)
+        }) && self.generations == publisher.leg_generations(&self.target)
+            && self.feedback_epochs == publisher.feedback_epochs(&self.target)
+            && self
+                .target
+                .audio_history
+                .lock()
+                .ok()
+                .is_some_and(|history| {
+                    history.binding_revision == self.revision
+                        && history.bound_to(id, publisher, self.generations)
+                })
+    }
+}
+
+impl AudioLossSnapshot {
+    fn record_write(&self, raw: u8, merged: u8, highest: u32, now: u64) {
+        let Some(leg) = self.direct.as_ref() else {
+            return;
+        };
+        let stream = self.publisher.feedback(RtpRouteKind::Audio);
+        if !leg.current(&self.id, &self.publisher) {
+            return;
+        }
+        let Ok(mut loss) = stream.loss.lock() else {
+            return;
+        };
+        if stream.ssrc.load(Ordering::Relaxed) != self.ssrc
+            || !leg.current(&self.id, &self.publisher)
+            || loss.transmitted_audio.as_ref().is_some_and(|prior| {
+                prior.ssrc == self.ssrc
+                    && prior.generations == leg.generations
+                    && prior.feedback_epochs == leg.feedback_epochs
+                    && prior.leg_revision == leg.revision
+                    && highest.wrapping_sub(prior.highest).cast_signed() <= 0
+            })
+        {
+            return;
+        }
+        loss.next_report_serial = loss.next_report_serial.wrapping_add(1).max(1);
+        loss.transmitted_audio = Some(TransmittedAudioReport {
+            serial: loss.next_report_serial,
+            raw,
+            merged,
+            held_serial: if merged > raw {
+                self.held.map_or(0, |row| row.1)
+            } else {
+                0
+            },
+            at: now,
+            highest,
+            ssrc: self.ssrc,
+            receiver: Arc::downgrade(&leg.target),
+            generations: leg.generations,
+            feedback_epochs: leg.feedback_epochs,
+            leg_revision: leg.revision,
+        });
+    }
+}
+
 impl AudioDownlinkFeedback {
     fn bind(&self, id: String, endpoint: &Arc<RtpEndpoint>) -> Result<(), webrtc::Error> {
         self.0
@@ -2542,19 +2655,61 @@ impl AudioDownlinkFeedback {
             .map_err(|_| webrtc::Error::ErrConnectionClosed)
     }
 
-    fn held(&self, now: u64) -> Option<(u32, u8)> {
+    fn snapshot(&self, now: u64) -> Option<AudioLossSnapshot> {
         let (id, weak) = self.0.get()?;
         let publisher = weak.upgrade()?;
         let stream = publisher.feedback(RtpRouteKind::Audio);
-        // Bind/track replacement clears loss under this same lock.
+        let mut direct = direct_audio_route(id, &publisher).and_then(|(subscriber, target)| {
+            let generations = publisher.leg_generations(&target);
+            let feedback_epochs = publisher.feedback_epochs(&target);
+            let revision = {
+                let history = target.audio_history.lock().ok()?;
+                if !history.bound_to(id, &publisher, generations) {
+                    return None;
+                }
+                history.binding_revision
+            };
+            Some(AudioReportLeg {
+                subscriber,
+                target,
+                generations,
+                feedback_epochs,
+                revision,
+            })
+        });
+        // Bind/track replacement clears both loss and report evidence under this lock.
         let mut loss = stream.loss.lock().ok()?;
         let ssrc = stream.ssrc.load(Ordering::Relaxed);
         if ssrc == 0 {
             return None;
         }
         loss.retain_current(id, &publisher, RtpRouteKind::Audio);
-        let fraction = loss.worst_held(now, RTP_AUDIO_LOSS_HOLD_MS)?;
-        Some((ssrc, fraction.min(RTP_AUDIO_LOSS_HOLD_MAX)))
+        let held = loss
+            .held_observation(now, RTP_AUDIO_LOSS_HOLD_MS)
+            .map(|row| {
+                if direct.as_ref().is_some_and(|leg| {
+                    !row.owner.ptr_eq(&Arc::downgrade(&leg.target))
+                        || row.generations != leg.generations
+                        || row.feedback_epochs != leg.feedback_epochs
+                }) {
+                    direct = None; // group/changed route can still use legacy pressure, never direct proof.
+                }
+                (row.fraction.min(RTP_AUDIO_LOSS_HOLD_MAX), row.serial)
+            });
+        drop(loss);
+        Some(AudioLossSnapshot {
+            id: id.clone(),
+            publisher,
+            ssrc,
+            held,
+            direct,
+        })
+    }
+
+    #[cfg(test)]
+    fn held(&self, now: u64) -> Option<(u32, u8)> {
+        let snapshot = self.snapshot(now)?;
+        Some((snapshot.ssrc, snapshot.held?.0))
     }
 }
 
@@ -2722,15 +2877,43 @@ impl webrtc::interceptor::RTCPWriter for DownlinkLossWriter {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            if let Some((audio_ssrc, fraction)) = self.feedback.held(now_ms())
-                && let Some(merged) =
-                    merge_downlink_loss(pkts, |ssrc| (ssrc == audio_ssrc).then_some(fraction))
-            {
+            let Some(snapshot) = self.feedback.snapshot(now_ms()) else {
+                return self.inner.write(pkts, attributes).await;
+            };
+            let receiver_fraction = |batch: &RtcpBatch| {
+                batch
+                    .iter()
+                    .filter_map(|packet| packet.as_any().downcast_ref::<ReceiverReport>())
+                    .flat_map(|rr| &rr.reports)
+                    .filter(|r| r.ssrc == snapshot.ssrc)
+                    .map(|r| (r.fraction_lost, r.last_sequence_number))
+                    .reduce(|old, new| {
+                        if new.1.wrapping_sub(old.1).cast_signed() > 0
+                            || (new.1 == old.1 && new.0 > old.0)
+                        {
+                            new
+                        } else {
+                            old
+                        }
+                    })
+            };
+            let raw = receiver_fraction(pkts);
+            let merged = snapshot.held.and_then(|(fraction, _)| {
+                merge_downlink_loss(pkts, |ssrc| (ssrc == snapshot.ssrc).then_some(fraction))
+            });
+            let batch = merged.as_deref().unwrap_or(pkts);
+            if merged.is_some() {
                 RTP_RELAYED_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
-                self.inner.write(&merged, attributes).await
-            } else {
-                self.inner.write(pkts, attributes).await
             }
+            let actual = receiver_fraction(batch);
+            let result = self.inner.write(batch, attributes).await;
+            if result.as_ref().is_ok_and(|bytes| *bytes > 0)
+                && let (Some((raw, highest)), Some((merged, same_highest))) = (raw, actual)
+                && highest == same_highest
+            {
+                snapshot.record_write(raw, merged, highest, now_ms());
+            }
+            result
         })
     }
 }
@@ -2753,7 +2936,10 @@ fn receipt_allowed(id: &str, publisher: &Arc<RtpEndpoint>) -> bool {
 /// A distinct downstream report must belong to the exact current direct
 /// subscriber and both route epochs. An absent or stale observation and
 /// a group call cannot be treated as evidence of good remote speech.
-fn direct_audio_downlink(id: &str, publisher: &Arc<RtpEndpoint>, now: u64) -> Option<(u8, u16)> {
+fn direct_audio_route(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+) -> Option<(String, Arc<RtpEndpoint>)> {
     let (subscriber, receiver) = {
         let routes = ROUTES.lock().ok()?;
         let snapshot = routes.get(id)?;
@@ -2771,6 +2957,15 @@ fn direct_audio_downlink(id: &str, publisher: &Arc<RtpEndpoint>, now: u64) -> Op
     if !route_allowed(id, publisher, &subscriber, &receiver, RtpRouteKind::Audio) {
         return None;
     }
+    Some((subscriber, receiver))
+}
+
+fn direct_audio_observation(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    now: u64,
+) -> Option<(u8, u16, u32)> {
+    let (subscriber, receiver) = direct_audio_route(id, publisher)?;
     let stream = publisher.feedback(RtpRouteKind::Audio);
     let mut loss = stream.loss.lock().ok()?;
     if stream.ssrc.load(Ordering::Relaxed) == 0 {
@@ -2794,7 +2989,43 @@ fn direct_audio_downlink(id: &str, publisher: &Arc<RtpEndpoint>, now: u64) -> Op
         return None;
     }
     let age = u16::try_from(now.checked_sub(report.at)?).ok()?;
-    (u64::from(age) < RTP_AUDIO_LOSS_HOLD_MS).then_some((report.fraction, age))
+    (u64::from(age) < RTP_AUDIO_LOSS_HOLD_MS).then_some((report.fraction, age, report.serial))
+}
+
+#[cfg(test)]
+fn direct_audio_downlink(id: &str, publisher: &Arc<RtpEndpoint>, now: u64) -> Option<(u8, u16)> {
+    direct_audio_observation(id, publisher, now).map(|row| (row.0, row.1))
+}
+
+fn transmitted_audio_report(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    now: u64,
+) -> Option<crate::e2ee_bridge::AudioMergeProvenance> {
+    let (subscriber, receiver) = direct_audio_route(id, publisher)?;
+    let stream = publisher.feedback(RtpRouteKind::Audio);
+    let loss = stream.loss.lock().ok()?;
+    let row = loss.transmitted_audio.as_ref()?;
+    if row.ssrc != stream.ssrc.load(Ordering::Relaxed)
+        || !row.receiver.ptr_eq(&Arc::downgrade(&receiver))
+        || row.generations != publisher.leg_generations(&receiver)
+        || row.feedback_epochs != publisher.feedback_epochs(&receiver)
+        || !receiver.audio_history.lock().ok().is_some_and(|history| {
+            history.binding_revision == row.leg_revision
+                && history.bound_to(id, publisher, row.generations)
+        })
+        || !route_allowed(id, publisher, &subscriber, &receiver, RtpRouteKind::Audio)
+    {
+        return None;
+    }
+    let age = u16::try_from(now.checked_sub(row.at)?).ok()?;
+    (age <= 1500).then_some(crate::e2ee_bridge::AudioMergeProvenance {
+        raw: row.raw,
+        merged: row.merged,
+        age_ms: age,
+        report_serial: row.serial,
+        held_serial: row.held_serial,
+    })
 }
 
 /// A stuck optional camera/screen RTCP write must not stall the same owner's
@@ -2832,7 +3063,7 @@ async fn relay_subscriber_loss(
         ticks = (ticks + 1) % 4;
         if let Some(ref receipts) = receipts {
             let mode = receipts.mode();
-            if (2..=3).contains(&mode) || (mode == 1 && ticks == 0) {
+            if (2..=4).contains(&mode) || (mode == 1 && ticks == 0) {
                 sample = sample.wrapping_add(1);
                 if receipt_allowed(&id, &publisher) {
                     let generation = publisher.transport_generation.load(Ordering::Acquire);
@@ -2850,13 +3081,19 @@ async fn relay_subscriber_loss(
                     };
                     let now = now_ms();
                     let quiet_ms = u16::try_from(now.saturating_sub(last)).unwrap_or(u16::MAX);
-                    let provenance =
-                        (mode == 3).then(|| crate::e2ee_bridge::AudioReceiptProvenance {
+                    let provenance = (mode >= 3).then(|| {
+                        let downlink = direct_audio_observation(&id, &publisher, now);
+                        crate::e2ee_bridge::AudioReceiptProvenance {
                             generation,
                             epoch,
-                            downlink: direct_audio_downlink(&id, &publisher, now),
-                        });
-                    if mode != 3
+                            downlink: downlink.map(|row| (row.0, row.1)),
+                            downlink_serial: downlink.map_or(0, |row| row.2),
+                            merge: (mode == 4)
+                                .then(|| transmitted_audio_report(&id, &publisher, now))
+                                .flatten(),
+                        }
+                    });
+                    if mode < 3
                         || (generation == publisher.transport_generation.load(Ordering::Acquire)
                             && epoch == publisher.feedback_epoch.load(Ordering::Acquire))
                     {
@@ -4745,6 +4982,135 @@ mod tests {
         hub.remove(&other_id);
         drop(hub);
         ROUTES.lock().unwrap().remove(&route_owner);
+    }
+
+    #[test]
+    fn merge_proof_distinguishes_one_held_loss_from_new_upstream_and_subscriber_reports() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("r15-merge-proof-publisher");
+        let target = id("r15-merge-proof-subscriber");
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        let src = key(&source);
+        let dst = key(&target);
+        let feedback = AudioDownlinkFeedback::default();
+        feedback.bind(src.clone(), &publisher).unwrap();
+        publisher.audio_feedback.bind(17);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), Arc::clone(&publisher));
+            hub.insert(dst.clone(), Arc::clone(&subscriber));
+        }
+        let admit = || {
+            set_rtp_routes(
+                &source,
+                Some(vec![target.clone()]),
+                None,
+                None,
+                Some(Arc::new(|_| true)),
+            );
+        };
+        admit();
+        subscriber
+            .audio_history
+            .lock()
+            .unwrap()
+            .bind(&src, &publisher, &subscriber, 10, 1_000);
+        let queue = |now| {
+            publisher.audio_feedback.loss.lock().unwrap().record(
+                &dst,
+                (14, true),
+                now,
+                Arc::downgrade(&subscriber),
+                publisher.leg_generations(&subscriber),
+                publisher.feedback_epochs(&subscriber),
+            );
+        };
+        queue(1_000);
+        let first = feedback.snapshot(1_050).unwrap();
+        assert_eq!(first.held.map(|row| row.0), Some(14));
+        assert!(transmitted_audio_report(&src, &publisher, 1_050).is_none());
+        first.record_write(0, 14, 100, 1_060);
+        let report = transmitted_audio_report(&src, &publisher, 1_070).unwrap();
+        assert_eq!((report.raw, report.merged, report.age_ms), (0, 14, 10));
+        assert_eq!(
+            report.held_serial,
+            direct_audio_observation(&src, &publisher, 1_070).unwrap().2
+        );
+        first.record_write(0, 14, 100, 1_100);
+        assert_eq!(
+            transmitted_audio_report(&src, &publisher, 1_110)
+                .unwrap()
+                .report_serial,
+            report.report_serial
+        );
+        feedback
+            .snapshot(1_200)
+            .unwrap()
+            .record_write(2, 14, 101, 1_210);
+        let repeat = transmitted_audio_report(&src, &publisher, 1_220).unwrap();
+        assert_eq!(repeat.held_serial, report.held_serial);
+        assert_ne!(repeat.report_serial, report.report_serial);
+        assert_eq!(repeat.raw, 2);
+        queue(1_250);
+        feedback
+            .snapshot(1_260)
+            .unwrap()
+            .record_write(0, 14, 102, 1_270);
+        let changed = transmitted_audio_report(&src, &publisher, 1_280).unwrap();
+        assert_ne!(
+            changed.held_serial, repeat.held_serial,
+            "fresh subscriber report, even same fraction, is independent"
+        );
+        feedback
+            .snapshot(1_300)
+            .unwrap()
+            .record_write(15, 15, 103, 1_310);
+        let actual = transmitted_audio_report(&src, &publisher, 1_320).unwrap();
+        assert_eq!((actual.raw, actual.merged, actual.held_serial), (15, 15, 0));
+        assert!(
+            transmitted_audio_report(&src, &publisher, 3_000).is_none(),
+            "expired proof"
+        );
+        assert_merge_report_route_fencing(&src, &dst, &publisher, &subscriber, &feedback);
+        set_rtp_routes(&source, None, None, None, None);
+        HUB.lock().unwrap().remove(&src);
+        HUB.lock().unwrap().remove(&dst);
+        ROUTES.lock().unwrap().remove(&src);
+    }
+
+    fn assert_merge_report_route_fencing(
+        src: &str,
+        dst: &str,
+        publisher: &Arc<RtpEndpoint>,
+        subscriber: &Arc<RtpEndpoint>,
+        feedback: &AudioDownlinkFeedback,
+    ) {
+        let old = feedback.snapshot(1_400).unwrap();
+        retire_unwritten_leg((src, publisher), (dst, subscriber), RtpRouteKind::Audio);
+        assert!(transmitted_audio_report(src, publisher, 1_410).is_none());
+        subscriber
+            .audio_history
+            .lock()
+            .unwrap()
+            .bind(src, publisher, subscriber, 20, 1_420);
+        old.record_write(0, 14, 104, 1_430);
+        assert!(
+            transmitted_audio_report(src, publisher, 1_440).is_none(),
+            "old late write cannot reestablish proof after same-route readmission"
+        );
+        feedback
+            .snapshot(1_450)
+            .unwrap()
+            .record_write(0, 0, 105, 1_460);
+        assert_eq!(
+            transmitted_audio_report(src, publisher, 1_470)
+                .unwrap()
+                .held_serial,
+            0
+        );
+        publisher.feedback_epoch.fetch_add(1, Ordering::Relaxed);
+        assert!(transmitted_audio_report(src, publisher, 1_480).is_none());
     }
 
     #[test]

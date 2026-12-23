@@ -2624,6 +2624,45 @@ await check("R15 first borderline startup RR retains only the already primed 24k
     }else assert.equal(h.quality.target,0,mode+" cannot retain the picture");
   }
 });
+await check("R15 exact SFU merge provenance retains only the original bounded loss window, never a new independent adverse report",async()=>{
+  for(const mode of ["same-held","new-held","new-downstream","raw-severe","missing","stale","mismatch","changed-sender","queue","narrow"]){
+    const s=audioQueue(senderWithFeedback(248209));s.cameraInitiallyFlowing=true;
+    const rawStats=s.c.peer.getStats;
+    s.c.peer.getStats=async()=>{const rows=await rawStats();Object.assign(rows.get("oa"),{id:s.changedSender?"other":"audio",ssrc:17});if(s.noAudioReport)rows.delete("ra");return rows;};
+    let phase=0;
+    s.c.ucrRtpReceipt=()=>({flowing:1,delta:8,at:s.now,
+      fast:{windows:2,sent:25,received:24,since:s.now-700,at:s.now},
+      directional:{fraction:14,serial:phase===2&&mode==="new-downstream"?10:phase===2&&mode==="new-held"?10:9,observedAt:s.now-50,receivedAt:s.now},
+      merge:phase===2&&mode==="missing"?null:{raw:phase===2&&mode==="raw-severe"?14:0,merged:phase===2&&mode==="mismatch"?15:14,
+        heldSerial:phase===2&&mode==="new-held"?10:phase===2&&mode==="raw-severe"?0:9,reportSerial:10+phase,
+        observedAt:s.now-(phase===2&&mode==="stale"?2000:30),publisherGeneration:4n,publisherEpoch:7n}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;st.remoteLoss=0;st.videoLoss=0;});
+    phase=1;
+    await s.step(1,st=>{st.bwe=248209;st.noFeedback=false;st.noAudioReport=false;st.remoteLoss=14/256;st.remoteLost=4;st.videoLoss=0;});
+    assert.equal(H(s).quality.target,1,"first actual borderline loss earns existing picture");
+    assert.equal(H(s).quality.videoCapBps,24000);
+    phase=2;
+    await s.step(1,st=>{st.remoteLoss=14/256;st.remoteLost+=1;
+      if(mode==="changed-sender")st.changedSender=true;
+      if(mode==="queue")st.bufferMs=500;
+      if(mode==="narrow")st.bwe=150000;
+    });
+    const h=H(s);
+    assert.equal(h.audio.outboundLossLevel,4,"raw merged speech loss continues to own the voice hold");
+    if(mode==="same-held"){
+      assert.equal(h.quality.target,1,"same exact downstream observation must not start a second blackout");
+      assert.equal(h.quality.videoCapBps,24000);assert.equal(h.quality.borrowedLossRetained,true);assert.equal(h.quality.videoProbe,false);
+      phase=3;
+      await s.step(1,st=>{st.remoteLost+=1;});
+      assert.equal(H(s).quality.target,0,"unchanged held RR cannot extend the first bounded time window");
+    }else{
+      assert.equal(h.quality.target,0,mode+" cannot retain a reduced camera on unsupported evidence");
+      assert.equal(h.quality.borrowedLossRetained,false);
+    }
+  }
+});
+
 await check("R15 rejects a mixed route or reversed clock while the stats read is pending",async()=>{
   for(const mode of ["route-change","snapshot-change","clock-backward"]){
     const s=audioQueue(senderWithFeedback(248209)), raw=s.c.peer.getStats;

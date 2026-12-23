@@ -3177,26 +3177,42 @@ function ucrRecordNetEqWindow(health,prev,cur){
 // SFU ingress feedback on the existing DTLS channel. This is path evidence
 // only. It never authenticates a media frame or grants a subscription.
 function ucrReceiveRtpReceipt(channel,data){
-  if(data?.byteLength!==18&&data?.byteLength!==38)return false;
-  const magic=readAscii(new Uint8Array(data),0,8),version=magic==="UCRRTP01"?1:magic==="UCRRTP02"?2:magic==="UCRRTP03"?3:0;
-  if(!version||data.byteLength!==(version===3?38:18))return false;
+  if(![18,38,55].includes(data?.byteLength))return false;
+  const magic=readAscii(new Uint8Array(data),0,8),version=magic==="UCRRTP01"?1:magic==="UCRRTP02"?2:magic==="UCRRTP03"?3:magic==="UCRRTP04"?4:0;
+  if(!version||data.byteLength!==(version===4?55:version===3?38:18))return false;
   const state=peer?.__ucrReceipts;
   if(!state||state.channel!==channel||channel!==e2eeChannelV2||!sessionActive||!mediaActive||
      !ucrNativeRtpMode||!e2eeAdapterReady||restarting)return true;
   if(state.version>version)return true; // delayed fallback cannot downgrade negotiated evidence
   const wire=new DataView(data),serial=wire.getUint32(8),received=wire.getUint32(12);
-  let generation=null,epoch=null,direction=null;
-  if(version===3){
+  let generation=null,epoch=null,direction=null,merge=null;
+  if(version>=3){
     generation=wire.getBigUint64(18);epoch=wire.getBigUint64(26);
     const flag=wire.getUint8(34),fraction=wire.getUint8(35),ageMs=wire.getUint16(36);
     if(flag>1||(!flag&&(fraction!==0||ageMs!==0))||(flag&&ageMs>=5000))return true;
-    if(state.version===3&&(generation<state.publisherGeneration||epoch<state.publisherEpoch))return true;
+    if(state.version>=3&&(generation<state.publisherGeneration||epoch<state.publisherEpoch))return true;
     if(flag)direction={fraction,ageMs};
   }
-  const changedEpoch=version===3&&(generation!==state.publisherGeneration||epoch!==state.publisherEpoch);
+  if(version===4){
+    const flag=wire.getUint8(38),raw=wire.getUint8(39),merged=wire.getUint8(40),ageMs=wire.getUint16(41);
+    const reportSerial=wire.getUint32(43),heldSerial=wire.getUint32(47),downlinkSerial=wire.getUint32(51);
+    if(Boolean(direction)!==Boolean(downlinkSerial))return true;
+    if(direction)direction.serial=downlinkSerial;
+    if(flag>1||(!flag&&(raw||merged||ageMs||reportSerial||heldSerial))||
+       (flag&&(!reportSerial||ageMs>1500||merged<raw||((merged>raw)!==Boolean(heldSerial)))))return true;
+    if(flag)merge={raw,merged,ageMs,reportSerial,heldSerial};
+  }
+  const changedEpoch=version>=3&&(generation!==state.publisherGeneration||epoch!==state.publisherEpoch);
+  // V4 extends V3 without changing numeric ingress semantics. Same-epoch
+  // upgrades keep the rolling proof only if the existing serial/clock
+  // checks below still pass. Every other version or epoch change retires it.
+  const sameEpochUpgrade=state.version===3&&version===4&&!changedEpoch;
+  const upgradeStep=(serial-state.serial)>>>0;
+  if(sameEpochUpgrade&&state.serial!==null&&(!upgradeStep||upgradeStep>=0x80000000))return true;
   if(state.version!==version||changedEpoch){
-    state.version=version;state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];
-    state.publisherGeneration=generation;state.publisherEpoch=epoch;state.directional=null;
+    if(!sameEpochUpgrade){state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];}
+    state.version=version;
+    state.publisherGeneration=generation;state.publisherEpoch=epoch;state.directional=null;state.merge=null;
   }
   const step=(serial-state.serial)>>>0;
   if(state.serial!==null&&(!step||step>=0x80000000))return true;
@@ -3205,6 +3221,7 @@ function ucrReceiveRtpReceipt(channel,data){
   // Always replace this observation, including unknown. Never resurrect an
   // earlier clean subscriber report after a route/epoch or delivery gap.
   state.directional=direction&&{...direction,at:now};
+  state.merge=merge&&{...merge,at:now};
   const sealed=Number(window.__ucrNativeRtpE2ee?.sealedAudio)||0,quietMs=wire.getUint16(16);
   let contiguous=step===1;
   if(version>=2){
@@ -3248,15 +3265,15 @@ function ucrRtpReceipt(pc,now,reset){
   const channel=e2eeChannelV2;
   if(pc.__ucrReceipts?.channel!==channel)
     pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],
-      publisherGeneration:null,publisherEpoch:null,directional:null,
-      requests:[0,0,0,0],nextHintAt:[0,0,0,0],sendFailures:0,nextRequestAt:0};
+      publisherGeneration:null,publisherEpoch:null,directional:null,merge:null,
+      requests:[0,0,0,0,0],nextHintAt:[0,0,0,0,0],sendFailures:0,nextRequestAt:0};
   const state=pc.__ucrReceipts;
-  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.directional=null;return null;}
+  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.directional=null;state.merge=null;return null;}
   const direct=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true;
   // Each higher receipt version has its own bounded retries; a successful
   // legacy or V2 fallback must not stop negotiation of directional proof.
   // Interleave the least-tried available hints (higher version wins ties).
-  const desired=direct?[3,2,1]:[1];
+  const desired=direct?(state.version>=3?[4]:[3,2,1]):[1];
   const hint=desired.filter(v=>state.version<v&&state.requests[v]<3&&now>=state.nextHintAt[v])
     .reduce((best,v)=>!best||state.requests[v]<state.requests[best]?v:best,0);
   if(hint&&state.sendFailures<4&&now>=state.nextRequestAt&&!channel.bufferedAmount){
@@ -3273,15 +3290,31 @@ function ucrRtpReceipt(pc,now,reset){
   if(!row||now<row.at||now-row.at>1500)return null;
   const windows=state.fastWindows,d=state.directional;
   const directional=d&&now>=d.at&&now-d.at<=450&&d.ageMs+now-d.at<=1500?
-    {fraction:d.fraction,observedAt:d.at-d.ageMs,receivedAt:d.at}:null;
+    {fraction:d.fraction,serial:d.serial??null,observedAt:d.at-d.ageMs,receivedAt:d.at}:null;
+  const m=state.merge;
+  const merge=m&&now>=m.at&&now-m.at<=450&&m.ageMs+now-m.at<=1500?
+    {...m,observedAt:m.at-m.ageMs,publisherGeneration:state.publisherGeneration,publisherEpoch:state.publisherEpoch}:null;
   if(state.version>=2&&windows.length>=2&&now>=windows.at(-1).at&&now-windows.at(-1).at<=450){
     const sent=windows.reduce((sum,w)=>sum+w.sent,0),received=windows.reduce((sum,w)=>sum+w.delta,0);
     if(sent>=8&&Math.abs(received-sent)<=1)
-      return {...row,directional,fast:{since:windows[0].since,at:windows.at(-1).at,sent,received,windows:windows.length}};
+      return {...row,directional,merge,fast:{since:windows[0].since,at:windows.at(-1).at,sent,received,windows:windows.length}};
   }
-  return directional?{...row,directional}:row;
+  return directional||merge?{...row,directional,merge}:row;
 }
 function ucrStartNativeRtpHealth(pc){
+  // Match an actual SFU-written receiver report to one fresh browser
+  // measurement, with conservative RTT uncertainty. A repeated held
+  // subscriber observation is not a second independent downstream loss.
+  function ucrCurrentBorrowedAudioReport(cur,receipt,now){
+    const m=receipt?.merge,d=receipt?.directional;
+    if(!cur.aRemoteFresh||cur.aRemoteEcho||!Number.isFinite(cur.aRemoteLoss)||!m||!d||!m.heldSerial||d.serial!==m.heldSerial||
+       d.fraction!==m.merged||m.raw/256>=0.01||m.merged/256<0.05||m.merged/256>=0.08||
+       Math.abs(cur.aRemoteLoss-m.merged/256)>1e-8||!Number.isFinite(cur.rtt)||cur.rtt<0||cur.rtt>0.5||
+       !Number.isFinite(m.observedAt)||m.observedAt>now||now-m.observedAt>1500||
+       (Number.isFinite(cur.aRemotePriorAt)&&m.observedAt-Math.max(100,cur.rtt*1000)<=cur.aRemotePriorAt))return null;
+    return m;
+  }
+
   if(typeof ucrStartCallStateOwner==="function")ucrStartCallStateOwner();
   const health=window.__ucrNativeRtpHealth={samples:0,sendStalls:0,recvStalls:0,bweZero:0,
     loopPauses:0,maxLoopPauseMs:0,pairStates:{},last:null,
@@ -3439,7 +3472,7 @@ function ucrStartNativeRtpHealth(pc){
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
   let voiceFirstOverlapOwner=null,videoReadyFloorOwner=null,deferredSpeechRelease=null;
   let startupCameraProven=false,startupPrimedTrack=null,startupVideoReports=0,startupVideoReportAt=0,startupVideoProgressAt=0;
-  let startupBorderlineHold=null;
+  let startupBorderlineHold=null,borrowedVisualHold=null;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const startupCameraBps=24000,startupCameraFps=5;
@@ -3480,7 +3513,7 @@ function ucrStartNativeRtpHealth(pc){
     if(!owned()||qualityBusy||voice.busy||mediaMutation)return;
     if(restarting){
       videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
-      handoverLossReceiptHold=null;startupBorderlineHold=null;health.quality.historicHandoverReceipt=false;
+      handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;health.quality.historicHandoverReceipt=false;
       const attempt=restarting;
       const voiceCap=Math.max(health.quality.audioCapBps??audioTierBps[0],health.voice.encoderBps||0);
       if(!attempt.ice||attempt.phase!=="verify"||pc.signalingState!=="stable"){
@@ -3522,7 +3555,7 @@ function ucrStartNativeRtpHealth(pc){
     const decisionGap=lastDecisionAt&&(now-lastDecisionAt>3000||now<lastDecisionAt);
     if(decisionGap){
       previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=startupBaseUntil=startupVideoGraceAt=0;
-      handoverLossReceiptHold=null;startupBorderlineHold=null;
+      handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;
       voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
       tierProbe.smallSince=0;tierProbe.retrySmall=false;
       // r13: a late stats tick is missing evidence, not adverse evidence;
@@ -3626,6 +3659,36 @@ function ucrStartNativeRtpHealth(pc){
     // sequence progress after verification can preserve an EXISTING 24k
     // camera at its floor; no promotion or speech hold release.
     const fast=receipt?.fast;
+    // Voice bitrate/hold still sees the full merged RR. Only the existing
+    // reduced camera may retain its first bounded loss window when the SFU
+    // proves that a second RR borrowed the exact SAME subscriber observation
+    // and original uplink loss is clean. No stopped camera, probe, promotion,
+    // extra grace time, or absent/old/route-mixed evidence is admitted.
+    const borrowed=ucrCurrentBorrowedAudioReport(cur,receipt,now);
+    const borrowReady=!!borrowed&&directMedia&&!screenSender&&validBwe&&quality!==0&&
+      !decisionGap&&!document.hidden&&!health.pairChanged&&cur.audioSender&&cur.audioSender===prev?.audioSender&&
+      cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
+      canSendCamera()&&!cur.videoCpuLimited&&!qualityProbing&&!smallPicture&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
+      health.neteq.last?.concealedPct<5&&Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
+      fast&&fast.windows>=2&&fast.sent>=8&&Math.abs(fast.received-fast.sent)<=1&&now>=fast.at&&now-fast.at<=450&&
+      videoProgress&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500&&
+      cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&health.voice.measuredWireBps>0&&
+      bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000;
+    const prevBorrow=borrowedVisualHold;
+    const sameBorrow=borrowReady&&!!prevBorrow&&prevBorrow.sender===cur.audioSender&&prevBorrow.pairId===selectedPairId&&
+      prevBorrow.generation===borrowed.publisherGeneration&&prevBorrow.epoch===borrowed.publisherEpoch&&
+      prevBorrow.heldSerial===borrowed.heldSerial;
+    const repeatedBorrow=!!sameBorrow&&quality===1&&qualityVideoCap===24000&&
+      ((borrowed.reportSerial-prevBorrow.reportSerial)>>>0)>0&&((borrowed.reportSerial-prevBorrow.reportSerial)>>>0)<0x80000000&&
+      now>=prevBorrow.at&&now-prevBorrow.at<=1500;
+    if(borrowReady){
+      if(!sameBorrow)borrowedVisualHold={sender:cur.audioSender,pairId:selectedPairId,generation:borrowed.publisherGeneration,
+        epoch:borrowed.publisherEpoch,heldSerial:borrowed.heldSerial,reportSerial:borrowed.reportSerial,at:now};
+      else if(repeatedBorrow)borrowedVisualHold={...prevBorrow,reportSerial:borrowed.reportSerial};
+    }else if(cur.aRemoteFresh||health.pairChanged||cur.audioSender!==prev?.audioSender)borrowedVisualHold=null;
+    health.quality.borrowedLossRetained=repeatedBorrow;
+
     const currentUplinkEvidence=directMedia&&!screenSender&&repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&
       cur.audioSender&&cur.audioSender===prev?.audioSender&&
       now>=repaired.at&&now-repaired.at<=6000&&!health.pairChanged&&fast&&fast.windows>=2&&
@@ -3706,7 +3769,7 @@ function ucrStartNativeRtpHealth(pc){
     // a failing estimate or a checking pair still turn video off. Right
     // after a path repair or handover the R16 rules below own the decision.
     const settledPath=!(repaired&&now-repaired.at<=10000)&&!(lastHandoverAt!==null&&now-lastHandoverAt<=10000);
-    const lossLowHold=settledPath&&outboundLevel>=2&&severeLossTicks<2&&cur.aRemoteLoss<0.20&&tierFor===1&&
+    const lossLowHold=settledPath&&outboundLevel>=2&&(severeLossTicks<2||repeatedBorrow)&&cur.aRemoteLoss<0.20&&tierFor===1&&
       quality!==null&&quality>=1&&videoProgress&&canSendCamera()&&!cur.videoCpuLimited&&health.audio.freshPlayout&&
       !health.audio.queuePressure&&!health.audio.lossPressure&&!health.pairChanged&&cur.pair==="succeeded"&&
       cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
@@ -3825,10 +3888,11 @@ function ucrStartNativeRtpHealth(pc){
     const firstBorderline=!!startupReceiptReady&&quality===null&&outboundLevel===4&&cur.aRemoteFresh&&
       firstAdverseReport&&severeLossTicks===1&&cur.aRemoteLoss>=0.05&&cur.aRemoteLoss<0.08&&
       !Number.isFinite(cur.aRemotePriorAt);
-    if(firstBorderline)startupBorderlineHold={track:startupPrimedTrack,reportAt:now,until:now+3000};
+    if(firstBorderline)startupBorderlineHold={track:startupPrimedTrack,reportAt:now,until:now+3000,borrowedHeld:borrowReady?borrowed.heldSerial:null};
     const startupHold=startupBorderlineHold;
-    const sameFirstBorderline=!!startupHold&&cur.aRemoteLoss>=0.05&&cur.aRemoteLoss<0.08&&severeLossTicks===1&&
-      lastOutboundLossPressureAt===startupHold.reportAt&&now-startupHold.reportAt<=1500;
+    const sameFirstBorderline=!!startupHold&&cur.aRemoteLoss>=0.05&&cur.aRemoteLoss<0.08&&now-startupHold.reportAt<=1500&&
+      ((severeLossTicks===1&&lastOutboundLossPressureAt===startupHold.reportAt)||
+       (repeatedBorrow&&startupHold.borrowedHeld===borrowed.heldSerial));
     const cleanAfterBorderline=!!startupHold&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&
       lastOutboundLossPressureAt===startupHold.reportAt&&now>=startupHold.reportAt;
     const startupReceiptPicture=!!startupHold&&!!startupReceiptReady&&startupHold.track===startupPrimedTrack&&
@@ -3876,7 +3940,8 @@ function ucrStartNativeRtpHealth(pc){
     health.quality.firstCleanHandoverReceipt=health.quality.historicHandoverReceipt&&hold?.cleanOnly===true;
     health.quality.repairEchoCarried=!!calmRepairEcho&&voiceFirstCandidate;
     const retainRepairedBase=voiceFirstPicture&&(cleanAfterRepair||historicHandoverReceipt)&&recoveringPicture&&retainLow;
-    const basePicture=startupBase||startupReceiptPicture||resumeBase||retainRepairedBase;
+    const retainBorrowedBase=settledPath&&voiceFirstPicture&&repeatedBorrow&&lossLowHold&&retainLow;
+    const basePicture=startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase;
     if(basePicture)target=1;
     else if(voiceFirstPicture&&outboundLevel>0)target=0;
     else if(outboundLevel>=2)target=retainLow?1:Math.min(target,Math.max(0,tierFor-1));
@@ -4913,7 +4978,7 @@ function ucrStartNativeRtpHealth(pc){
        prev.verifiedRepair&&cur.verifiedRepair!==prev.verifiedRepair)){
       cleanReports=0;videoReadySince=videoReadyReportAt=0;videoReadyFloorOwner=null;
       voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;
-      deferredSpeechRelease=null;
+      deferredSpeechRelease=null;borrowedVisualHold=null;
     }
     if(cur.aRemoteFresh){
       // A genuinely independent measurement supersedes an echoed fraction,
