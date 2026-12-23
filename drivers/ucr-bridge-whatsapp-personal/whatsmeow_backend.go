@@ -40,10 +40,21 @@ type waDialogState struct {
 	LastActivityUnixMs int64
 }
 
+type waPersistedQueue struct {
+	Epoch       string                `json:"epoch"`
+	EventOffset uint64                `json:"event_offset"`
+	Events      []BackendMessageEvent `json:"events"`
+	Dialogs     []waDialogState       `json:"dialogs"`
+}
+
 type waLiveSession struct {
 	mu              sync.Mutex
 	key             string
 	dbPath          string
+	encDBPath       string
+	queuePath       string
+	stateKey        [waStateKeyLen]byte
+	revoked         bool
 	db              *sql.DB
 	container       *sqlstore.Container
 	client          *whatsmeow.Client
@@ -80,6 +91,7 @@ func (s *waLiveSession) recordDialogLocked(jid types.JID, title string, tsMs int
 	if tsMs > d.LastActivityUnixMs {
 		d.LastActivityUnixMs = tsMs
 	}
+	s.persistQueueLocked()
 }
 
 func (s *waLiveSession) appendEventLocked(ev BackendMessageEvent) {
@@ -97,6 +109,60 @@ func (s *waLiveSession) appendEventLocked(ev BackendMessageEvent) {
 		s.eventOffset += uint64(overflow)
 		s.events = append([]BackendMessageEvent(nil), s.events[overflow:]...)
 	}
+	s.persistQueueLocked()
+}
+
+func (s *waLiveSession) persistQueueLocked() {
+	if s.queuePath == "" || s.revoked {
+		return
+	}
+	dialogs := make([]waDialogState, 0, len(s.dialogs))
+	for _, d := range s.dialogs {
+		dialogs = append(dialogs, *d)
+	}
+	payload := waPersistedQueue{
+		Epoch:       s.eventEpoch,
+		EventOffset: s.eventOffset,
+		Events:      s.events,
+		Dialogs:     dialogs,
+	}
+	raw, err := json.Marshal(&payload)
+	if err != nil {
+		return
+	}
+	_ = writeEncryptedFileAtomic(s.queuePath, s.stateKey, "wa-queue:"+s.key, raw)
+}
+
+func (s *waLiveSession) loadPersistedQueueLocked() error {
+	if s.queuePath == "" {
+		return nil
+	}
+	raw, err := readEncryptedFile(s.queuePath, s.stateKey, "wa-queue:"+s.key)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var payload waPersistedQueue
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return err
+	}
+	if payload.Epoch != "" {
+		s.eventEpoch = payload.Epoch
+	}
+	s.eventOffset = payload.EventOffset
+	s.events = payload.Events
+	s.seenEventIDs = make(map[string]struct{}, len(payload.Events))
+	for _, ev := range payload.Events {
+		s.seenEventIDs[string(ev.ExternalEventID)] = struct{}{}
+	}
+	s.dialogs = make(map[string]*waDialogState, len(payload.Dialogs))
+	for i := range payload.Dialogs {
+		d := payload.Dialogs[i]
+		s.dialogs[d.JID] = &d
+	}
+	return nil
 }
 
 func (s *waLiveSession) snapshotBlobLocked() ([]byte, error) {
@@ -131,8 +197,15 @@ func (s *waLiveSession) shutdown() {
 		return
 	}
 	s.closed = true
+	if !s.revoked {
+		s.persistQueueLocked()
+	}
 	cli := s.client
 	db := s.db
+	dbPath := s.dbPath
+	encDBPath := s.encDBPath
+	stateKey := s.stateKey
+	revoked := s.revoked
 	s.mu.Unlock()
 
 	if cli != nil {
@@ -141,6 +214,16 @@ func (s *waLiveSession) shutdown() {
 	if db != nil {
 		_ = db.Close()
 	}
+	if !revoked && encDBPath != "" && dbPath != "" {
+		if raw, err := os.ReadFile(dbPath); err == nil && len(raw) > 0 {
+			if err := writeEncryptedFileAtomic(encDBPath, stateKey, "wa-db:"+filepath.Base(dbPath), raw); err == nil {
+				_ = os.Remove(dbPath)
+				_ = os.Remove(dbPath + "-wal")
+				_ = os.Remove(dbPath + "-shm")
+				_ = os.Remove(dbPath + "-journal")
+			}
+		}
+	}
 }
 
 // WhatsmeowBackend implements WhatsApp Linked Devices using go.mau.fi/whatsmeow
@@ -148,6 +231,7 @@ func (s *waLiveSession) shutdown() {
 type WhatsmeowBackend struct {
 	stateDir string
 	proxyURL string
+	stateKey [waStateKeyLen]byte
 
 	mu           sync.Mutex
 	pending      map[string]*waLiveSession
@@ -156,6 +240,14 @@ type WhatsmeowBackend struct {
 }
 
 func NewWhatsmeowBackend(stateDir, proxyURL string) (*WhatsmeowBackend, error) {
+	defaultKey := DeriveStateKeyFromHMAC([]byte("ucr-whatsapp-local-default-state-key:" + stateDir))
+	return NewWhatsmeowBackendWithKey(stateDir, proxyURL, defaultKey)
+}
+
+func NewWhatsmeowBackendWithKey(stateDir, proxyURL string, stateKey [waStateKeyLen]byte) (*WhatsmeowBackend, error) {
+	if isAllZeroKey(stateKey[:]) {
+		return nil, errors.New("whatsapp state encryption key must not be all-zero")
+	}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create state_dir: %w", err)
 	}
@@ -165,6 +257,7 @@ func NewWhatsmeowBackend(stateDir, proxyURL string) (*WhatsmeowBackend, error) {
 	return &WhatsmeowBackend{
 		stateDir: stateDir,
 		proxyURL: proxyURL,
+		stateKey: stateKey,
 		pending:  make(map[string]*waLiveSession),
 		sessions: make(map[string]*waLiveSession),
 	}, nil
@@ -209,6 +302,10 @@ type waSessionRef struct {
 
 func blobDigest(blob []byte) string                   { sum := sha256.Sum256(blob); return hex.EncodeToString(sum[:]) }
 func (b *WhatsmeowBackend) refPath(key string) string { return b.dbPathFor("active", key) + ".ref" }
+func (b *WhatsmeowBackend) queuePathFor(key string) string {
+	sum := sha256.Sum256([]byte("queue\x00" + key))
+	return filepath.Join(b.stateDir, "queue-"+hex.EncodeToString(sum[:16])+".enc")
+}
 
 func (b *WhatsmeowBackend) persistRef(key string, sess *waLiveSession, blob []byte) error {
 	ref := waSessionRef{File: filepath.Base(sess.dbPath), Digest: blobDigest(blob)}
@@ -216,39 +313,38 @@ func (b *WhatsmeowBackend) persistRef(key string, sess *waLiveSession, blob []by
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(b.stateDir, "active-ref-*")
-	if err != nil {
+	if err := writeEncryptedFileAtomic(b.refPath(key), b.stateKey, "wa-ref:"+key, data); err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), b.refPath(key)); err != nil {
-		return err
-	}
+	// Also bind durable queue and encrypted DB path to the promoted active session key.
+	sess.mu.Lock()
+	sess.key = key
+	sess.encDBPath = sess.dbPath + ".enc"
+	sess.queuePath = b.queuePathFor(key)
+	sess.stateKey = b.stateKey
 	sess.bootstrapDigest = ref.Digest
+	sess.persistQueueLocked()
+	sess.mu.Unlock()
+	if err := writeEncryptedFileAtomic(sess.dbPath+".enc", b.stateKey, "wa-db:"+filepath.Base(sess.dbPath), blob); err != nil {
+		return err
+	}
 	return nil
 }
 
 func (b *WhatsmeowBackend) loadRef(key string, blob []byte) (string, error) {
-	data, err := os.ReadFile(b.refPath(key))
+	data, err := readEncryptedFile(b.refPath(key), b.stateKey, "wa-ref:"+key)
 	if err != nil {
-		return "", &BackendError{Kind: ErrUnauthorized, Detail: "whatsapp provider state missing; reauthenticate"}
+		return "", &BackendError{Kind: ErrUnauthorized, Detail: "whatsapp provider state missing or invalid key; reauthenticate"}
 	}
 	var ref waSessionRef
 	if json.Unmarshal(data, &ref) != nil || ref.Digest != blobDigest(blob) || filepath.Base(ref.File) != ref.File || !strings.HasPrefix(ref.File, "pending-") || !strings.HasSuffix(ref.File, ".sqlite3") {
 		return "", &BackendError{Kind: ErrUnauthorized, Detail: "whatsapp session reference mismatch"}
 	}
 	path := filepath.Join(b.stateDir, ref.File)
+	encPath := path + ".enc"
+	if info, err := os.Lstat(encPath); err == nil && info.Mode().IsRegular() {
+		return path, nil
+	}
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
 		return "", &BackendError{Kind: ErrUnauthorized, Detail: "whatsapp provider database missing; reauthenticate"}
@@ -261,6 +357,16 @@ func (b *WhatsmeowBackend) openLiveSession(ctx context.Context, kind, key string
 }
 
 func (b *WhatsmeowBackend) openLiveSessionAt(ctx context.Context, dbPath, key string) (*waLiveSession, error) {
+	encDBPath := dbPath + ".enc"
+	if _, statErr := os.Lstat(dbPath); errors.Is(statErr, os.ErrNotExist) {
+		if plain, decErr := readEncryptedFile(encDBPath, b.stateKey, "wa-db:"+filepath.Base(dbPath)); decErr == nil {
+			if wErr := os.WriteFile(dbPath, plain, 0o600); wErr != nil {
+				return nil, &BackendError{Kind: ErrUnavailable, Detail: "materialize decrypted session db"}
+			}
+		} else if !errors.Is(decErr, os.ErrNotExist) {
+			return nil, &BackendError{Kind: ErrUnauthorized, Detail: "decrypt whatsapp session db failed"}
+		}
+	}
 	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, &BackendError{Kind: ErrUnavailable, Detail: "open private session db"}
@@ -299,6 +405,9 @@ func (b *WhatsmeowBackend) openLiveSessionAt(ctx context.Context, dbPath, key st
 	sess := &waLiveSession{
 		key:          key,
 		dbPath:       dbPath,
+		encDBPath:    encDBPath,
+		queuePath:    b.queuePathFor(key),
+		stateKey:     b.stateKey,
 		db:           db,
 		container:    container,
 		client:       cli,
@@ -306,6 +415,10 @@ func (b *WhatsmeowBackend) openLiveSessionAt(ctx context.Context, dbPath, key st
 		dialogs:      make(map[string]*waDialogState),
 		seenEventIDs: make(map[string]struct{}),
 		eventEpoch:   rand.Text(),
+	}
+	if err := sess.loadPersistedQueueLocked(); err != nil {
+		_ = db.Close()
+		return nil, &BackendError{Kind: ErrUnauthorized, Detail: "decrypt whatsapp inbound queue failed"}
 	}
 	if deviceStore.ID != nil {
 		sess.accountJID = deviceStore.ID.ToNonAD().String()
@@ -802,6 +915,19 @@ func (b *WhatsmeowBackend) SessionRevoke(ctx context.Context, pendingKey string,
 	delete(b.pending, pendingKey)
 	delete(b.sessions, sessionKey)
 	b.mu.Unlock()
+	if s != nil {
+		s.mu.Lock()
+		s.revoked = true
+		s.mu.Unlock()
+		_ = os.Remove(s.dbPath + ".enc")
+	}
+	if p != nil {
+		p.mu.Lock()
+		p.revoked = true
+		p.mu.Unlock()
+		_ = os.Remove(p.dbPath + ".enc")
+	}
+	_ = os.Remove(b.queuePathFor(sessionKey))
 	if err := os.Remove(b.refPath(sessionKey)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return &BackendError{Kind: ErrUnavailable, Detail: "remove revoked provider reference"}
 	}

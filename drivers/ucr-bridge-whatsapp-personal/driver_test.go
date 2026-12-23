@@ -614,6 +614,7 @@ func TestProviderReferenceBindsMutableStore(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
+	_ = os.Remove(path + ".enc")
 	if _, err := b.loadRef("integration", blob); err == nil {
 		t.Fatal("missing state accepted")
 	}
@@ -631,4 +632,118 @@ func TestHMACSecretMatchesRuntimeLiteralBytes(t *testing.T) {
 	if len(normalizeHMACSecret(bytes.Repeat([]byte{' '}, 64))) >= MinHMACSecretBytes {
 		t.Fatal("whitespace-only key must fail length validation")
 	}
+}
+
+func TestWhatsAppStateEncryptionAndDurableQueueAcrossRestart(t *testing.T) {
+	stateDir := t.TempDir()
+	key := DeriveStateKeyFromHMAC([]byte("0123456789abcdef0123456789abcdef"))
+	wrongKey := DeriveStateKeyFromHMAC([]byte("fedcba9876543210fedcba9876543210"))
+
+	b1, err := NewWhatsmeowBackendWithKey(stateDir, "", key)
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBackendWithKey: %v", err)
+	}
+	sessionKey := "tenant-a:wa-durable"
+	ctx := context.Background()
+	sess, err := b1.openLiveSession(ctx, "pending", "pending-durable", nil)
+	if err != nil {
+		t.Fatalf("openLiveSession: %v", err)
+	}
+	blob, err := sess.snapshotBlobLocked()
+	if err != nil {
+		t.Fatalf("snapshotBlobLocked: %v", err)
+	}
+	if err := b1.persistRef(sessionKey, sess, blob); err != nil {
+		t.Fatalf("persistRef: %v", err)
+	}
+	// Enqueue two inbound events and one dialog before restart.
+	sess.mu.Lock()
+	sess.recordDialogLocked(types.NewJID("79990001122", types.DefaultUserServer), "Alice WA", 1700000000100)
+	sess.appendEventLocked(BackendMessageEvent{
+		ExternalEventID:        []byte("wa:msg:alice:1"),
+		ExternalConversationID: []byte("wa:jid:79990001122@s.whatsapp.net"),
+		ExternalActorID:        []byte("wa:jid:79990001122@s.whatsapp.net"),
+		Text:                   "secret-before-restart-1",
+		OccurredAtUnixMs:       1700000000100,
+	})
+	sess.appendEventLocked(BackendMessageEvent{
+		ExternalEventID:        []byte("wa:msg:alice:2"),
+		ExternalConversationID: []byte("wa:jid:79990001122@s.whatsapp.net"),
+		ExternalActorID:        []byte("wa:jid:79990001122@s.whatsapp.net"),
+		Text:                   "secret-before-restart-2",
+		OccurredAtUnixMs:       1700000000200,
+	})
+	sess.mu.Unlock()
+
+	// Poll only the first event before restart.
+	page1, err := sess.readBufferedEvents(nil, 1)
+	if err != nil {
+		t.Fatalf("readBufferedEvents(1): %v", err)
+	}
+	if len(page1.Events) != 1 || page1.Events[0].Text != "secret-before-restart-1" {
+		t.Fatalf("unexpected page1: %+v", page1.Events)
+	}
+
+	b1.mu.Lock()
+	b1.sessions[sessionKey] = sess
+	b1.mu.Unlock()
+	b1.Close()
+
+	// Verify NO plaintext SQLite or secret message text remains on disk after shutdown.
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasSuffix(name, ".sqlite3") {
+			t.Fatalf("plaintext sqlite file left on disk after shutdown: %s", name)
+		}
+		raw, err := os.ReadFile(filepath.Join(stateDir, name))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", name, err)
+		}
+		if bytes.Contains(raw, []byte("secret-before-restart")) || bytes.Contains(raw, []byte("SQLite format 3")) {
+			t.Fatalf("plaintext state leaked into %s", name)
+		}
+	}
+
+	// Wrong state key must fail closed.
+	bWrong, err := NewWhatsmeowBackendWithKey(stateDir, "", wrongKey)
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBackendWithKey wrong: %v", err)
+	}
+	defer bWrong.Close()
+	if _, err := bWrong.loadRef(sessionKey, blob); err == nil {
+		t.Fatalf("expected wrong key to fail closed on loadRef")
+	}
+
+	// Restart with correct key: durable queue restores epoch, dialogs, and second event!
+	b2, err := NewWhatsmeowBackendWithKey(stateDir, "", key)
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBackendWithKey restart: %v", err)
+	}
+	defer b2.Close()
+	restoredPath, err := b2.loadRef(sessionKey, blob)
+	if err != nil {
+		t.Fatalf("loadRef after restart: %v", err)
+	}
+	sess2, err := b2.openLiveSessionAt(ctx, restoredPath, sessionKey)
+	if err != nil {
+		t.Fatalf("openLiveSessionAt after restart: %v", err)
+	}
+	defer sess2.shutdown()
+
+	page2, err := sess2.readBufferedEvents(page1.NextCursor, 10)
+	if err != nil {
+		t.Fatalf("readBufferedEvents after restart with pre-restart cursor failed: %v", err)
+	}
+	if len(page2.Events) != 1 || page2.Events[0].Text != "secret-before-restart-2" {
+		t.Fatalf("expected durable second event after restart, got: %+v", page2.Events)
+	}
+	sess2.mu.Lock()
+	if len(sess2.dialogs) != 1 {
+		t.Fatalf("expected durable dialog restored after restart, got %d", len(sess2.dialogs))
+	}
+	sess2.mu.Unlock()
 }
