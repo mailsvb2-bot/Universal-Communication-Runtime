@@ -2713,6 +2713,35 @@ await check("R15 budgeted low picture cadence improves motion without spending t
     }
   }
 });
+await check("R15 first decision retains only an already sealed primed picture with actual moderate ingress",async()=>{
+  for(const mode of ["actual-5pct","no-prime","missing","stale","narrow","severe","queue","camera-off","replacement","no-frames"]){
+    const s=audioQueue(senderWithFeedback(247405));s.cameraInitiallyFlowing=true;
+    const raw=s.c.peer.getStats;
+    s.c.peer.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:"audio",ssrc:17});if(s.noAudioReport)rows.delete("ra");return rows;};
+    s.c.ucrRtpReceipt=()=>({flowing:1,delta:8,at:s.now,
+      motionIngress:mode==="missing"?null:{windows:2,sent:25,received:24,since:s.now-700,at:s.now-(mode==="stale"?1000:0)}});
+    if(mode!=="no-prime")await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;st.noVideo=mode==="no-frames";});
+    if(mode==="camera-off")s.camera.enabled=false;
+    if(mode==="replacement")s.c.peer.getSenders()[1].track={...s.camera};
+    if(mode==="queue")s.bufferMs=500;
+    await s.step(1,st=>{
+      st.bwe=mode==="narrow"?150000:247405;st.noFeedback=false;st.noAudioReport=false;
+      st.remoteLoss=mode==="severe"?.12:14/256;st.remoteLost=4;st.videoLoss=0;st.concealed+=2880;
+    });
+    const h=H(s);
+    if(mode==="actual-5pct"){
+      assert.equal(h.quality.target,1);assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.measuredMotionRetained,true);
+      assert.equal(h.audio.outboundLossLevel,4);
+      assert.ok(h.quality.videoFps>=5);
+    }else{
+      assert.equal(h.quality.measuredMotionRetained,false,mode);
+      assert.equal(h.quality.target,0,mode);
+    }
+  }
+});
+
 await check("R15 retains only a measured live camera through modest speech loss without releasing the speech hold",async()=>{
   for(const mode of ["moderate","repeat","observed-215","missing","stale","excess-loss","severe","local-loss","queue","narrow","sender","camera-off","video-loss","no-video"]){
     const s=audioQueue(senderWithFeedback(320000));s.cameraInitiallyFlowing=true;

@@ -3413,7 +3413,10 @@ function ucrRtpReceipt(pc,now,reset){
     // Keep strict fast speech proof unchanged. A contiguous, larger sample
     // can separately prove usable (not loss-free) ingress for retaining an
     // already transmitting small picture. Never credit reordered surplus.
-    const motionIngress=sent>=25&&windows.every(w=>w.delta<=w.sent)&&received<=sent&&received/sent>=0.92?window:null;
+    // A longer Opus packet interval (40/60 ms) produces fewer receipts
+    // over the same continuous wall-clock window. Qualify on both elapsed
+    // observation and a minimum packet count, never on a single receipt.
+    const motionIngress=sent>=12&&window.at-window.since>=400&&windows.every(w=>w.delta<=w.sent)&&received<=sent&&received/sent>=0.92?window:null;
     if(sent>=8&&Math.abs(received-sent)<=1)
       return {...row,directional,merge,fast:window,motionIngress};
     if(motionIngress)return {...row,directional,merge,motionIngress};
@@ -4076,8 +4079,16 @@ function ucrStartNativeRtpHealth(pc){
     const motionOverhead=2*8*Math.max(160,health.voice.overheadBytes??160);
     const boundedMotionTrack=pc.getSenders().some(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
       configuredTracks.get(s)===s.track&&s.track.enabled&&s.track.readyState==="live");
-    const boundedMotionProof=directMedia&&!screenSender&&validBwe&&quality===1&&qualityVideoCap===24000&&
-      !qualityProbing&&!smallPicture&&!decisionGap&&!document.hidden&&!health.pairChanged&&boundedMotionTrack&&
+    // The primed camera already encoded and sealed frames BEFORE the
+    // controller's first tier assignment. Treat that exact still-live
+    // track as an existing bounded picture, not an unstarted camera.
+    // Current startup receipt and encoded-frame proof are mandatory.
+    const primedMotion=quality===null&&primedLowStartup&&startupPrimeObserved&&
+      motion&&motion.since>=startupPrimeAt&&cur.sealedVideo>startupPrimeSealed&&
+      pc.getSenders().some(s=>!s.__ucrScreen&&s.track===startupPrimedTrack&&s.track.enabled&&s.track.readyState==="live");
+    const existingMotion=quality===1&&qualityVideoCap===24000&&boundedMotionTrack;
+    const boundedMotionProof=directMedia&&!screenSender&&validBwe&&(existingMotion||primedMotion)&&
+      !qualityProbing&&!smallPicture&&!decisionGap&&!document.hidden&&!health.pairChanged&&
       cur.audioSender&&cur.audioSender===prev?.audioSender&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
       (cur.ice==="connected"||cur.ice==="completed")&&canSendCamera()&&!cur.videoCpuLimited&&
       health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
@@ -4086,9 +4097,9 @@ function ucrStartNativeRtpHealth(pc){
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&!cur.aRemoteEcho&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
       lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
       lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500&&
-      motion&&motion.windows>=2&&motion.sent>=25&&motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&
+      motion&&motion.windows>=2&&motion.sent>=12&&motion.at-motion.since>=400&&motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&
       now>=motion.at&&now-motion.at<=450&&(!repaired||motion.since>=repaired.at)&&
-      health.voice.measuredWireBps>0&&bwe*0.85>=reserve(voiceCap)+28000+5*motionOverhead;
+      health.voice.measuredWireBps>0&&bwe*0.85>=reserve(primedMotion?Math.max(voiceCap,audioTierBps[tierFor]):voiceCap)+28000+5*motionOverhead;
     const retainMeasuredMotion=!!boundedMotionProof&&outboundLevel>0&&videoLossCap===4;
     health.quality.measuredMotionRetained=retainMeasuredMotion;
     const basePicture=startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion;

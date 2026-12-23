@@ -567,6 +567,28 @@ await check("R15 measured modest ingress loss is distinct from strict clean spee
   }
 });
 
+await check("R15 long Opus packet cadence keeps continuous measured ingress without fabricating clean evidence",async()=>{
+  const s=privateEndpoint("wifi"),c=s.c;
+  const channel={readyState:"open",send(){}};
+  Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+  vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+  await s.step(1);
+  const inject=(serial,count)=>{
+    const bytes=new Uint8Array(18);bytes.set(new TextEncoder().encode("UCRRTP02"));
+    const view=new DataView(bytes.buffer);view.setUint32(8,serial);view.setUint32(12,count);view.setUint16(16,60);
+    assert.equal(c.ucrReceiveRtpReceipt(channel,bytes.buffer),true);
+  };
+  inject(1,100);
+  s.now+=250;s.sealed+=6;inject(2,106);
+  s.now+=250;s.sealed+=6;inject(3,112);
+  const result=c.ucrRtpReceipt(c.peer,s.now,false);
+  assert.equal(result.motionIngress.sent,12);
+  assert.equal(result.motionIngress.received,12);
+  assert.equal(result.motionIngress.at-result.motionIngress.since,500);
+  c.ucrRtpReceipt(c.peer,s.now,true);
+  assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.motionIngress??null,null);
+});
+
 await check("R15 higher receipt negotiation survives loss and V1/V2 fallback without downgrading",async()=>{
   for(const mode of ["directional-retry","fast-only","legacy-only"]){
     const s=privateEndpoint("wifi"),c=s.c,hints=[];
