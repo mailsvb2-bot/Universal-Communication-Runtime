@@ -41,6 +41,11 @@ assert.equal(classify("UCR_MEDIA_AUDIO_DECODER_FAILURE"),"MEDIA_AUDIO_DECODER_FA
 assert.equal(classify("UCR_MEDIA_AUDIO_PLAYBACK_FAILURE"),"MEDIA_AUDIO_PLAYBACK_FAILURE");
 assert.equal(classify("UCR_MEDIA_OUTBOUND_DATACHANNEL_SEND"),"MEDIA_OUTBOUND_DATACHANNEL_SEND",
   "sender failures must not collapse into ambiguous MEDIA_ACTIVATION_FAILURE");
+assert.equal(classify("TypeError: Failed to fetch"),"CONTROL_NETWORK_FAILURE");
+assert.equal(classify("Load failed"),"CONTROL_NETWORK_FAILURE");
+assert.equal(classify("NetworkError when attempting to fetch resource."),"CONTROL_NETWORK_FAILURE");
+assert.equal(classify("TimeoutError: signal timed out"),"CONTROL_REQUEST_TIMEOUT");
+assert.equal(classify("AbortError: The operation was aborted."),"CONTROL_REQUEST_TIMEOUT");
 
 console.log("PASS: protocol-stage failures distinguished without inferring relay path");
 

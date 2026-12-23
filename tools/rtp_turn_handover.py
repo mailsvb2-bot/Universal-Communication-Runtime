@@ -311,12 +311,17 @@ def udp_test_link(port, profile):
                 pending = deque()
                 try:
                     while not stopped.is_set():
-                        while pending and pending[0][0] <= time.monotonic():
+                        # Closing an allocation is an explicit retirement,
+                        # not a network failure on the replacement route. Do
+                        # not flush its delayed packets after retirement.
+                        while not stopped.is_set() and pending and pending[0][0] <= time.monotonic():
                             _, target, host, packet = pending.popleft()
                             if host is None:
                                 target.send(packet)
                             else:
                                 target.sendto(packet, host)
+                        if stopped.is_set():
+                            break
                         timeout = min(.05, max(0, pending[0][0] - time.monotonic())) if pending else .05
                         for source in select.select([listener, *upstream], [], [], timeout)[0]:
                             if stopped.is_set():

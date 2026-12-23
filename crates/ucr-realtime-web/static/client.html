@@ -854,14 +854,6 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
     if(configured==="relay"||configured==="all")policy=configured;
     kinds=ucrConfiguredIceKinds(config);
   }catch(_){}
-  // Some browser reports carry prflx and a TURN protocol together. Preserve
-  // both fields. Neither a relay elsewhere in the list nor a policy setting
-  // alone proves this pair used TURN. Do not infer direct traffic from prflx.
-  const blocked=elevated&&(policy==="all"||(live&&(localType==="host"||localType==="srflx")));
-  const route=blocked?"blocked":!live||!current||policy!=="relay"?"unverified":
-    localType==="relay"?"relay":localType==="prflx"&&relayProtocol?"turn-reported":"unverified";
-  pc.__ucrIceProof=live&&current&&(!elevated||route==="relay"||route==="turn-reported")
-    ?{at,pairId:transport.selectedCandidatePairId,emitted}:null;
   // Byte progression only proves traffic on the browser-selected pair:
   // it is not E2EE playout or verified TURN. Never export the pair identifier.
   const sent=pair?.bytesSent,received=pair?.bytesReceived;
@@ -871,6 +863,17 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
   const comparable=countable&&same&&sent>=previous.sent&&received>=previous.received;
   const traffic=comparable?(sent>previous.sent||received>previous.received):null;
   pc.__ucrIceTraffic=countable?{gather:ucrIceGather,pairId:transport.selectedCandidatePairId,sent,received}:null;
+  // Some browser reports carry prflx and a TURN protocol together. Preserve
+  // both fields. Neither a relay elsewhere in the list nor a policy setting
+  // alone proves this pair used TURN. Do not infer direct traffic from prflx,
+  // but fail closed if live traffic advances on a prflx pair with no TURN
+  // relayProtocol in elevated privacy mode.
+  const directPrflxTraffic=live&&current&&localType==="prflx"&&!relayProtocol&&traffic===true;
+  const blocked=elevated&&(policy==="all"||(live&&(localType==="host"||localType==="srflx"))||directPrflxTraffic);
+  const route=blocked?"blocked":!live||!current||policy!=="relay"?"unverified":
+    localType==="relay"?"relay":localType==="prflx"&&relayProtocol?"turn-reported":"unverified";
+  pc.__ucrIceProof=live&&current&&(!elevated||route==="relay"||route==="turn-reported")
+    ?{at,pairId:transport.selectedCandidatePairId,emitted}:null;
   window.__ucrIceSnapshot={
     connectionState:pc.connectionState||null,iceConnectionState:pc.iceConnectionState||null,
     iceGatheringState:pc.iceGatheringState||null,sdpComplete:!!(pc.localDescription&&pc.remoteDescription),
@@ -974,6 +977,10 @@ function ucrDiagnosticReason(value){
     return "WEBRTC_ICE_FAILURE";
   if(/\b(?:ice|webrtc)\b|peer ?connection|datachannel/.test(message))
     return "WEBRTC_CONNECTION_FAILURE";
+  if(/(?:failed to fetch|load failed|networkerror|network error|err_network|err_internet_disconnected|connection reset|connection refused)/.test(message))
+    return "CONTROL_NETWORK_FAILURE";
+  if(/(?:signal timed out|the operation was aborted|\baborterror\b|\btimeouterror\b|\btimed out\b)/.test(message))
+    return "CONTROL_REQUEST_TIMEOUT";
   return "MEDIA_ACTIVATION_FAILURE";
 }
 // Receive failures from the actual codec/MLS media owner. Never log raw
@@ -3402,8 +3409,14 @@ function ucrRtpReceipt(pc,now,reset){
     {...m,observedAt:m.at-m.ageMs,publisherGeneration:state.publisherGeneration,publisherEpoch:state.publisherEpoch}:null;
   if(state.version>=2&&windows.length>=2&&now>=windows.at(-1).at&&now-windows.at(-1).at<=450){
     const sent=windows.reduce((sum,w)=>sum+w.sent,0),received=windows.reduce((sum,w)=>sum+w.delta,0);
+    const window={since:windows[0].since,at:windows.at(-1).at,sent,received,windows:windows.length};
+    // Keep strict fast speech proof unchanged. A contiguous, larger sample
+    // can separately prove usable (not loss-free) ingress for retaining an
+    // already transmitting small picture. Never credit reordered surplus.
+    const motionIngress=sent>=25&&windows.every(w=>w.delta<=w.sent)&&received<=sent&&received/sent>=0.92?window:null;
     if(sent>=8&&Math.abs(received-sent)<=1)
-      return {...row,directional,merge,fast:{since:windows[0].since,at:windows.at(-1).at,sent,received,windows:windows.length}};
+      return {...row,directional,merge,fast:window,motionIngress};
+    if(motionIngress)return {...row,directional,merge,motionIngress};
   }
   return directional||merge?{...row,directional,merge}:row;
 }
@@ -4050,7 +4063,35 @@ function ucrStartNativeRtpHealth(pc){
     health.quality.repairEchoCarried=!!calmRepairEcho&&voiceFirstCandidate;
     const retainRepairedBase=voiceFirstPicture&&(cleanAfterRepair||historicHandoverReceipt)&&recoveringPicture&&retainLow;
     const retainBorrowedBase=settledPath&&voiceFirstPicture&&repeatedBorrow&&lossLowHold&&retainLow;
-    const basePicture=startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase;
+    // One continuity rule for an already admitted direct camera. The
+    // normal speech hold remains severe: this is retention of 24k only,
+    // never admission from black, a bitrate probe, or a wider picture.
+    // Independently measured delivery through the current SFU can show
+    // 5–8% random loss without a congestion/voice starvation episode.
+    // Require a substantial fresh interval, current encoded motion and
+    // clean video feedback, full speech reserve plus RTP framing under a
+    // 85% budget (75% for faster cadence), and no local loss/queue pressure. Missing proof,
+    // sender/route changes, or actual severe loss stop the exception.
+    const motion=receipt?.motionIngress;
+    const motionOverhead=2*8*Math.max(160,health.voice.overheadBytes??160);
+    const boundedMotionTrack=pc.getSenders().some(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
+      configuredTracks.get(s)===s.track&&s.track.enabled&&s.track.readyState==="live");
+    const boundedMotionProof=directMedia&&!screenSender&&validBwe&&quality===1&&qualityVideoCap===24000&&
+      !qualityProbing&&!smallPicture&&!decisionGap&&!document.hidden&&!health.pairChanged&&boundedMotionTrack&&
+      cur.audioSender&&cur.audioSender===prev?.audioSender&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
+      (cur.ice==="connected"||cur.ice==="completed")&&canSendCamera()&&!cur.videoCpuLimited&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
+      Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10&&
+      Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
+      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&!cur.aRemoteEcho&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
+      lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
+      lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500&&
+      motion&&motion.windows>=2&&motion.sent>=25&&motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&
+      now>=motion.at&&now-motion.at<=450&&(!repaired||motion.since>=repaired.at)&&
+      health.voice.measuredWireBps>0&&bwe*0.85>=reserve(voiceCap)+28000+5*motionOverhead;
+    const retainMeasuredMotion=!!boundedMotionProof&&outboundLevel>0&&videoLossCap===4;
+    health.quality.measuredMotionRetained=retainMeasuredMotion;
+    const basePicture=startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion;
     if(basePicture)target=1;
     else if(voiceFirstPicture&&outboundLevel>0)target=0;
     else if(outboundLevel>=2)target=retainLow?1:Math.min(target,Math.max(0,tierFor-1));
@@ -4531,7 +4572,13 @@ function ucrStartNativeRtpHealth(pc){
       cur.aRemoteLoss<0.01&&cur.vRemoteLoss<0.01;
     const retainedCadence=quality===1&&qualityVideoCap===24000&&qualityVideoFps>=6&&qualityVideoFps<=8&&cleanReports>=2;
     const earnedCadence=higherCadenceProof?15:freshCadenceProof?8:retainedCadence?qualityVideoFps:5;
-    const lowCameraFps=cadenceAdmission?Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8,earnedCadence)):5;
+    // A verified, bounded picture may retain movement with measured
+    // modest loss, but gets a stricter wire budget than a clean path.
+    // Do not turn that evidence into a bitrate or speech-tier promotion.
+    const motionCadence=!!boundedMotionProof&&(outboundLevel>0||cur.aRemoteLoss>=0.01)&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve;
+    const motionCeiling=cur.aRemoteLoss>=0.05?10:15;
+    const lowCameraFps=motionCadence?Math.max(budgetedCadence(0.85,8),budgetedCadence(0.75,motionCeiling)):
+      cadenceAdmission?Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8,earnedCadence)):5;
     const fasterLowCamera=lowCameraFps>5;
     health.quality.directionalCadence=fasterLowCamera&&!!directionalCadence;
     const cadenceChanged=target>0&&videoCap!==null&&videoCap<80000&&!probing&&!thumbnail&&qualityVideoFps!==lowCameraFps;
@@ -5703,6 +5750,8 @@ function ucrStartNativeRtpHealth(pc){
       repairOnSampledPair:sampledRepair&&pair&&age(sampledRepair.at)!==null?sampledRepair.pairId===pairId:null,
       priorAudioReportAgeMs:age(cur.aRemotePriorAt),
       fastIngress:receipt?.fast?{windows:receipt.fast.windows,sent:receipt.fast.sent,received:receipt.fast.received,ageMs:age(receipt.fast.at)}:null,
+      motionIngress:receipt?.motionIngress?{windows:receipt.motionIngress.windows,sent:receipt.motionIngress.sent,received:receipt.motionIngress.received,ageMs:age(receipt.motionIngress.at)}:null,
+      measuredMotionRetained:health.quality.measuredMotionRetained===true,
       downlink:receipt?.directional?{fraction:receipt.directional.fraction,ageMs:age(receipt.directional.observedAt)}:null,
       receiptVersion:pc.__ucrReceipts?.version??null,
       receiptLane:typeof e2eeAudioChannel!=="undefined"&&e2eeAudioChannel&&pc.__ucrReceipts?.channel===e2eeAudioChannel?"audio":pc.__ucrReceipts?.channel?"legacy":null,
@@ -7055,7 +7104,8 @@ async function closeServerPeer(keepalive=false,retiredOfferId=null,retiredClaims
       }
       if(denied)return "authorization_denied";
     }else{
-      ucrRecordDiagnostic("WebRTC close failed: "+ucrDiagnosticReason(message),"webrtc");
+      const detail=error?.name==="TimeoutError"||error?.name==="AbortError"?"signal timed out":message;
+      ucrRecordDiagnostic("WebRTC close failed: "+ucrDiagnosticReason(detail),"webrtc");
       return "retry";
     }
   }

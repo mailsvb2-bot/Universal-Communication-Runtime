@@ -540,6 +540,33 @@ await check("R15 fast receipt proof needs contiguous actual ingress and cannot r
   }
 });
 
+await check("R15 measured modest ingress loss is distinct from strict clean speech proof",async()=>{
+  for(const mode of ["moderate","excess-loss","overshoot","stale","reset","gap","quiet"]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    const channel={readyState:"open",send(){}};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    await s.step(1);
+    const inject=(serial,count,quiet=60)=>{
+      const bytes=new Uint8Array(18);bytes.set(new TextEncoder().encode("UCRRTP02"));
+      const view=new DataView(bytes.buffer);
+      view.setUint32(8,serial);view.setUint32(12,count);view.setUint16(16,quiet);
+      assert.equal(c.ucrReceiveRtpReceipt(channel,bytes.buffer),true);
+    };
+    inject(1,100);
+    s.now+=250;s.sealed+=13;inject(2,112);
+    s.now+=250;s.sealed+=13;inject(mode==="gap"?4:3,mode==="overshoot"?126:mode==="excess-loss"?123:124,mode==="quiet"?200:60);
+    if(mode==="stale")s.now+=500;
+    if(mode==="reset")c.ucrRtpReceipt(c.peer,s.now,true);
+    const result=c.ucrRtpReceipt(c.peer,s.now,false);
+    if(mode==="moderate"){
+      assert.equal(result.fast,undefined,"2 lost packets must never become strict speech proof");
+      assert.equal(result.motionIngress.sent,26);assert.equal(result.motionIngress.received,24);
+      assert.equal(result.motionIngress.windows,2);
+    }else assert.equal(result?.motionIngress??null,null,mode);
+  }
+});
+
 await check("R15 higher receipt negotiation survives loss and V1/V2 fallback without downgrading",async()=>{
   for(const mode of ["directional-retry","fast-only","legacy-only"]){
     const s=privateEndpoint("wifi"),c=s.c,hints=[];

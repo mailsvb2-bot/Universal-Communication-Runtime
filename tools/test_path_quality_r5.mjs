@@ -2713,6 +2713,53 @@ await check("R15 budgeted low picture cadence improves motion without spending t
     }
   }
 });
+await check("R15 retains only a measured live camera through modest speech loss without releasing the speech hold",async()=>{
+  for(const mode of ["moderate","repeat","observed-215","missing","stale","excess-loss","severe","local-loss","queue","narrow","sender","camera-off","video-loss","no-video"]){
+    const s=audioQueue(senderWithFeedback(320000));s.cameraInitiallyFlowing=true;
+    const stats=s.c.peer.getStats;
+    s.c.peer.getStats=async()=>{const rows=await stats();Object.assign(rows.get("oa"),{id:s.changedSender?"other":"audio",ssrc:17});rows.get("ia").packetsLost=s.localLost??0;return rows;};
+    s.c.ucrRtpReceipt=()=>({flowing:1,delta:8,at:s.now,
+      motionIngress:s.phase&&mode==="missing"?null:{windows:3,sent:37,received:s.phase&&mode==="excess-loss"?33:35,
+        since:s.now-750,at:s.now-(s.phase&&mode==="stale"?1000:0)}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=320000;st.remoteLoss=0;st.videoLoss=0;});
+    assert.equal(H(s).quality.target,1,mode+" precondition");
+    assert.equal(H(s).quality.videoCapBps,24000,mode+" precondition");
+    const voice=H(s).quality.audioCapBps;
+    s.phase=1;
+    if(mode==="camera-off")s.camera.enabled=false;
+    if(mode==="queue")s.bufferMs=500;
+    if(mode==="no-video")s.noFeedback=true;
+    await s.step(1,st=>{
+      st.bwe=mode==="narrow"?150000:mode==="observed-215"?215110:320000;
+      st.remoteLoss=mode==="severe"?.12:15/256;st.remoteLost=4;
+      st.videoLoss=mode==="video-loss"?.08:0;
+      st.concealed+=2400;
+      if(mode==="local-loss")st.localLost=8;
+      if(mode==="sender")st.changedSender=true;
+    });
+    const h=H(s);
+    if(["moderate","repeat","observed-215"].includes(mode)){
+      assert.equal(h.quality.target,1,mode);
+      assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.audio.outboundLossLevel,4,"do not clear the independent speech hold");
+      assert.equal(h.quality.audioCapBps,voice,"do not spend or change the speech allocation");
+      assert.equal(h.quality.measuredMotionRetained,true);
+      assert.ok(h.quality.videoFps>=(mode==="observed-215"?5:8)&&h.quality.videoFps<=10);
+      const reserved=Math.max(h.voice.measuredWireBps,s.c.ucrVoiceWireBps(voice,h.voice.overheadBytes,h.voice.budgetPtime));
+      assert.ok(reserved+28000+h.quality.videoFps*2*8*Math.max(160,h.voice.overheadBytes)<=s.bwe*(h.quality.videoFps>8?.75:.85));
+      await s.step(1,st=>{st.remoteLoss=mode==="repeat"?15/256:0;st.remoteLost+=mode==="repeat"?4:0;st.concealed+=2400;});
+      assert.equal(h.quality.target,1,"current measured receipt retains, not a cleared speech hold");
+      await s.step(1,st=>{st.remoteLoss=.12;st.remoteLost+=8;});
+      assert.equal(h.quality.measuredMotionRetained,false);
+      assert.equal(h.quality.target,0,"actual severe loss ends retention");
+    }else{
+      assert.equal(h.quality.measuredMotionRetained,false,mode);
+      assert.ok((h.quality.videoFps??0)<=5,mode);
+    }
+  }
+});
+
 await check("R15 10–15 fps is earned only on an independently clean bounded picture",async()=>{
   for(const [mode,budget] of [["fresh",200000],["fresh",210000],["fresh",262274],["missing",262274],["stale",262274],["queue",262274],["severe",262274],["camera-off",262274]]){
     const s=audioQueue(senderWithFeedback(budget));

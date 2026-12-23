@@ -1,4 +1,6 @@
 import socket
+import threading
+from unittest.mock import patch
 import time
 import unittest
 
@@ -332,6 +334,55 @@ class UdpMediaImpairmentTests(unittest.TestCase):
                 self.assertEqual(returned, second)
                 self.assertEqual(source, ("127.0.0.1", port))
                 self.assertGreaterEqual(time.monotonic() - started, .038)
+
+    def test_retired_udp_allocation_discards_queued_packets_and_replacement_delivers(self):
+        class ObservedImpairment(UdpMediaImpairment):
+            def __init__(self):
+                super().__init__(5, 180)
+                self.admitted = threading.Event()
+
+            def drop(self, direction, payload):
+                result = super().drop(direction, payload)
+                self.admitted.set()
+                return result
+
+        profile = ObservedImpairment()
+        # A long deterministic delay keeps a packet pending until explicit
+        # retirement. The old allocation must not deliver it to the relay.
+        profile.delay = 2
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay, socket.socket(
+                socket.AF_INET, socket.SOCK_DGRAM) as client:
+            relay.bind(("127.0.0.1", 0))
+            client.bind(("127.0.0.1", 0))
+            relay.settimeout(.2)
+            with udp_test_link(relay.getsockname()[1], profile) as old:
+                client.sendto(self.STUN, ("127.0.0.1", old))
+                self.assertTrue(profile.admitted.wait(1))
+            with self.assertRaises(socket.timeout):
+                relay.recvfrom(1024)
+            profile.delay = .02
+            profile.admitted.clear()
+            with udp_test_link(relay.getsockname()[1], profile) as new:
+                client.sendto(self.STUN + b"replacement", ("127.0.0.1", new))
+                relay.settimeout(2)
+                self.assertEqual(relay.recvfrom(1024)[0], self.STUN + b"replacement")
+
+    def test_active_udp_link_socket_error_is_not_treated_as_retirement(self):
+        workers = []
+        real_thread = threading.Thread
+
+        def capture_thread(*args, **kwargs):
+            worker = real_thread(*args, **kwargs)
+            workers.append(worker)
+            return worker
+
+        with patch("tools.rtp_turn_handover.threading.Thread", side_effect=capture_thread), \
+                patch("tools.rtp_turn_handover.select.select", side_effect=OSError("active fixture socket failed")):
+            with self.assertRaisesRegex(RuntimeError, "active fixture socket failed"):
+                with udp_test_link(9, UdpMediaImpairment(5, 40)):
+                    self.assertEqual(len(workers), 1)
+                    workers[0].join(2)
+                    self.assertFalse(workers[0].is_alive())
 
     def test_receiver_delta_rejects_counter_rotation_reset_and_missing_proof(self):
         row = dict(audioCounterGeneration=2, audioTotalSamples=1000,
