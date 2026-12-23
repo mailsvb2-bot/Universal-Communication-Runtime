@@ -3276,7 +3276,10 @@ function ucrRtpReceipt(pc,now,reset){
   // Each higher receipt version has its own bounded retries; a successful
   // legacy or V2 fallback must not stop negotiation of directional proof.
   // Interleave the least-tried available hints (higher version wins ties).
-  const desired=direct?(state.version>=3?[4]:[3,2,1]):[1];
+  // A modern direct endpoint can opt into V4 immediately. Waiting for the
+  // V3 roundtrip first deprives the first real RTCP report of merge proof.
+  // Older SFUs still receive each compatible fallback on bounded later ticks.
+  const desired=direct?[4,3,2,1]:[1];
   const hint=desired.filter(v=>state.version<v&&state.requests[v]<3&&now>=state.nextHintAt[v])
     .reduce((best,v)=>!best||state.requests[v]<state.requests[best]?v:best,0);
   if(hint&&state.sendFailures<4&&now>=state.nextRequestAt&&!channel.bufferedAmount){
