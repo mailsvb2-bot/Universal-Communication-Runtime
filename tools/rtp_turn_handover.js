@@ -192,6 +192,8 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         relayProtocol:local?.relayProtocol??null,ice:peer.iceConnectionState,bwe:pair?.availableOutgoingBitrate,mediaLoss:report?.fractionLost,
         rttMs:Math.round(1000*pair?.currentRoundTripTime),
         receipts:peer.__ucrReceipts?.last?.delta,flat:peer.__ucrReceipts?.last?.windows,
+        receiptVersion:peer.__ucrReceipts?.version??null,
+        receiptAgeMs:peer.__ucrReceipts?.last?Math.max(0,Date.now()-peer.__ucrReceipts.last.at):null,
         tier:health?.quality.target,cap:health?.quality.videoCapBps,basePicture:health?.quality.voiceFirstBasePicture,rr:health?.last?.audioReportFresh,
         wire:health?.voice.measuredWireBps,ptime:health?.voice.budgetPtime,
         pressure:health?.audio.outboundLossLevel,queue:health?.audio.queuePressure,playout:health?.audio.freshPlayout,

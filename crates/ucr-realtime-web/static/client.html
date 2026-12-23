@@ -2793,7 +2793,10 @@ function attachUnorderedE2eeDataChannel(channel){
   channel.onmessage=event=>{
     if(e2eeChannelV2!==channel)return;
     try{
-      if((event.data?.byteLength===18||event.data?.byteLength===38)&&ucrReceiveRtpReceipt(channel,event.data))return;
+      // The receipt parser is the single wire discriminator. Duplicating
+      // its length list here silently discarded V4 after opt-in, leaving
+      // a live call without any current SFU audio evidence.
+      if(ucrReceiveRtpReceipt(channel,event.data))return;
       if(isE2eeKeyframeRequest(event.data)){noteE2eeKeyframeRequest();return;}
       if(typeof window!=="undefined"&&window.__ucrMediaStageMetrics)window.__ucrMediaStageMetrics.videoDcMessages=(window.__ucrMediaStageMetrics.videoDcMessages||0)+1;
       const wire=receiveE2eeChunkV2(event.data);if(!wire)return;
@@ -5553,6 +5556,8 @@ function ucrStartNativeRtpHealth(pc){
       priorAudioReportAgeMs:age(cur.aRemotePriorAt),
       fastIngress:receipt?.fast?{windows:receipt.fast.windows,sent:receipt.fast.sent,received:receipt.fast.received,ageMs:age(receipt.fast.at)}:null,
       downlink:receipt?.directional?{fraction:receipt.directional.fraction,ageMs:age(receipt.directional.observedAt)}:null,
+      receiptVersion:pc.__ucrReceipts?.version??null,
+      mergedAudioReport:receipt?.merge?{raw:receipt.merge.raw,merged:receipt.merge.merged,ageMs:age(receipt.merge.observedAt),held:!!receipt.merge.heldSerial}:null,
       historicLossRetained:health.quality.historicHandoverReceipt===true,
       firstCleanReceipt:health.quality.firstCleanHandoverReceipt===true,
       echoProofCarried:health.quality.repairEchoCarried===true,

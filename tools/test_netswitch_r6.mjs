@@ -643,9 +643,15 @@ await check("R15 directional receipt rejects old publisher epochs, gaps and miss
 await check("R15 merge provenance is opt-in, exact and invalidated by a new publisher epoch",async()=>{
   for(const mode of ["valid","unknown","old-version","bad-fraction","bad-held","stale","new-epoch","wrong-peer"]){
     const s=privateEndpoint("wifi"),c=s.c,hints=[];
-    const channel={readyState:"open",bufferedAmount:0,send:wire=>hints.push(new TextDecoder().decode(wire))};
-    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    const channel={label:"receipt-channel",readyState:"open",bufferedAmount:0,send:wire=>hints.push(new TextDecoder().decode(wire))};
+    let misrouted=0;
+    Object.assign(c,{TextEncoder,e2eeChannelV2:null,e2eeAdapterReady:true,ucrNativeRtpMode:true,
+      E2EE_UNORDERED_CHANNEL_LABEL:"receipt-channel",isE2eeKeyframeRequest:()=>false,
+      receiveE2eeChunkV2:()=>{misrouted++;return null;}});
     vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    // Drive the real negotiated DataChannel handler, not just its parser.
+    vm.runInNewContext(section("function attachUnorderedE2eeDataChannel(","// Aggregate encrypted transport pressure"),c);
+    c.attachUnorderedE2eeDataChannel(channel);
     await s.step(1);assert.deepEqual(hints,["UCRMON03"]);
     const inject=(version,seq,count,opts={})=>{
       const wire=new Uint8Array(version===4?55:38);wire.set(new TextEncoder().encode("UCRRTP0"+version));
@@ -655,7 +661,11 @@ await check("R15 merge provenance is opt-in, exact and invalidated by a new publ
       if(version===4&&!opts.unknown){d.setUint8(38,1);d.setUint8(39,opts.raw??2);d.setUint8(40,opts.merged??20);
         d.setUint16(41,opts.age??100);d.setUint32(43,opts.report??17);d.setUint32(47,opts.held??9);}
       if(version===4)d.setUint32(51,opts.downlinkSerial??9);
-      assert.equal(c.ucrReceiveRtpReceipt(opts.channel??channel,wire.buffer),true);
+      if(opts.channel&&opts.channel!==channel){
+        const live=c.e2eeChannelV2;c.e2eeChannelV2=opts.channel;
+        channel.onmessage({data:wire.buffer});c.e2eeChannelV2=live;
+      }else channel.onmessage({data:wire.buffer});
+      assert.equal(misrouted,0,"negotiated receipt must never enter the encrypted-media reassembler");
     };
     inject(3,1,100);await s.step(1);
     assert.equal(hints.at(-1),"UCRMON04");
@@ -673,6 +683,11 @@ await check("R15 merge provenance is opt-in, exact and invalidated by a new publ
     else if(mode==="new-epoch"){assert.ok(!result?.fast);assert.equal(result?.merge?.publisherEpoch,8n);}
     else if(mode==="valid")assert.equal(result.merge.reportSerial,18);
     else assert.equal(result.merge.reportSerial,17,"invalid/delayed feedback cannot replace proof");
+    assert.equal(c.peer.__ucrReceipts.version,4,"the actual channel dispatch completed V4 negotiation");
+    const proof=result?.merge?.reportSerial;
+    channel.onmessage({data:new Uint8Array(55).buffer});
+    assert.equal(misrouted,1,"equal-sized non-receipt remains with the existing media parser");
+    assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.merge?.reportSerial,proof);
     assert.equal(s.requests,0,"numeric proof is not transport authority");
   }
 });
