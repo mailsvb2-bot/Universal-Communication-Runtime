@@ -657,6 +657,9 @@ struct PacketHistory {
     /// Highest independently observed RTCP report for this continuous leg.
     /// The receiver's sequence space does not reset on ICE or publisher rebind.
     receiver_report_highest: Option<u32>,
+    // Subscriber's own cumulative loss baseline, not the publisher's RR
+    // counter. It can prove an interval only within the same egress epoch.
+    receiver_interval_baseline: Option<(u32, i32, (u64, u64))>,
 }
 
 struct SentPacket {
@@ -767,6 +770,7 @@ impl PacketHistory {
             reference_pending: false,
             numbering: LegNumbering::default(),
             receiver_report_highest: None,
+            receiver_interval_baseline: None,
         }
     }
 
@@ -792,6 +796,46 @@ impl PacketHistory {
         }
         self.receiver_report_highest = Some(sequence);
         true
+    }
+
+    /// RFC3550 fraction is computed from a *subscriber* sequence interval.
+    /// A sparse camera can lose one packet yet report 20% loss. Never
+    /// derive the denominator from a publisher SSRC or a synthetic RR.
+    fn receiver_loss_interval(
+        &mut self,
+        highest: u32,
+        total_lost: Option<u32>,
+        fraction: u8,
+        epoch: (u64, u64),
+    ) -> Option<(u16, u16)> {
+        let baseline = self.receiver_interval_baseline.take();
+        if self.report_egress_epoch(highest) != Some(epoch) {
+            return None;
+        }
+        let raw = total_lost?;
+        if raw > 0x00ff_ffff {
+            return None;
+        }
+        // RTCP cumulative loss is signed 24-bit. Negative values may
+        // arise after duplicates/reordering; they are not damage evidence.
+        let total = (raw << 8).cast_signed() >> 8;
+        self.receiver_interval_baseline = Some((highest, total, epoch));
+        let (old_highest, old_total, old_epoch) = baseline?;
+        if old_epoch != epoch {
+            return None;
+        }
+        let expected = highest.wrapping_sub(old_highest);
+        let lost = u32::try_from(total.checked_sub(old_total)?).ok()?;
+        if !(1..=512).contains(&expected) || lost >= expected {
+            return None;
+        }
+        // RFC3550 uses truncation. Accept an exact fraction or one unit of
+        // rounding variance, not a held/contradictory counter.
+        let calculated = u8::try_from(lost * 256 / expected).ok()?;
+        if calculated.abs_diff(fraction) > 1 {
+            return None;
+        }
+        Some((u16::try_from(expected).ok()?, u16::try_from(lost).ok()?))
     }
 
     /// An RR's extended highest received sequence may advance *after* ICE
@@ -1444,8 +1488,15 @@ async fn serve_subscriber_rtcp(
         let Some(ssrc) = leg_ssrc else { continue };
         // BUNDLE can deliver a compound RR/SR with both audio and video
         // blocks. Match the subscriber leg's SSRC, never the publisher SSRC.
-        if let Some((loss, highest)) = stream_loss_report(&packets, ssrc) {
-            record_subscriber_loss(&subscriber, &endpoint, kind, loss, highest);
+        if let Some((loss, highest, total)) = stream_loss_report(&packets, ssrc) {
+            record_subscriber_loss_with_total(
+                &subscriber,
+                &endpoint,
+                kind,
+                loss,
+                highest,
+                Some(total),
+            );
         }
         let mut wants_keyframe = false;
         for packet in &packets {
@@ -2390,6 +2441,8 @@ struct LossObservation {
     // Only a receiver report ending on confirmed current-path RTP can
     // make an independent zero into affirmative directional evidence.
     current_egress: bool,
+    interval: Option<(u16, u16)>,
+    relayed: bool,
     at: u64,
     owner: Weak<RtpEndpoint>,
     // The existing egress binding is independent of transport/feedback
@@ -2420,6 +2473,7 @@ struct TransmittedAudioReport {
 }
 
 impl SubscriberLoss {
+    #[cfg(test)]
     fn record(
         &mut self,
         id: &str,
@@ -2427,6 +2481,18 @@ impl SubscriberLoss {
         now: u64,
         owner: Weak<RtpEndpoint>,
         stamp: LegStamp,
+    ) {
+        self.record_interval(id, observation, now, owner, stamp, None);
+    }
+
+    fn record_interval(
+        &mut self,
+        id: &str,
+        observation: (u8, bool),
+        now: u64,
+        owner: Weak<RtpEndpoint>,
+        stamp: LegStamp,
+        interval: Option<(u16, u16)>,
     ) {
         self.reports
             .retain(|_, report| now.saturating_sub(report.at) < RTP_LOSS_REPORT_TTL_MS);
@@ -2438,6 +2504,8 @@ impl SubscriberLoss {
                     serial: self.next_serial,
                     fraction: observation.0,
                     current_egress: observation.1,
+                    interval,
+                    relayed: false,
                     at: now,
                     owner,
                     stamp,
@@ -2509,10 +2577,16 @@ impl SubscriberLoss {
     /// makes the publisher count it as a series of independent observations.
     fn take_worst(&mut self, now: u64) -> Option<u8> {
         self.reports
-            .drain()
-            .map(|(_, report)| report)
-            .filter(|report| now.saturating_sub(report.at) < RTP_LOSS_REPORT_TTL_MS)
-            .map(|report| report.fraction)
+            .retain(|_, report| now.saturating_sub(report.at) < RTP_LOSS_REPORT_TTL_MS);
+        self.reports
+            .values_mut()
+            .filter_map(|report| {
+                if std::mem::replace(&mut report.relayed, true) {
+                    None
+                } else {
+                    Some(report.fraction)
+                }
+            })
             .max()
             .filter(|fraction| *fraction > 0)
     }
@@ -2523,7 +2597,7 @@ impl SubscriberLoss {
 fn stream_loss_report(
     packets: &[Box<dyn rtcp::packet::Packet + Send + Sync>],
     ssrc: u32,
-) -> Option<(u8, u32)> {
+) -> Option<(u8, u32, u32)> {
     packets
         .iter()
         .flat_map(|packet| {
@@ -2537,7 +2611,13 @@ fn stream_loss_report(
                 .unwrap_or_default()
         })
         .filter(|report| ssrc != 0 && report.ssrc == ssrc)
-        .map(|report| (report.fraction_lost, report.last_sequence_number))
+        .map(|report| {
+            (
+                report.fraction_lost,
+                report.last_sequence_number,
+                report.total_lost,
+            )
+        })
         .reduce(
             |prior, next| match next.1.wrapping_sub(prior.1).cast_signed().cmp(&0) {
                 std::cmp::Ordering::Greater => next,
@@ -2565,12 +2645,24 @@ fn extend_sequence(previous: u32, seq: u16) -> u32 {
     }
 }
 
+#[cfg(test)]
 fn record_subscriber_loss(
     subscriber: &str,
     endpoint: &Arc<RtpEndpoint>,
     kind: RtpRouteKind,
     fraction_lost: u8,
     highest: u32,
+) {
+    record_subscriber_loss_with_total(subscriber, endpoint, kind, fraction_lost, highest, None);
+}
+
+fn record_subscriber_loss_with_total(
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+    fraction_lost: u8,
+    highest: u32,
+    total_lost: Option<u32>,
 ) {
     RTP_SUBSCRIBER_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
     let history = match kind {
@@ -2594,15 +2686,20 @@ fn record_subscriber_loss(
             return None;
         }
         let current_egress = history.report_egress_epoch(highest) == Some(epochs);
+        let interval = if kind == RtpRouteKind::Video {
+            history.receiver_loss_interval(highest, total_lost, fraction_lost, epochs)
+        } else {
+            None
+        };
         let stamp = LegStamp {
             generations: history.generations,
             epoch: epochs,
             revision: history.binding_revision,
         };
-        Some((id, owner, stamp, current_egress))
+        Some((id, owner, stamp, current_egress, interval))
     });
     // Only a publisher currently routed to this subscriber receives it.
-    if let Some((id, publisher, stamp, current_egress)) = source
+    if let Some((id, publisher, stamp, current_egress, interval)) = source
         && route_allowed(&id, &publisher, subscriber, endpoint, kind)
         && let Ok(mut loss) = publisher.feedback(kind).loss.lock()
     {
@@ -2618,12 +2715,13 @@ fn record_subscriber_loss(
         }) {
             // Another RTCP task may have advanced the report while this
             // observation waited for the publisher's loss lock.
-            loss.record(
+            loss.record_interval(
                 subscriber,
                 (fraction_lost, current_egress),
                 now_ms(),
                 owner,
                 stamp,
+                interval,
             );
         }
     }
@@ -3105,6 +3203,48 @@ fn direct_audio_observation(
     (u64::from(age) < RTP_AUDIO_LOSS_HOLD_MS).then_some((report.fraction, age, report.serial))
 }
 
+/// A video interval belongs to the exact same authorized direct subscriber,
+/// same receipt owner and current leg. It is not a relayed synthetic RR.
+fn direct_video_observation(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    now: u64,
+) -> Option<crate::e2ee_bridge::VideoLossInterval> {
+    let (subscriber, receiver) = direct_audio_route(id, publisher)?;
+    let kind = RtpRouteKind::Video;
+    // The browser's aggregate fraction must not include another video
+    // subscriber. Group routes get conservative legacy feedback only.
+    let exact_video = ROUTES.lock().ok().is_some_and(|routes| {
+        routes.get(id).is_some_and(|snapshot| {
+            snapshot.video.len() == 1
+                && snapshot.video[0].0 == subscriber
+                && snapshot.video[0].1.ptr_eq(&Arc::downgrade(&receiver))
+        })
+    });
+    if !exact_video || !route_allowed(id, publisher, &subscriber, &receiver, kind) {
+        return None;
+    }
+    let stream = publisher.feedback(kind);
+    let mut observations = stream.loss.lock().ok()?;
+    if stream.ssrc.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    observations.retain_current(id, publisher, kind);
+    let report = observations.reports.get(&subscriber)?;
+    if !report.current_egress || !report.owner.ptr_eq(&Arc::downgrade(&receiver)) {
+        return None;
+    }
+    let (expected, lost) = report.interval?;
+    let age = u16::try_from(now.checked_sub(report.at)?).ok()?;
+    (age <= 1500).then_some(crate::e2ee_bridge::VideoLossInterval {
+        serial: report.serial,
+        fraction: report.fraction,
+        expected,
+        lost,
+        age_ms: age,
+    })
+}
+
 #[cfg(test)]
 fn direct_audio_downlink(id: &str, publisher: &Arc<RtpEndpoint>, now: u64) -> Option<(u8, u16)> {
     direct_audio_observation(id, publisher, now).map(|row| (row.0, row.1))
@@ -3208,8 +3348,8 @@ async fn relay_subscriber_loss(
         }
         if let Some(ref mut receipts) = receipts {
             let mode = receipts.mode();
-            let proof_only = !periodic && mode == 4;
-            if proof_only || (periodic && ((2..=4).contains(&mode) || (mode == 1 && ticks == 0))) {
+            let proof_only = !periodic && mode >= 4;
+            if proof_only || (periodic && ((2..=5).contains(&mode) || (mode == 1 && ticks == 0))) {
                 if periodic {
                     sample = sample.wrapping_add(1);
                 }
@@ -3236,8 +3376,11 @@ async fn relay_subscriber_loss(
                             epoch,
                             downlink: downlink.map(|row| (row.0, row.1)),
                             downlink_serial: downlink.map_or(0, |row| row.2),
-                            merge: (mode == 4)
+                            merge: (mode >= 4)
                                 .then(|| transmitted_audio_report(&id, &publisher, now))
+                                .flatten(),
+                            video: (mode >= 5)
+                                .then(|| direct_video_observation(&id, &publisher, now))
                                 .flatten(),
                         }
                     });
@@ -4907,6 +5050,110 @@ mod tests {
         HUB.lock().unwrap().insert(dst.clone(), replacement);
         admit();
         assert!(flush().is_none());
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
+    }
+
+    #[tokio::test]
+    async fn video_interval_counts_the_actual_subscriber_packets_once_on_current_egress() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("video-interval-source");
+        let target = id("video-interval-target");
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), publisher.clone());
+            hub.insert(dst.clone(), subscriber.clone());
+        }
+        let kind = RtpRouteKind::Video;
+        set_rtp_routes(
+            &source,
+            Some(vec![target.clone()]),
+            Some(vec![target.clone()]),
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        publisher.video_feedback.bind(17);
+        publisher.video_feedback.observe_sequence(349);
+        {
+            let mut history = subscriber.video_history.lock().unwrap();
+            history.bind(&src, &publisher, &subscriber, 100, 1_000);
+            history.reference_pending = false;
+        }
+        let generations = publisher.leg_generations(&subscriber);
+        let epoch = publisher.feedback_epochs(&subscriber);
+        for sequence in [100, 105, 110, 115, 120, 125] {
+            let packet = webrtc::rtp::packet::Packet {
+                header: webrtc::rtp::header::Header {
+                    sequence_number: sequence,
+                    ..Default::default()
+                },
+                payload: bytes::Bytes::from_static(&[0x10, 0x11]),
+            };
+            record_subscriber_egress(
+                (&src, &publisher),
+                (&dst, &subscriber),
+                kind,
+                test_leg_stamp(&subscriber, kind, generations, epoch),
+                &packet,
+                &RtpWriteOutcome::from_write(Ok(1)),
+            )
+            .await;
+        }
+        record_subscriber_loss_with_total(&dst, &subscriber, kind, 0, 100, Some(12));
+        assert!(
+            direct_video_observation(&src, &publisher, now_ms()).is_none(),
+            "first report has no denominator"
+        );
+        record_subscriber_loss_with_total(&dst, &subscriber, kind, 51, 105, Some(13));
+        let one = direct_video_observation(&src, &publisher, now_ms()).unwrap();
+        assert_eq!((one.expected, one.lost, one.fraction), (5, 1, 51));
+        let synthetic = take_feedback(&src, &publisher, kind).unwrap();
+        assert_eq!(
+            synthetic.reports[0].total_lost, 0,
+            "legacy RR is NOT the subscriber cumulative loss"
+        );
+        assert_eq!(
+            direct_video_observation(&src, &publisher, now_ms())
+                .unwrap()
+                .serial,
+            one.serial
+        );
+        assert!(
+            take_feedback(&src, &publisher, kind).is_none(),
+            "legacy relay not replayed"
+        );
+        record_subscriber_loss_with_total(&dst, &subscriber, kind, 51, 105, Some(14));
+        assert_eq!(
+            direct_video_observation(&src, &publisher, now_ms())
+                .unwrap()
+                .serial,
+            one.serial,
+            "same sequence cannot change proof"
+        );
+        record_subscriber_loss_with_total(&dst, &subscriber, kind, 51, 110, Some(15));
+        assert!(
+            direct_video_observation(&src, &publisher, now_ms()).is_none(),
+            "fraction and cumulative delta disagree"
+        );
+        record_subscriber_loss_with_total(&dst, &subscriber, kind, 102, 115, Some(17));
+        assert_eq!(
+            direct_video_observation(&src, &publisher, now_ms())
+                .unwrap()
+                .lost,
+            2
+        );
+        // An in-place restart cannot carry the old interval or issue a
+        // new observation ending on the retired path.
+        subscriber.feedback_epoch.fetch_add(1, Ordering::Release);
+        record_subscriber_loss_with_total(&dst, &subscriber, kind, 51, 120, Some(18));
+        assert!(direct_video_observation(&src, &publisher, now_ms()).is_none());
+        set_rtp_routes(&source, None, None, None, None);
         ROUTES.lock().unwrap().remove(&src);
         let mut hub = HUB.lock().unwrap();
         hub.remove(&src);

@@ -882,12 +882,44 @@ await check("R15 merge provenance is opt-in, exact and invalidated by a new publ
     }
     else assert.equal(result.merge.reportSerial,18,"invalid/delayed feedback cannot replace a current event proof");
     assert.equal(c.peer.__ucrReceipts.version,4,"the actual channel dispatch completed V4 negotiation");
-    assert.deepEqual(hints,["UCRMON04"],"modern peer needs no lower-version negotiation before V4");
+    assert.equal(hints[0],"UCRMON04","modern peer needs no lower-version negotiation before V4");
+    assert.ok(hints.slice(1).length<=3&&hints.slice(1).every(hint=>hint==="UCRMON05"),
+      "only bounded higher-version video provenance opt-ins after V4");
     const proof=c.ucrRtpReceipt(c.peer,s.now,false)?.merge?.reportSerial;
     channel.onmessage({data:new Uint8Array(55).buffer});
     assert.equal(misrouted,1,"equal-sized non-receipt remains with the existing media parser");
     assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.merge?.reportSerial,proof);
     assert.equal(s.requests,0,"numeric proof is not transport authority");
+  }
+});
+
+await check("R15 V5 video receipt is independent, route-bound and cannot replay a sparse denominator",async()=>{
+  for(const mode of ["valid","changed","unknown","old-video","new-epoch","wrong-channel","stale","impossible","replayed"]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    const channel={readyState:"open",send(){}};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    await s.step(1);
+    const frame=(seq,{serial=7,expected=5,lost=1,fraction=51,age=20,epoch=7n,source=channel,absent=false}={})=>{
+      const wire=new Uint8Array(67);wire.set(new TextEncoder().encode("UCRRTP05"));const d=new DataView(wire.buffer);
+      d.setUint32(8,seq);d.setUint32(12,100+seq*4);d.setUint16(16,60);d.setBigUint64(18,4n);d.setBigUint64(26,epoch);
+      if(!absent){d.setUint8(55,1);d.setUint8(56,fraction);d.setUint16(57,expected);
+        d.setUint16(59,lost);d.setUint16(61,age);d.setUint32(63,serial);}
+      assert.equal(c.ucrReceiveRtpReceipt(source,wire.buffer),true);
+    };
+    frame(1);const first=c.ucrRtpReceipt(c.peer,s.now,false).video;
+    assert.equal(first.expected,5);assert.equal(first.lost,1);
+    s.now+=250;s.sealed+=4;
+    frame(2,{serial:mode==="old-video"?6:7,expected:mode==="changed"?10:5,lost:mode==="changed"?2:mode==="impossible"?5:1,
+      age:mode==="stale"?1600:0,epoch:mode==="new-epoch"?8n:7n,source:mode==="wrong-channel"?{...channel}:channel,absent:mode==="unknown"});
+    let next=c.ucrRtpReceipt(c.peer,s.now,false).video;
+    if(mode==="valid"||mode==="wrong-channel"||mode==="stale"||mode==="impossible")
+      assert.ok(next&&next.observedAt<=first.observedAt,mode+" may retain only old evidence age");
+    else if(mode==="new-epoch")assert.ok(next&&next.observedAt>first.observedAt,"new epoch may establish a new exact baseline");
+    else if(mode==="replayed"){
+      s.now+=250;frame(3,{absent:true});assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).video,undefined);
+      s.now+=250;frame(4);assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).video,undefined);
+    }else assert.ok(!next,mode);
   }
 });
 

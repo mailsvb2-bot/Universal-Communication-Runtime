@@ -3187,22 +3187,22 @@ function ucrRecordNetEqWindow(health,prev,cur){
 // SFU ingress feedback on the existing DTLS channel. This is path evidence
 // only. It never authenticates a media frame or grants a subscription.
 function ucrReceiveRtpReceipt(channel,data){
-  if(![18,38,55].includes(data?.byteLength))return false;
-  const magic=readAscii(new Uint8Array(data),0,8),version=magic==="UCRRTP01"?1:magic==="UCRRTP02"?2:magic==="UCRRTP03"?3:magic==="UCRRTP04"?4:0;
-  if(!version||data.byteLength!==(version===4?55:version===3?38:18))return false;
+  if(![18,38,55,67].includes(data?.byteLength))return false;
+  const magic=readAscii(new Uint8Array(data),0,8),version=magic==="UCRRTP01"?1:magic==="UCRRTP02"?2:magic==="UCRRTP03"?3:magic==="UCRRTP04"?4:magic==="UCRRTP05"?5:0;
+  if(!version||data.byteLength!==(version===5?67:version===4?55:version===3?38:18))return false;
   const state=peer?.__ucrReceipts;
   const audio=typeof e2eeAudioChannel!=="undefined"?e2eeAudioChannel:null;
   // Only an explicitly attempted unordered lane may replace the existing
   // receipt stream, and only with a valid numeric V4 receipt. An early
   // event proof or a delayed legacy message cannot select the lane.
   const adoptingAudio=!!state&&state.channel!==channel&&channel===audio&&
-    state.audioCandidate===channel&&state.audioRequests>0&&version===4&&
+    state.audioCandidate===channel&&state.audioRequests>0&&version>=4&&
     channel?.ordered===false&&channel.readyState==="open";
   if(!state||(!adoptingAudio&&state.channel!==channel)||(channel!==e2eeChannelV2&&channel!==audio)||
      !sessionActive||!mediaActive||!ucrNativeRtpMode||!e2eeAdapterReady||restarting)return true;
   if(state.version>version)return true; // delayed fallback cannot downgrade negotiated evidence
   const wire=new DataView(data),serial=wire.getUint32(8),received=wire.getUint32(12);
-  let generation=null,epoch=null,direction=null,merge=null,proofOnly=false;
+  let generation=null,epoch=null,direction=null,merge=null,video=null,proofOnly=false;
   if(version>=3){
     generation=wire.getBigUint64(18);epoch=wire.getBigUint64(26);
     const flag=wire.getUint8(34),fraction=wire.getUint8(35),ageMs=wire.getUint16(36);
@@ -3210,7 +3210,7 @@ function ucrReceiveRtpReceipt(channel,data){
     if(state.version>=3&&(generation<state.publisherGeneration||epoch<state.publisherEpoch))return true;
     if(flag)direction={fraction,ageMs};
   }
-  if(version===4){
+  if(version>=4){
     const flag=wire.getUint8(38),raw=wire.getUint8(39),merged=wire.getUint8(40),ageMs=wire.getUint16(41);
     const reportSerial=wire.getUint32(43),heldSerial=wire.getUint32(47),downlinkSerial=wire.getUint32(51);
     if(Boolean(direction)!==Boolean(downlinkSerial))return true;
@@ -3219,6 +3219,14 @@ function ucrReceiveRtpReceipt(channel,data){
        (flag&&(!reportSerial||ageMs>1500||merged<raw||((merged>raw)!==Boolean(heldSerial)))))return true;
     if(flag)merge={raw,merged,ageMs,reportSerial,heldSerial};
     proofOnly=flag===2;
+  }
+  if(version===5){
+    const flag=wire.getUint8(55),fraction=wire.getUint8(56),expected=wire.getUint16(57);
+    const lost=wire.getUint16(59),ageMs=wire.getUint16(61),serial=wire.getUint32(63);
+    if(flag>1||(!flag&&(fraction||expected||lost||ageMs||serial))||
+       (flag&&(!serial||!expected||expected>512||lost>=expected||ageMs>1500||
+         Math.abs(Math.floor(lost*256/expected)-fraction)>1)))return true;
+    if(flag)video={fraction,expected,lost,ageMs,serial};
   }
   if(adoptingAudio){
     if(proofOnly)return true;
@@ -3229,14 +3237,16 @@ function ucrReceiveRtpReceipt(channel,data){
       const advance=(serial-state.serial)>>>0;
       if(!advance||advance>=0x80000000)return true;
     }
+    const sameVideoEpoch=state.version===5&&generation===state.publisherGeneration&&epoch===state.publisherEpoch;
+    const videoWatermark=sameVideoEpoch?state.videoWatermark:null;
     state.channel=channel;state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];
-    state.directional=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;
+    state.directional=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;state.video=null;state.videoWatermark=videoWatermark;
   }
   if(proofOnly){
     // Same-channel, same-epoch proof of an RR that has actually gone out,
     // never an extra cadence sample or readiness/transport signal.
     const now=Date.now();
-    if(state.version!==4||generation!==state.publisherGeneration||epoch!==state.publisherEpoch||
+    if(state.version!==version||generation!==state.publisherGeneration||epoch!==state.publisherEpoch||
        serial||received||wire.getUint16(16)||!state.last||now<state.last.at||now-state.last.at>1500)return true;
     // During startup the first numeric V4 receipt may arrive before the
     // first actual RR has been written. Accept that first timely write
@@ -3260,18 +3270,34 @@ function ucrReceiveRtpReceipt(channel,data){
   // V4 extends V3 without changing numeric ingress semantics. Same-epoch
   // upgrades keep the rolling proof only if the existing serial/clock
   // checks below still pass. Every other version or epoch change retires it.
-  const sameEpochUpgrade=state.version===3&&version===4&&!changedEpoch;
+  const sameEpochUpgrade=((state.version===3&&version>=4)||(state.version===4&&version===5))&&!changedEpoch;
   const upgradeStep=(serial-state.serial)>>>0;
   if(sameEpochUpgrade&&state.serial!==null&&(!upgradeStep||upgradeStep>=0x80000000))return true;
   if(state.version!==version||changedEpoch){
     if(!sameEpochUpgrade){state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];}
     state.version=version;
-    state.publisherGeneration=generation;state.publisherEpoch=epoch;state.directional=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;
+    state.publisherGeneration=generation;state.publisherEpoch=epoch;state.directional=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;state.video=null;state.videoWatermark=null;
   }
   const step=(serial-state.serial)>>>0;
   if(state.serial!==null&&(!step||step>=0x80000000))return true;
   state.serial=serial;
   const now=Date.now(),prev=state.last;
+  // The numeric receipt serial and the independent subscriber observation
+  // serial are separate. Repeated proof cannot renew age or resurrect an
+  // interval withdrawn by a newer unknown sample.
+  if(version===5){
+    const vstep=video&&state.videoWatermark!=null?(video.serial-state.videoWatermark)>>>0:null;
+    const old=state.video;
+    if(!video)state.video=null;
+    else if(vstep===null||vstep>0&&vstep<0x80000000){
+      state.video={...video,at:now};state.videoWatermark=video.serial;
+    }else if(vstep===0){
+      const age=old&&now>=old.at?Math.max(video.ageMs,old.ageMs+now-old.at):Infinity;
+      state.video=old&&old.serial===video.serial&&old.fraction===video.fraction&&
+        old.expected===video.expected&&old.lost===video.lost&&age<=1500?{...video,ageMs:age,at:now}:null;
+    }else state.video=null;
+  }
+
   // Numeric ingress samples and actual RR-write proof have independent
   // sequence spaces on this unordered channel. A delayed periodic sample
   // may legitimately advance ingress while carrying the *previous* RR.
@@ -3377,14 +3403,14 @@ function ucrRtpReceipt(pc,now,reset){
   const channel=pc.__ucrReceipts?.channel===audio&&audio?audio:legacy;
   if(pc.__ucrReceipts?.channel!==channel)
     pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],motionWindows:[],
-      publisherGeneration:null,publisherEpoch:null,directional:null,merge:null,mergeWatermark:null,eventProof:null,
+      publisherGeneration:null,publisherEpoch:null,directional:null,merge:null,mergeWatermark:null,eventProof:null,video:null,videoWatermark:null,
       audioCandidate:null,audioRequests:0,audioFailures:0,audioNextHintAt:0,
-      requests:[0,0,0,0,0],nextHintAt:[0,0,0,0,0],sendFailures:0,nextRequestAt:0};
+      requests:[0,0,0,0,0,0],nextHintAt:[0,0,0,0,0,0],sendFailures:0,nextRequestAt:0};
   const state=pc.__ucrReceipts;
   if(state.audioCandidate!==audio){
     state.audioCandidate=audio;state.audioRequests=0;state.audioFailures=0;state.audioNextHintAt=0;
   }
-  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];state.directional=null;state.merge=null;state.eventProof=null;state.mergeWatermark=null;return null;}
+  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];state.directional=null;state.merge=null;state.eventProof=null;state.mergeWatermark=null;state.video=null;return null;}
   // Negotiate on the already working control channel even if the optional
   // audio media HELLO was delayed. The peer's unordered channel must be open;
   // only an actual fresh V4 sample can adopt it. This is not a media HELLO.
@@ -3406,12 +3432,13 @@ function ucrRtpReceipt(pc,now,reset){
   // A modern direct endpoint can opt into V4 immediately. Waiting for the
   // V3 roundtrip first deprives the first real RTCP report of merge proof.
   // Older SFUs still receive each compatible fallback on bounded later ticks.
-  const desired=direct?[4,3,2,1]:[1];
+  const desired=direct?(state.version>=4?[5,4,3,2,1]:[4,3,2,1]):[1];
   const hint=desired.filter(v=>state.version<v&&state.requests[v]<3&&now>=state.nextHintAt[v])
     .reduce((best,v)=>!best||state.requests[v]<state.requests[best]?v:best,0);
-  if(channel===legacy&&hint&&state.sendFailures<4&&now>=state.nextRequestAt&&!channel.bufferedAmount){
+  const hintChannel=legacy&&(!legacy.bufferedAmount)?legacy:null;
+  if(hintChannel&&(channel===legacy||hint===5)&&hint&&state.sendFailures<4&&now>=state.nextRequestAt){
     try{
-      channel.send(new TextEncoder().encode("UCRMON0"+hint));
+      hintChannel.send(new TextEncoder().encode("UCRMON0"+hint));
       state.requests[hint]++;state.nextHintAt[hint]=now+(hint>1?750:0);
       state.sendFailures=0;state.nextRequestAt=0;
     }catch(_){
@@ -3434,15 +3461,18 @@ function ucrRtpReceipt(pc,now,reset){
     return {since:windows[0].since,at:windows.at(-1).at,
       sent:windows.reduce((sum,w)=>sum+w.sent,0),received:windows.reduce((sum,w)=>sum+w.delta,0),windows:windows.length};
   };
+  const v=state.video;
+  const video=v&&now>=v.at&&now-v.at<=450&&v.ageMs+now-v.at<=1500?
+    {...v,observedAt:v.at-v.ageMs}:null;
   const strict=observedWindow(state.fastWindows),motion=observedWindow(state.motionWindows);
   // Retain the old fast predicate verbatim. Actual aggregate motion is
   // separately bounded by time, packet count and ratio; it does not count
   // as clean speech proof or grant a transport/restart/camera admission.
   const motionIngress=motion&&motion.sent>=12&&motion.at-motion.since>=400&&motion.received<=motion.sent&&motion.received/motion.sent>=0.92?motion:null;
   if(strict&&strict.sent>=8&&Math.abs(strict.received-strict.sent)<=1)
-    return {...row,directional,merge,fast:strict,motionIngress};
-  if(motionIngress)return {...row,directional,merge,motionIngress};
-  return directional||merge?{...row,directional,merge}:row;
+    return {...row,directional,merge,video,fast:strict,motionIngress};
+  if(motionIngress)return {...row,directional,merge,video,motionIngress};
+  return directional||merge||video?{...row,directional,merge,video}:row;
 }
 function ucrStartNativeRtpHealth(pc){
   // Match an actual SFU-written receiver report to one fresh browser
@@ -4137,6 +4167,13 @@ function ucrStartNativeRtpHealth(pc){
       cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.04&&Number.isFinite(cur.vRemoteAgeMs)&&
       cur.vRemoteAgeMs<=1500&&now-cur.vRemoteAgeMs>=repaired.at&&
       lastSentVideoAt===now&&lastSentVideoAt>=repaired.at;
+    // A current sub-4% video observation is a detail constraint, not
+    // proof that an already configured 24k picture must stop. Reuse the
+    // same sender, recent clean baseline and measured speech reserve.
+    // This cannot start a camera, earn cadence or relax severe speech.
+    const mildExistingMotion=existingMotion&&cur.videoSender&&cur.videoSender===prev?.videoSender&&
+      cur.vRemoteLoss>=0.01&&cur.vRemoteLoss<0.04&&videoLossCap>=3&&
+      Number.isFinite(cur.vRemoteAgeMs)&&cur.vRemoteAgeMs<=1500&&lastSentVideoAt===now;
     const boundedMotionProof=directMedia&&!screenSender&&validBwe&&(existingMotion||primedMotion)&&
       !qualityProbing&&!smallPicture&&!decisionGap&&!document.hidden&&!health.pairChanged&&
       cur.audioSender&&cur.audioSender===prev?.audioSender&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
@@ -4146,13 +4183,13 @@ function ucrStartNativeRtpHealth(pc){
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&(!cur.aRemoteEcho||cappedRepairMotion&&calmRepairEcho||
         repeatedBorrow&&cur.aRemoteLoss<0.05)&&
-      cur.vRemoteLoss!==null&&(cur.vRemoteLoss<0.01||cappedRepairMotion)&&
+      cur.vRemoteLoss!==null&&(cur.vRemoteLoss<0.01||cappedRepairMotion||mildExistingMotion)&&
       lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
       (cappedRepairMotion||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500)&&
       motion&&motion.windows>=2&&motion.sent>=12&&motion.at-motion.since>=400&&motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&
       now>=motion.at&&now-motion.at<=450&&(!repaired||motion.since>=repaired.at)&&
       health.voice.measuredWireBps>0&&bwe*0.85>=reserve(primedMotion?Math.max(voiceCap,audioTierBps[tierFor]):voiceCap)+28000+5*motionOverhead;
-    const retainMeasuredMotion=!!boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion);
+    const retainMeasuredMotion=!!boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion||mildExistingMotion);
     health.quality.measuredMotionRetained=retainMeasuredMotion;
     // A sparse 24k camera can report 20% video loss for one missing RTP
     // packet out of five. Keep the existing picture over ONE such report
@@ -4163,12 +4200,19 @@ function ucrStartNativeRtpHealth(pc){
     // missing/changed counters, a new track, a dead camera, or real speech
     // damage can renew this allowance. Never readmit a camera from black.
     const sparseTrack=pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video"&&configuredTracks.get(s)===s.track)?.track;
+    const interval=receipt?.video;
+    const currentVideoDownlink=!!interval&&Number.isFinite(interval.observedAt)&&now>=interval.observedAt&&now-interval.observedAt<=1500&&
+      interval.serial>0&&Number.isFinite(cur.rtt)&&cur.rtt>=0&&cur.rtt<=0.5&&
+      (!cur.vRemoteFresh||cur.vFreshReports===1&&(!Number.isFinite(cur.vRemotePriorAt)||
+        interval.observedAt-Math.max(100,cur.rtt*1000)>cur.vRemotePriorAt))&&
+      Math.abs(cur.vRemoteLoss-interval.fraction/256)<1e-8;
+    const provenSparse=currentVideoDownlink&&interval.lost===1&&interval.expected>=4&&interval.expected<=12;
     const sparseReady=directMedia&&!screenSender&&validBwe&&existingMotion&&!!sparseTrack&&
       !qualityProbing&&!smallPicture&&!decisionGap&&!document.hidden&&!health.pairChanged&&
       cur.audioSender&&cur.audioSender===prev?.audioSender&&cur.videoSender&&cur.videoSender===prev?.videoSender&&
       cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
       canSendCamera()&&!cur.videoCpuLimited&&health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
-      Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<5&&
+      Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<(provenSparse?10:5)&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&!cur.aRemoteEcho&&cur.vRemoteLoss>=0.08&&cur.vRemoteLoss<=0.25&&
       lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
@@ -4176,7 +4220,7 @@ function ucrStartNativeRtpHealth(pc){
       motion&&motion.windows>=2&&motion.sent>=12&&motion.at-motion.since>=400&&motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&
       now>=motion.at&&now-motion.at<=450&&(!repaired||motion.since>=repaired.at)&&
       health.voice.measuredWireBps>0&&bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+28000+5*motionOverhead;
-    if(!sparseVideoLossUsed&&sparseReady&&cur.vRemoteFresh&&cur.vSinglePacketLoss){
+    if(!sparseVideoLossUsed&&sparseReady&&cur.vRemoteFresh&&(provenSparse||cur.vSinglePacketLoss)){
       sparseVideoLossUsed=true;sparseVideoLossHold={at:now,track:sparseTrack,pairId:selectedPairId};
     }
     const sparseVideoRetained=!!sparseVideoLossHold&&!!sparseReady&&sparseVideoLossHold.track===sparseTrack&&
@@ -4184,6 +4228,7 @@ function ucrStartNativeRtpHealth(pc){
       (!cur.vRemoteFresh||sparseVideoLossHold.at===now);
     if(!sparseVideoRetained)sparseVideoLossHold=null;
     health.quality.sparseVideoRetained=sparseVideoRetained;
+    health.quality.sparseVideoInterval=provenSparse?{serial:interval.serial,expected:interval.expected,lost:interval.lost}:null;
     const basePicture=startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained;
     if(basePicture)target=1;
     else if(voiceFirstPicture&&outboundLevel>0)target=0;
@@ -5114,6 +5159,7 @@ function ucrStartNativeRtpHealth(pc){
               cur.aRemoteFresh=true;
             }
           }else{
+            cur.vRemotePriorAt=cur.vRemoteFresh?null:prior?.reportedAt??null;
             cur.vRemoteFresh=true;cur.vFreshReports++;
             cur.vSinglePacketLoss=cur.vFreshReports===1&&raw>=0.08&&raw<=0.25&&
               Number.isInteger(lost)&&Number.isInteger(prior?.lost)&&lost===prior.lost+1;

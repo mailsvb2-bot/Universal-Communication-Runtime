@@ -613,6 +613,16 @@ pub(crate) struct AudioMergeProvenance {
     pub(crate) held_serial: u32,
 }
 
+/// Subscriber-side RTCP interval, restricted to opaque serial and counts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct VideoLossInterval {
+    pub(crate) serial: u32,
+    pub(crate) fraction: u8,
+    pub(crate) expected: u16,
+    pub(crate) lost: u16,
+    pub(crate) age_ms: u16,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AudioReceiptProvenance {
     pub(crate) generation: u64,
@@ -622,6 +632,7 @@ pub(crate) struct AudioReceiptProvenance {
     pub(crate) downlink: Option<(u8, u16)>,
     pub(crate) downlink_serial: u32,
     pub(crate) merge: Option<AudioMergeProvenance>,
+    pub(crate) video: Option<VideoLossInterval>,
 }
 
 pub(crate) struct AudioReceipts {
@@ -706,7 +717,7 @@ impl ReceiptRecoveryBudget {
 
 fn receipt_transport(legacy_mode: u8, audio_opted_in: bool, audio_open: bool) -> (u8, bool) {
     if audio_opted_in && audio_open {
-        (4, true)
+        (legacy_mode.max(4), true)
     } else {
         (legacy_mode, false)
     }
@@ -751,13 +762,28 @@ impl AudioReceipts {
     ) -> ReceiptDispatch {
         let proof_only = context.proof_only;
         let moving = self.recovery.observe(context, received, !proof_only);
-        if proof_only && mode != 4 {
+        if proof_only && mode < 4 {
             return ReceiptDispatch::Retired;
         }
         let legacy;
         let directional;
         let merged;
-        let wire: &[u8] = if mode == 4 {
+        let video;
+        let wire: &[u8] = if mode == 5 {
+            let Some(provenance) = provenance else {
+                return ReceiptDispatch::Retired;
+            };
+            let base = if proof_only {
+                let Some(wire) = audio_receipt_proof_wire_v4(provenance) else {
+                    return ReceiptDispatch::Retired;
+                };
+                wire
+            } else {
+                audio_receipt_wire_v4(sample, received, quiet_ms, provenance)
+            };
+            video = audio_receipt_wire_v5(base, provenance.video);
+            &video
+        } else if mode == 4 {
             let Some(provenance) = provenance else {
                 return ReceiptDispatch::Retired;
             };
@@ -805,7 +831,7 @@ impl AudioReceipts {
             let Some(recovery) = self.recovery.permit(
                 buffered,
                 wire.len(),
-                audio_lane && mode == 4 && !proof_only && quiet_ms <= 120 && moving,
+                audio_lane && mode >= 4 && !proof_only && quiet_ms <= 120 && moving,
             ) else {
                 return ReceiptDispatch::Backlog;
             };
@@ -827,6 +853,7 @@ fn audio_receipt_hint(data: &[u8]) -> Option<u8> {
         b"UCRMON02" => Some(2),
         b"UCRMON03" => Some(3),
         b"UCRMON04" => Some(4),
+        b"UCRMON05" => Some(5),
         _ => None,
     }
 }
@@ -902,6 +929,23 @@ fn audio_receipt_proof_wire_v4(provenance: AudioReceiptProvenance) -> Option<[u8
     let mut wire = audio_receipt_wire_v4(0, 0, 0, provenance);
     wire[38] = 2;
     Some(wire)
+}
+
+/// V5 keeps every V4 field and adds a bounded subscriber-video interval.
+/// No remote sequence number, participant identity or media is sent.
+fn audio_receipt_wire_v5(base: [u8; 55], video: Option<VideoLossInterval>) -> [u8; 67] {
+    let mut wire = [0; 67];
+    wire[..55].copy_from_slice(&base);
+    wire[..8].copy_from_slice(b"UCRRTP05");
+    if let Some(row) = video {
+        wire[55] = 1;
+        wire[56] = row.fraction;
+        wire[57..59].copy_from_slice(&row.expected.to_be_bytes());
+        wire[59..61].copy_from_slice(&row.lost.to_be_bytes());
+        wire[61..63].copy_from_slice(&row.age_ms.to_be_bytes());
+        wire[63..67].copy_from_slice(&row.serial.to_be_bytes());
+    }
+    wire
 }
 
 async fn wait_for_matching_close(
@@ -2869,6 +2913,7 @@ mod audio_receipt_version_tests {
             downlink: None,
             downlink_serial: 0,
             merge: None,
+            video: None,
         };
         let absent = audio_receipt_wire_v3(5, 80, 31, proof);
         let clean = audio_receipt_wire_v3(
@@ -2902,6 +2947,33 @@ mod audio_receipt_version_tests {
     }
 
     #[test]
+    fn v5_video_interval_uses_opaque_counts_and_preserves_every_v4_field() {
+        assert_eq!(audio_receipt_hint(b"UCRMON05"), Some(5));
+        assert_eq!(audio_receipt_hint(b"UCRMON05extra"), None);
+        assert_eq!(receipt_transport(5, true, true), (5, true));
+        let provenance = AudioReceiptProvenance {
+            generation: 7,
+            epoch: 11,
+            downlink: None,
+            downlink_serial: 0,
+            merge: None,
+            video: Some(VideoLossInterval {
+                serial: 9,
+                fraction: 51,
+                expected: 5,
+                lost: 1,
+                age_ms: 100,
+            }),
+        };
+        let base = audio_receipt_wire_v4(5, 80, 31, provenance);
+        let modern = audio_receipt_wire_v5(base, provenance.video);
+        assert_eq!(&modern[..8], b"UCRRTP05");
+        assert_eq!(&modern[8..55], &base[8..]);
+        assert_eq!(&modern[55..], &[1, 51, 0, 5, 0, 1, 0, 100, 0, 0, 0, 9]);
+        assert_eq!(&audio_receipt_wire_v5(base, None)[55..], &[0; 12]);
+    }
+
+    #[test]
     fn merged_receipt_v4_preserves_legacy_wire_and_distinguishes_held_report_identity() {
         assert_eq!(audio_receipt_hint(b"UCRMON04"), Some(4));
         assert_eq!(audio_receipt_hint(b"UCRMON04extra"), None);
@@ -2917,6 +2989,7 @@ mod audio_receipt_version_tests {
                 report_serial: 17,
                 held_serial: 9,
             }),
+            video: None,
         };
         let modern = audio_receipt_wire_v4(5, 80, 31, proof);
         let legacy = audio_receipt_wire_v3(5, 80, 31, proof);

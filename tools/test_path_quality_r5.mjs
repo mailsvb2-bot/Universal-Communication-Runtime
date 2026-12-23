@@ -3391,5 +3391,59 @@ await check("R15 a single proven sparse video packet loss cannot blank an advanc
   }
 });
 
+await check("R15 an existing measured floor survives modest camera loss without granting promotion",async()=>{
+  for(const mode of ["moderate","excess-loss","stale-ingress","wrong-camera","queue","severe-speech"]){
+    const s=audioQueue(senderWithFeedback(309360));s.cameraInitiallyFlowing=true;let phase=0,videoId="video";
+    const raw=s.c.peer.getStats;
+    s.c.peer.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:"speech",ssrc:17});
+      Object.assign(rows.get("ov"),{id:videoId,pliCount:0});if(s.noAudioReport)rows.delete("ra");return rows;};
+    s.c.ucrRtpReceipt=()=>({flowing:2,delta:8,at:s.now,
+      fast:{windows:2,sent:25,received:25,since:s.now-700,at:s.now},
+      motionIngress:{windows:3,sent:37,received:37,since:s.now-750,at:s.now-(phase&&mode==="stale-ingress"?1000:0)}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;});
+    await s.step(1,st=>{st.bwe=309360;st.noFeedback=false;st.noAudioReport=false;st.remoteLoss=5/256;st.remoteLost=1;st.videoLoss=0;});
+    const h=H(s),voice=h.quality.audioCapBps;assert.equal(h.quality.videoCapBps,24000,mode);
+    phase=1;if(mode==="wrong-camera")videoId="replacement";
+    if(mode==="queue")s.bufferMs=500;
+    await s.step(1,st=>{st.remoteLoss=mode==="severe-speech"?.12:2/256;st.remoteLost+=1;
+      st.videoLoss=mode==="excess-loss"?.08:3/256;});
+    if(mode==="moderate"){
+      assert.equal(h.quality.target,1);assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.audioCapBps,voice);assert.equal(h.quality.videoProbe,false);
+      assert.equal(h.quality.measuredMotionRetained,true);
+    }else assert.equal(h.quality.measuredMotionRetained,false,mode);
+  }
+});
+
+await check("R15 actual downstream interval preserves a sparse camera despite the synthetic RR counter",async()=>{
+  for(const mode of ["single","concealment-moderate","concealment-severe","bad-denominator","stale","wrong-fraction","severe-speech","missing"]){
+    const s=audioQueue(senderWithFeedback(260000)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let phase=0;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:"speech",ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",pliCount:0});
+      if(s.noAudioReport)rows.delete("ra");
+      if(rows.has("rv"))rows.get("rv").packetsLost=0; // synthetic SFU video RR: never the actual subscriber counter
+      return rows;};
+    s.c.ucrRtpReceipt=()=>({flowing:2,delta:8,at:s.now,
+      fast:{windows:2,sent:25,received:24,since:s.now-700,at:s.now},
+      motionIngress:{windows:3,sent:37,received:35,since:s.now-750,at:s.now},
+      video:phase&&mode!=="missing"?{serial:7,fraction:mode==="wrong-fraction"?41:51,expected:5,lost:mode==="bad-denominator"?2:1,observedAt:s.now-(mode==="stale"?2000:50)}:null});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;});
+    await s.step(1,st=>{st.bwe=260000;st.noFeedback=false;st.noAudioReport=false;st.remoteLoss=13/256;st.remoteLost=4;st.videoLoss=0;});
+    const h=H(s),voice=h.quality.audioCapBps;assert.equal(h.quality.videoCapBps,24000,mode);
+    phase=1;
+    await s.step(1,st=>{st.remoteLoss=mode==="severe-speech"?.12:10/256;st.remoteLost+=2;st.videoLoss=51/256;
+      if(mode==="concealment-moderate")st.concealed+=2726;
+      if(mode==="concealment-severe")st.concealed+=6000;});
+    if(mode==="single"||mode==="concealment-moderate"){
+      assert.equal(h.quality.target,1);assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.audioCapBps,voice);assert.equal(h.quality.sparseVideoRetained,true);
+      assert.equal(h.quality.sparseVideoInterval.lost,1);
+    }else assert.equal(h.quality.target,0,mode);
+  }
+});
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");
