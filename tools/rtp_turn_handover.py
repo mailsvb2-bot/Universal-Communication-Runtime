@@ -27,6 +27,28 @@ WEB = HERE.parent / "crates/ucr-realtime-web/static"
 LOCAL = "127.0.0.1"
 
 
+def write_failure_evidence(label, evidence, *, fd=None, timeout_seconds=10):
+    """Drain the complete numeric evidence line, even on Cargo's nonblocking pipe."""
+    fd = sys.stderr.fileno() if fd is None else fd
+    pending = memoryview((label + json.dumps(evidence) + "\n").encode("utf-8"))
+    until = time.monotonic() + timeout_seconds
+    while pending:
+        try:
+            written = os.write(fd, pending)
+            if not written:
+                return False
+            pending = pending[written:]
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            remaining = until - time.monotonic()
+            if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def create_test_tls(home):
     """Create a temporary CA usable only by this browser process and test services."""
     ca, cert, key = (home / name for name in ("ca.pem", "relay.pem", "relay.key"))
@@ -754,7 +776,7 @@ def run():
                     if impairment is not None:
                         evidence.update(loss_pct=loss_pct, udp_at_failure=impairment.snapshot(),
                                         udp_rtp_by_payload_since_start=impairment.effective_loss_by_payload())
-                    print("media_recovery_timeout=" + json.dumps(evidence), file=sys.stderr)
+                    write_failure_evidence("media_recovery_timeout=", evidence)
                     summary = [{key: value for key, value in row.items() if key != "samples"}
                                for row in stats]
                     raise TimeoutError(
@@ -809,8 +831,7 @@ def run():
                                         udp_rtp_by_payload_since_baseline=impairment.effective_loss_by_payload(impairment_payloads))
                     evidence["sfu_before"] = sfu_before
                     evidence["sfu_at_failure"] = signal(0, "fixture-counters", {})
-                    print(("udp_camera_failure=" if impairment is not None else "media_continuity_failure=")
-                          + json.dumps(evidence), file=sys.stderr)
+                    write_failure_evidence("udp_camera_failure=" if impairment is not None else "media_continuity_failure=", evidence)
                     raise AssertionError(f"media stalled during continuity observation: {measured}")
                 for maximum, result in zip(maxima, measured):
                     for stream in maximum:

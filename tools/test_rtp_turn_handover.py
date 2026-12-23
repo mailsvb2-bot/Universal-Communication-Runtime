@@ -1,4 +1,6 @@
 import socket
+import os
+import json
 import threading
 from unittest.mock import patch
 import time
@@ -9,7 +11,7 @@ from tools.rtp_turn_handover import (
     handover_changes, observed_transition_gaps, assert_media_during_https_fault,
     assert_media_blocked_while_https_live, assert_https_code, _turn_rtp_payload,
     receive_concealment, UdpMediaImpairment, udp_test_link, camera_stage_trace, camera_admission_trace,
-    continuity_failure_evidence, recovery_timeout_evidence,
+    continuity_failure_evidence, recovery_timeout_evidence, write_failure_evidence,
 )
 
 
@@ -33,6 +35,31 @@ def channel_data(body):
 def data_indication(body):
     value = b"\x00\x13" + len(body).to_bytes(2, "big") + body + b"\x00" * ((-len(body)) % 4)
     return b"\x00\x17" + len(value).to_bytes(2, "big") + bytes.fromhex("2112a442") + b"\x00" * 12 + value
+
+
+class FailureEvidenceTransportTests(unittest.TestCase):
+    def test_complete_large_json_survives_nonblocking_pipe(self):
+        data = {"samples": list(range(40000)), "camera_gap_ms": 752.3}
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(write_fd, False)
+        received = bytearray()
+        def drain():
+            time.sleep(0.03)  # force an initial EAGAIN/partial write
+            while True:
+                chunk = os.read(read_fd, 4096)
+                if not chunk:
+                    return
+                received.extend(chunk)
+        reader = threading.Thread(target=drain)
+        reader.start()
+        try:
+            self.assertTrue(write_failure_evidence("udp_camera_failure=", data, fd=write_fd))
+        finally:
+            os.close(write_fd)
+            reader.join(2)
+            os.close(read_fd)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(bytes(received), ("udp_camera_failure=" + json.dumps(data) + "\n").encode())
 
 
 class PresentationClockTests(unittest.TestCase):

@@ -567,6 +567,35 @@ await check("R15 measured modest ingress loss is distinct from strict clean spee
   }
 });
 
+await check("R15 independent motion evidence spans a short burst without granting strict clean speech proof",async()=>{
+  for(const mode of ["two-lost-one-window","three-lost-one-window","excess-aggregate","surplus","gap","late","quiet","reset","stale","zero-ingress"]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    const channel={readyState:"open",send(){}};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    await s.step(1);
+    const inject=(serial,count,quiet=60)=>{
+      const bytes=new Uint8Array(18);bytes.set(new TextEncoder().encode("UCRRTP02"));
+      const view=new DataView(bytes.buffer);view.setUint32(8,serial);view.setUint32(12,count);view.setUint16(16,quiet);
+      assert.equal(c.ucrReceiveRtpReceipt(channel,bytes.buffer),true);
+    };
+    inject(1,100);s.now+=250;s.sealed+=13;inject(2,113);
+    const burst=mode==="three-lost-one-window"?10:mode==="excess-aggregate"?9:mode==="surplus"?14:mode==="zero-ingress"?0:11;
+    s.now+=mode==="late"?800:250;s.sealed+=13;inject(mode==="gap"?4:3,113+burst,mode==="quiet"?200:60);
+    s.now+=250;s.sealed+=13;inject(mode==="gap"?5:4,126+burst);
+    if(mode==="reset")c.ucrRtpReceipt(c.peer,s.now,true);
+    if(mode==="stale")s.now+=500;
+    const result=c.ucrRtpReceipt(c.peer,s.now,false);
+    if(mode!=="surplus")assert.equal(result?.fast,undefined,"a burst cannot become strict speech/transport proof: "+mode);
+    if(mode==="two-lost-one-window"||mode==="three-lost-one-window"){
+      assert.equal(result.motionIngress.sent,39,mode);
+      assert.equal(result.motionIngress.received,26+burst,mode);
+      assert.equal(result.motionIngress.windows,3);
+      assert.equal(result.motionIngress.at-result.motionIngress.since,750);
+    }else assert.equal(result?.motionIngress??null,null,mode+" is not valid bounded movement evidence");
+  }
+});
+
 await check("R15 long Opus packet cadence keeps continuous measured ingress without fabricating clean evidence",async()=>{
   const s=privateEndpoint("wifi"),c=s.c;
   const channel={readyState:"open",send(){}};
@@ -859,6 +888,43 @@ await check("R15 merge provenance is opt-in, exact and invalidated by a new publ
     assert.equal(misrouted,1,"equal-sized non-receipt remains with the existing media parser");
     assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.merge?.reportSerial,proof);
     assert.equal(s.requests,0,"numeric proof is not transport authority");
+  }
+});
+
+await check("R15 the first written RR can confirm its identity immediately after the numeric V4 baseline",async()=>{
+  for(const mode of ["first","no-baseline","wrong-epoch","wrong-peer","expired-baseline","before-baseline","revoked","malformed-proof"]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    const channel={readyState:"open",send(){}};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    await s.step(1);
+    const frame=(seq,count,{proof=false,report=0,epoch=7n,source=channel,age=20,malformed=false}={})=>{
+      const wire=new Uint8Array(55);wire.set(new TextEncoder().encode("UCRRTP04"));const d=new DataView(wire.buffer);
+      d.setUint32(8,seq);d.setUint32(12,count);d.setUint16(16,proof?0:60);d.setBigUint64(18,4n);d.setBigUint64(26,epoch);
+      if(report){d.setUint8(34,1);d.setUint8(35,7);d.setUint16(36,20);d.setUint32(51,9);
+        d.setUint8(38,proof?2:1);d.setUint8(39,0);d.setUint8(40,7);d.setUint16(41,age);
+        d.setUint32(43,report);d.setUint32(47,malformed?0:9);}
+      assert.equal(c.ucrReceiveRtpReceipt(source,wire.buffer),true);
+    };
+    if(mode!=="no-baseline")frame(1,100,{report:mode==="revoked"?7:0});
+    if(mode==="revoked"){s.now+=250;s.sealed+=4;frame(2,104);}
+    if(mode==="expired-baseline")s.now+=1600;
+    else s.now+=20;
+    const before=c.ucrRtpReceipt(c.peer,s.now,false);
+    frame(0,0,{proof:true,report:8,epoch:mode==="wrong-epoch"?8n:7n,source:mode==="wrong-peer"?{...channel}:channel,
+      malformed:mode==="malformed-proof",age:mode==="before-baseline"?100:20});
+    const result=c.ucrRtpReceipt(c.peer,s.now,false);
+    assert.equal(result?.merge?.reportSerial,mode==="first"?8:undefined,mode);
+    assert.equal(result?.fast,undefined);assert.equal(result?.motionIngress,undefined,"event must not create ingress proof");
+    if(mode==="first"){
+      assert.equal(result.at,before.at);assert.equal(c.peer.__ucrReceipts.serial,1);
+      const originalAt=result.merge.observedAt;
+      s.now+=20;frame(0,0,{proof:true,report:8});
+      assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).merge.observedAt,originalAt,"duplicate event cannot refresh provenance");
+      frame(0,0,{proof:true,report:9});assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).merge.reportSerial,9,"next strictly newer actual RR may arrive before the numeric tick");
+      s.now+=210;s.sealed+=4;frame(2,104); // unknown now explicitly retires the proof
+      frame(0,0,{proof:true,report:10});assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).merge,undefined);
+    }
   }
 });
 

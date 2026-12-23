@@ -3229,18 +3229,30 @@ function ucrReceiveRtpReceipt(channel,data){
       const advance=(serial-state.serial)>>>0;
       if(!advance||advance>=0x80000000)return true;
     }
-    state.channel=channel;state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];
+    state.channel=channel;state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];
     state.directional=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;
   }
   if(proofOnly){
     // Same-channel, same-epoch proof of an RR that has actually gone out,
     // never an extra cadence sample or readiness/transport signal.
-    if(state.version!==4||generation!==state.publisherGeneration||epoch!==state.publisherEpoch||
-       serial||received||wire.getUint16(16)||!state.last||!state.merge)return true;
-    const prior=state.mergeWatermark??state.merge.reportSerial,step=(merge.reportSerial-prior)>>>0;
-    if(!step||step>=0x80000000)return true;
-    state.mergeWatermark=merge.reportSerial;
     const now=Date.now();
+    if(state.version!==4||generation!==state.publisherGeneration||epoch!==state.publisherEpoch||
+       serial||received||wire.getUint16(16)||!state.last||now<state.last.at||now-state.last.at>1500)return true;
+    // During startup the first numeric V4 receipt may arrive before the
+    // first actual RR has been written. Accept that first timely write
+    // event on this already-established epoch immediately: requiring a
+    // previous merged RR defeats the very reason for a write event.
+    // Distinguish never-observed from explicitly retired proof using the
+    // existing watermark. An unknown periodic sample after a known RR (or
+    // a conflicting direction) cannot be resurrected by an event alone.
+    const prior=state.mergeWatermark??state.merge?.reportSerial??null;
+    const first=prior===null&&!state.merge&&!state.eventProof&&now-merge.ageMs>=state.last.at;
+    if(!state.merge&&!state.eventProof&&!first)return true;
+    if(prior!==null){
+      const step=(merge.reportSerial-prior)>>>0;
+      if(!step||step>=0x80000000)return true;
+    }
+    state.mergeWatermark=merge.reportSerial;
     state.eventProof={merge:{...merge,at:now},direction:direction&&{...direction,at:now}};
     return true;
   }
@@ -3252,7 +3264,7 @@ function ucrReceiveRtpReceipt(channel,data){
   const upgradeStep=(serial-state.serial)>>>0;
   if(sameEpochUpgrade&&state.serial!==null&&(!upgradeStep||upgradeStep>=0x80000000))return true;
   if(state.version!==version||changedEpoch){
-    if(!sameEpochUpgrade){state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];}
+    if(!sameEpochUpgrade){state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];}
     state.version=version;
     state.publisherGeneration=generation;state.publisherEpoch=epoch;state.directional=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;
   }
@@ -3316,11 +3328,21 @@ function ucrReceiveRtpReceipt(channel,data){
     contiguous=!!raw&&step===1&&now-raw.at>=150&&now-raw.at<=450;
     const sent=contiguous?sealed-raw.sealed:0;
     const delta=contiguous?(received-raw.received)>>>0:0;
-    if(contiguous&&Number.isSafeInteger(sent)&&sent>=2&&sent<=60&&delta>0&&
-       Math.abs(delta-sent)<=1&&quietMs<=120){
+    const measured=contiguous&&Number.isSafeInteger(sent)&&sent>=2&&sent<=60&&delta>0&&quietMs<=120;
+    if(measured&&Math.abs(delta-sent)<=1){
       state.fastWindows.push({since:raw.at,at:now,sent,delta});
       if(state.fastWindows.length>3)state.fastWindows.shift();
     }else state.fastWindows=[];
+    // Strict speech/transport proof intentionally resets for a burst of
+    // two lost packets. The bounded-picture motion measurement has its
+    // own aggregate delivery contract (>=92% over >=400ms). Do not throw
+    // away a real contiguous sample merely because one subinterval had
+    // two losses. No reordered surplus, quiet/zero ingress, sequence gap,
+    // delayed sample, or route/epoch change can enter this window.
+    if(measured&&delta<=sent){
+      state.motionWindows.push({since:raw.at,at:now,sent,delta});
+      if(state.motionWindows.length>3)state.motionWindows.shift();
+    }else state.motionWindows=[];
     state.raw={at:now,received,sealed};
     if(!contiguous){
       state.last={at:now,received,sealed,delta:null,sent:0,quietMs:0,moving:false,flowing:0,windows:0};
@@ -3354,7 +3376,7 @@ function ucrRtpReceipt(pc,now,reset){
   // channel closed, not merely because the proof is momentarily absent.
   const channel=pc.__ucrReceipts?.channel===audio&&audio?audio:legacy;
   if(pc.__ucrReceipts?.channel!==channel)
-    pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],
+    pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],motionWindows:[],
       publisherGeneration:null,publisherEpoch:null,directional:null,merge:null,mergeWatermark:null,eventProof:null,
       audioCandidate:null,audioRequests:0,audioFailures:0,audioNextHintAt:0,
       requests:[0,0,0,0,0],nextHintAt:[0,0,0,0,0],sendFailures:0,nextRequestAt:0};
@@ -3362,7 +3384,7 @@ function ucrRtpReceipt(pc,now,reset){
   if(state.audioCandidate!==audio){
     state.audioCandidate=audio;state.audioRequests=0;state.audioFailures=0;state.audioNextHintAt=0;
   }
-  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.directional=null;state.merge=null;state.eventProof=null;state.mergeWatermark=null;return null;}
+  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];state.directional=null;state.merge=null;state.eventProof=null;state.mergeWatermark=null;return null;}
   // Negotiate on the already working control channel even if the optional
   // audio media HELLO was delayed. The peer's unordered channel must be open;
   // only an actual fresh V4 sample can adopt it. This is not a media HELLO.
@@ -3399,7 +3421,7 @@ function ucrRtpReceipt(pc,now,reset){
   }
   const row=state.last;
   if(!row||now<row.at||now-row.at>1500)return null;
-  const windows=state.fastWindows,event=state.eventProof;
+  const event=state.eventProof;
   const eventFresh=event&&now>=event.merge.at&&now-event.merge.at<=450&&event.merge.ageMs+now-event.merge.at<=1500;
   const d=eventFresh?event.direction:state.directional;
   const directional=d&&now>=d.at&&now-d.at<=450&&d.ageMs+now-d.at<=1500?
@@ -3407,20 +3429,19 @@ function ucrRtpReceipt(pc,now,reset){
   const m=eventFresh?event.merge:state.merge;
   const merge=m&&now>=m.at&&now-m.at<=450&&m.ageMs+now-m.at<=1500?
     {...m,observedAt:m.at-m.ageMs,publisherGeneration:state.publisherGeneration,publisherEpoch:state.publisherEpoch}:null;
-  if(state.version>=2&&windows.length>=2&&now>=windows.at(-1).at&&now-windows.at(-1).at<=450){
-    const sent=windows.reduce((sum,w)=>sum+w.sent,0),received=windows.reduce((sum,w)=>sum+w.delta,0);
-    const window={since:windows[0].since,at:windows.at(-1).at,sent,received,windows:windows.length};
-    // Keep strict fast speech proof unchanged. A contiguous, larger sample
-    // can separately prove usable (not loss-free) ingress for retaining an
-    // already transmitting small picture. Never credit reordered surplus.
-    // A longer Opus packet interval (40/60 ms) produces fewer receipts
-    // over the same continuous wall-clock window. Qualify on both elapsed
-    // observation and a minimum packet count, never on a single receipt.
-    const motionIngress=sent>=12&&window.at-window.since>=400&&windows.every(w=>w.delta<=w.sent)&&received<=sent&&received/sent>=0.92?window:null;
-    if(sent>=8&&Math.abs(received-sent)<=1)
-      return {...row,directional,merge,fast:window,motionIngress};
-    if(motionIngress)return {...row,directional,merge,motionIngress};
-  }
+  const observedWindow=windows=>{
+    if(state.version<2||windows.length<2||now<windows.at(-1).at||now-windows.at(-1).at>450)return null;
+    return {since:windows[0].since,at:windows.at(-1).at,
+      sent:windows.reduce((sum,w)=>sum+w.sent,0),received:windows.reduce((sum,w)=>sum+w.delta,0),windows:windows.length};
+  };
+  const strict=observedWindow(state.fastWindows),motion=observedWindow(state.motionWindows);
+  // Retain the old fast predicate verbatim. Actual aggregate motion is
+  // separately bounded by time, packet count and ratio; it does not count
+  // as clean speech proof or grant a transport/restart/camera admission.
+  const motionIngress=motion&&motion.sent>=12&&motion.at-motion.since>=400&&motion.received<=motion.sent&&motion.received/motion.sent>=0.92?motion:null;
+  if(strict&&strict.sent>=8&&Math.abs(strict.received-strict.sent)<=1)
+    return {...row,directional,merge,fast:strict,motionIngress};
+  if(motionIngress)return {...row,directional,merge,motionIngress};
   return directional||merge?{...row,directional,merge}:row;
 }
 function ucrStartNativeRtpHealth(pc){
