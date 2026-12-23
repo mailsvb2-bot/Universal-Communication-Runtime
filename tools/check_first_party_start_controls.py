@@ -117,6 +117,15 @@ assert "options?.unifiedSection" in BRIDGES_JS and (
 assert 'void plBridges.setVerifiedSession(user, verifiedGeneration)' in JS and (
     'plBridges.reset();' in JS
 ), "personal bridge panel lacks authenticated session lifecycle"
+render_contacts = JS.split("function renderContacts(contacts) {", 1)[1].split(
+    "async function updateContacts()", 1
+)[0]
+assert "plBridges" not in render_contacts, (
+    "contact rendering must not depend on the personal bridge panel binding"
+)
+assert "plBridges.setUcrContacts?.(knownContacts)" in JS, (
+    "unified conversations must receive the signed-in contact list"
+)
 bridge_controls = dict(re.findall(
     r'const (\w+) = byId\("(pl-bridge-[^"]+)"\);', BRIDGES_JS
 ))
