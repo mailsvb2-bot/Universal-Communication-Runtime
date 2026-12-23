@@ -642,10 +642,14 @@ await check("R15 directional receipt rejects old publisher epochs, gaps and miss
 });
 
 await check("R15 negotiated unordered receipt lane survives handover without mixing or replaying old lane evidence",async()=>{
-  for(const mode of ["modern","legacy","malformed","failed-local-send","no-hello","closed"]){
+  for(const mode of ["modern","legacy","malformed","failed-local-send","no-hello","legacy-busy","closed"]){
     const s=privateEndpoint("wifi"),c=s.c,legacyHints=[],audioHints=[];
     let fail=mode==="failed-local-send",misrouted=0;
-    const legacy={readyState:"open",bufferedAmount:0,send:wire=>legacyHints.push(new TextDecoder().decode(wire))};
+    const legacy={readyState:"open",bufferedAmount:0,send:wire=>{
+      const hint=new TextDecoder().decode(wire);
+      if(fail&&hint==="UCRMAU04")throw Error("local send temporarily busy");
+      legacyHints.push(hint);
+    }};
     const audio={label:"ucr.e2ee.audio.v3",ordered:false,readyState:"connecting",bufferedAmount:0,send:wire=>{
       const hint=new TextDecoder().decode(wire);
       if(fail&&hint==="UCRMAU04")throw Error("local send temporarily busy");
@@ -668,21 +672,24 @@ await check("R15 negotiated unordered receipt lane survives handover without mix
       return wire.buffer;
     };
     const inspect=()=>c.ucrRtpReceipt(c.peer,s.now,false);
-    inspect();assert.deepEqual(legacyHints,["UCRMON04"],"legacy fallback must remain negotiated");
+    if(mode==="legacy-busy")legacy.bufferedAmount=16000;
+    inspect();
+    if(mode==="legacy-busy"){assert.ok(audioHints.includes("UCRMAU04"));legacy.bufferedAmount=0;inspect();}
+    assert.ok(legacyHints.includes("UCRMON04"),"legacy fallback must remain negotiated");
     c.ucrReceiveRtpReceipt(legacy,frame(1,100));
     s.now+=250;s.sealed+=4;c.ucrReceiveRtpReceipt(legacy,frame(2,104));
     s.now+=250;s.sealed+=4;c.ucrReceiveRtpReceipt(legacy,frame(3,108));
     assert.equal(inspect().fast.received,8);
     if(mode==="no-hello"){
-      assert.equal(audioHints.length,0);
-      audio.onmessage({data:frame(4,112)});
-      assert.equal(c.peer.__ucrReceipts.channel,legacy);continue;
+      assert.equal(audioHints.length,0,"media HELLO cannot be fabricated");
+      assert.ok(legacyHints.includes("UCRMAU04"),"known control path negotiates before delayed media HELLO");
+      assert.equal(c.e2eeAudioSelected,false);
     }
     if(mode==="failed-local-send"){
       assert.equal(c.peer.__ucrReceipts.audioRequests,0,"failed send cannot consume opt-in");
       fail=false;s.now+=1000;inspect();
     }
-    assert.ok(audioHints.includes("UCRMAU04"),"client must opt into existing unordered audio lane");
+    assert.ok([...audioHints,...legacyHints].includes("UCRMAU04"),"client must explicitly opt into the existing unordered audio lane");
     if(mode==="legacy"){
       s.now+=250;s.sealed+=4;c.ucrReceiveRtpReceipt(legacy,frame(4,112));
       assert.equal(inspect().fast.received,12);assert.equal(c.peer.__ucrReceipts.channel,legacy);continue;

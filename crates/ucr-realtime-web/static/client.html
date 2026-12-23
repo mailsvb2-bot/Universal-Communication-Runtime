@@ -3337,7 +3337,7 @@ function ucrRtpReceipt(pc,now,reset){
   const legacy=typeof e2eeChannelV2!=="undefined"&&e2eeChannelV2?.readyState==="open"?e2eeChannelV2:null;
   const direct=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true;
   const audio=direct&&typeof e2eeAudioChannel!=="undefined"&&e2eeAudioChannel?.readyState==="open"&&
-    e2eeAudioChannel.ordered===false&&typeof e2eeAudioSelected!=="undefined"&&e2eeAudioSelected?e2eeAudioChannel:null;
+    e2eeAudioChannel.ordered===false?e2eeAudioChannel:null;
   if((!legacy&&(!audio||pc.__ucrReceipts?.channel!==audio))||
      typeof ucrNativeRtpMode==="undefined"||!ucrNativeRtpMode||!e2eeAdapterReady||!sessionActive||!mediaActive){
     pc.__ucrReceipts=null;return null;
@@ -3356,12 +3356,16 @@ function ucrRtpReceipt(pc,now,reset){
     state.audioCandidate=audio;state.audioRequests=0;state.audioFailures=0;state.audioNextHintAt=0;
   }
   if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.directional=null;state.merge=null;state.eventProof=null;state.mergeWatermark=null;return null;}
-  // Negotiate independently on an already authenticated existing channel.
-  // A legacy fallback remains usable while this bounded negotiation runs.
-  if(audio&&state.channel!==audio&&state.audioRequests<3&&state.audioFailures<4&&
-     now>=state.audioNextHintAt&&!audio.bufferedAmount){
+  // Negotiate on the already working control channel even if the optional
+  // audio media HELLO was delayed. The peer's unordered channel must be open;
+  // only an actual fresh V4 sample can adopt it. This is not a media HELLO.
+  // The audio path is a bounded fallback when legacy control is congested.
+  const audioOptIn=legacy&&legacy.bufferedAmount<16000?legacy:
+    audio&&typeof e2eeAudioSelected!=="undefined"&&e2eeAudioSelected&&audio.bufferedAmount<16000?audio:null;
+  if(audio&&audioOptIn&&state.channel!==audio&&state.audioRequests<3&&state.audioFailures<4&&
+     now>=state.audioNextHintAt){
     try{
-      audio.send(new TextEncoder().encode("UCRMAU04"));state.audioRequests++;state.audioFailures=0;
+      audioOptIn.send(new TextEncoder().encode("UCRMAU04"));state.audioRequests++;state.audioFailures=0;
       state.audioNextHintAt=now+750;
     }catch(_){
       state.audioFailures++;state.audioNextHintAt=now+1000*2**(state.audioFailures-1);

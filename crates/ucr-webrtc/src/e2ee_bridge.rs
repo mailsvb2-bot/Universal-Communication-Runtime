@@ -389,6 +389,21 @@ const AUDIO_CHANNEL_HELLO: &[u8; 8] = b"UCRAUD03";
 const AUDIO_RECEIPT_LANE_HINT: &[u8; 8] = b"UCRMAU04";
 const AUDIO_MAX_BUFFERED: usize = 32_000;
 
+fn accept_receipt_lane_hint(
+    wire: &[u8],
+    is_string: bool,
+    capable: bool,
+    receipt_lane: &AtomicBool,
+) -> bool {
+    if is_string || wire != AUDIO_RECEIPT_LANE_HINT {
+        return false;
+    }
+    if capable {
+        receipt_lane.store(true, Ordering::Release);
+    }
+    true
+}
+
 pub(crate) struct LiveAudioChannel {
     channel: Arc<RTCDataChannel>,
     negotiated: Arc<AtomicBool>,
@@ -476,6 +491,7 @@ async fn create_audio_channel(
     peer: &RTCPeerConnection,
     session_id: &SessionId,
     ingress: mpsc::Sender<WebRtcE2eeIngressFrame>,
+    receipt_lane: Arc<AtomicBool>,
 ) -> Result<Arc<LiveAudioChannel>, crate::WebRtcProviderError> {
     // Audio has its own DataChannel so video bursts cannot HOL-block speech.
     // It must still retransmit: max_retransmits=0 on a TURN path lost 13-14%
@@ -493,7 +509,6 @@ async fn create_audio_channel(
         .await
         .map_err(|_| crate::WebRtcProviderError::Internal)?;
     let negotiated = Arc::new(AtomicBool::new(false));
-    let receipt_lane = Arc::new(AtomicBool::new(false));
     let ready = Arc::clone(&negotiated);
     let receipt_opt_in = Arc::clone(&receipt_lane);
     let feedback = Arc::downgrade(&channel);
@@ -518,10 +533,12 @@ async fn create_audio_channel(
                 }
                 return;
             }
-            if message.data.as_ref() == AUDIO_RECEIPT_LANE_HINT {
-                if ready.load(Ordering::Acquire) {
-                    receipt_opt_in.store(true, Ordering::Release);
-                }
+            if accept_receipt_lane_hint(
+                message.data.as_ref(),
+                message.is_string,
+                ready.load(Ordering::Acquire),
+                &receipt_opt_in,
+            ) {
                 return;
             }
             if !ready.load(Ordering::Acquire)
@@ -1054,12 +1071,22 @@ pub(crate) async fn create_live_e2ee_data_channel(
             }
         })
     }));
+    let receipt_lane = Arc::new(AtomicBool::new(false));
     let unordered = if unordered_e2ee_enabled_from_env() {
-        Some(create_unordered_channel(peer_connection, session_id, ingress_tx_v2).await?)
+        Some(
+            create_unordered_channel(
+                peer_connection,
+                session_id,
+                ingress_tx_v2,
+                Arc::clone(&receipt_lane),
+            )
+            .await?,
+        )
     } else {
         None
     };
-    let audio = create_audio_channel(peer_connection, session_id, ingress_tx_audio).await?;
+    let audio =
+        create_audio_channel(peer_connection, session_id, ingress_tx_audio, receipt_lane).await?;
     Ok(LiveWebRtcE2eeChannel {
         channel,
         next_message_id: 1,
@@ -1190,6 +1217,7 @@ async fn create_unordered_channel(
     peer_connection: &Arc<RTCPeerConnection>,
     session_id: &SessionId,
     ingress_tx: mpsc::Sender<WebRtcE2eeIngressFrame>,
+    receipt_lane: Arc<AtomicBool>,
 ) -> Result<UnorderedE2eeChannel, crate::WebRtcProviderError> {
     let init = v2_channel_init(media_retransmit_deadline_from_env());
     let channel = peer_connection
@@ -1211,6 +1239,18 @@ async fn create_unordered_channel(
     );
     let peer = Arc::downgrade(peer_connection);
     channel.on_message(Box::new(move |message| {
+        // Explicit capability from the same authenticated SCTP association.
+        // Control negotiation need not wait for a media HELLO on the new
+        // lane; actual V4 delivery proves that lane to the receiving browser.
+        // It cannot activate encrypted media or change the receipt authority.
+        if accept_receipt_lane_hint(
+            message.data.as_ref(),
+            message.is_string,
+            true,
+            &receipt_lane,
+        ) {
+            return Box::pin(async {});
+        }
         if !message.is_string
             && let Some(mode) = audio_receipt_hint(message.data.as_ref())
         {
@@ -1988,6 +2028,44 @@ pub(super) mod tests {
         }
         assert_eq!(audio_receipt_hint(AUDIO_RECEIPT_LANE_HINT), None);
         assert_ne!(AUDIO_RECEIPT_LANE_HINT, AUDIO_CHANNEL_HELLO);
+        // Same opt-in owner accepts a binary capability on legacy control;
+        // the audio lane itself requires its media HELLO before accepting it.
+        let opted_in = AtomicBool::new(false);
+        assert!(accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT,
+            false,
+            false,
+            &opted_in
+        ));
+        assert!(!opted_in.load(Ordering::Acquire));
+        assert!(!accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT,
+            true,
+            true,
+            &opted_in
+        ));
+        assert!(!accept_receipt_lane_hint(
+            b"UCRMAU04x",
+            false,
+            true,
+            &opted_in
+        ));
+        assert!(!opted_in.load(Ordering::Acquire));
+        assert!(accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT,
+            false,
+            true,
+            &opted_in
+        ));
+        assert!(opted_in.load(Ordering::Acquire));
+        assert_eq!(
+            receipt_transport(4, opted_in.load(Ordering::Acquire), false),
+            (4, false)
+        );
+        assert_eq!(
+            receipt_transport(4, opted_in.load(Ordering::Acquire), true),
+            (4, true)
+        );
     }
 
     #[test]
