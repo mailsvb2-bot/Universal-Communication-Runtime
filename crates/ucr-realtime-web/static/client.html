@@ -3411,14 +3411,18 @@ function ucrStartNativeRtpHealth(pc){
   // Match an actual SFU-written receiver report to one fresh browser
   // measurement, with conservative RTT uncertainty. A repeated held
   // subscriber observation is not a second independent downstream loss.
-  function ucrCurrentBorrowedAudioReport(cur,receipt,now){
+  function ucrCurrentHeldAudioReport(cur,receipt,now){
     const m=receipt?.merge,d=receipt?.directional;
     if(!cur.aRemoteFresh||cur.aRemoteEcho||!Number.isFinite(cur.aRemoteLoss)||!m||!d||!m.heldSerial||d.serial!==m.heldSerial||
-       d.fraction!==m.merged||m.raw/256>=0.01||m.merged/256<0.05||m.merged/256>=0.08||
+       d.fraction!==m.merged||m.raw/256>=0.01||m.merged/256<0.05||
        Math.abs(cur.aRemoteLoss-m.merged/256)>1e-8||!Number.isFinite(cur.rtt)||cur.rtt<0||cur.rtt>0.5||
        !Number.isFinite(m.observedAt)||m.observedAt>now||now-m.observedAt>1500||
        (Number.isFinite(cur.aRemotePriorAt)&&m.observedAt-Math.max(100,cur.rtt*1000)<=cur.aRemotePriorAt))return null;
     return m;
+  }
+  function ucrCurrentBorrowedAudioReport(cur,receipt,now){
+    const m=ucrCurrentHeldAudioReport(cur,receipt,now);
+    return m&&m.merged/256<0.08?m:null;
   }
 
   if(typeof ucrStartCallStateOwner==="function")ucrStartCallStateOwner();
@@ -3578,7 +3582,7 @@ function ucrStartNativeRtpHealth(pc){
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
   let voiceFirstOverlapOwner=null,videoReadyFloorOwner=null,deferredSpeechRelease=null;
   let startupCameraProven=false,startupPrimedTrack=null,startupVideoReports=0,startupVideoReportAt=0,startupVideoProgressAt=0;
-  let startupBorderlineHold=null,borrowedVisualHold=null;
+  let startupBorderlineHold=null,borrowedVisualHold=null,heldSpeechObservation=null;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const startupCameraBps=24000,startupCameraFps=5;
@@ -5003,7 +5007,7 @@ function ucrStartNativeRtpHealth(pc){
           isolatedAudioLoss=firstAdverseReport=false;
           videoLossCap=4;videoLossUntil=lastVideoPressure=0;repairBursts.length=0;
           lastOutboundLossPressureAt=lastOutboundReductionAt=lastOutboundProbeAbortAt=lastOutboundSevereAt=0;
-          echoPressureAt=echoPressureLevel=0;
+          echoPressureAt=echoPressureLevel=0;heldSpeechObservation=null;
           for(const report of remoteReports.values())if(report.at!==now)report.at=-Infinity;
           previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=voiceFirstReports=startupBaseUntil=startupVideoGraceAt=0;startupBorderlineHold=null;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
           retiredSmall=smallPicture;
@@ -5087,9 +5091,33 @@ function ucrStartNativeRtpHealth(pc){
        prev.verifiedRepair&&cur.verifiedRepair!==prev.verifiedRepair)){
       cleanReports=0;videoReadySince=videoReadyReportAt=0;videoReadyFloorOwner=null;
       voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;
-      deferredSpeechRelease=null;borrowedVisualHold=null;
+      deferredSpeechRelease=null;borrowedVisualHold=null;heldSpeechObservation=null;
     }
-    if(cur.aRemoteFresh){
+    // Chrome's cumulative loss can change while the SFU writes a new RR
+    // carrying the SAME held subscriber observation (e.g. old-route TCP
+    // downlink loss). Preserve adverse pressure, but do not grant the
+    // observation a second independent six-second lifetime. An actual raw
+    // publisher-leg loss, different subscriber observation, ambiguous/missing
+    // provenance, changed sender or epoch remains independent evidence.
+    const heldReport=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")&&
+      cur.audioSender&&!health.pairChanged?ucrCurrentHeldAudioReport(cur,receipt,now):null;
+    const validHeld=heldReport&&heldReport.raw===0&&
+      typeof heldReport.publisherGeneration==="bigint"&&typeof heldReport.publisherEpoch==="bigint"&&
+      Number.isInteger(heldReport.reportSerial)&&heldReport.reportSerial>0&&
+      Number.isInteger(heldReport.heldSerial)&&heldReport.heldSerial>0;
+    const previousHeld=heldSpeechObservation;
+    const serialStep=validHeld&&previousHeld?((heldReport.reportSerial-previousHeld.reportSerial)>>>0):0;
+    cur.aRemoteRepeatedHeld=!!(validHeld&&previousHeld&&previousHeld.sender===cur.audioSender&&
+      previousHeld.pairId===selectedPairId&&previousHeld.generation===heldReport.publisherGeneration&&
+      previousHeld.epoch===heldReport.publisherEpoch&&previousHeld.heldSerial===heldReport.heldSerial&&
+      previousHeld.fraction===heldReport.merged&&serialStep>0&&serialStep<0x80000000&&
+      now>=previousHeld.at&&now-previousHeld.at<=1500);
+    if(validHeld){
+      heldSpeechObservation={sender:cur.audioSender,pairId:selectedPairId,generation:heldReport.publisherGeneration,
+        epoch:heldReport.publisherEpoch,heldSerial:heldReport.heldSerial,fraction:heldReport.merged,
+        reportSerial:heldReport.reportSerial,at:now};
+    }else if(cur.aRemoteFresh||health.pairChanged)heldSpeechObservation=null;
+    if(cur.aRemoteFresh&&!cur.aRemoteRepeatedHeld){
       // A genuinely independent measurement supersedes an echoed fraction,
       // including a clean RR. Keep the original measured loss timers below;
       // stale echo pressure must not survive a fresh zero-loss report.
@@ -5105,10 +5133,11 @@ function ucrStartNativeRtpHealth(pc){
       if(outboundModerateSamples>=2)lastOutboundReductionAt=now;
       if(remoteLoss>=0.03)lastOutboundProbeAbortAt=now;
       if(remoteLoss>=0.05)lastOutboundSevereAt=now;
-    }else if(cur.aRemoteEcho&&remoteLoss>=0.01){
+    }else if((cur.aRemoteEcho||cur.aRemoteRepeatedHeld)&&remoteLoss>=0.01){
       // Sustained loss still blocks optional video and promotion, but does
       // not increment the independent-report counters or prove recovery.
       cleanReports=0;echoPressureAt=now;
+      if(cur.aRemoteRepeatedHeld)firstAdverseReport=isolatedAudioLoss=false;
       echoPressureLevel=remoteLoss>=0.05?4:remoteLoss>=0.03?3:1;
       // Do not renew independent loss timers on every echoed RR. Once
       // a genuinely new, lower-loss report arrives, the old echo must
@@ -5654,7 +5683,7 @@ function ucrStartNativeRtpHealth(pc){
     const sampledRepair=pc.__ucrRecoveredPath;
     const age=t=>Number.isFinite(t)&&t>0&&now>=t?now-t:null;
     const cameraRecovery={
-      feedback:cur.aRemoteFresh?"independent":cur.aRemoteEcho?"echo":cur.aRemoteLoss===null?"missing":"cached",
+      feedback:cur.aRemoteRepeatedHeld||cur.aRemoteEcho?"echo":cur.aRemoteFresh?"independent":cur.aRemoteLoss===null?"missing":"cached",
       cleanReportStreak:cleanReports,
       lossAgeMs:age(lastOutboundLossPressureAt),echoPressureAgeMs:age(echoPressureAt),independentLossLevel:independentLevel,
       repairAgeMs:age(sampledRepair?.at),

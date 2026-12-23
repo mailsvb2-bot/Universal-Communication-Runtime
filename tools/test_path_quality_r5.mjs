@@ -2843,6 +2843,47 @@ await check("R15 old held severe feedback must not restart the real severe-loss 
   }
 });
 
+await check("R15 a proven held downstream report cannot renew independent severe loss when cumulative Chrome stats move",async()=>{
+  // TCP +140ms trace: the wire report was raw=0 / merged=33, one held
+  // downlink sample. A renewed publication is not a new loss interval.
+  for(const mode of ["same-held","new-subscriber-report","new-epoch","raw-loss","missing","stale","fraction-mismatch","sender-changed","regressed-report"]){
+    const s=audioQueue(senderWithFeedback(330000));s.remoteLost=0;
+    const stats=s.c.peer.getStats;
+    s.c.peer.getStats=async()=>{const rows=await stats();Object.assign(rows.get("oa"),{id:s.changedSender?"other":"audio",ssrc:17});return rows;};
+    let phase=0;
+    s.c.ucrRtpReceipt=()=>phase===1||phase===2?{
+      flowing:2,delta:19,at:s.now,
+      fast:{windows:3,sent:19,received:19,since:s.now-750,at:s.now},
+      directional:{fraction:33,serial:phase===2&&mode==="new-subscriber-report"?10:9,observedAt:s.now-100,receivedAt:s.now},
+      merge:phase===2&&mode==="missing"?null:{raw:phase===2&&mode==="raw-loss"?1:0,
+        merged:phase===2&&mode==="fraction-mismatch"?34:33,heldSerial:phase===2&&mode==="new-subscriber-report"?10:9,
+        reportSerial:phase===2&&mode==="regressed-report"?10:10+phase,
+        observedAt:s.now-(phase===2&&mode==="stale"?2000:50),publisherGeneration:4n,
+        publisherEpoch:phase===2&&mode==="new-epoch"?8n:7n}
+    }:null;
+    await s.step(14);
+    phase=1;
+    await s.step(1,st=>{st.remoteLoss=33/256;st.remoteLost=1;});
+    const h=H(s),first=s.now;
+    assert.equal(h.audio.outboundLossLevel,4);
+    phase=2;
+    await s.step(1,st=>{st.remoteLoss=33/256;st.remoteLost+=1;if(mode==="sender-changed")st.changedSender=true;});
+    assert.equal(h.audio.outboundLossLevel,4,"the same severe pressure still protects speech");
+    assert.equal(h.last.cameraRecovery.cleanReportStreak,0,"duplicate report must never count as a clean observation");
+    assert.equal(h.last.cameraRecovery.feedback,mode==="same-held"?"echo":"independent",mode);
+    assert.equal(h.last.cameraRecovery.lossAgeMs,mode==="same-held"?1000:0,mode);
+    assert.equal(h.quality.videoProbe,false);
+    phase=3;
+    s.reportTimestamp=s.now;
+    await s.step(4);
+    await s.step(1,st=>{st.reportTimestamp=st.now;st.remoteLoss=10/256;st.remoteLost+=1;});
+    assert.equal(s.now-first,6000);
+    assert.equal(h.last.cameraRecovery.feedback,"independent");
+    assert.equal(h.audio.outboundLossLevel,mode==="same-held"?3:4,"new moderate RR cannot inherit a duplicate severe lifetime: "+mode);
+    assert.ok(h.quality.videoCapBps<=100000,"never promote on adverse evidence");
+  }
+});
+
 await check("R15 authenticated camera decode stall gets one early bounded decoder hint",async()=>{
   for(const mode of ["healthy","no-auth","screen-only","decode-advances","hidden","speech-loss","restart","absent"]){
     const s=audioQueue(senderWithFeedback(330000));
