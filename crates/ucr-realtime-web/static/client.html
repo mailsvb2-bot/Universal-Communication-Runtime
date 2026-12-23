@@ -3913,7 +3913,18 @@ function ucrStartNativeRtpHealth(pc){
     // when the same audio sender provides fresh actual uplink receipts
     // on that verified route. Severe echoes and any lost proof still
     // discard the window; only fresh independent RR increments it.
-    const calmRepairEcho=cur.aRemoteEcho&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.03&&
+    // Current-route ingress over 400 ms can distinguish a modest held
+    // loss fraction from a fresh deteriorating uplink. The 3–5% case
+    // still requires actual measured packet delivery; it only preserves
+    // an already earned independent proof window, never increments it.
+    const repairMotion=receipt?.motionIngress;
+    const verifiedRepairMotion=!!repaired&&repaired.pairId===selectedPairId&&
+      repairMotion&&repairMotion.since>=repaired.at&&repairMotion.windows>=2&&
+      repairMotion.at-repairMotion.since>=400&&repairMotion.sent>=12&&
+      repairMotion.received<=repairMotion.sent&&repairMotion.received/repairMotion.sent>=0.92&&
+      now>=repairMotion.at&&now-repairMotion.at<=450;
+    const calmRepairEcho=cur.aRemoteEcho&&cur.aRemoteLoss!==null&&
+      (cur.aRemoteLoss<0.03||(cur.aRemoteLoss<0.05&&verifiedRepairMotion))&&
       voiceFirstReports>0&&now>=voiceFirstReportAt&&now-voiceFirstReportAt<=2400&&
       cur.audioSender&&cur.audioSender===prev?.audioSender&&fast&&fast.windows>=2&&
       fast.sent>=8&&Math.abs(fast.received-fast.sent)<=1&&fast.since>=repaired?.at&&
@@ -4087,6 +4098,17 @@ function ucrStartNativeRtpHealth(pc){
       motion&&motion.since>=startupPrimeAt&&cur.sealedVideo>startupPrimeSealed&&
       pc.getSenders().some(s=>!s.__ucrScreen&&s.track===startupPrimedTrack&&s.track.enabled&&s.track.readyState==="live");
     const existingMotion=quality===1&&qualityVideoCap===24000&&boundedMotionTrack;
+    // The verified new route can carry a 24k picture despite a modest
+    // remote video RR. A tier-3 ceiling is a reduction of the maximum
+    // resolution, not a veto of tier 1. This only retains an already
+    // configured sending track with new encoded progress and a fresh
+    // same-route RR plus measured SFU speech ingress. A ceiling of 1/2,
+    // a severe speech report, new/paused camera or stale proof is excluded.
+    const cappedRepairMotion=existingMotion&&repairedModerate&&verifiedRepairMotion&&
+      videoLossCap>=3&&now-repaired.at<=15000&&cur.videoSender&&cur.videoSender===prev?.videoSender&&
+      cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.04&&Number.isFinite(cur.vRemoteAgeMs)&&
+      cur.vRemoteAgeMs<=1500&&now-cur.vRemoteAgeMs>=repaired.at&&
+      lastSentVideoAt===now&&lastSentVideoAt>=repaired.at;
     const boundedMotionProof=directMedia&&!screenSender&&validBwe&&(existingMotion||primedMotion)&&
       !qualityProbing&&!smallPicture&&!decisionGap&&!document.hidden&&!health.pairChanged&&
       cur.audioSender&&cur.audioSender===prev?.audioSender&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
@@ -4094,13 +4116,14 @@ function ucrStartNativeRtpHealth(pc){
       health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
       Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
-      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&!cur.aRemoteEcho&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
+      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&(!cur.aRemoteEcho||cappedRepairMotion&&calmRepairEcho)&&
+      cur.vRemoteLoss!==null&&(cur.vRemoteLoss<0.01||cappedRepairMotion)&&
       lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
-      lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500&&
+      (cappedRepairMotion||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500)&&
       motion&&motion.windows>=2&&motion.sent>=12&&motion.at-motion.since>=400&&motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&
       now>=motion.at&&now-motion.at<=450&&(!repaired||motion.since>=repaired.at)&&
       health.voice.measuredWireBps>0&&bwe*0.85>=reserve(primedMotion?Math.max(voiceCap,audioTierBps[tierFor]):voiceCap)+28000+5*motionOverhead;
-    const retainMeasuredMotion=!!boundedMotionProof&&outboundLevel>0&&videoLossCap===4;
+    const retainMeasuredMotion=!!boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion);
     health.quality.measuredMotionRetained=retainMeasuredMotion;
     const basePicture=startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion;
     if(basePicture)target=1;
@@ -4586,7 +4609,7 @@ function ucrStartNativeRtpHealth(pc){
     // A verified, bounded picture may retain movement with measured
     // modest loss, but gets a stricter wire budget than a clean path.
     // Do not turn that evidence into a bitrate or speech-tier promotion.
-    const motionCadence=!!boundedMotionProof&&(outboundLevel>0||cur.aRemoteLoss>=0.01)&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve;
+    const motionCadence=!!boundedMotionProof&&videoLossCap===4&&cur.vRemoteLoss<0.01&&(outboundLevel>0||cur.aRemoteLoss>=0.01)&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve;
     const motionCeiling=cur.aRemoteLoss>=0.05?10:15;
     const lowCameraFps=motionCadence?Math.max(budgetedCadence(0.85,8),budgetedCadence(0.75,motionCeiling)):
       cadenceAdmission?Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8,earnedCadence)):5;
@@ -5107,6 +5130,7 @@ function ucrStartNativeRtpHealth(pc){
       if(now-report.at<6000){
         cur[key]=Math.max(cur[key]??0,report.loss);
         if(audio)cur.aRemoteAgeMs=Math.max(cur.aRemoteAgeMs??0,now-report.at);
+        else cur.vRemoteAgeMs=Math.max(cur.vRemoteAgeMs??0,now-report.at);
       }
     }
     // Loss at the remote video receiver can be high while the sender's
