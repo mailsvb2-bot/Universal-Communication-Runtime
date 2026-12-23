@@ -344,7 +344,10 @@ where
             return Err(OverlayError::CapabilityUnavailable);
         }
         if (require_attachment_permission || event.capability != BridgeCapability::Text)
-            && !bridge_manifest_allows_data(&registration.manifest, BridgeDataPermission::AttachmentReferences)
+            && !bridge_manifest_allows_data(
+                &registration.manifest,
+                BridgeDataPermission::AttachmentReferences,
+            )
         {
             return Err(OverlayError::DataPermissionDenied);
         }

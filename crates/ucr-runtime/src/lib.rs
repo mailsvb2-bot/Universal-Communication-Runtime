@@ -1497,8 +1497,8 @@ fn persist_bridge_attachment_payload(
     let content_sha: [u8; 32] = Sha256::digest(&payload.data).into();
     let size_bytes = u64::try_from(payload.data.len())
         .map_err(|_| ucr_bridge::BridgeError::EventBindingMismatch)?;
-    let chunk_size_bytes = u32::try_from(CHUNK_SIZE)
-        .map_err(|_| ucr_bridge::BridgeError::EventBindingMismatch)?;
+    let chunk_size_bytes =
+        u32::try_from(CHUNK_SIZE).map_err(|_| ucr_bridge::BridgeError::EventBindingMismatch)?;
     let chunk_count = if payload.data.is_empty() {
         0
     } else {
@@ -1508,7 +1508,9 @@ fn persist_bridge_attachment_payload(
     let descriptor = ucr_model::AttachmentDescriptor {
         attachment_id: attachment_id.clone(),
         scope: scope.clone(),
-        content_id: ucr_model::AttachmentContentId { sha256: content_sha },
+        content_id: ucr_model::AttachmentContentId {
+            sha256: content_sha,
+        },
         size_bytes,
         chunk_size_bytes,
         chunk_count,
@@ -1517,8 +1519,8 @@ fn persist_bridge_attachment_payload(
     };
     store.persist_attachment_descriptor(&descriptor)?;
     for (idx, slice) in payload.data.chunks(CHUNK_SIZE).enumerate() {
-        let index = u32::try_from(idx)
-            .map_err(|_| ucr_bridge::BridgeError::EventBindingMismatch)?;
+        let index =
+            u32::try_from(idx).map_err(|_| ucr_bridge::BridgeError::EventBindingMismatch)?;
         let offset_bytes = u64::from(index) * u64::from(chunk_size_bytes);
         let chunk_sha: [u8; 32] = Sha256::digest(slice).into();
         let chunk = ucr_model::AttachmentChunk {
@@ -1531,15 +1533,6 @@ fn persist_bridge_attachment_payload(
         store.persist_attachment_chunk(scope, &chunk)?;
     }
     Ok(())
-}
-
-fn persist_personal_owner_external_message(
-    authorization: &dyn ucr_core::AuthorizationEvaluator,
-    store: &SqliteLocalStore,
-    owner: &ucr_model::ScopedPrincipal,
-    event: &ucr_model::BridgeInboundEvent,
-) -> Result<ucr_core::DurableRecordStatus, ucr_bridge::BridgeError> {
-    persist_personal_owner_external_message_with_attachments(authorization, store, owner, event, vec![])
 }
 
 fn persist_personal_owner_external_message_with_attachments(
@@ -1910,7 +1903,9 @@ impl ProductionRuntime {
         #[derive(Debug)]
         struct RichAttachmentCaptureProvider<'a> {
             driver: &'a dyn ucr_bridge::BridgeDriver,
-            captured: std::sync::Mutex<std::collections::HashMap<Vec<u8>, Vec<ucr_model::BridgeAttachmentPayload>>>,
+            captured: std::sync::Mutex<
+                std::collections::HashMap<Vec<u8>, Vec<ucr_model::BridgeAttachmentPayload>>,
+            >,
         }
         impl ucr_bridge::BridgeProvider for RichAttachmentCaptureProvider<'_> {
             fn manifest(&self) -> ucr_model::BridgeProviderManifest {
@@ -1919,13 +1914,15 @@ impl ProductionRuntime {
             fn history_gap_recovery_cursor(
                 &self,
                 cursor: &ucr_model::BridgeEventCursor,
-            ) -> Result<ucr_model::BridgeEventCursor, ucr_bridge::BridgeProviderFailure> {
+            ) -> Result<ucr_model::BridgeEventCursor, ucr_bridge::BridgeProviderFailure>
+            {
                 self.driver.history_gap_recovery_cursor(cursor)
             }
             fn execute(
                 &self,
                 action: &ucr_model::BridgeAction,
-            ) -> Result<ucr_model::BridgeProviderAcceptance, ucr_bridge::BridgeProviderFailure> {
+            ) -> Result<ucr_model::BridgeProviderAcceptance, ucr_bridge::BridgeProviderFailure>
+            {
                 self.driver.execute(action)
             }
             fn poll_events(
@@ -1935,9 +1932,12 @@ impl ProductionRuntime {
                 cursor: Option<&ucr_model::BridgeEventCursor>,
                 limit: usize,
             ) -> Result<ucr_model::BridgeEventPage, ucr_bridge::BridgeProviderFailure> {
-                let rich = self
-                    .driver
-                    .poll_events_with_attachments(scope, integration_id, cursor, limit)?;
+                let rich = self.driver.poll_events_with_attachments(
+                    scope,
+                    integration_id,
+                    cursor,
+                    limit,
+                )?;
                 let mut map = self
                     .captured
                     .lock()
@@ -1970,6 +1970,10 @@ impl ProductionRuntime {
         )
     }
 
+    /// Same as `dispatch_bridge_ingress_once_with_personal_enabled`, using an explicit store.
+    ///
+    /// # Errors
+    /// Returns provider, mapping, authorization, lease or durable storage failures.
     pub fn dispatch_bridge_ingress_once_with_personal_enabled_for_store(
         store: &SqliteLocalStore,
         poller: &ucr_model::ScopedPrincipal,
@@ -2120,21 +2124,17 @@ impl ProductionRuntime {
                         let owner_sent_externally = event.external_actor_id.as_deref()
                             == Some(ucr_model::PERSONAL_BRIDGE_OWNER_OUTGOING_ACTOR);
                         if owner_sent_externally
-                            && (store.bridge_action_accepted_external_message(
+                            && store.bridge_action_accepted_external_message(
                                 &event.scope,
                                 integration,
                                 &event.external_event_id,
-                            )? || store.reconcile_personal_outbound_echo(
-                                &event.scope,
-                                owner_id,
-                                integration,
-                                &event.external_conversation_id,
-                                &event.external_event_id,
-                                &event.payload,
-                            )?)
+                            )?
                         {
                             // Echo of a message UCR itself delivered through this integration:
                             // the canonical owner message already exists, do not import it again.
+                            // Crash-window echoes without a recorded provider id are imported:
+                            // content, attachments, and conversation cannot prove the inbound
+                            // event is that outbound action rather than a phone send.
                             return Ok(());
                         }
                         if let Some(external_peer) = event
@@ -2344,8 +2344,10 @@ impl ProductionRuntime {
             fn execute(
                 &self,
                 action: &ucr_model::BridgeAction,
-            ) -> Result<ucr_model::BridgeProviderAcceptance, ucr_bridge::BridgeProviderFailure> {
-                self.driver.execute_with_attachments(action, self.attachments)
+            ) -> Result<ucr_model::BridgeProviderAcceptance, ucr_bridge::BridgeProviderFailure>
+            {
+                self.driver
+                    .execute_with_attachments(action, self.attachments)
             }
             fn poll_events(
                 &self,
@@ -2354,7 +2356,8 @@ impl ProductionRuntime {
                 cursor: Option<&ucr_model::BridgeEventCursor>,
                 limit: usize,
             ) -> Result<ucr_model::BridgeEventPage, ucr_bridge::BridgeProviderFailure> {
-                self.driver.poll_events(scope, integration_id, cursor, limit)
+                self.driver
+                    .poll_events(scope, integration_id, cursor, limit)
             }
         }
         let adapter = AttachmentExecuteAdapter {
@@ -2468,8 +2471,9 @@ impl ProductionRuntime {
         let mut attachment_ids = Vec::with_capacity(attachments.len());
         for (idx, att) in attachments.iter().enumerate() {
             let idx_u32 = u32::try_from(idx).map_err(|_| BridgeError::MessageBindingMismatch)?;
-            let att_id = ucr_protocol::bridge_outbound_attachment_id(&owner.scope, &action_id, idx_u32)
-                .map_err(|_| BridgeError::MessageBindingMismatch)?;
+            let att_id =
+                ucr_protocol::bridge_outbound_attachment_id(&owner.scope, &action_id, idx_u32)
+                    .map_err(|_| BridgeError::MessageBindingMismatch)?;
             persist_bridge_attachment_payload(store, &owner.scope, &att_id, att)?;
             attachment_ids.push(att_id);
         }
@@ -2555,7 +2559,11 @@ impl ProductionRuntime {
             action_id,
             scope: owner.scope.clone(),
             integration_id: integration.clone(),
-            capability: if attachment_ids.is_empty() { BridgeCapability::Text } else { BridgeCapability::Files },
+            capability: if attachment_ids.is_empty() {
+                BridgeCapability::Text
+            } else {
+                BridgeCapability::Files
+            },
             external_target: external_target.to_vec(),
             canonical_message_id: Some(resolved_message_id),
             provider_payload: text.as_bytes().to_vec(),

@@ -16,11 +16,12 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq as _;
 use ucr_bridge::{BridgeDriver, BridgeProvider, BridgeProviderFailure, BridgeProviderFailureKind};
 use ucr_model::{
-    BridgeAction, BridgeAuthChallengeKind, BridgeAuthStartRequest, BridgeAuthStartResponse,
-    BridgeAuthState, BridgeAuthSubmitRequest, BridgeAuthSubmitResponse, BridgeCapability,
-    BridgeDataPermission, BridgeDegradation, BridgeDegradationReason, BridgeDialogPage,
-    BridgeDialogSummary, BridgeEventCursor, BridgeAttachmentPayload, BridgeEventPage, BridgeHistoryBackfillRequest, BridgeRichEventPage, BridgeRichInboundEvent,
-    BridgeInboundEvent, BridgeProviderAcceptance, BridgeProviderManifest, BridgeSessionStatus,
+    BridgeAction, BridgeAttachmentPayload, BridgeAuthChallengeKind, BridgeAuthStartRequest,
+    BridgeAuthStartResponse, BridgeAuthState, BridgeAuthSubmitRequest, BridgeAuthSubmitResponse,
+    BridgeCapability, BridgeDataPermission, BridgeDegradation, BridgeDegradationReason,
+    BridgeDialogPage, BridgeDialogSummary, BridgeEventCursor, BridgeEventPage,
+    BridgeHistoryBackfillRequest, BridgeInboundEvent, BridgeProviderAcceptance,
+    BridgeProviderManifest, BridgeRichEventPage, BridgeRichInboundEvent, BridgeSessionStatus,
     IntegrationId, NamespaceId, OpaqueId, PrincipalId, ProtocolExtension, ProtocolVersion,
     TenantId, TenantScope,
 };
@@ -698,7 +699,9 @@ fn decode_challenge_kind(raw: u8) -> Result<BridgeAuthChallengeKind, BridgeProvi
     }
 }
 
-fn decode_rich_event_page(wire: WireEventPage) -> Result<BridgeRichEventPage, BridgeProviderFailure> {
+fn decode_rich_event_page(
+    wire: WireEventPage,
+) -> Result<BridgeRichEventPage, BridgeProviderFailure> {
     let mut events = Vec::with_capacity(wire.events.len());
     for e in wire.events {
         if e.attachments.len() > ucr_protocol::MAX_BRIDGE_ATTACHMENTS {
@@ -723,9 +726,11 @@ fn decode_rich_event_page(wire: WireEventPage) -> Result<BridgeRichEventPage, Br
         events.push(BridgeRichInboundEvent {
             event: BridgeInboundEvent {
                 scope: e.scope.into_model()?,
-                integration_id: IntegrationId::from_opaque(OpaqueId::new(e.integration_id).map_err(
-                    |_| BridgeProviderFailure::NotAccepted(BridgeProviderFailureKind::Rejected),
-                )?),
+                integration_id: IntegrationId::from_opaque(
+                    OpaqueId::new(e.integration_id).map_err(|_| {
+                        BridgeProviderFailure::NotAccepted(BridgeProviderFailureKind::Rejected)
+                    })?,
+                ),
                 external_event_id: b64_dec(&e.external_event_id_b64)?,
                 external_conversation_id: b64_dec(&e.external_conversation_id_b64)?,
                 external_actor_id: e
@@ -1092,7 +1097,6 @@ impl BridgeDriver for RpcBridgeProvider {
         let resp: WireExecuteResp = self.call_json("/v1/driver/actions/execute", &req, true)?;
         decode_execute_response(resp)
     }
-
 }
 
 #[cfg(test)]

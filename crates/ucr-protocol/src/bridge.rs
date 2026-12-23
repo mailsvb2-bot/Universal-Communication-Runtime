@@ -18,6 +18,8 @@ pub const MAX_BRIDGE_EXTERNAL_ID_LEN: usize = 2_048;
 pub const MAX_BRIDGE_EVENT_CURSOR_LEN: usize = 512;
 pub const MAX_BRIDGE_EVENT_PAGE_ITEMS: usize = 256;
 pub const MAX_BRIDGE_ATTACHMENTS: usize = 128;
+/// Maximum size of a single inline attachment transferred across local Driver ABI v1 (1 MiB).
+pub const MAX_BRIDGE_ATTACHMENT_BYTES: usize = 1_048_576;
 pub const MAX_BRIDGE_SESSION_BLOB_LEN: usize = 256 * 1024;
 pub const MAX_BRIDGE_CONTACT_DISPLAY_NAME_LEN: usize = 256;
 pub const BRIDGE_PROVENANCE_EXTENSION_NAME: &str = "ucr.bridge.provenance.v1";
@@ -879,6 +881,79 @@ pub fn bridge_outbound_action_id(
     )
 }
 
+/// Derives a deterministic canonical `AttachmentId` for one inbound personal-bridge attachment.
+///
+/// # Errors
+/// Returns an error if the event identity cannot be encoded.
+pub fn bridge_inbound_attachment_id(
+    scope: &ucr_model::TenantScope,
+    integration_id: &ucr_model::IntegrationId,
+    external_event_id: &[u8],
+    index: u32,
+) -> Result<ucr_model::AttachmentId, BridgeProtocolError> {
+    if external_event_id.is_empty() || external_event_id.len() > MAX_BRIDGE_EXTERNAL_ID_LEN {
+        return Err(BridgeProtocolError::InvalidInboundEvent);
+    }
+    let mut bytes = Vec::new();
+    push_bytes(&mut bytes, scope.tenant_id.as_opaque().as_wire_bytes())?;
+    match &scope.namespace_id {
+        Some(ns) => {
+            bytes.push(1);
+            push_bytes(&mut bytes, ns.as_opaque().as_wire_bytes())?;
+        }
+        None => bytes.push(0),
+    }
+    push_bytes(&mut bytes, integration_id.as_opaque().as_wire_bytes())?;
+    push_bytes(&mut bytes, external_event_id)?;
+    bytes.extend_from_slice(&index.to_be_bytes());
+    let mut hash = Sha256::new();
+    hash.update(b"UCR-BRIDGE-INBOUND-ATTACHMENT-ID-V1");
+    hash.update(bytes);
+    let mut id = String::from("batt-");
+    for byte in hash.finalize() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        id.push(char::from(HEX[usize::from(byte >> 4)]));
+        id.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    ucr_model::OpaqueId::new(id)
+        .map(ucr_model::AttachmentId::from_opaque)
+        .map_err(|_| BridgeProtocolError::InvalidInboundEvent)
+}
+
+/// Derives a deterministic canonical `AttachmentId` for one outbound personal-bridge attachment.
+///
+/// # Errors
+/// Returns an error if encoding fails.
+pub fn bridge_outbound_attachment_id(
+    scope: &ucr_model::TenantScope,
+    action_id: &ucr_model::BridgeActionId,
+    index: u32,
+) -> Result<ucr_model::AttachmentId, BridgeProtocolError> {
+    let mut bytes = Vec::new();
+    push_bytes(&mut bytes, scope.tenant_id.as_opaque().as_wire_bytes())?;
+    match &scope.namespace_id {
+        Some(ns) => {
+            bytes.push(1);
+            push_bytes(&mut bytes, ns.as_opaque().as_wire_bytes())?;
+        }
+        None => bytes.push(0),
+    }
+    push_bytes(&mut bytes, action_id.as_opaque().as_wire_bytes())?;
+    bytes.extend_from_slice(&index.to_be_bytes());
+    let mut hash = Sha256::new();
+    hash.update(b"UCR-BRIDGE-OUTBOUND-ATTACHMENT-ID-V1");
+    hash.update(bytes);
+    let mut id = String::from("boatt-");
+    for byte in hash.finalize() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        id.push(char::from(HEX[usize::from(byte >> 4)]));
+        id.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    ucr_model::OpaqueId::new(id)
+        .map(ucr_model::AttachmentId::from_opaque)
+        .map_err(|_| BridgeProtocolError::InvalidActionResult)
+}
+
 #[cfg(test)]
 mod tests {
     use ucr_model::{
@@ -961,80 +1036,4 @@ mod tests {
         assert_eq!(key, bridge_inbound_dedupe_key(b"event-1"));
         assert_ne!(key, bridge_inbound_dedupe_key(b"event-2"));
     }
-}
-
-/// Maximum size of a single inline attachment transferred across local Driver ABI v1 (1 MiB).
-pub const MAX_BRIDGE_ATTACHMENT_BYTES: usize = 1_048_576;
-
-/// Derives a deterministic canonical `AttachmentId` for one inbound personal-bridge attachment.
-///
-/// # Errors
-/// Returns an error if the event identity cannot be encoded.
-pub fn bridge_inbound_attachment_id(
-    scope: &ucr_model::TenantScope,
-    integration_id: &ucr_model::IntegrationId,
-    external_event_id: &[u8],
-    index: u32,
-) -> Result<ucr_model::AttachmentId, BridgeProtocolError> {
-    if external_event_id.is_empty() || external_event_id.len() > MAX_BRIDGE_EXTERNAL_ID_LEN {
-        return Err(BridgeProtocolError::InvalidInboundEvent);
-    }
-    let mut bytes = Vec::new();
-    push_bytes(&mut bytes, scope.tenant_id.as_opaque().as_wire_bytes())?;
-    match &scope.namespace_id {
-        Some(ns) => {
-            bytes.push(1);
-            push_bytes(&mut bytes, ns.as_opaque().as_wire_bytes())?;
-        }
-        None => bytes.push(0),
-    }
-    push_bytes(&mut bytes, integration_id.as_opaque().as_wire_bytes())?;
-    push_bytes(&mut bytes, external_event_id)?;
-    bytes.extend_from_slice(&index.to_be_bytes());
-    let mut hash = Sha256::new();
-    hash.update(b"UCR-BRIDGE-INBOUND-ATTACHMENT-ID-V1");
-    hash.update(bytes);
-    let mut id = String::from("batt-");
-    for byte in hash.finalize() {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        id.push(char::from(HEX[usize::from(byte >> 4)]));
-        id.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    ucr_model::OpaqueId::new(id)
-        .map(ucr_model::AttachmentId::from_opaque)
-        .map_err(|_| BridgeProtocolError::InvalidInboundEvent)
-}
-
-/// Derives a deterministic canonical `AttachmentId` for one outbound personal-bridge attachment.
-///
-/// # Errors
-/// Returns an error if encoding fails.
-pub fn bridge_outbound_attachment_id(
-    scope: &ucr_model::TenantScope,
-    action_id: &ucr_model::BridgeActionId,
-    index: u32,
-) -> Result<ucr_model::AttachmentId, BridgeProtocolError> {
-    let mut bytes = Vec::new();
-    push_bytes(&mut bytes, scope.tenant_id.as_opaque().as_wire_bytes())?;
-    match &scope.namespace_id {
-        Some(ns) => {
-            bytes.push(1);
-            push_bytes(&mut bytes, ns.as_opaque().as_wire_bytes())?;
-        }
-        None => bytes.push(0),
-    }
-    push_bytes(&mut bytes, action_id.as_opaque().as_wire_bytes())?;
-    bytes.extend_from_slice(&index.to_be_bytes());
-    let mut hash = Sha256::new();
-    hash.update(b"UCR-BRIDGE-OUTBOUND-ATTACHMENT-ID-V1");
-    hash.update(bytes);
-    let mut id = String::from("boatt-");
-    for byte in hash.finalize() {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        id.push(char::from(HEX[usize::from(byte >> 4)]));
-        id.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    ucr_model::OpaqueId::new(id)
-        .map(ucr_model::AttachmentId::from_opaque)
-        .map_err(|_| BridgeProtocolError::InvalidActionResult)
 }

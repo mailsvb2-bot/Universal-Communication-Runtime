@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"image/png"
@@ -497,7 +498,10 @@ func TestWhatsmeowEventExtractionAndJIDCodec(t *testing.T) {
 	sess := &waLiveSession{
 		dialogs:      make(map[string]*waDialogState),
 		seenEventIDs: make(map[string]struct{}),
+		inboundJobs:  make(chan waInboundJob, 8),
+		workerStop:   make(chan struct{}),
 	}
+	defer close(sess.workerStop)
 	peerJID := types.NewJID("79001112233", types.DefaultUserServer)
 	sess.handleEvent(&events.Message{
 		Info: types.MessageInfo{
@@ -516,6 +520,18 @@ func TestWhatsmeowEventExtractionAndJIDCodec(t *testing.T) {
 		},
 		Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("My phone reply")}},
 	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sess.mu.Lock()
+		n := len(sess.events)
+		sess.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
 	if len(sess.events) != 2 {
 		t.Fatalf("expected 2 events, got %d", len(sess.events))
 	}
@@ -649,6 +665,15 @@ func TestWhatsAppStateEncryptionAndDurableQueueAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openLiveSession: %v", err)
 	}
+	if entries, readErr := os.ReadDir(stateDir); readErr != nil {
+		t.Fatalf("ReadDir during operation: %v", readErr)
+	} else {
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".sqlite3") {
+				t.Fatalf("plaintext sqlite present during normal operation: %s", entry.Name())
+			}
+		}
+	}
 	blob, err := sess.snapshotBlobLocked()
 	if err != nil {
 		t.Fatalf("snapshotBlobLocked: %v", err)
@@ -746,4 +771,150 @@ func TestWhatsAppStateEncryptionAndDurableQueueAcrossRestart(t *testing.T) {
 		t.Fatalf("expected durable dialog restored after restart, got %d", len(sess2.dialogs))
 	}
 	sess2.mu.Unlock()
+}
+
+type fakeWADownloader struct {
+	delay time.Duration
+	data  []byte
+	err   error
+	calls chan struct{}
+}
+
+func (f *fakeWADownloader) DownloadAny(ctx context.Context, _ *waE2E.Message) ([]byte, error) {
+	if f.calls != nil {
+		select {
+		case f.calls <- struct{}{}:
+		default:
+		}
+	}
+	if f.delay > 0 {
+		select {
+		case <-time.After(f.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
+	return append([]byte(nil), f.data...), nil
+}
+
+func TestWhatsAppInboundMediaDownloadIsBoundedAndNonBlocking(t *testing.T) {
+	meta := extractWhatsAppMediaMeta(&waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{
+			Mimetype:   proto.String("image/jpeg"),
+			Caption:    proto.String("see photo"),
+			FileLength: proto.Uint64(12),
+		},
+	})
+	if meta == nil || meta.Caption != "see photo" || meta.MediaType != "image/jpeg" {
+		t.Fatalf("unexpected media meta: %+v", meta)
+	}
+	if extractWhatsAppText(&waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("see photo")},
+	}) != "see photo" {
+		t.Fatal("caption must travel as message text")
+	}
+
+	oversize := extractWhatsAppMediaMeta(&waE2E.Message{
+		DocumentMessage: &waE2E.DocumentMessage{
+			FileLength: proto.Uint64(maxBridgeAttachmentBytes + 1),
+			FileName:   proto.String("huge.bin"),
+		},
+	})
+	if att := downloadWhatsAppMediaBounded(context.Background(), &fakeWADownloader{data: []byte("nope")}, &waE2E.Message{}, oversize); att != nil {
+		t.Fatal("oversize media must not be downloaded")
+	}
+
+	ok := downloadWhatsAppMediaBounded(context.Background(), &fakeWADownloader{data: []byte("jpeg-bytes")}, &waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{Mimetype: proto.String("image/jpeg")},
+	}, meta)
+	if ok == nil || string(ok.Data) != "jpeg-bytes" {
+		t.Fatalf("expected downloaded bytes, got %+v", ok)
+	}
+
+	started := time.Now()
+	calls := make(chan struct{}, 1)
+	sess := &waLiveSession{
+		dialogs:      make(map[string]*waDialogState),
+		seenEventIDs: make(map[string]struct{}),
+		inboundJobs:  make(chan waInboundJob, 8),
+		workerStop:   make(chan struct{}),
+		downloader:   &fakeWADownloader{delay: 400 * time.Millisecond, data: []byte("img"), calls: calls},
+	}
+	defer close(sess.workerStop)
+	peerJID := types.NewJID("79001112233", types.DefaultUserServer)
+	sess.handleEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: peerJID, Sender: peerJID},
+			ID:            "IMG1",
+			Timestamp:     time.UnixMilli(1700000000700),
+		},
+		Message: &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{
+				Mimetype:   proto.String("image/jpeg"),
+				Caption:    proto.String("photo caption"),
+				FileLength: proto.Uint64(3),
+			},
+		},
+	})
+	if time.Since(started) > 150*time.Millisecond {
+		t.Fatal("inbound media handling blocked the websocket event path")
+	}
+	select {
+	case <-calls:
+	case <-time.After(2 * time.Second):
+		t.Fatal("download worker did not start")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sess.mu.Lock()
+		n := len(sess.events)
+		sess.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if len(sess.events) != 1 {
+		t.Fatalf("expected media event, got %d", len(sess.events))
+	}
+	if sess.events[0].Text != "photo caption" || len(sess.events[0].Attachments) != 1 || string(sess.events[0].Attachments[0].Data) != "img" {
+		t.Fatalf("unexpected media event: %+v", sess.events[0])
+	}
+}
+
+func TestWhatsAppMemorySQLiteRoundTrip(t *testing.T) {
+	db, err := sql.Open("sqlite", memorySQLiteDSN("roundtrip-test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE t(v TEXT); INSERT INTO t(v) VALUES('secret-session')`); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := serializeSQLiteDB(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db2, err := sql.Open("sqlite", memorySQLiteDSN("roundtrip-test-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	db2.SetMaxOpenConns(1)
+	if err := deserializeSQLiteDB(db2, raw); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := db2.QueryRow(`SELECT v FROM t`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != "secret-session" {
+		t.Fatalf("got %q", got)
+	}
 }

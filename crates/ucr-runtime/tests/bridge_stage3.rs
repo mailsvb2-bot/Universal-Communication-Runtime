@@ -571,12 +571,12 @@ fn whatsapp_personal_sidecar_full_abi_v1_lifecycle_over_loopback_http_hmac() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn personal_bridge_attachments_roundtrip_inbound_and_outbound_preserve_external_provenance() {
     use std::sync::Mutex;
-    use ucr_bridge::{
-        BridgeDriver, BridgeProvider, BridgeProviderFailure,
-    };
+    use ucr_bridge::{BridgeDriver, BridgeProvider, BridgeProviderFailure};
     use ucr_core::{BridgeAccountSessionStore as _, BridgeRegistrationStore as _};
+    use ucr_crypto::BridgeSessionWrappingKey;
     use ucr_model::{
         AccountMode, BridgeAction, BridgeAttachmentPayload, BridgeAuthState, BridgeCapability,
         BridgeDataPermission, BridgeEventCursor, BridgeEventPage, BridgeInboundEvent,
@@ -584,7 +584,6 @@ fn personal_bridge_attachments_roundtrip_inbound_and_outbound_preserve_external_
         BridgeRegistrationState, BridgeRichEventPage, BridgeRichInboundEvent, IntegrationId,
         OpaqueId, PrincipalId, ProtocolVersion, TenantId, TenantScope,
     };
-    use ucr_crypto::BridgeSessionWrappingKey;
     use ucr_runtime::bridge_supervisor::{
         PersonalBridgeSessionSupervisor, read_personal_dialog_attachment,
         read_personal_dialog_messages,
@@ -779,7 +778,9 @@ fn personal_bridge_attachments_roundtrip_inbound_and_outbound_preserve_external_
     assert_eq!(msgs[0]["provenance"], "BridgedExternal");
     assert_eq!(msgs[0]["signed"], false);
     assert_eq!(msgs[0]["authorDeviceIsExternalSentinel"], true);
-    let atts = msgs[0]["attachments"].as_array().expect("attachments array");
+    let atts = msgs[0]["attachments"]
+        .as_array()
+        .expect("attachments array");
     assert_eq!(atts.len(), 1);
     assert_eq!(atts[0]["fileName"], "report.pdf");
     assert_eq!(atts[0]["mediaType"], "application/pdf");

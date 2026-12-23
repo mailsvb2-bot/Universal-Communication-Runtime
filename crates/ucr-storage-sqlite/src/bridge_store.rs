@@ -987,15 +987,20 @@ pub const DEFAULT_BRIDGE_INBOUND_SEEN_MIN_RETAIN: usize = 10_000;
 /// Default age threshold (30 days) for pruning excess rows beyond `DEFAULT_BRIDGE_INBOUND_SEEN_MIN_RETAIN`.
 pub const DEFAULT_BRIDGE_INBOUND_SEEN_MAX_AGE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
+#[derive(Clone, Copy)]
+struct BridgeInboundSeenRetention {
+    max_entries: usize,
+    min_retain: usize,
+    max_age_ms: i64,
+    now_unix_ms: i64,
+}
+
 fn prune_bridge_inbound_seen_in_tx(
     tx: &Transaction<'_>,
     tenant: &str,
     ns: &crate::NamespaceStorageKey<'_>,
     integration_id: &str,
-    max_entries: usize,
-    min_retain: usize,
-    max_age_ms: i64,
-    now_unix_ms: i64,
+    retention: BridgeInboundSeenRetention,
 ) -> Result<usize, DurableStoreError> {
     let total: i64 = tx
         .query_row(
@@ -1004,14 +1009,15 @@ fn prune_bridge_inbound_seen_in_tx(
             |r| r.get(0),
         )
         .map_err(|e| map_sqlite_error(&e))?;
-    let max_keep = i64::try_from(max_entries).unwrap_or(i64::MAX);
-    let min_keep = i64::try_from(min_retain.min(max_entries)).unwrap_or(max_keep);
+    let max_keep = i64::try_from(retention.max_entries).unwrap_or(i64::MAX);
+    let min_keep =
+        i64::try_from(retention.min_retain.min(retention.max_entries)).unwrap_or(max_keep);
     if total <= min_keep {
         return Ok(0);
     }
     let mut removed: usize = 0;
-    if max_age_ms > 0 {
-        let cutoff = now_unix_ms.saturating_sub(max_age_ms);
+    if retention.max_age_ms > 0 {
+        let cutoff = retention.now_unix_ms.saturating_sub(retention.max_age_ms);
         let age_budget = total - min_keep;
         if age_budget > 0 {
             let deleted = tx
@@ -1315,10 +1321,12 @@ impl ucr_core::BridgeIngressStore for SqliteLocalStore {
                 tenant,
                 &ns,
                 id,
-                DEFAULT_BRIDGE_INBOUND_SEEN_MAX_ENTRIES,
-                DEFAULT_BRIDGE_INBOUND_SEEN_MIN_RETAIN,
-                DEFAULT_BRIDGE_INBOUND_SEEN_MAX_AGE_MS,
-                now,
+                BridgeInboundSeenRetention {
+                    max_entries: DEFAULT_BRIDGE_INBOUND_SEEN_MAX_ENTRIES,
+                    min_retain: DEFAULT_BRIDGE_INBOUND_SEEN_MIN_RETAIN,
+                    max_age_ms: DEFAULT_BRIDGE_INBOUND_SEEN_MAX_AGE_MS,
+                    now_unix_ms: now,
+                },
             )?;
         }
         if history_gap {
@@ -1919,12 +1927,6 @@ impl SqliteLocalStore {
             .map_err(|e| map_sqlite_error(&e))
     }
 
-    /// Returns `true` when an accepted outbound bridge action of `integration_id` was assigned
-    /// exactly `external_message_id` by the provider. Used to recognise the echo of a message
-    /// that UCR itself sent, so it is not imported a second time.
-    ///
-    /// # Errors
-    /// Returns explicit storage failures.
     /// Prunes excess `bridge_inbound_seen_v61` rows for one integration while preserving at least
     /// `min_retain.min(max_entries)` newest keys and capping total rows at `max_entries`.
     ///
@@ -1949,169 +1951,23 @@ impl SqliteLocalStore {
             scope.tenant_id.as_opaque().as_str(),
             &ns,
             integration_id.as_opaque().as_str(),
-            max_entries,
-            min_retain,
-            max_age_ms,
-            now_unix_ms,
+            BridgeInboundSeenRetention {
+                max_entries,
+                min_retain,
+                max_age_ms,
+                now_unix_ms,
+            },
         )?;
         tx.commit().map_err(|e| map_sqlite_error(&e))?;
         Ok(removed)
     }
 
-    /// Reconciles an owner-outgoing echo whose outbound bridge action was interrupted in the crash
-    /// window between provider acceptance and recording `state = 'accepted'` (leaving the action in
-    /// `in_flight` or `acceptance_unknown` with `external_message_id IS NULL`).
-    ///
-    /// Matches at most one unresolved outbound action together with one unmapped UCR-originated
-    /// owner message in the same mapped external dialog with identical payload, atomically binds
-    /// `external_event_id` to both records, and returns `Ok(true)` so the duplicate echo is
-    /// suppressed without suppressing genuine separate messages sent directly from the external app.
+    /// Returns `true` when an accepted outbound bridge action of `integration_id` was assigned
+    /// exactly `external_message_id` by the provider. Used to recognise the echo of a message
+    /// that UCR itself sent, so it is not imported a second time.
     ///
     /// # Errors
     /// Returns explicit storage failures.
-    pub fn reconcile_personal_outbound_echo(
-        &self,
-        scope: &TenantScope,
-        owner_principal_id: &PrincipalId,
-        integration_id: &IntegrationId,
-        external_conversation_id: &[u8],
-        external_event_id: &[u8],
-        payload: &[u8],
-    ) -> Result<bool, DurableStoreError> {
-        if external_conversation_id.is_empty() || external_event_id.is_empty() {
-            return Ok(false);
-        }
-        let namespace = namespace_storage_key(scope);
-        let tenant = scope.tenant_id.as_opaque().as_str();
-        let integration = integration_id.as_opaque().as_str();
-        let owner = owner_principal_id.as_opaque().as_str();
-        let mut connection = self.lock_connection()?;
-        let tx = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| map_sqlite_error(&e))?;
-        let conversation_id: Option<String> = tx
-            .query_row(
-                "SELECT g.conversation_id
-                 FROM group_bridge_mappings m
-                 JOIN groups g
-                   ON g.tenant_id = m.tenant_id
-                  AND g.namespace_present = m.namespace_present
-                  AND g.namespace_id = m.namespace_id
-                  AND g.group_id = m.group_id
-                 WHERE m.tenant_id = ?1
-                   AND m.namespace_present = ?2
-                   AND m.namespace_id = ?3
-                   AND m.integration_id = ?4
-                   AND m.external_group_id = ?5",
-                params![
-                    tenant,
-                    namespace.present,
-                    namespace.value,
-                    integration,
-                    external_conversation_id,
-                ],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| map_sqlite_error(&e))?;
-        let Some(conversation_id) = conversation_id else {
-            return Ok(false);
-        };
-        let unresolved: Option<(String, Vec<u8>)> = tx
-            .query_row(
-                "SELECT action_id, generation
-                 FROM bridge_actions
-                 WHERE tenant_id = ?1
-                   AND namespace_present = ?2
-                   AND namespace_id = ?3
-                   AND integration_id = ?4
-                   AND state IN ('in_flight', 'acceptance_unknown')
-                   AND external_message_id IS NULL
-                 ORDER BY generation ASC, action_id ASC
-                 LIMIT 1",
-                params![tenant, namespace.present, namespace.value, integration],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| map_sqlite_error(&e))?;
-        let Some((action_id, raw_generation)) = unresolved else {
-            return Ok(false);
-        };
-        let candidate_message_id: Option<String> = tx
-            .query_row(
-                "SELECT m.message_id
-                 FROM messages m
-                 WHERE m.tenant_id = ?1
-                   AND m.namespace_present = ?2
-                   AND m.namespace_id = ?3
-                   AND m.conversation_id = ?4
-                   AND m.author_id = ?5
-                   AND m.origin_integration_id IS NULL
-                   AND m.content = ?6
-                   AND NOT EXISTS (
-                       SELECT 1 FROM message_external_mappings e
-                       WHERE e.tenant_id = m.tenant_id
-                         AND e.namespace_present = m.namespace_present
-                         AND e.namespace_id = m.namespace_id
-                         AND e.message_id = m.message_id
-                         AND e.integration_id = ?7
-                   )
-                 ORDER BY m.logical_order ASC
-                 LIMIT 1",
-                params![
-                    tenant,
-                    namespace.present,
-                    namespace.value,
-                    conversation_id,
-                    owner,
-                    payload,
-                    integration,
-                ],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| map_sqlite_error(&e))?;
-        let Some(message_id) = candidate_message_id else {
-            return Ok(false);
-        };
-        let next_generation = decode_u64(&raw_generation)?
-            .checked_add(1)
-            .ok_or(DurableStoreError::Corrupt)?;
-        tx.execute(
-            "INSERT INTO message_external_mappings (
-                 tenant_id, namespace_present, namespace_id, message_id, integration_id, external_message_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                tenant,
-                namespace.present,
-                namespace.value,
-                message_id,
-                integration,
-                external_event_id,
-            ],
-        )
-        .map_err(|e| map_sqlite_error(&e))?;
-        tx.execute(
-            "UPDATE bridge_actions
-             SET state = 'accepted', external_message_id = ?1, generation = ?2
-             WHERE tenant_id = ?3
-               AND namespace_present = ?4
-               AND namespace_id = ?5
-               AND action_id = ?6",
-            params![
-                external_event_id,
-                encode_u64(next_generation),
-                tenant,
-                namespace.present,
-                namespace.value,
-                action_id,
-            ],
-        )
-        .map_err(|e| map_sqlite_error(&e))?;
-        tx.commit().map_err(|e| map_sqlite_error(&e))?;
-        Ok(true)
-    }
-
     pub fn bridge_action_accepted_external_message(
         &self,
         scope: &TenantScope,

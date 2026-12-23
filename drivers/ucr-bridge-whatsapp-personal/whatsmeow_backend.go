@@ -70,6 +70,17 @@ type waLiveSession struct {
 	eventEpoch      string
 	bootstrapDigest string
 	closed          bool
+	inboundJobs     chan waInboundJob
+	workerStop      chan struct{}
+	workerOnce      sync.Once
+	downloader      waMediaDownloader
+}
+
+type waInboundJob struct {
+	event   BackendMessageEvent
+	raw     *waE2E.Message
+	meta    *waMediaMeta
+	hasBody bool
 }
 
 func (s *waLiveSession) recordDialogLocked(jid types.JID, title string, tsMs int64) {
@@ -110,6 +121,17 @@ func (s *waLiveSession) appendEventLocked(ev BackendMessageEvent) {
 		s.events = append([]BackendMessageEvent(nil), s.events[overflow:]...)
 	}
 	s.persistQueueLocked()
+}
+
+func (s *waLiveSession) persistEncryptedDBLocked() {
+	if s.revoked || s.db == nil || s.encDBPath == "" {
+		return
+	}
+	raw, err := serializeSQLiteDB(s.db)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	_ = writeEncryptedFileAtomic(s.encDBPath, s.stateKey, "wa-db:"+filepath.Base(s.dbPath), raw)
 }
 
 func (s *waLiveSession) persistQueueLocked() {
@@ -166,28 +188,16 @@ func (s *waLiveSession) loadPersistedQueueLocked() error {
 }
 
 func (s *waLiveSession) snapshotBlobLocked() ([]byte, error) {
-	// VACUUM INTO obtains a consistent SQLite snapshot even while the provider writes keys.
-	f, err := os.CreateTemp(filepath.Dir(s.dbPath), "snapshot-*.sqlite3")
-	if err != nil {
-		return nil, err
-	}
-	snap := f.Name()
-	defer os.Remove(snap)
-	if err := f.Close(); err != nil {
-		return nil, err
-	}
-	if _, err := s.db.Exec("VACUUM INTO ?", snap); err != nil {
-		return nil, err
-	}
-	info, err := os.Stat(snap)
+	raw, err := serializeSQLiteDB(s.db)
 	if err != nil {
 		return nil, err
 	}
 	// Leave space for the UCR encrypted-session envelope (256 KiB maximum).
-	if info.Size() > 248*1024 {
+	if len(raw) > 248*1024 {
 		return nil, errors.New("session snapshot exceeds driver ABI v1 limit")
 	}
-	return os.ReadFile(snap)
+	s.persistEncryptedDBLocked()
+	return raw, nil
 }
 
 func (s *waLiveSession) shutdown() {
@@ -197,15 +207,20 @@ func (s *waLiveSession) shutdown() {
 		return
 	}
 	s.closed = true
+	if s.workerStop != nil {
+		select {
+		case <-s.workerStop:
+		default:
+			close(s.workerStop)
+		}
+	}
 	if !s.revoked {
 		s.persistQueueLocked()
+		s.persistEncryptedDBLocked()
 	}
 	cli := s.client
 	db := s.db
 	dbPath := s.dbPath
-	encDBPath := s.encDBPath
-	stateKey := s.stateKey
-	revoked := s.revoked
 	s.mu.Unlock()
 
 	if cli != nil {
@@ -214,15 +229,11 @@ func (s *waLiveSession) shutdown() {
 	if db != nil {
 		_ = db.Close()
 	}
-	if !revoked && encDBPath != "" && dbPath != "" {
-		if raw, err := os.ReadFile(dbPath); err == nil && len(raw) > 0 {
-			if err := writeEncryptedFileAtomic(encDBPath, stateKey, "wa-db:"+filepath.Base(dbPath), raw); err == nil {
-				_ = os.Remove(dbPath)
-				_ = os.Remove(dbPath + "-wal")
-				_ = os.Remove(dbPath + "-shm")
-				_ = os.Remove(dbPath + "-journal")
-			}
-		}
+	if dbPath != "" {
+		_ = os.Remove(dbPath)
+		_ = os.Remove(dbPath + "-wal")
+		_ = os.Remove(dbPath + "-shm")
+		_ = os.Remove(dbPath + "-journal")
 	}
 }
 
@@ -358,30 +369,30 @@ func (b *WhatsmeowBackend) openLiveSession(ctx context.Context, kind, key string
 
 func (b *WhatsmeowBackend) openLiveSessionAt(ctx context.Context, dbPath, key string) (*waLiveSession, error) {
 	encDBPath := dbPath + ".enc"
-	if _, statErr := os.Lstat(dbPath); errors.Is(statErr, os.ErrNotExist) {
-		if plain, decErr := readEncryptedFile(encDBPath, b.stateKey, "wa-db:"+filepath.Base(dbPath)); decErr == nil {
-			if wErr := os.WriteFile(dbPath, plain, 0o600); wErr != nil {
-				return nil, &BackendError{Kind: ErrUnavailable, Detail: "materialize decrypted session db"}
-			}
-		} else if !errors.Is(decErr, os.ErrNotExist) {
-			return nil, &BackendError{Kind: ErrUnauthorized, Detail: "decrypt whatsapp session db failed"}
-		}
+	var snapshot []byte
+	if plain, decErr := readEncryptedFile(encDBPath, b.stateKey, "wa-db:"+filepath.Base(dbPath)); decErr == nil {
+		snapshot = plain
+	} else if !errors.Is(decErr, os.ErrNotExist) {
+		return nil, &BackendError{Kind: ErrUnauthorized, Detail: "decrypt whatsapp session db failed"}
+	} else if leftover, readErr := os.ReadFile(dbPath); readErr == nil && len(leftover) > 0 {
+		// One-time import of a leftover plaintext provider DB from older drivers.
+		snapshot = leftover
 	}
-	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, &BackendError{Kind: ErrUnavailable, Detail: "open private session db"}
-	}
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return nil, &BackendError{Kind: ErrUnavailable, Detail: "protect session db"}
-	}
-	_ = f.Close()
-	dsn := "file:" + dbPath + "?_pragma=foreign_keys(1)&_pragma=journal_mode(DELETE)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", memorySQLiteDSN(dbPath+"\x00"+key))
 	if err != nil {
 		return nil, &BackendError{Kind: ErrUnavailable, Detail: "open sqlite store"}
 	}
 	db.SetMaxOpenConns(1)
+	if len(snapshot) > 0 {
+		if err := deserializeSQLiteDB(db, snapshot); err != nil {
+			_ = db.Close()
+			return nil, &BackendError{Kind: ErrUnauthorized, Detail: "restore whatsapp session db failed"}
+		}
+	}
+	_ = os.Remove(dbPath)
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+	_ = os.Remove(dbPath + "-journal")
 	container := sqlstore.NewWithDB(db, "sqlite3", nil)
 	if err := container.Upgrade(ctx); err != nil {
 		_ = db.Close()
@@ -415,9 +426,23 @@ func (b *WhatsmeowBackend) openLiveSessionAt(ctx context.Context, dbPath, key st
 		dialogs:      make(map[string]*waDialogState),
 		seenEventIDs: make(map[string]struct{}),
 		eventEpoch:   rand.Text(),
+		inboundJobs:  make(chan waInboundJob, 256),
+		workerStop:   make(chan struct{}),
+		downloader:   cli,
 	}
-	if err := sess.loadPersistedQueueLocked(); err != nil {
-		_ = db.Close()
+	sess.startInboundWorker()
+	go sess.runEncryptedSnapshotLoop()
+	sess.mu.Lock()
+	sess.persistEncryptedDBLocked()
+	sess.mu.Unlock()
+	if len(snapshot) > 0 {
+		_ = writeEncryptedFileAtomic(encDBPath, b.stateKey, "wa-db:"+filepath.Base(dbPath), snapshot)
+	}
+	sess.mu.Lock()
+	queueErr := sess.loadPersistedQueueLocked()
+	sess.mu.Unlock()
+	if queueErr != nil {
+		sess.shutdown()
 		return nil, &BackendError{Kind: ErrUnauthorized, Detail: "decrypt whatsapp inbound queue failed"}
 	}
 	if deviceStore.ID != nil {
@@ -441,7 +466,76 @@ func extractWhatsAppText(msg *waE2E.Message) string {
 	if ext := msg.GetExtendedTextMessage(); ext != nil && ext.GetText() != "" {
 		return ext.GetText()
 	}
+	if caption := extractWhatsAppCaption(msg); caption != "" {
+		return caption
+	}
 	return ""
+}
+
+func (s *waLiveSession) startInboundWorker() {
+	s.workerOnce.Do(func() {
+		go s.runInboundWorker()
+	})
+}
+
+func (s *waLiveSession) runEncryptedSnapshotLoop() {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.workerStop:
+			return
+		case <-ticker.C:
+			s.mu.Lock()
+			if !s.closed && !s.revoked {
+				s.persistEncryptedDBLocked()
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (s *waLiveSession) runInboundWorker() {
+	for {
+		select {
+		case <-s.workerStop:
+			return
+		case job, ok := <-s.inboundJobs:
+			if !ok {
+				return
+			}
+			if job.meta != nil && job.raw != nil {
+				if att := downloadWhatsAppMediaBounded(context.Background(), s.downloader, job.raw, job.meta); att != nil {
+					job.event.Attachments = []BackendAttachment{*att}
+					job.hasBody = true
+				} else if job.event.Text == "" {
+					job.event.Text = job.meta.FileName
+					job.hasBody = job.event.Text != ""
+				}
+			}
+			if !job.hasBody {
+				continue
+			}
+			s.mu.Lock()
+			if !s.closed && !s.revoked {
+				s.appendEventLocked(job.event)
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (s *waLiveSession) enqueueInboundLocked(job waInboundJob) {
+	s.startInboundWorker()
+	select {
+	case s.inboundJobs <- job:
+	default:
+		// Never block the WhatsApp websocket handler. If the download queue is full,
+		// keep text/caption and drop media bytes for this event.
+		if job.event.Text != "" {
+			s.appendEventLocked(job.event)
+		}
+	}
 }
 
 func encodeWhatsAppConvID(jid types.JID) []byte {
@@ -469,22 +563,28 @@ func (s *waLiveSession) handleEvent(rawEvt any) {
 	switch evt := rawEvt.(type) {
 	case *events.Message:
 		text := extractWhatsAppText(evt.Message)
+		meta := extractWhatsAppMediaMeta(evt.Message)
 		tsMs := evt.Info.Timestamp.UnixMilli()
 		s.mu.Lock()
 		s.recordDialogLocked(evt.Info.Chat, evt.Info.PushName, tsMs)
-		if text != "" {
+		if text != "" || meta != nil {
 			var actor []byte
 			if evt.Info.IsFromMe {
 				actor = []byte(OwnerOutgoingActorSentinel)
 			} else if !evt.Info.Sender.IsEmpty() {
 				actor = encodeWhatsAppConvID(evt.Info.Sender)
 			}
-			s.appendEventLocked(BackendMessageEvent{
-				ExternalEventID:        formatWhatsAppMsgID(evt.Info.Chat, evt.Info.ID),
-				ExternalConversationID: encodeWhatsAppConvID(evt.Info.Chat),
-				ExternalActorID:        actor,
-				Text:                   text,
-				OccurredAtUnixMs:       tsMs,
+			s.enqueueInboundLocked(waInboundJob{
+				event: BackendMessageEvent{
+					ExternalEventID:        formatWhatsAppMsgID(evt.Info.Chat, evt.Info.ID),
+					ExternalConversationID: encodeWhatsAppConvID(evt.Info.Chat),
+					ExternalActorID:        actor,
+					Text:                   text,
+					OccurredAtUnixMs:       tsMs,
+				},
+				raw:     cloneWhatsAppMessage(evt.Message),
+				meta:    meta,
+				hasBody: text != "",
 			})
 		}
 		s.mu.Unlock()
@@ -506,7 +606,8 @@ func (s *waLiveSession) handleEvent(rawEvt any) {
 					continue
 				}
 				text := extractWhatsAppText(wm.GetMessage())
-				if text == "" {
+				meta := extractWhatsAppMediaMeta(wm.GetMessage())
+				if text == "" && meta == nil {
 					continue
 				}
 				msgTs := int64(wm.GetMessageTimestamp()) * 1000
@@ -523,12 +624,17 @@ func (s *waLiveSession) handleEvent(rawEvt any) {
 				} else {
 					actor = encodeWhatsAppConvID(jid)
 				}
-				s.appendEventLocked(BackendMessageEvent{
-					ExternalEventID:        formatWhatsAppMsgID(jid, wm.GetKey().GetID()),
-					ExternalConversationID: encodeWhatsAppConvID(jid),
-					ExternalActorID:        actor,
-					Text:                   text,
-					OccurredAtUnixMs:       msgTs,
+				s.enqueueInboundLocked(waInboundJob{
+					event: BackendMessageEvent{
+						ExternalEventID:        formatWhatsAppMsgID(jid, wm.GetKey().GetID()),
+						ExternalConversationID: encodeWhatsAppConvID(jid),
+						ExternalActorID:        actor,
+						Text:                   text,
+						OccurredAtUnixMs:       msgTs,
+					},
+					raw:     cloneWhatsAppMessage(wm.GetMessage()),
+					meta:    meta,
+					hasBody: text != "",
 				})
 			}
 		}
@@ -1169,6 +1275,11 @@ func (b *WhatsmeowBackend) SendWithAttachments(ctx context.Context, sessionKey s
 	resp, err := sess.client.SendMessage(ctx, jid, msg)
 	if err != nil {
 		return nil, &BackendError{Kind: ErrUpstream, Detail: "whatsapp attachment send failed"}
+	}
+	for _, extra := range attachments[1:] {
+		if _, extraErr := b.SendWithAttachments(ctx, sessionKey, sessionBlob, externalTarget, "", []BackendAttachment{extra}); extraErr != nil {
+			return nil, extraErr
+		}
 	}
 	return formatWhatsAppMsgID(jid, resp.ID), nil
 }

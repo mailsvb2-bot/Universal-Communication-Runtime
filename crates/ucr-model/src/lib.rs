@@ -35,13 +35,15 @@ pub use audio::{
 };
 pub use bridge::{
     AccountMode, BridgeAccountSession, BridgeAction, BridgeActionRecord, BridgeActionState,
-    BridgeAuthChallengeKind, BridgeAuthStartRequest, BridgeAuthStartResponse, BridgeAuthState,
-    BridgeAuthSubmitRequest, BridgeAuthSubmitResponse, BridgeCapability, BridgeDataPermission,
-    BridgeDegradation, BridgeDegradationReason, BridgeDialogPage, BridgeDialogSummary,
-    BridgeEventCursor, BridgeAttachmentPayload, BridgeEventPage, BridgeRichEventPage, BridgeRichInboundEvent, BridgeExternalContact, BridgeHistoryBackfillRequest,
-    BridgeInboundEvent, BridgeIngressCheckpoint, BridgeIngressHalt, BridgeIngressHaltReason,
-    BridgeMessageProvenance, BridgeProviderAcceptance, BridgeProviderManifest, BridgeRegistration,
-    BridgeRegistrationState, BridgeSessionStatus, PERSONAL_BRIDGE_OWNER_OUTGOING_ACTOR,
+    BridgeAttachmentPayload, BridgeAuthChallengeKind, BridgeAuthStartRequest,
+    BridgeAuthStartResponse, BridgeAuthState, BridgeAuthSubmitRequest, BridgeAuthSubmitResponse,
+    BridgeCapability, BridgeDataPermission, BridgeDegradation, BridgeDegradationReason,
+    BridgeDialogPage, BridgeDialogSummary, BridgeEventCursor, BridgeEventPage,
+    BridgeExternalContact, BridgeHistoryBackfillRequest, BridgeInboundEvent,
+    BridgeIngressCheckpoint, BridgeIngressHalt, BridgeIngressHaltReason, BridgeMessageProvenance,
+    BridgeProviderAcceptance, BridgeProviderManifest, BridgeRegistration, BridgeRegistrationState,
+    BridgeRichEventPage, BridgeRichInboundEvent, BridgeSessionStatus,
+    PERSONAL_BRIDGE_OWNER_OUTGOING_ACTOR,
 };
 pub use call::{
     CallParticipant, CallParticipantState, CallParticipantUpdateKind, CallReconnectPhase,

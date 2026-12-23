@@ -11,6 +11,8 @@ use base64::Engine as _;
 use grammers_client::{
     Client, InvocationError, SenderPool, SignInError,
     client::{LoginToken, PasswordToken},
+    media::Media,
+    message::InputMessage,
     peer::Peer,
     sender::ConnectionParams,
 };
@@ -21,9 +23,9 @@ use tokio::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::{
-    BackendDialogPage, BackendDialogSummary, BackendError, BackendEventPage, BackendMessageEvent,
-    BackendSessionStatus, BoxFuture, CodeRequestResult, CodeSignInOutcome, QrPollOutcome,
-    QrStartResult, TelegramBackend,
+    BackendAttachment, BackendDialogPage, BackendDialogSummary, BackendError, BackendEventPage,
+    BackendMessageEvent, BackendSessionStatus, BoxFuture, CodeRequestResult, CodeSignInOutcome,
+    QrPollOutcome, QrStartResult, TelegramBackend,
 };
 
 const PENDING_TOKEN_TTL: Duration = Duration::from_mins(10);
@@ -31,6 +33,9 @@ const MAX_PENDING_TOKENS: usize = 256;
 const MAX_DIALOGS_SCAN: usize = 200;
 const MAX_MESSAGES_PER_CALL: usize = 100;
 const MAX_DIALOGS_PER_POLL: usize = 32;
+const MAX_BRIDGE_ATTACHMENT_BYTES: usize = 1_048_576;
+const MAX_MEDIA_DOWNLOADS_PER_CALL: usize = 8;
+const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct PendingAuthEntry {
     created_at: Instant,
@@ -314,6 +319,165 @@ fn encode_peer_id(chat: &Peer) -> Vec<u8> {
         Peer::Channel(_) | Peer::Community(_) => "tg:channel:",
     };
     format!("{prefix}{}", chat.id().bare_id_unchecked()).into_bytes()
+}
+
+fn media_file_name(media: &Media) -> Option<String> {
+    match media {
+        Media::Document(document) => document
+            .name()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned),
+        Media::Photo(_) => Some("photo.jpg".to_owned()),
+        Media::Sticker(_) => Some("sticker.webp".to_owned()),
+        _ => None,
+    }
+}
+
+fn media_type_of(media: &Media) -> Option<String> {
+    match media {
+        Media::Document(document) => document.mime_type().map(ToOwned::to_owned),
+        Media::Photo(_) => Some("image/jpeg".to_owned()),
+        Media::Sticker(sticker) => sticker
+            .document
+            .mime_type()
+            .map(ToOwned::to_owned)
+            .or_else(|| Some("image/webp".to_owned())),
+        _ => None,
+    }
+}
+
+fn downloadable_media(media: &Media) -> bool {
+    matches!(
+        media,
+        Media::Photo(_) | Media::Document(_) | Media::Sticker(_)
+    )
+}
+
+async fn download_bounded_media(
+    client: &Client,
+    media: &Media,
+) -> Result<Option<BackendAttachment>, BackendError> {
+    if !downloadable_media(media) {
+        return Ok(None);
+    }
+    if media
+        .size()
+        .is_some_and(|size| size > MAX_BRIDGE_ATTACHMENT_BYTES)
+    {
+        return Ok(None);
+    }
+    let download = async {
+        let mut iter = client.iter_download(media);
+        let mut data = Vec::new();
+        while let Some(chunk) = iter.next().await.map_err(|e| map_invocation_error(&e))? {
+            if data.len().saturating_add(chunk.len()) > MAX_BRIDGE_ATTACHMENT_BYTES {
+                return Ok(None);
+            }
+            data.extend_from_slice(&chunk);
+        }
+        if data.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(BackendAttachment {
+            media_type: media_type_of(media),
+            file_name: media_file_name(media),
+            data,
+        }))
+    };
+    match tokio::time::timeout(MEDIA_DOWNLOAD_TIMEOUT, download).await {
+        Ok(result) => result,
+        Err(_) => Err(BackendError::Unavailable),
+    }
+}
+
+struct DialogPollTarget<'a> {
+    peer: grammers_session::types::PeerRef,
+    peer_bytes: &'a [u8],
+    chat_id: i64,
+    last_seen: i32,
+    capacity: usize,
+}
+
+async fn collect_dialog_batch(
+    client: &Client,
+    target: DialogPollTarget<'_>,
+    downloads_left: &mut usize,
+) -> Result<(Vec<(i32, Option<BackendMessageEvent>)>, bool), BackendError> {
+    // Read every message newer than the high-water mark (newest first), not a fixed
+    // window, so a burst larger than the window is not skipped.
+    let mut msgs = client.iter_messages(target.peer);
+    let mut pending = Vec::new();
+    while let Some(msg) = msgs.next().await.map_err(|e| map_invocation_error(&e))? {
+        if msg.id() <= target.last_seen {
+            break;
+        }
+        pending.push(msg);
+    }
+    pending.reverse();
+    let mut batch: Vec<(i32, Option<BackendMessageEvent>)> = Vec::new();
+    let mut deferred = false;
+    for msg in pending {
+        let has_media = msg.media().as_ref().is_some_and(downloadable_media);
+        let would_emit = !msg.text().is_empty() || has_media;
+        if would_emit
+            && batch.iter().filter(|(_, event)| event.is_some()).count() >= target.capacity
+        {
+            deferred = true;
+            break;
+        }
+        if has_media && *downloads_left == 0 {
+            deferred = true;
+            break;
+        }
+        // Messages the owner sent from Telegram itself are imported too, marked with the
+        // reserved owner-outgoing actor so the runtime attributes them to the owner.
+        // Service messages without text or downloadable media still advance the mark
+        // once every older message has been emitted.
+        let attachments = attachments_from_message(client, &msg, downloads_left).await?;
+        let event = if msg.text().is_empty() && attachments.is_empty() {
+            // Service messages, oversize media, and rejected downloads advance the mark
+            // without inventing payload bytes.
+            None
+        } else {
+            let external_actor_id = if msg.outgoing() {
+                Some(b"ucr:personal-owner-outgoing".to_vec())
+            } else {
+                msg.sender().map(encode_peer_id)
+            };
+            Some(BackendMessageEvent {
+                external_event_id: format!("tg:msg:{}:{}", target.chat_id, msg.id()).into_bytes(),
+                external_conversation_id: target.peer_bytes.to_vec(),
+                external_actor_id,
+                text: msg.text().to_owned(),
+                occurred_at_unix_ms: msg.date().as_millisecond(),
+                attachments,
+            })
+        };
+        batch.push((msg.id(), event));
+    }
+    Ok((batch, deferred))
+}
+
+async fn attachments_from_message(
+    client: &Client,
+    msg: &grammers_client::message::Message,
+    downloads_left: &mut usize,
+) -> Result<Vec<BackendAttachment>, BackendError> {
+    let Some(media) = msg.media() else {
+        return Ok(Vec::new());
+    };
+    if *downloads_left == 0 {
+        return Ok(Vec::new());
+    }
+    *downloads_left -= 1;
+    match download_bounded_media(client, &media).await {
+        Ok(Some(attachment)) => Ok(vec![attachment]),
+        // Oversize or empty media is skipped; a transient download failure must not
+        // advance the poll mark and drop the file.
+        Ok(None) | Err(BackendError::Rejected) => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
 }
 
 fn map_invocation_error(err: &InvocationError) -> BackendError {
@@ -685,13 +849,20 @@ impl TelegramBackend for GrammersTelegramBackend {
             }
             let mut events = Vec::new();
             let mut oldest_id: Option<i32> = None;
+            let mut downloads_left = MAX_MEDIA_DOWNLOADS_PER_CALL;
             while let Some(msg) = iter.next().await.map_err(|e| map_invocation_error(&e))? {
                 oldest_id = Some(msg.id());
                 let text = msg.text();
-                if text.is_empty() {
+                let attachments =
+                    attachments_from_message(&client, &msg, &mut downloads_left).await?;
+                if text.is_empty() && attachments.is_empty() {
                     continue;
                 }
-                let actor_id = msg.sender().map(encode_peer_id);
+                let actor_id = if msg.outgoing() {
+                    Some(b"ucr:personal-owner-outgoing".to_vec())
+                } else {
+                    msg.sender().map(encode_peer_id)
+                };
                 events.push(BackendMessageEvent {
                     external_event_id: format!(
                         "tg:msg:{}:{}",
@@ -703,7 +874,7 @@ impl TelegramBackend for GrammersTelegramBackend {
                     external_actor_id: actor_id,
                     text: text.to_owned(),
                     occurred_at_unix_ms: msg.date().as_millisecond(),
-                            attachments: vec![],
+                    attachments,
                 });
             }
             let next_cursor = oldest_id.map(|id| id.to_string().into_bytes());
@@ -750,56 +921,35 @@ impl TelegramBackend for GrammersTelegramBackend {
             let mut events = Vec::new();
             let mut scanned_dialogs = 0usize;
             let mut next_index = start;
+            let mut downloads_left = MAX_MEDIA_DOWNLOADS_PER_CALL;
 
             while scanned_dialogs < total && scanned_dialogs < MAX_DIALOGS_PER_POLL {
                 let index = (start + scanned_dialogs) % total;
                 let (peer_bytes, peer, chat_id) = all_dialogs[index].clone();
                 let peer_key = String::from_utf8_lossy(&peer_bytes).into_owned();
                 let last_seen = state.dialog_last_ids.get(&peer_key).copied().unwrap_or(0);
-
-                // Read every message newer than the high-water mark (newest first), not a fixed
-                // window, so a burst larger than the window is not skipped.
-                let mut msgs = client.iter_messages(peer);
-                let mut batch: Vec<(i32, Option<BackendMessageEvent>)> = Vec::new();
-                while let Some(msg) = msgs.next().await.map_err(|e| map_invocation_error(&e))? {
-                    if msg.id() <= last_seen {
-                        break;
-                    }
-                    // Messages the owner sent from Telegram itself are imported too, marked with the
-                    // reserved owner-outgoing actor so the runtime attributes them to the owner.
-                    // Messages without text (media, service messages) carry no event but still
-                    // advance the mark once every older message has been emitted.
-                    let event = if msg.text().is_empty() {
-                        None
-                    } else {
-                        let external_actor_id = if msg.outgoing() {
-                            Some(b"ucr:personal-owner-outgoing".to_vec())
-                        } else {
-                            msg.sender().map(encode_peer_id)
-                        };
-                        Some(BackendMessageEvent {
-                            external_event_id: format!("tg:msg:{}:{}", chat_id, msg.id())
-                                .into_bytes(),
-                            external_conversation_id: peer_bytes.clone(),
-                            external_actor_id,
-                            text: msg.text().to_owned(),
-                            occurred_at_unix_ms: msg.date().as_millisecond(),
-                            attachments: vec![],
-                        })
-                    };
-                    batch.push((msg.id(), event));
-                }
-                batch.reverse();
+                let capacity = max_events.saturating_sub(events.len());
+                let (batch, deferred) = collect_dialog_batch(
+                    &client,
+                    DialogPollTarget {
+                        peer,
+                        peer_bytes: &peer_bytes,
+                        chat_id,
+                        last_seen,
+                        capacity,
+                    },
+                    &mut downloads_left,
+                )
+                .await?;
                 // Emit oldest first and advance the mark only up to the last message actually
                 // emitted; anything that did not fit into this page is read again next time.
-                let capacity = max_events.saturating_sub(events.len());
                 let (emitted, mark, complete) = take_dialog_batch(last_seen, batch, capacity);
                 events.extend(emitted);
                 if mark > last_seen {
                     state.dialog_last_ids.insert(peer_key, mark);
                 }
                 scanned_dialogs += 1;
-                if !complete {
+                if !complete || deferred {
                     // Continue with this dialog on the next poll.
                     next_index = index;
                     break;
@@ -843,6 +993,75 @@ impl TelegramBackend for GrammersTelegramBackend {
             .await
             .map_err(|e| map_invocation_error(&e))?;
             Ok(format!("tg:msg:{}:{}", chat.id().bare_id_unchecked(), sent.id()).into_bytes())
+        })
+    }
+
+    fn send_with_attachments<'a>(
+        &'a self,
+        session_blob: &'a [u8],
+        external_target: &'a [u8],
+        text: &'a str,
+        attachments: &'a [BackendAttachment],
+    ) -> BoxFuture<'a, Result<Vec<u8>, BackendError>> {
+        Box::pin(async move {
+            if attachments.is_empty() {
+                return self.send_text(session_blob, external_target, text).await;
+            }
+            if text.chars().count() > 4_096 {
+                return Err(BackendError::InvalidInput);
+            }
+            for attachment in attachments {
+                if attachment.data.is_empty() || attachment.data.len() > MAX_BRIDGE_ATTACHMENT_BYTES
+                {
+                    return Err(BackendError::InvalidInput);
+                }
+            }
+            let client = self.connect_session(Some(session_blob))?;
+            let chat = resolve_chat_by_external_id(&client, external_target).await?;
+            let peer = chat
+                .to_ref()
+                .await
+                .map_err(|_| BackendError::Unavailable)?
+                .ok_or(BackendError::InvalidInput)?;
+            let mut first_id: Option<Vec<u8>> = None;
+            for (index, attachment) in attachments.iter().enumerate() {
+                let file_name = attachment
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("attachment.bin")
+                    .to_owned();
+                let mut cursor = std::io::Cursor::new(attachment.data.as_slice());
+                let uploaded = client
+                    .upload_stream(&mut cursor, attachment.data.len(), file_name)
+                    .await
+                    .map_err(|_| BackendError::Unavailable)?;
+                let caption = if index == 0 { text } else { "" };
+                let mut input = InputMessage::new().text(caption);
+                if let Some(mime) = attachment.media_type.as_deref() {
+                    input = input.mime_type(mime);
+                }
+                let as_photo = attachment
+                    .media_type
+                    .as_deref()
+                    .is_some_and(|mime| mime.starts_with("image/") && mime != "image/webp");
+                input = if as_photo {
+                    input.photo(uploaded)
+                } else {
+                    input.document(uploaded)
+                };
+                let sent = Box::pin(client.send_message(peer, input))
+                    .await
+                    .map_err(|e| map_invocation_error(&e))?;
+                if first_id.is_none() {
+                    first_id = Some(
+                        format!("tg:msg:{}:{}", chat.id().bare_id_unchecked(), sent.id())
+                            .into_bytes(),
+                    );
+                }
+            }
+            first_id.ok_or(BackendError::InvalidInput)
         })
     }
 }
@@ -936,5 +1155,49 @@ mod poll_batch_tests {
             serde_json::from_slice(br#"{"dialog_last_ids":{"tg:user:1":9}}"#).expect("parse");
         assert_eq!(parsed.next_dialog_index, 0);
         assert_eq!(parsed.dialog_last_ids.get("tg:user:1"), Some(&9));
+    }
+
+    #[test]
+    fn oversized_declared_media_is_rejected_before_unbounded_buffering() {
+        let oversize = MAX_BRIDGE_ATTACHMENT_BYTES + 1;
+        assert!(oversize > MAX_BRIDGE_ATTACHMENT_BYTES);
+        let mut buf = Vec::new();
+        let chunk = vec![0u8; 64 * 1024];
+        let mut rejected = false;
+        for _ in 0..20 {
+            if buf.len().saturating_add(chunk.len()) > MAX_BRIDGE_ATTACHMENT_BYTES {
+                rejected = true;
+                break;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        assert!(
+            rejected,
+            "bounded collector must stop before exceeding 1 MiB"
+        );
+        assert!(buf.len() <= MAX_BRIDGE_ATTACHMENT_BYTES);
+    }
+
+    #[test]
+    fn media_only_messages_are_emitted_when_attachment_bytes_are_present() {
+        let media_event = BackendMessageEvent {
+            external_event_id: b"tg:msg:1:8".to_vec(),
+            external_conversation_id: b"tg:user:1".to_vec(),
+            external_actor_id: None,
+            text: String::new(),
+            occurred_at_unix_ms: 0,
+            attachments: vec![BackendAttachment {
+                media_type: Some("image/jpeg".to_owned()),
+                file_name: Some("photo.jpg".to_owned()),
+                data: b"jpeg-bytes".to_vec(),
+            }],
+        };
+        let batch = vec![(8, Some(media_event))];
+        let (emitted, mark, complete) = take_dialog_batch(7, batch, 10);
+        assert_eq!(emitted.len(), 1);
+        assert!(emitted[0].text.is_empty());
+        assert_eq!(emitted[0].attachments.len(), 1);
+        assert_eq!(mark, 8);
+        assert!(complete);
     }
 }

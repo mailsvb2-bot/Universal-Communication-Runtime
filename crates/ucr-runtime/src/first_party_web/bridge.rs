@@ -677,13 +677,16 @@ pub(super) fn dispatch(
                 &attachment_id,
             )
             .map_err(|_| StatusCode::FORBIDDEN)?;
-            use base64::Engine as _;
+            let data_b64 = {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.encode(&payload.data)
+            };
             Ok(json!({
                 "attachmentId": attachment_id.as_opaque().as_str(),
                 "mediaType": payload.media_type,
                 "fileName": payload.file_name,
                 "sizeBytes": payload.data.len(),
-                "dataB64": base64::engine::general_purpose::STANDARD.encode(&payload.data),
+                "dataB64": data_b64,
                 "external": true,
                 "e2ee": false,
             }))

@@ -13,15 +13,15 @@ import (
 )
 
 const (
-	DriverABIVersion  = "1"
-	MaxRPCBodyBytes   = 2 * 1024 * 1024
+	DriverABIVersion   = "1"
+	MaxRPCBodyBytes    = 2 * 1024 * 1024
 	CapabilityText     = 1
 	CapabilityFiles    = 5
 	CapabilityGroup    = 8
 	PermMessageBody    = 1
 	PermAttachmentRefs = 2
-	PermExternalIDs   = 3
-	PermInboundEvents = 4
+	PermExternalIDs    = 3
+	PermInboundEvents  = 4
 
 	ChallengeNone      = uint8(0)
 	ChallengePhone     = uint8(1)
@@ -230,13 +230,13 @@ type WireEventPage struct {
 }
 
 type WireExecuteReq struct {
-	ActionID           string    `json:"action_id"`
-	Scope              WireScope `json:"scope"`
-	IntegrationID      string    `json:"integration_id"`
-	Capability         uint8     `json:"capability"`
-	ExternalTargetB64  string    `json:"external_target_b64"`
-	CanonicalMessageID *string   `json:"canonical_message_id"`
-	ProviderPayloadB64 string    `json:"provider_payload_b64"`
+	ActionID           string           `json:"action_id"`
+	Scope              WireScope        `json:"scope"`
+	IntegrationID      string           `json:"integration_id"`
+	Capability         uint8            `json:"capability"`
+	ExternalTargetB64  string           `json:"external_target_b64"`
+	CanonicalMessageID *string          `json:"canonical_message_id"`
+	ProviderPayloadB64 string           `json:"provider_payload_b64"`
 	AttachmentIDs      []string         `json:"attachment_ids"`
 	Attachments        []WireAttachment `json:"attachments,omitempty"`
 }

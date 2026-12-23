@@ -3602,9 +3602,8 @@ impl TelegramBackend for UserPathFakeTelegramBackend {
                     external_event_id: id.clone(),
                     external_conversation_id: b"tg:user:4242".to_vec(),
                     external_actor_id: Some(b"ucr:personal-owner-outgoing".to_vec()),
-                    text: format!("echo-{i,
+                    text: format!("echo-{i}"),
                     attachments: vec![],
-                }"),
                     occurred_at_unix_ms: 1_700_000_000_600,
                 });
             }

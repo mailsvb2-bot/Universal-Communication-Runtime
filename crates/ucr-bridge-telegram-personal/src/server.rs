@@ -15,14 +15,14 @@ use crate::{
     backend::{BackendError, CodeSignInOutcome, QrPollOutcome, TelegramBackend},
     config::{ListenEndpoint, TelegramDriverConfig},
     wire::{
-        CAPABILITY_FILES, CAPABILITY_GROUP, CAPABILITY_TEXT, CHALLENGE_NONE, CHALLENGE_OTP, CHALLENGE_PHONE,
-        CHALLENGE_QR, CHALLENGE_TWO_FACTOR, LocalHttpRequest, PERMISSION_EXTERNAL_IDENTITY,
-        PERMISSION_INBOUND_EVENTS, PERMISSION_MESSAGE_CONTENT, WireAuthStartReq, WireAuthStartResp,
-        WireAuthSubmitReq, WireAuthSubmitResp, WireBackfillReq, WireDegradation, WireDialogPage,
-        WireDialogSummary, WireDialogsListReq, WireEventPage, WireExecuteReq, WireExecuteResp,
-        WireInboundEvent, WireManifest, WireOkResp, WirePollReq, WireScope, WireSessionReq,
-        WireSessionStatusResp, b64_dec, b64_enc, read_http_request, verify_driver_request,
-        write_http_response,
+        CAPABILITY_FILES, CAPABILITY_GROUP, CAPABILITY_TEXT, CHALLENGE_NONE, CHALLENGE_OTP,
+        CHALLENGE_PHONE, CHALLENGE_QR, CHALLENGE_TWO_FACTOR, LocalHttpRequest,
+        PERMISSION_EXTERNAL_IDENTITY, PERMISSION_INBOUND_EVENTS, PERMISSION_MESSAGE_CONTENT,
+        WireAuthStartReq, WireAuthStartResp, WireAuthSubmitReq, WireAuthSubmitResp,
+        WireBackfillReq, WireDegradation, WireDialogPage, WireDialogSummary, WireDialogsListReq,
+        WireEventPage, WireExecuteReq, WireExecuteResp, WireInboundEvent, WireManifest, WireOkResp,
+        WirePollReq, WireScope, WireSessionReq, WireSessionStatusResp, b64_dec, b64_enc,
+        read_http_request, verify_driver_request, write_http_response,
     },
 };
 
@@ -483,7 +483,11 @@ impl<B: TelegramBackend + 'static> DriverService<B> {
                         external_event_id_b64: b64_enc(&e.external_event_id),
                         external_conversation_id_b64: b64_enc(&e.external_conversation_id),
                         external_actor_id_b64: e.external_actor_id.as_deref().map(b64_enc),
-                        capability: if e.attachments.is_empty() { CAPABILITY_TEXT } else { CAPABILITY_FILES },
+                        capability: if e.attachments.is_empty() {
+                            CAPABILITY_TEXT
+                        } else {
+                            CAPABILITY_FILES
+                        },
                         payload_b64: b64_enc(e.text.as_bytes()),
                         occurred_at_unix_ms: e.occurred_at_unix_ms,
                         attachments: e
@@ -532,7 +536,11 @@ impl<B: TelegramBackend + 'static> DriverService<B> {
                         external_event_id_b64: b64_enc(&e.external_event_id),
                         external_conversation_id_b64: b64_enc(&e.external_conversation_id),
                         external_actor_id_b64: e.external_actor_id.as_deref().map(b64_enc),
-                        capability: if e.attachments.is_empty() { CAPABILITY_TEXT } else { CAPABILITY_FILES },
+                        capability: if e.attachments.is_empty() {
+                            CAPABILITY_TEXT
+                        } else {
+                            CAPABILITY_FILES
+                        },
                         payload_b64: b64_enc(e.text.as_bytes()),
                         occurred_at_unix_ms: e.occurred_at_unix_ms,
                         attachments: e
