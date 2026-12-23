@@ -2713,6 +2713,33 @@ await check("R15 budgeted low picture cadence improves motion without spending t
     }
   }
 });
+await check("R15 gradual thumbnail cadence spends only the measured residual wire budget",async()=>{
+  for(const [budget,fps] of [[186000,5],[188000,6],[192000,7],[194000,8]]){
+    const s=audioQueue(senderWithFeedback(budget));s.cameraInitiallyFlowing=true;
+    s.c.ucrRtpReceipt=()=>({flowing:0,delta:0,at:s.now,fast:{windows:2,sent:25,received:25,at:s.now}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.remoteLoss=0;st.videoLoss=0;});
+    await s.step(1,st=>{st.bwe=budget;st.remoteLoss=.0390625;st.videoLoss=0;});
+    const h=H(s), last=videoChanges(s).at(-1);
+    assert.equal(h.quality.target,1);assert.equal(h.quality.videoCapBps,24000);
+    assert.equal(h.quality.videoFps,fps,budget+": choose the highest bounded cadence that fits");
+    assert.equal(last.maxBitrate,24000);assert.equal(last.maxFramerate,fps);
+    if(fps>5){
+      assert.equal(last.scaleResolutionDownBy,5);
+      assert.ok(h.voice.measuredWireBps+24000+4000+fps*2*8*Math.max(160,h.voice.overheadBytes)<=budget*.8);
+    }
+    const speech=h.quality.audioCapBps;
+    // At higher BWE, missing current receipts and unresolved loss must
+    // never turn an earlier bounded cadence into a fresh wider admission.
+    s.c.ucrRtpReceipt=()=>null;
+    s.reportTimestamp=s.now;
+    await s.step(1,st=>{st.bwe=262274;st.remoteLoss=.0390625;st.videoLoss=0;});
+    assert.ok((H(s).quality.videoFps??0)<=fps,"stale evidence cannot promote old admission");
+    await s.step(1,st=>{st.reportTimestamp=null;st.remoteLoss=.07;st.remoteLost+=5;st.bufferMs=500;});
+    assert.ok((H(s).quality.videoFps??0)<=5,"real severe loss still revokes cadence");
+    assert.ok(H(s).quality.audioCapBps>=speech,"video cannot spend the speech reserve");
+  }
+});
 await check("R15 an isolated incoming concealment does not slow an already primed 24k camera on a strongly proven uplink",async()=>{
   for(const mode of ["directional","missing-proof","stale-proof","narrow","outbound-loss","local-loss","queue","severe-concealment","changed-sender"]){
     const s=audioQueue(senderWithFeedback(312622));s.cameraInitiallyFlowing=true;

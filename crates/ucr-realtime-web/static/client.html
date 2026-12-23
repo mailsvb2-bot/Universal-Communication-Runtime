@@ -4486,42 +4486,45 @@ function ucrStartNativeRtpHealth(pc){
       cameraRoom=screenCapPlan.remainder;
     const compositionChanged=lastScreenTrack!==screenTrack||screenCapPlan?.cap!==screenBps||
       screenCapPlan?.remainder!==cameraRoom;
-    // A 5 fps thumbnail loses >=600 ms of visible motion if two frames are
-    // lost, even when voice is healthy and the 24k payload cap still fits.
-    // Reallocate that SAME payload to a smaller, faster thumbnail only on
-    // an already advancing direct camera with ample measured voice reserve.
-    // Budget worst-case two RTP packets/frame at the observed framing cost;
-    // do not infer capacity from an Opus cap or increase the video bitrate.
-    const cadenceWire=24000+8*2*8*Math.max(160,health.voice.overheadBytes??160)+4000;
+    // A 5 fps thumbnail loses >=600 ms of visible motion if two frames
+    // are lost. Keep the 24k encoded payload and the existing, measured
+    // voice reserve. Derive a bounded cadence from the actual residual
+    // wire budget instead of jumping 5→8 or doing nothing when only 6–7
+    // fps fits. Count two RTP packets/frame at at least 160 bytes overhead
+    // and reserve the same 4k extra margin used by the former 8fps gate.
+    const overheadPerFrame=2*8*Math.max(160,health.voice.overheadBytes??160);
+    const voiceReserveForCadence=Math.max(reserve(audioCap),health.voice.measuredWireBps);
+    const budgetedCadence=fraction=>{
+      const fps=(bwe*fraction-voiceReserveForCadence-24000-4000)/overheadPerFrame;
+      return Number.isFinite(fps)?Math.max(5,Math.min(8,Math.floor(fps))):5;
+    };
     const currentCadenceReceipt=fast&&fast.windows>=2&&fast.sent>=8&&Math.abs(fast.received-fast.sent)<=1&&
       now>=fast.at&&now-fast.at<=450;
-    // Loss-profile traces after the primed-camera repair show a different
-    // issue: the other sender remained on 5 fps because incoming Opus
-    // concealment was 12–15%, despite 37/37 current outgoing ingress packets,
-    // clean outbound RR, and >312k measured BWE. Two missing/retransmitted
-    // camera frames then left a 530–552 ms receive gap. Incoming concealment
-    // may originate on the *other* sender's path; it cannot by itself prove
-    // congestion on this sender's budget. Do not ignore local loss/queue,
-    // any outbound pressure, or severe playout harm. For this already
-    // primed startup thumbnail only, require same-sender current receipt
-    // and substantially more headroom than the ordinary cadence gate.
+    // The existing one-way concealment exception stays restricted to a
+    // primed startup camera, proven outgoing speech and stronger reserve.
+    // Unknown or harmful local playout cannot borrow the outgoing budget.
     const concealment=health.neteq?.last?.concealedPct;
     const directionalCadence=primedCamera&&lastHandoverAt===null&&!pc.__ucrRecoveredPath&&now-startedAt<=8000&&
       cur.audioSender&&cur.audioSender===prev?.audioSender&&concealment>=5&&concealment<20&&
       outboundLevel===0&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
       currentCadenceReceipt&&fast.received===fast.sent&&fast.since>=startupPrimeAt&&
-      health.voice.measuredWireBps>0&&bwe*0.65>=Math.max(reserve(audioCap),health.voice.measuredWireBps)+cadenceWire;
-    const fasterLowCamera=directMedia&&!screenOn&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
+      health.voice.measuredWireBps>0&&budgetedCadence(0.65)>5;
+    const cadenceAdmission=directMedia&&!screenOn&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
       validBwe&&(primedCamera||(quality===1&&qualityVideoCap===24000))&&videoProgress&&
       !health.pairChanged&&!decisionGap&&!document.hidden&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
       (cur.ice==="connected"||cur.ice==="completed")&&canSendCamera()&&!cur.videoCpuLimited&&
       health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&(concealment<5||directionalCadence)&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&outboundLevel<4&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.04&&
-      (currentCadenceReceipt||(cleanReports>=2&&(cur.aRemoteFresh||qualityVideoFps===8)))&&
-      health.voice.measuredWireBps>0&&bwe*0.8>=Math.max(reserve(audioCap),health.voice.measuredWireBps)+cadenceWire;
+      health.voice.measuredWireBps>0;
+    const freshCadenceProof=currentCadenceReceipt||(cleanReports>=2&&cur.aRemoteFresh);
+    // Cached clean reports may retain or reduce an already-earned cadence,
+    // but cannot promote it. Any adverse condition immediately returns to 5.
+    const retainedCadence=quality===1&&qualityVideoCap===24000&&qualityVideoFps>=6&&qualityVideoFps<=8&&cleanReports>=2;
+    const earnedCadence=freshCadenceProof?8:retainedCadence?qualityVideoFps:5;
+    const lowCameraFps=cadenceAdmission?Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8)):5;
+    const fasterLowCamera=lowCameraFps>5;
     health.quality.directionalCadence=fasterLowCamera&&!!directionalCadence;
-    const lowCameraFps=fasterLowCamera?8:5;
     const cadenceChanged=target>0&&videoCap!==null&&videoCap<80000&&!probing&&!thumbnail&&qualityVideoFps!==lowCameraFps;
     const configured=senders.every(sender=>configuredTracks.get(sender)===sender.track);
     if(configured&&!compositionChanged&&!cameraDirty&&!cadenceChanged&&screenParamsDirty&&target===quality&&
