@@ -2871,6 +2871,8 @@ await check("R15 a proven held downstream report cannot renew independent severe
     assert.equal(h.audio.outboundLossLevel,4,"the same severe pressure still protects speech");
     assert.equal(h.last.cameraRecovery.cleanReportStreak,0,"duplicate report must never count as a clean observation");
     assert.equal(h.last.cameraRecovery.feedback,mode==="same-held"?"echo":"independent",mode);
+    assert.equal(h.last.audioReportFresh,mode!=="same-held","all independent-measurement consumers must agree: "+mode);
+    if(mode==="same-held")assert.notEqual(h.voice.reason,"relayed-loss","one held downstream measurement cannot trigger a second independent speech loss experiment");
     assert.equal(h.last.cameraRecovery.lossAgeMs,mode==="same-held"?1000:0,mode);
     assert.equal(h.quality.videoProbe,false);
     phase=3;

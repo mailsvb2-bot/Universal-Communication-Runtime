@@ -3420,8 +3420,7 @@ function ucrStartNativeRtpHealth(pc){
        (Number.isFinite(cur.aRemotePriorAt)&&m.observedAt-Math.max(100,cur.rtt*1000)<=cur.aRemotePriorAt))return null;
     return m;
   }
-  function ucrCurrentBorrowedAudioReport(cur,receipt,now){
-    const m=ucrCurrentHeldAudioReport(cur,receipt,now);
+  function ucrCurrentBorrowedAudioReport(m){
     return m&&m.merged/256<0.08?m:null;
   }
 
@@ -3618,7 +3617,7 @@ function ucrStartNativeRtpHealth(pc){
       pc.getSenders().some(s=>s.track?.kind==="video"&&!s.__ucrScreen&&s.track.enabled&&!s.track.muted&&s.track.readyState==="live");
   }
   health.quality.probes=0;health.quality.probeFailures=0;
-  async function adaptNativeSender(cur,now,outboundLevel,receipt,speechHoldReleased){
+  async function adaptNativeSender(cur,now,outboundLevel,receipt,speechHoldReleased,heldReport){
     let bwe=cur.bwe;
     if(!owned()||qualityBusy||voice.busy||mediaMutation)return;
     if(restarting){
@@ -3774,7 +3773,7 @@ function ucrStartNativeRtpHealth(pc){
     // proves that a second RR borrowed the exact SAME subscriber observation
     // and original uplink loss is clean. No stopped camera, probe, promotion,
     // extra grace time, or absent/old/route-mixed evidence is admitted.
-    const borrowed=ucrCurrentBorrowedAudioReport(cur,receipt,now);
+    const borrowed=ucrCurrentBorrowedAudioReport(heldReport);
     const borrowReady=!!borrowed&&directMedia&&!screenSender&&validBwe&&quality!==0&&
       !decisionGap&&!document.hidden&&!health.pairChanged&&cur.audioSender&&cur.audioSender===prev?.audioSender&&
       cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
@@ -3796,7 +3795,7 @@ function ucrStartNativeRtpHealth(pc){
       if(!sameBorrow)borrowedVisualHold={sender:cur.audioSender,pairId:selectedPairId,generation:borrowed.publisherGeneration,
         epoch:borrowed.publisherEpoch,heldSerial:borrowed.heldSerial,reportSerial:borrowed.reportSerial,at:now};
       else if(repeatedBorrow)borrowedVisualHold={...prevBorrow,reportSerial:borrowed.reportSerial};
-    }else if(cur.aRemoteFresh||health.pairChanged||cur.audioSender!==prev?.audioSender)borrowedVisualHold=null;
+    }else if(cur.aRemoteFresh||cur.aRemoteRepeatedHeld||health.pairChanged||cur.audioSender!==prev?.audioSender)borrowedVisualHold=null;
     health.quality.borrowedLossRetained=repeatedBorrow;
 
     const currentUplinkEvidence=directMedia&&!screenSender&&repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&
@@ -3987,7 +3986,7 @@ function ucrStartNativeRtpHealth(pc){
     // another adverse RR, missing receipt, or local voice pressure stops it.
     const startupReceiptReady=directMedia&&!screenSender&&validBwe&&primedLowStartup&&
       (quality===null||(quality===1&&qualityVideoCap===24000&&!qualityProbing&&!smallPicture))&&
-      !decisionGap&&!document.hidden&&!health.pairChanged&&!cur.aRemoteEcho&&cur.audioSender&&cur.audioSender===prev?.audioSender&&
+      !decisionGap&&!document.hidden&&!health.pairChanged&&(!cur.aRemoteEcho||repeatedBorrow)&&cur.audioSender&&cur.audioSender===prev?.audioSender&&
       cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
       canSendCamera()&&!cur.videoCpuLimited&&health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
       health.neteq.last?.concealedPct<5&&Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
@@ -4780,7 +4779,7 @@ function ucrStartNativeRtpHealth(pc){
     const deferLossProbe=speechFits&&(health.audio.lossPressure||health.audio.queuePressure||
       (health.neteq?.last?.concealedPct??0)>=5);
     const loss=cur.aRemoteLoss;
-    if(cur.aRemoteFresh&&loss>=0.05)voice.lastLossAt=now;
+    if((cur.aRemoteFresh||cur.aRemoteRepeatedHeld)&&loss>=0.05)voice.lastLossAt=now;
     if(deferLossProbe||loss===null){
       voice.lossCount=0;voice.lossHist.length=0;
     }else if(cur.aRemoteFresh){
@@ -5117,7 +5116,15 @@ function ucrStartNativeRtpHealth(pc){
         epoch:heldReport.publisherEpoch,heldSerial:heldReport.heldSerial,fraction:heldReport.merged,
         reportSerial:heldReport.reportSerial,at:now};
     }else if(cur.aRemoteFresh||health.pairChanged)heldSpeechObservation=null;
-    if(cur.aRemoteFresh&&!cur.aRemoteRepeatedHeld){
+    // Normalize once at the stats owner. All subsequent speech experiment,
+    // camera, path-repair and diagnostics consumers must see the same
+    // independent-vs-held distinction. Preserve the authenticated raw wire
+    // receipt separately for the existing bounded-camera retention path.
+    if(cur.aRemoteRepeatedHeld){
+      cur.aRemoteFresh=false;
+      cur.aRemoteEcho=true;
+    }
+    if(cur.aRemoteFresh){
       // A genuinely independent measurement supersedes an echoed fraction,
       // including a clean RR. Keep the original measured loss timers below;
       // stale echo pressure must not survive a fresh zero-loss report.
@@ -5133,7 +5140,7 @@ function ucrStartNativeRtpHealth(pc){
       if(outboundModerateSamples>=2)lastOutboundReductionAt=now;
       if(remoteLoss>=0.03)lastOutboundProbeAbortAt=now;
       if(remoteLoss>=0.05)lastOutboundSevereAt=now;
-    }else if((cur.aRemoteEcho||cur.aRemoteRepeatedHeld)&&remoteLoss>=0.01){
+    }else if(cur.aRemoteEcho&&remoteLoss>=0.01){
       // Sustained loss still blocks optional video and promotion, but does
       // not increment the independent-report counters or prove recovery.
       cleanReports=0;echoPressureAt=now;
@@ -5222,7 +5229,7 @@ function ucrStartNativeRtpHealth(pc){
     }
     if(speechHoldReleased&&releaseScope)deferredSpeechRelease={sender:cur.audioSender,repair:releaseRepair,pairId:selectedPairId,at:now};
     const currentSpeechRelease=speechHoldReleased||!!deferredSpeechRelease&&!!releaseScope&&cur.aRemoteFresh;
-    void adaptNativeSender(cur,now,outboundLevel,receipt,currentSpeechRelease);
+    void adaptNativeSender(cur,now,outboundLevel,receipt,currentSpeechRelease,heldReport);
     // A user toggle may have arrived mid-restart. Even when the estimate
     // disappears or a promotion is waiting, apply the current camera intent.
     if(cameraDirty)void applyCameraIntent();
