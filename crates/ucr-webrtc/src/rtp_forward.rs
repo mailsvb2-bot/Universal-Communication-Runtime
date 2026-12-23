@@ -625,6 +625,8 @@ struct PacketHistory {
     padding_gaps: Vec<Option<u16>>,
     owner: Option<(String, Weak<RtpEndpoint>)>,
     generations: (u64, u64),
+    /// Fence reports captured before a positively known no-write interval.
+    binding_revision: u64,
     /// A re-bound video leg must request a fresh reference frame once it can actually send.
     reference_pending: bool,
     /// Subscriber-leg numbering, see [`LegNumbering`]. Survives `bind`.
@@ -737,6 +739,7 @@ impl PacketHistory {
             padding_gaps: vec![None; RTP_HISTORY_SLOTS],
             owner: None,
             generations: (0, 0),
+            binding_revision: 0,
             reference_pending: false,
             numbering: LegNumbering::default(),
             receiver_report_highest: None,
@@ -749,9 +752,11 @@ impl PacketHistory {
         let mut numbering = std::mem::take(&mut self.numbering);
         numbering.restart();
         let receiver_report_highest = self.receiver_report_highest;
+        let binding_revision = self.binding_revision.wrapping_add(1);
         *self = Self::new();
         self.numbering = numbering;
         self.receiver_report_highest = receiver_report_highest;
+        self.binding_revision = binding_revision;
     }
 
     fn accept_receiver_report(&mut self, sequence: u32) -> bool {
@@ -774,7 +779,9 @@ impl PacketHistory {
         let seq = (highest & 0xFFFF) as u16;
         self.slots[usize::from(seq) % RTP_HISTORY_SLOTS]
             .as_ref()
-            .filter(|sent| sent.packet.header.sequence_number == seq)
+            .filter(|sent| {
+                sent.packet.header.sequence_number == seq && !sent.packet.payload.is_empty()
+            })
             .and_then(|sent| sent.transmitted_epoch)
     }
 
@@ -841,10 +848,21 @@ impl PacketHistory {
         source: &str,
         owner: &Arc<RtpEndpoint>,
         subscriber: &RtpEndpoint,
-    ) {
+    ) -> bool {
         if self.bound_to(source, owner, owner.leg_generations(subscriber)) {
+            // The receiver's previous extended sequence anchors the allocated
+            // end of this leg, including a write whose result is still unknown.
+            // A delayed RR ending before the next allocation is retired even
+            // if it arrives after the same route has been admitted again.
+            if let (Some(prior), Some((last, _, _))) =
+                (self.receiver_report_highest, self.numbering.last)
+            {
+                self.receiver_report_highest = Some(extend_sequence(prior, last));
+            }
             self.reset_keep_numbering();
+            return true;
         }
+        false
     }
 
     fn mark_padding_gap(&mut self, first: u16, count: u16) {
@@ -905,7 +923,7 @@ impl PacketHistory {
         // An unrepaired gap must also mature on the next genuine media
         // write, not wait indefinitely for Chrome to send another NACK.
         // Recording the late original above cancels its request first.
-        if kind.is_video() && outcome.transmitted {
+        if kind.is_video() && outcome.transmitted && !packet.payload.is_empty() {
             if self.expire_missing(now) {
                 RTP_UNRECOVERABLE_GAPS.fetch_add(1, Ordering::Relaxed);
                 self.reference_pending = true;
@@ -1383,16 +1401,16 @@ async fn serve_subscriber_nack(
         .collect();
     RTP_SUBSCRIBER_NACKED.fetch_add(seqs.len() as u64, Ordering::Relaxed);
     let (history, local) = endpoint.outbound(kind);
-    let ((resend, unrecoverable, counts), source, generations, epoch) = match history.lock() {
+    let ((resend, unrecoverable, counts), source, stamp) = match history.lock() {
         Ok(mut history) => {
             let source = history.publisher(endpoint);
             if let Some((id, owner)) = source.as_ref()
                 && route_allowed(id, owner, subscriber, endpoint, kind)
             {
-                let epoch = owner.feedback_epochs(endpoint);
+                let stamp = history.stamp(owner, endpoint);
                 let restart = endpoint.last_ice_restart_ms.load(Ordering::Relaxed);
                 if kind.is_video() {
-                    history.note_nack_epoch(epoch);
+                    history.note_nack_epoch(stamp.epoch);
                 }
                 let repair = history.answer_nack(&seqs, now_ms(), restart);
                 if repair.1 && kind.is_video() {
@@ -1400,7 +1418,7 @@ async fn serve_subscriber_nack(
                     // throttled or fails while the route recovers.
                     history.reference_pending = true;
                 }
-                (repair, source, history.generations, epoch)
+                (repair, source, stamp)
             } else {
                 history.reset_keep_numbering();
                 return;
@@ -1425,8 +1443,9 @@ async fn serve_subscriber_nack(
         }
         let bytes = packet.marshal_size();
         if !source.as_ref().is_some_and(|(id, owner)| {
-            repair_epoch_current(owner, endpoint, generations, epoch)
-                && charge_route(id, owner, subscriber, endpoint, kind, bytes).is_ok()
+            history.lock().ok().is_some_and(|history| {
+                valid_history_leg(&history, (id, owner), (subscriber, endpoint), kind, stamp)
+            }) && charge_route(id, owner, subscriber, endpoint, kind, bytes).is_ok()
         }) {
             break;
         }
@@ -1440,30 +1459,16 @@ async fn serve_subscriber_nack(
             RTP_RESENT_PACKETS.fetch_add(1, Ordering::Relaxed);
             if let Some((id, owner)) = source.as_ref()
                 && let Ok(mut history) = history.lock()
-                && repair_epoch_current(owner, endpoint, generations, epoch)
-                && valid_history_leg(
-                    &history,
-                    (id, owner),
-                    (subscriber, endpoint),
-                    kind,
-                    generations,
-                )
+                && valid_history_leg(&history, (id, owner), (subscriber, endpoint), kind, stamp)
             {
-                history.note_repair_transmitted(&packet, epoch);
+                history.note_repair_transmitted(&packet, stamp.epoch);
             }
         }
     }
     if unrecoverable && kind.is_video() {
         RTP_UNRECOVERABLE_GAPS.fetch_add(1, Ordering::Relaxed);
         if let Some((id, owner)) = source.as_ref() {
-            request_pending_reference(
-                (id, owner),
-                (subscriber, endpoint),
-                kind,
-                generations,
-                epoch,
-            )
-            .await;
+            request_pending_reference((id, owner), (subscriber, endpoint), kind, stamp).await;
         }
     }
 }
@@ -1698,6 +1703,34 @@ impl PublisherSequence {
     }
 }
 
+/// Retire an exact leg when the SFU has deliberately not allocated an RTP
+/// index (revoked/stale route or unavailable transport). Keep the last
+/// allocated numbering and media clock; never convert quota or real network
+/// loss into a clean interval. Previously held subscriber loss from this
+/// retired leg must not be reissued after a short re-admission.
+fn retire_unwritten_leg(
+    source: (&str, &Arc<RtpEndpoint>),
+    recipient: (&str, &Arc<RtpEndpoint>),
+    kind: RtpRouteKind,
+) {
+    let retired = recipient
+        .1
+        .outbound(kind)
+        .0
+        .lock()
+        .ok()
+        .is_some_and(|mut history| history.suspend_before_write(source.0, source.1, recipient.1));
+    if retired && let Ok(mut loss) = source.1.feedback(kind).loss.lock() {
+        let exact = loss.reports.get(recipient.0).is_some_and(|report| {
+            report.owner.ptr_eq(&Arc::downgrade(recipient.1))
+                && report.generations == source.1.leg_generations(recipient.1)
+        });
+        if exact {
+            loss.reports.remove(recipient.0);
+        }
+    }
+}
+
 /// A negotiated route can exist before DTLS/SRTP or before a transceiver
 /// may send. Do not allocate a subscriber sequence in a known no-write
 /// interval; every uncertain actual write still consumes its sequence.
@@ -1713,10 +1746,8 @@ fn admit_before_numbering(
         EgressAdmission::DirectionNotReady => &flow.direction_not_ready,
     };
     count.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut history) = recipient.1.outbound(kind).0.lock()
-        && route_allowed(source.0, source.1, recipient.0, recipient.1, kind)
-    {
-        history.suspend_before_write(source.0, source.1, recipient.1);
+    if route_allowed(source.0, source.1, recipient.0, recipient.1, kind) {
+        retire_unwritten_leg(source, recipient, kind);
     }
     false
 }
@@ -1730,10 +1761,47 @@ fn authorize_packet_egress(
 ) -> bool {
     if let Err(reason) = charge_route(source.0, source.1, recipient.0, recipient.1, kind, bytes) {
         flow.record_drop(reason);
+        if reason != RouteDrop::Quota {
+            retire_unwritten_leg(source, recipient, kind);
+        }
         return false;
     }
     flow.authorized.fetch_add(1, Ordering::Relaxed);
     admit_before_numbering(source, recipient, kind, flow)
+}
+
+/// Compare the exact route membership before the next packet is numbered.
+fn refresh_track_routes(
+    source: &SessionId,
+    source_id: &str,
+    own: &Arc<RtpEndpoint>,
+    kind: RtpRouteKind,
+    prior: &[(String, Arc<RtpEndpoint>)],
+) -> Vec<(String, Arc<RtpEndpoint>)> {
+    let next = resolve_routes(source, kind);
+    for (id, endpoint) in prior {
+        if !next
+            .iter()
+            .any(|(new, current)| new == id && Arc::ptr_eq(current, endpoint))
+        {
+            retire_unwritten_leg((source_id, own), (id, endpoint), kind);
+        }
+    }
+    if kind.is_video() {
+        for (id, endpoint) in &next {
+            if !prior
+                .iter()
+                .any(|(old, prior)| old == id && Arc::ptr_eq(prior, endpoint))
+                && let Ok(mut history) = endpoint.outbound(kind).0.lock()
+            {
+                // A revoked and re-admitted route can reuse the same
+                // owner and numbering. The newly admitted viewer still
+                // needs a reference frame at its first genuine egress.
+                history.reference_pending = true;
+            }
+        }
+    }
+    next
 }
 
 async fn forward_track(
@@ -1762,21 +1830,7 @@ async fn forward_track(
         }
         let padding_gap = sequence.observe_forwarded_packet(&own, kind, &packet);
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
-            let next = resolve_routes(&source, kind);
-            if kind.is_video() {
-                for (id, endpoint) in &next {
-                    if !routes
-                        .iter()
-                        .any(|(old, prior)| old == id && Arc::ptr_eq(prior, endpoint))
-                        && let Ok(mut history) = endpoint.outbound(kind).0.lock()
-                    {
-                        // A revoked and re-admitted route can reuse the same
-                        // owner and numbering. The newly admitted viewer still
-                        // needs a reference frame at its first genuine egress.
-                        history.reference_pending = true;
-                    }
-                }
-            }
+            let next = refresh_track_routes(&source, &source_id, &own, kind, &routes);
             routes = next;
             if routes.is_empty() {
                 empty_reason = empty_route_reason(&source_id, &own, kind);
@@ -1808,7 +1862,7 @@ async fn forward_track(
             // Subscriber-leg numbering (see `LegNumbering`); padding gaps are
             // recorded in the same leg space the subscriber NACKs in.
             let mut out = packet.clone();
-            let (rebound, generations);
+            let (rebound, stamp);
             if let Ok(mut history) = history.lock() {
                 if !route_allowed(&source_id, &own, target_id, target, kind) {
                     continue;
@@ -1818,7 +1872,7 @@ async fn forward_track(
                 // burst of subscriber NACKs for the entire missing interval.
                 let now = now_ms();
                 rebound = history.bind(&source_id, &own, target, out.header.sequence_number, now);
-                generations = history.generations;
+                stamp = history.stamp(&own, target);
                 if !history.numbering.map(&mut out, kind.clock_hz(), now) {
                     continue;
                 }
@@ -1832,18 +1886,33 @@ async fn forward_track(
             } else {
                 continue;
             }
-            let write_epoch = own.feedback_epochs(target);
             let write = write_counted_rtp(kind, local, &out, flow).await;
             record_subscriber_egress(
                 (&source_id, &own),
                 (target_id, target),
                 kind,
-                generations,
-                write_epoch,
+                stamp,
                 &out,
                 &write,
             )
             .await;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LegStamp {
+    generations: (u64, u64),
+    epoch: (u64, u64),
+    revision: u64,
+}
+
+impl PacketHistory {
+    fn stamp(&self, owner: &RtpEndpoint, recipient: &RtpEndpoint) -> LegStamp {
+        LegStamp {
+            generations: self.generations,
+            epoch: owner.feedback_epochs(recipient),
+            revision: self.binding_revision,
         }
     }
 }
@@ -1864,10 +1933,11 @@ fn valid_history_leg(
     (source_id, owner): (&str, &Arc<RtpEndpoint>),
     (target_id, target): (&str, &Arc<RtpEndpoint>),
     kind: RtpRouteKind,
-    generations: (u64, u64),
+    stamp: LegStamp,
 ) -> bool {
-    history.bound_to(source_id, owner, generations)
-        && generations == owner.leg_generations(target)
+    history.binding_revision == stamp.revision
+        && history.bound_to(source_id, owner, stamp.generations)
+        && repair_epoch_current(owner, target, stamp.generations, stamp.epoch)
         && route_allowed(source_id, owner, target_id, target, kind)
 }
 
@@ -1891,8 +1961,7 @@ fn video_repair_deadline(
 struct DueVideoRepair {
     source: String,
     owner: Arc<RtpEndpoint>,
-    generations: (u64, u64),
-    epoch: (u64, u64),
+    stamp: LegStamp,
 }
 
 /// Recheck at the deadline, since egress can cancel the gap or either peer
@@ -1919,9 +1988,8 @@ fn take_due_video_repair(
     RTP_UNRECOVERABLE_GAPS.fetch_add(1, Ordering::Relaxed);
     Some(DueVideoRepair {
         source,
+        stamp: history.stamp(&owner, endpoint),
         owner,
-        generations: history.generations,
-        epoch,
     })
 }
 
@@ -1935,8 +2003,7 @@ async fn service_video_repair_deadline(
             (&repair.source, &repair.owner),
             (subscriber, endpoint),
             kind,
-            repair.generations,
-            repair.epoch,
+            repair.stamp,
         )
         .await;
     }
@@ -1948,21 +2015,19 @@ async fn request_pending_reference(
     source: (&str, &Arc<RtpEndpoint>),
     recipient: (&str, &Arc<RtpEndpoint>),
     kind: RtpRouteKind,
-    generations: (u64, u64),
-    epoch: (u64, u64),
+    stamp: LegStamp,
 ) {
-    let current_epoch = || epoch == source.1.feedback_epochs(recipient.1);
     let history = recipient.1.outbound(kind).0;
     let pending = history.lock().ok().is_some_and(|history| {
         history.reference_pending
-            && current_epoch()
-            && valid_history_leg(&history, source, recipient, kind, generations)
+            && history.media_egress_epoch == Some(stamp.epoch)
+            && valid_history_leg(&history, source, recipient, kind, stamp)
     });
     if pending
         && request_keyframe(source.1, kind).await
         && let Ok(mut history) = history.lock()
-        && current_epoch()
-        && valid_history_leg(&history, source, recipient, kind, generations)
+        && history.media_egress_epoch == Some(stamp.epoch)
+        && valid_history_leg(&history, source, recipient, kind, stamp)
     {
         history.reference_pending = false;
     }
@@ -1974,25 +2039,23 @@ async fn record_subscriber_egress(
     source: (&str, &Arc<RtpEndpoint>),
     recipient: (&str, &Arc<RtpEndpoint>),
     kind: RtpRouteKind,
-    generations: (u64, u64),
-    write_epoch: (u64, u64),
+    stamp: LegStamp,
     packet: &webrtc::rtp::packet::Packet,
     write: &RtpWriteOutcome,
 ) {
     let history = recipient.1.outbound(kind).0;
     let reference_pending = if let Ok(mut history) = history.lock()
-        && repair_epoch_current(source.1, recipient.1, generations, write_epoch)
-        && valid_history_leg(&history, source, recipient, kind, generations)
+        && valid_history_leg(&history, source, recipient, kind, stamp)
     {
         if kind.is_video() && write.transmitted && !packet.payload.is_empty() {
-            history.media_egress_epoch = Some(write_epoch);
+            history.media_egress_epoch = Some(stamp.epoch);
         }
-        history.observe_write(packet, now_ms(), write, kind, write_epoch)
+        history.observe_write(packet, now_ms(), write, kind, stamp.epoch)
     } else {
         false
     };
     if reference_pending {
-        request_pending_reference(source, recipient, kind, generations, write_epoch).await;
+        request_pending_reference(source, recipient, kind, stamp).await;
     }
 }
 
@@ -2396,16 +2459,27 @@ fn record_subscriber_loss(
             return None;
         }
         let current_egress = history.report_egress_epoch(highest) == Some(epochs);
-        Some((id, owner, history.generations, epochs, current_egress))
+        Some((
+            id,
+            owner,
+            history.generations,
+            epochs,
+            current_egress,
+            history.binding_revision,
+        ))
     });
     // Only a publisher currently routed to this subscriber receives it.
-    if let Some((id, publisher, generations, epochs, current_egress)) = source
+    if let Some((id, publisher, generations, epochs, current_egress, binding_revision)) = source
         && route_allowed(&id, &publisher, subscriber, endpoint, kind)
         && let Ok(mut loss) = publisher.feedback(kind).loss.lock()
     {
         let owner = Arc::downgrade(endpoint);
         if generations == publisher.leg_generations(endpoint)
             && epochs == publisher.feedback_epochs(endpoint)
+            && history.lock().ok().is_some_and(|current| {
+                current.binding_revision == binding_revision
+                    && current.bound_to(&id, &publisher, generations)
+            })
         {
             loss.record(
                 subscriber,
@@ -2901,6 +2975,20 @@ async fn relay_keyframe_request_to_publishers_of(
 }
 
 #[cfg(test)]
+fn test_leg_stamp(
+    endpoint: &RtpEndpoint,
+    kind: RtpRouteKind,
+    generations: (u64, u64),
+    epoch: (u64, u64),
+) -> LegStamp {
+    LegStamp {
+        generations,
+        epoch,
+        revision: endpoint.outbound(kind).0.lock().unwrap().binding_revision,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3033,6 +3121,171 @@ mod tests {
         assert!(!history.numbering.map(&mut late, 48_000, 4_020));
     }
 
+    fn short_route_packet(seq: u16) -> webrtc::rtp::packet::Packet {
+        webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                ssrc: 17,
+                sequence_number: seq,
+                timestamp: u32::from(seq) * 960,
+                ..Default::default()
+            },
+            payload: bytes::Bytes::from_static(&[0x10, 0x11]),
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_route_rebases_short_known_no_write_without_replaying_old_loss() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("short-negative-route-source");
+        let target = id("short-negative-route-target");
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), publisher.clone());
+            hub.insert(dst.clone(), subscriber.clone());
+        }
+        let admit = || {
+            set_rtp_routes(
+                &source,
+                Some(vec![target.clone()]),
+                None,
+                None,
+                Some(Arc::new(|_| true)),
+            );
+        };
+        admit();
+        let kind = RtpRouteKind::Audio;
+        let feedback = AudioDownlinkFeedback::default();
+        feedback.bind(src.clone(), &publisher).unwrap();
+        publisher.audio_feedback.bind(17);
+        let history = subscriber.outbound(kind).0;
+        let (first, original) = {
+            let mut h = history.lock().unwrap();
+            assert!(h.bind(&src, &publisher, &subscriber, 100, 1_000));
+            let mut packet = short_route_packet(100);
+            assert!(h.numbering.map(&mut packet, 48_000, 1_000));
+            (packet, h.stamp(&publisher, &subscriber))
+        };
+        let sent = RtpWriteOutcome::from_write(Ok(1));
+        record_subscriber_egress(
+            (&src, &publisher),
+            (&dst, &subscriber),
+            kind,
+            original,
+            &first,
+            &sent,
+        )
+        .await;
+        record_subscriber_loss(&dst, &subscriber, kind, 26, 100);
+        assert_eq!(feedback.held(now_ms()), Some((17, 26)));
+        // The next allocated write was awaiting its result when access ended.
+        let mut uncertain = short_route_packet(101);
+        assert!(
+            history
+                .lock()
+                .unwrap()
+                .numbering
+                .map(&mut uncertain, 48_000, 1_020)
+        );
+        set_rtp_routes(&source, None, None, None, None);
+        let flow = StreamFlow::default();
+        assert!(!authorize_packet_egress(
+            (&src, &publisher),
+            (&dst, &subscriber),
+            kind,
+            100,
+            &flow
+        ));
+        assert!(history.lock().unwrap().owner.is_none());
+        admit();
+        assert!(
+            feedback.held(now_ms()).is_none(),
+            "retired loss must not reappear after readmission"
+        );
+        verify_short_route_rebound(
+            &src,
+            &publisher,
+            &dst,
+            &subscriber,
+            original,
+            &uncertain,
+            &feedback,
+        )
+        .await;
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
+    }
+
+    async fn verify_short_route_rebound(
+        src: &str,
+        publisher: &Arc<RtpEndpoint>,
+        dst: &str,
+        subscriber: &Arc<RtpEndpoint>,
+        original: LegStamp,
+        uncertain: &webrtc::rtp::packet::Packet,
+        feedback: &AudioDownlinkFeedback,
+    ) {
+        let kind = RtpRouteKind::Audio;
+        let history = subscriber.outbound(kind).0;
+        let sent = RtpWriteOutcome::from_write(Ok(1));
+        let (resumed, current) = {
+            let mut h = history.lock().unwrap();
+            assert!(h.bind(src, publisher, subscriber, 115, 1_300));
+            let mut p = short_route_packet(115);
+            assert!(h.numbering.map(&mut p, 48_000, 1_300));
+            assert_eq!(p.header.sequence_number, 102);
+            assert_eq!(p.header.timestamp, uncertain.header.timestamp + 13_440);
+            (p, h.stamp(publisher, subscriber))
+        };
+        assert_eq!(original.epoch, current.epoch);
+        assert_ne!(original.revision, current.revision);
+        record_subscriber_egress(
+            (src, publisher),
+            (dst, subscriber),
+            kind,
+            original,
+            uncertain,
+            &sent,
+        )
+        .await;
+        assert!(history.lock().unwrap().slots[101].is_none());
+        record_subscriber_loss(dst, subscriber, kind, 49, 101);
+        assert!(
+            feedback.held(now_ms()).is_none(),
+            "late RR ending at the retired allocation is not new loss"
+        );
+        record_subscriber_egress(
+            (src, publisher),
+            (dst, subscriber),
+            kind,
+            current,
+            &resumed,
+            &sent,
+        )
+        .await;
+        record_subscriber_loss(dst, subscriber, kind, 12, 102);
+        assert_eq!(
+            feedback.held(now_ms()),
+            Some((17, 12)),
+            "current real loss still protects speech"
+        );
+        let mut next = short_route_packet(117);
+        {
+            let mut h = history.lock().unwrap();
+            assert!(!h.bind(src, publisher, subscriber, 117, 1_340));
+            assert!(h.numbering.map(&mut next, 48_000, 1_340));
+            assert_eq!(
+                next.header.sequence_number, 104,
+                "ordinary transport loss remains visible"
+            );
+        }
+    }
+
     #[test]
     fn readiness_revokes_only_current_speech_evidence() {
         use EgressAdmission::{DirectionNotReady, Ready, TransportNotReady};
@@ -3094,7 +3347,10 @@ mod tests {
         assert!(history.bind("source", &publisher, &subscriber, 1, 0));
         assert!(history.reference_pending);
         let flow = StreamFlow::default();
-        let packet = webrtc::rtp::packet::Packet::default();
+        let packet = webrtc::rtp::packet::Packet {
+            payload: bytes::Bytes::from_static(&[0x10, 0x11]),
+            ..Default::default()
+        };
         let outcome =
             write_counted_rtp(RtpRouteKind::Video, &subscriber.video, &packet, &flow).await;
         assert!(
@@ -3308,6 +3564,7 @@ mod tests {
         let packet = |seq| {
             let mut p = webrtc::rtp::packet::Packet::default();
             p.header.sequence_number = seq;
+            p.payload = bytes::Bytes::from_static(&[0x10, 0x11]);
             p
         };
         let success = RtpWriteOutcome::from_write(Ok(1));
@@ -3324,6 +3581,18 @@ mod tests {
             (0, 0)
         ));
         assert!(history.missing.contains_key(&12));
+        let padding = webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                sequence_number: 14,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!history.observe_write(&padding, expires, &success, RtpRouteKind::Video, (0, 0)));
+        assert!(
+            history.missing.contains_key(&12),
+            "padding cannot consume reference recovery"
+        );
         assert!(history.observe_write(
             &packet(15),
             expires + 1,
@@ -3405,7 +3674,7 @@ mod tests {
         let repair = take_due_video_repair(&dst, &subscriber, kind, due).unwrap();
         assert_eq!(repair.source, src);
         assert!(Arc::ptr_eq(&repair.owner, &publisher));
-        assert_eq!(repair.epoch, epoch);
+        assert_eq!(repair.stamp.epoch, epoch);
         assert!(history.lock().unwrap().reference_pending);
         assert!(take_due_video_repair(&dst, &subscriber, kind, due + 1).is_none());
         assert!(take_due_video_repair(&dst, &subscriber, RtpRouteKind::Audio, due).is_none());
@@ -3530,8 +3799,7 @@ mod tests {
             (&src, &publisher),
             (&dst, &subscriber),
             kind,
-            generations,
-            epoch,
+            test_leg_stamp(&subscriber, kind, generations, epoch),
             &packet(20),
             &RtpWriteOutcome::from_write(Ok(1)),
         )
@@ -3545,8 +3813,7 @@ mod tests {
             (&src, &publisher),
             (&dst, &subscriber),
             kind,
-            generations,
-            current,
+            test_leg_stamp(&subscriber, kind, generations, current),
             &packet(21),
             &RtpWriteOutcome::from_write(Ok(1)),
         )
@@ -3601,8 +3868,7 @@ mod tests {
             (&src, &publisher),
             (&dst, &subscriber),
             kind,
-            generations,
-            epoch,
+            test_leg_stamp(&subscriber, kind, generations, epoch),
             &packet,
             &RtpWriteOutcome::from_write(Ok(1)),
         )
@@ -4065,8 +4331,7 @@ mod tests {
                     (&src, &publisher),
                     (&dst, &subscriber),
                     kind,
-                    generations,
-                    old,
+                    test_leg_stamp(&subscriber, kind, generations, old),
                     &packet(seq),
                     &RtpWriteOutcome::from_write(Ok(1)),
                 )
@@ -4091,8 +4356,7 @@ mod tests {
                 (&src, &publisher),
                 (&dst, &subscriber),
                 kind,
-                generations,
-                current,
+                test_leg_stamp(&subscriber, kind, generations, current),
                 &packet(0),
                 &RtpWriteOutcome::from_write(Ok(1)),
             )
@@ -4138,6 +4402,22 @@ mod tests {
         };
         // An unknown increasing zero can clear ordinary held pressure but
         // cannot preserve a camera as affirmative current-direction proof.
+        let padding = webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                sequence_number: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        record_subscriber_egress(
+            (src, publisher),
+            (dst, subscriber),
+            audio,
+            test_leg_stamp(subscriber, audio, generations, current),
+            &padding,
+            &RtpWriteOutcome::from_write(Ok(1)),
+        )
+        .await;
         record_subscriber_loss(dst, subscriber, audio, 0, 65537);
         assert!(feedback.held(now_ms()).is_none());
         assert_eq!(direct_audio_downlink(src, publisher, now_ms()), None);
@@ -4145,8 +4425,7 @@ mod tests {
             (src, publisher),
             (dst, subscriber),
             audio,
-            generations,
-            current,
+            test_leg_stamp(subscriber, audio, generations, current),
             &packet(2),
             &RtpWriteOutcome::from_write(Ok(1)),
         )
