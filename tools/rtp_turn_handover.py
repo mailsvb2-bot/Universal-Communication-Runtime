@@ -429,6 +429,7 @@ def bounded_gaps(rows):
                   or type(rows[0]["camera"]) is not int or rows[0]["camera"] < 0
                   or (rows[0]["camera"] > 0 and last_presented is None)):
         return None
+    last_observed_event = None
     a_gap = v_gap = 0
     for before, after in zip(rows, rows[1:]):
         if after["played"] > before["played"] and after["energy"] > before["energy"]:
@@ -444,12 +445,17 @@ def bounded_gaps(rows):
                     return None
                 presented, observed = event.get("presentedAt"), event.get("observedAt")
                 if (any(type(t) not in (int, float) or not math.isfinite(t) for t in (presented, observed))
-                        or not max(before["t"], last_video) < observed <= after["t"]
-                        or not 0 <= presented <= observed
+                        or not before["t"] <= observed <= after["t"]
+                        or not 0 <= presented <= after["t"]
+                        or (last_observed_event is not None and observed <= last_observed_event)
                         or (last_presented is not None and presented <= last_presented)):
                     return None
-                # The notification may cross a poll boundary. Count the true
-                # consecutive presentation and notification gaps independently.
+                # Browser timer quantization can tie a callback with a poll or
+                # report presentationTime a fraction after callback entry. The
+                # exact frame sequence and independently monotonic clocks, each
+                # bounded by the completed sample, prove the actual event. No
+                # rounding or tolerance is applied to either continuity gap.
+                last_observed_event = observed
                 v_gap = max(v_gap, observed - last_video,
                             presented - (last_presented if last_presented is not None else rows[0]["t"]))
                 last_video, last_presented = observed, presented

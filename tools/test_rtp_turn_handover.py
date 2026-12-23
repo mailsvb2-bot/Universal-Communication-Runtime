@@ -78,6 +78,24 @@ class PresentationClockTests(unittest.TestCase):
         self.assertTrue(result["passed"])
         self.assertEqual(result["camera_gap_ms"], 110)
 
+    def test_quantized_browser_clocks_do_not_invalidate_real_frame_sequence(self):
+        rows = self.events_timeline([(90, 95), (200.1, 200), (290, 295),
+            (390, 395), (490, 495), (590, 595), (690, 695), (790, 795), (890, 895), (990, 995)])
+        # Callback at 200 arrived after the poll with the same quantized clock.
+        event = rows[2]["cameraEvents"].pop()
+        rows[2].update(camera=1, cameraAt=90)
+        rows[3]["cameraEvents"].insert(0, event)
+        # Next sample contains two new sequence indices, one with presentation
+        # 0.1ms after callback entry (observed in real Chromium CI).
+        result = continuity(rows, 1, 2)
+        self.assertTrue(result["passed"])
+        self.assertAlmostEqual(result["camera_gap_ms"], 110.1)
+        for field in ("presentedAt", "observedAt"):
+            with self.subTest(field=field):
+                future = [dict(row, cameraEvents=[dict(e) for e in row["cameraEvents"]]) for row in rows]
+                future[3]["cameraEvents"][0][field] = 300.1
+                self.assertIsNone(continuity(future, 1, 2))
+
     def test_all_frames_are_measured_and_no_late_burst_hides_a_freeze(self):
         # Several frames may arrive between two sampled counters. Keep the
         # earliest one as well: the exact qualifying gap is 499.9/500.1ms.
