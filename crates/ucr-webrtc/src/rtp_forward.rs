@@ -1776,22 +1776,16 @@ fn retire_unwritten_leg(
         .0
         .lock()
         .ok()
-        .is_some_and(|mut history| history.suspend_before_write(source.0, source.1, recipient.1));
-    if retired && let Ok(mut loss) = source.1.feedback(kind).loss.lock() {
-        let exact = loss.reports.get(recipient.0).is_some_and(|report| {
-            report.owner.ptr_eq(&Arc::downgrade(recipient.1))
-                && report.generations == source.1.leg_generations(recipient.1)
+        .and_then(|mut history| {
+            let stamp = history.stamp(source.1, recipient.1);
+            history
+                .suspend_before_write(source.0, source.1, recipient.1)
+                .then_some(stamp)
         });
-        if exact {
-            loss.reports.remove(recipient.0);
-        }
-        if loss
-            .transmitted_audio
-            .as_ref()
-            .is_some_and(|row| row.receiver.ptr_eq(&Arc::downgrade(recipient.1)))
-        {
-            loss.transmitted_audio = None;
-        }
+    if let Some(stamp) = retired
+        && let Ok(mut loss) = source.1.feedback(kind).loss.lock()
+    {
+        loss.retire_leg(recipient.0, recipient.1, stamp);
     }
 }
 
@@ -1964,7 +1958,7 @@ async fn forward_track(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LegStamp {
     generations: (u64, u64),
     epoch: (u64, u64),
@@ -2378,8 +2372,9 @@ struct LossObservation {
     current_egress: bool,
     at: u64,
     owner: Weak<RtpEndpoint>,
-    generations: (u64, u64),
-    feedback_epochs: (u64, u64),
+    // The existing egress binding is independent of transport/feedback
+    // epochs. A same-epoch numbering rebase must retire this observation.
+    stamp: LegStamp,
 }
 
 #[derive(Default)]
@@ -2411,8 +2406,7 @@ impl SubscriberLoss {
         observation: (u8, bool),
         now: u64,
         owner: Weak<RtpEndpoint>,
-        generations: (u64, u64),
-        feedback_epochs: (u64, u64),
+        stamp: LegStamp,
     ) {
         self.reports
             .retain(|_, report| now.saturating_sub(report.at) < RTP_LOSS_REPORT_TTL_MS);
@@ -2426,10 +2420,30 @@ impl SubscriberLoss {
                     current_egress: observation.1,
                     at: now,
                     owner,
-                    generations,
-                    feedback_epochs,
+                    stamp,
                 },
             );
+        }
+    }
+
+    /// Cleanup can follow a re-admission on another task. Retire only
+    /// the binding that was actually suspended, not a new report which
+    /// arrived after the history lock was released.
+    fn retire_leg(&mut self, subscriber: &str, target: &Arc<RtpEndpoint>, stamp: LegStamp) {
+        let target = Arc::downgrade(target);
+        if self.reports.get(subscriber).is_some_and(|report| {
+            report.owner.ptr_eq(&target)
+                && report.stamp.revision == stamp.revision
+                && report.stamp.generations == stamp.generations
+        }) {
+            self.reports.remove(subscriber);
+        }
+        if self.transmitted_audio.as_ref().is_some_and(|row| {
+            row.receiver.ptr_eq(&target)
+                && row.leg_revision == stamp.revision
+                && row.generations == stamp.generations
+        }) {
+            self.transmitted_audio = None;
         }
     }
 
@@ -2440,9 +2454,15 @@ impl SubscriberLoss {
     fn retain_current(&mut self, id: &str, publisher: &Arc<RtpEndpoint>, kind: RtpRouteKind) {
         self.reports.retain(|subscriber, report| {
             report.owner.upgrade().is_some_and(|target| {
-                report.generations == publisher.leg_generations(&target)
-                    && report.feedback_epochs == publisher.feedback_epochs(&target)
-                    && route_allowed(id, publisher, subscriber, &target, kind)
+                target.outbound(kind).0.lock().ok().is_some_and(|history| {
+                    valid_history_leg(
+                        &history,
+                        (id, publisher),
+                        (subscriber, &target),
+                        kind,
+                        report.stamp,
+                    )
+                })
             })
         });
     }
@@ -2554,35 +2574,36 @@ fn record_subscriber_loss(
             return None;
         }
         let current_egress = history.report_egress_epoch(highest) == Some(epochs);
-        Some((
-            id,
-            owner,
-            history.generations,
-            epochs,
-            current_egress,
-            history.binding_revision,
-        ))
+        let stamp = LegStamp {
+            generations: history.generations,
+            epoch: epochs,
+            revision: history.binding_revision,
+        };
+        Some((id, owner, stamp, current_egress))
     });
     // Only a publisher currently routed to this subscriber receives it.
-    if let Some((id, publisher, generations, epochs, current_egress, binding_revision)) = source
+    if let Some((id, publisher, stamp, current_egress)) = source
         && route_allowed(&id, &publisher, subscriber, endpoint, kind)
         && let Ok(mut loss) = publisher.feedback(kind).loss.lock()
     {
         let owner = Arc::downgrade(endpoint);
-        if generations == publisher.leg_generations(endpoint)
-            && epochs == publisher.feedback_epochs(endpoint)
-            && history.lock().ok().is_some_and(|current| {
-                current.binding_revision == binding_revision
-                    && current.bound_to(&id, &publisher, generations)
-            })
-        {
+        if history.lock().ok().is_some_and(|current| {
+            valid_history_leg(
+                &current,
+                (&id, &publisher),
+                (subscriber, endpoint),
+                kind,
+                stamp,
+            ) && current.receiver_report_highest == Some(highest)
+        }) {
+            // Another RTCP task may have advanced the report while this
+            // observation waited for the publisher's loss lock.
             loss.record(
                 subscriber,
                 (fraction_lost, current_egress),
                 now_ms(),
                 owner,
-                generations,
-                epochs,
+                stamp,
             );
         }
     }
@@ -2753,8 +2774,9 @@ impl AudioDownlinkFeedback {
             .map(|row| {
                 if direct.as_ref().is_some_and(|leg| {
                     !row.owner.ptr_eq(&Arc::downgrade(&leg.target))
-                        || row.generations != leg.generations
-                        || row.feedback_epochs != leg.feedback_epochs
+                        || row.stamp.generations != leg.generations
+                        || row.stamp.epoch != leg.feedback_epochs
+                        || row.stamp.revision != leg.revision
                 }) {
                     direct = None; // group/changed route can still use legacy pressure, never direct proof.
                 }
@@ -3041,8 +3063,15 @@ fn direct_audio_observation(
         .owner
         .upgrade()
         .is_some_and(|p| Arc::ptr_eq(&p, &receiver))
-        || report.generations != publisher.leg_generations(&receiver)
-        || report.feedback_epochs != publisher.feedback_epochs(&receiver)
+        || !receiver.audio_history.lock().ok().is_some_and(|history| {
+            valid_history_leg(
+                &history,
+                (id, publisher),
+                (&subscriber, &receiver),
+                RtpRouteKind::Audio,
+                report.stamp,
+            )
+        })
     {
         return None;
     }
@@ -3303,6 +3332,11 @@ fn test_leg_stamp(
 
 #[cfg(test)]
 mod tests {
+    const UNBOUND_TEST_STAMP: LegStamp = LegStamp {
+        generations: (0, 0),
+        epoch: (0, 0),
+        revision: 0,
+    };
     use super::*;
 
     #[test]
@@ -3443,6 +3477,168 @@ mod tests {
                 ..Default::default()
             },
             payload: bytes::Bytes::from_static(&[0x10, 0x11]),
+        }
+    }
+
+    #[tokio::test]
+    async fn subscriber_feedback_does_not_outlive_same_epoch_numbering_rebase() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        for (case, kind, initial) in [
+            ("audio-loss", RtpRouteKind::Audio, 26),
+            ("audio-clean", RtpRouteKind::Audio, 0),
+            ("video-loss", RtpRouteKind::Video, 26),
+            ("screen-loss", RtpRouteKind::Screen, 26),
+        ] {
+            let source = id(&format!("r15-feedback-leg-{case}-source"));
+            let target = id(&format!("r15-feedback-leg-{case}-target"));
+            let src = key(&source);
+            let dst = key(&target);
+            let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+            let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+            {
+                let mut hub = HUB.lock().unwrap();
+                hub.insert(src.clone(), publisher.clone());
+                hub.insert(dst.clone(), subscriber.clone());
+            }
+            set_rtp_routes(
+                &source,
+                Some(vec![target.clone()]),
+                Some(vec![target.clone()]),
+                Some(vec![target]),
+                Some(Arc::new(|_| true)),
+            );
+            publisher.feedback(kind).bind(17);
+            let feedback = AudioDownlinkFeedback::default();
+            feedback.bind(src.clone(), &publisher).unwrap();
+            let history = subscriber.outbound(kind).0;
+            let (packet, old) = {
+                let mut h = history.lock().unwrap();
+                assert!(h.bind(&src, &publisher, &subscriber, 100, 1_000));
+                let mut p = short_route_packet(100);
+                assert!(h.numbering.map(&mut p, 48_000, 1_000));
+                (p, h.stamp(&publisher, &subscriber))
+            };
+            let sent = RtpWriteOutcome::from_write(Ok(1));
+            record_subscriber_egress(
+                (&src, &publisher),
+                (&dst, &subscriber),
+                kind,
+                old,
+                &packet,
+                &sent,
+            )
+            .await;
+            record_subscriber_loss(&dst, &subscriber, kind, initial, 100);
+            if kind == RtpRouteKind::Audio {
+                assert_eq!(
+                    direct_audio_downlink(&src, &publisher, now_ms()).map(|r| r.0),
+                    Some(initial),
+                    "{case}: real old feedback"
+                );
+            } else {
+                assert!(
+                    publisher
+                        .feedback(kind)
+                        .loss
+                        .lock()
+                        .unwrap()
+                        .reports
+                        .contains_key(&dst)
+                );
+            }
+            assert_feedback_rebase(&src, &publisher, &dst, &subscriber, kind, old).await;
+            ROUTES.lock().unwrap().remove(&src);
+            let mut hub = HUB.lock().unwrap();
+            hub.remove(&src);
+            hub.remove(&dst);
+        }
+    }
+
+    async fn assert_feedback_rebase(
+        src: &str,
+        publisher: &Arc<RtpEndpoint>,
+        dst: &str,
+        subscriber: &Arc<RtpEndpoint>,
+        kind: RtpRouteKind,
+        old: LegStamp,
+    ) {
+        let feedback = AudioDownlinkFeedback::default();
+        feedback.bind(src.to_owned(), publisher).unwrap();
+        let history = subscriber.outbound(kind).0;
+        let sent = RtpWriteOutcome::from_write(Ok(1));
+        // An exact leg can be reset and rebound without changing either
+        // transport epoch (e.g. delayed NACK on an unavailable route).
+        // Do not let a cached loss OR affirmative clean observation
+        // cross the new subscriber numbering instance.
+        let (packet, new) = {
+            let mut h = history.lock().unwrap();
+            assert!(h.suspend_before_write(src, publisher, subscriber));
+            assert!(h.bind(src, publisher, subscriber, 120, 1_240));
+            let mut packet = short_route_packet(120);
+            assert!(h.numbering.map(&mut packet, 48_000, 1_240));
+            (packet, h.stamp(publisher, subscriber))
+        };
+        assert_eq!(old.epoch, new.epoch);
+        assert_eq!(old.generations, new.generations);
+        assert_ne!(old.revision, new.revision);
+        if kind == RtpRouteKind::Audio {
+            assert!(feedback.held(now_ms()).is_none(), "{kind:?}: retired loss");
+            assert!(
+                direct_audio_downlink(src, publisher, now_ms()).is_none(),
+                "{kind:?}: retired directional proof"
+            );
+        } else {
+            assert!(
+                take_feedback(src, publisher, kind).is_none(),
+                "{kind:?}: retired video pressure"
+            );
+        }
+        record_subscriber_egress(
+            (src, publisher),
+            (dst, subscriber),
+            kind,
+            new,
+            &packet,
+            &sent,
+        )
+        .await;
+        record_subscriber_loss(dst, subscriber, kind, 12, 101);
+        if kind == RtpRouteKind::Audio {
+            feedback
+                .snapshot(now_ms())
+                .unwrap()
+                .record_write(0, 12, 101, now_ms());
+        }
+        // The delayed cleanup of the old binding must not erase the
+        // report which was just observed on the replacement binding.
+        publisher
+            .feedback(kind)
+            .loss
+            .lock()
+            .unwrap()
+            .retire_leg(dst, subscriber, old);
+        if kind == RtpRouteKind::Audio {
+            assert_eq!(
+                feedback.held(now_ms()),
+                Some((17, 12)),
+                "{kind:?}: current loss"
+            );
+            assert_eq!(
+                direct_audio_downlink(src, publisher, now_ms()).map(|r| r.0),
+                Some(12)
+            );
+            let actual = transmitted_audio_report(src, publisher, now_ms()).unwrap();
+            assert_eq!(
+                actual.held_serial,
+                direct_audio_observation(src, publisher, now_ms())
+                    .unwrap()
+                    .2
+            );
+        } else {
+            assert_eq!(
+                take_feedback(src, publisher, kind).unwrap().reports[0].fraction_lost,
+                12
+            );
         }
     }
 
@@ -4472,24 +4668,24 @@ mod tests {
         // Worst fresh subscriber governs; zero/expired reports relay nothing.
         let mut loss = SubscriberLoss::default();
         assert_eq!(loss.take_worst(1_000), None);
-        loss.record("a", (0, false), 1_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("a", (0, false), 1_000, Weak::new(), UNBOUND_TEST_STAMP);
         assert_eq!(loss.take_worst(1_000), None);
-        loss.record("b", (6, false), 1_000, Weak::new(), (0, 0), (0, 0)); // ~2.3 % on subscriber b's downlink
-        loss.record("c", (3, false), 2_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("b", (6, false), 1_000, Weak::new(), UNBOUND_TEST_STAMP); // ~2.3 % on subscriber b's downlink
+        loss.record("c", (3, false), 2_000, Weak::new(), UNBOUND_TEST_STAMP);
         assert_eq!(loss.take_worst(2_000), Some(6));
         assert_eq!(loss.take_worst(2_250), None, "never replay one sample");
-        loss.record("b", (6, false), 2_500, Weak::new(), (0, 0), (0, 0));
-        loss.record("c", (3, false), 2_500, Weak::new(), (0, 0), (0, 0));
-        loss.record("b", (0, false), 3_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("b", (6, false), 2_500, Weak::new(), UNBOUND_TEST_STAMP);
+        loss.record("c", (3, false), 2_500, Weak::new(), UNBOUND_TEST_STAMP);
+        loss.record("b", (0, false), 3_000, Weak::new(), UNBOUND_TEST_STAMP);
         assert_eq!(loss.take_worst(3_000), Some(3));
-        loss.record("c", (3, false), 2_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("c", (3, false), 2_000, Weak::new(), UNBOUND_TEST_STAMP);
         assert_eq!(
             loss.take_worst(2_000 + RTP_LOSS_REPORT_TTL_MS),
             None,
             "stale reports expire"
         );
-        loss.record("c", (3, false), 20_000, Weak::new(), (0, 0), (0, 0));
-        loss.record("d", (1, false), 50_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("c", (3, false), 20_000, Weak::new(), UNBOUND_TEST_STAMP);
+        loss.record("d", (1, false), 50_000, Weak::new(), UNBOUND_TEST_STAMP);
         assert_eq!(loss.reports.len(), 1, "expired subscribers are pruned");
 
         // The relayed report addresses the publisher's own audio SSRC and
@@ -4855,20 +5051,20 @@ mod tests {
         // r14 field dumps: one subscriber RR every few seconds, smoothed away
         // by the publisher's Opus encoder when relayed once.
         let mut loss = SubscriberLoss::default();
-        loss.record("phone", (26, false), 1_000, Weak::new(), (0, 0), (0, 0)); // ~10 %
+        loss.record("phone", (26, false), 1_000, Weak::new(), UNBOUND_TEST_STAMP); // ~10 %
         assert_eq!(loss.worst_held(1_000, RTP_AUDIO_LOSS_HOLD_MS), Some(26));
         assert_eq!(
             loss.worst_held(3_500, RTP_AUDIO_LOSS_HOLD_MS),
             Some(26),
             "held, not drained"
         );
-        loss.record("phone", (0, false), 4_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("phone", (0, false), 4_000, Weak::new(), UNBOUND_TEST_STAMP);
         assert_eq!(
             loss.worst_held(4_000, RTP_AUDIO_LOSS_HOLD_MS),
             None,
             "a clean report clears it"
         );
-        loss.record("phone", (13, false), 5_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("phone", (13, false), 5_000, Weak::new(), UNBOUND_TEST_STAMP);
         assert_eq!(
             loss.worst_held(5_000 + RTP_AUDIO_LOSS_HOLD_MS, RTP_AUDIO_LOSS_HOLD_MS),
             None,
@@ -5023,6 +5219,27 @@ mod tests {
         b_peer.close().await.unwrap();
     }
 
+    fn record_bound_test_audio_loss(
+        (source, publisher): (&str, &Arc<RtpEndpoint>),
+        (target, subscriber): (&str, &Arc<RtpEndpoint>),
+        fraction: u8,
+        now: u64,
+    ) {
+        let stamp = {
+            let mut history = subscriber.audio_history.lock().unwrap();
+            // Model the live egress binding for each transport generation.
+            history.bind(source, publisher, subscriber, 10, now);
+            history.stamp(publisher, subscriber)
+        };
+        publisher.audio_feedback.loss.lock().unwrap().record(
+            target,
+            (fraction, true),
+            now,
+            Arc::downgrade(subscriber),
+            stamp,
+        );
+    }
+
     #[test]
     fn audio_downlink_feedback_is_scoped_to_authorized_live_peer() {
         let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
@@ -5060,13 +5277,11 @@ mod tests {
             );
         };
         let queue = |fraction, now| {
-            publisher.audio_feedback.loss.lock().unwrap().record(
-                &dst,
-                (fraction, true),
+            record_bound_test_audio_loss(
+                (&route_owner, &publisher),
+                (&dst, &subscriber),
+                fraction,
                 now,
-                Arc::downgrade(&subscriber),
-                publisher.leg_generations(&subscriber),
-                publisher.feedback_epochs(&subscriber),
             );
         };
         admit();
@@ -5147,21 +5362,8 @@ mod tests {
             );
         };
         admit();
-        subscriber
-            .audio_history
-            .lock()
-            .unwrap()
-            .bind(&src, &publisher, &subscriber, 10, 1_000);
-        let queue = |now| {
-            publisher.audio_feedback.loss.lock().unwrap().record(
-                &dst,
-                (14, true),
-                now,
-                Arc::downgrade(&subscriber),
-                publisher.leg_generations(&subscriber),
-                publisher.feedback_epochs(&subscriber),
-            );
-        };
+        let queue =
+            |now| record_bound_test_audio_loss((&src, &publisher), (&dst, &subscriber), 14, now);
         queue(1_000);
         let first = feedback.snapshot(1_050).unwrap();
         assert_eq!(first.held.map(|row| row.0), Some(14));
@@ -5287,13 +5489,11 @@ mod tests {
             );
         };
         let queue = |fraction, now| {
-            publisher.audio_feedback.loss.lock().unwrap().record(
-                &dst,
-                (fraction, true),
+            record_bound_test_audio_loss(
+                (&route_owner, &publisher),
+                (&dst, &subscriber),
+                fraction,
                 now,
-                Arc::downgrade(&subscriber),
-                publisher.leg_generations(&subscriber),
-                publisher.feedback_epochs(&subscriber),
             );
         };
         admit();
@@ -5409,7 +5609,7 @@ mod tests {
             stream.observe_sequence(65535);
             stream.observe_sequence(3);
             let mut loss = stream.loss.lock().unwrap();
-            loss.record("a", (9, false), 1000, Weak::new(), (0, 0), (0, 0));
+            loss.record("a", (9, false), 1000, Weak::new(), UNBOUND_TEST_STAMP);
         }
         video.bind(8);
         assert_eq!(video.ext_seq.load(Ordering::Relaxed), 0);
