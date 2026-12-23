@@ -1957,11 +1957,18 @@ impl ProductionRuntime {
                         let owner_sent_externally = event.external_actor_id.as_deref()
                             == Some(ucr_model::PERSONAL_BRIDGE_OWNER_OUTGOING_ACTOR);
                         if owner_sent_externally
-                            && store.bridge_action_accepted_external_message(
+                            && (store.bridge_action_accepted_external_message(
                                 &event.scope,
                                 integration,
                                 &event.external_event_id,
-                            )?
+                            )? || store.reconcile_personal_outbound_echo(
+                                &event.scope,
+                                owner_id,
+                                integration,
+                                &event.external_conversation_id,
+                                &event.external_event_id,
+                                &event.payload,
+                            )?)
                         {
                             // Echo of a message UCR itself delivered through this integration:
                             // the canonical owner message already exists, do not import it again.

@@ -637,3 +637,234 @@ fn personal_telegram_sidecar_e2e_overlay_bind_honest_authorship_outbound_idempot
     let _ = rt.block_on(server_handle);
     let _ = std::fs::remove_file(&db_path);
 }
+
+#[test]
+fn personal_outbound_crash_window_reconciles_echo_without_suppressing_phone_repeats() {
+    use std::sync::Mutex;
+    use ucr_bridge::{
+        BridgeDriver, BridgeProvider, BridgeProviderFailure, BridgeProviderFailureKind,
+    };
+    use ucr_core::{
+        BridgeAccountSessionStore as _, BridgeRegistrationStore as _,
+    };
+    use ucr_model::{
+        BridgeAction, BridgeDataPermission, BridgeEventCursor, BridgeEventPage, BridgeInboundEvent,
+        BridgeProviderAcceptance, BridgeProviderManifest, ProtocolVersion,
+    };
+
+    #[derive(Debug)]
+    struct CrashWindowDriver {
+        manifest: BridgeProviderManifest,
+        fail_send: Mutex<bool>,
+        queued_events: Mutex<Vec<BridgeInboundEvent>>,
+    }
+
+    impl BridgeProvider for CrashWindowDriver {
+        fn manifest(&self) -> BridgeProviderManifest {
+            self.manifest.clone()
+        }
+        fn execute(
+            &self,
+            _action: &BridgeAction,
+        ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
+            if *self.fail_send.lock().unwrap() {
+                return Err(BridgeProviderFailure::AcceptanceUnknown(
+                    BridgeProviderFailureKind::Unavailable,
+                ));
+            }
+            Ok(BridgeProviderAcceptance {
+                external_message_id: Some(b"tg:msg:4242:999".to_vec()),
+                degradation: None,
+            })
+        }
+        fn poll_events(
+            &self,
+            _scope: &TenantScope,
+            _integration_id: &IntegrationId,
+            cursor: Option<&BridgeEventCursor>,
+            _limit: usize,
+        ) -> Result<BridgeEventPage, BridgeProviderFailure> {
+            let mut q = self.queued_events.lock().unwrap();
+            let events = std::mem::take(&mut *q);
+            let next_idx = cursor
+                .and_then(|c| std::str::from_utf8(&c.token).ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+                + events.len() as u64;
+            Ok(BridgeEventPage {
+                events,
+                next_cursor: Some(BridgeEventCursor {
+                    token: next_idx.to_string().into_bytes(),
+                }),
+            })
+        }
+    }
+
+    impl BridgeDriver for CrashWindowDriver {
+        fn session_status(
+            &self,
+            _scope: &TenantScope,
+            _integration_id: &IntegrationId,
+            _owner_principal_id: &PrincipalId,
+            _driver_session_blob: Option<&[u8]>,
+        ) -> Result<ucr_model::BridgeSessionStatus, BridgeProviderFailure> {
+            Ok(ucr_model::BridgeSessionStatus {
+                auth_state: BridgeAuthState::Active,
+                external_account_id: Some(b"tg:user:100".to_vec()),
+                detail: None,
+            })
+        }
+    }
+
+    let db_path = std::env::temp_dir().join(format!(
+        "ucr-stage4-crash-window-{}.sqlite3",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&db_path);
+    let store = SqliteLocalStore::open(&db_path).expect("open store");
+    let scope = TenantScope {
+        tenant_id: TenantId::from_opaque(oid("tenant-cw")),
+        namespace_id: None,
+    };
+    let owner_id = PrincipalId::from_opaque(oid("person-cw"));
+    let integration_id = IntegrationId::from_opaque(oid("tg-cw-1"));
+    let manifest = BridgeProviderManifest {
+        provider_id: "vendor.telegram.personal".to_owned(),
+        sdk_min: ProtocolVersion { major: 1, minor: 0 },
+        sdk_max: ProtocolVersion { major: 1, minor: 0 },
+        protocol_min: ProtocolVersion { major: 1, minor: 0 },
+        protocol_max: ProtocolVersion { major: 1, minor: 0 },
+        capabilities: vec![BridgeCapability::Text, BridgeCapability::Group],
+        permissions: vec![
+            BridgeDataPermission::MessageContent,
+            BridgeDataPermission::ExternalIdentityReferences,
+            BridgeDataPermission::InboundEvents,
+        ],
+        extensions: vec![],
+    };
+    let registration = ucr_model::BridgeRegistration {
+        scope: scope.clone(),
+        integration_id: integration_id.clone(),
+        manifest: manifest.clone(),
+        state: ucr_model::BridgeRegistrationState::Active,
+        generation: 1,
+        account_mode: ucr_model::AccountMode::Personal,
+        owner_principal_id: Some(owner_id.clone()),
+    };
+    store
+        .install_bridge_registration(&registration)
+        .expect("install reg");
+    let supervisor = PersonalBridgeSessionSupervisor::new(
+        BridgeSessionWrappingKey::import([0x5a; 32]).expect("key"),
+        1,
+    )
+    .expect("supervisor");
+    let session = ucr_model::BridgeAccountSession {
+        scope: scope.clone(),
+        owner_principal_id: owner_id.clone(),
+        integration_id: integration_id.clone(),
+        account_mode: ucr_model::AccountMode::Personal,
+        auth_state: BridgeAuthState::Active,
+        key_version: 1,
+        encrypted_session_blob: vec![],
+        external_account_id: Some(b"tg:user:100".to_vec()),
+        updated_at_unix_ms: 1_700_000_000_000,
+        generation: 1,
+    };
+    store
+        .upsert_bridge_account_session(&session, None)
+        .expect("upsert session");
+
+    let ext_conv_id = b"tg:peer:user:4242".to_vec();
+    let group_id = PersonalBridgeSessionSupervisor::ensure_personal_dialog_binding(
+        &store,
+        &scope,
+        &owner_id,
+        &integration_id,
+        &ext_conv_id,
+    )
+    .expect("bind dialog");
+    let conv_id = ConversationId::from_opaque(group_id.as_opaque().clone());
+
+    let driver = CrashWindowDriver {
+        manifest,
+        fail_send: Mutex::new(true),
+        queued_events: Mutex::new(vec![]),
+    };
+
+    // 1. Outbound send crashes / times out after provider accepted -> AcceptanceUnknown!
+    let send_err = supervisor.send_personal_text(
+        &store,
+        &driver,
+        &scope,
+        &owner_id,
+        &integration_id,
+        &ext_conv_id,
+        "ok",
+        "idem-cw-1",
+        None,
+        None,
+    );
+    assert!(send_err.is_err(), "simulated crash window returns error");
+
+    let before_msgs = store
+        .conversation_messages(&scope, &conv_id, None, 50)
+        .expect("list msgs");
+    assert_eq!(before_msgs.len(), 1, "canonical owner message exists");
+
+    // 2. Provider echoes back the accepted message with its external_event_id.
+    driver.queued_events.lock().unwrap().push(BridgeInboundEvent {
+        scope: scope.clone(),
+        integration_id: integration_id.clone(),
+        external_event_id: b"tg:msg:4242:777".to_vec(),
+        external_conversation_id: ext_conv_id.clone(),
+        external_actor_id: Some(ucr_model::PERSONAL_BRIDGE_OWNER_OUTGOING_ACTOR.to_vec()),
+        capability: BridgeCapability::Text,
+        payload: b"ok".to_vec(),
+        occurred_at_unix_ms: 1_700_000_000_100,
+    });
+    let _ = supervisor
+        .poll_personal_ingress_once(&store, &driver, &scope, &owner_id, &integration_id)
+        .expect("poll echo");
+
+    let after_echo_msgs = store
+        .conversation_messages(&scope, &conv_id, None, 50)
+        .expect("list msgs after echo");
+    assert_eq!(
+        after_echo_msgs.len(),
+        1,
+        "crash-window echo must be reconciled and suppressed without duplicate"
+    );
+    assert!(
+        store
+            .bridge_action_accepted_external_message(&scope, &integration_id, b"tg:msg:4242:777")
+            .expect("accepted lookup"),
+        "unresolved action must now be reconciled to accepted with external_message_id"
+    );
+
+    // 3. A second identical text "ok" sent directly from the owner's phone MUST NOT be suppressed!
+    driver.queued_events.lock().unwrap().push(BridgeInboundEvent {
+        scope: scope.clone(),
+        integration_id: integration_id.clone(),
+        external_event_id: b"tg:msg:4242:778".to_vec(),
+        external_conversation_id: ext_conv_id.clone(),
+        external_actor_id: Some(ucr_model::PERSONAL_BRIDGE_OWNER_OUTGOING_ACTOR.to_vec()),
+        capability: BridgeCapability::Text,
+        payload: b"ok".to_vec(),
+        occurred_at_unix_ms: 1_700_000_000_200,
+    });
+    let _ = supervisor
+        .poll_personal_ingress_once(&store, &driver, &scope, &owner_id, &integration_id)
+        .expect("poll phone message");
+
+    let after_phone_msgs = store
+        .conversation_messages(&scope, &conv_id, None, 50)
+        .expect("list msgs after phone");
+    assert_eq!(
+        after_phone_msgs.len(),
+        2,
+        "genuine phone-sent identical text after reconciliation must be imported"
+    );
+
+    let _ = std::fs::remove_file(&db_path);
+}
