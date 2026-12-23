@@ -593,6 +593,7 @@ struct RtpEndpoint {
     video: Arc<TrackLocalStaticRTP>,
     screen: Arc<TrackLocalStaticRTP>,
     audio_feedback: StreamFeedback,
+    audio_report_ready: Arc<tokio::sync::Notify>,
     video_feedback: StreamFeedback,
     screen_feedback: StreamFeedback,
     last_pli_ms: AtomicU64,
@@ -1180,7 +1181,12 @@ pub(crate) async fn prepare_rtp_session(
         ));
     }
     let weak = Arc::downgrade(&endpoint);
-    tokio::spawn(relay_subscriber_loss(own.clone(), weak, receipts));
+    tokio::spawn(relay_subscriber_loss(
+        own.clone(),
+        weak,
+        Arc::clone(&endpoint.audio_report_ready),
+        receipts,
+    ));
     let source = session_id.clone();
     let weak_endpoint = Arc::downgrade(&endpoint);
     peer.on_track(Box::new(move |track, _receiver, transceiver| {
@@ -2248,6 +2254,7 @@ impl RtpEndpoint {
             video: track(vp8_capability(), "video", RTP_VIDEO_STREAM_ID),
             screen: track(vp8_capability(), "screen", RTP_VIDEO_STREAM_ID),
             audio_feedback: StreamFeedback::default(),
+            audio_report_ready: Arc::new(tokio::sync::Notify::new()),
             video_feedback: StreamFeedback::default(),
             screen_feedback: StreamFeedback::default(),
             last_pli_ms: AtomicU64::new(0),
@@ -2645,6 +2652,9 @@ impl AudioLossSnapshot {
             feedback_epochs: leg.feedback_epochs,
             leg_revision: leg.revision,
         });
+        drop(loss);
+        // Wake the existing receipt owner only after an actual successful RR write.
+        self.publisher.audio_report_ready.notify_one();
     }
 }
 
@@ -3043,6 +3053,7 @@ async fn bounded_loss_relay<E>(write: impl std::future::Future<Output = Result<u
 async fn relay_subscriber_loss(
     id: String,
     weak: Weak<RtpEndpoint>,
+    report_ready: Arc<tokio::sync::Notify>,
     receipts: Option<crate::e2ee_bridge::AudioReceipts>,
 ) {
     let mut tick = tokio::time::interval(RTP_LOSS_FEEDBACK_INTERVAL);
@@ -3050,7 +3061,10 @@ async fn relay_subscriber_loss(
     let mut ticks = 0_u8;
     let mut sample = 0_u32;
     loop {
-        tick.tick().await;
+        let periodic = tokio::select! {
+            _ = tick.tick() => true,
+            () = report_ready.notified() => false,
+        };
         let Some(publisher) = weak.upgrade() else {
             break;
         };
@@ -3060,11 +3074,16 @@ async fn relay_subscriber_loss(
         // A fresh numeric speech receipt must be sampled first, before optional
         // video/screen feedback can stall on a changing local transport. Legacy
         // one-second cadence and every existing route/authority check stay intact.
-        ticks = (ticks + 1) % 4;
+        if periodic {
+            ticks = (ticks + 1) % 4;
+        }
         if let Some(ref receipts) = receipts {
             let mode = receipts.mode();
-            if (2..=4).contains(&mode) || (mode == 1 && ticks == 0) {
-                sample = sample.wrapping_add(1);
+            let proof_only = !periodic && mode == 4;
+            if proof_only || (periodic && ((2..=4).contains(&mode) || (mode == 1 && ticks == 0))) {
+                if periodic {
+                    sample = sample.wrapping_add(1);
+                }
                 if receipt_allowed(&id, &publisher) {
                     let generation = publisher.transport_generation.load(Ordering::Acquire);
                     let epoch = publisher.feedback_epoch.load(Ordering::Acquire);
@@ -3098,12 +3117,15 @@ async fn relay_subscriber_loss(
                             && epoch == publisher.feedback_epoch.load(Ordering::Acquire))
                     {
                         receipts
-                            .report(mode, sample, count, quiet_ms, provenance)
+                            .report(mode, sample, count, quiet_ms, provenance, proof_only)
                             .await;
                     }
                 }
             }
         }
+        if !periodic {
+            continue;
+        } // the event cannot advance cadence or optional loss relays
         // r14: audio loss is merged into the SFU's own RR (see
         // RTP_AUDIO_LOSS_HOLD_MS); video and screen keep one-shot relays.
         for kind in [RtpRouteKind::Video, RtpRouteKind::Screen] {
@@ -5030,7 +5052,16 @@ mod tests {
         let first = feedback.snapshot(1_050).unwrap();
         assert_eq!(first.held.map(|row| row.0), Some(14));
         assert!(transmitted_audio_report(&src, &publisher, 1_050).is_none());
+        // Merely observing a loss snapshot must not wake the sideband owner.
+        use std::future::Future as _;
+        let mut ready = std::pin::pin!(publisher.audio_report_ready.notified());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(ready.as_mut().poll(&mut cx).is_pending());
         first.record_write(0, 14, 100, 1_060);
+        assert!(ready.as_mut().poll(&mut cx).is_ready());
+        let mut duplicate = std::pin::pin!(publisher.audio_report_ready.notified());
+        first.record_write(0, 14, 100, 1_061);
+        assert!(duplicate.as_mut().poll(&mut cx).is_pending());
         let report = transmitted_audio_report(&src, &publisher, 1_070).unwrap();
         assert_eq!((report.raw, report.merged, report.age_ms), (0, 14, 10));
         assert_eq!(

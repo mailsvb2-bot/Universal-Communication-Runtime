@@ -3188,7 +3188,7 @@ function ucrReceiveRtpReceipt(channel,data){
      !ucrNativeRtpMode||!e2eeAdapterReady||restarting)return true;
   if(state.version>version)return true; // delayed fallback cannot downgrade negotiated evidence
   const wire=new DataView(data),serial=wire.getUint32(8),received=wire.getUint32(12);
-  let generation=null,epoch=null,direction=null,merge=null;
+  let generation=null,epoch=null,direction=null,merge=null,proofOnly=false;
   if(version>=3){
     generation=wire.getBigUint64(18);epoch=wire.getBigUint64(26);
     const flag=wire.getUint8(34),fraction=wire.getUint8(35),ageMs=wire.getUint16(36);
@@ -3201,9 +3201,22 @@ function ucrReceiveRtpReceipt(channel,data){
     const reportSerial=wire.getUint32(43),heldSerial=wire.getUint32(47),downlinkSerial=wire.getUint32(51);
     if(Boolean(direction)!==Boolean(downlinkSerial))return true;
     if(direction)direction.serial=downlinkSerial;
-    if(flag>1||(!flag&&(raw||merged||ageMs||reportSerial||heldSerial))||
+    if(flag>2||(!flag&&(raw||merged||ageMs||reportSerial||heldSerial))||
        (flag&&(!reportSerial||ageMs>1500||merged<raw||((merged>raw)!==Boolean(heldSerial)))))return true;
     if(flag)merge={raw,merged,ageMs,reportSerial,heldSerial};
+    proofOnly=flag===2;
+  }
+  if(proofOnly){
+    // Same-channel, same-epoch proof of an RR that has actually gone out,
+    // never an extra cadence sample or readiness/transport signal.
+    if(state.version!==4||generation!==state.publisherGeneration||epoch!==state.publisherEpoch||
+       serial||received||wire.getUint16(16)||!state.last||!state.merge)return true;
+    const prior=state.mergeWatermark??state.merge.reportSerial,step=(merge.reportSerial-prior)>>>0;
+    if(!step||step>=0x80000000)return true;
+    state.mergeWatermark=merge.reportSerial;
+    const now=Date.now();
+    state.eventProof={merge:{...merge,at:now},direction:direction&&{...direction,at:now}};
+    return true;
   }
   const changedEpoch=version>=3&&(generation!==state.publisherGeneration||epoch!==state.publisherEpoch);
   // V4 extends V3 without changing numeric ingress semantics. Same-epoch
@@ -3215,11 +3228,13 @@ function ucrReceiveRtpReceipt(channel,data){
   if(state.version!==version||changedEpoch){
     if(!sameEpochUpgrade){state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];}
     state.version=version;
-    state.publisherGeneration=generation;state.publisherEpoch=epoch;state.directional=null;state.merge=null;
+    state.publisherGeneration=generation;state.publisherEpoch=epoch;state.directional=null;state.merge=null;state.mergeWatermark=null;
   }
   const step=(serial-state.serial)>>>0;
   if(state.serial!==null&&(!step||step>=0x80000000))return true;
   state.serial=serial;
+  state.eventProof=null; // a periodic unknown or changed route revokes event proof
+  if(merge&&(state.mergeWatermark==null||((merge.reportSerial-state.mergeWatermark)>>>0)<0x80000000))state.mergeWatermark=merge.reportSerial;
   const now=Date.now(),prev=state.last;
   // Always replace this observation, including unknown. Never resurrect an
   // earlier clean subscriber report after a route/epoch or delivery gap.
@@ -3268,10 +3283,10 @@ function ucrRtpReceipt(pc,now,reset){
   const channel=e2eeChannelV2;
   if(pc.__ucrReceipts?.channel!==channel)
     pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],
-      publisherGeneration:null,publisherEpoch:null,directional:null,merge:null,
+      publisherGeneration:null,publisherEpoch:null,directional:null,merge:null,mergeWatermark:null,eventProof:null,
       requests:[0,0,0,0,0],nextHintAt:[0,0,0,0,0],sendFailures:0,nextRequestAt:0};
   const state=pc.__ucrReceipts;
-  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.directional=null;state.merge=null;return null;}
+  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.directional=null;state.merge=null;state.eventProof=null;state.mergeWatermark=null;return null;}
   const direct=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true;
   // Each higher receipt version has its own bounded retries; a successful
   // legacy or V2 fallback must not stop negotiation of directional proof.
@@ -3294,10 +3309,12 @@ function ucrRtpReceipt(pc,now,reset){
   }
   const row=state.last;
   if(!row||now<row.at||now-row.at>1500)return null;
-  const windows=state.fastWindows,d=state.directional;
+  const windows=state.fastWindows,event=state.eventProof;
+  const eventFresh=event&&now>=event.merge.at&&now-event.merge.at<=450&&event.merge.ageMs+now-event.merge.at<=1500;
+  const d=eventFresh?event.direction:state.directional;
   const directional=d&&now>=d.at&&now-d.at<=450&&d.ageMs+now-d.at<=1500?
     {fraction:d.fraction,serial:d.serial??null,observedAt:d.at-d.ageMs,receivedAt:d.at}:null;
-  const m=state.merge;
+  const m=eventFresh?event.merge:state.merge;
   const merge=m&&now>=m.at&&now-m.at<=450&&m.ageMs+now-m.at<=1500?
     {...m,observedAt:m.at-m.ageMs,publisherGeneration:state.publisherGeneration,publisherEpoch:state.publisherEpoch}:null;
   if(state.version>=2&&windows.length>=2&&now>=windows.at(-1).at&&now-windows.at(-1).at<=450){

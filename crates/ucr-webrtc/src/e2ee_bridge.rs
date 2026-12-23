@@ -595,13 +595,24 @@ impl AudioReceipts {
         received: u32,
         quiet_ms: u16,
         provenance: Option<AudioReceiptProvenance>,
+        proof_only: bool,
     ) {
+        if proof_only && mode != 4 {
+            return;
+        }
         let legacy;
         let directional;
         let merged;
         let wire: &[u8] = if mode == 4 {
             let Some(provenance) = provenance else { return };
-            merged = audio_receipt_wire_v4(sample, received, quiet_ms, provenance);
+            merged = if proof_only {
+                let Some(wire) = audio_receipt_proof_wire_v4(provenance) else {
+                    return;
+                };
+                wire
+            } else {
+                audio_receipt_wire_v4(sample, received, quiet_ms, provenance)
+            };
             &merged
         } else if mode == 3 {
             let Some(provenance) = provenance else { return };
@@ -706,6 +717,15 @@ fn audio_receipt_wire_v4(
         wire[47..51].copy_from_slice(&row.held_serial.to_be_bytes());
     }
     wire
+}
+
+// Flag 2 is a proof-only update. Older V4 receivers already reject this flag
+// without sending the frame to media. It can never count as an ingress sample.
+fn audio_receipt_proof_wire_v4(provenance: AudioReceiptProvenance) -> Option<[u8; 55]> {
+    provenance.merge?;
+    let mut wire = audio_receipt_wire_v4(0, 0, 0, provenance);
+    wire[38] = 2;
+    Some(wire)
 }
 
 async fn wait_for_matching_close(
@@ -2587,6 +2607,19 @@ mod audio_receipt_version_tests {
         assert_eq!(&modern[43..47], &17u32.to_be_bytes());
         assert_eq!(&modern[47..51], &9u32.to_be_bytes());
         assert_eq!(&modern[51..55], &9u32.to_be_bytes());
+        let event = audio_receipt_proof_wire_v4(proof).unwrap();
+        assert_eq!(&event[..8], b"UCRRTP04");
+        assert_eq!(&event[8..18], &[0; 10]);
+        assert_eq!(&event[18..38], &modern[18..38]);
+        assert_eq!(event[38], 2);
+        assert_eq!(&event[39..], &modern[39..]);
+        assert!(
+            audio_receipt_proof_wire_v4(AudioReceiptProvenance {
+                merge: None,
+                ..proof
+            })
+            .is_none()
+        );
         let absent = audio_receipt_wire_v4(
             5,
             80,

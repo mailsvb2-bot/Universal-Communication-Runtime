@@ -657,9 +657,9 @@ await check("R15 merge provenance is opt-in, exact and invalidated by a new publ
     const inject=(version,seq,count,opts={})=>{
       const wire=new Uint8Array(version===4?55:38);wire.set(new TextEncoder().encode("UCRRTP0"+version));
       const d=new DataView(wire.buffer);
-      d.setUint32(8,seq);d.setUint32(12,count);d.setUint16(16,60);d.setBigUint64(18,4n);d.setBigUint64(26,opts.epoch??7n);
+      d.setUint32(8,seq);d.setUint32(12,count);d.setUint16(16,opts.proofOnly?0:60);d.setBigUint64(18,4n);d.setBigUint64(26,opts.epoch??7n);
       d.setUint8(34,1);d.setUint8(35,20);d.setUint16(36,60);
-      if(version===4&&!opts.unknown){d.setUint8(38,1);d.setUint8(39,opts.raw??2);d.setUint8(40,opts.merged??20);
+      if(version===4&&!opts.unknown){d.setUint8(38,opts.proofOnly?2:1);d.setUint8(39,opts.raw??2);d.setUint8(40,opts.merged??20);
         d.setUint16(41,opts.age??100);d.setUint32(43,opts.report??17);d.setUint32(47,opts.held??9);}
       if(version===4)d.setUint32(51,opts.downlinkSerial??9);
       if(opts.channel&&opts.channel!==channel){
@@ -674,15 +674,27 @@ await check("R15 merge provenance is opt-in, exact and invalidated by a new publ
     s.now+=250;s.sealed+=4;inject(4,4,112);
     const before=c.ucrRtpReceipt(c.peer,s.now,false);
     assert.equal(before.merge.reportSerial,17);assert.equal(before.merge.heldSerial,9);assert.equal(before.merge.raw,2);
-    s.now+=250;s.sealed+=4;
+    // Independently written RR proof arrives between normal 250 ms samples.
+    // It may update the directional report, but never refreshes ingress evidence.
+    s.now+=20;inject(4,0,0,{report:18,proofOnly:true});
+    const event=c.ucrRtpReceipt(c.peer,s.now,false);
+    assert.equal(event.merge.reportSerial,18);assert.equal(event.fast.at,before.fast.at);
+    assert.equal(c.peer.__ucrReceipts.serial,4);assert.equal(c.peer.__ucrReceipts.last.at,before.at);
+    inject(4,0,0,{report:19,proofOnly:true,epoch:8n});
+    assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).merge.reportSerial,18);
+    s.now+=230;s.sealed+=4;
     inject(mode==="old-version"?3:4,5,116,{report:18,unknown:mode==="unknown",
       raw:mode==="bad-fraction"?21:2,held:mode==="bad-held"?0:9,age:mode==="stale"?1501:100,
       epoch:mode==="new-epoch"?8n:7n,channel:mode==="wrong-peer"?{...channel}:channel});
     const result=c.ucrRtpReceipt(c.peer,s.now,false);
-    if(mode==="unknown")assert.ok(!result?.merge);
+    if(mode==="unknown"){
+      assert.ok(!result?.merge);
+      inject(4,0,0,{report:20,proofOnly:true});
+      assert.ok(!c.ucrRtpReceipt(c.peer,s.now,false)?.merge,"missing periodic proof cannot be resurrected by a delayed event");
+    }
     else if(mode==="new-epoch"){assert.ok(!result?.fast);assert.equal(result?.merge?.publisherEpoch,8n);}
     else if(mode==="valid")assert.equal(result.merge.reportSerial,18);
-    else assert.equal(result.merge.reportSerial,17,"invalid/delayed feedback cannot replace proof");
+    else assert.equal(result.merge.reportSerial,18,"invalid/delayed feedback cannot replace a current event proof");
     assert.equal(c.peer.__ucrReceipts.version,4,"the actual channel dispatch completed V4 negotiation");
     assert.deepEqual(hints,["UCRMON04"],"modern peer needs no lower-version negotiation before V4");
     const proof=result?.merge?.reportSerial;
