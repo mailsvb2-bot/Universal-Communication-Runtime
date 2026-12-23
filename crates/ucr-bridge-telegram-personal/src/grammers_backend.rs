@@ -703,6 +703,7 @@ impl TelegramBackend for GrammersTelegramBackend {
                     external_actor_id: actor_id,
                     text: text.to_owned(),
                     occurred_at_unix_ms: msg.date().as_millisecond(),
+                            attachments: vec![],
                 });
             }
             let next_cursor = oldest_id.map(|id| id.to_string().into_bytes());
@@ -783,6 +784,7 @@ impl TelegramBackend for GrammersTelegramBackend {
                             external_actor_id,
                             text: msg.text().to_owned(),
                             occurred_at_unix_ms: msg.date().as_millisecond(),
+                            attachments: vec![],
                         })
                     };
                     batch.push((msg.id(), event));
@@ -856,6 +858,7 @@ mod poll_batch_tests {
             external_actor_id: None,
             text: format!("m{id}"),
             occurred_at_unix_ms: 0,
+            attachments: vec![],
         }
     }
 

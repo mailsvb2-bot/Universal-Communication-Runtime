@@ -1,7 +1,8 @@
 use ucr_model::{
-    BridgeAuthStartRequest, BridgeAuthStartResponse, BridgeAuthSubmitRequest,
-    BridgeAuthSubmitResponse, BridgeDialogPage, BridgeEventCursor, BridgeEventPage,
-    BridgeHistoryBackfillRequest, BridgeSessionStatus, IntegrationId, PrincipalId, TenantScope,
+    BridgeAction, BridgeAttachmentPayload, BridgeAuthStartRequest, BridgeAuthStartResponse,
+    BridgeAuthSubmitRequest, BridgeAuthSubmitResponse, BridgeDialogPage, BridgeEventCursor,
+    BridgeEventPage, BridgeHistoryBackfillRequest, BridgeProviderAcceptance, BridgeRichEventPage,
+    BridgeRichInboundEvent, BridgeSessionStatus, IntegrationId, PrincipalId, TenantScope,
 };
 
 use crate::{BridgeProvider, BridgeProviderFailure, BridgeProviderFailureKind};
@@ -116,5 +117,50 @@ pub trait BridgeDriver: BridgeProvider {
         Err(BridgeProviderFailure::NotAccepted(
             BridgeProviderFailureKind::Rejected,
         ))
+    }
+
+    /// Polls inbound events together with optional inline attachment payloads (Driver ABI v1).
+    /// Defaults to `BridgeProvider::poll_events` with empty attachments.
+    ///
+    /// # Errors
+    /// Fails closed on provider/transport errors.
+    fn poll_events_with_attachments(
+        &self,
+        scope: &TenantScope,
+        integration_id: &IntegrationId,
+        cursor: Option<&BridgeEventCursor>,
+        limit: usize,
+    ) -> Result<BridgeRichEventPage, BridgeProviderFailure> {
+        let page = self.poll_events(scope, integration_id, cursor, limit)?;
+        Ok(BridgeRichEventPage {
+            events: page
+                .events
+                .into_iter()
+                .map(|event| BridgeRichInboundEvent {
+                    event,
+                    attachments: vec![],
+                })
+                .collect(),
+            next_cursor: page.next_cursor,
+        })
+    }
+
+    /// Executes one outbound action together with optional inline attachment payloads.
+    /// Defaults to `BridgeProvider::execute` when `attachments` is empty, and fails closed
+    /// when attachments are supplied to a driver that does not implement attachment delivery.
+    ///
+    /// # Errors
+    /// Fails closed on unsupported attachments or provider/transport errors.
+    fn execute_with_attachments(
+        &self,
+        action: &BridgeAction,
+        attachments: &[BridgeAttachmentPayload],
+    ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
+        if !attachments.is_empty() {
+            return Err(BridgeProviderFailure::NotAccepted(
+                BridgeProviderFailureKind::Rejected,
+            ));
+        }
+        self.execute(action)
     }
 }

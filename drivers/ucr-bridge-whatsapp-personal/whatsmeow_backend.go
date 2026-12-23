@@ -1106,3 +1106,69 @@ func (b *WhatsmeowBackend) SendText(ctx context.Context, sessionKey string, sess
 	sess.mu.Unlock()
 	return formatWhatsAppMsgID(jid, resp.ID), nil
 }
+
+// SendWithAttachments uploads and sends one bounded document/image attachment over WhatsApp.
+func (b *WhatsmeowBackend) SendWithAttachments(ctx context.Context, sessionKey string, sessionBlob []byte, externalTarget []byte, text string, attachments []BackendAttachment) ([]byte, error) {
+	if len(attachments) == 0 {
+		return b.SendText(ctx, sessionKey, sessionBlob, externalTarget, text)
+	}
+	sess, err := b.ensureActiveSession(ctx, sessionKey, sessionBlob)
+	if err != nil {
+		return nil, err
+	}
+	jid, err := decodeWhatsAppConvID(externalTarget)
+	if err != nil {
+		return nil, err
+	}
+	first := attachments[0]
+	mimeType := strings.TrimSpace(first.MediaType)
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	fileName := strings.TrimSpace(first.FileName)
+	if fileName == "" {
+		fileName = "attachment.bin"
+	}
+	mediaType := whatsmeow.MediaDocument
+	if strings.HasPrefix(mimeType, "image/") {
+		mediaType = whatsmeow.MediaImage
+	}
+	uploaded, err := sess.client.Upload(ctx, first.Data, mediaType)
+	if err != nil {
+		return nil, &BackendError{Kind: ErrUpstream, Detail: "whatsapp attachment upload failed"}
+	}
+	var msg *waE2E.Message
+	if mediaType == whatsmeow.MediaImage {
+		msg = &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{
+				Caption:       proto.String(text),
+				Mimetype:      proto.String(mimeType),
+				URL:           proto.String(uploaded.URL),
+				DirectPath:    proto.String(uploaded.DirectPath),
+				MediaKey:      uploaded.MediaKey,
+				FileEncSHA256: uploaded.FileEncSHA256,
+				FileSHA256:    uploaded.FileSHA256,
+				FileLength:    proto.Uint64(uint64(len(first.Data))),
+			},
+		}
+	} else {
+		msg = &waE2E.Message{
+			DocumentMessage: &waE2E.DocumentMessage{
+				Caption:       proto.String(text),
+				FileName:      proto.String(fileName),
+				Mimetype:      proto.String(mimeType),
+				URL:           proto.String(uploaded.URL),
+				DirectPath:    proto.String(uploaded.DirectPath),
+				MediaKey:      uploaded.MediaKey,
+				FileEncSHA256: uploaded.FileEncSHA256,
+				FileSHA256:    uploaded.FileSHA256,
+				FileLength:    proto.Uint64(uint64(len(first.Data))),
+			},
+		}
+	}
+	resp, err := sess.client.SendMessage(ctx, jid, msg)
+	if err != nil {
+		return nil, &BackendError{Kind: ErrUpstream, Detail: "whatsapp attachment send failed"}
+	}
+	return formatWhatsAppMsgID(jid, resp.ID), nil
+}

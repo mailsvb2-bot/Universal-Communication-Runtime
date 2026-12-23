@@ -569,3 +569,277 @@ fn whatsapp_personal_sidecar_full_abi_v1_lifecycle_over_loopback_http_hmac() {
     let _ = std::fs::remove_file(db_path.with_extension("sqlite-wal"));
     let _ = std::fs::remove_file(db_path.with_extension("sqlite-shm"));
 }
+
+#[test]
+fn personal_bridge_attachments_roundtrip_inbound_and_outbound_preserve_external_provenance() {
+    use std::sync::Mutex;
+    use ucr_bridge::{
+        BridgeDriver, BridgeProvider, BridgeProviderFailure,
+    };
+    use ucr_core::{BridgeAccountSessionStore as _, BridgeRegistrationStore as _};
+    use ucr_model::{
+        AccountMode, BridgeAction, BridgeAttachmentPayload, BridgeAuthState, BridgeCapability,
+        BridgeDataPermission, BridgeEventCursor, BridgeEventPage, BridgeInboundEvent,
+        BridgeProviderAcceptance, BridgeProviderManifest, BridgeRegistration,
+        BridgeRegistrationState, BridgeRichEventPage, BridgeRichInboundEvent, IntegrationId,
+        OpaqueId, PrincipalId, ProtocolVersion, TenantId, TenantScope,
+    };
+    use ucr_crypto::BridgeSessionWrappingKey;
+    use ucr_runtime::bridge_supervisor::{
+        PersonalBridgeSessionSupervisor, read_personal_dialog_attachment,
+        read_personal_dialog_messages,
+    };
+    use ucr_storage_sqlite::SqliteLocalStore;
+
+    #[derive(Debug)]
+    struct AttachmentMockDriver {
+        manifest: BridgeProviderManifest,
+        inbound: Mutex<Vec<BridgeRichInboundEvent>>,
+        sent_attachments: Mutex<Vec<Vec<BridgeAttachmentPayload>>>,
+    }
+
+    impl BridgeProvider for AttachmentMockDriver {
+        fn manifest(&self) -> BridgeProviderManifest {
+            self.manifest.clone()
+        }
+        fn execute(
+            &self,
+            _action: &BridgeAction,
+        ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
+            Ok(BridgeProviderAcceptance {
+                external_message_id: Some(b"wa:msg:out:1".to_vec()),
+                degradation: None,
+            })
+        }
+        fn poll_events(
+            &self,
+            _scope: &TenantScope,
+            _integration_id: &IntegrationId,
+            _cursor: Option<&BridgeEventCursor>,
+            _limit: usize,
+        ) -> Result<BridgeEventPage, BridgeProviderFailure> {
+            Ok(BridgeEventPage {
+                events: vec![],
+                next_cursor: None,
+            })
+        }
+    }
+
+    impl BridgeDriver for AttachmentMockDriver {
+        fn session_status(
+            &self,
+            _scope: &TenantScope,
+            _integration_id: &IntegrationId,
+            _owner_principal_id: &PrincipalId,
+            _driver_session_blob: Option<&[u8]>,
+        ) -> Result<ucr_model::BridgeSessionStatus, BridgeProviderFailure> {
+            Ok(ucr_model::BridgeSessionStatus {
+                auth_state: BridgeAuthState::Active,
+                external_account_id: Some(b"wa:jid:79990000000@s.whatsapp.net".to_vec()),
+                detail: None,
+            })
+        }
+        fn poll_events_with_attachments(
+            &self,
+            _scope: &TenantScope,
+            _integration_id: &IntegrationId,
+            _cursor: Option<&BridgeEventCursor>,
+            _limit: usize,
+        ) -> Result<BridgeRichEventPage, BridgeProviderFailure> {
+            let events = std::mem::take(&mut *self.inbound.lock().unwrap());
+            Ok(BridgeRichEventPage {
+                events,
+                next_cursor: Some(BridgeEventCursor {
+                    token: b"cur-att-1".to_vec(),
+                }),
+            })
+        }
+        fn execute_with_attachments(
+            &self,
+            _action: &BridgeAction,
+            attachments: &[BridgeAttachmentPayload],
+        ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
+            self.sent_attachments
+                .lock()
+                .unwrap()
+                .push(attachments.to_vec());
+            Ok(BridgeProviderAcceptance {
+                external_message_id: Some(b"wa:msg:out:att-1".to_vec()),
+                degradation: None,
+            })
+        }
+    }
+
+    let db_path = std::env::temp_dir().join(format!(
+        "ucr-stage4-attachments-{}.sqlite3",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&db_path);
+    let store = SqliteLocalStore::open(&db_path).expect("open store");
+    let scope = TenantScope {
+        tenant_id: TenantId::from_opaque(OpaqueId::new("tenant-att").unwrap()),
+        namespace_id: None,
+    };
+    let owner_id = PrincipalId::from_opaque(OpaqueId::new("person-att").unwrap());
+    let integration_id = IntegrationId::from_opaque(OpaqueId::new("wa-att-1").unwrap());
+    let manifest = BridgeProviderManifest {
+        provider_id: "vendor.whatsapp.personal".to_owned(),
+        sdk_min: ProtocolVersion { major: 1, minor: 0 },
+        sdk_max: ProtocolVersion { major: 1, minor: 0 },
+        protocol_min: ProtocolVersion { major: 1, minor: 0 },
+        protocol_max: ProtocolVersion { major: 1, minor: 0 },
+        capabilities: vec![
+            BridgeCapability::Text,
+            BridgeCapability::Files,
+            BridgeCapability::Group,
+        ],
+        permissions: vec![
+            BridgeDataPermission::MessageContent,
+            BridgeDataPermission::AttachmentReferences,
+            BridgeDataPermission::ExternalIdentityReferences,
+            BridgeDataPermission::InboundEvents,
+        ],
+        extensions: vec![],
+    };
+    store
+        .install_bridge_registration(&BridgeRegistration {
+            scope: scope.clone(),
+            integration_id: integration_id.clone(),
+            manifest: manifest.clone(),
+            state: BridgeRegistrationState::Active,
+            generation: 1,
+            account_mode: AccountMode::Personal,
+            owner_principal_id: Some(owner_id.clone()),
+        })
+        .expect("install reg");
+    store
+        .upsert_bridge_account_session(
+            &ucr_model::BridgeAccountSession {
+                scope: scope.clone(),
+                owner_principal_id: owner_id.clone(),
+                integration_id: integration_id.clone(),
+                account_mode: AccountMode::Personal,
+                auth_state: BridgeAuthState::Active,
+                key_version: 1,
+                encrypted_session_blob: vec![],
+                external_account_id: Some(b"wa:jid:79990000000@s.whatsapp.net".to_vec()),
+                updated_at_unix_ms: 1_700_000_000_000,
+                generation: 1,
+            },
+            None,
+        )
+        .expect("upsert session");
+
+    let supervisor = PersonalBridgeSessionSupervisor::new(
+        BridgeSessionWrappingKey::import([0x42; 32]).unwrap(),
+        1,
+    )
+    .unwrap();
+    let ext_conv_id = b"wa:jid:79991112233@s.whatsapp.net".to_vec();
+    let inbound_bytes = b"PDF-CONTENT-SAMPLE-12345".to_vec();
+    let driver = AttachmentMockDriver {
+        manifest,
+        inbound: Mutex::new(vec![BridgeRichInboundEvent {
+            event: BridgeInboundEvent {
+                scope: scope.clone(),
+                integration_id: integration_id.clone(),
+                external_event_id: b"wa:msg:in:att-1".to_vec(),
+                external_conversation_id: ext_conv_id.clone(),
+                external_actor_id: Some(b"wa:jid:79991112233@s.whatsapp.net".to_vec()),
+                capability: BridgeCapability::Files,
+                payload: b"See attached doc".to_vec(),
+                occurred_at_unix_ms: 1_700_000_000_500,
+            },
+            attachments: vec![BridgeAttachmentPayload {
+                media_type: Some("application/pdf".to_owned()),
+                file_name: Some("report.pdf".to_owned()),
+                data: inbound_bytes.clone(),
+            }],
+        }]),
+        sent_attachments: Mutex::new(vec![]),
+    };
+
+    // 1. Poll inbound event with attachment -> persisted into canonical AttachmentStore + overlay!
+    let ingested = supervisor
+        .poll_personal_ingress_once(&store, &driver, &scope, &owner_id, &integration_id)
+        .expect("poll");
+    assert_eq!(ingested, Some(1));
+
+    let msgs = read_personal_dialog_messages(
+        &store,
+        &scope,
+        &owner_id,
+        &integration_id,
+        &ext_conv_id,
+        None,
+        50,
+    )
+    .expect("read messages");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["provenance"], "BridgedExternal");
+    assert_eq!(msgs[0]["signed"], false);
+    assert_eq!(msgs[0]["authorDeviceIsExternalSentinel"], true);
+    let atts = msgs[0]["attachments"].as_array().expect("attachments array");
+    assert_eq!(atts.len(), 1);
+    assert_eq!(atts[0]["fileName"], "report.pdf");
+    assert_eq!(atts[0]["mediaType"], "application/pdf");
+    let att_id_str = atts[0]["attachmentId"].as_str().unwrap();
+    let att_id = ucr_model::AttachmentId::from_opaque(OpaqueId::new(att_id_str).unwrap());
+
+    // 2. Owner can fetch and SHA-256-verify the attachment; foreign owner fails closed!
+    let fetched = read_personal_dialog_attachment(
+        &store,
+        &scope,
+        &owner_id,
+        &integration_id,
+        &ext_conv_id,
+        &att_id,
+    )
+    .expect("fetch attachment");
+    assert_eq!(fetched.data, inbound_bytes);
+    let stranger = PrincipalId::from_opaque(OpaqueId::new("person-stranger").unwrap());
+    assert!(
+        read_personal_dialog_attachment(
+            &store,
+            &scope,
+            &stranger,
+            &integration_id,
+            &ext_conv_id,
+            &att_id,
+        )
+        .is_err(),
+        "foreign principal must not access attachment"
+    );
+
+    // 3. Outbound send with attachment -> persisted to AttachmentStore & forwarded to driver!
+    let out_bytes = b"PNG-BYTES-OUTBOUND".to_vec();
+    let out = supervisor
+        .send_personal_message(
+            &store,
+            &driver,
+            &scope,
+            &owner_id,
+            &integration_id,
+            &ext_conv_id,
+            "Here is the image",
+            &[BridgeAttachmentPayload {
+                media_type: Some("image/png".to_owned()),
+                file_name: Some("photo.png".to_owned()),
+                data: out_bytes.clone(),
+            }],
+            "idem-att-out-1",
+            None,
+            None,
+        )
+        .expect("send with attachment");
+    assert_eq!(
+        out.acceptance.external_message_id.as_deref(),
+        Some(b"wa:msg:out:att-1".as_slice())
+    );
+    let sent = driver.sent_attachments.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].len(), 1);
+    assert_eq!(sent[0][0].data, out_bytes);
+
+    let _ = std::fs::remove_file(&db_path);
+}

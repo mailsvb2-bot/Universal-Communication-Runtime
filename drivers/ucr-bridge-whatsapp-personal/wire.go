@@ -15,9 +15,11 @@ import (
 const (
 	DriverABIVersion  = "1"
 	MaxRPCBodyBytes   = 2 * 1024 * 1024
-	CapabilityText    = 1
-	CapabilityGroup   = 8
-	PermMessageBody   = 1
+	CapabilityText     = 1
+	CapabilityFiles    = 5
+	CapabilityGroup    = 8
+	PermMessageBody    = 1
+	PermAttachmentRefs = 2
 	PermExternalIDs   = 3
 	PermInboundEvents = 4
 
@@ -204,15 +206,22 @@ type WirePollReq struct {
 	Limit         int       `json:"limit"`
 }
 
+type WireAttachment struct {
+	MediaType *string `json:"media_type,omitempty"`
+	FileName  *string `json:"file_name,omitempty"`
+	DataB64   string  `json:"data_b64"`
+}
+
 type WireInboundEvent struct {
-	Scope                     WireScope `json:"scope"`
-	IntegrationID             string    `json:"integration_id"`
-	ExternalEventIDB64        string    `json:"external_event_id_b64"`
-	ExternalConversationIDB64 string    `json:"external_conversation_id_b64"`
-	ExternalActorIDB64        *string   `json:"external_actor_id_b64"`
-	Capability                uint8     `json:"capability"`
-	PayloadB64                string    `json:"payload_b64"`
-	OccurredAtUnixMs          int64     `json:"occurred_at_unix_ms"`
+	Scope                     WireScope        `json:"scope"`
+	IntegrationID             string           `json:"integration_id"`
+	ExternalEventIDB64        string           `json:"external_event_id_b64"`
+	ExternalConversationIDB64 string           `json:"external_conversation_id_b64"`
+	ExternalActorIDB64        *string          `json:"external_actor_id_b64"`
+	Capability                uint8            `json:"capability"`
+	PayloadB64                string           `json:"payload_b64"`
+	OccurredAtUnixMs          int64            `json:"occurred_at_unix_ms"`
+	Attachments               []WireAttachment `json:"attachments,omitempty"`
 }
 
 type WireEventPage struct {
@@ -228,7 +237,8 @@ type WireExecuteReq struct {
 	ExternalTargetB64  string    `json:"external_target_b64"`
 	CanonicalMessageID *string   `json:"canonical_message_id"`
 	ProviderPayloadB64 string    `json:"provider_payload_b64"`
-	AttachmentIDs      []string  `json:"attachment_ids"`
+	AttachmentIDs      []string         `json:"attachment_ids"`
+	Attachments        []WireAttachment `json:"attachments,omitempty"`
 }
 
 type WireDegradation struct {

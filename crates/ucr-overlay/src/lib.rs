@@ -301,6 +301,38 @@ where
         if event.capability != BridgeCapability::Text {
             return Err(OverlayError::CapabilityUnavailable);
         }
+        self.resolve_inbound_checked(actor, event, false)
+    }
+
+    fn resolve_inbound_checked(
+        &self,
+        actor: &ScopedPrincipal,
+        event: &BridgeInboundEvent,
+        require_attachment_permission: bool,
+    ) -> Result<Option<OverlayInboundResolution>, OverlayError> {
+        require_scope(actor, &event.scope)?;
+        authorize(
+            self.authorization,
+            actor,
+            &event.scope,
+            BRIDGE_EVENTS_READ_PERMISSION,
+        )?;
+        authorize(
+            self.authorization,
+            actor,
+            &event.scope,
+            GROUP_READ_PERMISSION,
+        )?;
+        validate_bridge_inbound_event(event).map_err(|_| OverlayError::InvalidEvent)?;
+        if !matches!(
+            event.capability,
+            BridgeCapability::Text
+                | BridgeCapability::Files
+                | BridgeCapability::Audio
+                | BridgeCapability::Video
+        ) {
+            return Err(OverlayError::CapabilityUnavailable);
+        }
         let registration = self
             .store
             .bridge_registration(&event.scope, &event.integration_id)?
@@ -308,8 +340,13 @@ where
         if registration.state != BridgeRegistrationState::Active {
             return Err(OverlayError::RegistrationInactive);
         }
-        if !bridge_manifest_supports(&registration.manifest, BridgeCapability::Text) {
+        if !bridge_manifest_supports(&registration.manifest, event.capability) {
             return Err(OverlayError::CapabilityUnavailable);
+        }
+        if (require_attachment_permission || event.capability != BridgeCapability::Text)
+            && !bridge_manifest_allows_data(&registration.manifest, BridgeDataPermission::AttachmentReferences)
+        {
+            return Err(OverlayError::DataPermissionDenied);
         }
         if !bridge_manifest_allows_data(&registration.manifest, BridgeDataPermission::InboundEvents)
             || !bridge_manifest_allows_data(
@@ -479,6 +516,26 @@ where
     where
         S: ucr_core::GroupMessageStore,
     {
+        self.persist_personal_inbound_message_with_attachments(owner, event, vec![])
+    }
+
+    /// Persist one deterministic, unsigned external envelope with optional canonical attachment IDs
+    /// received via a personal-account bridge session. External messages stay `BridgedExternal`,
+    /// unsigned, without E2EE, and use the deterministic non-UCR external actor/device sentinel.
+    ///
+    /// # Errors
+    /// Rejects missing mappings, E2EE/restricted group policies, missing attachment permissions,
+    /// or unauthorized owners.
+    #[allow(clippy::too_many_lines)]
+    pub fn persist_personal_inbound_message_with_attachments(
+        &self,
+        owner: &ScopedPrincipal,
+        event: &BridgeInboundEvent,
+        attachment_ids: Vec<ucr_model::AttachmentId>,
+    ) -> Result<DurableRecordStatus, OverlayError>
+    where
+        S: ucr_core::GroupMessageStore,
+    {
         use ucr_model::{
             ActorKind, ActorRef, CorrelationContext, DeliveryPolicy, DeliveryState, DeviceRef,
             ExternalMessageMapping, MessageEnvelope, OriginRef, PrincipalKind,
@@ -487,7 +544,7 @@ where
             return Err(OverlayError::InvalidEvent);
         }
         let resolution = self
-            .resolve_inbound_text(owner, event)?
+            .resolve_inbound_checked(owner, event, !attachment_ids.is_empty())?
             .ok_or(OverlayError::InvalidEvent)?;
         let group = self
             .store
@@ -546,7 +603,7 @@ where
             created_at_unix_ms: event.occurred_at_unix_ms,
             logical_order: 0,
             content: event.payload.clone(),
-            attachment_ids: vec![],
+            attachment_ids,
             reply_to: None,
             relations: vec![],
             crypto_metadata: None,

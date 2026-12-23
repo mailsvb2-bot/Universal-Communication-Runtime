@@ -132,7 +132,7 @@ pub use authorization::{
 };
 pub use bridge::{
     BRIDGE_PROVENANCE_BRIDGED_EXTERNAL, BRIDGE_PROVENANCE_EXTENSION_NAME, BRIDGE_SDK_VERSION,
-    BridgeProtocolError, MAX_BRIDGE_ATTACHMENTS, MAX_BRIDGE_CONTACT_DISPLAY_NAME_LEN,
+    BridgeProtocolError, MAX_BRIDGE_ATTACHMENT_BYTES, MAX_BRIDGE_ATTACHMENTS, bridge_inbound_attachment_id, bridge_outbound_attachment_id, MAX_BRIDGE_CONTACT_DISPLAY_NAME_LEN,
     MAX_BRIDGE_EVENT_CURSOR_LEN, MAX_BRIDGE_EVENT_PAGE_ITEMS, MAX_BRIDGE_EXTERNAL_ID_LEN,
     MAX_BRIDGE_SESSION_BLOB_LEN, bridge_action_fingerprint, bridge_external_actor_id,
     bridge_external_device_id, bridge_external_identity_id, bridge_external_peer_key,

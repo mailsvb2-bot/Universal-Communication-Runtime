@@ -38,7 +38,7 @@ pub use bridge::{
     BridgeAuthChallengeKind, BridgeAuthStartRequest, BridgeAuthStartResponse, BridgeAuthState,
     BridgeAuthSubmitRequest, BridgeAuthSubmitResponse, BridgeCapability, BridgeDataPermission,
     BridgeDegradation, BridgeDegradationReason, BridgeDialogPage, BridgeDialogSummary,
-    BridgeEventCursor, BridgeEventPage, BridgeExternalContact, BridgeHistoryBackfillRequest,
+    BridgeEventCursor, BridgeAttachmentPayload, BridgeEventPage, BridgeRichEventPage, BridgeRichInboundEvent, BridgeExternalContact, BridgeHistoryBackfillRequest,
     BridgeInboundEvent, BridgeIngressCheckpoint, BridgeIngressHalt, BridgeIngressHaltReason,
     BridgeMessageProvenance, BridgeProviderAcceptance, BridgeProviderManifest, BridgeRegistration,
     BridgeRegistrationState, BridgeSessionStatus, PERSONAL_BRIDGE_OWNER_OUTGOING_ACTOR,

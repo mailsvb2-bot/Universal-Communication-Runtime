@@ -1482,11 +1482,72 @@ fn personal_owner_poll_authorization<'a>(
 /// external integration and the message carries the `BridgedExternal` provenance extension, with
 /// no crypto metadata and no signature. Because origin names the integration, the loop guard never
 /// relays it back to that integration.
+fn persist_bridge_attachment_payload(
+    store: &SqliteLocalStore,
+    scope: &ucr_model::TenantScope,
+    attachment_id: &ucr_model::AttachmentId,
+    payload: &ucr_model::BridgeAttachmentPayload,
+) -> Result<(), ucr_bridge::BridgeError> {
+    use sha2::{Digest as _, Sha256};
+    use ucr_core::AttachmentStore as _;
+    const CHUNK_SIZE: usize = 65_536;
+    if payload.data.len() > ucr_protocol::MAX_BRIDGE_ATTACHMENT_BYTES {
+        return Err(ucr_bridge::BridgeError::EventBindingMismatch);
+    }
+    let content_sha: [u8; 32] = Sha256::digest(&payload.data).into();
+    let size_bytes = u64::try_from(payload.data.len())
+        .map_err(|_| ucr_bridge::BridgeError::EventBindingMismatch)?;
+    let chunk_size_bytes = u32::try_from(CHUNK_SIZE)
+        .map_err(|_| ucr_bridge::BridgeError::EventBindingMismatch)?;
+    let chunk_count = if payload.data.is_empty() {
+        0
+    } else {
+        u32::try_from(payload.data.len().div_ceil(CHUNK_SIZE))
+            .map_err(|_| ucr_bridge::BridgeError::EventBindingMismatch)?
+    };
+    let descriptor = ucr_model::AttachmentDescriptor {
+        attachment_id: attachment_id.clone(),
+        scope: scope.clone(),
+        content_id: ucr_model::AttachmentContentId { sha256: content_sha },
+        size_bytes,
+        chunk_size_bytes,
+        chunk_count,
+        media_type: payload.media_type.clone(),
+        file_name: payload.file_name.clone(),
+    };
+    store.persist_attachment_descriptor(&descriptor)?;
+    for (idx, slice) in payload.data.chunks(CHUNK_SIZE).enumerate() {
+        let index = u32::try_from(idx)
+            .map_err(|_| ucr_bridge::BridgeError::EventBindingMismatch)?;
+        let offset_bytes = u64::from(index) * u64::from(chunk_size_bytes);
+        let chunk_sha: [u8; 32] = Sha256::digest(slice).into();
+        let chunk = ucr_model::AttachmentChunk {
+            attachment_id: attachment_id.clone(),
+            index,
+            offset_bytes,
+            bytes: slice.to_vec(),
+            sha256: chunk_sha,
+        };
+        store.persist_attachment_chunk(scope, &chunk)?;
+    }
+    Ok(())
+}
+
 fn persist_personal_owner_external_message(
     authorization: &dyn ucr_core::AuthorizationEvaluator,
     store: &SqliteLocalStore,
     owner: &ucr_model::ScopedPrincipal,
     event: &ucr_model::BridgeInboundEvent,
+) -> Result<ucr_core::DurableRecordStatus, ucr_bridge::BridgeError> {
+    persist_personal_owner_external_message_with_attachments(authorization, store, owner, event, vec![])
+}
+
+fn persist_personal_owner_external_message_with_attachments(
+    authorization: &dyn ucr_core::AuthorizationEvaluator,
+    store: &SqliteLocalStore,
+    owner: &ucr_model::ScopedPrincipal,
+    event: &ucr_model::BridgeInboundEvent,
+    attachment_ids: Vec<ucr_model::AttachmentId>,
 ) -> Result<ucr_core::DurableRecordStatus, ucr_bridge::BridgeError> {
     use ucr_bridge::BridgeError;
     use ucr_core::GroupStore as _;
@@ -1555,7 +1616,7 @@ fn persist_personal_owner_external_message(
         created_at_unix_ms: event.occurred_at_unix_ms,
         logical_order: 0,
         content: event.payload.clone(),
-        attachment_ids: vec![],
+        attachment_ids,
         reply_to: None,
         relations: vec![],
         crypto_metadata: None,
@@ -1832,6 +1893,83 @@ impl ProductionRuntime {
     /// # Errors
     /// Returns provider, mapping, authorization, lease or durable storage failures.
     #[allow(clippy::too_many_lines)]
+    /// Runs one canonical, lease-guarded personal-bridge ingress attempt using a `BridgeDriver`
+    /// so inline inbound attachments are persisted into canonical `AttachmentStore` and linked
+    /// via `MessageEnvelope.attachment_ids`.
+    ///
+    /// # Errors
+    /// Returns provider, mapping, authorization, lease or durable storage failures.
+    pub fn dispatch_personal_bridge_ingress_once_with_driver(
+        store: &SqliteLocalStore,
+        poller: &ucr_model::ScopedPrincipal,
+        integration: &ucr_model::IntegrationId,
+        driver: &dyn ucr_bridge::BridgeDriver,
+        namespace: &str,
+        personal_bridges_enabled: bool,
+    ) -> Result<Option<usize>, String> {
+        #[derive(Debug)]
+        struct RichAttachmentCaptureProvider<'a> {
+            driver: &'a dyn ucr_bridge::BridgeDriver,
+            captured: std::sync::Mutex<std::collections::HashMap<Vec<u8>, Vec<ucr_model::BridgeAttachmentPayload>>>,
+        }
+        impl ucr_bridge::BridgeProvider for RichAttachmentCaptureProvider<'_> {
+            fn manifest(&self) -> ucr_model::BridgeProviderManifest {
+                self.driver.manifest()
+            }
+            fn history_gap_recovery_cursor(
+                &self,
+                cursor: &ucr_model::BridgeEventCursor,
+            ) -> Result<ucr_model::BridgeEventCursor, ucr_bridge::BridgeProviderFailure> {
+                self.driver.history_gap_recovery_cursor(cursor)
+            }
+            fn execute(
+                &self,
+                action: &ucr_model::BridgeAction,
+            ) -> Result<ucr_model::BridgeProviderAcceptance, ucr_bridge::BridgeProviderFailure> {
+                self.driver.execute(action)
+            }
+            fn poll_events(
+                &self,
+                scope: &ucr_model::TenantScope,
+                integration_id: &ucr_model::IntegrationId,
+                cursor: Option<&ucr_model::BridgeEventCursor>,
+                limit: usize,
+            ) -> Result<ucr_model::BridgeEventPage, ucr_bridge::BridgeProviderFailure> {
+                let rich = self
+                    .driver
+                    .poll_events_with_attachments(scope, integration_id, cursor, limit)?;
+                let mut map = self
+                    .captured
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut events = Vec::with_capacity(rich.events.len());
+                for item in rich.events {
+                    if !item.attachments.is_empty() {
+                        map.insert(item.event.external_event_id.clone(), item.attachments);
+                    }
+                    events.push(item.event);
+                }
+                Ok(ucr_model::BridgeEventPage {
+                    events,
+                    next_cursor: rich.next_cursor,
+                })
+            }
+        }
+        let capture = RichAttachmentCaptureProvider {
+            driver,
+            captured: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        Self::dispatch_bridge_ingress_once_with_attachments_map(
+            store,
+            poller,
+            integration,
+            &capture,
+            namespace,
+            personal_bridges_enabled,
+            Some(&capture.captured),
+        )
+    }
+
     pub fn dispatch_bridge_ingress_once_with_personal_enabled_for_store(
         store: &SqliteLocalStore,
         poller: &ucr_model::ScopedPrincipal,
@@ -1839,6 +1977,31 @@ impl ProductionRuntime {
         provider: &dyn ucr_bridge::BridgeProvider,
         namespace: &str,
         personal_bridges_enabled: bool,
+    ) -> Result<Option<usize>, String> {
+        Self::dispatch_bridge_ingress_once_with_attachments_map(
+            store,
+            poller,
+            integration,
+            provider,
+            namespace,
+            personal_bridges_enabled,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_bridge_ingress_once_with_attachments_map(
+        store: &SqliteLocalStore,
+        poller: &ucr_model::ScopedPrincipal,
+        integration: &ucr_model::IntegrationId,
+        provider: &dyn ucr_bridge::BridgeProvider,
+        namespace: &str,
+        personal_bridges_enabled: bool,
+        captured_attachments: Option<
+            &std::sync::Mutex<
+                std::collections::HashMap<Vec<u8>, Vec<ucr_model::BridgeAttachmentPayload>>,
+            >,
+        >,
     ) -> Result<Option<usize>, String> {
         use ucr_core::{
             BridgeAccountSessionStore, BridgeExternalContactStore, BridgeRegistrationStore,
@@ -2015,11 +2178,42 @@ impl ProductionRuntime {
                                 .map_err(|_| BridgeError::EventBindingMismatch)?;
                             }
                         }
+                        let inbound_attachments = captured_attachments
+                            .and_then(|m| {
+                                m.lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&event.external_event_id)
+                            })
+                            .unwrap_or_default();
+                        let mut attachment_ids = Vec::with_capacity(inbound_attachments.len());
+                        for (idx, att) in inbound_attachments.iter().enumerate() {
+                            let idx_u32 = u32::try_from(idx)
+                                .map_err(|_| BridgeError::EventBindingMismatch)?;
+                            let att_id = ucr_protocol::bridge_inbound_attachment_id(
+                                &event.scope,
+                                integration,
+                                &event.external_event_id,
+                                idx_u32,
+                            )
+                            .map_err(|_| BridgeError::EventBindingMismatch)?;
+                            persist_bridge_attachment_payload(store, &event.scope, &att_id, att)?;
+                            attachment_ids.push(att_id);
+                        }
                         let persisted = if owner_sent_externally {
-                            persist_personal_owner_external_message(authorization, store, &owner_scoped, event)
+                            persist_personal_owner_external_message_with_attachments(
+                                authorization,
+                                store,
+                                &owner_scoped,
+                                event,
+                                attachment_ids,
+                            )
                         } else {
                             overlay
-                                .persist_personal_inbound_message(&owner_scoped, event)
+                                .persist_personal_inbound_message_with_attachments(
+                                    &owner_scoped,
+                                    event,
+                                    attachment_ids,
+                                )
                                 .map_err(|error| match error {
                                     ucr_overlay::OverlayError::Authorization(error) => {
                                         BridgeError::Authorization(error)
@@ -2104,6 +2298,98 @@ impl ProductionRuntime {
         owner_device: Option<&ucr_model::DeviceRef>,
         personal_bridges_enabled: bool,
     ) -> Result<ucr_bridge::BridgeExecutionOutcome, ucr_bridge::BridgeError> {
+        Self::dispatch_personal_bridge_outbound_internal(
+            store,
+            owner,
+            integration,
+            provider,
+            external_target,
+            text,
+            &[],
+            idempotency_key,
+            canonical_message_id,
+            owner_device,
+            personal_bridges_enabled,
+        )
+    }
+
+    /// Dispatches one personal-account outbound message with optional inline attachments through
+    /// canonical `AttachmentStore` and `BridgeRuntime::execute`.
+    ///
+    /// # Errors
+    /// Fails closed when personal bridges are disabled, inputs are invalid, or driver rejects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_personal_bridge_outbound_with_attachments_and_flag(
+        store: &SqliteLocalStore,
+        owner: &ucr_model::ScopedPrincipal,
+        integration: &ucr_model::IntegrationId,
+        driver: &dyn ucr_bridge::BridgeDriver,
+        external_target: &[u8],
+        text: &str,
+        attachments: &[ucr_model::BridgeAttachmentPayload],
+        idempotency_key: &str,
+        canonical_message_id: Option<&ucr_model::MessageId>,
+        owner_device: Option<&ucr_model::DeviceRef>,
+        personal_bridges_enabled: bool,
+    ) -> Result<ucr_bridge::BridgeExecutionOutcome, ucr_bridge::BridgeError> {
+        #[derive(Debug)]
+        struct AttachmentExecuteAdapter<'a> {
+            driver: &'a dyn ucr_bridge::BridgeDriver,
+            attachments: &'a [ucr_model::BridgeAttachmentPayload],
+        }
+        impl ucr_bridge::BridgeProvider for AttachmentExecuteAdapter<'_> {
+            fn manifest(&self) -> ucr_model::BridgeProviderManifest {
+                self.driver.manifest()
+            }
+            fn execute(
+                &self,
+                action: &ucr_model::BridgeAction,
+            ) -> Result<ucr_model::BridgeProviderAcceptance, ucr_bridge::BridgeProviderFailure> {
+                self.driver.execute_with_attachments(action, self.attachments)
+            }
+            fn poll_events(
+                &self,
+                scope: &ucr_model::TenantScope,
+                integration_id: &ucr_model::IntegrationId,
+                cursor: Option<&ucr_model::BridgeEventCursor>,
+                limit: usize,
+            ) -> Result<ucr_model::BridgeEventPage, ucr_bridge::BridgeProviderFailure> {
+                self.driver.poll_events(scope, integration_id, cursor, limit)
+            }
+        }
+        let adapter = AttachmentExecuteAdapter {
+            driver,
+            attachments,
+        };
+        Self::dispatch_personal_bridge_outbound_internal(
+            store,
+            owner,
+            integration,
+            &adapter,
+            external_target,
+            text,
+            attachments,
+            idempotency_key,
+            canonical_message_id,
+            owner_device,
+            personal_bridges_enabled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn dispatch_personal_bridge_outbound_internal(
+        store: &SqliteLocalStore,
+        owner: &ucr_model::ScopedPrincipal,
+        integration: &ucr_model::IntegrationId,
+        provider: &dyn ucr_bridge::BridgeProvider,
+        external_target: &[u8],
+        text: &str,
+        attachments: &[ucr_model::BridgeAttachmentPayload],
+        idempotency_key: &str,
+        canonical_message_id: Option<&ucr_model::MessageId>,
+        owner_device: Option<&ucr_model::DeviceRef>,
+        personal_bridges_enabled: bool,
+    ) -> Result<ucr_bridge::BridgeExecutionOutcome, ucr_bridge::BridgeError> {
         use ucr_bridge::BridgeError;
         use ucr_core::{
             BridgeAccountSessionStore as _, BridgeRegistrationStore as _, GroupStore as _,
@@ -2118,7 +2404,8 @@ impl ProductionRuntime {
         }
         if owner.principal.kind != PrincipalKind::Person
             || external_target.is_empty()
-            || text.is_empty()
+            || (text.is_empty() && attachments.is_empty())
+            || attachments.len() > ucr_protocol::MAX_BRIDGE_ATTACHMENTS
             || idempotency_key.trim().is_empty()
         {
             return Err(BridgeError::MessageBindingMismatch);
@@ -2178,6 +2465,14 @@ impl ProductionRuntime {
         let lease = PersonalOutboundIngressLease::acquire(store, &owner.scope, integration)?;
         let action_id =
             ucr_protocol::bridge_outbound_action_id(&owner.scope, integration, idempotency_key);
+        let mut attachment_ids = Vec::with_capacity(attachments.len());
+        for (idx, att) in attachments.iter().enumerate() {
+            let idx_u32 = u32::try_from(idx).map_err(|_| BridgeError::MessageBindingMismatch)?;
+            let att_id = ucr_protocol::bridge_outbound_attachment_id(&owner.scope, &action_id, idx_u32)
+                .map_err(|_| BridgeError::MessageBindingMismatch)?;
+            persist_bridge_attachment_payload(store, &owner.scope, &att_id, att)?;
+            attachment_ids.push(att_id);
+        }
         let resolved_message_id = if let Some(msg_id) = canonical_message_id {
             let msg = store
                 .message(&owner.scope, msg_id)?
@@ -2220,7 +2515,7 @@ impl ProductionRuntime {
                     created_at_unix_ms: now,
                     logical_order: 0,
                     content: text.as_bytes().to_vec(),
-                    attachment_ids: vec![],
+                    attachment_ids: attachment_ids.clone(),
                     reply_to: None,
                     relations: vec![],
                     crypto_metadata: None,
@@ -2260,11 +2555,11 @@ impl ProductionRuntime {
             action_id,
             scope: owner.scope.clone(),
             integration_id: integration.clone(),
-            capability: BridgeCapability::Text,
+            capability: if attachment_ids.is_empty() { BridgeCapability::Text } else { BridgeCapability::Files },
             external_target: external_target.to_vec(),
             canonical_message_id: Some(resolved_message_id),
             provider_payload: text.as_bytes().to_vec(),
-            attachment_ids: vec![],
+            attachment_ids,
         };
         let owner_authorization =
             crate::bridge_supervisor::PersonalBridgeOwnerAuthorization::new(store, owner.clone());

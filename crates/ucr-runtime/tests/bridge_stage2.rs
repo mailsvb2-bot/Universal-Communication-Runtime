@@ -215,7 +215,8 @@ impl TelegramBackend for E2eFakeTelegramBackend {
                         external_actor_id: Some(b"tg:user:4242".to_vec()),
                         text: "Hello from Telegram Bob".to_owned(),
                         occurred_at_unix_ms: 1_700_000_000_500,
-                    }],
+                    attachments: vec![],
+                }],
                     next_cursor: Some(b"cur-10".to_vec()),
                 })
             } else {

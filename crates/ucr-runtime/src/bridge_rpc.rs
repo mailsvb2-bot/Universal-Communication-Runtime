@@ -19,7 +19,7 @@ use ucr_model::{
     BridgeAction, BridgeAuthChallengeKind, BridgeAuthStartRequest, BridgeAuthStartResponse,
     BridgeAuthState, BridgeAuthSubmitRequest, BridgeAuthSubmitResponse, BridgeCapability,
     BridgeDataPermission, BridgeDegradation, BridgeDegradationReason, BridgeDialogPage,
-    BridgeDialogSummary, BridgeEventCursor, BridgeEventPage, BridgeHistoryBackfillRequest,
+    BridgeDialogSummary, BridgeEventCursor, BridgeAttachmentPayload, BridgeEventPage, BridgeHistoryBackfillRequest, BridgeRichEventPage, BridgeRichInboundEvent,
     BridgeInboundEvent, BridgeProviderAcceptance, BridgeProviderManifest, BridgeSessionStatus,
     IntegrationId, NamespaceId, OpaqueId, PrincipalId, ProtocolExtension, ProtocolVersion,
     TenantId, TenantScope,
@@ -441,6 +441,15 @@ struct WireExtension {
     payload_b64: String,
 }
 
+#[derive(Serialize, Deserialize)]
+struct WireAttachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_name: Option<String>,
+    data_b64: String,
+}
+
 #[derive(Serialize)]
 struct WireExecuteReq {
     action_id: String,
@@ -451,6 +460,8 @@ struct WireExecuteReq {
     canonical_message_id: Option<String>,
     provider_payload_b64: String,
     attachment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<WireAttachment>,
 }
 
 #[derive(Deserialize)]
@@ -490,6 +501,8 @@ struct WireInboundEvent {
     capability: u8,
     payload_b64: String,
     occurred_at_unix_ms: i64,
+    #[serde(default)]
+    attachments: Vec<WireAttachment>,
 }
 
 #[derive(Serialize)]
@@ -685,6 +698,60 @@ fn decode_challenge_kind(raw: u8) -> Result<BridgeAuthChallengeKind, BridgeProvi
     }
 }
 
+fn decode_rich_event_page(wire: WireEventPage) -> Result<BridgeRichEventPage, BridgeProviderFailure> {
+    let mut events = Vec::with_capacity(wire.events.len());
+    for e in wire.events {
+        if e.attachments.len() > ucr_protocol::MAX_BRIDGE_ATTACHMENTS {
+            return Err(BridgeProviderFailure::NotAccepted(
+                BridgeProviderFailureKind::Rejected,
+            ));
+        }
+        let mut attachments = Vec::with_capacity(e.attachments.len());
+        for a in e.attachments {
+            let data = b64_dec(&a.data_b64)?;
+            if data.len() > ucr_protocol::MAX_BRIDGE_ATTACHMENT_BYTES {
+                return Err(BridgeProviderFailure::NotAccepted(
+                    BridgeProviderFailureKind::Rejected,
+                ));
+            }
+            attachments.push(BridgeAttachmentPayload {
+                media_type: a.media_type,
+                file_name: a.file_name,
+                data,
+            });
+        }
+        events.push(BridgeRichInboundEvent {
+            event: BridgeInboundEvent {
+                scope: e.scope.into_model()?,
+                integration_id: IntegrationId::from_opaque(OpaqueId::new(e.integration_id).map_err(
+                    |_| BridgeProviderFailure::NotAccepted(BridgeProviderFailureKind::Rejected),
+                )?),
+                external_event_id: b64_dec(&e.external_event_id_b64)?,
+                external_conversation_id: b64_dec(&e.external_conversation_id_b64)?,
+                external_actor_id: e
+                    .external_actor_id_b64
+                    .as_deref()
+                    .map(b64_dec)
+                    .transpose()?,
+                capability: decode_capability(e.capability)?,
+                payload: b64_dec(&e.payload_b64)?,
+                occurred_at_unix_ms: e.occurred_at_unix_ms,
+            },
+            attachments,
+        });
+    }
+    let next_cursor = wire
+        .next_cursor_b64
+        .as_deref()
+        .map(b64_dec)
+        .transpose()?
+        .map(|token| BridgeEventCursor { token });
+    Ok(BridgeRichEventPage {
+        events,
+        next_cursor,
+    })
+}
+
 fn decode_event_page(wire: WireEventPage) -> Result<BridgeEventPage, BridgeProviderFailure> {
     let mut events = Vec::with_capacity(wire.events.len());
     for e in wire.events {
@@ -786,6 +853,7 @@ impl BridgeProvider for RpcBridgeProvider {
                 .iter()
                 .map(|a| a.as_opaque().as_str().to_owned())
                 .collect(),
+            attachments: vec![],
         };
         let resp: WireExecuteResp = self.call_json("/v1/driver/actions/execute", &req, true)?;
         decode_execute_response(resp)
@@ -973,6 +1041,58 @@ impl BridgeDriver for RpcBridgeProvider {
         let resp: WireEventPage = self.call_json("/v1/driver/history/backfill", &req, false)?;
         decode_event_page(resp)
     }
+    fn poll_events_with_attachments(
+        &self,
+        scope: &TenantScope,
+        integration_id: &IntegrationId,
+        cursor: Option<&BridgeEventCursor>,
+        limit: usize,
+    ) -> Result<BridgeRichEventPage, BridgeProviderFailure> {
+        let req = WirePollReq {
+            scope: WireScope::from(scope),
+            integration_id: integration_id.as_opaque().as_str().to_owned(),
+            cursor_b64: cursor.map(|c| b64_enc(&c.token)),
+            limit,
+        };
+        let resp: WireEventPage = self.call_json("/v1/driver/events/poll", &req, false)?;
+        decode_rich_event_page(resp)
+    }
+
+    fn execute_with_attachments(
+        &self,
+        action: &BridgeAction,
+        attachments: &[BridgeAttachmentPayload],
+    ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
+        let wire_attachments = attachments
+            .iter()
+            .map(|a| WireAttachment {
+                media_type: a.media_type.clone(),
+                file_name: a.file_name.clone(),
+                data_b64: b64_enc(&a.data),
+            })
+            .collect();
+        let req = WireExecuteReq {
+            action_id: action.action_id.as_opaque().as_str().to_owned(),
+            scope: WireScope::from(&action.scope),
+            integration_id: action.integration_id.as_opaque().as_str().to_owned(),
+            capability: action.capability as u8,
+            external_target_b64: b64_enc(&action.external_target),
+            canonical_message_id: action
+                .canonical_message_id
+                .as_ref()
+                .map(|m| m.as_opaque().as_str().to_owned()),
+            provider_payload_b64: b64_enc(&action.provider_payload),
+            attachment_ids: action
+                .attachment_ids
+                .iter()
+                .map(|a| a.as_opaque().as_str().to_owned())
+                .collect(),
+            attachments: wire_attachments,
+        };
+        let resp: WireExecuteResp = self.call_json("/v1/driver/actions/execute", &req, true)?;
+        decode_execute_response(resp)
+    }
+
 }
 
 #[cfg(test)]

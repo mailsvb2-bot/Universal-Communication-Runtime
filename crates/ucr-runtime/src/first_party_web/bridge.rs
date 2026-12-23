@@ -82,14 +82,36 @@ struct BridgePollRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BridgeAttachmentInput {
+    #[serde(default)]
+    media_type: Option<String>,
+    #[serde(default)]
+    file_name: Option<String>,
+    data_b64: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BridgeSendTextRequest {
     binding: Binding,
     provider_id: String,
     integration_id: String,
     external_conversation_id_b64: String,
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    attachments: Vec<BridgeAttachmentInput>,
     idempotency_key: String,
     canonical_message_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BridgeAttachmentGetRequest {
+    binding: Binding,
+    integration_id: String,
+    external_conversation_id_b64: String,
+    attachment_id: String,
 }
 
 fn scope_from_binding(binding: &Binding) -> Result<TenantScope, StatusCode> {
@@ -581,8 +603,26 @@ pub(super) fn dispatch(
                         .map_err(|_| StatusCode::BAD_REQUEST)
                 })
                 .transpose()?;
+            if input.attachments.len() > ucr_protocol::MAX_BRIDGE_ATTACHMENTS {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let mut decoded_attachments = Vec::with_capacity(input.attachments.len());
+            for att in &input.attachments {
+                use base64::Engine as _;
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(&att.data_b64)
+                    .map_err(|_| StatusCode::BAD_REQUEST)?;
+                if data.len() > ucr_protocol::MAX_BRIDGE_ATTACHMENT_BYTES {
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                decoded_attachments.push(ucr_model::BridgeAttachmentPayload {
+                    media_type: att.media_type.clone(),
+                    file_name: att.file_name.clone(),
+                    data,
+                });
+            }
             let outcome = supervisor
-                .send_personal_text(
+                .send_personal_message(
                     state.store.as_ref(),
                     driver.as_ref(),
                     &scope,
@@ -590,6 +630,7 @@ pub(super) fn dispatch(
                     &integration_id,
                     &ext_conv_id,
                     &input.text,
+                    &decoded_attachments,
                     &input.idempotency_key,
                     canonical_msg_id.as_ref(),
                     session_device.as_ref(),
@@ -601,6 +642,50 @@ pub(super) fn dispatch(
                     use base64::Engine as _;
                     base64::engine::general_purpose::STANDARD.encode(id)
                 }),
+            }))
+        }
+        "/v1/first-party/bridge/attachments/get" => {
+            let input: BridgeAttachmentGetRequest = parse(body)?;
+            ensure_binding(&input.binding, auth)?;
+            let scope = scope_from_binding(&auth.binding)?;
+            let integration_id = integration_id_from_str(&input.integration_id)?;
+            let Some(integration_id) = crate::bridge_supervisor::resolve_personal_integration(
+                state.store.as_ref(),
+                &scope,
+                &owner,
+                &integration_id,
+            )
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            else {
+                return Err(StatusCode::FORBIDDEN);
+            };
+            let ext_conv_id = {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(&input.external_conversation_id_b64)
+                    .map_err(|_| StatusCode::BAD_REQUEST)?
+            };
+            let attachment_id = ucr_model::AttachmentId::from_opaque(
+                OpaqueId::new(input.attachment_id).map_err(|_| StatusCode::BAD_REQUEST)?,
+            );
+            let payload = crate::bridge_supervisor::read_personal_dialog_attachment(
+                state.store.as_ref(),
+                &scope,
+                &owner,
+                &integration_id,
+                &ext_conv_id,
+                &attachment_id,
+            )
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+            use base64::Engine as _;
+            Ok(json!({
+                "attachmentId": attachment_id.as_opaque().as_str(),
+                "mediaType": payload.media_type,
+                "fileName": payload.file_name,
+                "sizeBytes": payload.data.len(),
+                "dataB64": base64::engine::general_purpose::STANDARD.encode(&payload.data),
+                "external": true,
+                "e2ee": false,
             }))
         }
         _ => Err(StatusCode::NOT_FOUND),
