@@ -3437,7 +3437,7 @@ function ucrStartNativeRtpHealth(pc){
   const tierReadySince=[0,0,0,0,0];
   let videoReadySince=0,videoReadyReportAt=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
-  let voiceFirstOverlapOwner=null,videoReadyFloorOwner=null;
+  let voiceFirstOverlapOwner=null,videoReadyFloorOwner=null,deferredSpeechRelease=null;
   let startupCameraProven=false,startupPrimedTrack=null,startupVideoReports=0,startupVideoReportAt=0,startupVideoProgressAt=0;
   let startupBorderlineHold=null;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
@@ -3886,8 +3886,12 @@ function ucrStartNativeRtpHealth(pc){
     const beforeVideoLoss=target;
     target=Math.min(target,videoLossCap);
     // No speculative video if even the minimum probe would crowd out speech.
+    // A paused direct camera cannot use a completed readiness window on
+    // the first high speech-buffer sample; keep the two-window rule for
+    // an already running encoding, where a single dip need not cut video.
+    const admittingIntoQueue=directMedia&&quality===0&&health.neteq?.last?.jbMs>=300;
     const promotionBlock=document.hidden?"background":cur.videoCpuLimited?"encoder-cpu":
-      health.audio.queuePressure?"speech-buffer":null;
+      health.audio.queuePressure||admittingIntoQueue?"speech-buffer":null;
     health.quality.promotionBlock=promotionBlock;
     const probeRoom=validBwe?Math.floor(bwe-reserve(audioTierBps[0])):0;
     const probeFits=probeRoom>=24000&&videoLossCap===4&&(voiceCap!==16000||bwe>=80000);
@@ -4048,6 +4052,7 @@ function ucrStartNativeRtpHealth(pc){
         completedHoldPicture=!!(fullBaseFits||completedHoldFloor);
         if(now-videoReadySince<3000&&!completedHoldPicture)return;
         videoReadyReportAt=0;videoReadyFloorOwner=null;
+        if(completedHoldPicture)deferredSpeechRelease=null;
         target=1;
       }else{
         if(!promotionBlock&&cleanHandover&&cur.aRemoteFresh){
@@ -4901,6 +4906,15 @@ function ucrStartNativeRtpHealth(pc){
     // Remote inbound RTCP reports describe our outgoing audio, not the
     // audio we receive. Keep probes suppressed for a short quiet window.
     const remoteLoss=cur.aRemoteLoss;
+    // Sender replacement retires readiness, never the existing conservative
+    // loss hold. A fresh report on the replacement starts a new window.
+    cur.verifiedRepair=pc.__ucrRecoveredPath??null;
+    if(prev&&(cur.audioSender!==prev.audioSender||
+       prev.verifiedRepair&&cur.verifiedRepair!==prev.verifiedRepair)){
+      cleanReports=0;videoReadySince=videoReadyReportAt=0;videoReadyFloorOwner=null;
+      voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;
+      deferredSpeechRelease=null;
+    }
     if(cur.aRemoteFresh){
       // A genuinely independent measurement supersedes an echoed fraction,
       // including a clean RR. Keep the original measured loss timers below;
@@ -4984,7 +4998,28 @@ function ucrStartNativeRtpHealth(pc){
     // Never refresh this proof from lifetime totals or across a new route.
     if(primeProgress){startupPrimeObserved=true;lastSentVideoAt=now;}
     if(prev&&!health.pairChanged&&cur.sealedVideo>prev.sealedVideo&&cur.framesEncoded>prev.framesEncoded)lastSentVideoAt=now;
-    void adaptNativeSender(cur,now,outboundLevel,receipt,speechHoldReleased);
+    // Loss release is an event observed by the stats owner. A concurrent
+    // setParameters/voice operation may make the camera owner skip that
+    // sample. Keep the release for one subsequent independent, clean RR
+    // from the exact sender and verified repair, without admitting on a
+    // cache, extending a loss hold, or borrowing the old path's evidence.
+    const releaseRepair=cur.verifiedRepair;
+    const releaseScope=quality===0&&cur.audioSender&&cur.audioSender===prev?.audioSender&&
+      releaseRepair?.pairId===selectedPairId&&now>=releaseRepair.at&&now-releaseRepair.at<=15000&&
+      lastHandoverAt!==null&&releaseRepair.at>=lastHandoverAt-1500&&!health.pairChanged&&!restarting&&
+      cur.dtls==="connected"&&cur.pair==="succeeded"&&(cur.ice==="connected"||cur.ice==="completed")&&
+      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&!cur.aRemoteEcho&&!outboundLevel&&
+      cleanReports>=3&&health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
+      Number.isFinite(bufferMs)&&bufferMs<300&&health.neteq.last?.concealedPct<5&&!document.hidden&&
+      canSendCamera()&&!pc.getSenders().some(s=>s.__ucrScreen&&s.track?.readyState==="live");
+    if(!releaseScope||deferredSpeechRelease&&
+       (deferredSpeechRelease.sender!==cur.audioSender||deferredSpeechRelease.repair!==releaseRepair||
+        deferredSpeechRelease.pairId!==selectedPairId||now-deferredSpeechRelease.at>2400||now<deferredSpeechRelease.at)){
+      deferredSpeechRelease=null;
+    }
+    if(speechHoldReleased&&releaseScope)deferredSpeechRelease={sender:cur.audioSender,repair:releaseRepair,pairId:selectedPairId,at:now};
+    const currentSpeechRelease=speechHoldReleased||!!deferredSpeechRelease&&!!releaseScope&&cur.aRemoteFresh;
+    void adaptNativeSender(cur,now,outboundLevel,receipt,currentSpeechRelease);
     // A user toggle may have arrived mid-restart. Even when the estimate
     // disappears or a promotion is waiting, apply the current camera intent.
     if(cameraDirty)void applyCameraIntent();
