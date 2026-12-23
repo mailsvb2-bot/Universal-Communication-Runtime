@@ -29,6 +29,7 @@ type Config struct {
 	ListenKind     string // "unix" or "tcp"
 	ListenAddr     string
 	HMACSecret     []byte
+	StateKey       [waStateKeyLen]byte
 	ProxyURL       string
 	StateDir       string
 	RequestTimeout time.Duration
@@ -40,6 +41,7 @@ type rawConfig struct {
 	ProviderID       string `json:"provider_id"`
 	ListenEndpoint   string `json:"listen_endpoint"`
 	HMACSecretFile   string `json:"hmac_secret_file"`
+	StateKeyFile     string `json:"state_key_file"`
 	ProxyURL         string `json:"proxy_url"`
 	StateDir         string `json:"state_dir"`
 	RequestTimeoutMs int64  `json:"request_timeout_ms"`
@@ -102,6 +104,23 @@ func ParseConfigJSON(data []byte) (*Config, error) {
 	if len(secret) < MinHMACSecretBytes {
 		return nil, fmt.Errorf("hmac secret must be at least %d bytes", MinHMACSecretBytes)
 	}
+	stateKeyPath := strings.TrimSpace(raw.StateKeyFile)
+	if stateKeyPath == "" {
+		stateKeyPath = strings.TrimSpace(os.Getenv("UCR_WHATSAPP_PERSONAL_STATE_KEY_FILE"))
+	}
+	var stateKey [waStateKeyLen]byte
+	if stateKeyPath != "" {
+		keyBytes, err := os.ReadFile(stateKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("read state_key_file: %w", err)
+		}
+		stateKey, err = ParseStateKeyBytes(keyBytes)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		stateKey = DeriveStateKeyFromHMAC(secret)
+	}
 	proxyURL := strings.TrimSpace(raw.ProxyURL)
 	if proxyURL != "" {
 		u, err := url.Parse(proxyURL)
@@ -132,6 +151,7 @@ func ParseConfigJSON(data []byte) (*Config, error) {
 		ListenKind:     kind,
 		ListenAddr:     addr,
 		HMACSecret:     secret,
+		StateKey:       stateKey,
 		ProxyURL:       proxyURL,
 		StateDir:       stateDir,
 		RequestTimeout: timeout,

@@ -17,9 +17,11 @@ pub const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_RPC_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub const CAPABILITY_TEXT: u8 = 1;
+pub const CAPABILITY_FILES: u8 = 5;
 pub const CAPABILITY_GROUP: u8 = 8;
 
 pub const PERMISSION_MESSAGE_CONTENT: u8 = 1;
+pub const PERMISSION_ATTACHMENT_REFERENCES: u8 = 2;
 pub const PERMISSION_EXTERNAL_IDENTITY: u8 = 3;
 pub const PERMISSION_INBOUND_EVENTS: u8 = 4;
 
@@ -422,6 +424,15 @@ pub struct WireEventPage {
     pub next_cursor_b64: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireAttachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    pub data_b64: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct WireInboundEvent {
     pub scope: WireScope,
@@ -432,6 +443,8 @@ pub struct WireInboundEvent {
     pub capability: u8,
     pub payload_b64: String,
     pub occurred_at_unix_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<WireAttachment>,
 }
 
 #[derive(Deserialize)]
@@ -444,6 +457,10 @@ pub struct WireExecuteReq {
     pub canonical_message_id: Option<String>,
     pub provider_payload_b64: String,
     pub attachment_ids: Vec<String>,
+    #[serde(default)]
+    pub attachments: Vec<WireAttachment>,
+    #[serde(default)]
+    pub planned_external_message_id_b64: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

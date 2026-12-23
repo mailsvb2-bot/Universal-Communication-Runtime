@@ -1,3 +1,5 @@
+use crate::backend::BackendAttachment;
+use crate::wire::{PERMISSION_ATTACHMENT_REFERENCES, WireAttachment};
 use std::{collections::HashMap, fmt, sync::Arc};
 
 #[cfg(unix)]
@@ -13,14 +15,14 @@ use crate::{
     backend::{BackendError, CodeSignInOutcome, QrPollOutcome, TelegramBackend},
     config::{ListenEndpoint, TelegramDriverConfig},
     wire::{
-        CAPABILITY_GROUP, CAPABILITY_TEXT, CHALLENGE_NONE, CHALLENGE_OTP, CHALLENGE_PHONE,
-        CHALLENGE_QR, CHALLENGE_TWO_FACTOR, LocalHttpRequest, PERMISSION_EXTERNAL_IDENTITY,
-        PERMISSION_INBOUND_EVENTS, PERMISSION_MESSAGE_CONTENT, WireAuthStartReq, WireAuthStartResp,
-        WireAuthSubmitReq, WireAuthSubmitResp, WireBackfillReq, WireDegradation, WireDialogPage,
-        WireDialogSummary, WireDialogsListReq, WireEventPage, WireExecuteReq, WireExecuteResp,
-        WireInboundEvent, WireManifest, WireOkResp, WirePollReq, WireScope, WireSessionReq,
-        WireSessionStatusResp, b64_dec, b64_enc, read_http_request, verify_driver_request,
-        write_http_response,
+        CAPABILITY_FILES, CAPABILITY_GROUP, CAPABILITY_TEXT, CHALLENGE_NONE, CHALLENGE_OTP,
+        CHALLENGE_PHONE, CHALLENGE_QR, CHALLENGE_TWO_FACTOR, LocalHttpRequest,
+        PERMISSION_EXTERNAL_IDENTITY, PERMISSION_INBOUND_EVENTS, PERMISSION_MESSAGE_CONTENT,
+        WireAuthStartReq, WireAuthStartResp, WireAuthSubmitReq, WireAuthSubmitResp,
+        WireBackfillReq, WireDegradation, WireDialogPage, WireDialogSummary, WireDialogsListReq,
+        WireEventPage, WireExecuteReq, WireExecuteResp, WireInboundEvent, WireManifest, WireOkResp,
+        WirePollReq, WireScope, WireSessionReq, WireSessionStatusResp, b64_dec, b64_enc,
+        read_http_request, verify_driver_request, write_http_response,
     },
 };
 
@@ -166,9 +168,10 @@ impl<B: TelegramBackend + 'static> DriverService<B> {
             sdk_max: [1, 0],
             protocol_min: [1, 0],
             protocol_max: [1, 0],
-            capabilities: vec![CAPABILITY_TEXT, CAPABILITY_GROUP],
+            capabilities: vec![CAPABILITY_TEXT, CAPABILITY_FILES, CAPABILITY_GROUP],
             permissions: vec![
                 PERMISSION_MESSAGE_CONTENT,
+                PERMISSION_ATTACHMENT_REFERENCES,
                 PERMISSION_EXTERNAL_IDENTITY,
                 PERMISSION_INBOUND_EVENTS,
             ],
@@ -480,9 +483,22 @@ impl<B: TelegramBackend + 'static> DriverService<B> {
                         external_event_id_b64: b64_enc(&e.external_event_id),
                         external_conversation_id_b64: b64_enc(&e.external_conversation_id),
                         external_actor_id_b64: e.external_actor_id.as_deref().map(b64_enc),
-                        capability: CAPABILITY_TEXT,
+                        capability: if e.attachments.is_empty() {
+                            CAPABILITY_TEXT
+                        } else {
+                            CAPABILITY_FILES
+                        },
                         payload_b64: b64_enc(e.text.as_bytes()),
                         occurred_at_unix_ms: e.occurred_at_unix_ms,
+                        attachments: e
+                            .attachments
+                            .into_iter()
+                            .map(|a| WireAttachment {
+                                media_type: a.media_type,
+                                file_name: a.file_name,
+                                data_b64: b64_enc(&a.data),
+                            })
+                            .collect(),
                     })
                     .collect(),
                 next_cursor_b64: page.next_cursor.as_deref().map(b64_enc),
@@ -520,9 +536,22 @@ impl<B: TelegramBackend + 'static> DriverService<B> {
                         external_event_id_b64: b64_enc(&e.external_event_id),
                         external_conversation_id_b64: b64_enc(&e.external_conversation_id),
                         external_actor_id_b64: e.external_actor_id.as_deref().map(b64_enc),
-                        capability: CAPABILITY_TEXT,
+                        capability: if e.attachments.is_empty() {
+                            CAPABILITY_TEXT
+                        } else {
+                            CAPABILITY_FILES
+                        },
                         payload_b64: b64_enc(e.text.as_bytes()),
                         occurred_at_unix_ms: e.occurred_at_unix_ms,
+                        attachments: e
+                            .attachments
+                            .into_iter()
+                            .map(|a| WireAttachment {
+                                media_type: a.media_type,
+                                file_name: a.file_name,
+                                data_b64: b64_enc(&a.data),
+                            })
+                            .collect(),
                     })
                     .collect(),
                 next_cursor_b64: page.next_cursor.as_deref().map(b64_enc),
@@ -540,7 +569,11 @@ impl<B: TelegramBackend + 'static> DriverService<B> {
         let Ok(req) = serde_json::from_slice::<WireExecuteReq>(body) else {
             return (400, br#"{"error":"invalid_json"}"#.to_vec());
         };
-        if req.capability != CAPABILITY_TEXT {
+        // Telegram random_id is mapped only in the send RPC response. Later history/poll
+        // events expose the server message id, so a preassigned random_id cannot identify
+        // the crash-window echo. Ignore any planned identifier and stay fail-open.
+        let _ = req.planned_external_message_id_b64.as_deref();
+        if req.capability != CAPABILITY_TEXT && req.capability != CAPABILITY_FILES {
             return json_ok(&WireExecuteResp {
                 external_message_id_b64: None,
                 degradation: Some(WireDegradation {
@@ -562,7 +595,28 @@ impl<B: TelegramBackend + 'static> DriverService<B> {
         let Ok(text) = std::str::from_utf8(&payload) else {
             return (400, br#"{"error":"payload_not_utf8"}"#.to_vec());
         };
-        match self.backend.send_text(&blob, &target, text).await {
+        let mut decoded_attachments = Vec::with_capacity(req.attachments.len());
+        for a in &req.attachments {
+            let Ok(data) = b64_dec(&a.data_b64) else {
+                return (400, br#"{"error":"invalid_attachment"}"#.to_vec());
+            };
+            if data.len() > 1_048_576 {
+                return (413, br#"{"error":"attachment_too_large"}"#.to_vec());
+            }
+            decoded_attachments.push(BackendAttachment {
+                media_type: a.media_type.clone(),
+                file_name: a.file_name.clone(),
+                data,
+            });
+        }
+        let send_res = if decoded_attachments.is_empty() {
+            self.backend.send_text(&blob, &target, text).await
+        } else {
+            self.backend
+                .send_with_attachments(&blob, &target, text, &decoded_attachments)
+                .await
+        };
+        match send_res {
             Ok(external_id) => json_ok(&WireExecuteResp {
                 external_message_id_b64: Some(b64_enc(&external_id)),
                 degradation: None,

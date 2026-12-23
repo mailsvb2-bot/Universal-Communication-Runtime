@@ -169,8 +169,8 @@ func (s *DriverServer) handleManifest(w http.ResponseWriter) {
 		SDKMax:       [2]uint32{1, 0},
 		ProtocolMin:  [2]uint32{1, 0},
 		ProtocolMax:  [2]uint32{1, 0},
-		Capabilities: []int{CapabilityText, CapabilityGroup},
-		Permissions:  []int{PermMessageBody, PermExternalIDs, PermInboundEvents},
+		Capabilities: []int{CapabilityText, CapabilityFiles, CapabilityGroup},
+		Permissions:  []int{PermMessageBody, PermAttachmentRefs, PermExternalIDs, PermInboundEvents},
 		Extensions:   []WireExtension{},
 	})
 }
@@ -512,9 +512,10 @@ func (s *DriverServer) writeEventPage(w http.ResponseWriter, scope WireScope, in
 			ExternalEventIDB64:        b64Enc(ev.ExternalEventID),
 			ExternalConversationIDB64: b64Enc(ev.ExternalConversationID),
 			ExternalActorIDB64:        actor,
-			Capability:                CapabilityText,
+			Capability:                wireEventCapability(ev),
 			PayloadB64:                b64Enc([]byte(ev.Text)),
 			OccurredAtUnixMs:          ev.OccurredAtUnixMs,
+			Attachments:               encodeWireAttachments(ev.Attachments),
 		})
 	}
 	var next *string
@@ -534,7 +535,7 @@ func (s *DriverServer) handleActionsExecute(ctx context.Context, w http.Response
 		s.writeSignedJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
 		return
 	}
-	if req.Capability != CapabilityText {
+	if req.Capability != CapabilityText && req.Capability != CapabilityFiles {
 		s.writeSignedJSON(w, http.StatusOK, WireExecuteResp{
 			Degradation: &WireDegradation{
 				Requested: req.Capability,
@@ -559,11 +560,55 @@ func (s *DriverServer) handleActionsExecute(ctx context.Context, w http.Response
 		return
 	}
 	text := strings.TrimSpace(string(payloadBytes))
-	if text == "" {
+	if text == "" && len(req.Attachments) == 0 {
 		s.writeSignedJSON(w, http.StatusBadRequest, map[string]string{"error": "empty_text"})
 		return
 	}
-	msgID, err := s.backend.SendText(ctx, sessionCacheKey(req.Scope, req.IntegrationID), blob, target, string(payloadBytes))
+	var plannedExternalID []byte
+	if req.PlannedExternalMessageIDB64 != nil && *req.PlannedExternalMessageIDB64 != "" {
+		plannedExternalID, err = b64Dec(*req.PlannedExternalMessageIDB64)
+		if err != nil {
+			s.writeSignedJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_planned_external_message_id"})
+			return
+		}
+	}
+	plannedMessageID, err := parsePlannedWhatsAppMessageID(target, plannedExternalID)
+	if err != nil {
+		s.writeSignedJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_planned_external_message_id"})
+		return
+	}
+	var msgID []byte
+	if len(req.Attachments) > 0 {
+		sender, ok := s.backend.(WhatsAppAttachmentSender)
+		if !ok {
+			s.writeSignedJSON(w, http.StatusOK, WireExecuteResp{
+				Degradation: &WireDegradation{
+					Requested: req.Capability,
+					Reason:    "unsupported_capability",
+				},
+			})
+			return
+		}
+		decoded := make([]BackendAttachment, 0, len(req.Attachments))
+		for _, a := range req.Attachments {
+			raw, decErr := b64Dec(a.DataB64)
+			if decErr != nil || len(raw) > 1048576 {
+				s.writeSignedJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_attachment"})
+				return
+			}
+			mt, fn := "", ""
+			if a.MediaType != nil {
+				mt = *a.MediaType
+			}
+			if a.FileName != nil {
+				fn = *a.FileName
+			}
+			decoded = append(decoded, BackendAttachment{MediaType: mt, FileName: fn, Data: raw})
+		}
+		msgID, err = sender.SendWithAttachments(ctx, sessionCacheKey(req.Scope, req.IntegrationID), blob, target, string(payloadBytes), decoded, plannedMessageID)
+	} else {
+		msgID, err = s.backend.SendText(ctx, sessionCacheKey(req.Scope, req.IntegrationID), blob, target, string(payloadBytes), plannedMessageID)
+	}
 	if err != nil {
 		s.writeBackendErr(w, err)
 		return
@@ -597,4 +642,35 @@ func ListenLocal(cfg *Config) (net.Listener, error) {
 		return nil, fmt.Errorf("listen tcp %s: %w", cfg.ListenAddr, err)
 	}
 	return ln, nil
+}
+
+func wireEventCapability(ev BackendMessageEvent) uint8 {
+	if len(ev.Attachments) > 0 {
+		return CapabilityFiles
+	}
+	return CapabilityText
+}
+
+func encodeWireAttachments(list []BackendAttachment) []WireAttachment {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]WireAttachment, 0, len(list))
+	for _, a := range list {
+		var mt, fn *string
+		if a.MediaType != "" {
+			v := a.MediaType
+			mt = &v
+		}
+		if a.FileName != "" {
+			v := a.FileName
+			fn = &v
+		}
+		out = append(out, WireAttachment{
+			MediaType: mt,
+			FileName:  fn,
+			DataB64:   b64Enc(a.Data),
+		})
+	}
+	return out
 }

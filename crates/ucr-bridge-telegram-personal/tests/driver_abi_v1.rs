@@ -179,6 +179,7 @@ impl TelegramBackend for FakeTelegramBackend {
                     external_actor_id: Some(b"tg:user:555".to_vec()),
                     text: "Historical hello".to_owned(),
                     occurred_at_unix_ms: 1_700_000_000_100,
+                    attachments: vec![],
                 }],
                 next_cursor: Some(b"1".to_vec()),
             })
@@ -199,6 +200,7 @@ impl TelegramBackend for FakeTelegramBackend {
                     external_actor_id: Some(b"tg:user:555".to_vec()),
                     text: "Live inbound".to_owned(),
                     occurred_at_unix_ms: 1_700_000_000_200,
+                    attachments: vec![],
                 }],
                 next_cursor: Some(b"cur-2".to_vec()),
             })

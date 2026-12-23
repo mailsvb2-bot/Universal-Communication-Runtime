@@ -3429,8 +3429,14 @@ function ucrStartNativeRtpHealth(pc){
   // subscriber observation is not a second independent downstream loss.
   function ucrCurrentHeldAudioReport(cur,receipt,now){
     const m=receipt?.merge,d=receipt?.directional;
-    if(!cur.aRemoteFresh||cur.aRemoteEcho||!Number.isFinite(cur.aRemoteLoss)||!m||!d||!m.heldSerial||d.serial!==m.heldSerial||
-       d.fraction!==m.merged||m.raw/256>=0.01||m.merged/256<0.05||
+    // The wire identity, not the magnitude of the merged loss or a
+    // changed browser cumulative counter, identifies a held observation.
+    // Moderate held reports can arrive on the *stationary* peer too. An
+    // echo is eligible for matching only; it is never a new independent
+    // observation. A real new downstream serial or raw ingress loss is
+    // handled by the existing independent-report rules.
+    if((!cur.aRemoteFresh&&!cur.aRemoteEcho)||!Number.isFinite(cur.aRemoteLoss)||!m||!d||!m.heldSerial||d.serial!==m.heldSerial||
+       d.fraction!==m.merged||m.raw/256>=0.01||m.merged/256<0.01||
        Math.abs(cur.aRemoteLoss-m.merged/256)>1e-8||!Number.isFinite(cur.rtt)||cur.rtt<0||cur.rtt>0.5||
        !Number.isFinite(m.observedAt)||m.observedAt>now||now-m.observedAt>1500||
        (Number.isFinite(cur.aRemotePriorAt)&&m.observedAt-Math.max(100,cur.rtt*1000)<=cur.aRemotePriorAt))return null;
@@ -4116,7 +4122,8 @@ function ucrStartNativeRtpHealth(pc){
       health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
       Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
-      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&(!cur.aRemoteEcho||cappedRepairMotion&&calmRepairEcho)&&
+      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&(!cur.aRemoteEcho||cappedRepairMotion&&calmRepairEcho||
+        repeatedBorrow&&cur.aRemoteLoss<0.05)&&
       cur.vRemoteLoss!==null&&(cur.vRemoteLoss<0.01||cappedRepairMotion)&&
       lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
       (cappedRepairMotion||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500)&&
@@ -4604,17 +4611,52 @@ function ucrStartNativeRtpHealth(pc){
     const higherCadenceProof=cadenceAdmission&&!directionalCadence&&currentCadenceReceipt&&
       fast.received===fast.sent&&cleanReports>=2&&cur.aRemoteFresh&&outboundLevel===0&&
       cur.aRemoteLoss<0.01&&cur.vRemoteLoss<0.01;
+    // The independently earned frame cadence belongs to the applied live
+    // camera and speech sender, not to the latest RR arrival. A cached
+    // clean report is not a new vote, but dropping 15 -> 8 -> 15 fps at
+    // every RTCP interval needlessly disturbs the encoder and receiver.
+    // Keep only the already applied ceiling, with *current* exact ingress,
+    // recent clean reports in both directions and the same configured
+    // track/route. Recompute the wire budget every sample. Missing proof,
+    // a replaced sender, changed route, or actual pressure ends retention.
+    const retainedHighCadence=cadenceAdmission&&!directionalCadence&&currentCadenceReceipt&&
+      fast.received===fast.sent&&cleanReports>=2&&outboundLevel===0&&!cur.aRemoteEcho&&
+      cur.aRemoteLoss<0.01&&cur.vRemoteLoss<0.01&&quality===1&&qualityVideoCap===24000&&
+      qualityVideoFps>8&&qualityVideoFps<=15&&cur.audioSender&&cur.audioSender===prev?.audioSender&&
+      cur.videoSender&&cur.videoSender===prev?.videoSender&&Number.isFinite(cur.aRemoteAgeMs)&&
+      cur.aRemoteAgeMs<=1500&&Number.isFinite(cur.vRemoteAgeMs)&&cur.vRemoteAgeMs<=1500&&
+      lastSentVideoAt===now&&pc.getSenders().some(s=>!s.__ucrScreen&&s.track?.kind==="video"&&configuredTracks.get(s)===s.track);
     const retainedCadence=quality===1&&qualityVideoCap===24000&&qualityVideoFps>=6&&qualityVideoFps<=8&&cleanReports>=2;
-    const earnedCadence=higherCadenceProof?15:freshCadenceProof?8:retainedCadence?qualityVideoFps:5;
+    const earnedCadence=higherCadenceProof?15:retainedHighCadence?qualityVideoFps:freshCadenceProof?8:retainedCadence?qualityVideoFps:5;
+    health.quality.highCadenceRetained=!!retainedHighCadence&&!higherCadenceProof;
     // A verified, bounded picture may retain movement with measured
     // modest loss, but gets a stricter wire budget than a clean path.
     // Do not turn that evidence into a bitrate or speech-tier promotion.
     const motionCadence=!!boundedMotionProof&&videoLossCap===4&&cur.vRemoteLoss<0.01&&(outboundLevel>0||cur.aRemoteLoss>=0.01)&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve;
+    // A held observation may retain the applied moving floor, never raise
+    // its frame cadence. Only independent measured evidence earns more.
     const motionCeiling=cur.aRemoteLoss>=0.05?10:15;
-    const lowCameraFps=motionCadence?Math.max(budgetedCadence(0.85,8),budgetedCadence(0.75,motionCeiling)):
+    const measuredCadence=Math.max(budgetedCadence(0.85,8),budgetedCadence(0.75,motionCeiling));
+    const lowCameraFps=motionCadence?cur.aRemoteEcho?Math.min(qualityVideoFps??5,measuredCadence):measuredCadence:
       cadenceAdmission?Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8,earnedCadence)):5;
     const fasterLowCamera=lowCameraFps>5;
     health.quality.directionalCadence=fasterLowCamera&&!!directionalCadence;
+    // Record the actual controller decision, not a reconstruction from
+    // later browser counters. The fixture can distinguish loss, a stale
+    // report, a shrinking wire budget, and a real encoder limitation.
+    health.quality.cadenceProof={appliedBefore:qualityVideoFps,boundedChosen:target===1&&videoCap===24000?lowCameraFps:null,
+      receiptCurrent:!!currentCadenceReceipt,independentHigh:!!higherCadenceProof,
+      retainedHigh:!!retainedHighCadence,measuredMotion:!!motionCadence,
+      roomFps:validBwe&&Number.isFinite(voiceReserveForCadence)?budgetedCadence(0.8,15):null,block:cadenceAdmission||motionCadence?null:
+        !directMedia||screenOn||target!==1||videoCap!==24000||probing||thumbnail||improve?"picture-mode":
+        !validBwe?"unknown-budget":!videoProgress?"no-encoded-progress":
+        health.pairChanged||decisionGap||document.hidden||cur.pair!=="succeeded"||cur.dtls!=="connected"||
+        !(cur.ice==="connected"||cur.ice==="completed")?"route":
+        !canSendCamera()||cur.videoCpuLimited?"encoder-or-intent":
+        !health.audio.freshPlayout||health.audio.queuePressure||health.audio.lossPressure?"speech-pressure":
+        !(concealment<5||directionalCadence)||!(health.neteq.last?.jbMs<300)?"speech-playout":
+        cur.aRemoteLoss===null||cur.aRemoteLoss>=0.05||outboundLevel>=4?"speech-report":
+        cur.vRemoteLoss===null||cur.vRemoteLoss>=0.04?"video-report":"unproven-picture"};
     const cadenceChanged=target>0&&videoCap!==null&&videoCap<80000&&!probing&&!thumbnail&&qualityVideoFps!==lowCameraFps;
     const configured=senders.every(sender=>configuredTracks.get(sender)===sender.track);
     if(configured&&!compositionChanged&&!cameraDirty&&!cadenceChanged&&screenParamsDirty&&target===quality&&
@@ -5787,6 +5829,7 @@ function ucrStartNativeRtpHealth(pc){
       fastIngress:receipt?.fast?{windows:receipt.fast.windows,sent:receipt.fast.sent,received:receipt.fast.received,ageMs:age(receipt.fast.at)}:null,
       motionIngress:receipt?.motionIngress?{windows:receipt.motionIngress.windows,sent:receipt.motionIngress.sent,received:receipt.motionIngress.received,ageMs:age(receipt.motionIngress.at)}:null,
       measuredMotionRetained:health.quality.measuredMotionRetained===true,
+      cadenceProof:health.quality.cadenceProof??null,
       downlink:receipt?.directional?{fraction:receipt.directional.fraction,ageMs:age(receipt.directional.observedAt)}:null,
       receiptVersion:pc.__ucrReceipts?.version??null,
       receiptLane:typeof e2eeAudioChannel!=="undefined"&&e2eeAudioChannel&&pc.__ucrReceipts?.channel===e2eeAudioChannel?"audio":pc.__ucrReceipts?.channel?"legacy":null,

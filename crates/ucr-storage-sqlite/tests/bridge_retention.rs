@@ -297,3 +297,79 @@ fn v60_dedupe_rows_migrate_hashed_to_v61() {
     }
     cleanup(&path);
 }
+
+#[test]
+fn bounded_retention_prunes_oldest_above_cap_while_keeping_recent_antireplay() {
+    let path = db_path("bounded-retention");
+    {
+        let store = SqliteLocalStore::open(&path).expect("open");
+        store
+            .install_bridge_registration(&registration())
+            .expect("register");
+        for i in 0_u32..12 {
+            let id = format!("ev-{i:02}");
+            let cur = format!("cur-{i:02}");
+            assert_eq!(
+                commit(&store, &page(vec![event(id.as_bytes())], cur.as_bytes()))
+                    .events
+                    .len(),
+                1
+            );
+        }
+        let observer = Connection::open(&path).expect("observer");
+        // Age the first 6 rows to ancient timestamps and keep the newest 6 fresh.
+        for i in 0_u32..6 {
+            let id = format!("ev-{i:02}");
+            let key = ucr_protocol::bridge_inbound_dedupe_key(id.as_bytes());
+            observer
+                .execute(
+                    "UPDATE bridge_inbound_seen_v61 SET seen_at_unix_ms=?1 WHERE event_key=?2",
+                    rusqlite::params![i64::from(i) + 1, key.as_slice()],
+                )
+                .expect("age row");
+        }
+        // Cap to 8 entries with min_retain=6 and 1-hour max age: oldest 4 aged rows are pruned.
+        let removed = store
+            .prune_bridge_inbound_seen_for_integration(
+                &scope(),
+                &integration(),
+                8,
+                6,
+                3_600_000,
+                1_000_000_000_000,
+            )
+            .expect("prune");
+        assert_eq!(removed, 6, "all 6 aged rows above min_retain=6 pruned");
+        let count: i64 = observer
+            .query_row("SELECT count(*) FROM bridge_inbound_seen_v61", [], |r| {
+                r.get(0)
+            })
+            .expect("count");
+        assert_eq!(count, 6);
+        // Recent keys still deduplicate and detect tampered fingerprints.
+        assert!(
+            commit(&store, &page(vec![event(b"ev-11")], b"cur-dup"))
+                .events
+                .is_empty()
+        );
+        // Further cap to 4 entries evicts 2 oldest of the remaining 6.
+        let removed2 = store
+            .prune_bridge_inbound_seen_for_integration(
+                &scope(),
+                &integration(),
+                4,
+                4,
+                0,
+                1_000_000_000_000,
+            )
+            .expect("prune cap");
+        assert_eq!(removed2, 2);
+        let count2: i64 = observer
+            .query_row("SELECT count(*) FROM bridge_inbound_seen_v61", [], |r| {
+                r.get(0)
+            })
+            .expect("count2");
+        assert_eq!(count2, 4);
+    }
+    cleanup(&path);
+}

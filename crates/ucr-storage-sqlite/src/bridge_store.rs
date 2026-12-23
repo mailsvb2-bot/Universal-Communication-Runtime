@@ -11,8 +11,9 @@ use ucr_model::{
     NamespaceId, OpaqueId, PrincipalId, ProtocolExtension, ProtocolVersion, TenantId, TenantScope,
 };
 use ucr_protocol::{
-    bridge_manifest_supports, canonical_bridge_registration, validate_bridge_action_record,
-    validate_bridge_action_transition, validate_bridge_registration_transition,
+    MAX_BRIDGE_EXTERNAL_ID_LEN, bridge_manifest_supports, canonical_bridge_registration,
+    validate_bridge_action_record, validate_bridge_action_transition,
+    validate_bridge_registration_transition,
 };
 
 use super::{
@@ -442,7 +443,25 @@ impl BridgeActionStore for SqliteLocalStore {
         next.acceptance.clone_from(&desired_acceptance);
         validate_bridge_action_record(&next).map_err(|_| DurableStoreError::InvalidRecord)?;
         let namespace = namespace_storage_key(scope);
+        let planned_external_message_id =
+            load_action_external_message_id(&transaction, scope, action_id)?;
+        if next_state == BridgeActionState::Accepted
+            && let Some(planned) = planned_external_message_id.as_deref()
+            && desired_acceptance
+                .as_ref()
+                .and_then(|acceptance| acceptance.external_message_id.as_deref())
+                != Some(planned)
+        {
+            return Err(DurableStoreError::Conflict);
+        }
         let acceptance_columns = encode_acceptance_columns(desired_acceptance.as_ref());
+        let stored_external_message_id = match next_state {
+            BridgeActionState::Accepted => acceptance_columns.external_message_id.clone(),
+            BridgeActionState::InFlight | BridgeActionState::AcceptanceUnknown => {
+                planned_external_message_id
+            }
+            BridgeActionState::Prepared | BridgeActionState::FailedNotAccepted => None,
+        };
         transaction
             .execute(
                 "UPDATE bridge_actions SET state=?5, external_message_id=?6, degradation_requested=?7, degradation_fallback=?8, degradation_reason=?9, generation=?10 WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND action_id=?4",
@@ -452,7 +471,7 @@ impl BridgeActionStore for SqliteLocalStore {
                     namespace.value,
                     action_id.as_opaque().as_str(),
                     encode_action_state(next_state),
-                    acceptance_columns.external_message_id,
+                    stored_external_message_id,
                     acceptance_columns.degradation_requested,
                     acceptance_columns.degradation_fallback,
                     acceptance_columns.degradation_reason,
@@ -892,12 +911,17 @@ fn decode_acceptance_columns(
     reason: Option<&str>,
 ) -> Result<Option<BridgeProviderAcceptance>, DurableStoreError> {
     if state != BridgeActionState::Accepted {
-        if external_message_id.is_some()
-            || requested.is_some()
-            || fallback.is_some()
-            || reason.is_some()
-        {
+        if requested.is_some() || fallback.is_some() || reason.is_some() {
             return Err(DurableStoreError::Corrupt);
+        }
+        if let Some(planned) = external_message_id.as_deref() {
+            let unresolved = matches!(
+                state,
+                BridgeActionState::InFlight | BridgeActionState::AcceptanceUnknown
+            );
+            if !unresolved || planned.is_empty() || planned.len() > MAX_BRIDGE_EXTERNAL_ID_LEN {
+                return Err(DurableStoreError::Corrupt);
+            }
         }
         return Ok(None);
     }
@@ -976,6 +1000,87 @@ CREATE TABLE bridge_ingress_halts (
  REFERENCES bridge_registrations(tenant_id,namespace_present,namespace_id,integration_id)
 ) WITHOUT ROWID;
 ";
+
+/// Default maximum number of hashed inbound dedupe keys kept per integration in
+/// `bridge_inbound_seen_v61`. Bounds storage growth while preserving anti-replay across a large
+/// recent window (canonical deterministic `message_id` also remains idempotent in `messages`).
+pub const DEFAULT_BRIDGE_INBOUND_SEEN_MAX_ENTRIES: usize = 50_000;
+/// Minimum number of newest hashed dedupe keys always retained per integration before age-based
+/// pruning is allowed to evict old rows.
+pub const DEFAULT_BRIDGE_INBOUND_SEEN_MIN_RETAIN: usize = 10_000;
+/// Default age threshold (30 days) for pruning excess rows beyond `DEFAULT_BRIDGE_INBOUND_SEEN_MIN_RETAIN`.
+pub const DEFAULT_BRIDGE_INBOUND_SEEN_MAX_AGE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Copy)]
+struct BridgeInboundSeenRetention {
+    max_entries: usize,
+    min_retain: usize,
+    max_age_ms: i64,
+    now_unix_ms: i64,
+}
+
+fn prune_bridge_inbound_seen_in_tx(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    ns: &crate::NamespaceStorageKey<'_>,
+    integration_id: &str,
+    retention: BridgeInboundSeenRetention,
+) -> Result<usize, DurableStoreError> {
+    let total: i64 = tx
+        .query_row(
+            "SELECT count(*) FROM bridge_inbound_seen_v61 WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND integration_id=?4",
+            params![tenant, ns.present, ns.value, integration_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| map_sqlite_error(&e))?;
+    let max_keep = i64::try_from(retention.max_entries).unwrap_or(i64::MAX);
+    let min_keep =
+        i64::try_from(retention.min_retain.min(retention.max_entries)).unwrap_or(max_keep);
+    if total <= min_keep {
+        return Ok(0);
+    }
+    let mut removed: usize = 0;
+    if retention.max_age_ms > 0 {
+        let cutoff = retention.now_unix_ms.saturating_sub(retention.max_age_ms);
+        let age_budget = total - min_keep;
+        if age_budget > 0 {
+            let deleted = tx
+                .execute(
+                    "DELETE FROM bridge_inbound_seen_v61
+                     WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND integration_id=?4
+                       AND event_key IN (
+                           SELECT event_key FROM bridge_inbound_seen_v61
+                           WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND integration_id=?4
+                             AND seen_at_unix_ms < ?5
+                           ORDER BY seen_at_unix_ms ASC, event_key ASC
+                           LIMIT ?6
+                       )",
+                    params![tenant, ns.present, ns.value, integration_id, cutoff, age_budget],
+                )
+                .map_err(|e| map_sqlite_error(&e))?;
+            removed = removed.saturating_add(deleted);
+        }
+    }
+    let remaining = total.saturating_sub(i64::try_from(removed).unwrap_or(i64::MAX));
+    if remaining > max_keep {
+        let overflow = remaining - max_keep;
+        let deleted = tx
+            .execute(
+                "DELETE FROM bridge_inbound_seen_v61
+                 WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND integration_id=?4
+                   AND event_key IN (
+                       SELECT event_key FROM bridge_inbound_seen_v61
+                       WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND integration_id=?4
+                       ORDER BY seen_at_unix_ms ASC, event_key ASC
+                       LIMIT ?5
+                   )",
+                params![tenant, ns.present, ns.value, integration_id, overflow],
+            )
+            .map_err(|e| map_sqlite_error(&e))?;
+        removed = removed.saturating_add(deleted);
+    }
+    Ok(removed)
+}
 
 fn store_now_unix_ms() -> i64 {
     std::time::SystemTime::now()
@@ -1233,6 +1338,20 @@ impl ucr_core::BridgeIngressStore for SqliteLocalStore {
             )
             .map_err(|e| map_sqlite_error(&e))?;
             events.push(event.clone());
+        }
+        if !events.is_empty() {
+            let _ = prune_bridge_inbound_seen_in_tx(
+                &tx,
+                tenant,
+                &ns,
+                id,
+                BridgeInboundSeenRetention {
+                    max_entries: DEFAULT_BRIDGE_INBOUND_SEEN_MAX_ENTRIES,
+                    min_retain: DEFAULT_BRIDGE_INBOUND_SEEN_MIN_RETAIN,
+                    max_age_ms: DEFAULT_BRIDGE_INBOUND_SEEN_MAX_AGE_MS,
+                    now_unix_ms: now,
+                },
+            )?;
         }
         if history_gap {
             tx.execute("DELETE FROM bridge_ingress_halts WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND integration_id=?4",
@@ -1832,8 +1951,44 @@ impl SqliteLocalStore {
             .map_err(|e| map_sqlite_error(&e))
     }
 
-    /// Returns `true` when an accepted outbound bridge action of `integration_id` was assigned
-    /// exactly `external_message_id` by the provider. Used to recognise the echo of a message
+    /// Prunes excess `bridge_inbound_seen_v61` rows for one integration while preserving at least
+    /// `min_retain.min(max_entries)` newest keys and capping total rows at `max_entries`.
+    ///
+    /// # Errors
+    /// Returns explicit storage failures.
+    pub fn prune_bridge_inbound_seen_for_integration(
+        &self,
+        scope: &TenantScope,
+        integration_id: &IntegrationId,
+        max_entries: usize,
+        min_retain: usize,
+        max_age_ms: i64,
+        now_unix_ms: i64,
+    ) -> Result<usize, DurableStoreError> {
+        let ns = namespace_storage_key(scope);
+        let mut connection = self.lock_connection()?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| map_sqlite_error(&e))?;
+        let removed = prune_bridge_inbound_seen_in_tx(
+            &tx,
+            scope.tenant_id.as_opaque().as_str(),
+            &ns,
+            integration_id.as_opaque().as_str(),
+            BridgeInboundSeenRetention {
+                max_entries,
+                min_retain,
+                max_age_ms,
+                now_unix_ms,
+            },
+        )?;
+        tx.commit().map_err(|e| map_sqlite_error(&e))?;
+        Ok(removed)
+    }
+
+    /// Returns `true` when an outbound bridge action of `integration_id` is bound to exactly
+    /// `external_message_id`. Binding is either a provider-accepted id or a provider-recognized
+    /// id persisted before the send left the driver. Used to recognise the echo of a message
     /// that UCR itself sent, so it is not imported a second time.
     ///
     /// # Errors
@@ -1851,7 +2006,7 @@ impl SqliteLocalStore {
             .map_err(|_| DurableStoreError::Internal)?;
         guard
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM bridge_actions WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND integration_id=?4 AND state='accepted' AND external_message_id=?5)",
+                "SELECT EXISTS(SELECT 1 FROM bridge_actions WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND integration_id=?4 AND external_message_id=?5 AND state IN ('accepted','in_flight','acceptance_unknown'))",
                 params![
                     scope.tenant_id.as_opaque().as_str(),
                     namespace.present,
@@ -1863,6 +2018,81 @@ impl SqliteLocalStore {
             )
             .map_err(|e| map_sqlite_error(&e))
     }
+
+    /// Persists a provider-recognized outbound identifier on an unresolved action before the
+    /// send leaves the driver. The identifier is not acceptance evidence.
+    ///
+    /// # Errors
+    /// Returns validation, conflict, or storage failures.
+    pub fn record_planned_bridge_action_external_message_id(
+        &self,
+        scope: &TenantScope,
+        action_id: &BridgeActionId,
+        external_message_id: &[u8],
+    ) -> Result<DurableRecordStatus, DurableStoreError> {
+        if external_message_id.is_empty() || external_message_id.len() > MAX_BRIDGE_EXTERNAL_ID_LEN
+        {
+            return Err(DurableStoreError::InvalidRecord);
+        }
+        let mut connection = self.lock_connection()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| map_sqlite_error(&error))?;
+        let current = load_action_from(&transaction, scope, action_id)?
+            .ok_or(DurableStoreError::InvalidRecord)?;
+        if !matches!(
+            current.state,
+            BridgeActionState::InFlight | BridgeActionState::AcceptanceUnknown
+        ) {
+            return Err(DurableStoreError::InvalidRecord);
+        }
+        let existing = load_action_external_message_id(&transaction, scope, action_id)?;
+        if existing.as_deref() == Some(external_message_id) {
+            return Ok(DurableRecordStatus::Duplicate);
+        }
+        if existing.is_some() {
+            return Err(DurableStoreError::Conflict);
+        }
+        let namespace = namespace_storage_key(scope);
+        transaction
+            .execute(
+                "UPDATE bridge_actions SET external_message_id=?5 WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND action_id=?4 AND external_message_id IS NULL",
+                params![
+                    scope.tenant_id.as_opaque().as_str(),
+                    namespace.present,
+                    namespace.value,
+                    action_id.as_opaque().as_str(),
+                    external_message_id,
+                ],
+            )
+            .map_err(|error| map_sqlite_error(&error))?;
+        transaction
+            .commit()
+            .map_err(|error| map_sqlite_error(&error))?;
+        Ok(DurableRecordStatus::Persisted)
+    }
+}
+
+fn load_action_external_message_id(
+    connection: &Connection,
+    scope: &TenantScope,
+    action_id: &BridgeActionId,
+) -> Result<Option<Vec<u8>>, DurableStoreError> {
+    let namespace = namespace_storage_key(scope);
+    connection
+        .query_row(
+            "SELECT external_message_id FROM bridge_actions WHERE tenant_id=?1 AND namespace_present=?2 AND namespace_id=?3 AND action_id=?4",
+            params![
+                scope.tenant_id.as_opaque().as_str(),
+                namespace.present,
+                namespace.value,
+                action_id.as_opaque().as_str(),
+            ],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()
+        .map_err(|error| map_sqlite_error(&error))?
+        .ok_or(DurableStoreError::InvalidRecord)
 }
 
 impl BridgeExternalContactStore for SqliteLocalStore {

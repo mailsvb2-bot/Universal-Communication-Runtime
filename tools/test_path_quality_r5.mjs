@@ -2887,6 +2887,40 @@ await check("R15 10–15 fps is earned only on an independently clean bounded pi
     }else assert.ok((h.quality.videoFps??0)<=8,mode);
   }
 });
+await check("R15 a proven high-motion floor survives a cached clean report only on its exact live sender and budget",async()=>{
+  for(const mode of ["cache","lower-budget","stale-report","missing-receipt","stale-receipt","new-sender","new-camera","fresh-loss","queue","background"]){
+    const s=audioQueue(senderWithFeedback(262274)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let audioId="speech",videoId="camera",receipt=true,receiptAge=0;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:audioId,ssrc:17});
+      Object.assign(rows.get("ov"),{id:videoId,pliCount:0});return rows;};
+    s.c.ucrRtpReceipt=()=>receipt?{flowing:1,delta:8,at:s.now,fast:{windows:3,sent:37,received:37,since:s.now-750,at:s.now-receiptAge}}:null;
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.remoteLoss=0;st.videoLoss=0;});
+    await s.step(2,st=>{st.bwe=262274;st.remoteLoss=0;st.videoLoss=0;});
+    const h=H(s),earned=h.quality.videoFps,speech=h.quality.audioCapBps;
+    assert.equal(h.quality.videoCapBps,24000,mode+" initial cap");
+    assert.equal(earned,15,mode+" earned cadence");
+    s.reportTimestamp=s.now;s.videoTimestamp=s.now;
+    if(mode==="new-sender")audioId="replacement";
+    if(mode==="new-camera"){videoId="replacement-camera";pc.getSenders()[1].track={...s.camera};}
+    if(mode==="missing-receipt")receipt=false;
+    if(mode==="stale-receipt")receiptAge=1000;
+    if(mode==="background")s.c.document.hidden=true;
+    if(mode==="queue")s.bufferMs=500;
+    if(mode==="fresh-loss"){s.reportTimestamp=null;s.remoteLoss=.08;s.remoteLost+=6;}
+    await s.step(1,st=>{if(mode==="lower-budget")st.bwe=200000;});
+    if(mode==="stale-report"||mode==="queue")await s.step(1);
+    if(mode==="cache"){
+      assert.equal(h.quality.videoFps,earned,"a clean cached RR with live receipts must not introduce a needless cadence oscillation");
+      assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.audioCapBps,speech);
+    }else if(mode==="lower-budget"){
+      assert.ok(h.quality.videoFps<earned,"budget is recomputed even while retaining the earned cadence");
+      assert.ok(Math.max(h.voice.measuredWireBps,s.c.ucrVoiceWireBps(h.quality.audioCapBps,h.voice.overheadBytes,h.voice.budgetPtime))+28000+h.quality.videoFps*2*8*Math.max(160,h.voice.overheadBytes)<=s.bwe*.8);
+    }else assert.ok(h.quality.videoFps<=8,mode+" cannot reuse stale high-motion proof");
+  }
+});
+
 await check("R15 gradual thumbnail cadence spends only the measured residual wire budget",async()=>{
   for(const [budget,fps] of [[186000,5],[188000,6],[192000,7],[194000,8]]){
     const s=audioQueue(senderWithFeedback(budget));s.cameraInitiallyFlowing=true;
@@ -3014,6 +3048,45 @@ await check("R15 old held severe feedback must not restart the real severe-loss 
     assert.equal(h.last.cameraRecovery.feedback,"independent");
     assert.equal(h.audio.outboundLossLevel,current>=.05?4:current>=.03?3:0,"severity belongs to independent current evidence");
     assert.ok(h.quality.videoCapBps<=100000,"no promotion on adverse feedback");
+  }
+});
+
+await check("R15 the stationary peer retains a moving floor on the same moderate SFU observation, without duplicating loss",async()=>{
+  for(const mode of ["held-new-count","held-echo","unknown","new-held","raw-loss","old-report","changed-sender","narrow-budget","local-pressure"]){
+    const s=audioQueue(senderWithFeedback(320000)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const stats=pc.getStats;let phase=0,sender="speech";
+    pc.getStats=async()=>{const rows=await stats();Object.assign(rows.get("oa"),{id:sender,ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",pliCount:0});return rows;};
+    s.c.ucrRtpReceipt=()=>({flowing:12,delta:8,at:s.now,
+      fast:{windows:3,sent:37,received:37,since:s.now-750,at:s.now},
+      motionIngress:{windows:3,sent:37,received:37,since:s.now-750,at:s.now},
+      directional:phase?{fraction:7,serial:phase===2&&mode==="new-held"?10:9,observedAt:s.now-100,receivedAt:s.now}:null,
+      merge:!phase||phase===2&&mode==="unknown"?null:{raw:phase===2&&mode==="raw-loss"?7:0,merged:7,
+        heldSerial:phase===2&&mode==="new-held"?10:9,reportSerial:10+phase,observedAt:s.now-(phase===2&&mode==="old-report"?2000:50),
+        publisherGeneration:4n,publisherEpoch:7n}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=320000;st.remoteLoss=0;st.videoLoss=0;});
+    const h=H(s),voice=h.quality.audioCapBps;assert.equal(h.quality.target,1,mode);assert.equal(h.quality.videoCapBps,24000);
+    phase=1;await s.step(1,st=>{st.remoteLoss=7/256;st.remoteLost=2;});
+    assert.equal(h.quality.target,1,mode+" first independent moderate report preserves current bounded picture");
+    const first=s.now;
+    phase=2;if(mode==="changed-sender")sender="new-speech";
+    if(mode==="local-pressure")s.bufferMs=500;
+    await s.step(1,st=>{
+      st.remoteLoss=7/256;if(mode!=="held-echo")st.remoteLost+=1;
+      if(mode==="narrow-budget")st.bwe=150000;
+    });
+    const retained=mode==="held-new-count"||mode==="held-echo";
+    const sameObservation=retained||mode==="narrow-budget"||mode==="local-pressure";
+    assert.equal(h.last.cameraRecovery.feedback,sameObservation?"echo":"independent",mode+" report identity");
+    assert.equal(h.last.cameraRecovery.lossAgeMs,sameObservation?1000:0,mode+" only new measurements refresh independent loss");
+    if(retained){
+      assert.equal(h.quality.target,1,mode);assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.audioCapBps,voice);assert.equal(h.quality.videoProbe,false);
+      assert.equal(h.quality.borrowedLossRetained,true,mode);
+      phase=3;await s.step(1,st=>{st.remoteLost+=1;});
+      assert.equal(h.quality.borrowedLossRetained,false,"same held report must not extend original 1500 ms allowance");
+    }else assert.equal(h.quality.borrowedLossRetained,false,mode);
   }
 });
 

@@ -102,14 +102,35 @@ assert parser.controls, "no visible forms/buttons found"
 assert 'import {mountPersonalBridgesPanel} from "/bridges.js";' in JS, (
     "personal bridge module is not imported"
 )
-assert 'mountPersonalBridgesPanel(document.getElementById("pl-personal-bridges"))' in JS, (
-    "personal bridge panel is not mounted"
+assert "pl-personal-bridges" in parser.ids, "personal bridge panel host is missing"
+assert "pl-unified-conversations" in parser.ids, "unified conversations host is missing"
+personal_bridge_mount = re.search(
+    r'mountPersonalBridgesPanel\(\s*document\.getElementById\("pl-personal-bridges"\)\s*,\s*\{[^}]*\bunifiedSection\s*:\s*document\.getElementById\("pl-unified-conversations"\)',
+    JS,
 )
+assert personal_bridge_mount, (
+    "personal bridge panel is not mounted with the unified conversations section"
+)
+assert "options?.unifiedSection" in BRIDGES_JS and (
+    'document.getElementById("pl-unified-conversations")' in BRIDGES_JS
+), "personal bridge panel does not bind the unified conversations section"
 assert 'void plBridges.setVerifiedSession(user, verifiedGeneration)' in JS and (
     'plBridges.reset();' in JS
 ), "personal bridge panel lacks authenticated session lifecycle"
+render_contacts = JS.split("function renderContacts(contacts) {", 1)[1].split(
+    "async function updateContacts()", 1
+)[0]
+assert "plBridges" not in render_contacts, (
+    "contact rendering must not depend on the personal bridge panel binding"
+)
+assert "plBridges.setUcrContacts?.(knownContacts)" in JS, (
+    "unified conversations must receive the signed-in contact list"
+)
 bridge_controls = dict(re.findall(
     r'const (\w+) = byId\("(pl-bridge-[^"]+)"\);', BRIDGES_JS
+))
+bridge_controls.update(re.findall(
+    r'const (\w+) = section\.querySelector\("#(pl-bridge-[^"]+)"\);', BRIDGES_JS
 ))
 bridge_clicks = {
     ident for variable, ident in bridge_controls.items()

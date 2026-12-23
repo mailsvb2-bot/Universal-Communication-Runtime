@@ -82,12 +82,19 @@ type BackendDialogPage struct {
 	NextCursor []byte
 }
 
+type BackendAttachment struct {
+	MediaType string `json:"media_type,omitempty"`
+	FileName  string `json:"file_name,omitempty"`
+	Data      []byte `json:"data"`
+}
+
 type BackendMessageEvent struct {
-	ExternalEventID        []byte
-	ExternalConversationID []byte
-	ExternalActorID        []byte // nil if unknown; OwnerOutgoingActorSentinel if sent by owner
-	Text                   string
-	OccurredAtUnixMs       int64
+	ExternalEventID        []byte              `json:"external_event_id"`
+	ExternalConversationID []byte              `json:"external_conversation_id"`
+	ExternalActorID        []byte              `json:"external_actor_id,omitempty"` // nil if unknown; OwnerOutgoingActorSentinel if sent by owner
+	Text                   string              `json:"text"`
+	OccurredAtUnixMs       int64               `json:"occurred_at_unix_ms"`
+	Attachments            []BackendAttachment `json:"attachments,omitempty"`
 }
 
 type BackendEventPage struct {
@@ -106,6 +113,11 @@ type WhatsAppBackend interface {
 	ListDialogs(ctx context.Context, sessionKey string, sessionBlob []byte, cursor []byte, limit int) (*BackendDialogPage, error)
 	HistoryBackfill(ctx context.Context, sessionKey string, sessionBlob []byte, externalConversationID []byte, cursor []byte, limit int) (*BackendEventPage, error)
 	PollEvents(ctx context.Context, sessionKey string, sessionBlob []byte, cursor []byte, limit int) (*BackendEventPage, error)
-	SendText(ctx context.Context, sessionKey string, sessionBlob []byte, externalTarget []byte, text string) ([]byte, error)
+	SendText(ctx context.Context, sessionKey string, sessionBlob []byte, externalTarget []byte, text string, plannedMessageID string) ([]byte, error)
 	Close()
+}
+
+// WhatsAppAttachmentSender is an optional extension for backends supporting file/media attachments.
+type WhatsAppAttachmentSender interface {
+	SendWithAttachments(ctx context.Context, sessionKey string, sessionBlob []byte, externalTarget []byte, text string, attachments []BackendAttachment, plannedMessageID string) ([]byte, error)
 }
