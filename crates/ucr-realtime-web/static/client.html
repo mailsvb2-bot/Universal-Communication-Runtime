@@ -2793,7 +2793,7 @@ function attachUnorderedE2eeDataChannel(channel){
   channel.onmessage=event=>{
     if(e2eeChannelV2!==channel)return;
     try{
-      if(event.data?.byteLength===18&&ucrReceiveRtpReceipt(channel,event.data))return;
+      if((event.data?.byteLength===18||event.data?.byteLength===38)&&ucrReceiveRtpReceipt(channel,event.data))return;
       if(isE2eeKeyframeRequest(event.data)){noteE2eeKeyframeRequest();return;}
       if(typeof window!=="undefined"&&window.__ucrMediaStageMetrics)window.__ucrMediaStageMetrics.videoDcMessages=(window.__ucrMediaStageMetrics.videoDcMessages||0)+1;
       const wire=receiveE2eeChunkV2(event.data);if(!wire)return;
@@ -3177,24 +3177,37 @@ function ucrRecordNetEqWindow(health,prev,cur){
 // SFU ingress feedback on the existing DTLS channel. This is path evidence
 // only. It never authenticates a media frame or grants a subscription.
 function ucrReceiveRtpReceipt(channel,data){
-  if(data?.byteLength!==18)return false;
-  const magic=readAscii(new Uint8Array(data),0,8),version=magic==="UCRRTP01"?1:magic==="UCRRTP02"?2:0;
-  if(!version)return false;
+  if(data?.byteLength!==18&&data?.byteLength!==38)return false;
+  const magic=readAscii(new Uint8Array(data),0,8),version=magic==="UCRRTP01"?1:magic==="UCRRTP02"?2:magic==="UCRRTP03"?3:0;
+  if(!version||data.byteLength!==(version===3?38:18))return false;
   const state=peer?.__ucrReceipts;
   if(!state||state.channel!==channel||channel!==e2eeChannelV2||!sessionActive||!mediaActive||
      !ucrNativeRtpMode||!e2eeAdapterReady||restarting)return true;
-  if(state.version===2&&version===1)return true; // delayed legacy response cannot downgrade proof
-  if(state.version!==version){
-    state.version=version;state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];
-  }
+  if(state.version>version)return true; // delayed fallback cannot downgrade negotiated evidence
   const wire=new DataView(data),serial=wire.getUint32(8),received=wire.getUint32(12);
+  let generation=null,epoch=null,direction=null;
+  if(version===3){
+    generation=wire.getBigUint64(18);epoch=wire.getBigUint64(26);
+    const flag=wire.getUint8(34),fraction=wire.getUint8(35),ageMs=wire.getUint16(36);
+    if(flag>1||(!flag&&(fraction!==0||ageMs!==0))||(flag&&ageMs>=5000))return true;
+    if(state.version===3&&(generation<state.publisherGeneration||epoch<state.publisherEpoch))return true;
+    if(flag)direction={fraction,ageMs};
+  }
+  const changedEpoch=version===3&&(generation!==state.publisherGeneration||epoch!==state.publisherEpoch);
+  if(state.version!==version||changedEpoch){
+    state.version=version;state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];
+    state.publisherGeneration=generation;state.publisherEpoch=epoch;state.directional=null;
+  }
   const step=(serial-state.serial)>>>0;
   if(state.serial!==null&&(!step||step>=0x80000000))return true;
   state.serial=serial;
   const now=Date.now(),prev=state.last;
+  // Always replace this observation, including unknown. Never resurrect an
+  // earlier clean subscriber report after a route/epoch or delivery gap.
+  state.directional=direction&&{...direction,at:now};
   const sealed=Number(window.__ucrNativeRtpE2ee?.sealedAudio)||0,quietMs=wire.getUint16(16);
   let contiguous=step===1;
-  if(version===2){
+  if(version>=2){
     // Fast receipts are actual increasing publisher-leg audio sequences,
     // not merely local enqueue counters. Keep a bounded, rolling set of
     // independent intervals; any gap, delayed receipt, loss or quiet period
@@ -3235,23 +3248,21 @@ function ucrRtpReceipt(pc,now,reset){
   const channel=e2eeChannelV2;
   if(pc.__ucrReceipts?.channel!==channel)
     pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],
-      fastRequests:0,legacyRequests:0,nextFastAt:0,sendFailures:0,nextRequestAt:0};
+      publisherGeneration:null,publisherEpoch:null,directional:null,
+      requests:[0,0,0,0],nextHintAt:[0,0,0,0],sendFailures:0,nextRequestAt:0};
   const state=pc.__ucrReceipts;
-  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];return null;}
+  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.directional=null;return null;}
   const direct=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true;
-  // UCRMON is sent over an unordered, unreliable channel. Receiving a V1
-  // fallback proves only legacy operation; the first V2 opt-in may have
-  // been dropped. Keep three bounded V2 attempts separate from legacy
-  // negotiation, spaced to avoid a control burst. Once V2 is observed,
-  // both peers stay on V2. No missing receipt is evidence of an outage.
-  const wantFast=direct&&state.version!==2&&state.fastRequests<3&&now>=state.nextFastAt;
-  const wantLegacy=state.serial===null&&state.legacyRequests<3;
-  const sendFast=wantFast&&(!wantLegacy||state.fastRequests===0||state.legacyRequests>=state.fastRequests);
-  if((sendFast||wantLegacy)&&state.sendFailures<4&&now>=state.nextRequestAt&&!channel.bufferedAmount){
+  // Each higher receipt version has its own bounded retries; a successful
+  // legacy or V2 fallback must not stop negotiation of directional proof.
+  // Interleave the least-tried available hints (higher version wins ties).
+  const desired=direct?[3,2,1]:[1];
+  const hint=desired.filter(v=>state.version<v&&state.requests[v]<3&&now>=state.nextHintAt[v])
+    .reduce((best,v)=>!best||state.requests[v]<state.requests[best]?v:best,0);
+  if(hint&&state.sendFailures<4&&now>=state.nextRequestAt&&!channel.bufferedAmount){
     try{
-      channel.send(new TextEncoder().encode(sendFast?"UCRMON02":"UCRMON01"));
-      if(sendFast){state.fastRequests++;state.nextFastAt=now+750;}
-      else state.legacyRequests++;
+      channel.send(new TextEncoder().encode("UCRMON0"+hint));
+      state.requests[hint]++;state.nextHintAt[hint]=now+(hint>1?750:0);
       state.sendFailures=0;state.nextRequestAt=0;
     }catch(_){
       state.sendFailures++;
@@ -3260,13 +3271,15 @@ function ucrRtpReceipt(pc,now,reset){
   }
   const row=state.last;
   if(!row||now<row.at||now-row.at>1500)return null;
-  const windows=state.fastWindows;
-  if(state.version===2&&windows.length>=2&&now>=windows.at(-1).at&&now-windows.at(-1).at<=450){
+  const windows=state.fastWindows,d=state.directional;
+  const directional=d&&now>=d.at&&now-d.at<=450&&d.ageMs+now-d.at<=1500?
+    {fraction:d.fraction,observedAt:d.at-d.ageMs,receivedAt:d.at}:null;
+  if(state.version>=2&&windows.length>=2&&now>=windows.at(-1).at&&now-windows.at(-1).at<=450){
     const sent=windows.reduce((sum,w)=>sum+w.sent,0),received=windows.reduce((sum,w)=>sum+w.delta,0);
     if(sent>=8&&Math.abs(received-sent)<=1)
-      return {...row,fast:{since:windows[0].since,at:windows.at(-1).at,sent,received,windows:windows.length}};
+      return {...row,directional,fast:{since:windows[0].since,at:windows.at(-1).at,sent,received,windows:windows.length}};
   }
-  return row;
+  return directional?{...row,directional}:row;
 }
 function ucrStartNativeRtpHealth(pc){
   if(typeof ucrStartCallStateOwner==="function")ucrStartCallStateOwner();
@@ -3638,12 +3651,27 @@ function ucrStartNativeRtpHealth(pc){
       now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500&&
       pc.getSenders().some(s=>!s.__ucrScreen&&s.track?.kind==="video"&&configuredTracks.get(s)===s.track);
     const cleanAfterRepair=earlyCleanAfterRepair||continuingCleanFloor;
-    // The SFU's held downlink feedback is capped below 20%. A smaller
-    // adverse fraction may instead be current downstream loss and cannot
-    // use an uplink-only receipt as exculpatory evidence.
-    if(currentUplink&&cur.aRemoteFresh&&firstAdverseReport&&cur.aRemoteLoss>0.20&&
+    // The merged RR contains both legs. Below the historical 20% marker
+    // a fresh current uplink alone cannot distinguish remote downlink loss
+    // from a mixed old-path interval. A V3 subscriber RR must be explicitly
+    // clean, recent and post-repair even allowing a full RTT of delivery
+    // uncertainty. This only preserves a running floor; Opus/loss hold and
+    // admission for a stopped camera remain owned by the existing policy.
+    const direction=receipt?.directional;
+    const downstreamAdverse=!!direction&&direction.fraction>0;
+    const currentDownlink=!!currentUplink&&!!direction&&direction.fraction===0&&
+      Number.isFinite(cur.rtt)&&cur.rtt>=0&&cur.rtt<=0.5&&
+      Number.isFinite(direction.observedAt)&&Number.isFinite(direction.receivedAt)&&
+      direction.observedAt<=direction.receivedAt&&now>=direction.receivedAt&&now-direction.receivedAt<=450&&
+      now-direction.observedAt<=1500&&direction.observedAt-Math.max(100,cur.rtt*1000)>=repaired.at;
+    const directionalFloor=currentDownlink&&quality>=1&&!qualityProbing&&!smallPicture&&
+      !decisionGap&&!document.hidden&&videoProgress&&now>=lastSentVideoAt&&now-lastSentVideoAt<=400&&canSendCamera()&&
+      pc.getSenders().some(s=>!s.__ucrScreen&&s.track?.kind==="video"&&configuredTracks.get(s)===s.track);
+    if(currentUplink&&cur.aRemoteFresh&&firstAdverseReport&&!downstreamAdverse&&
+       (cur.aRemoteLoss>0.20||directionalFloor)&&
        Number.isFinite(cur.aRemotePriorAt)&&cur.aRemotePriorAt<=repaired.at){
-      handoverLossReceiptHold={repair:repaired,pairId:selectedPairId,reportAt:now,until:now+1000};
+      handoverLossReceiptHold={repair:repaired,pairId:selectedPairId,reportAt:now,until:now+1000,
+        directional:cur.aRemoteLoss<=0.20};
     }
     // When the repair is verified between independent reports, the first
     // clean report may arrive after an old-path hole. Only an already
@@ -3657,9 +3685,9 @@ function ucrStartNativeRtpHealth(pc){
         until:now+1000,cleanOnly:true};
     }
     const hold=handoverLossReceiptHold;
-    const historicHandoverReceipt=!!hold&&!!currentUplink&&hold.repair===repaired&&
+    const historicHandoverReceipt=!!hold&&!!currentUplink&&!downstreamAdverse&&hold.repair===repaired&&
       hold.pairId===selectedPairId&&now<=hold.until&&lastOutboundLossPressureAt===hold.reportAt&&
-      (!hold.cleanOnly||(cur.aRemoteLoss<0.01&&cleanReports>=1));
+      (!hold.directional||directionalFloor)&&(!hold.cleanOnly||(cur.aRemoteLoss<0.01&&cleanReports>=1));
     if(!historicHandoverReceipt)handoverLossReceiptHold=null;
     const recoveringPicture=((firstAdverseReport&&repaired?.kind!=="handover")||cleanAfterRepair||historicHandoverReceipt)&&outboundLevel>=3&&quality>=1&&
       repaired?.pairId===selectedPairId&&(cur.pair==="succeeded"||checking)&&
@@ -5424,6 +5452,7 @@ function ucrStartNativeRtpHealth(pc){
       repairOnSampledPair:sampledRepair&&pair&&age(sampledRepair.at)!==null?sampledRepair.pairId===pairId:null,
       priorAudioReportAgeMs:age(cur.aRemotePriorAt),
       fastIngress:receipt?.fast?{windows:receipt.fast.windows,sent:receipt.fast.sent,received:receipt.fast.received,ageMs:age(receipt.fast.at)}:null,
+      downlink:receipt?.directional?{fraction:receipt.directional.fraction,ageMs:age(receipt.directional.observedAt)}:null,
       historicLossRetained:health.quality.historicHandoverReceipt===true,
       firstCleanReceipt:health.quality.firstCleanHandoverReceipt===true,
       echoProofCarried:health.quality.repairEchoCarried===true,

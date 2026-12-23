@@ -556,6 +556,16 @@ impl LiveWebRtcE2eeChannel {
 // Optional feedback to the same publisher over its DTLS channel. No user
 // payload, participant, wall clock, RTP sequence number or media key crosses
 // this boundary. A control hint never selects the v2 media transport.
+/// Numeric path evidence only: no participant identity, SSRC, media or key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AudioReceiptProvenance {
+    pub(crate) generation: u64,
+    pub(crate) epoch: u64,
+    /// Latest independent report from the exact single authorized subscriber.
+    /// Missing is deliberately distinct from an observed zero-loss interval.
+    pub(crate) downlink: Option<(u8, u16)>,
+}
+
 pub(crate) struct AudioReceipts {
     channel: Weak<RTCDataChannel>,
     mode: Arc<AtomicU8>,
@@ -566,9 +576,26 @@ impl AudioReceipts {
         self.mode.load(Ordering::Relaxed)
     }
 
-    pub(crate) async fn report(&self, mode: u8, sample: u32, received: u32, quiet_ms: u16) {
-        let Some(wire) = audio_receipt_wire(mode, sample, received, quiet_ms) else {
-            return;
+    pub(crate) async fn report(
+        &self,
+        mode: u8,
+        sample: u32,
+        received: u32,
+        quiet_ms: u16,
+        provenance: Option<AudioReceiptProvenance>,
+    ) {
+        let legacy;
+        let directional;
+        let wire: &[u8] = if mode == 3 {
+            let Some(provenance) = provenance else { return };
+            directional = audio_receipt_wire_v3(sample, received, quiet_ms, provenance);
+            &directional
+        } else {
+            let Some(value) = audio_receipt_wire(mode, sample, received, quiet_ms) else {
+                return;
+            };
+            legacy = value;
+            &legacy
         };
         if self.mode() != mode {
             return; // a negotiated upgrade cannot send an old-version sample
@@ -581,7 +608,7 @@ impl AudioReceipts {
         // against the media channel or the RTCP timer.
         let _ = tokio::time::timeout(Duration::from_millis(40), async {
             if self.mode() == mode && channel.buffered_amount().await <= 3 * wire.len() {
-                let _ = channel.send(&Bytes::copy_from_slice(&wire)).await;
+                let _ = channel.send(&Bytes::copy_from_slice(wire)).await;
             }
         })
         .await;
@@ -594,6 +621,7 @@ fn audio_receipt_hint(data: &[u8]) -> Option<u8> {
     match data {
         b"UCRMON01" => Some(1),
         b"UCRMON02" => Some(2),
+        b"UCRMON03" => Some(3),
         _ => None,
     }
 }
@@ -610,6 +638,30 @@ fn audio_receipt_wire(mode: u8, sample: u32, received: u32, quiet_ms: u16) -> Op
     wire[12..16].copy_from_slice(&received.to_be_bytes());
     wire[16..].copy_from_slice(&quiet_ms.to_be_bytes());
     Some(wire)
+}
+
+// V3 retains the original ingress counters and adds opaque publisher
+// transport epochs plus a bounded downstream loss observation. An absent
+// report has flag zero, not zero loss. Older peers keep the exact V1/V2 wire.
+fn audio_receipt_wire_v3(
+    sample: u32,
+    received: u32,
+    quiet_ms: u16,
+    provenance: AudioReceiptProvenance,
+) -> [u8; 38] {
+    let mut wire = [0; 38];
+    wire[..8].copy_from_slice(b"UCRRTP03");
+    wire[8..12].copy_from_slice(&sample.to_be_bytes());
+    wire[12..16].copy_from_slice(&received.to_be_bytes());
+    wire[16..18].copy_from_slice(&quiet_ms.to_be_bytes());
+    wire[18..26].copy_from_slice(&provenance.generation.to_be_bytes());
+    wire[26..34].copy_from_slice(&provenance.epoch.to_be_bytes());
+    if let Some((fraction, age_ms)) = provenance.downlink {
+        wire[34] = 1;
+        wire[35] = fraction;
+        wire[36..38].copy_from_slice(&age_ms.to_be_bytes());
+    }
+    wire
 }
 
 async fn wait_for_matching_close(
@@ -2417,5 +2469,50 @@ mod audio_receipt_version_tests {
         assert_eq!(&fast[12..16], &127u32.to_be_bytes());
         assert_eq!(&fast[16..], &42u16.to_be_bytes());
         assert!(audio_receipt_wire(0, 0, 0, 0).is_none());
+    }
+
+    #[test]
+    fn directional_receipt_distinguishes_unknown_from_measured_zero_without_downgrade() {
+        assert_eq!(audio_receipt_hint(b"UCRMON03"), Some(3));
+        assert_eq!(audio_receipt_hint(b"UCRMON03extra"), None);
+        let mode = AtomicU8::new(0);
+        mode.fetch_max(3, Ordering::Relaxed);
+        mode.fetch_max(2, Ordering::Relaxed);
+        mode.fetch_max(1, Ordering::Relaxed);
+        assert_eq!(mode.load(Ordering::Relaxed), 3);
+        let proof = AudioReceiptProvenance {
+            generation: 7,
+            epoch: 11,
+            downlink: None,
+        };
+        let absent = audio_receipt_wire_v3(5, 80, 31, proof);
+        let clean = audio_receipt_wire_v3(
+            5,
+            80,
+            31,
+            AudioReceiptProvenance {
+                downlink: Some((0, 88)),
+                ..proof
+            },
+        );
+        let lossy = audio_receipt_wire_v3(
+            5,
+            80,
+            31,
+            AudioReceiptProvenance {
+                downlink: Some((37, 900)),
+                ..proof
+            },
+        );
+        assert_eq!(&absent[..8], b"UCRRTP03");
+        assert_eq!(
+            &absent[8..18],
+            &audio_receipt_wire(2, 5, 80, 31).unwrap()[8..]
+        );
+        assert_eq!(&absent[18..26], &7u64.to_be_bytes());
+        assert_eq!(&absent[26..34], &11u64.to_be_bytes());
+        assert_eq!(&absent[34..], &[0, 0, 0, 0]);
+        assert_eq!(&clean[34..], &[1, 0, 0, 88]);
+        assert_eq!(&lossy[34..], &[1, 37, 3, 132]);
     }
 }

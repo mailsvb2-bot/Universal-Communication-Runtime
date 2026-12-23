@@ -2170,8 +2170,12 @@ impl SubscriberLoss {
     /// (a 0 % report clears it) or `hold_ms` passes. Never drains.
     fn worst_held(&mut self, now: u64, hold_ms: u64) -> Option<u8> {
         self.reports
-            .retain(|_, report| report.fraction > 0 && now.saturating_sub(report.at) < hold_ms);
-        self.reports.values().map(|report| report.fraction).max()
+            .retain(|_, report| now.saturating_sub(report.at) < hold_ms);
+        self.reports
+            .values()
+            .map(|report| report.fraction)
+            .filter(|fraction| *fraction > 0)
+            .max()
     }
 
     /// Coalesce one batch per tick. Replaying a single lossy RR at 4 Hz
@@ -2542,6 +2546,47 @@ fn receipt_allowed(id: &str, publisher: &Arc<RtpEndpoint>) -> bool {
     })
 }
 
+/// A distinct downstream report must belong to the exact current direct
+/// subscriber and both route epochs. An absent or stale observation and
+/// a group call cannot be treated as evidence of good remote speech.
+fn direct_audio_downlink(id: &str, publisher: &Arc<RtpEndpoint>, now: u64) -> Option<(u8, u16)> {
+    let (subscriber, receiver) = {
+        let routes = ROUTES.lock().ok()?;
+        let snapshot = routes.get(id)?;
+        if snapshot.audio.len() != 1
+            || !snapshot
+                .publisher
+                .upgrade()
+                .is_some_and(|p| Arc::ptr_eq(&p, publisher))
+        {
+            return None;
+        }
+        snapshot.audio.first()?.clone()
+    };
+    let receiver = receiver.upgrade()?;
+    if !route_allowed(id, publisher, &subscriber, &receiver, RtpRouteKind::Audio) {
+        return None;
+    }
+    let stream = publisher.feedback(RtpRouteKind::Audio);
+    let mut loss = stream.loss.lock().ok()?;
+    if stream.ssrc.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    loss.retain_current(id, publisher, RtpRouteKind::Audio);
+    let report = loss.reports.get(&subscriber)?;
+    if !report
+        .owner
+        .upgrade()
+        .is_some_and(|p| Arc::ptr_eq(&p, &receiver))
+        || report.generations != publisher.leg_generations(&receiver)
+        || report.feedback_epochs != publisher.feedback_epochs(&receiver)
+    {
+        return None;
+    }
+    let age = u16::try_from(now.checked_sub(report.at)?).ok()?;
+    (u64::from(age) < RTP_AUDIO_LOSS_HOLD_MS).then_some((report.fraction, age))
+}
+
 /// A stuck optional camera/screen RTCP write must not stall the same owner's
 /// fast audio ingress evidence. Take fresh reports once, count success only on
 /// a confirmed write, and never retry an uncertain observation as new feedback.
@@ -2577,10 +2622,12 @@ async fn relay_subscriber_loss(
         ticks = (ticks + 1) % 4;
         if let Some(ref receipts) = receipts {
             let mode = receipts.mode();
-            if mode == 2 || (mode == 1 && ticks == 0) {
+            if (2..=3).contains(&mode) || (mode == 1 && ticks == 0) {
                 sample = sample.wrapping_add(1);
                 if receipt_allowed(&id, &publisher) {
-                    let (count, last) = if mode == 2 {
+                    let generation = publisher.transport_generation.load(Ordering::Acquire);
+                    let epoch = publisher.feedback_epoch.load(Ordering::Acquire);
+                    let (count, last) = if mode >= 2 {
                         (
                             publisher.audio_unique_received.load(Ordering::Acquire),
                             publisher.last_unique_audio_ms.load(Ordering::Relaxed),
@@ -2591,8 +2638,22 @@ async fn relay_subscriber_loss(
                             publisher.last_audio_ms.load(Ordering::Relaxed),
                         )
                     };
-                    let quiet_ms = u16::try_from(now_ms().saturating_sub(last)).unwrap_or(u16::MAX);
-                    receipts.report(mode, sample, count, quiet_ms).await;
+                    let now = now_ms();
+                    let quiet_ms = u16::try_from(now.saturating_sub(last)).unwrap_or(u16::MAX);
+                    let provenance =
+                        (mode == 3).then(|| crate::e2ee_bridge::AudioReceiptProvenance {
+                            generation,
+                            epoch,
+                            downlink: direct_audio_downlink(&id, &publisher, now),
+                        });
+                    if mode != 3
+                        || (generation == publisher.transport_generation.load(Ordering::Acquire)
+                            && epoch == publisher.feedback_epoch.load(Ordering::Acquire))
+                    {
+                        receipts
+                            .report(mode, sample, count, quiet_ms, provenance)
+                            .await;
+                    }
                 }
             }
         }
@@ -3931,6 +3992,10 @@ mod tests {
             "new genuine loss still reaches Opus"
         );
         assert_eq!(
+            direct_audio_downlink(src, publisher, now_ms()).map(|r| r.0),
+            Some(26)
+        );
+        assert_eq!(
             take_feedback(src, publisher, video).unwrap().reports[0].fraction_lost,
             30
         );
@@ -3940,9 +4005,17 @@ mod tests {
             Some((17, 26)),
             "duplicate zero cannot erase real loss"
         );
+        assert_eq!(
+            direct_audio_downlink(src, publisher, now_ms()).map(|r| r.0),
+            Some(26)
+        );
         *rr_sequence += 1;
         record_subscriber_loss(dst, subscriber, audio, 0, *rr_sequence);
         assert!(feedback.held(now_ms()).is_none());
+        assert_eq!(
+            direct_audio_downlink(src, publisher, now_ms()).map(|r| r.0),
+            Some(0)
+        );
         *rr_sequence += 1;
     }
 
@@ -4094,6 +4167,12 @@ mod tests {
             "same SSRC in another peer"
         );
         assert_eq!(feedback.held(15_000), None, "original observation expires");
+        queue(0, 15_050);
+        assert_eq!(
+            feedback.held(15_100),
+            None,
+            "a zero report clears only held pressure"
+        );
         queue(5, 15_100);
         assert_eq!(feedback.held(15_200), Some((ssrc, 5)));
         for endpoint in [&publisher, &subscriber] {
@@ -4122,6 +4201,102 @@ mod tests {
         HUB.lock().unwrap().remove(&route_owner);
         assert_eq!(feedback.held(15_400), None, "peer retired");
         let mut hub = HUB.lock().unwrap();
+        hub.remove(&dst);
+        hub.remove(&other_id);
+        drop(hub);
+        ROUTES.lock().unwrap().remove(&route_owner);
+    }
+
+    #[test]
+    fn direct_downlink_proof_requires_current_single_recipient() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("r15-direct-source");
+        let target = id("r15-direct-target");
+        let unrelated = id("r15-direct-unrelated");
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        let other_publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let route_owner = key(&source);
+        let dst = key(&target);
+        let other_id = key(&unrelated);
+        publisher.audio_feedback.bind(0x0A0B_0C0D);
+        other_publisher.audio_feedback.bind(0x0A0B_0C0D);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(route_owner.clone(), Arc::clone(&publisher));
+            hub.insert(dst.clone(), Arc::clone(&subscriber));
+            hub.insert(other_id.clone(), Arc::clone(&other_publisher));
+        }
+        let admit = || {
+            set_rtp_routes(
+                &source,
+                Some(vec![target.clone()]),
+                None,
+                None,
+                Some(Arc::new(|_| true)),
+            );
+        };
+        let queue = |fraction, now| {
+            publisher.audio_feedback.loss.lock().unwrap().record(
+                &dst,
+                fraction,
+                now,
+                Arc::downgrade(&subscriber),
+                publisher.leg_generations(&subscriber),
+                publisher.feedback_epochs(&subscriber),
+            );
+        };
+        admit();
+        assert_eq!(
+            direct_audio_downlink(&route_owner, &publisher, 10_000),
+            None
+        );
+        queue(200, 10_000);
+        assert_eq!(
+            direct_audio_downlink(&route_owner, &publisher, 10_100),
+            Some((200, 100))
+        );
+        assert_eq!(
+            direct_audio_downlink(&other_id, &other_publisher, 10_100),
+            None
+        );
+        assert_eq!(
+            direct_audio_downlink(&route_owner, &publisher, 15_000),
+            None
+        );
+        queue(0, 15_050);
+        assert_eq!(
+            direct_audio_downlink(&route_owner, &publisher, 15_100),
+            Some((0, 50))
+        );
+        set_rtp_routes(
+            &source,
+            Some(vec![target.clone(), unrelated.clone()]),
+            None,
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        assert_eq!(
+            direct_audio_downlink(&route_owner, &publisher, 15_100),
+            None
+        );
+        admit();
+        for endpoint in [&publisher, &subscriber] {
+            queue(0, 15_100);
+            assert_eq!(
+                direct_audio_downlink(&route_owner, &publisher, 15_200),
+                Some((0, 100))
+            );
+            endpoint
+                .transport_generation
+                .fetch_add(1, Ordering::Relaxed);
+            assert_eq!(
+                direct_audio_downlink(&route_owner, &publisher, 15_200),
+                None
+            );
+        }
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&route_owner);
         hub.remove(&dst);
         hub.remove(&other_id);
         drop(hub);

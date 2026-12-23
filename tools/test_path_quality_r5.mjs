@@ -1823,6 +1823,52 @@ await check("R15 only verified fresh uplink progress can retain a small picture 
   }
 });
 
+await check("R15 a mixed low-fraction RR may retain only a verified existing floor with both current directions clean",async()=>{
+  for(const mode of ["qualified","later-downlink","missing-downlink","positive-downlink","old-downlink","stale-downlink","no-uplink","wrong-pair","sender-changed","queue","narrow","no-video","second-report"]){
+    const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
+    s.cameraInitiallyFlowing=true;s.remoteLost=0;
+    let senderId="proof-sender";
+    const raw=pc.getStats;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:senderId,ssrc:17});return rows;};
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(10,(st)=>{st.remoteLoss=0;st.videoLoss=0;});
+    const h=H(s),voice=h.quality.audioCapBps;
+    assert.equal(h.quality.target,1,mode+": existing picture");
+    const at=s.now+200;
+    pc.__ucrRecoveredPath={at,pairId:mode==="wrong-pair"?"old":"p",kind:"handover"};
+    let later=false;
+    s.c.ucrRtpReceipt=()=>({flowing:0,delta:0,at:s.now,
+      fast:mode==="no-uplink"?null:{since:at,at:s.now,windows:3,sent:37,received:38},
+      directional:mode==="missing-downlink"?null:{
+        fraction:mode==="positive-downlink"||(later&&mode==="later-downlink")?37:0,
+        observedAt:mode==="old-downlink"?at-10:mode==="stale-downlink"?s.now-1800:s.now-150,
+        receivedAt:s.now-30
+      }
+    });
+    if(mode==="sender-changed")senderId="replacement";
+    if(mode==="queue")s.bufferMs=500;
+    if(mode==="narrow")s.bwe=95000;
+    if(mode==="no-video")s.noVideo=true;
+    await s.step(1,st=>{st.remoteLoss=.14453125;st.remoteLost+=10;});
+    const keep=["qualified","later-downlink","second-report"].includes(mode);
+    assert.equal(h.quality.historicHandoverReceipt,keep,mode);
+    if(keep){
+      assert.equal(h.quality.videoCapBps,24000,mode);
+      assert.equal(h.quality.audioCapBps,voice,mode+" never changes the speech allocation");
+      assert.equal(h.audio.outboundLossPressure,true);
+      assert.equal(h.quality.videoProbe,false);
+      if(mode==="second-report"){
+        await s.step(1,st=>{st.remoteLoss=.07;st.remoteLost+=4;});
+        assert.equal(h.quality.target,0,"a second independent bad report still stops video");
+      }else if(mode==="later-downlink"){
+        later=true;s.reportTimestamp=s.now;
+        await s.step(1);
+        assert.equal(h.quality.historicHandoverReceipt,false,"a current lossy downstream invalidates the historical exception");
+      }
+    }
+  }
+});
+
 await check("R15 first clean post-handover RR preserves only a proven running floor picture",async()=>{
   for(const mode of ["exact","no-receipt","stale-receipt","wrong-pair","sender-changed","queue","severe","narrow","no-video"]){
     const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;
