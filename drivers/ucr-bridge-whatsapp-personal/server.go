@@ -564,6 +564,19 @@ func (s *DriverServer) handleActionsExecute(ctx context.Context, w http.Response
 		s.writeSignedJSON(w, http.StatusBadRequest, map[string]string{"error": "empty_text"})
 		return
 	}
+	var plannedExternalID []byte
+	if req.PlannedExternalMessageIDB64 != nil && *req.PlannedExternalMessageIDB64 != "" {
+		plannedExternalID, err = b64Dec(*req.PlannedExternalMessageIDB64)
+		if err != nil {
+			s.writeSignedJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_planned_external_message_id"})
+			return
+		}
+	}
+	plannedMessageID, err := parsePlannedWhatsAppMessageID(target, plannedExternalID)
+	if err != nil {
+		s.writeSignedJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_planned_external_message_id"})
+		return
+	}
 	var msgID []byte
 	if len(req.Attachments) > 0 {
 		sender, ok := s.backend.(WhatsAppAttachmentSender)
@@ -592,9 +605,9 @@ func (s *DriverServer) handleActionsExecute(ctx context.Context, w http.Response
 			}
 			decoded = append(decoded, BackendAttachment{MediaType: mt, FileName: fn, Data: raw})
 		}
-		msgID, err = sender.SendWithAttachments(ctx, sessionCacheKey(req.Scope, req.IntegrationID), blob, target, string(payloadBytes), decoded)
+		msgID, err = sender.SendWithAttachments(ctx, sessionCacheKey(req.Scope, req.IntegrationID), blob, target, string(payloadBytes), decoded, plannedMessageID)
 	} else {
-		msgID, err = s.backend.SendText(ctx, sessionCacheKey(req.Scope, req.IntegrationID), blob, target, string(payloadBytes))
+		msgID, err = s.backend.SendText(ctx, sessionCacheKey(req.Scope, req.IntegrationID), blob, target, string(payloadBytes), plannedMessageID)
 	}
 	if err != nil {
 		s.writeBackendErr(w, err)

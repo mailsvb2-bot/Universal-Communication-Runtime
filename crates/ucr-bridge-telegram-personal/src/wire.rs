@@ -459,6 +459,8 @@ pub struct WireExecuteReq {
     pub attachment_ids: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<WireAttachment>,
+    #[serde(default)]
+    pub planned_external_message_id_b64: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

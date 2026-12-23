@@ -113,11 +113,11 @@ type WhatsAppBackend interface {
 	ListDialogs(ctx context.Context, sessionKey string, sessionBlob []byte, cursor []byte, limit int) (*BackendDialogPage, error)
 	HistoryBackfill(ctx context.Context, sessionKey string, sessionBlob []byte, externalConversationID []byte, cursor []byte, limit int) (*BackendEventPage, error)
 	PollEvents(ctx context.Context, sessionKey string, sessionBlob []byte, cursor []byte, limit int) (*BackendEventPage, error)
-	SendText(ctx context.Context, sessionKey string, sessionBlob []byte, externalTarget []byte, text string) ([]byte, error)
+	SendText(ctx context.Context, sessionKey string, sessionBlob []byte, externalTarget []byte, text string, plannedMessageID string) ([]byte, error)
 	Close()
 }
 
 // WhatsAppAttachmentSender is an optional extension for backends supporting file/media attachments.
 type WhatsAppAttachmentSender interface {
-	SendWithAttachments(ctx context.Context, sessionKey string, sessionBlob []byte, externalTarget []byte, text string, attachments []BackendAttachment) ([]byte, error)
+	SendWithAttachments(ctx context.Context, sessionKey string, sessionBlob []byte, externalTarget []byte, text string, attachments []BackendAttachment, plannedMessageID string) ([]byte, error)
 }

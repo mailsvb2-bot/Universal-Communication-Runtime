@@ -193,6 +193,8 @@ fn whatsapp_personal_sidecar_full_abi_v1_lifecycle_over_loopback_http_hmac() {
     let sent_clone = Arc::clone(&sent_texts);
     let poll_calls = Arc::new(Mutex::new(0_usize));
     let poll_clone = Arc::clone(&poll_calls);
+    let planned_echo = Arc::new(Mutex::new(None::<String>));
+    let planned_echo_clone = Arc::clone(&planned_echo);
 
     let server = thread::spawn(move || {
         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
@@ -320,11 +322,16 @@ fn whatsapp_personal_sidecar_full_abi_v1_lifecycle_over_loopback_http_hmac() {
                             "next_cursor_b64": b64(b"cur-1")
                         })
                     } else {
+                        let echo_id = planned_echo_clone
+                            .lock()
+                            .expect("lock")
+                            .clone()
+                            .unwrap_or_else(|| b64(b"wa:msg:79001112233@s.whatsapp.net:OUT1"));
                         json!({
                             "events": [{
                                 "scope": req_json["scope"],
                                 "integration_id": integration_id,
-                                "external_event_id_b64": b64(b"wa:msg:79001112233@s.whatsapp.net:OUT1"),
+                                "external_event_id_b64": echo_id,
                                 "external_conversation_id_b64": b64(b"wa:jid:79001112233@s.whatsapp.net"),
                                 "external_actor_id_b64": b64(b"ucr:personal-owner-outgoing"),
                                 "capability": 1,
@@ -344,8 +351,12 @@ fn whatsapp_personal_sidecar_full_abi_v1_lifecycle_over_loopback_http_hmac() {
                         .lock()
                         .expect("lock")
                         .push(String::from_utf8(payload).expect("utf8"));
+                    let planned = req_json["planned_external_message_id_b64"]
+                        .as_str()
+                        .expect("whatsapp execute must carry a pre-persisted client message id");
+                    *planned_echo_clone.lock().expect("lock") = Some(planned.to_owned());
                     json!({
-                        "external_message_id_b64": b64(b"wa:msg:79001112233@s.whatsapp.net:OUT1"),
+                        "external_message_id_b64": planned,
                         "degradation": null
                     })
                 }
@@ -655,15 +666,27 @@ fn personal_bridge_attachments_roundtrip_inbound_and_outbound_preserve_external_
         }
         fn execute_with_attachments(
             &self,
+            action: &BridgeAction,
+            attachments: &[BridgeAttachmentPayload],
+        ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
+            self.execute_with_attachments_and_planned_outbound_id(action, attachments, None)
+        }
+        fn execute_with_attachments_and_planned_outbound_id(
+            &self,
             _action: &BridgeAction,
             attachments: &[BridgeAttachmentPayload],
+            planned_external_message_id: Option<&[u8]>,
         ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
             self.sent_attachments
                 .lock()
                 .unwrap()
                 .push(attachments.to_vec());
             Ok(BridgeProviderAcceptance {
-                external_message_id: Some(b"wa:msg:out:att-1".to_vec()),
+                external_message_id: Some(
+                    planned_external_message_id
+                        .unwrap_or(b"wa:msg:out:att-1")
+                        .to_vec(),
+                ),
                 degradation: None,
             })
         }
@@ -833,9 +856,14 @@ fn personal_bridge_attachments_roundtrip_inbound_and_outbound_preserve_external_
             None,
         )
         .expect("send with attachment");
-    assert_eq!(
-        out.acceptance.external_message_id.as_deref(),
-        Some(b"wa:msg:out:att-1".as_slice())
+    let accepted_id = out
+        .acceptance
+        .external_message_id
+        .as_deref()
+        .expect("accepted whatsapp id");
+    assert!(
+        accepted_id.starts_with(b"wa:msg:79991112233@s.whatsapp.net:3EB0"),
+        "outbound attachment send must keep the preassigned WhatsApp client id"
     );
     let sent = driver.sent_attachments.lock().unwrap();
     assert_eq!(sent.len(), 1);

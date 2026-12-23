@@ -463,6 +463,8 @@ struct WireExecuteReq {
     attachment_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<WireAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    planned_external_message_id_b64: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -842,6 +844,14 @@ impl BridgeProvider for RpcBridgeProvider {
         &self,
         action: &BridgeAction,
     ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
+        self.execute_with_planned_outbound_id(action, None)
+    }
+
+    fn execute_with_planned_outbound_id(
+        &self,
+        action: &BridgeAction,
+        planned_external_message_id: Option<&[u8]>,
+    ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
         let req = WireExecuteReq {
             action_id: action.action_id.as_opaque().as_str().to_owned(),
             scope: WireScope::from(&action.scope),
@@ -859,6 +869,7 @@ impl BridgeProvider for RpcBridgeProvider {
                 .map(|a| a.as_opaque().as_str().to_owned())
                 .collect(),
             attachments: vec![],
+            planned_external_message_id_b64: planned_external_message_id.map(b64_enc),
         };
         let resp: WireExecuteResp = self.call_json("/v1/driver/actions/execute", &req, true)?;
         decode_execute_response(resp)
@@ -1068,6 +1079,15 @@ impl BridgeDriver for RpcBridgeProvider {
         action: &BridgeAction,
         attachments: &[BridgeAttachmentPayload],
     ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
+        self.execute_with_attachments_and_planned_outbound_id(action, attachments, None)
+    }
+
+    fn execute_with_attachments_and_planned_outbound_id(
+        &self,
+        action: &BridgeAction,
+        attachments: &[BridgeAttachmentPayload],
+        planned_external_message_id: Option<&[u8]>,
+    ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
         let wire_attachments = attachments
             .iter()
             .map(|a| WireAttachment {
@@ -1093,6 +1113,7 @@ impl BridgeDriver for RpcBridgeProvider {
                 .map(|a| a.as_opaque().as_str().to_owned())
                 .collect(),
             attachments: wire_attachments,
+            planned_external_message_id_b64: planned_external_message_id.map(b64_enc),
         };
         let resp: WireExecuteResp = self.call_json("/v1/driver/actions/execute", &req, true)?;
         decode_execute_response(resp)

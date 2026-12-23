@@ -569,6 +569,10 @@ impl<B: TelegramBackend + 'static> DriverService<B> {
         let Ok(req) = serde_json::from_slice::<WireExecuteReq>(body) else {
             return (400, br#"{"error":"invalid_json"}"#.to_vec());
         };
+        // Telegram random_id is mapped only in the send RPC response. Later history/poll
+        // events expose the server message id, so a preassigned random_id cannot identify
+        // the crash-window echo. Ignore any planned identifier and stay fail-open.
+        let _ = req.planned_external_message_id_b64.as_deref();
         if req.capability != CAPABILITY_TEXT && req.capability != CAPABILITY_FILES {
             return json_ok(&WireExecuteResp {
                 external_message_id_b64: None,

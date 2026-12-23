@@ -171,7 +171,7 @@ func (m *mockWhatsAppBackend) PollEvents(_ context.Context, _ string, _ []byte, 
 	}, nil
 }
 
-func (m *mockWhatsAppBackend) SendText(_ context.Context, _ string, _ []byte, target []byte, text string) ([]byte, error) {
+func (m *mockWhatsAppBackend) SendText(_ context.Context, _ string, _ []byte, target []byte, text string, plannedMessageID string) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sentTargets = append(m.sentTargets, string(target))
@@ -179,6 +179,9 @@ func (m *mockWhatsAppBackend) SendText(_ context.Context, _ string, _ []byte, ta
 	jid, err := decodeWhatsAppConvID(target)
 	if err != nil {
 		return nil, err
+	}
+	if plannedMessageID != "" {
+		return formatWhatsAppMsgID(jid, plannedMessageID), nil
 	}
 	return formatWhatsAppMsgID(jid, fmt.Sprintf("OUT%d", len(m.sentTexts))), nil
 }
@@ -449,6 +452,29 @@ func TestFullDriverABIV1LifecycleAndHMACGuards(t *testing.T) {
 		t.Fatalf("unexpected external msg id: %q", string(extID))
 	}
 
+	plannedID := []byte("wa:msg:79001112233@s.whatsapp.net:3EB0AAAAAAAAAAAAAAAAAA")
+	st, body = signedPost(t, client, baseURL, secret, "/v1/driver/actions/execute", map[string]any{
+		"action_id":                       "act-planned",
+		"scope":                           scope,
+		"integration_id":                  "wa-1",
+		"capability":                      CapabilityText,
+		"external_target_b64":             b64Enc([]byte("wa:jid:79001112233@s.whatsapp.net")),
+		"provider_payload_b64":            b64Enc([]byte("planned id send")),
+		"attachment_ids":                  []string{},
+		"planned_external_message_id_b64": b64Enc(plannedID),
+	})
+	if st != 200 {
+		t.Fatalf("planned execute %d: %s", st, body)
+	}
+	_ = json.Unmarshal(body, &execResp)
+	if execResp.ExternalMessageIDB64 == nil {
+		t.Fatalf("expected planned external_message_id_b64: %+v", execResp)
+	}
+	plannedExtID, _ := b64Dec(*execResp.ExternalMessageIDB64)
+	if string(plannedExtID) != string(plannedID) {
+		t.Fatalf("driver must echo the preassigned client id, got %q", string(plannedExtID))
+	}
+
 	// 8. Revoke -> poll fails with 401
 	st, _ = signedPost(t, client, baseURL, secret, "/v1/driver/session/revoke", map[string]any{
 		"scope": scope, "integration_id": "wa-1", "owner_principal_id": "owner-1",
@@ -493,6 +519,19 @@ func TestWhatsmeowEventExtractionAndJIDCodec(t *testing.T) {
 	}
 	if _, err := decodeWhatsAppConvID([]byte("not-a-jid")); err == nil {
 		t.Fatal("expected invalid jid to fail")
+	}
+	got, err := parsePlannedWhatsAppMessageID(
+		[]byte("wa:jid:79001112233@s.whatsapp.net"),
+		[]byte("wa:msg:79001112233@s.whatsapp.net:3EB0AAAAAAAAAAAAAAAAAA"),
+	)
+	if err != nil || got != "3EB0AAAAAAAAAAAAAAAAAA" {
+		t.Fatalf("planned id parse: %q %v", got, err)
+	}
+	if _, err := parsePlannedWhatsAppMessageID(
+		[]byte("wa:jid:79001112233@s.whatsapp.net"),
+		[]byte("wa:msg:other@s.whatsapp.net:3EB0AAAAAAAAAAAAAAAAAA"),
+	); err == nil {
+		t.Fatal("planned id for another chat must be rejected")
 	}
 
 	sess := &waLiveSession{

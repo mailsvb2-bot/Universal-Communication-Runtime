@@ -559,6 +559,33 @@ func formatWhatsAppMsgID(chat types.JID, msgID string) []byte {
 	return []byte(fmt.Sprintf("wa:msg:%s:%s", chat.ToNonAD().String(), msgID))
 }
 
+func parsePlannedWhatsAppMessageID(externalTarget []byte, plannedExternalID []byte) (string, error) {
+	if len(plannedExternalID) == 0 {
+		return "", nil
+	}
+	jid, err := decodeWhatsAppConvID(externalTarget)
+	if err != nil {
+		return "", err
+	}
+	prefix := fmt.Sprintf("wa:msg:%s:", jid.ToNonAD().String())
+	planned := string(plannedExternalID)
+	if !strings.HasPrefix(planned, prefix) {
+		return "", &BackendError{Kind: ErrInvalidInput, Detail: "planned whatsapp message id does not match target"}
+	}
+	msgID := strings.TrimPrefix(planned, prefix)
+	if msgID == "" || strings.Contains(msgID, ":") {
+		return "", &BackendError{Kind: ErrInvalidInput, Detail: "invalid planned whatsapp message id"}
+	}
+	return msgID, nil
+}
+
+func whatsAppSendExtra(plannedMessageID string) []whatsmeow.SendRequestExtra {
+	if plannedMessageID == "" {
+		return nil
+	}
+	return []whatsmeow.SendRequestExtra{{ID: plannedMessageID}}
+}
+
 func (s *waLiveSession) handleEvent(rawEvt any) {
 	switch evt := rawEvt.(type) {
 	case *events.Message:
@@ -1189,7 +1216,7 @@ func (b *WhatsmeowBackend) PollEvents(ctx context.Context, sessionKey string, se
 	return sess.readBufferedEvents(cursor, limit)
 }
 
-func (b *WhatsmeowBackend) SendText(ctx context.Context, sessionKey string, sessionBlob []byte, externalTarget []byte, text string) ([]byte, error) {
+func (b *WhatsmeowBackend) SendText(ctx context.Context, sessionKey string, sessionBlob []byte, externalTarget []byte, text string, plannedMessageID string) ([]byte, error) {
 	if text == "" || len([]rune(text)) > 4096 {
 		return nil, &BackendError{Kind: ErrInvalidInput, Detail: "invalid text length"}
 	}
@@ -1203,7 +1230,7 @@ func (b *WhatsmeowBackend) SendText(ctx context.Context, sessionKey string, sess
 	}
 	resp, err := sess.client.SendMessage(ctx, jid, &waE2E.Message{
 		Conversation: proto.String(text),
-	})
+	}, whatsAppSendExtra(plannedMessageID)...)
 	if err != nil {
 		return nil, &BackendError{Kind: ErrUpstream, Detail: "whatsapp send failed"}
 	}
@@ -1214,9 +1241,9 @@ func (b *WhatsmeowBackend) SendText(ctx context.Context, sessionKey string, sess
 }
 
 // SendWithAttachments uploads and sends one bounded document/image attachment over WhatsApp.
-func (b *WhatsmeowBackend) SendWithAttachments(ctx context.Context, sessionKey string, sessionBlob []byte, externalTarget []byte, text string, attachments []BackendAttachment) ([]byte, error) {
+func (b *WhatsmeowBackend) SendWithAttachments(ctx context.Context, sessionKey string, sessionBlob []byte, externalTarget []byte, text string, attachments []BackendAttachment, plannedMessageID string) ([]byte, error) {
 	if len(attachments) == 0 {
-		return b.SendText(ctx, sessionKey, sessionBlob, externalTarget, text)
+		return b.SendText(ctx, sessionKey, sessionBlob, externalTarget, text, plannedMessageID)
 	}
 	sess, err := b.ensureActiveSession(ctx, sessionKey, sessionBlob)
 	if err != nil {
@@ -1272,12 +1299,12 @@ func (b *WhatsmeowBackend) SendWithAttachments(ctx context.Context, sessionKey s
 			},
 		}
 	}
-	resp, err := sess.client.SendMessage(ctx, jid, msg)
+	resp, err := sess.client.SendMessage(ctx, jid, msg, whatsAppSendExtra(plannedMessageID)...)
 	if err != nil {
 		return nil, &BackendError{Kind: ErrUpstream, Detail: "whatsapp attachment send failed"}
 	}
 	for _, extra := range attachments[1:] {
-		if _, extraErr := b.SendWithAttachments(ctx, sessionKey, sessionBlob, externalTarget, "", []BackendAttachment{extra}); extraErr != nil {
+		if _, extraErr := b.SendWithAttachments(ctx, sessionKey, sessionBlob, externalTarget, "", []BackendAttachment{extra}, ""); extraErr != nil {
 			return nil, extraErr
 		}
 	}

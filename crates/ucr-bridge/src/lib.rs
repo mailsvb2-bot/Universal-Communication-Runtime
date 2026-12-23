@@ -67,6 +67,22 @@ pub trait BridgeProvider: fmt::Debug + Send + Sync {
         action: &BridgeAction,
     ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure>;
 
+    /// Executes one action, optionally carrying a provider-recognized outbound identifier
+    /// that was persisted before the send left the driver.
+    ///
+    /// The default implementation ignores the identifier and calls [`Self::execute`].
+    ///
+    /// # Errors
+    /// Same failure classification as [`Self::execute`].
+    fn execute_with_planned_outbound_id(
+        &self,
+        action: &BridgeAction,
+        planned_external_message_id: Option<&[u8]>,
+    ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
+        let _ = planned_external_message_id;
+        self.execute(action)
+    }
+
     /// Returns one bounded provider-event page. This does not itself create canonical UCR Messages.
     ///
     /// # Errors

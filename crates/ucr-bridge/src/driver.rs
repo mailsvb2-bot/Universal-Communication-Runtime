@@ -163,4 +163,26 @@ pub trait BridgeDriver: BridgeProvider {
         }
         self.execute(action)
     }
+
+    /// Executes one outbound action with optional attachments and a pre-persisted
+    /// provider-recognized outbound identifier.
+    ///
+    /// # Errors
+    /// Fails closed on unsupported attachments or provider/transport errors.
+    fn execute_with_attachments_and_planned_outbound_id(
+        &self,
+        action: &BridgeAction,
+        attachments: &[BridgeAttachmentPayload],
+        planned_external_message_id: Option<&[u8]>,
+    ) -> Result<BridgeProviderAcceptance, BridgeProviderFailure> {
+        if planned_external_message_id.is_none() {
+            return self.execute_with_attachments(action, attachments);
+        }
+        if !attachments.is_empty() {
+            return Err(BridgeProviderFailure::NotAccepted(
+                BridgeProviderFailureKind::Rejected,
+            ));
+        }
+        self.execute_with_planned_outbound_id(action, planned_external_message_id)
+    }
 }

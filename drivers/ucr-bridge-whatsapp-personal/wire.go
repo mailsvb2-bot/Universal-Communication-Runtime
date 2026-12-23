@@ -230,15 +230,16 @@ type WireEventPage struct {
 }
 
 type WireExecuteReq struct {
-	ActionID           string           `json:"action_id"`
-	Scope              WireScope        `json:"scope"`
-	IntegrationID      string           `json:"integration_id"`
-	Capability         uint8            `json:"capability"`
-	ExternalTargetB64  string           `json:"external_target_b64"`
-	CanonicalMessageID *string          `json:"canonical_message_id"`
-	ProviderPayloadB64 string           `json:"provider_payload_b64"`
-	AttachmentIDs      []string         `json:"attachment_ids"`
-	Attachments        []WireAttachment `json:"attachments,omitempty"`
+	ActionID                    string           `json:"action_id"`
+	Scope                       WireScope        `json:"scope"`
+	IntegrationID               string           `json:"integration_id"`
+	Capability                  uint8            `json:"capability"`
+	ExternalTargetB64           string           `json:"external_target_b64"`
+	CanonicalMessageID          *string          `json:"canonical_message_id"`
+	ProviderPayloadB64          string           `json:"provider_payload_b64"`
+	AttachmentIDs               []string         `json:"attachment_ids"`
+	Attachments                 []WireAttachment `json:"attachments,omitempty"`
+	PlannedExternalMessageIDB64 *string          `json:"planned_external_message_id_b64,omitempty"`
 }
 
 type WireDegradation struct {

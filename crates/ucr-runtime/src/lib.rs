@@ -2132,9 +2132,10 @@ impl ProductionRuntime {
                         {
                             // Echo of a message UCR itself delivered through this integration:
                             // the canonical owner message already exists, do not import it again.
-                            // Crash-window echoes without a recorded provider id are imported:
-                            // content, attachments, and conversation cannot prove the inbound
-                            // event is that outbound action rather than a phone send.
+                            // Matching uses only a recorded provider id, including a WhatsApp
+                            // client id persisted before send. Telegram random_id is not echoed
+                            // on later polls, so a Telegram crash-window echo without an accepted
+                            // server id is imported rather than guessed from content.
                             return Ok(());
                         }
                         if let Some(external_peer) = event
@@ -2348,6 +2349,19 @@ impl ProductionRuntime {
             {
                 self.driver
                     .execute_with_attachments(action, self.attachments)
+            }
+            fn execute_with_planned_outbound_id(
+                &self,
+                action: &ucr_model::BridgeAction,
+                planned_external_message_id: Option<&[u8]>,
+            ) -> Result<ucr_model::BridgeProviderAcceptance, ucr_bridge::BridgeProviderFailure>
+            {
+                self.driver
+                    .execute_with_attachments_and_planned_outbound_id(
+                        action,
+                        self.attachments,
+                        planned_external_message_id,
+                    )
             }
             fn poll_events(
                 &self,
@@ -2571,13 +2585,114 @@ impl ProductionRuntime {
         };
         let owner_authorization =
             crate::bridge_supervisor::PersonalBridgeOwnerAuthorization::new(store, owner.clone());
-        let outcome = ucr_bridge::BridgeRuntime::new(&owner_authorization, store)
-            .execute(owner, &action, provider);
+        let planned_provider = PlannedOutboundProvider {
+            inner: provider,
+            store,
+        };
+        let outcome = ucr_bridge::BridgeRuntime::new(&owner_authorization, store).execute(
+            owner,
+            &action,
+            &planned_provider,
+        );
         // `lease` is released here, after the ledger records the acceptance and its external id.
         drop(lease);
         outcome
     }
+}
 
+/// Persists a `WhatsApp` client message id before the driver send, then forwards that id.
+#[derive(Debug)]
+struct PlannedOutboundProvider<'a> {
+    inner: &'a dyn ucr_bridge::BridgeProvider,
+    store: &'a SqliteLocalStore,
+}
+
+impl ucr_bridge::BridgeProvider for PlannedOutboundProvider<'_> {
+    fn manifest(&self) -> ucr_model::BridgeProviderManifest {
+        self.inner.manifest()
+    }
+
+    fn execute(
+        &self,
+        action: &ucr_model::BridgeAction,
+    ) -> Result<ucr_model::BridgeProviderAcceptance, ucr_bridge::BridgeProviderFailure> {
+        self.execute_with_planned_outbound_id(action, None)
+    }
+
+    fn execute_with_planned_outbound_id(
+        &self,
+        action: &ucr_model::BridgeAction,
+        _planned_external_message_id: Option<&[u8]>,
+    ) -> Result<ucr_model::BridgeProviderAcceptance, ucr_bridge::BridgeProviderFailure> {
+        let planned = planned_whatsapp_outbound_external_id(
+            &self.inner.manifest().provider_id,
+            &action.external_target,
+        )?;
+        if let Some(planned_id) = planned.as_deref() {
+            self.store
+                .record_planned_bridge_action_external_message_id(
+                    &action.scope,
+                    &action.action_id,
+                    planned_id,
+                )
+                .map_err(|_| {
+                    ucr_bridge::BridgeProviderFailure::NotAccepted(
+                        ucr_bridge::BridgeProviderFailureKind::Unavailable,
+                    )
+                })?;
+        }
+        self.inner
+            .execute_with_planned_outbound_id(action, planned.as_deref())
+    }
+
+    fn poll_events(
+        &self,
+        scope: &ucr_model::TenantScope,
+        integration_id: &ucr_model::IntegrationId,
+        cursor: Option<&ucr_model::BridgeEventCursor>,
+        limit: usize,
+    ) -> Result<ucr_model::BridgeEventPage, ucr_bridge::BridgeProviderFailure> {
+        self.inner.poll_events(scope, integration_id, cursor, limit)
+    }
+}
+
+fn planned_whatsapp_outbound_external_id(
+    provider_id: &str,
+    external_target: &[u8],
+) -> Result<Option<Vec<u8>>, ucr_bridge::BridgeProviderFailure> {
+    if provider_id != "vendor.whatsapp.personal" {
+        return Ok(None);
+    }
+    let target = std::str::from_utf8(external_target).map_err(|_| {
+        ucr_bridge::BridgeProviderFailure::NotAccepted(
+            ucr_bridge::BridgeProviderFailureKind::Rejected,
+        )
+    })?;
+    let Some(jid) = target.strip_prefix("wa:jid:") else {
+        return Err(ucr_bridge::BridgeProviderFailure::NotAccepted(
+            ucr_bridge::BridgeProviderFailureKind::Rejected,
+        ));
+    };
+    if jid.is_empty() || jid.contains(':') {
+        return Err(ucr_bridge::BridgeProviderFailure::NotAccepted(
+            ucr_bridge::BridgeProviderFailureKind::Rejected,
+        ));
+    }
+    let mut raw = [0_u8; 9];
+    getrandom::fill(&mut raw).map_err(|_| {
+        ucr_bridge::BridgeProviderFailure::NotAccepted(
+            ucr_bridge::BridgeProviderFailureKind::Unavailable,
+        )
+    })?;
+    let mut message_id = String::from("3EB0");
+    for byte in raw {
+        use std::fmt::Write as _;
+        let _ = write!(message_id, "{byte:02X}");
+    }
+    Ok(Some(format!("wa:msg:{jid}:{message_id}").into_bytes()))
+}
+
+impl ProductionRuntime {
     /// Exposes the underlying durable `SQLite` store for canonical runtime workers.
     #[must_use]
     pub fn sqlite_store(&self) -> &SqliteLocalStore {
