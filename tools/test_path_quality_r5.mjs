@@ -2766,5 +2766,58 @@ await check("R15 authenticated camera decode stall gets one early bounded decode
   }
 });
 
+
+await check("R15 visual hold overlaps proven speech recovery instead of imposing a second pause",async()=>{
+  for(const mode of ["current","missing-receipt","stale-receipt","wrong-sender","wrong-route","new-severe","queue","camera-off","new-video-loss","sender-at-expiry","receipt-at-expiry","repair-at-expiry"]){
+    const s=audioQueue(senderWithFeedback(352010)),pc=s.c.peer;
+    s.remoteLost=0;
+    let senderId="proof-sender",videoReport=.15,videoLost=9;
+    const raw=pc.getStats;
+    pc.getStats=async()=>{
+      const rows=await raw();
+      Object.assign(rows.get("oa"),{id:senderId,ssrc:17});
+      if(videoReport!==null)rows.set("rv",{type:"remote-inbound-rtp",kind:"video",fractionLost:videoReport,packetsLost:videoLost,timestamp:s.now});
+      return rows;
+    };
+    videoReport=0;
+    await s.step(8);
+    await s.step(1,st=>{st.remoteLoss=.65;st.remoteLost+=33;videoReport=.15;});
+    const h=H(s),voice=h.quality.audioCapBps;
+    assert.equal(h.quality.target,0,mode+" severe speech stops camera");
+    assert.equal(h.video.lossCap,1,mode);
+    const repairAt=s.now;
+    pc.__ucrRecoveredPath={at:repairAt,pairId:mode==="wrong-route"?"retired":"p",kind:"handover"};
+    let expireReceipt=false;
+    s.c.ucrRtpReceipt=()=>({flowing:10,delta:50,at:s.now,
+      fast:mode==="missing-receipt"||expireReceipt?null:{since:repairAt,at:s.now-(mode==="stale-receipt"?900:0),windows:3,sent:37,received:37}});
+    for(let i=0;i<5;i++){
+      await s.step(1,st=>{
+        st.remoteLoss=mode==="new-severe"&&i===4?.07:.02734375;st.remoteLost+=2;
+        if(mode==="wrong-sender"&&i===3)senderId="replacement";
+        if(mode==="queue"&&i===3)st.bufferMs=500;
+        if(mode==="camera-off"&&i===3)st.camera.enabled=false;
+        if(mode==="new-video-loss"&&i===4)videoLost++;
+      });
+      assert.equal(h.quality.target,0,mode+" visual loss hold must never be bypassed");
+    }
+    if(mode==="sender-at-expiry")senderId="replacement";
+    if(mode==="receipt-at-expiry")expireReceipt=true;
+    if(mode==="repair-at-expiry")pc.__ucrRecoveredPath={at:s.now,pairId:"p",kind:"handover"};
+    await s.step(1,st=>{st.remoteLoss=.02734375;st.remoteLost+=2;});
+    if(mode==="current"){
+      assert.equal(h.video.lossCap,4,"old video loss expires rather than being renewed by paused stats");
+      assert.equal(h.quality.target,1,"already-earned current speech proof must not wait a second full window");
+      assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.audioCapBps,voice);
+      assert.equal(h.quality.videoProbe,false);
+      assert.ok(h.audio.outboundLossLevel>0,"ordinary current loss still guards promotion");
+      await s.step(1,st=>{st.remoteLoss=.075;st.remoteLost+=4;});
+      assert.equal(h.quality.target,0,"fresh severe speech loss stops the picture immediately");
+    }else{
+      assert.equal(h.quality.target,0,mode+" cannot carry overlapping proof");
+    }
+  }
+});
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");

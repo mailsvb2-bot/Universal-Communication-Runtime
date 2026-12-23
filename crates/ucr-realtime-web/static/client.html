@@ -3417,6 +3417,7 @@ function ucrStartNativeRtpHealth(pc){
   const tierReadySince=[0,0,0,0,0];
   let videoReadySince=0,videoReadyReportAt=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
+  let voiceFirstOverlapOwner=null;
   let startupCameraProven=false,startupPrimedTrack=null,startupVideoReports=0,startupVideoReportAt=0,startupVideoProgressAt=0;
   let startupBorderlineHold=null;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
@@ -3458,7 +3459,7 @@ function ucrStartNativeRtpHealth(pc){
     let bwe=cur.bwe;
     if(!owned()||qualityBusy||voice.busy||mediaMutation)return;
     if(restarting){
-      videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;
+      videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;
       handoverLossReceiptHold=null;startupBorderlineHold=null;health.quality.historicHandoverReceipt=false;
       const attempt=restarting;
       const voiceCap=Math.max(health.quality.audioCapBps??audioTierBps[0],health.voice.encoderBps||0);
@@ -3707,18 +3708,42 @@ function ucrStartNativeRtpHealth(pc){
       !qualityProbing&&!smallPicture&&videoLossCap>=1&&videoLossCap<4&&videoProgress&&
       lastSentVideoAt===now&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500&&
       cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01;
-    const voiceFirstCandidate=directMedia&&!screenSender&&(quality===0||voiceFirstPicture)&&outboundLevel>0&&
+    const voiceFirstSpeechProof=directMedia&&!screenSender&&(quality===0||voiceFirstPicture)&&outboundLevel>0&&
       (outboundLevel<4||repairedModerate)&&(tierFor>=2||(repairedModerate&&tierFor>=1))&&
       validBwe&&bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
       (cur.ice==="connected"||cur.ice==="completed")&&!health.pairChanged&&!document.hidden&&
       canSendCamera()&&!cur.videoCpuLimited&&!health.audio.queuePressure&&!health.audio.lossPressure&&
       health.audio.freshPlayout&&health.neteq.last?.concealedPct<5&&health.voice.measuredWireBps>0&&
-      receipt?.flowing>=2&&(videoLossCap===4||retainedCappedBase);
-    if(!voiceFirstCandidate||now<voiceFirstReportAt||now-voiceFirstReportAt>2400){
+      receipt?.flowing>=2;
+    const voiceFirstCandidate=voiceFirstSpeechProof&&(videoLossCap===4||retainedCappedBase);
+    // Loss/repair may legitimately hold a paused camera below a visual
+    // ceiling for six seconds. That ceiling is not evidence that the
+    // *speech* path is still unproven. Accumulate the SAME independent
+    // voice-first proof during the hold only on the verified route, with
+    // current actual SFU ingress from the same audio sender. The visual
+    // ceiling remains an absolute admission gate until it expires. A
+    // changed sender, missing/stale ingress, severe report or local
+    // pressure discards the overlapping proof, never grants a probe.
+    const currentOverlapEvidence=voiceFirstSpeechProof&&quality===0&&repairedModerate&&
+      cur.audioSender&&cur.audioSender===prev?.audioSender&&fast&&fast.windows>=2&&fast.sent>=8&&
+      Math.abs(fast.received-fast.sent)<=1&&fast.since>=repaired.at&&now>=fast.at&&now-fast.at<=450&&
+      Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300;
+    const cappedSpeechProof=currentOverlapEvidence&&videoLossCap<4;
+    // At the exact transition out of a visual hold, do not hand the old
+    // proof to a replacement audio sender or to a different verified repair.
+    // The ordinary candidate does not otherwise require fast receipts.
+    const overlapRetired=!!voiceFirstOverlapOwner&&(!currentOverlapEvidence||
+      voiceFirstOverlapOwner.sender!==cur.audioSender||voiceFirstOverlapOwner.repair!==repaired||
+      voiceFirstOverlapOwner.pairId!==selectedPairId);
+    if(cappedSpeechProof)voiceFirstOverlapOwner={sender:cur.audioSender,repair:repaired,pairId:selectedPairId};
+    else voiceFirstOverlapOwner=null;
+    const accumulateVoiceProof=voiceFirstCandidate||cappedSpeechProof;
+    health.quality.visualHoldSpeechProof=!!cappedSpeechProof;
+    if(overlapRetired||!accumulateVoiceProof||now<voiceFirstReportAt||now-voiceFirstReportAt>2400){
       voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;
     }
-    if(voiceFirstCandidate&&cur.aRemoteFresh){
+    if(accumulateVoiceProof&&cur.aRemoteFresh){
       voiceFirstSince=voiceFirstSince||now;voiceFirstReportAt=now;
       voiceFirstReports=Math.min(4,voiceFirstReports+1);
     }
@@ -4737,7 +4762,7 @@ function ucrStartNativeRtpHealth(pc){
           lastOutboundLossPressureAt=lastOutboundReductionAt=lastOutboundProbeAbortAt=lastOutboundSevereAt=0;
           echoPressureAt=echoPressureLevel=0;
           for(const report of remoteReports.values())if(report.at!==now)report.at=-Infinity;
-          previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=voiceFirstReports=startupBaseUntil=startupVideoGraceAt=0;startupBorderlineHold=null;
+          previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=voiceFirstReports=startupBaseUntil=startupVideoGraceAt=0;startupBorderlineHold=null;voiceFirstOverlapOwner=null;
           retiredSmall=smallPicture;
           tierProbe.until=0;tierProbe.backoffMs=30000;tierProbe.smallSince=0;tierProbe.small=false;tierProbe.retrySmall=false;
           lastSentVideoAt=lastCleanVideoAt=detailSince=detailLastProofAt=0;
@@ -5367,7 +5392,7 @@ function ucrStartNativeRtpHealth(pc){
       firstCleanReceipt:health.quality.firstCleanHandoverReceipt===true,
       echoProofCarried:health.quality.repairEchoCarried===true,
       startupBorderlineReceipt:health.quality.startupBorderlineReceipt===true,
-      videoLossCap,voiceFirstReports,floorCapRetained:health.quality.floorCapRetained===true,
+      videoLossCap,voiceFirstReports,floorCapRetained:health.quality.floorCapRetained===true,visualHoldSpeechProof:health.quality.visualHoldSpeechProof===true,
     };
     health.last={cameraRecovery,outBytes:cur.outBytes,framesEncoded:cur.framesEncoded,inBytes:cur.inBytes,framesDecoded:cur.framesDecoded,
       audioReportFresh:cur.aRemoteFresh,videoReportFresh:cur.vRemoteFresh,
