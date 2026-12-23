@@ -118,9 +118,9 @@ await check("local receipt enqueue failures retry with bounded backoff",async()=
       }}});
     await s.step(14);
     assert.deepEqual(attempts.slice(0,4).map(t=>t-attempts[0]),[0,1000,3000,7000],mode);
-    assert.equal(queued.length,mode==="always-fails"?0:4,mode);
-    assert.equal(attempts.length,mode==="always-fails"?4:7,mode);
-    assert.deepEqual(queued,mode==="always-fails"?[]:["UCRMON02","UCRMON01","UCRMON01","UCRMON01"]);
+    assert.equal(queued.length,mode==="always-fails"?0:6,mode);
+    assert.equal(attempts.length,mode==="always-fails"?4:9,mode);
+    assert.deepEqual(queued,mode==="always-fails"?[]:["UCRMON02","UCRMON01","UCRMON02","UCRMON01","UCRMON02","UCRMON01"]);
     assert.equal(s.requests,0,"absent telemetry is not a stun/receive stall");
   }
 });
@@ -540,6 +540,47 @@ await check("R15 fast receipt proof needs contiguous actual ingress and cannot r
   }
 });
 
+await check("R15 lost fast opt-in recovers even after a legacy receipt establishes the channel",async()=>{
+  for(const mode of ["v2-retry","legacy-only"]){
+    const s=privateEndpoint("wifi"),c=s.c,hints=[];
+    const channel={readyState:"open",bufferedAmount:0,send:wire=>hints.push(new TextDecoder().decode(wire))};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    const inject=(version,serial,count)=>{
+      const wire=new Uint8Array(18);
+      wire.set(new TextEncoder().encode(version===2?"UCRRTP02":"UCRRTP01"));
+      const view=new DataView(wire.buffer);
+      view.setUint32(8,serial);view.setUint32(12,count);view.setUint16(16,60);
+      assert.equal(c.ucrReceiveRtpReceipt(channel,wire.buffer),true);
+    };
+    await s.step(1);assert.deepEqual(hints,["UCRMON02"]);
+    // The unreliable DataChannel can discard that exact first hint. The
+    // old control version still responds, so merely waiting for any receipt
+    // must not permanently disable faster publisher-leg evidence.
+    await s.step(1);assert.ok(hints.includes("UCRMON01"));
+    inject(1,1,100);
+    await s.step(1);
+    assert.equal(hints.filter(x=>x==="UCRMON02").length,2,"retry V2 even after a V1 reply");
+    if(mode==="legacy-only"){
+      await s.step(8);
+      assert.equal(hints.filter(x=>x==="UCRMON02").length,3,"bounded negotiation");
+      assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.fast,undefined);
+      continue;
+    }
+    inject(2,2,150);
+    s.now+=250;s.sealed+=4;inject(2,3,154);
+    s.now+=250;s.sealed+=4;inject(2,4,158);
+    const proof=c.ucrRtpReceipt(c.peer,s.now,false)?.fast;
+    assert.equal(proof?.windows,2);assert.equal(proof?.received,8);
+    const negotiated=hints.length;
+    inject(1,5,160);
+    assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.fast?.windows,2);
+    await s.step(8);
+    assert.equal(hints.length,negotiated,"negotiated fast mode never sends extra opt-ins");
+    assert.equal(s.requests,0,"absent receipt is not a transport outage");
+  }
+});
+
 await check("R16 SFU counts prove one-way loss before ICE notices, missing receipts never do",async()=>{
   for(const mode of ["stalled","early","short","moving","legacy","gap","duplicate","reordered","delayed","replaced","route",
     "restart","inactive","absent","offline","paused","dtx","no-prior-flow","wrap",
@@ -550,7 +591,7 @@ await check("R16 SFU counts prove one-way loss before ICE notices, missing recei
     Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
     vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
     await s.step(5);
-    assert.deepEqual(hints,["UCRMON02","UCRMON01","UCRMON01","UCRMON01"],"fast opt-in plus three bounded legacy attempts");
+    assert.deepEqual(hints,["UCRMON02","UCRMON01","UCRMON02","UCRMON01","UCRMON02"],"alternating bounded fast and legacy negotiation");
     const inject=(serial,count,source=channel)=>{
       const bytes=new Uint8Array(18);
       bytes.set(new TextEncoder().encode("UCRRTP01"));

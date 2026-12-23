@@ -3234,17 +3234,24 @@ function ucrRtpReceipt(pc,now,reset){
   }
   const channel=e2eeChannelV2;
   if(pc.__ucrReceipts?.channel!==channel)
-    pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],requests:0,sendFailures:0,nextRequestAt:0};
+    pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],
+      fastRequests:0,legacyRequests:0,nextFastAt:0,sendFailures:0,nextRequestAt:0};
   const state=pc.__ucrReceipts;
   if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];return null;}
   const direct=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true;
-  if(state.serial===null&&state.requests<(direct?4:3)&&state.sendFailures<4&&
-     now>=state.nextRequestAt&&!channel.bufferedAmount){
+  // UCRMON is sent over an unordered, unreliable channel. Receiving a V1
+  // fallback proves only legacy operation; the first V2 opt-in may have
+  // been dropped. Keep three bounded V2 attempts separate from legacy
+  // negotiation, spaced to avoid a control burst. Once V2 is observed,
+  // both peers stay on V2. No missing receipt is evidence of an outage.
+  const wantFast=direct&&state.version!==2&&state.fastRequests<3&&now>=state.nextFastAt;
+  const wantLegacy=state.serial===null&&state.legacyRequests<3;
+  const sendFast=wantFast&&(!wantLegacy||state.fastRequests===0||state.legacyRequests>=state.fastRequests);
+  if((sendFast||wantLegacy)&&state.sendFailures<4&&now>=state.nextRequestAt&&!channel.bufferedAmount){
     try{
-      // One fast opt-in, then the original three legacy attempts as fallback.
-      // No response never means a failed path. Older SFUs remain compatible.
-      channel.send(new TextEncoder().encode(direct&&state.requests===0?"UCRMON02":"UCRMON01"));
-      state.requests++;
+      channel.send(new TextEncoder().encode(sendFast?"UCRMON02":"UCRMON01"));
+      if(sendFast){state.fastRequests++;state.nextFastAt=now+750;}
+      else state.legacyRequests++;
       state.sendFailures=0;state.nextRequestAt=0;
     }catch(_){
       state.sendFailures++;
