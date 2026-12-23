@@ -977,6 +977,10 @@ function ucrDiagnosticReason(value){
     return "WEBRTC_ICE_FAILURE";
   if(/\b(?:ice|webrtc)\b|peer ?connection|datachannel/.test(message))
     return "WEBRTC_CONNECTION_FAILURE";
+  if(/(?:failed to fetch|load failed|networkerror|network error|err_network|err_internet_disconnected|connection reset|connection refused)/.test(message))
+    return "CONTROL_NETWORK_FAILURE";
+  if(/(?:signal timed out|the operation was aborted|\baborterror\b|\btimeouterror\b|\btimed out\b)/.test(message))
+    return "CONTROL_REQUEST_TIMEOUT";
   return "MEDIA_ACTIVATION_FAILURE";
 }
 // Receive failures from the actual codec/MLS media owner. Never log raw
@@ -7042,7 +7046,8 @@ async function closeServerPeer(keepalive=false,retiredOfferId=null,retiredClaims
       }
       if(denied)return "authorization_denied";
     }else{
-      ucrRecordDiagnostic("WebRTC close failed: "+ucrDiagnosticReason(message),"webrtc");
+      const detail=error?.name==="TimeoutError"||error?.name==="AbortError"?"signal timed out":message;
+      ucrRecordDiagnostic("WebRTC close failed: "+ucrDiagnosticReason(detail),"webrtc");
       return "retry";
     }
   }
