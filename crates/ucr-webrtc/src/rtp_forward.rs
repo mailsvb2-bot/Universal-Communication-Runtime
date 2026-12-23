@@ -770,14 +770,17 @@ impl PacketHistory {
     /// Only reject positively identified historical egress. An unknown
     /// packet, padding or a mixed interval reaching current media remains
     /// conservative loss evidence; this is not a new loss threshold.
-    fn report_ends_on_retired_egress(&self, highest: u32, epoch: (u64, u64)) -> bool {
+    fn report_egress_epoch(&self, highest: u32) -> Option<(u64, u64)> {
         let seq = (highest & 0xFFFF) as u16;
         self.slots[usize::from(seq) % RTP_HISTORY_SLOTS]
             .as_ref()
-            .is_some_and(|sent| {
-                sent.packet.header.sequence_number == seq
-                    && sent.transmitted_epoch.is_some_and(|old| old != epoch)
-            })
+            .filter(|sent| sent.packet.header.sequence_number == seq)
+            .and_then(|sent| sent.transmitted_epoch)
+    }
+
+    fn report_ends_on_retired_egress(&self, highest: u32, epoch: (u64, u64)) -> bool {
+        self.report_egress_epoch(highest)
+            .is_some_and(|old| old != epoch)
     }
 
     fn publisher(&self, subscriber: &RtpEndpoint) -> Option<(String, Arc<RtpEndpoint>)> {
@@ -2236,6 +2239,9 @@ impl RtpEndpoint {
 /// subscriber identifiers, media, keys or the subscriber's sequence space.
 struct LossObservation {
     fraction: u8,
+    // Only a receiver report ending on confirmed current-path RTP can
+    // make an independent zero into affirmative directional evidence.
+    current_egress: bool,
     at: u64,
     owner: Weak<RtpEndpoint>,
     generations: (u64, u64),
@@ -2251,7 +2257,7 @@ impl SubscriberLoss {
     fn record(
         &mut self,
         id: &str,
-        loss: u8,
+        observation: (u8, bool),
         now: u64,
         owner: Weak<RtpEndpoint>,
         generations: (u64, u64),
@@ -2263,7 +2269,8 @@ impl SubscriberLoss {
             self.reports.insert(
                 id.to_owned(),
                 LossObservation {
-                    fraction: loss,
+                    fraction: observation.0,
+                    current_egress: observation.1,
                     at: now,
                     owner,
                     generations,
@@ -2388,10 +2395,11 @@ fn record_subscriber_loss(
             RTP_STALE_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        Some((id, owner, history.generations, epochs))
+        let current_egress = history.report_egress_epoch(highest) == Some(epochs);
+        Some((id, owner, history.generations, epochs, current_egress))
     });
     // Only a publisher currently routed to this subscriber receives it.
-    if let Some((id, publisher, generations, epochs)) = source
+    if let Some((id, publisher, generations, epochs, current_egress)) = source
         && route_allowed(&id, &publisher, subscriber, endpoint, kind)
         && let Ok(mut loss) = publisher.feedback(kind).loss.lock()
     {
@@ -2401,7 +2409,7 @@ fn record_subscriber_loss(
         {
             loss.record(
                 subscriber,
-                fraction_lost,
+                (fraction_lost, current_egress),
                 now_ms(),
                 owner,
                 generations,
@@ -2703,6 +2711,12 @@ fn direct_audio_downlink(id: &str, publisher: &Arc<RtpEndpoint>, now: u64) -> Op
         || report.generations != publisher.leg_generations(&receiver)
         || report.feedback_epochs != publisher.feedback_epochs(&receiver)
     {
+        return None;
+    }
+    // A report beyond the retained history or during a known-unsent
+    // interval may still be useful as conservative loss. It cannot certify
+    // a clean remote direction. The standard held RR semantics stay intact.
+    if report.fraction == 0 && !report.current_egress {
         return None;
     }
     let age = u16::try_from(now.checked_sub(report.at)?).ok()?;
@@ -3821,24 +3835,24 @@ mod tests {
         // Worst fresh subscriber governs; zero/expired reports relay nothing.
         let mut loss = SubscriberLoss::default();
         assert_eq!(loss.take_worst(1_000), None);
-        loss.record("a", 0, 1_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("a", (0, false), 1_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(loss.take_worst(1_000), None);
-        loss.record("b", 6, 1_000, Weak::new(), (0, 0), (0, 0)); // ~2.3 % on subscriber b's downlink
-        loss.record("c", 3, 2_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("b", (6, false), 1_000, Weak::new(), (0, 0), (0, 0)); // ~2.3 % on subscriber b's downlink
+        loss.record("c", (3, false), 2_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(loss.take_worst(2_000), Some(6));
         assert_eq!(loss.take_worst(2_250), None, "never replay one sample");
-        loss.record("b", 6, 2_500, Weak::new(), (0, 0), (0, 0));
-        loss.record("c", 3, 2_500, Weak::new(), (0, 0), (0, 0));
-        loss.record("b", 0, 3_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("b", (6, false), 2_500, Weak::new(), (0, 0), (0, 0));
+        loss.record("c", (3, false), 2_500, Weak::new(), (0, 0), (0, 0));
+        loss.record("b", (0, false), 3_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(loss.take_worst(3_000), Some(3));
-        loss.record("c", 3, 2_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("c", (3, false), 2_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(
             loss.take_worst(2_000 + RTP_LOSS_REPORT_TTL_MS),
             None,
             "stale reports expire"
         );
-        loss.record("c", 3, 20_000, Weak::new(), (0, 0), (0, 0));
-        loss.record("d", 1, 50_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("c", (3, false), 20_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("d", (1, false), 50_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(loss.reports.len(), 1, "expired subscribers are pruned");
 
         // The relayed report addresses the publisher's own audio SSRC and
@@ -4098,10 +4112,50 @@ mod tests {
             Some((17, 26)),
             "duplicate zero cannot clear real current loss"
         );
+        verify_current_direct_zero(&src, &publisher, &dst, &subscriber, &feedback).await;
         ROUTES.lock().unwrap().remove(&src);
         let mut hub = HUB.lock().unwrap();
         hub.remove(&src);
         hub.remove(&dst);
+    }
+
+    async fn verify_current_direct_zero(
+        src: &str,
+        publisher: &Arc<RtpEndpoint>,
+        dst: &str,
+        subscriber: &Arc<RtpEndpoint>,
+        feedback: &AudioDownlinkFeedback,
+    ) {
+        let audio = RtpRouteKind::Audio;
+        let generations = publisher.leg_generations(subscriber);
+        let current = publisher.feedback_epochs(subscriber);
+        let packet = |seq| webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                sequence_number: seq,
+                ..Default::default()
+            },
+            payload: bytes::Bytes::from_static(&[0x10, 0x11]),
+        };
+        // An unknown increasing zero can clear ordinary held pressure but
+        // cannot preserve a camera as affirmative current-direction proof.
+        record_subscriber_loss(dst, subscriber, audio, 0, 65537);
+        assert!(feedback.held(now_ms()).is_none());
+        assert_eq!(direct_audio_downlink(src, publisher, now_ms()), None);
+        record_subscriber_egress(
+            (src, publisher),
+            (dst, subscriber),
+            audio,
+            generations,
+            current,
+            &packet(2),
+            &RtpWriteOutcome::from_write(Ok(1)),
+        )
+        .await;
+        record_subscriber_loss(dst, subscriber, audio, 0, 65538);
+        assert_eq!(
+            direct_audio_downlink(src, publisher, now_ms()).map(|r| r.0),
+            Some(0)
+        );
     }
 
     #[test]
@@ -4151,20 +4205,20 @@ mod tests {
         // r14 field dumps: one subscriber RR every few seconds, smoothed away
         // by the publisher's Opus encoder when relayed once.
         let mut loss = SubscriberLoss::default();
-        loss.record("phone", 26, 1_000, Weak::new(), (0, 0), (0, 0)); // ~10 %
+        loss.record("phone", (26, false), 1_000, Weak::new(), (0, 0), (0, 0)); // ~10 %
         assert_eq!(loss.worst_held(1_000, RTP_AUDIO_LOSS_HOLD_MS), Some(26));
         assert_eq!(
             loss.worst_held(3_500, RTP_AUDIO_LOSS_HOLD_MS),
             Some(26),
             "held, not drained"
         );
-        loss.record("phone", 0, 4_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("phone", (0, false), 4_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(
             loss.worst_held(4_000, RTP_AUDIO_LOSS_HOLD_MS),
             None,
             "a clean report clears it"
         );
-        loss.record("phone", 13, 5_000, Weak::new(), (0, 0), (0, 0));
+        loss.record("phone", (13, false), 5_000, Weak::new(), (0, 0), (0, 0));
         assert_eq!(
             loss.worst_held(5_000 + RTP_AUDIO_LOSS_HOLD_MS, RTP_AUDIO_LOSS_HOLD_MS),
             None,
@@ -4220,7 +4274,8 @@ mod tests {
         assert!(feedback.held(now_ms()).is_none());
         assert_eq!(
             direct_audio_downlink(src, publisher, now_ms()).map(|r| r.0),
-            Some(0)
+            None,
+            "an RR without current transmitted media is not directional proof"
         );
         *rr_sequence += 1;
     }
@@ -4357,7 +4412,7 @@ mod tests {
         let queue = |fraction, now| {
             publisher.audio_feedback.loss.lock().unwrap().record(
                 &dst,
-                fraction,
+                (fraction, true),
                 now,
                 Arc::downgrade(&subscriber),
                 publisher.leg_generations(&subscriber),
@@ -4445,7 +4500,7 @@ mod tests {
         let queue = |fraction, now| {
             publisher.audio_feedback.loss.lock().unwrap().record(
                 &dst,
-                fraction,
+                (fraction, true),
                 now,
                 Arc::downgrade(&subscriber),
                 publisher.leg_generations(&subscriber),
@@ -4565,7 +4620,7 @@ mod tests {
             stream.observe_sequence(65535);
             stream.observe_sequence(3);
             let mut loss = stream.loss.lock().unwrap();
-            loss.record("a", 9, 1000, Weak::new(), (0, 0), (0, 0));
+            loss.record("a", (9, false), 1000, Weak::new(), (0, 0), (0, 0));
         }
         video.bind(8);
         assert_eq!(video.ext_seq.load(Ordering::Relaxed), 0);
