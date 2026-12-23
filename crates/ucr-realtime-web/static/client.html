@@ -854,14 +854,6 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
     if(configured==="relay"||configured==="all")policy=configured;
     kinds=ucrConfiguredIceKinds(config);
   }catch(_){}
-  // Some browser reports carry prflx and a TURN protocol together. Preserve
-  // both fields. Neither a relay elsewhere in the list nor a policy setting
-  // alone proves this pair used TURN. Do not infer direct traffic from prflx.
-  const blocked=elevated&&(policy==="all"||(live&&(localType==="host"||localType==="srflx")));
-  const route=blocked?"blocked":!live||!current||policy!=="relay"?"unverified":
-    localType==="relay"?"relay":localType==="prflx"&&relayProtocol?"turn-reported":"unverified";
-  pc.__ucrIceProof=live&&current&&(!elevated||route==="relay"||route==="turn-reported")
-    ?{at,pairId:transport.selectedCandidatePairId,emitted}:null;
   // Byte progression only proves traffic on the browser-selected pair:
   // it is not E2EE playout or verified TURN. Never export the pair identifier.
   const sent=pair?.bytesSent,received=pair?.bytesReceived;
@@ -871,6 +863,17 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
   const comparable=countable&&same&&sent>=previous.sent&&received>=previous.received;
   const traffic=comparable?(sent>previous.sent||received>previous.received):null;
   pc.__ucrIceTraffic=countable?{gather:ucrIceGather,pairId:transport.selectedCandidatePairId,sent,received}:null;
+  // Some browser reports carry prflx and a TURN protocol together. Preserve
+  // both fields. Neither a relay elsewhere in the list nor a policy setting
+  // alone proves this pair used TURN. Do not infer direct traffic from prflx,
+  // but fail closed if live traffic advances on a prflx pair with no TURN
+  // relayProtocol in elevated privacy mode.
+  const directPrflxTraffic=live&&current&&localType==="prflx"&&!relayProtocol&&traffic===true;
+  const blocked=elevated&&(policy==="all"||(live&&(localType==="host"||localType==="srflx"))||directPrflxTraffic);
+  const route=blocked?"blocked":!live||!current||policy!=="relay"?"unverified":
+    localType==="relay"?"relay":localType==="prflx"&&relayProtocol?"turn-reported":"unverified";
+  pc.__ucrIceProof=live&&current&&(!elevated||route==="relay"||route==="turn-reported")
+    ?{at,pairId:transport.selectedCandidatePairId,emitted}:null;
   window.__ucrIceSnapshot={
     connectionState:pc.connectionState||null,iceConnectionState:pc.iceConnectionState||null,
     iceGatheringState:pc.iceGatheringState||null,sdpComplete:!!(pc.localDescription&&pc.remoteDescription),
