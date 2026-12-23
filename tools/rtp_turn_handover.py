@@ -177,7 +177,7 @@ def test_link(stack, port, drop, delay, *, downlink):
                     endpoints = [self.request, relay_socket]
                     pending = deque()
                     while not stopped.is_set():
-                        while pending and pending[0][0] <= time.monotonic():
+                        while not stopped.is_set() and pending and pending[0][0] <= time.monotonic():
                             _, target, packet = pending.popleft()
                             if not drop.is_set() or (target is self.request) != downlink:
                                 target.sendall(packet)
@@ -319,6 +319,8 @@ def udp_test_link(port, profile):
                                 target.sendto(packet, host)
                         timeout = min(.05, max(0, pending[0][0] - time.monotonic())) if pending else .05
                         for source in select.select([listener, *upstream], [], [], timeout)[0]:
+                            if stopped.is_set():
+                                break
                             if source is listener:
                                 packet, host = listener.recvfrom(65536)
                                 if host not in clients:
@@ -404,7 +406,10 @@ def continuity(rows, attempt, path, *, window_ms=1000):
     start = max(i for i, row in enumerate(latest) if row["t"] <= cut)
     rows = latest[start:]
     duration = rows[-1]["t"] - rows[0]["t"]
-    a_gap, v_gap = bounded_gaps(rows)
+    gaps = bounded_gaps(rows)
+    if gaps is None:
+        return None
+    a_gap, v_gap = gaps
     ratio = (rows[-1]["played"] - rows[0]["played"]) / (48 * duration)
     opened = rows[-1]["openedAudio"] - rows[0]["openedAudio"]
     return dict(audio_gap_ms=a_gap, camera_gap_ms=v_gap, audio_playout_ratio=ratio,
@@ -419,8 +424,12 @@ def bounded_gaps(rows):
             a_gap = max(a_gap, after["t"] - last_audio)
             last_audio = after["t"]
         if after["camera"] > before["camera"]:
-            v_gap = max(v_gap, after["t"] - last_video)
-            last_video = after["t"]
+            vt = after.get("cameraAt", after["t"])
+            if (type(vt) not in (int, float) or not math.isfinite(vt)
+                    or not before["t"] < vt <= after["t"] or vt <= last_video):
+                return None
+            v_gap = max(v_gap, vt - last_video)
+            last_video = vt
     a_gap = max(a_gap, rows[-1]["t"] - last_audio)
     v_gap = max(v_gap, rows[-1]["t"] - last_video)
     return a_gap, v_gap
@@ -430,7 +439,10 @@ def observed_transition_gaps(row, attempt):
     rows = [r for r in row.get("samples", []) if r.get("attempt") == attempt]
     if len(rows) < 2 or any(not 0 < b["t"] - a["t"] <= 230 for a, b in zip(rows, rows[1:])):
         return None
-    audio, camera = bounded_gaps(rows)
+    gaps = bounded_gaps(rows)
+    if gaps is None:
+        return None
+    audio, camera = gaps
     return dict(observed_audio_gap_ms=round(audio), observed_camera_gap_ms=round(camera))
 
 

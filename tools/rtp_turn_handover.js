@@ -202,7 +202,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         wire:health?.voice.measuredWireBps,ptime:health?.voice.budgetPtime,
         pressure:health?.audio.outboundLossLevel,queue:health?.audio.queuePressure,playout:health?.audio.freshPlayout,
         recovering:!!restarting,repairAge:peer.__ucrRecoveredPath?Date.now()-peer.__ucrRecoveredPath.at:null};
-      const sample={attempt,path:measurePath,t:performance.now(),played:row.played,camera:row.painted,
+      const sample={attempt,path:measurePath,t:performance.now(),played:row.played,camera:row.painted,cameraAt:window.__ucrVideoCounters?.lastRenderedPerfMs??null,
         energy:row.energy,openedAudio:row.openedAudio,ready:row.ready||row.checking,
         // Diagnose a freeze at the stage it occurs. Missing reporting stays null;
         // it must never be treated as evidence of zero progress.

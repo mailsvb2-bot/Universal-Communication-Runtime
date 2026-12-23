@@ -4497,9 +4497,9 @@ function ucrStartNativeRtpHealth(pc){
     // and reserve the same 4k extra margin used by the former 8fps gate.
     const overheadPerFrame=2*8*Math.max(160,health.voice.overheadBytes??160);
     const voiceReserveForCadence=Math.max(reserve(audioCap),health.voice.measuredWireBps);
-    const budgetedCadence=fraction=>{
+    const budgetedCadence=(fraction,ceiling=8)=>{
       const fps=(bwe*fraction-voiceReserveForCadence-24000-4000)/overheadPerFrame;
-      return Number.isFinite(fps)?Math.max(5,Math.min(8,Math.floor(fps))):5;
+      return Number.isFinite(fps)?Math.max(5,Math.min(ceiling,Math.floor(fps))):5;
     };
     const currentCadenceReceipt=fast&&fast.windows>=2&&fast.sent>=8&&Math.abs(fast.received-fast.sent)<=1&&
       now>=fast.at&&now-fast.at<=450;
@@ -4523,9 +4523,15 @@ function ucrStartNativeRtpHealth(pc){
     const freshCadenceProof=currentCadenceReceipt||(cleanReports>=2&&cur.aRemoteFresh);
     // Cached clean reports may retain or reduce an already-earned cadence,
     // but cannot promote it. Any adverse condition immediately returns to 5.
+    // The new 10–15 fps motion floor is not an entitlement. Earn it only
+    // on an independently clean, current outbound path, with exact receipt
+    // delivery and the same two-packet-per-frame overhead plus speech margin.
+    const higherCadenceProof=cadenceAdmission&&!directionalCadence&&currentCadenceReceipt&&
+      fast.received===fast.sent&&cleanReports>=2&&cur.aRemoteFresh&&outboundLevel===0&&
+      cur.aRemoteLoss<0.01&&cur.vRemoteLoss<0.01;
     const retainedCadence=quality===1&&qualityVideoCap===24000&&qualityVideoFps>=6&&qualityVideoFps<=8&&cleanReports>=2;
-    const earnedCadence=freshCadenceProof?8:retainedCadence?qualityVideoFps:5;
-    const lowCameraFps=cadenceAdmission?Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8)):5;
+    const earnedCadence=higherCadenceProof?15:freshCadenceProof?8:retainedCadence?qualityVideoFps:5;
+    const lowCameraFps=cadenceAdmission?Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8,earnedCadence)):5;
     const fasterLowCamera=lowCameraFps>5;
     health.quality.directionalCadence=fasterLowCamera&&!!directionalCadence;
     const cadenceChanged=target>0&&videoCap!==null&&videoCap<80000&&!probing&&!thumbnail&&qualityVideoFps!==lowCameraFps;
@@ -5852,7 +5858,7 @@ function ucrWatchNativeRtpVideo(){
     }
     counters.rendered=(counters.rendered||0)+1;counters.decoded=(counters.decoded||0)+1;counters.received=(counters.received||0)+1;
     if(!counters.firstRenderedAt){counters.firstRenderedAt=at;counters.firstReceivedAt=at;counters.firstDecodedAt=at;}
-    counters.lastRenderedAt=at;counters.lastDecodedAt=at;
+    counters.lastRenderedAt=at;counters.lastDecodedAt=at;counters.lastRenderedPerfMs=Number.isFinite(_now)?_now:null;
     if(meta&&meta.width)counters.nativeRtpResolution=meta.width+"x"+meta.height;
     if(ucrActivationStartedAt&&ucrActivationFirstVideoMs===null&&e2eeAdapterReady&&
        window.__ucrNativeRtpE2ee?.openedVideo>0)window.ucrFirstAuthenticatedVideoRendered();

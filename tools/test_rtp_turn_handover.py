@@ -33,6 +33,30 @@ def data_indication(body):
     return b"\x00\x17" + len(value).to_bytes(2, "big") + bytes.fromhex("2112a442") + b"\x00" * 12 + value
 
 
+class PresentationClockTests(unittest.TestCase):
+    def timeline(self, second):
+        rows = samples()[:11]
+        for row in rows:
+            tick = row["t"]
+            row["camera"] = 0 if tick == 0 else 1 if tick < 600 else 2 if tick < 1000 else 3
+            row["cameraAt"] = None if tick == 0 else 90 if tick < 600 else second if tick < 1000 else 990
+        return rows
+
+    def test_exact_presentation_clock_keeps_500_ms_gate(self):
+        # The sample ticks suggest exactly 500ms, but actual compositor callback
+        # times are independently measured. Both sides of the limit matter.
+        actually_late = continuity(self.timeline(590.1), 1, 2)
+        self.assertAlmostEqual(actually_late["camera_gap_ms"], 500.1)
+        self.assertFalse(actually_late["passed"])
+        timely = continuity(self.timeline(589.9), 1, 2)
+        self.assertTrue(timely["passed"])
+
+    def test_missing_stale_future_or_non_numeric_presentation_fails_closed(self):
+        for value in (None, float("nan"), 300, 601, True):
+            with self.subTest(value=value):
+                self.assertIsNone(continuity(self.timeline(value), 1, 2))
+
+
 class CameraStageTraceTests(unittest.TestCase):
     def test_silent_tcp_failure_keeps_both_directions_and_the_unrounded_verdict(self):
         ticks = [0, 100, 200, 300, 400, 500.1, 600, 700, 800, 900, 1000]

@@ -1170,7 +1170,8 @@ pub(crate) fn register_rtp_interceptors(
     }
     engine.register_feedback(feedback("nack", "pli"), RTPCodecType::Video);
     registry.add(Box::new(
-        webrtc::interceptor::nack::generator::Generator::builder(),
+        webrtc::interceptor::nack::generator::Generator::builder()
+            .with_interval(Duration::from_millis(20)),
     ));
     // Must precede the report interceptor: it writes through this writer.
     registry.add(Box::new(DownlinkLossMergeBuilder(audio_feedback)));

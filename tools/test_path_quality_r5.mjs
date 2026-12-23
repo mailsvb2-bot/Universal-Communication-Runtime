@@ -2713,6 +2713,28 @@ await check("R15 budgeted low picture cadence improves motion without spending t
     }
   }
 });
+await check("R15 10–15 fps is earned only on an independently clean bounded picture",async()=>{
+  for(const [mode,budget] of [["fresh",200000],["fresh",210000],["fresh",262274],["missing",262274],["stale",262274],["queue",262274],["severe",262274],["camera-off",262274]]){
+    const s=audioQueue(senderWithFeedback(budget));
+    s.cameraInitiallyFlowing=true;
+    s.c.ucrRtpReceipt=()=>({flowing:1,delta:8,at:s.now,
+      fast:mode==="missing"?null:{windows:3,sent:37,received:37,since:s.now-750,at:s.now-(mode==="stale"?1000:0)}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.remoteLoss=0;st.videoLoss=0;});
+    if(mode==="camera-off")s.camera.enabled=false;
+    if(mode==="queue")s.bufferMs=500;
+    await s.step(2,st=>{st.bwe=budget;st.remoteLoss=mode==="severe"?.07:0;st.videoLoss=0;});
+    const h=H(s);
+    if(mode==="fresh"){
+      assert.equal(h.quality.target,1);assert.equal(h.quality.videoCapBps,24000);
+      assert.ok(h.quality.videoFps>=10&&h.quality.videoFps<=15, `budget ${budget}: ${h.quality.videoFps} fps`);
+      if(budget===200000)assert.ok(h.quality.videoFps<15,"narrower measured budget cannot force 15 fps");
+      assert.ok(h.voice.measuredWireBps+24000+4000+h.quality.videoFps*2*8*Math.max(160,h.voice.overheadBytes)<=budget*.8);
+      await s.step(1,st=>{st.remoteLoss=.08;st.bufferMs=500;});
+      assert.ok((H(s).quality.videoFps??0)<=5);
+    }else assert.ok((h.quality.videoFps??0)<=8,mode);
+  }
+});
 await check("R15 gradual thumbnail cadence spends only the measured residual wire budget",async()=>{
   for(const [budget,fps] of [[186000,5],[188000,6],[192000,7],[194000,8]]){
     const s=audioQueue(senderWithFeedback(budget));s.cameraInitiallyFlowing=true;
