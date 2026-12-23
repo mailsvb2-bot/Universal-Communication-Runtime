@@ -3184,8 +3184,15 @@ function ucrReceiveRtpReceipt(channel,data){
   const magic=readAscii(new Uint8Array(data),0,8),version=magic==="UCRRTP01"?1:magic==="UCRRTP02"?2:magic==="UCRRTP03"?3:magic==="UCRRTP04"?4:0;
   if(!version||data.byteLength!==(version===4?55:version===3?38:18))return false;
   const state=peer?.__ucrReceipts;
-  if(!state||state.channel!==channel||channel!==e2eeChannelV2||!sessionActive||!mediaActive||
-     !ucrNativeRtpMode||!e2eeAdapterReady||restarting)return true;
+  const audio=typeof e2eeAudioChannel!=="undefined"?e2eeAudioChannel:null;
+  // Only an explicitly attempted unordered lane may replace the existing
+  // receipt stream, and only with a valid numeric V4 receipt. An early
+  // event proof or a delayed legacy message cannot select the lane.
+  const adoptingAudio=!!state&&state.channel!==channel&&channel===audio&&
+    state.audioCandidate===channel&&state.audioRequests>0&&version===4&&
+    channel?.ordered===false&&channel.readyState==="open";
+  if(!state||(!adoptingAudio&&state.channel!==channel)||(channel!==e2eeChannelV2&&channel!==audio)||
+     !sessionActive||!mediaActive||!ucrNativeRtpMode||!e2eeAdapterReady||restarting)return true;
   if(state.version>version)return true; // delayed fallback cannot downgrade negotiated evidence
   const wire=new DataView(data),serial=wire.getUint32(8),received=wire.getUint32(12);
   let generation=null,epoch=null,direction=null,merge=null,proofOnly=false;
@@ -3205,6 +3212,18 @@ function ucrReceiveRtpReceipt(channel,data){
        (flag&&(!reportSerial||ageMs>1500||merged<raw||((merged>raw)!==Boolean(heldSerial)))))return true;
     if(flag)merge={raw,merged,ageMs,reportSerial,heldSerial};
     proofOnly=flag===2;
+  }
+  if(adoptingAudio){
+    if(proofOnly)return true;
+    // DataChannel delivery may reorder the last old-lane sample. Never
+    // use its cadence, RR watermark or receipt age as evidence on this lane.
+    // The new sample becomes a baseline; future receipts must advance it.
+    if(state.serial!==null&&generation===state.publisherGeneration&&epoch===state.publisherEpoch){
+      const advance=(serial-state.serial)>>>0;
+      if(!advance||advance>=0x80000000)return true;
+    }
+    state.channel=channel;state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];
+    state.directional=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;
   }
   if(proofOnly){
     // Same-channel, same-epoch proof of an RR that has actually gone out,
@@ -3315,18 +3334,39 @@ function ucrReceiveRtpReceipt(channel,data){
   return true;
 }
 function ucrRtpReceipt(pc,now,reset){
-  if(typeof e2eeChannelV2==="undefined"||e2eeChannelV2?.readyState!=="open"||
-     !ucrNativeRtpMode||!e2eeAdapterReady||!sessionActive||!mediaActive){
+  const legacy=typeof e2eeChannelV2!=="undefined"&&e2eeChannelV2?.readyState==="open"?e2eeChannelV2:null;
+  const direct=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true;
+  const audio=direct&&typeof e2eeAudioChannel!=="undefined"&&e2eeAudioChannel?.readyState==="open"&&
+    e2eeAudioChannel.ordered===false&&typeof e2eeAudioSelected!=="undefined"&&e2eeAudioSelected?e2eeAudioChannel:null;
+  if((!legacy&&(!audio||pc.__ucrReceipts?.channel!==audio))||
+     typeof ucrNativeRtpMode==="undefined"||!ucrNativeRtpMode||!e2eeAdapterReady||!sessionActive||!mediaActive){
     pc.__ucrReceipts=null;return null;
   }
-  const channel=e2eeChannelV2;
+  // Old servers and not-yet-negotiated peers keep the v2 path. Select
+  // audio ONLY after actual V4 delivery; return to legacy only if that
+  // channel closed, not merely because the proof is momentarily absent.
+  const channel=pc.__ucrReceipts?.channel===audio&&audio?audio:legacy;
   if(pc.__ucrReceipts?.channel!==channel)
     pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],
       publisherGeneration:null,publisherEpoch:null,directional:null,merge:null,mergeWatermark:null,eventProof:null,
+      audioCandidate:null,audioRequests:0,audioFailures:0,audioNextHintAt:0,
       requests:[0,0,0,0,0],nextHintAt:[0,0,0,0,0],sendFailures:0,nextRequestAt:0};
   const state=pc.__ucrReceipts;
+  if(state.audioCandidate!==audio){
+    state.audioCandidate=audio;state.audioRequests=0;state.audioFailures=0;state.audioNextHintAt=0;
+  }
   if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.directional=null;state.merge=null;state.eventProof=null;state.mergeWatermark=null;return null;}
-  const direct=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true;
+  // Negotiate independently on an already authenticated existing channel.
+  // A legacy fallback remains usable while this bounded negotiation runs.
+  if(audio&&state.channel!==audio&&state.audioRequests<3&&state.audioFailures<4&&
+     now>=state.audioNextHintAt&&!audio.bufferedAmount){
+    try{
+      audio.send(new TextEncoder().encode("UCRMAU04"));state.audioRequests++;state.audioFailures=0;
+      state.audioNextHintAt=now+750;
+    }catch(_){
+      state.audioFailures++;state.audioNextHintAt=now+1000*2**(state.audioFailures-1);
+    }
+  }
   // Each higher receipt version has its own bounded retries; a successful
   // legacy or V2 fallback must not stop negotiation of directional proof.
   // Interleave the least-tried available hints (higher version wins ties).
@@ -3336,7 +3376,7 @@ function ucrRtpReceipt(pc,now,reset){
   const desired=direct?[4,3,2,1]:[1];
   const hint=desired.filter(v=>state.version<v&&state.requests[v]<3&&now>=state.nextHintAt[v])
     .reduce((best,v)=>!best||state.requests[v]<state.requests[best]?v:best,0);
-  if(hint&&state.sendFailures<4&&now>=state.nextRequestAt&&!channel.bufferedAmount){
+  if(channel===legacy&&hint&&state.sendFailures<4&&now>=state.nextRequestAt&&!channel.bufferedAmount){
     try{
       channel.send(new TextEncoder().encode("UCRMON0"+hint));
       state.requests[hint]++;state.nextHintAt[hint]=now+(hint>1?750:0);
@@ -5616,6 +5656,7 @@ function ucrStartNativeRtpHealth(pc){
       fastIngress:receipt?.fast?{windows:receipt.fast.windows,sent:receipt.fast.sent,received:receipt.fast.received,ageMs:age(receipt.fast.at)}:null,
       downlink:receipt?.directional?{fraction:receipt.directional.fraction,ageMs:age(receipt.directional.observedAt)}:null,
       receiptVersion:pc.__ucrReceipts?.version??null,
+      receiptLane:typeof e2eeAudioChannel!=="undefined"&&e2eeAudioChannel&&pc.__ucrReceipts?.channel===e2eeAudioChannel?"audio":pc.__ucrReceipts?.channel?"legacy":null,
       mergedAudioReport:receipt?.merge?{raw:receipt.merge.raw,merged:receipt.merge.merged,ageMs:age(receipt.merge.observedAt),held:!!receipt.merge.heldSerial}:null,
       historicLossRetained:health.quality.historicHandoverReceipt===true,
       firstCleanReceipt:health.quality.firstCleanHandoverReceipt===true,
@@ -6169,6 +6210,7 @@ function attachAudioE2eeDataChannel(channel){
     if(wire.length===8&&readAscii(wire,0,8)==="UCRAUD03"){
       e2eeAudioSelected=true;stopHello();return;
     }
+    if(typeof ucrReceiveRtpReceipt==="function"&&ucrReceiveRtpReceipt(channel,event.data))return;
     if(typeof window!=="undefined"&&window.__ucrMediaStageMetrics)window.__ucrMediaStageMetrics.audioDcMessages=(window.__ucrMediaStageMetrics.audioDcMessages||0)+1;
     if(!e2eeAudioSelected||!e2eeAdapterReady||
        !e2eeChannel||e2eeChannel.readyState!=="open"||

@@ -193,6 +193,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         rttMs:Math.round(1000*pair?.currentRoundTripTime),
         receipts:peer.__ucrReceipts?.last?.delta,flat:peer.__ucrReceipts?.last?.windows,
         receiptVersion:peer.__ucrReceipts?.version??null,
+        receiptLane:peer.__ucrReceipts?.channel===e2eeAudioChannel&&e2eeAudioChannel?"audio":peer.__ucrReceipts?.channel?"legacy":null,
         receiptAgeMs:peer.__ucrReceipts?.last?Math.max(0,Date.now()-peer.__ucrReceipts.last.at):null,
         tier:health?.quality.target,cap:health?.quality.videoCapBps,basePicture:health?.quality.voiceFirstBasePicture,rr:health?.last?.audioReportFresh,
         wire:health?.voice.measuredWireBps,ptime:health?.voice.budgetPtime,

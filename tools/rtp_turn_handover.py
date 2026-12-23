@@ -767,11 +767,13 @@ def run():
         # No successful same-build fixture may silently exercise only legacy
         # receipt semantics. Verify actual browser DataChannel delivery on the
         # recovered path *after* continuity measurement, without extending it.
-        proof = [dict(version=row.get("receiptVersion"), age_ms=row.get("receiptAgeMs")) for row in after]
+        proof = [dict(version=row.get("receiptVersion"), lane=row.get("receiptLane"), age_ms=row.get("receiptAgeMs")) for row in after]
         print(f"receipt_dispatch_proof={json.dumps(proof)}", file=sys.stderr)
         if not all(row["version"] == 4 and isinstance(row["age_ms"], (int, float))
                    and 0 <= row["age_ms"] <= 1500 for row in proof):
             raise AssertionError(f"current V4 receipt dispatch not proved on both paths: {proof}")
+        if passive and hold >= 30_000 and any(row["lane"] != "audio" for row in proof):
+            raise AssertionError(f"unordered receipt lane not proved after long path outage: {proof}")
         for page in pages:
             page.evaluate("handover.close()")
 

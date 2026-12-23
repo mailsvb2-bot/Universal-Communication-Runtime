@@ -384,11 +384,16 @@ pub(crate) struct LiveWebRtcE2eeChannel {
 // dependency on fragmented video. The existing peer and SFU remain owners.
 pub(crate) const AUDIO_CHANNEL_LABEL: &str = "ucr.e2ee.audio.v3";
 const AUDIO_CHANNEL_HELLO: &[u8; 8] = b"UCRAUD03";
+// Existing unordered audio lane; opt-in is a receipt transport capability,
+// never a media admission or an additional receipt stream.
+const AUDIO_RECEIPT_LANE_HINT: &[u8; 8] = b"UCRMAU04";
 const AUDIO_MAX_BUFFERED: usize = 32_000;
 
 pub(crate) struct LiveAudioChannel {
     channel: Arc<RTCDataChannel>,
     negotiated: Arc<AtomicBool>,
+    receipt_lane: Arc<AtomicBool>,
+    media_send_started: AtomicBool,
     pub(crate) send_lane: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -428,6 +433,8 @@ impl LiveAudioChannel {
             E2EE_EGRESS_AUDIO_CONGESTED.fetch_add(1, Ordering::Relaxed);
             return Err(crate::WebRtcProviderError::CapacityExceeded);
         }
+        // An ambiguous actual media send must still be drained on close.
+        self.media_send_started.store(true, Ordering::Release);
         cancellable_transport_operation(
             self.channel.send(&Bytes::from(wire)),
             deadline,
@@ -444,7 +451,15 @@ impl LiveAudioChannel {
         &self,
         deadline: Instant,
     ) -> Result<(), crate::WebRtcProviderError> {
+        let receipt_only = self.receipt_lane.swap(false, Ordering::AcqRel);
         let _lane = self.send_lane.lock().await;
+        // On native RTP the audio DataChannel may have carried only
+        // disposable path observations and HELLO. Their missing ACK must
+        // not block the caller's Close. If any encrypted audio could have
+        // been accepted, preserve the original media drain contract.
+        if receipt_only && !self.media_send_started.load(Ordering::Acquire) {
+            return Ok(());
+        }
         wait_for_buffered_amount_zero(
             || self.channel.buffered_amount(),
             || {
@@ -478,11 +493,14 @@ async fn create_audio_channel(
         .await
         .map_err(|_| crate::WebRtcProviderError::Internal)?;
     let negotiated = Arc::new(AtomicBool::new(false));
+    let receipt_lane = Arc::new(AtomicBool::new(false));
     let ready = Arc::clone(&negotiated);
+    let receipt_opt_in = Arc::clone(&receipt_lane);
     let feedback = Arc::downgrade(&channel);
     let session_id = session_id.clone();
     channel.on_message(Box::new(move |message| {
         let ready = Arc::clone(&ready);
+        let receipt_opt_in = Arc::clone(&receipt_opt_in);
         let feedback = feedback.clone();
         let ingress = ingress.clone();
         let session_id = session_id.clone();
@@ -497,6 +515,12 @@ async fn create_audio_channel(
                     // capability acknowledgement, not any media operation.
                     ready.store(true, Ordering::Release);
                     let _ = channel.send(&Bytes::from_static(AUDIO_CHANNEL_HELLO)).await;
+                }
+                return;
+            }
+            if message.data.as_ref() == AUDIO_RECEIPT_LANE_HINT {
+                if ready.load(Ordering::Acquire) {
+                    receipt_opt_in.store(true, Ordering::Release);
                 }
                 return;
             }
@@ -521,6 +545,8 @@ async fn create_audio_channel(
     Ok(Arc::new(LiveAudioChannel {
         channel,
         negotiated,
+        receipt_lane,
+        media_send_started: AtomicBool::new(false),
         send_lane: Arc::new(tokio::sync::Mutex::new(())),
     }))
 }
@@ -540,6 +566,8 @@ impl LiveWebRtcE2eeChannel {
         self.unordered.as_ref().map(|u| AudioReceipts {
             channel: Arc::downgrade(&u.channel),
             mode: Arc::clone(&u.wants_audio_receipts),
+            audio_channel: Arc::downgrade(&self.audio.channel),
+            audio_lane: Arc::clone(&self.audio.receipt_lane),
         })
     }
 
@@ -581,11 +609,44 @@ pub(crate) struct AudioReceiptProvenance {
 pub(crate) struct AudioReceipts {
     channel: Weak<RTCDataChannel>,
     mode: Arc<AtomicU8>,
+    audio_channel: Weak<RTCDataChannel>,
+    audio_lane: Arc<AtomicBool>,
+}
+
+fn receipt_transport(legacy_mode: u8, audio_opted_in: bool, audio_open: bool) -> (u8, bool) {
+    if audio_opted_in && audio_open {
+        (4, true)
+    } else {
+        (legacy_mode, false)
+    }
 }
 
 impl AudioReceipts {
+    fn selection(&self) -> (u8, bool) {
+        use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+        receipt_transport(
+            self.mode.load(Ordering::Relaxed),
+            self.audio_lane.load(Ordering::Acquire),
+            self.audio_channel
+                .upgrade()
+                .is_some_and(|channel| channel.ready_state() == RTCDataChannelState::Open),
+        )
+    }
+
     pub(crate) fn mode(&self) -> u8 {
-        self.mode.load(Ordering::Relaxed)
+        self.selection().0
+    }
+
+    fn selected_channel(&self, mode: u8) -> Option<Arc<RTCDataChannel>> {
+        let (current, audio) = self.selection();
+        if current != mode || mode == 0 {
+            return None;
+        }
+        if audio {
+            self.audio_channel.upgrade()
+        } else {
+            self.channel.upgrade()
+        }
     }
 
     pub(crate) async fn report(
@@ -628,14 +689,19 @@ impl AudioReceipts {
         if self.mode() != mode {
             return; // a negotiated upgrade cannot send an old-version sample
         }
-        let Some(channel) = self.channel.upgrade() else {
+        let Some(channel) = self.selected_channel(mode) else {
             return;
         };
-        // A one-way outage also delays SCTP selective acknowledgements.
-        // Allow up to four tiny reports in flight. Never queue a backlog
-        // against the media channel or the RTCP timer.
+        // One authoritative stream, unchanged V4 wire and serial. The audio
+        // lane is unordered, so loss of an older control message on the
+        // ordered video lane cannot hold fresh evidence after a handover.
+        // Older peers stay on their original stream; never send duplicates.
         let _ = tokio::time::timeout(Duration::from_millis(40), async {
-            if self.mode() == mode && channel.buffered_amount().await <= 3 * wire.len() {
+            if channel.buffered_amount().await <= 3 * wire.len()
+                && self
+                    .selected_channel(mode)
+                    .is_some_and(|current| Arc::ptr_eq(&channel, &current))
+            {
                 let _ = channel.send(&Bytes::copy_from_slice(wire)).await;
             }
         })
@@ -1911,6 +1977,17 @@ pub(super) mod tests {
                 },
             },
         }
+    }
+
+    #[test]
+    fn native_receipts_prefer_one_explicit_unordered_lane_without_duplicate_fallback() {
+        for legacy in 0..=4 {
+            assert_eq!(receipt_transport(legacy, false, true), (legacy, false));
+            assert_eq!(receipt_transport(legacy, true, false), (legacy, false));
+            assert_eq!(receipt_transport(legacy, true, true), (4, true));
+        }
+        assert_eq!(audio_receipt_hint(AUDIO_RECEIPT_LANE_HINT), None);
+        assert_ne!(AUDIO_RECEIPT_LANE_HINT, AUDIO_CHANNEL_HELLO);
     }
 
     #[test]

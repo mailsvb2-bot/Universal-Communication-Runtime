@@ -641,6 +641,83 @@ await check("R15 directional receipt rejects old publisher epochs, gaps and miss
   }
 });
 
+await check("R15 negotiated unordered receipt lane survives handover without mixing or replaying old lane evidence",async()=>{
+  for(const mode of ["modern","legacy","malformed","failed-local-send","no-hello","closed"]){
+    const s=privateEndpoint("wifi"),c=s.c,legacyHints=[],audioHints=[];
+    let fail=mode==="failed-local-send",misrouted=0;
+    const legacy={readyState:"open",bufferedAmount:0,send:wire=>legacyHints.push(new TextDecoder().decode(wire))};
+    const audio={label:"ucr.e2ee.audio.v3",ordered:false,readyState:"connecting",bufferedAmount:0,send:wire=>{
+      const hint=new TextDecoder().decode(wire);
+      if(fail&&hint==="UCRMAU04")throw Error("local send temporarily busy");
+      audioHints.push(hint);
+    }};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:legacy,e2eeAudioChannel:null,e2eeAudioSelected:false,
+      e2eeAudioHelloTimer:null,e2eeAdapterReady:true,ucrNativeRtpMode:true,e2eeChannel:{readyState:"open"},
+      e2eeAdapter:()=>null,requireCompatibleE2eeAdapter:()=>{misrouted++;return null;}});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    vm.runInNewContext(section("function attachAudioE2eeDataChannel(","function attachE2eeDataChannel("),c);
+    c.attachAudioE2eeDataChannel(audio);audio.readyState="open";
+    if(mode!=="no-hello")audio.onmessage({data:new TextEncoder().encode("UCRAUD03").buffer});
+    const frame=(seq,count,{proof=false,invalid=false,epoch=7n,report=17}={})=>{
+      const wire=new Uint8Array(55);wire.set(new TextEncoder().encode("UCRRTP04"));
+      const d=new DataView(wire.buffer);
+      d.setUint32(8,seq);d.setUint32(12,count);d.setUint16(16,proof?0:60);
+      d.setBigUint64(18,4n);d.setBigUint64(26,epoch);
+      d.setUint8(34,1);d.setUint8(35,0);d.setUint16(36,20);d.setUint32(51,9);
+      d.setUint8(38,invalid?3:proof?2:1);d.setUint32(43,report);d.setUint16(41,40);
+      return wire.buffer;
+    };
+    const inspect=()=>c.ucrRtpReceipt(c.peer,s.now,false);
+    inspect();assert.deepEqual(legacyHints,["UCRMON04"],"legacy fallback must remain negotiated");
+    c.ucrReceiveRtpReceipt(legacy,frame(1,100));
+    s.now+=250;s.sealed+=4;c.ucrReceiveRtpReceipt(legacy,frame(2,104));
+    s.now+=250;s.sealed+=4;c.ucrReceiveRtpReceipt(legacy,frame(3,108));
+    assert.equal(inspect().fast.received,8);
+    if(mode==="no-hello"){
+      assert.equal(audioHints.length,0);
+      audio.onmessage({data:frame(4,112)});
+      assert.equal(c.peer.__ucrReceipts.channel,legacy);continue;
+    }
+    if(mode==="failed-local-send"){
+      assert.equal(c.peer.__ucrReceipts.audioRequests,0,"failed send cannot consume opt-in");
+      fail=false;s.now+=1000;inspect();
+    }
+    assert.ok(audioHints.includes("UCRMAU04"),"client must opt into existing unordered audio lane");
+    if(mode==="legacy"){
+      s.now+=250;s.sealed+=4;c.ucrReceiveRtpReceipt(legacy,frame(4,112));
+      assert.equal(inspect().fast.received,12);assert.equal(c.peer.__ucrReceipts.channel,legacy);continue;
+    }
+    audio.onmessage({data:frame(0,0,{proof:true,report:18})});
+    assert.equal(c.peer.__ucrReceipts.channel,legacy,"event-only report cannot adopt a new lane");
+    audio.onmessage({data:frame(3,108)});
+    assert.equal(c.peer.__ucrReceipts.channel,legacy,"duplicate serial cannot adopt a new lane");
+    audio.onmessage({data:frame(4,112,{epoch:6n})});
+    assert.equal(c.peer.__ucrReceipts.channel,legacy,"retired epoch cannot adopt a new lane");
+    if(mode==="malformed"){
+      audio.onmessage({data:frame(4,112,{invalid:true})});
+      assert.equal(c.peer.__ucrReceipts.channel,legacy);assert.equal(misrouted,0);continue;
+    }
+    s.now+=250;s.sealed+=4;audio.onmessage({data:frame(4,112)});
+    assert.equal(c.peer.__ucrReceipts.channel,audio);
+    assert.equal(inspect().fast,undefined,"old lane ingress evidence cannot certify new lane");
+    s.now+=250;s.sealed+=4;c.ucrReceiveRtpReceipt(legacy,frame(99,999));
+    audio.onmessage({data:frame(5,116)});
+    assert.equal(inspect().fast,undefined);
+    s.now+=250;s.sealed+=4;audio.onmessage({data:frame(6,120)});
+    assert.equal(inspect().fast.received,8);
+    assert.equal(misrouted,0,"numeric receipt must never enter media decoding");
+    if(mode==="closed"){
+      audio.readyState="closed";audio.onclose();
+      assert.equal(inspect(),null,"closed lane retires all evidence");
+      assert.equal(c.peer.__ucrReceipts.channel,legacy);
+      assert.equal(c.ucrReceiveRtpReceipt(audio,frame(7,124)),true);
+      assert.equal(inspect(),null);
+      c.ucrReceiveRtpReceipt(legacy,frame(7,124));
+      assert.equal(inspect().fast,undefined,"fallback obtains a new baseline, not a restored old window");
+    }
+  }
+});
+
 await check("R15 merge provenance is opt-in, exact and invalidated by a new publisher epoch",async()=>{
   for(const mode of ["valid","unknown","old-version","bad-fraction","bad-held","stale","new-epoch","wrong-peer","older-periodic","older-periodic-adverse","older-periodic-old-direction","older-periodic-mutated-direction","same-serial-altered"]){
     const s=privateEndpoint("wifi"),c=s.c,hints=[];
