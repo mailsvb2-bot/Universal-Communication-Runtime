@@ -618,6 +618,9 @@ struct PacketHistory {
     expired_repair_at: u64,
     /// Requested by the subscriber but never forwarded: seq -> first request ms.
     missing: HashMap<u16, u64>,
+    /// A gap escalated to a fresh reference must not trigger repeated PLI
+    /// merely because the same subscriber retransmits an old NACK.
+    escalated_missing: HashMap<u16, u64>,
     /// Timer-only repair requires actual media egress and feedback from the
     /// same continuous transport epoch, not just a logically bound track.
     media_egress_epoch: Option<(u64, u64)>,
@@ -735,6 +738,7 @@ impl PacketHistory {
             slots: (0..RTP_HISTORY_SLOTS).map(|_| None).collect(),
             expired_repair_at: 0,
             missing: HashMap::new(),
+            escalated_missing: HashMap::new(),
             media_egress_epoch: None,
             missing_epoch: None,
             padding_gaps: vec![None; RTP_HISTORY_SLOTS],
@@ -871,6 +875,7 @@ impl PacketHistory {
             let seq = first.wrapping_add(offset);
             self.padding_gaps[usize::from(seq) % RTP_HISTORY_SLOTS] = Some(seq);
             self.missing.remove(&seq);
+            self.escalated_missing.remove(&seq);
         }
     }
 
@@ -894,6 +899,7 @@ impl PacketHistory {
             transmitted_epoch: transmitted_epoch.or(previous_epoch),
         });
         self.missing.remove(&seq);
+        self.escalated_missing.remove(&seq);
     }
 
     /// A genuine repair write on the current leg may make an old sequence
@@ -938,6 +944,7 @@ impl PacketHistory {
     fn note_nack_epoch(&mut self, epoch: (u64, u64)) {
         if self.missing_epoch != Some(epoch) {
             self.missing.clear();
+            self.escalated_missing.clear();
             self.missing_epoch = Some(epoch);
         }
     }
@@ -954,10 +961,48 @@ impl PacketHistory {
             .map(|first| first.saturating_add(RTP_UNRECOVERABLE_AFTER_MS))
     }
 
+    /// The subscriber's NACK is the authority for a missing packet, but
+    /// the SFU may already have forwarded media on both sides of that gap.
+    /// The first actual successor egress is the earliest proven instant
+    /// the gap existed. Start the existing 350 ms budget there rather than
+    /// adding the subscriber's whole round trip to every upstream loss.
+    /// Both bracketing packets must be recent real media on the exact epoch.
+    fn gap_observed_at(&self, sequence: u16, now: u64) -> Option<u64> {
+        let epoch = self.missing_epoch?;
+        if self.media_egress_epoch != Some(epoch) {
+            return None;
+        }
+        let sent_at = |seq: u16| {
+            self.slots[usize::from(seq) % RTP_HISTORY_SLOTS]
+                .as_ref()
+                .filter(|packet| {
+                    packet.packet.header.sequence_number == seq
+                        && !packet.packet.payload.is_empty()
+                        && packet.transmitted_epoch == Some(epoch)
+                        && now
+                            .checked_sub(packet.sent_at)
+                            .is_some_and(|age| age <= 1000)
+                })
+                .map(|packet| packet.sent_at)
+        };
+        let before = (1..=8).find_map(|delta| sent_at(sequence.wrapping_sub(delta)))?;
+        let after = (1..=8).find_map(|delta| sent_at(sequence.wrapping_add(delta)))?;
+        (before <= after).then_some(after)
+    }
+
     fn expire_missing(&mut self, now: u64) -> bool {
+        self.escalated_missing
+            .retain(|_, at| now.saturating_sub(*at) < 1000);
         let before = self.missing.len();
-        self.missing
-            .retain(|_, first| now.saturating_sub(*first) < RTP_UNRECOVERABLE_AFTER_MS);
+        self.missing.retain(|seq, first| {
+            if now.saturating_sub(*first) < RTP_UNRECOVERABLE_AFTER_MS {
+                return true;
+            }
+            if self.escalated_missing.len() < RTP_MISSING_TRACKED {
+                self.escalated_missing.insert(*seq, now);
+            }
+            false
+        });
         self.missing.len() != before
     }
 
@@ -1001,8 +1046,14 @@ impl PacketHistory {
                 }
                 _ => {
                     counts.history_miss += 1;
-                    if self.missing.len() < RTP_MISSING_TRACKED {
-                        self.missing.entry(seq).or_insert(now);
+                    if self.missing.len() < RTP_MISSING_TRACKED
+                        && self
+                            .escalated_missing
+                            .get(&seq)
+                            .is_none_or(|at| now.saturating_sub(*at) >= 1000)
+                    {
+                        let observed = self.gap_observed_at(seq, now).unwrap_or(now);
+                        self.missing.entry(seq).or_insert(observed);
                     }
                 }
             }
@@ -2061,6 +2112,9 @@ async fn record_subscriber_egress(
         && valid_history_leg(&history, source, recipient, kind, stamp)
     {
         if kind.is_video() && write.transmitted && !packet.payload.is_empty() {
+            // A new route's media must not mature a missing packet from an
+            // earlier feedback epoch before its first NACK arrives.
+            history.note_nack_epoch(stamp.epoch);
             history.media_egress_epoch = Some(stamp.epoch);
         }
         history.observe_write(packet, now_ms(), write, kind, stamp.epoch)
@@ -3819,6 +3873,64 @@ mod tests {
     }
 
     #[test]
+    fn current_egress_bracket_spends_existing_video_repair_budget_before_nack() {
+        let packet = |seq| {
+            let mut p = webrtc::rtp::packet::Packet::default();
+            p.header.sequence_number = seq;
+            p.payload = bytes::Bytes::from_static(&[0x10, 0x11]);
+            p
+        };
+        let epoch = (7, 9);
+        for mode in [
+            "current",
+            "wrong-epoch",
+            "untransmitted",
+            "missing-predecessor",
+            "too-old",
+            "padding",
+        ] {
+            let mut h = PacketHistory::new();
+            h.media_egress_epoch = Some(epoch);
+            h.note_nack_epoch(epoch);
+            let missing = u16::MAX;
+            if mode != "missing-predecessor" {
+                h.record(&packet(missing - 1), 1000, Some(epoch));
+            }
+            if mode == "padding" {
+                h.mark_padding_gap(missing, 1);
+            }
+            h.record(
+                &packet(0),
+                1020,
+                match mode {
+                    "wrong-epoch" => Some((7, 8)),
+                    "untransmitted" => None,
+                    _ => Some(epoch),
+                },
+            );
+            let now = if mode == "too-old" { 2500 } else { 1320 };
+            assert!(!h.answer_nack(&[missing], now, 0).1, "{mode}");
+            if mode == "padding" {
+                assert!(h.repair_deadline(epoch).is_none());
+                continue;
+            }
+            let expected = if mode == "current" {
+                1020 + RTP_UNRECOVERABLE_AFTER_MS
+            } else {
+                now + RTP_UNRECOVERABLE_AFTER_MS
+            };
+            assert_eq!(h.repair_deadline(epoch), Some(expected), "{mode}");
+            assert!(h.answer_nack(&[missing], expected, 0).1, "{mode}");
+            // An unchanged NACK cannot cause a storm of keyframe requests
+            // from the same old successor timestamp.
+            assert!(!h.answer_nack(&[missing], expected + 1, 0).1);
+            assert!(h.repair_deadline(epoch).is_none());
+            h.record(&packet(missing), expected + 2, Some(epoch));
+            assert_eq!(h.answer_nack(&[missing], expected + 30, 0).0.len(), 1);
+        }
+    }
+
+    #[test]
     fn unrepeated_nack_matures_only_on_real_video_egress_and_late_packet_cancels() {
         let packet = |seq| {
             let mut p = webrtc::rtp::packet::Packet::default();
@@ -5008,6 +5120,8 @@ mod tests {
 
     #[test]
     fn merge_proof_distinguishes_one_held_loss_from_new_upstream_and_subscriber_reports() {
+        use std::future::Future as _;
+
         let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
         let source = id("r15-merge-proof-publisher");
         let target = id("r15-merge-proof-subscriber");
@@ -5053,7 +5167,6 @@ mod tests {
         assert_eq!(first.held.map(|row| row.0), Some(14));
         assert!(transmitted_audio_report(&src, &publisher, 1_050).is_none());
         // Merely observing a loss snapshot must not wake the sideband owner.
-        use std::future::Future as _;
         let mut ready = std::pin::pin!(publisher.audio_report_ready.notified());
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(ready.as_mut().poll(&mut cx).is_pending());
