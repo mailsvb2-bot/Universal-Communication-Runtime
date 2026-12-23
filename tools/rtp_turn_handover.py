@@ -418,12 +418,44 @@ def continuity(rows, attempt, path, *, window_ms=1000):
 
 def bounded_gaps(rows):
     last_audio = last_video = rows[0]["t"]
+    exact = any("cameraEvents" in row for row in rows)
+    # In the real browser we know the last presented frame at the window
+    # boundary. Its age matters, including a freeze straddling that boundary.
+    last_presented = rows[0].get("cameraAt") if exact else None
+    if last_presented is not None and (type(last_presented) not in (int, float)
+            or not math.isfinite(last_presented) or last_presented > last_video):
+        return None
+    if exact and (not isinstance(rows[0].get("cameraEvents"), list)
+                  or type(rows[0]["camera"]) is not int or rows[0]["camera"] < 0
+                  or (rows[0]["camera"] > 0 and last_presented is None)):
+        return None
     a_gap = v_gap = 0
     for before, after in zip(rows, rows[1:]):
         if after["played"] > before["played"] and after["energy"] > before["energy"]:
             a_gap = max(a_gap, after["t"] - last_audio)
             last_audio = after["t"]
-        if after["camera"] > before["camera"]:
+        if exact:
+            events = after.get("cameraEvents")
+            if (not isinstance(events, list) or type(after["camera"]) is not int
+                    or after["camera"] - before["camera"] != len(events)):
+                return None
+            for seq, event in enumerate(events, before["camera"] + 1):
+                if not isinstance(event, dict) or type(event.get("seq")) is not int or event["seq"] != seq:
+                    return None
+                presented, observed = event.get("presentedAt"), event.get("observedAt")
+                if (any(type(t) not in (int, float) or not math.isfinite(t) for t in (presented, observed))
+                        or not max(before["t"], last_video) < observed <= after["t"]
+                        or not 0 <= presented <= observed
+                        or (last_presented is not None and presented <= last_presented)):
+                    return None
+                # The notification may cross a poll boundary. Count the true
+                # consecutive presentation and notification gaps independently.
+                v_gap = max(v_gap, observed - last_video,
+                            presented - (last_presented if last_presented is not None else rows[0]["t"]))
+                last_video, last_presented = observed, presented
+            if after.get("cameraAt") != last_presented:
+                return None
+        elif after["camera"] > before["camera"]:
             vt = after.get("cameraAt", after["t"])
             if (type(vt) not in (int, float) or not math.isfinite(vt)
                     or not before["t"] < vt <= after["t"] or vt <= last_video):
@@ -431,7 +463,8 @@ def bounded_gaps(rows):
             v_gap = max(v_gap, vt - last_video)
             last_video = vt
     a_gap = max(a_gap, rows[-1]["t"] - last_audio)
-    v_gap = max(v_gap, rows[-1]["t"] - last_video)
+    v_gap = max(v_gap, rows[-1]["t"] - last_video,
+                rows[-1]["t"] - last_presented if last_presented is not None else 0)
     return a_gap, v_gap
 
 
@@ -489,10 +522,20 @@ def camera_stage_trace(row, attempt, *, horizon_ms=1400):
                                 jitter_target=mean_ms("jbTarget", "jbEmitted"),
                                 processing=mean_ms("procDelay", "decoded"),
                                 decode=mean_ms("decodeTime", "decoded"))
-        trace.append(dict(end_ms_ago=round(end - after["t"]), interval_ms=round(elapsed),
-                          receiver_mean_ms=receiver_mean_ms,
-                          tier=after.get("tier"), cap=after.get("cap"), base_picture=after.get("basePicture"),
-                          **deltas))
+        entry = dict(end_ms_ago=round(end - after["t"]), interval_ms=round(elapsed),
+                     receiver_mean_ms=receiver_mean_ms,
+                     tier=after.get("tier"), cap=after.get("cap"), base_picture=after.get("basePicture"),
+                     **deltas)
+        # Clock-only evidence, no media or endpoint identifiers. A missing
+        # interval now exposes exactly which frame notification was absent.
+        if "cameraEvents" in after:
+            def age(value):
+                return round(end - value, 3) if type(value) in (int, float) and math.isfinite(value) else None
+            events = after.get("cameraEvents")
+            entry["frame_clock"] = (None if not isinstance(events, list) else [
+                dict(presented_ms_ago=age(event.get("presentedAt")), observed_ms_ago=age(event.get("observedAt")))
+                if isinstance(event, dict) else None for event in events])
+        trace.append(entry)
     return trace
 
 

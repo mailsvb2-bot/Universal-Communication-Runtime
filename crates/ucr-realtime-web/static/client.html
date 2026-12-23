@@ -5858,7 +5858,17 @@ function ucrWatchNativeRtpVideo(){
     }
     counters.rendered=(counters.rendered||0)+1;counters.decoded=(counters.decoded||0)+1;counters.received=(counters.received||0)+1;
     if(!counters.firstRenderedAt){counters.firstRenderedAt=at;counters.firstReceivedAt=at;counters.firstDecodedAt=at;}
-    counters.lastRenderedAt=at;counters.lastDecodedAt=at;counters.lastRenderedPerfMs=Number.isFinite(_now)?_now:null;
+    counters.lastRenderedAt=at;counters.lastDecodedAt=at;
+    // rVFC's frame timestamp may precede a stats poll even when the callback
+    // executes after it. Preserve both clocks and every callback index rather
+    // than assigning the newest timestamp to several intervening frames.
+    const observed=performance.now();
+    const presented=Number.isFinite(meta?.presentationTime)?meta.presentationTime:
+      Number.isFinite(_now)?_now:null;
+    counters.lastRenderedPerfMs=presented;
+    const events=counters.renderEvents||(counters.renderEvents=[]);
+    events.push({seq:counters.rendered,presentedAt:presented,observedAt:observed});
+    if(events.length>64)events.shift();
     if(meta&&meta.width)counters.nativeRtpResolution=meta.width+"x"+meta.height;
     if(ucrActivationStartedAt&&ucrActivationFirstVideoMs===null&&e2eeAdapterReady&&
        window.__ucrNativeRtpE2ee?.openedVideo>0)window.ucrFirstAuthenticatedVideoRendered();

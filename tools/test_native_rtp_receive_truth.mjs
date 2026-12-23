@@ -323,12 +323,14 @@ await check("R14 a fresh final video frame cannot erase an earlier foreground fr
   let now=100000,next;
   const totals={},window={__ucrRecoveryTotals:totals};
   const c={window,ui:{remoteVideo:{requestVideoFrameCallback:f=>{next=f;}}},document:{hidden:false},
-    ucrNativeRtpFrameLoop:0,ucrActivationStartedAt:0,Date:{now:()=>now}};
+    ucrNativeRtpFrameLoop:0,ucrActivationStartedAt:0,Date:{now:()=>now},performance:{now:()=>now-100000}};
   vm.runInNewContext(section("function ucrWatchNativeRtpVideo(){","function policyAllows(kind){"),c);
-  const frame=ms=>{now+=ms;next(0,{width:640,height:480});};
+  const frame=ms=>{now+=ms;next(now-100000-2,{width:640,height:480,presentationTime:now-100000-3});};
   c.ucrWatchNativeRtpVideo();
   frame(30);frame(40);
   assert.equal(totals.maxVideoRenderGapMs,40);
+  assert.deepEqual(JSON.parse(JSON.stringify(window.__ucrVideoCounters.renderEvents)),[
+    {seq:1,presentedAt:27,observedAt:30},{seq:2,presentedAt:67,observedAt:70}]);
   const retired=next;
   c.ucrWatchNativeRtpVideo();
   now+=2000;retired(0,{});frame(1500);frame(40);
@@ -338,6 +340,12 @@ await check("R14 a fresh final video frame cannot erase an earlier foreground fr
   assert.equal(totals.maxVideoRenderGapMs,3500,"do not count time spent hidden");
   window.__ucrRecoveryTotals={};c.ucrWatchNativeRtpVideo();frame(5000);frame(42);
   assert.equal(window.__ucrRecoveryTotals.maxVideoRenderGapMs,42);
+  for(let i=0;i<80;i++)frame(40);
+  const events=window.__ucrVideoCounters.renderEvents;
+  assert.equal(events.length,64);
+  assert.equal(events.at(-1).seq,window.__ucrVideoCounters.rendered);
+  assert.equal(events[0].seq,events.at(-1).seq-63);
+  assert.ok(events.every(e=>e.observedAt-e.presentedAt===3));
 });
 await check("R14 camera needs an enabled live track and current permission",async()=>{
   const c={localStream:null,policyAllows:()=>true};

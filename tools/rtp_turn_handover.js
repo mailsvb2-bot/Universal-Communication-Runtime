@@ -228,6 +228,11 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
           rtpActive:sendVideo?.active??null,cameraAppliedCap:health?.quality.appliedCameraCapBps??null,
           cameraTargetFps:health?.quality.videoFps??null,cameraActualFps:sendVideo?.framesPerSecond??null}};
       if(attempt===measureAttempt&&(samples.length===0||sample.t-samples.at(-1).t>=70)){
+        // Cover every increment since the previous retained sample, even when
+        // faster stats polls were skipped. A truncated/missing ring fails closed.
+        const previous=samples.at(-1);
+        sample.cameraEvents=previous?(window.__ucrVideoCounters?.renderEvents??[])
+          .filter(event=>event.seq>previous.camera && event.seq<=sample.camera):[];
         samples.push(sample);
         if(samples.length>800)samples.shift();
       }

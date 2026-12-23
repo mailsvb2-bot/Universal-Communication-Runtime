@@ -57,6 +57,51 @@ class PresentationClockTests(unittest.TestCase):
                 self.assertIsNone(continuity(self.timeline(value), 1, 2))
 
 
+    def events_timeline(self, event_times):
+        rows = samples()[:11]
+        count, last = 0, None
+        for row in rows:
+            t = row["t"]
+            events = []
+            for presented, observed in event_times:
+                if t - 100 < observed <= t:
+                    count += 1
+                    last = presented
+                    events.append(dict(seq=count, presentedAt=presented, observedAt=observed))
+            row.update(camera=count, cameraAt=last, cameraEvents=events)
+        return rows
+
+    def test_exact_callbacks_cross_poll_boundary_without_false_unknown(self):
+        rows = self.events_timeline([(90, 110), (190, 210), (290, 310),
+            (390, 410), (490, 510), (590, 610), (690, 710), (790, 810), (890, 910)])
+        result = continuity(rows, 1, 2)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["camera_gap_ms"], 110)
+
+    def test_all_frames_are_measured_and_no_late_burst_hides_a_freeze(self):
+        # Several frames may arrive between two sampled counters. Keep the
+        # earliest one as well: the exact qualifying gap is 499.9/500.1ms.
+        for gap, expected in ((499.9, True), (500.1, False)):
+            with self.subTest(gap=gap):
+                rows = self.events_timeline([(90, 95), (90+gap, 90+gap+5), (620, 625),
+                    (650, 655), (750, 755), (850, 855), (950, 955)])
+                result = continuity(rows, 1, 2)
+                self.assertEqual(result["passed"], expected)
+                self.assertAlmostEqual(result["camera_gap_ms"], gap)
+
+    def test_missing_duplicate_reordered_or_future_ring_evidence_fails_closed(self):
+        rows_factory = lambda: self.events_timeline([(50, 60), (150, 160), (250, 260), (350, 360),
+            (450, 460), (550, 560), (650, 660), (750, 760), (850, 860), (950, 960)])
+        for mutation in (lambda row: row.pop("cameraEvents"), lambda row: row["cameraEvents"].clear(),
+                lambda row: row["cameraEvents"][0].update(seq=1),
+                lambda row: row["cameraEvents"][0].update(presentedAt=10),
+                lambda row: row["cameraEvents"][0].update(observedAt=800),
+                lambda row: row.update(cameraAt=None)):
+            rows = rows_factory()
+            mutation(rows[5])
+            self.assertIsNone(continuity(rows, 1, 2))
+
+
 class CameraStageTraceTests(unittest.TestCase):
     def test_silent_tcp_failure_keeps_both_directions_and_the_unrounded_verdict(self):
         ticks = [0, 100, 200, 300, 400, 500.1, 600, 700, 800, 900, 1000]
