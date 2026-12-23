@@ -281,7 +281,7 @@ const HINT_KEY = "ucr.first-party.last-device.v1";
 const ACTIVE_CALL_HINT_KEY = "ucr.first-party.active-call.v1";
 const authDiagnostics=[];
 let plOwnIdentity=null;
-const plBridges=mountPersonalBridgesPanel(document.getElementById("pl-personal-bridges"));
+const plBridges=mountPersonalBridgesPanel(document.getElementById("pl-personal-bridges"),{unifiedSection:document.getElementById("pl-unified-conversations")});
 function plSetSignedIn(identity){
   const nextIdentity=identity||null;
   if(plOwnIdentity!==nextIdentity){
@@ -876,6 +876,7 @@ async function run(action) {
 }
 function renderContacts(contacts) {
   knownContacts = contacts.slice();
+  plBridges.setUcrContacts?.(knownContacts);
   const filter=el("pl-contacts-filter").value.trim().toLocaleLowerCase();
   const list = el("contacts");
   list.replaceChildren();

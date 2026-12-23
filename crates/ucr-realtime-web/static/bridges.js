@@ -178,18 +178,80 @@ export function createBridgeApiClient(fetchImpl = globalThis.fetch.bind(globalTh
         integrationId,
       });
     },
-    sendText(binding, providerId, integrationId, externalConversationIdB64, text, idempotencyKey) {
-      return post("/v1/first-party/bridge/messages/send", {
+    sendText(binding, providerId, integrationId, externalConversationIdB64, text, idempotencyKey, attachments = []) {
+      const payload = {
         binding: normalizeBinding(binding),
         providerId,
         integrationId,
         externalConversationIdB64,
-        text,
+        text: text ?? "",
         idempotencyKey,
         canonicalMessageId: null,
+      };
+      if (Array.isArray(attachments) && attachments.length > 0) {
+        payload.attachments = attachments;
+      }
+      return post("/v1/first-party/bridge/messages/send", payload);
+    },
+    getAttachment(binding, integrationId, externalConversationIdB64, attachmentId) {
+      return post("/v1/first-party/bridge/attachments/get", {
+        binding: normalizeBinding(binding),
+        integrationId,
+        externalConversationIdB64,
+        attachmentId,
       });
     },
   };
+}
+
+export const MAX_BRIDGE_ATTACHMENT_BYTES = 1048576;
+
+const PROVIDER_SHORT_LABELS = {
+  "vendor.telegram.personal": "Telegram",
+  "vendor.whatsapp.personal": "WhatsApp",
+};
+
+export function mergeUnifiedConversations(ucrContacts = [], externalDialogs = [], providerId = DEFAULT_PERSONAL_PROVIDER_ID) {
+  const providerLabel = PROVIDER_SHORT_LABELS[providerId] || providerId;
+  const items = [];
+  for (const c of Array.isArray(ucrContacts) ? ucrContacts : []) {
+    items.push({
+      id: "ucr:" + (c.contactId || c.identityId || c.displayName || ""),
+      title: String(c.displayName || "(контакт UCR)"),
+      external: false,
+      e2ee: true,
+      provenance: "UCR",
+      providerLabel: "PetrelLink",
+      badge: "UCR · E2EE",
+      unreadCount: 0,
+      lastActivityUnixMs: Number(c.lastActivityUnixMs) || 0,
+      contact: c,
+      externalConversationIdB64: null,
+    });
+  }
+  for (const d of Array.isArray(externalDialogs) ? externalDialogs : []) {
+    items.push({
+      id: "ext:" + providerId + ":" + d.externalConversationIdB64,
+      title: String(d.title || "(внешний диалог)"),
+      external: true,
+      e2ee: false,
+      provenance: "BridgedExternal",
+      providerLabel,
+      badge: d.isGroup
+        ? providerLabel + " · BridgedExternal · Группа (без E2EE)"
+        : providerLabel + " · BridgedExternal (без E2EE)",
+      unreadCount: Math.max(0, Number(d.unreadCount) || 0),
+      lastActivityUnixMs: Number(d.lastActivityUnixMs) || 0,
+      contact: null,
+      externalConversationIdB64: d.externalConversationIdB64,
+    });
+  }
+  items.sort((a, b) => {
+    if (b.unreadCount !== a.unreadCount) return b.unreadCount - a.unreadCount;
+    if (b.lastActivityUnixMs !== a.lastActivityUnixMs) return b.lastActivityUnixMs - a.lastActivityUnixMs;
+    return a.title.localeCompare(b.title, "ru");
+  });
+  return items;
 }
 
 export class PersonalBridgesController {
@@ -218,11 +280,40 @@ export class PersonalBridgesController {
       busy: false,
       notice: "",
       error: "",
+      totalUnread: 0,
+      notifications: [],
     };
   }
 
   _emit() {
-    this.onStateChange({ ...this.state, dialogs: [...this.state.dialogs] });
+    this.state.totalUnread = this.state.dialogs.reduce(
+      (sum, d) => sum + Math.max(0, Number(d.unreadCount) || 0),
+      0,
+    );
+    this.onStateChange({
+      ...this.state,
+      dialogs: [...this.state.dialogs],
+      notifications: [...this.state.notifications],
+    });
+  }
+
+  _recordUnreadNotification(dlg, delta) {
+    if (delta <= 0) return;
+    const providerLabel = PROVIDER_SHORT_LABELS[this.state.providerId] || this.state.providerId;
+    const note = {
+      id: dlg.externalConversationIdB64 + ":" + Date.now() + ":" + this.state.notifications.length,
+      providerLabel,
+      externalConversationIdB64: dlg.externalConversationIdB64,
+      title: dlg.title || "(без названия)",
+      delta,
+      atUnixMs: Date.now(),
+    };
+    this.state.notifications = [note, ...this.state.notifications].slice(0, 5);
+  }
+
+  dismissNotification(id) {
+    this.state.notifications = this.state.notifications.filter((n) => n.id !== id);
+    this._emit();
   }
 
   _isCurrent(generation) {
@@ -549,7 +640,12 @@ export class PersonalBridgesController {
       for (const dlg of this.state.dialogs) {
         const next = fresh.get(dlg.externalConversationIdB64);
         if (next && next.unreadCount !== dlg.unreadCount) {
-          dlg.unreadCount = next.unreadCount;
+          const prevCount = Number(dlg.unreadCount) || 0;
+          const nextCount = Number(next.unreadCount) || 0;
+          dlg.unreadCount = nextCount;
+          if (nextCount > prevCount && this.state.openDialogB64 !== dlg.externalConversationIdB64) {
+            this._recordUnreadNotification(dlg, nextCount - prevCount);
+          }
           changed = true;
         }
       }
@@ -615,7 +711,7 @@ export class PersonalBridgesController {
     }
   }
 
-  async sendReply(externalConversationIdB64, text, idempotencyKey) {
+  async sendReply(externalConversationIdB64, text, idempotencyKey, attachments = []) {
     if (!this.state.binding) return null;
     const gen = this.state.generation;
     this.state.busy = true;
@@ -629,6 +725,7 @@ export class PersonalBridgesController {
         externalConversationIdB64,
         text,
         idempotencyKey,
+        attachments,
       );
       if (!this._isCurrent(gen)) return null;
       this.state.notice = res.replayed
@@ -646,15 +743,58 @@ export class PersonalBridgesController {
       }
     }
   }
+
+  async downloadAttachment(externalConversationIdB64, attachmentId) {
+    if (!this.state.binding) return null;
+    const gen = this.state.generation;
+    this.state.error = "";
+    try {
+      const res = await this.api.getAttachment(
+        this.state.binding,
+        this.state.integrationId,
+        externalConversationIdB64,
+        attachmentId,
+      );
+      if (!this._isCurrent(gen)) return null;
+      return res;
+    } catch (err) {
+      if (!this._isCurrent(gen)) return null;
+      this.state.error = err?.message || "Не удалось загрузить вложение.";
+      this._emit();
+      return null;
+    }
+  }
 }
 
-export function mountPersonalBridgesPanel(section) {
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error("Ошибка чтения файла."));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function mountPersonalBridgesPanel(section, options = {}) {
   if (!section) {
     return {
       setVerifiedSession() {},
+      setUcrContacts() {},
       reset() {},
     };
   }
+  const unifiedSection = options?.unifiedSection || (typeof document !== "undefined" ? document.getElementById("pl-unified-conversations") : null);
+  const unifiedListEl = unifiedSection ? unifiedSection.querySelector("#pl-unified-list") : null;
+  const toastEl = typeof document !== "undefined" ? document.getElementById("pl-bridge-toast") : null;
+  const notifyBtn = section.querySelector("#pl-bridge-notify-optin");
+  const baseDocTitle = typeof document !== "undefined" ? document.title : "PetrelLink";
+  let ucrContacts = [];
+  let lastNotifiedId = null;
+  let browserNotifyOptIn = false;
   const byId = (id) => section.querySelector("#" + id);
   const providerEl = byId("pl-bridge-provider");
   const integrationEl = byId("pl-bridge-integration");
@@ -690,7 +830,77 @@ export function mountPersonalBridgesPanel(section) {
       if (qrUriEl) qrUriEl.textContent = "";
       if (stepInputEl) stepInputEl.value = "";
       if (dialogsListEl) dialogsListEl.replaceChildren();
+      if (unifiedSection) unifiedSection.hidden = true;
+      if (unifiedListEl) unifiedListEl.replaceChildren();
+      if (toastEl) { toastEl.hidden = true; toastEl.replaceChildren(); }
+      if (typeof document !== "undefined") document.title = baseDocTitle;
       return;
+    }
+    if (typeof document !== "undefined") {
+      document.title = st.totalUnread > 0 ? "(" + st.totalUnread + ") " + baseDocTitle : baseDocTitle;
+    }
+    if (toastEl) {
+      const latest = st.notifications[0];
+      if (!latest) {
+        toastEl.hidden = true;
+        toastEl.replaceChildren();
+      } else {
+        toastEl.hidden = false;
+        toastEl.replaceChildren();
+        const txt = document.createElement("span");
+        txt.textContent = "Новое сообщение (" + latest.providerLabel + ") — " + latest.title + " (+" + latest.delta + ")";
+        const openNoteBtn = document.createElement("button");
+        openNoteBtn.type = "button";
+        openNoteBtn.className = "secondary";
+        openNoteBtn.textContent = "Открыть";
+        openNoteBtn.addEventListener("click", () => {
+          controller.dismissNotification(latest.id);
+          void controller.openDialog(latest.externalConversationIdB64);
+        });
+        const closeNoteBtn = document.createElement("button");
+        closeNoteBtn.type = "button";
+        closeNoteBtn.className = "secondary";
+        closeNoteBtn.textContent = "Скрыть";
+        closeNoteBtn.addEventListener("click", () => controller.dismissNotification(latest.id));
+        toastEl.append(txt, openNoteBtn, closeNoteBtn);
+        if (browserNotifyOptIn && latest.id !== lastNotifiedId && typeof Notification !== "undefined" && Notification.permission === "granted") {
+          lastNotifiedId = latest.id;
+          try { new Notification("PetrelLink · " + latest.providerLabel, { body: latest.title + ": новых сообщений — " + latest.delta }); } catch {}
+        }
+      }
+    }
+    if (unifiedSection && unifiedListEl) {
+      const merged = mergeUnifiedConversations(ucrContacts, st.authState === "active" && !st.featureDisabled ? st.dialogs : [], st.providerId);
+      unifiedSection.hidden = merged.length === 0;
+      unifiedListEl.replaceChildren();
+      for (const item of merged) {
+        const uli = document.createElement("li");
+        uli.className = "pl-bridge-dialog-item";
+        const strong = document.createElement("strong");
+        strong.textContent = item.title;
+        const badge = document.createElement("span");
+        badge.className = item.external ? "pl-bridge-ext-badge" : "pl-bridge-unread";
+        badge.textContent = item.badge;
+        uli.append(strong, badge);
+        if (item.unreadCount > 0) {
+          const u = document.createElement("span");
+          u.className = "pl-bridge-unread";
+          u.textContent = "Новые: " + item.unreadCount;
+          uli.append(u);
+        }
+        if (item.external && item.externalConversationIdB64) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "secondary";
+          btn.textContent = "Открыть";
+          btn.addEventListener("click", () => {
+            section.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+            void controller.openDialog(item.externalConversationIdB64);
+          });
+          uli.append(btn);
+        }
+        unifiedListEl.append(uli);
+      }
     }
 
     stateBadgeEl.textContent = AUTH_STATE_LABELS[st.authState] || st.authState;
@@ -776,21 +986,36 @@ export function mountPersonalBridgesPanel(section) {
       replyInput.type = "text";
       replyInput.placeholder = "Ответить в этот внешний диалог…";
       replyInput.maxLength = 4096;
+      const fileInput = document.createElement("input");
+      fileInput.type = "file";
+      fileInput.ariaLabel = "Прикрепить файл (до 1 МБ)";
       const replyBtn = document.createElement("button");
       replyBtn.type = "button";
       replyBtn.textContent = "Отправить";
       replyBtn.disabled = disabled;
       replyBtn.addEventListener("click", async () => {
         const text = replyInput.value.trim();
-        if (!text) return;
+        const file = fileInput.files?.[0] || null;
+        if (!text && !file) return;
+        const attachments = [];
+        if (file) {
+          if (file.size > MAX_BRIDGE_ATTACHMENT_BYTES) {
+            controller.state.error = "Файл превышает лимит 1 МБ для личного моста.";
+            controller._emit();
+            return;
+          }
+          const dataB64 = await fileToBase64(file);
+          attachments.push({ mediaType: file.type || "application/octet-stream", fileName: file.name || "attachment.bin", dataB64 });
+        }
         const key =
           typeof crypto !== "undefined" && crypto.randomUUID
             ? crypto.randomUUID()
-            : `msg-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+            : "msg-" + Date.now() + "-" + Math.random().toString(16).slice(2);
         replyInput.value = "";
-        await controller.sendReply(dlg.externalConversationIdB64, text, key);
+        fileInput.value = "";
+        await controller.sendReply(dlg.externalConversationIdB64, text, key, attachments);
       });
-      replyRow.append(replyInput, replyBtn);
+      replyRow.append(replyInput, fileInput, replyBtn);
 
       const openBtn = document.createElement("button");
       openBtn.type = "button";
@@ -825,6 +1050,29 @@ export function mountPersonalBridgesPanel(section) {
           mark.className = "pl-bridge-ext-badge";
           mark.textContent = msg.provenance === "BridgedExternal" ? "BridgedExternal · без E2EE" : "Отправлено из PetrelLink · без E2EE";
           item.append(who, body, mark);
+          if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+            for (const att of msg.attachments) {
+              const dlBtn = document.createElement("button");
+              dlBtn.type = "button";
+              dlBtn.className = "secondary";
+              dlBtn.textContent = "Скачать: " + (att.fileName || "файл") + " (" + (att.sizeBytes ?? 0) + " Б)";
+              dlBtn.addEventListener("click", async () => {
+                const res = await controller.downloadAttachment(dlg.externalConversationIdB64, att.attachmentId);
+                if (!res?.dataB64) return;
+                const bin = atob(res.dataB64);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                const blob = new Blob([bytes], { type: res.mediaType || "application/octet-stream" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = res.fileName || "attachment.bin";
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+              });
+              item.append(dlBtn);
+            }
+          }
           history.append(item);
         }
         if (st.messages.length === 0) {
@@ -900,6 +1148,25 @@ export function mountPersonalBridgesPanel(section) {
     syncTarget();
     void controller.pollIngress();
   });
+  if (notifyBtn) {
+    notifyBtn.addEventListener("click", async () => {
+      if (typeof Notification === "undefined") {
+        controller.state.notice = "Браузерные уведомления недоступны; используются встроенные уведомления на странице.";
+        controller._emit();
+        return;
+      }
+      const perm = await Notification.requestPermission();
+      browserNotifyOptIn = perm === "granted";
+      controller.state.notice = browserNotifyOptIn
+        ? "Уведомления в браузере включены."
+        : "Разрешение на уведомления не выдано; используются встроенные уведомления.";
+      controller._emit();
+    });
+  }
+  controller.setUcrContacts = (contacts) => {
+    ucrContacts = Array.isArray(contacts) ? contacts.slice() : [];
+    render({ ...controller.state, dialogs: [...controller.state.dialogs], notifications: [...controller.state.notifications] });
+  };
 
   return controller;
 }

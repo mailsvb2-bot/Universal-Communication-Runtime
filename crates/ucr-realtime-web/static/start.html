@@ -219,6 +219,14 @@ main>section[role="status"]>h2{font-size:1rem}
   </details>
 </section>
 
+<div id="pl-bridge-toast" class="pl-bridge-warning" role="status" aria-live="polite" hidden></div>
+
+<section id="pl-unified-conversations" aria-label="Чаты и переписки" hidden>
+  <h2>Чаты и переписки</h2>
+  <p class="small">Единый список контактов PetrelLink (E2EE) и подключённых внешних диалогов (<strong>BridgedExternal</strong>, без E2EE).</p>
+  <ul id="pl-unified-list"></ul>
+</section>
+
 <section id="pl-personal-bridges" aria-label="Подключение личных мессенджеров" hidden>
   <h2>Личные мессенджеры</h2>
   <p class="pl-bridge-warning">Внешние диалоги помечаются <strong>BridgedExternal</strong> и не используют сквозное шифрование MLS PetrelLink. Собственные звонки и группы PetrelLink остаются защищёнными отдельно.</p>
@@ -258,6 +266,7 @@ main>section[role="status"]>h2{font-size:1rem}
     <div class="actions">
       <button type="button" id="pl-bridge-load-dialogs">Загрузить диалоги</button>
       <button type="button" id="pl-bridge-poll" class="secondary">Проверить входящие</button>
+      <button type="button" id="pl-bridge-notify-optin" class="secondary">Уведомления в браузере</button>
       <button type="button" id="pl-bridge-more-dialogs" class="secondary" hidden>Загрузить ещё</button>
     </div>
     <ul id="pl-bridge-dialogs"></ul>
