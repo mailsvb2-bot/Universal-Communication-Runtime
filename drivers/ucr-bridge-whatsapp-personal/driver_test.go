@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"image/png"
@@ -170,7 +171,7 @@ func (m *mockWhatsAppBackend) PollEvents(_ context.Context, _ string, _ []byte, 
 	}, nil
 }
 
-func (m *mockWhatsAppBackend) SendText(_ context.Context, _ string, _ []byte, target []byte, text string) ([]byte, error) {
+func (m *mockWhatsAppBackend) SendText(_ context.Context, _ string, _ []byte, target []byte, text string, plannedMessageID string) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sentTargets = append(m.sentTargets, string(target))
@@ -178,6 +179,9 @@ func (m *mockWhatsAppBackend) SendText(_ context.Context, _ string, _ []byte, ta
 	jid, err := decodeWhatsAppConvID(target)
 	if err != nil {
 		return nil, err
+	}
+	if plannedMessageID != "" {
+		return formatWhatsAppMsgID(jid, plannedMessageID), nil
 	}
 	return formatWhatsAppMsgID(jid, fmt.Sprintf("OUT%d", len(m.sentTexts))), nil
 }
@@ -448,6 +452,29 @@ func TestFullDriverABIV1LifecycleAndHMACGuards(t *testing.T) {
 		t.Fatalf("unexpected external msg id: %q", string(extID))
 	}
 
+	plannedID := []byte("wa:msg:79001112233@s.whatsapp.net:3EB0AAAAAAAAAAAAAAAAAA")
+	st, body = signedPost(t, client, baseURL, secret, "/v1/driver/actions/execute", map[string]any{
+		"action_id":                       "act-planned",
+		"scope":                           scope,
+		"integration_id":                  "wa-1",
+		"capability":                      CapabilityText,
+		"external_target_b64":             b64Enc([]byte("wa:jid:79001112233@s.whatsapp.net")),
+		"provider_payload_b64":            b64Enc([]byte("planned id send")),
+		"attachment_ids":                  []string{},
+		"planned_external_message_id_b64": b64Enc(plannedID),
+	})
+	if st != 200 {
+		t.Fatalf("planned execute %d: %s", st, body)
+	}
+	_ = json.Unmarshal(body, &execResp)
+	if execResp.ExternalMessageIDB64 == nil {
+		t.Fatalf("expected planned external_message_id_b64: %+v", execResp)
+	}
+	plannedExtID, _ := b64Dec(*execResp.ExternalMessageIDB64)
+	if string(plannedExtID) != string(plannedID) {
+		t.Fatalf("driver must echo the preassigned client id, got %q", string(plannedExtID))
+	}
+
 	// 8. Revoke -> poll fails with 401
 	st, _ = signedPost(t, client, baseURL, secret, "/v1/driver/session/revoke", map[string]any{
 		"scope": scope, "integration_id": "wa-1", "owner_principal_id": "owner-1",
@@ -493,11 +520,27 @@ func TestWhatsmeowEventExtractionAndJIDCodec(t *testing.T) {
 	if _, err := decodeWhatsAppConvID([]byte("not-a-jid")); err == nil {
 		t.Fatal("expected invalid jid to fail")
 	}
+	got, err := parsePlannedWhatsAppMessageID(
+		[]byte("wa:jid:79001112233@s.whatsapp.net"),
+		[]byte("wa:msg:79001112233@s.whatsapp.net:3EB0AAAAAAAAAAAAAAAAAA"),
+	)
+	if err != nil || got != "3EB0AAAAAAAAAAAAAAAAAA" {
+		t.Fatalf("planned id parse: %q %v", got, err)
+	}
+	if _, err := parsePlannedWhatsAppMessageID(
+		[]byte("wa:jid:79001112233@s.whatsapp.net"),
+		[]byte("wa:msg:other@s.whatsapp.net:3EB0AAAAAAAAAAAAAAAAAA"),
+	); err == nil {
+		t.Fatal("planned id for another chat must be rejected")
+	}
 
 	sess := &waLiveSession{
 		dialogs:      make(map[string]*waDialogState),
 		seenEventIDs: make(map[string]struct{}),
+		inboundJobs:  make(chan waInboundJob, 8),
+		workerStop:   make(chan struct{}),
 	}
+	defer close(sess.workerStop)
 	peerJID := types.NewJID("79001112233", types.DefaultUserServer)
 	sess.handleEvent(&events.Message{
 		Info: types.MessageInfo{
@@ -516,6 +559,18 @@ func TestWhatsmeowEventExtractionAndJIDCodec(t *testing.T) {
 		},
 		Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("My phone reply")}},
 	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sess.mu.Lock()
+		n := len(sess.events)
+		sess.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
 	if len(sess.events) != 2 {
 		t.Fatalf("expected 2 events, got %d", len(sess.events))
 	}
@@ -614,6 +669,7 @@ func TestProviderReferenceBindsMutableStore(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
+	_ = os.Remove(path + ".enc")
 	if _, err := b.loadRef("integration", blob); err == nil {
 		t.Fatal("missing state accepted")
 	}
@@ -630,5 +686,274 @@ func TestHMACSecretMatchesRuntimeLiteralBytes(t *testing.T) {
 	}
 	if len(normalizeHMACSecret(bytes.Repeat([]byte{' '}, 64))) >= MinHMACSecretBytes {
 		t.Fatal("whitespace-only key must fail length validation")
+	}
+}
+
+func TestWhatsAppStateEncryptionAndDurableQueueAcrossRestart(t *testing.T) {
+	stateDir := t.TempDir()
+	key := DeriveStateKeyFromHMAC([]byte("0123456789abcdef0123456789abcdef"))
+	wrongKey := DeriveStateKeyFromHMAC([]byte("fedcba9876543210fedcba9876543210"))
+
+	b1, err := NewWhatsmeowBackendWithKey(stateDir, "", key)
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBackendWithKey: %v", err)
+	}
+	sessionKey := "tenant-a:wa-durable"
+	ctx := context.Background()
+	sess, err := b1.openLiveSession(ctx, "pending", "pending-durable", nil)
+	if err != nil {
+		t.Fatalf("openLiveSession: %v", err)
+	}
+	if entries, readErr := os.ReadDir(stateDir); readErr != nil {
+		t.Fatalf("ReadDir during operation: %v", readErr)
+	} else {
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".sqlite3") {
+				t.Fatalf("plaintext sqlite present during normal operation: %s", entry.Name())
+			}
+		}
+	}
+	blob, err := sess.snapshotBlobLocked()
+	if err != nil {
+		t.Fatalf("snapshotBlobLocked: %v", err)
+	}
+	if err := b1.persistRef(sessionKey, sess, blob); err != nil {
+		t.Fatalf("persistRef: %v", err)
+	}
+	// Enqueue two inbound events and one dialog before restart.
+	sess.mu.Lock()
+	sess.recordDialogLocked(types.NewJID("79990001122", types.DefaultUserServer), "Alice WA", 1700000000100)
+	sess.appendEventLocked(BackendMessageEvent{
+		ExternalEventID:        []byte("wa:msg:alice:1"),
+		ExternalConversationID: []byte("wa:jid:79990001122@s.whatsapp.net"),
+		ExternalActorID:        []byte("wa:jid:79990001122@s.whatsapp.net"),
+		Text:                   "secret-before-restart-1",
+		OccurredAtUnixMs:       1700000000100,
+	})
+	sess.appendEventLocked(BackendMessageEvent{
+		ExternalEventID:        []byte("wa:msg:alice:2"),
+		ExternalConversationID: []byte("wa:jid:79990001122@s.whatsapp.net"),
+		ExternalActorID:        []byte("wa:jid:79990001122@s.whatsapp.net"),
+		Text:                   "secret-before-restart-2",
+		OccurredAtUnixMs:       1700000000200,
+	})
+	sess.mu.Unlock()
+
+	// Poll only the first event before restart.
+	page1, err := sess.readBufferedEvents(nil, 1)
+	if err != nil {
+		t.Fatalf("readBufferedEvents(1): %v", err)
+	}
+	if len(page1.Events) != 1 || page1.Events[0].Text != "secret-before-restart-1" {
+		t.Fatalf("unexpected page1: %+v", page1.Events)
+	}
+
+	b1.mu.Lock()
+	b1.sessions[sessionKey] = sess
+	b1.mu.Unlock()
+	b1.Close()
+
+	// Verify NO plaintext SQLite or secret message text remains on disk after shutdown.
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasSuffix(name, ".sqlite3") {
+			t.Fatalf("plaintext sqlite file left on disk after shutdown: %s", name)
+		}
+		raw, err := os.ReadFile(filepath.Join(stateDir, name))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", name, err)
+		}
+		if bytes.Contains(raw, []byte("secret-before-restart")) || bytes.Contains(raw, []byte("SQLite format 3")) {
+			t.Fatalf("plaintext state leaked into %s", name)
+		}
+	}
+
+	// Wrong state key must fail closed.
+	bWrong, err := NewWhatsmeowBackendWithKey(stateDir, "", wrongKey)
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBackendWithKey wrong: %v", err)
+	}
+	defer bWrong.Close()
+	if _, err := bWrong.loadRef(sessionKey, blob); err == nil {
+		t.Fatalf("expected wrong key to fail closed on loadRef")
+	}
+
+	// Restart with correct key: durable queue restores epoch, dialogs, and second event!
+	b2, err := NewWhatsmeowBackendWithKey(stateDir, "", key)
+	if err != nil {
+		t.Fatalf("NewWhatsmeowBackendWithKey restart: %v", err)
+	}
+	defer b2.Close()
+	restoredPath, err := b2.loadRef(sessionKey, blob)
+	if err != nil {
+		t.Fatalf("loadRef after restart: %v", err)
+	}
+	sess2, err := b2.openLiveSessionAt(ctx, restoredPath, sessionKey)
+	if err != nil {
+		t.Fatalf("openLiveSessionAt after restart: %v", err)
+	}
+	defer sess2.shutdown()
+
+	page2, err := sess2.readBufferedEvents(page1.NextCursor, 10)
+	if err != nil {
+		t.Fatalf("readBufferedEvents after restart with pre-restart cursor failed: %v", err)
+	}
+	if len(page2.Events) != 1 || page2.Events[0].Text != "secret-before-restart-2" {
+		t.Fatalf("expected durable second event after restart, got: %+v", page2.Events)
+	}
+	sess2.mu.Lock()
+	if len(sess2.dialogs) != 1 {
+		t.Fatalf("expected durable dialog restored after restart, got %d", len(sess2.dialogs))
+	}
+	sess2.mu.Unlock()
+}
+
+type fakeWADownloader struct {
+	delay time.Duration
+	data  []byte
+	err   error
+	calls chan struct{}
+}
+
+func (f *fakeWADownloader) DownloadAny(ctx context.Context, _ *waE2E.Message) ([]byte, error) {
+	if f.calls != nil {
+		select {
+		case f.calls <- struct{}{}:
+		default:
+		}
+	}
+	if f.delay > 0 {
+		select {
+		case <-time.After(f.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
+	return append([]byte(nil), f.data...), nil
+}
+
+func TestWhatsAppInboundMediaDownloadIsBoundedAndNonBlocking(t *testing.T) {
+	meta := extractWhatsAppMediaMeta(&waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{
+			Mimetype:   proto.String("image/jpeg"),
+			Caption:    proto.String("see photo"),
+			FileLength: proto.Uint64(12),
+		},
+	})
+	if meta == nil || meta.Caption != "see photo" || meta.MediaType != "image/jpeg" {
+		t.Fatalf("unexpected media meta: %+v", meta)
+	}
+	if extractWhatsAppText(&waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("see photo")},
+	}) != "see photo" {
+		t.Fatal("caption must travel as message text")
+	}
+
+	oversize := extractWhatsAppMediaMeta(&waE2E.Message{
+		DocumentMessage: &waE2E.DocumentMessage{
+			FileLength: proto.Uint64(maxBridgeAttachmentBytes + 1),
+			FileName:   proto.String("huge.bin"),
+		},
+	})
+	if att := downloadWhatsAppMediaBounded(context.Background(), &fakeWADownloader{data: []byte("nope")}, &waE2E.Message{}, oversize); att != nil {
+		t.Fatal("oversize media must not be downloaded")
+	}
+
+	ok := downloadWhatsAppMediaBounded(context.Background(), &fakeWADownloader{data: []byte("jpeg-bytes")}, &waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{Mimetype: proto.String("image/jpeg")},
+	}, meta)
+	if ok == nil || string(ok.Data) != "jpeg-bytes" {
+		t.Fatalf("expected downloaded bytes, got %+v", ok)
+	}
+
+	started := time.Now()
+	calls := make(chan struct{}, 1)
+	sess := &waLiveSession{
+		dialogs:      make(map[string]*waDialogState),
+		seenEventIDs: make(map[string]struct{}),
+		inboundJobs:  make(chan waInboundJob, 8),
+		workerStop:   make(chan struct{}),
+		downloader:   &fakeWADownloader{delay: 400 * time.Millisecond, data: []byte("img"), calls: calls},
+	}
+	defer close(sess.workerStop)
+	peerJID := types.NewJID("79001112233", types.DefaultUserServer)
+	sess.handleEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: peerJID, Sender: peerJID},
+			ID:            "IMG1",
+			Timestamp:     time.UnixMilli(1700000000700),
+		},
+		Message: &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{
+				Mimetype:   proto.String("image/jpeg"),
+				Caption:    proto.String("photo caption"),
+				FileLength: proto.Uint64(3),
+			},
+		},
+	})
+	if time.Since(started) > 150*time.Millisecond {
+		t.Fatal("inbound media handling blocked the websocket event path")
+	}
+	select {
+	case <-calls:
+	case <-time.After(2 * time.Second):
+		t.Fatal("download worker did not start")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sess.mu.Lock()
+		n := len(sess.events)
+		sess.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if len(sess.events) != 1 {
+		t.Fatalf("expected media event, got %d", len(sess.events))
+	}
+	if sess.events[0].Text != "photo caption" || len(sess.events[0].Attachments) != 1 || string(sess.events[0].Attachments[0].Data) != "img" {
+		t.Fatalf("unexpected media event: %+v", sess.events[0])
+	}
+}
+
+func TestWhatsAppMemorySQLiteRoundTrip(t *testing.T) {
+	db, err := sql.Open("sqlite", memorySQLiteDSN("roundtrip-test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`CREATE TABLE t(v TEXT); INSERT INTO t(v) VALUES('secret-session')`); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := serializeSQLiteDB(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db2, err := sql.Open("sqlite", memorySQLiteDSN("roundtrip-test-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	db2.SetMaxOpenConns(1)
+	if err := deserializeSQLiteDB(db2, raw); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := db2.QueryRow(`SELECT v FROM t`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != "secret-session" {
+		t.Fatalf("got %q", got)
 	}
 }

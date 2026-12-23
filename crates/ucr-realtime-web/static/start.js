@@ -281,7 +281,7 @@ const HINT_KEY = "ucr.first-party.last-device.v1";
 const ACTIVE_CALL_HINT_KEY = "ucr.first-party.active-call.v1";
 const authDiagnostics=[];
 let plOwnIdentity=null;
-const plBridges=mountPersonalBridgesPanel(document.getElementById("pl-personal-bridges"));
+const plBridges=mountPersonalBridgesPanel(document.getElementById("pl-personal-bridges"),{unifiedSection:document.getElementById("pl-unified-conversations")});
 function plSetSignedIn(identity){
   const nextIdentity=identity||null;
   if(plOwnIdentity!==nextIdentity){
@@ -334,6 +334,7 @@ function plClearAuthenticatedView(preserveRecoveryCode=false){
   el("pl-contacts-filter").value="";
   idempotency.clear();
   renderContacts([]);
+  plBridges.setUcrContacts?.([]);
   renderIncoming([]);
   el("devices").replaceChildren();
   showActive();
@@ -942,6 +943,7 @@ async function updateContacts() {
   const contacts=await calls.contacts();
   if(!scope || scope!==accountScope || generation!==uiAuthGeneration)return;
   renderContacts(contacts);
+  plBridges.setUcrContacts?.(knownContacts);
 }
 function nameFor(identity) {
   return knownContacts.find(c => c.peerIdentityId === identity)?.displayName ?? identity;
@@ -2093,6 +2095,7 @@ async function initialize() {
     showActive();
     renderIncoming([]);
     renderContacts([]);
+    plBridges.setUcrContacts?.([]);
   }
   // All remaining async reads belong to this exact authenticated Device.
   // Explicit Logout or a later login invalidates their UI side effects.
@@ -2110,7 +2113,7 @@ async function initialize() {
   try {await authTrace("list_contacts",()=>updateContacts());}
   catch(error) {
     requireCurrent();
-    optionalErrors.push("контакты");renderContacts([]);
+    optionalErrors.push("контакты");renderContacts([]);plBridges.setUcrContacts?.([]);
   }
   requireCurrent();
   try {await authTrace("list_devices",()=>updateDevices());}

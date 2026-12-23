@@ -512,3 +512,38 @@ impl fmt::Debug for BridgeHistoryBackfillRequest {
             .finish()
     }
 }
+
+/// Bounded attachment payload transferred across the local Driver ABI v1 boundary for
+/// personal-account bridges. Canonical storage persists these as immutable `AttachmentDescriptor`
+/// and `AttachmentChunk` records; `MessageEnvelope` holds only their `AttachmentId`s.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BridgeAttachmentPayload {
+    pub media_type: Option<String>,
+    pub file_name: Option<String>,
+    pub data: Vec<u8>,
+}
+
+impl fmt::Debug for BridgeAttachmentPayload {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BridgeAttachmentPayload")
+            .field("has_media_type", &self.media_type.is_some())
+            .field("has_file_name", &self.file_name.is_some())
+            .field("data_len", &self.data.len())
+            .finish()
+    }
+}
+
+/// One inbound personal-bridge event paired with its optional inline attachment payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeRichInboundEvent {
+    pub event: BridgeInboundEvent,
+    pub attachments: Vec<BridgeAttachmentPayload>,
+}
+
+/// One bounded page of inbound events with optional attachment payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeRichEventPage {
+    pub events: Vec<BridgeRichInboundEvent>,
+    pub next_cursor: Option<BridgeEventCursor>,
+}

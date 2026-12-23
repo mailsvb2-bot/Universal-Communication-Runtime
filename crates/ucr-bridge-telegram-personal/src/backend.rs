@@ -146,7 +146,25 @@ pub struct BackendDialogPage {
     pub next_cursor: Option<Vec<u8>>,
 }
 
-/// Normalized inbound/historical text message event.
+/// Bounded inline attachment payload carried by personal Telegram driver events/actions.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BackendAttachment {
+    pub media_type: Option<String>,
+    pub file_name: Option<String>,
+    pub data: Vec<u8>,
+}
+
+impl fmt::Debug for BackendAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackendAttachment")
+            .field("has_media_type", &self.media_type.is_some())
+            .field("has_file_name", &self.file_name.is_some())
+            .field("data_len", &self.data.len())
+            .finish()
+    }
+}
+
+/// Normalized inbound/historical message event (text and/or bounded file attachments).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendMessageEvent {
     pub external_event_id: Vec<u8>,
@@ -154,6 +172,7 @@ pub struct BackendMessageEvent {
     pub external_actor_id: Option<Vec<u8>>,
     pub text: String,
     pub occurred_at_unix_ms: i64,
+    pub attachments: Vec<BackendAttachment>,
 }
 
 /// Paginated event list.
@@ -235,4 +254,18 @@ pub trait TelegramBackend: Send + Sync {
         external_target: &'a [u8],
         text: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>, BackendError>>;
+
+    fn send_with_attachments<'a>(
+        &'a self,
+        session_blob: &'a [u8],
+        external_target: &'a [u8],
+        text: &'a str,
+        attachments: &'a [BackendAttachment],
+    ) -> BoxFuture<'a, Result<Vec<u8>, BackendError>> {
+        if attachments.is_empty() {
+            self.send_text(session_blob, external_target, text)
+        } else {
+            Box::pin(async { Err(BackendError::InvalidInput) })
+        }
+    }
 }

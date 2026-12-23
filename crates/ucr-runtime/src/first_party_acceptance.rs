@@ -3593,6 +3593,7 @@ impl TelegramBackend for UserPathFakeTelegramBackend {
                     external_actor_id: Some(b"tg:user:4242".to_vec()),
                     text: "Hello from Telegram Bob".to_owned(),
                     occurred_at_unix_ms: 1_700_000_000_500,
+                    attachments: vec![],
                 });
             }
             // The echo of what UCR sent, as Telegram reports it back (outgoing).
@@ -3602,6 +3603,7 @@ impl TelegramBackend for UserPathFakeTelegramBackend {
                     external_conversation_id: b"tg:user:4242".to_vec(),
                     external_actor_id: Some(b"ucr:personal-owner-outgoing".to_vec()),
                     text: format!("echo-{i}"),
+                    attachments: vec![],
                     occurred_at_unix_ms: 1_700_000_000_600,
                 });
             }
@@ -3612,6 +3614,7 @@ impl TelegramBackend for UserPathFakeTelegramBackend {
                     external_actor_id: Some(b"ucr:personal-owner-outgoing".to_vec()),
                     text,
                     occurred_at_unix_ms: 1_700_000_000_700,
+                    attachments: vec![],
                 });
             }
             Ok(BackendEventPage {

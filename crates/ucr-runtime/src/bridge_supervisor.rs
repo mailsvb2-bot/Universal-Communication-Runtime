@@ -713,7 +713,7 @@ impl PersonalBridgeSessionSupervisor {
                 kind: ucr_model::PrincipalKind::Person,
             },
         };
-        crate::ProductionRuntime::dispatch_bridge_ingress_once_with_personal_enabled_for_store(
+        crate::ProductionRuntime::dispatch_personal_bridge_ingress_once_with_driver(
             store,
             &owner,
             integration_id,
@@ -742,6 +742,41 @@ impl PersonalBridgeSessionSupervisor {
         canonical_message_id: Option<&ucr_model::MessageId>,
         owner_device: Option<&ucr_model::DeviceRef>,
     ) -> Result<ucr_bridge::BridgeExecutionOutcome, String> {
+        self.send_personal_message(
+            store,
+            driver,
+            scope,
+            owner_principal_id,
+            integration_id,
+            external_conversation_id,
+            text,
+            &[],
+            idempotency_key,
+            canonical_message_id,
+            owner_device,
+        )
+    }
+
+    /// Dispatches one idempotent outbound message (text and/or bounded file attachments) for an
+    /// active personal session via canonical `AttachmentStore` and `BridgeRuntime::execute`.
+    ///
+    /// # Errors
+    /// Fails closed if hydration, loop guard, overlay policy, or `BridgeRuntime::execute` fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_personal_message(
+        &self,
+        store: &ucr_storage_sqlite::SqliteLocalStore,
+        driver: &dyn BridgeDriver,
+        scope: &TenantScope,
+        owner_principal_id: &PrincipalId,
+        integration_id: &IntegrationId,
+        external_conversation_id: &[u8],
+        text: &str,
+        attachments: &[ucr_model::BridgeAttachmentPayload],
+        idempotency_key: &str,
+        canonical_message_id: Option<&ucr_model::MessageId>,
+        owner_device: Option<&ucr_model::DeviceRef>,
+    ) -> Result<ucr_bridge::BridgeExecutionOutcome, String> {
         self.hydrate_driver_session(store, driver, scope, owner_principal_id, integration_id)?;
         let owner = ucr_model::ScopedPrincipal {
             scope: scope.clone(),
@@ -750,13 +785,14 @@ impl PersonalBridgeSessionSupervisor {
                 kind: ucr_model::PrincipalKind::Person,
             },
         };
-        crate::ProductionRuntime::dispatch_personal_bridge_outbound_text_with_flag(
+        crate::ProductionRuntime::dispatch_personal_bridge_outbound_with_attachments_and_flag(
             store,
             &owner,
             integration_id,
             driver,
             external_conversation_id,
             text,
+            attachments,
             idempotency_key,
             canonical_message_id,
             owner_device,
@@ -1056,9 +1092,95 @@ pub fn read_personal_dialog_messages(
                 "signed": message.signature.is_some(),
                 "authorDeviceIsExternalSentinel": message.author_device.device_id == external_device,
                 "groupId": group.group_id.as_opaque().as_str(),
+                "attachments": message
+                    .attachment_ids
+                    .iter()
+                    .filter_map(|att_id| {
+                        use ucr_core::AttachmentStore as _;
+                        store
+                            .attachment_descriptor(scope, att_id)
+                            .ok()
+                            .flatten()
+                            .map(|desc| {
+                                serde_json::json!({
+                                    "attachmentId": desc.attachment_id.as_opaque().as_str(),
+                                    "mediaType": desc.media_type,
+                                    "fileName": desc.file_name,
+                                    "sizeBytes": desc.size_bytes,
+                                })
+                            })
+                    })
+                    .collect::<Vec<_>>(),
             })
         })
         .collect())
+}
+
+/// Reads and integrity-verifies one canonical attachment belonging to a bound external personal
+/// dialog of `owner_principal_id`. Fails closed if the owner does not own the dialog or if no
+/// message in that dialog references `attachment_id`.
+///
+/// # Errors
+/// Returns an error on authorization, membership, missing reference, or SHA-256 mismatch.
+pub fn read_personal_dialog_attachment(
+    store: &ucr_storage_sqlite::SqliteLocalStore,
+    scope: &TenantScope,
+    owner_principal_id: &PrincipalId,
+    integration_id: &IntegrationId,
+    external_conversation_id: &[u8],
+    attachment_id: &ucr_model::AttachmentId,
+) -> Result<ucr_model::BridgeAttachmentPayload, String> {
+    use sha2::{Digest as _, Sha256};
+    use ucr_core::{AttachmentStore as _, GroupStore as _};
+    verify_personal_registration_owner(store, scope, owner_principal_id, integration_id, None)?;
+    let group = store
+        .group_for_bridge_mapping(scope, integration_id, external_conversation_id)
+        .map_err(|e| format!("lookup bridge mapping: {e:?}"))?
+        .ok_or_else(|| "external dialog is not bound".to_owned())?;
+    let owner = person(scope, owner_principal_id);
+    let membership = store
+        .group_membership(scope, &group.group_id, &owner.principal)
+        .map_err(|e| format!("load group membership: {e:?}"))?;
+    if !membership.is_some_and(|m| m.state == ucr_model::GroupMemberState::Active) {
+        return Err("owner is not an active member of the external dialog group".to_owned());
+    }
+    let messages = store
+        .conversation_messages(scope, &group.conversation.conversation_id, None, 500)
+        .map_err(|e| format!("read conversation messages: {e:?}"))?;
+    if !messages
+        .iter()
+        .any(|m| m.attachment_ids.iter().any(|id| id == attachment_id))
+    {
+        return Err("attachment is not referenced by this external dialog".to_owned());
+    }
+    let descriptor = store
+        .attachment_descriptor(scope, attachment_id)
+        .map_err(|e| format!("load attachment descriptor: {e:?}"))?
+        .ok_or_else(|| "attachment descriptor missing".to_owned())?;
+    if descriptor.size_bytes > ucr_protocol::MAX_BRIDGE_ATTACHMENT_BYTES as u64 {
+        return Err("attachment exceeds bridge inline transfer bound".to_owned());
+    }
+    let mut data = Vec::with_capacity(usize::try_from(descriptor.size_bytes).unwrap_or(0));
+    for idx in 0..descriptor.chunk_count {
+        let chunk = store
+            .attachment_chunk(scope, attachment_id, idx)
+            .map_err(|e| format!("load attachment chunk {idx}: {e:?}"))?
+            .ok_or_else(|| format!("missing attachment chunk {idx}"))?;
+        let chunk_sha: [u8; 32] = Sha256::digest(&chunk.bytes).into();
+        if chunk_sha != chunk.sha256 {
+            return Err("attachment chunk integrity check failed".to_owned());
+        }
+        data.extend_from_slice(&chunk.bytes);
+    }
+    let actual_sha: [u8; 32] = Sha256::digest(&data).into();
+    if actual_sha != descriptor.content_id.sha256 {
+        return Err("attachment content integrity check failed".to_owned());
+    }
+    Ok(ucr_model::BridgeAttachmentPayload {
+        media_type: descriptor.media_type,
+        file_name: descriptor.file_name,
+        data,
+    })
 }
 
 fn verify_personal_registration_owner<S: BridgeRegistrationStore>(

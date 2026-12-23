@@ -30,7 +30,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	backend, err := NewWhatsmeowBackend(cfg.StateDir, cfg.ProxyURL)
+	backend, err := NewWhatsmeowBackendWithKey(cfg.StateDir, cfg.ProxyURL, cfg.StateKey)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
