@@ -2777,6 +2777,47 @@ await check("R15 first decision retains only an already sealed primed picture wi
   }
 });
 
+await check("R15 delayed first sealed camera progress uses a fresh same-sender delta rather than a stale priming clock",async()=>{
+  for(const mode of ["delayed","lower-budget","actual-moderate","no-current-frames","stale-stats","sender-replaced","sender-object-replaced","track-replaced","route-changed","ambiguous-sender","hidden","missing-receipt","severe-speech","local-damage","expired","camera-off"]){
+    const s=audioQueue(senderWithFeedback(239172)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let statsSender="camera",route="p",phase=0;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:"speech",ssrc:17});
+      Object.assign(rows.get("ov"),{id:statsSender,ssrc:18,pliCount:0});if(s.noAudioReport)rows.delete("ra");
+      if(phase&&mode==="ambiguous-sender")rows.set("other-video",{...rows.get("ov"),id:"other",ssrc:19});
+      if(route!=="p"){rows.get("t").selectedCandidatePairId=route;rows.set(route,rows.get("p"));}
+      return rows;};
+    s.c.ucrRtpReceipt=()=>mode==="missing-receipt"?null:{flowing:1,delta:8,at:s.now,
+      fast:mode==="actual-moderate"?null:{windows:2,sent:25,received:24,since:s.now-700,at:s.now-179},
+      motionIngress:{windows:2,sent:25,received:mode==="actual-moderate"?23:24,since:s.now-700,at:s.now-179}};
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    // Real DTLS/MLS startup can take several seconds after the sender cap
+    // is applied. No encoded/sealed frame exists in the first two samples.
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;st.noVideo=true;});
+    phase=1;
+    if(mode==="sender-replaced")statsSender="replacement";
+    if(mode==="sender-object-replaced")pc.getSenders()[1]={...pc.getSenders()[1]};
+    if(mode==="hidden")s.c.document.hidden=true;
+    if(mode==="track-replaced")pc.getSenders()[1].track={...s.camera};
+    if(mode==="route-changed")route="new-route";
+    if(mode==="camera-off")s.camera.enabled=false;
+    if(mode==="stale-stats")s.now+=1000;
+    if(mode==="expired")s.now+=8000;
+    await s.step(1,st=>{st.bwe=mode==="lower-budget"?150000:239172;st.noFeedback=false;st.noAudioReport=false;
+      st.noVideo=mode==="no-current-frames";st.remoteLoss=mode==="severe-speech"?.12:14/256;
+      st.remoteLost=4;st.videoLoss=0;st.concealed+=mode==="local-damage"?6000:2654;});
+    const h=H(s),eligible=mode==="delayed"||mode==="actual-moderate";
+    if(eligible){
+      assert.equal(h.quality.target,1,mode);assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.measuredMotionRetained,true,mode);assert.equal(h.quality.latePrimedMotion,true);
+      assert.equal(h.audio.outboundLossLevel,4,"severe speech hold stays intact");
+      assert.equal(h.quality.videoProbe,false);assert.ok(videoChanges(s).at(-1).maxBitrate<=24000);
+    }else{
+      assert.equal(h.quality.measuredMotionRetained,false,mode);
+      assert.equal(h.quality.target,0,mode);
+    }
+  }
+});
+
 await check("R15 simultaneous first speech and video RR retains the already primed floor for one sample, never readmits",async()=>{
   for(const mode of ["combined","combined-quarter","no-prime","no-motion","stale","narrow","severe-speech","severe-video","two-actual-video-packets","stale-video-proof","wrong-video-proof","queue","camera-off","replacement","no-frames","second-adverse"]){
     const s=audioQueue(senderWithFeedback(236932));s.cameraInitiallyFlowing=true;

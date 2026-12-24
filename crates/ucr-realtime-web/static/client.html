@@ -3817,7 +3817,7 @@ function ucrStartNativeRtpHealth(pc){
   let videoReadySince=0,videoReadyReportAt=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
   let voiceFirstOverlapOwner=null,videoReadyFloorOwner=null,deferredSpeechRelease=null,stationaryPause=null;
-  let startupCameraProven=false,startupPrimedTrack=null,startupVideoReports=0,startupVideoReportAt=0,startupVideoProgressAt=0;
+  let startupCameraProven=false,startupPrimedTrack=null,startupPrimedSender=null,startupVideoReports=0,startupVideoReportAt=0,startupVideoProgressAt=0;
   let startupBorderlineHold=null,borrowedVisualHold=null,heldSpeechObservation=null,motionFloorProof=null,mixedFloorUsed=null;
   let sparseVideoLossHold=null,sparseVideoLossUsed=false;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
@@ -5296,7 +5296,7 @@ function ucrStartNativeRtpHealth(pc){
     const verify=()=>restarting===pauseFor&&pauseFor?.phase==="verify"&&pc.signalingState==="stable";
     if(qualityBusy||voice.busy||mediaMutation||(pauseFor?!verify():!!restarting))return;
     cameraDirty=false;
-    if(primeStartup){startupBorderlineHold=null;startupPrimedTrack=null;startupVideoReports=startupVideoReportAt=startupVideoProgressAt=startupPrimeAt=startupPrimeSealed=0;startupPrimeObserved=false;}
+    if(primeStartup){startupBorderlineHold=null;startupPrimedTrack=startupPrimedSender=null;health.quality.latePrimedMotion=false;startupVideoReports=startupVideoReportAt=startupVideoProgressAt=startupPrimeAt=startupPrimeSealed=0;startupPrimeObserved=false;}
     const run=(async()=>{
       let bounded=false;
       for(const sender of pc.getSenders()){
@@ -5336,7 +5336,7 @@ function ucrStartNativeRtpHealth(pc){
             bounded=true;
           }
           if(primeStartup&&on&&owned()&&sender.track===track){
-            startupPrimedTrack=track;startupPrimeAt=Date.now();
+            startupPrimedTrack=track;startupPrimedSender=sender;startupPrimeAt=Date.now();
             startupPrimeSealed=Number(window.__ucrNativeRtpE2ee?.sealedVideo)||0;
           }
         }catch(_){if(owned())health.quality.failures++;}
@@ -5602,7 +5602,13 @@ function ucrStartNativeRtpHealth(pc){
         cur.sourceFrames=(cur.sourceFrames??0)+r.frames;
       if(r.type==="outbound-rtp"&&r.kind==="video"){
         if(typeof r.active==="boolean")cur.encodingActive=cur.encodingActive||r.active;
-        if(Number.isFinite(r.framesEncoded))cur.hasEncodedCounter=true;
+        if(Number.isFinite(r.framesEncoded)){
+          cur.hasEncodedCounter=true;
+          // Distinguish an actual current encoder from lifetime totals or
+          // summed stats for multiple video SSRCs in delayed startup.
+          const id=typeof r.id==="string"&&Number.isInteger(r.ssrc)?r.id+":"+r.ssrc:null;
+          cur.primeVideoSender=cur.primeVideoSender===undefined?id:null;
+        }
         if(r.qualityLimitationReason==="cpu")cur.videoCpuLimited=true;
         if(Number.isFinite(r.pliCount)){cur.pli=r.pliCount;cur.videoSender=r.id??r.ssrc;}
       }
@@ -5934,15 +5940,26 @@ function ucrStartNativeRtpHealth(pc){
       Math.ceil((wireBytes+packets*UCR_VOICE_HEADER_BYTES)*8000/elapsed):null;
     health.voice.encoderBps=cur.aTarget;
     if(cur.vRemoteFresh&&cur.vRemoteLoss<0.01)lastCleanVideoAt=now;
+    // Applying a sender cap precedes actual DTLS/MLS media readiness. If
+    // the first frame arrives after the original 1500ms priming window,
+    // do not infer progress from lifetime counts or extend that clock.
+    // Instead accept only a fresh encoded AND sealed delta across two
+    // actual samples of the exact bound sender during the existing startup
+    // phase, with the same settled path and no ambiguous stats/clock gap.
+    const latePrimeProgress=now-startupPrimeAt>1500&&now-startedAt<=8000&&prev&&
+      prev.at>=startupPrimeAt&&now-prev.at>=700&&now-prev.at<=1500&&
+      cur.primeVideoSender&&cur.primeVideoSender===prev.primeVideoSender&&
+      cur.hasEncodedCounter&&prev.hasEncodedCounter&&cur.framesEncoded>prev.framesEncoded&&cur.sealedVideo>prev.sealedVideo&&
+      cur.pair==="succeeded"&&prev.pair==="succeeded"&&cur.dtls==="connected"&&prev.dtls==="connected"&&
+      (cur.ice==="connected"||cur.ice==="completed")&&!document.hidden;
     const primeProgress=!startupPrimeObserved&&quality===null&&startupPrimedTrack&&startupPrimeAt>0&&
-      now>=startupPrimeAt&&now-startupPrimeAt<=1500&&!health.pairChanged&&lastHandoverAt===null&&
+      now>=startupPrimeAt&&(now-startupPrimeAt<=1500||latePrimeProgress)&&!health.pairChanged&&lastHandoverAt===null&&
       !pc.__ucrRecoveredPath&&cur.sealedVideo>startupPrimeSealed&&cur.hasEncodedCounter&&cur.framesEncoded>0&&
-      pc.getSenders().some(s=>!s.__ucrScreen&&s.track===startupPrimedTrack)&&canSendCamera();
-    // The priming operation provides a genuine counter baseline before the
-    // first sample. One freshly sealed and encoded picture there is proof,
-    // even if the first independent RR comes on the next sampling tick.
-    // Never refresh this proof from lifetime totals or across a new route.
-    if(primeProgress){startupPrimeObserved=true;lastSentVideoAt=now;}
+      pc.getSenders().some(s=>s===startupPrimedSender&&!s.__ucrScreen&&s.track===startupPrimedTrack)&&canSendCamera();
+    // Both paths establish the same single primed-camera observation, not
+    // a second admission mechanism. The normal receipt, speech and video
+    // guards still decide whether the existing capped encoder can remain.
+    if(primeProgress){startupPrimeObserved=true;lastSentVideoAt=now;health.quality.latePrimedMotion=!!latePrimeProgress;}
     if(prev&&!health.pairChanged&&cur.sealedVideo>prev.sealedVideo&&cur.framesEncoded>prev.framesEncoded)lastSentVideoAt=now;
     // Loss release is an event observed by the stats owner. A concurrent
     // setParameters/voice operation may make the camera owner skip that
@@ -6437,6 +6454,7 @@ function ucrStartNativeRtpHealth(pc){
       motionIngress:receipt?.motionIngress?{windows:receipt.motionIngress.windows,sent:receipt.motionIngress.sent,received:receipt.motionIngress.received,ageMs:age(receipt.motionIngress.at)}:null,
       measuredMotionRetained:health.quality.measuredMotionRetained===true,motionFloorBridge:health.quality.motionFloorBridge===true,
       directionalReceiveFloor:health.quality.directionalReceiveFloor===true,historicalHeldFloor:health.quality.historicalHeldFloor===true,
+      latePrimedMotion:health.quality.latePrimedMotion===true,
       motionSample:receipt?.motionSample?{sent:receipt.motionSample.sent,received:receipt.motionSample.received,ageMs:age(receipt.motionSample.at)}:null,
       sparseVideoRetained:health.quality.sparseVideoRetained===true,startupVideoHold:health.quality.startupVideoHold===true,videoSinglePacketLoss:cur.vSinglePacketLoss===true,
       cadenceProof:health.quality.cadenceProof??null,
