@@ -597,7 +597,7 @@ await check("R15 independent motion evidence spans a short burst without grantin
 });
 
 await check("R15 one boundary catch-up preserves only original clean camera evidence",async()=>{
-  for(const mode of ["single","second","deficit","gap","reset","expired"]){
+  for(const mode of ["single","compensated","two-deficit","second","deficit","gap","reset","expired"]){
     const s=privateEndpoint("wifi"),c=s.c;
     const channel={readyState:"open",send(){}};
     Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
@@ -610,9 +610,9 @@ await check("R15 one boundary catch-up preserves only original clean camera evid
       assert.equal(c.ucrReceiveRtpReceipt(channel,bytes.buffer),true);
     };
     inject(1,100);s.now+=200;s.sealed+=13;inject(2,113);
-    s.now+=200;s.sealed+=12;inject(3,125);
+    s.now+=200;s.sealed+=12;const before=mode==="compensated"?124:mode==="two-deficit"?123:125;inject(3,before);
     const proved=c.ucrRtpReceipt(c.peer,s.now,false).motionIngress;
-    s.now+=200;s.sealed+=12;inject(mode==="gap"?5:4,138);
+    s.now+=200;s.sealed+=12;inject(mode==="gap"?5:4,before+13);
     const catchup=c.ucrRtpReceipt(c.peer,s.now,false);
     assert.equal(catchup?.motionIngress??null,null);
     if(mode==="second"||mode==="deficit"){
@@ -621,8 +621,8 @@ await check("R15 one boundary catch-up preserves only original clean camera evid
     if(mode==="reset")c.ucrRtpReceipt(c.peer,s.now,true);
     if(mode==="expired")s.now+=251;
     const retained=c.ucrRtpReceipt(c.peer,s.now,false)?.retainedMotionIngress??null;
-    if(mode==="single"){
-      assert.equal(retained.sent,25);assert.equal(retained.received,25);
+    if(mode==="single"||mode==="compensated"){
+      assert.equal(retained.sent,25);assert.equal(retained.received,mode==="single"?25:24);
       assert.equal(retained.at,proved.at);assert.equal(retained.since,proved.since);
     }else assert.equal(retained,null,mode);
   }

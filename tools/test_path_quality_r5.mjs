@@ -3534,5 +3534,49 @@ await check("R15 actual downstream interval preserves a sparse camera despite th
   }
 });
 
+
+await check("R15 old bounded camera evidence survives one compensated receipt boundary under clean current speech",async()=>{
+  for(const mode of ["fresh","fresh-historic-severe","echo-historic-severe","held-clean","missing-receipt","stale","raw-loss","adverse-direction","sender","queue","severe"]){
+    const s=audioQueue(senderWithFeedback(310000)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let phase=0,sender="speech";
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:sender,ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",pliCount:0});return rows;};
+    s.c.ucrRtpReceipt=()=>({flowing:12,delta:8,at:s.now,
+      fast:{windows:3,sent:37,received:phase===2?38:37,since:s.now-750,at:s.now},
+      motionIngress:phase===2?null:{windows:3,sent:38,received:37,since:s.now-750,at:s.now},
+      retainedMotionIngress:phase===2&&mode!=="missing-receipt"?{windows:3,sent:38,received:37,since:s.now-950,at:s.now-(mode==="stale"?600:200)}:null,
+      directional:phase===2&&mode==="adverse-direction"?{fraction:31,serial:9,observedAt:s.now-100,receivedAt:s.now}:null,
+      merge:phase===2?{raw:mode==="raw-loss"?1:0,merged:1,heldSerial:9,reportSerial:12,observedAt:s.now-100,
+        publisherGeneration:4n,publisherEpoch:7n}:null});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;});
+    await s.step(1,st=>{st.bwe=310000;st.noFeedback=false;st.noAudioReport=false;st.remoteLoss=(mode.endsWith("historic-severe")?13:5)/256;st.remoteLost=1;st.videoLoss=0;});
+    const h=H(s),voice=h.quality.audioCapBps;assert.equal(h.quality.target,1,mode);assert.equal(h.quality.videoCapBps,24000);
+    pc.__ucrRecoveredPath={at:s.now-3000,pairId:"p",kind:"handover"};
+    phase=1;await s.step(1,st=>{st.remoteLoss=0;});
+    if(!mode.startsWith("fresh"))await s.step(1,st=>{st.remoteLoss=1/256;st.remoteLost++;});
+    assert.equal(h.quality.target,1,mode+" pre-boundary");
+    const fps=h.quality.videoFps;
+    phase=2;if(mode==="sender")sender="replacement";
+    if(mode==="queue")s.bufferMs=500;
+    await s.step(1,st=>{
+      st.remoteLoss=mode.startsWith("fresh")?0:mode==="severe"?.12:1/256;
+      if(mode==="severe")st.remoteLost+=5;
+    });
+    if(mode.startsWith("fresh")||mode==="held-clean"){
+      // Fresh independent clean or authenticated sub-percent held report
+      // is only retention: do not increase cadence or camera payload.
+      assert.equal(h.quality.target,1,mode);assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.audioCapBps,voice);assert.ok(h.quality.videoFps<=fps);
+      assert.equal(h.quality.videoProbe,false);
+      assert.equal(h.quality.measuredMotionRetained,true,mode);
+      if(mode==="fresh-historic-severe")assert.equal(h.audio.outboundLossLevel,4,"do not clear prior severe speech guard");
+    }else{
+      assert.equal(h.quality.measuredMotionRetained,false,mode);
+      if(mode==="severe")assert.equal(h.quality.target,0,mode);
+    }
+  }
+});
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");
