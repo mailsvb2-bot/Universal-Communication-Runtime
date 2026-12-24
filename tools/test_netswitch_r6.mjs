@@ -628,6 +628,39 @@ await check("R15 one boundary catch-up preserves only original clean camera evid
   }
 });
 
+await check("R15 individual receipt interval can bridge only continuity, never become aggregate admission",async()=>{
+  for(const mode of ["sample","late","gap","reset","expired","quiet","zero","duplicate"]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    const channel={readyState:"open",send(){}};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    await s.step(1);
+    const inject=(serial,count,quiet=60)=>{
+      const bytes=new Uint8Array(18);bytes.set(new TextEncoder().encode("UCRRTP02"));
+      const view=new DataView(bytes.buffer);
+      view.setUint32(8,serial);view.setUint32(12,count);view.setUint16(16,quiet);
+      assert.equal(c.ucrReceiveRtpReceipt(channel,bytes.buffer),true);
+    };
+    inject(1,100);
+    s.now+=mode==="late"?800:250;s.sealed+=12;
+    inject(mode==="gap"?3:2,mode==="zero"?100:112,mode==="quiet"?121:60);
+    if(mode==="duplicate"){
+      s.now+=200;s.sealed+=12;inject(2,124);
+      assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).motionSample.at,s.now-200,"duplicate cannot extend interval evidence");
+      continue;
+    }
+    if(mode==="reset")c.ucrRtpReceipt(c.peer,s.now,true);
+    if(mode==="expired")s.now+=451;
+    const result=c.ucrRtpReceipt(c.peer,s.now,false);
+    assert.equal(result?.fast,undefined,mode);
+    assert.equal(result?.motionIngress??null,null,mode);
+    if(mode==="sample"){
+      assert.equal(result.motionSample.sent,12);assert.equal(result.motionSample.received,12);
+      assert.equal(result.motionSample.at-result.motionSample.since,250);
+    }else assert.equal(result?.motionSample??null,null,mode);
+  }
+});
+
 await check("R15 long Opus packet cadence keeps continuous measured ingress without fabricating clean evidence",async()=>{
   const s=privateEndpoint("wifi"),c=s.c;
   const channel={readyState:"open",send(){}};

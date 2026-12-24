@@ -3422,7 +3422,10 @@ function ucrReceiveRtpReceipt(channel,data){
         priorMotion.sent-priorMotion.received<=1?priorMotion:null;
       state.motionWindows=[];
     }
-    state.raw={at:now,received,sealed};
+    // This individual interval is diagnostic/continuity evidence only.
+    // It may bridge an already admitted floor while the aggregate window
+    // rebuilds; it cannot grant speech, restart or camera admission proof.
+    state.raw={at:now,received,sealed,motionSample:measured?{since:raw.at,at:now,sent,received:delta}:null};
     if(!contiguous){
       state.last={at:now,received,sealed,delta:null,sent:0,quietMs:0,moving:false,flowing:0,windows:0};
       return true;
@@ -3531,11 +3534,15 @@ function ucrRtpReceipt(pc,now,reset){
   const motionIngress=state.version>=2?ucrBoundedMotionWindow(state.motionWindows,now):null;
   const h=state.motionHold;
   const retainedMotionIngress=h&&now>=h.at&&now-h.at<=450?h:null;
+  const sample=state.raw?.motionSample;
+  const motionSample=sample&&now>=sample.at&&now-sample.at<=450?sample:null;
   const publisher={publisherGeneration:state.publisherGeneration,publisherEpoch:state.publisherEpoch};
   if(strict&&strict.sent>=8&&Math.abs(strict.received-strict.sent)<=1)
-    return {...row,...publisher,directional,merge,video,fast:strict,motionIngress,retainedMotionIngress};
-  if(motionIngress||retainedMotionIngress)return {...row,...publisher,directional,merge,video,motionIngress,retainedMotionIngress};
-  return directional||merge||video?{...row,directional,merge,video}:row;
+    return {...row,...publisher,directional,merge,video,fast:strict,motionIngress,retainedMotionIngress,motionSample};
+  if(motionIngress||retainedMotionIngress)
+    return {...row,...publisher,directional,merge,video,motionIngress,retainedMotionIngress,motionSample};
+  if(directional||merge||video)return {...row,...publisher,directional,merge,video,motionSample};
+  return motionSample?{...row,...publisher,motionSample}:row;
 }
 function ucrStartNativeRtpHealth(pc){
   // Match an actual SFU-written receiver report to one fresh browser
@@ -3729,7 +3736,7 @@ function ucrStartNativeRtpHealth(pc){
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
   let voiceFirstOverlapOwner=null,videoReadyFloorOwner=null,deferredSpeechRelease=null,stationaryPause=null;
   let startupCameraProven=false,startupPrimedTrack=null,startupVideoReports=0,startupVideoReportAt=0,startupVideoProgressAt=0;
-  let startupBorderlineHold=null,borrowedVisualHold=null,heldSpeechObservation=null,motionEchoFloor=null;
+  let startupBorderlineHold=null,borrowedVisualHold=null,heldSpeechObservation=null,motionFloorProof=null;
   let sparseVideoLossHold=null,sparseVideoLossUsed=false;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
@@ -3771,7 +3778,7 @@ function ucrStartNativeRtpHealth(pc){
     if(!owned()||qualityBusy||voice.busy||mediaMutation)return;
     if(restarting){
       videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
-      handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;motionEchoFloor=null;health.quality.historicHandoverReceipt=false;
+      handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;motionFloorProof=null;health.quality.historicHandoverReceipt=false;
       const attempt=restarting;
       const voiceCap=Math.max(health.quality.audioCapBps??audioTierBps[0],health.voice.encoderBps||0);
       if(!attempt.ice||attempt.phase!=="verify"||pc.signalingState!=="stable"){
@@ -3813,7 +3820,7 @@ function ucrStartNativeRtpHealth(pc){
     const decisionGap=lastDecisionAt&&(now-lastDecisionAt>3000||now<lastDecisionAt);
     if(decisionGap){
       previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=startupBaseUntil=startupVideoGraceAt=0;
-      handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;motionEchoFloor=null;
+      handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;motionFloorProof=null;
       voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
       tierProbe.smallSince=0;tierProbe.retrySmall=false;
       // r13: a late stats tick is missing evidence, not adverse evidence;
@@ -4265,13 +4272,19 @@ function ucrStartNativeRtpHealth(pc){
     // same independent downstream serial. This is a one-interval lease
     // anchored to the prior independent report, not a renewed source of
     // admission, speech relief, or faster cadence.
-    const echoFloor=motionEchoFloor,echoMerge=receipt?.merge,echoDirection=receipt?.directional;
-    const retainedModerateEcho=!!echoFloor&&cur.aRemoteEcho&&outboundLevel<4&&
-      cur.aRemoteLoss===echoFloor.loss&&cur.aRemoteLoss>=0.01&&cur.aRemoteLoss<0.05&&
-      now>=echoFloor.at&&now-echoFloor.at<=1500&&echoFloor.pairId===selectedPairId&&
-      echoFloor.audio===cur.audioSender&&echoFloor.video===cur.videoSender&&echoFloor.track===boundedMotionTrack&&
+    const echoFloor=motionFloorProof,echoMerge=receipt?.merge,echoDirection=receipt?.directional;
+    const sameMotionFloor=!!echoFloor&&now>=echoFloor.at&&now-echoFloor.at<=1500&&
+      echoFloor.pairId===selectedPairId&&echoFloor.repair===repaired&&
+      echoFloor.audio===cur.audioSender&&cur.videoSender&&cur.videoSender===prev?.videoSender&&
+      echoFloor.video===cur.videoSender&&echoFloor.track===boundedMotionTrack&&
       typeof receipt?.publisherGeneration==="bigint"&&typeof receipt?.publisherEpoch==="bigint"&&
-      echoFloor.generation===receipt.publisherGeneration&&echoFloor.epoch===receipt.publisherEpoch&&
+      echoFloor.generation===receipt.publisherGeneration&&echoFloor.epoch===receipt.publisherEpoch;
+    // The full independent loss hold is unchanged. An identical held
+    // 5-8% subscriber observation is also not a SECOND severe interval.
+    // Only the actual previously admitted measured picture may retain it.
+    const retainedModerateEcho=sameMotionFloor&&cur.aRemoteEcho&&
+      cur.aRemoteLoss===echoFloor.loss&&cur.aRemoteLoss>=0.01&&cur.aRemoteLoss<0.08&&
+      Number.isInteger(echoFloor.heldSerial)&&echoFloor.heldSerial>0&&
       echoMerge?.publisherGeneration===receipt.publisherGeneration&&echoMerge.publisherEpoch===receipt.publisherEpoch&&
       echoMerge.raw===0&&Number.isInteger(echoMerge.heldSerial)&&echoMerge.heldSerial>0&&
       Number.isInteger(echoMerge.reportSerial)&&echoMerge.reportSerial>0&&
@@ -4309,6 +4322,33 @@ function ucrStartNativeRtpHealth(pc){
     const mildExistingMotion=existingMotion&&cur.videoSender&&cur.videoSender===prev?.videoSender&&
       cur.vRemoteLoss>=0.01&&cur.vRemoteLoss<0.04&&videoLossCap>=3&&
       Number.isFinite(cur.vRemoteAgeMs)&&cur.vRemoteAgeMs<=1500&&lastSentVideoAt===now;
+    // Independently sampled counters sometimes rebuild after an isolated
+    // dropped receipt or a one-packet boundary surplus. Do not equate that
+    // absence of an aggregate with a new camera failure. During the next
+    // independent exact RR only, the SAME previously admitted floor may
+    // use a newly measured contiguous ingress interval. This is bounded
+    // by the original evidence's deadline and never starts a stopped
+    // encoder, counts an additional clean report, extends an adverse
+    // lease, or earns an increased cadence.
+    const bridgeSample=receipt?.fast??receipt?.motionSample;
+    const floorBridge=sameMotionFloor&&existingMotion&&!receipt?.motionIngress&&
+      cur.aRemoteFresh&&!cur.aRemoteEcho&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.03&&
+      cur.vRemoteLoss===0&&Number.isFinite(cur.vRemoteAgeMs)&&cur.vRemoteAgeMs<=1500&&
+      now>=echoFloor.motionAt&&now-echoFloor.motionAt<=1500&&
+      echoMerge?.publisherGeneration===receipt.publisherGeneration&&echoMerge.publisherEpoch===receipt.publisherEpoch&&
+      Number.isInteger(echoMerge.reportSerial)&&echoMerge.reportSerial>0&&
+      echoMerge.raw===echoMerge.merged&&echoMerge.heldSerial===0&&
+      Math.abs(echoMerge.raw/256-cur.aRemoteLoss)<1e-8&&Number.isFinite(echoMerge.observedAt)&&
+      echoMerge.observedAt>echoFloor.at&&now>=echoMerge.observedAt&&now-echoMerge.observedAt<=450&&
+      (!echoDirection||echoDirection.fraction<=echoMerge.raw)&&
+      bridgeSample&&Number.isFinite(bridgeSample.since)&&bridgeSample.since>=echoFloor.motionAt&&
+      Number.isFinite(bridgeSample.at)&&bridgeSample.at>echoFloor.motionAt&&now>=bridgeSample.at&&now-bridgeSample.at<=450&&
+      Number.isInteger(bridgeSample.sent)&&bridgeSample.sent>=6&&Number.isInteger(bridgeSample.received)&&
+      bridgeSample.received<=bridgeSample.sent+1&&bridgeSample.received/bridgeSample.sent>=0.92&&
+      (!repaired||bridgeSample.since>=repaired.at);
+    const independentMotion=!!motion&&motion.windows>=2&&motion.sent>=12&&motion.at-motion.since>=400&&
+      motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&now>=motion.at&&now-motion.at<=450&&
+      (!repaired||motion.since>=repaired.at);
     const boundedMotionProof=directMedia&&!screenSender&&validBwe&&(existingMotion||primedMotion)&&
       !qualityProbing&&!smallPicture&&!decisionGap&&!document.hidden&&!health.pairChanged&&
       cur.audioSender&&cur.audioSender===prev?.audioSender&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
@@ -4321,19 +4361,19 @@ function ucrStartNativeRtpHealth(pc){
       cur.vRemoteLoss!==null&&(cur.vRemoteLoss<0.01||cappedRepairMotion||mildExistingMotion)&&
       lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
       (cappedRepairMotion||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500)&&
-      motion&&motion.windows>=2&&motion.sent>=12&&motion.at-motion.since>=400&&motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&
-      now>=motion.at&&now-motion.at<=450&&(!repaired||motion.since>=repaired.at)&&
+      (independentMotion||floorBridge)&&
       health.voice.measuredWireBps>0&&bwe*0.85>=reserve(primedMotion?Math.max(voiceCap,audioTierBps[tierFor]):voiceCap)+28000+5*motionOverhead;
     const retainMeasuredMotion=!!boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion||mildExistingMotion);
     health.quality.measuredMotionRetained=retainMeasuredMotion;
-    if(retainMeasuredMotion&&existingMotion&&cur.aRemoteFresh&&!cur.aRemoteEcho&&
-       cur.aRemoteLoss>=0.01&&cur.aRemoteLoss<0.05&&outboundLevel<4&&
-       typeof receipt?.publisherGeneration==="bigint"&&typeof receipt?.publisherEpoch==="bigint"&&
-       Number.isInteger(direction?.serial)&&direction.serial>0&&Math.abs(direction.fraction/256-cur.aRemoteLoss)<1e-8&&
-       Number.isFinite(direction.observedAt)&&now>=direction.observedAt&&now-direction.observedAt<=1500){
-      motionEchoFloor={at:now,loss:cur.aRemoteLoss,pairId:selectedPairId,audio:cur.audioSender,video:cur.videoSender,
-        track:boundedMotionTrack,generation:receipt.publisherGeneration,epoch:receipt.publisherEpoch,heldSerial:direction.serial};
-    }else if(!retainMeasuredMotion||cur.aRemoteFresh||cur.aRemoteEcho&&!retainedModerateEcho)motionEchoFloor=null;
+    health.quality.motionFloorBridge=!!(retainMeasuredMotion&&floorBridge&&!independentMotion);
+    if(retainMeasuredMotion&&existingMotion&&cur.aRemoteFresh&&!cur.aRemoteEcho&&receipt?.motionIngress&&independentMotion&&
+       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&typeof receipt.publisherGeneration==="bigint"&&typeof receipt.publisherEpoch==="bigint"){
+      const held=Number.isInteger(direction?.serial)&&direction.serial>0&&Math.abs(direction.fraction/256-cur.aRemoteLoss)<1e-8&&
+        Number.isFinite(direction.observedAt)&&now>=direction.observedAt&&now-direction.observedAt<=1500?direction.serial:null;
+      motionFloorProof={at:now,motionAt:motion.at,loss:cur.aRemoteLoss,pairId:selectedPairId,repair:repaired,
+        audio:cur.audioSender,video:cur.videoSender,track:boundedMotionTrack,generation:receipt.publisherGeneration,
+        epoch:receipt.publisherEpoch,heldSerial:held};
+    }else if(!retainMeasuredMotion||cur.aRemoteFresh&&!floorBridge||cur.aRemoteEcho&&!retainedModerateEcho)motionFloorProof=null;
     // A sparse 24k camera can report 20% video loss for one missing RTP
     // packet out of five. Keep the existing picture over ONE such report
     // only when the RTCP cumulative counter proves one actual lost packet,
@@ -5502,7 +5542,7 @@ function ucrStartNativeRtpHealth(pc){
           previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=voiceFirstReports=startupBaseUntil=startupVideoGraceAt=0;startupBorderlineHold=null;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
           retiredSmall=smallPicture;
           tierProbe.until=0;tierProbe.backoffMs=30000;tierProbe.smallSince=0;tierProbe.small=false;tierProbe.retrySmall=false;
-          lastSentVideoAt=lastCleanVideoAt=detailSince=detailLastProofAt=0;
+          lastSentVideoAt=lastCleanVideoAt=detailSince=detailLastProofAt=0;motionFloorProof=null;
           upProbe.hist.length=0;
           tierProbe.nextAt=quality===0?now+tierProbe.backoffMs:0;
           voice.lossHist.length=0;voice.lossProbe=null;voice.lossCount=voice.overCount=voice.fitSince=0;
@@ -6218,7 +6258,8 @@ function ucrStartNativeRtpHealth(pc){
       priorAudioReportAgeMs:age(cur.aRemotePriorAt),
       fastIngress:receipt?.fast?{windows:receipt.fast.windows,sent:receipt.fast.sent,received:receipt.fast.received,ageMs:age(receipt.fast.at)}:null,
       motionIngress:receipt?.motionIngress?{windows:receipt.motionIngress.windows,sent:receipt.motionIngress.sent,received:receipt.motionIngress.received,ageMs:age(receipt.motionIngress.at)}:null,
-      measuredMotionRetained:health.quality.measuredMotionRetained===true,
+      measuredMotionRetained:health.quality.measuredMotionRetained===true,motionFloorBridge:health.quality.motionFloorBridge===true,
+      motionSample:receipt?.motionSample?{sent:receipt.motionSample.sent,received:receipt.motionSample.received,ageMs:age(receipt.motionSample.at)}:null,
       sparseVideoRetained:health.quality.sparseVideoRetained===true,startupVideoHold:health.quality.startupVideoHold===true,videoSinglePacketLoss:cur.vSinglePacketLoss===true,
       cadenceProof:health.quality.cadenceProof??null,
       downlink:receipt?.directional?{fraction:receipt.directional.fraction,ageMs:age(receipt.directional.observedAt)}:null,
