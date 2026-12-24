@@ -5238,6 +5238,25 @@ function ucrStartNativeRtpHealth(pc){
       outboundLevel===0&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
       currentCadenceReceipt&&fast.received===fast.sent&&fast.since>=startupPrimeAt&&
       health.voice.measuredWireBps>0&&budgetedCadence(0.65)>5;
+    // Moderate proved one-way receive loss on an independently clean outbound
+    // path is not evidence that our outgoing encoder is crowding speech.
+    // Allow bounded movement (capped at 10 fps on a strict 0.75 wire reserve)
+    // only while the exact inbound interval is moderate (<=8%), NetEq playout
+    // stays intact (<10% concealment, no discards, jbMs<300), and outbound
+    // speech+video are independently clean with exact current ingress.
+    const receiveOnlyCadence=health.audio.lossPressure&&!health.audio.lossUncertain&&
+      cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.elapsed>=700&&cur.inboundPacketInterval.elapsed<=1500&&
+      Number.isInteger(cur.inboundPacketInterval.received)&&cur.inboundPacketInterval.received>=10&&
+      Number.isInteger(cur.inboundPacketInterval.lost)&&cur.inboundPacketInterval.lost>=0&&
+      cur.inboundPacketInterval.lost/(cur.inboundPacketInterval.received+cur.inboundPacketInterval.lost)<=0.08&&
+      prev&&cur.oA>prev.oA&&
+      Number.isFinite(concealment)&&concealment<10&&
+      Number.isFinite(health.neteq.last?.concealedTotalPct)&&health.neteq.last.concealedTotalPct<10&&
+      health.neteq.last?.discarded===0&&
+      outboundLevel===0&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
+      currentCadenceReceipt&&fast.received===fast.sent&&
+      cur.audioSender&&cur.audioSender===prev.audioSender&&
+      health.voice.measuredWireBps>0&&budgetedCadence(0.75,10)>5;
     const existingBoundedCamera=quality===1&&health.quality.videoCapBps>=24000&&health.quality.videoCapBps<=100000&&
       pc.getSenders().some(s=>!s.__ucrScreen&&s.track?.kind==="video"&&configuredTracks.get(s)===s.track);
     // Releasing the startup/route cap must not silently reset an earned
@@ -5251,7 +5270,7 @@ function ucrStartNativeRtpHealth(pc){
       validBwe&&(primedCamera||existingBoundedCamera)&&videoProgress&&
       !health.pairChanged&&!decisionGap&&!document.hidden&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
       (cur.ice==="connected"||cur.ice==="completed")&&canSendCamera()&&!cur.videoCpuLimited&&
-      health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&(concealment<5||directionalCadence)&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&(!health.audio.lossPressure||receiveOnlyCadence)&&(concealment<5||directionalCadence||receiveOnlyCadence)&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&outboundLevel<4&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.04&&
       health.voice.measuredWireBps>0;
@@ -5261,7 +5280,7 @@ function ucrStartNativeRtpHealth(pc){
     // The new 10–15 fps motion floor is not an entitlement. Earn it only
     // on an independently clean, current outbound path, with exact receipt
     // delivery and the same two-packet-per-frame overhead plus speech margin.
-    const higherCadenceProof=cadenceAdmission&&!directionalCadence&&currentCadenceReceipt&&
+    const higherCadenceProof=cadenceAdmission&&!directionalCadence&&!receiveOnlyCadence&&currentCadenceReceipt&&
       fast.received===fast.sent&&cleanReports>=2&&cur.aRemoteFresh&&outboundLevel===0&&
       cur.aRemoteLoss<0.01&&cur.vRemoteLoss<0.01;
     // The independently earned frame cadence belongs to the applied live
@@ -5272,7 +5291,7 @@ function ucrStartNativeRtpHealth(pc){
     // recent clean reports in both directions and the same configured
     // track/route. Recompute the wire budget every sample. Missing proof,
     // a replaced sender, changed route, or actual pressure ends retention.
-    const retainedHighCadence=cadenceAdmission&&!directionalCadence&&currentCadenceReceipt&&
+    const retainedHighCadence=cadenceAdmission&&!directionalCadence&&!receiveOnlyCadence&&currentCadenceReceipt&&
       fast.received===fast.sent&&cleanReports>=2&&outboundLevel===0&&!cur.aRemoteEcho&&
       cur.aRemoteLoss<0.01&&cur.vRemoteLoss<0.01&&existingBoundedCamera&&
       qualityVideoFps>8&&qualityVideoFps<=15&&cur.audioSender&&cur.audioSender===prev?.audioSender&&
@@ -5290,14 +5309,15 @@ function ucrStartNativeRtpHealth(pc){
     // its frame cadence. Only independent measured evidence earns more.
     const motionCeiling=cur.aRemoteLoss>=0.05?10:15;
     const measuredCadence=Math.max(budgetedCadence(0.85,8),budgetedCadence(0.75,motionCeiling));
+    const motionTargetFps=cur.aRemoteEcho||!receipt?.motionIngress||receiveSpeechFloor?Math.min(qualityVideoFps??5,measuredCadence):measuredCadence;
     // The first borderline speech RR already permits a primed moving
-    // picture with exact ingress proof. Spend only residual framing on at
-    // most 8 fps; preserve that applied cadence (never earn more) during
-    // the single sparse-video allowance. The severe speech hold is intact.
+    // picture with exact ingress proof. When independent measured motion
+    // also fits the stricter 0.75 wire reserve, do not shadow it down to
+    // 8 fps; preserve applied cadence during sparse-video allowance.
     const lowCameraFps=mixedBase?Math.min(qualityVideoFps??5,budgetedCadence(0.8,8)):startupVideoHold?Math.min(startupCameraFps,budgetedCadence(0.85,startupCameraFps)):sparseVideoRetained?Math.min(qualityVideoFps??5,budgetedCadence(0.8,8)):
-      startupReceiptPicture&&currentCadenceReceipt?budgetedCadence(0.8,8):
-      motionCadence?cur.aRemoteEcho||!receipt?.motionIngress||receiveSpeechFloor?Math.min(qualityVideoFps??5,measuredCadence):measuredCadence:
-      cadenceAdmission?Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8,earnedCadence)):5;
+      startupReceiptPicture&&currentCadenceReceipt?(motionCadence?Math.max(budgetedCadence(0.8,8),motionTargetFps):budgetedCadence(0.8,8)):
+      motionCadence?motionTargetFps:
+      cadenceAdmission?(receiveOnlyCadence?budgetedCadence(0.75,10):Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8,earnedCadence))):5;
     // Allocate movement before optional detail. Increasing the image cap
     // may consume the headroom previously used for framing 15 fps. Keep the
     // verified cadence by shrinking only the VIDEO payload allocation, never
@@ -5325,8 +5345,8 @@ function ucrStartNativeRtpHealth(pc){
         health.pairChanged||decisionGap||document.hidden||cur.pair!=="succeeded"||cur.dtls!=="connected"||
         !(cur.ice==="connected"||cur.ice==="completed")?"route":
         !canSendCamera()||cur.videoCpuLimited?"encoder-or-intent":
-        !health.audio.freshPlayout||health.audio.queuePressure||health.audio.lossPressure?"speech-pressure":
-        !(concealment<5||directionalCadence)||!(health.neteq.last?.jbMs<300)?"speech-playout":
+        !health.audio.freshPlayout||health.audio.queuePressure||(health.audio.lossPressure&&!receiveOnlyCadence)?"speech-pressure":
+        !(concealment<5||directionalCadence||receiveOnlyCadence)||!(health.neteq.last?.jbMs<300)?"speech-playout":
         cur.aRemoteLoss===null||cur.aRemoteLoss>=0.05||outboundLevel>=4?"speech-report":
         cur.vRemoteLoss===null||cur.vRemoteLoss>=0.04?"video-report":"unproven-picture"};
     const cadenceChanged=target>0&&!probing&&!thumbnail&&qualityVideoFps!==boundedFps&&

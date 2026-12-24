@@ -1574,10 +1574,7 @@ pub(crate) fn register_rtp_interceptors(
         engine.register_feedback(feedback("nack", ""), codec);
     }
     engine.register_feedback(feedback("nack", "pli"), RTPCodecType::Video);
-    registry.add(Box::new(
-        webrtc::interceptor::nack::generator::Generator::builder()
-            .with_interval(Duration::from_millis(20)),
-    ));
+    registry.add(Box::new(PublisherNackBuilder));
     // Must precede the report interceptor: it writes through this writer.
     registry.add(Box::new(DownlinkLossMergeBuilder(audio_feedback)));
     registry = webrtc::api::interceptor_registry::configure_rtcp_reports(registry);
@@ -4483,6 +4480,362 @@ type RtcpReaderArc = Arc<dyn webrtc::interceptor::RTCPReader + Send + Sync>;
 type RtpWriterArc = Arc<dyn webrtc::interceptor::RTPWriter + Send + Sync>;
 type RtpReaderArc = Arc<dyn webrtc::interceptor::RTPReader + Send + Sync>;
 type StreamInfo = webrtc::interceptor::stream_info::StreamInfo;
+
+/// Publisher-leg NACK retry cooldown: fast enough to recover a lost NACK on
+/// 40 ms paths while cutting 180 ms RTT duplicate NACKs from 9 down to 2-3.
+const PUBLISHER_NACK_RETRY_MS: u64 = 60;
+/// Periodic check interval for paced retries and bounded expiry.
+const PUBLISHER_NACK_TICK_MS: u64 = 20;
+/// Maximum lifetime of an unrecovered publisher-leg gap before expiring so
+/// unrecoverable or padding-only gaps never cause an infinite NACK storm.
+const PUBLISHER_NACK_MAX_AGE_MS: u64 = 450;
+const PUBLISHER_NACK_MAX_ATTEMPTS: u8 = 6;
+const PUBLISHER_NACK_MAX_GAP: u16 = 64;
+const PUBLISHER_NACK_MAX_TRACKED: usize = 256;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PendingPublisherNack {
+    first_seen: u64,
+    last_nacked: u64,
+    attempts: u8,
+}
+
+/// Canonical per-SSRC state for publisher-leg NACK generation: immediate
+/// first NACK on gap detection, paced retries, late-packet cancellation, and
+/// bounded expiry.
+#[derive(Default)]
+struct PublisherNackStream {
+    highest_seq: Option<u16>,
+    missing: HashMap<u16, PendingPublisherNack>,
+}
+
+impl PublisherNackStream {
+    /// Observes an incoming publisher RTP sequence number. Returns newly
+    /// detected missing sequences that should be requested via NACK immediately (0 ms).
+    fn observe_rtp(&mut self, seq: u16, now: u64) -> Vec<u16> {
+        let Some(high) = self.highest_seq else {
+            self.highest_seq = Some(seq);
+            return Vec::new();
+        };
+        let delta = seq.wrapping_sub(high).cast_signed();
+        if delta > 0 {
+            let gap = seq.wrapping_sub(high).wrapping_sub(1);
+            self.highest_seq = Some(seq);
+            if gap == 0 {
+                return Vec::new();
+            }
+            if gap > PUBLISHER_NACK_MAX_GAP {
+                self.missing.retain(|_, entry| {
+                    now.saturating_sub(entry.first_seen) <= PUBLISHER_NACK_MAX_AGE_MS
+                });
+                return Vec::new();
+            }
+            let mut immediate = Vec::with_capacity(usize::from(gap));
+            let mut cur = high.wrapping_add(1);
+            while cur != seq {
+                if self.missing.len() < PUBLISHER_NACK_MAX_TRACKED {
+                    self.missing.insert(
+                        cur,
+                        PendingPublisherNack {
+                            first_seen: now,
+                            last_nacked: now,
+                            attempts: 1,
+                        },
+                    );
+                    immediate.push(cur);
+                }
+                cur = cur.wrapping_add(1);
+            }
+            immediate
+        } else {
+            self.missing.remove(&seq);
+            Vec::new()
+        }
+    }
+
+    /// Expires old/exhausted gaps and returns sequences due for a paced retry.
+    fn poll_retries(&mut self, now: u64) -> Vec<u16> {
+        self.missing.retain(|_, entry| {
+            now.saturating_sub(entry.first_seen) <= PUBLISHER_NACK_MAX_AGE_MS
+                && entry.attempts < PUBLISHER_NACK_MAX_ATTEMPTS
+        });
+        let mut due = Vec::new();
+        for (&seq, entry) in &mut self.missing {
+            if now.saturating_sub(entry.last_nacked) >= PUBLISHER_NACK_RETRY_MS {
+                entry.last_nacked = now;
+                entry.attempts = entry.attempts.saturating_add(1);
+                due.push(seq);
+            }
+        }
+        due.sort_unstable();
+        due
+    }
+}
+
+fn stream_supports_nack(info: &StreamInfo) -> bool {
+    info.rtcp_feedback
+        .iter()
+        .any(|fb| fb.typ.eq_ignore_ascii_case("nack") && fb.parameter.is_empty())
+}
+
+type ImmediateNackBatch = (u32, Vec<u16>);
+type ImmediateNackRx = tokio::sync::mpsc::Receiver<ImmediateNackBatch>;
+type PublisherNackStreams = Arc<Mutex<HashMap<u32, Arc<Mutex<PublisherNackStream>>>>>;
+
+struct PublisherNackBuilder;
+
+impl webrtc::interceptor::InterceptorBuilder for PublisherNackBuilder {
+    fn build(
+        &self,
+        _id: &str,
+    ) -> InterceptorResult<Arc<dyn webrtc::interceptor::Interceptor + Send + Sync>> {
+        let (immediate_tx, immediate_rx) = tokio::sync::mpsc::channel(128);
+        let (close_tx, close_rx) = tokio::sync::mpsc::channel(1);
+        Ok(Arc::new(PublisherNackInterceptor {
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            immediate_tx,
+            immediate_rx: Mutex::new(Some(immediate_rx)),
+            close_tx: Mutex::new(Some(close_tx)),
+            close_rx: Mutex::new(Some(close_rx)),
+        }))
+    }
+}
+
+/// One canonical owner of SFU -> publisher NACKs: sends the first NACK
+/// immediately on gap arrival, paces retries, and expires stale gaps.
+struct PublisherNackInterceptor {
+    streams: PublisherNackStreams,
+    immediate_tx: tokio::sync::mpsc::Sender<ImmediateNackBatch>,
+    immediate_rx: Mutex<Option<ImmediateNackRx>>,
+    close_tx: Mutex<Option<tokio::sync::mpsc::Sender<()>>>,
+    close_rx: Mutex<Option<tokio::sync::mpsc::Receiver<()>>>,
+}
+
+impl PublisherNackInterceptor {
+    async fn write_nack(
+        rtcp_writer: &RtcpWriterArc,
+        sender_ssrc: u32,
+        media_ssrc: u32,
+        seqs: &[u16],
+    ) {
+        if seqs.is_empty() {
+            return;
+        }
+        let nack = TransportLayerNack {
+            sender_ssrc,
+            media_ssrc,
+            nacks: webrtc::rtcp::transport_feedbacks::transport_layer_nack::nack_pairs_from_sequence_numbers(seqs),
+        };
+        let attrs = webrtc::interceptor::Attributes::new();
+        let _ = rtcp_writer.write(&[Box::new(nack)], &attrs).await;
+    }
+
+    async fn run(
+        rtcp_writer: RtcpWriterArc,
+        streams: PublisherNackStreams,
+        mut immediate_rx: ImmediateNackRx,
+        mut close_rx: tokio::sync::mpsc::Receiver<()>,
+    ) {
+        let sender_ssrc = u32::try_from(now_ms() & 0xFFFF_FFFF)
+            .unwrap_or(1)
+            .wrapping_mul(0x9E37_79B1)
+            .max(1);
+        let mut ticker = tokio::time::interval(Duration::from_millis(PUBLISHER_NACK_TICK_MS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate initial tick so retries start after one interval.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = close_rx.recv() => {
+                    return;
+                }
+                maybe = immediate_rx.recv() => {
+                    let Some((media_ssrc, seqs)) = maybe else {
+                        return;
+                    };
+                    Self::write_nack(&rtcp_writer, sender_ssrc, media_ssrc, &seqs).await;
+                }
+                _ = ticker.tick() => {
+                    let now = now_ms();
+                    let due: Vec<(u32, Vec<u16>)> = streams
+                        .lock()
+                        .ok()
+                        .map(|guard| {
+                            guard
+                                .iter()
+                                .filter_map(|(&ssrc, stream)| {
+                                    let seqs = stream.lock().ok()?.poll_retries(now);
+                                    (!seqs.is_empty()).then_some((ssrc, seqs))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for (media_ssrc, seqs) in due {
+                        Self::write_nack(&rtcp_writer, sender_ssrc, media_ssrc, &seqs).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl webrtc::interceptor::Interceptor for PublisherNackInterceptor {
+    fn bind_rtcp_reader<'a, 'async_trait>(
+        &'a self,
+        reader: RtcpReaderArc,
+    ) -> BoxedFuture<'async_trait, RtcpReaderArc>
+    where
+        'a: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { reader })
+    }
+
+    fn bind_rtcp_writer<'a, 'async_trait>(
+        &'a self,
+        writer: RtcpWriterArc,
+    ) -> BoxedFuture<'async_trait, RtcpWriterArc>
+    where
+        'a: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let immediate_rx = self.immediate_rx.lock().ok().and_then(|mut g| g.take());
+            let close_rx = self.close_rx.lock().ok().and_then(|mut g| g.take());
+            if let (Some(immediate_rx), Some(close_rx)) = (immediate_rx, close_rx) {
+                let writer_clone = Arc::clone(&writer);
+                let streams = Arc::clone(&self.streams);
+                tokio::spawn(Self::run(writer_clone, streams, immediate_rx, close_rx));
+            }
+            writer
+        })
+    }
+
+    fn bind_local_stream<'a, 'b, 'async_trait>(
+        &'a self,
+        _info: &'b StreamInfo,
+        writer: RtpWriterArc,
+    ) -> BoxedFuture<'async_trait, RtpWriterArc>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { writer })
+    }
+
+    fn unbind_local_stream<'a, 'b, 'async_trait>(
+        &'a self,
+        _info: &'b StreamInfo,
+    ) -> BoxedFuture<'async_trait, ()>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {})
+    }
+
+    fn bind_remote_stream<'a, 'b, 'async_trait>(
+        &'a self,
+        info: &'b StreamInfo,
+        reader: RtpReaderArc,
+    ) -> BoxedFuture<'async_trait, RtpReaderArc>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        Self: 'async_trait,
+    {
+        let supports = stream_supports_nack(info);
+        let ssrc = info.ssrc;
+        Box::pin(async move {
+            if !supports {
+                return reader;
+            }
+            let stream = Arc::new(Mutex::new(PublisherNackStream::default()));
+            if let Ok(mut guard) = self.streams.lock() {
+                guard.insert(ssrc, Arc::clone(&stream));
+            }
+            let wrapped: RtpReaderArc = Arc::new(PublisherNackReader {
+                inner: reader,
+                ssrc,
+                stream,
+                immediate_tx: self.immediate_tx.clone(),
+            });
+            wrapped
+        })
+    }
+
+    fn unbind_remote_stream<'a, 'b, 'async_trait>(
+        &'a self,
+        info: &'b StreamInfo,
+    ) -> BoxedFuture<'async_trait, ()>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        Self: 'async_trait,
+    {
+        let ssrc = info.ssrc;
+        Box::pin(async move {
+            if let Ok(mut guard) = self.streams.lock() {
+                guard.remove(&ssrc);
+            }
+        })
+    }
+
+    fn close<'a, 'async_trait>(&'a self) -> BoxedFuture<'async_trait, InterceptorResult<()>>
+    where
+        'a: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let tx = self.close_tx.lock().ok().and_then(|mut g| g.take());
+            if let Some(tx) = tx {
+                let _ = tx.try_send(());
+            }
+            Ok(())
+        })
+    }
+}
+
+struct PublisherNackReader {
+    inner: RtpReaderArc,
+    ssrc: u32,
+    stream: Arc<Mutex<PublisherNackStream>>,
+    immediate_tx: tokio::sync::mpsc::Sender<ImmediateNackBatch>,
+}
+
+impl webrtc::interceptor::RTPReader for PublisherNackReader {
+    fn read<'a, 'b, 'c, 'async_trait>(
+        &'a self,
+        buf: &'b mut [u8],
+        attributes: &'c webrtc::interceptor::Attributes,
+    ) -> BoxedFuture<
+        'async_trait,
+        InterceptorResult<(webrtc::rtp::packet::Packet, webrtc::interceptor::Attributes)>,
+    >
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let (pkt, attrs) = self.inner.read(buf, attributes).await?;
+            let immediate = self
+                .stream
+                .lock()
+                .ok()
+                .map(|mut s| s.observe_rtp(pkt.header.sequence_number, now_ms()))
+                .unwrap_or_default();
+            if !immediate.is_empty() {
+                let _ = self.immediate_tx.try_send((self.ssrc, immediate));
+            }
+            Ok((pkt, attrs))
+        })
+    }
+}
 
 struct DownlinkLossMergeBuilder(AudioDownlinkFeedback);
 
@@ -10073,5 +10426,195 @@ mod fast_audio_receipt_tests {
                 .load(Ordering::Relaxed),
             9
         );
+    }
+
+    type RecordedNack = (Instant, u32, Vec<u16>);
+
+    struct RecordingRtcpWriter {
+        nacks: Arc<Mutex<Vec<RecordedNack>>>,
+    }
+
+    impl webrtc::interceptor::RTCPWriter for RecordingRtcpWriter {
+        fn write<'a, 'b, 'c, 'async_trait>(
+            &'a self,
+            pkts: &'b [Box<dyn rtcp::packet::Packet + Send + Sync>],
+            _attributes: &'c webrtc::interceptor::Attributes,
+        ) -> BoxedFuture<'async_trait, InterceptorResult<usize>>
+        where
+            'a: 'async_trait,
+            'b: 'async_trait,
+            'c: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let now = Instant::now();
+                for pkt in pkts {
+                    if let Some(nack) = pkt.as_any().downcast_ref::<TransportLayerNack>() {
+                        let seqs: Vec<u16> = nack
+                            .nacks
+                            .iter()
+                            .flat_map(
+                                webrtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair::packet_list,
+                            )
+                            .collect();
+                        if let Ok(mut guard) = self.nacks.lock() {
+                            guard.push((now, nack.media_ssrc, seqs));
+                        }
+                    }
+                }
+                Ok(0)
+            })
+        }
+    }
+
+    struct SeqRtpReader {
+        seqs: Arc<Mutex<VecDeque<u16>>>,
+    }
+
+    impl webrtc::interceptor::RTPReader for SeqRtpReader {
+        fn read<'a, 'b, 'c, 'async_trait>(
+            &'a self,
+            _buf: &'b mut [u8],
+            attributes: &'c webrtc::interceptor::Attributes,
+        ) -> BoxedFuture<'async_trait, InterceptorResult<(webrtc::rtp::packet::Packet, webrtc::interceptor::Attributes)>>
+        where
+            'a: 'async_trait,
+            'b: 'async_trait,
+            'c: 'async_trait,
+            Self: 'async_trait,
+        {
+            let attrs = attributes.clone();
+            Box::pin(async move {
+                let seq = self
+                    .seqs
+                    .lock()
+                    .ok()
+                    .and_then(|mut q| q.pop_front())
+                    .unwrap_or(0);
+                Ok((
+                    webrtc::rtp::packet::Packet {
+                        header: webrtc::rtp::header::Header {
+                            sequence_number: seq,
+                            ..Default::default()
+                        },
+                        payload: bytes::Bytes::from_static(&[0x90, 0x80, 0x01]),
+                    },
+                    attrs,
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn publisher_nack_is_immediate_and_paced() {
+        let mut engine = MediaEngine::default();
+        register_rtp_codecs(&mut engine).expect("register codecs");
+        let registry = register_rtp_interceptors(
+            webrtc::interceptor::registry::Registry::new(),
+            &mut engine,
+            AudioDownlinkFeedback::default(),
+        )
+        .expect("register interceptors");
+        let chain = registry.build("test-pub-nack").expect("build chain");
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let writer: RtcpWriterArc = Arc::new(RecordingRtcpWriter {
+            nacks: Arc::clone(&recorded),
+        });
+        let _bound_writer = chain.bind_rtcp_writer(writer).await;
+
+        let seqs = Arc::new(Mutex::new(VecDeque::from([10u16, 12u16, 11u16])));
+        let reader: RtpReaderArc = Arc::new(SeqRtpReader {
+            seqs: Arc::clone(&seqs),
+        });
+        let mut info = StreamInfo {
+            ssrc: 0x4242,
+            ..Default::default()
+        };
+        info.rtcp_feedback.push(webrtc::interceptor::stream_info::RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: String::new(),
+        });
+        let bound_reader = chain.bind_remote_stream(&info, reader).await;
+
+        let mut buf = [0u8; 64];
+        let attrs = webrtc::interceptor::Attributes::new();
+        // First packet (seq 10) — no gap.
+        let _ = bound_reader.read(&mut buf, &attrs).await.expect("read 10");
+        // Second packet (seq 12) — gap at seq 11 must trigger immediate NACK.
+        let gap_at = Instant::now();
+        let _ = bound_reader.read(&mut buf, &attrs).await.expect("read 12");
+        tokio::time::sleep(Duration::from_millis(8)).await;
+        let first_count = recorded.lock().expect("lock").len();
+        assert_eq!(
+            first_count, 1,
+            "missing seq 11 must trigger an immediate NACK without waiting for a 20ms poll tick"
+        );
+        {
+            let guard = recorded.lock().expect("lock");
+            assert_eq!(guard[0].1, 0x4242);
+            assert_eq!(guard[0].2, vec![11]);
+            assert!(guard[0].0.duration_since(gap_at) < Duration::from_millis(10));
+        }
+
+        // During the 60ms retry cooldown (wait 35ms more -> total ~43ms),
+        // no duplicate NACK storm may be sent.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert_eq!(
+            recorded.lock().expect("lock").len(),
+            1,
+            "missing seq 11 must be paced (no 20ms duplicate NACK storm)"
+        );
+
+        // After the 60ms cooldown elapses, one paced retry NACK is sent.
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let after_retry = recorded.lock().expect("lock").len();
+        assert_eq!(after_retry, 2, "one paced retry NACK after cooldown");
+
+        // Late packet (seq 11) arrives -> cancels further NACKs.
+        let _ = bound_reader.read(&mut buf, &attrs).await.expect("read 11");
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(
+            recorded.lock().expect("lock").len(),
+            2,
+            "late arrival of seq 11 must cancel further NACKs"
+        );
+
+        chain.unbind_remote_stream(&info).await;
+        let _ = chain.close().await;
+    }
+
+    #[test]
+    fn publisher_nack_stream_immediate_pacing_cancel_expiry_and_wrap() {
+        let mut s = PublisherNackStream::default();
+        // Initial packet: no gap.
+        assert!(s.observe_rtp(65534, 1_000).is_empty());
+        // Wraparound gap: 65535 and 0 are missing -> immediate NACK at t=1000.
+        assert_eq!(s.observe_rtp(1, 1_000), vec![65535, 0]);
+        // Within retry cooldown (<60ms): no duplicate NACK.
+        assert!(s.poll_retries(1_020).is_empty());
+        assert!(s.poll_retries(1_059).is_empty());
+        // At 60ms cooldown: paced retry for both missing seqs.
+        assert_eq!(s.poll_retries(1_060), vec![0, 65535]);
+        // Late arrival of seq 65535 cancels it immediately.
+        assert!(s.observe_rtp(65535, 1_090).is_empty());
+        assert_eq!(s.poll_retries(1_120), vec![0]);
+        // Exhaust attempts / max age -> bounded expiry stops infinite NACK storms.
+        assert_eq!(s.poll_retries(1_180), vec![0]);
+        assert_eq!(s.poll_retries(1_240), vec![0]);
+        assert_eq!(s.poll_retries(1_300), vec![0]);
+        assert!(
+            s.poll_retries(1_360).is_empty(),
+            "exhausted attempts (6) must expire cleanly"
+        );
+        // Max age expiry even with fewer attempts.
+        assert_eq!(s.observe_rtp(3, 2_000), vec![2]);
+        assert!(
+            s.poll_retries(2_000 + PUBLISHER_NACK_MAX_AGE_MS + 1)
+                .is_empty(),
+            "stale gap past max age must expire"
+        );
+        // Huge gap (> PUBLISHER_NACK_MAX_GAP) does not flood NACKs.
+        assert!(s.observe_rtp(3 + PUBLISHER_NACK_MAX_GAP + 5, 3_000).is_empty());
     }
 }

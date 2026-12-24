@@ -4177,5 +4177,98 @@ await check("R15 late-primed flowing camera keeps the base picture over ONE bord
   assert.equal(await scenario("echo-bwe"),"1,1,0","lost headroom during the grace stops it");
 });
 
+
+await check("R15 startup borderline receipt with independent measured motion earns full measured cadence instead of capping at 8 fps",async()=>{
+  // udp-5-180-2 endpoint[0]: first borderline speech RR (5.47%) with clean video
+  // and exact motion ingress had roomFps=15 and measuredCadence=10, but
+  // startupReceiptPicture shadowed motionCadence and capped it at 8 fps.
+  for(const mode of ["independent","echo","narrow","video-loss","severe","queue"]){
+    const s=audioQueue(senderWithFeedback(239308)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:"speech",ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",ssrc:18,pliCount:0});if(s.noAudioReport)rows.delete("ra");
+      return rows;};
+    s.c.ucrRtpReceipt=()=>({version:7,flowing:2,delta:8,at:s.now,
+      directional:{serial:1,fraction:9,observedAt:s.now-200,receivedAt:s.now-100},
+      fast:{windows:2,sent:25,received:24,since:s.now-700,at:s.now-100},
+      motionIngress:{windows:2,sent:25,received:24,since:s.now-700,at:s.now-100}});
+    s.rtt=.18;s.fixedPackets=true;
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;});
+    await s.step(1,st=>{
+      st.bwe=mode==="narrow"?165000:239308;st.noFeedback=false;st.noAudioReport=false;
+      st.remoteLoss=mode==="severe"?22/256:14/256;st.remoteLost=4;
+      st.videoLoss=mode==="video-loss"?0.5:0;
+      if(mode==="queue")st.bufferMs=400;
+    });
+    const h=H(s),voice=h.quality.audioCapBps;
+    if(mode==="independent"){
+      assert.equal(h.quality.target,1);assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.startupBorderlineReceipt,true);
+      assert.equal(h.quality.videoFps,10,"independent measured motion must not be capped to 8 fps by startupReceiptPicture");
+      assert.equal(h.audio.outboundLossLevel,4,"voice hold remains intact");
+      assert.equal(h.quality.videoProbe,false);
+    }else if(mode==="echo"){
+      assert.equal(h.quality.videoFps,10);
+      await s.step(1);
+      assert.equal(h.quality.target,1);
+      assert.equal(h.quality.videoFps,10,"echo retains earned 10 fps without oscillating to 8");
+      assert.equal(h.quality.audioCapBps,voice);
+    }else if(mode==="narrow"){
+      assert.ok(h.quality.videoFps<=8,"tight wire budget still bounds cadence");
+    }else{
+      assert.equal(h.quality.target,0,mode+" stops picture");
+    }
+  }
+});
+
+await check("R15 clean outbound camera retains bounded movement under proved moderate one-way receive loss",async()=>{
+  // udp-5-180-2 endpoint[1]: outbound audio/video had 0% loss, 37/37 exact
+  // ingress and 302k BWE (roomFps=15), yet moderate inbound receive loss
+  // (3/49=6.1%, concealed=5.11%) blocked cadenceAdmission down to 5 fps.
+  for(const mode of ["moderate","severe-receive","high-concealment","discarded","uncertain-loss","outbound-loss","imperfect-ingress","queue","narrow"]){
+    const s=audioQueue(senderWithFeedback(302312)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let localLost=0,localRecv=0,phase=0;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:"speech",ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",ssrc:18,pliCount:0});
+      Object.assign(rows.get("ia"),{id:"incoming",ssrc:19,packetsReceived:localRecv,packetsLost:localLost,
+        timestamp:s.now,packetsDiscarded:phase&&mode==="discarded"?2:0});
+      if(phase&&mode==="uncertain-loss")delete rows.get("ia").timestamp;
+      return rows;};
+    s.c.ucrRtpReceipt=()=>({version:7,flowing:3,delta:8,at:s.now,
+      directional:{serial:1,fraction:0,observedAt:s.now-100,receivedAt:s.now-20},
+      fast:{windows:3,sent:37,received:phase&&mode==="imperfect-ingress"?36:37,since:s.now-750,at:s.now-17},
+      motionIngress:{windows:3,sent:37,received:37,since:s.now-750,at:s.now-17}});
+    s.rtt=.18;s.fixedPackets=true;
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(1,st=>{localRecv+=50;st.bwe=302312;st.remoteLoss=0;st.videoLoss=0;});
+    const voice=H(s).quality.audioCapBps;
+    phase=1;
+    await s.step(1,st=>{
+      localRecv+=46;
+      localLost+=mode==="severe-receive"?10:3;
+      st.bwe=mode==="narrow"?140000:302312;
+      st.remoteLoss=mode==="outbound-loss"?10/256:0;
+      if(mode==="outbound-loss")st.remoteLost+=2;
+      st.videoLoss=0;
+      st.concealed+=mode==="high-concealment"?5500:2450;
+      if(mode==="queue")st.bufferMs=400;
+    });
+    const h=H(s);
+    assert.equal(h.audio.lossPressure,true,mode+" precondition: local receive loss pressure active");
+    if(mode==="moderate"){
+      assert.equal(h.quality.target,1);assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.videoFps,10,"clean outbound with moderate one-way receive loss earns bounded 10 fps (never 5, never 15)");
+      assert.ok(Number.isFinite(h.quality.audioCapBps)&&h.quality.audioCapBps>=24000,"speech cap preserved: got "+h.quality.audioCapBps+" prev="+voice);
+      assert.equal(h.quality.videoProbe,false);
+      assert.equal(h.quality.cadenceProof.block,null);
+    }else if(mode==="outbound-loss"){
+      assert.ok(h.quality.videoFps<=5,"outbound loss revokes receiveOnlyCadence");
+    }else{
+      assert.ok((h.quality.videoFps??5)<=5,mode+" revokes receiveOnlyCadence back to <=5 fps");
+    }
+  }
+});
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");
