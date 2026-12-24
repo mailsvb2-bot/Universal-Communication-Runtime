@@ -351,7 +351,7 @@ jobs:
             local label="$1"
             echo "handover_trial=$label started"
             local rc=0
-            if cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
+            if UCR_NATIVE_TWCC_DIAGNOSTICS=1 cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
                 --test rtp_turn_handover -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/qoe-raw/$label.log"; then
               echo "handover_trial=$label passed"
             else

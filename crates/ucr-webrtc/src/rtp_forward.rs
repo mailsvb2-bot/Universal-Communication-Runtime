@@ -29,11 +29,18 @@ use webrtc::{
     dtls_transport::dtls_transport_state::RTCDtlsTransportState,
     peer_connection::{RTCPeerConnection, peer_connection_state::RTCPeerConnectionState},
     rtcp::{
-        self, payload_feedbacks::full_intra_request::FullIntraRequest,
+        self,
+        payload_feedbacks::full_intra_request::FullIntraRequest,
         payload_feedbacks::picture_loss_indication::PictureLossIndication,
-        receiver_report::ReceiverReport, reception_report::ReceptionReport,
-        sender_report::SenderReport, transport_feedbacks::transport_layer_nack::TransportLayerNack,
+        receiver_report::ReceiverReport,
+        reception_report::ReceptionReport,
+        sender_report::SenderReport,
+        transport_feedbacks::{
+            transport_layer_cc::{PacketStatusChunk, SymbolTypeTcc, TransportLayerCc},
+            transport_layer_nack::TransportLayerNack,
+        },
     },
+    rtp::extension::{HeaderExtension, transport_cc_extension::TransportCcExtension},
     rtp_transceiver::{
         RTCPFeedback, RTCRtpTransceiver, RTCRtpTransceiverInit,
         rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
@@ -251,6 +258,11 @@ static RTP_MIXED_DOWNLINK_EXPIRED: AtomicU64 = AtomicU64::new(0);
 static RTP_MIXED_DOWNLINK_ADVERSE: AtomicU64 = AtomicU64::new(0);
 static RTP_MIXED_DOWNLINK_NO_INTERVAL: AtomicU64 = AtomicU64::new(0);
 static RTP_MIXED_DOWNLINK_PROVED: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_REPORTS: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_AUDIO_RECEIVED: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_AUDIO_LOST: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_STALE: AtomicU64 = AtomicU64::new(0);
 static RTP_RELAYED_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_LOSS_RELAY_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 // Dispatch counts are not peer-delivery counts. No identities or payloads.
@@ -568,6 +580,11 @@ pub struct RtpForwardCounters {
     pub mixed_downlink_adverse: u64,
     pub mixed_downlink_no_interval: u64,
     pub mixed_downlink_proved: u64,
+    pub twcc_written: u64,
+    pub twcc_reports: u64,
+    pub twcc_audio_received: u64,
+    pub twcc_audio_lost: u64,
+    pub twcc_stale: u64,
     pub relayed_loss_reports: u64,
     pub loss_relay_timeouts: u64,
     pub receipt_accepted: u64,
@@ -612,6 +629,11 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
         mixed_downlink_adverse: RTP_MIXED_DOWNLINK_ADVERSE.load(Ordering::Relaxed),
         mixed_downlink_no_interval: RTP_MIXED_DOWNLINK_NO_INTERVAL.load(Ordering::Relaxed),
         mixed_downlink_proved: RTP_MIXED_DOWNLINK_PROVED.load(Ordering::Relaxed),
+        twcc_written: RTP_TWCC_WRITTEN.load(Ordering::Relaxed),
+        twcc_reports: RTP_TWCC_REPORTS.load(Ordering::Relaxed),
+        twcc_audio_received: RTP_TWCC_AUDIO_RECEIVED.load(Ordering::Relaxed),
+        twcc_audio_lost: RTP_TWCC_AUDIO_LOST.load(Ordering::Relaxed),
+        twcc_stale: RTP_TWCC_STALE.load(Ordering::Relaxed),
         relayed_loss_reports: RTP_RELAYED_LOSS_REPORTS.load(Ordering::Relaxed),
         loss_relay_timeouts: RTP_LOSS_RELAY_TIMEOUTS.load(Ordering::Relaxed),
         receipt_accepted: RTP_RECEIPT_ACCEPTED.load(Ordering::Relaxed),
@@ -650,6 +672,7 @@ struct RtpEndpoint {
     last_pli_ms: AtomicU64,
     last_screen_pli_ms: AtomicU64,
     /// Subscriber-leg retransmission history (SFU-owned NACK responder).
+    twcc: Option<Mutex<TwccLedger>>,
     audio_history: Mutex<PacketHistory>,
     video_history: Mutex<PacketHistory>,
     screen_history: Mutex<PacketHistory>,
@@ -1570,6 +1593,14 @@ async fn serve_subscriber_rtcp(
         if !endpoint_is_current(&subscriber, &endpoint) {
             break;
         }
+        // The SRTP library demuxes RTCP by destination SSRC. Standalone
+        // media_ssrc=0 might never reach this reader; diagnostics must report
+        // that absence, not infer successful reception.
+        for packet in &packets {
+            if let Some(report) = packet.as_any().downcast_ref::<TransportLayerCc>() {
+                observe_subscriber_twcc(&subscriber, &endpoint, report);
+            }
+        }
         let Some(ssrc) = leg_ssrc else { continue };
         // BUNDLE can deliver a compound RR/SR with both audio and video
         // blocks. Match the subscriber leg's SSRC, never the publisher SSRC.
@@ -1662,7 +1693,16 @@ async fn serve_subscriber_nack(
         }) {
             break;
         }
-        let write = media_write(kind, deadline, local.write_rtp(&packet)).await;
+        let write = write_subscriber_rtp(
+            kind,
+            deadline,
+            local,
+            &packet,
+            source.as_ref().map(|(_, owner)| owner),
+            endpoint,
+            stamp,
+        )
+        .await;
         if write.timed_out {
             flow.write_timeouts.fetch_add(1, Ordering::Relaxed);
         }
@@ -2117,14 +2157,14 @@ async fn forward_track(
             } else {
                 continue;
             }
-            let write = write_counted_rtp(kind, local, &out, flow).await;
-            record_subscriber_egress(
+            forward_subscriber_write(
                 (&source_id, &own),
                 (target_id, target),
                 kind,
                 stamp,
                 &out,
-                &write,
+                local,
+                flow,
             )
             .await;
         }
@@ -2136,6 +2176,273 @@ struct LegStamp {
     generations: (u64, u64),
     epoch: (u64, u64),
     revision: u64,
+}
+
+// Trial-only diagnostics: no new receiver-loss authority. Transport-wide
+// sequence IDs belong to one subscriber DTLS association, never the source.
+const TWCC_URI: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+const TWCC_TICKET: usize = usize::MAX - 73;
+const TWCC_SLOTS: usize = 1024;
+const TWCC_TTL_MS: u64 = 1500;
+fn twcc_enabled() -> bool {
+    std::env::var("UCR_NATIVE_TWCC_DIAGNOSTICS").as_deref() == Ok("1")
+}
+
+#[derive(Default)]
+struct TwccLedger {
+    next: usize,
+    entries: HashMap<u16, TwccEntry>,
+    feedback_watermark: Option<(u8, u32)>,
+}
+
+struct TwccEntry {
+    ticket: usize,
+    at: u64,
+    kind: RtpRouteKind,
+    source: Weak<RtpEndpoint>,
+    stamp: LegStamp,
+    rtp_seq: u16,
+    nonempty: bool,
+    wire: bool,
+    accepted: bool,
+}
+
+impl TwccLedger {
+    fn reserve(
+        &mut self,
+        kind: RtpRouteKind,
+        source: &Arc<RtpEndpoint>,
+        stamp: LegStamp,
+        packet: &webrtc::rtp::packet::Packet,
+        at: u64,
+    ) -> usize {
+        self.next = self.next.wrapping_add(1);
+        let ticket = self.next;
+        let seq = twcc_seq(ticket);
+        // Bounded one-peer ring. Remove old slots with deterministic replacement.
+        self.entries
+            .remove(&twcc_seq(ticket.wrapping_sub(TWCC_SLOTS)));
+        self.entries.insert(
+            seq,
+            TwccEntry {
+                ticket,
+                at,
+                kind,
+                source: Arc::downgrade(source),
+                stamp,
+                rtp_seq: packet.header.sequence_number,
+                nonempty: !packet.payload.is_empty(),
+                wire: false,
+                accepted: false,
+            },
+        );
+        ticket
+    }
+
+    fn mark_wire(&mut self, ticket: usize, seq: u16) {
+        if let Some(row) = self.entries.get_mut(&twcc_seq(ticket))
+            && row.ticket == ticket
+            && row.rtp_seq == seq
+        {
+            row.wire = true;
+        }
+    }
+
+    fn complete(&mut self, ticket: usize, accepted: bool) {
+        if let Some(row) = self.entries.get_mut(&twcc_seq(ticket))
+            && row.ticket == ticket
+        {
+            row.accepted = accepted;
+        }
+    }
+
+    fn accept_report(&mut self, report: &TransportLayerCc, at: u64) -> bool {
+        // Reject repeated/out-of-order report identity independently of slot reuse.
+        if report.reference_time > 0xFF_FFFF {
+            return false;
+        }
+        if self.feedback_watermark.is_some_and(|(count, time)| {
+            let step = report.fb_pkt_count.wrapping_sub(count);
+            let clock = report.reference_time.wrapping_sub(time) & 0xFF_FFFF;
+            step == 0 || step >= 128 || clock >= 0x80_0000
+        }) {
+            return false;
+        }
+        let has_current = (0..report.packet_status_count).any(|i| {
+            self.entries
+                .get(&report.base_sequence_number.wrapping_add(i))
+                .is_some_and(|row| {
+                    row.wire
+                        && row.accepted
+                        && at.checked_sub(row.at).is_some_and(|age| age <= TWCC_TTL_MS)
+                })
+        });
+        if has_current {
+            self.feedback_watermark = Some((report.fb_pkt_count, report.reference_time));
+        }
+        has_current
+    }
+
+    fn take(&mut self, seq: u16, at: u64) -> Option<TwccEntry> {
+        let row = self.entries.remove(&seq)?;
+        (row.wire && row.accepted && at.checked_sub(row.at).is_some_and(|age| age <= TWCC_TTL_MS))
+            .then_some(row)
+    }
+}
+
+fn twcc_seq(ticket: usize) -> u16 {
+    u16::try_from(ticket & usize::from(u16::MAX)).unwrap_or_default()
+}
+
+fn twcc_statuses(report: &TransportLayerCc) -> Option<Vec<bool>> {
+    let count = usize::from(report.packet_status_count);
+    if count == 0 || count > TWCC_SLOTS {
+        return None;
+    }
+    let mut statuses = Vec::with_capacity(count);
+    let mut deltas = report.recv_deltas.iter();
+    for chunk in &report.packet_chunks {
+        let symbols = match chunk {
+            PacketStatusChunk::RunLengthChunk(row) => {
+                let size = usize::from(row.run_length);
+                if size == 0 || size > count - statuses.len() {
+                    return None;
+                }
+                vec![row.packet_status_symbol; size]
+            }
+            PacketStatusChunk::StatusVectorChunk(row) => {
+                use rtcp::transport_feedbacks::transport_layer_cc::SymbolSizeTypeTcc;
+                let maximum = if row.symbol_size == SymbolSizeTypeTcc::OneBit {
+                    14
+                } else {
+                    7
+                };
+                if row.symbol_list.len() != maximum {
+                    return None;
+                }
+                let size = (count - statuses.len()).min(row.symbol_list.len());
+                if size == 0 {
+                    return None;
+                }
+                row.symbol_list[..size].to_vec()
+            }
+        };
+        for symbol in symbols {
+            let received = match symbol {
+                SymbolTypeTcc::PacketNotReceived => false,
+                SymbolTypeTcc::PacketReceivedSmallDelta
+                | SymbolTypeTcc::PacketReceivedLargeDelta => {
+                    if deltas.next()?.type_tcc_packet != symbol {
+                        return None;
+                    }
+                    true
+                }
+                // No timestamp is not sufficient for this diagnostic.
+                SymbolTypeTcc::PacketReceivedWithoutDelta => return None,
+            };
+            statuses.push(received);
+        }
+    }
+    (statuses.len() == count && deltas.next().is_none()).then_some(statuses)
+}
+
+fn observe_subscriber_twcc(
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    report: &TransportLayerCc,
+) {
+    let Some(ledger) = &endpoint.twcc else { return };
+    let Some(statuses) = twcc_statuses(report) else {
+        return;
+    };
+    RTP_TWCC_REPORTS.fetch_add(1, Ordering::Relaxed);
+    let now = now_ms();
+    let entries = ledger
+        .lock()
+        .ok()
+        .map(|mut ledger| {
+            if !ledger.accept_report(report, now) {
+                return Vec::new();
+            }
+            statuses
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, received)| {
+                    let offset = u16::try_from(i).ok()?;
+                    let entry =
+                        ledger.take(report.base_sequence_number.wrapping_add(offset), now)?;
+                    Some((entry, received))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    for (row, received) in entries {
+        if row.kind != RtpRouteKind::Audio || !row.nonempty {
+            continue;
+        }
+        let Some(source) = row.source.upgrade() else {
+            continue;
+        };
+        let current = endpoint.audio_history.lock().ok().is_some_and(|history| {
+            history.publisher(endpoint).is_some_and(|(id, owner)| {
+                Arc::ptr_eq(&source, &owner)
+                    && valid_history_leg(
+                        &history,
+                        (&id, &owner),
+                        (subscriber, endpoint),
+                        row.kind,
+                        row.stamp,
+                    )
+            })
+        });
+        let metric = if !current {
+            &RTP_TWCC_STALE
+        } else if received {
+            &RTP_TWCC_AUDIO_RECEIVED
+        } else {
+            &RTP_TWCC_AUDIO_LOST
+        };
+        metric.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+async fn write_subscriber_rtp(
+    kind: RtpRouteKind,
+    deadline: Option<tokio::time::Instant>,
+    local: &TrackLocalStaticRTP,
+    packet: &webrtc::rtp::packet::Packet,
+    source: Option<&Arc<RtpEndpoint>>,
+    endpoint: &Arc<RtpEndpoint>,
+    stamp: LegStamp,
+) -> RtpWriteOutcome {
+    let ticket = source
+        .zip(endpoint.twcc.as_ref())
+        .and_then(|(source, ledger)| {
+            ledger
+                .lock()
+                .ok()
+                .map(|mut ledger| ledger.reserve(kind, source, stamp, packet, now_ms()))
+        });
+    if let Some(ticket) = ticket {
+        let attributes = webrtc::interceptor::Attributes::from([(TWCC_TICKET, ticket)]);
+        let extension = HeaderExtension::TransportCc(TransportCcExtension {
+            transport_sequence: twcc_seq(ticket),
+        });
+        let outcome = media_write(
+            kind,
+            deadline,
+            local.write_rtp_with_extensions_attributes(packet, &[extension], &attributes),
+        )
+        .await;
+        if let Some(ledger) = &endpoint.twcc
+            && let Ok(mut ledger) = ledger.lock()
+        {
+            ledger.complete(ticket, outcome.transmitted);
+        }
+        outcome
+    } else {
+        media_write(kind, deadline, local.write_rtp(packet)).await
+    }
 }
 
 impl PacketHistory {
@@ -2293,6 +2600,29 @@ async fn record_subscriber_egress(
     }
 }
 
+async fn forward_subscriber_write(
+    source: (&str, &Arc<RtpEndpoint>),
+    recipient: (&str, &Arc<RtpEndpoint>),
+    kind: RtpRouteKind,
+    stamp: LegStamp,
+    packet: &webrtc::rtp::packet::Packet,
+    local: &TrackLocalStaticRTP,
+    flow: &StreamFlow,
+) {
+    let write = write_subscriber_rtp(
+        kind,
+        None,
+        local,
+        packet,
+        Some(source.1),
+        recipient.1,
+        stamp,
+    )
+    .await;
+    count_rtp_write(&write, flow);
+    record_subscriber_egress(source, recipient, kind, stamp, packet, &write).await;
+}
+
 /// SFU transmission is distinct from valid ingress and from receiver playout.
 struct RtpWriteOutcome {
     accepted: bool,
@@ -2341,6 +2671,7 @@ async fn media_write(
     }
 }
 
+#[cfg(test)]
 async fn write_counted_rtp(
     kind: RtpRouteKind,
     local: &TrackLocalStaticRTP,
@@ -2348,6 +2679,11 @@ async fn write_counted_rtp(
     flow: &StreamFlow,
 ) -> RtpWriteOutcome {
     let outcome = media_write(kind, None, local.write_rtp(packet)).await;
+    count_rtp_write(&outcome, flow);
+    outcome
+}
+
+fn count_rtp_write(outcome: &RtpWriteOutcome, flow: &StreamFlow) {
     if outcome.timed_out {
         flow.write_timeouts.fetch_add(1, Ordering::Relaxed);
     }
@@ -2357,7 +2693,6 @@ async fn write_counted_rtp(
     } else {
         flow.write_failures.fetch_add(1, Ordering::Relaxed);
     }
-    outcome
 }
 
 /// The publisher has separate RTP sequence spaces and downstream loss
@@ -2672,6 +3007,7 @@ impl RtpEndpoint {
             screen_feedback: StreamFeedback::default(),
             last_pli_ms: AtomicU64::new(0),
             last_screen_pli_ms: AtomicU64::new(0),
+            twcc: twcc_enabled().then(|| Mutex::new(TwccLedger::default())),
             audio_history: Mutex::new(PacketHistory::new()),
             video_history: Mutex::new(PacketHistory::new()),
             screen_history: Mutex::new(PacketHistory::new()),
@@ -3359,7 +3695,7 @@ impl webrtc::interceptor::Interceptor for DownlinkLossMerge {
 
     fn bind_local_stream<'a, 'b, 'async_trait>(
         &'a self,
-        _info: &'b StreamInfo,
+        info: &'b StreamInfo,
         writer: RtpWriterArc,
     ) -> BoxedFuture<'async_trait, RtpWriterArc>
     where
@@ -3367,7 +3703,25 @@ impl webrtc::interceptor::Interceptor for DownlinkLossMerge {
         'b: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { writer })
+        Box::pin(async move {
+            if twcc_enabled()
+                && let Some(ext) = info
+                    .rtp_header_extensions
+                    .iter()
+                    .find(|ext| ext.uri == TWCC_URI)
+                    .and_then(|ext| u8::try_from(ext.id).ok())
+                    .filter(|id| *id != 0)
+            {
+                let wrapped: RtpWriterArc = Arc::new(TwccWireWriter {
+                    inner: writer,
+                    feedback: self.0.clone(),
+                    ext,
+                });
+                wrapped
+            } else {
+                writer
+            }
+        })
     }
 
     fn unbind_local_stream<'a, 'b, 'async_trait>(
@@ -3413,6 +3767,45 @@ impl webrtc::interceptor::Interceptor for DownlinkLossMerge {
         Self: 'async_trait,
     {
         Box::pin(async move { Ok(()) })
+    }
+}
+
+struct TwccWireWriter {
+    inner: RtpWriterArc,
+    feedback: AudioDownlinkFeedback,
+    ext: u8,
+}
+
+impl webrtc::interceptor::RTPWriter for TwccWireWriter {
+    fn write<'a, 'b, 'c, 'async_trait>(
+        &'a self,
+        packet: &'b webrtc::rtp::packet::Packet,
+        attributes: &'c webrtc::interceptor::Attributes,
+    ) -> BoxedFuture<'async_trait, InterceptorResult<usize>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let result = self.inner.write(packet, attributes).await;
+            if result.as_ref().is_ok_and(|bytes| *bytes > 0)
+                && let Some(ticket) = attributes.get(&TWCC_TICKET).copied()
+                && packet
+                    .header
+                    .get_extension(self.ext)
+                    .is_some_and(|bytes| bytes.as_ref() == twcc_seq(ticket).to_be_bytes())
+                && let Some((_, weak)) = self.feedback.0.get()
+                && let Some(endpoint) = weak.upgrade()
+                && let Some(ledger) = &endpoint.twcc
+                && let Ok(mut ledger) = ledger.lock()
+            {
+                ledger.mark_wire(ticket, packet.header.sequence_number);
+                RTP_TWCC_WRITTEN.fetch_add(1, Ordering::Relaxed);
+            }
+            result
+        })
     }
 }
 
@@ -4189,6 +4582,244 @@ mod tests {
             },
             payload: bytes::Bytes::from_static(&[0x10, 0x11]),
         }
+    }
+
+    fn twcc_fixture_report(
+        base: u16,
+        count: u8,
+        reference: u32,
+        symbols: &[SymbolTypeTcc],
+    ) -> TransportLayerCc {
+        use rtcp::transport_feedbacks::transport_layer_cc::{RecvDelta, RunLengthChunk};
+        TransportLayerCc {
+            base_sequence_number: base,
+            packet_status_count: u16::try_from(symbols.len()).unwrap(),
+            reference_time: reference,
+            fb_pkt_count: count,
+            media_ssrc: 17,
+            packet_chunks: symbols
+                .iter()
+                .map(|symbol| {
+                    PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+                        packet_status_symbol: *symbol,
+                        run_length: 1,
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+            recv_deltas: symbols
+                .iter()
+                .filter(|symbol| {
+                    matches!(
+                        symbol,
+                        SymbolTypeTcc::PacketReceivedSmallDelta
+                            | SymbolTypeTcc::PacketReceivedLargeDelta
+                    )
+                })
+                .map(|symbol| RecvDelta {
+                    type_tcc_packet: *symbol,
+                    delta: 250,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn twcc_actual_report_decoder_rejects_bad_deltas_and_counts() {
+        use rtcp::transport_feedbacks::transport_layer_cc::{
+            StatusChunkTypeTcc, StatusVectorChunk, SymbolSizeTypeTcc,
+        };
+        use webrtc::util::{Marshal, Unmarshal};
+        let symbols = [
+            SymbolTypeTcc::PacketReceivedSmallDelta,
+            SymbolTypeTcc::PacketNotReceived,
+            SymbolTypeTcc::PacketReceivedLargeDelta,
+        ];
+        let mut report = twcc_fixture_report(u16::MAX, 255, 0xFF_FFFE, &symbols);
+        let wire = report.marshal().unwrap();
+        let parsed = TransportLayerCc::unmarshal(&mut wire.clone()).unwrap();
+        assert_eq!(twcc_statuses(&parsed), Some(vec![true, false, true]));
+        report.packet_chunks = vec![PacketStatusChunk::StatusVectorChunk(StatusVectorChunk {
+            type_tcc: StatusChunkTypeTcc::StatusVectorChunk,
+            symbol_size: SymbolSizeTypeTcc::TwoBit,
+            symbol_list: [symbols.as_slice(), &[SymbolTypeTcc::PacketNotReceived; 4]].concat(),
+        })];
+        let wire = report.marshal().unwrap();
+        assert_eq!(
+            twcc_statuses(&TransportLayerCc::unmarshal(&mut wire.clone()).unwrap()),
+            Some(vec![true, false, true])
+        );
+        report.recv_deltas.pop();
+        assert!(twcc_statuses(&report).is_none());
+        report.packet_status_count = 1025;
+        assert!(twcc_statuses(&report).is_none());
+    }
+
+    #[test]
+    fn twcc_ledger_requires_both_actual_wire_and_outer_success_and_never_replays() {
+        let owner = Arc::new(RtpEndpoint::new(Weak::new()));
+        let mut ledger = TwccLedger {
+            next: usize::from(u16::MAX) - 1,
+            ..Default::default()
+        };
+        let packet = short_route_packet(29);
+        let first = ledger.reserve(
+            RtpRouteKind::Video,
+            &owner,
+            UNBOUND_TEST_STAMP,
+            &packet,
+            100,
+        );
+        let second = ledger.reserve(
+            RtpRouteKind::Audio,
+            &owner,
+            UNBOUND_TEST_STAMP,
+            &packet,
+            100,
+        );
+        assert_eq!((twcc_seq(first), twcc_seq(second)), (u16::MAX, 0));
+        ledger.mark_wire(first, 29);
+        ledger.complete(first, true);
+        ledger.mark_wire(second, 28);
+        ledger.complete(second, true);
+        let report = twcc_fixture_report(
+            u16::MAX,
+            255,
+            0xFF_FFFE,
+            &[
+                SymbolTypeTcc::PacketReceivedSmallDelta,
+                SymbolTypeTcc::PacketNotReceived,
+            ],
+        );
+        assert!(ledger.accept_report(&report, 110));
+        assert!(ledger.take(u16::MAX, 110).is_some());
+        assert!(ledger.take(0, 110).is_none());
+        assert!(!ledger.accept_report(&report, 110));
+        let next = ledger.reserve(
+            RtpRouteKind::Audio,
+            &owner,
+            UNBOUND_TEST_STAMP,
+            &packet,
+            120,
+        );
+        ledger.mark_wire(next, 29);
+        ledger.complete(next, false);
+        assert!(ledger.take(twcc_seq(next), 130).is_none());
+        let next = ledger.reserve(
+            RtpRouteKind::Audio,
+            &owner,
+            UNBOUND_TEST_STAMP,
+            &packet,
+            120,
+        );
+        ledger.mark_wire(next, 29);
+        ledger.complete(next, true);
+        let report = twcc_fixture_report(
+            twcc_seq(next),
+            0,
+            1,
+            &[SymbolTypeTcc::PacketReceivedSmallDelta],
+        );
+        assert!(
+            ledger.accept_report(&report, 130),
+            "feedback count and reference-time wrap"
+        );
+        assert!(
+            ledger.take(twcc_seq(next), 1700).is_none(),
+            "expired successful writes cannot prove new feedback"
+        );
+        for _ in 0..TWCC_SLOTS + 5 {
+            ledger.reserve(
+                RtpRouteKind::Audio,
+                &owner,
+                UNBOUND_TEST_STAMP,
+                &packet,
+                2000,
+            );
+        }
+        assert!(ledger.entries.len() <= TWCC_SLOTS);
+    }
+
+    #[tokio::test]
+    async fn twcc_wire_and_current_route_are_both_required_for_feedback_metric() {
+        use webrtc::interceptor::{RTPWriter, RTPWriterFn};
+        let source = SessionId::from_opaque(ucr_model::OpaqueId::new("twcc-exact-source").unwrap());
+        let target = SessionId::from_opaque(ucr_model::OpaqueId::new("twcc-exact-target").unwrap());
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let mut endpoint = RtpEndpoint::new(Weak::new());
+        endpoint.twcc = Some(Mutex::new(TwccLedger::default()));
+        let endpoint = Arc::new(endpoint);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), publisher.clone());
+            hub.insert(dst.clone(), endpoint.clone());
+        }
+        set_rtp_routes(
+            &source,
+            Some(vec![target]),
+            None,
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        let feedback = AudioDownlinkFeedback::default();
+        feedback.bind(dst.clone(), &endpoint).unwrap();
+        let writer = TwccWireWriter {
+            inner: Arc::new(RTPWriterFn(Box::new(|_, _| Box::pin(async { Ok(10) })))),
+            feedback,
+            ext: 9,
+        };
+        let stamp = {
+            let mut h = endpoint.audio_history.lock().unwrap();
+            h.bind(&src, &publisher, &endpoint, 100, now_ms());
+            h.stamp(&publisher, &endpoint)
+        };
+        let ledger = endpoint.twcc.as_ref().unwrap();
+        let before = RTP_TWCC_AUDIO_RECEIVED.load(Ordering::Relaxed);
+        for (sequence, ext, accepted) in [
+            (100, 9, true),
+            (101, 7, true),
+            (102, 9, false),
+            (103, 9, true),
+        ] {
+            let mut packet = short_route_packet(sequence);
+            let ticket = ledger.lock().unwrap().reserve(
+                RtpRouteKind::Audio,
+                &publisher,
+                stamp,
+                &packet,
+                now_ms(),
+            );
+            packet
+                .header
+                .set_extension(
+                    ext,
+                    bytes::Bytes::copy_from_slice(&twcc_seq(ticket).to_be_bytes()),
+                )
+                .unwrap();
+            let attributes = webrtc::interceptor::Attributes::from([(TWCC_TICKET, ticket)]);
+            assert_eq!(writer.write(&packet, &attributes).await, Ok(10));
+            ledger.lock().unwrap().complete(ticket, accepted);
+            if sequence == 103 {
+                endpoint.feedback_epoch.fetch_add(1, Ordering::Release);
+            }
+            let report = twcc_fixture_report(
+                twcc_seq(ticket),
+                u8::try_from(sequence).unwrap(),
+                sequence.into(),
+                &[SymbolTypeTcc::PacketReceivedSmallDelta],
+            );
+            observe_subscriber_twcc(&dst, &endpoint, &report);
+            observe_subscriber_twcc(&dst, &endpoint, &report); // duplicate BUNDLE read
+        }
+        // Only first reached the negotiated extension, write owner and current route.
+        assert_eq!(RTP_TWCC_AUDIO_RECEIVED.load(Ordering::Relaxed) - before, 1);
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
     }
 
     #[tokio::test]
