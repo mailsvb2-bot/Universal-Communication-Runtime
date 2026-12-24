@@ -3171,7 +3171,7 @@ await check("R15 confirmed incoming speech recovery retires only its completed l
       if(mode==="ongoing-loss"&&i===1)localLost++;
       if(mode==="late-correction"&&i===1)localLost--;
       if(mode==="concealment"&&i===1)st.concealed+=4800;
-      if(mode==="outbound-severe"&&i===1){st.remoteLoss=.08;st.remoteLost++;}
+      if(mode==="outbound-severe"&&i===1){st.remoteLoss=.25;st.remoteLost+=12;}
     });
     const clean=mode==="clean"||mode==="outbound-severe";
     assert.equal(h.audio.lossPressure,!clean,mode+" requires three distinct healthy current receive windows");

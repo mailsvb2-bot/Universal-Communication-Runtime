@@ -5573,7 +5573,8 @@ function ucrStartNativeRtpHealth(pc){
     // queue/poor playout terminate this proof. No outgoing speech hold or
     // bandwidth admission is affected; this only releases a completed local
     // receive-loss episode, never weakens current protection.
-    const inboundQuiet=lastLossPressureAt>0&&prev&&cur.audioReceiver&&cur.audioReceiver===prev.audioReceiver&&
+    const inboundQuiet=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true&&
+      lastLossPressureAt>0&&prev&&cur.audioReceiver&&cur.audioReceiver===prev.audioReceiver&&
       cur.audioReceiveReportAt>prev.audioReceiveReportAt&&now-prev.at>=700&&now-prev.at<=1500&&
       cur.aIn-prev.aIn>=10&&cur.aLost===prev.aLost&&!health.pairChanged&&!document.hidden&&!restarting&&
       cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
