@@ -3263,6 +3263,46 @@ await check("R15 confirmed incoming speech recovery retires only its completed l
   }
 });
 
+await check("R15 local receive loss and NetEq use one current stats generation, not old cumulative totals",async()=>{
+  const s=audioQueue(senderWithFeedback(320000)),pc=s.c.peer;
+  s.remoteLost=0;
+  let receiver="old",ssrc=17,offset=0,lost=0,reportAt=null;
+  const raw=pc.getStats;
+  pc.getStats=async()=>{const rows=await raw(),audio=rows.get("ia");
+    Object.assign(audio,{id:receiver,ssrc,timestamp:reportAt??s.now,packetsReceived:s.aIn+offset,packetsLost:lost});
+    return rows;
+  };
+  await s.step(8);const h=H(s);
+  assert.equal(h.audio.freshPlayout,true);
+  await s.step(1,()=>{receiver="replacement";ssrc=18;offset=400;lost=100;});
+  assert.equal(h.audio.lossPressure,true,"ambiguous counter jump keeps immediate speech protection");
+  assert.equal(h.audio.lossHoldAgeMs,null,"a replaced RTP counter with a larger historical loss total is not a measured interval");
+  assert.equal(h.audio.freshPlayout,false,"no NetEq/audio proof across receiver generation");
+  await s.step(1);
+  assert.equal(h.audio.lossPressure,false,"a current comparable clean sample retires uncertainty, not a fictional hold");
+  await s.step(1,()=>{lost+=8;});
+  assert.equal(h.audio.lossPressure,true,"actual comparable current loss still starts the original hold");
+  const original=s.now;reportAt=s.now;
+  await s.step(6,()=>{lost+=8;}); // same stats timestamp, incompatible cached counters
+  assert.equal(s.now-original,6000);
+  assert.equal(h.audio.lossPressure,true,"current uncertain stats still protect speech");
+  assert.equal(h.audio.lossUncertain,true);
+  assert.equal(h.audio.lossHoldAgeMs,null,"stale report cannot repeatedly renew the original loss hold");
+  assert.equal(h.audio.freshPlayout,false,"cached report cannot prove current speech");
+  reportAt=null;
+  await s.step(1); // long observation gap creates a fresh baseline rather than a mixed delta
+  assert.equal(h.audio.lossPressure,false);
+  await s.step(1,()=>{lost+=8;});
+  assert.equal(h.audio.lossPressure,true,"new real comparable loss on current owner remains protected");
+  assert.equal(h.audio.lossHoldAgeMs,0);
+  await s.step(1,()=>{offset=-s.aIn;lost+=100;});
+  assert.equal(h.audio.freshPlayout,false,"same-id received-counter rollback cannot prove new playout");
+  assert.equal(h.audio.lossHoldAgeMs,1000,"rollback does not renew independently measured pressure");
+  await s.step(3,()=>{s.concealed+=4800;});
+  assert.equal(h.audio.lossPressure,true,"recent concealment cannot release a genuine loss hold");
+  assert.equal(h.audio.lossHoldAgeMs,4000);
+});
+
 await check("R15 authenticated camera decode stall gets one early bounded decoder hint",async()=>{
   for(const mode of ["healthy","no-auth","screen-only","decode-advances","hidden","speech-loss","restart","absent"]){
     const s=audioQueue(senderWithFeedback(330000));

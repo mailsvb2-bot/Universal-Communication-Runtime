@@ -3167,10 +3167,21 @@ async function ucrApplyVoicePtime(pc,ptime){
   finally{if(pc.__ucrVoiceReneg===run)pc.__ucrVoiceReneg=null;}
   return ucrVoicePtimeOf(pc.remoteDescription?.sdp)===ptime;
 }
+// A cumulative inbound RTP counter is meaningful only across the same
+// explicitly identified stats generation. Old engines that do not identify
+// either sample retain the conservative legacy aggregate (never exact proof).
+function ucrComparableInboundAudio(prev,cur){
+  if(!prev||cur.at<=prev.at||cur.at-prev.at>3000)return false;
+  if(!prev.audioReceiver&&!cur.audioReceiver)return true;
+  return !!cur.audioReceiver&&cur.audioReceiver===prev.audioReceiver&&
+    Number.isFinite(cur.audioReceiveReportAt)&&Number.isFinite(prev.audioReceiveReportAt)&&
+    cur.audioReceiveReportAt>prev.audioReceiveReportAt;
+}
 // Per-window (health tick) receive playout evidence: what NetEq actually did
 // to the remote voice. Rates in percent of received samples; keeps the worst
 // of the last 30 windows plus totals. Counts only, no audio content.
 function ucrRecordNetEqWindow(health,prev,cur){
+  if(!ucrComparableInboundAudio(prev,cur))return;
   const a=prev.neteq,b=cur.neteq,samples=b.samples-a.samples,elapsed=cur.at-prev.at;
   if(!(elapsed>0&&elapsed<=3000&&samples>0)||b.jbEmitted<a.jbEmitted||b.jbDelay<a.jbDelay||
      b.jbTarget<a.jbTarget||b.discarded<a.discarded||b.removed<a.removed||b.inserted<a.inserted||
@@ -3690,7 +3701,7 @@ function ucrStartNativeRtpHealth(pc){
     videoWindows.length=0;videoRepairAttempts=0;staleVideoSince=0;starvedNoted=false;
   }
   let cleanReports=0,outboundModerateSamples=0,lastOutboundReductionAt=0,lastOutboundSevereAt=0,lastOutboundProbeAbortAt=0;
-  let inboundCleanWindows=0;
+  let inboundCleanWindows=0,inboundLossBaseline=null;
   let echoPressureAt=0,echoPressureLevel=0;
   let isolatedAudioLoss=false,firstAdverseReport=false;
   const remoteReports=new Map();
@@ -3699,6 +3710,27 @@ function ucrStartNativeRtpHealth(pc){
   // A replaced peer may share the admission's cumulative E2EE counters, but
   // its jitter buffer starts over. A pair change alone keeps the same RTP streams.
   let lastConfirmedPlayoutAt=null;
+  function observeInboundPacketInterval(cur){
+    const known=!!cur.audioReceiver;
+    // A changed pair or changed receiver starts a baseline; neither a
+    // reset to zero nor a larger historical counter earns another hold.
+    if(health.pairChanged||!prev){inboundLossBaseline=known?cur:null;return null;}
+    let baseline=known?inboundLossBaseline:prev;
+    if(known){
+      if(!baseline||baseline.audioReceiver!==cur.audioReceiver){inboundLossBaseline=cur;return null;}
+      // Do not advance the trusted baseline on a cached/nonadvancing
+      // stats timestamp, even if a browser returns inconsistent counters.
+      if(!(cur.audioReceiveReportAt>baseline.audioReceiveReportAt))return null;
+      inboundLossBaseline=cur;
+    }else inboundLossBaseline=null;
+    if(!ucrComparableInboundAudio(baseline,cur)||cur.aIn<baseline.aIn)return null;
+    const received=cur.aIn-baseline.aIn,lost=cur.aLost-baseline.aLost;
+    if(!Number.isFinite(received)||!Number.isFinite(lost))return null;
+    // Only the same immediately preceding exact sample can release a
+    // speech hold or retain a camera. A valid longer distinct interval
+    // can still report actual adverse loss conservatively.
+    return {received,lost,exact:known&&baseline===prev,elapsed:cur.at-baseline.at};
+  }
   function recordAudioPlayout(cur){
     const a=health.audio,w=a.playout;
     const before=health.neteq?.last;
@@ -3708,7 +3740,7 @@ function ucrStartNativeRtpHealth(pc){
     a.jitterOutput=null;
     a.gapMs=null;
     if(lastConfirmedPlayoutAt!==null&&cur.at<lastConfirmedPlayoutAt)lastConfirmedPlayoutAt=null;
-    if(!prev||!w||cur.at<=prev.at||cur.at-prev.at>3000||cur.oA<prev.oA||cur.aIn<prev.aIn||
+    if(!prev||!w||!ucrComparableInboundAudio(prev,cur)||cur.oA<prev.oA||cur.aIn<prev.aIn||
        cur.neteq.samples<prev.neteq.samples||cur.neteq.jbEmitted<prev.neteq.jbEmitted||
        cur.aConcealed<prev.aConcealed||(typeof e2eeAdapterReady!=="undefined"&&!e2eeAdapterReady)){
       a.playout={startedAt:cur.at,endedAt:cur.at,authenticatedFrames:0,authenticatedMs:0,
@@ -4497,10 +4529,9 @@ function ucrStartNativeRtpHealth(pc){
     // already flowing camera may retain its applied floor while the SAME
     // receiver supplies a fresh moderate (<=8%) observed packet interval,
     // intact authenticated output, and independent current outgoing motion.
-    const receivedSpeech=prev?cur.aIn-prev.aIn:0,missingSpeech=prev?cur.aLost-prev.aLost:NaN;
+    const receivedSpeech=cur.inboundPacketInterval?.received,missingSpeech=cur.inboundPacketInterval?.lost;
     const receiveSpeechFloor=!!existingMotion&&independentMotion&&health.audio.lossPressure&&
-      prev&&cur.audioReceiver&&cur.audioReceiver===prev.audioReceiver&&
-      cur.audioReceiveReportAt>prev.audioReceiveReportAt&&now-prev.at>=700&&now-prev.at<=1500&&
+      cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.elapsed>=700&&cur.inboundPacketInterval.elapsed<=1500&&
       Number.isInteger(receivedSpeech)&&receivedSpeech>=10&&Number.isInteger(missingSpeech)&&missingSpeech>=0&&
       missingSpeech/(receivedSpeech+missingSpeech)<=0.08&&cur.oA>prev.oA&&
       health.audio.freshPlayout&&!health.audio.queuePressure&&
@@ -5601,7 +5632,7 @@ function ucrStartNativeRtpHealth(pc){
           // A single, known receive stream and its own distinct getStats
           // observation anchor any early release of incoming speech pressure.
           cur.audioReceiver=cur.audioReceiver===undefined&&r.id&&Number.isInteger(r.ssrc)&&
-            Number.isFinite(r.packetsLost)&&Number.isFinite(r.timestamp)?r.id+":"+r.ssrc:null;
+            Number.isFinite(r.packetsReceived)&&Number.isFinite(r.packetsLost)&&Number.isFinite(r.timestamp)?r.id+":"+r.ssrc:null;
           cur.audioReceiveReportAt=r.timestamp;
           cur.aIn+=r.packetsReceived||0;cur.aInEnergy+=r.totalAudioEnergy||0;cur.aInDuration+=r.totalSamplesDuration||0;
           cur.aInLevel=Math.max(cur.aInLevel??0,r.audioLevel??0);cur.aConcealed+=r.concealedSamples||0;cur.aLost+=r.packetsLost||0;
@@ -5771,11 +5802,21 @@ function ucrStartNativeRtpHealth(pc){
         ucrRecordDiagnostic("TURN configured but no relay candidate gathered","webrtc");
     }
     // Audio loss takes precedence over optimistic outgoing bandwidth estimates.
-    if(prev&&!health.pairChanged&&cur.aIn>=prev.aIn){
-      const received=cur.aIn-prev.aIn,lost=Math.max(0,cur.aLost-prev.aLost);
+    cur.inboundPacketInterval=observeInboundPacketInterval(cur);
+    const adverseReceive=interval=>{
+      if(!interval)return false;
+      const {received,lost:delta}=interval,lost=Math.max(0,delta);
       // >=10 packets: a 60 ms voice stream sends ~17 per second.
-      if(received+lost>=10&&lost/(received+lost)>=0.05){lastLossPressureAt=now;inboundCleanWindows=0;}
-    }
+      return received>=0&&received+lost>=10&&lost/(received+lost)>=0.05;
+    };
+    if(adverseReceive(cur.inboundPacketInterval)){lastLossPressureAt=now;inboundCleanWindows=0;}
+    // An ambiguous raw counter jump is still a reason not to risk the
+    // camera in THIS sample. It cannot certify a fresh measured loss
+    // interval or extend a six-second hold on every stale report. Once
+    // a trustworthy current observation returns, the actual hold clock
+    // (if any) alone determines continued protection.
+    const uncertainReceiveLoss=!cur.inboundPacketInterval&&prev&&!health.pairChanged&&
+      adverseReceive({received:cur.aIn-prev.aIn,lost:cur.aLost-prev.aLost});
     // Remote inbound RTCP reports describe our outgoing audio, not the
     // audio we receive. Keep probes suppressed for a short quiet window.
     const remoteLoss=cur.aRemoteLoss;
@@ -5919,9 +5960,9 @@ function ucrStartNativeRtpHealth(pc){
     // bandwidth admission is affected; this only releases a completed local
     // receive-loss episode, never weakens current protection.
     const inboundQuiet=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true&&
-      lastLossPressureAt>0&&prev&&cur.audioReceiver&&cur.audioReceiver===prev.audioReceiver&&
-      cur.audioReceiveReportAt>prev.audioReceiveReportAt&&now-prev.at>=700&&now-prev.at<=1500&&
-      cur.aIn-prev.aIn>=10&&cur.aLost===prev.aLost&&!health.pairChanged&&!document.hidden&&!restarting&&
+      lastLossPressureAt>0&&cur.inboundPacketInterval?.exact&&
+      cur.inboundPacketInterval.elapsed>=700&&cur.inboundPacketInterval.elapsed<=1500&&
+      cur.inboundPacketInterval.received>=10&&cur.inboundPacketInterval.lost===0&&!health.pairChanged&&!document.hidden&&!restarting&&
       cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
       health.audio.freshPlayout&&!health.audio.queuePressure&&Number.isFinite(bufferMs)&&bufferMs<300&&
       health.neteq.last?.concealedPct<5&&health.neteq.last?.concealedTotalPct<5;
@@ -5929,7 +5970,11 @@ function ucrStartNativeRtpHealth(pc){
     if(inboundCleanWindows>=3&&now-lastLossPressureAt>=3000){
       lastLossPressureAt=0;inboundCleanWindows=0;
     }
-    health.audio.lossPressure=lastLossPressureAt>0&&now-lastLossPressureAt<6000;
+    const measuredReceiveHold=lastLossPressureAt>0&&now-lastLossPressureAt<6000;
+    health.audio.lossPressure=!!uncertainReceiveLoss||measuredReceiveHold;
+    health.audio.lossUncertain=!!uncertainReceiveLoss;
+    health.audio.lossHoldAgeMs=measuredReceiveHold?now-lastLossPressureAt:null;
+    health.audio.lossInterval=cur.inboundPacketInterval?{...cur.inboundPacketInterval}:null;
     // SDP is a request. Reserve actual packet overhead if the browser
     // keeps sending shorter packets. Never infer savings from silence.
     const requested=typeof ucrVoicePtimeOf==="function"?ucrVoicePtimeOf(pc.remoteDescription?.sdp):20;

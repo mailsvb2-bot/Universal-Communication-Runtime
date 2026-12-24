@@ -754,7 +754,8 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:{lastAuthenticatedOpenAt:openAt,lastOpenAt:openAt}},
  Date:{now:()=>now},setInterval:fn=>{tick=fn;return 1;},clearInterval(){}};
  const from=html.indexOf("function ucrStartNativeRtpHealth(pc){"),to=html.indexOf("function ucrShortHash(",from);
- vm.runInNewContext(html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
+ const ownerHelper=html.slice(html.indexOf("function ucrComparableInboundAudio("),html.indexOf("// Per-window (health tick) receive playout evidence:"));
+ vm.runInNewContext(ownerHelper+html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
  c.start(pc);
  for(let i=0;i<9;i++){now+=1000;bytes+=100;c.window.__ucrNativeRtpE2ee.lastOpenAt=now;await tick();await Promise.resolve();}
  assert.equal(requests,1,"authenticated receive stall must recover despite connected ICE");
