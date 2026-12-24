@@ -893,6 +893,56 @@ await check("R15 merge provenance is opt-in, exact and invalidated by a new publ
   }
 });
 
+await check("R15 V5 upgrade keeps established audio proof and independent direction advances without a new RR",async()=>{
+  for(const mode of ["same","advance","adverse","first-direction","withdraw","replay","epoch","old","mutated"]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    const channel={readyState:"open",send(){}};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    await s.step(1);
+    const frame=(version,seq,{epoch=7n,report=17,direction=9,fraction=0,age=20,proof=false}={})=>{
+      const wire=new Uint8Array(version===5?67:55);wire.set(new TextEncoder().encode("UCRRTP0"+version));
+      const d=new DataView(wire.buffer);
+      d.setUint32(8,proof?0:seq);d.setUint32(12,proof?0:100+seq*4);d.setUint16(16,proof?0:60);
+      d.setBigUint64(18,4n);d.setBigUint64(26,epoch);
+      if(direction){d.setUint8(34,1);d.setUint8(35,fraction);d.setUint16(36,age);d.setUint32(51,direction);}
+      if(report){d.setUint8(38,proof?2:1);d.setUint16(41,age);d.setUint32(43,report);}
+      return c.ucrReceiveRtpReceipt(channel,wire.buffer);
+    };
+    const inspect=()=>c.ucrRtpReceipt(c.peer,s.now,false);
+    const initialDirection=mode==="first-direction"?0:9;
+    frame(4,1,{direction:initialDirection});s.now+=250;s.sealed+=4;frame(4,2,{age:270,direction:initialDirection});
+    s.now+=250;s.sealed+=4;frame(4,3,{age:520,direction:initialDirection});
+    const old=inspect();assert.equal(old.fast.received,8);
+    assert.equal(old.directional?.serial,initialDirection||undefined);
+    s.now+=250;s.sealed+=4;
+    frame(5,4,{direction:mode==="old"?8:["advance","adverse","first-direction"].includes(mode)?10:["withdraw","replay"].includes(mode)?0:9,
+      fraction:["mutated","adverse"].includes(mode)?20:0,report:["advance","adverse","withdraw","replay"].includes(mode)?0:17,
+      age:20,epoch:mode==="epoch"?8n:7n});
+    const result=inspect();assert.equal(c.peer.__ucrReceipts.version,5);
+    if(mode==="same"){
+      assert.equal(result.fast.received,12);
+      assert.equal(result.merge.reportSerial,17);
+      assert.ok(result.merge.observedAt<=old.merge.observedAt);
+      assert.ok(result.directional.observedAt<=old.directional.observedAt);
+    }else if(mode==="advance"||mode==="adverse"||mode==="first-direction"){
+      assert.equal(result.directional.serial,10);
+      assert.equal(result.directional.fraction,mode==="adverse"?20:0);
+      assert.equal(result.merge,null,"independent subscriber update cannot create a publisher RR");
+    }else if(mode==="epoch"){
+      assert.equal(result.fast,undefined);
+      assert.equal(result.directional.serial,9);
+      assert.ok(result.directional.observedAt>old.directional.observedAt);
+    }else{
+      assert.ok(!result.directional,mode+" must retire the old observation");
+      if(mode==="replay"){
+        s.now+=250;s.sealed+=4;frame(5,5);
+        assert.ok(!inspect().directional,"duplicate after explicit withdrawal cannot become fresh");
+      }
+    }
+  }
+});
+
 await check("R15 V5 video receipt is independent, route-bound and cannot replay a sparse denominator",async()=>{
   for(const mode of ["valid","changed","unknown","old-video","new-epoch","wrong-channel","stale","impossible","replayed"]){
     const s=privateEndpoint("wifi"),c=s.c;

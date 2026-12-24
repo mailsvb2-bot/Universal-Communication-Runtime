@@ -11,7 +11,7 @@ from tools.rtp_turn_handover import (
     handover_changes, observed_transition_gaps, assert_media_during_https_fault,
     assert_media_blocked_while_https_live, assert_https_code, _turn_rtp_payload,
     receive_concealment, UdpMediaImpairment, udp_test_link, camera_stage_trace, camera_admission_trace,
-    continuity_failure_evidence, recovery_timeout_evidence, write_failure_evidence,
+    continuity_failure_evidence, recovery_timeout_evidence, write_failure_evidence, assert_current_receipt_dispatch,
 )
 
 
@@ -443,6 +443,17 @@ class HandoverTransportTests(unittest.TestCase):
         self.assertEqual(browser_turn_url(1234, "udp"), "turn:127.0.0.1:1234?transport=udp")
         with self.assertRaises(ValueError):
             handover_changes("tls", **(default | {"silent": True}))
+
+
+class ReceiptDispatchTests(unittest.TestCase):
+    def test_exact_v5_both_paths_and_fresh_receipt(self):
+        current = dict(version=5, age_ms=200)
+        assert_current_receipt_dispatch([current, current])
+        for bad in ([current], [current, current | dict(version=4)],
+                    [current, current | dict(age_ms=1501)],
+                    [current, current | dict(age_ms=True)], [current, current | dict(age_ms=-1)]):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                assert_current_receipt_dispatch(bad)
 
 
 class HandoverContinuityTests(unittest.TestCase):

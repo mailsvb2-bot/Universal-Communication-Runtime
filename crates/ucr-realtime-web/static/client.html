@@ -3184,6 +3184,27 @@ function ucrRecordNetEqWindow(health,prev,cur){
   if(score(w)>score(q.worst))q.worst=w;
   q.totals={samples:b.samples,silentConcealed:b.silentConcealed,events:b.events,inserted:b.inserted,removed:b.removed,discarded:b.discarded,fec:b.fec};
 }
+// Subscriber RTCP and publisher RR writes have independent serial spaces.
+// A new downstream observation may arrive before the next write (or while
+// no publisher RR is available). Keep its own monotonic watermark; unknown
+// retires evidence, and a repeated serial never refreshes its age.
+function ucrObserveReceiptDirection(state,direction,now){
+  if(!direction){state.directional=null;return;}
+  if(direction.serial==null){state.directional={...direction,at:now};return;}
+  const prior=state.directional,watermark=state.directionWatermark;
+  const step=watermark==null?null:(direction.serial-watermark)>>>0;
+  if(step===null||step>0&&step<0x80000000){
+    state.directionWatermark=direction.serial;
+    state.directional={...direction,at:now};
+  }else if(step===0&&prior&&prior.serial===direction.serial&&prior.fraction===direction.fraction&&now>=prior.at){
+    const ageMs=Math.max(direction.ageMs,prior.ageMs+now-prior.at);
+    state.directional=ageMs<=1500?{...direction,ageMs,at:now}:null;
+  }else{
+    state.directional=null;
+    return step!==0||!!prior; // distinguish illegal rollback/mutation from expired/retired evidence
+  }
+  return false;
+}
 // SFU ingress feedback on the existing DTLS channel. This is path evidence
 // only. It never authenticates a media frame or grants a subscription.
 function ucrReceiveRtpReceipt(channel,data){
@@ -3240,7 +3261,7 @@ function ucrReceiveRtpReceipt(channel,data){
     const sameVideoEpoch=state.version===5&&generation===state.publisherGeneration&&epoch===state.publisherEpoch;
     const videoWatermark=sameVideoEpoch?state.videoWatermark:null;
     state.channel=channel;state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];
-    state.directional=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;state.video=null;state.videoWatermark=videoWatermark;
+    state.directional=null;state.directionWatermark=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;state.video=null;state.videoWatermark=videoWatermark;
   }
   if(proofOnly){
     // Same-channel, same-epoch proof of an RR that has actually gone out,
@@ -3263,7 +3284,8 @@ function ucrReceiveRtpReceipt(channel,data){
       if(!step||step>=0x80000000)return true;
     }
     state.mergeWatermark=merge.reportSerial;
-    state.eventProof={merge:{...merge,at:now},direction:direction&&{...direction,at:now}};
+    const conflictingDirection=ucrObserveReceiptDirection(state,direction,now);
+    state.eventProof=conflictingDirection?null:{merge:{...merge,at:now},direction:state.directional};
     return true;
   }
   const changedEpoch=version>=3&&(generation!==state.publisherGeneration||epoch!==state.publisherEpoch);
@@ -3274,9 +3296,17 @@ function ucrReceiveRtpReceipt(channel,data){
   const upgradeStep=(serial-state.serial)>>>0;
   if(sameEpochUpgrade&&state.serial!==null&&(!upgradeStep||upgradeStep>=0x80000000))return true;
   if(state.version!==version||changedEpoch){
+    const audioWireUnchanged=state.version===4&&version===5&&!changedEpoch;
     if(!sameEpochUpgrade){state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];}
     state.version=version;
-    state.publisherGeneration=generation;state.publisherEpoch=epoch;state.directional=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;state.video=null;state.videoWatermark=null;
+    state.publisherGeneration=generation;state.publisherEpoch=epoch;
+    // V5 adds video fields to the established V4 audio wire. On the same
+    // lane/epoch keep immutable audio provenance (including its original
+    // age and retirement watermark). A new audio lane already retired it.
+    if(!audioWireUnchanged){
+      state.directional=null;state.directionWatermark=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;
+    }
+    state.video=null;state.videoWatermark=null;
   }
   const step=(serial-state.serial)>>>0;
   if(state.serial!==null&&(!step||step>=0x80000000))return true;
@@ -3305,6 +3335,7 @@ function ucrReceiveRtpReceipt(channel,data){
   // time. Preserve newer proof only if the independent subscriber
   // observation agrees exactly; unknown, changed or conflicting evidence
   // still revokes it immediately. This is not a new loss/cadence window.
+  const priorDirection=state.directional;
   const mergeStep=merge&&state.mergeWatermark!=null?((merge.reportSerial-state.mergeWatermark)>>>0):null;
   const olderMerge=mergeStep!==null&&mergeStep>=0x80000000;
   if(olderMerge){
@@ -3342,6 +3373,13 @@ function ucrReceiveRtpReceipt(channel,data){
     // earlier clean subscriber feedback after a changed route or gap.
     state.directional=direction&&{...direction,at:now};
     state.merge=merge&&{...merge,at:now};
+  }
+  if(version>=4){
+    // The branch above reconciles RR-write identity; it must not discard
+    // a strictly newer independent subscriber observation simply because
+    // the publisher RR is absent or has the same serial.
+    state.directional=priorDirection;
+    if(ucrObserveReceiptDirection(state,direction,now)){state.eventProof=null;state.merge=null;}
   }
   const sealed=Number(window.__ucrNativeRtpE2ee?.sealedAudio)||0,quietMs=wire.getUint16(16);
   let contiguous=step===1;
@@ -3403,7 +3441,7 @@ function ucrRtpReceipt(pc,now,reset){
   const channel=pc.__ucrReceipts?.channel===audio&&audio?audio:legacy;
   if(pc.__ucrReceipts?.channel!==channel)
     pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],motionWindows:[],
-      publisherGeneration:null,publisherEpoch:null,directional:null,merge:null,mergeWatermark:null,eventProof:null,video:null,videoWatermark:null,
+      publisherGeneration:null,publisherEpoch:null,directional:null,directionWatermark:null,merge:null,mergeWatermark:null,eventProof:null,video:null,videoWatermark:null,
       audioCandidate:null,audioRequests:0,audioFailures:0,audioNextHintAt:0,
       requests:[0,0,0,0,0,0],nextHintAt:[0,0,0,0,0,0],sendFailures:0,nextRequestAt:0};
   const state=pc.__ucrReceipts;
@@ -3450,7 +3488,7 @@ function ucrRtpReceipt(pc,now,reset){
   if(!row||now<row.at||now-row.at>1500)return null;
   const event=state.eventProof;
   const eventFresh=event&&now>=event.merge.at&&now-event.merge.at<=450&&event.merge.ageMs+now-event.merge.at<=1500;
-  const d=eventFresh?event.direction:state.directional;
+  const d=state.directional;
   const directional=d&&now>=d.at&&now-d.at<=450&&d.ageMs+now-d.at<=1500?
     {fraction:d.fraction,serial:d.serial??null,observedAt:d.at-d.ageMs,receivedAt:d.at}:null;
   const m=eventFresh?event.merge:state.merge;
