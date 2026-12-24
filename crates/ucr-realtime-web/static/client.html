@@ -3531,9 +3531,10 @@ function ucrRtpReceipt(pc,now,reset){
   const motionIngress=state.version>=2?ucrBoundedMotionWindow(state.motionWindows,now):null;
   const h=state.motionHold;
   const retainedMotionIngress=h&&now>=h.at&&now-h.at<=450?h:null;
+  const publisher={publisherGeneration:state.publisherGeneration,publisherEpoch:state.publisherEpoch};
   if(strict&&strict.sent>=8&&Math.abs(strict.received-strict.sent)<=1)
-    return {...row,directional,merge,video,fast:strict,motionIngress,retainedMotionIngress};
-  if(motionIngress||retainedMotionIngress)return {...row,directional,merge,video,motionIngress,retainedMotionIngress};
+    return {...row,...publisher,directional,merge,video,fast:strict,motionIngress,retainedMotionIngress};
+  if(motionIngress||retainedMotionIngress)return {...row,...publisher,directional,merge,video,motionIngress,retainedMotionIngress};
   return directional||merge||video?{...row,directional,merge,video}:row;
 }
 function ucrStartNativeRtpHealth(pc){
@@ -3728,7 +3729,7 @@ function ucrStartNativeRtpHealth(pc){
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
   let voiceFirstOverlapOwner=null,videoReadyFloorOwner=null,deferredSpeechRelease=null,stationaryPause=null;
   let startupCameraProven=false,startupPrimedTrack=null,startupVideoReports=0,startupVideoReportAt=0,startupVideoProgressAt=0;
-  let startupBorderlineHold=null,borrowedVisualHold=null,heldSpeechObservation=null;
+  let startupBorderlineHold=null,borrowedVisualHold=null,heldSpeechObservation=null,motionEchoFloor=null;
   let sparseVideoLossHold=null,sparseVideoLossUsed=false;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
@@ -3770,7 +3771,7 @@ function ucrStartNativeRtpHealth(pc){
     if(!owned()||qualityBusy||voice.busy||mediaMutation)return;
     if(restarting){
       videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
-      handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;health.quality.historicHandoverReceipt=false;
+      handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;motionEchoFloor=null;health.quality.historicHandoverReceipt=false;
       const attempt=restarting;
       const voiceCap=Math.max(health.quality.audioCapBps??audioTierBps[0],health.voice.encoderBps||0);
       if(!attempt.ice||attempt.phase!=="verify"||pc.signalingState!=="stable"){
@@ -3812,7 +3813,7 @@ function ucrStartNativeRtpHealth(pc){
     const decisionGap=lastDecisionAt&&(now-lastDecisionAt>3000||now<lastDecisionAt);
     if(decisionGap){
       previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=startupBaseUntil=startupVideoGraceAt=0;
-      handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;
+      handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;motionEchoFloor=null;
       voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
       tierProbe.smallSince=0;tierProbe.retrySmall=false;
       // r13: a late stats tick is missing evidence, not adverse evidence;
@@ -4239,8 +4240,34 @@ function ucrStartNativeRtpHealth(pc){
       ((!cur.aRemoteEcho&&direction?.fraction===0)||independentBoundary||calmLowEcho)?receipt.retainedMotionIngress:null;
     const motion=receipt?.motionIngress??boundaryMotion;
     const motionOverhead=2*8*Math.max(160,health.voice.overheadBytes??160);
-    const boundedMotionTrack=pc.getSenders().some(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
-      configuredTracks.get(s)===s.track&&s.track.enabled&&s.track.readyState==="live");
+    const boundedMotionTrack=pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
+      configuredTracks.get(s)===s.track&&s.track.enabled&&s.track.readyState==="live")?.track??null;
+    // A held, authenticated subscriber observation can be reported twice
+    // without new loss. If the preceding independent RR already proved
+    // the same moving base picture, the second publication must not
+    // revoke it solely because the stats owner classifies it as an echo.
+    // Require actual current exact ingress, raw-zero written RR and the
+    // same independent downstream serial. This is a one-interval lease
+    // anchored to the prior independent report, not a renewed source of
+    // admission, speech relief, or faster cadence.
+    const echoFloor=motionEchoFloor,echoMerge=receipt?.merge,echoDirection=receipt?.directional;
+    const retainedModerateEcho=!!echoFloor&&cur.aRemoteEcho&&outboundLevel<4&&
+      cur.aRemoteLoss===echoFloor.loss&&cur.aRemoteLoss>=0.01&&cur.aRemoteLoss<0.05&&
+      now>=echoFloor.at&&now-echoFloor.at<=1500&&echoFloor.pairId===selectedPairId&&
+      echoFloor.audio===cur.audioSender&&echoFloor.video===cur.videoSender&&echoFloor.track===boundedMotionTrack&&
+      typeof receipt?.publisherGeneration==="bigint"&&typeof receipt?.publisherEpoch==="bigint"&&
+      echoFloor.generation===receipt.publisherGeneration&&echoFloor.epoch===receipt.publisherEpoch&&
+      echoMerge?.publisherGeneration===receipt.publisherGeneration&&echoMerge.publisherEpoch===receipt.publisherEpoch&&
+      echoMerge.raw===0&&Number.isInteger(echoMerge.heldSerial)&&echoMerge.heldSerial>0&&
+      Number.isInteger(echoMerge.reportSerial)&&echoMerge.reportSerial>0&&
+      Math.abs(echoMerge.merged/256-cur.aRemoteLoss)<1e-8&&Number.isFinite(echoMerge.observedAt)&&
+      now>=echoMerge.observedAt&&now-echoMerge.observedAt<=450&&
+      echoDirection?.serial===echoMerge.heldSerial&&echoDirection.serial===echoFloor.heldSerial&&
+      echoDirection.fraction===echoMerge.merged&&Number.isFinite(echoDirection.observedAt)&&
+      echoDirection.observedAt<=echoFloor.at&&now-echoDirection.observedAt<=1500&&
+      Number.isFinite(echoDirection.receivedAt)&&echoDirection.observedAt<=echoDirection.receivedAt&&
+      now>=echoDirection.receivedAt&&now-echoDirection.receivedAt<=450&&
+      !!receipt.motionIngress&&receipt.motionIngress.sent===receipt.motionIngress.received;
     // The primed camera already encoded and sealed frames BEFORE the
     // controller's first tier assignment. Treat that exact still-live
     // track as an existing bounded picture, not an unstarted camera.
@@ -4274,7 +4301,7 @@ function ucrStartNativeRtpHealth(pc){
       health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
       Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
-      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&(!cur.aRemoteEcho||calmLowEcho&&existingMotion||cappedRepairMotion&&calmRepairEcho||
+      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&(!cur.aRemoteEcho||(calmLowEcho||retainedModerateEcho)&&existingMotion||cappedRepairMotion&&calmRepairEcho||
         repeatedBorrow&&cur.aRemoteLoss<0.05)&&
       cur.vRemoteLoss!==null&&(cur.vRemoteLoss<0.01||cappedRepairMotion||mildExistingMotion)&&
       lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
@@ -4284,6 +4311,14 @@ function ucrStartNativeRtpHealth(pc){
       health.voice.measuredWireBps>0&&bwe*0.85>=reserve(primedMotion?Math.max(voiceCap,audioTierBps[tierFor]):voiceCap)+28000+5*motionOverhead;
     const retainMeasuredMotion=!!boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion||mildExistingMotion);
     health.quality.measuredMotionRetained=retainMeasuredMotion;
+    if(retainMeasuredMotion&&existingMotion&&cur.aRemoteFresh&&!cur.aRemoteEcho&&
+       cur.aRemoteLoss>=0.01&&cur.aRemoteLoss<0.05&&outboundLevel<4&&
+       typeof receipt?.publisherGeneration==="bigint"&&typeof receipt?.publisherEpoch==="bigint"&&
+       Number.isInteger(direction?.serial)&&direction.serial>0&&Math.abs(direction.fraction/256-cur.aRemoteLoss)<1e-8&&
+       Number.isFinite(direction.observedAt)&&now>=direction.observedAt&&now-direction.observedAt<=1500){
+      motionEchoFloor={at:now,loss:cur.aRemoteLoss,pairId:selectedPairId,audio:cur.audioSender,video:cur.videoSender,
+        track:boundedMotionTrack,generation:receipt.publisherGeneration,epoch:receipt.publisherEpoch,heldSerial:direction.serial};
+    }else if(!retainMeasuredMotion||cur.aRemoteFresh||cur.aRemoteEcho&&!retainedModerateEcho)motionEchoFloor=null;
     // A sparse 24k camera can report 20% video loss for one missing RTP
     // packet out of five. Keep the existing picture over ONE such report
     // only when the RTCP cumulative counter proves one actual lost packet,

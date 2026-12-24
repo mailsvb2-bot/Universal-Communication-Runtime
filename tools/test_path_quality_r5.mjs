@@ -3578,5 +3578,46 @@ await check("R15 old bounded camera evidence survives one compensated receipt bo
   }
 });
 
+
+await check("R15 authenticated repeated held moderate speech RR keeps only the already-proven picture",async()=>{
+  for(const mode of ["same-held","wrong-direction","new-downlink","wrong-epoch","raw-loss","missing-merge","stale-ingress","changed-sender","severe","expired"]){
+    const s=audioQueue(senderWithFeedback(282291)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let phase=0,sender="speech",reportAt=0;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:sender,ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",pliCount:0});return rows;};
+    s.c.ucrRtpReceipt=()=>({flowing:3,delta:8,at:s.now,publisherGeneration:4n,
+      publisherEpoch:phase===2&&mode==="wrong-epoch"?8n:7n,
+      fast:{windows:3,sent:38,received:38,since:s.now-750,at:s.now},
+      motionIngress:{windows:3,sent:38,received:38,since:s.now-750,at:s.now-(phase===2&&mode==="stale-ingress"?1000:0)},
+      directional:phase?{fraction:phase===2&&mode==="wrong-direction"?11:10,serial:phase===2&&mode==="new-downlink"?10:9,observedAt:reportAt,receivedAt:s.now}:null,
+      merge:phase===2&&mode!=="missing-merge"?{raw:mode==="raw-loss"?1:0,merged:10,heldSerial:9,reportSerial:12,
+        observedAt:s.now-25,publisherGeneration:4n,publisherEpoch:mode==="wrong-epoch"?8n:7n}:null});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;});
+    await s.step(1,st=>{st.bwe=282291;st.noFeedback=false;st.noAudioReport=false;st.remoteLoss=5/256;st.remoteLost=1;st.videoLoss=0;});
+    phase=1;reportAt=s.now+1000-282;
+    await s.step(1,st=>{st.remoteLoss=10/256;st.remoteLost+=1;});
+    const h=H(s),voice=h.quality.audioCapBps,fps=h.quality.videoFps;
+    assert.equal(h.quality.target,1,mode);assert.equal(h.quality.videoCapBps,24000,mode);
+    assert.equal(h.quality.measuredMotionRetained,true,mode+" pre-boundary");
+    phase=2;if(mode==="changed-sender")sender="replacement";
+    await s.step(1,st=>{if(mode==="severe"){st.remoteLoss=.12;st.remoteLost+=8;}});
+    if(mode==="same-held"||mode==="expired"){
+      assert.equal(h.quality.target,1,mode);
+      assert.equal(h.quality.videoCapBps,24000);assert.equal(h.quality.audioCapBps,voice);
+      assert.ok(h.quality.videoFps<=fps);assert.equal(h.quality.videoProbe,false);
+      assert.equal(h.audio.outboundLossLevel,3,"speech hold stays adverse");
+      assert.equal(h.quality.measuredMotionRetained,true);
+      if(mode==="expired"){
+        await s.step(1);
+        assert.equal(h.quality.measuredMotionRetained,false,"echo never renews original proof");
+      }
+    }else{
+      assert.equal(h.quality.measuredMotionRetained,false,mode);
+      if(mode==="severe")assert.equal(h.quality.target,0,mode);
+    }
+  }
+});
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");
