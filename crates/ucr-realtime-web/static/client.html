@@ -3544,15 +3544,26 @@ function ucrStartNativeRtpHealth(pc){
     // echo is eligible for matching only; it is never a new independent
     // observation. A real new downstream serial or raw ingress loss is
     // handled by the existing independent-report rules.
-    if((!cur.aRemoteFresh&&!cur.aRemoteEcho)||!Number.isFinite(cur.aRemoteLoss)||!m||!d||!m.heldSerial||d.serial!==m.heldSerial||
-       d.fraction!==m.merged||m.raw/256>=0.01||m.merged/256<0.01||
+    // Publisher RR writes and subscriber readings have independent serials.
+    // The authenticated actual-write receipt identifies which held sample
+    // contributed to this RR even if its independent downstream receipt
+    // expired or advanced to clean by the time getStats observes the RR.
+    // This is attribution only: an ambiguous/new adverse direction cannot
+    // support a duplicate classification, and it can never earn the
+    // current-direction proof used by the bounded camera.
+    const delta=d&&m?((d.serial-m.heldSerial)>>>0):0;
+    const matchingDirection=!!d&&!!m&&d.serial===m.heldSerial&&d.fraction===m.merged;
+    const cleanSuccessor=!!d&&delta>0&&delta<0x80000000&&d.fraction===0;
+    if((!cur.aRemoteFresh&&!cur.aRemoteEcho)||!Number.isFinite(cur.aRemoteLoss)||!m||
+       (d&&!matchingDirection&&!cleanSuccessor)||!m.heldSerial||
+       m.raw/256>=0.01||m.merged/256<0.01||
        Math.abs(cur.aRemoteLoss-m.merged/256)>1e-8||!Number.isFinite(cur.rtt)||cur.rtt<0||cur.rtt>0.5||
        !Number.isFinite(m.observedAt)||m.observedAt>now||now-m.observedAt>1500||
        (Number.isFinite(cur.aRemotePriorAt)&&m.observedAt-Math.max(100,cur.rtt*1000)<=cur.aRemotePriorAt))return null;
-    return m;
+    return {...m,matchingDirection,cleanSuccessor};
   }
   function ucrCurrentBorrowedAudioReport(m){
-    return m&&m.merged/256<0.08?m:null;
+    return m?.matchingDirection&&m.merged/256<0.08?m:null;
   }
 
   if(typeof ucrStartCallStateOwner==="function")ucrStartCallStateOwner();
@@ -3571,6 +3582,7 @@ function ucrStartNativeRtpHealth(pc){
     videoWindows.length=0;videoRepairAttempts=0;staleVideoSince=0;starvedNoted=false;
   }
   let cleanReports=0,outboundModerateSamples=0,lastOutboundReductionAt=0,lastOutboundSevereAt=0,lastOutboundProbeAbortAt=0;
+  let inboundCleanWindows=0;
   let echoPressureAt=0,echoPressureLevel=0;
   let isolatedAudioLoss=false,firstAdverseReport=false;
   const remoteReports=new Map();
@@ -5277,7 +5289,13 @@ function ucrStartNativeRtpHealth(pc){
           if(Number.isFinite(r.targetBitrate))cur.aTarget=r.targetBitrate;
         }
         else if(r.type==="media-source"){cur.aSrcEnergy=r.totalAudioEnergy??null;cur.aSrcLevel=r.audioLevel??null;}
-        else if(r.type==="inbound-rtp"){cur.aIn+=r.packetsReceived||0;cur.aInEnergy+=r.totalAudioEnergy||0;cur.aInDuration+=r.totalSamplesDuration||0;
+        else if(r.type==="inbound-rtp"){
+          // A single, known receive stream and its own distinct getStats
+          // observation anchor any early release of incoming speech pressure.
+          cur.audioReceiver=cur.audioReceiver===undefined&&r.id&&Number.isInteger(r.ssrc)&&
+            Number.isFinite(r.packetsLost)&&Number.isFinite(r.timestamp)?r.id+":"+r.ssrc:null;
+          cur.audioReceiveReportAt=r.timestamp;
+          cur.aIn+=r.packetsReceived||0;cur.aInEnergy+=r.totalAudioEnergy||0;cur.aInDuration+=r.totalSamplesDuration||0;
           cur.aInLevel=Math.max(cur.aInLevel??0,r.audioLevel??0);cur.aConcealed+=r.concealedSamples||0;cur.aLost+=r.packetsLost||0;
           const q=cur.neteq;q.samples+=r.totalSamplesReceived||0;q.silentConcealed+=r.silentConcealedSamples||0;q.events+=r.concealmentEvents||0;
           q.inserted+=r.insertedSamplesForDeceleration||0;q.removed+=r.removedSamplesForAcceleration||0;q.jbDelay+=r.jitterBufferDelay||0;
@@ -5360,7 +5378,7 @@ function ucrStartNativeRtpHealth(pc){
         if(selectedPairId!==null){
           // Keep the RTCP timestamp watermark. A cached report from the
           // old interface is not evidence about the new transport.
-          lastLossPressureAt=0;
+          lastLossPressureAt=0;inboundCleanWindows=0;
           // Keep the RTP counters for this peer. Changing only the selected
           // pair neither proves a recovery nor invalidates NetEq playout.
           resetVideoEvidence();lastVideoOpenAt=0;visibleAt=now;
@@ -5442,9 +5460,8 @@ function ucrStartNativeRtpHealth(pc){
     if(prev&&!health.pairChanged&&cur.aIn>=prev.aIn){
       const received=cur.aIn-prev.aIn,lost=Math.max(0,cur.aLost-prev.aLost);
       // >=10 packets: a 60 ms voice stream sends ~17 per second.
-      if(received+lost>=10&&lost/(received+lost)>=0.05)lastLossPressureAt=now;
+      if(received+lost>=10&&lost/(received+lost)>=0.05){lastLossPressureAt=now;inboundCleanWindows=0;}
     }
-    const audioPressure=lastLossPressureAt>0&&now-lastLossPressureAt<6000;
     // Remote inbound RTCP reports describe our outgoing audio, not the
     // audio we receive. Keep probes suppressed for a short quiet window.
     const remoteLoss=cur.aRemoteLoss;
@@ -5508,9 +5525,17 @@ function ucrStartNativeRtpHealth(pc){
     }else if(cur.aRemoteEcho&&remoteLoss>=0.01){
       // Sustained loss still blocks optional video and promotion, but does
       // not increment the independent-report counters or prove recovery.
-      cleanReports=0;echoPressureAt=now;
+      cleanReports=0;
+      // Preserve the original real loss hold. When the current subscriber
+      // has independently reported clean and the actual write proves this
+      // is just another publication of an already counted old held serial,
+      // it must not start another six-second echo hold. Unknown or still
+      // adverse downstream evidence keeps the ordinary fail-closed policy.
+      if(!(cur.aRemoteRepeatedHeld&&heldReport.cleanSuccessor)){
+        echoPressureAt=now;
+        echoPressureLevel=remoteLoss>=0.05?4:remoteLoss>=0.03?3:1;
+      }
       if(cur.aRemoteRepeatedHeld)firstAdverseReport=isolatedAudioLoss=false;
-      echoPressureLevel=remoteLoss>=0.05?4:remoteLoss>=0.03?3:1;
       // Do not renew independent loss timers on every echoed RR. Once
       // a genuinely new, lower-loss report arrives, the old echo must
       // not keep video black for another full six seconds.
@@ -5529,7 +5554,6 @@ function ucrStartNativeRtpHealth(pc){
       recent(lastOutboundReductionAt)?2:recent(lastOutboundLossPressureAt)?1:0;
     const outboundLevel=Math.max(independentLevel,recent(echoPressureAt)?echoPressureLevel:0);
     const outboundPressure=outboundLevel>0;
-    health.audio.lossPressure=audioPressure;
     health.audio.outboundLossPressure=outboundPressure;
     health.audio.outboundLossLevel=outboundLevel;
     health.audio.packetsLost=cur.aLost;
@@ -5539,6 +5563,27 @@ function ucrStartNativeRtpHealth(pc){
     if(health.pairChanged||!prev||now<=prev.at||now-prev.at>3000)queuedAudioWindows=0;
     queuedAudioWindows=bufferMs>=300?queuedAudioWindows+1:0;
     health.audio.queuePressure=queuedAudioWindows>=2;
+    // A one-way incoming packet burst can otherwise retain a stale camera
+    // restriction for six seconds after the authenticated receive path has
+    // recovered. Apply the SAME quiet duration/three-independent-observation
+    // rule used for outgoing speech, but require actual received packets
+    // without new loss, a distinct current receiver observation and genuine
+    // NetEq playout with low distortion. Missing counters/DTX, counter
+    // rollback, another loss, replaced receiver, hidden or checking path,
+    // queue/poor playout terminate this proof. No outgoing speech hold or
+    // bandwidth admission is affected; this only releases a completed local
+    // receive-loss episode, never weakens current protection.
+    const inboundQuiet=lastLossPressureAt>0&&prev&&cur.audioReceiver&&cur.audioReceiver===prev.audioReceiver&&
+      cur.audioReceiveReportAt>prev.audioReceiveReportAt&&now-prev.at>=700&&now-prev.at<=1500&&
+      cur.aIn-prev.aIn>=10&&cur.aLost===prev.aLost&&!health.pairChanged&&!document.hidden&&!restarting&&
+      cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&Number.isFinite(bufferMs)&&bufferMs<300&&
+      health.neteq.last?.concealedPct<5&&health.neteq.last?.concealedTotalPct<5;
+    inboundCleanWindows=inboundQuiet?Math.min(3,inboundCleanWindows+1):0;
+    if(inboundCleanWindows>=3&&now-lastLossPressureAt>=3000){
+      lastLossPressureAt=0;inboundCleanWindows=0;
+    }
+    health.audio.lossPressure=lastLossPressureAt>0&&now-lastLossPressureAt<6000;
     // SDP is a request. Reserve actual packet overhead if the browser
     // keeps sending shorter packets. Never infer savings from silence.
     const requested=typeof ucrVoicePtimeOf==="function"?ucrVoicePtimeOf(pc.remoteDescription?.sdp):20;

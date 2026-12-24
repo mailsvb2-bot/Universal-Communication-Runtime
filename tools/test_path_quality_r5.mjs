@@ -3093,7 +3093,7 @@ await check("R15 the stationary peer retains a moving floor on the same moderate
 await check("R15 a proven held downstream report cannot renew independent severe loss when cumulative Chrome stats move",async()=>{
   // TCP +140ms trace: the wire report was raw=0 / merged=33, one held
   // downlink sample. A renewed publication is not a new loss interval.
-  for(const mode of ["same-held","new-subscriber-report","new-epoch","raw-loss","missing","stale","fraction-mismatch","sender-changed","regressed-report"]){
+  for(const mode of ["same-held","direction-expired","clean-successor","both-directions-missing","new-adverse-direction","new-subscriber-report","new-epoch","raw-loss","missing","stale","fraction-mismatch","sender-changed","regressed-report"]){
     const s=audioQueue(senderWithFeedback(330000));s.remoteLost=0;
     const stats=s.c.peer.getStats;
     s.c.peer.getStats=async()=>{const rows=await stats();Object.assign(rows.get("oa"),{id:s.changedSender?"other":"audio",ssrc:17});return rows;};
@@ -3101,7 +3101,10 @@ await check("R15 a proven held downstream report cannot renew independent severe
     s.c.ucrRtpReceipt=()=>phase===1||phase===2?{
       flowing:2,delta:19,at:s.now,
       fast:{windows:3,sent:19,received:19,since:s.now-750,at:s.now},
-      directional:{fraction:33,serial:phase===2&&mode==="new-subscriber-report"?10:9,observedAt:s.now-100,receivedAt:s.now},
+      directional:mode==="both-directions-missing"||phase===2&&mode==="direction-expired"?null:
+        {fraction:phase===2&&mode==="clean-successor"?0:33,
+          serial:phase===2&&["new-subscriber-report","new-adverse-direction","clean-successor"].includes(mode)?10:9,
+          observedAt:s.now-100,receivedAt:s.now},
       merge:phase===2&&mode==="missing"?null:{raw:phase===2&&mode==="raw-loss"?1:0,
         merged:phase===2&&mode==="fraction-mismatch"?34:33,heldSerial:phase===2&&mode==="new-subscriber-report"?10:9,
         reportSerial:phase===2&&mode==="regressed-report"?10:10+phase,
@@ -3117,10 +3120,16 @@ await check("R15 a proven held downstream report cannot renew independent severe
     await s.step(1,st=>{st.remoteLoss=33/256;st.remoteLost+=1;if(mode==="sender-changed")st.changedSender=true;});
     assert.equal(h.audio.outboundLossLevel,4,"the same severe pressure still protects speech");
     assert.equal(h.last.cameraRecovery.cleanReportStreak,0,"duplicate report must never count as a clean observation");
-    assert.equal(h.last.cameraRecovery.feedback,mode==="same-held"?"echo":"independent",mode);
-    assert.equal(h.last.audioReportFresh,mode!=="same-held","all independent-measurement consumers must agree: "+mode);
-    if(mode==="same-held")assert.notEqual(h.voice.reason,"relayed-loss","one held downstream measurement cannot trigger a second independent speech loss experiment");
-    assert.equal(h.last.cameraRecovery.lossAgeMs,mode==="same-held"?1000:0,mode);
+    const duplicate=["same-held","direction-expired","clean-successor","both-directions-missing"].includes(mode);
+    assert.equal(h.last.cameraRecovery.feedback,duplicate?"echo":"independent",mode);
+    assert.equal(h.last.audioReportFresh,!duplicate,"all independent-measurement consumers must agree: "+mode);
+    if(duplicate)assert.notEqual(h.voice.reason,"relayed-loss","one held downstream measurement cannot trigger a second independent speech loss experiment");
+    assert.equal(h.last.cameraRecovery.lossAgeMs,duplicate?1000:0,mode);
+    assert.equal(h.quality.borrowedLossRetained,false,"a severe or unavailable downstream is not a camera permit");
+    if(mode==="clean-successor"){
+      assert.equal(h.last.cameraRecovery.echoPressureAgeMs,null,"a clean successor cannot renew the historic severe hold");
+      assert.equal(h.audio.outboundLossLevel,4,"existing independent speech hold stays in force");
+    }
     assert.equal(h.quality.videoProbe,false);
     phase=3;
     s.reportTimestamp=s.now;
@@ -3128,8 +3137,48 @@ await check("R15 a proven held downstream report cannot renew independent severe
     await s.step(1,st=>{st.reportTimestamp=st.now;st.remoteLoss=10/256;st.remoteLost+=1;});
     assert.equal(s.now-first,6000);
     assert.equal(h.last.cameraRecovery.feedback,"independent");
-    assert.equal(h.audio.outboundLossLevel,mode==="same-held"?3:4,"new moderate RR cannot inherit a duplicate severe lifetime: "+mode);
+    assert.equal(h.audio.outboundLossLevel,duplicate?3:4,"new moderate RR cannot inherit a duplicate severe lifetime: "+mode);
     assert.ok(h.quality.videoCapBps<=100000,"never promote on adverse evidence");
+  }
+});
+
+await check("R15 confirmed incoming speech recovery retires only its completed local loss hold",async()=>{
+  for(const mode of ["clean","ongoing-loss","late-correction","counter-missing","duplicate-stats","changed-receiver","ambiguous-receiver","queue","concealment","hidden","checking","missing-playout","outbound-severe"]){
+    const s=audioQueue(senderWithFeedback(320000)),pc=s.c.peer;
+    s.remoteLost=0;
+    let receiver="inbound-speech",reportAt=0,localLost=0,changed=false;
+    const raw=pc.getStats;
+    pc.getStats=async()=>{
+      const rows=await raw(),audio=rows.get("ia");
+      if(!(changed&&mode==="duplicate-stats"))reportAt=s.now;
+      Object.assign(audio,{id:receiver,ssrc:17,timestamp:reportAt,packetsLost:localLost});
+      if(changed&&mode==="counter-missing")delete audio.packetsLost;
+      if(changed&&mode==="ambiguous-receiver")rows.set("ia2",{...audio,id:"other",ssrc:18,packetsReceived:0,packetsLost:0,totalSamplesReceived:0,jitterBufferEmittedCount:0,jitterBufferDelay:0});
+      if(changed&&mode==="missing-playout")delete audio.jitterBufferEmittedCount;
+      return rows;
+    };
+    await s.step(8);const h=H(s);
+    await s.step(1,()=>{localLost=8;});
+    assert.equal(h.audio.lossPressure,true,mode+" initial measured loss remains protected");
+    for(let i=0;i<3;i++)await s.step(1,st=>{
+      if(i===1){
+        changed=true;
+        if(mode==="changed-receiver")receiver="replacement";
+        if(mode==="hidden")st.c.document.hidden=true;
+        if(mode==="checking")st.pair="in-progress";
+        if(mode==="queue")st.bufferMs=500;
+      }
+      if(mode==="ongoing-loss"&&i===1)localLost++;
+      if(mode==="late-correction"&&i===1)localLost--;
+      if(mode==="concealment"&&i===1)st.concealed+=4800;
+      if(mode==="outbound-severe"&&i===1){st.remoteLoss=.08;st.remoteLost++;}
+    });
+    const clean=mode==="clean"||mode==="outbound-severe";
+    assert.equal(h.audio.lossPressure,!clean,mode+" requires three distinct healthy current receive windows");
+    if(mode==="outbound-severe"){
+      assert.equal(h.audio.outboundLossLevel,4,"outbound severe hold is an independent guard");
+      assert.equal(h.quality.target,0,"incoming recovery cannot authorize camera against severe outbound pressure");
+    }
   }
 });
 
