@@ -4066,5 +4066,64 @@ await check("R15 actual mixed epoch RR may retain only the same flowing 24k came
   }
 });
 
+await check("R15 exact first 13/256 receipt at 232439 bps retains only the already primed motion",async()=>{
+  const s=audioQueue(senderWithFeedback(232439)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+  const raw=pc.getStats;let phase=0;
+  pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:"speech",ssrc:17});
+    Object.assign(rows.get("ov"),{id:"camera",ssrc:18,pliCount:0});if(s.noAudioReport)rows.delete("ra");
+    Object.assign(rows.get("ia"),{id:"incoming",ssrc:19,packetsLost:0,timestamp:s.now,packetsDiscarded:phase?2:0});
+    return rows;};
+  s.c.ucrRtpReceipt=()=>({version:6,flowing:0,delta:8,at:s.now,
+    directional:{serial:1,fraction:9,observedAt:s.now-269,receivedAt:s.now-177},
+    fast:{windows:2,sent:25,received:24,since:s.now-700,at:s.now-177},
+    motionIngress:{windows:2,sent:25,received:24,since:s.now-700,at:s.now-177}});
+  s.rtt=.18;s.fixedPackets=true;
+  await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+  await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;});
+  phase=1;await s.step(1,st=>{st.bwe=232439;st.noFeedback=false;st.noAudioReport=false;st.remoteLoss=13/256;st.remoteLost=4;st.videoLoss=0;st.concealed+=2434;});
+  const h=H(s),proof=h.last.cameraRecovery.motionFloorDecision;
+  assert.equal(h.quality.target,1);assert.equal(h.quality.videoCapBps,24000);
+  assert.equal(h.audio.outboundLossLevel,4,"the visual floor never clears the voice hold");
+  assert.equal(h.neteq.last.concealedPct,5.07);assert.equal(h.neteq.last.discarded,2);
+  assert.equal(h.quality.measuredMotionRetained,true);assert.equal(proof.block,null);
+  assert.equal(proof.primeObserved,true);assert.equal(proof.primeSameTrack,true);assert.equal(proof.motionDurationMs,523);
+  assert.equal(h.last.cameraRecovery.severeReportStreak,1);
+});
+
+await check("R15 stats owner counts independent adverse and clean reports even during camera mutation",async()=>{
+  for(const mode of ["second-adverse","cached-adverse","echo-adverse","independent-clean","cached-clean","low-budget","severe-loss","route-rebound"]){
+    const s=audioQueue(senderWithFeedback(350000)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let route="p";pc.getStats=async()=>{const r=await raw();Object.assign(r.get("oa"),{id:"speech",ssrc:17});
+      Object.assign(r.get("ov"),{id:"camera",ssrc:18,pliCount:0});r.get("t").selectedCandidatePairId=route;r.set(route,r.get("p"));return r;};
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(12,st=>{st.remoteLoss=0;st.videoLoss=0;});
+    const h=H(s),video=pc.getSenders()[1],setParams=video.setParameters,voice=h.quality.audioCapBps;
+    assert.equal(h.quality.target,1);assert.equal(h.quality.videoCapBps,100000);
+    const cleanMode=mode.endsWith("clean");
+    if(cleanMode){await s.step(1,st=>{st.remoteLoss=13/256;st.remoteLost=4;});assert.equal(h.quality.target,1);}
+    let finish;video.setParameters=p=>new Promise(resolve=>{finish=()=>resolve(setParams(p));});
+    const mutation=s.c.window.__ucrApplyNativeCameraIntent();assert.equal(typeof finish,"function");
+    if(mode==="cached-clean")s.reportTimestamp=s.now;
+    await s.step(1,st=>{st.remoteLoss=cleanMode?0:13/256;st.remoteLost=4;});
+    assert.equal(h.audio.outboundLossLevel,4,"the measured pressure hold never clears on one report");
+    assert.equal(h.last.cameraRecovery.severeReportStreak,mode==="independent-clean"?0:1,mode);
+    assert.equal(h.last.cameraRecovery.motionFloorDecision,null,"no previous decision claimed for a busy tick");
+    if(mode==="cached-adverse")s.reportTimestamp=s.now;
+    else s.reportTimestamp=null;
+    if(mode==="route-rebound")route="new-route";
+    finish();await mutation;video.setParameters=setParams;
+    await s.step(1,st=>{
+      st.remoteLoss=mode==="severe-loss"?.22:mode==="cached-adverse"||mode==="echo-adverse"?13/256:15/256;
+      if(mode!=="cached-adverse"&&mode!=="echo-adverse")st.remoteLost+=4;
+      if(mode==="low-budget")st.bwe=90000;
+    });
+    const retain=mode==="independent-clean"||mode==="cached-adverse"||mode==="echo-adverse";
+    assert.equal(h.quality.target,retain?1:0,mode);
+    assert.equal(h.audio.outboundLossLevel,4,"original severe hold remains");
+    assert.equal(h.last.cameraRecovery.severeReportStreak,retain||mode==="route-rebound"?1:2,mode);
+    if(retain){assert.equal(h.quality.videoCapBps,24000);assert.equal(h.quality.audioCapBps,voice);assert.equal(h.quality.videoProbe,false);}
+  }
+});
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");

@@ -3987,8 +3987,6 @@ function ucrStartNativeRtpHealth(pc){
       health.quality.decisionGaps=(health.quality.decisionGaps||0)+1;
     }
     lastDecisionAt=now;
-    // Independent receiver reports only; a cached RR is not a second one.
-    if(cur.aRemoteFresh)severeLossTicks=cur.aRemoteLoss>=0.05?severeLossTicks+1:0;
     const validBwe=Number.isFinite(bwe)&&bwe>=0;
     // An absent estimate is not adverse evidence by itself. But a severe
     // independent speech loss report still requires shedding optional video
@@ -4574,21 +4572,33 @@ function ucrStartNativeRtpHealth(pc){
       health.audio.freshPlayout&&!health.audio.queuePressure&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
       health.neteq.last?.concealedPct<5&&health.neteq.last?.concealedTotalPct<5&&health.neteq.last?.discarded===0;
-    const boundedMotionProof=directMedia&&!screenSender&&validBwe&&(existingMotion||primedMotion)&&
-      !qualityProbing&&!smallPicture&&!decisionGap&&!document.hidden&&!health.pairChanged&&
-      cur.audioSender&&cur.audioSender===prev?.audioSender&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
-      (cur.ice==="connected"||cur.ice==="completed")&&canSendCamera()&&!cur.videoCpuLimited&&
-      health.audio.freshPlayout&&!health.audio.queuePressure&&(!health.audio.lossPressure||receiveSpeechFloor)&&
-      Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10&&
-      Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
-      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&(!cur.aRemoteEcho||(calmLowEcho||retainedModerateEcho)&&existingMotion||cappedRepairMotion&&calmRepairEcho||
-        repeatedBorrow&&cur.aRemoteLoss<0.05)&&
-      cur.vRemoteLoss!==null&&(cur.vRemoteLoss<0.01||cappedRepairMotion||mildExistingMotion)&&
-      lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
-      (cappedRepairMotion||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500)&&
-      (independentMotion||floorBridge||canonicalHeldMotion&&retainedModerateEcho)&&
-      health.voice.measuredWireBps>0&&bwe*0.85>=reserve(primedMotion?Math.max(voiceCap,audioTierBps[tierFor]):voiceCap)+28000+5*motionOverhead;
-    const retainMeasuredMotion=!!boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion||mildExistingMotion);
+    // Keep a single ordered proof decision. Diagnostics expose only the
+    // failed guard and bounded counts/booleans from THIS stats sample, not
+    // sender identities, timestamps or a cached prior camera decision.
+    const motionFloorBlock=!directMedia||screenSender?"scope":!validBwe?"estimate":
+      !(existingMotion||primedMotion)?"camera-owner":
+      qualityProbing||smallPicture||decisionGap||document.hidden||health.pairChanged?"decision-context":
+      !cur.audioSender||cur.audioSender!==prev?.audioSender||cur.pair!=="succeeded"||cur.dtls!=="connected"||
+      (cur.ice!=="connected"&&cur.ice!=="completed")?"route-owner":
+      !canSendCamera()||cur.videoCpuLimited?"camera-intent":
+      !health.audio.freshPlayout||health.audio.queuePressure||(health.audio.lossPressure&&!receiveSpeechFloor)||
+      !Number.isFinite(health.neteq.last?.concealedPct)||health.neteq.last.concealedPct>=10||
+      !Number.isFinite(health.neteq.last?.jbMs)||health.neteq.last.jbMs>=300?"local-speech":
+      cur.aRemoteLoss===null||!(cur.aRemoteLoss<0.08)||!( !cur.aRemoteEcho||
+        (calmLowEcho||retainedModerateEcho)&&existingMotion||cappedRepairMotion&&calmRepairEcho||
+        repeatedBorrow&&cur.aRemoteLoss<0.05)?"remote-speech":
+      cur.vRemoteLoss===null||!(cur.vRemoteLoss<0.01||cappedRepairMotion||mildExistingMotion)?"video-feedback":
+      !(lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500)||
+      !(cappedRepairMotion||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500)?"video-progress":
+      !(independentMotion||floorBridge||canonicalHeldMotion&&retainedModerateEcho)?"motion-sample":
+      !(health.voice.measuredWireBps>0&&bwe*0.85>=reserve(primedMotion?Math.max(voiceCap,audioTierBps[tierFor]):voiceCap)+28000+5*motionOverhead)?"wire-reserve":null;
+    const boundedMotionProof=motionFloorBlock===null;
+    const retainMeasuredMotion=boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion||mildExistingMotion);
+    cur.motionFloorDecision={block:motionFloorBlock??(outboundLevel===0?"no-pressure":
+      retainMeasuredMotion?null:"video-ceiling"),primed:!!primedLowStartup,primeObserved:startupPrimeObserved,
+      primeSameTrack:!!startupPrimedTrack&&pc.getSenders().some(s=>s===startupPrimedSender&&s.track===startupPrimedTrack),
+      primeSealedProgress:cur.sealedVideo>startupPrimeSealed,primeWindow:!!motion&&motion.since>=startupPrimeAt,
+      motionDurationMs:motion&&Number.isFinite(motion.at)&&Number.isFinite(motion.since)?Math.max(0,Math.min(3000,motion.at-motion.since)):null};
     health.quality.measuredMotionRetained=retainMeasuredMotion;
     health.quality.historicalHeldFloor=!!(retainMeasuredMotion&&retainedModerateEcho&&matchingHistorical);
     health.quality.directionalReceiveFloor=!!(retainMeasuredMotion&&receiveSpeechFloor);
@@ -5926,6 +5936,11 @@ function ucrStartNativeRtpHealth(pc){
       cur.aRemoteFresh=false;
       cur.aRemoteEcho=true;
     }
+    // Observe pressure once at the normalized stats owner, even when a
+    // pending camera/voice mutation prevents applying a decision this tick.
+    // No repeated/held/missing report may create or clear a consecutive
+    // adverse sample. The original six-second loss hold remains separate.
+    if(cur.aRemoteFresh)severeLossTicks=remoteLoss>=0.05?Math.min(2,severeLossTicks+1):0;
     if(cur.aRemoteFresh){
       // A genuinely independent measurement supersedes an echoed fraction,
       // including a clean RR. Keep the original measured loss timers below;
@@ -6541,8 +6556,8 @@ function ucrStartNativeRtpHealth(pc){
     const age=t=>Number.isFinite(t)&&t>0&&now>=t?now-t:null;
     const cameraRecovery={
       feedback:cur.aRemoteRepeatedHeld||cur.aRemoteEcho?"echo":cur.aRemoteFresh?"independent":cur.aRemoteLoss===null?"missing":"cached",
-      exactHistoricalEcho:cur.aRemoteHistoricalHeld===true,
-      cleanReportStreak:cleanReports,
+      exactHistoricalEcho:cur.aRemoteHistoricalHeld===true,motionFloorDecision:cur.motionFloorDecision??null,
+      cleanReportStreak:cleanReports,severeReportStreak:severeLossTicks,
       lossAgeMs:age(lastOutboundLossPressureAt),echoPressureAgeMs:age(echoPressureAt),independentLossLevel:independentLevel,
       repairAgeMs:age(sampledRepair?.at),
       repairOnSampledPair:sampledRepair&&pair&&age(sampledRepair.at)!==null?sampledRepair.pairId===pairId:null,

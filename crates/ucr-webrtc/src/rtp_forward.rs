@@ -1896,8 +1896,22 @@ async fn write_subscriber_repair(
                 })
         })
     };
+    // The existing visual batch budget is not an audio write deadline.
+    // Only the authorized, opt-in TWCC retransmit receives a speech repair
+    // deadline; ordinary speech and its conventional NACK path keep their
+    // original lifetime even if a caller carries a visual deadline.
+    let policy = if twcc_guard.is_some() {
+        if kind != RtpRouteKind::Audio {
+            return None;
+        }
+        SubscriberWritePolicy::OptionalSpeechRepair(deadline?)
+    } else {
+        SubscriberWritePolicy::Ordinary(deadline)
+    };
     let bytes = packet.marshal_size();
-    if deadline.is_some_and(|at| tokio::time::Instant::now() >= at)
+    if policy
+        .deadline(kind)
+        .is_some_and(|at| tokio::time::Instant::now() >= at)
         || !current()
         || charge_route(source.0, source.1, recipient.0, recipient.1, kind, bytes).is_err()
         || (twcc_guard.is_some() && !current())
@@ -1906,7 +1920,7 @@ async fn write_subscriber_repair(
     }
     let write = write_subscriber_rtp(
         kind,
-        deadline,
+        policy,
         local,
         packet,
         Some((source.1, None)),
@@ -2830,9 +2844,25 @@ fn observe_subscriber_twcc_at(
     candidate
 }
 
+#[derive(Clone, Copy)]
+enum SubscriberWritePolicy {
+    Ordinary(Option<tokio::time::Instant>),
+    OptionalSpeechRepair(tokio::time::Instant),
+}
+
+impl SubscriberWritePolicy {
+    fn deadline(self, kind: RtpRouteKind) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Ordinary(deadline) if kind.is_video() => deadline,
+            Self::Ordinary(_) => None,
+            Self::OptionalSpeechRepair(deadline) => Some(deadline),
+        }
+    }
+}
+
 async fn write_subscriber_rtp(
     kind: RtpRouteKind,
-    deadline: Option<tokio::time::Instant>,
+    policy: SubscriberWritePolicy,
     local: &TrackLocalStaticRTP,
     packet: &webrtc::rtp::packet::Packet,
     source: Option<(&Arc<RtpEndpoint>, Option<u64>)>,
@@ -2853,9 +2883,9 @@ async fn write_subscriber_rtp(
         let extension = HeaderExtension::TransportCc(TransportCcExtension {
             transport_sequence: twcc_seq(ticket),
         });
-        let mut outcome = media_write(
+        let mut outcome = subscriber_media_write(
             kind,
-            deadline,
+            policy,
             local.write_rtp_with_extensions_attributes(packet, &[extension], &attributes),
         )
         .await;
@@ -2869,7 +2899,7 @@ async fn write_subscriber_rtp(
         }
         outcome
     } else {
-        media_write(kind, deadline, local.write_rtp(packet)).await
+        subscriber_media_write(kind, policy, local.write_rtp(packet)).await
     }
 }
 
@@ -3039,7 +3069,7 @@ async fn forward_subscriber_write(
 ) {
     let write = write_subscriber_rtp(
         kind,
-        None,
+        SubscriberWritePolicy::Ordinary(None),
         local,
         packet,
         Some((
@@ -3082,15 +3112,34 @@ async fn media_write(
     batch_deadline: Option<tokio::time::Instant>,
     write: impl std::future::Future<Output = Result<usize, webrtc::Error>>,
 ) -> RtpWriteOutcome {
-    if !kind.is_video() && batch_deadline.is_none() {
-        return RtpWriteOutcome::from_write(write.await); // ordinary speech unchanged
+    if !kind.is_video() {
+        return RtpWriteOutcome::from_write(write.await);
     }
-    let per_write = tokio::time::Instant::now()
-        + if kind.is_video() {
-            RTP_VISUAL_WRITE_TIMEOUT
-        } else {
-            RTP_SPEECH_REPAIR_BATCH_TIMEOUT
-        };
+    bounded_media_write(RTP_VISUAL_WRITE_TIMEOUT, batch_deadline, write).await
+}
+
+async fn subscriber_media_write(
+    kind: RtpRouteKind,
+    policy: SubscriberWritePolicy,
+    write: impl std::future::Future<Output = Result<usize, webrtc::Error>>,
+) -> RtpWriteOutcome {
+    match policy {
+        SubscriberWritePolicy::Ordinary(visual_deadline) => {
+            media_write(kind, visual_deadline, write).await
+        }
+        SubscriberWritePolicy::OptionalSpeechRepair(deadline) => {
+            debug_assert_eq!(kind, RtpRouteKind::Audio);
+            bounded_media_write(RTP_SPEECH_REPAIR_BATCH_TIMEOUT, Some(deadline), write).await
+        }
+    }
+}
+
+async fn bounded_media_write(
+    timeout: Duration,
+    batch_deadline: Option<tokio::time::Instant>,
+    write: impl std::future::Future<Output = Result<usize, webrtc::Error>>,
+) -> RtpWriteOutcome {
+    let per_write = tokio::time::Instant::now() + timeout;
     let deadline = batch_deadline.map_or(per_write, |at| at.min(per_write));
     if deadline <= tokio::time::Instant::now() {
         return RtpWriteOutcome {
@@ -9424,23 +9473,36 @@ mod fast_audio_receipt_tests {
     #[tokio::test]
     async fn optional_speech_repair_yields_at_its_deadline_without_cutting_normal_speech() {
         let deadline = tokio::time::Instant::now() + RTP_SPEECH_REPAIR_BATCH_TIMEOUT;
-        let stalled =
-            media_write(RtpRouteKind::Audio, Some(deadline), std::future::pending()).await;
+        let stalled = subscriber_media_write(
+            RtpRouteKind::Audio,
+            SubscriberWritePolicy::OptionalSpeechRepair(deadline),
+            std::future::pending(),
+        )
+        .await;
         assert!(stalled.timed_out && !stalled.accepted && !stalled.transmitted);
         let polled = std::cell::Cell::new(false);
-        let late = media_write(RtpRouteKind::Audio, Some(deadline), async {
-            polled.set(true);
-            Ok(10)
-        })
+        let late = subscriber_media_write(
+            RtpRouteKind::Audio,
+            SubscriberWritePolicy::OptionalSpeechRepair(deadline),
+            async {
+                polled.set(true);
+                Ok(10)
+            },
+        )
         .await;
         assert!(
             late.timed_out && !polled.get(),
             "expired optional repair cannot submit another write"
         );
-        let normal = media_write(RtpRouteKind::Audio, None, async {
-            tokio::time::sleep(RTP_SPEECH_REPAIR_BATCH_TIMEOUT + Duration::from_millis(5)).await;
-            Ok(10)
-        })
+        let normal = subscriber_media_write(
+            RtpRouteKind::Audio,
+            SubscriberWritePolicy::Ordinary(Some(deadline)),
+            async {
+                tokio::time::sleep(RTP_SPEECH_REPAIR_BATCH_TIMEOUT + Duration::from_millis(5))
+                    .await;
+                Ok(10)
+            },
+        )
         .await;
         assert!(
             normal.transmitted && !normal.timed_out,
