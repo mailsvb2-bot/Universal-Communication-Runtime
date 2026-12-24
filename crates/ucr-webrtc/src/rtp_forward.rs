@@ -14,7 +14,7 @@
 //! (> [`RTP_ROUTE_MAX_AGE`]) snapshot forwards nothing (fail closed).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, LazyLock, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -263,6 +263,7 @@ static RTP_TWCC_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_AUDIO_RECEIVED: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_AUDIO_LOST: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_STALE: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_MIXED_PROOF: AtomicU64 = AtomicU64::new(0);
 static RTP_RELAYED_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_LOSS_RELAY_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 // Dispatch counts are not peer-delivery counts. No identities or payloads.
@@ -585,6 +586,7 @@ pub struct RtpForwardCounters {
     pub twcc_audio_received: u64,
     pub twcc_audio_lost: u64,
     pub twcc_stale: u64,
+    pub twcc_mixed_proof: u64,
     pub relayed_loss_reports: u64,
     pub loss_relay_timeouts: u64,
     pub receipt_accepted: u64,
@@ -634,6 +636,7 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
         twcc_audio_received: RTP_TWCC_AUDIO_RECEIVED.load(Ordering::Relaxed),
         twcc_audio_lost: RTP_TWCC_AUDIO_LOST.load(Ordering::Relaxed),
         twcc_stale: RTP_TWCC_STALE.load(Ordering::Relaxed),
+        twcc_mixed_proof: RTP_TWCC_MIXED_PROOF.load(Ordering::Relaxed),
         relayed_loss_reports: RTP_RELAYED_LOSS_REPORTS.load(Ordering::Relaxed),
         loss_relay_timeouts: RTP_LOSS_RELAY_TIMEOUTS.load(Ordering::Relaxed),
         receipt_accepted: RTP_RECEIPT_ACCEPTED.load(Ordering::Relaxed),
@@ -1698,7 +1701,7 @@ async fn serve_subscriber_nack(
             deadline,
             local,
             &packet,
-            source.as_ref().map(|(_, owner)| owner),
+            source.as_ref().map(|(_, owner)| (owner, None)),
             endpoint,
             stamp,
         )
@@ -2156,7 +2159,7 @@ async fn forward_track(
                 continue;
             }
             forward_subscriber_write(
-                (&source_id, &own),
+                (&source_id, &own, current_ingress, stream_revision),
                 (target_id, target),
                 kind,
                 stamp,
@@ -2201,6 +2204,7 @@ struct TwccLedger {
     next: usize,
     entries: HashMap<u16, TwccEntry>,
     feedback_watermark: Option<(u8, u32)>,
+    clean_audio: Option<TwccCleanRun>,
 }
 
 struct TwccEntry {
@@ -2213,6 +2217,54 @@ struct TwccEntry {
     nonempty: bool,
     wire: bool,
     accepted: bool,
+    // Only the original advancing forward-track path can prove current
+    // speech; retransmissions remain transport diagnostics, never new speech.
+    primary_revision: Option<u64>,
+}
+
+#[derive(Clone)]
+struct TwccCleanPacket {
+    ticket: usize,
+    seq: u16,
+    at: u64,
+    nonempty: bool,
+}
+
+struct TwccCleanRun {
+    source: Weak<RtpEndpoint>,
+    stamp: LegStamp,
+    revision: u64,
+    samples: VecDeque<TwccCleanPacket>,
+}
+
+#[derive(Clone)]
+struct TwccCleanProof {
+    source: Weak<RtpEndpoint>,
+    stamp: LegStamp,
+    revision: u64,
+    last: TwccCleanPacket,
+    expected: u16,
+}
+
+impl TwccCleanRun {
+    fn proof(&self, now: u64) -> Option<TwccCleanProof> {
+        let last = self.samples.back()?;
+        // Observe at the actual last egress write, not time a delayed RTCP
+        // report happened to arrive. No report can extend past this clock.
+        if !last.nonempty || now.checked_sub(last.at)? > 450 {
+            return None;
+        }
+        let first = self.samples.iter().find(|row| row.nonempty)?;
+        let expected =
+            u16::try_from(self.samples.iter().filter(|row| row.nonempty).count()).ok()?;
+        (expected >= 8 && last.at.checked_sub(first.at)? >= 120).then_some(TwccCleanProof {
+            source: self.source.clone(),
+            stamp: self.stamp,
+            revision: self.revision,
+            last: last.clone(),
+            expected,
+        })
+    }
 }
 
 impl TwccLedger {
@@ -2242,9 +2294,65 @@ impl TwccLedger {
                 nonempty: !packet.payload.is_empty(),
                 wire: false,
                 accepted: false,
+                primary_revision: None,
             },
         );
         ticket
+    }
+
+    fn mark_primary(&mut self, ticket: usize, revision: Option<u64>) {
+        if let Some(row) = self.entries.get_mut(&twcc_seq(ticket))
+            && row.ticket == ticket
+        {
+            row.primary_revision = revision;
+        }
+    }
+
+    fn observe_clean_audio(&mut self, row: &TwccEntry, received: bool) {
+        if row.kind != RtpRouteKind::Audio {
+            return;
+        }
+        // A duplicate/repair can demonstrate transport only; it is not a
+        // new independently received media sample. Fail closed on loss.
+        let Some(revision) = row.primary_revision.filter(|_| received) else {
+            self.clean_audio = None;
+            return;
+        };
+        let step = |run: &TwccCleanRun| {
+            run.source.ptr_eq(&row.source)
+                && run.stamp == row.stamp
+                && run.revision == revision
+                && run.samples.back().is_some_and(|last| {
+                    last.seq.wrapping_add(1) == row.rtp_seq
+                        && row.at >= last.at
+                        && row.at - last.at <= 450
+                        && row.ticket.wrapping_sub(last.ticket) < usize::MAX / 2
+                        && row.ticket != last.ticket
+                })
+        };
+        if !self.clean_audio.as_ref().is_some_and(step) {
+            self.clean_audio = Some(TwccCleanRun {
+                source: row.source.clone(),
+                stamp: row.stamp,
+                revision,
+                samples: VecDeque::new(),
+            });
+        }
+        let run = self.clean_audio.as_mut().expect("run just allocated");
+        run.samples.push_back(TwccCleanPacket {
+            ticket: row.ticket,
+            seq: row.rtp_seq,
+            at: row.at,
+            nonempty: row.nonempty,
+        });
+        while run.samples.len() > 32
+            || run
+                .samples
+                .front()
+                .is_some_and(|first| row.at.saturating_sub(first.at) > 450)
+        {
+            run.samples.pop_front();
+        }
     }
 
     fn mark_wire(&mut self, ticket: usize, seq: u16) {
@@ -2285,7 +2393,16 @@ impl TwccLedger {
                         && at.checked_sub(row.at).is_some_and(|age| age <= TWCC_TTL_MS)
                 })
         });
+        if !has_current && self.feedback_watermark.is_some() {
+            self.clean_audio = None;
+        }
         if has_current {
+            if self
+                .feedback_watermark
+                .is_some_and(|(count, _)| report.fb_pkt_count.wrapping_sub(count) != 1)
+            {
+                self.clean_audio = None;
+            }
             self.feedback_watermark = Some((report.fb_pkt_count, report.reference_time));
         }
         has_current
@@ -2359,12 +2476,22 @@ fn observe_subscriber_twcc(
     endpoint: &Arc<RtpEndpoint>,
     report: &TransportLayerCc,
 ) {
+    observe_subscriber_twcc_at(subscriber, endpoint, report, now_ms());
+}
+fn observe_subscriber_twcc_at(
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    report: &TransportLayerCc,
+    now: u64,
+) {
     let Some(ledger) = &endpoint.twcc else { return };
     let Some(statuses) = twcc_statuses(report) else {
+        if let Ok(mut ledger) = ledger.lock() {
+            ledger.clean_audio = None;
+        }
         return;
     };
     RTP_TWCC_REPORTS.fetch_add(1, Ordering::Relaxed);
-    let now = now_ms();
     let entries = ledger
         .lock()
         .ok()
@@ -2377,8 +2504,13 @@ fn observe_subscriber_twcc(
                 .enumerate()
                 .filter_map(|(i, received)| {
                     let offset = u16::try_from(i).ok()?;
-                    let entry =
-                        ledger.take(report.base_sequence_number.wrapping_add(offset), now)?;
+                    let Some(entry) =
+                        ledger.take(report.base_sequence_number.wrapping_add(offset), now)
+                    else {
+                        ledger.clean_audio = None;
+                        return None;
+                    };
+                    ledger.observe_clean_audio(&entry, received);
                     Some((entry, received))
                 })
                 .collect::<Vec<_>>()
@@ -2419,17 +2551,18 @@ async fn write_subscriber_rtp(
     deadline: Option<tokio::time::Instant>,
     local: &TrackLocalStaticRTP,
     packet: &webrtc::rtp::packet::Packet,
-    source: Option<&Arc<RtpEndpoint>>,
+    source: Option<(&Arc<RtpEndpoint>, Option<u64>)>,
     endpoint: &Arc<RtpEndpoint>,
     stamp: LegStamp,
 ) -> RtpWriteOutcome {
     let ticket = source
         .zip(endpoint.twcc.as_ref())
-        .and_then(|(source, ledger)| {
-            ledger
-                .lock()
-                .ok()
-                .map(|mut ledger| ledger.reserve(kind, source, stamp, packet, now_ms()))
+        .and_then(|((source, revision), ledger)| {
+            ledger.lock().ok().map(|mut ledger| {
+                let ticket = ledger.reserve(kind, source, stamp, packet, now_ms());
+                ledger.mark_primary(ticket, revision);
+                ticket
+            })
         });
     if let Some(ticket) = ticket {
         let attributes = webrtc::interceptor::Attributes::from([(TWCC_TICKET, ticket)]);
@@ -2609,7 +2742,7 @@ async fn record_subscriber_egress(
 }
 
 async fn forward_subscriber_write(
-    source: (&str, &Arc<RtpEndpoint>),
+    source: (&str, &Arc<RtpEndpoint>, Option<(u64, u64)>, u64),
     recipient: (&str, &Arc<RtpEndpoint>),
     kind: RtpRouteKind,
     stamp: LegStamp,
@@ -2622,13 +2755,16 @@ async fn forward_subscriber_write(
         None,
         local,
         packet,
-        Some(source.1),
+        Some((
+            source.1,
+            (source.2 == Some((stamp.generations.0, stamp.epoch.0))).then_some(source.3),
+        )),
         recipient.1,
         stamp,
     )
     .await;
     count_rtp_write(&write, flow);
-    record_subscriber_egress(source, recipient, kind, stamp, packet, &write).await;
+    record_subscriber_egress((source.0, source.1), recipient, kind, stamp, packet, &write).await;
 }
 
 /// SFU transmission is distinct from valid ingress and from receiver playout.
@@ -2863,6 +2999,7 @@ impl StreamFeedback {
         {
             loss.reports.clear();
             loss.transmitted_audio = None;
+            loss.twcc_published = None;
             let revision = self
                 .binding_revision
                 .fetch_add(1, Ordering::AcqRel)
@@ -3101,6 +3238,17 @@ struct SubscriberLoss {
     next_serial: u32,
     transmitted_audio: Option<TransmittedAudioReport>,
     next_report_serial: u32,
+    // Independent transport receipt is never inserted into RR reports or held
+    // speech pressure. This caches only the opaque identity in the same owner.
+    twcc_published: Option<TwccPublished>,
+}
+
+struct TwccPublished {
+    receiver: Weak<RtpEndpoint>,
+    stamp: LegStamp,
+    revision: u64,
+    ticket: usize,
+    serial: u32,
 }
 
 struct TransmittedAudioReport {
@@ -4015,6 +4163,69 @@ fn direct_audio_observation_checked(
     })
 }
 
+// Only V6 mixed publisher evidence can use the current independent zero.
+// A real subscriber RR, especially an adverse/held one, always wins. The
+// existing RR writer and voice loss hold never see this transport observation.
+fn direct_audio_twcc_observation(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    now: u64,
+) -> Option<AudioDownlinkObservation> {
+    let (subscriber, receiver) = direct_audio_route(id, publisher)?;
+    let stream = publisher.feedback(RtpRouteKind::Audio);
+    let mut loss = stream.loss.lock().ok()?;
+    loss.retain_current(id, publisher, RtpRouteKind::Audio);
+    if stream.ssrc.load(Ordering::Relaxed) == 0 || loss.reports.contains_key(&subscriber) {
+        return None;
+    }
+    let ledger = receiver.twcc.as_ref()?.lock().ok()?;
+    let proof = ledger.clean_audio.as_ref()?.proof(now)?;
+    if !proof.source.ptr_eq(&Arc::downgrade(publisher))
+        || proof.revision != stream.binding_revision.load(Ordering::Acquire)
+        || !receiver.audio_history.lock().ok().is_some_and(|history| {
+            valid_history_leg(
+                &history,
+                (id, publisher),
+                (&subscriber, &receiver),
+                RtpRouteKind::Audio,
+                proof.stamp,
+            )
+        })
+    {
+        return None;
+    }
+    let age = u16::try_from(now.checked_sub(proof.last.at)?).ok()?;
+    let identity = Arc::downgrade(&receiver);
+    let serial = if let Some(prior) = loss.twcc_published.as_ref()
+        && prior.receiver.ptr_eq(&identity)
+        && prior.stamp == proof.stamp
+        && prior.revision == proof.revision
+        && prior.ticket == proof.last.ticket
+    {
+        prior.serial
+    } else {
+        loss.next_serial = loss.next_serial.wrapping_add(1).max(1);
+        let serial = loss.next_serial;
+        loss.twcc_published = Some(TwccPublished {
+            receiver: identity,
+            stamp: proof.stamp,
+            revision: proof.revision,
+            ticket: proof.last.ticket,
+            serial,
+        });
+        serial
+    };
+    drop(ledger);
+    Some(AudioDownlinkObservation {
+        receiver,
+        stamp: proof.stamp,
+        fraction: 0,
+        age_ms: age,
+        serial,
+        interval: Some((proof.expected, 0)),
+    })
+}
+
 #[cfg(test)]
 fn direct_audio_observation(
     id: &str,
@@ -4179,10 +4390,46 @@ fn audio_receipt_provenance(
     epoch: u64,
     now: u64,
 ) -> crate::e2ee_bridge::AudioReceiptProvenance {
+    audio_receipt_provenance_with_twcc(
+        id,
+        publisher,
+        mode,
+        generation,
+        epoch,
+        now,
+        std::env::var("UCR_NATIVE_TWCC_CURRENT_PROOF").as_deref() == Ok("1"),
+    )
+}
+
+fn audio_receipt_provenance_with_twcc(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    mode: u8,
+    generation: u64,
+    epoch: u64,
+    now: u64,
+    allow_twcc: bool,
+) -> crate::e2ee_bridge::AudioReceiptProvenance {
     let transmitted = (mode >= 4)
         .then(|| transmitted_audio_provenance(id, publisher, now))
         .flatten();
-    let downstream = direct_audio_observation_checked(id, publisher, now);
+    let mut downstream = direct_audio_observation_checked(id, publisher, now);
+    if mode >= 6
+        && allow_twcc
+        && matches!(
+            downstream,
+            Err(AudioDownlinkUnavailable::NoReport | AudioDownlinkUnavailable::Binding)
+        )
+        && transmitted.as_ref().is_some_and(|row| {
+            matches!(row.interval, PublisherReportInterval::Mixed { .. })
+                && row.report.held_serial == 0
+                && row.report.raw == row.report.merged
+        })
+        && let Some(proof) = direct_audio_twcc_observation(id, publisher, now)
+    {
+        RTP_TWCC_MIXED_PROOF.fetch_add(1, Ordering::Relaxed);
+        downstream = Ok(proof);
+    }
     let downlink = downstream.as_ref().ok();
     // Two individually valid reads can straddle a subscriber/transport
     // replacement. Never certify a mixed write with downstream counts
@@ -4704,6 +4951,178 @@ mod tests {
         assert!(twcc_statuses(&report).is_none());
         report.packet_status_count = 1025;
         assert!(twcc_statuses(&report).is_none());
+    }
+
+    #[test]
+    fn twcc_current_zero_requires_consecutive_unique_primary_audio_and_original_time() {
+        let owner = Arc::new(RtpEndpoint::new(Weak::new()));
+        let mut ledger = TwccLedger::default();
+        let sample = |ledger: &mut TwccLedger,
+                      seq: u16,
+                      at: u64,
+                      received: bool,
+                      primary: bool,
+                      media: bool| {
+            let mut packet = short_route_packet(seq);
+            if !media {
+                packet.payload = bytes::Bytes::new();
+            }
+            let ticket =
+                ledger.reserve(RtpRouteKind::Audio, &owner, UNBOUND_TEST_STAMP, &packet, at);
+            ledger.mark_primary(ticket, primary.then_some(1));
+            ledger.mark_wire(ticket, seq);
+            ledger.complete(ticket, true);
+            let row = ledger.take(twcc_seq(ticket), at).unwrap();
+            ledger.observe_clean_audio(&row, received);
+        };
+        for seq in 0..7 {
+            sample(
+                &mut ledger,
+                seq,
+                100 + 20 * u64::from(seq),
+                true,
+                true,
+                true,
+            );
+        }
+        sample(&mut ledger, 7, 240, true, true, false); // padding continuity only
+        assert!(ledger.clean_audio.as_ref().unwrap().proof(240).is_none());
+        sample(&mut ledger, 8, 260, true, true, true);
+        let proof = ledger.clean_audio.as_ref().unwrap().proof(260).unwrap();
+        assert_eq!(proof.expected, 8);
+        assert_eq!(proof.last.at, 260);
+        assert!(ledger.clean_audio.as_ref().unwrap().proof(711).is_none());
+        sample(&mut ledger, 8, 280, true, false, true);
+        assert!(
+            ledger.clean_audio.is_none(),
+            "repair does not supply a new sample"
+        );
+        for seq in 9..17 {
+            sample(
+                &mut ledger,
+                seq,
+                300 + 20 * u64::from(seq - 9),
+                true,
+                true,
+                true,
+            );
+        }
+        assert!(ledger.clean_audio.as_ref().unwrap().proof(440).is_some());
+        sample(&mut ledger, 18, 460, true, true, true);
+        assert!(
+            ledger.clean_audio.as_ref().unwrap().proof(460).is_none(),
+            "missing seq invalidates interval"
+        );
+        sample(&mut ledger, 19, 480, false, true, true);
+        assert!(ledger.clean_audio.is_none(), "actual loss clears proof");
+        for seq in 20..28 {
+            sample(
+                &mut ledger,
+                seq,
+                500 + 20 * u64::from(seq - 20),
+                true,
+                true,
+                true,
+            );
+        }
+        assert!(ledger.clean_audio.as_ref().unwrap().proof(640).is_some());
+        sample(&mut ledger, 27, 660, true, true, true);
+        assert!(
+            ledger.clean_audio.as_ref().unwrap().proof(660).is_none(),
+            "duplicate never renews evidence"
+        );
+    }
+
+    #[test]
+    fn twcc_current_zero_uses_canonical_rr_owner_and_exact_route_only() {
+        let source = SessionId::from_opaque(ucr_model::OpaqueId::new("twcc-proof-source").unwrap());
+        let target = SessionId::from_opaque(ucr_model::OpaqueId::new("twcc-proof-target").unwrap());
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let mut endpoint = RtpEndpoint::new(Weak::new());
+        endpoint.twcc = Some(Mutex::new(TwccLedger::default()));
+        let endpoint = Arc::new(endpoint);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), publisher.clone());
+            hub.insert(dst.clone(), endpoint.clone());
+        }
+        set_rtp_routes(
+            &source,
+            Some(vec![target]),
+            None,
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        let revision = publisher.audio_feedback.bind(17);
+        let stamp = {
+            let mut h = endpoint.audio_history.lock().unwrap();
+            h.bind(&src, &publisher, &endpoint, 100, now_ms());
+            h.stamp(&publisher, &endpoint)
+        };
+        let at = now_ms();
+        let ledger = endpoint.twcc.as_ref().unwrap();
+        for seq in 100..108 {
+            let mut ledger = ledger.lock().unwrap();
+            let packet = short_route_packet(seq);
+            let time = at + 20 * u64::from(seq - 100);
+            let ticket = ledger.reserve(RtpRouteKind::Audio, &publisher, stamp, &packet, time);
+            ledger.mark_primary(ticket, Some(revision));
+            ledger.mark_wire(ticket, seq);
+            ledger.complete(ticket, true);
+            let row = ledger.take(twcc_seq(ticket), time).unwrap();
+            ledger.observe_clean_audio(&row, true);
+        }
+        assert!(direct_audio_observation_checked(&src, &publisher, at + 140).is_err());
+        let proof = direct_audio_twcc_observation(&src, &publisher, at + 140)
+            .expect("exact independent transport zero");
+        assert_eq!(proof.interval, Some((8, 0)));
+        assert_eq!(proof.fraction, 0);
+        let again = direct_audio_twcc_observation(&src, &publisher, at + 200).unwrap();
+        assert_eq!(again.serial, proof.serial);
+        assert_eq!(again.age_ms, 60);
+        assert!(direct_audio_twcc_observation(&src, &publisher, at + 600).is_none());
+        HUB.lock()
+            .unwrap()
+            .insert(dst.clone(), Arc::new(RtpEndpoint::new(Weak::new())));
+        assert!(
+            direct_audio_twcc_observation(&src, &publisher, at + 200).is_none(),
+            "replacement same logical recipient cannot inherit transport receipt"
+        );
+        HUB.lock().unwrap().insert(dst.clone(), endpoint.clone());
+        publisher
+            .audio_feedback
+            .loss
+            .lock()
+            .unwrap()
+            .record_interval(
+                &dst,
+                (12, true),
+                at + 200,
+                Arc::downgrade(&endpoint),
+                stamp,
+                None,
+            );
+        assert!(
+            direct_audio_twcc_observation(&src, &publisher, at + 200).is_none(),
+            "real adverse RR always wins"
+        );
+        assert_eq!(
+            direct_audio_observation_checked(&src, &publisher, at + 200)
+                .unwrap()
+                .fraction,
+            12
+        );
+        endpoint.feedback_epoch.fetch_add(1, Ordering::Release);
+        assert!(
+            direct_audio_twcc_observation(&src, &publisher, at + 200).is_none(),
+            "old path cannot certify new epoch"
+        );
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
     }
 
     #[test]
@@ -6452,7 +6871,11 @@ mod tests {
             let src = key(&source);
             let dst = key(&target);
             let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
-            let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+            let mut receiver = RtpEndpoint::new(Weak::new());
+            if mode == "twcc" {
+                receiver.twcc = Some(Mutex::new(TwccLedger::default()));
+            }
+            let subscriber = Arc::new(receiver);
             {
                 let mut hub = HUB.lock().unwrap();
                 hub.insert(src.clone(), publisher.clone());
@@ -6665,6 +7088,104 @@ mod tests {
         assert!(wire.downlink.is_none());
         assert!(wire.audio_interval.is_none());
         assert!(RTP_MIXED_DOWNLINK_UNCONFIRMED_ZERO.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn twcc_real_mixed_receipt_keeps_rr_pressure_and_only_v6_uses_exact_zero() {
+        let case = AudioPaddingCase::new("twcc");
+        case.prepare_mixed();
+        let stamp = case
+            .subscriber
+            .audio_history
+            .lock()
+            .unwrap()
+            .stamp(&case.publisher, &case.subscriber);
+        let at = now_ms();
+        let ledger = case.subscriber.twcc.as_ref().unwrap();
+        for seq in 100..108 {
+            let mut ledger = ledger.lock().unwrap();
+            let packet = short_route_packet(seq);
+            let time = at + 20 * u64::from(seq - 100);
+            let ticket = ledger.reserve(RtpRouteKind::Audio, &case.publisher, stamp, &packet, time);
+            ledger.mark_primary(ticket, Some(case.revision));
+            ledger.mark_wire(ticket, seq);
+            ledger.complete(ticket, true);
+        }
+        let report = twcc_fixture_report(1, 1, 1, &[SymbolTypeTcc::PacketReceivedSmallDelta; 8]);
+        observe_subscriber_twcc_at(&case.dst, &case.subscriber, &report, at + 150);
+        case.feedback
+            .snapshot(at + 150)
+            .unwrap()
+            .record_confirmed_write(128, 128, 930, at + 150);
+        let read = |mode, active| {
+            audio_receipt_provenance_with_twcc(
+                &case.src,
+                &case.publisher,
+                mode,
+                0,
+                1,
+                at + 150,
+                active,
+            )
+        };
+        let without = read(6, false);
+        assert!(without.mixed.is_some());
+        assert!(without.downlink.is_none());
+        assert!(read(5, true).downlink.is_none());
+        let with = read(6, true);
+        assert!(with.mixed.is_some());
+        assert_eq!(with.downlink.map(|row| row.0), Some(0));
+        assert_eq!(with.audio_interval, Some((8, 0)));
+        assert!(
+            case.feedback.held(at + 150).is_none(),
+            "TWCC must never enter RR held-loss owner"
+        );
+        let next = ledger
+            .lock()
+            .unwrap()
+            .clean_audio
+            .as_ref()
+            .unwrap()
+            .samples
+            .back()
+            .unwrap()
+            .ticket;
+        let missing = twcc_fixture_report(
+            twcc_seq(next.wrapping_add(1)),
+            2,
+            2,
+            &[SymbolTypeTcc::PacketNotReceived],
+        );
+        // Missing unknown report alone cannot renew stale evidence. A subsequent actual
+        // current sample with a skipped report count invalidates the run.
+        observe_subscriber_twcc_at(&case.dst, &case.subscriber, &missing, at + 150);
+        let ticket = {
+            let mut ledger = ledger.lock().unwrap();
+            let packet = short_route_packet(108);
+            let ticket = ledger.reserve(
+                RtpRouteKind::Audio,
+                &case.publisher,
+                stamp,
+                &packet,
+                at + 160,
+            );
+            ledger.mark_primary(ticket, Some(case.revision));
+            ledger.mark_wire(ticket, 108);
+            ledger.complete(ticket, true);
+            ticket
+        };
+        let report = twcc_fixture_report(
+            twcc_seq(ticket),
+            3,
+            3,
+            &[SymbolTypeTcc::PacketReceivedSmallDelta],
+        );
+        observe_subscriber_twcc_at(&case.dst, &case.subscriber, &report, at + 170);
+        assert!(
+            direct_audio_twcc_observation(&case.src, &case.publisher, at + 170).is_none(),
+            "missing report count breaks interval"
+        );
+        case.cleanup();
     }
 
     #[tokio::test]
