@@ -1218,6 +1218,45 @@ await check("R15 V6 mixed provenance is separate, bounded and never a second ind
   }
 });
 
+await check("R15 a distinct clean subscriber successor preserves only the same actual held publisher write",async()=>{
+  for(const mode of ["clean","adverse","wrong-held","raw-loss","old-direction","mutated-direction","unknown","expired","stale-direction","older-observation","changed-epoch","legacy"]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    const channel={readyState:"open",send(){}};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    await s.step(1);
+    const v=mode==="legacy"?4:6;
+    const frame=(seq,count,{direction=9,fraction=20,directionAge=20,age=20,raw=0,held=9,epoch=7n,absent=false,proof=false,report=17}={})=>{
+      const wire=new Uint8Array(v===6?89:55);wire.set(new TextEncoder().encode("UCRRTP0"+v));const d=new DataView(wire.buffer);
+      d.setUint32(8,seq);d.setUint32(12,count);d.setUint16(16,proof?0:60);d.setBigUint64(18,4n);d.setBigUint64(26,epoch);
+      if(!absent){d.setUint8(34,1);d.setUint8(35,fraction);d.setUint16(36,directionAge);d.setUint32(51,direction);}
+      if(report){d.setUint8(38,proof?2:1);d.setUint8(39,raw);d.setUint8(40,20);d.setUint16(41,age);d.setUint32(43,report);d.setUint32(47,held);}
+      assert.equal(c.ucrReceiveRtpReceipt(channel,wire.buffer),true);
+    };
+    const raw=mode==="raw-loss"?2:0,held=mode==="wrong-held"?8:9;
+    frame(1,100,{raw,held});const first=c.ucrRtpReceipt(c.peer,s.now,false).merge;
+    assert.equal(first.reportSerial,17);s.now+=mode==="expired"?1600:250;s.sealed+=12;
+    frame(2,112,{raw,held,direction:mode==="old-direction"?8:mode==="mutated-direction"?9:10,
+      fraction:mode==="adverse"?25:0,directionAge:mode==="stale-direction"?1600:mode==="older-observation"?300:20,
+      absent:mode==="unknown",epoch:mode==="changed-epoch"?8n:7n});
+    const result=c.ucrRtpReceipt(c.peer,s.now,false);
+    if(mode==="clean"){
+      assert.equal(result.merge.reportSerial,17,"independent clean successor does not erase the actual old write");
+      assert.equal(result.merge.observedAt,first.observedAt,"no renewal of original write time");
+      assert.equal(result.directional.serial,10);assert.equal(result.directional.fraction,0);
+      assert.equal(result.fast,undefined,"not another numeric evidence window");
+      s.now+=250;s.sealed+=12;frame(3,124,{direction:11,fraction:0});
+      const next=c.ucrRtpReceipt(c.peer,s.now,false);
+      assert.equal(next.merge.observedAt,first.observedAt);assert.equal(next.directional.serial,11);
+      s.now+=250;s.sealed+=12;frame(4,136,{direction:12,fraction:0,report:0});
+      assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).merge??null,null);
+      s.now+=250;s.sealed+=12;frame(5,148,{direction:13,fraction:0});
+      assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).merge??null,null,"retired write cannot resurrect");
+    }else if(mode==="changed-epoch")assert.equal(result.merge.publisherEpoch,8n);
+    else assert.equal(result?.merge??null,null,mode);
+  }
+});
+
 await check("R15 same-epoch V3 to V4 negotiation preserves only contiguous ingress",async()=>{
   for(const mode of ["contiguous","gap","epoch","old-serial"]){
     const s=privateEndpoint("wifi"),c=s.c;

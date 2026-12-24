@@ -3450,7 +3450,19 @@ function ucrReceiveRtpReceipt(channel,data){
     const directionStep=d&&direction?((direction.serial-d.serial)>>>0):0;
     state.eventProof=null;
     const age=same?Math.max(merge.ageMs,m.ageMs+now-m.at):Infinity;
-    state.merge=same&&now>=m.at&&age<=1500&&(sameDirection||!d&&!direction)?{...merge,ageMs:age,at:now}:null;
+    // A publisher RR write and its subscriber RR have separate serials.
+    // The SAME immutable raw-zero held write can arrive again after a newer
+    // independent zero subscriber RR. Preserve the write solely for held
+    // attribution, without extending its age. A newer adverse/missing,
+    // reverted, mutated or unknown direction still retires that proof.
+    const heldSuccessorStep=m&&direction?((direction.serial-m.heldSerial)>>>0):0;
+    const priorSuccessorStep=m&&d?((d.serial-m.heldSerial)>>>0):0;
+    const cleanHeldSuccessor=version===6&&same&&m.raw===0&&m.heldSerial>0&&d&&direction&&
+      direction.fraction===0&&direction.ageMs<=1500&&now>=d.at&&now-direction.ageMs>=d.at-d.ageMs&&
+      directionStep>0&&directionStep<0x80000000&&heldSuccessorStep>0&&heldSuccessorStep<0x80000000&&
+      (d.serial===m.heldSerial&&d.fraction===m.merged||
+       d.fraction===0&&priorSuccessorStep>0&&priorSuccessorStep<0x80000000);
+    state.merge=same&&now>=m.at&&age<=1500&&(sameDirection||!d&&!direction||cleanHeldSuccessor)?{...merge,ageMs:age,at:now}:null;
     state.directional=sameDirection&&now>=d.at?{...direction,ageMs:Math.max(direction.ageMs,d.ageMs+now-d.at),at:now}:
       directionStep>0&&directionStep<0x80000000?{...direction,at:now}:null;
   }else{
