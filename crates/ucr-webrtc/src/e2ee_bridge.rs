@@ -645,6 +645,15 @@ pub(crate) struct VideoLossInterval {
     pub(crate) age_ms: u16,
 }
 
+/// Anonymous, current publisher ingress counts using the SFU clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PublisherMotionInterval {
+    pub(crate) expected: u16,
+    pub(crate) received: u16,
+    pub(crate) duration_ms: u16,
+    pub(crate) age_ms: u16,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AudioReceiptProvenance {
     pub(crate) generation: u64,
@@ -658,6 +667,7 @@ pub(crate) struct AudioReceiptProvenance {
     pub(crate) mixed: Option<MixedAudioReport>,
     /// Exact interval belongs to the same downlink serial/fraction above.
     pub(crate) audio_interval: Option<(u16, u16)>,
+    pub(crate) publisher_motion: Option<PublisherMotionInterval>,
 }
 
 pub(crate) struct AudioReceipts {
@@ -796,14 +806,23 @@ impl AudioReceipts {
         let merged;
         let video;
         let epoch_wire;
-        let wire: &[u8] = if mode == 6 {
-            let Some(wire) = provenance.and_then(|provenance| {
-                audio_receipt_epoch_wire(sample, received, quiet_ms, provenance, proof_only)
-            }) else {
+        let motion_wire;
+        let wire: &[u8] = if matches!(mode, 6 | 7) {
+            let Some(provenance) = provenance else {
                 return ReceiptDispatch::Retired;
             };
-            epoch_wire = wire;
-            &epoch_wire
+            let Some(base) =
+                audio_receipt_epoch_wire(sample, received, quiet_ms, provenance, proof_only)
+            else {
+                return ReceiptDispatch::Retired;
+            };
+            if mode == 7 {
+                motion_wire = audio_receipt_wire_v7(base, provenance.publisher_motion, proof_only);
+                &motion_wire
+            } else {
+                epoch_wire = base;
+                &epoch_wire
+            }
         } else if mode == 5 {
             let Some(provenance) = provenance else {
                 return ReceiptDispatch::Retired;
@@ -890,6 +909,7 @@ fn audio_receipt_hint(data: &[u8]) -> Option<u8> {
         b"UCRMON04" => Some(4),
         b"UCRMON05" => Some(5),
         b"UCRMON06" => Some(6),
+        b"UCRMON07" => Some(7),
         _ => None,
     }
 }
@@ -1011,6 +1031,27 @@ fn audio_receipt_wire_v6(
         wire[84] = 1;
         wire[85..87].copy_from_slice(&expected.to_be_bytes());
         wire[87..89].copy_from_slice(&lost.to_be_bytes());
+    }
+    wire
+}
+
+/// V7 is opt-in and preserves every byte of the V6 payload (except magic).
+/// Only periodic numeric samples carry publisher interval data. It is not
+/// a new RR, receiver proof, cadence sample or media authority.
+fn audio_receipt_wire_v7(
+    base: [u8; 89],
+    motion: Option<PublisherMotionInterval>,
+    proof_only: bool,
+) -> [u8; 98] {
+    let mut wire = [0; 98];
+    wire[..89].copy_from_slice(&base);
+    wire[..8].copy_from_slice(b"UCRRTP07");
+    if let Some(row) = motion.filter(|_| !proof_only) {
+        wire[89] = 1;
+        wire[90..92].copy_from_slice(&row.expected.to_be_bytes());
+        wire[92..94].copy_from_slice(&row.received.to_be_bytes());
+        wire[94..96].copy_from_slice(&row.duration_ms.to_be_bytes());
+        wire[96..98].copy_from_slice(&row.age_ms.to_be_bytes());
     }
     wire
 }
@@ -3073,6 +3114,7 @@ mod audio_receipt_version_tests {
             video: None,
             mixed: None,
             audio_interval: None,
+            publisher_motion: None,
         };
         let absent = audio_receipt_wire_v3(5, 80, 31, proof);
         let clean = audio_receipt_wire_v3(
@@ -3106,6 +3148,31 @@ mod audio_receipt_version_tests {
     }
 
     #[test]
+    fn v7_publisher_motion_preserves_v6_bytes_and_is_never_an_event() {
+        assert_eq!(audio_receipt_hint(b"UCRMON07"), Some(7));
+        assert_eq!(audio_receipt_hint(b"UCRMON07extra"), None);
+        assert_eq!(receipt_transport(7, true, true), (7, true));
+        let mut base = [0; 89];
+        base[..8].copy_from_slice(b"UCRRTP06");
+        base[8..].copy_from_slice(&[42; 81]);
+        let interval = PublisherMotionInterval {
+            expected: 38,
+            received: 37,
+            duration_ms: 700,
+            age_ms: 20,
+        };
+        let wire = audio_receipt_wire_v7(base, Some(interval), false);
+        assert_eq!(&wire[..8], b"UCRRTP07");
+        assert_eq!(&wire[8..89], &base[8..]);
+        assert_eq!(&wire[89..], &[1, 0, 38, 0, 37, 2, 188, 0, 20]);
+        assert_eq!(
+            &audio_receipt_wire_v7(base, Some(interval), true)[89..],
+            &[0; 9]
+        );
+        assert_eq!(&audio_receipt_wire_v7(base, None, false)[89..], &[0; 9]);
+    }
+
+    #[test]
     fn v5_video_interval_uses_opaque_counts_and_preserves_every_v4_field() {
         assert_eq!(audio_receipt_hint(b"UCRMON05"), Some(5));
         assert_eq!(audio_receipt_hint(b"UCRMON05extra"), None);
@@ -3125,6 +3192,7 @@ mod audio_receipt_version_tests {
             }),
             mixed: None,
             audio_interval: None,
+            publisher_motion: None,
         };
         let base = audio_receipt_wire_v4(5, 80, 31, provenance);
         let modern = audio_receipt_wire_v5(base, provenance.video);
@@ -3158,6 +3226,7 @@ mod audio_receipt_version_tests {
                 received_current: 24,
             }),
             audio_interval: Some((20, 0)),
+            publisher_motion: None,
         };
         let base = audio_receipt_wire_v5(audio_receipt_wire_v4(5, 80, 31, provenance), None);
         assert_eq!(
@@ -3202,6 +3271,7 @@ mod audio_receipt_version_tests {
             video: None,
             mixed: None,
             audio_interval: None,
+            publisher_motion: None,
         };
         let modern = audio_receipt_wire_v4(5, 80, 31, proof);
         let legacy = audio_receipt_wire_v3(5, 80, 31, proof);

@@ -596,6 +596,78 @@ await check("R15 independent motion evidence spans a short burst without grantin
   }
 });
 
+await check("R15 canonical publisher ingress is distinct from browser receipt-boundary overshoot",async()=>{
+  const s=privateEndpoint("wifi"),c=s.c;
+  const channel={readyState:"open",send(){}};
+  Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+  vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);await s.step(1);
+  const inject=(version,seq,count,{epoch=7n,expected=38,media=38,span=700,age=20,flag=1}={})=>{
+    const wire=new Uint8Array(version===7?98:89);wire.set(new TextEncoder().encode("UCRRTP0"+version));const d=new DataView(wire.buffer);
+    d.setUint32(8,seq);d.setUint32(12,count);d.setUint16(16,60);d.setBigUint64(18,4n);d.setBigUint64(26,epoch);
+    if(version===7&&flag){d.setUint8(89,flag);d.setUint16(90,expected);d.setUint16(92,media);d.setUint16(94,span);d.setUint16(96,age);}
+    return c.ucrReceiveRtpReceipt(channel,wire.buffer);
+  };
+  inject(6,1,100);s.now+=250;s.sealed+=13;inject(6,2,111);
+  s.now+=250;s.sealed+=13;inject(6,3,124);
+  s.now+=250;s.sealed+=13;inject(6,4,139);
+  // Exactly 39 ingress and 39 local seals in the complete window, but
+  // the latest interval is 13 sealed vs 15 arrived. No exact timing or
+  // path proof can be derived from this pair of arrival-clock deltas.
+  const legacy=c.ucrRtpReceipt(c.peer,s.now,false);
+  assert.equal(legacy.motionSample.sent,13);assert.equal(legacy.motionSample.received,15);
+  assert.equal(legacy.motionIngress??null,null);assert.equal(legacy.fast,undefined);
+  s.now+=250;s.sealed+=13;
+  assert.equal(inject(7,5,152),true,"V7 negotiated packet must be recognized");
+  const modern=c.ucrRtpReceipt(c.peer,s.now,false);
+  assert.equal(modern.publisherMotion.sent,38);assert.equal(modern.publisherMotion.received,38);
+  assert.equal(modern.publisherMotion.at,s.now-20);assert.equal(modern.publisherMotion.at-modern.publisherMotion.since,700);
+  assert.equal(modern.motionIngress??null,null,"not the legacy admission owner");
+  assert.equal(modern.fast,undefined,"not strict speech evidence");
+});
+
+await check("R15 canonical ingress V7 is opt-in and never proof-only or reusable across gaps",async()=>{
+  for(const mode of ["exact","unsolicited","wrong-channel","wrong-call","bad-count","bad-age","bad-duration","loss","duplicate","no-advance","gap","epoch","missing","stale","downgrade","reset","event"]){
+    const s=privateEndpoint("wifi"),c=s.c,hints=[];
+    const channel={readyState:"open",send:wire=>hints.push(new TextDecoder().decode(wire))};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);await s.step(1);
+    const frame=(version,seq,count,{epoch=7n,expected=38,media=38,span=700,age=20,flag=1,source=channel,proof=false}={})=>{
+      const wire=new Uint8Array(version===7?98:89);wire.set(new TextEncoder().encode("UCRRTP0"+version));const d=new DataView(wire.buffer);
+      d.setUint32(8,seq);d.setUint32(12,count);d.setUint16(16,proof?0:60);d.setBigUint64(18,4n);d.setBigUint64(26,epoch);
+      if(proof){d.setUint8(38,2);d.setUint32(43,17);d.setUint16(41,20);}
+      if(version===7&&flag){d.setUint8(89,flag);d.setUint16(90,expected);d.setUint16(92,media);d.setUint16(94,span);d.setUint16(96,age);}
+      assert.equal(c.ucrReceiveRtpReceipt(source,wire.buffer),true);
+    };
+    frame(6,1,100);s.now+=250;s.sealed+=13;
+    if(mode!=="unsolicited")c.ucrRtpReceipt(c.peer,s.now,false);
+    if(mode==="wrong-call")c.claims={call_id:"group-fixture"};
+    frame(7,2,113,{source:mode==="wrong-channel"?{...channel}:channel,
+      media:mode==="bad-count"?39:mode==="loss"?37:38,age:mode==="bad-age"?121:20,span:mode==="bad-duration"?399:700,
+      flag:mode==="missing"?0:1});
+    let row=c.ucrRtpReceipt(c.peer,s.now,false),pm=row?.publisherMotion;
+    if(["unsolicited","wrong-channel","wrong-call","bad-count","bad-age","bad-duration","missing"].includes(mode)){
+      assert.equal(pm??null,null,mode);continue;
+    }
+    assert.equal(pm.received,mode==="loss"?37:38,mode);assert.equal(pm.at,s.now-20);
+    assert.equal(row.fast,undefined);assert.equal(row.motionIngress??null,null,mode);
+    assert.ok(hints.includes("UCRMON07"));
+    const previous=pm.at;
+    s.now+=250;s.sealed+=13;
+    if(mode==="event")frame(7,0,0,{proof:true});
+    else if(mode==="duplicate")frame(7,2,126);
+    else if(mode==="no-advance")frame(7,3,113);
+    else if(mode==="gap")frame(7,4,126);
+    else if(mode==="epoch")frame(7,3,126,{epoch:8n});
+    else if(mode==="downgrade")frame(6,3,126);
+    else if(mode==="reset")c.ucrRtpReceipt(c.peer,s.now,true);
+    else if(mode==="stale")s.now+=201;
+    else continue;
+    row=c.ucrRtpReceipt(c.peer,s.now,false);
+    if(["event","duplicate","downgrade"].includes(mode))assert.equal(row.publisherMotion.at,previous,"no renewal: "+mode);
+    else assert.equal(row?.publisherMotion??null,null,mode);
+  }
+});
+
 await check("R15 one boundary catch-up preserves only original clean camera evidence",async()=>{
   for(const mode of ["single","compensated","two-deficit","second","deficit","gap","reset","expired"]){
     const s=privateEndpoint("wifi"),c=s.c;

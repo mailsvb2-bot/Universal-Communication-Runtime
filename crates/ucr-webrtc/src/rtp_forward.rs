@@ -2875,8 +2875,8 @@ struct PublisherIngressInterval {
     // The existing advancing ingress owner records exact unique positions.
     // Reordered/duplicate or uncertain reads are not added; the resulting
     // suffix count is conservative, not an extrapolation from endpoints.
-    observed: std::collections::VecDeque<(u32, bool)>,
-    prior_observed: std::collections::VecDeque<(u32, bool)>,
+    observed: std::collections::VecDeque<(u32, bool, u64)>,
+    prior_observed: std::collections::VecDeque<(u32, bool, u64)>,
     report_highest: Option<u32>,
     report_epoch: Option<(u64, u64)>,
     sequence_highest: Option<u32>,
@@ -2886,14 +2886,14 @@ struct PublisherIngressInterval {
 impl PublisherIngressInterval {
     #[cfg(test)]
     fn observe(&mut self, epoch: (u64, u64), sequence: u32) {
-        self.observe_packet(epoch, sequence, true);
+        self.observe_packet(epoch, sequence, true, now_ms());
     }
 
     // RTCP highest sequence acknowledges RTP transport packets, including
     // empty padding. Retain the transport watermark as in V1-V5, but count
     // only non-empty media for the mixed current speech suffix. Otherwise
     // an RR ending on padding is rejected even on a wholly current route.
-    fn observe_packet(&mut self, epoch: (u64, u64), sequence: u32, media: bool) {
+    fn observe_packet(&mut self, epoch: (u64, u64), sequence: u32, media: bool, at: u64) {
         match self.ingress {
             Some((old_epoch, first, last)) if old_epoch == epoch => {
                 if sequence.wrapping_sub(last).cast_signed() <= 0 {
@@ -2908,10 +2908,76 @@ impl PublisherIngressInterval {
                 self.prior_observed = std::mem::take(&mut self.observed);
             }
         }
-        self.observed.push_back((sequence, media));
+        self.observed.push_back((sequence, media, at));
         if self.observed.len() > 512 {
             self.observed.pop_front();
         }
+    }
+
+    /// Current publisher-leg flow on its own monotonic arrival clock.
+    /// A browser's packets-sealed counter and an SFU receipt's arrival in
+    /// that browser do not delimit the same RTP interval. Do not compare
+    /// those clocks here. Count only advancing, non-empty packets from the
+    /// same epoch. Known padding is excluded from expected speech; every
+    /// unknown sequence position is conservatively counted as missing.
+    fn motion_window(
+        &self,
+        epoch: (u64, u64),
+        now: u64,
+    ) -> Option<crate::e2ee_bridge::PublisherMotionInterval> {
+        if self.ingress?.0 != epoch {
+            return None;
+        }
+        let (_, _, last) = *self.observed.iter().rev().find(|row| row.1)?;
+        let age = now.checked_sub(last)?;
+        if age > 120 {
+            return None;
+        }
+        let from = last.saturating_sub(750);
+        let mut rows = self.observed.iter().filter(|row| row.2 >= from);
+        let &(first_seq, _, first_at) = rows.by_ref().find(|row| row.1)?;
+        let mut previous_at = first_at;
+        let mut last_seq = first_seq;
+        let mut previous_seq = first_seq;
+        let mut media = 1_u32;
+        let mut padding = 0_u32;
+        let mut between_padding = 0_u32;
+        for &(seq, is_media, at) in rows {
+            if at < previous_at || at > now || seq.wrapping_sub(previous_seq).cast_signed() <= 0 {
+                return None;
+            }
+            previous_seq = seq;
+            if !is_media {
+                between_padding += 1;
+                continue;
+            }
+            if at.checked_sub(previous_at)? > 120 {
+                return None; // silence, backlog or an unmeasured burst
+            }
+            previous_at = at;
+            last_seq = seq;
+            media += 1;
+            padding += between_padding;
+            between_padding = 0;
+        }
+        let duration = last.checked_sub(first_at)?;
+        let expected = last_seq
+            .wrapping_sub(first_seq)
+            .checked_add(1)?
+            .checked_sub(padding)?;
+        if !(400..=750).contains(&duration)
+            || !(12..=512).contains(&expected)
+            || media < 12
+            || media > expected
+        {
+            return None;
+        }
+        Some(crate::e2ee_bridge::PublisherMotionInterval {
+            expected: u16::try_from(expected).ok()?,
+            received: u16::try_from(media).ok()?,
+            duration_ms: u16::try_from(duration).ok()?,
+            age_ms: u16::try_from(age).ok()?,
+        })
     }
 
     fn classify_written_report(
@@ -2940,7 +3006,10 @@ impl PublisherIngressInterval {
                 .and_then(|(old_epoch, old_first, old_last)| {
                     (highest.wrapping_sub(old_first).cast_signed() >= 0
                         && old_last.wrapping_sub(highest).cast_signed() >= 0
-                        && self.prior_observed.iter().any(|&(seq, _)| seq == highest))
+                        && self
+                            .prior_observed
+                            .iter()
+                            .any(|&(seq, _, _)| seq == highest))
                     .then_some(old_epoch)
                 });
             return PublisherReportInterval::Unknown;
@@ -2961,9 +3030,12 @@ impl PublisherIngressInterval {
         if previous_epoch != old_epoch
             || previous.wrapping_sub(old_first).cast_signed() < 0
             || old_last.wrapping_sub(previous).cast_signed() < 0
-            || !self.prior_observed.iter().any(|&(seq, _)| seq == previous)
-            || !self.observed.iter().any(|&(seq, _)| seq == highest)
-            || self.observed.front().map(|&(seq, _)| seq) != Some(first)
+            || !self
+                .prior_observed
+                .iter()
+                .any(|&(seq, _, _)| seq == previous)
+            || !self.observed.iter().any(|&(seq, _, _)| seq == highest)
+            || self.observed.front().map(|&(seq, _, _)| seq) != Some(first)
         {
             return PublisherReportInterval::Unknown;
         }
@@ -2974,7 +3046,7 @@ impl PublisherIngressInterval {
         let received = self
             .observed
             .iter()
-            .filter(|&&(seq, media)| media && seq.wrapping_sub(first) < expected)
+            .filter(|&&(seq, media, _)| media && seq.wrapping_sub(first) < expected)
             .count();
         let (Ok(expected), Ok(received)) = (u16::try_from(expected), u16::try_from(received))
         else {
@@ -3051,7 +3123,7 @@ impl StreamFeedback {
         ingress.sequence_highest = Some(next);
         self.ext_seq.store(next, Ordering::Relaxed);
         if let Some(epoch) = audio_epoch {
-            ingress.observe_packet(epoch, next, media);
+            ingress.observe_packet(epoch, next, media, now_ms());
         }
         true
     }
@@ -4410,6 +4482,8 @@ fn audio_receipt_provenance_with_twcc(
     now: u64,
     allow_twcc: bool,
 ) -> crate::e2ee_bridge::AudioReceiptProvenance {
+    let stream = publisher.feedback(RtpRouteKind::Audio);
+    let motion_revision = stream.binding_revision.load(Ordering::Acquire);
     let transmitted = (mode >= 4)
         .then(|| transmitted_audio_provenance(id, publisher, now))
         .flatten();
@@ -4478,6 +4552,18 @@ fn audio_receipt_provenance_with_twcc(
         merge,
         mixed,
         audio_interval: exact_audio_interval,
+        publisher_motion: (mode >= 7)
+            .then(|| {
+                let ingress = stream.audio_ingress.lock().ok()?;
+                if stream.ssrc.load(Ordering::Acquire) == 0
+                    || stream.binding_revision.load(Ordering::Acquire) != motion_revision
+                    || publisher.ingress_epoch() != (generation, epoch)
+                {
+                    return None;
+                }
+                ingress.motion_window((generation, epoch), now)
+            })
+            .flatten(),
         video: (mode >= 5)
             .then(|| direct_video_observation(id, publisher, now))
             .flatten(),
@@ -4515,7 +4601,7 @@ async fn relay_subscriber_loss(
         if let Some(ref mut receipts) = receipts {
             let mode = receipts.mode();
             let proof_only = !periodic && mode >= 4;
-            if proof_only || (periodic && ((2..=6).contains(&mode) || (mode == 1 && ticks == 0))) {
+            if proof_only || (periodic && ((2..=7).contains(&mode) || (mode == 1 && ticks == 0))) {
                 if periodic {
                     sample = sample.wrapping_add(1);
                 }
@@ -7088,6 +7174,71 @@ mod tests {
         assert!(wire.downlink.is_none());
         assert!(wire.audio_interval.is_none());
         assert!(RTP_MIXED_DOWNLINK_UNCONFIRMED_ZERO.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn publisher_motion_interval_uses_actual_current_sequence_and_arrival_clock() {
+        let epoch = (3, 7);
+        let mut ledger = PublisherIngressInterval::default();
+        for i in 0..38_u32 {
+            ledger.observe_packet(epoch, 100 + i, true, 1_000 + u64::from(i) * 20);
+        }
+        let row = ledger
+            .motion_window(epoch, 1_760)
+            .expect("38 current media packets");
+        assert_eq!(
+            (row.expected, row.received, row.duration_ms, row.age_ms),
+            (38, 38, 740, 20)
+        );
+        // Reordered/duplicate positions do not advance the observation clock.
+        ledger.observe_packet(epoch, 137, true, 1_850);
+        ledger.observe_packet(epoch, 120, true, 1_860);
+        assert_eq!(ledger.motion_window(epoch, 1_760), Some(row));
+        assert!(ledger.motion_window(epoch, 1_861).is_none());
+        assert!(ledger.motion_window((3, 8), 1_760).is_none());
+        ledger.observe_packet((3, 8), 138, true, 1_880);
+        assert!(
+            ledger.motion_window((3, 8), 1_900).is_none(),
+            "new epoch cannot inherit the old interval"
+        );
+        assert!(ledger.motion_window(epoch, 1_900).is_none());
+    }
+
+    #[test]
+    fn publisher_motion_interval_counts_unknown_positions_as_loss_never_as_padding() {
+        let epoch = (3, 7);
+        let mut ledger = PublisherIngressInterval::default();
+        for i in 0..38_u32 {
+            // Received padding at 12 and a missing unknown position at 18.
+            if i != 18 {
+                ledger.observe_packet(epoch, 100 + i, i != 12, 1_000 + u64::from(i) * 20);
+            }
+        }
+        let row = ledger.motion_window(epoch, 1_760).unwrap();
+        assert_eq!((row.expected, row.received), (37, 36));
+        ledger.observe_packet(epoch, 118, false, 1_780); // no late recovery credit
+        assert_eq!(ledger.motion_window(epoch, 1_780).unwrap().received, 36);
+        // Media silence is not repaired by continual padding arrival.
+        let mut sparse = PublisherIngressInterval::default();
+        for i in 0..38_u32 {
+            sparse.observe_packet(
+                epoch,
+                100 + i,
+                !(10..20).contains(&i),
+                1_000 + u64::from(i) * 20,
+            );
+        }
+        assert!(sparse.motion_window(epoch, 1_760).is_none());
+        let mut pad_only = PublisherIngressInterval::default();
+        for i in 0..38_u32 {
+            pad_only.observe_packet(epoch, 100 + i, false, 1_000 + u64::from(i) * 20);
+        }
+        assert!(pad_only.motion_window(epoch, 1_760).is_none());
+        let mut burst = PublisherIngressInterval::default();
+        for i in 0..38_u32 {
+            burst.observe_packet(epoch, 100 + i, true, 1_000 + u64::from(i));
+        }
+        assert!(burst.motion_window(epoch, 1_100).is_none());
     }
 
     #[test]

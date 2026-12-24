@@ -3790,6 +3790,44 @@ await check("R15 authenticated repeated held moderate speech RR keeps only the a
   }
 });
 
+await check("R15 canonical publisher motion preserves only the exact prior held 24k picture",async()=>{
+  for(const mode of ["exact","missing","loss","stale","old-window","wrong-epoch","wrong-held","adverse-direction","raw-loss","sender","camera-off","severe-speech","local-loss","expired"]){
+    const s=audioQueue(senderWithFeedback(282291)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let phase=0,sender="speech",reportAt=0;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:sender,ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",pliCount:0});rows.get("ia").packetsLost=s.localLost??0;return rows;};
+    s.c.ucrRtpReceipt=()=>({flowing:3,delta:8,at:s.now,publisherGeneration:4n,
+      publisherEpoch:phase===2&&mode==="wrong-epoch"?8n:7n,
+      fast:phase===2?null:{windows:3,sent:38,received:38,since:s.now-750,at:s.now},
+      motionIngress:phase===2?null:{windows:3,sent:38,received:38,since:s.now-750,at:s.now},
+      motionSample:phase===2?{sent:13,received:15,since:s.now-250,at:s.now}:null,
+      publisherMotion:phase===2&&mode!=="missing"?{sent:38,received:mode==="loss"?37:38,
+        since:s.now-(mode==="old-window"?1200:750),at:s.now-(mode==="stale"?451:20)}:null,
+      directional:phase?{fraction:phase===2&&mode==="adverse-direction"?25:1,serial:9,observedAt:reportAt,receivedAt:s.now}:null,
+      merge:phase===2?{raw:mode==="raw-loss"?1:0,merged:1,heldSerial:mode==="wrong-held"?10:9,reportSerial:12,
+        observedAt:s.now-25,publisherGeneration:4n,publisherEpoch:mode==="wrong-epoch"?8n:7n}:null});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;});
+    await s.step(1,st=>{st.bwe=282291;st.noFeedback=false;st.noAudioReport=false;st.remoteLoss=5/256;st.remoteLost=1;st.videoLoss=0;});
+    phase=1;reportAt=s.now+1000-282;
+    await s.step(1,st=>{st.remoteLoss=1/256;st.remoteLost+=1;});
+    const h=H(s),voice=h.quality.audioCapBps,fps=h.quality.videoFps;
+    assert.equal(h.quality.target,1,mode);assert.equal(h.quality.videoCapBps,24000,mode);
+    assert.equal(h.quality.measuredMotionRetained,true,mode+" initial independent admission");
+    phase=2;if(mode==="sender")sender="replacement";if(mode==="camera-off")s.camera.enabled=false;
+    await s.step(1,st=>{if(mode==="severe-speech"){st.remoteLoss=.12;st.remoteLost+=8;}if(mode==="local-loss")st.localLost=10;});
+    if(mode==="exact"||mode==="expired"){
+      assert.equal(h.quality.target,1,mode);assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.publisherMotionRetained,true,"same existing floor must keep its exact certified motion rather than falling to the 5fps fallback");
+      assert.equal(h.quality.measuredMotionRetained,true);assert.ok(h.quality.videoFps>5,"same previously earned moving camera stays above the generic 5fps fallback");assert.equal(h.quality.audioCapBps,voice);
+      assert.ok(h.quality.videoFps<=fps);assert.equal(h.quality.videoProbe,false);
+      assert.equal(h.audio.outboundLossLevel,1,"old independent hold is unchanged");
+      assert.equal(h.last.cameraRecovery.cleanReportStreak,1);
+      if(mode==="expired"){await s.step(1);assert.equal(h.quality.publisherMotionRetained,false,"no lease renewal");}
+    }else {assert.equal(h.quality.publisherMotionRetained,false,mode);if(mode==="local-loss")assert.equal(h.audio.lossPressure,true);}
+  }
+});
+
 await check("R15 verified outgoing camera survives one exact fresh RR at a rebuilt receipt boundary",async()=>{
   for(const mode of ["clean-fast","short-interval","stale-floor","stale-sample","missing-sample","missing-merge","wrong-epoch",
     "wrong-publisher","new-repair","new-audio","new-camera","video-loss","raw-mismatch","held","wrong-direction","lost-sample",
