@@ -613,6 +613,16 @@ pub(crate) struct AudioMergeProvenance {
     pub(crate) held_serial: u32,
 }
 
+/// Actual published RR spanning a confirmed previous publisher epoch.
+/// Kept separate from independent current-path merge provenance. The
+/// fraction is the original wire value, never rewritten as clean.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MixedAudioReport {
+    pub(crate) report: AudioMergeProvenance,
+    pub(crate) expected_current: u16,
+    pub(crate) received_current: u16,
+}
+
 /// Subscriber-side RTCP interval, restricted to opaque serial and counts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct VideoLossInterval {
@@ -633,6 +643,9 @@ pub(crate) struct AudioReceiptProvenance {
     pub(crate) downlink_serial: u32,
     pub(crate) merge: Option<AudioMergeProvenance>,
     pub(crate) video: Option<VideoLossInterval>,
+    pub(crate) mixed: Option<MixedAudioReport>,
+    /// Exact interval belongs to the same downlink serial/fraction above.
+    pub(crate) audio_interval: Option<(u16, u16)>,
 }
 
 pub(crate) struct AudioReceipts {
@@ -769,7 +782,16 @@ impl AudioReceipts {
         let directional;
         let merged;
         let video;
-        let wire: &[u8] = if mode == 5 {
+        let epoch_wire;
+        let wire: &[u8] = if mode == 6 {
+            let Some(wire) = provenance.and_then(|provenance| {
+                audio_receipt_epoch_wire(sample, received, quiet_ms, provenance, proof_only)
+            }) else {
+                return ReceiptDispatch::Retired;
+            };
+            epoch_wire = wire;
+            &epoch_wire
+        } else if mode == 5 {
             let Some(provenance) = provenance else {
                 return ReceiptDispatch::Retired;
             };
@@ -854,6 +876,7 @@ fn audio_receipt_hint(data: &[u8]) -> Option<u8> {
         b"UCRMON03" => Some(3),
         b"UCRMON04" => Some(4),
         b"UCRMON05" => Some(5),
+        b"UCRMON06" => Some(6),
         _ => None,
     }
 }
@@ -946,6 +969,63 @@ fn audio_receipt_wire_v5(base: [u8; 55], video: Option<VideoLossInterval>) -> [u
         wire[63..67].copy_from_slice(&row.serial.to_be_bytes());
     }
     wire
+}
+
+/// V6 preserves every V5 field. An isolated mixed interval is carried in
+/// its own extension, never presented as independent current audio loss.
+/// All counters and serials are opaque; no RTP sequence leaves the SFU.
+fn audio_receipt_wire_v6(
+    base: [u8; 67],
+    provenance: AudioReceiptProvenance,
+    proof_only: bool,
+) -> [u8; 89] {
+    let mut wire = [0; 89];
+    wire[..67].copy_from_slice(&base);
+    wire[..8].copy_from_slice(b"UCRRTP06");
+    if let Some(row) = provenance.mixed {
+        debug_assert!(provenance.merge.is_none());
+        wire[67] = if proof_only { 2 } else { 1 };
+        wire[68] = row.report.raw;
+        wire[69] = row.report.merged;
+        wire[70..72].copy_from_slice(&row.report.age_ms.to_be_bytes());
+        wire[72..76].copy_from_slice(&row.report.report_serial.to_be_bytes());
+        wire[76..80].copy_from_slice(&row.report.held_serial.to_be_bytes());
+        wire[80..82].copy_from_slice(&row.expected_current.to_be_bytes());
+        wire[82..84].copy_from_slice(&row.received_current.to_be_bytes());
+    }
+    if let Some((expected, lost)) = provenance.audio_interval {
+        debug_assert!(provenance.downlink.is_some() && provenance.downlink_serial != 0);
+        wire[84] = 1;
+        wire[85..87].copy_from_slice(&expected.to_be_bytes());
+        wire[87..89].copy_from_slice(&lost.to_be_bytes());
+    }
+    wire
+}
+
+fn audio_receipt_epoch_wire(
+    sample: u32,
+    received: u32,
+    quiet_ms: u16,
+    provenance: AudioReceiptProvenance,
+    proof_only: bool,
+) -> Option<[u8; 89]> {
+    // A mixed write has its own V6-only event flag. Never put mixed
+    // provenance in the legacy independent merge field.
+    let base = if proof_only && provenance.mixed.is_none() {
+        audio_receipt_proof_wire_v4(provenance)?
+    } else {
+        audio_receipt_wire_v4(
+            if proof_only { 0 } else { sample },
+            if proof_only { 0 } else { received },
+            if proof_only { 0 } else { quiet_ms },
+            provenance,
+        )
+    };
+    Some(audio_receipt_wire_v6(
+        audio_receipt_wire_v5(base, provenance.video),
+        provenance,
+        proof_only,
+    ))
 }
 
 async fn wait_for_matching_close(
@@ -2914,6 +2994,8 @@ mod audio_receipt_version_tests {
             downlink_serial: 0,
             merge: None,
             video: None,
+            mixed: None,
+            audio_interval: None,
         };
         let absent = audio_receipt_wire_v3(5, 80, 31, proof);
         let clean = audio_receipt_wire_v3(
@@ -2964,6 +3046,8 @@ mod audio_receipt_version_tests {
                 lost: 1,
                 age_ms: 100,
             }),
+            mixed: None,
+            audio_interval: None,
         };
         let base = audio_receipt_wire_v4(5, 80, 31, provenance);
         let modern = audio_receipt_wire_v5(base, provenance.video);
@@ -2971,6 +3055,55 @@ mod audio_receipt_version_tests {
         assert_eq!(&modern[8..55], &base[8..]);
         assert_eq!(&modern[55..], &[1, 51, 0, 5, 0, 1, 0, 100, 0, 0, 0, 9]);
         assert_eq!(&audio_receipt_wire_v5(base, None)[55..], &[0; 12]);
+    }
+
+    #[test]
+    fn v6_mixed_report_is_separate_from_independent_v5_merge() {
+        assert_eq!(audio_receipt_hint(b"UCRMON06"), Some(6));
+        assert_eq!(audio_receipt_hint(b"UCRMON06extra"), None);
+        assert_eq!(receipt_transport(6, true, true), (6, true));
+        let provenance = AudioReceiptProvenance {
+            generation: 7,
+            epoch: 11,
+            downlink: Some((0, 25)),
+            downlink_serial: 9,
+            merge: None,
+            video: None,
+            mixed: Some(MixedAudioReport {
+                report: AudioMergeProvenance {
+                    raw: 128,
+                    merged: 128,
+                    age_ms: 60,
+                    report_serial: 12,
+                    held_serial: 0,
+                },
+                expected_current: 25,
+                received_current: 24,
+            }),
+            audio_interval: Some((20, 0)),
+        };
+        let base = audio_receipt_wire_v5(audio_receipt_wire_v4(5, 80, 31, provenance), None);
+        assert_eq!(
+            base[38], 0,
+            "mixed report never masquerades as independent merge"
+        );
+        let modern = audio_receipt_wire_v6(base, provenance, false);
+        assert_eq!(&modern[..8], b"UCRRTP06");
+        assert_eq!(&modern[8..67], &base[8..]);
+        assert_eq!(
+            &modern[67..],
+            &[
+                1, 128, 128, 0, 60, 0, 0, 0, 12, 0, 0, 0, 0, 0, 25, 0, 24, 1, 0, 20, 0, 0
+            ]
+        );
+        let event = audio_receipt_wire_v6(
+            audio_receipt_wire_v5(audio_receipt_wire_v4(0, 0, 0, provenance), None),
+            provenance,
+            true,
+        );
+        assert_eq!(event[67], 2);
+        assert_eq!(&event[8..18], &[0; 10]);
+        assert_eq!(&event[68..], &modern[68..]);
     }
 
     #[test]
@@ -2990,6 +3123,8 @@ mod audio_receipt_version_tests {
                 held_serial: 9,
             }),
             video: None,
+            mixed: None,
+            audio_interval: None,
         };
         let modern = audio_receipt_wire_v4(5, 80, 31, proof);
         let legacy = audio_receipt_wire_v3(5, 80, 31, proof);

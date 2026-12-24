@@ -1963,6 +1963,7 @@ async fn forward_track(
             break;
         }
         let current_ingress = (kind == RtpRouteKind::Audio
+            && !packet.payload.is_empty()
             && ingress_epoch == own.ingress_epoch()
             && sequence.advances(packet.header.sequence_number))
         .then_some(ingress_epoch);
@@ -2290,10 +2291,30 @@ struct StreamFeedback {
 /// Preserve its real fraction in the legacy RTCP path. Directional proof is
 /// available only when both ends of the reported interval belong to the
 /// current publisher feedback epoch, with actual advancing RTP ingress.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PublisherReportInterval {
+    Current,
+    /// The actual written RR starts at a confirmed prior epoch and ends
+    /// on exact observed current ingress. Only counts from the current
+    /// suffix are reported; the raw mixed fraction stays untouched.
+    Mixed {
+        expected: u16,
+        received: u16,
+    },
+    Unknown,
+}
+
 #[derive(Default)]
 struct PublisherIngressInterval {
     ingress: Option<((u64, u64), u32, u32)>,
+    prior_ingress: Option<((u64, u64), u32, u32)>,
+    // The existing advancing ingress owner records exact unique positions.
+    // Reordered/duplicate or uncertain reads are not added; the resulting
+    // suffix count is conservative, not an extrapolation from endpoints.
+    observed: std::collections::VecDeque<u32>,
+    prior_observed: std::collections::VecDeque<u32>,
     report_highest: Option<u32>,
+    report_epoch: Option<(u64, u64)>,
     sequence_highest: Option<u32>,
     initial_binding: bool,
 }
@@ -2302,17 +2323,31 @@ impl PublisherIngressInterval {
     fn observe(&mut self, epoch: (u64, u64), sequence: u32) {
         match self.ingress {
             Some((old_epoch, first, last)) if old_epoch == epoch => {
-                if sequence.wrapping_sub(last).cast_signed() > 0 {
-                    self.ingress = Some((epoch, first, sequence));
+                if sequence.wrapping_sub(last).cast_signed() <= 0 {
+                    return;
                 }
+                self.ingress = Some((epoch, first, sequence));
             }
-            _ => self.ingress = Some((epoch, sequence, sequence)),
+            Some((_, _, last)) if sequence.wrapping_sub(last).cast_signed() <= 0 => return,
+            _ => {
+                self.prior_ingress = self.ingress;
+                self.ingress = Some((epoch, sequence, sequence));
+                self.prior_observed = std::mem::take(&mut self.observed);
+            }
+        }
+        self.observed.push_back(sequence);
+        if self.observed.len() > 512 {
+            self.observed.pop_front();
         }
     }
 
-    fn accepts_written_report(&mut self, epoch: (u64, u64), highest: u32) -> bool {
+    fn classify_written_report(
+        &mut self,
+        epoch: (u64, u64),
+        highest: u32,
+    ) -> PublisherReportInterval {
         let Some((observed_epoch, first, last)) = self.ingress else {
-            return false;
+            return PublisherReportInterval::Unknown;
         };
         if observed_epoch != epoch
             || highest.wrapping_sub(last).cast_signed() > 0
@@ -2320,19 +2355,64 @@ impl PublisherIngressInterval {
                 .report_highest
                 .is_some_and(|prior| highest.wrapping_sub(prior).cast_signed() <= 0)
         {
-            return false;
+            return PublisherReportInterval::Unknown;
         }
         let prior = self.report_highest.replace(highest);
+        let prior_epoch = self.report_epoch.take();
         if highest.wrapping_sub(first).cast_signed() < 0 {
-            return false;
+            // A delayed RR can advance the watermark, but may be
+            // attributed to the old epoch only inside its known range.
+            self.report_epoch = self
+                .prior_ingress
+                .and_then(|(old_epoch, old_first, old_last)| {
+                    (highest.wrapping_sub(old_first).cast_signed() >= 0
+                        && old_last.wrapping_sub(highest).cast_signed() >= 0
+                        && self.prior_observed.contains(&highest))
+                    .then_some(old_epoch)
+                });
+            return PublisherReportInterval::Unknown;
         }
-        // On the first binding the SFU receiver owns the initial interval.
-        // After a re-epoch require a previous RR in the new ingress range;
-        // a delayed report spanning the boundary is still real loss, but
-        // must never be certified as independent current-path evidence.
-        prior.map_or(self.initial_binding && epoch == (0, 0), |previous| {
+        self.report_epoch = Some(epoch);
+        if prior.map_or(self.initial_binding && epoch == (0, 0), |previous| {
             previous.wrapping_sub(first).cast_signed() >= 0
-        })
+        }) {
+            return PublisherReportInterval::Current;
+        }
+        // A missing baseline or unobserved endpoint can never establish
+        // a mixed interval. A first RR on a new binding is still unknown.
+        let (Some(previous), Some(previous_epoch), Some((old_epoch, old_first, old_last))) =
+            (prior, prior_epoch, self.prior_ingress)
+        else {
+            return PublisherReportInterval::Unknown;
+        };
+        if previous_epoch != old_epoch
+            || previous.wrapping_sub(old_first).cast_signed() < 0
+            || old_last.wrapping_sub(previous).cast_signed() < 0
+            || !self.prior_observed.contains(&previous)
+            || !self.observed.contains(&highest)
+            || self.observed.front() != Some(&first)
+        {
+            return PublisherReportInterval::Unknown;
+        }
+        let expected = highest.wrapping_sub(first).saturating_add(1);
+        if !(1..=512).contains(&expected) {
+            return PublisherReportInterval::Unknown;
+        }
+        let received = self
+            .observed
+            .iter()
+            .filter(|&&seq| seq.wrapping_sub(first) < expected)
+            .count();
+        let (Ok(expected), Ok(received)) = (u16::try_from(expected), u16::try_from(received))
+        else {
+            return PublisherReportInterval::Unknown;
+        };
+        PublisherReportInterval::Mixed { expected, received }
+    }
+
+    #[cfg(test)]
+    fn accepts_written_report(&mut self, epoch: (u64, u64), highest: u32) -> bool {
+        self.classify_written_report(epoch, highest) == PublisherReportInterval::Current
     }
 }
 
@@ -2572,6 +2652,7 @@ struct SubscriberLoss {
 }
 
 struct TransmittedAudioReport {
+    interval: PublisherReportInterval,
     serial: u32,
     raw: u8,
     merged: u8,
@@ -2803,7 +2884,7 @@ fn record_subscriber_loss_with_total(
             return None;
         }
         let current_egress = history.report_egress_epoch(highest) == Some(epochs);
-        let interval = if kind == RtpRouteKind::Video {
+        let interval = if matches!(kind, RtpRouteKind::Audio | RtpRouteKind::Video) {
             history.receiver_loss_interval(highest, total_lost, fraction_lost, epochs)
         } else {
             None
@@ -2958,11 +3039,20 @@ impl AudioLossSnapshot {
         // Commit the ingress interval and its proof under the same loss lock.
         // Otherwise a delayed writer can restore proof after a newer mixed
         // interval withdrew it. The lock order matches stream replacement.
-        if check_ingress
-            && !stream.audio_ingress.lock().ok().is_some_and(|mut ingress| {
-                ingress.accepts_written_report((leg.generations.0, leg.feedback_epochs.0), highest)
-            })
-        {
+        let interval = if check_ingress {
+            stream.audio_ingress.lock().ok().map_or(
+                PublisherReportInterval::Unknown,
+                |mut ingress| {
+                    ingress.classify_written_report(
+                        (leg.generations.0, leg.feedback_epochs.0),
+                        highest,
+                    )
+                },
+            )
+        } else {
+            PublisherReportInterval::Current
+        };
+        if interval == PublisherReportInterval::Unknown {
             if loss
                 .transmitted_audio
                 .as_ref()
@@ -2976,6 +3066,7 @@ impl AudioLossSnapshot {
         }
         loss.next_report_serial = loss.next_report_serial.wrapping_add(1).max(1);
         loss.transmitted_audio = Some(TransmittedAudioReport {
+            interval,
             serial: loss.next_report_serial,
             raw,
             merged,
@@ -3313,11 +3404,21 @@ fn direct_audio_route(
     Some((subscriber, receiver))
 }
 
+#[derive(Clone)]
+struct AudioDownlinkObservation {
+    receiver: Arc<RtpEndpoint>,
+    stamp: LegStamp,
+    fraction: u8,
+    age_ms: u16,
+    serial: u32,
+    interval: Option<(u16, u16)>,
+}
+
 fn direct_audio_observation(
     id: &str,
     publisher: &Arc<RtpEndpoint>,
     now: u64,
-) -> Option<(u8, u16, u32)> {
+) -> Option<AudioDownlinkObservation> {
     let (subscriber, receiver) = direct_audio_route(id, publisher)?;
     let stream = publisher.feedback(RtpRouteKind::Audio);
     let mut loss = stream.loss.lock().ok()?;
@@ -3349,7 +3450,18 @@ fn direct_audio_observation(
         return None;
     }
     let age = u16::try_from(now.checked_sub(report.at)?).ok()?;
-    (u64::from(age) < RTP_AUDIO_LOSS_HOLD_MS).then_some((report.fraction, age, report.serial))
+    (u64::from(age) < RTP_AUDIO_LOSS_HOLD_MS).then_some(AudioDownlinkObservation {
+        receiver,
+        stamp: report.stamp,
+        fraction: report.fraction,
+        age_ms: age,
+        serial: report.serial,
+        interval: if report.current_egress && age <= 1500 {
+            report.interval
+        } else {
+            None
+        },
+    })
 }
 
 /// A video interval belongs to the exact same authorized direct subscriber,
@@ -3396,14 +3508,27 @@ fn direct_video_observation(
 
 #[cfg(test)]
 fn direct_audio_downlink(id: &str, publisher: &Arc<RtpEndpoint>, now: u64) -> Option<(u8, u16)> {
-    direct_audio_observation(id, publisher, now).map(|row| (row.0, row.1))
+    direct_audio_observation(id, publisher, now).map(|row| (row.fraction, row.age_ms))
 }
 
-fn transmitted_audio_report(
+struct AudioReportObservation {
+    report: crate::e2ee_bridge::AudioMergeProvenance,
+    interval: PublisherReportInterval,
+    receiver: Arc<RtpEndpoint>,
+    stamp: LegStamp,
+}
+
+impl AudioReportObservation {
+    fn same_downlink(&self, downlink: &AudioDownlinkObservation) -> bool {
+        Arc::ptr_eq(&self.receiver, &downlink.receiver) && self.stamp == downlink.stamp
+    }
+}
+
+fn transmitted_audio_provenance(
     id: &str,
     publisher: &Arc<RtpEndpoint>,
     now: u64,
-) -> Option<crate::e2ee_bridge::AudioMergeProvenance> {
+) -> Option<AudioReportObservation> {
     let (subscriber, receiver) = direct_audio_route(id, publisher)?;
     let stream = publisher.feedback(RtpRouteKind::Audio);
     let loss = stream.loss.lock().ok()?;
@@ -3421,13 +3546,32 @@ fn transmitted_audio_report(
         return None;
     }
     let age = u16::try_from(now.checked_sub(row.at)?).ok()?;
-    (age <= 1500).then_some(crate::e2ee_bridge::AudioMergeProvenance {
-        raw: row.raw,
-        merged: row.merged,
-        age_ms: age,
-        report_serial: row.serial,
-        held_serial: row.held_serial,
+    (age <= 1500).then_some(AudioReportObservation {
+        report: crate::e2ee_bridge::AudioMergeProvenance {
+            raw: row.raw,
+            merged: row.merged,
+            age_ms: age,
+            report_serial: row.serial,
+            held_serial: row.held_serial,
+        },
+        interval: row.interval,
+        receiver,
+        stamp: LegStamp {
+            generations: row.generations,
+            epoch: row.feedback_epochs,
+            revision: row.leg_revision,
+        },
     })
+}
+
+#[cfg(test)]
+fn transmitted_audio_report(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    now: u64,
+) -> Option<crate::e2ee_bridge::AudioMergeProvenance> {
+    let actual = transmitted_audio_provenance(id, publisher, now)?;
+    (actual.interval == PublisherReportInterval::Current).then_some(actual.report)
 }
 
 /// A stuck optional camera/screen RTCP write must not stall the same owner's
@@ -3467,6 +3611,59 @@ fn record_receipt_dispatch(dispatch: crate::e2ee_bridge::ReceiptDispatch) {
     }
 }
 
+fn audio_receipt_provenance(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    mode: u8,
+    generation: u64,
+    epoch: u64,
+    now: u64,
+) -> crate::e2ee_bridge::AudioReceiptProvenance {
+    let transmitted = (mode >= 4)
+        .then(|| transmitted_audio_provenance(id, publisher, now))
+        .flatten();
+    let downlink = direct_audio_observation(id, publisher, now);
+    // Two individually valid reads can straddle a subscriber/transport
+    // replacement. Never certify a mixed write with downstream counts
+    // from another recipient, feedback epoch or binding revision.
+    let same_leg = transmitted
+        .as_ref()
+        .zip(downlink.as_ref())
+        .is_some_and(|(actual, downstream)| actual.same_downlink(downstream));
+    let (merge, mixed) = match transmitted.as_ref() {
+        Some(actual) => match actual.interval {
+            PublisherReportInterval::Current => (Some(actual.report), None),
+            PublisherReportInterval::Mixed { expected, received } if mode >= 6 => (
+                None,
+                Some(crate::e2ee_bridge::MixedAudioReport {
+                    report: actual.report,
+                    expected_current: expected,
+                    received_current: received,
+                }),
+            ),
+            _ => (None, None),
+        },
+        None => (None, None),
+    };
+    let exact_audio_interval = if mode >= 6 && (mixed.is_none() || same_leg) {
+        downlink.as_ref().and_then(|row| row.interval)
+    } else {
+        None
+    };
+    crate::e2ee_bridge::AudioReceiptProvenance {
+        generation,
+        epoch,
+        downlink: downlink.as_ref().map(|row| (row.fraction, row.age_ms)),
+        downlink_serial: downlink.as_ref().map_or(0, |row| row.serial),
+        merge,
+        mixed,
+        audio_interval: exact_audio_interval,
+        video: (mode >= 5)
+            .then(|| direct_video_observation(id, publisher, now))
+            .flatten(),
+    }
+}
+
 async fn relay_subscriber_loss(
     id: String,
     weak: Weak<RtpEndpoint>,
@@ -3498,7 +3695,7 @@ async fn relay_subscriber_loss(
         if let Some(ref mut receipts) = receipts {
             let mode = receipts.mode();
             let proof_only = !periodic && mode >= 4;
-            if proof_only || (periodic && ((2..=5).contains(&mode) || (mode == 1 && ticks == 0))) {
+            if proof_only || (periodic && ((2..=6).contains(&mode) || (mode == 1 && ticks == 0))) {
                 if periodic {
                     sample = sample.wrapping_add(1);
                 }
@@ -3519,19 +3716,7 @@ async fn relay_subscriber_loss(
                     let now = now_ms();
                     let quiet_ms = u16::try_from(now.saturating_sub(last)).unwrap_or(u16::MAX);
                     let provenance = (mode >= 3).then(|| {
-                        let downlink = direct_audio_observation(&id, &publisher, now);
-                        crate::e2ee_bridge::AudioReceiptProvenance {
-                            generation,
-                            epoch,
-                            downlink: downlink.map(|row| (row.0, row.1)),
-                            downlink_serial: downlink.map_or(0, |row| row.2),
-                            merge: (mode >= 4)
-                                .then(|| transmitted_audio_report(&id, &publisher, now))
-                                .flatten(),
-                            video: (mode >= 5)
-                                .then(|| direct_video_observation(&id, &publisher, now))
-                                .flatten(),
-                        }
+                        audio_receipt_provenance(&id, &publisher, mode, generation, epoch, now)
                     });
                     if mode < 3
                         || (generation == publisher.transport_generation.load(Ordering::Acquire)
@@ -3986,7 +4171,7 @@ mod tests {
                 actual.held_serial,
                 direct_audio_observation(src, publisher, now_ms())
                     .unwrap()
-                    .2
+                    .serial
             );
         } else {
             assert_eq!(
@@ -5310,6 +5495,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn audio_interval_requires_two_actual_current_leg_reports() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("audio-interval-source");
+        let target = id("audio-interval-target");
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), publisher.clone());
+            hub.insert(dst.clone(), subscriber.clone());
+        }
+        let kind = RtpRouteKind::Audio;
+        set_rtp_routes(
+            &source,
+            Some(vec![target.clone()]),
+            None,
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        publisher.audio_feedback.bind(17);
+        subscriber
+            .audio_history
+            .lock()
+            .unwrap()
+            .bind(&src, &publisher, &subscriber, 100, 1_000);
+        for sequence in [100, 110, 120, 130] {
+            let packet = webrtc::rtp::packet::Packet {
+                header: webrtc::rtp::header::Header {
+                    sequence_number: sequence,
+                    ..Default::default()
+                },
+                payload: bytes::Bytes::from_static(&[0x10, 0x11]),
+            };
+            record_subscriber_egress(
+                (&src, &publisher),
+                (&dst, &subscriber),
+                kind,
+                test_leg_stamp(
+                    &subscriber,
+                    kind,
+                    publisher.leg_generations(&subscriber),
+                    publisher.feedback_epochs(&subscriber),
+                ),
+                &packet,
+                &RtpWriteOutcome::from_write(Ok(1)),
+            )
+            .await;
+        }
+        record_subscriber_loss_with_total(&dst, &subscriber, kind, 0, 100, Some(7));
+        assert_eq!(
+            direct_audio_observation(&src, &publisher, now_ms())
+                .unwrap()
+                .interval,
+            None
+        );
+        record_subscriber_loss_with_total(&dst, &subscriber, kind, 0, 110, Some(7));
+        let current = direct_audio_observation(&src, &publisher, now_ms()).unwrap();
+        assert_eq!(current.interval, Some((10, 0)));
+        record_subscriber_loss_with_total(&dst, &subscriber, kind, 0, 110, Some(8));
+        assert_eq!(
+            direct_audio_observation(&src, &publisher, now_ms())
+                .unwrap()
+                .serial,
+            current.serial
+        );
+        record_subscriber_loss_with_total(&dst, &subscriber, kind, 0, 120, Some(9));
+        assert_eq!(
+            direct_audio_observation(&src, &publisher, now_ms())
+                .unwrap()
+                .interval,
+            None,
+            "inconsistent cumulative loss is not clean proof"
+        );
+        subscriber.feedback_epoch.fetch_add(1, Ordering::Release);
+        record_subscriber_loss_with_total(&dst, &subscriber, kind, 0, 130, Some(9));
+        assert!(direct_audio_observation(&src, &publisher, now_ms()).is_none());
+        set_rtp_routes(&source, None, None, None, None);
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
+    }
+
+    #[tokio::test]
     async fn increasing_receiver_report_for_old_transmitted_packet_is_not_current_path_loss() {
         let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
         let source = id("rr-egress-epoch-source");
@@ -5839,7 +6110,9 @@ mod tests {
         assert_eq!((report.raw, report.merged, report.age_ms), (0, 14, 10));
         assert_eq!(
             report.held_serial,
-            direct_audio_observation(&src, &publisher, 1_070).unwrap().2
+            direct_audio_observation(&src, &publisher, 1_070)
+                .unwrap()
+                .serial
         );
         first.record_write(0, 14, 100, 1_100);
         assert_eq!(
@@ -5956,12 +6229,43 @@ mod tests {
         assert_eq!((old.raw, old.merged), (5, 44));
         publisher.feedback_epoch.fetch_add(1, Ordering::Release);
         queue(1_100);
-        assert!(stream.observe_bound_sequence(revision, 150, Some((0, 1))));
-        assert!(stream.observe_bound_sequence(revision, 175, Some((0, 1))));
+        for seq in 150..=175 {
+            if seq != 153 {
+                assert!(stream.observe_bound_sequence(revision, seq, Some((0, 1))));
+            }
+        }
         let mixed = feedback.snapshot(1_110).unwrap();
         assert_eq!(mixed.held.map(|row| row.0), Some(44));
         mixed.record_confirmed_write(5, 44, 160, 1_120);
         assert!(transmitted_audio_report(&src, &publisher, 1_130).is_none());
+        let actual = transmitted_audio_provenance(&src, &publisher, 1_130).unwrap();
+        assert_eq!((actual.report.raw, actual.report.merged), (5, 44));
+        assert_eq!(
+            actual.interval,
+            PublisherReportInterval::Mixed {
+                expected: 11,
+                received: 10
+            }
+        );
+        let mut downstream = direct_audio_observation(&src, &publisher, 1_130).unwrap();
+        assert!(actual.same_downlink(&downstream));
+        downstream.receiver = Arc::new(RtpEndpoint::new(Weak::new()));
+        assert!(
+            !actual.same_downlink(&downstream),
+            "recipient replacement cannot combine proof"
+        );
+        downstream.receiver = subscriber.clone();
+        downstream.stamp.epoch.1 += 1;
+        assert!(
+            !actual.same_downlink(&downstream),
+            "new subscriber transport invalidates old interval"
+        );
+        downstream.stamp.epoch.1 -= 1;
+        downstream.stamp.revision += 1;
+        assert!(
+            !actual.same_downlink(&downstream),
+            "numbering rebind invalidates old interval"
+        );
         assert_eq!(
             feedback.held(1_130),
             Some((17, 44)),
@@ -6185,6 +6489,61 @@ mod tests {
         assert!(!fresh_after_restart.accepts_written_report((0, 2), 100));
         fresh_after_restart.observe((0, 2), 110);
         assert!(fresh_after_restart.accepts_written_report((0, 2), 110));
+    }
+
+    #[test]
+    fn mixed_publisher_suffix_counts_only_confirmed_advancing_ingress() {
+        for mode in [
+            "actual",
+            "wrap",
+            "unknown-baseline",
+            "unknown-old-end",
+            "unknown-new-end",
+            "too-wide",
+        ] {
+            let mut ingress = PublisherIngressInterval {
+                initial_binding: true,
+                ..Default::default()
+            };
+            let first = if mode == "wrap" { u32::MAX - 4 } else { 100 };
+            let sequence = |delta: u32| first.wrapping_add(delta);
+            ingress.observe((0, 0), sequence(0));
+            ingress.observe((0, 0), sequence(2));
+            if mode != "unknown-baseline" {
+                assert!(ingress.accepts_written_report(
+                    (0, 0),
+                    sequence(if mode == "unknown-old-end" { 1 } else { 2 })
+                ));
+            }
+            for n in 5..=if mode == "too-wide" { 530 } else { 20 } {
+                if n != 8 && !(mode == "unknown-new-end" && n == 18) {
+                    ingress.observe((0, 1), sequence(n));
+                }
+            }
+            // An old reordered sample and duplicate must not fill a hole.
+            ingress.observe((0, 1), sequence(8));
+            let end = if mode == "too-wide" { 530 } else { 18 };
+            let got = ingress.classify_written_report((0, 1), sequence(end));
+            if mode == "actual" || mode == "wrap" {
+                assert_eq!(
+                    got,
+                    PublisherReportInterval::Mixed {
+                        expected: 14,
+                        received: 13
+                    }
+                );
+                assert_eq!(
+                    ingress.classify_written_report((0, 1), sequence(end)),
+                    PublisherReportInterval::Unknown
+                );
+                assert_eq!(
+                    ingress.classify_written_report((0, 1), sequence(20)),
+                    PublisherReportInterval::Current
+                );
+            } else {
+                assert_eq!(got, PublisherReportInterval::Unknown, "{mode}");
+            }
+        }
     }
 
     #[test]
