@@ -3315,6 +3315,46 @@ await check("R15 release of a completed speech hold survives one busy camera mut
   }
 });
 
+await check("R15 remote-side handover does not impose a second speech hold on a stationary camera",async()=>{
+  for(const mode of ["stationary","missing-ingress","stale-ingress","other-sender","other-track","other-pair","queue","renewed-loss","hidden","camera-off","cached"]){
+    const s=audioQueue(senderWithFeedback(260000)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let audioId="speech",route="p",receipt=true,receiptAge=0;
+    pc.getStats=async()=>{const rows=await raw();rows.set(route,rows.get("p"));rows.get("t").selectedCandidatePairId=route;
+      Object.assign(rows.get("oa"),{id:audioId,ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",pliCount:0});return rows;};
+    s.c.ucrRtpReceipt=()=>receipt?{flowing:10,delta:8,at:s.now,
+      fast:{windows:3,sent:37,received:37,since:s.now-750,at:s.now-receiptAge}}:null;
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.remoteLoss=0;st.videoLoss=0;});
+    await s.step(2,st=>{st.bwe=260000;st.remoteLoss=0;st.videoLoss=0;});
+    const h=H(s),voice=h.quality.audioCapBps;
+    assert.equal(h.quality.target,1,mode+" initial camera");
+    await s.step(1,st=>{st.remoteLoss=.3;st.remoteLost+=15;});
+    assert.equal(h.quality.target,0,mode+" genuine severe speech still stops picture");
+    await s.step(2,st=>{st.remoteLoss=0;st.remoteLost+=1;});
+    assert.equal(h.quality.target,0,mode+" two clean reports cannot release speech hold");
+    if(mode==="missing-ingress")receipt=false;
+    if(mode==="stale-ingress")receiptAge=1000;
+    if(mode==="other-sender")audioId="replacement";
+    if(mode==="other-track")pc.getSenders()[1].track={...s.camera};
+    if(mode==="other-pair")route="other";
+    if(mode==="queue")s.bufferMs=500;
+    if(mode==="renewed-loss")s.remoteLoss=.08;
+    if(mode==="hidden")s.c.document.hidden=true;
+    if(mode==="camera-off")s.camera.enabled=false;
+    if(mode==="cached")s.reportTimestamp=s.now;
+    await s.step(1,st=>{if(mode!=="cached")st.remoteLost+=1;});
+    assert.equal(h.quality.target,mode==="stationary"?1:0,mode+" observed audio pressure "+h.audio.outboundLossPressure+" cap "+h.quality.videoCapBps);
+    if(mode==="stationary"){
+      assert.equal(h.quality.videoCapBps,24000,"only previously admitted reduced picture");
+      assert.ok(h.quality.audioCapBps>=voice,"never reduce existing voice cap");
+      assert.equal(h.quality.videoProbe,false);
+      await s.step(1,st=>{st.remoteLoss=.3;st.remoteLost+=15;});
+      assert.equal(h.quality.target,0,"new severe loss ends this proof immediately");
+    }
+  }
+});
+
 await check("R15 quality transition preserves earned movement before spending extra detail",async()=>{
   for(const mode of ["current","cached","budget-drop","missing-receipt","changed-sender","speech-pressure"]){
     const s=audioQueue(senderWithFeedback(312632)),pc=s.c.peer;s.cameraInitiallyFlowing=true;

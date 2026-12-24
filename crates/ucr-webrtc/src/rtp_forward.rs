@@ -1942,19 +1942,42 @@ async fn forward_track(
     let feedback = own.feedback(kind);
     let source_id = key(&source);
     let flow = &own.flow[kind.index()];
-    feedback.bind(track.ssrc());
+    let stream_revision = feedback.bind(track.ssrc());
     let mut routes: Vec<(String, Arc<RtpEndpoint>)> = Vec::new();
     let mut refreshed: Option<Instant> = None;
     let mut sequence = PublisherSequence::default();
     let mut empty_reason = RouteDrop::NoRecipient;
-    while let Ok((mut packet, _)) = track.read_rtp().await {
+    loop {
+        let ingress_epoch = (
+            own.transport_generation.load(Ordering::Acquire),
+            own.feedback_epoch.load(Ordering::Acquire),
+        );
+        let Ok((mut packet, _)) = track.read_rtp().await else {
+            break;
+        };
         observe_sealed_payload(kind, &packet.payload);
-        if feedback.ssrc.load(Ordering::Relaxed) != track.ssrc() {
+        if feedback.ssrc.load(Ordering::Relaxed) != track.ssrc()
+            || feedback.binding_revision.load(Ordering::Acquire) != stream_revision
+        {
             break;
         }
-        feedback.observe_sequence(packet.header.sequence_number);
         // A replaced peer must never inherit the replacement session routes.
         if !endpoint_is_current(&source_id, &own) {
+            break;
+        }
+        let current_ingress = (kind == RtpRouteKind::Audio
+            && ingress_epoch
+                == (
+                    own.transport_generation.load(Ordering::Acquire),
+                    own.feedback_epoch.load(Ordering::Acquire),
+                )
+            && sequence.advances(packet.header.sequence_number))
+        .then_some(ingress_epoch);
+        if !feedback.observe_bound_sequence(
+            stream_revision,
+            packet.header.sequence_number,
+            current_ingress,
+        ) {
             break;
         }
         let padding_gap = sequence.observe_forwarded_packet(&own, kind, &packet);
@@ -2264,22 +2287,112 @@ async fn write_counted_rtp(
 struct StreamFeedback {
     ssrc: AtomicU32,
     ext_seq: AtomicU32,
+    binding_revision: AtomicU64,
     loss: Mutex<SubscriberLoss>,
+    audio_ingress: Mutex<PublisherIngressInterval>,
 }
 
-impl StreamFeedback {
-    fn bind(&self, ssrc: u32) {
-        if let Ok(mut loss) = self.loss.lock() {
-            loss.reports.clear();
-            loss.transmitted_audio = None;
-            self.ext_seq.store(0, Ordering::Relaxed);
-            self.ssrc.store(ssrc, Ordering::Relaxed);
+/// The SFU-generated RR reports a publisher sequence *interval*, not the
+/// route that happens to be active when its asynchronous writer completes.
+/// Preserve its real fraction in the legacy RTCP path. Directional proof is
+/// available only when both ends of the reported interval belong to the
+/// current publisher feedback epoch, with actual advancing RTP ingress.
+#[derive(Default)]
+struct PublisherIngressInterval {
+    ingress: Option<((u64, u64), u32, u32)>,
+    report_highest: Option<u32>,
+    sequence_highest: Option<u32>,
+    initial_binding: bool,
+}
+
+impl PublisherIngressInterval {
+    fn observe(&mut self, epoch: (u64, u64), sequence: u32) {
+        match self.ingress {
+            Some((old_epoch, first, last)) if old_epoch == epoch => {
+                if sequence.wrapping_sub(last).cast_signed() > 0 {
+                    self.ingress = Some((epoch, first, sequence));
+                }
+            }
+            _ => self.ingress = Some((epoch, sequence, sequence)),
         }
     }
 
+    fn accepts_written_report(&mut self, epoch: (u64, u64), highest: u32) -> bool {
+        let Some((observed_epoch, first, last)) = self.ingress else {
+            return false;
+        };
+        if observed_epoch != epoch
+            || highest.wrapping_sub(last).cast_signed() > 0
+            || self
+                .report_highest
+                .is_some_and(|prior| highest.wrapping_sub(prior).cast_signed() <= 0)
+        {
+            return false;
+        }
+        let prior = self.report_highest.replace(highest);
+        if highest.wrapping_sub(first).cast_signed() < 0 {
+            return false;
+        }
+        // On the first binding the SFU receiver owns the initial interval.
+        // After a re-epoch require a previous RR in the new ingress range;
+        // a delayed report spanning the boundary is still real loss, but
+        // must never be certified as independent current-path evidence.
+        prior.map_or(self.initial_binding && epoch == (0, 0), |previous| {
+            previous.wrapping_sub(first).cast_signed() >= 0
+        })
+    }
+}
+
+impl StreamFeedback {
+    fn bind(&self, ssrc: u32) -> u64 {
+        if let Ok(mut loss) = self.loss.lock()
+            && let Ok(mut ingress) = self.audio_ingress.lock()
+        {
+            loss.reports.clear();
+            loss.transmitted_audio = None;
+            let revision = self
+                .binding_revision
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            *ingress = PublisherIngressInterval {
+                initial_binding: revision == 1,
+                ..Default::default()
+            };
+            self.ext_seq.store(0, Ordering::Relaxed);
+            self.ssrc.store(ssrc, Ordering::Relaxed);
+            return revision;
+        }
+        self.binding_revision.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     fn observe_sequence(&self, seq: u16) {
-        let next = extend_sequence(self.ext_seq.load(Ordering::Relaxed), seq);
+        self.observe_bound_sequence(self.binding_revision.load(Ordering::Acquire), seq, None);
+    }
+
+    fn observe_bound_sequence(
+        &self,
+        revision: u64,
+        seq: u16,
+        audio_epoch: Option<(u64, u64)>,
+    ) -> bool {
+        let Ok(mut ingress) = self.audio_ingress.lock() else {
+            return false;
+        };
+        if self.binding_revision.load(Ordering::Acquire) != revision {
+            return false;
+        }
+        // Zero is a valid extended RTP sequence, including after rollover.
+        // Unlike the legacy atomic counter, this owner has an explicit initial state.
+        let next = ingress.sequence_highest.map_or(u32::from(seq), |previous| {
+            extend_known_sequence(previous, seq)
+        });
+        ingress.sequence_highest = Some(next);
         self.ext_seq.store(next, Ordering::Relaxed);
+        if let Some(epoch) = audio_epoch {
+            ingress.observe(epoch, next);
+        }
+        true
     }
 }
 
@@ -2629,11 +2742,15 @@ fn stream_loss_report(
 
 /// Extend a 16-bit RTP sequence number with the wrap count of `previous`.
 fn extend_sequence(previous: u32, seq: u16) -> u32 {
-    let cycles = previous & 0xFFFF_0000;
-    let last = (previous & 0xFFFF) as u16;
     if previous == 0 {
         return u32::from(seq);
     }
+    extend_known_sequence(previous, seq)
+}
+
+fn extend_known_sequence(previous: u32, seq: u16) -> u32 {
+    let cycles = previous & 0xFFFF_0000;
+    let last = (previous & 0xFFFF) as u16;
     let delta = seq.wrapping_sub(last).cast_signed();
     if delta <= 0 {
         return previous;
@@ -2773,6 +2890,7 @@ struct AudioLossSnapshot {
     id: String,
     publisher: Arc<RtpEndpoint>,
     ssrc: u32,
+    stream_revision: u64,
     held: Option<(u8, u32)>,
     direct: Option<AudioReportLeg>,
 }
@@ -2804,7 +2922,16 @@ impl AudioReportLeg {
 }
 
 impl AudioLossSnapshot {
+    fn record_confirmed_write(&self, raw: u8, merged: u8, highest: u32, now: u64) {
+        self.record_report(raw, merged, highest, now, true);
+    }
+
+    #[cfg(test)]
     fn record_write(&self, raw: u8, merged: u8, highest: u32, now: u64) {
+        self.record_report(raw, merged, highest, now, false);
+    }
+
+    fn record_report(&self, raw: u8, merged: u8, highest: u32, now: u64, check_ingress: bool) {
         let Some(leg) = self.direct.as_ref() else {
             return;
         };
@@ -2816,6 +2943,7 @@ impl AudioLossSnapshot {
             return;
         };
         if stream.ssrc.load(Ordering::Relaxed) != self.ssrc
+            || stream.binding_revision.load(Ordering::Acquire) != self.stream_revision
             || !leg.current(&self.id, &self.publisher)
             || loss.transmitted_audio.as_ref().is_some_and(|prior| {
                 prior.ssrc == self.ssrc
@@ -2825,6 +2953,25 @@ impl AudioLossSnapshot {
                     && highest.wrapping_sub(prior.highest).cast_signed() <= 0
             })
         {
+            return;
+        }
+        // Commit the ingress interval and its proof under the same loss lock.
+        // Otherwise a delayed writer can restore proof after a newer mixed
+        // interval withdrew it. The lock order matches stream replacement.
+        if check_ingress
+            && !stream.audio_ingress.lock().ok().is_some_and(|mut ingress| {
+                ingress.accepts_written_report((leg.generations.0, leg.feedback_epochs.0), highest)
+            })
+        {
+            if loss
+                .transmitted_audio
+                .as_ref()
+                .is_some_and(|previous| highest.wrapping_sub(previous.highest).cast_signed() > 0)
+            {
+                loss.transmitted_audio = None;
+                drop(loss);
+                self.publisher.audio_report_ready.notify_one();
+            }
             return;
         }
         loss.next_report_serial = loss.next_report_serial.wrapping_add(1).max(1);
@@ -2883,6 +3030,7 @@ impl AudioDownlinkFeedback {
         // Bind/track replacement clears both loss and report evidence under this lock.
         let mut loss = stream.loss.lock().ok()?;
         let ssrc = stream.ssrc.load(Ordering::Relaxed);
+        let stream_revision = stream.binding_revision.load(Ordering::Acquire);
         if ssrc == 0 {
             return None;
         }
@@ -2905,6 +3053,7 @@ impl AudioDownlinkFeedback {
             id: id.clone(),
             publisher,
             ssrc,
+            stream_revision,
             held,
             direct,
         })
@@ -3115,7 +3264,7 @@ impl webrtc::interceptor::RTCPWriter for DownlinkLossWriter {
                 && let (Some((raw, highest)), Some((merged, same_highest))) = (raw, actual)
                 && highest == same_highest
             {
-                snapshot.record_write(raw, merged, highest, now_ms());
+                snapshot.record_confirmed_write(raw, merged, highest, now_ms());
             }
             result
         })
@@ -5769,6 +5918,74 @@ mod tests {
     }
 
     #[test]
+    fn real_report_owner_keeps_legacy_loss_but_rejects_mixed_epoch_proof() {
+        let source =
+            SessionId::from_opaque(ucr_model::OpaqueId::new("r15-ingress-epoch-src").unwrap());
+        let target =
+            SessionId::from_opaque(ucr_model::OpaqueId::new("r15-ingress-epoch-dst").unwrap());
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        let feedback = AudioDownlinkFeedback::default();
+        feedback.bind(src.clone(), &publisher).unwrap();
+        let stream = &publisher.audio_feedback;
+        let revision = stream.bind(17);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), Arc::clone(&publisher));
+            hub.insert(dst.clone(), Arc::clone(&subscriber));
+        }
+        set_rtp_routes(
+            &source,
+            Some(vec![target.clone()]),
+            None,
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        let queue =
+            |at| record_bound_test_audio_loss((&src, &publisher), (&dst, &subscriber), 44, at);
+        queue(1_000);
+        assert!(stream.observe_bound_sequence(revision, 100, Some((0, 0))));
+        assert!(stream.observe_bound_sequence(revision, 125, Some((0, 0))));
+        feedback
+            .snapshot(1_010)
+            .unwrap()
+            .record_confirmed_write(5, 44, 125, 1_020);
+        let old = transmitted_audio_report(&src, &publisher, 1_030).unwrap();
+        assert_eq!((old.raw, old.merged), (5, 44));
+        publisher.feedback_epoch.fetch_add(1, Ordering::Release);
+        queue(1_100);
+        assert!(stream.observe_bound_sequence(revision, 150, Some((0, 1))));
+        assert!(stream.observe_bound_sequence(revision, 175, Some((0, 1))));
+        let mixed = feedback.snapshot(1_110).unwrap();
+        assert_eq!(mixed.held.map(|row| row.0), Some(44));
+        mixed.record_confirmed_write(5, 44, 160, 1_120);
+        assert!(transmitted_audio_report(&src, &publisher, 1_130).is_none());
+        assert_eq!(
+            feedback.held(1_130),
+            Some((17, 44)),
+            "real legacy pressure remains"
+        );
+        feedback
+            .snapshot(1_140)
+            .unwrap()
+            .record_confirmed_write(5, 44, 175, 1_150);
+        let current = transmitted_audio_report(&src, &publisher, 1_160).unwrap();
+        assert_eq!((current.raw, current.merged), (5, 44));
+        assert_ne!(old.report_serial, current.report_serial);
+        let retired = feedback.snapshot(1_170).unwrap();
+        let new_revision = stream.bind(17);
+        assert!(stream.observe_bound_sequence(new_revision, 180, Some((0, 1))));
+        retired.record_confirmed_write(0, 0, 180, 1_180);
+        assert!(transmitted_audio_report(&src, &publisher, 1_190).is_none());
+        set_rtp_routes(&source, None, None, None, None);
+        HUB.lock().unwrap().remove(&src);
+        HUB.lock().unwrap().remove(&dst);
+        ROUTES.lock().unwrap().remove(&src);
+    }
+
+    #[test]
     fn direct_downlink_proof_requires_current_single_recipient() {
         let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
         let source = id("r15-direct-source");
@@ -5925,6 +6142,112 @@ mod tests {
         assert_eq!(video.loss.lock().unwrap().take_worst(1200), None);
         assert_eq!(audio.ext_seq.load(Ordering::Relaxed), 65539);
         assert_eq!(audio.loss.lock().unwrap().take_worst(1200), Some(9));
+    }
+
+    #[test]
+    fn upstream_report_interval_cannot_inherit_a_new_feedback_epoch() {
+        let mut ingress = PublisherIngressInterval {
+            initial_binding: true,
+            ..Default::default()
+        };
+        ingress.observe((0, 0), 65_530);
+        ingress.observe((0, 0), 65_535);
+        assert!(ingress.accepts_written_report((0, 0), 65_535));
+        ingress.observe((0, 1), 65_540);
+        ingress.observe((0, 1), 65_560);
+        assert!(
+            !ingress.accepts_written_report((0, 1), 65_538),
+            "retired ingress"
+        );
+        assert!(
+            !ingress.accepts_written_report((0, 1), 65_550),
+            "first mixed interval"
+        );
+        assert!(
+            ingress.accepts_written_report((0, 1), 65_560),
+            "whole interval is current"
+        );
+        assert!(!ingress.accepts_written_report((0, 1), 65_560), "duplicate");
+        assert!(
+            !ingress.accepts_written_report((0, 1), 65_561),
+            "future sequence"
+        );
+        assert!(
+            !ingress.accepts_written_report((0, 2), 65_560),
+            "restart before ingress"
+        );
+        // Unknown/duplicate observations must not move the ingress boundary.
+        ingress.observe((0, 1), 65_542);
+        ingress.observe((0, 1), 65_570);
+        assert!(ingress.accepts_written_report((0, 1), 65_570));
+        let mut fresh_after_restart = PublisherIngressInterval::default();
+        fresh_after_restart.observe((0, 2), 100);
+        assert!(!fresh_after_restart.accepts_written_report((0, 2), 100));
+        fresh_after_restart.observe((0, 2), 110);
+        assert!(fresh_after_restart.accepts_written_report((0, 2), 110));
+    }
+
+    #[test]
+    fn same_ssrc_rebinding_retires_pending_ingress_and_report() {
+        let stream = StreamFeedback::default();
+        let old = stream.bind(17);
+        assert!(stream.observe_bound_sequence(old, 700, Some((0, 0))));
+        let new = stream.bind(17);
+        assert_ne!(old, new);
+        assert!(!stream.observe_bound_sequence(old, 701, Some((0, 0))));
+        assert_eq!(stream.ext_seq.load(Ordering::Acquire), 0);
+        assert!(stream.observe_bound_sequence(new, 100, Some((0, 0))));
+        assert_eq!(stream.ext_seq.load(Ordering::Acquire), 100);
+        let mut ingress = stream.audio_ingress.lock().unwrap();
+        assert!(!ingress.accepts_written_report((0, 0), 701));
+        assert!(
+            !ingress.accepts_written_report((0, 0), 100),
+            "same-SSRC rebinding must establish a new baseline"
+        );
+        drop(ingress);
+        assert!(stream.observe_bound_sequence(new, 110, Some((0, 0))));
+        assert!(
+            stream
+                .audio_ingress
+                .lock()
+                .unwrap()
+                .accepts_written_report((0, 0), 110)
+        );
+    }
+
+    #[test]
+    fn initial_rtp_zero_wrap_and_generation_only_restart_have_real_boundaries() {
+        let stream = StreamFeedback::default();
+        let revision = stream.bind(17);
+        assert!(stream.observe_bound_sequence(revision, 0, Some((0, 0))));
+        assert!(stream.observe_bound_sequence(revision, u16::MAX, None));
+        assert_eq!(stream.ext_seq.load(Ordering::Acquire), 0);
+        assert!(stream.observe_bound_sequence(revision, 1, Some((0, 0))));
+        assert_eq!(stream.ext_seq.load(Ordering::Acquire), 1);
+        assert!(
+            stream
+                .audio_ingress
+                .lock()
+                .unwrap()
+                .accepts_written_report((0, 0), 1)
+        );
+        // Failed ICE can change transport generation while local feedback epoch stays unchanged.
+        assert!(stream.observe_bound_sequence(revision, 10, Some((1, 0))));
+        assert!(
+            !stream
+                .audio_ingress
+                .lock()
+                .unwrap()
+                .accepts_written_report((1, 0), 10)
+        );
+        assert!(stream.observe_bound_sequence(revision, 20, Some((1, 0))));
+        assert!(
+            stream
+                .audio_ingress
+                .lock()
+                .unwrap()
+                .accepts_written_report((1, 0), 20)
+        );
     }
 
     #[test]
