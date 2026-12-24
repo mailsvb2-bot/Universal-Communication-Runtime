@@ -446,10 +446,11 @@ class HandoverTransportTests(unittest.TestCase):
 
 
 class ReceiptDispatchTests(unittest.TestCase):
-    def test_exact_v5_both_paths_and_fresh_receipt(self):
-        current = dict(version=5, age_ms=200)
+    def test_exact_v6_both_paths_and_fresh_receipt(self):
+        current = dict(version=6, age_ms=200)
         assert_current_receipt_dispatch([current, current])
         for bad in ([current], [current, current | dict(version=4)],
+                    [current, current | dict(version=5)], [current, current | dict(version=7)],
                     [current, current | dict(age_ms=1501)],
                     [current, current | dict(age_ms=True)], [current, current | dict(age_ms=-1)]):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):

@@ -1963,14 +1963,14 @@ async fn forward_track(
             break;
         }
         let current_ingress = (kind == RtpRouteKind::Audio
-            && !packet.payload.is_empty()
             && ingress_epoch == own.ingress_epoch()
             && sequence.advances(packet.header.sequence_number))
         .then_some(ingress_epoch);
-        if !feedback.observe_bound_sequence(
+        if !feedback.observe_bound_sequence_with_payload(
             stream_revision,
             packet.header.sequence_number,
             current_ingress,
+            !packet.payload.is_empty(),
         ) {
             break;
         }
@@ -2311,8 +2311,8 @@ struct PublisherIngressInterval {
     // The existing advancing ingress owner records exact unique positions.
     // Reordered/duplicate or uncertain reads are not added; the resulting
     // suffix count is conservative, not an extrapolation from endpoints.
-    observed: std::collections::VecDeque<u32>,
-    prior_observed: std::collections::VecDeque<u32>,
+    observed: std::collections::VecDeque<(u32, bool)>,
+    prior_observed: std::collections::VecDeque<(u32, bool)>,
     report_highest: Option<u32>,
     report_epoch: Option<(u64, u64)>,
     sequence_highest: Option<u32>,
@@ -2320,7 +2320,16 @@ struct PublisherIngressInterval {
 }
 
 impl PublisherIngressInterval {
+    #[cfg(test)]
     fn observe(&mut self, epoch: (u64, u64), sequence: u32) {
+        self.observe_packet(epoch, sequence, true);
+    }
+
+    // RTCP highest sequence acknowledges RTP transport packets, including
+    // empty padding. Retain the transport watermark as in V1-V5, but count
+    // only non-empty media for the mixed current speech suffix. Otherwise
+    // an RR ending on padding is rejected even on a wholly current route.
+    fn observe_packet(&mut self, epoch: (u64, u64), sequence: u32, media: bool) {
         match self.ingress {
             Some((old_epoch, first, last)) if old_epoch == epoch => {
                 if sequence.wrapping_sub(last).cast_signed() <= 0 {
@@ -2335,7 +2344,7 @@ impl PublisherIngressInterval {
                 self.prior_observed = std::mem::take(&mut self.observed);
             }
         }
-        self.observed.push_back(sequence);
+        self.observed.push_back((sequence, media));
         if self.observed.len() > 512 {
             self.observed.pop_front();
         }
@@ -2367,7 +2376,7 @@ impl PublisherIngressInterval {
                 .and_then(|(old_epoch, old_first, old_last)| {
                     (highest.wrapping_sub(old_first).cast_signed() >= 0
                         && old_last.wrapping_sub(highest).cast_signed() >= 0
-                        && self.prior_observed.contains(&highest))
+                        && self.prior_observed.iter().any(|&(seq, _)| seq == highest))
                     .then_some(old_epoch)
                 });
             return PublisherReportInterval::Unknown;
@@ -2388,9 +2397,9 @@ impl PublisherIngressInterval {
         if previous_epoch != old_epoch
             || previous.wrapping_sub(old_first).cast_signed() < 0
             || old_last.wrapping_sub(previous).cast_signed() < 0
-            || !self.prior_observed.contains(&previous)
-            || !self.observed.contains(&highest)
-            || self.observed.front() != Some(&first)
+            || !self.prior_observed.iter().any(|&(seq, _)| seq == previous)
+            || !self.observed.iter().any(|&(seq, _)| seq == highest)
+            || self.observed.front().map(|&(seq, _)| seq) != Some(first)
         {
             return PublisherReportInterval::Unknown;
         }
@@ -2401,12 +2410,15 @@ impl PublisherIngressInterval {
         let received = self
             .observed
             .iter()
-            .filter(|&&seq| seq.wrapping_sub(first) < expected)
+            .filter(|&&(seq, media)| media && seq.wrapping_sub(first) < expected)
             .count();
         let (Ok(expected), Ok(received)) = (u16::try_from(expected), u16::try_from(received))
         else {
             return PublisherReportInterval::Unknown;
         };
+        if received == 0 {
+            return PublisherReportInterval::Unknown;
+        }
         PublisherReportInterval::Mixed { expected, received }
     }
 
@@ -2443,11 +2455,22 @@ impl StreamFeedback {
         self.observe_bound_sequence(self.binding_revision.load(Ordering::Acquire), seq, None);
     }
 
+    #[cfg(test)]
     fn observe_bound_sequence(
         &self,
         revision: u64,
         seq: u16,
         audio_epoch: Option<(u64, u64)>,
+    ) -> bool {
+        self.observe_bound_sequence_with_payload(revision, seq, audio_epoch, true)
+    }
+
+    fn observe_bound_sequence_with_payload(
+        &self,
+        revision: u64,
+        seq: u16,
+        audio_epoch: Option<(u64, u64)>,
+        media: bool,
     ) -> bool {
         let Ok(mut ingress) = self.audio_ingress.lock() else {
             return false;
@@ -2463,7 +2486,7 @@ impl StreamFeedback {
         ingress.sequence_highest = Some(next);
         self.ext_seq.store(next, Ordering::Relaxed);
         if let Some(epoch) = audio_epoch {
-            ingress.observe(epoch, next);
+            ingress.observe_packet(epoch, next, media);
         }
         true
     }
@@ -6544,6 +6567,44 @@ mod tests {
                 assert_eq!(got, PublisherReportInterval::Unknown, "{mode}");
             }
         }
+    }
+
+    #[test]
+    fn audio_padding_advances_transport_report_without_fabricating_speech() {
+        let stream = StreamFeedback::default();
+        let revision = stream.bind(17);
+        let observe = |seq, epoch, media| {
+            assert!(stream.observe_bound_sequence_with_payload(revision, seq, Some(epoch), media));
+        };
+        let classify = |epoch, highest| {
+            stream
+                .audio_ingress
+                .lock()
+                .unwrap()
+                .classify_written_report(epoch, highest)
+        };
+        observe(100, (0, 0), true);
+        observe(101, (0, 0), false); // RTCP highest can be padding.
+        assert_eq!(classify((0, 0), 101), PublisherReportInterval::Current);
+        for seq in 110..=124 {
+            observe(seq, (0, 1), seq != 124);
+        }
+        assert_eq!(
+            classify((0, 1), 124),
+            PublisherReportInterval::Mixed {
+                expected: 15,
+                received: 14
+            }
+        );
+        // A padding-only post-epoch interval must not be a speech suffix.
+        for seq in 130..=144 {
+            observe(seq, (0, 2), false);
+        }
+        assert_eq!(classify((0, 2), 144), PublisherReportInterval::Unknown);
+        observe(145, (0, 2), true);
+        observe(146, (0, 2), false);
+        assert_eq!(classify((0, 2), 146), PublisherReportInterval::Current);
+        assert_eq!(classify((0, 2), 147), PublisherReportInterval::Unknown);
     }
 
     #[test]

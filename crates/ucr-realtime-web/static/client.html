@@ -4444,11 +4444,29 @@ function ucrStartNativeRtpHealth(pc){
     const independentMotion=!!motion&&motion.windows>=2&&motion.sent>=12&&motion.at-motion.since>=400&&
       motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&now>=motion.at&&now-motion.at<=450&&
       (!repaired||motion.since>=repaired.at);
+    // Incoming packet loss is not evidence that our outgoing encoder is
+    // consuming the speech reservation. The 5%/180ms trace showed
+    // fresh authenticated playout and no audible concealment while the
+    // local loss flag remained active; this guard can blank the floor.
+    // Preserve that
+    // flag and every new-camera/promotion/probe restriction. Only the exact
+    // already flowing camera may retain its applied floor while the SAME
+    // receiver supplies a fresh moderate (<=8%) observed packet interval,
+    // intact authenticated output, and independent current outgoing motion.
+    const receivedSpeech=prev?cur.aIn-prev.aIn:0,missingSpeech=prev?cur.aLost-prev.aLost:NaN;
+    const receiveSpeechFloor=!!existingMotion&&independentMotion&&health.audio.lossPressure&&
+      prev&&cur.audioReceiver&&cur.audioReceiver===prev.audioReceiver&&
+      cur.audioReceiveReportAt>prev.audioReceiveReportAt&&now-prev.at>=700&&now-prev.at<=1500&&
+      Number.isInteger(receivedSpeech)&&receivedSpeech>=10&&Number.isInteger(missingSpeech)&&missingSpeech>=0&&
+      missingSpeech/(receivedSpeech+missingSpeech)<=0.08&&cur.oA>prev.oA&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&
+      Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
+      health.neteq.last?.concealedPct<5&&health.neteq.last?.concealedTotalPct<5&&health.neteq.last?.discarded===0;
     const boundedMotionProof=directMedia&&!screenSender&&validBwe&&(existingMotion||primedMotion)&&
       !qualityProbing&&!smallPicture&&!decisionGap&&!document.hidden&&!health.pairChanged&&
       cur.audioSender&&cur.audioSender===prev?.audioSender&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
       (cur.ice==="connected"||cur.ice==="completed")&&canSendCamera()&&!cur.videoCpuLimited&&
-      health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&(!health.audio.lossPressure||receiveSpeechFloor)&&
       Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&(!cur.aRemoteEcho||(calmLowEcho||retainedModerateEcho)&&existingMotion||cappedRepairMotion&&calmRepairEcho||
@@ -4460,6 +4478,7 @@ function ucrStartNativeRtpHealth(pc){
       health.voice.measuredWireBps>0&&bwe*0.85>=reserve(primedMotion?Math.max(voiceCap,audioTierBps[tierFor]):voiceCap)+28000+5*motionOverhead;
     const retainMeasuredMotion=!!boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion||mildExistingMotion);
     health.quality.measuredMotionRetained=retainMeasuredMotion;
+    health.quality.directionalReceiveFloor=!!(retainMeasuredMotion&&receiveSpeechFloor);
     health.quality.motionFloorBridge=!!(retainMeasuredMotion&&floorBridge&&!independentMotion);
     if(retainMeasuredMotion&&existingMotion&&cur.aRemoteFresh&&!cur.aRemoteEcho&&receipt?.motionIngress&&independentMotion&&
        cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&typeof receipt.publisherGeneration==="bigint"&&typeof receipt.publisherEpoch==="bigint"){
@@ -5098,7 +5117,7 @@ function ucrStartNativeRtpHealth(pc){
     // the single sparse-video allowance. The severe speech hold is intact.
     const lowCameraFps=mixedBase?Math.min(qualityVideoFps??5,budgetedCadence(0.8,8)):startupVideoHold?Math.min(startupCameraFps,budgetedCadence(0.85,startupCameraFps)):sparseVideoRetained?Math.min(qualityVideoFps??5,budgetedCadence(0.8,8)):
       startupReceiptPicture&&currentCadenceReceipt?budgetedCadence(0.8,8):
-      motionCadence?cur.aRemoteEcho||!receipt?.motionIngress?Math.min(qualityVideoFps??5,measuredCadence):measuredCadence:
+      motionCadence?cur.aRemoteEcho||!receipt?.motionIngress||receiveSpeechFloor?Math.min(qualityVideoFps??5,measuredCadence):measuredCadence:
       cadenceAdmission?Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8,earnedCadence)):5;
     // Allocate movement before optional detail. Increasing the image cap
     // may consume the headroom previously used for framing 15 fps. Keep the
@@ -6354,6 +6373,7 @@ function ucrStartNativeRtpHealth(pc){
       fastIngress:receipt?.fast?{windows:receipt.fast.windows,sent:receipt.fast.sent,received:receipt.fast.received,ageMs:age(receipt.fast.at)}:null,
       motionIngress:receipt?.motionIngress?{windows:receipt.motionIngress.windows,sent:receipt.motionIngress.sent,received:receipt.motionIngress.received,ageMs:age(receipt.motionIngress.at)}:null,
       measuredMotionRetained:health.quality.measuredMotionRetained===true,motionFloorBridge:health.quality.motionFloorBridge===true,
+      directionalReceiveFloor:health.quality.directionalReceiveFloor===true,
       motionSample:receipt?.motionSample?{sent:receipt.motionSample.sent,received:receipt.motionSample.received,ageMs:age(receipt.motionSample.at)}:null,
       sparseVideoRetained:health.quality.sparseVideoRetained===true,startupVideoHold:health.quality.startupVideoHold===true,videoSinglePacketLoss:cur.vSinglePacketLoss===true,
       cadenceProof:health.quality.cadenceProof??null,

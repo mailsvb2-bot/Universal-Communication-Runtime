@@ -518,12 +518,12 @@ def confirmed(rows, attempt):
 
 
 def assert_current_receipt_dispatch(proof):
-    """Same-build fixture requires actual V5 delivery on both endpoints."""
-    if len(proof) != 2 or not all(row.get("version") == 5
+    """Same-build fixture requires actual V6 delivery on both endpoints."""
+    if len(proof) != 2 or not all(row.get("version") == 6
             and isinstance(row.get("age_ms"), (int, float))
             and not isinstance(row.get("age_ms"), bool)
             and 0 <= row["age_ms"] <= 1500 for row in proof):
-        raise AssertionError(f"current V5 receipt dispatch not proved on both paths: {proof}")
+        raise AssertionError(f"current V6 receipt dispatch not proved on both paths: {proof}")
 
 
 def all_continuous(results):
