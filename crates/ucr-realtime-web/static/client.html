@@ -3489,10 +3489,10 @@ function ucrRtpReceipt(pc,now,reset){
   // Each higher receipt version has its own bounded retries; a successful
   // legacy or V2 fallback must not stop negotiation of directional proof.
   // Interleave the least-tried available hints (higher version wins ties).
-  // A modern direct endpoint can opt into V4 immediately. Waiting for the
-  // V3 roundtrip first deprives the first real RTCP report of merge proof.
+  // A modern direct endpoint can opt into V5 immediately. Waiting for a
+  // V4 roundtrip first deprives the first real video RR of its interval proof.
   // Older SFUs still receive each compatible fallback on bounded later ticks.
-  const desired=direct?(state.version>=4?[5,4,3,2,1]:[4,3,2,1]):[1];
+  const desired=direct?[5,4,3,2,1]:[1];
   const hint=desired.filter(v=>state.version<v&&state.requests[v]<3&&now>=state.nextHintAt[v])
     .reduce((best,v)=>!best||state.requests[v]<state.requests[best]?v:best,0);
   const hintChannel=legacy&&(!legacy.bufferedAmount)?legacy:null;
@@ -4083,13 +4083,13 @@ function ucrStartNativeRtpHealth(pc){
       canSendCamera()&&!cur.videoCpuLimited&&!health.audio.queuePressure&&!health.audio.lossPressure&&
       health.audio.freshPlayout&&health.neteq.last?.concealedPct<5&&health.voice.measuredWireBps>0&&
       receipt?.flowing>=2;
-    const voiceFirstCandidate=voiceFirstSpeechProof&&(videoLossCap===4||retainedCappedBase);
     // Loss/repair may legitimately hold a paused camera below a visual
     // ceiling for six seconds. That ceiling is not evidence that the
     // *speech* path is still unproven. Accumulate the SAME independent
     // voice-first proof during the hold only on the verified route, with
     // current actual SFU ingress from the same audio sender. The visual
-    // ceiling remains an absolute admission gate until it expires. A
+    // ceiling remains in force; only its own bounded floor may recover with
+    // a fresh current zero video report below. A
     // changed sender, missing/stale ingress, severe report or local
     // pressure discards the overlapping proof, never grants a probe.
     const currentOverlapEvidence=voiceFirstSpeechProof&&quality===0&&repairedModerate&&
@@ -4097,6 +4097,20 @@ function ucrStartNativeRtpHealth(pc){
       Math.abs(fast.received-fast.sent)<=1&&fast.since>=repaired.at&&now>=fast.at&&now-fast.at<=450&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300;
     const cappedSpeechProof=currentOverlapEvidence&&videoLossCap<4;
+    // A reduced visual *ceiling* does not forbid its lowest tier. On a
+    // verified repaired route a paused camera cannot produce new clean
+    // picture counters, but the subscriber may already have published a
+    // zero-loss report on that route. Require its original current age,
+    // a configured same camera, and the same accumulated independent
+    // speech proof; a stale/unknown/adverse video report still waits for
+    // the visual hold to expire. This never clears the video ceiling
+    // or the speech hold, and cannot grant a probe or higher tier.
+    const cappedRecoveryFloor=cappedSpeechProof&&!decisionGap&&
+      cur.vRemoteLoss===0&&Number.isFinite(cur.vRemoteAgeMs)&&cur.vRemoteAgeMs<=1500&&
+      now-cur.vRemoteAgeMs>=repaired.at&&cur.aRemoteFresh&&
+      cur.videoSender&&cur.videoSender===prev?.videoSender&&
+      pc.getSenders().some(s=>!s.__ucrScreen&&s.track?.kind==="video"&&configuredTracks.get(s)===s.track);
+    const voiceFirstCandidate=voiceFirstSpeechProof&&(videoLossCap===4||retainedCappedBase||cappedRecoveryFloor);
     // At the exact transition out of a visual hold, do not hand the old
     // proof to a replacement audio sender or to a different verified repair.
     // The ordinary candidate does not otherwise require fast receipts.
@@ -4200,6 +4214,7 @@ function ucrStartNativeRtpHealth(pc){
     const resumeBase=voiceFirstCandidate&&voiceFirstSince>0&&now-voiceFirstSince>=3000&&
       (!calmRepairEcho||voiceFirstPicture)&&(!repairProofNeeded||currentRepairProof);
     health.quality.floorCapRetained=retainedCappedBase&&resumeBase;
+    health.quality.cappedRecoveryFloor=!!cappedRecoveryFloor&&resumeBase;
     const retainLow=!qualityProbing&&!smallPicture&&residual>=32000&&
       (recoveringPicture||lossLowHold||((outboundLevel===2||keepPicture)&&quality===1&&tierFor<=1));
     // The existing voice-first 24k picture must not bypass the verified
@@ -4348,16 +4363,58 @@ function ucrStartNativeRtpHealth(pc){
       motion&&motion.windows>=2&&motion.sent>=12&&motion.at-motion.since>=400&&motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&
       now>=motion.at&&now-motion.at<=450&&(!repaired||motion.since>=repaired.at)&&
       health.voice.measuredWireBps>0&&bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+28000+5*motionOverhead;
+    // The priming operation already sends at most 24k / 5 fps before any
+    // RR can arrive. At 5%/180ms, a first 13/256 speech RR and 63/256 or
+    // 85/256 video RR made the *first* bitrate decision turn that exact
+    // camera off despite 24/25 actual uplink speech packets and an intact
+    // local decoder. The denominator of the first video RR may be unknown
+    // (even V5 needs a prior subscriber RR). Do not label it a proven
+    // sparse loss. Allow one existing startup sample, never a camera
+    // admission or additional motion, while the independent speech hold
+    // remains intact. A second fresh report, stale/missing ingress, local
+    // pressure, or inadequate wire reserve retires the lease.
+    const startupVideoIdentity=directMedia&&!screenSender&&validBwe&&(tierFor>=1||lowVideo)&&settledPath&&
+      !decisionGap&&!document.hidden&&!health.pairChanged&&!repaired&&lastHandoverAt===null&&
+      startupPrimedTrack&&startupPrimeObserved&&now-startedAt<=8000&&
+      pc.getSenders().some(s=>!s.__ucrScreen&&s.track===startupPrimedTrack&&s.track.enabled&&s.track.readyState==="live")&&
+      cur.sealedVideo>startupPrimeSealed&&cur.audioSender&&cur.audioSender===prev?.audioSender&&
+      cur.videoSender&&cur.videoSender===prev?.videoSender&&
+      cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
+      canSendCamera()&&!cur.videoCpuLimited&&!qualityProbing&&!smallPicture&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
+      health.neteq.last?.concealedPct<5&&Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
+      lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
+      motion&&motion.windows>=2&&motion.sent>=12&&motion.at-motion.since>=400&&motion.received<=motion.sent&&
+      motion.received/motion.sent>=0.95&&motion.since>=startupPrimeAt&&now>=motion.at&&now-motion.at<=450&&
+      health.voice.measuredWireBps>0&&bwe*0.85>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+28000+5*motionOverhead;
+    const startupVideoFirst=!!startupVideoIdentity&&quality===null&&cur.aRemoteFresh&&firstAdverseReport&&severeLossTicks===1&&
+      !Number.isFinite(cur.aRemotePriorAt)&&cur.aRemoteLoss>=0.05&&cur.aRemoteLoss<0.08&&
+      cur.vRemoteFresh&&cur.vFreshReports===1&&!Number.isFinite(cur.vRemotePriorAt)&&cur.vRemoteLoss>=0.08&&cur.vRemoteLoss<=0.34&&
+      // A genuine V5 interval proving more than one lost packet is not an
+      // uncertainty. Keep its adverse meaning, not this startup bridge.
+      (!interval||currentVideoDownlink&&interval.lost===1);
+    if(!sparseVideoLossUsed&&startupVideoFirst){
+      sparseVideoLossUsed=true;sparseVideoLossHold={at:now,track:startupPrimedTrack,pairId:selectedPairId,
+        startupPending:true,audio:cur.audioSender,video:cur.videoSender};
+    }
+    const startupVideoHold=!!sparseVideoLossHold?.startupPending&&!!startupVideoIdentity&&
+      sparseVideoLossHold.track===startupPrimedTrack&&sparseVideoLossHold.pairId===selectedPairId&&
+      sparseVideoLossHold.audio===cur.audioSender&&sparseVideoLossHold.video===cur.videoSender&&
+      now>=sparseVideoLossHold.at&&now-sparseVideoLossHold.at<=1000&&
+      (sparseVideoLossHold.at===now||
+        quality===1&&qualityVideoCap===24000&&!cur.aRemoteFresh&&!cur.aRemoteEcho&&!cur.vRemoteFresh)&&
+      (!interval||currentVideoDownlink&&interval.lost===1);
+    health.quality.startupVideoHold=startupVideoHold;
     if(!sparseVideoLossUsed&&sparseReady&&cur.vRemoteFresh&&(provenSparse||cur.vSinglePacketLoss)){
       sparseVideoLossUsed=true;sparseVideoLossHold={at:now,track:sparseTrack,pairId:selectedPairId};
     }
-    const sparseVideoRetained=!!sparseVideoLossHold&&!!sparseReady&&sparseVideoLossHold.track===sparseTrack&&
+    const sparseVideoRetained=!!sparseVideoLossHold&&!sparseVideoLossHold.startupPending&&!!sparseReady&&sparseVideoLossHold.track===sparseTrack&&
       sparseVideoLossHold.pairId===selectedPairId&&now>=sparseVideoLossHold.at&&now-sparseVideoLossHold.at<=1000&&
       (!cur.vRemoteFresh||sparseVideoLossHold.at===now);
-    if(!sparseVideoRetained)sparseVideoLossHold=null;
+    if(!sparseVideoRetained&&!startupVideoHold)sparseVideoLossHold=null;
     health.quality.sparseVideoRetained=sparseVideoRetained;
     health.quality.sparseVideoInterval=provenSparse?{serial:interval.serial,expected:interval.expected,lost:interval.lost}:null;
-    const basePicture=startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained;
+    const basePicture=startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold;
     if(basePicture)target=1;
     else if(voiceFirstPicture&&outboundLevel>0)target=0;
     else if(outboundLevel>=2)target=retainLow?1:Math.min(target,Math.max(0,tierFor-1));
@@ -4597,7 +4654,7 @@ function ucrStartNativeRtpHealth(pc){
     // First low-picture admission must still install the normal voice tier;
     // a camera cap is not a reason to leave Opus at its startup fallback.
     health.quality.completedHoldFloor=completedHoldFloor;
-    const preserveBaseVoice=completedHoldPicture||(basePicture&&(!primedLowStartup||qualityAudioTier!==null))||(voiceFirstPicture&&!validBwe);
+    const preserveBaseVoice=completedHoldPicture||(basePicture&&((!primedLowStartup&&!startupVideoHold)||qualityAudioTier!==null))||(voiceFirstPicture&&!validBwe);
     const preserveUnmeasuredVoice=lossWithoutBwe&&qualityAudioTier!==null;
     if(preserveBaseVoice||preserveUnmeasuredVoice)audioTier=qualityAudioTier??audioTier;
     if(!basePicture&&!completedHoldPicture&&validBwe&&target>=1&&!lowVideo&&!probing&&!thumbnail&&videoLossCap===4&&
@@ -4904,7 +4961,7 @@ function ucrStartNativeRtpHealth(pc){
     // picture with exact ingress proof. Spend only residual framing on at
     // most 8 fps; preserve that applied cadence (never earn more) during
     // the single sparse-video allowance. The severe speech hold is intact.
-    const lowCameraFps=sparseVideoRetained?Math.min(qualityVideoFps??5,budgetedCadence(0.8,8)):
+    const lowCameraFps=startupVideoHold?Math.min(startupCameraFps,budgetedCadence(0.85,startupCameraFps)):sparseVideoRetained?Math.min(qualityVideoFps??5,budgetedCadence(0.8,8)):
       startupReceiptPicture&&currentCadenceReceipt?budgetedCadence(0.8,8):
       motionCadence?cur.aRemoteEcho||!receipt?.motionIngress?Math.min(qualityVideoFps??5,measuredCadence):measuredCadence:
       cadenceAdmission?Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8,earnedCadence)):5;
@@ -6162,7 +6219,7 @@ function ucrStartNativeRtpHealth(pc){
       fastIngress:receipt?.fast?{windows:receipt.fast.windows,sent:receipt.fast.sent,received:receipt.fast.received,ageMs:age(receipt.fast.at)}:null,
       motionIngress:receipt?.motionIngress?{windows:receipt.motionIngress.windows,sent:receipt.motionIngress.sent,received:receipt.motionIngress.received,ageMs:age(receipt.motionIngress.at)}:null,
       measuredMotionRetained:health.quality.measuredMotionRetained===true,
-      sparseVideoRetained:health.quality.sparseVideoRetained===true,videoSinglePacketLoss:cur.vSinglePacketLoss===true,
+      sparseVideoRetained:health.quality.sparseVideoRetained===true,startupVideoHold:health.quality.startupVideoHold===true,videoSinglePacketLoss:cur.vSinglePacketLoss===true,
       cadenceProof:health.quality.cadenceProof??null,
       downlink:receipt?.directional?{fraction:receipt.directional.fraction,ageMs:age(receipt.directional.observedAt)}:null,
       receiptVersion:pc.__ucrReceipts?.version??null,
@@ -6172,7 +6229,7 @@ function ucrStartNativeRtpHealth(pc){
       firstCleanReceipt:health.quality.firstCleanHandoverReceipt===true,
       echoProofCarried:health.quality.repairEchoCarried===true,
       startupBorderlineReceipt:health.quality.startupBorderlineReceipt===true,
-      videoLossCap,voiceFirstReports,completedHoldFloor:health.quality.completedHoldFloor===true,floorCapRetained:health.quality.floorCapRetained===true,visualHoldSpeechProof:health.quality.visualHoldSpeechProof===true,
+      videoLossCap,voiceFirstReports,completedHoldFloor:health.quality.completedHoldFloor===true,floorCapRetained:health.quality.floorCapRetained===true,cappedRecoveryFloor:health.quality.cappedRecoveryFloor===true,visualHoldSpeechProof:health.quality.visualHoldSpeechProof===true,
     };
     health.last={cameraRecovery,outBytes:cur.outBytes,framesEncoded:cur.framesEncoded,inBytes:cur.inBytes,framesDecoded:cur.framesDecoded,
       audioReportFresh:cur.aRemoteFresh,videoReportFresh:cur.vRemoteFresh,

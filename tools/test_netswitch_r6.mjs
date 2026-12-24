@@ -118,9 +118,9 @@ await check("local receipt enqueue failures retry with bounded backoff",async()=
       }}});
     await s.step(22);
     assert.deepEqual(attempts.slice(0,4).map(t=>t-attempts[0]),[0,1000,3000,7000],mode);
-    assert.equal(queued.length,mode==="always-fails"?0:12,mode);
-    assert.equal(attempts.length,mode==="always-fails"?4:15,mode);
-    assert.deepEqual(queued,mode==="always-fails"?[]:["UCRMON04","UCRMON03","UCRMON02","UCRMON01","UCRMON04","UCRMON03","UCRMON02","UCRMON01","UCRMON04","UCRMON03","UCRMON02","UCRMON01"]);
+    assert.equal(queued.length,mode==="always-fails"?0:15,mode);
+    assert.equal(attempts.length,mode==="always-fails"?4:18,mode);
+    assert.deepEqual(queued,mode==="always-fails"?[]:["UCRMON05","UCRMON04","UCRMON03","UCRMON02","UCRMON01","UCRMON05","UCRMON04","UCRMON03","UCRMON02","UCRMON01","UCRMON05","UCRMON04","UCRMON03","UCRMON02","UCRMON01"]);
     assert.equal(s.requests,0,"absent telemetry is not a stun/receive stall");
   }
 });
@@ -512,7 +512,7 @@ await check("R15 fast receipt proof needs contiguous actual ingress and cannot r
     Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
     vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
     await s.step(1);
-    assert.deepEqual(hints,["UCRMON04"]);
+    assert.deepEqual(hints,["UCRMON05"]);
     const inject=(serial,count,quiet=60,version=2,from=channel)=>{
       const bytes=new Uint8Array(18);
       bytes.set(new TextEncoder().encode(version===2?"UCRRTP02":"UCRRTP01"));
@@ -667,10 +667,10 @@ await check("R15 higher receipt negotiation survives loss and V1/V2 fallback wit
       }
       assert.equal(c.ucrReceiveRtpReceipt(channel,wire.buffer),true);
     };
-    await s.step(4);assert.deepEqual(hints,["UCRMON04","UCRMON03","UCRMON02","UCRMON01"]);
-    // The first two higher-version hints were dropped; legacy still responds.
+    await s.step(5);assert.deepEqual(hints,["UCRMON05","UCRMON04","UCRMON03","UCRMON02","UCRMON01"]);
+    // Higher-version hints were dropped; legacy still responds.
     inject(1,1,100);
-    await s.step(3);
+    await s.step(4);
     assert.equal(hints.filter(x=>x==="UCRMON04").length,2,"retry V4 after V1");
     assert.equal(hints.filter(x=>x==="UCRMON03").length,2,"retry V3 after V1");
     assert.equal(hints.filter(x=>x==="UCRMON02").length,2,"retry V2 after V1");
@@ -686,7 +686,7 @@ await check("R15 higher receipt negotiation survives loss and V1/V2 fallback wit
     s.now+=250;s.sealed+=4;inject(2,4,158);
     const proof=c.ucrRtpReceipt(c.peer,s.now,false)?.fast;
     assert.equal(proof?.windows,2);assert.equal(proof?.received,8);
-    await s.step(2);
+    await s.step(3);
     assert.equal(hints.filter(x=>x==="UCRMON03").length,3,"retry V3 even after confirmed V2");
     if(mode==="fast-only"){
       await s.step(8);
@@ -702,9 +702,10 @@ await check("R15 higher receipt negotiation survives loss and V1/V2 fallback wit
     assert.equal(combined.directional.observedAt,s.now-60);
     inject(2,8,212); // exact older version cannot replace the V3 proof
     assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).directional.fraction,0);
-    const oldHints=hints.filter(x=>x!=="UCRMON04").length;
+    const oldHints=hints.filter(x=>x!=="UCRMON04"&&x!=="UCRMON05").length;
     await s.step(8);
-    assert.equal(hints.filter(x=>x!=="UCRMON04").length,oldHints,"V4 negotiation must never restart older opt-ins");
+    assert.equal(hints.filter(x=>x!=="UCRMON04"&&x!=="UCRMON05").length,oldHints,"higher-version negotiation must never restart older opt-ins");
+    assert.equal(hints.filter(x=>x==="UCRMON05").length,3,"V5 retries stay bounded without a modern response");
     assert.equal(hints.filter(x=>x==="UCRMON04").length,3,"the new optional proof has bounded retries after V3");
     assert.equal(s.requests,0,"absent receipt is not a transport outage");
   }
@@ -785,7 +786,7 @@ await check("R15 negotiated unordered receipt lane survives handover without mix
     if(mode==="legacy-busy")legacy.bufferedAmount=16000;
     inspect();
     if(mode==="legacy-busy"){assert.ok(audioHints.includes("UCRMAU04"));legacy.bufferedAmount=0;inspect();}
-    assert.ok(legacyHints.includes("UCRMON04"),"legacy fallback must remain negotiated");
+    assert.ok(legacyHints.includes("UCRMON05"),"legacy fallback must remain negotiated");
     c.ucrReceiveRtpReceipt(legacy,frame(1,100));
     s.now+=250;s.sealed+=4;c.ucrReceiveRtpReceipt(legacy,frame(2,104));
     s.now+=250;s.sealed+=4;c.ucrReceiveRtpReceipt(legacy,frame(3,108));
@@ -847,7 +848,7 @@ await check("R15 merge provenance is opt-in, exact and invalidated by a new publ
     // Drive the real negotiated DataChannel handler, not just its parser.
     vm.runInNewContext(section("function attachUnorderedE2eeDataChannel(","// Aggregate encrypted transport pressure"),c);
     c.attachUnorderedE2eeDataChannel(channel);
-    await s.step(1);assert.deepEqual(hints,["UCRMON04"]);
+    await s.step(1);assert.deepEqual(hints,["UCRMON05"]);
     const inject=(version,seq,count,opts={})=>{
       const wire=new Uint8Array(version===4?55:38);wire.set(new TextEncoder().encode("UCRRTP0"+version));
       const d=new DataView(wire.buffer);
@@ -914,7 +915,7 @@ await check("R15 merge provenance is opt-in, exact and invalidated by a new publ
     }
     else assert.equal(result.merge.reportSerial,18,"invalid/delayed feedback cannot replace a current event proof");
     assert.equal(c.peer.__ucrReceipts.version,4,"the actual channel dispatch completed V4 negotiation");
-    assert.equal(hints[0],"UCRMON04","modern peer needs no lower-version negotiation before V4");
+    assert.equal(hints[0],"UCRMON05","modern peer needs no lower-version negotiation before V5");
     assert.ok(hints.slice(1).length<=3&&hints.slice(1).every(hint=>hint==="UCRMON05"),
       "only bounded higher-version video provenance opt-ins after V4");
     const proof=c.ucrRtpReceipt(c.peer,s.now,false)?.merge?.reportSerial;
@@ -923,6 +924,33 @@ await check("R15 merge provenance is opt-in, exact and invalidated by a new publ
     assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.merge?.reportSerial,proof);
     assert.equal(s.requests,0,"numeric proof is not transport authority");
   }
+});
+
+await check("R15 initial modern receipt provides video interval before legacy fallback and cannot downgrade",async()=>{
+  const s=privateEndpoint("wifi"),c=s.c,hints=[];
+  const channel={readyState:"open",bufferedAmount:0,send:wire=>hints.push(new TextDecoder().decode(wire))};
+  Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+  vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+  await s.step(1);
+  assert.deepEqual(hints,["UCRMON05"]);
+  const inject=(version,seq,count)=>{
+    const wire=new Uint8Array(version===5?67:55);wire.set(new TextEncoder().encode("UCRRTP0"+version));
+    const d=new DataView(wire.buffer);
+    d.setUint32(8,seq);d.setUint32(12,count);d.setUint16(16,60);d.setBigUint64(18,4n);d.setBigUint64(26,7n);
+    if(version===5){d.setUint8(55,1);d.setUint8(56,85);d.setUint16(57,3);d.setUint16(59,1);d.setUint16(61,50);d.setUint32(63,7);}
+    assert.equal(c.ucrReceiveRtpReceipt(channel,wire.buffer),true);
+  };
+  inject(5,1,100);
+  let current=c.ucrRtpReceipt(c.peer,s.now,false);
+  assert.equal(c.peer.__ucrReceipts.version,5);
+  assert.equal(current.video.expected,3);assert.equal(current.video.lost,1);
+  assert.equal(current.video.observedAt,s.now-50);
+  inject(4,2,105);
+  current=c.ucrRtpReceipt(c.peer,s.now,false);
+  assert.equal(c.peer.__ucrReceipts.version,5,"late fallback cannot replace actual modern interval");
+  assert.equal(current.video.serial,7);
+  await s.step(1);assert.deepEqual(hints,["UCRMON05"],"no unnecessary downgrade hints");
+  assert.equal(s.requests,0,"startup telemetry is not a transport outage");
 });
 
 await check("R15 V5 upgrade keeps established audio proof and independent direction advances without a new RR",async()=>{
@@ -1075,7 +1103,7 @@ await check("R16 SFU counts prove one-way loss before ICE notices, missing recei
     Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
     vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
     await s.step(5);
-    assert.deepEqual(hints,["UCRMON04","UCRMON03","UCRMON02","UCRMON01","UCRMON04"],"interleaving all bounded receipt versions");
+    assert.deepEqual(hints,["UCRMON05","UCRMON04","UCRMON03","UCRMON02","UCRMON01"],"interleaving all bounded receipt versions");
     const inject=(serial,count,source=channel)=>{
       const bytes=new Uint8Array(18);
       bytes.set(new TextEncoder().encode("UCRRTP01"));
