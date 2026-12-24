@@ -4125,5 +4125,57 @@ await check("R15 stats owner counts independent adverse and clean reports even d
   }
 });
 
+await check("R15 late-primed flowing camera keeps the base picture over ONE borderline 13/256 report and its echoes",async()=>{
+  // udp-5-180-2: the first sealed frame lands after the 1500 ms priming
+  // window and the video outbound stats carry no sender identity, so the
+  // one-shot startup observation is missed although the primed camera flows.
+  async function scenario(mode){
+    const s=audioQueue(senderWithFeedback(232439)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let phase=0;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:"speech",ssrc:17});
+      Object.assign(rows.get("ov"),{pliCount:0});if(s.noAudioReport)rows.delete("ra");
+      Object.assign(rows.get("ia"),{id:"incoming",ssrc:19,packetsLost:0,timestamp:s.now,packetsDiscarded:phase?2:0});
+      return rows;};
+    s.c.ucrRtpReceipt=()=>({version:6,flowing:0,delta:8,at:s.now,
+      directional:{serial:1,fraction:9,observedAt:s.now-269,receivedAt:s.now-177},
+      fast:{windows:2,sent:25,received:24,since:s.now-700,at:s.now-177},
+      motionIngress:{windows:2,sent:25,received:24,since:s.now-700,at:s.now-177}});
+    s.rtt=.18;s.fixedPackets=true;
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;st.noVideo=true;});
+    await s.step(1,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;st.noVideo=false;});
+    phase=1;
+    await s.step(1,st=>{st.bwe=mode==="low-bwe"?30000:232439;st.noFeedback=false;st.noAudioReport=false;
+      st.remoteLoss=mode==="severe"?21/256:13/256;st.remoteLost=4;st.videoLoss=mode==="video-loss"?40/256:0;st.concealed+=2434;
+      if(mode==="queue")st.bufferMs=400;});
+    const h=H(s),out=[h.quality.target];
+    if(mode==="base"){
+      const proof=h.last.cameraRecovery.motionFloorDecision;
+      assert.equal(proof.primeObserved,false,"the startup observation was missed");
+      assert.equal(h.audio.outboundLossLevel,4,"the visual floor never clears the voice hold");
+      assert.equal(h.quality.videoCapBps,24000);assert.equal(h.quality.videoProbe,false);
+    }
+    if(mode==="second"){await s.step(1,st=>{st.remoteLost+=4;});out.push(h.quality.target);}
+    else if(mode==="echo"){for(let i=0;i<3;i++){await s.step(1);out.push(h.quality.target);}}
+    else if(mode==="echo-clean"){await s.step(1);out.push(h.quality.target);
+      await s.step(1,st=>{st.remoteLoss=0;});out.push(h.quality.target);}
+    else if(mode==="echo-queue"){await s.step(1);out.push(h.quality.target);
+      await s.step(1,st=>{st.bufferMs=400;});out.push(h.quality.target);}
+    else if(mode==="echo-bwe"){await s.step(1);out.push(h.quality.target);
+      await s.step(1,st=>{st.bwe=30000;});out.push(h.quality.target);}
+    return out.join(",");
+  }
+  assert.equal(await scenario("base"),"1","one borderline report keeps the flowing base picture");
+  assert.equal(await scenario("echo"),"1,1,1,0","echoes of that report keep it only until the bounded grace ends");
+  assert.equal(await scenario("echo-clean"),"1,1,1","a clean next report returns to the ordinary rules");
+  assert.equal(await scenario("second"),"1,0","a second consecutive independent report >=5% is sustained loss");
+  assert.equal(await scenario("severe"),"0","a single report >=8% stops the picture");
+  assert.equal(await scenario("low-bwe"),"0","no voice headroom: audio-first");
+  assert.equal(await scenario("video-loss"),"0","video loss on the picture stops it");
+  assert.equal(await scenario("queue"),"0","speech queue pressure stops it");
+  assert.equal(await scenario("echo-queue"),"1,1,0","speech degradation during the grace stops it");
+  assert.equal(await scenario("echo-bwe"),"1,1,0","lost headroom during the grace stops it");
+});
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");

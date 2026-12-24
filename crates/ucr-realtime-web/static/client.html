@@ -3894,6 +3894,7 @@ function ucrStartNativeRtpHealth(pc){
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
   let voiceFirstOverlapOwner=null,videoReadyFloorOwner=null,deferredSpeechRelease=null,stationaryPause=null;
   let startupCameraProven=false,startupPrimedTrack=null,startupPrimedSender=null,startupVideoReports=0,startupVideoReportAt=0,startupVideoProgressAt=0;
+  let borderlineBaseHold=null;
   let startupBorderlineHold=null,borrowedVisualHold=null,heldSpeechObservation=null,motionFloorProof=null,mixedFloorUsed=null;
   let sparseVideoLossHold=null,sparseVideoLossUsed=false;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
@@ -4506,7 +4507,21 @@ function ucrStartNativeRtpHealth(pc){
     // controller's first tier assignment. Treat that exact still-live
     // track as an existing bounded picture, not an unstarted camera.
     // Current startup receipt and encoded-frame proof are mandatory.
-    const primedMotion=quality===null&&primedLowStartup&&startupPrimeObserved&&
+    // The one-shot startup observation can be missed: when the first sealed
+    // frame arrives after the 1500 ms priming window, the late proof also
+    // needs a unique stats sender identity, which is unavailable whenever
+    // that identity cannot be formed. The primed sender itself is still the
+    // owner: it is bound to the exact sender object and track, and recent
+    // encoded AND sealed progress on it is direct evidence that this camera
+    // is an existing flowing picture, not an unstarted one.
+    const primedFlowing=!startupPrimeObserved&&startupPrimedSender!==null&&quality===null&&
+      now-startedAt<=8000&&prev&&prev.at>=startupPrimeAt&&now-prev.at>=700&&now-prev.at<=1500&&
+      cur.sealedVideo>prev.sealedVideo&&cur.hasEncodedCounter&&prev.hasEncodedCounter&&cur.framesEncoded>prev.framesEncoded&&
+      !health.pairChanged&&lastHandoverAt===null&&!pc.__ucrRecoveredPath&&!document.hidden&&
+      (cur.primeVideoSender===null&&prev.primeVideoSender===null||
+        !!cur.primeVideoSender&&cur.primeVideoSender===prev.primeVideoSender)&&
+      pc.getSenders().some(s=>s===startupPrimedSender&&!s.__ucrScreen&&s.track===startupPrimedTrack);
+    const primedMotion=quality===null&&primedLowStartup&&(startupPrimeObserved||primedFlowing)&&
       motion&&motion.since>=startupPrimeAt&&cur.sealedVideo>startupPrimeSealed&&
       pc.getSenders().some(s=>!s.__ucrScreen&&s.track===startupPrimedTrack&&s.track.enabled&&s.track.readyState==="live");
     const existingMotion=quality===1&&qualityVideoCap===24000&&boundedMotionTrack;
@@ -4592,8 +4607,43 @@ function ucrStartNativeRtpHealth(pc){
       !(cappedRepairMotion||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500)?"video-progress":
       !(independentMotion||floorBridge||canonicalHeldMotion&&retainedModerateEcho)?"motion-sample":
       !(health.voice.measuredWireBps>0&&bwe*0.85>=reserve(primedMotion?Math.max(voiceCap,audioTierBps[tierFor]):voiceCap)+28000+5*motionOverhead)?"wire-reserve":null;
-    const boundedMotionProof=motionFloorBlock===null;
-    const retainMeasuredMotion=boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion||mildExistingMotion);
+    // One borderline speech report (5%..8%) is a single sample of a lossy
+    // path, not proof that the base picture must stop. The grace it earns is
+    // owned here and ends at the next independent speech report: a clean one
+    // returns the camera to the ordinary rules, another >=5% one is sustained
+    // loss and stops the picture. Between those reports the same RR may be
+    // republished (echo) without being new evidence either way; that
+    // republication keeps the already retained floor only until the original
+    // deadline of one report interval. Nothing here admits a stopped camera,
+    // promotes, probes, or relaxes the speech hold.
+    const borderlineLiveTrack=boundedMotionTrack??pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
+      s.track.enabled&&s.track.readyState==="live")?.track??null;
+    const borderlineBand=cur.aRemoteLoss!==null&&cur.aRemoteLoss>=0.05&&cur.aRemoteLoss<0.08;
+    const borderlineOwnerSame=!!borderlineBaseHold&&borderlineBaseHold.pairId===selectedPairId&&borderlineBaseHold.repair===repaired&&
+      borderlineBaseHold.audio===cur.audioSender&&!!borderlineLiveTrack&&borderlineBaseHold.track===borderlineLiveTrack&&
+      !health.pairChanged&&quality===1&&qualityVideoCap===24000;
+    if(borderlineBaseHold&&!borderlineOwnerSame)borderlineBaseHold=null;
+    const borderlineNextIndependent=!!borderlineBaseHold&&cur.aRemoteFresh&&now>borderlineBaseHold.at;
+    // A second consecutive independent report >=5% is sustained loss: the
+    // borderline grace never survives it.
+    const sustainedBorderline=borderlineNextIndependent&&severeLossTicks>=2&&borderlineBand;
+    if(borderlineNextIndependent)borderlineBaseHold=null;
+    // The echo only excuses the repeated speech report itself. Every guard
+    // that follows the speech report in the ordered decision (video
+    // feedback, video progress, motion sample, wire reserve) is re-checked
+    // here, because the first failed guard would otherwise hide them.
+    const borderlineEchoRest=!!existingMotion&&
+      !(cur.vRemoteLoss===null||!(cur.vRemoteLoss<0.01||cappedRepairMotion||mildExistingMotion))&&
+      !(!(lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500)||
+        !(cappedRepairMotion||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500))&&
+      !(!(independentMotion||floorBridge||canonicalHeldMotion&&retainedModerateEcho))&&
+      health.voice.measuredWireBps>0&&bwe*0.85>=reserve(voiceCap)+28000+5*motionOverhead;
+    const borderlineEchoContinuation=!!borderlineBaseHold&&!cur.aRemoteFresh&&cur.aRemoteEcho&&borderlineBand&&
+      severeLossTicks<=1&&!!existingMotion&&motionFloorBlock==="remote-speech"&&borderlineEchoRest&&
+      now>=borderlineBaseHold.at&&now<=borderlineBaseHold.until;
+    const boundedMotionProof=motionFloorBlock===null||borderlineEchoContinuation;
+    const retainMeasuredMotion=boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion||mildExistingMotion)&&
+      !sustainedBorderline;
     cur.motionFloorDecision={block:motionFloorBlock??(outboundLevel===0?"no-pressure":
       retainMeasuredMotion?null:"video-ceiling"),primed:!!primedLowStartup,primeObserved:startupPrimeObserved,
       primeSameTrack:!!startupPrimedTrack&&pc.getSenders().some(s=>s===startupPrimedSender&&s.track===startupPrimedTrack),
@@ -4612,6 +4662,11 @@ function ucrStartNativeRtpHealth(pc){
         audio:cur.audioSender,video:cur.videoSender,track:boundedMotionTrack,generation:receipt.publisherGeneration,
         epoch:receipt.publisherEpoch,heldSerial:held,heldObservedAt:held===null?null:direction.observedAt};
     }else if(!retainMeasuredMotion||cur.aRemoteFresh&&!floorBridge||cur.aRemoteEcho&&!retainedModerateEcho)motionFloorProof=null;
+    if(retainMeasuredMotion&&borderlineBand&&severeLossTicks<=1&&cur.aRemoteFresh&&!cur.aRemoteEcho&&
+       (quality===null||borderlineBaseHold)){
+      if(!borderlineBaseHold)borderlineBaseHold={at:now,until:now+2500,pairId:selectedPairId,repair:repaired,
+        audio:cur.audioSender,track:boundedMotionTrack??borderlineLiveTrack};
+    }else if(!retainMeasuredMotion)borderlineBaseHold=null;
     // A sparse 24k camera can report 20% video loss for one missing RTP
     // packet out of five. Keep the existing picture over ONE such report
     // only when the RTCP cumulative counter proves one actual lost packet,
