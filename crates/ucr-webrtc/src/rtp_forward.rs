@@ -1948,10 +1948,7 @@ async fn forward_track(
     let mut sequence = PublisherSequence::default();
     let mut empty_reason = RouteDrop::NoRecipient;
     loop {
-        let ingress_epoch = (
-            own.transport_generation.load(Ordering::Acquire),
-            own.feedback_epoch.load(Ordering::Acquire),
-        );
+        let ingress_epoch = own.ingress_epoch();
         let Ok((mut packet, _)) = track.read_rtp().await else {
             break;
         };
@@ -1966,11 +1963,7 @@ async fn forward_track(
             break;
         }
         let current_ingress = (kind == RtpRouteKind::Audio
-            && ingress_epoch
-                == (
-                    own.transport_generation.load(Ordering::Acquire),
-                    own.feedback_epoch.load(Ordering::Acquire),
-                )
+            && ingress_epoch == own.ingress_epoch()
             && sequence.advances(packet.header.sequence_number))
         .then_some(ingress_epoch);
         if !feedback.observe_bound_sequence(
@@ -2495,6 +2488,13 @@ impl RtpEndpoint {
             video_history: Mutex::new(PacketHistory::new()),
             screen_history: Mutex::new(PacketHistory::new()),
         }
+    }
+
+    fn ingress_epoch(&self) -> (u64, u64) {
+        (
+            self.transport_generation.load(Ordering::Acquire),
+            self.feedback_epoch.load(Ordering::Acquire),
+        )
     }
 
     fn leg_generations(&self, subscriber: &Self) -> (u64, u64) {

@@ -596,6 +596,38 @@ await check("R15 independent motion evidence spans a short burst without grantin
   }
 });
 
+await check("R15 one boundary catch-up preserves only original clean camera evidence",async()=>{
+  for(const mode of ["single","second","deficit","gap","reset","expired"]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    const channel={readyState:"open",send(){}};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    await s.step(1);
+    const inject=(serial,count)=>{
+      const bytes=new Uint8Array(18);bytes.set(new TextEncoder().encode("UCRRTP02"));
+      const view=new DataView(bytes.buffer);
+      view.setUint32(8,serial);view.setUint32(12,count);view.setUint16(16,60);
+      assert.equal(c.ucrReceiveRtpReceipt(channel,bytes.buffer),true);
+    };
+    inject(1,100);s.now+=200;s.sealed+=13;inject(2,113);
+    s.now+=200;s.sealed+=12;inject(3,125);
+    const proved=c.ucrRtpReceipt(c.peer,s.now,false).motionIngress;
+    s.now+=200;s.sealed+=12;inject(mode==="gap"?5:4,138);
+    const catchup=c.ucrRtpReceipt(c.peer,s.now,false);
+    assert.equal(catchup?.motionIngress??null,null);
+    if(mode==="second"||mode==="deficit"){
+      s.now+=200;s.sealed+=12;inject(5,mode==="second"?151:149);
+    }
+    if(mode==="reset")c.ucrRtpReceipt(c.peer,s.now,true);
+    if(mode==="expired")s.now+=251;
+    const retained=c.ucrRtpReceipt(c.peer,s.now,false)?.retainedMotionIngress??null;
+    if(mode==="single"){
+      assert.equal(retained.sent,25);assert.equal(retained.received,25);
+      assert.equal(retained.at,proved.at);assert.equal(retained.since,proved.since);
+    }else assert.equal(retained,null,mode);
+  }
+});
+
 await check("R15 long Opus packet cadence keeps continuous measured ingress without fabricating clean evidence",async()=>{
   const s=privateEndpoint("wifi"),c=s.c;
   const channel={readyState:"open",send(){}};

@@ -3260,7 +3260,7 @@ function ucrReceiveRtpReceipt(channel,data){
     }
     const sameVideoEpoch=state.version===5&&generation===state.publisherGeneration&&epoch===state.publisherEpoch;
     const videoWatermark=sameVideoEpoch?state.videoWatermark:null;
-    state.channel=channel;state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];
+    state.channel=channel;state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];state.motionHold=null;
     state.directional=null;state.directionWatermark=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;state.video=null;state.videoWatermark=videoWatermark;
   }
   if(proofOnly){
@@ -3297,7 +3297,7 @@ function ucrReceiveRtpReceipt(channel,data){
   if(sameEpochUpgrade&&state.serial!==null&&(!upgradeStep||upgradeStep>=0x80000000))return true;
   if(state.version!==version||changedEpoch){
     const audioWireUnchanged=state.version===4&&version===5&&!changedEpoch;
-    if(!sameEpochUpgrade){state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];}
+    if(!sameEpochUpgrade){state.serial=null;state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];state.motionHold=null;}
     state.version=version;
     state.publisherGeneration=generation;state.publisherEpoch=epoch;
     // V5 adds video fields to the established V4 audio wire. On the same
@@ -3406,7 +3406,18 @@ function ucrReceiveRtpReceipt(channel,data){
     if(measured&&delta<=sent){
       state.motionWindows.push({since:raw.at,at:now,sent,delta});
       if(state.motionWindows.length>3)state.motionWindows.shift();
-    }else state.motionWindows=[];
+      // A new deficit must retire a boundary hold, not hide new loss.
+      if(delta!==sent)state.motionHold=null;
+    }else{
+      // One late packet can cross a sample boundary on a healthy path.
+      // Do not count it, advance or extend proof. The previous fully clean
+      // observed interval may still be used solely to retain its camera
+      // until the original 450ms freshness deadline. All other invalid
+      // samples retire it, including a second surplus or a new deficit.
+      state.motionHold=measured&&delta===sent+1&&!state.motionHold&&
+        ucrBoundedMotionWindow(state.motionWindows,now,true);
+      state.motionWindows=[];
+    }
     state.raw={at:now,received,sealed};
     if(!contiguous){
       state.last={at:now,received,sealed,delta:null,sent:0,quietMs:0,moving:false,flowing:0,windows:0};
@@ -3426,6 +3437,13 @@ function ucrReceiveRtpReceipt(channel,data){
     windows:flat?prev.windows+1:0};
   return true;
 }
+function ucrBoundedMotionWindow(windows,now,cleanOnly=false){
+  if(windows.length<2||now<windows.at(-1).at||now-windows.at(-1).at>450)return null;
+  const motion={since:windows[0].since,at:windows.at(-1).at,
+    sent:windows.reduce((sum,w)=>sum+w.sent,0),received:windows.reduce((sum,w)=>sum+w.delta,0),windows:windows.length};
+  return motion.sent>=12&&motion.at-motion.since>=400&&motion.received<=motion.sent&&
+    motion.received/motion.sent>=0.92&&(!cleanOnly||motion.received===motion.sent)?motion:null;
+}
 function ucrRtpReceipt(pc,now,reset){
   const legacy=typeof e2eeChannelV2!=="undefined"&&e2eeChannelV2?.readyState==="open"?e2eeChannelV2:null;
   const direct=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true;
@@ -3440,7 +3458,7 @@ function ucrRtpReceipt(pc,now,reset){
   // channel closed, not merely because the proof is momentarily absent.
   const channel=pc.__ucrReceipts?.channel===audio&&audio?audio:legacy;
   if(pc.__ucrReceipts?.channel!==channel)
-    pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],motionWindows:[],
+    pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],motionWindows:[],motionHold:null,
       publisherGeneration:null,publisherEpoch:null,directional:null,directionWatermark:null,merge:null,mergeWatermark:null,eventProof:null,video:null,videoWatermark:null,
       audioCandidate:null,audioRequests:0,audioFailures:0,audioNextHintAt:0,
       requests:[0,0,0,0,0,0],nextHintAt:[0,0,0,0,0,0],sendFailures:0,nextRequestAt:0};
@@ -3448,7 +3466,7 @@ function ucrRtpReceipt(pc,now,reset){
   if(state.audioCandidate!==audio){
     state.audioCandidate=audio;state.audioRequests=0;state.audioFailures=0;state.audioNextHintAt=0;
   }
-  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];state.directional=null;state.merge=null;state.eventProof=null;state.mergeWatermark=null;state.video=null;return null;}
+  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];state.motionHold=null;state.directional=null;state.merge=null;state.eventProof=null;state.mergeWatermark=null;state.video=null;return null;}
   // Negotiate on the already working control channel even if the optional
   // audio media HELLO was delayed. The peer's unordered channel must be open;
   // only an actual fresh V4 sample can adopt it. This is not a media HELLO.
@@ -3502,14 +3520,16 @@ function ucrRtpReceipt(pc,now,reset){
   const v=state.video;
   const video=v&&now>=v.at&&now-v.at<=450&&v.ageMs+now-v.at<=1500?
     {...v,observedAt:v.at-v.ageMs}:null;
-  const strict=observedWindow(state.fastWindows),motion=observedWindow(state.motionWindows);
+  const strict=observedWindow(state.fastWindows);
   // Retain the old fast predicate verbatim. Actual aggregate motion is
   // separately bounded by time, packet count and ratio; it does not count
   // as clean speech proof or grant a transport/restart/camera admission.
-  const motionIngress=motion&&motion.sent>=12&&motion.at-motion.since>=400&&motion.received<=motion.sent&&motion.received/motion.sent>=0.92?motion:null;
+  const motionIngress=state.version>=2?ucrBoundedMotionWindow(state.motionWindows,now):null;
+  const h=state.motionHold;
+  const retainedMotionIngress=h&&now>=h.at&&now-h.at<=450?h:null;
   if(strict&&strict.sent>=8&&Math.abs(strict.received-strict.sent)<=1)
-    return {...row,directional,merge,video,fast:strict,motionIngress};
-  if(motionIngress)return {...row,directional,merge,video,motionIngress};
+    return {...row,directional,merge,video,fast:strict,motionIngress,retainedMotionIngress};
+  if(motionIngress||retainedMotionIngress)return {...row,directional,merge,video,motionIngress,retainedMotionIngress};
   return directional||merge||video?{...row,directional,merge,video}:row;
 }
 function ucrStartNativeRtpHealth(pc){
@@ -4182,7 +4202,13 @@ function ucrStartNativeRtpHealth(pc){
     // clean video feedback, full speech reserve plus RTP framing under a
     // 85% budget (75% for faster cadence), and no local loss/queue pressure. Missing proof,
     // sender/route changes, or actual severe loss stop the exception.
-    const motion=receipt?.motionIngress;
+    // The previous clean ingress interval is never new motion, repair or
+    // admission evidence. It may preserve only the existing picture while
+    // the current RR and independent direction are actually clean.
+    const boundaryMotion=quality===1&&qualityVideoCap===24000&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&
+      cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&!cur.aRemoteEcho&&
+      receipt?.directional?.fraction===0?receipt.retainedMotionIngress:null;
+    const motion=receipt?.motionIngress??boundaryMotion;
     const motionOverhead=2*8*Math.max(160,health.voice.overheadBytes??160);
     const boundedMotionTrack=pc.getSenders().some(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
       configuredTracks.get(s)===s.track&&s.track.enabled&&s.track.readyState==="live");
@@ -4816,7 +4842,7 @@ function ucrStartNativeRtpHealth(pc){
     // the single sparse-video allowance. The severe speech hold is intact.
     const lowCameraFps=sparseVideoRetained?Math.min(qualityVideoFps??5,budgetedCadence(0.8,8)):
       startupReceiptPicture&&currentCadenceReceipt?budgetedCadence(0.8,8):
-      motionCadence?cur.aRemoteEcho?Math.min(qualityVideoFps??5,measuredCadence):measuredCadence:
+      motionCadence?cur.aRemoteEcho||!receipt?.motionIngress?Math.min(qualityVideoFps??5,measuredCadence):measuredCadence:
       cadenceAdmission?Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8,earnedCadence)):5;
     // Allocate movement before optional detail. Increasing the image cap
     // may consume the headroom previously used for framing 15 fps. Keep the
