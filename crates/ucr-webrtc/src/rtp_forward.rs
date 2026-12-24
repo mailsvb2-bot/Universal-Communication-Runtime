@@ -14,7 +14,7 @@
 //! (> [`RTP_ROUTE_MAX_AGE`]) snapshot forwards nothing (fail closed).
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, LazyLock, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -270,6 +270,19 @@ static RTP_TWCC_AUDIO_RECEIVED: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_AUDIO_LOST: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_AUDIO_REPAIR_SELECTED: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_AUDIO_REPAIR_WRITTEN: AtomicU64 = AtomicU64::new(0);
+// Camera-only diagnostic: determine whether actual transport feedback
+// offers an earlier loss signal than the existing subscriber NACK owner.
+// These are aggregate durations/counts, never media IDs or new repair rules.
+static RTP_TWCC_VIDEO_RECEIVED: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_VIDEO_LOST: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_VIDEO_UNPROVEN: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_VIDEO_LOSS_PRIOR_NACK: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_VIDEO_LOSS_COMPOUND_NACK: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_VIDEO_LOSS_PENDING_NACK: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_VIDEO_LOSS_PENDING_AGE_MAX_MS: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_VIDEO_NACK_AFTER_TWCC: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_VIDEO_NACK_LEAD_MAX_MS: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_VIDEO_NACK_LEAD_GE50_MS: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_STALE: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_MIXED_PROOF: AtomicU64 = AtomicU64::new(0);
 static RTP_RELAYED_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
@@ -596,6 +609,16 @@ pub struct RtpForwardCounters {
     pub twcc_audio_lost: u64,
     pub twcc_audio_repair_selected: u64,
     pub twcc_audio_repair_written: u64,
+    pub twcc_video_received: u64,
+    pub twcc_video_lost: u64,
+    pub twcc_video_unproven: u64,
+    pub twcc_video_loss_prior_nack: u64,
+    pub twcc_video_loss_compound_nack: u64,
+    pub twcc_video_loss_pending_nack: u64,
+    pub twcc_video_loss_pending_age_max_ms: u64,
+    pub twcc_video_nack_after_twcc: u64,
+    pub twcc_video_nack_lead_max_ms: u64,
+    pub twcc_video_nack_lead_ge50_ms: u64,
     pub twcc_stale: u64,
     pub twcc_mixed_proof: u64,
     pub relayed_loss_reports: u64,
@@ -649,6 +672,17 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
         twcc_audio_lost: RTP_TWCC_AUDIO_LOST.load(Ordering::Relaxed),
         twcc_audio_repair_selected: RTP_TWCC_AUDIO_REPAIR_SELECTED.load(Ordering::Relaxed),
         twcc_audio_repair_written: RTP_TWCC_AUDIO_REPAIR_WRITTEN.load(Ordering::Relaxed),
+        twcc_video_received: RTP_TWCC_VIDEO_RECEIVED.load(Ordering::Relaxed),
+        twcc_video_lost: RTP_TWCC_VIDEO_LOST.load(Ordering::Relaxed),
+        twcc_video_unproven: RTP_TWCC_VIDEO_UNPROVEN.load(Ordering::Relaxed),
+        twcc_video_loss_prior_nack: RTP_TWCC_VIDEO_LOSS_PRIOR_NACK.load(Ordering::Relaxed),
+        twcc_video_loss_compound_nack: RTP_TWCC_VIDEO_LOSS_COMPOUND_NACK.load(Ordering::Relaxed),
+        twcc_video_loss_pending_nack: RTP_TWCC_VIDEO_LOSS_PENDING_NACK.load(Ordering::Relaxed),
+        twcc_video_loss_pending_age_max_ms: RTP_TWCC_VIDEO_LOSS_PENDING_AGE_MAX_MS
+            .load(Ordering::Relaxed),
+        twcc_video_nack_after_twcc: RTP_TWCC_VIDEO_NACK_AFTER_TWCC.load(Ordering::Relaxed),
+        twcc_video_nack_lead_max_ms: RTP_TWCC_VIDEO_NACK_LEAD_MAX_MS.load(Ordering::Relaxed),
+        twcc_video_nack_lead_ge50_ms: RTP_TWCC_VIDEO_NACK_LEAD_GE50_MS.load(Ordering::Relaxed),
         twcc_stale: RTP_TWCC_STALE.load(Ordering::Relaxed),
         twcc_mixed_proof: RTP_TWCC_MIXED_PROOF.load(Ordering::Relaxed),
         relayed_loss_reports: RTP_RELAYED_LOSS_REPORTS.load(Ordering::Relaxed),
@@ -747,6 +781,10 @@ enum ReceiverLossObservation {
 struct SentPacket {
     extended_sequence: u32,
     twcc_ticket: Option<usize>,
+    // Same exact media slot only; do not extend history or retain a new
+    // packet for diagnostics. A rebase/overwrite retires these observations.
+    video_nack_seen: bool,
+    video_twcc_loss_at: Option<u64>,
     packet: webrtc::rtp::packet::Packet,
     sent_at: u64,
     resent_at: u64,
@@ -1151,6 +1189,8 @@ impl PacketHistory {
         *slot = Some(SentPacket {
             extended_sequence,
             twcc_ticket: None,
+            video_nack_seen: false,
+            video_twcc_loss_at: None,
             packet: packet.clone(),
             sent_at: now,
             resent_at: 0,
@@ -1269,6 +1309,84 @@ impl PacketHistory {
             false
         });
         self.missing.len() != before
+    }
+
+    /// Observe the ordinary NACK's actual SFU read time for the same
+    /// successful, current camera packet, once. This never selects a repair
+    /// or touches the NACK cooldown. A same-compound TWCC is not early proof.
+    fn note_video_nack_timing(&mut self, seqs: &[u16], epoch: (u64, u64), arrived_at: u64) {
+        for &seq in seqs {
+            let Some(sent) = self.slots[usize::from(seq) % RTP_HISTORY_SLOTS].as_mut() else {
+                continue;
+            };
+            if sent.packet.header.sequence_number != seq
+                || sent.packet.payload.is_empty()
+                || sent.transmitted_epoch != Some(epoch)
+                || sent.twcc_ticket.is_none()
+                || sent.video_nack_seen
+                || arrived_at
+                    .checked_sub(sent.sent_at)
+                    .is_none_or(|age| age > TWCC_TTL_MS)
+            {
+                continue;
+            }
+            sent.video_nack_seen = true;
+            if let Some(lead) = sent
+                .video_twcc_loss_at
+                .and_then(|at| arrived_at.checked_sub(at))
+                .filter(|&lead| lead > 0)
+            {
+                RTP_TWCC_VIDEO_NACK_AFTER_TWCC.fetch_add(1, Ordering::Relaxed);
+                RTP_TWCC_VIDEO_NACK_LEAD_MAX_MS.fetch_max(lead, Ordering::Relaxed);
+                // Diagnostic bucket, not a new quality or repair threshold.
+                if lead >= 50 {
+                    RTP_TWCC_VIDEO_NACK_LEAD_GE50_MS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn observe_video_twcc_timing(
+        &mut self,
+        row: &TwccEntry,
+        received: bool,
+        arrived_at: u64,
+        compound_overlap: bool,
+    ) -> bool {
+        let Some(sent) = self.slots[usize::from(row.rtp_seq) % RTP_HISTORY_SLOTS].as_mut() else {
+            return false;
+        };
+        let Some(age) = arrived_at.checked_sub(sent.sent_at) else {
+            return false;
+        };
+        if row.kind != RtpRouteKind::Video
+            || !row.nonempty
+            || !row.wire
+            || !row.accepted
+            || sent.packet.header.sequence_number != row.rtp_seq
+            || sent.packet.payload.is_empty()
+            || sent.twcc_ticket != Some(row.ticket)
+            || sent.transmitted_epoch != Some(row.stamp.epoch)
+            || sent.sent_at < row.at
+            || age > TWCC_TTL_MS
+        {
+            return false;
+        }
+        if received {
+            RTP_TWCC_VIDEO_RECEIVED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            RTP_TWCC_VIDEO_LOST.fetch_add(1, Ordering::Relaxed);
+            if sent.video_nack_seen || sent.resent_at != 0 {
+                RTP_TWCC_VIDEO_LOSS_PRIOR_NACK.fetch_add(1, Ordering::Relaxed);
+            } else if compound_overlap {
+                RTP_TWCC_VIDEO_LOSS_COMPOUND_NACK.fetch_add(1, Ordering::Relaxed);
+            } else {
+                sent.video_twcc_loss_at = Some(arrived_at);
+                RTP_TWCC_VIDEO_LOSS_PENDING_NACK.fetch_add(1, Ordering::Relaxed);
+                RTP_TWCC_VIDEO_LOSS_PENDING_AGE_MAX_MS.fetch_max(age, Ordering::Relaxed);
+            }
+        }
+        true
     }
 
     /// Optional early speech repair is selected from the same history and
@@ -1713,6 +1831,7 @@ async fn serve_subscriber_rtcp(
         else {
             break;
         };
+        let rtcp_arrived_at = now_ms();
         // One fixed send encoding per SFU transceiver for its lifetime.
         if leg_ssrc.is_none() {
             let params = sender.get_parameters().await;
@@ -1731,10 +1850,28 @@ async fn serve_subscriber_rtcp(
         // The SRTP library demuxes RTCP by destination SSRC. Standalone
         // media_ssrc=0 might never reach this reader; diagnostics must report
         // that absence, not infer successful reception.
+        // A BUNDLE compound can reach different stream readers a few
+        // milliseconds apart. Never label co-delivered NACK sequences as
+        // earlier TWCC evidence; a truncated set is conservatively overlap.
+        let compound_nacks = if endpoint.twcc.is_some()
+            && packets
+                .iter()
+                .any(|packet| packet.as_any().is::<TransportLayerCc>())
+        {
+            CompoundNackEvidence::from_packets(&packets)
+        } else {
+            CompoundNackEvidence::default()
+        };
         let mut twcc_candidate: Option<TwccEntry> = None;
         for packet in &packets {
             if let Some(report) = packet.as_any().downcast_ref::<TransportLayerCc>()
-                && let Some(candidate) = observe_subscriber_twcc(&subscriber, &endpoint, report)
+                && let Some(candidate) = observe_subscriber_twcc(
+                    &subscriber,
+                    &endpoint,
+                    report,
+                    rtcp_arrived_at,
+                    &compound_nacks,
+                )
                 && twcc_candidate
                     .as_ref()
                     .is_none_or(|prior| candidate.at >= prior.at)
@@ -1761,7 +1898,7 @@ async fn serve_subscriber_rtcp(
                 continue;
             }
             if let Some(nack) = packet.as_any().downcast_ref::<TransportLayerNack>() {
-                serve_subscriber_nack(kind, nack, &subscriber, &endpoint).await;
+                serve_subscriber_nack(kind, nack, &subscriber, &endpoint, rtcp_arrived_at).await;
             } else {
                 wants_keyframe = true;
             }
@@ -1783,6 +1920,7 @@ async fn serve_subscriber_nack(
     nack: &TransportLayerNack,
     subscriber: &str,
     endpoint: &Arc<RtpEndpoint>,
+    rtcp_arrived_at: u64,
 ) {
     let seqs: Vec<u16> = nack
         .nacks
@@ -1801,6 +1939,9 @@ async fn serve_subscriber_nack(
                 let restart = endpoint.last_ice_restart_ms.load(Ordering::Relaxed);
                 if kind.is_video() {
                     history.note_nack_epoch(stamp.epoch);
+                }
+                if kind == RtpRouteKind::Video && endpoint.twcc.is_some() {
+                    history.note_video_nack_timing(&seqs, stamp.epoch, rtcp_arrived_at);
                 }
                 let repair = history.answer_nack(&seqs, now_ms(), restart);
                 if repair.1 && kind.is_video() {
@@ -2757,18 +2898,115 @@ fn twcc_statuses(report: &TransportLayerCc) -> Option<Vec<bool>> {
     (statuses.len() == count && deltas.next().is_none()).then_some(statuses)
 }
 
+#[derive(Default)]
+struct CompoundNackEvidence {
+    sequences: HashSet<u16>,
+    truncated: bool,
+}
+
+impl CompoundNackEvidence {
+    fn from_packets(packets: &[Box<dyn rtcp::packet::Packet + Send + Sync>]) -> Self {
+        let mut evidence = Self::default();
+        for (i, seq) in packets
+            .iter()
+            .filter_map(|packet| packet.as_any().downcast_ref::<TransportLayerNack>())
+            .flat_map(|nack| {
+                nack.nacks.iter().flat_map(
+                    webrtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair::packet_list,
+                )
+            })
+            .enumerate()
+        {
+            if i >= TWCC_SLOTS {
+                evidence.truncated = true;
+                break;
+            }
+            evidence.sequences.insert(seq);
+        }
+        evidence
+    }
+    fn overlaps(&self, seq: u16) -> bool {
+        self.truncated || self.sequences.contains(&seq)
+    }
+}
+
 fn observe_subscriber_twcc(
     subscriber: &str,
     endpoint: &Arc<RtpEndpoint>,
     report: &TransportLayerCc,
+    arrived_at: u64,
+    compound_nacks: &CompoundNackEvidence,
 ) -> Option<TwccEntry> {
-    observe_subscriber_twcc_at(subscriber, endpoint, report, now_ms())
+    observe_subscriber_twcc_with_context(
+        subscriber,
+        endpoint,
+        report,
+        now_ms(),
+        arrived_at,
+        compound_nacks,
+    )
 }
+#[cfg(test)]
 fn observe_subscriber_twcc_at(
     subscriber: &str,
     endpoint: &Arc<RtpEndpoint>,
     report: &TransportLayerCc,
     now: u64,
+) -> Option<TwccEntry> {
+    observe_subscriber_twcc_with_context(
+        subscriber,
+        endpoint,
+        report,
+        now,
+        now,
+        &CompoundNackEvidence::default(),
+    )
+}
+fn record_current_camera_twcc_timing(
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    row: &TwccEntry,
+    received: bool,
+    arrived_at: u64,
+    compound_nacks: &CompoundNackEvidence,
+) {
+    let current = row.source.upgrade().is_some_and(|source| {
+        endpoint
+            .video_history
+            .lock()
+            .ok()
+            .is_some_and(|mut history| {
+                let authorized = history.publisher(endpoint).is_some_and(|(id, owner)| {
+                    Arc::ptr_eq(&source, &owner)
+                        && valid_history_leg(
+                            &history,
+                            (&id, &owner),
+                            (subscriber, endpoint),
+                            row.kind,
+                            row.stamp,
+                        )
+                });
+                authorized
+                    && history.observe_video_twcc_timing(
+                        row,
+                        received,
+                        arrived_at,
+                        compound_nacks.overlaps(row.rtp_seq),
+                    )
+            })
+    });
+    if !current {
+        RTP_TWCC_VIDEO_UNPROVEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn observe_subscriber_twcc_with_context(
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    report: &TransportLayerCc,
+    now: u64,
+    arrived_at: u64,
+    compound_nacks: &CompoundNackEvidence,
 ) -> Option<TwccEntry> {
     let ledger = endpoint.twcc.as_ref()?;
     let Some(statuses) = twcc_statuses(report) else {
@@ -2804,6 +3042,17 @@ fn observe_subscriber_twcc_at(
         .unwrap_or_default();
     let mut candidate: Option<TwccEntry> = None;
     for (row, received) in entries {
+        if row.kind == RtpRouteKind::Video && row.nonempty {
+            record_current_camera_twcc_timing(
+                subscriber,
+                endpoint,
+                &row,
+                received,
+                arrived_at,
+                compound_nacks,
+            );
+            continue;
+        }
         if row.kind != RtpRouteKind::Audio || !row.nonempty {
             continue;
         }
@@ -5723,8 +5972,20 @@ mod tests {
                 sequence.into(),
                 &[SymbolTypeTcc::PacketReceivedSmallDelta],
             );
-            let _ = observe_subscriber_twcc(&dst, &endpoint, &report);
-            let _ = observe_subscriber_twcc(&dst, &endpoint, &report); // duplicate BUNDLE read
+            let _ = observe_subscriber_twcc(
+                &dst,
+                &endpoint,
+                &report,
+                now_ms(),
+                &CompoundNackEvidence::default(),
+            );
+            let _ = observe_subscriber_twcc(
+                &dst,
+                &endpoint,
+                &report,
+                now_ms(),
+                &CompoundNackEvidence::default(),
+            ); // duplicate BUNDLE read
         }
         // Only first reached the negotiated extension, write owner and current route.
         assert_eq!(RTP_TWCC_AUDIO_RECEIVED.load(Ordering::Relaxed) - before, 1);
@@ -7833,6 +8094,254 @@ mod tests {
         )
         .await;
         (ticket, packet, stamp)
+    }
+
+    async fn camera_timing_case(
+        mode: &str,
+    ) -> (
+        AudioPaddingCase,
+        webrtc::rtp::packet::Packet,
+        LegStamp,
+        usize,
+        u64,
+    ) {
+        let case = AudioPaddingCase::new(&format!("twcc-camera-timing-{mode}"));
+        let target = SessionId::from_opaque(ucr_model::OpaqueId::new(&case.dst).unwrap());
+        set_rtp_routes(
+            &case.source,
+            Some(vec![target.clone()]),
+            Some(vec![target]),
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        let kind = RtpRouteKind::Video;
+        case.publisher.video_feedback.bind(17);
+        let now = now_ms();
+        let stamp = {
+            let mut history = case.subscriber.video_history.lock().unwrap();
+            history.bind(&case.src, &case.publisher, &case.subscriber, 100, now);
+            history.reference_pending = false;
+            history.stamp(&case.publisher, &case.subscriber)
+        };
+        let mut packet = short_route_packet(100);
+        if mode == "padding" {
+            packet.payload = bytes::Bytes::new();
+        }
+        let ticket = {
+            let mut ledger = case.subscriber.twcc.as_ref().unwrap().lock().unwrap();
+            let ticket = ledger.reserve(kind, &case.publisher, stamp, &packet, now);
+            if mode != "no-wire" {
+                ledger.mark_wire(ticket, 100);
+            }
+            ledger.complete(ticket, mode != "failed");
+            ticket
+        };
+        let mut outcome = RtpWriteOutcome::from_write(Ok(usize::from(mode != "failed")));
+        outcome.twcc_ticket = Some(if mode == "wrong-ticket" {
+            ticket + 1
+        } else {
+            ticket
+        });
+        record_subscriber_egress(
+            (&case.src, &case.publisher),
+            (&case.dst, &case.subscriber),
+            kind,
+            stamp,
+            &packet,
+            &outcome,
+        )
+        .await;
+        let egress_at = case.subscriber.video_history.lock().unwrap().slots
+            [100 % RTP_HISTORY_SLOTS]
+            .as_ref()
+            .unwrap()
+            .sent_at;
+        if mode == "prior-nack" {
+            case.subscriber
+                .video_history
+                .lock()
+                .unwrap()
+                .note_video_nack_timing(&[100], stamp.epoch, egress_at + 20);
+        }
+        if mode == "old-epoch" {
+            case.subscriber
+                .feedback_epoch
+                .fetch_add(1, Ordering::Release);
+        }
+        if mode == "rebind" {
+            let mut h = case.subscriber.video_history.lock().unwrap();
+            h.reset_keep_numbering();
+            h.bind(&case.src, &case.publisher, &case.subscriber, 100, now);
+        }
+        if mode == "revoked" {
+            set_rtp_routes(&case.source, None, None, None, None);
+        }
+        (case, packet, stamp, ticket, egress_at)
+    }
+
+    fn assert_camera_timing_nack(
+        case: &AudioPaddingCase,
+        mode: &str,
+        packet: &webrtc::rtp::packet::Packet,
+        stamp: LegStamp,
+        arrived: u64,
+        after: &RtpForwardCounters,
+    ) {
+        if matches!(mode, "early" | "same-time" | "same-compound" | "prior-nack") {
+            let nack_at = if mode == "same-time" {
+                arrived
+            } else {
+                arrived + 90
+            };
+            let mut h = case.subscriber.video_history.lock().unwrap();
+            h.note_video_nack_timing(&[100, 100], stamp.epoch, nack_at);
+            let (packets, _, counts) = h.answer_nack(&[100], nack_at, 0);
+            assert_eq!(
+                counts.selected, 1,
+                "diagnostic must not consume normal repair or cooldown"
+            );
+            assert_eq!(packets[0].payload, packet.payload);
+            let correlated = rtp_forward_counters();
+            assert_eq!(
+                correlated.twcc_video_nack_after_twcc - after.twcc_video_nack_after_twcc,
+                u64::from(mode == "early"),
+                "{mode}"
+            );
+            assert_eq!(
+                correlated.twcc_video_nack_lead_ge50_ms - after.twcc_video_nack_lead_ge50_ms,
+                u64::from(mode == "early"),
+                "{mode}"
+            );
+            if mode == "early" {
+                assert!(correlated.twcc_video_nack_lead_max_ms >= 90);
+            }
+        }
+    }
+
+    fn assert_camera_timing_counts(
+        mode: &str,
+        before: &RtpForwardCounters,
+        after: &RtpForwardCounters,
+    ) {
+        assert_eq!(
+            after.twcc_video_unproven - before.twcc_video_unproven,
+            u64::from(matches!(
+                mode,
+                "wrong-ticket" | "old-epoch" | "rebind" | "revoked"
+            )),
+            "{mode}"
+        );
+        let lost = matches!(mode, "early" | "prior-nack" | "same-compound" | "same-time");
+        assert_eq!(
+            after.twcc_video_lost - before.twcc_video_lost,
+            u64::from(lost),
+            "{mode}"
+        );
+        assert_eq!(
+            after.twcc_video_received - before.twcc_video_received,
+            u64::from(mode == "received"),
+            "{mode}"
+        );
+        assert_eq!(
+            after.twcc_video_loss_pending_nack - before.twcc_video_loss_pending_nack,
+            u64::from(matches!(mode, "early" | "same-time")),
+            "{mode}"
+        );
+        assert_eq!(
+            after.twcc_video_loss_prior_nack - before.twcc_video_loss_prior_nack,
+            u64::from(mode == "prior-nack"),
+            "{mode}"
+        );
+        assert_eq!(
+            after.twcc_video_loss_compound_nack - before.twcc_video_loss_compound_nack,
+            u64::from(mode == "same-compound"),
+            "{mode}"
+        );
+    }
+
+    #[tokio::test]
+    async fn twcc_camera_timing_correlates_only_current_actual_original_with_later_nack() {
+        use rtcp::transport_feedbacks::transport_layer_nack::NackPair;
+        for mode in [
+            "early",
+            "prior-nack",
+            "same-compound",
+            "same-time",
+            "received",
+            "padding",
+            "wrong-ticket",
+            "failed",
+            "no-wire",
+            "old-epoch",
+            "rebind",
+            "revoked",
+            "expired",
+        ] {
+            let (case, packet, stamp, ticket, egress_at) = camera_timing_case(mode).await;
+            let compound: Vec<Box<dyn rtcp::packet::Packet + Send + Sync>> =
+                if mode == "same-compound" {
+                    vec![Box::new(TransportLayerNack {
+                        nacks: vec![NackPair {
+                            packet_id: 100,
+                            lost_packets: 0,
+                        }],
+                        ..Default::default()
+                    })]
+                } else {
+                    vec![]
+                };
+            let compound = CompoundNackEvidence::from_packets(&compound);
+            let report = twcc_fixture_report(
+                twcc_seq(ticket),
+                1,
+                1,
+                &[if mode == "received" {
+                    SymbolTypeTcc::PacketReceivedSmallDelta
+                } else {
+                    SymbolTypeTcc::PacketNotReceived
+                }],
+            );
+            let before = rtp_forward_counters();
+            let arrived = egress_at
+                + if mode == "expired" {
+                    TWCC_TTL_MS + 1
+                } else {
+                    80
+                };
+            let candidate = observe_subscriber_twcc_with_context(
+                &case.dst,
+                &case.subscriber,
+                &report,
+                arrived,
+                arrived,
+                &compound,
+            );
+            assert!(
+                candidate.is_none(),
+                "camera diagnostic must never become speech repair"
+            );
+            // Same BUNDLE report cannot add another vote or diagnostic.
+            let _ = observe_subscriber_twcc_with_context(
+                &case.dst,
+                &case.subscriber,
+                &report,
+                arrived,
+                arrived,
+                &compound,
+            );
+            let after = rtp_forward_counters();
+            assert_camera_timing_counts(mode, &before, &after);
+            assert_camera_timing_nack(&case, mode, &packet, stamp, arrived, &after);
+            case.cleanup();
+        }
+        let compound = CompoundNackEvidence {
+            sequences: HashSet::new(),
+            truncated: true,
+        };
+        assert!(
+            compound.overlaps(999),
+            "truncated compound cannot prove an earlier TWCC signal"
+        );
     }
 
     #[tokio::test]
