@@ -240,6 +240,17 @@ static RTP_RESENT_PACKETS: AtomicU64 = AtomicU64::new(0);
 static RTP_UNRECOVERABLE_GAPS: AtomicU64 = AtomicU64::new(0);
 static RTP_SUBSCRIBER_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_STALE_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
+// Diagnostic counters contain no participant IDs or RTP sequence numbers.
+static RTP_AUDIO_RR_PADDING_END: AtomicU64 = AtomicU64::new(0);
+static RTP_AUDIO_RR_PADDING_PROVED: AtomicU64 = AtomicU64::new(0);
+static RTP_MIXED_DOWNLINK_ROUTE: AtomicU64 = AtomicU64::new(0);
+static RTP_MIXED_DOWNLINK_NO_REPORT: AtomicU64 = AtomicU64::new(0);
+static RTP_MIXED_DOWNLINK_BINDING: AtomicU64 = AtomicU64::new(0);
+static RTP_MIXED_DOWNLINK_UNCONFIRMED_ZERO: AtomicU64 = AtomicU64::new(0);
+static RTP_MIXED_DOWNLINK_EXPIRED: AtomicU64 = AtomicU64::new(0);
+static RTP_MIXED_DOWNLINK_ADVERSE: AtomicU64 = AtomicU64::new(0);
+static RTP_MIXED_DOWNLINK_NO_INTERVAL: AtomicU64 = AtomicU64::new(0);
+static RTP_MIXED_DOWNLINK_PROVED: AtomicU64 = AtomicU64::new(0);
 static RTP_RELAYED_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_LOSS_RELAY_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 // Dispatch counts are not peer-delivery counts. No identities or payloads.
@@ -547,6 +558,16 @@ pub struct RtpForwardCounters {
     pub unrecoverable_gaps: u64,
     pub subscriber_loss_reports: u64,
     pub stale_loss_reports: u64,
+    pub audio_rr_padding_end: u64,
+    pub audio_rr_padding_proved: u64,
+    pub mixed_downlink_route: u64,
+    pub mixed_downlink_no_report: u64,
+    pub mixed_downlink_binding: u64,
+    pub mixed_downlink_unconfirmed_zero: u64,
+    pub mixed_downlink_expired: u64,
+    pub mixed_downlink_adverse: u64,
+    pub mixed_downlink_no_interval: u64,
+    pub mixed_downlink_proved: u64,
     pub relayed_loss_reports: u64,
     pub loss_relay_timeouts: u64,
     pub receipt_accepted: u64,
@@ -580,6 +601,17 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
         unrecoverable_gaps: RTP_UNRECOVERABLE_GAPS.load(Ordering::Relaxed),
         subscriber_loss_reports: RTP_SUBSCRIBER_LOSS_REPORTS.load(Ordering::Relaxed),
         stale_loss_reports: RTP_STALE_LOSS_REPORTS.load(Ordering::Relaxed),
+        audio_rr_padding_end: RTP_AUDIO_RR_PADDING_END.load(Ordering::Relaxed),
+        audio_rr_padding_proved: RTP_AUDIO_RR_PADDING_PROVED.load(Ordering::Relaxed),
+        mixed_downlink_route: RTP_MIXED_DOWNLINK_ROUTE.load(Ordering::Relaxed),
+        mixed_downlink_no_report: RTP_MIXED_DOWNLINK_NO_REPORT.load(Ordering::Relaxed),
+        mixed_downlink_binding: RTP_MIXED_DOWNLINK_BINDING.load(Ordering::Relaxed),
+        mixed_downlink_unconfirmed_zero: RTP_MIXED_DOWNLINK_UNCONFIRMED_ZERO
+            .load(Ordering::Relaxed),
+        mixed_downlink_expired: RTP_MIXED_DOWNLINK_EXPIRED.load(Ordering::Relaxed),
+        mixed_downlink_adverse: RTP_MIXED_DOWNLINK_ADVERSE.load(Ordering::Relaxed),
+        mixed_downlink_no_interval: RTP_MIXED_DOWNLINK_NO_INTERVAL.load(Ordering::Relaxed),
+        mixed_downlink_proved: RTP_MIXED_DOWNLINK_PROVED.load(Ordering::Relaxed),
         relayed_loss_reports: RTP_RELAYED_LOSS_REPORTS.load(Ordering::Relaxed),
         loss_relay_timeouts: RTP_LOSS_RELAY_TIMEOUTS.load(Ordering::Relaxed),
         receipt_accepted: RTP_RECEIPT_ACCEPTED.load(Ordering::Relaxed),
@@ -807,10 +839,21 @@ impl PacketHistory {
         total_lost: Option<u32>,
         fraction: u8,
         epoch: (u64, u64),
+        kind: RtpRouteKind,
     ) -> Option<(u16, u16)> {
         let baseline = self.receiver_interval_baseline.take();
-        if self.report_egress_epoch(highest) != Some(epoch) {
+        let media_end = self.report_egress_epoch(highest) == Some(epoch);
+        // RR highest sequence is the transport sequence, not a decoded
+        // frame counter. A successfully transmitted audio padding endpoint
+        // may close a transport interval. It is not speech proof itself.
+        let padding_end = kind == RtpRouteKind::Audio
+            && !media_end
+            && self.report_transport_epoch(highest) == Some(epoch);
+        if !media_end && !padding_end {
             return None;
+        }
+        if padding_end {
+            RTP_AUDIO_RR_PADDING_END.fetch_add(1, Ordering::Relaxed);
         }
         let raw = total_lost?;
         if raw > 0x00ff_ffff {
@@ -835,21 +878,63 @@ impl PacketHistory {
         if calculated.abs_diff(fraction) > 1 {
             return None;
         }
+        if padding_end {
+            // Legacy adverse fractions remain conservative loss evidence,
+            // but an empty endpoint is affirmative current downlink proof
+            // only with a real zero interval. Every slot in the bounded
+            // interval must be a successful current-leg write, including
+            // at least eight actual non-empty audio packets. A merely
+            // accepted, missing, retired or padding-only span grants none.
+            if fraction != 0
+                || lost != 0
+                || !self.confirmed_audio_span(old_highest, expected, epoch)
+            {
+                return None;
+            }
+            RTP_AUDIO_RR_PADDING_PROVED.fetch_add(1, Ordering::Relaxed);
+        }
         Some((u16::try_from(expected).ok()?, u16::try_from(lost).ok()?))
+    }
+
+    fn confirmed_audio_span(&self, previous: u32, expected: u32, epoch: (u64, u64)) -> bool {
+        if !(8..=512).contains(&expected) {
+            return false;
+        }
+        let mut media = 0;
+        for offset in 1..=expected {
+            let Some(sent) = self.reported_packet(previous.wrapping_add(offset)) else {
+                return false;
+            };
+            if sent.transmitted_epoch != Some(epoch) {
+                return false;
+            }
+            if !sent.packet.payload.is_empty() {
+                media += 1;
+            }
+        }
+        media >= 8
     }
 
     /// An RR's extended highest received sequence may advance *after* ICE
     /// restart while referring exclusively to media from the retired path.
     /// Only reject positively identified historical egress. An unknown
-    /// packet, padding or a mixed interval reaching current media remains
+    /// packet or a mixed interval reaching current media remains
     /// conservative loss evidence; this is not a new loss threshold.
-    fn report_egress_epoch(&self, highest: u32) -> Option<(u64, u64)> {
+    fn reported_packet(&self, highest: u32) -> Option<&SentPacket> {
         let seq = (highest & 0xFFFF) as u16;
         self.slots[usize::from(seq) % RTP_HISTORY_SLOTS]
             .as_ref()
-            .filter(|sent| {
-                sent.packet.header.sequence_number == seq && !sent.packet.payload.is_empty()
-            })
+            .filter(|sent| sent.packet.header.sequence_number == seq)
+    }
+
+    fn report_transport_epoch(&self, highest: u32) -> Option<(u64, u64)> {
+        self.reported_packet(highest)
+            .and_then(|sent| sent.transmitted_epoch)
+    }
+
+    fn report_egress_epoch(&self, highest: u32) -> Option<(u64, u64)> {
+        self.reported_packet(highest)
+            .filter(|sent| !sent.packet.payload.is_empty())
             .and_then(|sent| sent.transmitted_epoch)
     }
 
@@ -2902,16 +2987,21 @@ fn record_subscriber_loss_with_total(
         }
         if !history.accept_receiver_report(highest)
             || history.report_ends_on_retired_egress(highest, epochs)
+            || (kind == RtpRouteKind::Audio
+                && history
+                    .report_transport_epoch(highest)
+                    .is_some_and(|epoch| epoch != epochs))
         {
             RTP_STALE_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let current_egress = history.report_egress_epoch(highest) == Some(epochs);
+        let media_egress = history.report_egress_epoch(highest) == Some(epochs);
         let interval = if matches!(kind, RtpRouteKind::Audio | RtpRouteKind::Video) {
-            history.receiver_loss_interval(highest, total_lost, fraction_lost, epochs)
+            history.receiver_loss_interval(highest, total_lost, fraction_lost, epochs, kind)
         } else {
             None
         };
+        let current_egress = media_egress || (kind == RtpRouteKind::Audio && interval.is_some());
         let stamp = LegStamp {
             generations: history.generations,
             epoch: epochs,
@@ -3437,19 +3527,49 @@ struct AudioDownlinkObservation {
     interval: Option<(u16, u16)>,
 }
 
-fn direct_audio_observation(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AudioDownlinkUnavailable {
+    Route,
+    NoReport,
+    Binding,
+    UnconfirmedZero,
+    Expired,
+}
+
+impl AudioDownlinkUnavailable {
+    fn mixed_counter(self) -> &'static AtomicU64 {
+        match self {
+            Self::Route => &RTP_MIXED_DOWNLINK_ROUTE,
+            Self::NoReport => &RTP_MIXED_DOWNLINK_NO_REPORT,
+            Self::Binding => &RTP_MIXED_DOWNLINK_BINDING,
+            Self::UnconfirmedZero => &RTP_MIXED_DOWNLINK_UNCONFIRMED_ZERO,
+            Self::Expired => &RTP_MIXED_DOWNLINK_EXPIRED,
+        }
+    }
+}
+
+fn direct_audio_observation_checked(
     id: &str,
     publisher: &Arc<RtpEndpoint>,
     now: u64,
-) -> Option<AudioDownlinkObservation> {
-    let (subscriber, receiver) = direct_audio_route(id, publisher)?;
+) -> Result<AudioDownlinkObservation, AudioDownlinkUnavailable> {
+    let (subscriber, receiver) =
+        direct_audio_route(id, publisher).ok_or(AudioDownlinkUnavailable::Route)?;
     let stream = publisher.feedback(RtpRouteKind::Audio);
-    let mut loss = stream.loss.lock().ok()?;
+    let mut loss = stream
+        .loss
+        .lock()
+        .map_err(|_| AudioDownlinkUnavailable::Route)?;
     if stream.ssrc.load(Ordering::Relaxed) == 0 {
-        return None;
+        return Err(AudioDownlinkUnavailable::Route);
     }
+    let had_report = loss.reports.contains_key(&subscriber);
     loss.retain_current(id, publisher, RtpRouteKind::Audio);
-    let report = loss.reports.get(&subscriber)?;
+    let report = loss.reports.get(&subscriber).ok_or(if had_report {
+        AudioDownlinkUnavailable::Binding
+    } else {
+        AudioDownlinkUnavailable::NoReport
+    })?;
     if !report
         .owner
         .upgrade()
@@ -3464,16 +3584,23 @@ fn direct_audio_observation(
             )
         })
     {
-        return None;
+        return Err(AudioDownlinkUnavailable::Binding);
     }
     // A report beyond the retained history or during a known-unsent
     // interval may still be useful as conservative loss. It cannot certify
     // a clean remote direction. The standard held RR semantics stay intact.
     if report.fraction == 0 && !report.current_egress {
-        return None;
+        return Err(AudioDownlinkUnavailable::UnconfirmedZero);
     }
-    let age = u16::try_from(now.checked_sub(report.at)?).ok()?;
-    (u64::from(age) < RTP_AUDIO_LOSS_HOLD_MS).then_some(AudioDownlinkObservation {
+    let age = u16::try_from(
+        now.checked_sub(report.at)
+            .ok_or(AudioDownlinkUnavailable::Expired)?,
+    )
+    .map_err(|_| AudioDownlinkUnavailable::Expired)?;
+    if u64::from(age) >= RTP_AUDIO_LOSS_HOLD_MS {
+        return Err(AudioDownlinkUnavailable::Expired);
+    }
+    Ok(AudioDownlinkObservation {
         receiver,
         stamp: report.stamp,
         fraction: report.fraction,
@@ -3485,6 +3612,15 @@ fn direct_audio_observation(
             None
         },
     })
+}
+
+#[cfg(test)]
+fn direct_audio_observation(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    now: u64,
+) -> Option<AudioDownlinkObservation> {
+    direct_audio_observation_checked(id, publisher, now).ok()
 }
 
 /// A video interval belongs to the exact same authorized direct subscriber,
@@ -3645,13 +3781,14 @@ fn audio_receipt_provenance(
     let transmitted = (mode >= 4)
         .then(|| transmitted_audio_provenance(id, publisher, now))
         .flatten();
-    let downlink = direct_audio_observation(id, publisher, now);
+    let downstream = direct_audio_observation_checked(id, publisher, now);
+    let downlink = downstream.as_ref().ok();
     // Two individually valid reads can straddle a subscriber/transport
     // replacement. Never certify a mixed write with downstream counts
     // from another recipient, feedback epoch or binding revision.
     let same_leg = transmitted
         .as_ref()
-        .zip(downlink.as_ref())
+        .zip(downlink)
         .is_some_and(|(actual, downstream)| actual.same_downlink(downstream));
     let (merge, mixed) = match transmitted.as_ref() {
         Some(actual) => match actual.interval {
@@ -3668,16 +3805,28 @@ fn audio_receipt_provenance(
         },
         None => (None, None),
     };
+    if mixed.is_some() {
+        // Aggregate only, for actual mixed-report opportunities; ordinary
+        // receipt reads cannot inflate these absence-reason counters.
+        let counter = match &downstream {
+            Err(reason) => reason.mixed_counter(),
+            Ok(_) if !same_leg => &RTP_MIXED_DOWNLINK_BINDING,
+            Ok(row) if row.fraction > 0 => &RTP_MIXED_DOWNLINK_ADVERSE,
+            Ok(row) if row.interval.is_none() => &RTP_MIXED_DOWNLINK_NO_INTERVAL,
+            Ok(_) => &RTP_MIXED_DOWNLINK_PROVED,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
     let exact_audio_interval = if mode >= 6 && (mixed.is_none() || same_leg) {
-        downlink.as_ref().and_then(|row| row.interval)
+        downlink.and_then(|row| row.interval)
     } else {
         None
     };
     crate::e2ee_bridge::AudioReceiptProvenance {
         generation,
         epoch,
-        downlink: downlink.as_ref().map(|row| (row.fraction, row.age_ms)),
-        downlink_serial: downlink.as_ref().map_or(0, |row| row.serial),
+        downlink: downlink.map(|row| (row.fraction, row.age_ms)),
+        downlink_serial: downlink.map_or(0, |row| row.serial),
         merge,
         mixed,
         audio_interval: exact_audio_interval,
@@ -5603,6 +5752,312 @@ mod tests {
         hub.remove(&dst);
     }
 
+    struct AudioPaddingCase {
+        source: SessionId,
+        src: String,
+        dst: String,
+        publisher: Arc<RtpEndpoint>,
+        subscriber: Arc<RtpEndpoint>,
+        start: u32,
+        revision: u64,
+        feedback: AudioDownlinkFeedback,
+    }
+
+    impl AudioPaddingCase {
+        fn new(mode: &str) -> Self {
+            let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+            let source = id(&format!("audio-rr-padding-{mode}-src"));
+            let target = id(&format!("audio-rr-padding-{mode}-dst"));
+            let src = key(&source);
+            let dst = key(&target);
+            let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+            let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+            {
+                let mut hub = HUB.lock().unwrap();
+                hub.insert(src.clone(), publisher.clone());
+                hub.insert(dst.clone(), subscriber.clone());
+            }
+            set_rtp_routes(
+                &source,
+                Some(vec![target]),
+                None,
+                None,
+                Some(Arc::new(|_| true)),
+            );
+            let revision = publisher.audio_feedback.bind(17);
+            let case = Self {
+                source,
+                src,
+                dst,
+                publisher,
+                subscriber,
+                start: if mode == "wrap" { u32::MAX - 4 } else { 100 },
+                revision,
+                feedback: AudioDownlinkFeedback::default(),
+            };
+            case.bind(0);
+            case
+        }
+
+        fn seq(&self, delta: u32) -> u32 {
+            self.start.wrapping_add(delta)
+        }
+        fn seq16(&self, delta: u32) -> u16 {
+            (self.seq(delta) & 0xffff) as u16
+        }
+        fn bind(&self, delta: u32) {
+            self.subscriber.audio_history.lock().unwrap().bind(
+                &self.src,
+                &self.publisher,
+                &self.subscriber,
+                self.seq16(delta),
+                now_ms(),
+            );
+        }
+        // Every packet goes through the actual subscriber egress owner,
+        // with a real write outcome and exact leg/feedback-epoch stamp.
+        async fn write(&self, delta: u32, media: bool, bytes: usize) {
+            let kind = RtpRouteKind::Audio;
+            let packet = webrtc::rtp::packet::Packet {
+                header: webrtc::rtp::header::Header {
+                    sequence_number: self.seq16(delta),
+                    ..Default::default()
+                },
+                payload: if media {
+                    bytes::Bytes::from_static(&[0x10, 0x11])
+                } else {
+                    bytes::Bytes::new()
+                },
+            };
+            let outcome = if bytes == usize::MAX {
+                RtpWriteOutcome {
+                    accepted: false,
+                    transmitted: false,
+                    timed_out: true,
+                }
+            } else {
+                RtpWriteOutcome::from_write(Ok(bytes))
+            };
+            record_subscriber_egress(
+                (&self.src, &self.publisher),
+                (&self.dst, &self.subscriber),
+                kind,
+                test_leg_stamp(
+                    &self.subscriber,
+                    kind,
+                    self.publisher.leg_generations(&self.subscriber),
+                    self.publisher.feedback_epochs(&self.subscriber),
+                ),
+                &packet,
+                &outcome,
+            )
+            .await;
+        }
+        fn rr(&self, delta: u32, fraction: u8, total: u32) {
+            record_subscriber_loss_with_total(
+                &self.dst,
+                &self.subscriber,
+                RtpRouteKind::Audio,
+                fraction,
+                self.seq(delta),
+                Some(total),
+            );
+        }
+        fn observe(&self) -> Option<AudioDownlinkObservation> {
+            direct_audio_observation(&self.src, &self.publisher, now_ms())
+        }
+        fn prepare_mixed(&self) {
+            self.feedback
+                .bind(self.src.clone(), &self.publisher)
+                .unwrap();
+            assert!(self.publisher.audio_feedback.observe_bound_sequence(
+                self.revision,
+                900,
+                Some((0, 0))
+            ));
+            self.feedback
+                .snapshot(now_ms())
+                .unwrap()
+                .record_confirmed_write(0, 0, 900, now_ms());
+            self.publisher
+                .feedback_epoch
+                .fetch_add(1, Ordering::Release);
+            for n in 920..=930 {
+                assert!(self.publisher.audio_feedback.observe_bound_sequence(
+                    self.revision,
+                    n,
+                    Some((0, 1))
+                ));
+            }
+        }
+        fn mixed_receipt(&self) -> crate::e2ee_bridge::AudioReceiptProvenance {
+            audio_receipt_provenance(&self.src, &self.publisher, 6, 0, 1, now_ms())
+        }
+        fn cleanup(&self) {
+            set_rtp_routes(&self.source, None, None, None, None);
+            ROUTES.lock().unwrap().remove(&self.src);
+            let mut hub = HUB.lock().unwrap();
+            hub.remove(&self.src);
+            hub.remove(&self.dst);
+        }
+    }
+
+    async fn record_audio_padding_case(case: &AudioPaddingCase, mode: &str) {
+        if mode == "mixed" {
+            case.prepare_mixed();
+        }
+        if mode == "retired-middle" {
+            case.write(4, true, 1).await;
+            case.subscriber
+                .feedback_epoch
+                .fetch_add(1, Ordering::Release);
+        }
+        case.write(0, mode != "padding-baseline", 1).await;
+        if mode != "no-baseline" {
+            case.rr(0, 0, 7);
+        }
+        if mode == "same-leg-rebound" {
+            case.subscriber
+                .audio_history
+                .lock()
+                .unwrap()
+                .reset_keep_numbering();
+            case.bind(1);
+        }
+        for i in 1..=10 {
+            if matches!(mode, "missing" | "retired-middle") && i == 4 {
+                continue;
+            }
+            let media = i != 10
+                && mode != "padding-only"
+                && !(matches!(mode, "partial-media" | "duplicate-media") && i > 7)
+                && !(mode == "interleaved" && i == 4);
+            let bytes = if mode == "accepted-only" && i == 4 {
+                0
+            } else if mode == "failed-write" && i == 4 {
+                usize::MAX
+            } else {
+                1
+            };
+            case.write(i, media, bytes).await;
+            if mode == "duplicate-media" && i == 1 {
+                case.write(1, true, 1).await;
+            }
+        }
+        if mode == "old-end" {
+            case.subscriber
+                .feedback_epoch
+                .fetch_add(1, Ordering::Release);
+        }
+        case.rr(
+            10,
+            if mode == "positive" { 25 } else { 0 },
+            if matches!(mode, "contradictory" | "positive") {
+                8
+            } else {
+                7
+            },
+        );
+    }
+
+    async fn assert_mixed_padding_receipt(case: &AudioPaddingCase) {
+        case.feedback
+            .snapshot(now_ms())
+            .unwrap()
+            .record_confirmed_write(128, 128, 930, now_ms());
+        let before = RTP_MIXED_DOWNLINK_PROVED.load(Ordering::Relaxed);
+        let wire = case.mixed_receipt();
+        let mixed = wire
+            .mixed
+            .expect("actual prior/current publisher epoch write");
+        assert_eq!((mixed.expected_current, mixed.received_current), (11, 11));
+        assert_eq!(wire.downlink.map(|row| row.0), Some(0));
+        assert_eq!(wire.audio_interval, Some((10, 0)));
+        assert!(RTP_MIXED_DOWNLINK_PROVED.load(Ordering::Relaxed) > before);
+        for n in 11..=20 {
+            case.write(n, false, 1).await;
+        }
+        case.rr(20, 0, 7);
+        let before = RTP_MIXED_DOWNLINK_UNCONFIRMED_ZERO.load(Ordering::Relaxed);
+        let wire = case.mixed_receipt();
+        assert!(wire.mixed.is_some());
+        assert!(wire.downlink.is_none());
+        assert!(wire.audio_interval.is_none());
+        assert!(RTP_MIXED_DOWNLINK_UNCONFIRMED_ZERO.load(Ordering::Relaxed) > before);
+    }
+
+    #[tokio::test]
+    async fn audio_rr_ending_on_padding_proves_only_a_complete_current_media_interval() {
+        let before = RTP_AUDIO_RR_PADDING_PROVED.load(Ordering::Relaxed);
+        for mode in [
+            "exact",
+            "wrap",
+            "padding-baseline",
+            "interleaved",
+            "mixed",
+            "no-baseline",
+            "padding-only",
+            "partial-media",
+            "duplicate-media",
+            "missing",
+            "accepted-only",
+            "failed-write",
+            "retired-middle",
+            "old-end",
+            "contradictory",
+            "positive",
+            "same-leg-rebound",
+        ] {
+            let case = AudioPaddingCase::new(mode);
+            record_audio_padding_case(&case, mode).await;
+            let current = case.observe();
+            if matches!(
+                mode,
+                "exact" | "wrap" | "padding-baseline" | "interleaved" | "mixed"
+            ) {
+                let report=current.unwrap_or_else(||panic!("{mode}: actual zero-loss interval ending on written padding must prove current media"));
+                assert_eq!(report.fraction, 0, "{mode}");
+                assert_eq!(report.interval, Some((10, 0)), "{mode}");
+                // Repeated highest cannot refresh or mutate proof.
+                case.rr(10, 25, 8);
+                assert_eq!(case.observe().unwrap().serial, report.serial);
+                if mode == "mixed" {
+                    assert_mixed_padding_receipt(&case).await;
+                }
+            } else if mode == "positive" {
+                let report = current.unwrap();
+                assert_eq!(report.fraction, 25);
+                assert_eq!(report.interval, None);
+            } else {
+                assert!(
+                    current.is_none(),
+                    "{mode}: cannot certify current zero speech"
+                );
+                if matches!(
+                    mode,
+                    "padding-only"
+                        | "partial-media"
+                        | "duplicate-media"
+                        | "missing"
+                        | "accepted-only"
+                        | "failed-write"
+                        | "no-baseline"
+                        | "contradictory"
+                ) {
+                    assert!(
+                        matches!(
+                            direct_audio_observation_checked(&case.src, &case.publisher, now_ms()),
+                            Err(AudioDownlinkUnavailable::UnconfirmedZero)
+                        ),
+                        "{mode} diagnostic"
+                    );
+                }
+            }
+            case.cleanup();
+        }
+        assert!(RTP_AUDIO_RR_PADDING_PROVED.load(Ordering::Relaxed) >= before + 5);
+    }
+
     #[tokio::test]
     async fn increasing_receiver_report_for_old_transmitted_packet_is_not_current_path_loss() {
         let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
@@ -6270,6 +6725,11 @@ mod tests {
                 received: 10
             }
         );
+        let before = RTP_MIXED_DOWNLINK_ADVERSE.load(Ordering::Relaxed);
+        let wire = audio_receipt_provenance(&src, &publisher, 6, 0, 1, 1_130);
+        assert!(wire.mixed.is_some());
+        assert_eq!(wire.downlink.map(|row| row.0), Some(44));
+        assert!(RTP_MIXED_DOWNLINK_ADVERSE.load(Ordering::Relaxed) > before);
         let mut downstream = direct_audio_observation(&src, &publisher, 1_130).unwrap();
         assert!(actual.same_downlink(&downstream));
         downstream.receiver = Arc::new(RtpEndpoint::new(Weak::new()));
