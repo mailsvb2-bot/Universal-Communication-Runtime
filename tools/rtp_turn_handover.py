@@ -517,13 +517,19 @@ def confirmed(rows, attempt):
     return [continuity(row.get("samples", []), attempt, row.get("path")) for row in rows]
 
 
-def assert_current_receipt_dispatch(proof):
-    """Same-build fixture requires actual V6 delivery on both endpoints."""
-    if len(proof) != 2 or not all(row.get("version") == 6
+def assert_current_receipt_dispatch(proof, *, expected_version=7):
+    """Same-build V7 requires fresh actual audio-lane delivery on both endpoints.
+
+    An explicitly pinned older V6 oracle keeps its original compatibility
+    condition; it cannot be selected as fallback by the modern fixture.
+    """
+    if expected_version not in (6, 7) or len(proof) != 2 or not all(
+            row.get("version") == expected_version
+            and (expected_version == 6 or row.get("lane") == "audio")
             and isinstance(row.get("age_ms"), (int, float))
             and not isinstance(row.get("age_ms"), bool)
             and 0 <= row["age_ms"] <= 1500 for row in proof):
-        raise AssertionError(f"current V6 receipt dispatch not proved on both paths: {proof}")
+        raise AssertionError(f"current V{expected_version} receipt dispatch not proved on both paths: {proof}")
 
 
 def all_continuous(results):
@@ -866,7 +872,7 @@ def run():
         proof = [dict(version=row.get("receiptVersion"), lane=row.get("receiptLane"), age_ms=row.get("receiptAgeMs"),
                       negotiation=row.get("receiptNegotiation")) for row in after]
         print(f"receipt_dispatch_proof={json.dumps(proof)}", file=sys.stderr)
-        assert_current_receipt_dispatch(proof)
+        assert_current_receipt_dispatch(proof, expected_version=7)
         if passive and hold >= 30_000 and any(row["lane"] != "audio" for row in proof):
             raise AssertionError(f"unordered receipt lane not proved after long path outage: {proof}")
         for page in pages:

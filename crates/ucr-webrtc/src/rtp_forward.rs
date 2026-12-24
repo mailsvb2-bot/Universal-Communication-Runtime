@@ -250,6 +250,7 @@ static RTP_STALE_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
 // Diagnostic counters contain no participant IDs or RTP sequence numbers.
 static RTP_AUDIO_RR_PADDING_END: AtomicU64 = AtomicU64::new(0);
 static RTP_AUDIO_RR_PADDING_PROVED: AtomicU64 = AtomicU64::new(0);
+static RTP_VIDEO_RR_PADDING_ONLY: AtomicU64 = AtomicU64::new(0);
 static RTP_MIXED_DOWNLINK_ROUTE: AtomicU64 = AtomicU64::new(0);
 static RTP_MIXED_DOWNLINK_NO_REPORT: AtomicU64 = AtomicU64::new(0);
 static RTP_MIXED_DOWNLINK_BINDING: AtomicU64 = AtomicU64::new(0);
@@ -573,6 +574,7 @@ pub struct RtpForwardCounters {
     pub stale_loss_reports: u64,
     pub audio_rr_padding_end: u64,
     pub audio_rr_padding_proved: u64,
+    pub video_rr_padding_only_ignored: u64,
     pub mixed_downlink_route: u64,
     pub mixed_downlink_no_report: u64,
     pub mixed_downlink_binding: u64,
@@ -622,6 +624,7 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
         stale_loss_reports: RTP_STALE_LOSS_REPORTS.load(Ordering::Relaxed),
         audio_rr_padding_end: RTP_AUDIO_RR_PADDING_END.load(Ordering::Relaxed),
         audio_rr_padding_proved: RTP_AUDIO_RR_PADDING_PROVED.load(Ordering::Relaxed),
+        video_rr_padding_only_ignored: RTP_VIDEO_RR_PADDING_ONLY.load(Ordering::Relaxed),
         mixed_downlink_route: RTP_MIXED_DOWNLINK_ROUTE.load(Ordering::Relaxed),
         mixed_downlink_no_report: RTP_MIXED_DOWNLINK_NO_REPORT.load(Ordering::Relaxed),
         mixed_downlink_binding: RTP_MIXED_DOWNLINK_BINDING.load(Ordering::Relaxed),
@@ -717,10 +720,20 @@ struct PacketHistory {
     receiver_report_highest: Option<u32>,
     // Subscriber's own cumulative loss baseline, not the publisher's RR
     // counter. It can prove an interval only within the same egress epoch.
-    receiver_interval_baseline: Option<(u32, i32, (u64, u64))>,
+    receiver_interval_baseline: Option<(u32, i32, (u64, u64), bool)>,
+    // Keep the subscriber's extended transmitted/attempted sequence space
+    // across a leg reset, just as numbering survives. A low 16-bit slot
+    // alone must never certify a padding interval from a different cycle.
+    recorded_highest: Option<u32>,
+}
+
+enum ReceiverLossObservation {
+    Media(u16, u16),
+    PaddingOnly,
 }
 
 struct SentPacket {
+    extended_sequence: u32,
     packet: webrtc::rtp::packet::Packet,
     sent_at: u64,
     resent_at: u64,
@@ -829,6 +842,7 @@ impl PacketHistory {
             numbering: LegNumbering::default(),
             receiver_report_highest: None,
             receiver_interval_baseline: None,
+            recorded_highest: None,
         }
     }
 
@@ -838,10 +852,12 @@ impl PacketHistory {
         let mut numbering = std::mem::take(&mut self.numbering);
         numbering.restart();
         let receiver_report_highest = self.receiver_report_highest;
+        let recorded_highest = self.recorded_highest;
         let binding_revision = self.binding_revision.wrapping_add(1);
         *self = Self::new();
         self.numbering = numbering;
         self.receiver_report_highest = receiver_report_highest;
+        self.recorded_highest = recorded_highest;
         self.binding_revision = binding_revision;
     }
 
@@ -866,19 +882,19 @@ impl PacketHistory {
         fraction: u8,
         epoch: (u64, u64),
         kind: RtpRouteKind,
-    ) -> Option<(u16, u16)> {
+    ) -> Option<ReceiverLossObservation> {
         let baseline = self.receiver_interval_baseline.take();
         let media_end = self.report_egress_epoch(highest) == Some(epoch);
         // RR highest sequence is the transport sequence, not a decoded
         // frame counter. A successfully transmitted audio padding endpoint
         // may close a transport interval. It is not speech proof itself.
-        let padding_end = kind == RtpRouteKind::Audio
+        let padding_end = matches!(kind, RtpRouteKind::Audio | RtpRouteKind::Video)
             && !media_end
             && self.report_transport_epoch(highest) == Some(epoch);
         if !media_end && !padding_end {
             return None;
         }
-        if padding_end {
+        if padding_end && kind == RtpRouteKind::Audio {
             RTP_AUDIO_RR_PADDING_END.fetch_add(1, Ordering::Relaxed);
         }
         let raw = total_lost?;
@@ -888,8 +904,8 @@ impl PacketHistory {
         // RTCP cumulative loss is signed 24-bit. Negative values may
         // arise after duplicates/reordering; they are not damage evidence.
         let total = (raw << 8).cast_signed() >> 8;
-        self.receiver_interval_baseline = Some((highest, total, epoch));
-        let (old_highest, old_total, old_epoch) = baseline?;
+        self.receiver_interval_baseline = Some((highest, total, epoch, media_end));
+        let (old_highest, old_total, old_epoch, old_media_end) = baseline?;
         if old_epoch != epoch {
             return None;
         }
@@ -903,6 +919,23 @@ impl PacketHistory {
         let calculated = u8::try_from(lost * 256 / expected).ok()?;
         if calculated.abs_diff(fraction) > 1 {
             return None;
+        }
+        if kind == RtpRouteKind::Video {
+            // Padding probes have real transport loss, but a report wholly
+            // covering confirmed current-leg empty RTP is not a picture-loss
+            // observation. It must neither renew the prior visual hold nor
+            // clear a genuine media observation with a synthetic clean RR.
+            if padding_end {
+                return self
+                    .confirmed_video_padding_span(old_highest, expected, epoch)
+                    .then_some(ReceiverLossObservation::PaddingOnly);
+            }
+            // Retain legacy positive interval semantics: a prior padding
+            // endpoint is a boundary only for classifying padding, never
+            // new evidence for a sparse video frame or camera admission.
+            if !old_media_end {
+                return None;
+            }
         }
         if padding_end {
             // Legacy adverse fractions remain conservative loss evidence,
@@ -919,7 +952,27 @@ impl PacketHistory {
             }
             RTP_AUDIO_RR_PADDING_PROVED.fetch_add(1, Ordering::Relaxed);
         }
-        Some((u16::try_from(expected).ok()?, u16::try_from(lost).ok()?))
+        Some(ReceiverLossObservation::Media(
+            u16::try_from(expected).ok()?,
+            u16::try_from(lost).ok()?,
+        ))
+    }
+
+    fn confirmed_video_padding_span(
+        &self,
+        previous: u32,
+        expected: u32,
+        epoch: (u64, u64),
+    ) -> bool {
+        (1..=512).contains(&expected)
+            && (1..=expected).all(|offset| {
+                let seq = previous.wrapping_add(offset);
+                self.reported_packet(seq).is_some_and(|sent| {
+                    sent.extended_sequence == seq
+                        && sent.transmitted_epoch == Some(epoch)
+                        && sent.packet.payload.is_empty()
+                })
+            })
     }
 
     fn confirmed_audio_span(&self, previous: u32, expected: u32, epoch: (u64, u64)) -> bool {
@@ -1060,13 +1113,27 @@ impl PacketHistory {
         transmitted_epoch: Option<(u64, u64)>,
     ) {
         let seq = packet.header.sequence_number;
+        let extended_sequence = self.recorded_highest.map_or(u32::from(seq), |high| {
+            high.wrapping_add_signed(i32::from(
+                seq.wrapping_sub((high & 0xFFFF) as u16).cast_signed(),
+            ))
+        });
+        if self
+            .recorded_highest
+            .is_none_or(|high| extended_sequence.wrapping_sub(high).cast_signed() > 0)
+        {
+            self.recorded_highest = Some(extended_sequence);
+        }
         let slot = &mut self.slots[usize::from(seq) % RTP_HISTORY_SLOTS];
         let previous_epoch = slot.as_ref().and_then(|sent| {
-            (sent.packet.header == packet.header && sent.packet.payload == packet.payload)
+            (sent.extended_sequence == extended_sequence
+                && sent.packet.header == packet.header
+                && sent.packet.payload == packet.payload)
                 .then_some(sent.transmitted_epoch)
                 .flatten()
         });
         *slot = Some(SentPacket {
+            extended_sequence,
             packet: packet.clone(),
             sent_at: now,
             resent_at: 0,
@@ -3551,7 +3618,7 @@ fn record_subscriber_loss_with_total(
         }
         if !history.accept_receiver_report(highest)
             || history.report_ends_on_retired_egress(highest, epochs)
-            || (kind == RtpRouteKind::Audio
+            || (matches!(kind, RtpRouteKind::Audio | RtpRouteKind::Video)
                 && history
                     .report_transport_epoch(highest)
                     .is_some_and(|epoch| epoch != epochs))
@@ -3560,10 +3627,22 @@ fn record_subscriber_loss_with_total(
             return None;
         }
         let media_egress = history.report_egress_epoch(highest) == Some(epochs);
-        let interval = if matches!(kind, RtpRouteKind::Audio | RtpRouteKind::Video) {
-            history.receiver_loss_interval(highest, total_lost, fraction_lost, epochs, kind)
-        } else {
-            None
+        let interval = match kind {
+            RtpRouteKind::Audio | RtpRouteKind::Video => match history.receiver_loss_interval(
+                highest,
+                total_lost,
+                fraction_lost,
+                epochs,
+                kind,
+            ) {
+                Some(ReceiverLossObservation::Media(expected, lost)) => Some((expected, lost)),
+                Some(ReceiverLossObservation::PaddingOnly) => {
+                    RTP_VIDEO_RR_PADDING_ONLY.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                None => None,
+            },
+            RtpRouteKind::Screen => None,
         };
         let current_egress = media_egress || (kind == RtpRouteKind::Audio && interval.is_some());
         let stamp = LegStamp {
@@ -6845,6 +6924,190 @@ mod tests {
         subscriber.feedback_epoch.fetch_add(1, Ordering::Release);
         record_subscriber_loss_with_total(&dst, &subscriber, kind, 51, 120, Some(18));
         assert!(direct_video_observation(&src, &publisher, now_ms()).is_none());
+        set_rtp_routes(&source, None, None, None, None);
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
+    }
+
+    #[test]
+    fn video_padding_classification_requires_actual_extended_current_egress() {
+        let kind = RtpRouteKind::Video;
+        let epoch = (7, 9);
+        let packet = |seq, media| webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                sequence_number: seq,
+                ..Default::default()
+            },
+            payload: if media {
+                bytes::Bytes::from_static(&[0x10, 0x11])
+            } else {
+                bytes::Bytes::new()
+            },
+        };
+        for mode in [
+            "wrap",
+            "zero",
+            "failed-write",
+            "unknown",
+            "mixed",
+            "wrong-cycle",
+            "old-epoch",
+            "inconsistent-counter",
+        ] {
+            let mut history = PacketHistory::new();
+            history.record(&packet(65534, true), 1_000, Some(epoch));
+            history.record(&packet(65535, false), 1_020, Some(epoch));
+            if mode != "unknown" {
+                history.record(
+                    &packet(0, mode == "mixed"),
+                    1_040,
+                    if mode == "failed-write" {
+                        None
+                    } else {
+                        Some(epoch)
+                    },
+                );
+            }
+            history.record(&packet(1, false), 1_060, Some(epoch));
+            let offset = if mode == "wrong-cycle" { 65536 } else { 0 };
+            let old_epoch = if mode == "old-epoch" { (7, 8) } else { epoch };
+            assert!(
+                history
+                    .receiver_loss_interval(65534 + offset, Some(3), 0, old_epoch, kind)
+                    .is_none()
+            );
+            let result = history.receiver_loss_interval(
+                65537 + offset,
+                Some(if mode == "zero" { 3 } else { 4 }),
+                if mode == "zero" {
+                    0
+                } else if mode == "inconsistent-counter" {
+                    40
+                } else {
+                    85
+                },
+                epoch,
+                kind,
+            );
+            assert_eq!(
+                matches!(result, Some(ReceiverLossObservation::PaddingOnly)),
+                matches!(mode, "wrap" | "zero"),
+                "{mode}"
+            );
+        }
+        // A rebind/reset with continuous subscriber numbering keeps the
+        // extended sequence space; stale previous cycle cannot be relayed as proof.
+        let mut history = PacketHistory::new();
+        history.record(&packet(65535, false), 1_000, Some(epoch));
+        history.reset_keep_numbering();
+        history.record(&packet(0, false), 1_020, Some(epoch));
+        assert_eq!(
+            history.reported_packet(65536).unwrap().extended_sequence,
+            65536
+        );
+    }
+
+    #[tokio::test]
+    async fn padding_only_video_reports_do_not_renew_a_real_picture_loss_observation() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("video-padding-interval-source");
+        let target = id("video-padding-interval-target");
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), publisher.clone());
+            hub.insert(dst.clone(), subscriber.clone());
+        }
+        let kind = RtpRouteKind::Video;
+        set_rtp_routes(
+            &source,
+            Some(vec![target.clone()]),
+            Some(vec![target.clone()]),
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        publisher.video_feedback.bind(17);
+        publisher.video_feedback.observe_sequence(349);
+        subscriber
+            .video_history
+            .lock()
+            .unwrap()
+            .bind(&src, &publisher, &subscriber, 100, 1_000);
+        let generations = publisher.leg_generations(&subscriber);
+        let epoch = publisher.feedback_epochs(&subscriber);
+        for sequence in 100..=125_u16 {
+            // Genuine media through 105, then actual outgoing no-media padding.
+            // At 116 and 121 deliberately mix an actual picture into the interval.
+            let media = sequence <= 105 || sequence == 116 || sequence == 121;
+            if sequence == 123 {
+                continue;
+            } // unknown/unwritten packet must stay conservative
+            let packet = webrtc::rtp::packet::Packet {
+                header: webrtc::rtp::header::Header {
+                    sequence_number: sequence,
+                    ..Default::default()
+                },
+                payload: if media {
+                    bytes::Bytes::from_static(&[0x10, 0x11])
+                } else {
+                    bytes::Bytes::new()
+                },
+            };
+            record_subscriber_egress(
+                (&src, &publisher),
+                (&dst, &subscriber),
+                kind,
+                test_leg_stamp(&subscriber, kind, generations, epoch),
+                &packet,
+                &RtpWriteOutcome::from_write(Ok(1)),
+            )
+            .await;
+        }
+        let report = |fraction, seq, total| {
+            record_subscriber_loss_with_total(&dst, &subscriber, kind, fraction, seq, Some(total));
+        };
+        report(0, 100, 0);
+        report(51, 105, 1);
+        let real = direct_video_observation(&src, &publisher, now_ms()).unwrap();
+        assert_eq!(real.lost, 1);
+        assert_eq!(
+            take_feedback(&src, &publisher, kind).unwrap().reports[0].fraction_lost,
+            51
+        );
+        report(51, 110, 2); // 1/5 genuine transport loss, but all five packets were padding.
+        assert!(
+            take_feedback(&src, &publisher, kind).is_none(),
+            "padding is not a new picture-loss vote"
+        );
+        let same = direct_video_observation(&src, &publisher, now_ms()).unwrap();
+        assert_eq!(
+            same.serial, real.serial,
+            "old genuine media observation must not be rewritten as clean or renewed"
+        );
+        report(0, 115, 2);
+        assert!(
+            take_feedback(&src, &publisher, kind).is_none(),
+            "zero-loss padding cannot clear the genuine old picture-loss sample"
+        );
+        report(51, 120, 3); // actual media + padding: retain real adverse fraction.
+        assert_eq!(
+            take_feedback(&src, &publisher, kind).unwrap().reports[0].fraction_lost,
+            51
+        );
+        assert!(
+            direct_video_observation(&src, &publisher, now_ms()).is_none(),
+            "mixed padding endpoint grants no positive picture proof"
+        );
+        report(51, 125, 4); // media and unknown packet: old conservative behavior.
+        assert_eq!(
+            take_feedback(&src, &publisher, kind).unwrap().reports[0].fraction_lost,
+            51
+        );
         set_rtp_routes(&source, None, None, None, None);
         ROUTES.lock().unwrap().remove(&src);
         let mut hub = HUB.lock().unwrap();

@@ -448,13 +448,38 @@ class HandoverTransportTests(unittest.TestCase):
 class ReceiptDispatchTests(unittest.TestCase):
     def test_exact_v6_both_paths_and_fresh_receipt(self):
         current = dict(version=6, age_ms=200)
-        assert_current_receipt_dispatch([current, current])
+        assert_current_receipt_dispatch([current, current], expected_version=6)
         for bad in ([current], [current, current | dict(version=4)],
                     [current, current | dict(version=5)], [current, current | dict(version=7)],
                     [current, current | dict(age_ms=1501)],
                     [current, current | dict(age_ms=True)], [current, current | dict(age_ms=-1)]):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
-                assert_current_receipt_dispatch(bad)
+                assert_current_receipt_dispatch(bad, expected_version=6)
+
+    def test_exact_modern_v7_oracle_matches_observed_same_build_delivery(self):
+        # The six real media-complete profiles in job 159416987446 were
+        # rejected solely by the old hardcoded V6 version check. These
+        # are the actual two final receipt ages; no camera/voice result
+        # is reclassified by this isolated oracle test.
+        for ages in ((102, 176), (664, 322), (29, 652), (386, 574), (576, 426), (74, 611)):
+            proof = [dict(version=7, lane="audio", age_ms=age) for age in ages]
+            with self.subTest(ages=ages):
+                assert_current_receipt_dispatch(proof)
+                with self.assertRaises(AssertionError):
+                    assert_current_receipt_dispatch(proof, expected_version=6)
+
+    def test_modern_rejects_missing_stale_wrong_lane_or_version(self):
+        current = dict(version=7, lane="audio", age_ms=200)
+        assert_current_receipt_dispatch([current, current], expected_version=7)
+        for bad in ([current], [current, current, current],
+                    [current, current | dict(version=6)], [current, current | dict(version=8)],
+                    [current, current | dict(version=None)],
+                    [current, current | dict(lane="legacy")], [current, current | dict(lane=None)],
+                    [current, dict(version=7, age_ms=200)], [current, current | dict(age_ms=1501)],
+                    [current, current | dict(age_ms=True)], [current, current | dict(age_ms=-1)],
+                    [current, current | dict(age_ms=float("nan"))]):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                assert_current_receipt_dispatch(bad, expected_version=7)
 
 
 class HandoverContinuityTests(unittest.TestCase):
