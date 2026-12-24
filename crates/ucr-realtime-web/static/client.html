@@ -3198,7 +3198,12 @@ function ucrObserveReceiptDirection(state,direction,now){
     state.directional={...direction,at:now};
   }else if(step===0&&prior&&prior.serial===direction.serial&&prior.fraction===direction.fraction&&now>=prior.at){
     const ageMs=Math.max(direction.ageMs,prior.ageMs+now-prior.at);
-    state.directional=ageMs<=1500?{...direction,ageMs,at:now}:null;
+    // The SFU can still publish a held adverse report for 5000ms.
+    // Preserve its immutable identity internally for that original deadline
+    // in V6. The public *current* directional proof remains limited to
+    // 1500ms, and expiry/withdrawal cannot be reversed by a duplicate.
+    const heldIdentity=state.version>=6&&direction.fraction>0;
+    state.directional=(heldIdentity?ageMs<5000:ageMs<=1500)?{...direction,ageMs,at:now}:null;
   }else{
     state.directional=null;
     return step!==0||!!prior; // distinguish illegal rollback/mutation from expired/retired evidence
@@ -3582,6 +3587,14 @@ function ucrRtpReceipt(pc,now,reset){
   const m=eventFresh?event.merge:state.merge;
   const merge=m&&now>=m.at&&now-m.at<=450&&m.ageMs+now-m.at<=1500?
     {...m,observedAt:m.at-m.ageMs,publisherGeneration:state.publisherGeneration,publisherEpoch:state.publisherEpoch}:null;
+  // An old independent subscriber interval is not current downlink proof.
+  // The actual new SFU write may, however, explicitly identify the SAME
+  // historical observation as its raw-zero held component. Expose that
+  // identity separately, with the original 5000ms maximum and no renewal.
+  const heldDirection=state.version>=6&&d&&d.serial>0&&d.fraction>0&&d.fraction/256<0.08&&
+    merge?.raw===0&&merge.heldSerial===d.serial&&merge.merged===d.fraction&&
+    now>=d.at&&now-d.at<=450&&d.ageMs+now-d.at<5000?
+      {fraction:d.fraction,serial:d.serial,observedAt:d.at-d.ageMs,receivedAt:d.at}:null;
   const observedWindow=windows=>{
     if(state.version<2||windows.length<2||now<windows.at(-1).at||now-windows.at(-1).at>450)return null;
     return {since:windows[0].since,at:windows.at(-1).at,
@@ -3605,7 +3618,7 @@ function ucrRtpReceipt(pc,now,reset){
   const audioInterval=ai&&directional?.serial===ai.serial&&now>=ai.at&&now-ai.at<=450&&ai.ageMs+now-ai.at<=1500?
     {...ai,observedAt:ai.at-ai.ageMs}:null;
   const publisher={publisherGeneration:state.publisherGeneration,publisherEpoch:state.publisherEpoch,
-    ...(mixed?{mixed}:{}),...(audioInterval?{audioInterval}:{})};
+    ...(mixed?{mixed}:{}),...(audioInterval?{audioInterval}:{}),...(heldDirection?{heldDirection}:{})};
   if(strict&&strict.sent>=8&&Math.abs(strict.received-strict.sent)<=1)
     return {...row,...publisher,directional,merge,video,fast:strict,motionIngress,retainedMotionIngress,motionSample};
   if(motionIngress||retainedMotionIngress)
@@ -4368,16 +4381,32 @@ function ucrStartNativeRtpHealth(pc){
     // anchored to the prior independent report, not a renewed source of
     // admission, speech relief, or faster cadence.
     const echoFloor=motionFloorProof,echoMerge=receipt?.merge,echoDirection=receipt?.directional;
-    const sameMotionFloor=!!echoFloor&&now>=echoFloor.at&&now-echoFloor.at<=1500&&
+    const sameMotionOwner=!!echoFloor&&now>=echoFloor.at&&
       echoFloor.pairId===selectedPairId&&echoFloor.repair===repaired&&
       echoFloor.audio===cur.audioSender&&cur.videoSender&&cur.videoSender===prev?.videoSender&&
       echoFloor.video===cur.videoSender&&echoFloor.track===boundedMotionTrack&&
       typeof receipt?.publisherGeneration==="bigint"&&typeof receipt?.publisherEpoch==="bigint"&&
       echoFloor.generation===receipt.publisherGeneration&&echoFloor.epoch===receipt.publisherEpoch;
+    const sameMotionFloor=sameMotionOwner&&now-echoFloor.at<=1500;
+    // A held observation and a *current* directional RR have distinct
+    // lifetimes. An already admitted camera may retain its floor through
+    // the original authenticated moderate held observation (SFU 5000ms)
+    // with an exact new raw-zero write, current numeric speech ingress and
+    // original track/route. Never treat the historical identity as current
+    // downlink evidence, renew the visual lease, or readmit from black.
+    const historicalDirection=receipt?.heldDirection;
+    const matchingHistorical=sameMotionOwner&&!!historicalDirection&&Number.isFinite(echoFloor.heldObservedAt)&&
+      historicalDirection.serial===echoFloor.heldSerial&&historicalDirection.fraction/256===echoFloor.loss&&
+      Number.isFinite(historicalDirection.observedAt)&&historicalDirection.observedAt<=echoFloor.heldObservedAt&&
+      now>=historicalDirection.observedAt&&now-historicalDirection.observedAt<5000&&
+      now>=echoFloor.heldObservedAt&&now-echoFloor.heldObservedAt<5000&&
+      Number.isFinite(historicalDirection.receivedAt)&&historicalDirection.observedAt<=historicalDirection.receivedAt&&
+      now>=historicalDirection.receivedAt&&now-historicalDirection.receivedAt<=450&&
+      (!echoDirection||echoDirection.serial===historicalDirection.serial&&echoDirection.fraction===historicalDirection.fraction);
     // The full independent loss hold is unchanged. An identical held
     // 5-8% subscriber observation is also not a SECOND severe interval.
     // Only the actual previously admitted measured picture may retain it.
-    const retainedModerateEcho=sameMotionFloor&&cur.aRemoteEcho&&
+    const retainedModerateEcho=(sameMotionFloor||matchingHistorical)&&cur.aRemoteEcho&&
       cur.aRemoteLoss===echoFloor.loss&&cur.aRemoteLoss>=0.01&&cur.aRemoteLoss<0.08&&
       Number.isInteger(echoFloor.heldSerial)&&echoFloor.heldSerial>0&&
       echoMerge?.publisherGeneration===receipt.publisherGeneration&&echoMerge.publisherEpoch===receipt.publisherEpoch&&
@@ -4385,11 +4414,12 @@ function ucrStartNativeRtpHealth(pc){
       Number.isInteger(echoMerge.reportSerial)&&echoMerge.reportSerial>0&&
       Math.abs(echoMerge.merged/256-cur.aRemoteLoss)<1e-8&&Number.isFinite(echoMerge.observedAt)&&
       now>=echoMerge.observedAt&&now-echoMerge.observedAt<=450&&
-      echoDirection?.serial===echoMerge.heldSerial&&echoDirection.serial===echoFloor.heldSerial&&
-      echoDirection.fraction===echoMerge.merged&&Number.isFinite(echoDirection.observedAt)&&
-      echoDirection.observedAt<=echoFloor.at&&now-echoDirection.observedAt<=1500&&
-      Number.isFinite(echoDirection.receivedAt)&&echoDirection.observedAt<=echoDirection.receivedAt&&
-      now>=echoDirection.receivedAt&&now-echoDirection.receivedAt<=450&&
+      (matchingHistorical&&historicalDirection.serial===echoMerge.heldSerial&&historicalDirection.fraction===echoMerge.merged||
+       sameMotionFloor&&echoDirection?.serial===echoMerge.heldSerial&&echoDirection.serial===echoFloor.heldSerial&&
+       echoDirection.fraction===echoMerge.merged&&Number.isFinite(echoDirection.observedAt)&&
+       echoDirection.observedAt<=echoFloor.at&&now-echoDirection.observedAt<=1500&&
+       Number.isFinite(echoDirection.receivedAt)&&echoDirection.observedAt<=echoDirection.receivedAt&&
+       now>=echoDirection.receivedAt&&now-echoDirection.receivedAt<=450)&&
       !!receipt.motionIngress&&receipt.motionIngress.sent===receipt.motionIngress.received;
     // The primed camera already encoded and sealed frames BEFORE the
     // controller's first tier assignment. Treat that exact still-live
@@ -4478,6 +4508,7 @@ function ucrStartNativeRtpHealth(pc){
       health.voice.measuredWireBps>0&&bwe*0.85>=reserve(primedMotion?Math.max(voiceCap,audioTierBps[tierFor]):voiceCap)+28000+5*motionOverhead;
     const retainMeasuredMotion=!!boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion||mildExistingMotion);
     health.quality.measuredMotionRetained=retainMeasuredMotion;
+    health.quality.historicalHeldFloor=!!(retainMeasuredMotion&&retainedModerateEcho&&matchingHistorical);
     health.quality.directionalReceiveFloor=!!(retainMeasuredMotion&&receiveSpeechFloor);
     health.quality.motionFloorBridge=!!(retainMeasuredMotion&&floorBridge&&!independentMotion);
     if(retainMeasuredMotion&&existingMotion&&cur.aRemoteFresh&&!cur.aRemoteEcho&&receipt?.motionIngress&&independentMotion&&
@@ -4486,7 +4517,7 @@ function ucrStartNativeRtpHealth(pc){
         Number.isFinite(direction.observedAt)&&now>=direction.observedAt&&now-direction.observedAt<=1500?direction.serial:null;
       motionFloorProof={at:now,motionAt:motion.at,loss:cur.aRemoteLoss,pairId:selectedPairId,repair:repaired,
         audio:cur.audioSender,video:cur.videoSender,track:boundedMotionTrack,generation:receipt.publisherGeneration,
-        epoch:receipt.publisherEpoch,heldSerial:held};
+        epoch:receipt.publisherEpoch,heldSerial:held,heldObservedAt:held===null?null:direction.observedAt};
     }else if(!retainMeasuredMotion||cur.aRemoteFresh&&!floorBridge||cur.aRemoteEcho&&!retainedModerateEcho)motionFloorProof=null;
     // A sparse 24k camera can report 20% video loss for one missing RTP
     // packet out of five. Keep the existing picture over ONE such report
@@ -5751,15 +5782,42 @@ function ucrStartNativeRtpHealth(pc){
       Number.isInteger(heldReport.heldSerial)&&heldReport.heldSerial>0;
     const previousHeld=heldSpeechObservation;
     const serialStep=validHeld&&previousHeld?((heldReport.reportSerial-previousHeld.reportSerial)>>>0):0;
-    cur.aRemoteRepeatedHeld=!!(validHeld&&previousHeld&&previousHeld.sender===cur.audioSender&&
+    const sameHeldOwner=!!(validHeld&&previousHeld&&previousHeld.sender===cur.audioSender&&
       previousHeld.pairId===selectedPairId&&previousHeld.generation===heldReport.publisherGeneration&&
       previousHeld.epoch===heldReport.publisherEpoch&&previousHeld.heldSerial===heldReport.heldSerial&&
-      previousHeld.fraction===heldReport.merged&&serialStep>0&&serialStep<0x80000000&&
-      now>=previousHeld.at&&now-previousHeld.at<=1500);
+      previousHeld.fraction===heldReport.merged);
+    // A real clean RR may retire the *current* held loss before a delayed
+    // actual write carrying the original held serial arrives. Keep the
+    // old attribution only through an independently clean subscriber
+    // successor AND raw-zero actual current write on the same owner. Do
+    // not refresh its original age or let it become directional proof.
+    const currentDirection=receipt?.directional,currentMerge=receipt?.merge;
+    const cleanDirectionStep=previousHeld&&currentDirection?((currentDirection.serial-previousHeld.heldSerial)>>>0):0;
+    const cleanWriteStep=previousHeld&&currentMerge?((currentMerge.reportSerial-previousHeld.reportSerial)>>>0):0;
+    const currentCleanSuccessor=!!previousHeld&&previousHeld.sender===cur.audioSender&&previousHeld.pairId===selectedPairId&&
+      currentMerge?.publisherGeneration===previousHeld.generation&&currentMerge.publisherEpoch===previousHeld.epoch&&
+      cur.aRemoteFresh&&remoteLoss===0&&!health.pairChanged&&
+      Number.isFinite(previousHeld.observedAt)&&now>=previousHeld.observedAt&&now-previousHeld.observedAt<5000&&
+      currentDirection?.fraction===0&&cleanDirectionStep>0&&cleanDirectionStep<0x80000000&&
+      Number.isFinite(currentDirection.observedAt)&&currentDirection.observedAt>=previousHeld.observedAt&&
+      now>=currentDirection.observedAt&&now-currentDirection.observedAt<=1500&&
+      Number.isFinite(currentDirection.receivedAt)&&currentDirection.observedAt<=currentDirection.receivedAt&&
+      now>=currentDirection.receivedAt&&now-currentDirection.receivedAt<=450&&
+      currentMerge.raw===0&&currentMerge.merged===0&&currentMerge.heldSerial===0&&cleanWriteStep>0&&cleanWriteStep<0x80000000&&
+      Number.isFinite(currentMerge.observedAt)&&currentMerge.observedAt>=previousHeld.observedAt&&
+      now>=currentMerge.observedAt&&now-currentMerge.observedAt<=1500;
+    const returnedHistorical=sameHeldOwner&&previousHeld.cleanSuccessor&&heldReport.cleanSuccessor&&
+      Number.isFinite(previousHeld.observedAt)&&now>=previousHeld.observedAt&&now-previousHeld.observedAt<5000;
+    cur.aRemoteRepeatedHeld=!!(sameHeldOwner&&serialStep>0&&serialStep<0x80000000&&
+      now>=previousHeld.at&&(now-previousHeld.at<=1500||returnedHistorical));
+    cur.aRemoteHistoricalHeld=!!(cur.aRemoteRepeatedHeld&&returnedHistorical);
     if(validHeld){
+      const observedAt=sameHeldOwner?previousHeld.observedAt:heldReport.matchingDirection?receipt.directional.observedAt:null;
       heldSpeechObservation={sender:cur.audioSender,pairId:selectedPairId,generation:heldReport.publisherGeneration,
         epoch:heldReport.publisherEpoch,heldSerial:heldReport.heldSerial,fraction:heldReport.merged,
-        reportSerial:heldReport.reportSerial,at:now};
+        reportSerial:heldReport.reportSerial,at:now,observedAt,cleanSuccessor:!!returnedHistorical};
+    }else if(currentCleanSuccessor){
+      heldSpeechObservation={...previousHeld,cleanSuccessor:true};
     }else if(cur.aRemoteFresh||health.pairChanged)heldSpeechObservation=null;
     // Normalize once at the stats owner. All subsequent speech experiment,
     // camera, path-repair and diagnostics consumers must see the same
@@ -5788,7 +5846,11 @@ function ucrStartNativeRtpHealth(pc){
     }else if(cur.aRemoteEcho&&remoteLoss>=0.01){
       // Sustained loss still blocks optional video and promotion, but does
       // not increment the independent-report counters or prove recovery.
-      cleanReports=0;
+      // A repeated exact old serial with a newer independently clean
+      // subscriber observation and actual raw-zero write cannot invalidate
+      // prior independent clean reports. Nor may it ADD a clean report or
+      // clear the original hold. Unknown/adverse successors still reset it.
+      if(!(cur.aRemoteRepeatedHeld&&heldReport.cleanSuccessor))cleanReports=0;
       // Preserve the original real loss hold. When the current subscriber
       // has independently reported clean and the actual write proves this
       // is just another publication of an already counted old held serial,
@@ -6365,6 +6427,7 @@ function ucrStartNativeRtpHealth(pc){
     const age=t=>Number.isFinite(t)&&t>0&&now>=t?now-t:null;
     const cameraRecovery={
       feedback:cur.aRemoteRepeatedHeld||cur.aRemoteEcho?"echo":cur.aRemoteFresh?"independent":cur.aRemoteLoss===null?"missing":"cached",
+      exactHistoricalEcho:cur.aRemoteHistoricalHeld===true,
       cleanReportStreak:cleanReports,
       lossAgeMs:age(lastOutboundLossPressureAt),echoPressureAgeMs:age(echoPressureAt),independentLossLevel:independentLevel,
       repairAgeMs:age(sampledRepair?.at),
@@ -6373,11 +6436,12 @@ function ucrStartNativeRtpHealth(pc){
       fastIngress:receipt?.fast?{windows:receipt.fast.windows,sent:receipt.fast.sent,received:receipt.fast.received,ageMs:age(receipt.fast.at)}:null,
       motionIngress:receipt?.motionIngress?{windows:receipt.motionIngress.windows,sent:receipt.motionIngress.sent,received:receipt.motionIngress.received,ageMs:age(receipt.motionIngress.at)}:null,
       measuredMotionRetained:health.quality.measuredMotionRetained===true,motionFloorBridge:health.quality.motionFloorBridge===true,
-      directionalReceiveFloor:health.quality.directionalReceiveFloor===true,
+      directionalReceiveFloor:health.quality.directionalReceiveFloor===true,historicalHeldFloor:health.quality.historicalHeldFloor===true,
       motionSample:receipt?.motionSample?{sent:receipt.motionSample.sent,received:receipt.motionSample.received,ageMs:age(receipt.motionSample.at)}:null,
       sparseVideoRetained:health.quality.sparseVideoRetained===true,startupVideoHold:health.quality.startupVideoHold===true,videoSinglePacketLoss:cur.vSinglePacketLoss===true,
       cadenceProof:health.quality.cadenceProof??null,
       downlink:receipt?.directional?{fraction:receipt.directional.fraction,ageMs:age(receipt.directional.observedAt)}:null,
+      historicalDownlink:receipt?.heldDirection?{fraction:receipt.heldDirection.fraction,ageMs:age(receipt.heldDirection.observedAt)}:null,
       receiptVersion:pc.__ucrReceipts?.version??null,
       receiptLane:typeof e2eeAudioChannel!=="undefined"&&e2eeAudioChannel&&pc.__ucrReceipts?.channel===e2eeAudioChannel?"audio":pc.__ucrReceipts?.channel?"legacy":null,
       mergedAudioReport:receipt?.merge?{raw:receipt.merge.raw,merged:receipt.merge.merged,ageMs:age(receipt.merge.observedAt),held:!!receipt.merge.heldSerial}:null,

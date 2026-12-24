@@ -986,6 +986,46 @@ await check("R15 initial modern receipt provides video interval before legacy fa
   assert.equal(s.requests,0,"startup telemetry is not a transport outage");
 });
 
+await check("R15 V6 holds historical downlink identity until its original SFU deadline, never current direction",async()=>{
+  for(const mode of ["exact","withdraw","replay","new-adverse","mutated","new-epoch","expired","raw-loss","wrong-held"]){
+    const s=privateEndpoint("wifi"),c=s.c;
+    const channel={readyState:"open",bufferedAmount:0,send(){}};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+    await s.step(1);
+    const epochAt=s.now-100;
+    let seq=0,received=100;
+    const frame=({age=s.now-epochAt,epoch=7n,direction=9,fraction=11,held=9,raw=0}={})=>{
+      const wire=new Uint8Array(89);wire.set(new TextEncoder().encode("UCRRTP06"));const d=new DataView(wire.buffer);
+      d.setUint32(8,++seq);d.setUint32(12,received+=12);d.setUint16(16,60);d.setBigUint64(18,4n);d.setBigUint64(26,epoch);
+      if(direction){d.setUint8(34,1);d.setUint8(35,fraction);d.setUint16(36,age);d.setUint32(51,direction);}
+      d.setUint8(38,1);d.setUint8(39,raw);d.setUint8(40,11);d.setUint16(41,25);d.setUint32(43,seq+20);d.setUint32(47,held);
+      assert.equal(c.ucrReceiveRtpReceipt(channel,wire.buffer),true);
+      return c.ucrRtpReceipt(c.peer,s.now,false);
+    };
+    const initial=frame();assert.equal(initial.directional.fraction,11);assert.equal(initial.heldDirection?.serial,9);
+    for(let i=0;i<11;i++){s.now+=250;s.sealed+=12;frame();}
+    const historical=frame();assert.ok(!historical.directional,"historical age never becomes current direction");
+    assert.equal(historical.heldDirection?.serial,9);assert.ok(historical.heldDirection.observedAt<=epochAt);
+    s.now+=250;s.sealed+=12;
+    let result;
+    if(mode==="withdraw"||mode==="replay"){
+      result=frame({direction:0});assert.ok(!result.heldDirection);
+      if(mode==="replay") {s.now+=250;s.sealed+=12;result=frame({age:10});}
+    }else if(mode==="new-adverse")result=frame({direction:10,fraction:30,age:10});
+    else if(mode==="mutated")result=frame({fraction:12,age:10});
+    else if(mode==="new-epoch")result=frame({epoch:8n,direction:0});
+    else if(mode==="expired"){s.now=epochAt+5000;s.sealed+=12;result=frame({age:1});}
+    else if(mode==="raw-loss")result=frame({raw:2});
+    else if(mode==="wrong-held")result=frame({held:8});
+    else result=frame({age:1}); // lower advertised age cannot renew the original sample
+    if(mode==="exact"){
+      assert.equal(result.heldDirection.serial,9);assert.ok(result.heldDirection.observedAt<=epochAt);
+      assert.ok(!result.directional);
+    }else assert.ok(!result?.heldDirection,mode+" cannot reissue historical authority");
+  }
+});
+
 await check("R15 V5 upgrade keeps established audio proof and independent direction advances without a new RR",async()=>{
   for(const mode of ["same","advance","adverse","first-direction","withdraw","replay","epoch","old","mutated"]){
     const s=privateEndpoint("wifi"),c=s.c;

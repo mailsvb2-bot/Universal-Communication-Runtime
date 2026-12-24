@@ -3812,6 +3812,86 @@ await check("R15 bounded camera tolerates proved one-way moderate loss only with
   }
 });
 
+await check("R15 old held report after two actual clean observations retains the authentic clean streak without granting a third",async()=>{
+  for(const mode of ["exact","wrong-epoch","wrong-held","new-raw","missing-clean-successor","wrong-clean-serial","missing-clean-write","expired","changed-sender"]){
+    const s=audioQueue(senderWithFeedback(315474)),pc=s.c.peer;
+    const raw=pc.getStats;let phase=0,reportAt=0,sender="speech";
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:sender,ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",pliCount:0});return rows;};
+    s.c.ucrRtpReceipt=()=>phase?{flowing:3,delta:8,at:s.now,publisherGeneration:4n,
+      publisherEpoch:phase===4&&mode==="wrong-epoch"?8n:7n,
+      fast:{windows:3,sent:38,received:38,since:s.now-750,at:s.now-10},
+      motionIngress:{windows:3,sent:38,received:38,since:s.now-750,at:s.now-10},
+      directional:phase===2&&mode==="missing-clean-successor"?null:{fraction:phase===1?11:0,
+        serial:phase===1?9:phase===2&&mode==="wrong-clean-serial"?8:10,observedAt:phase===1?reportAt:s.now-100,receivedAt:s.now-10},
+      merge:phase===2&&mode==="missing-clean-write"?null:{raw:phase===4&&mode==="new-raw"?1:0,
+        merged:phase===1||phase===4?11:0,heldSerial:phase===1||phase===4?(phase===4&&mode==="wrong-held"?8:9):0,
+        reportSerial:phase+20,observedAt:s.now-25,publisherGeneration:4n,publisherEpoch:phase===4&&mode==="wrong-epoch"?8n:7n}}:null;
+    await s.step(8);const h=H(s);
+    phase=1;reportAt=s.now+1000-100;
+    await s.step(1,st=>{st.remoteLoss=11/256;st.remoteLost=1;});
+    assert.equal(h.last.cameraRecovery.cleanReportStreak,0);assert.equal(h.audio.outboundLossLevel,3);
+    phase=2;await s.step(1,st=>{st.remoteLoss=0;});
+    phase=3;await s.step(1,st=>{st.remoteLoss=0;});
+    assert.equal(h.last.cameraRecovery.cleanReportStreak,2);
+    if(mode==="expired")s.now=reportAt+4000;
+    phase=4;if(mode==="changed-sender")sender="new";
+    await s.step(1,st=>{st.remoteLoss=11/256;st.remoteLost++;});
+    if(mode==="exact"){
+      assert.equal(h.last.cameraRecovery.feedback,"echo");assert.equal(h.last.cameraRecovery.exactHistoricalEcho,true);
+      assert.equal(h.last.cameraRecovery.cleanReportStreak,2);
+      assert.equal(h.last.cameraRecovery.lossAgeMs,3000,"the original independent adverse hold is unchanged");
+      assert.equal(h.last.cameraRecovery.echoPressureAgeMs,null,"known retired subscriber report cannot renew pressure");
+      assert.equal(h.audio.outboundLossLevel,3,"no clean count or promotion from the old report");
+    }else{
+      assert.equal(h.last.cameraRecovery.feedback,"independent",mode);
+      assert.equal(h.last.cameraRecovery.cleanReportStreak,0,mode);
+      assert.equal(h.last.cameraRecovery.lossAgeMs,0,mode);
+    }
+  }
+});
+
+await check("R15 V6 keeps only an already admitted floor during the original same held subscriber report lifetime",async()=>{
+  for(const mode of ["historical","expired","wrong-serial","new-epoch","new-sender","changed-camera","new-raw","missing-merge","no-current-ingress","new-adverse","new-severe","queue"]){
+    const s=audioQueue(senderWithFeedback(282291)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let phase=0,sender="speech",reportAt=0;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:sender,ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",pliCount:0});return rows;};
+    s.c.ucrRtpReceipt=()=>({flowing:3,delta:8,at:s.now,publisherGeneration:4n,
+      publisherEpoch:phase===3&&mode==="new-epoch"?8n:7n,
+      fast:{windows:3,sent:38,received:38,since:s.now-750,at:s.now-10},
+      motionIngress:phase===3&&mode==="no-current-ingress"?null:{windows:3,sent:38,received:38,since:s.now-750,at:s.now-10},
+      directional:phase===1||phase===2?{fraction:11,serial:9,observedAt:reportAt,receivedAt:s.now-10}:
+        phase===3&&mode==="new-adverse"?{fraction:30,serial:10,observedAt:s.now-100,receivedAt:s.now-10}:null,
+      heldDirection:phase>=2?{fraction:11,serial:phase===3&&mode==="wrong-serial"?8:9,observedAt:reportAt,receivedAt:s.now-10}:null,
+      merge:phase>=2&&!(phase===3&&mode==="missing-merge")?{raw:phase===3&&mode==="new-raw"?2:0,merged:11,heldSerial:9,
+        reportSerial:12+phase,observedAt:s.now-25,publisherGeneration:4n,publisherEpoch:phase===3&&mode==="new-epoch"?8n:7n}:null});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;st.noAudioReport=true;});
+    await s.step(1,st=>{st.bwe=282291;st.noFeedback=false;st.noAudioReport=false;st.remoteLoss=5/256;st.remoteLost=1;st.videoLoss=0;});
+    phase=1;reportAt=s.now+1000-100;
+    await s.step(1,st=>{st.remoteLoss=11/256;st.remoteLost++;});
+    const h=H(s),voice=h.quality.audioCapBps,fps=h.quality.videoFps;
+    assert.equal(h.quality.measuredMotionRetained,true,mode+" initially proved actual floor");
+    phase=2;await s.step(1);assert.equal(h.quality.measuredMotionRetained,true,mode+" original current evidence");
+    phase=3;if(mode==="new-sender")sender="replacement";
+    if(mode==="changed-camera")pc.getSenders()[1].track={...s.camera};
+    if(mode==="queue")s.bufferMs=500;
+    if(mode==="expired")s.now=reportAt+4000;
+    await s.step(1,st=>{if(mode==="new-severe"){st.remoteLoss=.16;st.remoteLost+=8;}});
+    if(mode==="historical"){
+      assert.equal(h.quality.measuredMotionRetained,true,"same original 11/256 observation survives its current-direction expiry");
+      assert.equal(h.quality.historicalHeldFloor,true);
+      assert.equal(h.quality.target,1);assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.quality.audioCapBps,voice);assert.ok(h.quality.videoFps<=fps);
+      assert.equal(h.quality.videoProbe,false);assert.equal(h.audio.outboundLossLevel,3);
+      await s.step(1);assert.equal(h.quality.measuredMotionRetained,true);
+      await s.step(1);assert.equal(h.quality.measuredMotionRetained,true);
+      await s.step(1);assert.equal(h.quality.measuredMotionRetained,false,"repeat cannot renew original SFU 5000ms identity");
+    }else assert.equal(h.quality.measuredMotionRetained,false,mode);
+  }
+});
+
 await check("R15 actual mixed epoch RR may retain only the same flowing 24k camera, never clean speech",async()=>{
   for(const mode of ["mixed","second","missing","stale","wrong-epoch","wrong-generation","wrong-raw","held","current-loss",
     "no-fast","adverse-downstream","no-downlink-interval","wrong-downlink-serial","downlink-mixed","old-downlink","new-sender",
