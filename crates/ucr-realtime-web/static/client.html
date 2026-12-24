@@ -832,12 +832,23 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
   const localType=ucrSanitizeCandidateType(local?.candidateType);
   const relayProtocol=["udp","tcp","tls"].includes(local?.relayProtocol)?local.relayProtocol:null;
   const gathered={host:0,srflx:0,prflx:0,relay:0};
-  let emitted=null;
+  let emitted=null,emittedKeyKnown=true,emittedComplete=true;
+  const emittedOwners=[];
   stats.forEach(c=>{
     if(c.type==="local-candidate"&&UCR_CANDIDATE_TYPES.has(c.candidateType))gathered[c.candidateType]++;
-    if(c.type==="inbound-rtp"&&c.kind==="audio"&&Number.isFinite(c.jitterBufferEmittedCount))
-      emitted=(emitted??0)+c.jitterBufferEmittedCount;
+    if(c.type==="inbound-rtp"&&c.kind==="audio"){
+      // An aggregate counter needs the same set of underlying receivers.
+      // Keep these opaque stats identities only on this peer, never in the
+      // public diagnostics or ICE signaling.
+      if(Number.isFinite(c.jitterBufferEmittedCount)&&c.jitterBufferEmittedCount>=0){
+        emitted=(emitted??0)+c.jitterBufferEmittedCount;
+        if(typeof c.id==="string"&&Number.isInteger(c.ssrc))emittedOwners.push([c.id,c.ssrc]);
+        else emittedKeyKnown=false;
+      }else{emittedKeyKnown=false;emittedComplete=false;}
+    }
   });
+  if(!emittedComplete)emitted=null;
+  const emittedKey=emittedKeyKnown&&emittedOwners.length?JSON.stringify(emittedOwners.sort((a,b)=>a[0].localeCompare(b[0])||a[1]-b[1])):null;
   const elevated=ucrIceGather.privacyMode==="private"||(typeof ui!=="undefined"&&ui.joinedPrivacyMode==="private");
   const live=pc.connectionState==="connected"&&transport?.dtlsState==="connected"&&pair?.state==="succeeded";
   // During an ICE restart getStats can still select the previous allocation.
@@ -873,7 +884,7 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
   const route=blocked?"blocked":!live||!current||policy!=="relay"?"unverified":
     localType==="relay"?"relay":localType==="prflx"&&relayProtocol?"turn-reported":"unverified";
   pc.__ucrIceProof=live&&current&&(!elevated||route==="relay"||route==="turn-reported")
-    ?{at,pairId:transport.selectedCandidatePairId,emitted}:null;
+    ?{at,pairId:transport.selectedCandidatePairId,emitted,emittedKey}:null;
   window.__ucrIceSnapshot={
     connectionState:pc.connectionState||null,iceConnectionState:pc.iceConnectionState||null,
     iceGatheringState:pc.iceGatheringState||null,sdpComplete:!!(pc.localDescription&&pc.remoteDescription),
@@ -8343,6 +8354,7 @@ async function restartIce(){
   if(restarting||!sessionActive||!mediaActive||!navigator.onLine||!peer)return false;
   const generation=mediaCaptureGeneration,pc=peer;
   const previousPairId=pc.__ucrIceProof?.pairId;
+  const previousPlayoutKnown=Number.isFinite(pc.__ucrIceProof?.emitted);
   let owner=startWebRtc.offerOwner;
   // An ICE restart is not a new Call or Join. It must retain the exact
   // authenticated owner of the original server-side WebRTC offer.
@@ -8436,7 +8448,7 @@ async function restartIce(){
     const rtp0=native&&expectAudio?await Promise.race([rtpAudio(),new Promise(r=>setTimeout(()=>r(null),500))]):null;
     ensureCurrent();
     const after=Date.now(),deadline=after+5000;
-    let path=null,probing=false;
+    let path=null,lastProof=null,probing=false,requiresPlayout=previousPlayoutKnown;
     if(native)pc.__ucrIceProof=null;
     while(Date.now()<deadline){
       ensureCurrent();
@@ -8451,10 +8463,24 @@ async function restartIce(){
       if(native){
         // Restart proof belongs to one *selected* ICE generation. Discard
         // queued old media, including a burst while the pair is in progress.
-        if(!connected||path?.pairId!==proof.pairId){
+        // A selected ICE pair can stay unchanged while the inbound RTP
+        // stats object/NetEq counter starts a new generation (including
+        // rollback with the same stats ID). Comparing its new cumulative
+        // output to the retired receiver's first total can never verify,
+        // even while current protected audio is flowing. Reset BOTH media
+        // baselines at this exact boundary; only later authenticated media
+        // and actual new playout on the same receiver can verify the route.
+        const hasPlayout=connected&&Number.isFinite(proof.emitted);
+        if(hasPlayout)requiresPlayout=true;
+        const counterBoundary=connected&&lastProof&&lastProof.pairId===proof.pairId&&
+          (lastProof.emittedKey!==proof.emittedKey||
+           Number.isFinite(lastProof.emitted)!==Number.isFinite(proof.emitted)||
+           hasPlayout&&proof.emitted<lastProof.emitted);
+        if(!connected||path?.pairId!==proof.pairId||counterBoundary){
           path=connected?proof:null;
           audio=audioNow;video=videoNow;firstAudioProgress=null;
         }
+        lastProof=connected?proof:null;
         // Never block the verification deadline on a hung getStats().
         if(!probing){
           probing=true;
@@ -8465,7 +8491,7 @@ async function restartIce(){
       // authenticated advance while connected before declaring audio back.
       if(!connected||audioNow<=audio)firstAudioProgress=null;
       else if(firstAudioProgress===null)firstAudioProgress=audioNow;
-      const played=path?.emitted==null||proof?.emitted>path.emitted;
+      const played=native?(Number.isFinite(path?.emitted)&&Number.isFinite(proof?.emitted)?proof.emitted>path.emitted:!requiresPlayout):true;
       const audioFlowing=firstAudioProgress!==null&&audioNow>firstAudioProgress&&played;
       const videoFlowing=videoNow>video;
       // ONE bundled transport (bundlePolicy max-bundle): new authenticated
