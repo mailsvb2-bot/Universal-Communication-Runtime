@@ -4125,10 +4125,15 @@ await check("R15 stats owner counts independent adverse and clean reports even d
   }
 });
 
-await check("R15 late-primed flowing camera keeps the base picture over ONE borderline 13/256 report and its echoes",async()=>{
+await check("R15 late-primed flowing camera keeps the base picture over borderline 5%..<8% speech reports and their echoes while delivery proof holds",async()=>{
   // udp-5-180-2: the first sealed frame lands after the 1500 ms priming
   // window and the video outbound stats carry no sender identity, so the
   // one-shot startup observation is missed although the primed camera flows.
+  // On 05227db8 the first borderline report (14/256) kept the flowing 24k
+  // picture, but the next independent report one second later (15/256, still
+  // borderline, video loss 0, SFU motion ingress 35/37) was counted as
+  // "sustained" loss and blanked the camera for 563 ms. Report count and
+  // republication timing are not evidence; the ordered delivery proof is.
   async function scenario(mode){
     const s=audioQueue(senderWithFeedback(232439)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
     const raw=pc.getStats;let phase=0;
@@ -4155,8 +4160,19 @@ await check("R15 late-primed flowing camera keeps the base picture over ONE bord
       assert.equal(h.audio.outboundLossLevel,4,"the visual floor never clears the voice hold");
       assert.equal(h.quality.videoCapBps,24000);assert.equal(h.quality.videoProbe,false);
     }
-    if(mode==="second"){await s.step(1,st=>{st.remoteLost+=4;});out.push(h.quality.target);}
-    else if(mode==="echo"){for(let i=0;i<3;i++){await s.step(1);out.push(h.quality.target);}}
+    const second=async()=>{await s.step(1,st=>{st.remoteLost+=4;st.remoteLoss=15/256;});out.push(h.quality.target);};
+    if(mode==="second"){await second();
+      for(let i=0;i<3;i++){await s.step(1);out.push(h.quality.target);} // echoes of the second report
+      await s.step(1,st=>{st.remoteLost+=4;});out.push(h.quality.target); // third independent borderline report
+    }
+    else if(mode==="second-severe"){await second();
+      await s.step(1,st=>{st.remoteLost+=4;st.remoteLoss=22/256;});out.push(h.quality.target);}
+    else if(mode==="second-queue"){await second();await s.step(1,st=>{st.bufferMs=400;});out.push(h.quality.target);}
+    else if(mode==="second-video"){await second();
+      await s.step(1,st=>{st.remoteLost+=4;st.videoLoss=40/256;});out.push(h.quality.target);}
+    else if(mode==="second-bwe"){await second();await s.step(1,st=>{st.bwe=30000;});out.push(h.quality.target);}
+    else if(mode==="second-clean"){await second();await s.step(1,st=>{st.remoteLoss=0;});out.push(h.quality.target);}
+    else if(mode==="echo"){for(let i=0;i<6;i++){await s.step(1);out.push(h.quality.target);}}
     else if(mode==="echo-clean"){await s.step(1);out.push(h.quality.target);
       await s.step(1,st=>{st.remoteLoss=0;});out.push(h.quality.target);}
     else if(mode==="echo-queue"){await s.step(1);out.push(h.quality.target);
@@ -4166,17 +4182,21 @@ await check("R15 late-primed flowing camera keeps the base picture over ONE bord
     return out.join(",");
   }
   assert.equal(await scenario("base"),"1","one borderline report keeps the flowing base picture");
-  assert.equal(await scenario("echo"),"1,1,1,0","echoes of that report keep it only until the bounded grace ends");
+  assert.equal(await scenario("echo"),"1,1,1,1,1,1,1","echoes of a borderline report carry no new loss and keep the proven picture");
   assert.equal(await scenario("echo-clean"),"1,1,1","a clean next report returns to the ordinary rules");
-  assert.equal(await scenario("second"),"1,0","a second consecutive independent report >=5% is sustained loss");
+  assert.equal(await scenario("second"),"1,1,1,1,1,1","later independent borderline reports and their echoes keep the proven picture");
+  assert.equal(await scenario("second-clean"),"1,1,1","a clean report after the second borderline returns to the ordinary rules");
+  assert.equal(await scenario("second-severe"),"1,1,0","a later report leaving the band (>=8%) stops the picture");
+  assert.equal(await scenario("second-video"),"1,1,0","video loss on the picture after the second borderline stops it");
+  assert.equal(await scenario("second-queue"),"1,1,0","speech queue pressure after the second borderline stops it");
+  assert.equal(await scenario("second-bwe"),"1,1,0","lost voice headroom after the second borderline stops it");
   assert.equal(await scenario("severe"),"0","a single report >=8% stops the picture");
   assert.equal(await scenario("low-bwe"),"0","no voice headroom: audio-first");
   assert.equal(await scenario("video-loss"),"0","video loss on the picture stops it");
   assert.equal(await scenario("queue"),"0","speech queue pressure stops it");
-  assert.equal(await scenario("echo-queue"),"1,1,0","speech degradation during the grace stops it");
-  assert.equal(await scenario("echo-bwe"),"1,1,0","lost headroom during the grace stops it");
+  assert.equal(await scenario("echo-queue"),"1,1,0","speech degradation during an echo stops it");
+  assert.equal(await scenario("echo-bwe"),"1,1,0","lost headroom during an echo stops it");
 });
-
 
 await check("R15 startup borderline receipt with independent measured motion earns full measured cadence instead of capping at 8 fps",async()=>{
   // udp-5-180-2 endpoint[0]: first borderline speech RR (5.47%) with clean video

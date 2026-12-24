@@ -10476,7 +10476,10 @@ mod fast_audio_receipt_tests {
             &'a self,
             _buf: &'b mut [u8],
             attributes: &'c webrtc::interceptor::Attributes,
-        ) -> BoxedFuture<'async_trait, InterceptorResult<(webrtc::rtp::packet::Packet, webrtc::interceptor::Attributes)>>
+        ) -> BoxedFuture<
+            'async_trait,
+            InterceptorResult<(webrtc::rtp::packet::Packet, webrtc::interceptor::Attributes)>,
+        >
         where
             'a: 'async_trait,
             'b: 'async_trait,
@@ -10531,10 +10534,11 @@ mod fast_audio_receipt_tests {
             ssrc: 0x4242,
             ..Default::default()
         };
-        info.rtcp_feedback.push(webrtc::interceptor::stream_info::RTCPFeedback {
-            typ: "nack".to_owned(),
-            parameter: String::new(),
-        });
+        info.rtcp_feedback
+            .push(webrtc::interceptor::stream_info::RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: String::new(),
+            });
         let bound_reader = chain.bind_remote_stream(&info, reader).await;
 
         let mut buf = [0u8; 64];
@@ -10615,6 +10619,9 @@ mod fast_audio_receipt_tests {
             "stale gap past max age must expire"
         );
         // Huge gap (> PUBLISHER_NACK_MAX_GAP) does not flood NACKs.
-        assert!(s.observe_rtp(3 + PUBLISHER_NACK_MAX_GAP + 5, 3_000).is_empty());
+        assert!(
+            s.observe_rtp(3 + PUBLISHER_NACK_MAX_GAP + 5, 3_000)
+                .is_empty()
+        );
     }
 }

@@ -4626,8 +4626,22 @@ function ucrStartNativeRtpHealth(pc){
     const borderlineNextIndependent=!!borderlineBaseHold&&cur.aRemoteFresh&&now>borderlineBaseHold.at;
     // A second consecutive independent report >=5% is sustained loss: the
     // borderline grace never survives it.
-    const sustainedBorderline=borderlineNextIndependent&&severeLossTicks>=2&&borderlineBand;
-    if(borderlineNextIndependent)borderlineBaseHold=null;
+    // CI udp-5-180-2 on 05227db8: after the first borderline report kept the
+    // flowing 24k base picture (14/256, 10 fps), the next independent report
+    // one second later was 15/256. It was still inside the same borderline
+    // band, video loss was 0 and SFU motion ingress was 35/37, yet counting
+    // reports declared "sustained" loss and blanked the camera for 563 ms.
+    // The count of reports is not evidence of harm: random 5% loss produces
+    // consecutive 5-8% samples on a path that still carries speech and
+    // motion. Loss LEAVING the band (>=8%) is caught by the remote-speech
+    // guard above (boundedMotionProof=false); missing delivery, playout,
+    // headroom, route or sender proof likewise ends retention. So a repeated
+    // independent borderline report is judged by the same ordered proof as
+    // the first one, never by its ordinal.
+    // A later independent report still inside the borderline band is the
+    // same class of evidence as the first one; it keeps the owner record so
+    // republications of THAT report stay attributable to the same camera.
+    if(borderlineNextIndependent&&!borderlineBand)borderlineBaseHold=null;
     // The echo only excuses the repeated speech report itself. Every guard
     // that follows the speech report in the ordered decision (video
     // feedback, video progress, motion sample, wire reserve) is re-checked
@@ -4638,12 +4652,17 @@ function ucrStartNativeRtpHealth(pc){
         !(cappedRepairMotion||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500))&&
       !(!(independentMotion||floorBridge||canonicalHeldMotion&&retainedModerateEcho))&&
       health.voice.measuredWireBps>0&&bwe*0.85>=reserve(voiceCap)+28000+5*motionOverhead;
-    const borderlineEchoContinuation=!!borderlineBaseHold&&!cur.aRemoteFresh&&cur.aRemoteEcho&&borderlineBand&&
-      severeLossTicks<=1&&!!existingMotion&&motionFloorBlock==="remote-speech"&&borderlineEchoRest&&
-      now>=borderlineBaseHold.at&&now<=borderlineBaseHold.until;
+    // A republication (echo) of a borderline report carries no new loss
+    // evidence, whether it repeats the first or a later independent
+    // borderline report. It keeps the already retained flowing picture
+    // while the same owner holds and every later guard still passes; it
+    // never admits a stopped camera. The former one-report/2.5 s lease made
+    // the picture depend on RR publication timing rather than on evidence.
+    const borderlineEchoContinuation=!!borderlineBaseHold&&borderlineOwnerSame&&!cur.aRemoteFresh&&cur.aRemoteEcho&&borderlineBand&&
+      !!existingMotion&&motionFloorBlock==="remote-speech"&&borderlineEchoRest&&
+      now>=borderlineBaseHold.at;
     const boundedMotionProof=motionFloorBlock===null||borderlineEchoContinuation;
-    const retainMeasuredMotion=boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion||mildExistingMotion)&&
-      !sustainedBorderline;
+    const retainMeasuredMotion=boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion||mildExistingMotion);
     cur.motionFloorDecision={block:motionFloorBlock??(outboundLevel===0?"no-pressure":
       retainMeasuredMotion?null:"video-ceiling"),primed:!!primedLowStartup,primeObserved:startupPrimeObserved,
       primeSameTrack:!!startupPrimedTrack&&pc.getSenders().some(s=>s===startupPrimedSender&&s.track===startupPrimedTrack),
@@ -4662,7 +4681,7 @@ function ucrStartNativeRtpHealth(pc){
         audio:cur.audioSender,video:cur.videoSender,track:boundedMotionTrack,generation:receipt.publisherGeneration,
         epoch:receipt.publisherEpoch,heldSerial:held,heldObservedAt:held===null?null:direction.observedAt};
     }else if(!retainMeasuredMotion||cur.aRemoteFresh&&!floorBridge||cur.aRemoteEcho&&!retainedModerateEcho)motionFloorProof=null;
-    if(retainMeasuredMotion&&borderlineBand&&severeLossTicks<=1&&cur.aRemoteFresh&&!cur.aRemoteEcho&&
+    if(retainMeasuredMotion&&borderlineBand&&cur.aRemoteFresh&&!cur.aRemoteEcho&&
        (quality===null||borderlineBaseHold)){
       if(!borderlineBaseHold)borderlineBaseHold={at:now,until:now+2500,pairId:selectedPairId,repair:repaired,
         audio:cur.audioSender,track:boundedMotionTrack??borderlineLiveTrack};
