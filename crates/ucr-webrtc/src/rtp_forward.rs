@@ -69,6 +69,11 @@ const RTP_LOSS_RELAY_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 /// next ordinary RTCP/repair-deadline observation.
 const RTP_VISUAL_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 const RTP_VISUAL_REPAIR_BATCH_TIMEOUT: Duration = Duration::from_millis(100);
+/// A trial TWCC repair is optional traffic. At most five packets/s and
+/// one 20ms local write; never spend on voice already 200ms old.
+const RTP_SPEECH_REPAIR_MAX_AGE_MS: u64 = 200;
+const RTP_SPEECH_REPAIR_INTERVAL_MS: u64 = 200;
+const RTP_SPEECH_REPAIR_BATCH_TIMEOUT: Duration = Duration::from_millis(20);
 /// Drop old observations if a feedback tick was delayed. This is a maximum
 /// age, not a license to resend one observation on every relay tick.
 const RTP_LOSS_REPORT_TTL_MS: u64 = 11_000;
@@ -263,6 +268,8 @@ static RTP_TWCC_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_REPORTS: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_AUDIO_RECEIVED: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_AUDIO_LOST: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_AUDIO_REPAIR_SELECTED: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_AUDIO_REPAIR_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_STALE: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_MIXED_PROOF: AtomicU64 = AtomicU64::new(0);
 static RTP_RELAYED_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
@@ -587,6 +594,8 @@ pub struct RtpForwardCounters {
     pub twcc_reports: u64,
     pub twcc_audio_received: u64,
     pub twcc_audio_lost: u64,
+    pub twcc_audio_repair_selected: u64,
+    pub twcc_audio_repair_written: u64,
     pub twcc_stale: u64,
     pub twcc_mixed_proof: u64,
     pub relayed_loss_reports: u64,
@@ -638,6 +647,8 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
         twcc_reports: RTP_TWCC_REPORTS.load(Ordering::Relaxed),
         twcc_audio_received: RTP_TWCC_AUDIO_RECEIVED.load(Ordering::Relaxed),
         twcc_audio_lost: RTP_TWCC_AUDIO_LOST.load(Ordering::Relaxed),
+        twcc_audio_repair_selected: RTP_TWCC_AUDIO_REPAIR_SELECTED.load(Ordering::Relaxed),
+        twcc_audio_repair_written: RTP_TWCC_AUDIO_REPAIR_WRITTEN.load(Ordering::Relaxed),
         twcc_stale: RTP_TWCC_STALE.load(Ordering::Relaxed),
         twcc_mixed_proof: RTP_TWCC_MIXED_PROOF.load(Ordering::Relaxed),
         relayed_loss_reports: RTP_RELAYED_LOSS_REPORTS.load(Ordering::Relaxed),
@@ -725,6 +736,7 @@ struct PacketHistory {
     // across a leg reset, just as numbering survives. A low 16-bit slot
     // alone must never certify a padding interval from a different cycle.
     recorded_highest: Option<u32>,
+    last_twcc_audio_repair_at: Option<u64>,
 }
 
 enum ReceiverLossObservation {
@@ -734,6 +746,7 @@ enum ReceiverLossObservation {
 
 struct SentPacket {
     extended_sequence: u32,
+    twcc_ticket: Option<usize>,
     packet: webrtc::rtp::packet::Packet,
     sent_at: u64,
     resent_at: u64,
@@ -843,6 +856,7 @@ impl PacketHistory {
             receiver_report_highest: None,
             receiver_interval_baseline: None,
             recorded_highest: None,
+            last_twcc_audio_repair_at: None,
         }
     }
 
@@ -853,11 +867,13 @@ impl PacketHistory {
         numbering.restart();
         let receiver_report_highest = self.receiver_report_highest;
         let recorded_highest = self.recorded_highest;
+        let last_twcc_audio_repair_at = self.last_twcc_audio_repair_at;
         let binding_revision = self.binding_revision.wrapping_add(1);
         *self = Self::new();
         self.numbering = numbering;
         self.receiver_report_highest = receiver_report_highest;
         self.recorded_highest = recorded_highest;
+        self.last_twcc_audio_repair_at = last_twcc_audio_repair_at;
         self.binding_revision = binding_revision;
     }
 
@@ -1134,6 +1150,7 @@ impl PacketHistory {
         });
         *slot = Some(SentPacket {
             extended_sequence,
+            twcc_ticket: None,
             packet: packet.clone(),
             sent_at: now,
             resent_at: 0,
@@ -1167,6 +1184,13 @@ impl PacketHistory {
     ) -> bool {
         if outcome.accepted {
             self.record(packet, now, outcome.transmitted.then_some(epoch));
+            if outcome.transmitted {
+                let slot =
+                    &mut self.slots[usize::from(packet.header.sequence_number) % RTP_HISTORY_SLOTS];
+                if let Some(sent) = slot.as_mut() {
+                    sent.twcc_ticket = outcome.twcc_ticket;
+                }
+            }
         }
         // An unrepaired gap must also mature on the next genuine media
         // write, not wait indefinitely for Chrome to send another NACK.
@@ -1245,6 +1269,47 @@ impl PacketHistory {
             false
         });
         self.missing.len() != before
+    }
+
+    /// Optional early speech repair is selected from the same history and
+    /// cooldown as NACK. The opaque ticket binds the original wire write to
+    /// this exact slot (no payload copy or second sequence owner). Never
+    /// repair padding, a retransmission, stale or old-epoch ciphertext.
+    fn select_twcc_audio_repair(
+        &mut self,
+        row: &TwccEntry,
+        now: u64,
+    ) -> Option<webrtc::rtp::packet::Packet> {
+        if row.kind != RtpRouteKind::Audio
+            || !row.nonempty
+            || row.primary_revision.is_none()
+            || !row.wire
+            || !row.accepted
+            || now.checked_sub(row.at)? > RTP_SPEECH_REPAIR_MAX_AGE_MS
+            || self.last_twcc_audio_repair_at.is_some_and(|at| {
+                now.checked_sub(at)
+                    .is_none_or(|age| age < RTP_SPEECH_REPAIR_INTERVAL_MS)
+            })
+        {
+            return None;
+        }
+        let sent = self.slots[usize::from(row.rtp_seq) % RTP_HISTORY_SLOTS].as_mut()?;
+        if sent.packet.header.sequence_number != row.rtp_seq
+            || sent.packet.payload.is_empty()
+            || sent.twcc_ticket != Some(row.ticket)
+            || sent.transmitted_epoch != Some(row.stamp.epoch)
+            || sent.sent_at < row.at
+            || now.checked_sub(sent.sent_at)? > RTP_SPEECH_REPAIR_MAX_AGE_MS
+            || (sent.resent_at != 0
+                && now
+                    .checked_sub(sent.resent_at)
+                    .is_none_or(|age| age < RTP_RESEND_GAP_MS))
+        {
+            return None;
+        }
+        sent.resent_at = now.max(1); // shared ordinary NACK cooldown
+        self.last_twcc_audio_repair_at = Some(now);
+        Some(sent.packet.clone())
     }
 
     /// Packets to resend now, and whether an unrecoverable gap needs a keyframe.
@@ -1666,9 +1731,15 @@ async fn serve_subscriber_rtcp(
         // The SRTP library demuxes RTCP by destination SSRC. Standalone
         // media_ssrc=0 might never reach this reader; diagnostics must report
         // that absence, not infer successful reception.
+        let mut twcc_candidate: Option<TwccEntry> = None;
         for packet in &packets {
-            if let Some(report) = packet.as_any().downcast_ref::<TransportLayerCc>() {
-                observe_subscriber_twcc(&subscriber, &endpoint, report);
+            if let Some(report) = packet.as_any().downcast_ref::<TransportLayerCc>()
+                && let Some(candidate) = observe_subscriber_twcc(&subscriber, &endpoint, report)
+                && twcc_candidate
+                    .as_ref()
+                    .is_none_or(|prior| candidate.at >= prior.at)
+            {
+                twcc_candidate = Some(candidate);
             }
         }
         let Some(ssrc) = leg_ssrc else { continue };
@@ -1698,6 +1769,11 @@ async fn serve_subscriber_rtcp(
         if wants_keyframe && endpoint_is_current(&subscriber, &endpoint) {
             relay_keyframe_request_to_publishers_of(&subscriber, &endpoint, kind).await;
         }
+        if twcc_audio_repair_enabled()
+            && let Some(candidate) = twcc_candidate
+        {
+            serve_twcc_audio_repair(&subscriber, &endpoint, &candidate).await;
+        }
     }
 }
 
@@ -1714,7 +1790,7 @@ async fn serve_subscriber_nack(
         .flat_map(webrtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair::packet_list)
         .collect();
     RTP_SUBSCRIBER_NACKED.fetch_add(seqs.len() as u64, Ordering::Relaxed);
-    let (history, local) = endpoint.outbound(kind);
+    let (history, _) = endpoint.outbound(kind);
     let ((resend, unrecoverable, counts), source, stamp) = match history.lock() {
         Ok(mut history) => {
             let source = history.publisher(endpoint);
@@ -1755,37 +1831,22 @@ async fn serve_subscriber_nack(
                 .fetch_add(1 + resend.len() as u64, Ordering::Relaxed);
             break;
         }
-        let bytes = packet.marshal_size();
-        if !source.as_ref().is_some_and(|(id, owner)| {
-            history.lock().ok().is_some_and(|history| {
-                valid_history_leg(&history, (id, owner), (subscriber, endpoint), kind, stamp)
-            }) && charge_route(id, owner, subscriber, endpoint, kind, bytes).is_ok()
-        }) {
+        let Some((id, owner)) = source.as_ref() else {
             break;
-        }
-        let write = write_subscriber_rtp(
+        };
+        if write_subscriber_repair(
+            (id, owner),
+            (subscriber, endpoint),
             kind,
-            deadline,
-            local,
-            &packet,
-            source.as_ref().map(|(_, owner)| (owner, None)),
-            endpoint,
             stamp,
+            &packet,
+            deadline,
+            None,
         )
-        .await;
-        if write.timed_out {
-            flow.write_timeouts.fetch_add(1, Ordering::Relaxed);
-        }
-        let written = write.transmitted;
-        flow.record_write(written, bytes);
-        if written {
-            RTP_RESENT_PACKETS.fetch_add(1, Ordering::Relaxed);
-            if let Some((id, owner)) = source.as_ref()
-                && let Ok(mut history) = history.lock()
-                && valid_history_leg(&history, (id, owner), (subscriber, endpoint), kind, stamp)
-            {
-                history.note_repair_transmitted(&packet, stamp.epoch);
-            }
+        .await
+        .is_none()
+        {
+            break;
         }
     }
     if unrecoverable && kind.is_video() {
@@ -1793,6 +1854,147 @@ async fn serve_subscriber_nack(
         if let Some((id, owner)) = source.as_ref() {
             request_pending_reference((id, owner), (subscriber, endpoint), kind, stamp).await;
         }
+    }
+}
+
+/// Both ordinary NACK and optional TWCC use the same charged subscriber
+/// history writer. `None` means no attempt; `Some(false)` is an actual
+/// attempted but unsuccessful write. Only successful bytes count as repair.
+async fn write_subscriber_repair(
+    source: (&str, &Arc<RtpEndpoint>),
+    recipient: (&str, &Arc<RtpEndpoint>),
+    kind: RtpRouteKind,
+    stamp: LegStamp,
+    packet: &webrtc::rtp::packet::Packet,
+    deadline: Option<tokio::time::Instant>,
+    twcc_guard: Option<&TwccEntry>,
+) -> Option<bool> {
+    let (history, local) = recipient.1.outbound(kind);
+    let current = || {
+        history.lock().ok().is_some_and(|history| {
+            valid_history_leg(&history, source, recipient, kind, stamp)
+                && twcc_guard.is_none_or(|row| {
+                    row.primary_revision
+                        == Some(
+                            source
+                                .1
+                                .audio_feedback
+                                .binding_revision
+                                .load(Ordering::Acquire),
+                        )
+                        && now_ms()
+                            .checked_sub(row.at)
+                            .is_some_and(|age| age <= RTP_SPEECH_REPAIR_MAX_AGE_MS)
+                        && history.slots[usize::from(row.rtp_seq) % RTP_HISTORY_SLOTS]
+                            .as_ref()
+                            .is_some_and(|sent| {
+                                sent.twcc_ticket == Some(row.ticket)
+                                    && sent.transmitted_epoch == Some(stamp.epoch)
+                                    && sent.packet.header == packet.header
+                                    && sent.packet.payload == packet.payload
+                            })
+                })
+        })
+    };
+    let bytes = packet.marshal_size();
+    if deadline.is_some_and(|at| tokio::time::Instant::now() >= at)
+        || !current()
+        || charge_route(source.0, source.1, recipient.0, recipient.1, kind, bytes).is_err()
+        || (twcc_guard.is_some() && !current())
+    {
+        return None;
+    }
+    let write = write_subscriber_rtp(
+        kind,
+        deadline,
+        local,
+        packet,
+        Some((source.1, None)),
+        recipient.1,
+        stamp,
+    )
+    .await;
+    let flow = &recipient.1.flow[kind.index()].repair;
+    if write.timed_out {
+        flow.write_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+    flow.record_write(write.transmitted, bytes);
+    if write.transmitted {
+        RTP_RESENT_PACKETS.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut history) = history.lock()
+            && valid_history_leg(&history, source, recipient, kind, stamp)
+        {
+            history.note_repair_transmitted(packet, stamp.epoch);
+        }
+    }
+    Some(write.transmitted)
+}
+
+/// The exact actual TWCC loss is only a request to retransmit existing
+/// authorized ciphertext, not a new loss/clean/playout authority. Ordinary
+/// NACK/PLI has already had its turn on this RTCP read.
+fn select_current_twcc_audio_repair(
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    row: &TwccEntry,
+    now: u64,
+) -> Option<(String, Arc<RtpEndpoint>, webrtc::rtp::packet::Packet)> {
+    let source = row.source.upgrade()?;
+    let kind = RtpRouteKind::Audio;
+    let mut history = endpoint.audio_history.lock().ok()?;
+    let (id, owner) = history.publisher(endpoint)?;
+    if !Arc::ptr_eq(&source, &owner)
+        || row.primary_revision
+            != Some(
+                source
+                    .audio_feedback
+                    .binding_revision
+                    .load(Ordering::Acquire),
+            )
+        || !valid_history_leg(
+            &history,
+            (&id, &owner),
+            (subscriber, endpoint),
+            kind,
+            row.stamp,
+        )
+    {
+        return None;
+    }
+    let packet = history.select_twcc_audio_repair(row, now)?;
+    Some((id, source, packet))
+}
+
+async fn serve_twcc_audio_repair(subscriber: &str, endpoint: &Arc<RtpEndpoint>, row: &TwccEntry) {
+    let kind = RtpRouteKind::Audio;
+    if endpoint.egress_admission(kind) != EgressAdmission::Ready {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + RTP_SPEECH_REPAIR_BATCH_TIMEOUT;
+    let Some((id, source, packet)) =
+        select_current_twcc_audio_repair(subscriber, endpoint, row, now_ms())
+    else {
+        return;
+    };
+    let flow = &endpoint.flow[kind.index()].repair;
+    flow.record_selection(RtpRepairCounters {
+        selected: 1,
+        ..Default::default()
+    });
+    RTP_TWCC_AUDIO_REPAIR_SELECTED.fetch_add(1, Ordering::Relaxed);
+    if write_subscriber_repair(
+        (&id, &source),
+        (subscriber, endpoint),
+        kind,
+        row.stamp,
+        &packet,
+        Some(deadline),
+        Some(row),
+    )
+    .await
+        == Some(true)
+    {
+        RTP_TWCC_AUDIO_REPAIR_WRITTEN.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -2265,6 +2467,9 @@ const TWCC_TTL_MS: u64 = 1500;
 fn twcc_enabled() -> bool {
     std::env::var("UCR_NATIVE_TWCC_DIAGNOSTICS").as_deref() == Ok("1")
 }
+fn twcc_audio_repair_enabled() -> bool {
+    twcc_enabled() && std::env::var("UCR_NATIVE_TWCC_AUDIO_REPAIR").as_deref() == Ok("1")
+}
 
 #[derive(Default)]
 struct TwccLedger {
@@ -2542,21 +2747,21 @@ fn observe_subscriber_twcc(
     subscriber: &str,
     endpoint: &Arc<RtpEndpoint>,
     report: &TransportLayerCc,
-) {
-    observe_subscriber_twcc_at(subscriber, endpoint, report, now_ms());
+) -> Option<TwccEntry> {
+    observe_subscriber_twcc_at(subscriber, endpoint, report, now_ms())
 }
 fn observe_subscriber_twcc_at(
     subscriber: &str,
     endpoint: &Arc<RtpEndpoint>,
     report: &TransportLayerCc,
     now: u64,
-) {
-    let Some(ledger) = &endpoint.twcc else { return };
+) -> Option<TwccEntry> {
+    let ledger = endpoint.twcc.as_ref()?;
     let Some(statuses) = twcc_statuses(report) else {
         if let Ok(mut ledger) = ledger.lock() {
             ledger.clean_audio = None;
         }
-        return;
+        return None;
     };
     RTP_TWCC_REPORTS.fetch_add(1, Ordering::Relaxed);
     let entries = ledger
@@ -2583,6 +2788,7 @@ fn observe_subscriber_twcc_at(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let mut candidate: Option<TwccEntry> = None;
     for (row, received) in entries {
         if row.kind != RtpRouteKind::Audio || !row.nonempty {
             continue;
@@ -2610,7 +2816,18 @@ fn observe_subscriber_twcc_at(
             &RTP_TWCC_AUDIO_LOST
         };
         metric.fetch_add(1, Ordering::Relaxed);
+        if current
+            && !received
+            && row.primary_revision.is_some()
+            && now
+                .checked_sub(row.at)
+                .is_some_and(|age| age <= RTP_SPEECH_REPAIR_MAX_AGE_MS)
+            && candidate.as_ref().is_none_or(|prior| row.at >= prior.at)
+        {
+            candidate = Some(row);
+        }
     }
+    candidate
 }
 
 async fn write_subscriber_rtp(
@@ -2636,7 +2853,7 @@ async fn write_subscriber_rtp(
         let extension = HeaderExtension::TransportCc(TransportCcExtension {
             transport_sequence: twcc_seq(ticket),
         });
-        let outcome = media_write(
+        let mut outcome = media_write(
             kind,
             deadline,
             local.write_rtp_with_extensions_attributes(packet, &[extension], &attributes),
@@ -2646,6 +2863,9 @@ async fn write_subscriber_rtp(
             && let Ok(mut ledger) = ledger.lock()
         {
             ledger.complete(ticket, outcome.transmitted);
+        }
+        if outcome.transmitted {
+            outcome.twcc_ticket = Some(ticket);
         }
         outcome
     } else {
@@ -2839,6 +3059,7 @@ struct RtpWriteOutcome {
     accepted: bool,
     transmitted: bool,
     timed_out: bool,
+    twcc_ticket: Option<usize>,
 }
 
 impl RtpWriteOutcome {
@@ -2847,6 +3068,7 @@ impl RtpWriteOutcome {
             accepted: write.is_ok(),
             transmitted: write.is_ok_and(|bytes| bytes > 0),
             timed_out: false,
+            twcc_ticket: None,
         }
     }
 }
@@ -2860,16 +3082,22 @@ async fn media_write(
     batch_deadline: Option<tokio::time::Instant>,
     write: impl std::future::Future<Output = Result<usize, webrtc::Error>>,
 ) -> RtpWriteOutcome {
-    if !kind.is_video() {
-        return RtpWriteOutcome::from_write(write.await);
+    if !kind.is_video() && batch_deadline.is_none() {
+        return RtpWriteOutcome::from_write(write.await); // ordinary speech unchanged
     }
-    let per_write = tokio::time::Instant::now() + RTP_VISUAL_WRITE_TIMEOUT;
+    let per_write = tokio::time::Instant::now()
+        + if kind.is_video() {
+            RTP_VISUAL_WRITE_TIMEOUT
+        } else {
+            RTP_SPEECH_REPAIR_BATCH_TIMEOUT
+        };
     let deadline = batch_deadline.map_or(per_write, |at| at.min(per_write));
     if deadline <= tokio::time::Instant::now() {
         return RtpWriteOutcome {
             accepted: false,
             transmitted: false,
             timed_out: true,
+            twcc_ticket: None,
         };
     }
     match tokio::time::timeout_at(deadline, write).await {
@@ -2878,6 +3106,7 @@ async fn media_write(
             accepted: false,
             transmitted: false,
             timed_out: true,
+            twcc_ticket: None,
         },
     }
 }
@@ -5445,8 +5674,8 @@ mod tests {
                 sequence.into(),
                 &[SymbolTypeTcc::PacketReceivedSmallDelta],
             );
-            observe_subscriber_twcc(&dst, &endpoint, &report);
-            observe_subscriber_twcc(&dst, &endpoint, &report); // duplicate BUNDLE read
+            let _ = observe_subscriber_twcc(&dst, &endpoint, &report);
+            let _ = observe_subscriber_twcc(&dst, &endpoint, &report); // duplicate BUNDLE read
         }
         // Only first reached the negotiated extension, write owner and current route.
         assert_eq!(RTP_TWCC_AUDIO_RECEIVED.load(Ordering::Relaxed) - before, 1);
@@ -7221,7 +7450,7 @@ mod tests {
             let dst = key(&target);
             let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
             let mut receiver = RtpEndpoint::new(Weak::new());
-            if mode == "twcc" {
+            if mode.starts_with("twcc") {
                 receiver.twcc = Some(Mutex::new(TwccLedger::default()));
             }
             let subscriber = Arc::new(receiver);
@@ -7287,6 +7516,7 @@ mod tests {
                     accepted: false,
                     transmitted: false,
                     timed_out: true,
+                    twcc_ticket: None,
                 }
             } else {
                 RtpWriteOutcome::from_write(Ok(bytes))
@@ -7504,6 +7734,257 @@ mod tests {
         assert!(burst.motion_window(epoch, 1_100).is_none());
     }
 
+    async fn twcc_repair_packet(
+        case: &AudioPaddingCase,
+        seq: u16,
+        at: u64,
+        mode: &str,
+    ) -> (usize, webrtc::rtp::packet::Packet, LegStamp) {
+        let stamp = case
+            .subscriber
+            .audio_history
+            .lock()
+            .unwrap()
+            .stamp(&case.publisher, &case.subscriber);
+        let mut packet = short_route_packet(seq);
+        if mode == "padding" {
+            packet.payload = bytes::Bytes::new();
+        }
+        let ticket = {
+            let mut ledger = case.subscriber.twcc.as_ref().unwrap().lock().unwrap();
+            let ticket = ledger.reserve(RtpRouteKind::Audio, &case.publisher, stamp, &packet, at);
+            ledger.mark_primary(
+                ticket,
+                if mode == "retry" {
+                    None
+                } else {
+                    Some(case.revision)
+                },
+            );
+            if mode != "no-wire" {
+                ledger.mark_wire(ticket, seq);
+            }
+            ledger.complete(ticket, mode != "failed");
+            ticket
+        };
+        let mut outcome =
+            RtpWriteOutcome::from_write(Ok(usize::from(mode != "no-history" && mode != "failed")));
+        outcome.twcc_ticket = Some(if mode == "wrong-ticket" {
+            ticket + 1
+        } else {
+            ticket
+        });
+        record_subscriber_egress(
+            (&case.src, &case.publisher),
+            (&case.dst, &case.subscriber),
+            RtpRouteKind::Audio,
+            stamp,
+            &packet,
+            &outcome,
+        )
+        .await;
+        (ticket, packet, stamp)
+    }
+
+    #[tokio::test]
+    async fn twcc_exact_lost_speech_write_reaches_existing_repair_owner() {
+        let case = AudioPaddingCase::new("twcc-repair-baseline");
+        let now = now_ms();
+        let (ticket, original, stamp) = twcc_repair_packet(&case, 100, now, "exact").await;
+        let report =
+            twcc_fixture_report(twcc_seq(ticket), 1, 1, &[SymbolTypeTcc::PacketNotReceived]);
+        let row = observe_subscriber_twcc_at(&case.dst, &case.subscriber, &report, now + 20)
+            .expect("exact actual lost current speech must reach repair owner");
+        assert!(
+            observe_subscriber_twcc_at(&case.dst, &case.subscriber, &report, now + 20).is_none(),
+            "BUNDLE/replay cannot repair twice"
+        );
+        let (id, owner, packet) =
+            select_current_twcc_audio_repair(&case.dst, &case.subscriber, &row, now + 20)
+                .expect("existing exact history slot");
+        assert!(Arc::ptr_eq(&owner, &case.publisher));
+        assert_eq!(packet.header, original.header);
+        assert_eq!(packet.payload, original.payload);
+        assert!(
+            select_current_twcc_audio_repair(&case.dst, &case.subscriber, &row, now + 21).is_none(),
+            "optional repair rate/cooldown cannot repeat"
+        );
+        let (nack, _, counts) =
+            case.subscriber
+                .audio_history
+                .lock()
+                .unwrap()
+                .answer_nack(&[100], now + 21, 0);
+        assert!(nack.is_empty());
+        assert_eq!(counts.cooldown, 1, "ordinary NACK shares the same cooldown");
+        // The real local track is unbound here. A selected/accepted packet
+        // must never count as a successful transmission without actual bytes.
+        let before = case.subscriber.flow[0]
+            .repair
+            .written
+            .load(Ordering::Relaxed);
+        let write = write_subscriber_repair(
+            (&id, &owner),
+            (&case.dst, &case.subscriber),
+            RtpRouteKind::Audio,
+            stamp,
+            &packet,
+            Some(tokio::time::Instant::now() + RTP_SPEECH_REPAIR_BATCH_TIMEOUT),
+            Some(&row),
+        )
+        .await;
+        assert_eq!(write, Some(false));
+        assert_eq!(
+            case.subscriber.flow[0]
+                .repair
+                .written
+                .load(Ordering::Relaxed),
+            before
+        );
+        // Admission remains required by the real RTCP service, not by a
+        // successful selection alone. No actual network peer in this unit.
+        serve_twcc_audio_repair(&case.dst, &case.subscriber, &row).await;
+        assert_eq!(
+            case.subscriber.flow[0]
+                .repair
+                .selected
+                .load(Ordering::Relaxed),
+            0
+        );
+        case.cleanup();
+    }
+
+    #[tokio::test]
+    async fn twcc_audio_repair_cannot_bypass_existing_route_quota() {
+        let case = AudioPaddingCase::new("twcc-repair-quota");
+        let now = now_ms();
+        let (ticket, _, stamp) = twcc_repair_packet(&case, 100, now, "exact").await;
+        let row = observe_subscriber_twcc_at(
+            &case.dst,
+            &case.subscriber,
+            &twcc_fixture_report(twcc_seq(ticket), 1, 1, &[SymbolTypeTcc::PacketNotReceived]),
+            now + 20,
+        )
+        .unwrap();
+        let (id, owner, packet) =
+            select_current_twcc_audio_repair(&case.dst, &case.subscriber, &row, now + 20).unwrap();
+        let charged = Arc::new(AtomicU64::new(0));
+        let count = charged.clone();
+        let target = SessionId::from_opaque(ucr_model::OpaqueId::new(&case.dst).unwrap());
+        set_rtp_routes(
+            &case.source,
+            Some(vec![target]),
+            None,
+            None,
+            Some(Arc::new(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                false
+            })),
+        );
+        let outcome = write_subscriber_repair(
+            (&id, &owner),
+            (&case.dst, &case.subscriber),
+            RtpRouteKind::Audio,
+            stamp,
+            &packet,
+            Some(tokio::time::Instant::now() + RTP_SPEECH_REPAIR_BATCH_TIMEOUT),
+            Some(&row),
+        )
+        .await;
+        assert_eq!(charged.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            outcome, None,
+            "quota-denied optional repair must not reach writer"
+        );
+        assert_eq!(
+            case.subscriber.flow[0]
+                .repair
+                .written
+                .load(Ordering::Relaxed),
+            0
+        );
+        case.cleanup();
+    }
+
+    #[tokio::test]
+    async fn twcc_audio_repair_retires_unknown_stale_rebound_duplicate_or_budgeted_feedback() {
+        for mode in [
+            "padding",
+            "failed",
+            "no-wire",
+            "retry",
+            "no-history",
+            "wrong-ticket",
+            "stale",
+            "old-epoch",
+            "source-rebind",
+            "leg-rebind",
+            "route-revoked",
+            "rate",
+        ] {
+            let case = AudioPaddingCase::new(&format!("twcc-repair-{mode}"));
+            let now = now_ms();
+            let (ticket, _, _) = twcc_repair_packet(&case, 100, now, mode).await;
+            if mode == "old-epoch" {
+                case.subscriber
+                    .feedback_epoch
+                    .fetch_add(1, Ordering::Release);
+            }
+            if mode == "source-rebind" {
+                case.publisher.audio_feedback.bind(18);
+            }
+            if mode == "leg-rebind" {
+                case.subscriber
+                    .audio_history
+                    .lock()
+                    .unwrap()
+                    .reset_keep_numbering();
+                case.bind(1);
+            }
+            if mode == "route-revoked" {
+                set_rtp_routes(&case.source, None, None, None, None);
+            }
+            let at = now
+                + if mode == "stale" {
+                    RTP_SPEECH_REPAIR_MAX_AGE_MS + 1
+                } else {
+                    20
+                };
+            let report =
+                twcc_fixture_report(twcc_seq(ticket), 1, 1, &[SymbolTypeTcc::PacketNotReceived]);
+            let row = observe_subscriber_twcc_at(&case.dst, &case.subscriber, &report, at);
+            let selected = row.as_ref().and_then(|row| {
+                select_current_twcc_audio_repair(&case.dst, &case.subscriber, row, at)
+            });
+            if mode == "rate" {
+                assert!(selected.is_some());
+                let (ticket, _, _) = twcc_repair_packet(&case, 101, now, "exact").await;
+                let next = twcc_fixture_report(
+                    twcc_seq(ticket),
+                    2,
+                    2,
+                    &[SymbolTypeTcc::PacketNotReceived],
+                );
+                let candidate =
+                    observe_subscriber_twcc_at(&case.dst, &case.subscriber, &next, at + 30)
+                        .unwrap();
+                assert!(
+                    select_current_twcc_audio_repair(
+                        &case.dst,
+                        &case.subscriber,
+                        &candidate,
+                        at + 30
+                    )
+                    .is_none(),
+                    "no more than one optional attempt per 200ms"
+                );
+            } else {
+                assert!(selected.is_none(), "{mode}");
+            }
+            case.cleanup();
+        }
+    }
+
     #[test]
     fn twcc_real_mixed_receipt_keeps_rr_pressure_and_only_v6_uses_exact_zero() {
         let case = AudioPaddingCase::new("twcc");
@@ -7526,7 +8007,7 @@ mod tests {
             ledger.complete(ticket, true);
         }
         let report = twcc_fixture_report(1, 1, 1, &[SymbolTypeTcc::PacketReceivedSmallDelta; 8]);
-        observe_subscriber_twcc_at(&case.dst, &case.subscriber, &report, at + 150);
+        let _ = observe_subscriber_twcc_at(&case.dst, &case.subscriber, &report, at + 150);
         case.feedback
             .snapshot(at + 150)
             .unwrap()
@@ -7572,7 +8053,7 @@ mod tests {
         );
         // Missing unknown report alone cannot renew stale evidence. A subsequent actual
         // current sample with a skipped report count invalidates the run.
-        observe_subscriber_twcc_at(&case.dst, &case.subscriber, &missing, at + 150);
+        let _ = observe_subscriber_twcc_at(&case.dst, &case.subscriber, &missing, at + 150);
         let ticket = {
             let mut ledger = ledger.lock().unwrap();
             let packet = short_route_packet(108);
@@ -7594,7 +8075,7 @@ mod tests {
             3,
             &[SymbolTypeTcc::PacketReceivedSmallDelta],
         );
-        observe_subscriber_twcc_at(&case.dst, &case.subscriber, &report, at + 170);
+        let _ = observe_subscriber_twcc_at(&case.dst, &case.subscriber, &report, at + 170);
         assert!(
             direct_audio_twcc_observation(&case.src, &case.publisher, at + 170).is_none(),
             "missing report count breaks interval"
@@ -8938,6 +9419,33 @@ mod fast_audio_receipt_tests {
         )
         .await;
         assert!(speech.transmitted && !speech.timed_out);
+    }
+
+    #[tokio::test]
+    async fn optional_speech_repair_yields_at_its_deadline_without_cutting_normal_speech() {
+        let deadline = tokio::time::Instant::now() + RTP_SPEECH_REPAIR_BATCH_TIMEOUT;
+        let stalled =
+            media_write(RtpRouteKind::Audio, Some(deadline), std::future::pending()).await;
+        assert!(stalled.timed_out && !stalled.accepted && !stalled.transmitted);
+        let polled = std::cell::Cell::new(false);
+        let late = media_write(RtpRouteKind::Audio, Some(deadline), async {
+            polled.set(true);
+            Ok(10)
+        })
+        .await;
+        assert!(
+            late.timed_out && !polled.get(),
+            "expired optional repair cannot submit another write"
+        );
+        let normal = media_write(RtpRouteKind::Audio, None, async {
+            tokio::time::sleep(RTP_SPEECH_REPAIR_BATCH_TIMEOUT + Duration::from_millis(5)).await;
+            Ok(10)
+        })
+        .await;
+        assert!(
+            normal.transmitted && !normal.timed_out,
+            "fresh ordinary speech retains its independent writer"
+        );
     }
 
     #[tokio::test]
