@@ -4559,5 +4559,67 @@ await check("R15 paused camera with non-severe videoLossCap>=1 readmits 24k floo
   }
 });
 
+
+await check("R15 single borderline 5-8% RR with >=92% proved uplink preserves voiceFirstReports streak while >=8%, double-severe, or unproved uplink resets",async()=>{
+  for(const mode of ["single-borderline-5.9pct","double-borderline","severe-9pct","unproved-uplink"]){
+    const s=audioQueue(senderWithFeedback(270000)),pc=s.c.peer;
+    const raw=pc.getStats;let recvPkts=400,phase=0;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:"speech",ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",ssrc:18,pliCount:0});
+      Object.assign(rows.get("ia"),{id:"incoming",ssrc:19,packetsReceived:recvPkts,packetsLost:0,packetsDiscarded:0,timestamp:s.now});
+      return rows;};
+    s.c.ucrRtpReceipt=()=>({version:7,flowing:12,delta:8,at:s.now,publisherGeneration:9n,publisherEpoch:1n,
+      publisherMotion:mode==="unproved-uplink"&&phase===2?null:{sent:38,received:36,since:s.now-750,at:s.now-10}});
+    await s.step(3,st=>{st.bwe=270000;st.remoteLoss=0;st.videoLoss=0;recvPkts+=48;});
+    // Pause camera via severe burst
+    await s.step(2,st=>{st.remoteLoss=0.25;st.remoteLost+=12;recvPkts+=48;});
+    const h=H(s);
+    assert.equal(h.quality.target,0,mode+" paused");
+    // Two sub-severe reports build vf=2
+    phase=1;
+    await s.step(2,st=>{st.remoteLoss=0.04;st.remoteLost+=2;st.videoLoss=0;recvPkts+=48;});
+    assert.equal(h.last.cameraRecovery.voiceFirstReports,2,mode+" vf=2");
+    // Phase 2: single borderline 5.9% (or double, or 9%, or unproved uplink)
+    phase=2;
+    await s.step(1,st=>{st.remoteLoss=mode==="severe-9pct"?0.09:15/256;st.remoteLost+=3;st.videoLoss=0;recvPkts+=48;});
+    if(mode==="double-borderline"){
+      await s.step(1,st=>{st.remoteLoss=15/256;st.remoteLost+=3;st.videoLoss=0;recvPkts+=48;});
+    }
+    // Phase 3: next sub-severe 4.7% report (now - voiceFirstSince >= 3000)
+    phase=3;
+    await s.step(1,st=>{st.remoteLoss=12/256;st.remoteLost+=2;st.videoLoss=0;recvPkts+=48;});
+    assert.equal(h.quality.target,mode==="single-borderline-5.9pct"?1:0,mode);
+  }
+});
+
+await check("R15 heldHandoverUplink tolerates a single ICE consent-check in-progress tick and rejects sustained in-progress or high raw loss",async()=>{
+  for(const mode of ["single-check-tick","two-check-ticks","high-raw-loss"]){
+    const s=audioQueue(senderWithFeedback(330000)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let phase=0,pairState="succeeded",repairAt=0;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:"speech",ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",ssrc:18,pliCount:0});
+      if(rows.get("p"))rows.get("p").state=pairState;
+      return rows;};
+    s.c.ucrRtpReceipt=()=>({version:7,flowing:12,delta:8,at:s.now,publisherGeneration:10n,publisherEpoch:2n,
+      merge:phase===1?{raw:mode==="high-raw-loss"?25:5,merged:40,heldSerial:7,reportSerial:50+phase,
+        observedAt:s.now-15,publisherGeneration:10n,publisherEpoch:2n}:null,
+      publisherMotion:{sent:38,received:38,since:repairAt||s.now-750,at:s.now-10}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;});
+    await s.step(2,st=>{st.bwe=330000;st.noFeedback=false;st.remoteLoss=0;st.remoteLost=0;st.videoLoss=0;});
+    const h=H(s);
+    assert.equal(h.quality.target,1,mode+" precondition");
+    repairAt=s.now-3500;
+    pc.__ucrRecoveredPath={at:repairAt,pairId:"p",kind:"handover"};
+    phase=1;
+    pairState="in-progress";
+    await s.step(1,st=>{st.remoteLoss=40/256;st.remoteLost+=15;st.videoLoss=0;});
+    if(mode==="two-check-ticks"){
+      await s.step(1,st=>{st.remoteLoss=40/256;st.remoteLost+=15;st.videoLoss=0;});
+    }
+    assert.equal(h.quality.target,mode==="single-check-tick"?1:0,mode);
+  }
+});
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("r5 path quality: all checks passed");
