@@ -2116,9 +2116,7 @@ async fn forward_track(
         // Publisher-leg header extensions (transport-cc sequence, mid) are
         // hop-local; never replay them on another leg.
         let ingress_bytes = packet.marshal_size();
-        packet.header.extension = false;
-        packet.header.extensions.clear();
-        packet.header.extension_profile = 0;
+        clear_hop_extensions(&mut packet.header);
         for (target_id, target) in &routes {
             if !authorize_packet_egress(
                 (&source_id, &own),
@@ -2169,6 +2167,16 @@ async fn forward_track(
             .await;
         }
     }
+}
+
+/// Publisher extension padding belongs to the publisher's serialized header.
+/// Keeping it after stripping the extension makes a newly attached subscriber
+/// extension disagree with the RTP marshalled length and can reject all media.
+fn clear_hop_extensions(header: &mut webrtc::rtp::header::Header) {
+    header.extension = false;
+    header.extensions.clear();
+    header.extension_profile = 0;
+    header.extensions_padding = 0;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4622,6 +4630,48 @@ mod tests {
                 })
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn forwarding_rebuilds_subscriber_extensions_without_publisher_wire_padding() {
+        use webrtc::util::{Marshal, Unmarshal};
+        for (incoming_id, incoming_payload) in [(3, vec![1, 2]), (7, vec![1]), (9, vec![1, 2, 3])] {
+            let mut original = short_route_packet(42);
+            original.header.version = 2;
+            original
+                .header
+                .set_extension(incoming_id, incoming_payload.into())
+                .unwrap();
+            // Deserialize actual publisher wire, including its RFC8285 padding.
+            let mut packet =
+                webrtc::rtp::packet::Packet::unmarshal(&mut original.marshal().unwrap()).unwrap();
+            let old_padding = packet.header.extensions_padding;
+            let mut previous = packet.clone();
+            previous.header.extension = false;
+            previous.header.extensions.clear();
+            previous.header.extension_profile = 0;
+            previous.header.set_extension(5, vec![3, 4].into()).unwrap();
+            if matches!(old_padding, 1 | 2) {
+                assert!(
+                    previous.marshal().is_err(),
+                    "old forwarding left incompatible publisher padding"
+                );
+            }
+            clear_hop_extensions(&mut packet.header);
+            assert_eq!(packet.header.extensions_padding, 0);
+            packet.header.set_extension(5, vec![3, 4].into()).unwrap();
+            let mut wire = packet
+                .marshal()
+                .expect("fresh subscriber extension must serialize");
+            let reparsed = webrtc::rtp::packet::Packet::unmarshal(&mut wire).unwrap();
+            assert_eq!(reparsed.header.get_extension_ids(), vec![5]);
+            assert_eq!(reparsed.header.get_extension(5).unwrap().as_ref(), &[3, 4]);
+            assert_eq!(reparsed.payload, original.payload);
+            assert_eq!(
+                reparsed.header.sequence_number,
+                original.header.sequence_number
+            );
         }
     }
 
