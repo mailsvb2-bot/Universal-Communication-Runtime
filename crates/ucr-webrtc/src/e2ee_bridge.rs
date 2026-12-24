@@ -387,6 +387,7 @@ const AUDIO_CHANNEL_HELLO: &[u8; 8] = b"UCRAUD03";
 // Existing unordered audio lane; opt-in is a receipt transport capability,
 // never a media admission or an additional receipt stream.
 const AUDIO_RECEIPT_LANE_HINT: &[u8; 8] = b"UCRMAU04";
+const AUDIO_RECEIPT_LANE_HINT_V6: &[u8; 8] = b"UCRMAU06";
 const AUDIO_MAX_BUFFERED: usize = 32_000;
 
 fn accept_receipt_lane_hint(
@@ -394,11 +395,17 @@ fn accept_receipt_lane_hint(
     is_string: bool,
     capable: bool,
     receipt_lane: &AtomicBool,
+    mode: &AtomicU8,
 ) -> bool {
-    if is_string || wire != AUDIO_RECEIPT_LANE_HINT {
+    if is_string || (wire != AUDIO_RECEIPT_LANE_HINT && wire != AUDIO_RECEIPT_LANE_HINT_V6) {
         return false;
     }
     if capable {
+        // Publish the requested schema before making this lane selectable.
+        // V4 fallback cannot downgrade a previously accepted modern schema.
+        if wire == AUDIO_RECEIPT_LANE_HINT_V6 {
+            mode.fetch_max(6, Ordering::AcqRel);
+        }
         receipt_lane.store(true, Ordering::Release);
     }
     true
@@ -492,6 +499,7 @@ async fn create_audio_channel(
     session_id: &SessionId,
     ingress: mpsc::Sender<WebRtcE2eeIngressFrame>,
     receipt_lane: Arc<AtomicBool>,
+    receipt_mode: Option<Arc<AtomicU8>>,
 ) -> Result<Arc<LiveAudioChannel>, crate::WebRtcProviderError> {
     // Audio has its own DataChannel so video bursts cannot HOL-block speech.
     // It must still retransmit: max_retransmits=0 on a TURN path lost 13-14%
@@ -516,6 +524,7 @@ async fn create_audio_channel(
     channel.on_message(Box::new(move |message| {
         let ready = Arc::clone(&ready);
         let receipt_opt_in = Arc::clone(&receipt_opt_in);
+        let receipt_mode = receipt_mode.clone();
         let feedback = feedback.clone();
         let ingress = ingress.clone();
         let session_id = session_id.clone();
@@ -533,12 +542,15 @@ async fn create_audio_channel(
                 }
                 return;
             }
-            if accept_receipt_lane_hint(
-                message.data.as_ref(),
-                message.is_string,
-                ready.load(Ordering::Acquire),
-                &receipt_opt_in,
-            ) {
+            if receipt_mode.as_ref().is_some_and(|mode| {
+                accept_receipt_lane_hint(
+                    message.data.as_ref(),
+                    message.is_string,
+                    ready.load(Ordering::Acquire),
+                    &receipt_opt_in,
+                    mode,
+                )
+            }) {
                 return;
             }
             if !ready.load(Ordering::Acquire)
@@ -739,9 +751,10 @@ fn receipt_transport(legacy_mode: u8, audio_opted_in: bool, audio_open: bool) ->
 impl AudioReceipts {
     fn selection(&self) -> (u8, bool) {
         use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+        let audio_opted_in = self.audio_lane.load(Ordering::Acquire);
         receipt_transport(
-            self.mode.load(Ordering::Relaxed),
-            self.audio_lane.load(Ordering::Acquire),
+            self.mode.load(Ordering::Acquire),
+            audio_opted_in,
             self.audio_channel
                 .upgrade()
                 .is_some_and(|channel| channel.ready_state() == RTCDataChannelState::Open),
@@ -1302,8 +1315,17 @@ pub(crate) async fn create_live_e2ee_data_channel(
     } else {
         None
     };
-    let audio =
-        create_audio_channel(peer_connection, session_id, ingress_tx_audio, receipt_lane).await?;
+    let receipt_mode = unordered
+        .as_ref()
+        .map(|u| Arc::clone(&u.wants_audio_receipts));
+    let audio = create_audio_channel(
+        peer_connection,
+        session_id,
+        ingress_tx_audio,
+        receipt_lane,
+        receipt_mode,
+    )
+    .await?;
     Ok(LiveWebRtcE2eeChannel {
         channel,
         next_message_id: 1,
@@ -1465,6 +1487,7 @@ async fn create_unordered_channel(
             message.is_string,
             true,
             &receipt_lane,
+            &receipt_opt_in,
         ) {
             return Box::pin(async {});
         }
@@ -2319,31 +2342,36 @@ pub(super) mod tests {
         // Same opt-in owner accepts a binary capability on legacy control;
         // the audio lane itself requires its media HELLO before accepting it.
         let opted_in = AtomicBool::new(false);
+        let mode = AtomicU8::new(0);
         assert!(accept_receipt_lane_hint(
             AUDIO_RECEIPT_LANE_HINT,
             false,
             false,
-            &opted_in
+            &opted_in,
+            &mode
         ));
         assert!(!opted_in.load(Ordering::Acquire));
         assert!(!accept_receipt_lane_hint(
             AUDIO_RECEIPT_LANE_HINT,
             true,
             true,
-            &opted_in
+            &opted_in,
+            &mode
         ));
         assert!(!accept_receipt_lane_hint(
             b"UCRMAU04x",
             false,
             true,
-            &opted_in
+            &opted_in,
+            &mode
         ));
         assert!(!opted_in.load(Ordering::Acquire));
         assert!(accept_receipt_lane_hint(
             AUDIO_RECEIPT_LANE_HINT,
             false,
             true,
-            &opted_in
+            &opted_in,
+            &mode
         ));
         assert!(opted_in.load(Ordering::Acquire));
         assert_eq!(
@@ -2354,6 +2382,55 @@ pub(super) mod tests {
             receipt_transport(4, opted_in.load(Ordering::Acquire), true),
             (4, true)
         );
+    }
+
+    #[test]
+    fn modern_receipt_lane_negotiates_schema_before_first_sample() {
+        let opted_in = AtomicBool::new(false);
+        let mode = AtomicU8::new(0);
+        let select = |open| {
+            let opted = opted_in.load(Ordering::Acquire);
+            receipt_transport(mode.load(Ordering::Acquire), opted, open)
+        };
+        assert!(accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT_V6,
+            false,
+            false,
+            &opted_in,
+            &mode
+        ));
+        assert!(!accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT_V6,
+            true,
+            true,
+            &opted_in,
+            &mode
+        ));
+        assert!(!accept_receipt_lane_hint(
+            b"UCRMAU06x",
+            false,
+            true,
+            &opted_in,
+            &mode
+        ));
+        assert_eq!(select(true), (0, false));
+        assert!(accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT_V6,
+            false,
+            true,
+            &opted_in,
+            &mode
+        ));
+        assert_eq!(select(true), (6, true));
+        assert_eq!(select(false), (6, false));
+        assert!(accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT,
+            false,
+            true,
+            &opted_in,
+            &mode
+        ));
+        assert_eq!(select(true), (6, true));
     }
 
     #[test]

@@ -3528,7 +3528,7 @@ function ucrRtpReceipt(pc,now,reset){
     pc.__ucrReceipts=null;return null;
   }
   // Old servers and not-yet-negotiated peers keep the v2 path. Select
-  // audio ONLY after actual V4 delivery; return to legacy only if that
+  // audio ONLY after actual V4+ delivery; return to legacy only if that
   // channel closed, not merely because the proof is momentarily absent.
   const channel=pc.__ucrReceipts?.channel===audio&&audio?audio:legacy;
   if(pc.__ucrReceipts?.channel!==channel)
@@ -3544,14 +3544,17 @@ function ucrRtpReceipt(pc,now,reset){
   if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];state.motionHold=null;state.directional=null;state.merge=null;state.eventProof=null;state.mergeWatermark=null;state.video=null;state.mixed=null;state.audioInterval=null;state.audioIntervalWatermark=null;return null;}
   // Negotiate on the already working control channel even if the optional
   // audio media HELLO was delayed. The peer's unordered channel must be open;
-  // only an actual fresh V4 sample can adopt it. This is not a media HELLO.
+  // only an actual fresh V4+ sample can adopt it. This is not a media HELLO.
   // The audio path is a bounded fallback when legacy control is congested.
   const audioOptIn=legacy&&legacy.bufferedAmount<16000?legacy:
     audio&&typeof e2eeAudioSelected!=="undefined"&&e2eeAudioSelected&&audio.bufferedAmount<16000?audio:null;
   if(audio&&audioOptIn&&state.channel!==audio&&state.audioRequests<3&&state.audioFailures<4&&
      now>=state.audioNextHintAt){
     try{
-      audioOptIn.send(new TextEncoder().encode("UCRMAU04"));state.audioRequests++;state.audioFailures=0;
+      // One message selects both V6 schema and the existing audio receipt lane.
+      // Use the legacy lane opt-in on subsequent bounded retries for old SFUs.
+      const laneHint=state.audioRequests===0?"UCRMAU06":"UCRMAU04";
+      audioOptIn.send(new TextEncoder().encode(laneHint));state.audioRequests++;state.audioFailures=0;
       state.audioNextHintAt=now+750;
     }catch(_){
       state.audioFailures++;state.audioNextHintAt=now+1000*2**(state.audioFailures-1);
@@ -3560,7 +3563,7 @@ function ucrRtpReceipt(pc,now,reset){
   // Each higher receipt version has its own bounded retries; a successful
   // legacy or V2 fallback must not stop negotiation of directional proof.
   // Interleave the least-tried available hints (higher version wins ties).
-  // A modern direct endpoint can opt into V5 immediately. Waiting for a
+  // A modern direct endpoint can opt into V6 immediately. Waiting for a
   // V4 roundtrip first deprives the first real video RR of its interval proof.
   // Older SFUs still receive each compatible fallback on bounded later ticks.
   const desired=direct?[6,5,4,3,2,1]:[1];
