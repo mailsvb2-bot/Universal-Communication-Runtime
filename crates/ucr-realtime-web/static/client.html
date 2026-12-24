@@ -4178,11 +4178,24 @@ function ucrStartNativeRtpHealth(pc){
       bwe*0.75>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000;
     if(mixedBase)mixedFloorUsed={repair:repaired}; // single-use on the verified route
     health.quality.mixedPublisherFloor=mixedBase;
-    if(currentUplink&&cur.aRemoteFresh&&firstAdverseReport&&!downstreamAdverse&&
-       (cur.aRemoteLoss>0.20||directionalFloor)&&
-       Number.isFinite(cur.aRemotePriorAt)&&cur.aRemotePriorAt<=repaired.at){
+    const mixedHandoverSpan=!!repaired&&!!mixed&&cur.aRemoteLoss>0.20&&!cur.aRemoteEcho&&
+      mixed.raw===mixed.merged&&mixed.heldSerial===0&&Math.abs(cur.aRemoteLoss-mixed.raw/256)<1e-8&&
+      Number.isInteger(mixed.reportSerial)&&mixed.reportSerial>0&&
+      mixed.publisherGeneration===receipt.publisherGeneration&&mixed.publisherEpoch===receipt.publisherEpoch&&
+      typeof receipt.publisherGeneration==="bigint"&&typeof receipt.publisherEpoch==="bigint"&&
+      Number.isFinite(mixed.observedAt)&&mixed.observedAt>=repaired.at&&now>=mixed.observedAt&&now-mixed.observedAt<=1500&&
+      Number.isInteger(mixed.expected)&&mixed.expected>=12&&mixed.expected<=512&&Number.isInteger(mixed.received)&&
+      mixed.received<=mixed.expected&&mixed.received/mixed.expected>=0.92;
+    const mixedHandoverActive=mixedHandoverSpan&&directMedia&&!screenSender&&repaired?.kind==="handover"&&
+      repaired.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=2500&&!health.pairChanged&&
+      cur.audioSender&&cur.audioSender===prev?.audioSender&&health.audio.freshPlayout&&!health.audio.queuePressure&&
+      !health.audio.lossPressure&&health.neteq.last?.concealedPct<5&&Number.isFinite(health.neteq.last?.jbMs)&&
+      health.neteq.last.jbMs<300&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01;
+    if(cur.aRemoteFresh&&firstAdverseReport&&
+       ((currentUplink&&!downstreamAdverse&&(cur.aRemoteLoss>0.20||directionalFloor)&&
+          Number.isFinite(cur.aRemotePriorAt)&&cur.aRemotePriorAt<=repaired.at)||mixedHandoverActive)){
       handoverLossReceiptHold={repair:repaired,pairId:selectedPairId,reportAt:now,until:now+1000,
-        directional:cur.aRemoteLoss<=0.20};
+        directional:cur.aRemoteLoss<=0.20,mixedSpan:mixedHandoverSpan};
     }
     // When the repair is verified between independent reports, the first
     // clean report may arrive after an old-path hole. Only an already
@@ -4196,12 +4209,28 @@ function ucrStartNativeRtpHealth(pc){
         until:now+1000,cleanOnly:true};
     }
     const hold=handoverLossReceiptHold;
-    const historicHandoverReceipt=!!hold&&!!currentUplink&&!downstreamAdverse&&hold.repair===repaired&&
+    const historicHandoverReceipt=!!hold&&(!!currentUplink||hold.mixedSpan)&&(!downstreamAdverse||hold.mixedSpan)&&hold.repair===repaired&&
       hold.pairId===selectedPairId&&now<=hold.until&&lastOutboundLossPressureAt===hold.reportAt&&
       (!hold.directional||directionalFloor)&&(!hold.cleanOnly||(cur.aRemoteLoss<0.01&&cleanReports>=1));
     if(!historicHandoverReceipt)handoverLossReceiptHold=null;
+    const checkingHandover=historicHandoverReceipt&&cur.pair==="in-progress"&&prev?.pair==="succeeded"&&
+      !health.pairChanged&&cur.aRemoteFresh&&health.audio.freshPlayout;
+    const heldHandoverUplink=directMedia&&!screenSender&&validBwe&&repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&
+      now>=repaired.at&&now-repaired.at<=8000&&!health.pairChanged&&!document.hidden&&
+      quality===1&&qualityVideoCap===24000&&!qualityProbing&&!smallPicture&&
+      cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
+      canSendCamera()&&!cur.videoCpuLimited&&health.audio.freshPlayout&&!health.audio.queuePressure&&
+      bwe*0.75>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000&&
+      Number.isInteger(receipt?.merge?.raw)&&receipt.merge.raw/256<0.05&&Number.isInteger(receipt.merge.heldSerial)&&receipt.merge.heldSerial>0&&
+      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.25&&Math.abs(cur.aRemoteLoss-receipt.merge.merged/256)<1e-8&&
+      cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
+      ((!!receipt?.publisherMotion&&receipt.publisherMotion.since>=repaired.at&&receipt.publisherMotion.sent>=12&&
+          receipt.publisherMotion.received<=receipt.publisherMotion.sent&&receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&
+          now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450)||
+        (!!fast&&fast.windows>=2&&fast.sent>=8&&Math.abs(fast.received-fast.sent)<=1&&
+          fast.since>=repaired.at&&now>=fast.at&&now-fast.at<=450));
     const recoveringPicture=((firstAdverseReport&&repaired?.kind!=="handover")||cleanAfterRepair||historicHandoverReceipt)&&outboundLevel>=3&&quality>=1&&
-      repaired?.pairId===selectedPairId&&(cur.pair==="succeeded"||checking)&&
+      repaired?.pairId===selectedPairId&&(cur.pair==="succeeded"||checking||checkingHandover)&&
       lastOutboundLossPressureAt>=repaired.at-1250&&lastOutboundLossPressureAt<=repaired.at+2500&&
       (cur.ice==="connected"||cur.ice==="completed")&&cur.dtls==="connected"&&
       health.audio.freshPlayout&&!health.audio.queuePressure&&canSendCamera()&&!cur.videoCpuLimited&&
@@ -4265,14 +4294,37 @@ function ucrStartNativeRtpHealth(pc){
       !qualityProbing&&!smallPicture&&videoLossCap>=1&&videoLossCap<4&&videoProgress&&
       lastSentVideoAt===now&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500&&
       cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01;
+    const vfRecvSpeech=cur.inboundPacketInterval?.received,vfMissSpeech=cur.inboundPacketInterval?.lost;
+    const vfProvedInboundInterval=cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.elapsed>=700&&cur.inboundPacketInterval.elapsed<=1500&&
+      Number.isInteger(vfRecvSpeech)&&vfRecvSpeech>=10&&Number.isInteger(vfMissSpeech)&&vfMissSpeech>=0&&
+      vfMissSpeech/(vfRecvSpeech+vfMissSpeech)<=0.08&&prev&&cur.oA>prev.oA&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&
+      Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
+      Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10&&
+      Number.isFinite(health.neteq.last?.concealedTotalPct)&&health.neteq.last.concealedTotalPct<10&&
+      health.neteq.last?.discarded===0;
+    const vfModerateReceive=health.audio.lossPressure&&!health.audio.lossUncertain&&vfProvedInboundInterval;
+    const vfReceiveConcealmentOk=vfProvedInboundInterval&&vfMissSpeech>0;
+    const vfMeasuredUplink=(!!repairMotion&&repairMotion.windows>=2&&repairMotion.sent>=12&&
+        repairMotion.at-repairMotion.since>=400&&repairMotion.received<=repairMotion.sent&&
+        repairMotion.received/repairMotion.sent>=0.92&&now>=repairMotion.at&&now-repairMotion.at<=450)||
+      (!!receipt?.publisherMotion&&receipt.publisherMotion.sent>=12&&
+        receipt.publisherMotion.received<=receipt.publisherMotion.sent&&
+        receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&
+        now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450);
+    const vfFreshHeldClean=cur.aRemoteEcho&&receipt?.merge?.raw===0&&Number.isInteger(receipt.merge.heldSerial)&&receipt.merge.heldSerial>0&&
+      Number.isFinite(receipt.merge.observedAt)&&now>=receipt.merge.observedAt&&now-receipt.merge.observedAt<=450&&vfMeasuredUplink;
+    const currentSubSevereSpeech=severeLossTicks===0&&(!cur.aRemoteEcho||vfFreshHeldClean)&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&vfMeasuredUplink;
     const voiceFirstSpeechProof=directMedia&&!screenSender&&(quality===0||voiceFirstPicture)&&outboundLevel>0&&
-      (outboundLevel<4||repairedModerate)&&(tierFor>=2||(repairedModerate&&tierFor>=1))&&
+      (outboundLevel<4||repairedModerate||currentSubSevereSpeech)&&
+      (tierFor>=2||((repairedModerate||vfMeasuredUplink)&&(tierFor>=1||lowVideo)))&&
       validBwe&&bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
       (cur.ice==="connected"||cur.ice==="completed")&&!health.pairChanged&&!document.hidden&&
-      canSendCamera()&&!cur.videoCpuLimited&&!health.audio.queuePressure&&!health.audio.lossPressure&&
-      health.audio.freshPlayout&&health.neteq.last?.concealedPct<5&&health.voice.measuredWireBps>0&&
-      receipt?.flowing>=2;
+      canSendCamera()&&!cur.videoCpuLimited&&!health.audio.queuePressure&&
+      (!health.audio.lossPressure||vfModerateReceive)&&
+      health.audio.freshPlayout&&(health.neteq.last?.concealedPct<5||vfReceiveConcealmentOk)&&
+      health.voice.measuredWireBps>0&&receipt?.flowing>=2;
     // Loss/repair may legitimately hold a paused camera below a visual
     // ceiling for six seconds. That ceiling is not evidence that the
     // *speech* path is still unproven. Accumulate the SAME independent
@@ -4282,9 +4334,15 @@ function ucrStartNativeRtpHealth(pc){
     // a fresh current zero video report below. A
     // changed sender, missing/stale ingress, severe report or local
     // pressure discards the overlapping proof, never grants a probe.
+    const overlapIngress=!!repaired&&((fast&&fast.windows>=2&&fast.sent>=8&&Math.abs(fast.received-fast.sent)<=1&&
+        fast.since>=repaired.at&&now>=fast.at&&now-fast.at<=450)||
+      verifiedRepairMotion||
+      (!!receipt?.publisherMotion&&receipt.publisherMotion.since>=repaired.at&&
+        receipt.publisherMotion.sent>=12&&receipt.publisherMotion.received<=receipt.publisherMotion.sent&&
+        receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&
+        now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450));
     const currentOverlapEvidence=voiceFirstSpeechProof&&quality===0&&repairedModerate&&
-      cur.audioSender&&cur.audioSender===prev?.audioSender&&fast&&fast.windows>=2&&fast.sent>=8&&
-      Math.abs(fast.received-fast.sent)<=1&&fast.since>=repaired.at&&now>=fast.at&&now-fast.at<=450&&
+      cur.audioSender&&cur.audioSender===prev?.audioSender&&overlapIngress&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300;
     const cappedSpeechProof=currentOverlapEvidence&&videoLossCap<4;
     // A reduced visual *ceiling* does not forbid its lowest tier. On a
@@ -4314,7 +4372,7 @@ function ucrStartNativeRtpHealth(pc){
     if(overlapRetired||!accumulateVoiceProof||now<voiceFirstReportAt||now-voiceFirstReportAt>2400){
       voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;
     }
-    if(accumulateVoiceProof&&cur.aRemoteFresh){
+    if(accumulateVoiceProof&&(cur.aRemoteFresh||vfFreshHeldClean)){
       voiceFirstSince=voiceFirstSince||now;voiceFirstReportAt=now;
       voiceFirstReports=Math.min(4,voiceFirstReports+1);
     }
@@ -4378,7 +4436,9 @@ function ucrStartNativeRtpHealth(pc){
       (lastSentVideoAt===now||recentPrimedPicture)&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
       (cur.ice==="connected"||cur.ice==="completed")&&!health.pairChanged&&!document.hidden&&
       canSendCamera()&&!cur.videoCpuLimited&&!health.audio.queuePressure&&!health.audio.lossPressure&&
-      health.audio.freshPlayout&&health.neteq.last?.concealedPct<5&&health.voice.measuredWireBps>0;
+      ((health.audio.freshPlayout&&(health.neteq.last?.concealedPct<5||vfReceiveConcealmentOk))||
+        (quality===null&&primedLowStartup&&lastConfirmedPlayoutAt===null&&cur.oA>0&&!health.neteq.last))&&
+      health.voice.measuredWireBps>0;
     const cleanStartupVideo=cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.04;
     // Keep an already running 24k picture over ONE moderate video report,
     // never start one from it. Only with low speech loss, current
@@ -4399,8 +4459,8 @@ function ucrStartNativeRtpHealth(pc){
     const startupBase=admitStartupVideo&&now<startupBaseUntil;
     const historicSevere=outboundLevel>=4;
     const repairProofNeeded=historicSevere||tierFor<2;
-    const currentRepairProof=repairedModerate&&voiceFirstReports>=3&&
-      (voiceFirstPicture||cur.aRemoteFresh)&&(!historicSevere||now-lastOutboundSevereAt>=3000);
+    const currentRepairProof=(repairedModerate||currentSubSevereSpeech)&&voiceFirstReports>=3&&
+      (voiceFirstPicture||cur.aRemoteFresh||vfFreshHeldClean)&&(!historicSevere||now-lastOutboundSevereAt>=3000);
     const resumeBase=voiceFirstCandidate&&voiceFirstSince>0&&now-voiceFirstSince>=3000&&
       (!calmRepairEcho||voiceFirstPicture)&&(!repairProofNeeded||currentRepairProof);
     health.quality.floorCapRetained=retainedCappedBase&&resumeBase;
@@ -4443,7 +4503,14 @@ function ucrStartNativeRtpHealth(pc){
     const boundaryMotion=quality===1&&qualityVideoCap===24000&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&
       cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
       ((!cur.aRemoteEcho&&direction?.fraction===0)||independentBoundary||calmLowEcho)?receipt.retainedMotionIngress:null;
-    const motion=receipt?.motionIngress??boundaryMotion;
+    const pubMotionFallback=cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&
+      receipt?.publisherMotion&&receipt.publisherMotion.sent>=12&&
+      receipt.publisherMotion.at-receipt.publisherMotion.since>=400&&
+      receipt.publisherMotion.received<=receipt.publisherMotion.sent&&
+      receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&
+      now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450?
+      {...receipt.publisherMotion,windows:2}:null;
+    const motion=receipt?.motionIngress??boundaryMotion??pubMotionFallback;
     const motionOverhead=2*8*Math.max(160,health.voice.overheadBytes??160);
     const boundedMotionTrack=pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
       configuredTracks.get(s)===s.track&&s.track.enabled&&s.track.readyState==="live")?.track??null;
@@ -4502,7 +4569,9 @@ function ucrStartNativeRtpHealth(pc){
        echoDirection.observedAt<=echoFloor.at&&now-echoDirection.observedAt<=1500&&
        Number.isFinite(echoDirection.receivedAt)&&echoDirection.observedAt<=echoDirection.receivedAt&&
        now>=echoDirection.receivedAt&&now-echoDirection.receivedAt<=450)&&
-      (!!receipt.motionIngress&&receipt.motionIngress.sent===receipt.motionIngress.received||canonicalHeldMotion);
+      (!!receipt.motionIngress&&receipt.motionIngress.sent>=12&&receipt.motionIngress.received<=receipt.motionIngress.sent&&receipt.motionIngress.received/receipt.motionIngress.sent>=0.92||
+       !!currentPublisherMotion&&currentPublisherMotion.sent>=12&&currentPublisherMotion.received===currentPublisherMotion.sent&&now>=currentPublisherMotion.at&&now-currentPublisherMotion.at<=450||
+       canonicalHeldMotion);
     // The primed camera already encoded and sealed frames BEFORE the
     // controller's first tier assignment. Treat that exact still-live
     // track as an existing bounded picture, not an unstarted camera.
@@ -4524,7 +4593,7 @@ function ucrStartNativeRtpHealth(pc){
     const primedMotion=quality===null&&primedLowStartup&&(startupPrimeObserved||primedFlowing)&&
       motion&&motion.since>=startupPrimeAt&&cur.sealedVideo>startupPrimeSealed&&
       pc.getSenders().some(s=>!s.__ucrScreen&&s.track===startupPrimedTrack&&s.track.enabled&&s.track.readyState==="live");
-    const existingMotion=quality===1&&qualityVideoCap===24000&&boundedMotionTrack;
+    const existingMotion=quality===1&&qualityVideoCap>=24000&&qualityVideoCap<=100000&&!qualityProbing&&!smallPicture&&boundedMotionTrack;
     // The verified new route can carry a 24k picture despite a modest
     // remote video RR. A tier-3 ceiling is a reduction of the maximum
     // resolution, not a veto of tier 1. This only retains an already
@@ -4586,7 +4655,7 @@ function ucrStartNativeRtpHealth(pc){
       missingSpeech/(receivedSpeech+missingSpeech)<=0.08&&cur.oA>prev.oA&&
       health.audio.freshPlayout&&!health.audio.queuePressure&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
-      health.neteq.last?.concealedPct<5&&health.neteq.last?.concealedTotalPct<5&&health.neteq.last?.discarded===0;
+      health.neteq.last?.concealedPct<10&&health.neteq.last?.concealedTotalPct<10&&health.neteq.last?.discarded===0;
     // Keep a single ordered proof decision. Diagnostics expose only the
     // failed guard and bounded counts/booleans from THIS stats sample, not
     // sender identities, timestamps or a cached prior camera decision.
@@ -4673,7 +4742,7 @@ function ucrStartNativeRtpHealth(pc){
     health.quality.directionalReceiveFloor=!!(retainMeasuredMotion&&receiveSpeechFloor);
     health.quality.motionFloorBridge=!!(retainMeasuredMotion&&floorBridge&&!independentMotion);
     health.quality.publisherMotionRetained=!!(retainMeasuredMotion&&canonicalHeldMotion&&retainedModerateEcho);
-    if(retainMeasuredMotion&&existingMotion&&cur.aRemoteFresh&&!cur.aRemoteEcho&&receipt?.motionIngress&&independentMotion&&
+    if(retainMeasuredMotion&&existingMotion&&cur.aRemoteFresh&&!cur.aRemoteEcho&&(receipt?.motionIngress||pubMotionFallback)&&independentMotion&&
        cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&typeof receipt.publisherGeneration==="bigint"&&typeof receipt.publisherEpoch==="bigint"){
       const held=Number.isInteger(direction?.serial)&&direction.serial>0&&Math.abs(direction.fraction/256-cur.aRemoteLoss)<1e-8&&
         Number.isFinite(direction.observedAt)&&now>=direction.observedAt&&now-direction.observedAt<=1500?direction.serial:null;
@@ -4766,7 +4835,7 @@ function ucrStartNativeRtpHealth(pc){
     if(!sparseVideoRetained&&!startupVideoHold)sparseVideoLossHold=null;
     health.quality.sparseVideoRetained=sparseVideoRetained;
     health.quality.sparseVideoInterval=provenSparse?{serial:interval.serial,expected:interval.expected,lost:interval.lost}:null;
-    const basePicture=mixedBase||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold;
+    const basePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold;
     if(basePicture)target=1;
     else if(voiceFirstPicture&&outboundLevel>0)target=0;
     else if(outboundLevel>=2)target=retainLow?1:Math.min(target,Math.max(0,tierFor-1));
@@ -5328,7 +5397,7 @@ function ucrStartNativeRtpHealth(pc){
     // its frame cadence. Only independent measured evidence earns more.
     const motionCeiling=cur.aRemoteLoss>=0.05?10:15;
     const measuredCadence=Math.max(budgetedCadence(0.85,8),budgetedCadence(0.75,motionCeiling));
-    const motionTargetFps=cur.aRemoteEcho||!receipt?.motionIngress||receiveSpeechFloor?Math.min(qualityVideoFps??5,measuredCadence):measuredCadence;
+    const motionTargetFps=cur.aRemoteEcho||(!receipt?.motionIngress&&!pubMotionFallback)||receiveSpeechFloor?Math.min(qualityVideoFps??5,measuredCadence):measuredCadence;
     // The first borderline speech RR already permits a primed moving
     // picture with exact ingress proof. When independent measured motion
     // also fits the stricter 0.75 wire reserve, do not shadow it down to
