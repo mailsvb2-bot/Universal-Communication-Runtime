@@ -5381,7 +5381,8 @@ function ucrStartNativeRtpHealth(pc){
       (canonicalVeto&&canonicalVeto!=="camera-owner"?canonicalVeto:
         !speechCarriesBase&&canonicalVeto&&canonicalVeto!=="camera-owner"?canonicalVeto:
         speechCarriesBase?"return-window":(canonicalLastVeto??"base-veto")):legacyArbiterReason;
-    health.quality.cameraArbiter={action:arbiterHoldBase?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
+    health.quality.cameraArbiter={action:target===0?"drop":arbiterHoldBase?"hold":(quality===0&&!basePicture)?"return":"allow",
+      decisionInputs:{tierFor,target,priorQuality:quality,outboundLevel,videoLossCap,bwe,measuredVoiceWireBps:health.voice.measuredWireBps,packetMs,basePicture:!!basePicture,canonicalBaseHold:!!canonicalBaseHold,canonicalReturn:!!canonicalReturn,canonicalWireOk:!!canonicalWireOk,flowingPicture:!!flowingPicture,promotionBlock},
       reason:honestArbiterReason,speechCarriesBase:!!speechCarriesBase,existingCamera:!!existingCamera,baseVeto:canonicalVeto,
       decisionContextReason:canonicalVeto==="decision-context"?decisionContextReasons:[],decisionContextHold:!!decisionContextHold};
     const arbiterStepDownAudio=arbiterHoldBase&&arbiterStepDownVoice;
