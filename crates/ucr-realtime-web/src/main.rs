@@ -759,6 +759,9 @@ fn first_party_static_response(path: &str) -> Option<HttpResponse> {
         "/audio-playout-worklet.js" => {
             static_script_response(include_str!("../static/audio-playout-worklet.js"))
         }
+        "/e2ee-rtp-worker.js" => {
+            static_script_response(include_str!("../static/e2ee-rtp-worker.js"))
+        }
         "/favicon.ico" => favicon_response(),
         _ => return None,
     })
@@ -5524,7 +5527,7 @@ mod tests {
         // ICE refresh must keep the construction-time E2EE transform flag.
         // Both branches retain the privacy-filtered ICE configuration.
         assert!(CLIENT_HTML.contains(
-            "pc.setConfiguration(typeof ucrNativeRtpMode!==\"undefined\"&&ucrNativeRtpMode?{...config,encodedInsertableStreams:true}:config);"
+            "pc.setConfiguration(pc.__ucrEncodedInsertableStreams?{...config,encodedInsertableStreams:true}:config);"
         ));
         assert!(CLIENT_HTML.contains("Endpoint E2EE adapter failed; encrypted transport closed"));
         // Closing the encrypted DataChannel is terminal for its old media
@@ -5702,6 +5705,21 @@ mod tests {
         assert!(reference_media_asset("/endpoint-wasm/../private.key").is_none());
         assert!(reference_media_asset("/endpoint-media/signing-seed").is_none());
         assert!(reference_media_asset("/client.html").is_none());
+    }
+
+    #[test]
+    fn e2ee_rtp_worker_static_route_serves_script_transform_worker() {
+        let response = first_party_static_response("/e2ee-rtp-worker.js")
+            .expect("worker script route");
+        assert_eq!(response.status(), StatusCode::OK);
+        let ct = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("javascript"), "unexpected content-type: {ct}");
+        let worker = include_str!("../static/e2ee-rtp-worker.js");
+        assert!(worker.contains("self.onrtctransform"));
     }
 
     #[test]

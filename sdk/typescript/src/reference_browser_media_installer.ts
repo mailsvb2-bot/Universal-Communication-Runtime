@@ -84,4 +84,4 @@ export { createUcrContactCallJourney } from "./contact_call_journey.ts";
 
 // PROTOTYPE (UCR_MEDIA_TRANSPORT=rtp, default off): endpoint E2EE on native
 // RTP frames through encoded transforms; same adapter, keys and checks.
-export { installUcrNativeRtpE2ee, ucrNativeRtpE2eeCounters } from "./native_rtp_e2ee.ts";
+export { installUcrNativeRtpE2ee, selectUcrNativeRtpTransformMode, ucrNativeRtpE2eeCounters } from "./native_rtp_e2ee.ts";

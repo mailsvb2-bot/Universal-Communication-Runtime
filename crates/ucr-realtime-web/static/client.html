@@ -5577,23 +5577,30 @@ function ucrStartNativeRtpHealth(pc){
         configuredTracks.delete(sender);
         const params=sender.getParameters();
         if(!params.encodings?.length){if(kind==="video"&&track.enabled)cameraSettled=false;continue;}
-        const videoParams=encodings=>({...caps[target],maxBitrate:Math.max(1,Math.floor(cameraCap/encodings)),
-          active:target!==0&&cameraCap>0&&track.enabled&&track.readyState==="live"&&
-            (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())});
+        const videoParams=(encodings,allowScalability=true)=>{
+          const active=target!==0&&cameraCap>0&&track.enabled&&track.readyState==="live"&&
+            (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent());
+          const mode=allowScalability&&typeof ucrVideoScalabilityMode==="function"
+            ?ucrVideoScalabilityMode("video",!!sender.__ucrScreen,active):undefined;
+          const out={...caps[target],maxBitrate:Math.max(1,Math.floor(cameraCap/encodings)),active};
+          if(mode)out.scalabilityMode=mode;
+          return out;
+        };
         for(const enc of params.encodings){
-          if(kind==="video")Object.assign(enc,videoParams(params.encodings.length),{priority:"low",networkPriority:"low"});
+          if(kind==="video")Object.assign(enc,videoParams(params.encodings.length,true),{priority:"low",networkPriority:"low"});
           else Object.assign(enc,{maxBitrate:audioCap,priority:"high",networkPriority:"high"});
         }
         try{await sender.setParameters(params);}
         catch(error){
           if(!owned()||restarting||screenSender&&screenSender.track!==screenTrack)return;
-          // Some implementations reject networkPriority. Retain the bitrate
+          // Some implementations reject networkPriority or scalabilityMode. Retain the bitrate
           // cap and encoder priority without disabling E2EE or renegotiating.
           const fallback=sender.getParameters();
           if(!fallback.encodings?.length){if(kind==="video"&&track.enabled)cameraSettled=false;continue;}
           for(const enc of fallback.encodings){
             delete enc.networkPriority;
-            if(kind==="video")Object.assign(enc,videoParams(fallback.encodings.length));
+            delete enc.scalabilityMode;
+            if(kind==="video")Object.assign(enc,videoParams(fallback.encodings.length,false));
             else enc.maxBitrate=audioCap;
           }
           await sender.setParameters(fallback);
@@ -7557,6 +7564,41 @@ function ucrSoftNetworkRecoveryEnabled(){
     return localStorage.getItem("ucrSoftNetworkRecovery")==="1";
   }catch(_){return false;}
 }
+// Opt-in W3C RTCRtpScriptTransform + Dedicated Web Worker for native RTP E2EE.
+// Default off on Chromium so existing createEncodedStreams behavior is unchanged;
+// browsers without createEncodedStreams (Safari/Firefox) still auto-select it.
+function ucrE2eeScriptTransformEnabled(){
+  try{
+    const root=typeof window!=="undefined"?window:undefined;
+    if(root&&root.UCR_E2EE_SCRIPT_TRANSFORM===true)return true;
+    if(root&&root.UCR_E2EE_SCRIPT_TRANSFORM===false)return false;
+    if(typeof localStorage==="undefined")return false;
+    return localStorage.getItem("UCR_E2EE_SCRIPT_TRANSFORM")==="1";
+  }catch(_){return false;}
+}
+function ucrNativeRtpNeedsEncodedInsertableStreams(){
+  if(!ucrNativeRtpMode)return false;
+  const hasScriptTransform=typeof RTCRtpScriptTransform==="function"&&typeof Worker==="function";
+  const hasEncodedStreams=typeof RTCRtpSender!=="undefined"&&typeof RTCRtpSender.prototype?.createEncodedStreams==="function"&&
+    typeof RTCRtpReceiver!=="undefined"&&typeof RTCRtpReceiver.prototype?.createEncodedStreams==="function";
+  if(ucrE2eeScriptTransformEnabled()&&hasScriptTransform)return false;
+  if(hasEncodedStreams)return true;
+  if(hasScriptTransform)return false;
+  return true;
+}
+// Opt-in VP8 temporal scalability (L1T2) for active camera video. Default off.
+function ucrVideoL1T2Enabled(){
+  try{
+    const root=typeof window!=="undefined"?window:undefined;
+    if(root&&root.UCR_VIDEO_L1T2===true)return true;
+    if(root&&root.UCR_VIDEO_L1T2===false)return false;
+    if(typeof localStorage==="undefined")return false;
+    return localStorage.getItem("UCR_VIDEO_L1T2")==="1";
+  }catch(_){return false;}
+}
+function ucrVideoScalabilityMode(kind,isScreen,active,enabled=ucrVideoL1T2Enabled()){
+  return enabled&&kind==="video"&&!isScreen&&active?"L1T2":undefined;
+}
 const UCR_SOFT_NETWORK_GRACE_MS=20000;
 let ucrSoftNetworkTimer=null,ucrSoftNetworkGeneration=0;
 function cancelSoftNetworkGrace(){
@@ -8133,7 +8175,7 @@ function teardownPeer(options){
     }
   else closeE2eeTransport();
   if(typeof ucrShowRelayRoute==="function")ucrShowRelayRoute(null);
-  if(peer){peer.onicecandidate=null;peer.ontrack=null;peer.ondatachannel=null;peer.onconnectionstatechange=null;peer.close();peer=null;}
+  if(peer){try{peer.__ucrNativeRtpWorkerCleanup?.();}catch(_){}peer.onicecandidate=null;peer.ontrack=null;peer.ondatachannel=null;peer.onconnectionstatechange=null;peer.close();peer=null;}
   ucrNativeRtpFrameLoop++;if(ucrNativeRtpAudio)ucrNativeRtpAudio.srcObject=null;
   if(typeof ucrNativeAudioPlayAttempt!=="undefined")ucrNativeAudioPlayAttempt=null;
   remoteStream=null;ui.remoteVideo.srcObject=null;ui.webrtcState.textContent="Idle";
@@ -8440,8 +8482,11 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
   let pc;
   try{
     ucrNativeRtpMode=ucrOfferUsesNativeRtp(offer.sdp);
-    // Chrome's encoded-transform API must be enabled at construction.
-    pc=new RTCPeerConnection(ucrNativeRtpMode?{...rtcConfig,encodedInsertableStreams:true}:rtcConfig);
+    // Chrome's legacy encoded-transform API must be enabled at construction,
+    // while W3C RTCRtpScriptTransform requires omitting encodedInsertableStreams.
+    const useEncodedInsertable=typeof ucrNativeRtpNeedsEncodedInsertableStreams==="function"?ucrNativeRtpNeedsEncodedInsertableStreams():!!ucrNativeRtpMode;
+    pc=new RTCPeerConnection(useEncodedInsertable?{...rtcConfig,encodedInsertableStreams:true}:rtcConfig);
+    pc.__ucrEncodedInsertableStreams=useEncodedInsertable;
     if(mode==="private")ucrRequireRelay(pc);
     if(typeof ucrAttachIceGatherDiagnostics==="function")
       ucrAttachIceGatherDiagnostics(pc,rtcConfig,mode);
@@ -8629,7 +8674,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       ensureOwnedPeer();
       const mediaTransceivers=pc.getTransceivers().filter(t=>["audio","video"].includes(t.receiver.track?.kind));
       if(pc.__ucrScreenMid!=null&&mediaTransceivers.filter(t=>t.mid===pc.__ucrScreenMid&&t.receiver.track.kind==="video").length!==1)throw new Error("Invalid screen transceiver");
-      if(mediaTransceivers.length<2||module.installUcrNativeRtpE2ee(pc,()=>peer===pc&&generation===mediaCaptureGeneration?ucrNativeRtpEndpoint():null,{screenMid:pc.__ucrScreenMid})!==mediaTransceivers.length)throw new Error("Native E2EE RTP transforms incomplete; refusing plaintext RTP");
+      if(mediaTransceivers.length<2||module.installUcrNativeRtpE2ee(pc,()=>peer===pc&&generation===mediaCaptureGeneration?ucrNativeRtpEndpoint():null,{screenMid:pc.__ucrScreenMid,preferScriptTransform:typeof ucrE2eeScriptTransformEnabled==="function"&&ucrE2eeScriptTransformEnabled(),workerUrl:"/e2ee-rtp-worker.js"})!==mediaTransceivers.length)throw new Error("Native E2EE RTP transforms incomplete; refusing plaintext RTP");
       pc.__ucrNativeRtpTransforms=true;
       ucrStartNativeRtpHealth(pc);
       for(const transceiver of pc.getTransceivers()){
@@ -8687,7 +8732,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     // including after Leave or grant replacement. Never tear down a newer peer.
     try{
       if(peer===pc)teardownPeer({keepAdapter:true,failedNegotiation:true});
-      else pc.close();
+      else {try{pc.__ucrNativeRtpWorkerCleanup?.();}catch(_){}pc.close();}
     }catch(cleanupError){
       ucrRecordDiagnostic("WebRTC local negotiation cleanup failed: "+
         ucrDiagnosticReason(String(cleanupError?.message||cleanupError)),"webrtc");
@@ -8750,7 +8795,7 @@ async function restartIce(){
     // RTP peer is created with encodedInsertableStreams, and omitting it is an
     // "unsupported modification" that made every ICE restart throw and fall
     // back to a full peer rebuild. Only ICE servers/policy are refreshed.
-    pc.setConfiguration(typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode?{...config,encodedInsertableStreams:true}:config);
+    pc.setConfiguration(pc.__ucrEncodedInsertableStreams?{...config,encodedInsertableStreams:true}:config);
     if(mode==="private")ucrRequireRelay(pc);
     ucrRecordDiagnostic("ICE restart refreshed canonical TURN configuration","webrtc");
     // Never interleave with a local voice re-answer; keep its packet duration.

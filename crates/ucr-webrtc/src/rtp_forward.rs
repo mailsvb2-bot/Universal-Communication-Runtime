@@ -394,6 +394,38 @@ fn vp8_frame_start_payload_offset(payload: &[u8]) -> Option<usize> {
     (offset < payload.len()).then_some(offset)
 }
 
+/// VP8 temporal layer ID (`TID`, 0..=3) from RFC 7741 when `X=1` and `T=1`
+/// (used by `scalabilityMode: "L1T2"` where T0 is the base layer and T1 is
+/// the droppable non-reference enhancement layer).
+#[cfg(test)]
+fn vp8_temporal_layer_id(payload: &[u8]) -> Option<u8> {
+    let first = *payload.first()?;
+    if first & 0x80 == 0 {
+        return None;
+    }
+    let ext = *payload.get(1)?;
+    if ext & 0x20 == 0 {
+        return None;
+    }
+    let mut offset = 2;
+    if ext & 0x80 != 0 {
+        let picture = *payload.get(offset)?;
+        offset += if picture & 0x80 != 0 { 2 } else { 1 };
+    }
+    if ext & 0x40 != 0 {
+        offset += 1;
+    }
+    let tid_byte = *payload.get(offset)?;
+    Some((tid_byte >> 6) & 0x03)
+}
+
+/// Whether the RFC 7741 VP8 descriptor marks the packet as a non-reference
+/// frame (`N=1`, bit 5 of byte 0 — set on L1T2 T1 enhancement frames).
+#[cfg(test)]
+fn vp8_is_non_reference(payload: &[u8]) -> bool {
+    payload.first().is_some_and(|first| first & 0x20 != 0)
+}
+
 /// Content-free retransmission observations for an active subscriber leg.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RtpRepairCounters {
@@ -7364,6 +7396,53 @@ mod tests {
         let before = RTP_VIDEO_FRAME_STARTS_SEALED.load(Ordering::Relaxed);
         observe_sealed_payload(RtpRouteKind::Video, &sealed);
         assert!(RTP_VIDEO_FRAME_STARTS_SEALED.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn vp8_l1t2_temporal_descriptors_and_sealed_observation() {
+        // L1T2 keyframe (T0, reference): X=1, N=0, S=1, PID=0 => 0x90
+        // ext: I=1 (0x80) | L=1 (0x40) | T=1 (0x20) => 0xE0
+        // 15-bit PictureID = 0x0105 => [0x81, 0x05]
+        // TL0PICIDX = 0x12
+        // TID=0, Y=1, KEYIDX=0 => 0x20
+        // VP8 clear keyframe header (10 bytes, bit0=0) + UCR sealed magic
+        let mut kf = vec![0x90, 0xE0, 0x81, 0x05, 0x12, 0x20];
+        kf.extend_from_slice(&[0x00, 0x01, 0x02, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]);
+        kf.extend_from_slice(UCR_SEALED_FRAME_MAGIC);
+        assert_eq!(vp8_frame_start_payload_offset(&kf), Some(6));
+        assert_eq!(vp8_picture_id(&kf), Some(0x0105));
+        assert_eq!(vp8_temporal_layer_id(&kf), Some(0));
+        assert!(!vp8_is_non_reference(&kf));
+        let before_kf = RTP_VIDEO_FRAME_STARTS_SEALED.load(Ordering::Relaxed);
+        observe_sealed_payload(RtpRouteKind::Video, &kf);
+        assert!(RTP_VIDEO_FRAME_STARTS_SEALED.load(Ordering::Relaxed) > before_kf);
+
+        // L1T2 T1 non-reference delta: X=1, N=1 (0x20), S=1 (0x10) => 0xB0
+        // ext: I=1 | L=1 | T=1 => 0xE0, 15-bit PictureID = 0x0106 => [0x81, 0x06]
+        // TL0PICIDX = 0x12, TID=1 (0x40) | Y=1 (0x20) => 0x60
+        // VP8 clear delta header (3 bytes, bit0=1) + compact wire byte (0xA0)
+        let mut t1 = vec![0xB0, 0xE0, 0x81, 0x06, 0x12, 0x60, 0x01, 0x02, 0x03, 0xA0];
+        t1.extend_from_slice(&[0x55; 120]);
+        assert_eq!(vp8_frame_start_payload_offset(&t1), Some(6));
+        assert_eq!(vp8_picture_id(&t1), Some(0x0106));
+        assert_eq!(vp8_temporal_layer_id(&t1), Some(1));
+        assert!(vp8_is_non_reference(&t1));
+        let before_t1 = RTP_VIDEO_FRAME_STARTS_SEALED.load(Ordering::Relaxed);
+        observe_sealed_payload(RtpRouteKind::Video, &t1);
+        assert!(RTP_VIDEO_FRAME_STARTS_SEALED.load(Ordering::Relaxed) > before_t1);
+
+        // L1T2 T0 base-layer delta with 7-bit PictureID: X=1, N=0, S=1 => 0x90
+        // ext: I=1 | L=1 | T=1 => 0xE0, 7-bit PictureID = 0x07
+        // TL0PICIDX = 0x13, TID=0 | Y=1 => 0x20
+        t1 = vec![0x90, 0xE0, 0x07, 0x13, 0x20, 0x01, 0x02, 0x03];
+        t1.extend_from_slice(UCR_SEALED_FRAME_MAGIC);
+        assert_eq!(vp8_frame_start_payload_offset(&t1), Some(5));
+        assert_eq!(vp8_picture_id(&t1), Some(7));
+        assert_eq!(vp8_temporal_layer_id(&t1), Some(0));
+        assert!(!vp8_is_non_reference(&t1));
+        let before_t0 = RTP_VIDEO_FRAME_STARTS_SEALED.load(Ordering::Relaxed);
+        observe_sealed_payload(RtpRouteKind::Video, &t1);
+        assert!(RTP_VIDEO_FRAME_STARTS_SEALED.load(Ordering::Relaxed) > before_t0);
     }
 
     #[test]

@@ -107,6 +107,7 @@ export const ucrNativeRtpE2eeCounters = {
   sealedAudioBytes: 0, plainAudioBytes: 0,
   audioSealWindowMaxMs: 0, audioOpenWindowMaxMs: 0, audioRecvGapWindowMaxMs: 0,
   audioSealSlow: 0, audioOpenSlow: 0,
+  transformMode: "none" as "none" | "encoded-streams" | "script-transform",
 };
 /** One voice frame; a transform step longer than this delays playout. */
 const UCR_NATIVE_RTP_AUDIO_FRAME_MS = 20;
@@ -437,32 +438,246 @@ function pipe(
   void kind;
 }
 
+export type UcrNativeRtpTransformMode = "script-transform" | "encoded-streams" | "unsupported";
+
+export interface UcrNativeRtpTransformEnv {
+  RTCRtpScriptTransform?: unknown;
+  Worker?: unknown;
+  RTCRtpSender?: {prototype?: {createEncodedStreams?: unknown}};
+  RTCRtpReceiver?: {prototype?: {createEncodedStreams?: unknown}};
+}
+
+/**
+ * Select the encoded RTP transform mechanism for native E2EE RTP.
+ *
+ * - Default (`preferScriptTransform` false/omitted): preserves Chrome/Edge
+ *   `createEncodedStreams` behavior when available, and automatically selects
+ *   W3C `RTCRtpScriptTransform` + Dedicated Web Worker on browsers that lack
+ *   `createEncodedStreams` (Safari/Firefox).
+ * - Opt-in (`preferScriptTransform: true`): selects `RTCRtpScriptTransform`
+ *   + Dedicated Web Worker when available, falling back to
+ *   `createEncodedStreams` when `RTCRtpScriptTransform` or `Worker` is absent.
+ * - Returns `"unsupported"` when neither mechanism is available (caller MUST
+ *   fail closed and refuse plaintext RTP).
+ */
+export function selectUcrNativeRtpTransformMode(
+  env: UcrNativeRtpTransformEnv = globalThis as unknown as UcrNativeRtpTransformEnv,
+  options: {preferScriptTransform?: boolean} = {},
+): UcrNativeRtpTransformMode {
+  const hasScriptTransform =
+    typeof env.RTCRtpScriptTransform === "function" &&
+    typeof env.Worker === "function";
+  const hasEncodedStreams =
+    typeof env.RTCRtpSender?.prototype?.createEncodedStreams === "function" &&
+    typeof env.RTCRtpReceiver?.prototype?.createEncodedStreams === "function";
+  if (options.preferScriptTransform) {
+    if (hasScriptTransform) return "script-transform";
+    if (hasEncodedStreams) return "encoded-streams";
+    return "unsupported";
+  }
+  if (hasEncodedStreams) return "encoded-streams";
+  if (hasScriptTransform) return "script-transform";
+  return "unsupported";
+}
+
+interface WorkerPortLike {
+  onmessage: ((event: {data: unknown}) => void) | null;
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+  start?(): void;
+  close?(): void;
+}
+interface MessageChannelLike {
+  port1: WorkerPortLike;
+  port2: WorkerPortLike;
+}
+interface WorkerLike {
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+  terminate(): void;
+}
+interface WorkerRpcRequest {
+  id: number;
+  direction: "encrypt" | "decrypt";
+  route: UcrNativeRtpRoute;
+  generation: number;
+  type?: string;
+  timestamp?: number;
+  rtpTimestamp?: number;
+  data: ArrayBuffer;
+}
+
+export interface InstallUcrNativeRtpE2eeOptions {
+  /** r11: m-line (mid) offered for the separate screen-share sender. */
+  screenMid?: string | null;
+  /** Opt-in flag (default false): prefer W3C RTCRtpScriptTransform Worker. */
+  preferScriptTransform?: boolean;
+  /** Dedicated Worker URL for RTCRtpScriptTransform (default "/e2ee-rtp-worker.js"). */
+  workerUrl?: string;
+  /** Optional DI constructors for unit/integration testing. */
+  WorkerCtor?: new (url: string) => WorkerLike;
+  ScriptTransformCtor?: new (worker: WorkerLike, options?: Record<string, unknown>) => unknown;
+  MessageChannelCtor?: new () => MessageChannelLike;
+}
+
+let nextWorkerGeneration = 1;
+
+function installScriptTransformWorker(
+  peer: {getTransceivers(): TransceiverLike[]; __ucrNativeRtpWorkerCleanup?: () => void},
+  transceivers: Array<{transceiver: TransceiverLike; kind: UcrNativeRtpRoute}>,
+  endpoint: () => UcrNativeRtpE2eeEndpoint | null,
+  lastFrameAt: Map<string, number>,
+  WorkerCtor: new (url: string) => WorkerLike,
+  ScriptTransformCtor: new (worker: WorkerLike, options?: Record<string, unknown>) => unknown,
+  MessageChannelCtor: new () => MessageChannelLike,
+  workerUrl: string,
+): number {
+  const generation = nextWorkerGeneration++;
+  const worker = new WorkerCtor(workerUrl);
+  const channel = new MessageChannelCtor();
+  let closed = false;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    try { channel.port1.onmessage = null; } catch { /* ignore */ }
+    try { channel.port1.close?.(); } catch { /* ignore */ }
+    try { worker.postMessage({type: "unbind", generation}); } catch { /* ignore */ }
+    try { worker.terminate(); } catch { /* ignore */ }
+  };
+
+  channel.port1.onmessage = (event) => {
+    const req = event?.data as WorkerRpcRequest | undefined;
+    if (!req || typeof req.id !== "number") return;
+    if (closed || req.generation !== generation || !(req.data instanceof ArrayBuffer)) {
+      try { channel.port1.postMessage({id: req.id, ok: false, data: null}); } catch { /* ignore */ }
+      return;
+    }
+    const route = req.route;
+    if (route !== "audio" && route !== "video" && route !== "screen") {
+      try { channel.port1.postMessage({id: req.id, ok: false, data: null}); } catch { /* ignore */ }
+      return;
+    }
+    const frame: EncodedFrameLike = {
+      data: req.data,
+      type: req.type,
+      timestamp: req.timestamp,
+      getMetadata: req.rtpTimestamp !== undefined ? () => ({rtpTimestamp: req.rtpTimestamp}) : undefined,
+    };
+    const isEncrypt = req.direction === "encrypt";
+    const owner = endpoint();
+    void ucrTimedNativeRtpStep(
+      isEncrypt,
+      route,
+      () => isEncrypt ? ucrSealNativeRtpFrame(owner, route, frame) : ucrOpenNativeRtpFrame(owner, route, frame),
+      lastFrameAt,
+    ).then(
+      (result) => {
+        if (closed) return;
+        const ok = Boolean(owner && endpoint() === owner && result instanceof ArrayBuffer && result.byteLength > 0);
+        try {
+          if (ok && result) channel.port1.postMessage({id: req.id, ok: true, data: result}, [result]);
+          else channel.port1.postMessage({id: req.id, ok: false, data: null});
+        } catch { /* port closed */ }
+      },
+      () => {
+        if (closed) return;
+        try { channel.port1.postMessage({id: req.id, ok: false, data: null}); } catch { /* port closed */ }
+      },
+    );
+  };
+  channel.port1.start?.();
+
+  try {
+    worker.postMessage({type: "bind", port: channel.port2, generation}, [channel.port2 as unknown as Transferable]);
+    let installed = 0;
+    for (const {transceiver, kind} of transceivers) {
+      const sender = transceiver.sender as {transform?: unknown};
+      const receiver = transceiver.receiver as {transform?: unknown};
+      sender.transform = new ScriptTransformCtor(worker, {direction: "encrypt", route: kind, generation});
+      receiver.transform = new ScriptTransformCtor(worker, {direction: "decrypt", route: kind, generation});
+      installed++;
+    }
+    peer.__ucrNativeRtpWorkerCleanup = cleanup;
+    ucrNativeRtpE2eeCounters.transformMode = "script-transform";
+    return installed;
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
 /**
  * Install sender AND receiver transforms on every audio/video transceiver of
- * a peer created with `{encodedInsertableStreams: true}` BEFORE any track is
- * attached. Chrome/Edge path (createEncodedStreams); Safari/Firefox need the
- * RTCRtpScriptTransform worker variant (see EVAL_RU.md), not implemented here.
+ * a native E2EE RTP peer BEFORE any track is attached.
+ *
+ * Supports both:
+ * - W3C `RTCRtpScriptTransform` + Dedicated Web Worker (`/e2ee-rtp-worker.js`),
+ *   delegating every frame's WASM seal/open to the single canonical endpoint
+ *   owner over a zero-copy `MessagePort` (opt-in via `preferScriptTransform`,
+ *   or automatic on Safari/Firefox when `createEncodedStreams` is absent);
+ * - Legacy Chrome/Edge `createEncodedStreams` (default when available, and
+ *   automatic fallback when `RTCRtpScriptTransform` / `Worker` is absent).
+ *
+ * Always fails closed if neither transform mechanism is available.
  */
 export function installUcrNativeRtpE2ee(
-  peer: {getTransceivers(): TransceiverLike[]},
+  peer: {getTransceivers(): TransceiverLike[]; __ucrNativeRtpWorkerCleanup?: () => void},
   endpoint: () => UcrNativeRtpE2eeEndpoint | null,
-  // r11: the m-line (mid) the server offered for the separate screen-share
-  // sender; that transceiver uses the "screen" route, never the camera's.
-  options: {screenMid?: string | null} = {},
+  options: InstallUcrNativeRtpE2eeOptions = {},
 ): number {
-  let installed = 0;
-  const lastFrameAt = new Map<string, number>();
+  const mediaTransceivers: Array<{transceiver: TransceiverLike; kind: UcrNativeRtpRoute}> = [];
   for (const transceiver of peer.getTransceivers()) {
     const trackKind = transceiver.receiver.track?.kind;
     if (trackKind !== "audio" && trackKind !== "video") continue;
     const kind: UcrNativeRtpRoute = trackKind === "video" && options.screenMid != null &&
       transceiver.mid === options.screenMid ? "screen" : trackKind;
+    mediaTransceivers.push({transceiver, kind});
+  }
+  if (mediaTransceivers.length === 0) return 0;
+
+  const g = globalThis as unknown as {
+    Worker?: new (url: string) => WorkerLike;
+    RTCRtpScriptTransform?: new (worker: WorkerLike, options?: Record<string, unknown>) => unknown;
+    MessageChannel?: new () => MessageChannelLike;
+  };
+  const WorkerCtor = options.WorkerCtor ?? g.Worker;
+  const ScriptTransformCtor = options.ScriptTransformCtor ?? g.RTCRtpScriptTransform;
+  const MessageChannelCtor = options.MessageChannelCtor ?? g.MessageChannel;
+  const canScriptTransform =
+    typeof WorkerCtor === "function" &&
+    typeof ScriptTransformCtor === "function" &&
+    typeof MessageChannelCtor === "function";
+  const canEncodedStreams = mediaTransceivers.every(({transceiver}) => {
     const sender = transceiver.sender as {createEncodedStreams?: () => EncodedStreamsLike};
     const receiver = transceiver.receiver as {createEncodedStreams?: () => EncodedStreamsLike};
-    if (typeof sender.createEncodedStreams !== "function" ||
-        typeof receiver.createEncodedStreams !== "function") {
-      throw new Error("native E2EE RTP requires encoded transforms; refusing plaintext RTP");
-    }
+    return typeof sender.createEncodedStreams === "function" &&
+      typeof receiver.createEncodedStreams === "function";
+  });
+
+  const useScriptTransform = options.preferScriptTransform
+    ? canScriptTransform
+    : (!canEncodedStreams && canScriptTransform);
+
+  const lastFrameAt = new Map<string, number>();
+  if (useScriptTransform && WorkerCtor && ScriptTransformCtor && MessageChannelCtor) {
+    return installScriptTransformWorker(
+      peer,
+      mediaTransceivers,
+      endpoint,
+      lastFrameAt,
+      WorkerCtor,
+      ScriptTransformCtor,
+      MessageChannelCtor,
+      options.workerUrl ?? "/e2ee-rtp-worker.js",
+    );
+  }
+
+  if (!canEncodedStreams) {
+    throw new Error("native E2EE RTP requires encoded transforms; refusing plaintext RTP");
+  }
+
+  let installed = 0;
+  for (const {transceiver, kind} of mediaTransceivers) {
+    const sender = transceiver.sender as {createEncodedStreams: () => EncodedStreamsLike};
+    const receiver = transceiver.receiver as {createEncodedStreams: () => EncodedStreamsLike};
     pipe(sender.createEncodedStreams(), kind, async (frame) => {
       const owner = endpoint();
       const result = await ucrTimedNativeRtpStep(true, kind, () => ucrSealNativeRtpFrame(owner, kind, frame), lastFrameAt);
@@ -475,5 +690,6 @@ export function installUcrNativeRtpE2ee(
     });
     installed++;
   }
+  ucrNativeRtpE2eeCounters.transformMode = "encoded-streams";
   return installed;
 }
