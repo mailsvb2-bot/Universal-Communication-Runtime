@@ -4315,7 +4315,18 @@ function ucrStartNativeRtpHealth(pc){
     const vfFreshHeldClean=cur.aRemoteEcho&&receipt?.merge?.raw===0&&Number.isInteger(receipt.merge.heldSerial)&&receipt.merge.heldSerial>0&&
       Number.isFinite(receipt.merge.observedAt)&&now>=receipt.merge.observedAt&&now-receipt.merge.observedAt<=450&&vfMeasuredUplink;
     const vfBorderlineDelivery=severeLossTicks<=1&&!cur.aRemoteEcho&&cur.aRemoteLoss!==null&&cur.aRemoteLoss>=0.05&&cur.aRemoteLoss<0.065&&!!receipt?.publisherMotion&&receipt.publisherMotion.sent>=12&&receipt.publisherMotion.received<=receipt.publisherMotion.sent&&receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450&&(cur.vRemoteLoss===null||cur.vRemoteLoss<0.01);
-    const currentSubSevereSpeech=((severeLossTicks===0&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05)||vfBorderlineDelivery)&&(!cur.aRemoteEcho||vfFreshHeldClean)&&vfMeasuredUplink;
+    const vfRouteFreshUplink=(!!repairMotion&&repairMotion.windows>=2&&repairMotion.sent>=12&&
+        repairMotion.at-repairMotion.since>=400&&repairMotion.received<=repairMotion.sent&&
+        repairMotion.received/repairMotion.sent>=0.92&&now>=repairMotion.at&&now-repairMotion.at<=450&&
+        (!repaired||repairMotion.since>=repaired.at))||
+      (!!receipt?.publisherMotion&&receipt.publisherMotion.sent>=12&&
+        receipt.publisherMotion.received<=receipt.publisherMotion.sent&&
+        receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&
+        now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450&&
+        (!repaired||receipt.publisherMotion.since>=repaired.at));
+    const vfProvedEcho=cur.aRemoteEcho&&severeLossTicks===0&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&
+      vfRouteFreshUplink&&(cur.vRemoteLoss===null||cur.vRemoteLoss<0.08);
+    const currentSubSevereSpeech=((severeLossTicks===0&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05)||vfBorderlineDelivery)&&(!cur.aRemoteEcho||vfFreshHeldClean||vfProvedEcho)&&vfMeasuredUplink;
     const singleConsentCheck=cur.pair==="in-progress"&&prev?.pair==="succeeded"&&
       cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&!health.pairChanged;
     const voiceFirstSpeechProof=directMedia&&!screenSender&&(quality===0||voiceFirstPicture)&&outboundLevel>0&&
@@ -4380,6 +4391,8 @@ function ucrStartNativeRtpHealth(pc){
     if(accumulateVoiceProof&&(cur.aRemoteFresh||vfFreshHeldClean)){
       voiceFirstSince=voiceFirstSince||now;voiceFirstReportAt=now;
       voiceFirstReports=Math.min(4,voiceFirstReports+1);
+    }else if(accumulateVoiceProof&&vfProvedEcho&&voiceFirstSince>0){
+      voiceFirstReportAt=now;
     }
     // Before the first bitrate decision the live sender may already be
     // delivering camera frames. A first moderate speech report on a wide
@@ -4464,10 +4477,11 @@ function ucrStartNativeRtpHealth(pc){
     const startupBase=admitStartupVideo&&now<startupBaseUntil;
     const historicSevere=outboundLevel>=4;
     const repairProofNeeded=historicSevere||tierFor<2;
-    const currentRepairProof=(repairedModerate||currentSubSevereSpeech)&&voiceFirstReports>=3&&
-      (voiceFirstPicture||cur.aRemoteFresh||vfFreshHeldClean)&&(!historicSevere||now-lastOutboundSevereAt>=3000||(vfMeasuredUplink&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&voiceFirstReports>=3));
+    const vfBoundedEchoReturn=vfProvedEcho&&voiceFirstSince>0&&voiceFirstReports>=1&&now-voiceFirstSince>=5000;
+    const currentRepairProof=(repairedModerate||currentSubSevereSpeech)&&(voiceFirstReports>=3||vfBoundedEchoReturn)&&
+      (voiceFirstPicture||cur.aRemoteFresh||vfFreshHeldClean||vfProvedEcho)&&(!historicSevere||now-lastOutboundSevereAt>=3000||(vfMeasuredUplink&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&(voiceFirstReports>=3||vfBoundedEchoReturn)));
     const resumeBase=voiceFirstCandidate&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&voiceFirstSince>0&&now-voiceFirstSince>=3000&&
-      (!calmRepairEcho||voiceFirstPicture)&&(!repairProofNeeded||currentRepairProof);
+      (!calmRepairEcho||voiceFirstPicture||vfProvedEcho)&&(!repairProofNeeded||currentRepairProof);
     health.quality.floorCapRetained=retainedCappedBase&&resumeBase;
     health.quality.cappedRecoveryFloor=!!cappedRecoveryFloor&&resumeBase;
     const retainLow=!qualityProbing&&!smallPicture&&residual>=32000&&
@@ -4876,12 +4890,27 @@ function ucrStartNativeRtpHealth(pc){
       !health.audio.lossPressure&&health.neteq.last.concealedPct<5&&(health.neteq.last?.discarded||0)===0;
     const arbiterBriefConsent=arbiterActive24k&&outboundLevel>0&&singleConsentCheck&&vfMeasuredUplink&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&(cur.vRemoteLoss===null||cur.vRemoteLoss<0.04);
-    const arbiterMildVideo=arbiterActive24k&&outboundLevel>0&&vfMeasuredUplink&&videoLossCap>=1&&
-      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.05;
+    const arbiterPubMotion=!!receipt?.publisherMotion&&receipt.publisherMotion.sent>=12&&
+      receipt.publisherMotion.received<=receipt.publisherMotion.sent&&
+      receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&
+      now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450;
+    const arbiterLosslessUplink=arbiterPubMotion&&receipt.publisherMotion.received===receipt.publisherMotion.sent;
+    const arbiterCleanMergeRaw=receipt?.merge?.raw===0&&Number.isInteger(receipt.merge.heldSerial)&&receipt.merge.heldSerial>0&&
+      cur.aRemoteLoss!==null&&Math.abs(cur.aRemoteLoss-receipt.merge.merged/256)<1e-8&&
+      Number.isFinite(receipt.merge.observedAt)&&now>=receipt.merge.observedAt&&now-receipt.merge.observedAt<=450;
+    const arbiterHandoverProvedUplink=arbiterActive24k&&outboundLevel>0&&
+      (cur.vRemoteLoss===null||cur.vRemoteLoss<0.01)&&
+      !health.audio.lossPressure&&health.neteq.last.concealedPct<5&&(health.neteq.last?.discarded||0)===0&&
+      ((arbiterCleanMergeRaw&&arbiterPubMotion)||
+        (repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=4000&&
+          arbiterLosslessUplink&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.25));
+    const arbiterVideoFeedbackHold=arbiterActive24k&&outboundLevel>0&&arbiterPubMotion&&videoLossCap>=1&&
+      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&cur.vRemoteLoss!==null&&(cur.vRemoteLoss>0||videoLossCap<4);
     const arbiterHoldReason=!(arbiterTransportOk&&arbiterAudioOk&&arbiterWireOk)?null:
       arbiterSingleSpeechSpike?"hold-single-remote-speech":
+      arbiterHandoverProvedUplink?"hold-handover-proved-uplink":
       arbiterBriefConsent?"hold-brief-consent-check":
-      arbiterMildVideo?"hold-mild-video-feedback":null;
+      arbiterVideoFeedbackHold?"hold-video-feedback":null;
     const arbiterHoldBase=arbiterHoldReason!==null;
     const basePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase;
     if(basePicture)target=1;
@@ -5064,14 +5093,15 @@ function ucrStartNativeRtpHealth(pc){
       if(basePicture){
         videoReadySince=videoReadyReportAt=0;videoReadyFloorOwner=null;
       }else if(quality===0&&target>0&&!outboundLevel&&!promotionBlock){
-        const cleanReturnSample=cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&!cur.aRemoteEcho&&
-          cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
+        const cleanReturnAudioOk=cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
           health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
           health.neteq.last?.concealedPct<5&&canSendCamera();
+        const cleanReturnSample=cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&!cur.aRemoteEcho&&cleanReturnAudioOk;
+        const cleanReturnEcho=cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&cur.aRemoteEcho&&vfMeasuredUplink&&cleanReturnAudioOk;
         if(videoReadyReportAt){
-          if((!currentReadiness&&!cleanReturnSample)||now-videoReadyReportAt>2400)
+          if((!currentReadiness&&!cleanReturnSample&&!cleanReturnEcho)||now-videoReadyReportAt>2400)
             videoReadySince=videoReadyReportAt=0;
-          else if(!cur.aRemoteFresh)return;
+          else if(!cur.aRemoteFresh&&!cleanReturnEcho)return;
           else videoReadyReportAt=now;
         }
         if(!videoReadySince)videoReadySince=now;
