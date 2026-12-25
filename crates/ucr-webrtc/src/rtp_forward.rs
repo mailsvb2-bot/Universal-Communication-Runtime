@@ -281,6 +281,8 @@ static RTP_TWCC_AUDIO_REPAIR_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_VIDEO_RECEIVED: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_VIDEO_LOST: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_VIDEO_UNPROVEN: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_VIDEO_REPAIR_SELECTED: AtomicU64 = AtomicU64::new(0);
+static RTP_TWCC_VIDEO_REPAIR_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_VIDEO_LOSS_PRIOR_NACK: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_VIDEO_LOSS_COMPOUND_NACK: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_VIDEO_LOSS_PENDING_NACK: AtomicU64 = AtomicU64::new(0);
@@ -617,6 +619,8 @@ pub struct RtpForwardCounters {
     pub twcc_video_received: u64,
     pub twcc_video_lost: u64,
     pub twcc_video_unproven: u64,
+    pub twcc_video_repair_selected: u64,
+    pub twcc_video_repair_written: u64,
     pub twcc_video_loss_prior_nack: u64,
     pub twcc_video_loss_compound_nack: u64,
     pub twcc_video_loss_pending_nack: u64,
@@ -680,6 +684,8 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
         twcc_video_received: RTP_TWCC_VIDEO_RECEIVED.load(Ordering::Relaxed),
         twcc_video_lost: RTP_TWCC_VIDEO_LOST.load(Ordering::Relaxed),
         twcc_video_unproven: RTP_TWCC_VIDEO_UNPROVEN.load(Ordering::Relaxed),
+        twcc_video_repair_selected: RTP_TWCC_VIDEO_REPAIR_SELECTED.load(Ordering::Relaxed),
+        twcc_video_repair_written: RTP_TWCC_VIDEO_REPAIR_WRITTEN.load(Ordering::Relaxed),
         twcc_video_loss_prior_nack: RTP_TWCC_VIDEO_LOSS_PRIOR_NACK.load(Ordering::Relaxed),
         twcc_video_loss_compound_nack: RTP_TWCC_VIDEO_LOSS_COMPOUND_NACK.load(Ordering::Relaxed),
         twcc_video_loss_pending_nack: RTP_TWCC_VIDEO_LOSS_PENDING_NACK.load(Ordering::Relaxed),
@@ -2265,7 +2271,8 @@ async fn serve_twcc_video_repair(
             selected: 1,
             ..Default::default()
         });
-        let _ = write_subscriber_repair(
+        RTP_TWCC_VIDEO_REPAIR_SELECTED.fetch_add(1, Ordering::Relaxed);
+        if write_subscriber_repair(
             (&id, &source),
             (subscriber, endpoint),
             kind,
@@ -2274,7 +2281,11 @@ async fn serve_twcc_video_repair(
             Some(deadline),
             Some(row),
         )
-        .await;
+        .await
+            == Some(true)
+        {
+            RTP_TWCC_VIDEO_REPAIR_WRITTEN.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -9075,6 +9086,45 @@ mod tests {
         assert_eq!(resend_after.len(), 1);
         assert_eq!(counts_after.selected, 1);
         case.cleanup();
+    }
+
+    #[tokio::test]
+    async fn twcc_video_unproven_is_not_a_repair_candidate_and_counters_stay_quiet() {
+        for mode in ["wrong-ticket", "old-epoch", "rebind", "revoked"] {
+            let (case, _packet, _stamp, ticket, egress_at) = camera_timing_case(mode).await;
+            let report =
+                twcc_fixture_report(twcc_seq(ticket), 1, 1, &[SymbolTypeTcc::PacketNotReceived]);
+            let before = rtp_forward_counters();
+            let obs = observe_subscriber_twcc_with_context(
+                &case.dst,
+                &case.subscriber,
+                &report,
+                egress_at + 40,
+                egress_at + 40,
+                &CompoundNackEvidence::default(),
+            );
+            let after = rtp_forward_counters();
+            assert!(
+                obs.video_repairs.is_empty(),
+                "{mode} is unproven and must not become an early TWCC video repair candidate"
+            );
+            assert_eq!(
+                after.twcc_video_unproven - before.twcc_video_unproven,
+                1,
+                "{mode}"
+            );
+            assert_eq!(
+                after.twcc_video_repair_selected - before.twcc_video_repair_selected,
+                0,
+                "{mode} must not select a repair"
+            );
+            assert_eq!(
+                after.twcc_video_repair_written - before.twcc_video_repair_written,
+                0,
+                "{mode} must not write a repair"
+            );
+            case.cleanup();
+        }
     }
 
     #[tokio::test]

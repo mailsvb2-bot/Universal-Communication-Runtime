@@ -3740,6 +3740,7 @@ function ucrStartNativeRtpHealth(pc){
   // A replaced peer may share the admission's cumulative E2EE counters, but
   // its jitter buffer starts over. A pair change alone keeps the same RTP streams.
   let lastConfirmedPlayoutAt=null;
+  let startupPlayoutSeen=false,startupPlayoutWindows=0;
   function observeInboundPacketInterval(cur){
     const known=!!cur.audioReceiver;
     // A changed pair or changed receiver starts a baseline; neither a
@@ -3790,6 +3791,12 @@ function ucrStartNativeRtpHealth(pc){
     w.emittedSamples+=emitted;w.concealedSamples+=concealed;
     a.freshPlayout=a.sampledNetEq&&emitted>0&&opened>0&&samples>concealed;
     if(a.freshPlayout)lastConfirmedPlayoutAt=w.lastPlayoutAt=cur.at;
+    // Count distinct NetEq windows from the first confirmed playout of this
+    // peer. The first such window is the startup concealment sample; later
+    // sampled windows are steady state. An unsampled tick repeats the last
+    // window and is not a second confirmation.
+    if(a.freshPlayout&&!startupPlayoutSeen){startupPlayoutSeen=true;startupPlayoutWindows=1;}
+    else if(startupPlayoutSeen&&a.sampledNetEq)startupPlayoutWindows++;
     // Per-peer counters never cross an SSRC reset. For the entire Join,
     // a fresh interval only proves output from its own baseline onwards.
     // Include unobserved time between peers without crediting it as audio.
@@ -5048,9 +5055,20 @@ function ucrStartNativeRtpHealth(pc){
     const canonicalRecvRatio=canonicalRecv?.exact&&Number.isInteger(canonicalRecv.received)&&Number.isInteger(canonicalRecv.lost)&&
       canonicalRecv.received+canonicalRecv.lost>0?canonicalRecv.lost/(canonicalRecv.received+canonicalRecv.lost):null;
     const canonicalSevereReceive=!!health.audio.lossPressure&&(canonicalRecvRatio===null||canonicalRecvRatio>0.08||health.audio.lossUncertain);
+    const canonicalConcealmentOk=Number.isFinite(health.neteq?.last?.concealedPct)&&health.neteq.last.concealedPct<10;
+    // The first NetEq window after playout becomes fresh can report a startup
+    // fill spike. An already-encoding startup/base camera is not zeroed by that
+    // single unconfirmed sample when playout is fresh, the queue is clear and
+    // there is no receive-loss pressure. The next sampled window that still
+    // has concealment >=10%, or any steady-state window, still fails closed.
+    // A paused camera (quality===0) never uses this hold to return.
+    const startupConcealmentHold=!canonicalConcealmentOk&&startupPlayoutWindows===1&&
+      existingCamera&&quality!==0&&health.audio.freshPlayout&&!health.audio.queuePressure&&
+      !health.audio.lossPressure&&!canonicalSevereReceive&&
+      Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300;
     const canonicalLocalOk=!canonicalSevereReceive&&health.audio.freshPlayout&&!health.audio.queuePressure&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
-      Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10;
+      (canonicalConcealmentOk||startupConcealmentHold);
     const canonicalRouteSince=repaired?repaired.at:0;
     const canonicalFresh=sample=>!!sample&&Number.isFinite(sample.at)&&now>=sample.at&&now-sample.at<=450&&
       (!canonicalRouteSince||(Number.isFinite(sample.since)&&sample.since>=canonicalRouteSince))&&
@@ -5099,8 +5117,12 @@ function ucrStartNativeRtpHealth(pc){
     const canonicalReturn=quality===0&&speechCarriesBase&&canonicalDeliveryProved&&canonicalReturnSince>0&&
       now-canonicalReturnSince>=3000&&!!canonicalTrack&&canSendCamera()&&!canonicalForeign&&canonicalSameSender;
     const canonicalBaseHold=canonicalFlowing&&speechCarriesBase&&outboundLevel>0;
+    // Startup concealment hold must keep the already-encoding camera even when
+    // outboundLevel is 0, and even if another speech proof is missing, but only
+    // for that first unconfirmed window. It does not admit a paused camera.
+    const startupConcealmentBase=startupConcealmentHold&&canonicalFlowing;
     const canonicalBase=canonicalBaseHold||canonicalReturn;
-    const basePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBaseHold||(canonicalReturn&&outboundLevel>0);
+    const basePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBaseHold||startupConcealmentBase||(canonicalReturn&&outboundLevel>0);
     if(basePicture)target=1;
     else if(canonicalReturn&&target<1)target=1;
     else if(voiceFirstPicture&&outboundLevel>0)target=0;
@@ -5696,7 +5718,7 @@ function ucrStartNativeRtpHealth(pc){
       validBwe&&primedCamera&&lastConfirmedPlayoutAt===null&&!health.audio.queuePressure&&!health.audio.lossPressure&&
       !health.pairChanged&&!decisionGap&&!document.hidden&&cur.pair==="succeeded"&&canSendCamera()&&!cur.videoCpuLimited&&
       (cur.vRemoteLoss===null||cur.vRemoteLoss<0.04)&&outboundLevel<4;
-    const lowCameraFps=mixedBase?Math.min(qualityVideoFps??5,budgetedCadence(0.8,8)):startupVideoHold?Math.min(startupCameraFps,budgetedCadence(0.85,startupCameraFps)):sparseVideoRetained?Math.min(qualityVideoFps??5,budgetedCadence(0.8,8)):
+    let lowCameraFps=mixedBase?Math.min(qualityVideoFps??5,budgetedCadence(0.8,8)):startupVideoHold?Math.min(startupCameraFps,budgetedCadence(0.85,startupCameraFps)):sparseVideoRetained?Math.min(qualityVideoFps??5,budgetedCadence(0.8,8)):
       startupReceiptPicture&&currentCadenceReceipt?(motionCadence?Math.max(budgetedCadence(0.8,8),motionTargetFps):budgetedCadence(0.8,8)):
       motionCadence?motionTargetFps:
       cadenceAdmission?(receiveOnlyCadence?budgetedCadence(0.75,10):Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8,earnedCadence))):
@@ -5709,10 +5731,25 @@ function ucrStartNativeRtpHealth(pc){
       // lost packet exceed the 500 ms continuity bound via NACK. When speech
       // carries the base cleanly and BWE has comfortable framing headroom,
       // allow a bounded 8–10 fps cadence without raising the 24k payload cap.
-      (directMedia&&!screenOn&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
-        outboundLevel>0&&speechCarriesBase&&canonicalWireRawOk&&videoLossCap===4&&
-        cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&(health.neteq.last?.discarded??0)===0)
-        ?budgetedCadence(0.8,cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08?10:8):5;
+      5;
+    // Bounded 8–10 fps is a property of an active tier=1/24k camera when
+    // speech is healthy and the wire budget covers speech + 24k plus framing.
+    // It does not depend on outboundLevel, and decision-context (a stats gap
+    // or a hidden document) does not block it while the route is live.
+    // cadenceAdmission may already have chosen 5; take the bounded cadence
+    // when it is higher, and fall back to 5 when BWE is tight or speech is
+    // under pressure. Payload stays 24k.
+    const boundedBaseSpeechOk=health.audio.freshPlayout&&!health.audio.queuePressure&&
+      !canonicalSevereReceive&&Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
+      Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10&&
+      (health.neteq.last?.discarded??0)===0&&canonicalRemoteOk;
+    const boundedBaseRouteLive=directMedia&&!screenOn&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
+      (cur.ice==="connected"||cur.ice==="completed")&&!health.pairChanged&&canSendCamera();
+    const boundedBaseCadence=boundedBaseRouteLive&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
+      boundedBaseSpeechOk&&canonicalWireRawOk&&
+      (cur.vRemoteFresh&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01)
+      ?budgetedCadence(0.8,cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08?10:8):5;
+    lowCameraFps=Math.max(lowCameraFps,boundedBaseCadence);
     // Allocate movement before optional detail. Increasing the image cap
     // may consume the headroom previously used for framing 15 fps. Keep the
     // verified cadence by shrinking only the VIDEO payload allocation, never

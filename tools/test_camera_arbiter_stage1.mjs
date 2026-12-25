@@ -774,6 +774,20 @@ await check("Stage 1g Primed startup base picture: vRemoteLoss 19.9% + aRemoteLo
       // Stage 1h: one 11.7% report with 24/25 (>=95%) delivery is the single
       // proved 8-12% spike; speech >=12% or an unproved spike still drops.
       assert.equal(H(s).quality.target, 1, "single 11.7% spike with >=95% delivery keeps the base picture");
+    } else if (mode === "concealment-drops") {
+      // First NetEq window after playout becomes fresh may hold the already
+      // encoding startup camera. A second window that still has concealment
+      // >=10% confirms the harm and drops with local-speech.
+      assert.equal(H(s).quality.target, 1, "first startup concealment window holds the encoding camera");
+      await s.step(1, st => {
+        st.bwe = 238780;
+        st.remoteLoss = 13 / 256; st.remoteLost += 3;
+        st.videoLoss = 51 / 256; st.videoLost += 1;
+        st.concealed += 5800;
+        st.discarded += 2;
+      });
+      assert.equal(H(s).quality.target, 0, "second startup concealment window drops");
+      assert.equal(H(s).quality.cameraArbiter?.reason, "local-speech");
     } else {
       assert.equal(H(s).quality.target, 0, mode);
     }
@@ -849,6 +863,7 @@ await check("Stage 1h udp-5-180-1: disc=4, concealment 5.98%, video 24.6%, speec
       st.bwe = mode === "low-bwe" ? 60000 : 241099;
       if (mode === "second-severe") { st.remoteLoss = 23 / 256; st.remoteLost += 3; }
       if (mode === "silent-downlink") { st.samples -= 48000; st.jbEmitted -= 48000; }
+      if (mode === "concealment-10") st.concealed += 5200;
     });
     const second = H(s);
     return { tick1, tick2: { target: second.quality.target, cap: second.quality.videoCapBps, arb: second.quality.cameraArbiter, fb: second.last?.cameraRecovery?.feedback } };
@@ -878,6 +893,13 @@ await check("Stage 1h udp-5-180-1: disc=4, concealment 5.98%, video 24.6%, speec
   };
   for (const [mode, reason] of Object.entries(harm)) {
     const r = await sample(mode);
+    if (mode === "concealment-10") {
+      assert.equal(r.tick1.target, 1, "first startup concealment window holds the encoding camera");
+      assert.equal(r.tick2.target, 0, "second concealment window drops the base camera");
+      assert.equal(r.tick2.arb?.reason, "local-speech", "second window records local-speech, got " + r.tick2.arb?.reason);
+      assert.notEqual(r.tick2.arb?.reason, "camera-owner", "second window must not be masked as camera-owner");
+      continue;
+    }
     assert.equal(r.tick1.target, 0, mode + " drops the base camera");
     assert.equal(r.tick1.arb?.reason, reason, mode + " records the real veto, got " + r.tick1.arb?.reason);
     assert.notEqual(r.tick1.arb?.reason, "camera-owner", mode + " must not be masked as camera-owner");
@@ -962,5 +984,53 @@ await check("Fix B2 udp-5-180-2: bounded 8-10 fps cadence at tier=1/24k under 5%
   // Tight BWE (~160k: fits voice+24k reserve but zero extra framing headroom) -> clean fallback to 5 fps
   await s.step(1, st => { st.bwe = 160000; st.remoteLoss = 13 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2600; });
   assert.equal(H(s).quality.target, 1);
+  assert.equal(H(s).quality.videoFps, 5, "tight BWE falls back to 5 fps, got " + H(s).quality.videoFps);
+});
+
+await check("Startup local-speech: first NetEq window after playout holds 15.99% concealment; second window drops; steady-state concealment drops immediately", async () => {
+  const start = async () => {
+    const s = makeHarness(250000);
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 2, delta: 8, at: s.now,
+      publisherMotion: { windows: 3, sent: 39, received: 38, since: s.now - 700, at: s.now - 180 },
+      motionIngress: { windows: 2, sent: 25, received: 24, since: s.now - 500, at: s.now - 180 },
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(1, st => { st.bwe = NaN; st.remoteLoss = 0; st.videoLoss = 0; });
+    return s;
+  };
+  const lossy = st => { st.bwe = 250000; st.remoteLoss = 13 / 256; st.remoteLost += 3; st.videoLoss = 0; };
+  const s = await start();
+  await s.step(1, st => { lossy(st); st.concealed += Math.round(0.1599 * 48000); });
+  assert.equal(s.cameraActive, true, "first startup window keeps the encoding camera");
+  assert.equal(H(s).quality.target, 1, "first startup concealment window holds tier=1");
+  assert.equal(H(s).quality.videoCapBps, 24000);
+  assert.ok(Math.abs(H(s).neteq.last.concealedPct - 15.99) < 0.05, "conc " + H(s).neteq.last.concealedPct);
+  await s.step(1, st => { lossy(st); st.concealed += Math.round(0.1599 * 48000); });
+  assert.equal(H(s).quality.target, 0, "second window confirming concealment >=10% drops");
+  assert.equal(H(s).quality.cameraArbiter?.reason, "local-speech");
+
+  const steady = await start();
+  await steady.step(2, st => { lossy(st); st.concealed += 200; });
+  assert.equal(H(steady).quality.target, 1, "healthy startup reaches tier=1");
+  await steady.step(1, st => { lossy(st); st.concealed += 6000; });
+  assert.equal(H(steady).quality.target, 0, "steady-state concealment >=10% drops immediately");
+  assert.equal(H(steady).quality.cameraArbiter?.baseVeto, "local-speech");
+});
+
+await check("Fix B2 outboundLevel===0 and decision-context: active tier=1/24k keeps bounded 8-10 fps when speech is healthy and BWE has framing headroom, and falls back to 5 fps when BWE is tight", async () => {
+  const s = makeHarness(220000);
+  s.c.ucrRtpReceipt = () => ({
+    version: 7, flowing: 1, delta: 8, at: s.now,
+    publisherMotion: { windows: 3, sent: 39, received: 38, since: s.now - 700, at: s.now - 180 },
+  });
+  await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+  await s.step(1, st => { st.bwe = NaN; st.remoteLoss = 0; st.videoLoss = 0; });
+  await s.step(2, st => { st.bwe = 220000; st.remoteLoss = 13 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 300; });
+  assert.equal(H(s).quality.target, 1);
+  assert.equal(H(s).quality.videoCapBps, 24000);
+  assert.ok(H(s).quality.videoFps >= 8 && H(s).quality.videoFps <= 10, "bounded cadence at 24k, got " + H(s).quality.videoFps);
+  await s.step(1, st => { st.bwe = 175000; st.remoteLoss = 13 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 200; });
+  assert.equal(H(s).quality.videoCapBps, 24000);
   assert.equal(H(s).quality.videoFps, 5, "tight BWE falls back to 5 fps, got " + H(s).quality.videoFps);
 });

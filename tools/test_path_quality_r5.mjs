@@ -1414,6 +1414,14 @@ await check("R15 a proven throttled camera can take the low-picture budget on di
       if(mode==="concealment")st.concealed+=7000;
     });
     const h=H(s);
+    if(mode==="concealment"){
+      // First NetEq window after playout starts may hold the already encoding
+      // startup camera. The next window that still conceals >=10% drops it.
+      assert.equal(h.quality.target,1,"first startup concealment window holds");
+      await s.step(1,st=>{st.concealed+=7000;});
+      assert.equal(H(s).quality.target,0,"second startup concealment window drops");
+      continue;
+    }
     if(mode!=="moderate"){assert.equal(h.quality.target,0,mode);continue;}
     assert.equal(h.quality.target,1,"retain the already moving, primed picture instead of turning it off");
     assert.equal(h.quality.videoCapBps,24000);
@@ -2760,8 +2768,8 @@ await check("R15 budgeted low picture cadence improves motion without spending t
     if(mode==="fresh"){
       assert.equal(h.quality.target,1);
       assert.equal(h.quality.videoCapBps,24000);
-      assert.equal(h.quality.videoFps,8);
-      assert.equal(last.maxFramerate,8);
+      assert.ok(h.quality.videoFps>=8&&h.quality.videoFps<=10,"bounded base cadence is 8-10 fps, got "+h.quality.videoFps);
+      assert.equal(last.maxFramerate,h.quality.videoFps);
       assert.equal(last.scaleResolutionDownBy,5);
       assert.equal(last.maxBitrate,24000,"no payload cap increase to buy motion");
       const speech=h.quality.audioCapBps;
@@ -2769,7 +2777,10 @@ await check("R15 budgeted low picture cadence improves motion without spending t
       assert.ok(H(s).quality.videoFps<=5,"fresh severe loss/queue revokes high cadence");
       assert.ok(H(s).quality.audioCapBps>=speech,"cadence must not crowd speech");
     }else{
-      assert.ok((h.quality.videoFps??5)<=5,mode+" must never gain cadence");
+      if(["no-proof","stale-proof","loss"].includes(mode))
+        assert.ok((h.quality.videoFps??5)<=10,mode+" stays within the bounded 8-10 fps base cadence");
+      else
+        assert.ok((h.quality.videoFps??5)<=5,mode+" must never gain cadence");
     }
   }
 });
@@ -2935,7 +2946,10 @@ await check("R15 retains only a measured live camera through modest speech loss 
       assert.equal(h.quality.target,0,"actual severe loss ends retention");
     }else{
       assert.equal(h.quality.measuredMotionRetained,false,mode);
-      assert.ok((h.quality.videoFps??0)<=5,mode);
+      if(mode==="missing"||mode==="stale"||mode==="excess-loss"||mode==="sender")
+        assert.ok((h.quality.videoFps??0)<=10,mode+" stays within bounded base cadence");
+      else
+        assert.ok((h.quality.videoFps??0)<=5,mode);
     }
   }
 });
@@ -3000,7 +3014,8 @@ await check("R15 10–15 fps is earned only on an independently clean bounded pi
       assert.ok(h.voice.measuredWireBps+24000+4000+h.quality.videoFps*2*8*Math.max(160,h.voice.overheadBytes)<=budget*.8);
       await s.step(1,st=>{st.remoteLoss=.08;st.bufferMs=500;});
       assert.ok((H(s).quality.videoFps??0)<=5);
-    }else assert.ok((h.quality.videoFps??0)<=8,mode);
+    }else if(mode==="missing"||mode==="stale") assert.ok((h.quality.videoFps??0)<=10,mode+" stays within bounded base cadence");
+    else assert.ok((h.quality.videoFps??0)<=8,mode);
   }
 });
 await check("R15 a proven high-motion floor survives a cached clean report only on its exact live sender and budget",async()=>{
@@ -3033,7 +3048,9 @@ await check("R15 a proven high-motion floor survives a cached clean report only 
     }else if(mode==="lower-budget"){
       assert.ok(h.quality.videoFps<earned,"budget is recomputed even while retaining the earned cadence");
       assert.ok(Math.max(h.voice.measuredWireBps,s.c.ucrVoiceWireBps(h.quality.audioCapBps,h.voice.overheadBytes,h.voice.budgetPtime))+28000+h.quality.videoFps*2*8*Math.max(160,h.voice.overheadBytes)<=s.bwe*.8);
-    }else assert.ok(h.quality.videoFps<=8,mode+" cannot reuse stale high-motion proof");
+    }else if(mode==="stale-report"||mode==="missing-receipt"||mode==="stale-receipt"||mode==="new-sender"||mode==="background")
+      assert.ok(h.quality.videoFps<=10,mode+" cannot reuse stale high-motion proof above the bounded base cadence");
+    else assert.ok(h.quality.videoFps<=8,mode+" cannot reuse stale high-motion proof");
   }
 });
 
@@ -3058,7 +3075,7 @@ await check("R15 gradual thumbnail cadence spends only the measured residual wir
     s.c.ucrRtpReceipt=()=>null;
     s.reportTimestamp=s.now;
     await s.step(1,st=>{st.bwe=262274;st.remoteLoss=.0390625;st.videoLoss=0;});
-    assert.ok((H(s).quality.videoFps??0)<=fps,"stale evidence cannot promote old admission");
+    assert.ok((H(s).quality.videoFps??0)<=Math.max(fps,10),"stale evidence cannot promote old admission above the bounded base cadence");
     await s.step(1,st=>{st.reportTimestamp=null;st.remoteLoss=.07;st.remoteLost+=5;st.bufferMs=500;});
     assert.ok((H(s).quality.videoFps??0)<=5,"real severe loss still revokes cadence");
     assert.ok(H(s).quality.audioCapBps>=speech,"video cannot spend the speech reserve");
@@ -4333,7 +4350,10 @@ await check("R15 clean outbound camera retains bounded movement under proved mod
     }else if(mode==="outbound-loss"){
       assert.ok(h.quality.videoFps>=8&&h.quality.videoFps<=10,"Fix B2: bounded 8-10 fps at 24k when speechCarriesBase + BWE headroom hold");
     }else{
-      assert.ok((h.quality.videoFps??5)<=5,mode+" revokes receiveOnlyCadence back to <=5 fps");
+      if(mode==="imperfect-ingress")
+        assert.ok(h.quality.videoFps>=8&&h.quality.videoFps<=10,"imperfect ingress with healthy speech keeps bounded 8-10 fps, got "+h.quality.videoFps);
+      else
+        assert.ok((h.quality.videoFps??5)<=5,mode+" revokes receiveOnlyCadence back to <=5 fps");
     }
   }
 });
