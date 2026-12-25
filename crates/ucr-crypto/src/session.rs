@@ -336,3 +336,99 @@ impl EstablishedSession {
         self.inbound.decrypt(ciphertext, aad)
     }
 }
+
+/// Input for an opt-in hybrid post-quantum session handshake.
+///
+/// Combines the classical authenticated X25519 handshake with a separately
+/// encapsulated `X25519 + ML-KEM-768` shared secret.
+#[cfg(feature = "hybrid-pqc")]
+#[derive(Clone, Copy)]
+pub struct HybridSessionHandshakeInput<'a> {
+    pub classical: SessionHandshakeInput,
+    pub hybrid_shared_secret: &'a crate::HybridSharedSecret,
+}
+
+#[cfg(feature = "hybrid-pqc")]
+impl core::fmt::Debug for HybridSessionHandshakeInput<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("HybridSessionHandshakeInput")
+            .field("classical", &self.classical)
+            .field("hybrid_shared_secret", &"<secret>")
+            .finish()
+    }
+}
+
+/// Verifies peer authentication and replay state, then derives pending session keys
+/// hardened with hybrid `X25519 + ML-KEM-768` post-quantum entropy.
+///
+/// Existing classical peers using `begin_session` remain 100% unaffected.
+///
+/// # Errors
+/// Fails closed on invalid signature, replay-state failure, non-contributory key
+/// agreement, or key derivation failure.
+#[cfg(feature = "hybrid-pqc")]
+pub fn begin_hybrid_pqc_session<R: ReplayProtector + ?Sized>(
+    local_agreement: AgreementKeyPair,
+    input: HybridSessionHandshakeInput<'_>,
+    replay: &R,
+) -> Result<PendingSession, SessionError> {
+    let classical = input.classical;
+    match classical.suite {
+        CryptoSuite::UcrV1 => {}
+    }
+    let (expected_local_public, expected_peer_public) = match classical.role {
+        SessionRole::Initiator => (classical.initiator_public, classical.responder_public),
+        SessionRole::Responder => (classical.responder_public, classical.initiator_public),
+    };
+    if local_agreement.public_key() != expected_local_public {
+        return Err(SessionError::LocalAgreementKeyMismatch);
+    }
+    if classical.peer_agreement != expected_peer_public {
+        return Err(SessionError::PeerAgreementKeyMismatch);
+    }
+    verify_transcript_signature(
+        classical.trusted_peer_verifying_key,
+        &classical.binding,
+        classical.peer_signature,
+    )
+    .map_err(SessionError::Signature)?;
+    replay
+        .record_once(&classical.trusted_peer_verifying_key, &classical.binding)
+        .map_err(SessionError::Replay)?;
+    let shared = local_agreement
+        .agree(classical.peer_agreement)
+        .map_err(SessionError::Agreement)?;
+    let secrets = crate::kdf::derive_hybrid_pqc_session_secrets(
+        &shared,
+        input.hybrid_shared_secret,
+        &classical.binding,
+        classical.initiator_public,
+        classical.responder_public,
+    )
+    .map_err(SessionError::Derivation)?;
+    let (outbound, inbound, local_confirmation, peer_confirmation) = match classical.role {
+        SessionRole::Initiator => (
+            secrets.initiator_to_responder,
+            secrets.responder_to_initiator,
+            secrets.initiator_confirmation,
+            secrets.responder_confirmation,
+        ),
+        SessionRole::Responder => (
+            secrets.responder_to_initiator,
+            secrets.initiator_to_responder,
+            secrets.responder_confirmation,
+            secrets.initiator_confirmation,
+        ),
+    };
+
+    Ok(PendingSession {
+        binding: classical.binding,
+        outbound,
+        inbound,
+        local_confirmation,
+        peer_confirmation,
+        authenticated_peer_device_id: None,
+        authenticated_peer_signing_descriptor: None,
+    })
+}

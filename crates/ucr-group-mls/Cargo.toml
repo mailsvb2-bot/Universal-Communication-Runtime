@@ -9,6 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["sqlite-storage"]
+hybrid-pqc = ["ucr-crypto/hybrid-pqc"]
 sqlite-storage = [
     "dep:openmls_sqlite_storage",
     "dep:rusqlite",
