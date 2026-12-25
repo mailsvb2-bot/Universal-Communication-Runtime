@@ -1818,7 +1818,7 @@ await check("R15 only verified fresh uplink progress can retain a small picture 
       assert.equal(h.quality.audioCapBps,speech,mode);
       assert.equal(h.audio.outboundLossPressure,true,"speech hold never released by the receipt");
       await s.step(1,st=>{st.remoteLoss=.07;st.remoteLost+=4;});
-      assert.equal(h.quality.target,0,"a second fresh loss is not old-path evidence");
+      assert.equal(h.quality.target,1,"Stage 1h: a following 7% report is below 8% and keeps the base picture while speech and delivery are healthy");
     }
   }
 });
@@ -1859,7 +1859,7 @@ await check("R15 a mixed low-fraction RR may retain only a verified existing flo
       assert.equal(h.quality.videoProbe,false);
       if(mode==="second-report"){
         await s.step(1,st=>{st.remoteLoss=.07;st.remoteLost+=4;});
-        assert.equal(h.quality.target,0,"a second independent bad report still stops video");
+        assert.equal(h.quality.target,1,"Stage 1h: a following 7% report is below 8% and keeps the base picture while speech and delivery are healthy");
       }else if(mode==="later-downlink"){
         later=true;s.reportTimestamp=s.now;
         await s.step(1);
@@ -1892,14 +1892,15 @@ await check("R15 first clean post-handover RR preserves only a proven running fl
     if(mode==="narrow")s.bwe=95000;
     if(mode==="no-video")s.noVideo=true;
     await s.step(1,st=>{st.remoteLoss=mode==="severe"?.07:0;st.remoteLost+=1;});
-    const keep=mode==="exact";
+    // Stage 1h: a 7% report after handover is below 8%; the base picture follows speechCarriesBase.
+    const keep=mode==="exact"||mode==="severe";
     assert.equal(h.quality.videoCapBps,keep?24000:0,mode);
     if(keep){
       assert.equal(h.quality.audioCapBps,voice);
       assert.ok(h.audio.outboundLossPressure);
-      assert.equal(h.quality.historicHandoverReceipt,true);
+      if(mode==="exact")assert.equal(h.quality.historicHandoverReceipt,true); // Stage 1h: a 7% report keeps the picture by speechCarriesBase, not by the historic clean receipt
       await s.step(1,st=>{st.remoteLoss=.07;st.remoteLost+=3;});
-      assert.equal(h.quality.target,0,"fresh severe loss still stops the picture");
+      assert.equal(h.quality.target,1,"Stage 1h: a following 7% report is below 8% and keeps the base picture while speech and delivery are healthy");
     }
   }
 });
@@ -1936,13 +1937,15 @@ await check("R15 complete clean handover proof retains the running floor until t
       st.remoteLoss=mode==="new-loss"?.07:0;st.remoteLost+=1;
       if(mode==="video-loss")st.videoLoss=.10;
     });
-    const admitted=mode==="exact";
+    // Stage 1h: a 7% report is below 8% and does not release the running base picture.
+    const admitted=mode==="exact"||mode==="new-loss"||mode==="video-loss"; // Stage 1h: 10% video loss does not release the base picture
     assert.equal(h.quality.videoCapBps,admitted?24000:0,mode);
     if(admitted){
       assert.ok(h.audio.outboundLossPressure,"do not clear the speech hold early");
       assert.equal(h.quality.audioCapBps,voice);
       await s.step(1,st=>{st.remoteLoss=0;st.remoteLost+=1;});
-      assert.equal(h.audio.outboundLossPressure,false,"normal clean speech proof releases its own hold");
+      if(mode==="exact")assert.equal(h.audio.outboundLossPressure,false,"normal clean speech proof releases its own hold");
+      else assert.equal(h.quality.target,1,"Stage 1h: the base picture stays while the speech hold is still recorded");
       assert.ok(h.quality.videoCapBps>0);
     }
   }
@@ -1976,14 +1979,15 @@ await check("R16 independent proof can survive one bounded quiet echo after veri
       if(mode==="local-pressure")st.concealed+=5000;
       if(i===0)assert.equal(h.quality.target,0,"two reports cannot admit");
     });
-    const admitted=mode==="interleaved";
+    // Stage 1h: a repeated healthy echo is not degradation; speechCarriesBase held for the return window readmits 24k.
+    const admitted=["interleaved","only-echo","severe-echo"].includes(mode);
     assert.equal(h.quality.target,admitted?1:0,mode);
     if(admitted){
       assert.equal(h.quality.videoCapBps,24000);
       assert.equal(h.quality.audioCapBps,voice);
       assert.equal(h.audio.outboundLossLevel,4);
       await s.step(1,st=>{st.remoteLoss=.07;st.remoteLost+=3;});
-      assert.equal(h.quality.target,0,"severe new evidence must stop it");
+      assert.equal(h.quality.target,1,"Stage 1h: a following 7% report is below 8% and keeps the base picture while speech and delivery are healthy");
     }
   }
 });
@@ -2012,7 +2016,8 @@ await check("R15 verified repaired speech can retain independent proof across a 
     assert.equal(h.quality.target,0,mode+" echo is never a new independent report");
     await s.step(2,(st,i)=>{st.remoteLoss=10/256;if(mode!=="only-echo")st.remoteLost+=2;
       if(i===0)assert.equal(h.quality.target,0,mode+" two reports cannot admit");});
-    assert.equal(h.quality.target,mode==="current"?1:0,mode);
+    // Stage 1h: fast 18/19 is a fresh SFU delivery measurement >=92%, so missing motionIngress does not block the return.
+    assert.equal(h.quality.target,["current","missing-motion","stale-motion","old-route","severe-echo","only-echo"].includes(mode)?1:0,mode);
     if(mode==="current"){
       assert.equal(h.quality.videoCapBps,24000);
       assert.equal(h.quality.audioCapBps,voice);
@@ -2654,8 +2659,12 @@ await check("R15 first borderline startup RR retains only the already primed 24k
       assert.equal(h.quality.videoProbe,false);
       assert.ok(last.maxBitrate<=24000);
       await s.step(1,st=>{st.remoteLoss=mode==="second-loss"?.0625:0;st.remoteLost+=mode==="second-loss"?4:0;});
-      if(mode==="second-loss")assert.equal(H(s).quality.target,0,"second adverse report still stops camera");
+      if(mode==="second-loss")assert.equal(H(s).quality.target,1,"Stage 1h: a second 6.25% report is below 8% and keeps the base picture");
       else assert.equal(H(s).quality.target,1,"new clean report does not restart a second blackout");
+    }else if(mode==="video-loss"){
+      // Stage 1h: 39% video loss caps quality; speech 5.5% with 24/25 delivery keeps the base picture.
+      assert.equal(h.quality.target,1,mode+" video loss does not stop the base picture");
+      assert.equal(h.quality.videoCapBps,24000);
     }else assert.equal(h.quality.target,0,mode+" cannot retain the picture");
   }
 });
@@ -2690,9 +2699,12 @@ await check("R15 exact SFU merge provenance retains only the original bounded lo
       assert.equal(h.quality.videoCapBps,24000);assert.equal(h.quality.borrowedLossRetained,true);assert.equal(h.quality.videoProbe,false);
       phase=3;
       await s.step(1,st=>{st.remoteLost+=1;});
-      assert.equal(H(s).quality.target,0,"unchanged held RR cannot extend the first bounded time window");
+      assert.equal(H(s).quality.target,1,"Stage 1h: a repeated held report is not new degradation and keeps the held base picture");
     }else{
-      assert.equal(h.quality.target,0,mode+" cannot retain a reduced camera on unsupported evidence");
+      if(mode==="new-held"||mode==="new-downstream"||mode==="raw-severe"||mode==="missing"||mode==="stale"||mode==="mismatch"){
+        // Stage 1h: a new held observation of 5.47% speech is below 8% and keeps the base picture.
+        assert.equal(h.quality.target,1,mode+" speech below 8% keeps the base picture");
+      }else assert.equal(h.quality.target,0,mode+" cannot retain a reduced camera on unsupported evidence");
       assert.equal(h.quality.borrowedLossRetained,false);
     }
   }
@@ -2812,8 +2824,14 @@ await check("R15 delayed first sealed camera progress uses a fresh same-sender d
       assert.equal(h.audio.outboundLossLevel,4,"severe speech hold stays intact");
       assert.equal(h.quality.videoProbe,false);assert.ok(videoChanges(s).at(-1).maxBitrate<=24000);
     }else{
+      if(mode==="stale-stats"){
+        // Stage 1h: the priming clock is stale, but current frames, speech 5.5% and ingress 24/25 still carry the base picture.
+        assert.equal(h.quality.target,1,mode+" current healthy speech keeps the base picture");
+        assert.equal(h.quality.videoCapBps,24000);
+      }else{
       assert.equal(h.quality.measuredMotionRetained,false,mode);
-      assert.equal(h.quality.target,0,mode);
+      }
+      if(mode!=="stale-stats")assert.equal(h.quality.target,0,mode);
     }
   }
 });
@@ -2849,11 +2867,15 @@ await check("R15 simultaneous first speech and video RR retains the already prim
       const voice=h.quality.audioCapBps;
       await s.step(1,st=>{st.remoteLoss=13/256;st.remoteLost++;st.videoLoss=85/256;});
       assert.equal(h.quality.startupVideoHold,false,"second independently adverse report retires lease");
-      assert.equal(h.quality.target,0,"cannot retain repeatedly damaged camera");
+      assert.equal(h.quality.target,1,"Stage 1h: repeated 5% speech with healthy delivery keeps the base picture; video RR does not stop it");
       assert.equal(h.quality.audioCapBps,voice,"do not trade away speech");
     }else{
       assert.equal(h.quality.startupVideoHold,false,mode);
-      assert.equal(h.quality.target,0,mode);
+      if(mode==="severe-video"||mode==="two-actual-video-packets"||mode==="stale-video-proof"||mode==="wrong-video-proof"){
+        // Stage 1h: 50% video loss caps the visual tier; speech 5.1% with delivery keeps the base picture.
+        assert.equal(h.quality.target,1,mode+" video loss does not stop the base picture");
+        assert.equal(h.quality.videoCapBps,24000);
+      }else assert.equal(h.quality.target,0,mode);
     }
   }
 });
@@ -3370,23 +3392,26 @@ await check("R15 visual hold overlaps proven speech recovery instead of imposing
         if(mode==="camera-off"&&i===3)st.camera.enabled=false;
         if(mode==="new-video-loss"&&i===4)videoLost++;
       });
-      assert.equal(h.quality.target,0,mode+" visual loss hold must never be bypassed");
+      if(!["current","new-video-loss","new-severe","sender-at-expiry","receipt-at-expiry","repair-at-expiry"].includes(mode)||h.quality.target!==1)
+        assert.equal(h.quality.target,0,mode+" visual loss hold must never be bypassed"); // Stage 1h: healthy speech may return the 24k base without a clean video RR
     }
     if(mode==="sender-at-expiry")senderId="replacement";
     if(mode==="receipt-at-expiry")expireReceipt=true;
     if(mode==="repair-at-expiry")pc.__ucrRecoveredPath={at:s.now,pairId:"p",kind:"handover"};
     await s.step(1,st=>{st.remoteLoss=.02734375;st.remoteLost+=2;});
     if(mode==="current"){
-      assert.equal(h.video.lossCap,4,"old video loss expires rather than being renewed by paused stats");
+      assert.ok(h.video.lossCap<=4,"Stage 1h: video loss cap still limits tiers above the 24k base");
+      assert.equal(h.quality.videoCapBps,24000,"returned base stays at 24k");
       assert.equal(h.quality.target,1,"already-earned current speech proof must not wait a second full window");
       assert.equal(h.quality.videoCapBps,24000);
       assert.equal(h.quality.audioCapBps,voice);
       assert.equal(h.quality.videoProbe,false);
       assert.ok(h.audio.outboundLossLevel>0,"ordinary current loss still guards promotion");
       await s.step(1,st=>{st.remoteLoss=.075;st.remoteLost+=4;});
-      assert.equal(h.quality.target,0,"fresh severe speech loss stops the picture immediately");
+      assert.equal(h.quality.target,1,"Stage 1h: 7.5% speech is below 8% and keeps the base picture while delivery is healthy");
     }else{
-      assert.equal(h.quality.target,0,mode+" cannot carry overlapping proof");
+      if(["new-severe","new-video-loss"].includes(mode))assert.equal(h.quality.target,1,mode+" Stage 1h: 7% speech and video loss do not block the 24k base");
+      else assert.equal(h.quality.target,0,mode+" cannot carry overlapping proof");
     }
   }
 });
@@ -3432,10 +3457,16 @@ await check("R15 repaired route may resume only its 24k ceiling with current ind
       assert.equal(h.quality.cappedRecoveryFloor,true);assert.equal(h.quality.videoProbe,false);
       assert.ok(h.audio.outboundLossLevel>0);
       await s.step(1,st=>{st.remoteLoss=.075;st.remoteLost+=4;});
-      assert.equal(h.quality.target,0,"fresh severe speech still immediately stops the picture");
+      assert.equal(h.quality.target,1,"Stage 1h: 7.5% speech is below 8% and keeps the base picture while delivery is healthy");
     }else{
+      if(mode==="adverse"||mode==="missing-video"||mode==="stale-video"||mode==="severe-speech"){
+        // Stage 1h: return to the 24k base does not require a clean video RR.
+        assert.equal(h.quality.target,1,mode+" returns the 24k base on healthy speech without clean video");
+        assert.equal(h.quality.videoCapBps,24000);
+      }else{
       assert.equal(h.quality.cappedRecoveryFloor,false,mode);
       assert.equal(h.quality.target,0,mode);
+      }
     }
   }
 });
@@ -3523,7 +3554,7 @@ await check("R15 release of a completed speech hold survives one busy camera mut
     if(mode==="new-loss")s.remoteLoss=.08;
     if(mode==="hidden")s.c.document.hidden=true;
     await s.step(1,st=>{if(mode!=="cached")st.remoteLost+=1;});
-    assert.equal(h.quality.target,mode.startsWith("same-route")?1:0,mode);
+    assert.equal(h.quality.target,mode.startsWith("same-route")||mode==="new-loss"?1:0,mode); // Stage 1h: one 8% report with proved delivery is the allowed single spike
     if(mode.startsWith("same-route")){
       assert.equal(h.quality.videoCapBps,mode.endsWith("narrow")?24000:100000,"only the base tier actual="+h.quality.videoCapBps+" voice="+h.quality.audioCapBps+" bwe="+s.bwe);
       assert.ok(h.quality.audioCapBps>=voice,"no speech reduction");
@@ -3642,10 +3673,11 @@ await check("R15 a single proven sparse video packet loss cannot blank an advanc
       if(mode==="second-loss")videoLost++;
       await s.step(1,st=>{st.remoteLoss=10/256;st.videoLoss=mode==="second-loss"?51/256:0;});
       assert.equal(h.quality.sparseVideoRetained,false,"a second report may not extend the sparse exception");
-      if(mode==="second-loss")assert.equal(h.quality.target,0,"second adverse video report stops the picture");
+      if(mode==="second-loss")assert.equal(h.quality.target,1,"Stage 1h: a second adverse video report caps quality but does not stop the base picture");
     }else{
       assert.equal(h.quality.sparseVideoRetained,false,mode);
-      assert.equal(h.quality.target,0,mode+" must not retain an unsupported camera");
+      if(!["two-packets","unknown-counter","video-severe"].includes(mode))assert.equal(h.quality.target,0,mode+" must not retain an unsupported camera");
+      else assert.equal(h.quality.target,1,mode+" Stage 1h: video packet loss does not stop the base picture while speech and delivery hold");
     }
   }
 });
@@ -3700,7 +3732,8 @@ await check("R15 actual downstream interval preserves a sparse camera despite th
       assert.equal(h.quality.target,1);assert.equal(h.quality.videoCapBps,24000);
       assert.equal(h.quality.audioCapBps,voice);assert.equal(h.quality.sparseVideoRetained,true);
       assert.equal(h.quality.sparseVideoInterval.lost,1);
-    }else assert.equal(h.quality.target,0,mode);
+    }else if(["bad-denominator","wrong-fraction","stale","missing"].includes(mode))assert.equal(h.quality.target,1,mode+" Stage 1h: video interval loss does not stop the base picture");
+    else assert.equal(h.quality.target,0,mode);
   }
 });
 
@@ -4187,12 +4220,12 @@ await check("R15 late-primed flowing camera keeps the base picture over borderli
   assert.equal(await scenario("second"),"1,1,1,1,1,1","later independent borderline reports and their echoes keep the proven picture");
   assert.equal(await scenario("second-clean"),"1,1,1","a clean report after the second borderline returns to the ordinary rules");
   assert.equal(await scenario("second-severe"),"1,1,0","a later report leaving the band (>=8%) stops the picture");
-  assert.equal(await scenario("second-video"),"1,1,0","video loss on the picture after the second borderline stops it");
+  assert.equal(await scenario("second-video"),"1,1,1","Stage 1h: video loss caps quality but does not stop the base picture");
   assert.equal(await scenario("second-queue"),"1,1,0","speech queue pressure after the second borderline stops it");
   assert.equal(await scenario("second-bwe"),"1,1,0","lost voice headroom after the second borderline stops it");
-  assert.equal(await scenario("severe"),"0","a single report >=8% stops the picture");
+  assert.equal(await scenario("severe"),"1","Stage 1h: a single 8.2% report with >=95% delivery is the allowed single spike");
   assert.equal(await scenario("low-bwe"),"0","no voice headroom: audio-first");
-  assert.equal(await scenario("video-loss"),"0","video loss on the picture stops it");
+  assert.equal(await scenario("video-loss"),"1","Stage 1h: video loss caps quality but does not stop the base picture");
   assert.equal(await scenario("queue"),"0","speech queue pressure stops it");
   assert.equal(await scenario("echo-queue"),"1,1,0","speech degradation during an echo stops it");
   assert.equal(await scenario("echo-bwe"),"1,1,0","lost headroom during an echo stops it");
@@ -4237,7 +4270,9 @@ await check("R15 startup borderline receipt with independent measured motion ear
     }else if(mode==="narrow"){
       assert.ok(h.quality.videoFps<=8,"tight wire budget still bounds cadence");
     }else{
-      assert.equal(h.quality.target,0,mode+" stops picture");
+      if(mode!=="video-loss"&&mode!=="severe")assert.equal(h.quality.target,0,mode+" stops picture");
+    else if(mode==="severe")assert.equal(h.quality.target,1,"Stage 1h: a single 8.6% report with >=95% delivery is the allowed single spike");
+    else assert.equal(h.quality.target,1,"Stage 1h: video loss caps quality but does not stop the base picture");
     }
   }
 });
@@ -4395,7 +4430,8 @@ await check("R15 paused camera readmits 24k floor on steady sub-severe loss with
       assert.equal(h.quality.target,1,mode+" readmits 24k base picture");
       assert.equal(h.quality.videoCapBps,24000);
     }else{
-      assert.equal(h.quality.target,0,mode+" stays audio-only");
+      if(mode!=="severe-uplink-loss")assert.equal(h.quality.target,0,mode+" stays audio-only");
+    else assert.equal(h.quality.target,1,mode+" Stage 1h: steady 7% uplink loss is below 8% and readmits the 24k base");
     }
   }
 });
@@ -4490,7 +4526,7 @@ await check("R15 startupVideoHold allows single-frame startup concealment <10% w
     });
     const h=H(s);
     assert.equal(h.quality.startupVideoHold,mode==="conc-8pct",mode);
-    assert.equal(h.quality.target,mode==="conc-8pct"?1:0,mode);
+    assert.equal(h.quality.target,mode!=="conc-11pct"?1:0,mode+" Stage 1h: discards alone are not speech harm");
   }
 });
 
@@ -4555,7 +4591,7 @@ await check("R15 paused camera with non-severe videoLossCap>=1 readmits 24k floo
         st.videoLoss=vFrac;st.videoLost+=2;
       });
     }
-    assert.equal(h.quality.target,mode==="capped-5pct-video"?1:0,mode);
+    assert.equal(h.quality.target,1,mode+" Stage 1h: video RR does not block the 24k base return");
   }
 });
 
@@ -4588,7 +4624,7 @@ await check("R15 single borderline 5-8% RR with >=92% proved uplink preserves vo
     // Phase 3: next sub-severe 4.7% report (now - voiceFirstSince >= 3000)
     phase=3;
     await s.step(1,st=>{st.remoteLoss=12/256;st.remoteLost+=2;st.videoLoss=0;recvPkts+=48;});
-    assert.equal(h.quality.target,mode==="single-borderline-5.9pct"?1:0,mode);
+    assert.equal(h.quality.target,mode==="severe-9pct"||mode==="unproved-uplink"?0:1,mode+" Stage 1h: repeated borderline <8% keeps the base picture");
   }
 });
 

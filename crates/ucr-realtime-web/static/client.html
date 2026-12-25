@@ -3897,6 +3897,7 @@ function ucrStartNativeRtpHealth(pc){
   let borderlineBaseHold=null;
   let startupBorderlineHold=null,borrowedVisualHold=null,heldSpeechObservation=null,motionFloorProof=null,mixedFloorUsed=null;
   let sparseVideoLossHold=null,sparseVideoLossUsed=false;
+  let canonicalReturnSince=0,verificationBoundActive=false,canonicalOwnerSender=null,canonicalOwnerTrack=null,canonicalLastVeto=null;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const startupCameraBps=24000,startupCameraFps=5;
@@ -5016,8 +5017,77 @@ function ucrStartNativeRtpHealth(pc){
       arbiterVideoFeedbackHold?"hold-video-feedback":
       arbiterPrimedStartup?"hold-startup-primed":null;
     const arbiterHoldBase=arbiterHoldReason!==null;
-    const basePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase;
+    // Stage 1h: one canonical base-camera verdict. Physical ownership is the
+    // live camera sender/track, not quality (null/1/0), not a clean video RR,
+    // and not the one-shot startupPrimeObserved latch. Speech survivability is
+    // playout, queue, jitter buffer and concealment, plus current remote speech
+    // and freshly measured SFU delivery. NetEq discarded is not speech harm.
+    // Video RR and videoLossCap do not decide whether the 24k base survives.
+    const canonicalLiveSender=pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
+      s.track.enabled&&!s.track.muted&&s.track.readyState==="live")??null;
+    const canonicalTrack=canonicalLiveSender?.track??null;
+    if(!canonicalOwnerTrack&&canonicalLiveSender&&lastSentVideoAt===now){canonicalOwnerSender=canonicalLiveSender;canonicalOwnerTrack=canonicalTrack;}
+    const canonicalOwnerChanged=!!canonicalOwnerTrack&&!!canonicalTrack&&
+      (canonicalTrack!==canonicalOwnerTrack||canonicalLiveSender!==canonicalOwnerSender)&&
+      configuredTracks.get(canonicalLiveSender)!==canonicalTrack;
+    const canonicalForeign=canonicalOwnerChanged||(!!startupPrimedTrack&&!!canonicalTrack&&
+      (canonicalTrack!==startupPrimedTrack||(!!startupPrimedSender&&canonicalLiveSender!==startupPrimedSender))&&
+      configuredTracks.get(canonicalLiveSender)!==canonicalTrack);
+    const canonicalProgress=lastSentVideoAt===now&&cur.sealedVideo>0;
+    const canonicalSameSender=!prev?.videoSender||!cur.videoSender||cur.videoSender===prev.videoSender;
+    const canonicalStartupOwned=quality!==null||!!startupPrimedTrack&&canonicalTrack===startupPrimedTrack;
+    const existingCamera=directMedia&&!screenSender&&!!canonicalTrack&&canSendCamera()&&!canonicalForeign&&canonicalSameSender&&canonicalProgress&&canonicalStartupOwned;
+    const canonicalFlowing=existingCamera&&quality!==0;
+    const canonicalPairOk=cur.pair==="succeeded"||singleConsentCheck;
+    const canonicalRepairOk=!repaired||repaired.pairId===selectedPairId;
+    const canonicalTransportOk=directMedia&&!screenSender&&validBwe&&!decisionGap&&!document.hidden&&!health.pairChanged&&
+      cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&canonicalPairOk&&canonicalRepairOk&&
+      canSendCamera()&&!cur.videoCpuLimited&&!qualityProbing&&!smallPicture&&
+      !!cur.audioSender&&cur.audioSender===prev?.audioSender;
+    const canonicalRecv=cur.inboundPacketInterval;
+    const canonicalRecvRatio=canonicalRecv?.exact&&Number.isInteger(canonicalRecv.received)&&Number.isInteger(canonicalRecv.lost)&&
+      canonicalRecv.received+canonicalRecv.lost>0?canonicalRecv.lost/(canonicalRecv.received+canonicalRecv.lost):null;
+    const canonicalSevereReceive=!!health.audio.lossPressure&&(canonicalRecvRatio===null||canonicalRecvRatio>0.08||health.audio.lossUncertain);
+    const canonicalLocalOk=!canonicalSevereReceive&&health.audio.freshPlayout&&!health.audio.queuePressure&&
+      Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
+      Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10;
+    const canonicalRouteSince=repaired?repaired.at:0;
+    const canonicalFresh=sample=>!!sample&&Number.isFinite(sample.at)&&now>=sample.at&&now-sample.at<=450&&
+      (!canonicalRouteSince||(Number.isFinite(sample.since)&&sample.since>=canonicalRouteSince))&&
+      Number.isInteger(sample.sent)&&sample.sent>=8&&Number.isInteger(sample.received)&&sample.received>=0&&
+      sample.received<=sample.sent+1;
+    const canonicalDeliverySample=[receipt?.publisherMotion,receipt?.motionIngress,receipt?.fast,motion].find(canonicalFresh)??null;
+    const canonicalDeliveryMeasured=!!canonicalDeliverySample;
+    const canonicalDeliveryRatio=canonicalDeliveryMeasured?canonicalDeliverySample.received/canonicalDeliverySample.sent:null;
+    const canonicalDeliveryOk=canonicalDeliveryMeasured&&canonicalDeliveryRatio>=0.92;
+    const canonicalDeliveryProved=canonicalDeliveryMeasured&&canonicalDeliveryRatio>=0.92;
+    const canonicalLoss=cur.aRemoteLoss;
+    const canonicalEcho=!!cur.aRemoteEcho||cur.aRemoteRepeatedHeld===true;
+    const canonicalSpike=canonicalLoss!==null&&canonicalLoss>=0.08&&canonicalLoss<0.12&&
+      severeLossTicks<=1&&canonicalDeliveryMeasured&&canonicalDeliveryRatio>=0.95;
+    const canonicalEchoHeld=canonicalEcho&&canonicalLoss!==null&&canonicalLoss<0.12&&
+      (quality===1||quality===null)&&canonicalDeliveryOk;
+    const canonicalRemoteOk=canonicalLoss!==null&&(canonicalLoss<0.08||canonicalSpike||canonicalEchoHeld);
+    const canonicalWireOk=health.voice.measuredWireBps>0&&validBwe&&
+      bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[0]))+28000;
+    const speechCarriesBase=canonicalTransportOk&&canonicalLocalOk&&canonicalRemoteOk&&canonicalDeliveryOk&&canonicalWireOk;
+    const canonicalVeto=!existingCamera?"camera-owner":
+      !canonicalTransportOk?(health.pairChanged||!canonicalPairOk||!canonicalRepairOk||cur.dtls!=="connected"||
+        (cur.ice!=="connected"&&cur.ice!=="completed")?"route-owner":!validBwe?"estimate":"decision-context"):
+      !canonicalLocalOk?"local-speech":
+      !canonicalRemoteOk?"remote-speech":
+      !canonicalDeliveryOk?"motion-sample":
+      !canonicalWireOk?"wire-reserve":null;
+    if(quality===0&&speechCarriesBase&&canonicalDeliveryProved&&canonicalTrack){
+      if(!canonicalReturnSince)canonicalReturnSince=now;
+    }else canonicalReturnSince=0;
+    const canonicalReturn=quality===0&&speechCarriesBase&&canonicalDeliveryProved&&canonicalReturnSince>0&&
+      now-canonicalReturnSince>=3000&&!!canonicalTrack&&canSendCamera()&&!canonicalForeign&&canonicalSameSender;
+    const canonicalBaseHold=canonicalFlowing&&speechCarriesBase&&outboundLevel>0;
+    const canonicalBase=canonicalBaseHold||canonicalReturn;
+    const basePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBaseHold||(canonicalReturn&&outboundLevel>0);
     if(basePicture)target=1;
+    else if(canonicalReturn&&target<1)target=1;
     else if(voiceFirstPicture&&outboundLevel>0)target=0;
     else if(outboundLevel>=2)target=retainLow?1:Math.min(target,Math.max(0,tierFor-1));
     if(outboundLevel>=4)target=Math.min(target,1);
@@ -5241,8 +5311,17 @@ function ucrStartNativeRtpHealth(pc){
         }
       }
     }
+    const legacyArbiterReason=arbiterHoldReason??(quality===0&&target>=1&&!basePicture?"clean-return":basePicture?"base-picture":target>0?"tier":(promotionBlock??motionFloorBlock??"pressure"));
+    // Stage 1h: camera-owner is only a foreign, stopped or disabled camera.
+    // A live existing camera that stops reports the verdict that actually failed.
+    if(target===0&&canonicalVeto&&canonicalVeto!=="camera-owner")canonicalLastVeto=canonicalVeto;
+    else if(target>=1)canonicalLastVeto=null;
+    const honestArbiterReason=target===0&&legacyArbiterReason==="camera-owner"&&(existingCamera||(!!canonicalTrack&&canSendCamera()&&!canonicalForeign))?
+      (canonicalVeto&&canonicalVeto!=="camera-owner"?canonicalVeto:
+        !speechCarriesBase&&canonicalVeto&&canonicalVeto!=="camera-owner"?canonicalVeto:
+        speechCarriesBase?"return-window":(canonicalLastVeto??"base-veto")):legacyArbiterReason;
     health.quality.cameraArbiter={action:arbiterHoldBase?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
-      reason:arbiterHoldReason??(quality===0&&target>=1&&!basePicture?"clean-return":basePicture?"base-picture":target>0?"tier":(promotionBlock??motionFloorBlock??"pressure"))};
+      reason:honestArbiterReason,speechCarriesBase:!!speechCarriesBase,existingCamera:!!existingCamera,baseVeto:canonicalVeto};
     const arbiterStepDownAudio=arbiterHoldBase&&arbiterStepDownVoice;
     let audioTier=lowVideo||probing||thumbnail||arbiterStepDownAudio?0:outboundLevel>0?Math.max(target,tierFor):
       videoLossCap<beforeVideoLoss?Math.max(target,Math.min(qualityAudioTier??tierFor,tierFor)):target;
@@ -5351,9 +5430,15 @@ function ucrStartNativeRtpHealth(pc){
     const requestedCameraCap=target===0?0:thumbnail?thumbnailBps:basePicture||completedHoldFloor||retainLow||lowerBothCaps?24000:
       startupCameraCap&&primedCamera?Math.min(startupCameraBps,lowVideo?Math.floor(residual/8000)*8000:startupCameraBps):
       lowVideo&&!probing?Math.min(100000,Math.floor(residual/8000)*8000):startupCameraCap?100000:null;
+    // Stage 1h: a camera bounded to 24k for ICE verification stays at 24k
+    // after verification until this path is ready. The bound is a ceiling,
+    // not a tier change, and it ends only on pathReady.
+    if(verificationBoundActive&&pathReady)verificationBoundActive=false;
+    const verificationCeiling=verificationBoundActive&&!pathReady&&target>=1&&!screenSender;
     const routeCap=routeCamera.tier===1?routeCamera.baseCap:tierFloors[routeCamera.tier];
     let videoCap=routeCameraLimit&&(requestedCameraCap??tierFloors[target])>routeCap?
       routeCap:requestedCameraCap;
+    if(verificationCeiling)videoCap=Math.min(videoCap??startupCameraBps,startupCameraBps);
     // A stable 324k link can carry more than 8 fps but cannot yet afford
     // the next full 300k tier. Earn the extra detail on the current peer
     // only, then drop it immediately if CPU, feedback or the budget changes.
@@ -5788,6 +5873,7 @@ function ucrStartNativeRtpHealth(pc){
         try{
           await sender.setParameters(params);
           if(boundForVerification&&owned()&&sender.track===track){
+            verificationBoundActive=true;
             // Preserve truthful applied caps and camera ownership; promotion
             // above 24k remains gated by pathReady and fresh route evidence.
             configuredTracks.set(sender,track);

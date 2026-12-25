@@ -277,11 +277,14 @@ await check("Stage 1b Hold invariant (video-feedback): active 24k holds across b
       st.videoLost += 3;
       if (mode === "video-16.4pct-audio-harm") st.concealed += 6000; // >=10% concealment
     });
-    const shouldHold = !mode.endsWith("audio-harm") && !mode.endsWith("unproved");
+    // Stage 1h: publisherMotion absent, but the fresh motionIngress 19/19 still
+    // proves outgoing delivery, so bare video loss does not stop the base picture.
+    const shouldHold = !mode.endsWith("audio-harm");
     assert.equal(H(s).quality.target, shouldHold ? 1 : 0, mode);
     if (shouldHold) {
       assert.equal(H(s).quality.videoCapBps, 24000, mode + " stays at 24k");
-      assert.equal(H(s).quality.cameraArbiter?.reason, "hold-video-feedback", mode + " arbiter reason");
+      if (mode !== "video-16.4pct-unproved")
+        assert.equal(H(s).quality.cameraArbiter?.reason, "hold-video-feedback", mode + " arbiter reason");
     }
   }
 });
@@ -504,7 +507,10 @@ await check("Stage 1c Primed startup continuity: flowing startup camera holds 24
       st.concealed += 917; // 1.91%
     });
     if (mode === "severe-video-50pct-drops") {
-      assert.equal(H(s).quality.target, 0, "50% video loss must drop");
+      // Stage 1h: video RR loss caps tiers above 24k and cadence; it does not
+      // decide whether the base picture survives while speech and delivery hold.
+      assert.equal(H(s).quality.target, 1, "50% video loss caps quality but keeps the base picture while speech is healthy");
+      assert.equal(H(s).quality.videoCapBps, 24000);
     } else if (mode === "first-lossy-rr") {
       assert.equal(H(s).quality.target, 1, "first lossy UDP RR must hold primed 24k");
       assert.equal(H(s).quality.videoCapBps, 24000);
@@ -636,7 +642,8 @@ await check("Stage 1d Fresh return ramp-up: tier=0 -> tier=1 is protected for on
     assert.notEqual(H(s).quality.cameraArbiter?.reason, "video-progress");
     // Past that interval the ordinary clean video-progress rule decides again.
     await s.step(1, st => { st.remoteLoss = 19 / 256; st.remoteLost += 1; st.videoLoss = 5 / 256; });
-    assert.equal(H(s).quality.target, 0, "after the RR interval a picture without clean progress is judged normally");
+    // Stage 1h: a missing clean video RR is video feedback, not speech harm.
+    assert.equal(H(s).quality.target, 1, "after the RR interval a picture without a clean video RR stays while speech and delivery are healthy");
   }
   // Non-severe drop (outgoing motion lost) 1 s after return keeps the earned return proof.
   {
@@ -684,6 +691,9 @@ await check("Stage 1d Flowing 24k video-feedback: vRemoteLoss 12.1% with healthy
     if (mode === "delivered-holds") {
       assert.equal(H(s).quality.target, 1, "flowing 24k holds across bare 12.1% video RR while speech and delivery are healthy");
       assert.equal(H(s).quality.videoCapBps, 24000, "stays at 24k");
+    } else if (mode === "speech-6pct-drops") {
+      // Stage 1h: 6.25% is below the 8% remote-speech bound of speechCarriesBase.
+      assert.equal(H(s).quality.target, 1, "6.25% speech with healthy playout and delivery keeps the base picture");
     } else {
       assert.equal(H(s).quality.target, 0, mode);
     }
@@ -757,6 +767,13 @@ await check("Stage 1g Primed startup base picture: vRemoteLoss 19.9% + aRemoteLo
     if (mode === "ci-sample-holds") {
       assert.equal(H(s).quality.target, 1, "primed startup keeps 24k on sparse 19.9% video RR and 5.08% speech RR");
       assert.equal(H(s).quality.videoCapBps, 24000, "stays at 24k");
+    } else if (mode === "discards-with-concealment-drops") {
+      // Stage 1h: NetEq discards are not speech harm while concealment is below 10%.
+      assert.equal(H(s).quality.target, 1, "discards with 5% concealment keep the base picture");
+    } else if (mode === "severe-speech-drops") {
+      // Stage 1h: one 11.7% report with 24/25 (>=95%) delivery is the single
+      // proved 8-12% spike; speech >=12% or an unproved spike still drops.
+      assert.equal(H(s).quality.target, 1, "single 11.7% spike with >=95% delivery keeps the base picture");
     } else {
       assert.equal(H(s).quality.target, 0, mode);
     }
@@ -801,4 +818,81 @@ await check("Stage 1g tier=0 re-admission on steady 5% loss: oscillating 3.9-6.2
       assert.ok(seen.every(t => t === 0), mode + " must stay audio-only, got " + seen.join(","));
     }
   }
+});
+
+await check("Stage 1h udp-5-180-1: disc=4, concealment 5.98%, video 24.6%, speech 5.08%, SFU 24/25, BWE 241k holds tier=1 24k on the first RR and survives the echoed 5.08% report; real speech harm still drops with an honest reason", async () => {
+  async function sample(mode) {
+    const s = makeHarness(238975);
+    const del = mode === "delivery-below-92" ? 20 : mode === "speech-9pct-unproved" ? 23 : 24;
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 1, delta: 8, at: s.now,
+      fast: mode === "no-delivery" ? null : { windows: 2, sent: 25, received: del, since: s.now - 500, at: s.now - 180 },
+      motionIngress: mode === "no-delivery" ? null : { windows: 2, sent: 25, received: del, since: s.now - 500, at: s.now - 180 },
+      ...(mode === "no-delivery" ? {} : { publisherMotion: { sent: 25, received: del, since: s.now - 500, at: s.now - 180 } }),
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(1, st => { st.bwe = NaN; st.remoteLoss = 0; st.videoLoss = 0; });
+    if (mode === "wrong-pair") s.pc.__ucrRecoveredPath = { at: s.now, pairId: "old", kind: "handover" };
+    await s.step(1, st => {
+      st.bwe = mode === "low-bwe" ? 60000 : 241099;
+      st.remoteLoss = mode === "speech-9pct-unproved" ? 23 / 256 : mode === "speech-13pct" ? 34 / 256 : 13 / 256;
+      st.remoteLost += 3;
+      st.videoLoss = 63 / 256; st.videoLost += 1;
+      st.concealed += mode === "concealment-10" ? 5200 : 2870;
+      st.discarded += 4;
+      if (mode === "queue") st.jbMsPerTick = 400;
+      if (mode === "stale-playout" || mode === "silent-downlink") { st.samples -= 48000; st.jbEmitted -= 48000; }
+    });
+    const first = H(s);
+    const tick1 = { target: first.quality.target, cap: first.quality.videoCapBps, arb: first.quality.cameraArbiter, conc: first.neteq?.last?.concealedPct, disc: first.neteq?.last?.discarded, play: first.audio.freshPlayout };
+    await s.step(1, st => {
+      st.bwe = mode === "low-bwe" ? 60000 : 241099;
+      if (mode === "second-severe") { st.remoteLoss = 23 / 256; st.remoteLost += 3; }
+      if (mode === "silent-downlink") { st.samples -= 48000; st.jbEmitted -= 48000; }
+    });
+    const second = H(s);
+    return { tick1, tick2: { target: second.quality.target, cap: second.quality.videoCapBps, arb: second.quality.cameraArbiter, fb: second.last?.cameraRecovery?.feedback } };
+  }
+  const ci = await sample("ci");
+  assert.equal(ci.tick1.disc, 4, "CI sample has 4 NetEq discards");
+  assert.ok(Math.abs(ci.tick1.conc - 5.98) < 0.05, "CI concealment is 5.98%, got " + ci.tick1.conc);
+  assert.equal(ci.tick1.play, true, "CI playout is fresh");
+  assert.equal(ci.tick1.target, 1, "udp-5-180-1 holds tier=1 on the first RR");
+  assert.equal(ci.tick1.cap, 24000, "udp-5-180-1 stays at 24k");
+  assert.equal(ci.tick1.arb?.speechCarriesBase, true);
+  assert.equal(ci.tick1.arb?.existingCamera, true);
+  assert.notEqual(ci.tick1.arb?.reason, "camera-owner");
+  assert.equal(ci.tick2.fb, "echo", "tick 2 is the echoed 5.08% report");
+  assert.equal(ci.tick2.target, 1, "echoed 5.08% report does not drop the held base camera");
+  assert.equal(ci.tick2.cap, 24000);
+
+  const harm = {
+    "concealment-10": "local-speech",
+    "speech-9pct-unproved": "remote-speech",
+    "speech-13pct": "remote-speech",
+    "queue": "local-speech",
+    "stale-playout": "local-speech",
+    "delivery-below-92": "motion-sample",
+    "no-delivery": "motion-sample",
+    "low-bwe": "wire-reserve",
+  };
+  for (const [mode, reason] of Object.entries(harm)) {
+    const r = await sample(mode);
+    assert.equal(r.tick1.target, 0, mode + " drops the base camera");
+    assert.equal(r.tick1.arb?.reason, reason, mode + " records the real veto, got " + r.tick1.arb?.reason);
+    assert.notEqual(r.tick1.arb?.reason, "camera-owner", mode + " must not be masked as camera-owner");
+    assert.equal(r.tick2.target, 0, mode + " stays audio-only on the next tick");
+    assert.notEqual(r.tick2.arb?.reason, "camera-owner", mode + " next tick must not be masked as camera-owner");
+  }
+  const second = await sample("second-severe");
+  assert.equal(second.tick1.target, 1, "single proved 9% spike may hold");
+  assert.equal(second.tick2.target, 0, "second severe speech sample drops the base camera");
+  assert.equal(second.tick2.arb?.reason, "remote-speech");
+  const silent = await sample("silent-downlink");
+  assert.equal(silent.tick1.target, 0, "silent downlink drops the base camera");
+  assert.notEqual(silent.tick1.arb?.reason, "camera-owner");
+  assert.equal(silent.tick2.target, 0, "continued silence keeps the camera off");
+  const wrong = await sample("wrong-pair");
+  assert.equal(wrong.tick1.target, 0, "wrong-pair repair keeps the camera off");
+  assert.notEqual(wrong.tick1.arb?.reason, "camera-owner", "wrong-pair reason " + wrong.tick1.arb?.reason);
 });
