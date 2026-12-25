@@ -776,6 +776,7 @@ struct PacketHistory {
 enum ReceiverLossObservation {
     Media(u16, u16),
     PaddingOnly,
+    CrossEpoch,
 }
 
 struct SentPacket {
@@ -961,7 +962,7 @@ impl PacketHistory {
         self.receiver_interval_baseline = Some((highest, total, epoch, media_end));
         let (old_highest, old_total, old_epoch, old_media_end) = baseline?;
         if old_epoch != epoch {
-            return None;
+            return Some(ReceiverLossObservation::CrossEpoch);
         }
         let expected = highest.wrapping_sub(old_highest);
         let lost = u32::try_from(total.checked_sub(old_total)?).ok()?;
@@ -2511,8 +2512,7 @@ async fn forward_track(
         if !endpoint_is_current(&source_id, &own) {
             break;
         }
-        let current_ingress = (kind == RtpRouteKind::Audio
-            && ingress_epoch == own.ingress_epoch()
+        let current_ingress = (ingress_epoch == own.ingress_epoch()
             && sequence.advances(packet.header.sequence_number))
         .then_some(ingress_epoch);
         if !feedback.observe_bound_sequence_with_payload(
@@ -3571,6 +3571,85 @@ impl PublisherIngressInterval {
         })
     }
 
+    /// Read-only inspection of an outgoing SFU ReceiverReport before it is
+    /// written to the wire. Returns the interval classification and, for a
+    /// `Mixed` interval spanning a path switch, the exact RFC3550 transport
+    /// loss fraction computed strictly over the current-epoch suffix.
+    fn inspect_outgoing_report(
+        &self,
+        epoch: (u64, u64),
+        highest: u32,
+    ) -> (PublisherReportInterval, Option<u8>) {
+        let Some((observed_epoch, first, last)) = self.ingress else {
+            return (PublisherReportInterval::Unknown, None);
+        };
+        if observed_epoch != epoch
+            || highest.wrapping_sub(last).cast_signed() > 0
+            || self
+                .report_highest
+                .is_some_and(|prior| highest.wrapping_sub(prior).cast_signed() <= 0)
+            || highest.wrapping_sub(first).cast_signed() < 0
+        {
+            return (PublisherReportInterval::Unknown, None);
+        }
+        if self
+            .report_highest
+            .map_or(self.initial_binding && epoch == (0, 0), |previous| {
+                previous.wrapping_sub(first).cast_signed() >= 0
+            })
+        {
+            return (PublisherReportInterval::Current, None);
+        }
+        let (Some(previous), Some(previous_epoch), Some((old_epoch, old_first, old_last))) =
+            (self.report_highest, self.report_epoch, self.prior_ingress)
+        else {
+            return (PublisherReportInterval::Unknown, None);
+        };
+        if previous_epoch != old_epoch
+            || previous.wrapping_sub(old_first).cast_signed() < 0
+            || old_last.wrapping_sub(previous).cast_signed() < 0
+            || !self
+                .prior_observed
+                .iter()
+                .any(|&(seq, _, _)| seq == previous)
+            || !self.observed.iter().any(|&(seq, _, _)| seq == highest)
+            || self.observed.front().map(|&(seq, _, _)| seq) != Some(first)
+        {
+            return (PublisherReportInterval::Unknown, None);
+        }
+        let expected = highest.wrapping_sub(first).saturating_add(1);
+        if !(1..=512).contains(&expected) {
+            return (PublisherReportInterval::Unknown, None);
+        }
+        let received = self
+            .observed
+            .iter()
+            .filter(|&&(seq, media, _)| media && seq.wrapping_sub(first) < expected)
+            .count();
+        let (Ok(expected_u16), Ok(received_u16)) =
+            (u16::try_from(expected), u16::try_from(received))
+        else {
+            return (PublisherReportInterval::Unknown, None);
+        };
+        if received_u16 == 0 {
+            return (PublisherReportInterval::Unknown, None);
+        }
+        let transport_received = self
+            .observed
+            .iter()
+            .filter(|&&(seq, _, _)| seq.wrapping_sub(first) < expected)
+            .count();
+        let lost = expected.saturating_sub(u32::try_from(transport_received).unwrap_or(expected));
+        let fraction = u8::try_from(lost.saturating_mul(256) / expected).unwrap_or(255);
+        (
+            PublisherReportInterval::Mixed {
+                expected: expected_u16,
+                received: received_u16,
+            },
+            Some(fraction),
+        )
+    }
+
     fn classify_written_report(
         &mut self,
         epoch: (u64, u64),
@@ -4164,6 +4243,10 @@ fn record_subscriber_loss_with_total(
                     RTP_VIDEO_RR_PADDING_ONLY.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
+                Some(ReceiverLossObservation::CrossEpoch) => {
+                    RTP_STALE_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
                 None => None,
             },
             RtpRouteKind::Screen => None,
@@ -4370,6 +4453,10 @@ impl AudioLossSnapshot {
 }
 
 impl AudioDownlinkFeedback {
+    fn publisher(&self) -> Option<Arc<RtpEndpoint>> {
+        self.0.get()?.1.upgrade()
+    }
+
     fn bind(&self, id: String, endpoint: &Arc<RtpEndpoint>) -> Result<(), webrtc::Error> {
         self.0
             .set((id, Arc::downgrade(endpoint)))
@@ -4438,6 +4525,42 @@ impl AudioDownlinkFeedback {
 }
 
 type RtcpBatch = [Box<dyn rtcp::packet::Packet + Send + Sync>];
+
+/// Rewrite `fraction_lost` of outgoing SFU RR blocks whose interval spans
+/// a path switch / retired epoch so handover blackout packets never leak to
+/// the publisher as raw uplink loss. `isolate(ssrc, highest)` returns
+/// `Some(fraction)` when the report must be rewritten, or `None` to leave
+/// genuine current-epoch loss untouched.
+fn isolate_uplink_loss(
+    packets: &RtcpBatch,
+    isolate: impl Fn(u32, u32) -> Option<u8>,
+) -> Option<Vec<Box<dyn rtcp::packet::Packet + Send + Sync>>> {
+    let mut changed = false;
+    let rewritten: Vec<Box<dyn rtcp::packet::Packet + Send + Sync>> = packets
+        .iter()
+        .map(|packet| {
+            if let Some(rr) = packet.as_any().downcast_ref::<ReceiverReport>() {
+                let mut copy = rr.clone();
+                let mut touched = false;
+                for report in &mut copy.reports {
+                    if let Some(fraction) = isolate(report.ssrc, report.last_sequence_number)
+                        && report.fraction_lost != fraction
+                    {
+                        report.fraction_lost = fraction;
+                        touched = true;
+                    }
+                }
+                if touched {
+                    changed = true;
+                    let boxed: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(copy);
+                    return boxed;
+                }
+            }
+            packet.cloned()
+        })
+        .collect();
+    changed.then_some(rewritten)
+}
 
 /// Raise `fraction_lost` of RR blocks about a publisher audio SSRC to the
 /// held downlink loss. Everything else (sequence, cumulative loss, jitter,
@@ -5014,15 +5137,38 @@ impl webrtc::interceptor::RTCPWriter for DownlinkLossWriter {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            let Some(snapshot) = self.feedback.snapshot(now_ms()) else {
+            let Some(publisher) = self.feedback.publisher() else {
                 return self.inner.write(pkts, attributes).await;
             };
-            let receiver_fraction = |batch: &RtcpBatch| {
+            let publisher_epoch = publisher.ingress_epoch();
+            let isolated = isolate_uplink_loss(pkts, |ssrc, highest| {
+                if ssrc == 0 {
+                    return None;
+                }
+                let stream = [
+                    RtpRouteKind::Audio,
+                    RtpRouteKind::Video,
+                    RtpRouteKind::Screen,
+                ]
+                .into_iter()
+                .map(|kind| publisher.feedback(kind))
+                .find(|stream| stream.ssrc.load(Ordering::Relaxed) == ssrc)?;
+                let ingress = stream.audio_ingress.lock().ok()?;
+                match ingress.inspect_outgoing_report(publisher_epoch, highest) {
+                    (PublisherReportInterval::Current, _) => None,
+                    (PublisherReportInterval::Mixed { .. }, Some(current_fraction)) => {
+                        Some(current_fraction)
+                    }
+                    _ => Some(0),
+                }
+            });
+            let uplink_batch = isolated.as_deref().unwrap_or(pkts);
+            let receiver_fraction = |batch: &RtcpBatch, target_ssrc: u32| {
                 batch
                     .iter()
                     .filter_map(|packet| packet.as_any().downcast_ref::<ReceiverReport>())
                     .flat_map(|rr| &rr.reports)
-                    .filter(|r| r.ssrc == snapshot.ssrc)
+                    .filter(|r| r.ssrc == target_ssrc)
                     .map(|r| (r.fraction_lost, r.last_sequence_number))
                     .reduce(|old, new| {
                         if new.1.wrapping_sub(old.1).cast_signed() > 0
@@ -5034,21 +5180,52 @@ impl webrtc::interceptor::RTCPWriter for DownlinkLossWriter {
                         }
                     })
             };
-            let raw = receiver_fraction(pkts);
-            let merged = snapshot.held.and_then(|(fraction, _)| {
-                merge_downlink_loss(pkts, |ssrc| (ssrc == snapshot.ssrc).then_some(fraction))
+            let snapshot = self.feedback.snapshot(now_ms());
+            let raw = snapshot
+                .as_ref()
+                .and_then(|snap| receiver_fraction(uplink_batch, snap.ssrc));
+            let merged = snapshot.as_ref().and_then(|snap| {
+                snap.held.and_then(|(fraction, _)| {
+                    merge_downlink_loss(uplink_batch, |ssrc| {
+                        (ssrc == snap.ssrc).then_some(fraction)
+                    })
+                })
             });
-            let batch = merged.as_deref().unwrap_or(pkts);
+            let batch = merged.as_deref().unwrap_or(uplink_batch);
             if merged.is_some() {
                 RTP_RELAYED_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
             }
-            let actual = receiver_fraction(batch);
+            let actual = snapshot
+                .as_ref()
+                .and_then(|snap| receiver_fraction(batch, snap.ssrc));
             let result = self.inner.write(batch, attributes).await;
-            if result.as_ref().is_ok_and(|bytes| *bytes > 0)
-                && let (Some((raw, highest)), Some((merged, same_highest))) = (raw, actual)
-                && highest == same_highest
-            {
-                snapshot.record_confirmed_write(raw, merged, highest, now_ms());
+            if result.as_ref().is_ok_and(|bytes| *bytes > 0) {
+                let mut audio_classified = false;
+                if let (Some(snap), Some((raw, highest)), Some((merged, same_highest))) =
+                    (snapshot.as_ref(), raw, actual)
+                    && highest == same_highest
+                    && snap.direct.is_some()
+                {
+                    snap.record_confirmed_write(raw, merged, highest, now_ms());
+                    audio_classified = true;
+                }
+                for kind in [
+                    RtpRouteKind::Audio,
+                    RtpRouteKind::Video,
+                    RtpRouteKind::Screen,
+                ] {
+                    if kind == RtpRouteKind::Audio && audio_classified {
+                        continue;
+                    }
+                    let stream = publisher.feedback(kind);
+                    let ssrc = stream.ssrc.load(Ordering::Relaxed);
+                    if ssrc != 0
+                        && let Some((_, highest)) = receiver_fraction(batch, ssrc)
+                        && let Ok(mut ingress) = stream.audio_ingress.lock()
+                    {
+                        let _ = ingress.classify_written_report(publisher_epoch, highest);
+                    }
+                }
             }
             result
         })
@@ -10623,5 +10800,306 @@ mod fast_audio_receipt_tests {
             s.observe_rtp(3 + PUBLISHER_NACK_MAX_GAP + 5, 3_000)
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn uplink_cross_epoch_rr_is_isolated_while_same_epoch_loss_passes_through() {
+        use webrtc::interceptor::RTCPWriter;
+
+        struct CaptureRtcpWriter(Mutex<Vec<Vec<ReceptionReport>>>);
+
+        impl webrtc::interceptor::RTCPWriter for CaptureRtcpWriter {
+            fn write<'a, 'b, 'c, 'async_trait>(
+                &'a self,
+                pkts: &'b RtcpBatch,
+                _attributes: &'c webrtc::interceptor::Attributes,
+            ) -> BoxedFuture<'async_trait, InterceptorResult<usize>>
+            where
+                'a: 'async_trait,
+                'b: 'async_trait,
+                'c: 'async_trait,
+                Self: 'async_trait,
+            {
+                let reports: Vec<ReceptionReport> = pkts
+                    .iter()
+                    .filter_map(|p| p.as_any().downcast_ref::<ReceiverReport>())
+                    .flat_map(|rr| rr.reports.iter().cloned())
+                    .collect();
+                self.0.lock().unwrap().push(reports);
+                Box::pin(async move { Ok(pkts.len().max(1)) })
+            }
+        }
+
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let audio_ssrc = 0x1111_2222;
+        let video_ssrc = 0x3333_4444;
+        let audio_rev = publisher.audio_feedback.bind(audio_ssrc);
+        let video_rev = publisher.video_feedback.bind(video_ssrc);
+        let feedback = AudioDownlinkFeedback::default();
+        feedback
+            .bind("uplink-epoch-isolation-pub".into(), &publisher)
+            .unwrap();
+        let captured = Arc::new(CaptureRtcpWriter(Mutex::new(Vec::new())));
+        let writer = DownlinkLossWriter {
+            inner: captured.clone(),
+            feedback,
+        };
+        let attrs = webrtc::interceptor::Attributes::new();
+        let rr_batch =
+            |reports: Vec<ReceptionReport>| -> Vec<Box<dyn rtcp::packet::Packet + Send + Sync>> {
+                vec![Box::new(ReceiverReport {
+                    ssrc: 0,
+                    reports,
+                    profile_extensions: bytes::Bytes::new(),
+                })]
+            };
+        let report = |ssrc, fraction_lost, last_sequence_number| ReceptionReport {
+            ssrc,
+            fraction_lost,
+            total_lost: 0,
+            last_sequence_number,
+            jitter: 0,
+            last_sender_report: 0,
+            delay: 0,
+        };
+
+        // Epoch (0, 0): initial steady-state ingress and baseline RR.
+        for seq in 100..=120_u16 {
+            assert!(
+                publisher
+                    .audio_feedback
+                    .observe_bound_sequence(audio_rev, seq, Some((0, 0)))
+            );
+            assert!(
+                publisher
+                    .video_feedback
+                    .observe_bound_sequence(video_rev, seq, Some((0, 0)))
+            );
+        }
+        writer
+            .write(
+                &rr_batch(vec![report(audio_ssrc, 0, 120), report(video_ssrc, 0, 120)]),
+                &attrs,
+            )
+            .await
+            .unwrap();
+
+        // Handover to epoch (0, 1): blackout drops 121..=150; new path delivers
+        // 151..=170 cleanly for audio, and drops seq 160 (1/20 = 12/256) for video.
+        publisher.feedback_epoch.store(1, Ordering::Release);
+        for seq in 151..=170_u16 {
+            assert!(
+                publisher
+                    .audio_feedback
+                    .observe_bound_sequence(audio_rev, seq, Some((0, 1)))
+            );
+            if seq != 160 {
+                assert!(publisher.video_feedback.observe_bound_sequence(
+                    video_rev,
+                    seq,
+                    Some((0, 1))
+                ));
+            }
+        }
+        // Raw stock webrtc-rs RR reports 62.5% (160) on audio and 91.8% (235) on video.
+        writer
+            .write(
+                &rr_batch(vec![
+                    report(audio_ssrc, 160, 170),
+                    report(video_ssrc, 235, 170),
+                ]),
+                &attrs,
+            )
+            .await
+            .unwrap();
+        {
+            let log = captured.0.lock().unwrap();
+            let mixed = log.last().unwrap();
+            assert_eq!(
+                mixed[0].fraction_lost, 0,
+                "Mixed audio RR must isolate blackout loss to exact 0% current-epoch loss"
+            );
+            assert_eq!(
+                mixed[1].fraction_lost, 12,
+                "Mixed video RR must isolate blackout loss to exact 1/20 (12/256) current-epoch loss"
+            );
+        }
+
+        // Subsequent clean same-epoch RR on (0, 1) with genuine 15% loss (38/256) passes through.
+        for seq in 171..=200_u16 {
+            assert!(
+                publisher
+                    .audio_feedback
+                    .observe_bound_sequence(audio_rev, seq, Some((0, 1)))
+            );
+            assert!(
+                publisher
+                    .video_feedback
+                    .observe_bound_sequence(video_rev, seq, Some((0, 1)))
+            );
+        }
+        writer
+            .write(
+                &rr_batch(vec![
+                    report(audio_ssrc, 38, 200),
+                    report(video_ssrc, 51, 200),
+                ]),
+                &attrs,
+            )
+            .await
+            .unwrap();
+        {
+            let log = captured.0.lock().unwrap();
+            let current = log.last().unwrap();
+            assert_eq!(
+                current[0].fraction_lost, 38,
+                "same-epoch audio loss must pass through accurately"
+            );
+            assert_eq!(
+                current[1].fraction_lost, 51,
+                "same-epoch video loss must pass through accurately"
+            );
+        }
+
+        // Unknown cross-epoch RR (epoch bumped to (0, 2) before any (0, 2) packets arrive)
+        // with raw 91.8% (235) must be suppressed to 0.
+        publisher.feedback_epoch.store(2, Ordering::Release);
+        writer
+            .write(
+                &rr_batch(vec![
+                    report(audio_ssrc, 235, 200),
+                    report(video_ssrc, 235, 200),
+                ]),
+                &attrs,
+            )
+            .await
+            .unwrap();
+        {
+            let log = captured.0.lock().unwrap();
+            let unknown = log.last().unwrap();
+            assert_eq!(
+                unknown[0].fraction_lost, 0,
+                "Unknown audio RR must be zeroed"
+            );
+            assert_eq!(
+                unknown[1].fraction_lost, 0,
+                "Unknown video RR must be zeroed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn downlink_cross_epoch_subscriber_rr_is_not_recorded_or_merged() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("downlink-epoch-iso-src");
+        let target = id("downlink-epoch-iso-dst");
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), Arc::clone(&publisher));
+            hub.insert(dst.clone(), Arc::clone(&subscriber));
+        }
+        set_rtp_routes(
+            &source,
+            Some(vec![target.clone()]),
+            Some(vec![target.clone()]),
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        let audio_ssrc = 0x5555_6666;
+        let video_ssrc = 0x7777_8888;
+        publisher.audio_feedback.bind(audio_ssrc);
+        publisher.video_feedback.bind(video_ssrc);
+        subscriber
+            .audio_history
+            .lock()
+            .unwrap()
+            .bind(&src, &publisher, &subscriber, 100, 1_000);
+        subscriber
+            .video_history
+            .lock()
+            .unwrap()
+            .bind(&src, &publisher, &subscriber, 100, 1_000);
+        let feedback = AudioDownlinkFeedback::default();
+        feedback.bind(src.clone(), &publisher).unwrap();
+
+        let generations = publisher.leg_generations(&subscriber);
+        let send_egress = |seq: u16, epoch: (u64, u64)| {
+            let src = src.clone();
+            let dst = dst.clone();
+            let publisher = publisher.clone();
+            let subscriber = subscriber.clone();
+            async move {
+                for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+                    let packet = webrtc::rtp::packet::Packet {
+                        header: webrtc::rtp::header::Header {
+                            sequence_number: seq,
+                            ..Default::default()
+                        },
+                        payload: bytes::Bytes::from_static(&[0x10, 0x20, 0x30]),
+                    };
+                    record_subscriber_egress(
+                        (&src, &publisher),
+                        (&dst, &subscriber),
+                        kind,
+                        test_leg_stamp(&subscriber, kind, generations, epoch),
+                        &packet,
+                        &RtpWriteOutcome::from_write(Ok(1)),
+                    )
+                    .await;
+                }
+            }
+        };
+
+        // Epoch (0, 0): establish baseline on both audio and video.
+        for seq in 100..=105_u16 {
+            send_egress(seq, (0, 0)).await;
+        }
+        for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+            record_subscriber_loss_with_total(&dst, &subscriber, kind, 0, 105, Some(0));
+        }
+
+        // Subscriber switches path -> epoch (0, 1). Egress resumes at seq 150..=165.
+        subscriber.feedback_epoch.store(1, Ordering::Release);
+        for seq in 150..=165_u16 {
+            send_egress(seq, (0, 1)).await;
+        }
+
+        // Cross-epoch RR spanning (0, 0) -> (0, 1) with 70.3% (180/256) blackout loss
+        // must NOT be recorded into SubscriberLoss or merged into the unswitched peer's RR.
+        for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+            record_subscriber_loss_with_total(&dst, &subscriber, kind, 180, 160, Some(40));
+        }
+        assert_eq!(
+            feedback.held(now_ms()),
+            None,
+            "cross-epoch audio RR must not be held for downlink merge"
+        );
+        assert!(
+            take_feedback(&src, &publisher, RtpRouteKind::Video).is_none(),
+            "cross-epoch video RR must not be recorded into SubscriberLoss"
+        );
+
+        // Subsequent same-epoch RR on (0, 1) with genuine 20% (1/5 = 51/256) loss IS recorded and merged.
+        for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+            record_subscriber_loss_with_total(&dst, &subscriber, kind, 51, 165, Some(41));
+        }
+        assert_eq!(
+            feedback.held(now_ms()),
+            Some((audio_ssrc, 51)),
+            "same-epoch audio loss must be recorded and held for merge"
+        );
+        let video_rr = take_feedback(&src, &publisher, RtpRouteKind::Video)
+            .expect("same-epoch video loss must be recorded");
+        assert_eq!(video_rr.reports[0].fraction_lost, 51);
+
+        set_rtp_routes(&source, None, None, None, None);
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
     }
 }

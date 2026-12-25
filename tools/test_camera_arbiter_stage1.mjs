@@ -689,3 +689,49 @@ await check("Stage 1d Flowing 24k video-feedback: vRemoteLoss 12.1% with healthy
     }
   }
 });
+
+await check("Stage 1e boundForVerification preserves camera ownership (no arb=drop:camera-owner) while capping at 24k until pathReady", async () => {
+  const s = makeHarness(350000);
+  await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+  await s.step(4, st => { st.remoteLoss = 0; st.videoLoss = 0; });
+  assert.ok(H(s).quality.target >= 1, "camera active before restart");
+  // Enter ICE restart verification and bound camera to 24k via boundForVerification=true.
+  const attempt = { ice: true, phase: "verify" };
+  s.c.restarting = attempt;
+  const bounded = await s.c.window.__ucrApplyNativeCameraIntent(attempt, false, true);
+  assert.equal(bounded, true, "boundForVerification applied 24k bound");
+  assert.equal(H(s).quality.videoCapBps, 24000, "bounded to 24k during verification");
+  // Leave verification with historic outbound pressure still active (pathReady=false):
+  // camera ownership must be preserved so it holds 24k instead of arb=drop:camera-owner,
+  // and must not jump above 24k before pathReady.
+  s.c.restarting = false;
+  await s.step(1, st => { st.remoteLoss = 0.02; st.remoteLost += 1; st.videoLoss = 0; });
+  assert.equal(H(s).quality.target, 1, "camera ownership preserved across boundForVerification");
+  assert.equal(H(s).quality.videoCapBps, 24000, "stays capped at 24k before pathReady");
+  assert.notEqual(H(s).quality.cameraArbiter?.reason, "camera-owner", "must not drop with camera-owner");
+  // Once pathReady is satisfied (clean reports + outboundLevel === 0), normal operation continues.
+  await s.step(5, st => { st.remoteLoss = 0; st.videoLoss = 0; });
+  assert.ok(H(s).quality.target >= 1, "healthy link keeps camera after pathReady");
+});
+
+await check("Stage 1e verified path switch resets retired-path 6s outboundLevel hold timers while fresh severe loss on new route still drops", async () => {
+  const s = makeHarness(350000);
+  await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+  await s.step(3, st => { st.remoteLoss = 0; st.videoLoss = 0; });
+  assert.equal(H(s).quality.target, 1, "precondition tier 1");
+  // Arm the 6-second severe outbound loss hold on the retired route.
+  await s.step(1, st => { st.remoteLoss = 0.15; st.remoteLost += 8; st.videoLoss = 0; });
+  assert.equal(H(s).audio.outboundLossLevel, 4, "retired route armed 6s severe hold");
+  assert.equal(H(s).audio.outboundLossPressure, true, "retired route pressure active");
+  // Verified path switch to a different candidate pair clears retired-path hold timers.
+  s.pc.__ucrRecoveredPath = { at: s.now, pairId: "p", previousPairId: "retired-pair", kind: "handover" };
+  await s.step(1, st => { st.remoteLoss = 0; st.videoLoss = 0; });
+  assert.equal(H(s).audio.outboundLossLevel, 0, "retired-path 6s hold cleared on verified path switch");
+  assert.equal(H(s).audio.outboundLossPressure, false, "no stale outbound pressure on healthy new route");
+  assert.ok(H(s).quality.target >= 1, "healthy new route keeps the camera");
+  // Fresh severe loss on the NEW route must still arm protection and drop the camera.
+  await s.step(2, st => { st.remoteLoss = 0.25; st.remoteLost += 12; st.videoLoss = 0; });
+  assert.equal(H(s).audio.outboundLossLevel, 4, "fresh severe loss on new route arms hold");
+  assert.equal(H(s).audio.outboundLossPressure, true, "fresh pressure active on new route");
+  assert.equal(H(s).quality.target, 0, "fresh severe loss on new route drops camera");
+});

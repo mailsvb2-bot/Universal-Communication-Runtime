@@ -3732,7 +3732,7 @@ function ucrStartNativeRtpHealth(pc){
   }
   let cleanReports=0,outboundModerateSamples=0,lastOutboundReductionAt=0,lastOutboundSevereAt=0,lastOutboundProbeAbortAt=0;
   let inboundCleanWindows=0,inboundLossBaseline=null;
-  let echoPressureAt=0,echoPressureLevel=0;
+  let echoPressureAt=0,echoPressureLevel=0,lastHandledRepair=null;
   let isolatedAudioLoss=false,firstAdverseReport=false;
   const remoteReports=new Map();
   let videoLossCap=4,videoLossUntil=0,lastVideoPressure=0;
@@ -5756,9 +5756,9 @@ function ucrStartNativeRtpHealth(pc){
         try{
           await sender.setParameters(params);
           if(boundForVerification&&owned()&&sender.track===track){
-            // Preserve truthful applied caps; force the normal quality
-            // owner to reapply or promote only with fresh route evidence.
-            configuredTracks.delete(sender);
+            // Preserve truthful applied caps and camera ownership; promotion
+            // above 24k remains gated by pathReady and fresh route evidence.
+            configuredTracks.set(sender,track);
             const applied=params.encodings.reduce((sum,e)=>sum+(e.active===false?0:e.maxBitrate),0);
             health.quality.videoCapBps=applied;
             qualityVideoCap=applied;qualityVideoFps=startupCameraFps;
@@ -6276,6 +6276,26 @@ function ucrStartNativeRtpHealth(pc){
     // pending camera/voice mutation prevents applying a decision this tick.
     // No repeated/held/missing report may create or clear a consecutive
     // adverse sample. The original six-second loss hold remains separate.
+    // A verified path switch to a different candidate pair retires the old
+    // transport's 6-second hold timers so dead-route pressure cannot veto a
+    // healthy new route; any fresh loss on the new route below still sets
+    // new timers and triggers protection normally.
+    if(cur.verifiedRepair&&cur.verifiedRepair!==lastHandledRepair&&
+       cur.verifiedRepair.pairId===selectedPairId&&
+       cur.verifiedRepair.previousPairId&&cur.verifiedRepair.previousPairId!==selectedPairId){
+      lastHandledRepair=cur.verifiedRepair;
+      const repairAt=cur.verifiedRepair.at;
+      if(lastOutboundLossPressureAt<=repairAt)lastOutboundLossPressureAt=0;
+      if(lastOutboundReductionAt<=repairAt)lastOutboundReductionAt=0;
+      if(lastOutboundProbeAbortAt<=repairAt)lastOutboundProbeAbortAt=0;
+      if(lastOutboundSevereAt<=repairAt)lastOutboundSevereAt=0;
+      if(echoPressureAt<=repairAt){echoPressureAt=0;echoPressureLevel=0;}
+      if(lastLossPressureAt<=repairAt){lastLossPressureAt=0;inboundCleanWindows=0;}
+      if(!lastOutboundLossPressureAt){
+        outboundModerateSamples=severeLossTicks=0;
+        isolatedAudioLoss=firstAdverseReport=false;
+      }
+    }
     if(cur.aRemoteFresh)severeLossTicks=remoteLoss>=0.05?Math.min(2,severeLossTicks+1):0;
     if(cur.aRemoteFresh){
       // A genuinely independent measurement supersedes an echoed fraction,
@@ -8945,7 +8965,7 @@ async function restartIce(){
           // the new selected pair only after current authenticated playout;
           // this is not permission to disregard a first adverse report.
           if(stalled||(previousPairId&&previousPairId!==proof.pairId))
-            pc.__ucrRecoveredPath={at,pairId:proof.pairId,kind:stalled?"stall":"handover"};
+            pc.__ucrRecoveredPath={at,pairId:proof.pairId,previousPairId:previousPairId&&previousPairId!==proof.pairId?previousPairId:null,kind:stalled?"stall":"handover"};
         }
         pc.__ucrPathStallAt=0;
         ui.state.textContent=typeof ucrConnectedLabel==="function"?ucrConnectedLabel():"Connected";ui.webrtcState.textContent="connected";
