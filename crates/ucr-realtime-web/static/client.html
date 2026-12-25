@@ -5104,6 +5104,17 @@ function ucrStartNativeRtpHealth(pc){
       canonicalWireOk=false;
     }
     const speechCarriesBase=canonicalSpeechHealthy&&canonicalWireOk;
+    // Exact sub-conditions behind a decision-context verdict, for CI diagnostics.
+    const decisionContextReasons=[];
+    if(!directMedia)decisionContextReasons.push("notDirectMedia");
+    if(screenSender)decisionContextReasons.push("screenSender");
+    if(decisionGap)decisionContextReasons.push("decisionGap");
+    if(document.hidden)decisionContextReasons.push("documentHidden");
+    if(qualityProbing)decisionContextReasons.push("qualityProbing");
+    if(smallPicture)decisionContextReasons.push("smallPicture");
+    if(!canSendCamera())decisionContextReasons.push("cameraIntentOff");
+    if(cur.videoCpuLimited)decisionContextReasons.push("videoCpuLimited");
+    if(!cur.audioSender||cur.audioSender!==prev?.audioSender)decisionContextReasons.push("audioSenderChanged");
     const canonicalVeto=!existingCamera?"camera-owner":
       !canonicalTransportOk?(health.pairChanged||!canonicalPairOk||!canonicalRepairOk||cur.dtls!=="connected"||
         (cur.ice!=="connected"&&cur.ice!=="completed")?"route-owner":!validBwe?"estimate":"decision-context"):
@@ -5121,8 +5132,21 @@ function ucrStartNativeRtpHealth(pc){
     // outboundLevel is 0, and even if another speech proof is missing, but only
     // for that first unconfirmed window. It does not admit a paused camera.
     const startupConcealmentBase=startupConcealmentHold&&canonicalFlowing;
+    // decision-context (stats gap, hidden document, probing, small picture,
+    // audio sender identity) is absence of confirmation, not proof of harm.
+    // An already-encoding base camera on a live route with healthy local and
+    // remote speech and wire reserve is held at the 24k base instead of being
+    // zeroed. route-owner, local-speech, remote-speech and wire-reserve stay
+    // hard vetoes, and a paused camera (quality===0) never returns via this hold.
+    // Only pure context gaps qualify. A missing/changed audio sender, a
+    // disabled camera intent or an encoder CPU limit is not mere absence of
+    // confirmation, so those keep the previous fail-closed drop.
+    const decisionContextOnlyAbsence=decisionContextReasons.length>0&&decisionContextReasons.every(reason=>
+      reason==="decisionGap"||reason==="documentHidden"||reason==="qualityProbing"||reason==="smallPicture");
+    const decisionContextHold=canonicalVeto==="decision-context"&&decisionContextOnlyAbsence&&canonicalFlowing&&
+      canonicalLocalOk&&canonicalRemoteOk&&canonicalWireOk;
     const canonicalBase=canonicalBaseHold||canonicalReturn;
-    const basePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBaseHold||startupConcealmentBase||(canonicalReturn&&outboundLevel>0);
+    const basePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBaseHold||startupConcealmentBase||decisionContextHold||(canonicalReturn&&outboundLevel>0);
     if(basePicture)target=1;
     else if(canonicalReturn&&target<1)target=1;
     else if(voiceFirstPicture&&outboundLevel>0)target=0;
@@ -5358,7 +5382,8 @@ function ucrStartNativeRtpHealth(pc){
         !speechCarriesBase&&canonicalVeto&&canonicalVeto!=="camera-owner"?canonicalVeto:
         speechCarriesBase?"return-window":(canonicalLastVeto??"base-veto")):legacyArbiterReason;
     health.quality.cameraArbiter={action:arbiterHoldBase?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
-      reason:honestArbiterReason,speechCarriesBase:!!speechCarriesBase,existingCamera:!!existingCamera,baseVeto:canonicalVeto};
+      reason:honestArbiterReason,speechCarriesBase:!!speechCarriesBase,existingCamera:!!existingCamera,baseVeto:canonicalVeto,
+      decisionContextReason:canonicalVeto==="decision-context"?decisionContextReasons:[],decisionContextHold:!!decisionContextHold};
     const arbiterStepDownAudio=arbiterHoldBase&&arbiterStepDownVoice;
     let audioTier=lowVideo||probing||thumbnail||arbiterStepDownAudio?0:outboundLevel>0?Math.max(target,tierFor):
       videoLossCap<beforeVideoLoss?Math.max(target,Math.min(qualityAudioTier??tierFor,tierFor)):target;

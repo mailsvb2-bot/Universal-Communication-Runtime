@@ -2855,7 +2855,13 @@ await check("R15 delayed first sealed camera progress uses a fresh same-sender d
       }else{
       assert.equal(h.quality.measuredMotionRetained,false,mode);
       }
-      if(mode!=="stale-stats")assert.equal(h.quality.target,0,mode);
+      if(mode==="hidden"){
+        // New invariant: documentHidden is decision-context, an absence of
+        // confirmation; an already-encoding base camera on a live route with
+        // healthy speech is held at 24k instead of being zeroed.
+        assert.equal(h.quality.target,1,"hidden holds the running base picture");
+        assert.equal(h.quality.videoCapBps,24000,"hidden hold stays bounded at 24k");
+      }else if(mode!=="stale-stats")assert.equal(h.quality.target,0,mode);
     }
   }
 });

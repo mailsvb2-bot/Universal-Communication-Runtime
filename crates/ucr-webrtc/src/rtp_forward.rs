@@ -738,6 +738,32 @@ struct RtpEndpoint {
     audio_history: Mutex<PacketHistory>,
     video_history: Mutex<PacketHistory>,
     screen_history: Mutex<PacketHistory>,
+    /// Publisher-leg video NACK generator of this endpoint's own peer
+    /// connection, attached once its uplink video SSRC is observed.
+    publisher_video_nack: Mutex<Option<PublisherVideoNackHandle>>,
+}
+
+/// Handle to the per-SSRC publisher NACK state owned by the interceptor of
+/// the publisher's peer connection.
+#[derive(Clone)]
+struct PublisherVideoNackHandle {
+    ssrc: u32,
+    stream: Arc<Mutex<PublisherNackStream>>,
+    immediate_tx: tokio::sync::mpsc::Sender<ImmediateNackBatch>,
+}
+
+/// Live publisher video NACK streams by uplink SSRC. An SSRC shared by more
+/// than one live stream is ambiguous and never used for a subscriber-driven
+/// retry (fail closed; the paced 60 ms retry still applies).
+static PUBLISHER_VIDEO_NACK_STREAMS: LazyLock<Mutex<HashMap<u32, Vec<PublisherVideoNackHandle>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn unique_publisher_video_nack(ssrc: u32) -> Option<PublisherVideoNackHandle> {
+    let guard = PUBLISHER_VIDEO_NACK_STREAMS.lock().ok()?;
+    match guard.get(&ssrc).map(Vec::as_slice) {
+        Some([only]) => Some(only.clone()),
+        _ => None,
+    }
 }
 
 /// Packets already forwarded on one subscriber leg, keyed by sequence number.
@@ -1987,6 +2013,7 @@ async fn serve_subscriber_nack(
         .collect();
     RTP_SUBSCRIBER_NACKED.fetch_add(seqs.len() as u64, Ordering::Relaxed);
     let (history, _) = endpoint.outbound(kind);
+    let mut uplink_misses: Vec<u16> = Vec::new();
     let ((resend, unrecoverable, counts), source, stamp) = match history.lock() {
         Ok(mut history) => {
             let source = history.publisher(endpoint);
@@ -2002,6 +2029,20 @@ async fn serve_subscriber_nack(
                     history.note_video_nack_timing(&seqs, stamp.epoch, rtcp_arrived_at);
                 }
                 let repair = history.answer_nack(&seqs, now_ms(), restart);
+                // Subscriber video NACKs the SFU cannot answer because the
+                // packet never arrived from the publisher: translate the
+                // subscriber-leg sequence back into the current publisher
+                // stream numbering. Padding gaps are excluded.
+                if kind == RtpRouteKind::Video && repair.2.history_miss > 0 {
+                    for &seq in &seqs {
+                        let slot = usize::from(seq) % RTP_HISTORY_SLOTS;
+                        let stored = matches!(&history.slots[slot], Some(sent) if sent.packet.header.sequence_number == seq);
+                        let padding = history.padding_gaps[slot] == Some(seq);
+                        if !stored && !padding {
+                            uplink_misses.push(seq.wrapping_sub(history.numbering.seq_offset));
+                        }
+                    }
+                }
                 if repair.1 && kind.is_video() {
                     // Keep this evidence pending if the PLI is
                     // throttled or fails while the route recovers.
@@ -2047,6 +2088,12 @@ async fn serve_subscriber_nack(
         {
             break;
         }
+    }
+    if !uplink_misses.is_empty()
+        && let Some((_, owner)) = source.as_ref()
+        && endpoint_is_current(subscriber, endpoint)
+    {
+        owner.retry_uplink_video_nack(&uplink_misses);
     }
     if unrecoverable && kind.is_video() {
         RTP_UNRECOVERABLE_GAPS.fetch_add(1, Ordering::Relaxed);
@@ -2662,6 +2709,9 @@ async fn forward_track(
             break;
         }
         let padding_gap = sequence.observe_forwarded_packet(&own, kind, &packet);
+        if kind == RtpRouteKind::Video {
+            own.attach_publisher_video_nack(track.ssrc());
+        }
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
             let next = refresh_track_routes(&source, &source_id, &own, kind, &routes);
             routes = next;
@@ -4061,6 +4111,62 @@ impl RtpEndpoint {
             audio_history: Mutex::new(PacketHistory::new()),
             video_history: Mutex::new(PacketHistory::new()),
             screen_history: Mutex::new(PacketHistory::new()),
+            publisher_video_nack: Mutex::new(None),
+        }
+    }
+
+    /// Binds this publisher endpoint to the NACK generator of its current
+    /// uplink video SSRC when exactly one live stream owns that SSRC.
+    fn attach_publisher_video_nack(&self, uplink_ssrc: u32) {
+        let Ok(mut slot) = self.publisher_video_nack.lock() else {
+            return;
+        };
+        if slot
+            .as_ref()
+            .is_some_and(|handle| handle.ssrc == uplink_ssrc)
+        {
+            return;
+        }
+        *slot = unique_publisher_video_nack(uplink_ssrc);
+    }
+
+    /// Immediately repeats the uplink NACK for subscriber-requested video
+    /// sequences that are genuine tracked gaps of this publisher's current
+    /// uplink stream, within the existing budget, TTL and cooldown.
+    fn retry_uplink_video_nack(&self, uplink_seqs: &[u16]) {
+        let handle = {
+            let Ok(slot) = self.publisher_video_nack.lock() else {
+                return;
+            };
+            let Some(handle) = slot.as_ref() else {
+                return;
+            };
+            handle.clone()
+        };
+        // The attached generator must still be the unique live stream for
+        // this SSRC; a replaced or ambiguous stream is not woken.
+        let Some(live) = unique_publisher_video_nack(handle.ssrc) else {
+            return;
+        };
+        if !Arc::ptr_eq(&live.stream, &handle.stream) {
+            return;
+        }
+        let now = now_ms();
+        let retry: Vec<u16> = {
+            let Ok(mut stream) = handle.stream.lock() else {
+                return;
+            };
+            if stream.highest_seq.is_none() {
+                return;
+            }
+            uplink_seqs
+                .iter()
+                .copied()
+                .filter(|&seq| stream.retry_tracked_now(seq, now))
+                .collect()
+        };
+        if !retry.is_empty() {
+            let _ = handle.immediate_tx.try_send((handle.ssrc, retry));
         }
     }
 
@@ -4839,6 +4945,28 @@ impl PublisherNackStream {
         }
     }
 
+    /// Subscriber-driven retry of a tracked uplink gap. Returns true only
+    /// when the sequence is a currently tracked gap inside the 450 ms TTL,
+    /// below the 6-attempt budget, and past the 60 ms retry cooldown. The
+    /// attempt is charged to the same budget as the paced retries.
+    fn retry_tracked_now(&mut self, seq: u16, now: u64) -> bool {
+        let Some(entry) = self.missing.get_mut(&seq) else {
+            return false;
+        };
+        if now.saturating_sub(entry.first_seen) > PUBLISHER_NACK_MAX_AGE_MS
+            || entry.attempts >= PUBLISHER_NACK_MAX_ATTEMPTS
+        {
+            self.missing.remove(&seq);
+            return false;
+        }
+        if now.saturating_sub(entry.last_nacked) < PUBLISHER_NACK_RETRY_MS {
+            return false;
+        }
+        entry.last_nacked = now;
+        entry.attempts = entry.attempts.saturating_add(1);
+        true
+    }
+
     /// Expires old/exhausted gaps and returns sequences due for a paced retry.
     fn poll_retries(&mut self, now: u64) -> Vec<u16> {
         self.missing.retain(|_, entry| {
@@ -5043,6 +5171,18 @@ impl webrtc::interceptor::Interceptor for PublisherNackInterceptor {
             if let Ok(mut guard) = self.streams.lock() {
                 guard.insert(ssrc, Arc::clone(&stream));
             }
+            if info.mime_type.to_ascii_lowercase().starts_with("video/")
+                && let Ok(mut registry) = PUBLISHER_VIDEO_NACK_STREAMS.lock()
+            {
+                registry
+                    .entry(ssrc)
+                    .or_default()
+                    .push(PublisherVideoNackHandle {
+                        ssrc,
+                        stream: Arc::clone(&stream),
+                        immediate_tx: self.immediate_tx.clone(),
+                    });
+            }
             let wrapped: RtpReaderArc = Arc::new(PublisherNackReader {
                 inner: reader,
                 ssrc,
@@ -5063,9 +5203,20 @@ impl webrtc::interceptor::Interceptor for PublisherNackInterceptor {
         Self: 'async_trait,
     {
         let ssrc = info.ssrc;
+        let streams = Arc::clone(&self.streams);
         Box::pin(async move {
-            if let Ok(mut guard) = self.streams.lock() {
-                guard.remove(&ssrc);
+            let removed = streams
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.remove(&ssrc));
+            if let Some(removed) = removed
+                && let Ok(mut registry) = PUBLISHER_VIDEO_NACK_STREAMS.lock()
+                && let Some(list) = registry.get_mut(&ssrc)
+            {
+                list.retain(|handle| !Arc::ptr_eq(&handle.stream, &removed));
+                if list.is_empty() {
+                    registry.remove(&ssrc);
+                }
             }
         })
     }
@@ -11427,5 +11578,112 @@ mod fast_audio_receipt_tests {
         let mut hub = HUB.lock().unwrap();
         hub.remove(&src);
         hub.remove(&dst);
+    }
+
+    #[test]
+    fn subscriber_video_history_miss_wakes_tracked_uplink_gap_within_budget() {
+        let ssrc = 0x5A5A_1234;
+        let stream = Arc::new(Mutex::new(PublisherNackStream::default()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let handle = PublisherVideoNackHandle {
+            ssrc,
+            stream: Arc::clone(&stream),
+            immediate_tx: tx,
+        };
+        PUBLISHER_VIDEO_NACK_STREAMS
+            .lock()
+            .unwrap()
+            .entry(ssrc)
+            .or_default()
+            .push(handle);
+        let publisher = RtpEndpoint::new(Weak::new());
+        publisher.attach_publisher_video_nack(ssrc);
+        let t0 = now_ms();
+        {
+            let mut s = stream.lock().unwrap();
+            assert!(s.observe_rtp(10, t0).is_empty());
+            assert_eq!(s.observe_rtp(12, t0), vec![11]);
+        }
+        // Cooldown: the first uplink NACK was just sent, no duplicate.
+        publisher.retry_uplink_video_nack(&[11]);
+        assert!(rx.try_recv().is_err(), "cooldown prevents a duplicate");
+        // The process clock starts near zero; let it pass one retry cooldown.
+        std::thread::sleep(std::time::Duration::from_millis(
+            PUBLISHER_NACK_RETRY_MS + 20,
+        ));
+        // Untracked sequence (e.g. padding or never a detected gap).
+        stream
+            .lock()
+            .unwrap()
+            .missing
+            .get_mut(&11)
+            .unwrap()
+            .last_nacked = t0.saturating_sub(PUBLISHER_NACK_RETRY_MS);
+        publisher.retry_uplink_video_nack(&[77]);
+        assert!(rx.try_recv().is_err(), "untracked sequence is not retried");
+        // Genuine tracked uplink gap past the cooldown: immediate retry.
+        publisher.retry_uplink_video_nack(&[11]);
+        let (got_ssrc, got) = rx.try_recv().expect("immediate uplink NACK");
+        assert_eq!((got_ssrc, got), (ssrc, vec![11]));
+        assert_eq!(stream.lock().unwrap().missing[&11].attempts, 2);
+        // Exhausted budget.
+        {
+            let mut s = stream.lock().unwrap();
+            let e = s.missing.get_mut(&11).unwrap();
+            e.attempts = PUBLISHER_NACK_MAX_ATTEMPTS;
+            e.last_nacked = t0.saturating_sub(PUBLISHER_NACK_RETRY_MS);
+        }
+        publisher.retry_uplink_video_nack(&[11]);
+        assert!(rx.try_recv().is_err(), "exhausted budget is not retried");
+        // Expired TTL.
+        std::thread::sleep(std::time::Duration::from_millis(
+            PUBLISHER_NACK_MAX_AGE_MS + 20,
+        ));
+        {
+            let mut s = stream.lock().unwrap();
+            s.missing.insert(
+                11,
+                PendingPublisherNack {
+                    first_seen: t0.saturating_sub(PUBLISHER_NACK_MAX_AGE_MS + 1),
+                    last_nacked: t0.saturating_sub(PUBLISHER_NACK_RETRY_MS),
+                    attempts: 1,
+                },
+            );
+        }
+        publisher.retry_uplink_video_nack(&[11]);
+        assert!(rx.try_recv().is_err(), "expired gap is not retried");
+        // Replaced stream (new epoch) with the same SSRC: old handle is stale.
+        let replacement = Arc::new(Mutex::new(PublisherNackStream::default()));
+        {
+            let mut s = replacement.lock().unwrap();
+            s.observe_rtp(10, t0);
+            s.observe_rtp(12, t0);
+            s.missing.get_mut(&11).unwrap().last_nacked =
+                t0.saturating_sub(PUBLISHER_NACK_RETRY_MS);
+        }
+        {
+            let mut reg = PUBLISHER_VIDEO_NACK_STREAMS.lock().unwrap();
+            let list = reg.get_mut(&ssrc).unwrap();
+            list.clear();
+            list.push(PublisherVideoNackHandle {
+                ssrc,
+                stream: Arc::clone(&replacement),
+                immediate_tx: handle_tx_clone(&publisher),
+            });
+        }
+        publisher.retry_uplink_video_nack(&[11]);
+        assert!(rx.try_recv().is_err(), "stale stream epoch is not woken");
+        PUBLISHER_VIDEO_NACK_STREAMS.lock().unwrap().remove(&ssrc);
+    }
+
+    fn handle_tx_clone(publisher: &RtpEndpoint) -> tokio::sync::mpsc::Sender<ImmediateNackBatch> {
+        publisher
+            .publisher_video_nack
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .immediate_tx
+            .clone()
     }
 }

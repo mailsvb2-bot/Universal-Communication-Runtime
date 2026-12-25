@@ -1034,3 +1034,63 @@ await check("Fix B2 outboundLevel===0 and decision-context: active tier=1/24k ke
   assert.equal(H(s).quality.videoCapBps, 24000);
   assert.equal(H(s).quality.videoFps, 5, "tight BWE falls back to 5 fps, got " + H(s).quality.videoFps);
 });
+
+await check("decision-context holds an already-running 24k camera with outboundLevel>=1 when route and speech are healthy; hard vetoes still drop; paused camera is not unpaused", async () => {
+  const start = async () => {
+    const s = makeHarness(250000);
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 2, delta: 8, at: s.now,
+      publisherMotion: { windows: 3, sent: 39, received: 38, since: s.now - 700, at: s.now - 180 },
+      motionIngress: { windows: 2, sent: 25, received: 24, since: s.now - 500, at: s.now - 180 },
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(1, st => { st.bwe = NaN; st.remoteLoss = 0; st.videoLoss = 0; });
+    await s.step(2, st => { st.bwe = 250000; st.remoteLoss = 13 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 200; });
+    assert.equal(H(s).quality.target, 1, "precondition tier=1");
+    // Outbound speech loss raises outboundLevel, then reports go clean again
+    // while the 6 s outbound hold keeps outboundLevel >= 1.
+    await s.step(1, st => { st.bwe = 250000; st.remoteLoss = 13 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 200; });
+    return s;
+  };
+  const s = await start();
+  s.c.document.hidden = true;
+  await s.step(1, st => { st.bwe = 250000; st.remoteLoss = 0; st.videoLoss = 0; st.concealed += 200; });
+  const h = H(s);
+  assert.ok(h.audio.outboundLossLevel >= 1, "outboundLevel>=1, got " + h.audio.outboundLossLevel);
+  assert.equal(h.quality.cameraArbiter?.baseVeto, "decision-context");
+  assert.ok(h.quality.cameraArbiter.decisionContextReason.includes("documentHidden"), "sub-reason logged");
+  assert.equal(h.quality.target, 1, "decision-context holds running 24k camera");
+  assert.equal(h.quality.videoCapBps, 24000);
+  s.c.document.hidden = false;
+
+  const vis = await start();
+  await vis.step(1, st => { st.bwe = 250000; st.remoteLoss = 0; st.videoLoss = 0; st.concealed += 6000; });
+  const local = await start();
+  local.c.document.hidden = true;
+  await local.step(1, st => { st.bwe = 250000; st.remoteLoss = 0; st.videoLoss = 0; st.concealed += 6000; });
+  assert.equal(H(local).quality.target, 0, "local-speech still drops under decision-context");
+
+  const remote = await start();
+  remote.c.document.hidden = true;
+  await remote.step(1, st => { st.bwe = 250000; st.remoteLoss = 0.25; st.remoteLost += 12; st.videoLoss = 0; st.concealed += 200; });
+  assert.equal(H(remote).quality.target, 0, "remote-speech still drops under decision-context");
+
+  const route = await start();
+  route.c.document.hidden = true;
+  await route.step(1, st => { st.bwe = 250000; st.dtls = "connecting"; st.remoteLoss = 0; st.videoLoss = 0; st.concealed += 200; });
+  assert.equal(H(route).quality.target, 0, "route-owner still drops under decision-context");
+  assert.equal(H(route).quality.cameraArbiter?.baseVeto, "route-owner");
+
+  const wire = await start();
+  wire.c.document.hidden = true;
+  await wire.step(2, st => { st.bwe = 30000; st.remoteLoss = 0; st.videoLoss = 0; st.concealed += 200; });
+  assert.equal(H(wire).quality.target, 0, "wire-reserve still drops under decision-context");
+
+  const paused = await start();
+  await paused.step(1, st => { st.bwe = 250000; st.remoteLoss = 0; st.videoLoss = 0; st.concealed += 6000; });
+  assert.equal(H(paused).quality.target, 0, "precondition paused by local-speech");
+  paused.c.document.hidden = true;
+  await paused.step(1, st => { st.bwe = 250000; st.remoteLoss = 0; st.videoLoss = 0; st.concealed += 200; });
+  assert.equal(H(paused).quality.target, 0, "decision-context never unpauses a paused camera");
+  assert.equal(H(paused).quality.cameraArbiter?.decisionContextHold, false);
+});
