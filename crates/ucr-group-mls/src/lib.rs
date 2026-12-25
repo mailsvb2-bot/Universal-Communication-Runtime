@@ -1,5 +1,13 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "hybrid-pqc")]
+mod hybrid_pqc;
+#[cfg(feature = "hybrid-pqc")]
+pub use hybrid_pqc::{
+    HYBRID_PQC_MLS_PSK_DOMAIN, HybridPqcMlsPolicy, derive_hybrid_pqc_psk_id,
+    install_hybrid_pqc_psk, stage_add_member_with_hybrid_pqc_psk, stage_hybrid_pqc_rekey,
+};
+
 use core::fmt::Write as _;
 
 use openmls::prelude::{
