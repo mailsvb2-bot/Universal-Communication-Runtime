@@ -735,3 +735,70 @@ await check("Stage 1e verified path switch resets retired-path 6s outboundLevel 
   assert.equal(H(s).audio.outboundLossPressure, true, "fresh pressure active on new route");
   assert.equal(H(s).quality.target, 0, "fresh severe loss on new route drops camera");
 });
+
+await check("Stage 1g Primed startup base picture: vRemoteLoss 19.9% + aRemoteLoss 5.08% with 2 NetEq discards but 1.59% concealment stays tier=1 24k; severe speech, concealment >=10% or no BWE reserve still drops (udp-5-180-1)", async () => {
+  for (const mode of ["ci-sample-holds", "severe-speech-drops", "concealment-drops", "low-bwe-drops", "discards-with-concealment-drops"]) {
+    const s = makeHarness(238975);
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 2, delta: 8, at: s.now,
+      fast: { windows: 2, sent: 25, received: 24, since: s.now - 500, at: s.now - 180 },
+      motionIngress: { windows: 2, sent: 25, received: 24, since: s.now - 500, at: s.now - 180 },
+      motionSample: { sent: 12, received: 11, since: s.now - 500, at: s.now - 180 },
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(1, st => { st.bwe = NaN; st.remoteLoss = 0; st.videoLoss = 0; });
+    await s.step(1, st => {
+      st.bwe = mode === "low-bwe-drops" ? 60000 : 238780;
+      st.remoteLoss = mode === "severe-speech-drops" ? 30 / 256 : 13 / 256; st.remoteLost += 3;
+      st.videoLoss = 51 / 256; st.videoLost += 1;
+      st.concealed += mode === "concealment-drops" ? 5800 : mode === "discards-with-concealment-drops" ? 2400 : 763;
+      st.discarded += 2;
+    });
+    if (mode === "ci-sample-holds") {
+      assert.equal(H(s).quality.target, 1, "primed startup keeps 24k on sparse 19.9% video RR and 5.08% speech RR");
+      assert.equal(H(s).quality.videoCapBps, 24000, "stays at 24k");
+    } else {
+      assert.equal(H(s).quality.target, 0, mode);
+    }
+  }
+});
+
+await check("Stage 1g tier=0 re-admission on steady 5% loss: oscillating 3.9-6.25% speech with healthy playout and >=92% SFU delivery returns to 24k and stays; >=8% speech, lost delivery, queue or concealment keep tier=0 (udp-5-180-2)", async () => {
+  const osc = [10 / 256, 15 / 256, 11 / 256, 16 / 256, 11 / 256, 10 / 256, 15 / 256, 11 / 256, 16 / 256, 11 / 256, 10 / 256, 15 / 256];
+  for (const mode of ["steady-5pct-returns", "consent-check-returns", "severe-8pct-stays", "delivery-below-92-stays", "queue-stays", "concealment-stays"]) {
+    const s = makeHarness(320000);
+    let repairAt = 0;
+    const bad = mode === "delivery-below-92-stays";
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 12, delta: 8, at: s.now, publisherGeneration: 3n, publisherEpoch: 1n,
+      fast: { windows: 3, sent: 37, received: bad ? 30 : 36, since: Math.max(repairAt, s.now - 750), at: s.now - 168 },
+      publisherMotion: { sent: 38, received: bad ? 30 : 36, since: Math.max(repairAt, s.now - 750), at: s.now - 184 },
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(3, st => { st.remoteLoss = 0; st.videoLoss = 0; st.concealed += 2400; });
+    repairAt = s.now + 500;
+    s.pc.__ucrRecoveredPath = { at: repairAt, pairId: "p", kind: "handover" };
+    await s.step(1, st => { st.remoteLoss = 0.25; st.remoteLost += 12; st.videoLoss = 0; st.concealed += 2900; st.localLost = (st.localLost || 0) + 4; });
+    assert.equal(H(s).quality.target, 0, mode + " paused by severe loss");
+    const seq = mode === "severe-8pct-stays" ? Array(12).fill(22 / 256) : osc;
+    const seen = [];
+    for (let i = 0; i < seq.length; i++) {
+      await s.step(1, st => {
+        st.remoteLoss = seq[i]; st.remoteLost += 3; st.videoLoss = 0;
+        st.concealed += mode === "concealment-stays" ? 6000 : 2900;
+        st.localLost = (st.localLost || 0) + 3;
+        st.pair = mode === "consent-check-returns" && i % 3 === 2 ? "in-progress" : "succeeded";
+        if (mode === "queue-stays") st.jbMsPerTick = 400;
+      });
+      seen.push(H(s).quality.target);
+    }
+    if (mode === "steady-5pct-returns" || mode === "consent-check-returns") {
+      const first = seen.indexOf(1);
+      assert.ok(first >= 0 && first <= 6, mode + " must re-admit 24k within bounded time, got " + seen.join(","));
+      assert.ok(seen.slice(first).every(t => t === 1), mode + " must stay at 24k after re-admission, got " + seen.join(","));
+      assert.equal(H(s).quality.videoCapBps, 24000, mode + " re-admitted at 24k");
+    } else {
+      assert.ok(seen.every(t => t === 0), mode + " must stay audio-only, got " + seen.join(","));
+    }
+  }
+});
