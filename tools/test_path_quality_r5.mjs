@@ -82,7 +82,7 @@ await check("R15 first direct camera encoding is capped before the first stats s
   const direct=harness();
   await direct.c.window.__ucrApplyNativeCameraIntent(null,true);
   assert.equal(videoChanges(direct).at(-1)?.maxBitrate,24000);
-  assert.equal(videoChanges(direct).at(-1)?.maxFramerate,5);
+  assert.equal(videoChanges(direct).at(-1)?.maxFramerate,12,"primed startup uses the loss-resilient cadence");
   assert.equal(videoChanges(direct).at(-1)?.scaleResolutionDownBy,4);
   assert.equal(videoChanges(direct).at(-1)?.active,true);
   assert.equal(direct.changes.some(change=>change.kind==="audio"),false);
@@ -101,7 +101,7 @@ await check("R15 first direct camera encoding is capped before the first stats s
   assert.equal(applied[0].maxFramerate,5);
   assert.equal(applied[0].scaleResolutionDownBy,6);
   assert.equal(applied[1].maxBitrate,12000);
-  assert.equal(applied[1].maxFramerate,5);
+  assert.equal(applied[1].maxFramerate,12,"an unset layer takes the primed loss-resilient cadence");
   assert.equal(applied[1].scaleResolutionDownBy,4);
 
   const group=harness({claims:{call_id:"group-call"}});
@@ -2722,7 +2722,7 @@ await check("R15 budgeted low picture cadence improves motion without spending t
     s.c.ucrRtpReceipt=()=>({flowing:0,delta:0,at:s.now,
       fast:mode==="no-proof"?null:{windows:2,sent:25,received:25,at:s.now-(mode==="stale-proof"?1000:0)}});
     await s.c.window.__ucrApplyNativeCameraIntent(null,true);
-    assert.equal(videoChanges(s).at(-1)?.maxFramerate,5,"before evidence, keep conservative priming");
+    assert.equal(videoChanges(s).at(-1)?.maxFramerate,12,"before evidence, primed startup keeps the loss-resilient cadence");
     await s.step(2,st=>{st.bwe=NaN;st.remoteLoss=0;st.videoLoss=0;});
     if(mode==="camera-off")s.camera.enabled=false;
     if(mode==="queue")s.bufferMs=500;

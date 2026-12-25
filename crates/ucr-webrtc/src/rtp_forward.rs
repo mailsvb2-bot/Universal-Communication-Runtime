@@ -3571,7 +3571,7 @@ impl PublisherIngressInterval {
         })
     }
 
-    /// Read-only inspection of an outgoing SFU ReceiverReport before it is
+    /// Read-only inspection of an outgoing SFU `ReceiverReport` before it is
     /// written to the wire. Returns the interval classification and, for a
     /// `Mixed` interval spanning a path switch, the exact RFC3550 transport
     /// loss fraction computed strictly over the current-epoch suffix.
@@ -3639,8 +3639,9 @@ impl PublisherIngressInterval {
             .iter()
             .filter(|&&(seq, _, _)| seq.wrapping_sub(first) < expected)
             .count();
-        let lost = expected.saturating_sub(u32::try_from(transport_received).unwrap_or(expected));
-        let fraction = u8::try_from(lost.saturating_mul(256) / expected).unwrap_or(255);
+        let transport_lost =
+            expected.saturating_sub(u32::try_from(transport_received).unwrap_or(expected));
+        let fraction = u8::try_from(transport_lost.saturating_mul(256) / expected).unwrap_or(255);
         (
             PublisherReportInterval::Mixed {
                 expected: expected_u16,
@@ -10802,37 +10803,77 @@ mod fast_audio_receipt_tests {
         );
     }
 
-    #[tokio::test]
-    async fn uplink_cross_epoch_rr_is_isolated_while_same_epoch_loss_passes_through() {
-        use webrtc::interceptor::RTCPWriter;
+    struct CaptureRtcpWriter(Mutex<Vec<Vec<ReceptionReport>>>);
 
-        struct CaptureRtcpWriter(Mutex<Vec<Vec<ReceptionReport>>>);
+    impl webrtc::interceptor::RTCPWriter for CaptureRtcpWriter {
+        fn write<'a, 'b, 'c, 'async_trait>(
+            &'a self,
+            pkts: &'b RtcpBatch,
+            _attributes: &'c webrtc::interceptor::Attributes,
+        ) -> BoxedFuture<'async_trait, InterceptorResult<usize>>
+        where
+            'a: 'async_trait,
+            'b: 'async_trait,
+            'c: 'async_trait,
+            Self: 'async_trait,
+        {
+            let reports: Vec<ReceptionReport> = pkts
+                .iter()
+                .filter_map(|p| p.as_any().downcast_ref::<ReceiverReport>())
+                .flat_map(|rr| rr.reports.iter().cloned())
+                .collect();
+            self.0.lock().unwrap().push(reports);
+            Box::pin(async move { Ok(pkts.len().max(1)) })
+        }
+    }
 
-        impl webrtc::interceptor::RTCPWriter for CaptureRtcpWriter {
-            fn write<'a, 'b, 'c, 'async_trait>(
-                &'a self,
-                pkts: &'b RtcpBatch,
-                _attributes: &'c webrtc::interceptor::Attributes,
-            ) -> BoxedFuture<'async_trait, InterceptorResult<usize>>
-            where
-                'a: 'async_trait,
-                'b: 'async_trait,
-                'c: 'async_trait,
-                Self: 'async_trait,
-            {
-                let reports: Vec<ReceptionReport> = pkts
-                    .iter()
-                    .filter_map(|p| p.as_any().downcast_ref::<ReceiverReport>())
-                    .flat_map(|rr| rr.reports.iter().cloned())
-                    .collect();
-                self.0.lock().unwrap().push(reports);
-                Box::pin(async move { Ok(pkts.len().max(1)) })
+    fn observe_uplink_range(
+        publisher: &RtpEndpoint,
+        audio_rev: u64,
+        video_rev: u64,
+        seqs: std::ops::RangeInclusive<u16>,
+        epoch: (u64, u64),
+        dropped_video_seq: Option<u16>,
+    ) {
+        for seq in seqs {
+            assert!(
+                publisher
+                    .audio_feedback
+                    .observe_bound_sequence(audio_rev, seq, Some(epoch))
+            );
+            if dropped_video_seq != Some(seq) {
+                assert!(publisher.video_feedback.observe_bound_sequence(
+                    video_rev,
+                    seq,
+                    Some(epoch)
+                ));
             }
         }
+    }
 
+    async fn write_uplink_rr(
+        writer: &DownlinkLossWriter,
+        captured: &CaptureRtcpWriter,
+        reports: Vec<ReceptionReport>,
+    ) -> Vec<ReceptionReport> {
+        use webrtc::interceptor::RTCPWriter;
+        let batch: Vec<Box<dyn rtcp::packet::Packet + Send + Sync>> =
+            vec![Box::new(ReceiverReport {
+                ssrc: 0,
+                reports,
+                profile_extensions: bytes::Bytes::new(),
+            })];
+        writer
+            .write(&batch, &webrtc::interceptor::Attributes::new())
+            .await
+            .unwrap();
+        captured.0.lock().unwrap().last().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn uplink_cross_epoch_rr_is_isolated_while_same_epoch_loss_passes_through() {
         let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
-        let audio_ssrc = 0x1111_2222;
-        let video_ssrc = 0x3333_4444;
+        let (audio_ssrc, video_ssrc) = (0x1111_2222, 0x3333_4444);
         let audio_rev = publisher.audio_feedback.bind(audio_ssrc);
         let video_rev = publisher.video_feedback.bind(video_ssrc);
         let feedback = AudioDownlinkFeedback::default();
@@ -10844,15 +10885,6 @@ mod fast_audio_receipt_tests {
             inner: captured.clone(),
             feedback,
         };
-        let attrs = webrtc::interceptor::Attributes::new();
-        let rr_batch =
-            |reports: Vec<ReceptionReport>| -> Vec<Box<dyn rtcp::packet::Packet + Send + Sync>> {
-                vec![Box::new(ReceiverReport {
-                    ssrc: 0,
-                    reports,
-                    profile_extensions: bytes::Bytes::new(),
-                })]
-            };
         let report = |ssrc, fraction_lost, last_sequence_number| ReceptionReport {
             ssrc,
             fraction_lost,
@@ -10864,57 +10896,34 @@ mod fast_audio_receipt_tests {
         };
 
         // Epoch (0, 0): initial steady-state ingress and baseline RR.
-        for seq in 100..=120_u16 {
-            assert!(
-                publisher
-                    .audio_feedback
-                    .observe_bound_sequence(audio_rev, seq, Some((0, 0)))
-            );
-            assert!(
-                publisher
-                    .video_feedback
-                    .observe_bound_sequence(video_rev, seq, Some((0, 0)))
-            );
-        }
-        writer
-            .write(
-                &rr_batch(vec![report(audio_ssrc, 0, 120), report(video_ssrc, 0, 120)]),
-                &attrs,
-            )
-            .await
-            .unwrap();
+        observe_uplink_range(&publisher, audio_rev, video_rev, 100..=120, (0, 0), None);
+        let _written = write_uplink_rr(
+            &writer,
+            &captured,
+            vec![report(audio_ssrc, 0, 120), report(video_ssrc, 0, 120)],
+        )
+        .await;
 
         // Handover to epoch (0, 1): blackout drops 121..=150; new path delivers
         // 151..=170 cleanly for audio, and drops seq 160 (1/20 = 12/256) for video.
         publisher.feedback_epoch.store(1, Ordering::Release);
-        for seq in 151..=170_u16 {
-            assert!(
-                publisher
-                    .audio_feedback
-                    .observe_bound_sequence(audio_rev, seq, Some((0, 1)))
-            );
-            if seq != 160 {
-                assert!(publisher.video_feedback.observe_bound_sequence(
-                    video_rev,
-                    seq,
-                    Some((0, 1))
-                ));
-            }
-        }
+        observe_uplink_range(
+            &publisher,
+            audio_rev,
+            video_rev,
+            151..=170,
+            (0, 1),
+            Some(160),
+        );
         // Raw stock webrtc-rs RR reports 62.5% (160) on audio and 91.8% (235) on video.
-        writer
-            .write(
-                &rr_batch(vec![
-                    report(audio_ssrc, 160, 170),
-                    report(video_ssrc, 235, 170),
-                ]),
-                &attrs,
-            )
-            .await
-            .unwrap();
+        let written = write_uplink_rr(
+            &writer,
+            &captured,
+            vec![report(audio_ssrc, 160, 170), report(video_ssrc, 235, 170)],
+        )
+        .await;
         {
-            let log = captured.0.lock().unwrap();
-            let mixed = log.last().unwrap();
+            let mixed = &written;
             assert_eq!(
                 mixed[0].fraction_lost, 0,
                 "Mixed audio RR must isolate blackout loss to exact 0% current-epoch loss"
@@ -10926,31 +10935,15 @@ mod fast_audio_receipt_tests {
         }
 
         // Subsequent clean same-epoch RR on (0, 1) with genuine 15% loss (38/256) passes through.
-        for seq in 171..=200_u16 {
-            assert!(
-                publisher
-                    .audio_feedback
-                    .observe_bound_sequence(audio_rev, seq, Some((0, 1)))
-            );
-            assert!(
-                publisher
-                    .video_feedback
-                    .observe_bound_sequence(video_rev, seq, Some((0, 1)))
-            );
-        }
-        writer
-            .write(
-                &rr_batch(vec![
-                    report(audio_ssrc, 38, 200),
-                    report(video_ssrc, 51, 200),
-                ]),
-                &attrs,
-            )
-            .await
-            .unwrap();
+        observe_uplink_range(&publisher, audio_rev, video_rev, 171..=200, (0, 1), None);
+        let written = write_uplink_rr(
+            &writer,
+            &captured,
+            vec![report(audio_ssrc, 38, 200), report(video_ssrc, 51, 200)],
+        )
+        .await;
         {
-            let log = captured.0.lock().unwrap();
-            let current = log.last().unwrap();
+            let current = &written;
             assert_eq!(
                 current[0].fraction_lost, 38,
                 "same-epoch audio loss must pass through accurately"
@@ -10964,19 +10957,14 @@ mod fast_audio_receipt_tests {
         // Unknown cross-epoch RR (epoch bumped to (0, 2) before any (0, 2) packets arrive)
         // with raw 91.8% (235) must be suppressed to 0.
         publisher.feedback_epoch.store(2, Ordering::Release);
-        writer
-            .write(
-                &rr_batch(vec![
-                    report(audio_ssrc, 235, 200),
-                    report(video_ssrc, 235, 200),
-                ]),
-                &attrs,
-            )
-            .await
-            .unwrap();
+        let written = write_uplink_rr(
+            &writer,
+            &captured,
+            vec![report(audio_ssrc, 235, 200), report(video_ssrc, 235, 200)],
+        )
+        .await;
         {
-            let log = captured.0.lock().unwrap();
-            let unknown = log.last().unwrap();
+            let unknown = &written;
             assert_eq!(
                 unknown[0].fraction_lost, 0,
                 "Unknown audio RR must be zeroed"

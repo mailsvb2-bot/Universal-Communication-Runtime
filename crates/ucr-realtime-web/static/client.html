@@ -3900,6 +3900,12 @@ function ucrStartNativeRtpHealth(pc){
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const startupCameraBps=24000,startupCameraFps=5;
+  // A 5 fps picture spaces frames 200 ms apart, so one frame held back for a
+  // NACK repair on a long-RTT path stretches the visible gap past the 500 ms
+  // interactive continuity bound. The primed startup picture therefore uses a
+  // loss-resilient cadence (about 83 ms spacing) under the same 24 kbit/s payload
+  // cap; verification bounds and loss holds keep the conservative 5 fps.
+  const startupMotionFps=12;
   const routeCamera={at:null,tier:1,baseCap:100000,healthySince:0};
   let restartVideoPressure=null,restartCameraGuard=null,handoverLossReceiptHold=null,screenParamsBusy=false,screenParamsDirty=false;
   let lastScreenTrack=null,screenCapPlan=null,appliedScreen=null,screenRetry=null;
@@ -5570,10 +5576,19 @@ function ucrStartNativeRtpHealth(pc){
     // picture with exact ingress proof. When independent measured motion
     // also fits the stricter 0.75 wire reserve, do not shadow it down to
     // 8 fps; preserve applied cadence during sparse-video allowance.
+    const startupCadenceUnobserved=directMedia&&!screenOn&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
+      validBwe&&primedCamera&&lastConfirmedPlayoutAt===null&&!health.audio.queuePressure&&!health.audio.lossPressure&&
+      !health.pairChanged&&!decisionGap&&!document.hidden&&cur.pair==="succeeded"&&canSendCamera()&&!cur.videoCpuLimited&&
+      (cur.vRemoteLoss===null||cur.vRemoteLoss<0.04)&&outboundLevel<4;
     const lowCameraFps=mixedBase?Math.min(qualityVideoFps??5,budgetedCadence(0.8,8)):startupVideoHold?Math.min(startupCameraFps,budgetedCadence(0.85,startupCameraFps)):sparseVideoRetained?Math.min(qualityVideoFps??5,budgetedCadence(0.8,8)):
       startupReceiptPicture&&currentCadenceReceipt?(motionCadence?Math.max(budgetedCadence(0.8,8),motionTargetFps):budgetedCadence(0.8,8)):
       motionCadence?motionTargetFps:
-      cadenceAdmission?(receiveOnlyCadence?budgetedCadence(0.75,10):Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8,earnedCadence))):5;
+      cadenceAdmission?(receiveOnlyCadence?budgetedCadence(0.75,10):Math.min(earnedCadence,budgetedCadence(directionalCadence?0.65:0.8,earnedCadence))):
+      // Before NetEq playout has produced any sample there is no observed
+      // speech pressure yet, only missing evidence. Keep the primed
+      // loss-resilient cadence instead of dropping to the 5 fps fallback;
+      // any observed playout, queue or loss pressure still falls back to 5.
+      startupCadenceUnobserved?budgetedCadence(0.8,startupMotionFps):5;
     // Allocate movement before optional detail. Increasing the image cap
     // may consume the headroom previously used for framing 15 fps. Keep the
     // verified cadence by shrinking only the VIDEO payload allocation, never
@@ -5749,7 +5764,8 @@ function ucrStartNativeRtpHealth(pc){
             // Use the ordinary bounded-picture geometry before the first
             // adaptation; preserve stricter sender settings in every layer.
             enc.maxBitrate=Math.min(enc.maxBitrate??startupRate,startupRate);
-            enc.maxFramerate=Math.min(enc.maxFramerate??startupCameraFps,startupCameraFps);
+            const primeFps=primeStartup&&!boundForVerification?startupMotionFps:startupCameraFps;
+            enc.maxFramerate=Math.min(enc.maxFramerate??primeFps,primeFps);
             enc.scaleResolutionDownBy=Math.max(enc.scaleResolutionDownBy??1,boundedCamera.scaleResolutionDownBy);
           }
         }
