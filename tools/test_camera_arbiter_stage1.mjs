@@ -896,3 +896,71 @@ await check("Stage 1h udp-5-180-1: disc=4, concealment 5.98%, video 24.6%, speec
   assert.equal(wrong.tick1.target, 0, "wrong-pair repair keeps the camera off");
   assert.notEqual(wrong.tick1.arb?.reason, "camera-owner", "wrong-pair reason " + wrong.tick1.arb?.reason);
 });
+
+
+await check("Fix A udp-5-180-1: single-tick GCC BWE dip (329k->92k) holds active 24k camera while speech is healthy; 2nd consecutive low-BWE window drops with wire-reserve; starting/returning or severe collapse drops immediately", async () => {
+  // 1. Active tier=1/24k survives a 1-window GCC dip (92.2k) and drops on 2nd consecutive low-BWE window
+  const s = makeHarness(329350);
+  s.c.ucrRtpReceipt = () => ({
+    version: 7, flowing: 1, delta: 8, at: s.now,
+    publisherMotion: { windows: 3, sent: 41, received: 39, since: s.now - 700, at: s.now - 180 },
+  });
+  await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+  await s.step(1, st => { st.bwe = NaN; st.remoteLoss = 0; st.videoLoss = 0; });
+  await s.step(1, st => { st.bwe = 329350; st.remoteLoss = 14 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2800; });
+  assert.equal(H(s).quality.target, 1, "active 24k established");
+  assert.equal(H(s).quality.videoCapBps, 24000);
+  // Single-tick GCC dip to 92.2k with healthy speech -> hold tier=1, step cadence down to 5 fps
+  await s.step(1, st => { st.bwe = 92228; st.remoteLoss = 15 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2900; });
+  assert.equal(H(s).quality.target, 1, "single-tick GCC BWE dip must hold active 24k camera");
+  assert.equal(H(s).quality.videoCapBps, 24000);
+  assert.equal(H(s).quality.videoFps, 5, "BWE dip immediately steps cadence down to 5 fps");
+  // Second consecutive low-BWE window (>=1s) -> genuine shortage drops with wire-reserve
+  await s.step(1, st => { st.bwe = 92228; st.remoteLoss = 15 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2900; });
+  assert.equal(H(s).quality.target, 0, "2nd consecutive low-BWE window must drop to tier=0");
+  assert.equal(H(s).quality.cameraArbiter?.baseVeto, "wire-reserve", "honest wire-reserve veto");
+
+  // 2. Starting from null/tier=0 with low BWE (92k) vetoes immediately
+  const sStart = makeHarness(92228);
+  sStart.c.ucrRtpReceipt = () => ({
+    version: 7, flowing: 1, delta: 8, at: sStart.now,
+    publisherMotion: { windows: 3, sent: 41, received: 39, since: sStart.now - 700, at: sStart.now - 180 },
+  });
+  await sStart.c.window.__ucrApplyNativeCameraIntent(null, true);
+  await sStart.step(1, st => { st.bwe = NaN; st.remoteLoss = 0; st.videoLoss = 0; });
+  await sStart.step(1, st => { st.bwe = 92228; st.remoteLoss = 15 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2900; });
+  assert.equal(H(sStart).quality.target, 0, "low BWE at startup must veto immediately");
+  assert.equal(H(sStart).quality.cameraArbiter?.baseVeto, "wire-reserve");
+
+  // 3. Severe link collapse (30k) drops active 24k immediately on tick 1
+  const sCollapse = makeHarness(329350);
+  sCollapse.c.ucrRtpReceipt = () => ({
+    version: 7, flowing: 1, delta: 8, at: sCollapse.now,
+    publisherMotion: { windows: 3, sent: 41, received: 39, since: sCollapse.now - 700, at: sCollapse.now - 180 },
+  });
+  await sCollapse.c.window.__ucrApplyNativeCameraIntent(null, true);
+  await sCollapse.step(1, st => { st.bwe = NaN; st.remoteLoss = 0; st.videoLoss = 0; });
+  await sCollapse.step(1, st => { st.bwe = 329350; st.remoteLoss = 14 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2800; });
+  assert.equal(H(sCollapse).quality.target, 1);
+  await sCollapse.step(1, st => { st.bwe = 30000; st.remoteLoss = 15 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2900; });
+  assert.equal(H(sCollapse).quality.target, 0, "severe BWE collapse drops immediately");
+  assert.equal(H(sCollapse).quality.cameraArbiter?.baseVeto, "wire-reserve");
+});
+
+await check("Fix B2 udp-5-180-2: bounded 8-10 fps cadence at tier=1/24k under 5% speech loss when speechCarriesBase + BWE headroom hold, and clean fallback to 5 fps when BWE is tight", async () => {
+  const s = makeHarness(270000);
+  s.c.ucrRtpReceipt = () => ({
+    version: 7, flowing: 1, delta: 8, at: s.now,
+    publisherMotion: { windows: 3, sent: 39, received: 38, since: s.now - 700, at: s.now - 180 },
+  });
+  await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+  await s.step(1, st => { st.bwe = NaN; st.remoteLoss = 0; st.videoLoss = 0; });
+  await s.step(1, st => { st.bwe = 270000; st.remoteLoss = 13 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2600; });
+  assert.equal(H(s).quality.target, 1);
+  assert.equal(H(s).quality.videoCapBps, 24000);
+  assert.ok(H(s).quality.videoFps >= 8 && H(s).quality.videoFps <= 10, "expected 8-10 fps at 270k BWE, got " + H(s).quality.videoFps);
+  // Tight BWE (~160k: fits voice+24k reserve but zero extra framing headroom) -> clean fallback to 5 fps
+  await s.step(1, st => { st.bwe = 160000; st.remoteLoss = 13 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2600; });
+  assert.equal(H(s).quality.target, 1);
+  assert.equal(H(s).quality.videoFps, 5, "tight BWE falls back to 5 fps, got " + H(s).quality.videoFps);
+});

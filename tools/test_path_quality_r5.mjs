@@ -1892,6 +1892,11 @@ await check("R15 first clean post-handover RR preserves only a proven running fl
     if(mode==="narrow")s.bwe=95000;
     if(mode==="no-video")s.noVideo=true;
     await s.step(1,st=>{st.remoteLoss=mode==="severe"?.07:0;st.remoteLost+=1;});
+    // Fix A: a single-tick BWE dip on healthy speech holds; a 2nd consecutive low-BWE window drops.
+    if(mode==="narrow"){
+      assert.equal(h.quality.videoCapBps,24000,"single-tick narrow BWE dip holds active base");
+      await s.step(1,st=>{st.remoteLoss=0;st.remoteLost+=1;});
+    }
     // Stage 1h: a 7% report after handover is below 8%; the base picture follows speechCarriesBase.
     const keep=mode==="exact"||mode==="severe";
     assert.equal(h.quality.videoCapBps,keep?24000:0,mode);
@@ -1937,6 +1942,10 @@ await check("R15 complete clean handover proof retains the running floor until t
       st.remoteLoss=mode==="new-loss"?.07:0;st.remoteLost+=1;
       if(mode==="video-loss")st.videoLoss=.10;
     });
+    if(mode==="narrow"){
+      assert.equal(h.quality.videoCapBps,24000,"single-tick narrow BWE dip holds active base");
+      await s.step(1,st=>{st.remoteLoss=0;st.remoteLost+=1;});
+    }
     // Stage 1h: a 7% report is below 8% and does not release the running base picture.
     const admitted=mode==="exact"||mode==="new-loss"||mode==="video-loss"; // Stage 1h: 10% video loss does not release the base picture
     assert.equal(h.quality.videoCapBps,admitted?24000:0,mode);
@@ -2692,6 +2701,10 @@ await check("R15 exact SFU merge provenance retains only the original bounded lo
       if(mode==="queue")st.bufferMs=500;
       if(mode==="narrow")st.bwe=150000;
     });
+    if(mode==="narrow"){
+      assert.equal(H(s).quality.target,1,"single-tick narrow BWE dip holds active base");
+      await s.step(1,st=>{st.remoteLoss=14/256;st.remoteLost+=1;st.bwe=150000;});
+    }
     const h=H(s);
     assert.equal(h.audio.outboundLossLevel,4,"raw merged speech loss continues to own the voice hold");
     if(mode==="same-held"){
@@ -4318,7 +4331,7 @@ await check("R15 clean outbound camera retains bounded movement under proved mod
       assert.equal(h.quality.videoProbe,false);
       assert.equal(h.quality.cadenceProof.block,null);
     }else if(mode==="outbound-loss"){
-      assert.ok(h.quality.videoFps<=5,"outbound loss revokes receiveOnlyCadence");
+      assert.ok(h.quality.videoFps>=8&&h.quality.videoFps<=10,"Fix B2: bounded 8-10 fps at 24k when speechCarriesBase + BWE headroom hold");
     }else{
       assert.ok((h.quality.videoFps??5)<=5,mode+" revokes receiveOnlyCadence back to <=5 fps");
     }

@@ -74,6 +74,11 @@ const RTP_VISUAL_REPAIR_BATCH_TIMEOUT: Duration = Duration::from_millis(100);
 const RTP_SPEECH_REPAIR_MAX_AGE_MS: u64 = 200;
 const RTP_SPEECH_REPAIR_INTERVAL_MS: u64 = 200;
 const RTP_SPEECH_REPAIR_BATCH_TIMEOUT: Duration = Duration::from_millis(20);
+/// Bounded early video repair triggered by subscriber TWCC before NACK arrives.
+/// Reuses the exact same `video_history` slot, `RTP_RESEND_GAP_MS` cooldown,
+/// and visual repair write budget as `serve_subscriber_nack`.
+const RTP_VIDEO_TWCC_REPAIR_MAX_AGE_MS: u64 = 1_000;
+const RTP_VIDEO_TWCC_REPAIR_MAX_PER_REPORT: usize = 4;
 /// Drop old observations if a feedback tick was delayed. This is a maximum
 /// age, not a license to resend one observation on every relay tick.
 const RTP_LOSS_REPORT_TTL_MS: u64 = 11_000;
@@ -1431,6 +1436,44 @@ impl PacketHistory {
         Some(sent.packet.clone())
     }
 
+    /// Bounded early video repair selected from the exact same history slot and
+    /// `RTP_RESEND_GAP_MS` cooldown as ordinary subscriber NACK. Never resends
+    /// padding, stale or old-epoch ciphertext, expired pre-restart packets, or
+    /// packets already handled by NACK.
+    fn select_twcc_video_repair(
+        &mut self,
+        row: &TwccEntry,
+        now: u64,
+        subscriber_restart: u64,
+    ) -> Option<webrtc::rtp::packet::Packet> {
+        if row.kind != RtpRouteKind::Video
+            || !row.nonempty
+            || !row.wire
+            || !row.accepted
+            || now.checked_sub(row.at)? > RTP_VIDEO_TWCC_REPAIR_MAX_AGE_MS
+        {
+            return None;
+        }
+        let sent = self.slots[usize::from(row.rtp_seq) % RTP_HISTORY_SLOTS].as_mut()?;
+        if sent.packet.header.sequence_number != row.rtp_seq
+            || sent.packet.payload.is_empty()
+            || sent.twcc_ticket != Some(row.ticket)
+            || sent.transmitted_epoch != Some(row.stamp.epoch)
+            || sent.sent_at < row.at
+            || sent.video_nack_seen
+            || (sent.sent_at < subscriber_restart && now.saturating_sub(sent.sent_at) >= 1_000)
+            || now.checked_sub(sent.sent_at)? > RTP_VIDEO_TWCC_REPAIR_MAX_AGE_MS
+            || (sent.resent_at != 0
+                && now
+                    .checked_sub(sent.resent_at)
+                    .is_none_or(|age| age < RTP_RESEND_GAP_MS))
+        {
+            return None;
+        }
+        sent.resent_at = now.max(1); // shared ordinary NACK cooldown
+        Some(sent.packet.clone())
+    }
+
     /// Packets to resend now, and whether an unrecoverable gap needs a keyframe.
     fn answer_nack(
         &mut self,
@@ -1861,20 +1904,28 @@ async fn serve_subscriber_rtcp(
             CompoundNackEvidence::default()
         };
         let mut twcc_candidate: Option<TwccEntry> = None;
+        let mut twcc_video_repairs: Vec<TwccEntry> = Vec::new();
         for packet in &packets {
-            if let Some(report) = packet.as_any().downcast_ref::<TransportLayerCc>()
-                && let Some(candidate) = observe_subscriber_twcc(
+            if let Some(report) = packet.as_any().downcast_ref::<TransportLayerCc>() {
+                let obs = observe_subscriber_twcc(
                     &subscriber,
                     &endpoint,
                     report,
                     rtcp_arrived_at,
                     &compound_nacks,
-                )
-                && twcc_candidate
-                    .as_ref()
-                    .is_none_or(|prior| candidate.at >= prior.at)
-            {
-                twcc_candidate = Some(candidate);
+                );
+                if let Some(candidate) = obs.audio_repair
+                    && twcc_candidate
+                        .as_ref()
+                        .is_none_or(|prior| candidate.at >= prior.at)
+                {
+                    twcc_candidate = Some(candidate);
+                }
+                for row in obs.video_repairs {
+                    if twcc_video_repairs.len() < RTP_VIDEO_TWCC_REPAIR_MAX_PER_REPORT {
+                        twcc_video_repairs.push(row);
+                    }
+                }
             }
         }
         let Some(ssrc) = leg_ssrc else { continue };
@@ -1903,6 +1954,9 @@ async fn serve_subscriber_rtcp(
         }
         if wants_keyframe && endpoint_is_current(&subscriber, &endpoint) {
             relay_keyframe_request_to_publishers_of(&subscriber, &endpoint, kind).await;
+        }
+        if !twcc_video_repairs.is_empty() && endpoint_is_current(&subscriber, &endpoint) {
+            serve_twcc_video_repair(&subscriber, &endpoint, &twcc_video_repairs).await;
         }
         if twcc_audio_repair_enabled()
             && let Some(candidate) = twcc_candidate
@@ -2013,17 +2067,26 @@ async fn write_subscriber_repair(
         history.lock().ok().is_some_and(|history| {
             valid_history_leg(&history, source, recipient, kind, stamp)
                 && twcc_guard.is_none_or(|row| {
-                    row.primary_revision
-                        == Some(
-                            source
-                                .1
-                                .audio_feedback
-                                .binding_revision
-                                .load(Ordering::Acquire),
-                        )
-                        && now_ms()
+                    let kind_ok = match kind {
+                        RtpRouteKind::Audio => {
+                            row.primary_revision
+                                == Some(
+                                    source
+                                        .1
+                                        .audio_feedback
+                                        .binding_revision
+                                        .load(Ordering::Acquire),
+                                )
+                                && now_ms()
+                                    .checked_sub(row.at)
+                                    .is_some_and(|age| age <= RTP_SPEECH_REPAIR_MAX_AGE_MS)
+                        }
+                        RtpRouteKind::Video => now_ms()
                             .checked_sub(row.at)
-                            .is_some_and(|age| age <= RTP_SPEECH_REPAIR_MAX_AGE_MS)
+                            .is_some_and(|age| age <= RTP_VIDEO_TWCC_REPAIR_MAX_AGE_MS),
+                        RtpRouteKind::Screen => false,
+                    };
+                    kind_ok
                         && history.slots[usize::from(row.rtp_seq) % RTP_HISTORY_SLOTS]
                             .as_ref()
                             .is_some_and(|sent| {
@@ -2036,14 +2099,15 @@ async fn write_subscriber_repair(
         })
     };
     // The existing visual batch budget is not an audio write deadline.
-    // Only the authorized, opt-in TWCC retransmit receives a speech repair
-    // deadline; ordinary speech and its conventional NACK path keep their
-    // original lifetime even if a caller carries a visual deadline.
+    // Only the authorized, opt-in TWCC speech retransmit receives a speech
+    // repair deadline; TWCC video repair shares the ordinary visual batch
+    // deadline with subscriber NACK.
     let policy = if twcc_guard.is_some() {
-        if kind != RtpRouteKind::Audio {
-            return None;
+        match kind {
+            RtpRouteKind::Audio => SubscriberWritePolicy::OptionalSpeechRepair(deadline?),
+            RtpRouteKind::Video => SubscriberWritePolicy::Ordinary(deadline),
+            RtpRouteKind::Screen => return None,
         }
-        SubscriberWritePolicy::OptionalSpeechRepair(deadline?)
     } else {
         SubscriberWritePolicy::Ordinary(deadline)
     };
@@ -2148,6 +2212,69 @@ async fn serve_twcc_audio_repair(subscriber: &str, endpoint: &Arc<RtpEndpoint>, 
         == Some(true)
     {
         RTP_TWCC_AUDIO_REPAIR_WRITTEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn select_current_twcc_video_repair(
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    row: &TwccEntry,
+    now: u64,
+) -> Option<(String, Arc<RtpEndpoint>, webrtc::rtp::packet::Packet)> {
+    let source = row.source.upgrade()?;
+    let kind = RtpRouteKind::Video;
+    let mut history = endpoint.video_history.lock().ok()?;
+    let (id, owner) = history.publisher(endpoint)?;
+    if !Arc::ptr_eq(&source, &owner)
+        || !valid_history_leg(
+            &history,
+            (&id, &owner),
+            (subscriber, endpoint),
+            kind,
+            row.stamp,
+        )
+    {
+        return None;
+    }
+    let restart = endpoint.last_ice_restart_ms.load(Ordering::Relaxed);
+    let packet = history.select_twcc_video_repair(row, now, restart)?;
+    Some((id, source, packet))
+}
+
+async fn serve_twcc_video_repair(
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    rows: &[TwccEntry],
+) {
+    let kind = RtpRouteKind::Video;
+    if endpoint.egress_admission(kind) != EgressAdmission::Ready {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + RTP_VISUAL_REPAIR_BATCH_TIMEOUT;
+    let flow = &endpoint.flow[kind.index()].repair;
+    for row in rows.iter().take(RTP_VIDEO_TWCC_REPAIR_MAX_PER_REPORT) {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let Some((id, source, packet)) =
+            select_current_twcc_video_repair(subscriber, endpoint, row, now_ms())
+        else {
+            continue;
+        };
+        flow.record_selection(RtpRepairCounters {
+            selected: 1,
+            ..Default::default()
+        });
+        let _ = write_subscriber_repair(
+            (&id, &source),
+            (subscriber, endpoint),
+            kind,
+            row.stamp,
+            &packet,
+            Some(deadline),
+            Some(row),
+        )
+        .await;
     }
 }
 
@@ -2927,13 +3054,19 @@ impl CompoundNackEvidence {
     }
 }
 
+#[derive(Default)]
+struct TwccObservation {
+    audio_repair: Option<TwccEntry>,
+    video_repairs: Vec<TwccEntry>,
+}
+
 fn observe_subscriber_twcc(
     subscriber: &str,
     endpoint: &Arc<RtpEndpoint>,
     report: &TransportLayerCc,
     arrived_at: u64,
     compound_nacks: &CompoundNackEvidence,
-) -> Option<TwccEntry> {
+) -> TwccObservation {
     observe_subscriber_twcc_with_context(
         subscriber,
         endpoint,
@@ -2958,6 +3091,7 @@ fn observe_subscriber_twcc_at(
         now,
         &CompoundNackEvidence::default(),
     )
+    .audio_repair
 }
 fn record_current_camera_twcc_timing(
     subscriber: &str,
@@ -2966,7 +3100,7 @@ fn record_current_camera_twcc_timing(
     received: bool,
     arrived_at: u64,
     compound_nacks: &CompoundNackEvidence,
-) {
+) -> bool {
     let current = row.source.upgrade().is_some_and(|source| {
         endpoint
             .video_history
@@ -2995,6 +3129,7 @@ fn record_current_camera_twcc_timing(
     if !current {
         RTP_TWCC_VIDEO_UNPROVEN.fetch_add(1, Ordering::Relaxed);
     }
+    current
 }
 
 fn observe_subscriber_twcc_with_context(
@@ -3004,13 +3139,15 @@ fn observe_subscriber_twcc_with_context(
     now: u64,
     arrived_at: u64,
     compound_nacks: &CompoundNackEvidence,
-) -> Option<TwccEntry> {
-    let ledger = endpoint.twcc.as_ref()?;
+) -> TwccObservation {
+    let Some(ledger) = endpoint.twcc.as_ref() else {
+        return TwccObservation::default();
+    };
     let Some(statuses) = twcc_statuses(report) else {
         if let Ok(mut ledger) = ledger.lock() {
             ledger.clean_audio = None;
         }
-        return None;
+        return TwccObservation::default();
     };
     RTP_TWCC_REPORTS.fetch_add(1, Ordering::Relaxed);
     let entries = ledger
@@ -3038,9 +3175,10 @@ fn observe_subscriber_twcc_with_context(
         })
         .unwrap_or_default();
     let mut candidate: Option<TwccEntry> = None;
+    let mut video_repairs: Vec<TwccEntry> = Vec::new();
     for (row, received) in entries {
         if row.kind == RtpRouteKind::Video && row.nonempty {
-            record_current_camera_twcc_timing(
+            let current = record_current_camera_twcc_timing(
                 subscriber,
                 endpoint,
                 &row,
@@ -3048,6 +3186,16 @@ fn observe_subscriber_twcc_with_context(
                 arrived_at,
                 compound_nacks,
             );
+            if current
+                && !received
+                && !compound_nacks.overlaps(row.rtp_seq)
+                && video_repairs.len() < RTP_VIDEO_TWCC_REPAIR_MAX_PER_REPORT
+                && now
+                    .checked_sub(row.at)
+                    .is_some_and(|age| age <= RTP_VIDEO_TWCC_REPAIR_MAX_AGE_MS)
+            {
+                video_repairs.push(row);
+            }
             continue;
         }
         if row.kind != RtpRouteKind::Audio || !row.nonempty {
@@ -3087,7 +3235,10 @@ fn observe_subscriber_twcc_with_context(
             candidate = Some(row);
         }
     }
-    candidate
+    TwccObservation {
+        audio_repair: candidate,
+        video_repairs,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -8848,7 +8999,7 @@ mod tests {
                 &compound,
             );
             assert!(
-                candidate.is_none(),
+                candidate.audio_repair.is_none(),
                 "camera diagnostic must never become speech repair"
             );
             // Same BUNDLE report cannot add another vote or diagnostic.
@@ -8873,6 +9024,143 @@ mod tests {
             compound.overlaps(999),
             "truncated compound cannot prove an earlier TWCC signal"
         );
+    }
+
+    #[tokio::test]
+    async fn twcc_video_loss_triggers_bounded_early_repair_and_respects_nack_cooldown() {
+        let (case, packet, _stamp, ticket, egress_at) = camera_timing_case("early").await;
+        let report =
+            twcc_fixture_report(twcc_seq(ticket), 1, 1, &[SymbolTypeTcc::PacketNotReceived]);
+        let obs = observe_subscriber_twcc_with_context(
+            &case.dst,
+            &case.subscriber,
+            &report,
+            egress_at + 40,
+            egress_at + 40,
+            &CompoundNackEvidence::default(),
+        );
+        assert_eq!(
+            obs.video_repairs.len(),
+            1,
+            "TWCC video loss must select an early repair candidate before NACK arrives"
+        );
+        let row = &obs.video_repairs[0];
+        let (id, owner, repaired) =
+            select_current_twcc_video_repair(&case.dst, &case.subscriber, row, egress_at + 40)
+                .expect("early TWCC repair must pull from existing video_history slot");
+        assert_eq!(id, case.src);
+        assert!(Arc::ptr_eq(&owner, &case.publisher));
+        assert_eq!(repaired.header, packet.header);
+        assert_eq!(repaired.payload, packet.payload);
+
+        // Subsequent subscriber NACK within RTP_RESEND_GAP_MS (20 ms) must hit shared cooldown.
+        let (resend, _, counts) = case.subscriber.video_history.lock().unwrap().answer_nack(
+            &[100],
+            egress_at + 40 + RTP_RESEND_GAP_MS - 1,
+            0,
+        );
+        assert!(
+            resend.is_empty(),
+            "NACK within cooldown after TWCC repair must not double-send"
+        );
+        assert_eq!(counts.cooldown, 1);
+
+        // After cooldown elapses, ordinary NACK can still repair if the early repair was itself lost.
+        let (resend_after, _, counts_after) = case
+            .subscriber
+            .video_history
+            .lock()
+            .unwrap()
+            .answer_nack(&[100], egress_at + 40 + RTP_RESEND_GAP_MS, 0);
+        assert_eq!(resend_after.len(), 1);
+        assert_eq!(counts_after.selected, 1);
+        case.cleanup();
+    }
+
+    #[tokio::test]
+    async fn twcc_video_repair_rejects_route_reset_and_epoch_change() {
+        for mode in ["rebind", "old-epoch"] {
+            let (case, _packet, _stamp, ticket, egress_at) = camera_timing_case(mode).await;
+            let report =
+                twcc_fixture_report(twcc_seq(ticket), 1, 1, &[SymbolTypeTcc::PacketNotReceived]);
+            let obs = observe_subscriber_twcc_with_context(
+                &case.dst,
+                &case.subscriber,
+                &report,
+                egress_at + 40,
+                egress_at + 40,
+                &CompoundNackEvidence::default(),
+            );
+            assert!(
+                obs.video_repairs.is_empty(),
+                "{mode} must not schedule early TWCC video repair for pre-reset/old-epoch packets"
+            );
+            case.cleanup();
+        }
+    }
+
+    #[tokio::test]
+    async fn twcc_video_repair_is_bounded_per_report_on_burst_loss() {
+        let case = AudioPaddingCase::new("twcc-video-burst");
+        let target = SessionId::from_opaque(ucr_model::OpaqueId::new(&case.dst).unwrap());
+        set_rtp_routes(
+            &case.source,
+            Some(vec![target.clone()]),
+            Some(vec![target]),
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        case.publisher.video_feedback.bind(17);
+        let now = now_ms();
+        let stamp = {
+            let mut history = case.subscriber.video_history.lock().unwrap();
+            history.bind(&case.src, &case.publisher, &case.subscriber, 200, now);
+            history.reference_pending = false;
+            history.stamp(&case.publisher, &case.subscriber)
+        };
+        let mut first_ticket = None;
+        for i in 0..8u16 {
+            let seq = 200 + i;
+            let packet = short_route_packet(seq);
+            let ticket = {
+                let mut ledger = case.subscriber.twcc.as_ref().unwrap().lock().unwrap();
+                let ticket =
+                    ledger.reserve(RtpRouteKind::Video, &case.publisher, stamp, &packet, now);
+                ledger.mark_wire(ticket, seq);
+                ledger.complete(ticket, true);
+                ticket
+            };
+            if first_ticket.is_none() {
+                first_ticket = Some(ticket);
+            }
+            let mut outcome = RtpWriteOutcome::from_write(Ok(1));
+            outcome.twcc_ticket = Some(ticket);
+            record_subscriber_egress(
+                (&case.src, &case.publisher),
+                (&case.dst, &case.subscriber),
+                RtpRouteKind::Video,
+                stamp,
+                &packet,
+                &outcome,
+            )
+            .await;
+        }
+        let statuses = [SymbolTypeTcc::PacketNotReceived; 8];
+        let report = twcc_fixture_report(twcc_seq(first_ticket.unwrap()), 8, 1, &statuses);
+        let obs = observe_subscriber_twcc_with_context(
+            &case.dst,
+            &case.subscriber,
+            &report,
+            now + 50,
+            now + 50,
+            &CompoundNackEvidence::default(),
+        );
+        assert_eq!(
+            obs.video_repairs.len(),
+            RTP_VIDEO_TWCC_REPAIR_MAX_PER_REPORT,
+            "burst video loss in one TWCC report must be strictly bounded"
+        );
+        case.cleanup();
     }
 
     #[tokio::test]

@@ -3897,7 +3897,7 @@ function ucrStartNativeRtpHealth(pc){
   let borderlineBaseHold=null;
   let startupBorderlineHold=null,borrowedVisualHold=null,heldSpeechObservation=null,motionFloorProof=null,mixedFloorUsed=null;
   let sparseVideoLossHold=null,sparseVideoLossUsed=false;
-  let canonicalReturnSince=0,verificationBoundActive=false,canonicalOwnerSender=null,canonicalOwnerTrack=null,canonicalLastVeto=null;
+  let canonicalReturnSince=0,canonicalWireLowSince=0,canonicalWireLowTicks=0,verificationBoundActive=false,canonicalOwnerSender=null,canonicalOwnerTrack=null,canonicalLastVeto=null;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const startupCameraBps=24000,startupCameraFps=5;
@@ -3990,7 +3990,7 @@ function ucrStartNativeRtpHealth(pc){
     if(decisionGap){
       previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=startupBaseUntil=startupVideoGraceAt=0;
       handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;motionFloorProof=null;
-      voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
+      voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;canonicalWireLowSince=canonicalWireLowTicks=0;
       tierProbe.smallSince=0;tierProbe.retrySmall=false;
       // r13: a late stats tick is missing evidence, not adverse evidence;
       // it must not drop an active detail phase back to the tier cap.
@@ -5068,9 +5068,24 @@ function ucrStartNativeRtpHealth(pc){
     const canonicalEchoHeld=canonicalEcho&&canonicalLoss!==null&&canonicalLoss<0.12&&
       (quality===1||quality===null)&&canonicalDeliveryOk;
     const canonicalRemoteOk=canonicalLoss!==null&&(canonicalLoss<0.08||canonicalSpike||canonicalEchoHeld);
-    const canonicalWireOk=health.voice.measuredWireBps>0&&validBwe&&
+    const canonicalWireRawOk=health.voice.measuredWireBps>0&&validBwe&&
       bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[0]))+28000;
-    const speechCarriesBase=canonicalTransportOk&&canonicalLocalOk&&canonicalRemoteOk&&canonicalDeliveryOk&&canonicalWireOk;
+    const canonicalSpeechHealthy=canonicalTransportOk&&canonicalLocalOk&&canonicalRemoteOk&&canonicalDeliveryOk;
+    let canonicalWireOk=canonicalWireRawOk;
+    if(canonicalWireRawOk){
+      canonicalWireLowSince=0;canonicalWireLowTicks=0;
+    }else if(existingCamera&&quality>=1&&canonicalSpeechHealthy&&health.voice.measuredWireBps>0&&validBwe&&bwe>=health.voice.measuredWireBps*0.75){
+      if(!canonicalWireLowSince){canonicalWireLowSince=now;canonicalWireLowTicks=1;}
+      else canonicalWireLowTicks++;
+      // Require sustained BWE shortage across two windows (>=1 s) before
+      // zeroing an already-active 24k base camera while speech is proven
+      // healthy; single-tick GCC loss dips must not stall the picture.
+      canonicalWireOk=!(canonicalWireLowTicks>=2&&now-canonicalWireLowSince>=1000);
+    }else{
+      canonicalWireLowSince=0;canonicalWireLowTicks=0;
+      canonicalWireOk=false;
+    }
+    const speechCarriesBase=canonicalSpeechHealthy&&canonicalWireOk;
     const canonicalVeto=!existingCamera?"camera-owner":
       !canonicalTransportOk?(health.pairChanged||!canonicalPairOk||!canonicalRepairOk||cur.dtls!=="connected"||
         (cur.ice!=="connected"&&cur.ice!=="completed")?"route-owner":!validBwe?"estimate":"decision-context"):
@@ -5689,7 +5704,15 @@ function ucrStartNativeRtpHealth(pc){
       // speech pressure yet, only missing evidence. Keep the primed
       // loss-resilient cadence instead of dropping to the 5 fps fallback;
       // any observed playout, queue or loss pressure still falls back to 5.
-      startupCadenceUnobserved?budgetedCadence(0.8,startupMotionFps):5;
+      startupCadenceUnobserved?budgetedCadence(0.8,startupMotionFps):
+      // Under moderate loss + long RTT, 5 fps (200 ms spacing) makes a single
+      // lost packet exceed the 500 ms continuity bound via NACK. When speech
+      // carries the base cleanly and BWE has comfortable framing headroom,
+      // allow a bounded 8–10 fps cadence without raising the 24k payload cap.
+      (directMedia&&!screenOn&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
+        outboundLevel>0&&speechCarriesBase&&canonicalWireRawOk&&videoLossCap===4&&
+        cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&(health.neteq.last?.discarded??0)===0)
+        ?budgetedCadence(0.8,cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08?10:8):5;
     // Allocate movement before optional detail. Increasing the image cap
     // may consume the headroom previously used for framing 15 fps. Keep the
     // verified cadence by shrinking only the VIDEO payload allocation, never
