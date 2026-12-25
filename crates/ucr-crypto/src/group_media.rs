@@ -96,7 +96,8 @@ impl GroupMediaEpochSecret {
         ikm[32..].copy_from_slice(hybrid_secret.as_bytes());
 
         let hkdf = Hkdf::<Sha256>::new(Some(GROUP_MEDIA_HYBRID_PQC_EPOCH_DOMAIN), ikm.as_ref());
-        let mut info = Vec::with_capacity(GROUP_MEDIA_HYBRID_PQC_EPOCH_DOMAIN.len() + context.len());
+        let mut info =
+            Vec::with_capacity(GROUP_MEDIA_HYBRID_PQC_EPOCH_DOMAIN.len() + context.len());
         info.extend_from_slice(GROUP_MEDIA_HYBRID_PQC_EPOCH_DOMAIN);
         info.extend_from_slice(context);
 

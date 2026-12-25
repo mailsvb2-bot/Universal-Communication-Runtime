@@ -114,9 +114,10 @@ impl HybridPublicKey {
         if bytes.len() != HYBRID_PUBLIC_KEY_LEN {
             return Err(HybridKemError::InvalidWireLength);
         }
-        let x25519_bytes: [u8; X25519_PUBLIC_KEY_LEN] = bytes[..X25519_PUBLIC_KEY_LEN]
-            .try_into()
-            .map_err(|_| HybridKemError::InvalidWireLength)?;
+        let x25519_bytes: [u8; X25519_PUBLIC_KEY_LEN] =
+            bytes[..X25519_PUBLIC_KEY_LEN]
+                .try_into()
+                .map_err(|_| HybridKemError::InvalidWireLength)?;
         let mlkem_slice = &bytes[X25519_PUBLIC_KEY_LEN..];
         let mlkem_array: [u8; MLKEM768_ENCAPSULATION_KEY_LEN] = mlkem_slice
             .try_into()
@@ -182,9 +183,10 @@ impl HybridCiphertext {
         if bytes.len() != HYBRID_CIPHERTEXT_LEN {
             return Err(HybridKemError::InvalidWireLength);
         }
-        let x25519_bytes: [u8; X25519_PUBLIC_KEY_LEN] = bytes[..X25519_PUBLIC_KEY_LEN]
-            .try_into()
-            .map_err(|_| HybridKemError::InvalidWireLength)?;
+        let x25519_bytes: [u8; X25519_PUBLIC_KEY_LEN] =
+            bytes[..X25519_PUBLIC_KEY_LEN]
+                .try_into()
+                .map_err(|_| HybridKemError::InvalidWireLength)?;
         let mlkem_ct: [u8; MLKEM768_CIPHERTEXT_LEN] = bytes[X25519_PUBLIC_KEY_LEN..]
             .try_into()
             .map_err(|_| HybridKemError::InvalidWireLength)?;
@@ -310,8 +312,9 @@ impl HybridKeyPair {
         }
         let x25519_ss = Zeroizing::new(*x25519_shared.as_bytes());
 
-        let ct_arr = ml_kem::kem::Ciphertext::<MlKem768>::try_from(ciphertext.mlkem768_ct.as_slice())
-            .map_err(|_| HybridKemError::InvalidWireLength)?;
+        let ct_arr =
+            ml_kem::kem::Ciphertext::<MlKem768>::try_from(ciphertext.mlkem768_ct.as_slice())
+                .map_err(|_| HybridKemError::InvalidWireLength)?;
         let mlkem_shared = self.mlkem768_dk.decapsulate(&ct_arr);
         let mlkem_ss_bytes: [u8; 32] = mlkem_shared
             .as_slice()
@@ -335,8 +338,7 @@ pub fn encapsulate_hybrid(
     getrandom::fill(x25519_ephemeral_seed.as_mut())
         .map_err(|_| HybridKemError::OsRandomUnavailable)?;
     let mut mlkem_randomness = Zeroizing::new([0_u8; 32]);
-    getrandom::fill(mlkem_randomness.as_mut())
-        .map_err(|_| HybridKemError::OsRandomUnavailable)?;
+    getrandom::fill(mlkem_randomness.as_mut()).map_err(|_| HybridKemError::OsRandomUnavailable)?;
     encapsulate_hybrid_deterministic(peer_public, *x25519_ephemeral_seed, *mlkem_randomness)
 }
 
@@ -362,10 +364,9 @@ pub fn encapsulate_hybrid_deterministic(
     }
     let x25519_ss = Zeroizing::new(*x25519_shared.as_bytes());
 
-    let ek_arr = ml_kem::kem::Key::<EncapsulationKey<MlKem768>>::try_from(
-        peer_public.mlkem768.as_slice(),
-    )
-    .map_err(|_| HybridKemError::InvalidWireLength)?;
+    let ek_arr =
+        ml_kem::kem::Key::<EncapsulationKey<MlKem768>>::try_from(peer_public.mlkem768.as_slice())
+            .map_err(|_| HybridKemError::InvalidWireLength)?;
     let ek = EncapsulationKey::<MlKem768>::new(&ek_arr).map_err(|_| {
         mlkem_randomness.zeroize();
         HybridKemError::InvalidMlKemPublicKey
@@ -431,9 +432,8 @@ mod tests {
     use super::*;
     use crate::{
         AgreementKeyPair, GroupMediaEpochSecret, HybridSessionHandshakeInput, ReplayError,
-        ReplayProtector, SessionHandshakeInput, SessionRole, SigningKeyMaterial,
-        TranscriptBinding, VerifyingKeyBytes, begin_hybrid_pqc_session, begin_session,
-        bind_handshake_transcript,
+        ReplayProtector, SessionHandshakeInput, SessionRole, SigningKeyMaterial, TranscriptBinding,
+        VerifyingKeyBytes, begin_hybrid_pqc_session, begin_session, bind_handshake_transcript,
     };
     use std::collections::HashSet;
     use std::sync::Mutex;
@@ -843,7 +843,10 @@ mod tests {
         .expect("key other");
 
         let ct = key_a.encrypt(b"frame", b"aad").expect("encrypt");
-        assert_eq!(key_b.decrypt(&ct, b"aad").expect("decrypt with b"), b"frame");
+        assert_eq!(
+            key_b.decrypt(&ct, b"aad").expect("decrypt with b"),
+            b"frame"
+        );
         assert!(key_base.decrypt(&ct, b"aad").is_err());
         assert!(key_other.decrypt(&ct, b"aad").is_err());
     }

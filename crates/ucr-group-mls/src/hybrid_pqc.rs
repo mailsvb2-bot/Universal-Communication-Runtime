@@ -152,8 +152,12 @@ pub fn stage_add_member_with_hybrid_pqc_psk<P: OpenMlsProvider>(
     psk_id: &[u8],
     hybrid_secret: &HybridSharedSecret,
 ) -> Result<MlsCommitArtifacts, GroupMlsError> {
-    let key_package =
-        decode_key_package(provider, scope, &admission.device_id, &admission.key_package)?;
+    let key_package = decode_key_package(
+        provider,
+        scope,
+        &admission.device_id,
+        &admission.key_package,
+    )?;
     let signer = current_group_signer(provider, group)?;
     let pre_shared_key_id = install_hybrid_pqc_psk(provider, psk_id, hybrid_secret)?;
     let bundle = group
@@ -366,13 +370,9 @@ mod tests {
             &signer,
         )
         .expect("seal frame");
-        let opened_plaintext = open_endpoint_group_media_wire(
-            &bob_secret,
-            &context,
-            &wire,
-            signer.verifying_key(),
-        )
-        .expect("open frame");
+        let opened_plaintext =
+            open_endpoint_group_media_wire(&bob_secret, &context, &wire, signer.verifying_key())
+                .expect("open frame");
         assert_eq!(opened_plaintext, b"opus-frame-pq-protected");
     }
 
@@ -472,7 +472,8 @@ mod tests {
 
         // Bob has NO PQ PSK installed; Charlie has a WRONG PQ PSK installed.
         let wrong_kp = HybridKeyPair::generate().expect("wrong kp");
-        let (_wrong_ct, wrong_ss) = encapsulate_hybrid(wrong_kp.public_key()).expect("wrong encaps");
+        let (_wrong_ct, wrong_ss) =
+            encapsulate_hybrid(wrong_kp.public_key()).expect("wrong encaps");
         install_hybrid_pqc_psk(&charlie_provider, &psk_id, &wrong_ss).expect("charlie wrong psk");
 
         let pq_commit = stage_hybrid_pqc_rekey(
