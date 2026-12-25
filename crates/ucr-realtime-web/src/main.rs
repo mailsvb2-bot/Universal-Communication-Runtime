@@ -5709,8 +5709,8 @@ mod tests {
 
     #[test]
     fn e2ee_rtp_worker_static_route_serves_script_transform_worker() {
-        let response = first_party_static_response("/e2ee-rtp-worker.js")
-            .expect("worker script route");
+        let response =
+            first_party_static_response("/e2ee-rtp-worker.js").expect("worker script route");
         assert_eq!(response.status(), StatusCode::OK);
         let ct = response
             .headers()

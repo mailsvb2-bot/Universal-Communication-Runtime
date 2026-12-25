@@ -160,14 +160,38 @@ async function runFrameThroughTransform(transform, frame) {
       controller.close();
     },
   });
+  // The pipe closes the writable only after every frame has been processed,
+  // whether it was forwarded or dropped fail-closed. Wait for that completion
+  // event instead of a fixed delay, with a generous deadline so a hung
+  // pipeline fails loudly rather than passing on an empty output list.
+  let markDone;
+  const pipeDone = new Promise((resolve) => {
+    markDone = resolve;
+  });
   const writable = new WritableStream({
     write(chunk) {
       outputs.push(chunk);
     },
+    close() {
+      markDone();
+    },
+    abort() {
+      markDone();
+    },
   });
   transform.worker.dispatchTransform(readable, writable, transform.options);
-  // Wait for async pipe completion
-  await new Promise((r) => setTimeout(r, 30));
+  let deadlineTimer;
+  const deadline = new Promise((_, reject) => {
+    deadlineTimer = setTimeout(
+      () => reject(new Error("transform pipe did not complete within 2000 ms")),
+      2000,
+    );
+  });
+  try {
+    await Promise.race([pipeDone, deadline]);
+  } finally {
+    clearTimeout(deadlineTimer);
+  }
   return outputs;
 }
 
