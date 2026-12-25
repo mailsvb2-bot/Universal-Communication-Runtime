@@ -603,3 +603,89 @@ await check("Stage 1c Voice step-down + 24k hold: sudden BWE drop below uplifted
     }
   }
 });
+await check("Stage 1d Fresh return ramp-up: tier=0 -> tier=1 is protected for one full RTCP RR interval (~1500ms) against drop/video-progress, and voiceFirstReports survives a non-severe drop right after return (udp-3-100-1)", async () => {
+  const setup = async () => {
+    const s = makeHarness(333705);
+    s.bad = false;
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 16, delta: 8, at: s.now,
+      publisherGeneration: 12n, publisherEpoch: 1n,
+      fast: { windows: 3, sent: 19, received: 18, since: s.now - 700, at: s.now - 212 },
+      motionIngress: { windows: 3, sent: 19, received: s.bad ? 12 : 19, since: s.now - 750, at: s.now - 201 },
+      publisherMotion: { sent: 20, received: s.bad ? 12 : 19, since: s.now - 700, at: s.now - 219 },
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(2, st => { st.remoteLoss = 0; st.videoLoss = 0; });
+    s.pc.__ucrRecoveredPath = { at: s.now, pairId: "p", kind: "handover" };
+    // Pause with a non-clean video report so the clean-video clock is stale by the return.
+    await s.step(3, st => { st.remoteLoss = 0.25; st.remoteLost += 12; st.videoLoss = 5 / 256; st.videoLost += 1; });
+    assert.equal(H(s).quality.target, 0, "paused");
+    for (let i = 0; i < 6 && H(s).quality.target < 1; i++) {
+      await s.step(1, st => { st.remoteLoss = 10 / 256; st.remoteLost += 1; st.videoLoss = 5 / 256; });
+    }
+    assert.equal(H(s).quality.target, 1, "returned to tier 1");
+    assert.equal(H(s).quality.videoCapBps, 24000, "returned at 24k");
+    assert.ok(H(s).last.cameraRecovery.voiceFirstReports >= 3, "return proof accumulated");
+    return s;
+  };
+  // 1 s after the return (< one 1500 ms RR interval): 7.4% speech, 1.95% video, no clean video RR yet.
+  {
+    const s = await setup();
+    await s.step(1, st => { st.remoteLoss = 19 / 256; st.remoteLost += 3; st.videoLoss = 5 / 256; st.videoLost += 1; });
+    assert.equal(H(s).quality.target, 1, "fresh return must survive its first RR interval without a clean video RR");
+    assert.notEqual(H(s).quality.cameraArbiter?.reason, "video-progress");
+    // Past that interval the ordinary clean video-progress rule decides again.
+    await s.step(1, st => { st.remoteLoss = 19 / 256; st.remoteLost += 1; st.videoLoss = 5 / 256; });
+    assert.equal(H(s).quality.target, 0, "after the RR interval a picture without clean progress is judged normally");
+  }
+  // Non-severe drop (outgoing motion lost) 1 s after return keeps the earned return proof.
+  {
+    const s = await setup();
+    const proof = H(s).last.cameraRecovery.voiceFirstReports;
+    s.bad = true;
+    await s.step(1, st => { st.remoteLoss = 19 / 256; st.remoteLost += 3; st.videoLoss = 5 / 256; st.videoLost += 1; });
+    assert.equal(H(s).quality.target, 0, "lost outgoing motion drops the fresh picture");
+    assert.equal(H(s).last.cameraRecovery.voiceFirstReports, proof, "non-severe drop right after return preserves voiceFirstReports");
+  }
+  // Severe speech right after return still clears the proof.
+  {
+    const s = await setup();
+    s.bad = true;
+    await s.step(1, st => { st.remoteLoss = 30 / 256; st.remoteLost += 6; st.videoLoss = 5 / 256; st.videoLost += 1; });
+    assert.equal(H(s).quality.target, 0, "severe speech drops");
+    assert.equal(H(s).last.cameraRecovery.voiceFirstReports, 0, "severe speech clears voiceFirstReports");
+  }
+});
+
+await check("Stage 1d Flowing 24k video-feedback: vRemoteLoss 12.1% with healthy speech (<5%) and delivered outgoing motion (>=92%) holds; motion <92%, speech >=5% or queue pressure still drops (udp-5-180-2)", async () => {
+  for (const mode of ["delivered-holds", "motion-below-92-drops", "speech-severe-drops", "speech-6pct-drops", "queue-pressure-drops"]) {
+    const s = makeHarness(232842);
+    let bad = false;
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 12, delta: 8, at: s.now,
+      fast: { windows: 3, sent: 37, received: 35, since: s.now - 750, at: s.now - 175 },
+      motionIngress: { windows: 3, sent: 37, received: bad && mode === "motion-below-92-drops" ? 30 : 35, since: s.now - 750, at: s.now - 175 },
+      publisherMotion: { sent: 38, received: bad && mode === "motion-below-92-drops" ? 30 : 36, since: s.now - 750, at: s.now - 190 },
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(3, st => { st.remoteLoss = 0; st.videoLoss = 0; });
+    await s.step(1, st => { st.remoteLoss = 13 / 256; st.remoteLost += 2; st.videoLoss = 0; });
+    assert.equal(H(s).quality.target, 1, mode + " precondition tier 1");
+    assert.equal(H(s).quality.videoCapBps, 24000, mode + " precondition 24k");
+    bad = true;
+    await s.step(1, st => {
+      st.remoteLoss = mode === "speech-severe-drops" ? 30 / 256 : mode === "speech-6pct-drops" ? 16 / 256 : 10 / 256; // 3.9%
+      st.remoteLost += 2;
+      st.videoLoss = 31 / 256; st.videoLost += 2; // 12.1%
+      st.discarded += 2; // CI sample had two discarded playout packets
+      st.concealed += 2200;
+      if (mode === "queue-pressure-drops") st.jbMsPerTick = 400;
+    });
+    if (mode === "delivered-holds") {
+      assert.equal(H(s).quality.target, 1, "flowing 24k holds across bare 12.1% video RR while speech and delivery are healthy");
+      assert.equal(H(s).quality.videoCapBps, 24000, "stays at 24k");
+    } else {
+      assert.equal(H(s).quality.target, 0, mode);
+    }
+  }
+});

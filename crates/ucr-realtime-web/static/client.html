@@ -3912,6 +3912,9 @@ function ucrStartNativeRtpHealth(pc){
   // Reserve the larger of measured and configured speech, including headers.
   // Only keep the picture with fresh receiver feedback and actual output.
   let smallPicture=false,retiredSmall=false,lastCleanVideoAt=0,lastSentVideoAt=0;
+  // Stage 1d: when the applied camera last came back from tier 0 (audio-only)
+  // to a picture, and the independent return proof it had earned by then.
+  let baseReturnAt=0,baseReturnProof=null;
   let detailSince=0,detailActive=false,detailBps=0,detailLastProofAt=0,detailProvenAt=0,severeLossTicks=0;
   // r14: a detail phase that held >=10 s on the selected pair and tier.
   const detailMemory={pairId:null,target:0,at:0};
@@ -4392,8 +4395,22 @@ function ucrStartNativeRtpHealth(pc){
       now>=voiceFirstReportAt&&now-voiceFirstReportAt<=2400?voiceFirstSince:0;
     const accumulateVoiceProof=voiceFirstCandidate||cappedSpeechProof;
     health.quality.visualHoldSpeechProof=!!cappedSpeechProof;
+    // Stage 1d: the return proof belongs to the speech path, not to the picture.
+    // If the freshly returned picture is dropped again for a non-severe reason
+    // inside its first RTCP RR interval, keep the proof it returned with, so the
+    // next return does not have to re-earn three reports from zero. Current
+    // severe speech (>=8%), a retired overlap owner, or an expired proof window
+    // still clears it.
+    const keepReturnProof=!!baseReturnProof&&baseReturnAt>0&&now>=baseReturnAt&&now-baseReturnAt<=1500&&
+      !overlapRetired&&!(cur.aRemoteLoss!==null&&cur.aRemoteLoss>=0.08)&&
+      now>=baseReturnProof.reportAt&&now-baseReturnProof.reportAt<=2400;
     if(overlapRetired||!accumulateVoiceProof||now<voiceFirstReportAt||now-voiceFirstReportAt>2400){
-      voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;
+      if(keepReturnProof&&voiceFirstReports<baseReturnProof.reports){
+        voiceFirstSince=baseReturnProof.since;voiceFirstReportAt=baseReturnProof.reportAt;
+        voiceFirstReports=baseReturnProof.reports;
+      }else if(!keepReturnProof){
+        voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;
+      }
     }
     if(accumulateVoiceProof&&(cur.aRemoteFresh||vfFreshHeldClean||vfHeldSubSevere)){
       voiceFirstSince=voiceFirstSince||now;voiceFirstReportAt=now;
@@ -4631,6 +4648,19 @@ function ucrStartNativeRtpHealth(pc){
       cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.04&&Number.isFinite(cur.vRemoteAgeMs)&&
       cur.vRemoteAgeMs<=1500&&now-cur.vRemoteAgeMs>=repaired.at&&
       lastSentVideoAt===now&&lastSentVideoAt>=repaired.at;
+    // Stage 1d: a camera that has just returned from tier 0 restarts its encoder
+    // from idle. Its first clean (<1%) video RR can only follow the first frames
+    // it sends, i.e. up to one full RTCP RR interval later, and the clean video
+    // clock from before the pause is stale by construction. Judging the fresh
+    // picture by that stale clock dropped it again ~1 s after the return
+    // (udp-3-100-1). For one full RR interval after the applied return, actual
+    // encoded progress of the returned 24k picture stands in for the clean
+    // video clock. Every speech, route, delivery and wire guard still applies,
+    // and after that interval the ordinary clean-progress rule decides again.
+    const returnedBaseRamp=baseReturnAt>0&&now>=baseReturnAt&&now-baseReturnAt<=1500&&
+      existingMotion&&quality===1&&qualityVideoCap===24000&&
+      cur.videoSender&&cur.videoSender===prev?.videoSender&&
+      lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&lastSentVideoAt>=baseReturnAt;
     // A current sub-4% video observation is a detail constraint, not
     // proof that an already configured 24k picture must stop. Reuse the
     // same sender, recent clean baseline and measured speech reserve.
@@ -4638,6 +4668,28 @@ function ucrStartNativeRtpHealth(pc){
     const mildExistingMotion=existingMotion&&cur.videoSender&&cur.videoSender===prev?.videoSender&&
       cur.vRemoteLoss>=0.01&&cur.vRemoteLoss<0.04&&videoLossCap>=3&&
       Number.isFinite(cur.vRemoteAgeMs)&&cur.vRemoteAgeMs<=1500&&lastSentVideoAt===now;
+    // Stage 1d: a remote video RR fraction describes the subscriber's view of a
+    // sparse 24k stream (one missing packet out of a few is already >4%, and a
+    // reduced video ceiling follows from it). It is not evidence that the
+    // outgoing picture stopped being delivered. On an already flowing 24k base
+    // picture the video-feedback guard therefore yields only to measured harm:
+    // remote speech no longer healthy (>=5%), local playout/queue trouble, or
+    // actual outgoing delivery below 92% in the current SFU motion window.
+    // While speech is healthy and outgoing motion is delivered, the bare video
+    // fraction (whatever its size) does not stop the picture. This retains an
+    // existing picture only: it never admits from black, promotes or probes.
+    const flowingOutgoingMotion=!!receipt?.publisherMotion&&receipt.publisherMotion.sent>=12&&
+      receipt.publisherMotion.received<=receipt.publisherMotion.sent&&
+      receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&
+      now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450&&
+      (!repaired||!(receipt.publisherMotion.since<repaired.at));
+    const deliveredExistingMotion=existingMotion&&quality===1&&qualityVideoCap===24000&&
+      cur.videoSender&&cur.videoSender===prev?.videoSender&&
+      cur.vRemoteLoss!==null&&videoLossCap>=1&&
+      Number.isFinite(cur.vRemoteAgeMs)&&cur.vRemoteAgeMs<=1500&&
+      lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
+      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&flowingOutgoingMotion;
     // Independently sampled counters sometimes rebuild after an isolated
     // dropped receipt or a one-packet boundary surplus. Do not equate that
     // absence of an aggregate with a new camera failure. During the next
@@ -4707,9 +4759,9 @@ function ucrStartNativeRtpHealth(pc){
       cur.aRemoteLoss===null||!(cur.aRemoteLoss<0.08)||!( !cur.aRemoteEcho||
         (calmLowEcho||retainedModerateEcho)&&existingMotion||cappedRepairMotion&&calmRepairEcho||
         repeatedBorrow&&cur.aRemoteLoss<0.05)?"remote-speech":
-      cur.vRemoteLoss===null||!(cur.vRemoteLoss<0.01||cappedRepairMotion||mildExistingMotion)?"video-feedback":
+      cur.vRemoteLoss===null||!(cur.vRemoteLoss<0.01||cappedRepairMotion||mildExistingMotion||deliveredExistingMotion)?"video-feedback":
       !(lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500)||
-      !(cappedRepairMotion||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500)?"video-progress":
+      !(cappedRepairMotion||returnedBaseRamp||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500)?"video-progress":
       !(independentMotion||floorBridge||cleanPacingBridge||canonicalHeldMotion&&retainedModerateEcho)?"motion-sample":
       !(health.voice.measuredWireBps>0&&bwe*0.85>=reserve(primedMotion?Math.max(voiceCap,audioTierBps[tierFor]):voiceCap)+28000+5*motionOverhead)?"wire-reserve":null;
     // One borderline speech report (5%..8%) is a single sample of a lossy
@@ -4752,9 +4804,9 @@ function ucrStartNativeRtpHealth(pc){
     // feedback, video progress, motion sample, wire reserve) is re-checked
     // here, because the first failed guard would otherwise hide them.
     const borderlineEchoRest=!!existingMotion&&
-      !(cur.vRemoteLoss===null||!(cur.vRemoteLoss<0.01||cappedRepairMotion||mildExistingMotion))&&
+      !(cur.vRemoteLoss===null||!(cur.vRemoteLoss<0.01||cappedRepairMotion||mildExistingMotion||deliveredExistingMotion))&&
       !(!(lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500)||
-        !(cappedRepairMotion||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500))&&
+        !(cappedRepairMotion||returnedBaseRamp||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500))&&
       !(!(independentMotion||floorBridge||canonicalHeldMotion&&retainedModerateEcho))&&
       health.voice.measuredWireBps>0&&bwe*0.85>=reserve(voiceCap)+28000+5*motionOverhead;
     // A republication (echo) of a borderline report carries no new loss
@@ -4767,7 +4819,7 @@ function ucrStartNativeRtpHealth(pc){
       !!existingMotion&&motionFloorBlock==="remote-speech"&&borderlineEchoRest&&
       now>=borderlineBaseHold.at;
     const boundedMotionProof=motionFloorBlock===null||borderlineEchoContinuation;
-    const retainMeasuredMotion=boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion||mildExistingMotion);
+    const retainMeasuredMotion=boundedMotionProof&&outboundLevel>0&&(videoLossCap===4||cappedRepairMotion||mildExistingMotion||deliveredExistingMotion||returnedBaseRamp);
     cur.motionFloorDecision={block:motionFloorBlock??(outboundLevel===0?"no-pressure":
       retainMeasuredMotion?null:"video-ceiling"),primed:!!primedLowStartup,primeObserved:startupPrimeObserved,
       primeSameTrack:!!startupPrimedTrack&&pc.getSenders().some(s=>s===startupPrimedSender&&s.track===startupPrimedTrack),
@@ -5641,6 +5693,11 @@ function ucrStartNativeRtpHealth(pc){
         if(pausedSender&&pausedSender.track?.enabled&&pausedSender.track?.readyState==="live")
           stationaryPause={track:pausedSender.track,sender:cur.audioSender,pairId:selectedPairId,at:now};
         else if(enteringAudioOnly||target>0)stationaryPause=null;
+        if(quality===0&&target>=1&&!probing&&!thumbnail){
+          baseReturnAt=now;
+          baseReturnProof=voiceFirstReports>0&&voiceFirstSince>0?
+            {reports:voiceFirstReports,since:voiceFirstSince,reportAt:voiceFirstReportAt}:null;
+        }
         quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;qualityVideoFps=caps[target].maxFramerate;qualityProbing=probing;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.videoFps=target===0?0:qualityVideoFps;health.quality.audioTier=audioTier;health.quality.audioCapBps=audioCap;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
         smallPicture=thumbnail;voiceFirstPicture=basePicture;retiredSmall=false;
         health.quality.voiceFirstBasePicture=basePicture;health.quality.videoProbe=probing;health.quality.thumbnail=thumbnail;
