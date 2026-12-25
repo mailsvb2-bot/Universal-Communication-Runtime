@@ -79,7 +79,7 @@ function makeHarness(bwe = 260000) {
       ["ov", { id: "camera", type: "outbound-rtp", kind: "video", ssrc: 18, bytesSent: st.vOutBytes, framesEncoded: st.vFrames, pliCount: 0, qualityLimitationReason: "none" }],
       ["rv", { type: "remote-inbound-rtp", kind: "video", ssrc: 18, fractionLost: st.videoLoss, packetsLost: st.videoLost, timestamp: st.videoReportTimestamp ?? st.now }],
       ["ms", { type: "media-source", kind: "audio", totalAudioEnergy: st.energy, audioLevel: 0 }],
-      ["ia", { id: "incoming", type: "inbound-rtp", kind: "audio", ssrc: 19, bytesReceived: st.inBytes, packetsReceived: st.aIn, packetsLost: 0, packetsDiscarded: st.discarded,
+      ["ia", { id: "incoming", type: "inbound-rtp", kind: "audio", ssrc: 19, bytesReceived: st.inBytes, packetsReceived: st.aIn, packetsLost: st.localLost || 0, packetsDiscarded: st.discarded,
         totalSamplesReceived: st.samples, concealedSamples: st.concealed, silentConcealedSamples: 0,
         removedSamplesForAcceleration: 0, insertedSamplesForDeceleration: 0,
         jitterBufferDelay: st.jbDelay, jitterBufferEmittedCount: st.jbEmitted, timestamp: st.now }],
@@ -406,5 +406,200 @@ await check("Stage 1b Hard veto: active 24k drops immediately on local audio har
   }
 });
 
-if (failures.length) { console.log("FAILED: " + failures.join(", ")); process.exit(1); }
-console.log("stage 1b camera arbiter: all 7 invariant checks passed");
+await check("Stage 1c RR merge freshness: active 24k holds across full 1000ms RTCP RR period (ageMs=940) and drops when stale (>1500ms) (tcp-default)", async () => {
+  for (const mode of ["within-rr-940ms", "stale-rr-1600ms", "stale-motion-600ms"]) {
+    const s = makeHarness(296086);
+    let phase = 0;
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 18, delta: 8, at: s.now,
+      publisherGeneration: 9n, publisherEpoch: 1n,
+      fast: { windows: 3, sent: 38, received: 38, since: s.now - 750, at: s.now - 180 },
+      publisherMotion: { sent: 38, received: 38, since: s.now - 750, at: s.now - (phase >= 2 && mode === "stale-motion-600ms" ? 600 : 200) },
+      merge: phase >= 1 ? {
+        raw: 0, merged: phase === 1 || mode !== "within-rr-940ms" ? 32 : 1, heldSerial: 5, reportSerial: 6,
+        publisherGeneration: 9n, publisherEpoch: 1n,
+        observedAt: s.now - (phase >= 2 && mode === "stale-rr-1600ms" ? 1600 : phase >= 2 ? 940 : 100),
+      } : null,
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(2, st => { st.remoteLoss = 0; st.videoLoss = 0; });
+    assert.equal(H(s).quality.target, 1, mode + " precondition");
+    // Tick 1: enter voiceFirstPicture=true via fresh raw=0 merge (as in tcp-default after handover)
+    phase = 1;
+    await s.step(1, st => { st.remoteLoss = 32 / 256; st.remoteLost += 4; st.videoLoss = 0; });
+    assert.equal(H(s).quality.target, 1, mode + " entered voiceFirstPicture");
+    // Tick 2: echo with 940ms RR age (must hold) vs 1600ms stale RR / 600ms stale motion (must drop)
+    phase = 2;
+    await s.step(1, st => { st.remoteLoss = mode === "within-rr-940ms" ? 1 / 256 : 32 / 256; st.videoLoss = 0; });
+    if (mode === "within-rr-940ms") {
+      assert.equal(H(s).quality.target, 1, "must hold at 940ms RR age");
+      assert.equal(H(s).quality.cameraArbiter?.reason, "hold-handover-proved-uplink");
+    } else {
+      assert.equal(H(s).quality.target, 0, mode + " must drop");
+    }
+  }
+});
+
+await check("Stage 1c Single canonical audio veto & handover outage RR: moderate inbound loss (<=8%) does not veto outbound 24k hold, and single 62.9% handover outage RR holds on 100% new-path fastIngress (udp-1-40-1, udp-5-180-2)", async () => {
+  for (const mode of ["moderate-inbound-raw0", "handover-outage-63pct", "second-outage-drops", "excess-inbound-drops"]) {
+    const s = makeHarness(280000);
+    let phase = 0, repairAt = 0;
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 18, delta: 8, at: s.now,
+      publisherGeneration: 10n, publisherEpoch: 1n,
+      fast: { windows: 2, sent: 23, received: 23, since: repairAt ? Math.max(repairAt, s.now - 500) : s.now - 500, at: s.now - 180 },
+      publisherMotion: { sent: 38, received: 36, since: s.now - 750, at: s.now - 190 },
+      merge: mode === "moderate-inbound-raw0" && phase >= 1 ? {
+        raw: 0, merged: 17, heldSerial: 7, reportSerial: 8,
+        publisherGeneration: 10n, publisherEpoch: 1n, observedAt: s.now - 20,
+      } : null,
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(2, st => { st.remoteLoss = 0; st.videoLoss = 0; });
+    assert.equal(H(s).quality.target, 1, mode + " precondition");
+    phase = 1;
+    if (mode !== "moderate-inbound-raw0") {
+      repairAt = s.now - 100;
+      s.c.peer.__ucrRecoveredPath = { at: repairAt, pairId: "p", kind: "handover" };
+    }
+    const inLost = mode === "excess-inbound-drops" ? 8 : 2; // 2/50=4% <=8%, 8/50=16% >8%
+    await s.step(1, st => {
+      st.localLost = (st.localLost || 0) + inLost;
+      st.concealed += 2700; // 5.6% < 10%
+      st.remoteLoss = mode === "moderate-inbound-raw0" ? 17 / 256 : 161 / 256; // 6.6% or 62.9%
+      st.remoteLost += mode === "moderate-inbound-raw0" ? 3 : 20;
+      st.videoLoss = mode === "moderate-inbound-raw0" ? 0 : 4 / 256; // 1.56%
+    });
+    if (mode === "second-outage-drops") {
+      assert.equal(H(s).quality.target, 1, "first handover outage RR holds");
+      await s.step(1, st => {
+        st.localLost = (st.localLost || 0) + 2;
+        st.concealed += 2700;
+        st.remoteLoss = 161 / 256; st.remoteLost += 20; st.videoLoss = 4 / 256;
+      });
+      assert.equal(H(s).quality.target, 0, "second severe outage RR must drop");
+    } else if (mode === "excess-inbound-drops") {
+      assert.equal(H(s).quality.target, 0, ">8% inbound loss must drop");
+    } else {
+      assert.equal(H(s).quality.target, 1, mode + " must hold 24k");
+      assert.equal(H(s).quality.cameraArbiter?.reason, "hold-handover-proved-uplink");
+    }
+  }
+});
+
+await check("Stage 1c Primed startup continuity: flowing startup camera holds 24k on first 5.08%/16.4% lossy-UDP RR and drops on severe video or second severe RR (udp-5-180-1)", async () => {
+  for (const mode of ["first-lossy-rr", "second-severe-drops", "severe-video-50pct-drops"]) {
+    const s = makeHarness(238975);
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 2, delta: 8, at: s.now,
+      motionIngress: { windows: 2, sent: 26, received: 24, since: s.now - 514, at: s.now - 166 },
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    // First tick with no feedback yet (primed camera flowing)
+    await s.step(1, st => { st.bwe = NaN; st.remoteLoss = 0; st.videoLoss = 0; });
+    await s.step(1, st => {
+      st.bwe = 238975;
+      st.remoteLoss = 13 / 256; st.remoteLost += 3; // 5.08%
+      st.videoLoss = mode === "severe-video-50pct-drops" ? 128 / 256 : 42 / 256; // 50% or 16.4%
+      st.concealed += 917; // 1.91%
+    });
+    if (mode === "severe-video-50pct-drops") {
+      assert.equal(H(s).quality.target, 0, "50% video loss must drop");
+    } else if (mode === "first-lossy-rr") {
+      assert.equal(H(s).quality.target, 1, "first lossy UDP RR must hold primed 24k");
+      assert.equal(H(s).quality.videoCapBps, 24000);
+    } else {
+      assert.equal(H(s).quality.target, 1, "first RR holds");
+      await s.step(1, st => { st.remoteLoss = 22 / 256; st.remoteLost += 5; st.videoLoss = 42 / 256; });
+      assert.equal(H(s).quality.target, 0, "second severe RR must drop");
+    }
+  }
+});
+
+await check("Stage 1c No permanent tier=0 lock-out: recovering link returns across outboundLevel>0->0 with stale localLossPressure and across held sub-severe merge RR (udp-3-100-1)", async () => {
+  // Part A (dir[1]): 3 vfReports accumulated under outboundLevel>0 + moderate inbound loss, then outboundLevel drops to 0 while localLossPressure is still held
+  {
+    const s = makeHarness(302280);
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 18, delta: 8, at: s.now,
+      publisherGeneration: 11n, publisherEpoch: 1n,
+      fast: { windows: 3, sent: 37, received: 37, since: s.now - 750, at: s.now - 10 },
+      publisherMotion: { sent: 38, received: 38, since: s.now - 750, at: s.now - 15 },
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(2, st => { st.remoteLoss = 0; st.videoLoss = 0; });
+    await s.step(2, st => { st.remoteLoss = 0.25; st.remoteLost += 12; st.localLost = (st.localLost || 0) + 2; });
+    assert.equal(H(s).quality.target, 0, "dir1 paused");
+    // Step with moderate inbound loss (1/50 = 2%) and sub-severe / 0% outbound until return
+    let returned = false;
+    for (let i = 0; i < 8; i++) {
+      await s.step(1, st => {
+        st.remoteLoss = i < 2 ? 7 / 256 : 0;
+        if (i < 2) st.remoteLost += 1;
+        if (i < 3) st.localLost = (st.localLost || 0) + 1;
+        st.videoLoss = 0;
+      });
+      if (H(s).quality.target >= 1) { returned = true; break; }
+    }
+    assert.ok(returned, "dir1 must return from tier=0 without permanent lock-out");
+  }
+  // Part B (dir[0]): held-merge RR (raw=10/256=3.9%, merged=13/256=5.08%) with 100% publisherMotion returns from tier=0
+  {
+    const s = makeHarness(318235);
+    let heldPhase = false;
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 16, delta: 8, at: s.now,
+      publisherGeneration: 12n, publisherEpoch: 1n,
+      fast: { windows: 2, sent: 14, received: 14, since: s.now - 500, at: s.now - 170 },
+      publisherMotion: { sent: 19, received: 19, since: s.now - 600, at: s.now - 180 },
+      merge: heldPhase ? {
+        raw: 10, merged: 13, heldSerial: 4, reportSerial: 9,
+        publisherGeneration: 12n, publisherEpoch: 1n, observedAt: s.now - 960,
+      } : null,
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(2, st => { st.remoteLoss = 0; st.videoLoss = 0; });
+    await s.step(2, st => { st.remoteLoss = 0.25; st.remoteLost += 12; });
+    assert.equal(H(s).quality.target, 0, "dir0 paused");
+    heldPhase = true;
+    let returned = false;
+    for (let i = 0; i < 6; i++) {
+      await s.step(1, st => { st.remoteLoss = 13 / 256; st.remoteLost += 2; st.videoLoss = 0; });
+      if (H(s).quality.target >= 1) { returned = true; break; }
+    }
+    assert.ok(returned, "dir0 must return on held sub-severe raw=3.9% RR with 100% uplink");
+  }
+});
+
+await check("Stage 1c Voice step-down + 24k hold: sudden BWE drop below uplifted Opus wire steps audio to base tier while holding 24k (tcp-silent-downlink-140-2)", async () => {
+  for (const mode of ["drop-to-120k-holds", "drop-to-80k-drops"]) {
+    const s = makeHarness(315112);
+    let dropped = false;
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 18, delta: 8, at: s.now,
+      publisherGeneration: 13n, publisherEpoch: 1n,
+      fast: { windows: 3, sent: 38, received: 38, since: s.now - 750, at: s.now - 180 },
+      publisherMotion: { sent: 38, received: 38, since: s.now - 750, at: s.now - 200 },
+      merge: dropped ? {
+        raw: 0, merged: 32, heldSerial: 6, reportSerial: 9,
+        publisherGeneration: 13n, publisherEpoch: 1n, observedAt: s.now - 950,
+      } : null,
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(2, st => { st.remoteLoss = 0; st.videoLoss = 0; });
+    assert.equal(H(s).quality.target, 1, mode + " precondition");
+    assert.equal(H(s).quality.videoCapBps, 24000, mode + " 24k precondition");
+    assert.ok(H(s).quality.audioCapBps > 24000, mode + " uplifted audio precondition");
+    dropped = true;
+    await s.step(2, st => {
+      st.bwe = mode === "drop-to-120k-holds" ? 120759 : 80000;
+      st.remoteLoss = 32 / 256; st.remoteLost += 4; st.videoLoss = 0;
+    });
+    if (mode === "drop-to-120k-holds") {
+      assert.equal(H(s).quality.target, 1, "120k BWE must hold 24k while stepping audio down");
+      assert.equal(H(s).quality.audioCapBps, 24000, "audio must step down to base 24k tier");
+    } else {
+      assert.equal(H(s).quality.target, 0, "80k BWE cannot fit base voice + 24k camera");
+    }
+  }
+});

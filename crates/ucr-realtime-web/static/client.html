@@ -4313,7 +4313,12 @@ function ucrStartNativeRtpHealth(pc){
         receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&
         now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450);
     const vfFreshHeldClean=cur.aRemoteEcho&&receipt?.merge?.raw===0&&Number.isInteger(receipt.merge.heldSerial)&&receipt.merge.heldSerial>0&&
-      Number.isFinite(receipt.merge.observedAt)&&now>=receipt.merge.observedAt&&now-receipt.merge.observedAt<=450&&vfMeasuredUplink;
+      Number.isFinite(receipt.merge.observedAt)&&now>=receipt.merge.observedAt&&now-receipt.merge.observedAt<=1500&&vfMeasuredUplink;
+    const vfHeldSubSevere=!!receipt?.merge&&Number.isInteger(receipt.merge.heldSerial)&&receipt.merge.heldSerial>0&&
+      Number.isInteger(receipt.merge.raw)&&receipt.merge.raw>=0&&receipt.merge.raw/256<0.05&&
+      cur.aRemoteLoss!==null&&Math.abs(cur.aRemoteLoss-receipt.merge.merged/256)<1e-8&&
+      Number.isFinite(receipt.merge.observedAt)&&now>=receipt.merge.observedAt&&now-receipt.merge.observedAt<=1500&&
+      vfMeasuredUplink&&(cur.vRemoteLoss===null||cur.vRemoteLoss<0.04);
     const vfBorderlineDelivery=severeLossTicks<=1&&!cur.aRemoteEcho&&cur.aRemoteLoss!==null&&cur.aRemoteLoss>=0.05&&cur.aRemoteLoss<0.065&&!!receipt?.publisherMotion&&receipt.publisherMotion.sent>=12&&receipt.publisherMotion.received<=receipt.publisherMotion.sent&&receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450&&(cur.vRemoteLoss===null||cur.vRemoteLoss<0.01);
     const vfRouteFreshUplink=(!!repairMotion&&repairMotion.windows>=2&&repairMotion.sent>=12&&
         repairMotion.at-repairMotion.since>=400&&repairMotion.received<=repairMotion.sent&&
@@ -4326,14 +4331,14 @@ function ucrStartNativeRtpHealth(pc){
         (!repaired||receipt.publisherMotion.since>=repaired.at));
     const vfProvedEcho=cur.aRemoteEcho&&severeLossTicks===0&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&
       vfRouteFreshUplink&&(cur.vRemoteLoss===null||cur.vRemoteLoss<0.08);
-    const currentSubSevereSpeech=((severeLossTicks===0&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05)||vfBorderlineDelivery)&&(!cur.aRemoteEcho||vfFreshHeldClean||vfProvedEcho)&&vfMeasuredUplink;
+    const currentSubSevereSpeech=((severeLossTicks===0&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05)||vfBorderlineDelivery||vfHeldSubSevere)&&(!cur.aRemoteEcho||vfFreshHeldClean||vfProvedEcho||vfHeldSubSevere)&&vfMeasuredUplink;
     const singleConsentCheck=cur.pair==="in-progress"&&prev?.pair==="succeeded"&&
       cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&!health.pairChanged;
     const voiceFirstSpeechProof=directMedia&&!screenSender&&(quality===0||voiceFirstPicture)&&outboundLevel>0&&
       (outboundLevel<4||repairedModerate||currentSubSevereSpeech)&&
       (tierFor>=2||((repairedModerate||vfMeasuredUplink)&&(tierFor>=1||lowVideo)))&&
       validBwe&&bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+32000&&
-      cur.aRemoteLoss!==null&&(cur.aRemoteLoss<0.05||vfBorderlineDelivery)&&
+      cur.aRemoteLoss!==null&&(cur.aRemoteLoss<0.05||vfBorderlineDelivery||vfHeldSubSevere)&&
       (cur.pair==="succeeded"||(singleConsentCheck&&vfMeasuredUplink&&cur.aRemoteLoss<0.05))&&cur.dtls==="connected"&&
       (cur.ice==="connected"||cur.ice==="completed")&&!health.pairChanged&&!document.hidden&&
       canSendCamera()&&!cur.videoCpuLimited&&!health.audio.queuePressure&&
@@ -4383,12 +4388,14 @@ function ucrStartNativeRtpHealth(pc){
       voiceFirstOverlapOwner.pairId!==selectedPairId);
     if(cappedSpeechProof)voiceFirstOverlapOwner={sender:cur.audioSender,repair:repaired,pairId:selectedPairId};
     else voiceFirstOverlapOwner=null;
+    const priorVoiceFirstSince=!outboundLevel&&voiceFirstReports>=3&&voiceFirstSince>0&&
+      now>=voiceFirstReportAt&&now-voiceFirstReportAt<=2400?voiceFirstSince:0;
     const accumulateVoiceProof=voiceFirstCandidate||cappedSpeechProof;
     health.quality.visualHoldSpeechProof=!!cappedSpeechProof;
     if(overlapRetired||!accumulateVoiceProof||now<voiceFirstReportAt||now-voiceFirstReportAt>2400){
       voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;
     }
-    if(accumulateVoiceProof&&(cur.aRemoteFresh||vfFreshHeldClean)){
+    if(accumulateVoiceProof&&(cur.aRemoteFresh||vfFreshHeldClean||vfHeldSubSevere)){
       voiceFirstSince=voiceFirstSince||now;voiceFirstReportAt=now;
       voiceFirstReports=Math.min(4,voiceFirstReports+1);
     }else if(accumulateVoiceProof&&vfProvedEcho&&voiceFirstSince>0){
@@ -4479,8 +4486,8 @@ function ucrStartNativeRtpHealth(pc){
     const repairProofNeeded=historicSevere||tierFor<2;
     const vfBoundedEchoReturn=vfProvedEcho&&voiceFirstSince>0&&voiceFirstReports>=1&&now-voiceFirstSince>=5000;
     const currentRepairProof=(repairedModerate||currentSubSevereSpeech)&&(voiceFirstReports>=3||vfBoundedEchoReturn)&&
-      (voiceFirstPicture||cur.aRemoteFresh||vfFreshHeldClean||vfProvedEcho)&&(!historicSevere||now-lastOutboundSevereAt>=3000||(vfMeasuredUplink&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&(voiceFirstReports>=3||vfBoundedEchoReturn)));
-    const resumeBase=voiceFirstCandidate&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&voiceFirstSince>0&&now-voiceFirstSince>=3000&&
+      (voiceFirstPicture||cur.aRemoteFresh||vfFreshHeldClean||vfProvedEcho||vfHeldSubSevere)&&(!historicSevere||now-lastOutboundSevereAt>=3000||(vfMeasuredUplink&&cur.aRemoteLoss!==null&&(cur.aRemoteLoss<0.05||vfHeldSubSevere)&&(voiceFirstReports>=3||vfBoundedEchoReturn)));
+    const resumeBase=voiceFirstCandidate&&cur.aRemoteLoss!==null&&(cur.aRemoteLoss<0.05||vfHeldSubSevere)&&voiceFirstSince>0&&now-voiceFirstSince>=3000&&
       (!calmRepairEcho||voiceFirstPicture||vfProvedEcho)&&(!repairProofNeeded||currentRepairProof);
     health.quality.floorCapRetained=retainedCappedBase&&resumeBase;
     health.quality.cappedRecoveryFloor=!!cappedRecoveryFloor&&resumeBase;
@@ -4875,42 +4882,65 @@ function ucrStartNativeRtpHealth(pc){
     const arbiterAudioOk=health.audio.freshPlayout&&!health.audio.queuePressure&&
       (!health.audio.lossPressure||vfModerateReceive||receiveSpeechFloor)&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
-      Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10;
-    const arbiterWireOk=health.voice.measuredWireBps>0&&
+      Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10&&
+      (health.neteq.last?.discarded||0)===0;
+    const arbiterDirectWireOk=health.voice.measuredWireBps>0&&
       bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+28000;
+    const arbiterTargetPtime=typeof ucrVoicePtimeForBudget==="function"?
+      (ucrVoicePtimeForBudget(bwe,audioTierBps[0],health.voice.overheadBytes??160)??packetMs):packetMs;
+    const arbiterBaseVoiceWire=typeof ucrVoiceWireBps==="function"?
+      ucrVoiceWireBps(audioTierBps[0],health.voice.overheadBytes??160,Math.max(packetMs,arbiterTargetPtime)):Infinity;
     const arbiterActive24k=!!existingMotion&&quality===1&&qualityVideoCap===24000&&
       lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500;
+    const arbiterPubMotion=!!receipt?.publisherMotion&&receipt.publisherMotion.sent>=12&&
+      receipt.publisherMotion.received<=receipt.publisherMotion.sent&&
+      receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&
+      now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450;
+    const arbiterLosslessUplink=arbiterPubMotion&&receipt.publisherMotion.received===receipt.publisherMotion.sent;
+    const arbiterFastLossless=!!fast&&fast.windows>=2&&fast.sent>=12&&fast.received>=fast.sent&&
+      now>=fast.at&&now-fast.at<=450;
+    const arbiterCleanMergeRaw=receipt?.merge?.raw===0&&Number.isInteger(receipt.merge.heldSerial)&&receipt.merge.heldSerial>0&&
+      cur.aRemoteLoss!==null&&Math.abs(cur.aRemoteLoss-receipt.merge.merged/256)<1e-8&&
+      Number.isFinite(receipt.merge.observedAt)&&now>=receipt.merge.observedAt&&now-receipt.merge.observedAt<=1500;
+    const arbiterStepDownVoice=!arbiterDirectWireOk&&health.voice.measuredWireBps>0&&
+      bwe>=100000&&!health.audio.lossPressure&&health.neteq.last?.concealedPct<5&&
+      arbiterBaseVoiceWire+28000<=bwe*0.85&&arbiterCleanMergeRaw&&arbiterLosslessUplink;
+    const arbiterWireOk=arbiterDirectWireOk||arbiterStepDownVoice;
     const arbiterSingleSpeechSpike=arbiterActive24k&&outboundLevel>0&&!cur.aRemoteEcho&&cur.aRemoteFresh&&
       severeLossTicks===1&&cur.aRemoteLoss!==null&&cur.aRemoteLoss>=0.08&&cur.aRemoteLoss<0.12&&
       cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
       !!receipt?.publisherMotion&&receipt.publisherMotion.sent>=12&&
       receipt.publisherMotion.received<=receipt.publisherMotion.sent&&
       receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.95&&
-      now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450&&
-      !health.audio.lossPressure&&health.neteq.last.concealedPct<5&&(health.neteq.last?.discarded||0)===0;
+      now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450;
     const arbiterBriefConsent=arbiterActive24k&&outboundLevel>0&&singleConsentCheck&&vfMeasuredUplink&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&(cur.vRemoteLoss===null||cur.vRemoteLoss<0.04);
-    const arbiterPubMotion=!!receipt?.publisherMotion&&receipt.publisherMotion.sent>=12&&
-      receipt.publisherMotion.received<=receipt.publisherMotion.sent&&
-      receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&
-      now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450;
-    const arbiterLosslessUplink=arbiterPubMotion&&receipt.publisherMotion.received===receipt.publisherMotion.sent;
-    const arbiterCleanMergeRaw=receipt?.merge?.raw===0&&Number.isInteger(receipt.merge.heldSerial)&&receipt.merge.heldSerial>0&&
-      cur.aRemoteLoss!==null&&Math.abs(cur.aRemoteLoss-receipt.merge.merged/256)<1e-8&&
-      Number.isFinite(receipt.merge.observedAt)&&now>=receipt.merge.observedAt&&now-receipt.merge.observedAt<=450;
-    const arbiterHandoverProvedUplink=arbiterActive24k&&outboundLevel>0&&
-      (cur.vRemoteLoss===null||cur.vRemoteLoss<0.01)&&
-      !health.audio.lossPressure&&health.neteq.last.concealedPct<5&&(health.neteq.last?.discarded||0)===0&&
+    const arbiterHandoverProvedUplink=arbiterActive24k&&outboundLevel>0&&videoLossCap>=1&&
+      (cur.vRemoteLoss===null||cur.vRemoteLoss<0.04)&&
       ((arbiterCleanMergeRaw&&arbiterPubMotion)||
         (repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=4000&&
-          arbiterLosslessUplink&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.25));
+          ((arbiterLosslessUplink&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.25)||
+            (severeLossTicks<=1&&arbiterPubMotion&&arbiterFastLossless&&fast.since>=repaired.at))));
     const arbiterVideoFeedbackHold=arbiterActive24k&&outboundLevel>0&&arbiterPubMotion&&videoLossCap>=1&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&cur.vRemoteLoss!==null&&(cur.vRemoteLoss>0||videoLossCap<4);
+    const arbiterStartupIngress=arbiterPubMotion||(!!motion&&motion.windows>=2&&motion.sent>=12&&
+      motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&now>=motion.at&&now-motion.at<=450);
+    const arbiterStartupVideoOk=cur.vRemoteLoss!==null&&cur.vRemoteLoss<=85/256&&
+      (!interval||(Number.isInteger(interval.lost)&&interval.lost<=1&&Number.isInteger(interval.fraction)&&Math.abs(interval.fraction/256-cur.vRemoteLoss)<1e-8&&Number.isFinite(interval.observedAt)&&now>=interval.observedAt&&now-interval.observedAt<=1500));
+    const arbiterPrimedStartup=quality===null&&startupPrimedSender!==null&&!!startupPrimedTrack&&!repaired&&lastHandoverAt===null&&
+      now-startedAt<=8000&&prev&&prev.at>=startupPrimeAt&&now-prev.at<=1500&&
+      cur.sealedVideo>startupPrimeSealed&&lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
+      (cur.primeVideoSender===null&&prev.primeVideoSender===null||
+        !!cur.primeVideoSender&&cur.primeVideoSender===prev.primeVideoSender)&&
+      pc.getSenders().some(s=>s===startupPrimedSender&&!s.__ucrScreen&&s.track===startupPrimedTrack&&s.track.enabled&&s.track.readyState==="live")&&
+      outboundLevel>0&&!cur.aRemoteEcho&&severeLossTicks<=1&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&
+      videoLossCap>=1&&arbiterStartupVideoOk&&arbiterStartupIngress;
     const arbiterHoldReason=!(arbiterTransportOk&&arbiterAudioOk&&arbiterWireOk)?null:
       arbiterSingleSpeechSpike?"hold-single-remote-speech":
       arbiterHandoverProvedUplink?"hold-handover-proved-uplink":
       arbiterBriefConsent?"hold-brief-consent-check":
-      arbiterVideoFeedbackHold?"hold-video-feedback":null;
+      arbiterVideoFeedbackHold?"hold-video-feedback":
+      arbiterPrimedStartup?"hold-startup-primed":null;
     const arbiterHoldBase=arbiterHoldReason!==null;
     const basePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase;
     if(basePicture)target=1;
@@ -5094,8 +5124,8 @@ function ucrStartNativeRtpHealth(pc){
         videoReadySince=videoReadyReportAt=0;videoReadyFloorOwner=null;
       }else if(quality===0&&target>0&&!outboundLevel&&!promotionBlock){
         const cleanReturnAudioOk=cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
-          health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
-          health.neteq.last?.concealedPct<5&&canSendCamera();
+          health.audio.freshPlayout&&!health.audio.queuePressure&&(!health.audio.lossPressure||vfModerateReceive)&&
+          (health.neteq.last?.concealedPct<5||vfReceiveConcealmentOk)&&canSendCamera();
         const cleanReturnSample=cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&!cur.aRemoteEcho&&cleanReturnAudioOk;
         const cleanReturnEcho=cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&cur.aRemoteEcho&&vfMeasuredUplink&&cleanReturnAudioOk;
         if(videoReadyReportAt){
@@ -5104,7 +5134,7 @@ function ucrStartNativeRtpHealth(pc){
           else if(!cur.aRemoteFresh&&!cleanReturnEcho)return;
           else videoReadyReportAt=now;
         }
-        if(!videoReadySince)videoReadySince=now;
+        if(!videoReadySince)videoReadySince=(priorVoiceFirstSince&&(cleanReturnSample||cleanReturnEcho))?priorVoiceFirstSince:now;
         // The current verified repair already earned three independent clean
         // speech reports and a three-second quiet loss hold. Do not demand a
         // second independent three-second wait to admit exactly tier one.
@@ -5139,7 +5169,8 @@ function ucrStartNativeRtpHealth(pc){
     }
     health.quality.cameraArbiter={action:arbiterHoldBase?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
       reason:arbiterHoldReason??(quality===0&&target>=1&&!basePicture?"clean-return":basePicture?"base-picture":target>0?"tier":(promotionBlock??motionFloorBlock??"pressure"))};
-    let audioTier=lowVideo||probing||thumbnail?0:outboundLevel>0?Math.max(target,tierFor):
+    const arbiterStepDownAudio=arbiterHoldBase&&arbiterStepDownVoice;
+    let audioTier=lowVideo||probing||thumbnail||arbiterStepDownAudio?0:outboundLevel>0?Math.max(target,tierFor):
       videoLossCap<beforeVideoLoss?Math.max(target,Math.min(qualityAudioTier??tierFor,tierFor)):target;
     // A transient high estimate during an outage cannot justify a higher
     // regular Opus tier. The emergency 16k cap has its own release below.
@@ -5160,7 +5191,7 @@ function ucrStartNativeRtpHealth(pc){
     // First low-picture admission must still install the normal voice tier;
     // a camera cap is not a reason to leave Opus at its startup fallback.
     health.quality.completedHoldFloor=completedHoldFloor;
-    const preserveBaseVoice=completedHoldPicture||(basePicture&&((!primedLowStartup&&!startupVideoHold)||qualityAudioTier!==null))||(voiceFirstPicture&&!validBwe);
+    const preserveBaseVoice=!arbiterStepDownAudio&&(completedHoldPicture||(basePicture&&((!primedLowStartup&&!startupVideoHold)||qualityAudioTier!==null))||(voiceFirstPicture&&!validBwe));
     const preserveUnmeasuredVoice=lossWithoutBwe&&qualityAudioTier!==null;
     if(preserveBaseVoice||preserveUnmeasuredVoice)audioTier=qualityAudioTier??audioTier;
     if(!basePicture&&!completedHoldPicture&&validBwe&&target>=1&&!lowVideo&&!probing&&!thumbnail&&videoLossCap===4&&
