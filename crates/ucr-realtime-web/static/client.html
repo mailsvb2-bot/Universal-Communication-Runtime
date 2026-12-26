@@ -5208,14 +5208,22 @@ function ucrStartNativeRtpHealth(pc){
     // Distinguish a held subscriber fraction from new uplink loss.
     // The full one-packet tolerance requires both SFU measurements to
     // show zero outgoing loss. Local playout and the one-shot limit stay binding.
-    const cleanEcho=canonicalEcho&&canonicalLoss!==null&&canonicalLoss<0.08&&arbiterCleanMergeRaw&&
+    // A first publication can also be attributed when the exact current
+    // subscriber counts agree with the SFU write. It remains an adverse
+    // report for speech and cannot build clean readiness.
+    const measuredDownlink=cur.aRemoteFresh&&borrowed&&audioInterval&&
+      audioInterval.serial===borrowed.heldSerial&&audioInterval.observedAt===direction?.observedAt&&
+      audioInterval.observedAt>=canonicalRouteSince&&now>=audioInterval.observedAt&&now-audioInterval.observedAt<=1500&&
+      audioInterval.expected>=8&&audioInterval.lost>0&&audioInterval.lost/audioInterval.expected<0.08&&
+      Math.abs(Math.floor(256*audioInterval.lost/audioInterval.expected)-borrowed.merged)<=1;
+    const cleanPublisher=(canonicalEcho||measuredDownlink)&&canonicalLoss!==null&&canonicalLoss<0.08&&arbiterCleanMergeRaw&&
       now-receipt.merge.observedAt<=450&&receipt.merge.publisherGeneration!=null&&
       receipt.merge.publisherGeneration===receipt.publisherGeneration&&receipt.merge.publisherEpoch!=null&&
       receipt.merge.publisherEpoch===receipt.publisherEpoch&&arbiterLosslessUplink&&
       canonicalDeliverySample===receipt.publisherMotion&&cur.vRemoteLoss===0;
     const localEdge=canonicalVeto==="local-speech"&&canonicalRecvRatio>0.08&&
       canonicalRecv.lost<=Math.ceil(0.08*(canonicalRecv.received+canonicalRecv.lost))&&
-      (cleanEcho?canonicalRecvRatio<0.10:
+      (cleanPublisher?canonicalRecvRatio<0.10:
         canonicalRecvRatio<0.09&&canonicalLoss!==null&&canonicalLoss<0.01&&canonicalDeliveryRatio>=0.97);
     // A short sample compares local sealing with SFU delivery on different
     // clocks. Only the immediately preceding stats interval can back a

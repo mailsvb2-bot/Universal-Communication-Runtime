@@ -1399,4 +1399,35 @@ await check("4250: a short cross-clock deficit spends one proven camera interval
     }
   }
 });
+await check("4251: exact independent subscriber interval attributes a merged loss to downlink", async () => {
+  for (const mode of ["fresh","serial","old","epoch","raw","missing","unmatched","deficit","pressure","severe"]) {
+    const s = makeHarness(307656);
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(2);
+    const q=H(s).quality;
+    const generation=7n, epoch=2n;
+    s.c.ucrRtpReceipt=()=>({
+      publisherGeneration:generation,publisherEpoch:epoch,flowing:22,delta:38,sent:38,at:s.now-265,
+      publisherMotion:{sent:38,received:mode==="deficit"?37:38,since:s.now-779,at:s.now-29},
+      merge:{raw:mode==="raw"?3:0,merged:12,heldSerial:8,reportSerial:19,
+        publisherGeneration:generation,publisherEpoch:mode==="epoch"?1n:epoch,observedAt:s.now-16},
+      directional:{serial:8,fraction:12,observedAt:s.now-(mode==="old"?1800:585),receivedAt:s.now-20},
+      audioInterval:mode==="missing"?null:{serial:mode==="serial"?7:8,expected:143,lost:mode==="unmatched"?12:7,
+        observedAt:s.now-(mode==="old"?1800:585)}
+    });
+    const tick=st=>{
+      st.aIn-=4;st.localLost=(st.localLost||0)+(mode==="severe"?6:5);
+      st.remoteLoss=12/256;st.remoteLost+=2;
+      st.concealed+=mode==="pressure"?5300:3520;
+    };
+    await s.step(1,tick);
+    assert.equal(q.cameraArbiter.reason==="hold-loss-boundary",mode==="fresh",mode+JSON.stringify(q.cameraArbiter));
+    if(mode==="fresh"){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,tick);
+      assert.equal(q.target,0,"actual repeated receive loss retains priority");
+    }
+  }
+});
 assert.equal(failures.length, 0, failures.join("\n"));
