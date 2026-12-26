@@ -5205,6 +5205,25 @@ function ucrStartNativeRtpHealth(pc){
       severeLossTicks===1&&canonicalLoss>=0.08&&canonicalLoss<=Math.ceil(0.08*256)/256&&
       repaired?.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=2500&&
       canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08;
+    // A publisher RR written just after verification can cover the
+    // outage. A newer full SFU window and an independent subscriber
+    // interval must BOTH show recovery. Spend the same one-shot hold as
+    // a rounding edge, never change the loss level or admit a camera.
+    const recoveredSpike=canonicalVeto==="remote-speech"&&firstAdverseReport&&severeLossTicks===1&&
+      cur.aRemoteFresh&&!canonicalEcho&&canonicalLoss>=0.08&&canonicalLoss<0.12&&
+      repaired?.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=2500&&
+      canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08&&cur.vRemoteLoss===0&&
+      mixed?.reportSerial>0&&mixed.heldSerial===0&&mixed.raw===mixed.merged&&mixed.raw/256===canonicalLoss&&
+      typeof receipt.publisherGeneration==="bigint"&&mixed.publisherGeneration===receipt.publisherGeneration&&
+      typeof receipt.publisherEpoch==="bigint"&&mixed.publisherEpoch===receipt.publisherEpoch&&
+      mixed.observedAt>=repaired.at&&mixed.observedAt-repaired.at<=450&&now-mixed.observedAt<=1500&&
+      Number.isInteger(mixed.expected)&&mixed.expected>=30&&Number.isInteger(mixed.received)&&
+      Math.floor(256*(mixed.expected-mixed.received)/mixed.expected)===mixed.raw&&
+      canonicalDeliverySample===currentPublisherMotion&&arbiterPubMotion&&currentPublisherMotion.sent>=30&&
+      currentPublisherMotion.at-mixed.observedAt>=500&&canonicalDeliveryRatio>mixed.received/mixed.expected&&
+      direction?.fraction===0&&audioInterval?.serial>0&&audioInterval.serial===direction.serial&&
+      audioInterval.lost===0&&audioInterval.expected>=8&&audioInterval.observedAt===direction.observedAt&&
+      direction.observedAt>mixed.observedAt&&now>=direction.observedAt&&now-direction.observedAt<=450;
     // Distinguish a held subscriber fraction from new uplink loss.
     // The full one-packet tolerance requires both SFU measurements to
     // show zero outgoing loss. Local playout and the one-shot limit stay binding.
@@ -5272,7 +5291,7 @@ function ucrStartNativeRtpHealth(pc){
     const boundaryLossHold=outboundLevel>0&&!boundaryLossUsed&&
       canonicalFlowing&&quality===1&&health.quality.videoCapBps===startupCameraBps&&
       canonicalTransportOk&&cur.pair==="succeeded"&&canonicalWireRawOk&&
-      (pooledDelivery||matchedReportGap||(remoteEdge||localEdge)&&canonicalDeliveryOk&&canonicalDeliverySample.sent>=30)&&
+      (pooledDelivery||matchedReportGap||(remoteEdge||recoveredSpike||localEdge)&&canonicalDeliveryOk&&canonicalDeliverySample.sent>=30)&&
       health.audio.freshPlayout&&!health.audio.queuePressure&&
       !health.audio.lossUncertain&&canonicalConcealmentOk&&health.neteq.last.jbMs<300&&
       health.neteq.last.discarded===0&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<(matchedReportGap?0.08:0.05)&&videoLossCap>=1;
@@ -5521,7 +5540,20 @@ function ucrStartNativeRtpHealth(pc){
       target,baseVoiceReserve,baseWireCost,wireLowTicks:canonicalWireLowTicks,wireRawOk:canonicalWireRawOk,
       floorReadyMs:floorReady?now-floorPause.since:0,speechCarriesBase:!!speechCarriesBase,existingCamera:!!existingCamera,baseVeto:canonicalVeto,
       decisionContextReason:canonicalVeto==="decision-context"?decisionContextReasons:[],decisionContextHold:!!decisionContextHold};
-    const arbiterStepDownAudio=arbiterHoldBase&&arbiterStepDownVoice;
+    // The camera has one low-budget grace interval. Let the existing
+    // packetization owner use it rather than waiting until after a pause.
+    // The next verdict still uses measured bytes and packet cadence.
+    const shareFloor=floorHeld&&canonicalWireLowTicks===1&&qualityVideoCap===startupCameraBps&&
+      repaired?.pairId===selectedPairId&&cur.pair==="succeeded"&&cur.aRemoteFresh&&!canonicalEcho&&
+      canonicalLoss===0&&outboundLevel===0&&arbiterLosslessUplink&&canonicalDeliverySample===currentPublisherMotion&&
+      !health.audio.lossPressure&&health.neteq.last.discarded===0&&health.neteq.last.concealedPct<5&&
+      packetMs===20&&health.voice.overheadBytes>=100&&!voice.shareUnsupported&&!voice.lossProbe&&
+      now>=voice.lossBlockedUntil&&now>=voice.retryAt&&
+      ucrVoiceWireBps(audioTierBps[0],health.voice.overheadBytes,40)+28000<=bwe*0.8;
+    if(shareFloor)cur.shareFloor=canonicalTrack;
+    const retireUplift=shareFloor&&voiceCap>audioTierBps[0]&&
+      ucrVoiceWireBps(voiceCap,health.voice.overheadBytes,40)+28000>bwe*0.8;
+    const arbiterStepDownAudio=retireUplift||arbiterHoldBase&&arbiterStepDownVoice;
     let audioTier=lowVideo||probing||thumbnail||arbiterStepDownAudio?0:outboundLevel>0?Math.max(target,tierFor):
       videoLossCap<beforeVideoLoss?Math.max(target,Math.min(qualityAudioTier??tierFor,tierFor)):target;
     // A transient high estimate during an outage cannot justify a higher
@@ -6273,7 +6305,11 @@ function ucrStartNativeRtpHealth(pc){
       ucrNativeVideoBudget(cur.bwe,audioTierBps[0],overhead,20)<(current===20?100000:120000)&&
       ucrNativeVideoBudget(cur.bwe,audioTierBps[0],overhead,40)>=(current===20?(quality===0?40000:64000):32000)&&
       pc.getSenders().some(s=>s.track?.kind==="video"&&!s.__ucrScreen&&s.track.enabled&&s.track.readyState==="live");
-    if(shareVideo)budgetPtime=40;
+    const urgentShare=!!cur.shareFloor&&current===20&&quality===1&&qualityVideoCap===startupCameraBps&&
+      !voice.lossProbe&&!voice.shareUnsupported&&now>=voice.lossBlockedUntil&&
+      !health.audio.outboundLossPressure&&!restarting&&!mediaMutation&&!cameraDirty&&
+      pc.getSenders().some(s=>s.track===cur.shareFloor&&s.track.enabled&&!s.track.muted&&s.track.readyState==="live");
+    if(shareVideo||urgentShare)budgetPtime=40;
     if(voice.shared!==shareVideo){voice.overCount=0;voice.shared=shareVideo;}
     // If even the shortest voice packets fit comfortably, defer a
     // speculative loss re-answer while incoming speech is breaking up.
@@ -6313,7 +6349,7 @@ function ucrStartNativeRtpHealth(pc){
     if(reason===null){
       if(budgetPtime!==null&&budgetPtime>current){
         voice.overCount++;voice.fitSince=0;
-        if(voice.overCount>=(shareVideo?4:2)){target=budgetPtime;reason=shareVideo?"shared-video-budget":"wire-budget";}
+        if(urgentShare||voice.overCount>=(shareVideo?4:2)){target=budgetPtime;reason=urgentShare||shareVideo?"shared-video-budget":"wire-budget";}
       }else{
         voice.overCount=0;
         if(voice.lossCount>=2&&current<60&&now>=voice.lossBlockedUntil&&!voice.lossProbe){
@@ -6891,11 +6927,20 @@ function ucrStartNativeRtpHealth(pc){
         }
         if(!t.worst||Math.max(w.openMaxMs,w.sealMaxMs,w.recvGapMaxMs/6)>Math.max(t.worst.openMaxMs,t.worst.sealMaxMs,t.worst.recvGapMaxMs/6))t.worst=w;
       }}
-    void adaptNativeSender(cur,now,outboundLevel,receipt,currentSpeechRelease,heldReport);
+    const senderUpdate=adaptNativeSender(cur,now,outboundLevel,receipt,currentSpeechRelease,heldReport);
     // A user toggle may have arrived mid-restart. Even when the estimate
     // disappears or a promotion is waiting, apply the current camera intent.
     if(cameraDirty)void applyCameraIntent();
-    adaptVoicePacketization(cur,now);
+    if(cur.shareFloor&&qualityBusy){
+      // Never re-answer concurrently with a sender write or reuse a
+      // delayed plan on a different route, track or health sample.
+      const repairOwner=pc.__ucrRecoveredPath;
+      void senderUpdate.then(()=>{
+        if(owned()&&prev===cur&&Date.now()>=now&&Date.now()-now<=450&&
+           repairOwner===pc.__ucrRecoveredPath&&selectedPairId===repairOwner?.pairId)
+          adaptVoicePacketization(cur,now);
+      });
+    }else adaptVoicePacketization(cur,now);
     if(prev)updatePlayout(health.audio.freshPlayout?health.neteq.last:null);
     const authenticated=Number(window.__ucrNativeRtpE2ee?.lastAuthenticatedOpenAt)||0;
     const rendered=Number(window.__ucrVideoCounters?.lastRenderedAt)||0;

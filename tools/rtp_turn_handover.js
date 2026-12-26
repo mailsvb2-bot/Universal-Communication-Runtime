@@ -10,6 +10,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
   let relay=0,original,fragment,bridge,ctx,timer,accepted=false,verified=0,uplinkRequests=0;
   let measureAttempt=0,measurePath=0,measureKey=null,measureTimer=null,collecting=null;
   const samples=[];
+  let lastTransport=null, restartResult=null, recoveryReason=null;
   let droppedAnswer=null,answerRetries=0,releaseRtp=null,rtpGate=null;
   const productionApi=api;
 
@@ -87,6 +88,25 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
       receiveSubscriptionFingerprint='[{"media_kind":1},{"media_kind":2}]';
       requireCanonicalMediaHostReady=()=>{};
       syncReceiveSubscriptions=async()=>{};
+      // Keep the last pre-teardown observations. A rebuild still fails
+      // immediately. Never include a candidate, address, SDP or exception text.
+      const count=ucrCountRecovery;
+      ucrCountRecovery=(kind,reason)=>{
+        if(kind==="transportRecoveryRequests"||kind==="peerRebuildRequests")recoveryReason=reason;
+        count(kind,reason);
+      };
+      const restart=restartIce;
+      restartIce=async()=>{
+        restartResult="pending";
+        try{
+          const ok=await restart();
+          restartResult=ok?"verified":"unverified";
+          return ok;
+        }catch(error){
+          restartResult="exception";
+          throw error;
+        }
+      };
       const record=ucrRecordDiagnostic;
       ucrRecordDiagnostic=(m,c)=>{
         if(m==="ICE restart verified current encrypted media")verified++;
@@ -155,12 +175,19 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
       return {...row,samples:samples.slice()};
     },
     async collect(){
-      if(!peer||peer!==original)throw Error("peer was rebuilt");
+      if(!peer||peer!==original)throw Error("peer was rebuilt "+JSON.stringify({
+        side,relay,attempt:measureAttempt,recoveryReason,restartResult,lastTransport
+      }));
       const attempt=measureAttempt;
 
       const stats=await peer.getStats(),transport=ucrSelectedIceTransport(stats);
       const pair=stats.get(transport?.selectedCandidatePairId),local=stats.get(pair?.localCandidateId);
       const reports=[...stats.values()];
+      lastTransport={ice:original.iceConnectionState,gathering:original.iceGatheringState,
+        signaling:original.signalingState,dtls:transport?.dtlsState,pair:pair?.state,
+        relayCount:reports.filter(r=>r.type==="local-candidate"&&r.candidateType==="relay").length,
+        inbound:reports.some(r=>r.type==="inbound-rtp"&&r.packetsReceived>0),
+        outbound:reports.some(r=>r.type==="outbound-rtp"&&r.packetsSent>0)};
       const rows=reports.filter(r=>r.type==="inbound-rtp");
       const audio=rows.find(r=>r.kind==="audio"),video=rows.find(r=>r.kind==="video");
       const audioCounterKey=audio ? JSON.stringify([audio.id,audio.ssrc]) : null;
@@ -222,6 +249,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         decodeTime:video?.totalDecodeTime??null,framesDropped:video?.framesDropped??null,
         tier:row.tier??null,cap:row.cap??null,basePicture:row.basePicture??false,
         admission:{recovery:health?.last?.cameraRecovery??null,bwe:row.bwe??null,wire:row.wire??null,rr:row.rr??null,
+          ptime:row.ptime??null,requestedPtime:health?.voice.ptime??null,audioCap:health?.quality.audioCapBps??null,
           audioLoss:health?.voice?.remoteLoss??null,videoLoss:health?.video?.remoteLoss??null,
           pressure:row.pressure??null,playout:row.playout??null,queue:row.queue??null,
           localLossPressure:health?.audio?.lossPressure??null,localLossHoldAgeMs:health?.audio?.lossHoldAgeMs??null,

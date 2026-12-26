@@ -1466,4 +1466,73 @@ await check("4252: disjoint SFU intervals retain the existing floor across one p
     }
   }
 });
+await check("4253: a live floor signals packetization before the second low window, savings require measured cadence", async () => {
+  for (const mode of ["applied","ignored","rejected","loss","no-repair","stale","route","queue","collapse"]) {
+    const s=makeHarness(315112);
+    s.c.ucrRtpReceipt=()=>({version:7,flowing:8,delta:37,at:s.now,
+      publisherMotion:{sent:38,received:38,since:s.now-900,at:s.now-(mode==="stale"?490:192)}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    const h=H(s);
+    assert.equal(h.quality.videoCapBps,24000);
+    if(mode!=="no-repair")s.pc.__ucrRecoveredPath={at:s.now-3171,pairId:mode==="route"?"old":"p",kind:"stall"};
+    if(mode==="rejected")s.pc.setRemoteDescription=async()=>{throw Error("unsupported");};
+    await s.step(1,st=>{
+      st.bwe=mode==="collapse"?70000:135575;
+      if(mode==="queue")st.jbMsPerTick=380;
+      if(mode==="loss"){st.remoteLoss=10/256;st.remoteLost+=2;}
+      st.sealedBytes+=4000;st.plainBytes+=4000;
+    });
+    await new Promise(resolve=>setImmediate(resolve));
+    const requested=mode==="applied"||mode==="ignored";
+    assert.equal(h.voice.ptime,requested?40:20,mode);
+    if(requested||mode==="rejected"){
+      assert.equal(h.quality.videoCapBps,24000);
+      assert.equal(h.voice.budgetPtime,20,"no speculative savings");
+      await s.step(1,st=>{
+        st.bwe=142468;
+        if(mode==="applied"){st.aOut-=25;st.sealed-=25;st.sealedBytes-=25*158;}
+        else{st.sealedBytes+=4000;st.plainBytes+=4000;}
+      });
+      assert.equal(h.quality.target,mode==="applied"?1:0,mode);
+      assert.equal(h.voice.budgetPtime,mode==="applied"?40:20,mode);
+    }
+  }
+});
+await check("4253: one mixed loss report at verification needs both newer directions", async () => {
+  for (const mode of ["fresh","old","epoch","subscriber","missing","stale","mismatch","loss","harm","wire","unimproved","pressure"]) {
+    const s=makeHarness(188749);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    const q=H(s).quality;
+    const at=s.now-120;
+    s.pc.__ucrRecoveredPath={at,pairId:"p",kind:"stall"};
+    s.c.ucrRtpReceipt=()=>({
+      version:7,publisherGeneration:1n,publisherEpoch:2n,flowing:2,delta:35,at:s.now,
+      publisherMotion:{sent:38,received:mode==="unimproved"?34:36,since:s.now-946,at:s.now-206},
+      mixed:{raw:26,merged:26,heldSerial:0,reportSerial:9,publisherGeneration:1n,
+        publisherEpoch:mode==="epoch"?3n:2n,expected:38,received:mode==="mismatch"?33:34,
+        observedAt:mode==="old"?at-10:at+185},
+      directional:{fraction:0,serial:8,observedAt:s.now-(mode==="stale"?510:206),receivedAt:s.now-24},
+      audioInterval:mode==="missing"?null:{serial:8,lost:mode==="subscriber"?1:0,expected:13,
+        observedAt:s.now-(mode==="stale"?510:206)}
+    });
+    const tick=st=>{
+      st.bwe=mode==="wire"?80000:170000;
+      st.aIn-=3;st.localLost=(st.localLost||0)+(mode==="pressure"?6:3);
+      st.remoteLoss=mode==="loss"?32/256:26/256;st.remoteLost+=4;
+      st.concealed+=mode==="harm"?5200:2736;
+    };
+    await s.step(1,tick);
+    assert.equal(q.cameraArbiter.reason==="hold-loss-boundary",mode==="fresh",mode+JSON.stringify(q.cameraArbiter));
+    assert.equal(q.target,mode==="fresh"?1:0,mode);
+    if(mode==="fresh"){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(H(s).audio.outboundLossLevel,4);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,tick);
+      assert.equal(q.target,0);
+    }
+  }
+});
 assert.equal(failures.length, 0, failures.join("\n"));
