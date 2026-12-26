@@ -120,9 +120,11 @@ class PhysicalEvidence(unittest.TestCase):
 
 def fixture_log(turns=2, vgap=300):
     row = {"audio_gap_ms": 120, "camera_gap_ms": vgap, "passed": True, "audio_playout_ratio": .99, "duration_ms": 1050}
+    transition = [{"observed_audio_gap_ms": 3900, "observed_camera_gap_ms": 4350, "secret": "excluded"},
+                  {"observed_audio_gap_ms": 1000, "observed_camera_gap_ms": 1367}]
     out = []
     for turn in range(turns):
-        out.extend([f"switched={'[0]' if turn else '[]'} relay_transport=udp confirmed_av_ms=1200 direction_proof={json.dumps([row,row])} transition_observed=[]",
+        out.extend([f"switched={'[0]' if turn else '[]'} relay_transport=udp confirmed_av_ms=1200 direction_proof={json.dumps([row,row])} transition_observed={json.dumps(transition)}",
                     f"post_recovery_av_ms={6000 if turn else 1600} direction_maxima={json.dumps([row,row])}"])
     return "\n".join(out)
 
@@ -133,6 +135,17 @@ class FixtureEvidence(unittest.TestCase):
         self.assertEqual(result["outcome"], "passed")
         self.assertFalse(result["physical_acceptance"])
         self.assertEqual(len(result["completed_turns"]), 2)
+
+    def test_transition_survives_stable_window_and_failure_without_exporting_text(self):
+        for rc, log in [(0, fixture_log()), (1, fixture_log().rsplit("\n", 1)[0])]:
+            result = fixture_trial("udp-default", log, rc, CANDIDATE)
+            turn = result["unfinished_turn"] if rc else result["completed_turns"][-1]
+            self.assertEqual(turn["transition_observed"][0]["observed_camera_gap_ms"], 4350)
+            self.assertEqual(turn["directions"][0]["camera_gap_ms"], 300)
+            self.assertNotIn("excluded", json.dumps(result))
+        for bad in ("null", "true", "-1", "NaN"):
+            log = fixture_log().replace("3900", bad)
+            self.assertEqual(fixture_trial("udp-default", log, 0, CANDIDATE)["outcome"], "incomplete")
 
     def test_failed_or_incomplete_browser_trial_not_a_pass(self):
         self.assertEqual(fixture_trial("udp-default", fixture_log(), 1, CANDIDATE)["outcome"], "failed")

@@ -304,6 +304,21 @@ def _fixture_metrics(line, match, *, confirmed=False):
     return result
 
 
+def _transition_metrics(line, match):
+    # Decode the second JSON array independently. Never copy arbitrary log
+    # fields or replace a missing transition with the later stable window.
+    body = line[match.end():]
+    _, end = json.JSONDecoder().raw_decode(body)
+    suffix = body[end:].strip()
+    if not suffix.startswith("transition_observed="):
+        raise ValueError("missing transition")
+    rows = json.loads(suffix.removeprefix("transition_observed="))
+    if not isinstance(rows, list) or len(rows) != 2 or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("missing direction")
+    return [{key: _number(row[key]) for key in ("observed_audio_gap_ms", "observed_camera_gap_ms")}
+            for row in rows]
+
+
 def fixture_trial(label, log, exit_code, sha):
     """Read only numeric verification fields from local browser fixture logs."""
     _id(label)
@@ -319,7 +334,8 @@ def fixture_trial(label, log, exit_code, sha):
                 if not isinstance(switched, list) or any(type(side) is not int or side not in (0, 1) for side in switched):
                     raise ValueError("invalid switched endpoints")
                 pending = {"switched": switched, "confirmed_av_ms": int(match[2]),
-                           "directions": _fixture_metrics(line, match, confirmed=True)}
+                           "directions": _fixture_metrics(line, match, confirmed=True),
+                           "transition_observed": _transition_metrics(line, match)}
             elif match := STABLE.search(line):
                 if pending is None:
                     raise ValueError("orphaned continuity window")
@@ -343,7 +359,8 @@ def fixture_trial(label, log, exit_code, sha):
              "continuity_failure" if re.search(r"(?:udp_camera_failure|media_continuity_failure)=", log) else "fixture_failed")
     return {"schema": "r15-fixture-trial-v1", "sha": _sha(sha), "profile": label,
             "source": "synthetic_loopback_chromium", "outcome": status,
-            "completed_turns": turns, "reason_code": cause if exit_code != 0 else error,
+            "completed_turns": turns, "unfinished_turn": pending,
+            "reason_code": cause if exit_code != 0 else error,
             "physical_acceptance": False}
 
 

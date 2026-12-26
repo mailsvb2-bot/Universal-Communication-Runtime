@@ -433,17 +433,19 @@ def continuity(rows, attempt, path, *, window_ms=1000):
     start = max(i for i, row in enumerate(latest) if row["t"] <= cut)
     rows = latest[start:]
     duration = rows[-1]["t"] - rows[0]["t"]
-    gaps = bounded_gaps(rows)
+    clocks = {}
+    gaps = bounded_gaps(rows, clocks=clocks)
     if gaps is None:
         return None
     a_gap, v_gap = gaps
     ratio = (rows[-1]["played"] - rows[0]["played"]) / (48 * duration)
     opened = rows[-1]["openedAudio"] - rows[0]["openedAudio"]
     return dict(audio_gap_ms=a_gap, camera_gap_ms=v_gap, audio_playout_ratio=ratio,
-                duration_ms=duration, passed=a_gap <= 350 and v_gap <= 500 and ratio >= .8 and opened >= 8)
+                **clocks, duration_ms=duration, passed=a_gap <= 350 and v_gap <= 500 and ratio >= .8 and opened >= 8)
 
 
-def bounded_gaps(rows):
+def bounded_gaps(rows, *, clocks=None):
+    callback_gap = presentation_gap = 0
     last_audio = last_video = rows[0]["t"]
     exact = any("cameraEvents" in row for row in rows)
     # In the real browser we know the last presented frame at the window
@@ -483,8 +485,10 @@ def bounded_gaps(rows):
                 # bounded by the completed sample, prove the actual event. No
                 # rounding or tolerance is applied to either continuity gap.
                 last_observed_event = observed
-                v_gap = max(v_gap, observed - last_video,
-                            presented - (last_presented if last_presented is not None else rows[0]["t"]))
+                callback_gap = max(callback_gap, observed - last_video)
+                previous = last_presented if last_presented is not None else rows[0]["t"]
+                presentation_gap = max(presentation_gap, presented - previous)
+                v_gap = max(callback_gap, presentation_gap)
                 last_video, last_presented = observed, presented
             if after.get("cameraAt") != last_presented:
                 return None
@@ -498,6 +502,10 @@ def bounded_gaps(rows):
     a_gap = max(a_gap, rows[-1]["t"] - last_audio)
     v_gap = max(v_gap, rows[-1]["t"] - last_video,
                 rows[-1]["t"] - last_presented if last_presented is not None else 0)
+    if exact and clocks is not None:
+        clocks["callback_gap_ms"] = max(callback_gap, rows[-1]["t"] - last_video)
+        clocks["presentation_gap_ms"] = max(
+            presentation_gap, rows[-1]["t"] - (last_presented if last_presented is not None else rows[0]["t"]))
     return a_gap, v_gap
 
 

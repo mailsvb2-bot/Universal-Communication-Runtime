@@ -57,6 +57,8 @@ pub const RTP_ROUTE_REFRESH: Duration = Duration::from_millis(250);
 /// One keyframe request per publisher at most every 250 ms (same bound as the
 /// `DataChannel` `UCRKFRQ1` relay): many receivers cannot cause a keyframe storm.
 const RTP_PLI_INTERVAL_MS: u64 = 250;
+// A confirmed zero-byte write may retry earlier, but never in a tight loop.
+const RTP_PLI_RETRY_MS: u64 = 50;
 const RTP_MAX_SESSIONS: usize = 4096;
 /// Subscriber-leg media loss is relayed to the publisher at most this often.
 const RTP_LOSS_FEEDBACK_INTERVAL: Duration = Duration::from_millis(250);
@@ -67,6 +69,9 @@ const RTP_LOSS_RELAY_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 /// not path RTT or the age of an already delivered frame. Speech keeps its
 /// existing independent write path. A repair batch must yield before the
 /// next ordinary RTCP/repair-deadline observation.
+// Ordinary speech has its own local I/O limit, independent of the much
+// shorter optional repair deadline. Do not pin all later recipients.
+const RTP_SPEECH_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const RTP_VISUAL_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 const RTP_VISUAL_REPAIR_BATCH_TIMEOUT: Duration = Duration::from_millis(100);
 /// A trial TWCC repair is optional traffic. At most five packets/s and
@@ -731,8 +736,8 @@ struct RtpEndpoint {
     audio_report_ready: Arc<tokio::sync::Notify>,
     video_feedback: StreamFeedback,
     screen_feedback: StreamFeedback,
-    last_pli_ms: AtomicU64,
-    last_screen_pli_ms: AtomicU64,
+    next_pli_ms: AtomicU64,
+    next_screen_pli_ms: AtomicU64,
     /// Subscriber-leg retransmission history (SFU-owned NACK responder).
     twcc: Option<Mutex<TwccLedger>>,
     audio_history: Mutex<PacketHistory>,
@@ -3571,7 +3576,7 @@ async fn media_write(
     write: impl std::future::Future<Output = Result<usize, webrtc::Error>>,
 ) -> RtpWriteOutcome {
     if !kind.is_video() {
-        return RtpWriteOutcome::from_write(write.await);
+        return bounded_media_write(RTP_SPEECH_WRITE_TIMEOUT, None, write).await;
     }
     bounded_media_write(RTP_VISUAL_WRITE_TIMEOUT, batch_deadline, write).await
 }
@@ -4105,8 +4110,8 @@ impl RtpEndpoint {
             audio_report_ready: Arc::new(tokio::sync::Notify::new()),
             video_feedback: StreamFeedback::default(),
             screen_feedback: StreamFeedback::default(),
-            last_pli_ms: AtomicU64::new(0),
-            last_screen_pli_ms: AtomicU64::new(0),
+            next_pli_ms: AtomicU64::new(0),
+            next_screen_pli_ms: AtomicU64::new(0),
             twcc: twcc_enabled().then(|| Mutex::new(TwccLedger::default())),
             audio_history: Mutex::new(PacketHistory::new()),
             video_history: Mutex::new(PacketHistory::new()),
@@ -6118,14 +6123,27 @@ async fn relay_subscriber_loss(
 
 // A route admission, subscriber PLI and application hint can arrive on
 // different tasks at once. Reserve the interval before the async write.
-fn reserve_keyframe(last_ms: &AtomicU64, now: u64) -> bool {
-    let last = last_ms.load(Ordering::Relaxed);
-    if last != 0 && now.saturating_sub(last) < RTP_PLI_INTERVAL_MS {
-        return false;
-    }
-    last_ms
-        .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
-        .is_ok()
+fn reserve_keyframe(next: &AtomicU64, now: u64) -> bool {
+    let due = next.load(Ordering::Relaxed);
+    due <= now
+        && next
+            .compare_exchange(
+                due,
+                now.saturating_add(RTP_PLI_INTERVAL_MS),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+}
+
+fn retry_empty_keyframe(next: &AtomicU64, reserved_at: u64) {
+    // A delayed completion must never shorten a newer request's interval.
+    let _ = next.compare_exchange(
+        reserved_at.saturating_add(RTP_PLI_INTERVAL_MS),
+        reserved_at.saturating_add(RTP_PLI_RETRY_MS),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
 }
 
 /// PLI shares the canonical keyframe owner and throttle, not the RTP
@@ -6133,9 +6151,15 @@ fn reserve_keyframe(last_ms: &AtomicU64, now: u64) -> bool {
 /// subscriber repair receiver awaiting it. No bytes means no acknowledgement:
 /// the leg's existing `reference_pending` state remains eligible for retry.
 async fn write_keyframe_request<E>(
+    next: &AtomicU64,
+    reserved_at: u64,
     write: impl std::future::Future<Output = Result<usize, E>>,
 ) -> bool {
     if let Ok(result) = tokio::time::timeout(RTP_VISUAL_WRITE_TIMEOUT, write).await {
+        // Errors and timeouts are ambiguous. Keep the full throttle then.
+        if matches!(result, Ok(0)) {
+            retry_empty_keyframe(next, reserved_at);
+        }
         result.is_ok_and(|bytes| bytes > 0)
     } else {
         RTP_KEYFRAME_WRITE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
@@ -6146,27 +6170,28 @@ async fn write_keyframe_request<E>(
 async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) -> bool {
     // Camera and screen keep separate SSRCs and separate 250 ms PLI budgets,
     // so a screen viewer cannot starve camera keyframes or vice versa.
-    let (ssrc, last) = match kind {
+    let (ssrc, next) = match kind {
         RtpRouteKind::Screen => (
             publisher.screen_feedback.ssrc.load(Ordering::Relaxed),
-            &publisher.last_screen_pli_ms,
+            &publisher.next_screen_pli_ms,
         ),
         RtpRouteKind::Video | RtpRouteKind::Audio => (
             publisher.video_feedback.ssrc.load(Ordering::Relaxed),
-            &publisher.last_pli_ms,
+            &publisher.next_pli_ms,
         ),
     };
-    if ssrc == 0 || !reserve_keyframe(last, now_ms()) {
-        return false;
-    }
     let Some(peer) = publisher.peer.upgrade() else {
         return false;
     };
+    let now = now_ms();
+    if ssrc == 0 || !reserve_keyframe(next, now) {
+        return false;
+    }
     let pli: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(PictureLossIndication {
         sender_ssrc: 0,
         media_ssrc: ssrc,
     });
-    if write_keyframe_request(peer.write_rtcp(&[pli])).await {
+    if write_keyframe_request(next, now, peer.write_rtcp(&[pli])).await {
         RTP_RELAYED_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
         true
     } else {
@@ -7919,9 +7944,14 @@ mod tests {
         );
         let old_viewer = Arc::new(RtpEndpoint::new(Arc::downgrade(&old_peer)));
         let new_viewer = Arc::new(RtpEndpoint::new(Arc::downgrade(&new_peer)));
-        let camera_publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let source_peer = Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let camera_publisher = Arc::new(RtpEndpoint::new(Arc::downgrade(&source_peer)));
         camera_publisher.video_feedback.bind(7);
-        let screen_publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let screen_publisher = Arc::new(RtpEndpoint::new(Arc::downgrade(&source_peer)));
         // This peer publishes both kinds, but only its screen is now routed.
         screen_publisher.video_feedback.bind(8);
         screen_publisher.screen_feedback.bind(19);
@@ -7947,23 +7977,23 @@ mod tests {
         relay_keyframe_request_to_publishers_of(&key(&viewer), &old_viewer, RtpRouteKind::Screen)
             .await;
         let stamp = |t: &AtomicU64| t.load(Ordering::Relaxed);
-        assert_eq!(stamp(&camera_publisher.last_pli_ms), 0);
-        assert_eq!(stamp(&screen_publisher.last_screen_pli_ms), 0);
+        assert_eq!(stamp(&camera_publisher.next_pli_ms), 0);
+        assert_eq!(stamp(&screen_publisher.next_screen_pli_ms), 0);
 
         request_subscriber_keyframe(&viewer, &new_peer).await;
-        assert_ne!(stamp(&camera_publisher.last_pli_ms), 0);
-        assert_eq!(stamp(&screen_publisher.last_pli_ms), 0);
-        assert_eq!(stamp(&screen_publisher.last_screen_pli_ms), 0);
+        assert_ne!(stamp(&camera_publisher.next_pli_ms), 0);
+        assert_eq!(stamp(&screen_publisher.next_pli_ms), 0);
+        assert_eq!(stamp(&screen_publisher.next_screen_pli_ms), 0);
         relay_keyframe_request_to_publishers_of(&key(&viewer), &new_viewer, RtpRouteKind::Screen)
             .await;
-        assert_ne!(stamp(&screen_publisher.last_screen_pli_ms), 0);
-        assert_eq!(stamp(&screen_publisher.last_pli_ms), 0);
+        assert_ne!(stamp(&screen_publisher.next_screen_pli_ms), 0);
+        assert_eq!(stamp(&screen_publisher.next_pli_ms), 0);
 
         // A live peer cannot act on a revoked camera route either.
         set_rtp_routes(&camera, None, None, None, Some(charge));
-        camera_publisher.last_pli_ms.store(0, Ordering::Relaxed);
+        camera_publisher.next_pli_ms.store(0, Ordering::Relaxed);
         request_subscriber_keyframe(&viewer, &new_peer).await;
-        assert_eq!(stamp(&camera_publisher.last_pli_ms), 0);
+        assert_eq!(stamp(&camera_publisher.next_pli_ms), 0);
         {
             let mut hub = HUB.lock().unwrap();
             for id in [key(&camera), key(&screen), key(&viewer)] {
@@ -7971,6 +8001,7 @@ mod tests {
                 invalidate_routes(&id);
             }
         }
+        source_peer.close().await.unwrap();
         old_peer.close().await.unwrap();
         new_peer.close().await.unwrap();
     }
@@ -10970,9 +11001,11 @@ mod fast_audio_receipt_tests {
             assert!(history.slots[71 % RTP_HISTORY_SLOTS].is_none());
             assert!(history.reference_pending);
         }
+        let next = AtomicU64::new(0);
+        assert!(reserve_keyframe(&next, 100));
         let before = RTP_KEYFRAME_WRITE_TIMEOUTS.load(Ordering::Relaxed);
         assert!(
-            !tokio::time::timeout(outer, write_keyframe_request(pending()))
+            !tokio::time::timeout(outer, write_keyframe_request(&next, 100, pending()))
                 .await
                 .expect("stalled PLI must not pin the media owner")
         );
@@ -10981,8 +11014,17 @@ mod fast_audio_receipt_tests {
             history.reference_pending,
             "uncertain PLI does not clear pending reference"
         );
-        assert!(!write_keyframe_request(async { Ok::<usize, webrtc::Error>(0) }).await);
-        assert!(write_keyframe_request(async { Ok::<usize, webrtc::Error>(8) }).await);
+        assert!(!reserve_keyframe(&next, 200));
+        assert!(reserve_keyframe(&next, 400));
+        let empty = async { Ok::<usize, webrtc::Error>(0) };
+        assert!(!write_keyframe_request(&next, 400, empty).await);
+        assert!(!reserve_keyframe(&next, 449));
+        assert!(reserve_keyframe(&next, 450));
+        let sent = async { Ok::<usize, webrtc::Error>(8) };
+        assert!(write_keyframe_request(&next, 450, sent).await);
+        retry_empty_keyframe(&next, 400);
+        assert!(!reserve_keyframe(&next, 699));
+        assert!(reserve_keyframe(&next, 700));
         let written = media_write(RtpRouteKind::Video, None, async { Ok(3) }).await;
         assert!(history.observe_write(&packet, 150, &written, RtpRouteKind::Video, epoch));
         let stored = history.slots[71 % RTP_HISTORY_SLOTS].as_ref().unwrap();
@@ -10997,6 +11039,11 @@ mod fast_audio_receipt_tests {
         )
         .await;
         assert!(speech.transmitted && !speech.timed_out);
+        let stalled =
+            tokio::time::timeout(outer, media_write(RtpRouteKind::Audio, None, pending()))
+                .await
+                .expect("stalled speech must yield to later packets");
+        assert!(stalled.timed_out && !stalled.accepted && !stalled.transmitted);
     }
 
     #[tokio::test]

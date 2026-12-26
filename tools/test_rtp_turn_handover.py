@@ -100,6 +100,14 @@ class PresentationClockTests(unittest.TestCase):
             row.update(camera=count, cameraAt=last, cameraEvents=events)
         return rows
 
+    def test_callback_and_presentation_clock_remain_separate_without_relaxing_gate(self):
+        rows = self.events_timeline([(90, 90), (200, 201), (699.9, 701.5), (920, 921)])
+        proof = continuity(rows, 1, 2)
+        self.assertAlmostEqual(proof["callback_gap_ms"], 500.5)
+        self.assertAlmostEqual(proof["presentation_gap_ms"], 499.9)
+        self.assertEqual(proof["camera_gap_ms"], 500.5)
+        self.assertFalse(proof["passed"])
+
     def test_exact_callbacks_cross_poll_boundary_without_false_unknown(self):
         rows = self.events_timeline([(90, 110), (190, 210), (290, 310),
             (390, 410), (490, 510), (590, 610), (690, 710), (790, 810), (890, 910)])

@@ -1094,3 +1094,70 @@ await check("decision-context holds an already-running 24k camera with outboundL
   assert.equal(H(paused).quality.target, 0, "decision-context never unpauses a paused camera");
   assert.equal(H(paused).quality.cameraArbiter?.decisionContextHold, false);
 });
+
+async function flowingCamera() {
+  const s = makeHarness(329350);
+  s.c.ucrRtpReceipt = () => ({
+    version: 7, flowing: 1, delta: 8, at: s.now,
+    publisherMotion: { windows: 3, sent: 41, received: 41, since: s.now - 700, at: s.now - 180 },
+  });
+  await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+  await s.step(1, st => { st.bwe = NaN; });
+  await s.step(4, st => { st.bwe = 329350; });
+  assert.equal(H(s).quality.target, 1);
+  assert.equal(s.cameraActive, true);
+  return s;
+}
+
+await check("clean feedback cannot disable the single-window base hold", async () => {
+  for (const bwe of [97525, 105000, 120000]) {
+    for (const lost of [3, 0]) {
+      const s = await flowingCamera();
+      await s.step(1, st => {
+        st.bwe = bwe;
+        st.remoteLoss = lost ? 15 / 256 : 0;
+        st.remoteLost += lost;
+      });
+      assert.equal(s.cameraActive, true, 'disabled at BWE=' + bwe + ', lost=' + lost);
+      assert.equal(H(s).quality.videoCapBps, 24000);
+      assert.equal(H(s).quality.cameraArbiter.speechCarriesBase, true);
+      if (!lost) assert.equal(H(s).quality.cameraArbiter.action, "hold");
+    }
+  }
+});
+
+await check("a transient BWE dip followed by 160k never enters the 30/60 second probe cycle", async () => {
+  const s = await flowingCamera();
+  await s.step(1, st => { st.bwe = 97525; });
+  for (let second = 1; second <= 110; second++) {
+    await s.step(1, st => { st.bwe = 160000; });
+    assert.equal(s.cameraActive, true, 'camera off at second ' + second);
+    assert.equal(H(s).quality.videoCapBps, 24000);
+    assert.equal(H(s).quality.videoProbe, false);
+  }
+});
+
+await check("sustained shortage stops video; only fresh same-path proof restores the 24k floor", async () => {
+  for (const mode of ["healthy", "stale", "queue", "missing", "foreign", "too-low", "loss"]) {
+    const s = await flowingCamera();
+    await s.step(3, st => { st.bwe = 97525; });
+    assert.equal(s.cameraActive, false, "sustained shortage must stop camera");
+    if (mode === "missing") s.c.ucrRtpReceipt = () => null;
+    if (mode === "foreign") s.pc.getSenders()[1].track = { ...s.camera };
+    if (mode === "stale") s.reportTimestamp = s.now;
+    await s.step(3, st => {
+      st.bwe = mode === "too-low" ? 140000 : 160000;
+      if (mode === "queue") st.jbMsPerTick = 400;
+      if (mode === "loss") { st.remoteLoss = .2; st.remoteLost += 10; }
+    });
+    assert.equal(s.cameraActive, false, mode + ": premature admission");
+    await s.step(2);
+    assert.equal(s.cameraActive, mode === "healthy", mode);
+    if (mode === "healthy") {
+      assert.equal(H(s).quality.videoCapBps, 24000);
+      assert.equal(H(s).quality.videoProbe, false);
+    }
+  }
+});
+
+assert.equal(failures.length, 0, failures.join("\n"));
