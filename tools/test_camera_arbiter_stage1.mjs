@@ -1198,4 +1198,36 @@ await check("primed camera survives one receipt boundary while the aggregate reb
     }
   }
 });
+await check("primed V6 startup uses timely directional evidence for one incomplete window", async () => {
+  for (const mode of ["live", "missing", "old", "short", "deficit", "severe", "queue", "concealed", "discard", "downlink", "video"]) {
+    const s = makeHarness(249155);
+    s.c.ucrRtpReceipt = () => ({
+      version: 6, flowing: 1, at: s.now,
+      directional: mode === "missing" ? null : { serial: 5, fraction: mode === "downlink" ? 25 : 10,
+        observedAt: s.now - (mode === "old" ? 800 : 249), receivedAt: s.now - 153 },
+      motionSample: { sent: mode === "short" ? 9 : 14, received: mode === "short" ? 8 : mode === "deficit" ? 11 : 12,
+        since: s.now - 423, at: s.now - 153 },
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(1, st => { st.bwe = NaN; });
+    const sample = st => {
+      st.bwe = 249155;
+      st.remoteLoss = mode === "severe" ? 21 / 256 : 14 / 256;
+      st.remoteLost += 3;
+      st.videoLoss = mode === "video" ? .1 : 0;
+      st.concealed += mode === "concealed" ? 5100 : 3552;
+      st.discarded = mode === "discard" ? 8 : 4;
+      if (mode === "queue") st.jbMsPerTick = 400;
+    };
+    await s.step(1, sample);
+    const q = H(s).quality;
+    assert.equal(q.cameraArbiter.reason === "hold-primed-direction", mode === "live", mode + JSON.stringify(q.cameraArbiter));
+    if (mode === "live") {
+      assert.equal(q.videoCapBps, 24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase, false);
+      await s.step(1, sample);
+      assert.notEqual(q.cameraArbiter.reason, "hold-primed-direction");
+    }
+  }
+});
 assert.equal(failures.length, 0, failures.join("\n"));

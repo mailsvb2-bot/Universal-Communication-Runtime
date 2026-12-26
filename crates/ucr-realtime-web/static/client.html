@@ -4966,11 +4966,11 @@ function ucrStartNativeRtpHealth(pc){
       cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&arbiterPairOk&&
       canSendCamera()&&!cur.videoCpuLimited&&!qualityProbing&&!smallPicture&&
       cur.audioSender&&cur.audioSender===prev?.audioSender;
-    const arbiterAudioOk=health.audio.freshPlayout&&!health.audio.queuePressure&&
+    const arbiterPlayoutOk=health.audio.freshPlayout&&!health.audio.queuePressure&&
       (!health.audio.lossPressure||vfModerateReceive||receiveSpeechFloor)&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
-      Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10&&
-      ((health.neteq.last?.discarded||0)===0||health.neteq.last.concealedPct<2);
+      Number.isFinite(health.neteq.last?.concealedPct)&&health.neteq.last.concealedPct<10;
+    const arbiterAudioOk=arbiterPlayoutOk&&((health.neteq.last?.discarded||0)===0||health.neteq.last.concealedPct<2);
     const arbiterDirectWireOk=health.voice.measuredWireBps>0&&
       bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+28000;
     const arbiterTargetPtime=typeof ucrVoicePtimeForBudget==="function"?
@@ -5019,15 +5019,25 @@ function ucrStartNativeRtpHealth(pc){
     // encoding floor for this first decision. This sample never authorizes
     // return, promotion, new speech proof or a second window of grace.
     const boundary=receipt?.motionSample;
-    const primedBoundary=!motion&&!receipt?.publisherMotion&&!receipt?.fast&&
+    const primedSample=!motion&&!receipt?.motionIngress&&!receipt?.publisherMotion&&!receipt?.fast&&
       !!boundary&&Number.isInteger(boundary.sent)&&boundary.sent>=8&&boundary.sent<=60&&
-      (boundary.received===boundary.sent||boundary.received===boundary.sent+1)&&
       boundary.since>=startupPrimeAt&&boundary.at-boundary.since>=150&&boundary.at-boundary.since<=450&&
       now>=boundary.at&&now-boundary.at<=450&&lastSentVideoAt===now&&cur.sealedVideo>prev?.sealedVideo&&
-      cur.pair==="succeeded"&&arbiterDirectWireOk&&!health.audio.lossPressure&&
+      cur.pair==="succeeded"&&arbiterDirectWireOk&&!health.audio.lossPressure;
+    const primedBoundary=primedSample&&(boundary.received===boundary.sent||boundary.received===boundary.sent+1)&&
       health.neteq.last?.concealedPct<5&&health.neteq.last?.discarded===0&&
       cur.aRemoteFresh&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.03&&
       cur.vRemoteFresh&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.05;
+    // Before the two-window aggregate exists, allow one packet of
+    // sampling skew only with a separate current subscriber report and
+    // fresh A/V feedback. No admission, re-entry or sustained loss credit.
+    const primedDirection=primedSample&&boundary.sent>=12&&Number.isInteger(boundary.received)&&
+      boundary.received<=boundary.sent&&(boundary.received+1)/boundary.sent>=0.92&&
+      direction?.serial>0&&direction.fraction>=0&&direction.fraction/256<0.05&&
+      direction.observedAt>=startupPrimeAt&&now>=direction.observedAt&&now-direction.observedAt<=450&&
+      cur.aRemoteFresh&&cur.vRemoteFresh&&cur.vRemoteLoss===0&&
+      cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.lost<=0&&
+      health.neteq.last?.discarded<=cur.inboundPacketInterval.received*0.08;
     const arbiterPrimedStartup=quality===null&&startupPrimedSender!==null&&!!startupPrimedTrack&&!repaired&&lastHandoverAt===null&&
       now-startedAt<=8000&&prev&&prev.at>=startupPrimeAt&&now-prev.at<=1500&&
       cur.sealedVideo>startupPrimeSealed&&lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
@@ -5035,8 +5045,10 @@ function ucrStartNativeRtpHealth(pc){
         !!cur.primeVideoSender&&cur.primeVideoSender===prev.primeVideoSender)&&
       pc.getSenders().some(s=>s===startupPrimedSender&&!s.__ucrScreen&&s.track===startupPrimedTrack&&s.track.enabled&&s.track.readyState==="live")&&
       outboundLevel>0&&!cur.aRemoteEcho&&severeLossTicks<=1&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&
-      videoLossCap>=1&&arbiterStartupVideoOk&&(arbiterStartupIngress||primedBoundary);
-    const arbiterHoldReason=!(arbiterTransportOk&&arbiterAudioOk&&arbiterWireOk)?null:
+      videoLossCap>=1&&arbiterStartupVideoOk&&(arbiterStartupIngress||primedBoundary||primedDirection);
+    const arbiterHoldReason=!(arbiterTransportOk&&arbiterWireOk&&arbiterPlayoutOk)?null:
+      arbiterPrimedStartup&&primedDirection&&!primedBoundary?"hold-primed-direction":
+      !arbiterAudioOk?null:
       arbiterSingleSpeechSpike?"hold-single-remote-speech":
       arbiterHandoverProvedUplink?"hold-handover-proved-uplink":
       arbiterBriefConsent?"hold-brief-consent-check":
