@@ -1230,4 +1230,36 @@ await check("primed V6 startup uses timely directional evidence for one incomple
     }
   }
 });
+await check("a fresh matched SFU report bridges one missing short window, never adverse delivery", async () => {
+  for (const mode of ["live", "replay", "old", "epoch", "flat", "mismatch", "deficit", "queue", "loss"]) {
+    const s = makeHarness(303086);
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(2, st => { st.remoteLoss = 0; st.videoLoss = 0; });
+    const q = H(s).quality;
+    assert.equal(q.videoCapBps, 24000);
+    const at = s.now + 1000;
+    s.c.ucrRtpReceipt = () => ({
+      publisherGeneration: 7n, publisherEpoch: 2n, flowing: mode === "flat" ? 0 : 1,
+      delta: 45, sent: 48, at: s.now - 200,
+      motionSample: mode === "deficit" ? {sent: 14, received: 7, at: s.now, since: s.now-290} : null,
+      merge: {raw: 5, merged: mode === "mismatch" ? 12 : 11, heldSerial: 8, reportSerial: 9,
+        publisherGeneration: 7n, publisherEpoch: mode === "epoch" ? 1n : 2n,
+        observedAt: (mode === "replay" ? s.now : at) - (mode === "old" ? 1600 : 932)},
+    });
+    const apply = st => {
+      st.remoteLoss = 11 / 256; st.remoteLost += 2; st.videoLoss = 14 / 256; st.videoLost += 1;
+      st.localLost += 3; st.concealed += mode === "loss" ? 5200 : 2450;
+      if (mode === "queue") st.jbMsPerTick = 500;
+    };
+    await s.step(1, apply);
+    const keep = mode === "live" || mode === "replay";
+    assert.equal(q.cameraArbiter.reason === "hold-report-gap", keep, mode + JSON.stringify(q.cameraArbiter));
+    if (keep) {
+      assert.equal(q.videoCapBps, 24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase, false);
+      await s.step(1, apply);
+      assert.notEqual(q.cameraArbiter.reason, "hold-report-gap");
+    }
+  }
+});
 assert.equal(failures.length, 0, failures.join("\n"));

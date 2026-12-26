@@ -5208,12 +5208,27 @@ function ucrStartNativeRtpHealth(pc){
     const localEdge=canonicalVeto==="local-speech"&&canonicalRecvRatio>0.08&&
       canonicalRecvRatio<0.09&&canonicalRecv.lost<=Math.ceil(0.08*(canonicalRecv.received+canonicalRecv.lost))&&
       canonicalLoss!==null&&canonicalLoss<0.01&&canonicalDeliveryRatio>=0.97;
-    const boundaryLossHold=outboundLevel>0&&!boundaryLossUsed&&(remoteEdge||localEdge)&&
+    // The short motion window resets on receipt jitter. An independent
+    // SFU RR write and actual progress on its longer interval can bridge
+    // that absence once, never a contradictory short observation.
+    const rrWrite=receipt?.merge;
+    const matchedReportGap=canonicalVeto==="motion-sample"&&!canonicalDeliveryMeasured&&
+      !receipt?.motionSample&&!receipt?.publisherMotion&&!receipt?.motionIngress&&!receipt?.fast&&
+      cur.aRemoteFresh&&!canonicalEcho&&canonicalLoss!==null&&canonicalLoss<0.05&&
+      rrWrite?.reportSerial>0&&rrWrite.heldSerial>0&&rrWrite.raw>=0&&rrWrite.raw<rrWrite.merged&&
+      rrWrite.merged/256===canonicalLoss&&rrWrite.publisherGeneration!=null&&rrWrite.publisherEpoch!=null&&
+      rrWrite.publisherGeneration===receipt.publisherGeneration&&rrWrite.publisherEpoch===receipt.publisherEpoch&&
+      rrWrite.observedAt>=canonicalRouteSince&&now>=rrWrite.observedAt&&now-rrWrite.observedAt<=1500&&
+      receipt.at>=canonicalRouteSince&&now>=receipt.at&&now-receipt.at<=1500&&
+      receipt.flowing>0&&receipt.sent>=8&&receipt.delta>=8&&receipt.delta<=receipt.sent+1&&
+      receipt.delta/receipt.sent>=0.92;
+    const boundaryLossHold=outboundLevel>0&&!boundaryLossUsed&&
       canonicalFlowing&&quality===1&&health.quality.videoCapBps===startupCameraBps&&
-      canonicalTransportOk&&cur.pair==="succeeded"&&canonicalWireRawOk&&canonicalDeliveryOk&&
-      canonicalDeliverySample.sent>=30&&health.audio.freshPlayout&&!health.audio.queuePressure&&
+      canonicalTransportOk&&cur.pair==="succeeded"&&canonicalWireRawOk&&
+      (matchedReportGap||(remoteEdge||localEdge)&&canonicalDeliveryOk&&canonicalDeliverySample.sent>=30)&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&
       !health.audio.lossUncertain&&canonicalConcealmentOk&&health.neteq.last.jbMs<300&&
-      health.neteq.last.discarded===0&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.05&&videoLossCap>=1;
+      health.neteq.last.discarded===0&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<(matchedReportGap?0.08:0.05)&&videoLossCap>=1;
     if(boundaryLossHold)boundaryLossUsed=true;
     const canonicalBase=boundaryLossHold||canonicalBaseHold||resumeFloor||(canonicalReturn&&outboundLevel>0);
     const basePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBase||startupConcealmentBase||decisionContextHold;
@@ -5453,7 +5468,7 @@ function ucrStartNativeRtpHealth(pc){
         speechCarriesBase?"return-window":(canonicalLastVeto??"base-veto")):legacyArbiterReason;
     const floorHeld=canonicalBaseHold&&target===1&&!canonicalWireRawOk;
     health.quality.cameraArbiter={action:resumeFloor&&target===1?"return":arbiterHoldBase||floorHeld||boundaryLossHold?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
-      reason:boundaryLossHold?"hold-loss-boundary":resumeFloor&&target===1?"resume-floor":floorHeld&&!arbiterHoldBase?"hold-wire-dip":honestArbiterReason,
+      reason:boundaryLossHold?(matchedReportGap?"hold-report-gap":"hold-loss-boundary"):resumeFloor&&target===1?"resume-floor":floorHeld&&!arbiterHoldBase?"hold-wire-dip":honestArbiterReason,
       target,baseVoiceReserve,baseWireCost,wireLowTicks:canonicalWireLowTicks,wireRawOk:canonicalWireRawOk,
       floorReadyMs:floorReady?now-floorPause.since:0,speechCarriesBase:!!speechCarriesBase,existingCamera:!!existingCamera,baseVeto:canonicalVeto,
       decisionContextReason:canonicalVeto==="decision-context"?decisionContextReasons:[],decisionContextHold:!!decisionContextHold};
