@@ -6,10 +6,11 @@
 // 2. Hold invariant (remote-speech): active 24k holds over a single 8..12% speech RR
 //    with >=95% proved SFU uplink and intact local playout, and drops on sustained/severe/unproved loss (udp-default).
 // 3. Hold invariant (route-owner): active 24k holds and voiceFirstReports survives a single
-//    ICE consent-check pair="in-progress" tick, and drops on two consecutive in-progress ticks (udp-1-40-1).
+//    ICE consent-check pair="in-progress" tick, and drops on two consecutive complete in-progress ticks (udp-1-40-1).
 // 4. Hold invariant (video-feedback / 0->1 continuity): 24k recovered under videoLossCap===1
 //    stays at tier=1 on mild 3.5% video loss with proved uplink instead of wiping vf to 0 (udp-3-100-1).
-// 5. Hard veto: active 24k drops immediately on local audio harm (concealment >=10%, jbMs >=300)
+// 5. Local audio harm drops the floor. One isolated receive-only packet boundary with
+//    a raw-zero publisher and repeated subscriber report is covered below.
 //    or broken transport (DTLS/ICE).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -1531,6 +1532,91 @@ await check("4253: one mixed loss report at verification needs both newer direct
       assert.equal(H(s).audio.outboundLossLevel,4);
       assert.equal(q.cameraArbiter.speechCarriesBase,false);
       await s.step(1,tick);
+      assert.equal(q.target,0);
+    }
+  }
+});
+await check("4254: only a complete startup interval can cover a one-step RR edge", async () => {
+  for(const mode of ["live","short","old","deficit","high","downlink","video","harm","discard"]){
+    const s=makeHarness(212905);
+    s.c.ucrRtpReceipt=()=>({
+      version:6,flowing:1,at:s.now,
+      motionIngress:{windows:mode==="short"?1:2,sent:26,received:mode==="deficit"?23:24,since:s.now-686,at:s.now-183},
+      directional:{serial:4,fraction:mode==="downlink"?20:11,observedAt:s.now-(mode==="old"?501:259),receivedAt:s.now-183}
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(1,st=>{st.bwe=NaN;});
+    const edge=st=>{
+      st.bwe=212905;st.remoteLoss=(mode==="high"?22:21)/256;st.remoteLost+=4;
+      st.videoLoss=mode==="video"?0.1:0;st.concealed+=mode==="harm"?5300:4560;
+      st.discarded+=mode==="discard"?6:3;
+    };
+    await s.step(1,edge);
+    const q=H(s).quality;
+    assert.equal(q.cameraArbiter.reason==="hold-primed-edge",mode==="live",mode+JSON.stringify(q.cameraArbiter));
+    if(mode==="live"){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,edge);
+      assert.equal(q.target,0);
+    }
+  }
+});
+await check("4254: verified route requires both directions on the first full consent sample",async()=>{
+  for(const mode of ["live","old","missing","loss","pair","prior","subscriber","dtls","queue"]){
+    const s=makeHarness(242128);
+    s.c.ucrRtpReceipt=()=>({
+      version:7,flowing:3,at:s.now,publisherGeneration:1n,publisherEpoch:2n,
+      publisherMotion:{sent:38,received:mode==="loss"?34:37,since:s.now-950,at:s.now-227},
+      directional:{serial:9,fraction:0,observedAt:s.now-(mode==="old"?800:247),receivedAt:s.now-150},
+      audioInterval:mode==="missing"?null:{serial:9,expected:17,lost:mode==="subscriber"?1:0,observedAt:s.now-247}
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    if(mode!=="prior")s.c.ucrIceGather={turnHasUrls:true};
+    await s.step(1,st=>{st.pair="in-progress";});
+    s.pc.__ucrRecoveredPath={at:s.now-218,pairId:mode==="pair"?"old":"p",kind:"handover"};
+    const tick=st=>{
+      st.bwe=289717;st.remoteLoss=11/256;st.remoteLost+=2;
+      if(mode==="queue")st.jbMsPerTick=340;
+      if(mode==="dtls")st.dtls="failed";
+    };
+    await s.step(1,tick);
+    const q=H(s).quality;
+    assert.equal(!!q.cameraArbiter.postRepairCheck,mode==="live",mode+JSON.stringify(q.cameraArbiter));
+    if(mode==="live"){
+      assert.equal(q.videoCapBps,24000);
+      await s.step(1,tick);
+      assert.equal(q.target,0);
+    }
+  }
+});
+await check("4254: an isolated receive edge with repeated subscriber loss cannot renew or admit",async()=>{
+  for(const mode of ["live","loss","discard","high","raw","prior","receiver","old","echo"]){
+    const s=makeHarness(264299);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    const first=s.now+1000;
+    s.c.ucrRtpReceipt=()=>({
+      version:7,flowing:8,delta:38,at:s.now,publisherGeneration:7n,publisherEpoch:2n,
+      publisherMotion:{sent:38,received:mode==="loss"?37:38,since:s.now-750,at:s.now-31},
+      merge:{raw:mode==="raw"?3:0,merged:13,heldSerial:mode==="echo"&&s.now>first?10:8,
+        reportSerial:9+(s.now-first)/1000,publisherGeneration:7n,publisherEpoch:2n,observedAt:s.now-(mode==="old"?800:4)}
+    });
+    await s.step(1,st=>{st.remoteLoss=13/256;st.remoteLost+=3;st.concealed+=mode==="prior"?3000:1070;});
+    const edge=st=>{
+      st.aIn-=2;st.localLost=(st.localLost||0)+(mode==="receiver"?6:3);
+      st.concealed+=mode==="high"?6000:5011;
+      if(mode==="discard")st.discarded++;
+      if(mode==="echo")st.remoteLost+=3;
+    };
+    await s.step(1,edge);
+    const q=H(s).quality;
+    assert.equal(!!q.cameraArbiter.receiveEdge,mode==="live",mode+JSON.stringify(q.cameraArbiter));
+    if(mode==="live"){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,edge);
       assert.equal(q.target,0);
     }
   }

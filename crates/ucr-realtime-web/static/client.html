@@ -5038,15 +5038,28 @@ function ucrStartNativeRtpHealth(pc){
       cur.aRemoteFresh&&cur.vRemoteFresh&&cur.vRemoteLoss===0&&
       cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.lost<=0&&
       health.neteq.last?.discarded<=cur.inboundPacketInterval.received*0.08;
+    // A first RR can round up to the loss boundary. Require the complete
+    // two-window measurement (no short-sample tolerance) and a separate
+    // current subscriber observation. This is only a startup hold.
+    const primedEdge=cur.aRemoteLoss===Math.ceil(0.08*256)/256&&severeLossTicks===1&&
+      motion===receipt?.motionIngress&&motion?.windows>=2&&motion.sent>=24&&
+      motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&
+      motion.since>=startupPrimeAt&&now>=motion.at&&now-motion.at<=450&&
+      direction?.serial>0&&direction.fraction>=0&&direction.fraction/256<0.05&&
+      direction.observedAt>=startupPrimeAt&&now>=direction.observedAt&&now-direction.observedAt<=450&&
+      cur.aRemoteFresh&&cur.vRemoteFresh&&cur.vRemoteLoss===0&&!health.audio.lossPressure&&
+      cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.lost===0&&
+      health.neteq.last?.discarded<=cur.inboundPacketInterval.received*0.08;
     const arbiterPrimedStartup=quality===null&&startupPrimedSender!==null&&!!startupPrimedTrack&&!repaired&&lastHandoverAt===null&&
       now-startedAt<=8000&&prev&&prev.at>=startupPrimeAt&&now-prev.at<=1500&&
       cur.sealedVideo>startupPrimeSealed&&lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
       (cur.primeVideoSender===null&&prev.primeVideoSender===null||
         !!cur.primeVideoSender&&cur.primeVideoSender===prev.primeVideoSender)&&
       pc.getSenders().some(s=>s===startupPrimedSender&&!s.__ucrScreen&&s.track===startupPrimedTrack&&s.track.enabled&&s.track.readyState==="live")&&
-      outboundLevel>0&&!cur.aRemoteEcho&&severeLossTicks<=1&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&
+      outboundLevel>0&&!cur.aRemoteEcho&&severeLossTicks<=1&&cur.aRemoteLoss!==null&&(cur.aRemoteLoss<0.08||primedEdge)&&
       videoLossCap>=1&&arbiterStartupVideoOk&&(arbiterStartupIngress||primedBoundary||primedDirection);
     const arbiterHoldReason=!(arbiterTransportOk&&arbiterWireOk&&arbiterPlayoutOk)?null:
+      arbiterPrimedStartup&&primedEdge?"hold-primed-edge":
       arbiterPrimedStartup&&primedDirection&&!primedBoundary?"hold-primed-direction":
       !arbiterAudioOk?null:
       arbiterSingleSpeechSpike?"hold-single-remote-speech":
@@ -5078,10 +5091,11 @@ function ucrStartNativeRtpHealth(pc){
     const canonicalFlowing=existingCamera&&quality!==0;
     const canonicalPairOk=cur.pair==="succeeded"||singleConsentCheck;
     const canonicalRepairOk=!repaired||repaired.pairId===selectedPairId;
-    const canonicalTransportOk=directMedia&&!screenSender&&validBwe&&!decisionGap&&!document.hidden&&!health.pairChanged&&
-      cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&canonicalPairOk&&canonicalRepairOk&&
+    const canonicalLiveRoute=directMedia&&!screenSender&&validBwe&&!decisionGap&&!document.hidden&&!health.pairChanged&&
+      cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&canonicalRepairOk&&
       canSendCamera()&&!cur.videoCpuLimited&&!qualityProbing&&!smallPicture&&
       !!cur.audioSender&&cur.audioSender===prev?.audioSender;
+    const canonicalTransportOk=canonicalLiveRoute&&canonicalPairOk;
     const canonicalRecv=cur.inboundPacketInterval;
     const canonicalRecvRatio=canonicalRecv?.exact&&Number.isInteger(canonicalRecv.received)&&Number.isInteger(canonicalRecv.lost)&&
       canonicalRecv.received+canonicalRecv.lost>0?canonicalRecv.lost/(canonicalRecv.received+canonicalRecv.lost):null;
@@ -5288,12 +5302,40 @@ function ucrStartNativeRtpHealth(pc){
       receipt.flowing>0&&receipt.sent>=8&&receipt.delta>=8&&receipt.delta<=receipt.sent+1&&
       receipt.delta/receipt.sent>=0.92&&
       (shortProgress||!receipt.motionSample&&rrWrite.heldSerial>0&&rrWrite.raw>=0&&rrWrite.raw<rrWrite.merged);
+    // Count only complete post-verification samples. A mixed pair-change
+    // tick is not a failed consent check on the verified route. Keep the
+    // first actual interval only if both directions prove media progress.
+    const postRepairCheck=canonicalLiveRoute&&cur.pair==="in-progress"&&prev?.pair==="in-progress"&&
+      prev.routeTransition&&repaired?.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=2500&&
+      canonicalLocalOk&&canonicalRecvRatio===0&&cur.aRemoteFresh&&!canonicalEcho&&canonicalLoss!==null&&
+      canonicalLoss<0.05&&canonicalDeliverySample===pm&&arbiterPubMotion&&pm.sent>=30&&
+      direction?.fraction===0&&direction.serial>0&&audioInterval?.serial===direction.serial&&
+      audioInterval.lost===0&&audioInterval.expected>=8&&audioInterval.observedAt===direction.observedAt&&
+      direction.observedAt>=repaired.at&&now>=direction.observedAt&&now-direction.observedAt<=450;
+    // NetEq counts concealment in samples, not packets. A single delayed
+    // packet can straddle two windows. Only a lossless current publisher
+    // and a repeated subscriber report can bridge this receive-only edge.
+    // The local loss hold and the unmodified NetEq measurement remain live.
+    const playout=health.neteq?.last;
+    if(canonicalFlowing&&canonicalTransportOk&&canonicalLocalOk&&canonicalConcealmentOk&&
+       playout.discarded===0&&canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08)
+      cur.floorPlayout={track:canonicalTrack,sender:canonicalLiveSender,pair:selectedPairId,repair:repaired,
+        receiver:cur.audioReceiver,concealed:playout.concealedPct};
+    const priorPlayout=prev?.floorPlayout;
+    const receiveEdge=canonicalVeto==="local-speech"&&cleanPublisher&&canonicalEcho&&
+      priorPlayout&&priorPlayout.pair===selectedPairId&&priorPlayout.repair===repaired&&
+      priorPlayout.sender===canonicalLiveSender&&priorPlayout.track===canonicalTrack&&
+      cur.audioReceiver&&cur.audioReceiver===priorPlayout.receiver&&now>prev.at&&now-prev.at<=1500&&
+      priorPlayout.concealed<5&&canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08&&
+      canonicalRecv.received>=30&&playout?.concealedPct>=10&&
+      playout.concealedPct<10+100/(canonicalRecv.received+canonicalRecv.lost);
     const boundaryLossHold=outboundLevel>0&&!boundaryLossUsed&&
       canonicalFlowing&&quality===1&&health.quality.videoCapBps===startupCameraBps&&
-      canonicalTransportOk&&cur.pair==="succeeded"&&canonicalWireRawOk&&
-      (pooledDelivery||matchedReportGap||(remoteEdge||recoveredSpike||localEdge)&&canonicalDeliveryOk&&canonicalDeliverySample.sent>=30)&&
+      (canonicalTransportOk&&cur.pair==="succeeded"||postRepairCheck)&&canonicalWireRawOk&&
+      (postRepairCheck||pooledDelivery||matchedReportGap||
+        (remoteEdge||recoveredSpike||localEdge||receiveEdge)&&canonicalDeliveryOk&&canonicalDeliverySample.sent>=30)&&
       health.audio.freshPlayout&&!health.audio.queuePressure&&
-      !health.audio.lossUncertain&&canonicalConcealmentOk&&health.neteq.last.jbMs<300&&
+      !health.audio.lossUncertain&&(canonicalConcealmentOk||receiveEdge)&&health.neteq.last.jbMs<300&&
       health.neteq.last.discarded===0&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<(matchedReportGap?0.08:0.05)&&videoLossCap>=1;
     if(boundaryLossHold)boundaryLossUsed=true;
     const canonicalBase=boundaryLossHold||canonicalBaseHold||resumeFloor||(canonicalReturn&&outboundLevel>0);
@@ -5535,6 +5577,7 @@ function ucrStartNativeRtpHealth(pc){
     const floorHeld=canonicalBaseHold&&target===1&&!canonicalWireRawOk;
     health.quality.cameraArbiter={action:resumeFloor&&target===1?"return":arbiterHoldBase||floorHeld||boundaryLossHold?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
       reason:boundaryLossHold?(matchedReportGap?"hold-report-gap":"hold-loss-boundary"):resumeFloor&&target===1?"resume-floor":floorHeld&&!arbiterHoldBase?"hold-wire-dip":honestArbiterReason,
+      postRepairCheck:!!(boundaryLossHold&&postRepairCheck),receiveEdge:!!(boundaryLossHold&&receiveEdge),
       priorFloor:!!priorFloor,reportAdvanced:reportAdvance>0&&reportAdvance<0x80000000,
       shortDownshift:!!(boundaryLossHold&&shortProgress),pooledDelivery:!!(boundaryLossHold&&pooledDelivery),
       target,baseVoiceReserve,baseWireCost,wireLowTicks:canonicalWireLowTicks,wireRawOk:canonicalWireRawOk,
@@ -6520,6 +6563,7 @@ function ucrStartNativeRtpHealth(pc){
     const reconfigured=priorGather!==undefined&&priorGather!==sampledGather;
     if(reconfigured)health.turn={checked:false,relayObserved:false};
     health.pairChanged=switched||reconfigured;
+    cur.routeTransition=health.pairChanged||!!restarting;
     if(health.pairChanged||!pair||restarting||selectedPairId===null)parameterEpoch++;
     if(pair)priorGather=sampledGather;
     if(health.pairChanged||restarting){
