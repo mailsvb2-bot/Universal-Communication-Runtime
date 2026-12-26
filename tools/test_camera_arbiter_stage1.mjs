@@ -1801,14 +1801,14 @@ await check("4258: measure publisher delivery over time when Opus reduces the pa
   }
 });
 await check("An ongoing authenticated media gap is visible before a new frame completes the gap",async()=>{
-  for(const mode of ["clean","sender","short","future","unknown","old","prior-rr","stale-rr","loss","severe","queue"]){
+  for(const mode of ["clean","sender","duplex","short","future","unknown","old","prior-rr","stale-rr","loss","severe","queue"]){
     const s=makeHarness(308490);
     await s.c.window.__ucrApplyNativeCameraIntent(null,true);
-    const raw=mode==="clean"?0:mode==="severe"?35:10;
+    const raw=mode==="clean"?0:mode==="severe"?35:mode==="duplex"?15:10;
     let phase=0;
     s.c.ucrRtpReceipt=()=>{
       const fraction=phase<3?4:raw;
-      const count=phase<3||mode==="clean"?38:37;
+      const count=phase<3||mode==="clean"||mode==="duplex"?38:37;
       return {at:s.now,version:7,flowing:10,sent:count,delta:count,
         publisherEpoch:1n,publisherGeneration:1n,
         publisherMotion:{sent:count,received:phase<3||mode==="clean"?38:mode==="loss"?33:36,
@@ -1820,7 +1820,7 @@ await check("An ongoing authenticated media gap is visible before a new frame co
     const stats=s.pc.getStats;
     s.pc.getStats=async()=>{
       if(phase===3){
-        const age={short:100,future:-100,old:2000,unknown:NaN}[mode]??260;
+        const age={duplex:150,short:100,future:-100,old:2000,unknown:NaN}[mode]??260;
         s.e2ee.lastAuthenticatedOpenAt=s.now-age;
       }
       return stats();
@@ -1838,7 +1838,7 @@ await check("An ongoing authenticated media gap is visible before a new frame co
     };
     for(;phase<=3;phase++)await s.step(1,tick);
     const q=H(s).quality;
-    const keep=mode==="clean"||mode==="sender";
+    const keep=mode==="clean"||mode==="sender"||mode==="duplex";
     assert.equal(q.cameraArbiter.reason==="hold-receive-interruption",keep,mode+JSON.stringify(q.cameraArbiter));
     if(keep)assert.equal(q.videoCapBps,24000);
   }
@@ -1875,6 +1875,41 @@ await check("A single delayed adverse RR needs newer sender evidence and cannot 
       await s.step(1,tick);
       assert.equal(q.target,0);
     }
+  }
+});
+await check("ICE consent preserves an earned repair cadence without raising bitrate or promoting fps",async()=>{
+  for(const mode of ["live","repeat","missing","wire","low","video","uncertain","queue","stale"]){
+    const s=makeHarness(280792);
+    let phase=0;
+    s.c.ucrRtpReceipt=()=>{
+      const count=38,delivered=phase===2&&mode==="uncertain"?33:37;
+      return {at:s.now,version:7,flowing:10,sent:count,delta:delivered,publisherEpoch:1n,publisherGeneration:1n,
+        publisherMotion:phase===2&&mode==="missing"?null:{sent:count,received:delivered,
+          since:s.now-975,at:s.now-(phase===2&&mode==="stale"?500:235)}};
+    };
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    const tick=st=>{
+      st.pair=phase>=2?"in-progress":"succeeded";
+      st.remoteLoss=phase>=2?10/256:0;
+      if(phase>=2)st.remoteLost+=2;
+      st.concealed+=700;
+      st.bwe=phase===1&&mode==="low"||phase===2&&mode==="wire"?190000:280792;
+      if(phase===2&&mode==="video")st.videoLoss=25/256;
+      if(phase===2&&mode==="queue")st.jbMsPerTick=350;
+    };
+    for(;phase<2;phase++)await s.step(1,tick);
+    const q=H(s).quality,before=q.videoFps;
+    await s.step(1,tick);
+    if(["live","repeat","low"].includes(mode)){
+      assert.equal(before,mode==="low"?6:10,mode);
+      assert.equal(q.videoCapBps,24000,mode);
+      assert.equal(q.videoFps,before,mode);
+      if(mode==="repeat"){
+        phase++;
+        await s.step(1,tick);
+        assert.equal(q.target,0,mode);
+      }
+    }else assert.ok(q.videoFps<=5,mode);
   }
 });
 assert.equal(failures.length, 0, failures.join("\n"));

@@ -5432,15 +5432,17 @@ function ucrStartNativeRtpHealth(pc){
     // Include the in-flight gap on the same clock as authenticated opens.
     // A missing timestamp, clock jump or stale peer is not gap evidence.
     const lastOpen=window.__ucrNativeRtpE2ee?.lastAuthenticatedOpenAt;
-    const openGap=sameDuplex&&Number.isFinite(lastOpen)&&lastOpen>=priorDuplex.at&&now-lastOpen>=200;
+    const gapLimit=typeof ucrSlowRecvGapMs==="function"?ucrSlowRecvGapMs(health.audioTransform?.remotePtime):200;
+    const openGap=sameDuplex&&Number.isFinite(lastOpen)&&lastOpen>=priorDuplex.at&&now-lastOpen>=gapLimit;
     const incomingBreak=sameDuplex&&playout.concealedPct>=10&&(
       openGap||cur.oV===prev.oV||health.audioTransform?.last?.recvGapMaxMs>=300||
       ((cur.oA-prev.oA)*priorDuplex.elapsed<priorDuplex.audio*canonicalRecv.elapsed*0.8&&
        (cur.oV-prev.oV)*priorDuplex.elapsed<priorDuplex.video*canonicalRecv.elapsed*0.8));
-    // When the uplink is also losing packets require agreement from the
-    // current publisher RR and SFU sample. A cached RR cannot authorize it.
+    // Use the same 92% delivery floor on both paths. If the uplink is
+    // also losing packets require agreement from the current publisher
+    // RR and the SFU sample. A cached RR cannot authorize it.
     const sendingWell=sameDuplex&&(arbiterLosslessUplink&&!(rrWrite?.raw>0)||
-      directWrite&&rrWrite.observedAt>prev.at&&rrWrite.raw>0&&canonicalDeliveryRatio>=0.95&&
+      directWrite&&rrWrite.observedAt>prev.at&&rrWrite.raw>0&&canonicalDeliveryOk&&
         cur.vRemoteFresh&&cur.vRemoteLoss<0.05);
     const receiveInterruption=!!(sendingWell&&canonicalVeto==="local-speech"&&
       (incomingBreak||priorDuplex.held===1&&health.audio.freshPlayout));
@@ -6096,10 +6098,18 @@ function ucrStartNativeRtpHealth(pc){
     // Loss recovery needs the next frame to expose a missing sequence.
     // Halving a proven 10 fps floor to 5 doubles that wait before NACK.
     // Keep the 24k payload fixed and reserve extra room for retransmits.
+    // The pair owner also accepts one consent check on a verified route.
+    // Carry only the already applied cadence across it, under the repair
+    // budget. The next in-progress tick, new route or missing evidence
+    // cannot inherit this decision.
+    const retainConsent=singleConsentCheck&&canonicalTransportOk&&existingBoundedCamera&&
+      qualityVideoCap===startupCameraBps&&cur.videoSender&&cur.videoSender===prev?.videoSender&&
+      !health.audio.lossUncertain;
     const repairCadence=canonicalFlowing&&speechCarriesBase&&canonicalLoss<0.08&&
-      cur.vRemoteFresh&&cur.vRemoteLoss!==null&&cur.vRemoteLoss>=0.01&&cur.vRemoteLoss<0.08&&
+      cur.vRemoteFresh&&cur.vRemoteLoss!==null&&(retainConsent||cur.vRemoteLoss>=0.01)&&cur.vRemoteLoss<0.08&&
       !health.quality.transformPressure&&canonicalDeliverySample===receipt?.publisherMotion&&arbiterPubMotion;
-    const boundedBaseCadence=boundedBaseRouteLive&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
+    const boundedBaseCadence=(boundedBaseRouteLive||retainConsent&&repairCadence&&!screenOn)&&
+      target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
       boundedBaseSpeechOk&&canonicalWireRawOk&&cur.vRemoteFresh&&cur.vRemoteLoss!==null
       ?repairCadence?budgetedCadence(0.75,Math.min(10,qualityVideoFps??5)):
         cur.vRemoteLoss<0.01?budgetedCadence(0.8,cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08?10:8):5
