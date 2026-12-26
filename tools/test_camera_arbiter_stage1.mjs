@@ -1262,4 +1262,28 @@ await check("a fresh matched SFU report bridges one missing short window, never 
     }
   }
 });
+await check("moderate video loss keeps the bounded frame cadence with fresh speech evidence", async () => {
+  const s = makeHarness(295764);
+  s.c.ucrRtpReceipt = () => ({
+    version: 7, flowing: 3, at: s.now,
+    publisherMotion: {sent: 38, received: 36, since: s.now - 850, at: s.now - 187},
+  });
+  await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+  await s.step(1, st => { st.bwe = NaN; });
+  await s.step(4, (st,i) => {
+    st.bwe = 295764;
+    st.remoteLoss = [12,15,12,11][i] / 256;
+    st.remoteLost += 2;
+    st.videoLoss = [0,9,14,19][i] / 256;
+    st.videoLost += i ? 1 : 0;
+    st.localLost += 3;
+    st.concealed += 2550;
+  });
+  const q = H(s).quality;
+  assert.equal(q.cameraArbiter.speechCarriesBase, true);
+  assert.equal(q.videoCapBps, 24000);
+  assert.equal(q.videoFps, 10);
+  await s.step(1, st => { st.videoLoss = .15; st.videoLost += 2; });
+  assert.ok(q.videoFps <= 5, "high loss ends the cadence allowance");
+});
 assert.equal(failures.length, 0, failures.join("\n"));

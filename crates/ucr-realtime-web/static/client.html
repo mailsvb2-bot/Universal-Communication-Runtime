@@ -5859,10 +5859,17 @@ function ucrStartNativeRtpHealth(pc){
       (health.neteq.last?.discarded??0)===0&&canonicalRemoteOk;
     const boundedBaseRouteLive=directMedia&&!screenOn&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
       (cur.ice==="connected"||cur.ice==="completed")&&!health.pairChanged&&canSendCamera();
+    // Loss recovery needs the next frame to expose a missing sequence.
+    // Halving a proven 10 fps floor to 5 doubles that wait before NACK.
+    // Keep the 24k payload fixed and reserve extra room for retransmits.
+    const repairCadence=canonicalFlowing&&speechCarriesBase&&canonicalLoss<0.08&&
+      cur.vRemoteFresh&&cur.vRemoteLoss!==null&&cur.vRemoteLoss>=0.01&&cur.vRemoteLoss<0.08&&
+      !health.quality.transformPressure&&canonicalDeliverySample===receipt?.publisherMotion&&arbiterPubMotion;
     const boundedBaseCadence=boundedBaseRouteLive&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
-      boundedBaseSpeechOk&&canonicalWireRawOk&&
-      (cur.vRemoteFresh&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01)
-      ?budgetedCadence(0.8,cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08?10:8):5;
+      boundedBaseSpeechOk&&canonicalWireRawOk&&cur.vRemoteFresh&&cur.vRemoteLoss!==null
+      ?repairCadence?budgetedCadence(0.75,Math.min(10,qualityVideoFps??5)):
+        cur.vRemoteLoss<0.01?budgetedCadence(0.8,cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08?10:8):5
+      :5;
     lowCameraFps=Math.max(lowCameraFps,boundedBaseCadence);
     // Allocate movement before optional detail. Increasing the image cap
     // may consume the headroom previously used for framing 15 fps. Keep the
