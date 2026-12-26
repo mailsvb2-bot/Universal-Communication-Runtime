@@ -152,6 +152,60 @@ function makeHarness(bwe = 260000) {
 }
 const H = st => st.c.window.__ucrNativeRtpHealth;
 
+await check("Independent reports smooth speech loss once per sender and route", async () => {
+  const s = makeHarness(280000);
+  await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+  s.c.ucrRtpReceipt = () => ({
+    version: 7, at: s.now, flowing: 12, publisherEpoch: 1n, publisherGeneration: 1n,
+    publisherMotion: { sent: 25, received: 23, since: s.now - 750, at: s.now - 10 },
+  });
+  await s.step(2);
+  const h = H(s);
+  assert.equal(h.audio.ewmaRemoteSpeechLoss, 0);
+  await s.step(1, st => { st.remoteLoss = 0.1; st.remoteLost += 5; });
+  assert.ok(Math.abs(h.audio.ewmaRemoteSpeechLoss - 0.035) < 1e-10);
+  assert.equal(h.quality.videoCapBps, 24000);
+  assert.ok(h.quality.audioCapBps >= 28000);
+  const prior = h.audio.ewmaRemoteSpeechLoss;
+  s.reportTimestamp = s.now;
+  await s.step(1);
+  assert.equal(h.audio.ewmaRemoteSpeechLoss, prior, "cached RR");
+  const stats = s.pc.getStats;
+  s.pc.getStats = async () => {
+    const rows = await stats();
+    rows.get("oa").id = "replacement";
+    return rows;
+  };
+  await s.step(1);
+  assert.equal(h.audio.ewmaRemoteSpeechLoss, null);
+  s.reportTimestamp = undefined;
+  await s.step(1, st => { st.remoteLoss = 0.04; st.remoteLost += 2; });
+  assert.equal(h.audio.ewmaRemoteSpeechLoss, 0.04);
+});
+
+await check("Sustained 10% speech loss moves from proved motion to slides", async () => {
+  const s = await flowingCamera();
+  const report = st => { st.remoteLoss = 0.1; st.remoteLost += 5; };
+  await s.step(1, report);
+  assert.equal(H(s).quality.videoCapBps, 24000);
+  await s.step(4, report);
+  assert.ok(H(s).audio.ewmaRemoteSpeechLoss >= 0.08);
+  assert.equal(H(s).quality.videoCapBps, 16000);
+  assert.equal(H(s).quality.videoFps, 2);
+});
+
+await check("Slide mode applies the full video sender profile and exits on audio harm", async () => {
+  const s = await flowingCamera();
+  await s.step(1, st => { st.bwe = 92000; });
+  const video = s.changes.filter(change => change.kind === "video").at(-1);
+  assert.equal(video.active, true);
+  assert.equal(video.maxBitrate, 16000);
+  assert.equal(video.maxFramerate, 2);
+  assert.equal(video.scaleResolutionDownBy, 4);
+  await s.step(1, st => { st.concealed += 6000; });
+  assert.equal(s.cameraActive, false);
+});
+
 await check("Stage 1 Return invariant: stationary peer does not reset videoReadySince at 2400ms across outboundLevel>0 -> 0 and returns past 15s handover window (tls-default)", async () => {
   // Case A: stationary peer with overlapping readiness from outboundLevel>0 -> 0
   const s = makeHarness(245589);
@@ -191,7 +245,7 @@ await check("Stage 1 Return invariant: stationary peer does not reset videoReady
   assert.equal(H(s2).quality.target, 1, "post-15s handover recovered to tier 1");
 });
 
-await check("Stage 1 Hold invariant (remote-speech): active 24k holds over single 8.6% RR with 38/38 proved uplink, drops on 2nd severe or >=12% or unproved (udp-default)", async () => {
+await check("Stage 1 Hold invariant (remote-speech): active 24k holds over single 8.6% RR with 38/38 proved uplink, retains a second proved report below the EWMA threshold (udp-default)", async () => {
   for (const mode of ["single-8.6pct-proved", "double-8.6pct", "single-14pct", "single-8.6pct-unproved"]) {
     const s = makeHarness(242128);
     let phase = 0;
@@ -219,7 +273,7 @@ await check("Stage 1 Hold invariant (remote-speech): active 24k holds over singl
       await s.step(1, st => { st.remoteLoss = 22 / 256; st.remoteLost += 4; st.videoLoss = 0; });
     }
     const h = H(s);
-    assert.equal(h.quality.target, mode === "single-8.6pct-proved" ? 1 : 0, mode);
+    assert.equal(h.quality.target, ["single-8.6pct-proved","double-8.6pct"].includes(mode) ? 1 : 0, mode);
     if (mode === "single-8.6pct-proved") {
       assert.equal(h.quality.cameraArbiter?.reason, "hold-single-remote-speech", "diagnostic reason");
     }
@@ -305,8 +359,8 @@ await check("Stage 1b Hold invariant (video-feedback): active 24k holds across b
     await s.step(2, st => { st.remoteLoss = 0.25; st.remoteLost += 12; st.videoLoss = 0.15; st.videoLost += 3; });
     assert.equal(H(s).quality.target, 0, mode + " paused");
     assert.equal(H(s).video.lossCap, 1, mode + " videoLossCap=1");
-    // Recover to tier=1 (24k) via 4 sub-severe audio reports
-    await s.step(4, st => { st.remoteLoss = 0.035; st.remoteLost += 2; st.videoLoss = 0; });
+    // Recover to tier=1 (24k) via 5 sub-severe audio reports
+    await s.step(5, st => { st.remoteLoss = 0.035; st.remoteLost += 2; st.videoLoss = 0; });
     assert.equal(H(s).quality.target, 1, mode + " recovered to tier=1");
     // Next tick: bare video-feedback loss at 3.5%, 5.08%, 12%, or 16.4%
     const vLoss = mode === "video-3.5pct" ? 0.035 : mode === "video-5.08pct" ? 13 / 256 : mode === "video-12pct" ? 0.12 : 42 / 256;
@@ -441,7 +495,7 @@ await check("Stage 1b Hard veto: active 24k drops immediately on local audio har
       st.remoteLoss = 22 / 256; st.remoteLost += 4; st.videoLoss = 0;
       if (mode === "high-concealment") st.concealed += 6000; // 12.5%
       if (mode === "high-jb") st.jbMsPerTick = 350;
-      if (mode === "queue-pressure") st.jbMsPerTick = 250; // 2 consecutive >=200ms windows -> queuePressure
+      if (mode === "queue-pressure") st.jbMsPerTick = 310; // 2 consecutive >=300ms windows -> queuePressure
       if (mode === "dtls-failed") st.dtls = "failed";
     });
     assert.equal(H(s).quality.target, 0, mode + " must drop to tier 0");
@@ -612,7 +666,7 @@ await check("Stage 1c No permanent tier=0 lock-out: recovering link returns acro
       await s.step(1, st => { st.remoteLoss = 13 / 256; st.remoteLost += 2; st.videoLoss = 0; });
       if (H(s).quality.target >= 1) { returned = true; break; }
     }
-    assert.ok(returned, "dir0 must return on held sub-severe raw=3.9% RR with 100% uplink");
+    assert.equal(returned, false, "held reports cannot lower the EWMA below 5%");
   }
 });
 
@@ -642,9 +696,9 @@ await check("Stage 1c Voice step-down + 24k hold: sudden BWE drop below uplifted
     });
     if (mode === "drop-to-120k-holds") {
       assert.equal(H(s).quality.target, 1, "120k BWE must hold 24k while stepping audio down");
-      assert.equal(H(s).quality.audioCapBps, 24000, "audio must step down to base 24k tier");
+      assert.equal(H(s).quality.audioCapBps, 28000, "audio must step down to 28k FEC budget");
     } else {
-      assert.equal(H(s).quality.target, 0, "80k BWE cannot fit base voice + 24k camera");
+      assert.equal(H(s).quality.videoCapBps, 16000, "80k BWE keeps slides");
     }
   }
 });
@@ -665,7 +719,7 @@ await check("Stage 1d Fresh return ramp-up: tier=0 -> tier=1 is protected for on
     // Pause with a non-clean video report so the clean-video clock is stale by the return.
     await s.step(3, st => { st.remoteLoss = 0.25; st.remoteLost += 12; st.videoLoss = 5 / 256; st.videoLost += 1; });
     assert.equal(H(s).quality.target, 0, "paused");
-    for (let i = 0; i < 6 && H(s).quality.target < 1; i++) {
+    for (let i = 0; i < 9 && H(s).quality.target < 1; i++) {
       await s.step(1, st => { st.remoteLoss = 10 / 256; st.remoteLost += 1; st.videoLoss = 5 / 256; });
     }
     assert.equal(H(s).quality.target, 1, "returned to tier 1");
@@ -864,7 +918,7 @@ await check("Stage 1g tier=0 re-admission on steady 5% loss: oscillating 3.9-6.2
     }
     if (mode === "steady-5pct-returns" || mode === "consent-check-returns") {
       const first = seen.indexOf(1);
-      assert.ok(first >= 0 && first <= 6, mode + " must re-admit 24k within bounded time, got " + seen.join(","));
+      assert.ok(first >= 0 && first <= 11, mode + " must re-admit 24k within bounded time, got " + seen.join(","));
       assert.ok(seen.slice(first).every(t => t === 1), mode + " must stay at 24k after re-admission, got " + seen.join(","));
       assert.equal(H(s).quality.videoCapBps, 24000, mode + " re-admitted at 24k");
     } else {
@@ -947,8 +1001,8 @@ await check("Stage 1h udp-5-180-1: disc=4, concealment 5.98%, video 24.6%, speec
   }
   const second = await sample("second-severe");
   assert.equal(second.tick1.target, 1, "single proved 9% spike may hold");
-  assert.equal(second.tick2.target, 0, "second severe speech sample drops the base camera");
-  assert.equal(second.tick2.arb?.reason, "remote-speech");
+  assert.equal(second.tick2.target, 1, "fresh SFU delivery supports a second spike while EWMA stays below 8%");
+  assert.notEqual(second.tick2.arb?.action, "drop");
   const silent = await sample("silent-downlink");
   assert.equal(silent.tick1.target, 0, "silent downlink drops the base camera");
   assert.notEqual(silent.tick1.arb?.reason, "camera-owner");
@@ -959,7 +1013,7 @@ await check("Stage 1h udp-5-180-1: disc=4, concealment 5.98%, video 24.6%, speec
 });
 
 
-await check("Fix A udp-5-180-1: single-tick GCC BWE dip (329k->92k) holds active 24k camera while speech is healthy; 2nd consecutive low-BWE window drops with wire-reserve; starting/returning or severe collapse drops immediately", async () => {
+await check("Fix A udp-5-180-1: GCC BWE dip (329k->92k) keeps a moving camera in slide mode; starting/returning or severe collapse drops immediately", async () => {
   // 1. Active tier=1/24k survives a 1-window GCC dip (92.2k) and drops on 2nd consecutive low-BWE window
   const s = makeHarness(329350);
   s.c.ucrRtpReceipt = () => ({
@@ -971,14 +1025,14 @@ await check("Fix A udp-5-180-1: single-tick GCC BWE dip (329k->92k) holds active
   await s.step(1, st => { st.bwe = 329350; st.remoteLoss = 14 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2800; });
   assert.equal(H(s).quality.target, 1, "active 24k established");
   assert.equal(H(s).quality.videoCapBps, 24000);
-  // Single-tick GCC dip to 92.2k with healthy speech -> hold tier=1, step cadence down to 5 fps
+  // Single-tick GCC dip to 92.2k with healthy speech -> keep tier=1 at 2 fps
   await s.step(1, st => { st.bwe = 92228; st.remoteLoss = 15 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2900; });
-  assert.equal(H(s).quality.target, 1, "single-tick GCC BWE dip must hold active 24k camera");
-  assert.equal(H(s).quality.videoCapBps, 24000);
-  assert.equal(H(s).quality.videoFps, 5, "BWE dip immediately steps cadence down to 5 fps");
-  // Second consecutive low-BWE window (>=1s) -> genuine shortage drops with wire-reserve
+  assert.equal(H(s).quality.target, 1, "single-tick GCC BWE dip keeps camera active");
+  assert.equal(H(s).quality.videoCapBps, 16000);
+  assert.equal(H(s).quality.videoFps, 2, "BWE dip switches to slides");
+  // The 24k wire veto still explains why only slides fit.
   await s.step(1, st => { st.bwe = 92228; st.remoteLoss = 15 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2900; });
-  assert.equal(H(s).quality.target, 0, "2nd consecutive low-BWE window must drop to tier=0");
+  assert.equal(H(s).quality.target, 1, "healthy audio keeps the slide active");
   assert.equal(H(s).quality.cameraArbiter?.baseVeto, "wire-reserve", "honest wire-reserve veto");
 
   // 2. Starting from null/tier=0 with low BWE (92k) vetoes immediately
@@ -1158,7 +1212,7 @@ await check("clean feedback cannot disable the single-window base hold", async (
         st.remoteLost += lost;
       });
       assert.equal(s.cameraActive, true, 'disabled at BWE=' + bwe + ', lost=' + lost);
-      assert.equal(H(s).quality.videoCapBps, 24000);
+      assert.equal(H(s).quality.videoCapBps, bwe<=110000?16000:24000);
       assert.equal(H(s).quality.cameraArbiter.speechCarriesBase, true);
       if (!lost) assert.equal(H(s).quality.cameraArbiter.action, "hold");
     }
@@ -1179,7 +1233,7 @@ await check("a transient BWE dip followed by 160k never enters the 30/60 second 
 await check("sustained shortage stops video; only fresh same-path proof restores the 24k floor", async () => {
   for (const mode of ["healthy", "stale", "queue", "missing", "foreign", "too-low", "loss"]) {
     const s = await flowingCamera();
-    await s.step(3, st => { st.bwe = 97525; });
+    await s.step(3, st => { st.bwe = 49000; });
     assert.equal(s.cameraActive, false, "sustained shortage must stop camera");
     if (mode === "missing") s.c.ucrRtpReceipt = () => null;
     if (mode === "foreign") s.pc.getSenders()[1].track = { ...s.camera };
@@ -1564,13 +1618,13 @@ await check("4253: one mixed loss report at verification needs both newer direct
     };
     await s.step(1,tick);
     assert.equal(q.cameraArbiter.reason==="hold-loss-boundary",mode==="fresh",mode+JSON.stringify(q.cameraArbiter));
-    assert.equal(q.target,mode==="fresh"?1:0,mode);
+    assert.equal(q.videoCapBps,mode==="fresh"?24000:mode==="harm"?0:16000,mode);
     if(mode==="fresh"){
       assert.equal(q.videoCapBps,24000);
       assert.equal(H(s).audio.outboundLossLevel,4);
       assert.equal(q.cameraArbiter.speechCarriesBase,false);
       await s.step(1,tick);
-      assert.equal(q.target,0);
+      assert.equal(q.videoCapBps,16000);
     }
   }
 });
@@ -1597,7 +1651,7 @@ await check("4254: only a complete startup interval can cover a one-step RR edge
       assert.equal(q.videoCapBps,24000);
       assert.equal(q.cameraArbiter.speechCarriesBase,false);
       await s.step(1,edge);
-      assert.equal(q.target,0);
+      assert.equal(q.videoCapBps,24000);
     }
   }
 });
@@ -1886,7 +1940,7 @@ await check("An ongoing authenticated media gap is visible before a new frame co
     if(keep)assert.equal(q.videoCapBps,24000);
   }
 });
-await check("A single delayed adverse RR needs newer sender evidence and cannot renew itself",async()=>{
+await check("A proved smoothed spike keeps the base without borrowing a one-shot delivery exception",async()=>{
   for(const mode of ["live","overlap","concurrent","repeat","epoch","old","worse","held","local","video","severe"]){
     const s=makeHarness(303424);
     await s.c.window.__ucrApplyNativeCameraIntent(null,true);
@@ -1911,12 +1965,12 @@ await check("A single delayed adverse RR needs newer sender evidence and cannot 
     };
     for(;phase<2;phase++)await s.step(1,tick);
     const q=H(s).quality;
-    assert.equal(!!q.cameraArbiter.newerDelivery,mode==="live",mode+JSON.stringify(q.cameraArbiter));
+    assert.equal(!!q.cameraArbiter.newerDelivery,false,mode+JSON.stringify(q.cameraArbiter));
     if(mode==="live"){
       assert.equal(q.videoCapBps,24000);
-      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      assert.equal(q.cameraArbiter.speechCarriesBase,true);
       await s.step(1,tick);
-      assert.equal(q.target,0);
+      assert.equal(q.target,1);
     }
   }
 });

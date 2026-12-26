@@ -329,24 +329,33 @@ class UdpMediaImpairmentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 UdpMediaImpairment(*bad)
 
-    def test_payload_accounting_exposes_loss_aliasing_without_changing_loss_schedule(self):
+    def test_payload_accounting_rotates_loss_across_interleaved_payloads(self):
         link = UdpMediaImpairment(5, 180)
         video_pt = bytes([0x80, 0x80 | 96]) + bytes(12)
         for n in range(100):
             for direction in (0, 1):
-                # 5% link loss can hit only the same interleaved media type.
+                # Audio occupies the same slot in every block of 20.
                 packet = self.RTP if (n + 1) % 20 == 10 else video_pt
                 link.drop(direction, channel_data(packet))
                 self.assertFalse(link.drop(direction, channel_data(self.RTCP)))
         self.assertEqual(link.snapshot(), ((100, 100), (5, 5)))
         self.assertEqual(link.effective_loss_by_payload(), [
-            {111: {"seen": 5, "dropped": 5}, 96: {"seen": 95, "dropped": 0}},
+            {111: {"seen": 5, "dropped": 0}, 96: {"seen": 95, "dropped": 5}},
             {111: {"seen": 5, "dropped": 0}, 96: {"seen": 95, "dropped": 5}},
         ])
+        # Across a complete rotation each direction loses one of 20
+        # audio packets and 19 of 380 video packets.
+        for n in range(100, 400):
+            for direction in (0, 1):
+                packet = self.RTP if n % 20 == 9 else video_pt
+                link.drop(direction, channel_data(packet))
+        self.assertEqual(link.effective_loss_by_payload(), [
+            {111: {"seen": 20, "dropped": 1}, 96: {"seen": 380, "dropped": 19}}
+        ] * 2)
         before = link.snapshot_by_payload()
         self.assertEqual(link.effective_loss_by_payload(before), [{}, {}])
         link.drop(0, data_indication(self.RTP))
-        self.assertEqual(link.effective_loss_by_payload(before), [{111: {"seen": 1, "dropped": 0}}, {}])
+        self.assertEqual(link.effective_loss_by_payload(before), [{111: {"seen": 1, "dropped": 1}}, {}])
 
     def test_loopback_link_delays_both_directions_without_merging_datagrams(self):
         profile = UdpMediaImpairment(5, 40)

@@ -457,6 +457,10 @@ fn live_opus_sender_accepts_bounded_adaptive_bitrate_changes_without_wire_redefi
     sender
         .set_target_bitrate_bps(48_000)
         .expect("normal adaptive bitrate");
+    sender.update_packet_loss(Some(900)).expect("9% loss");
+    sender.update_packet_loss(Some(3_000)).expect("bounded FEC");
+    assert!(sender.update_packet_loss(Some(10_001)).is_err());
+    sender.update_packet_loss(None).expect("route reset");
     let normal = sender.encode_pcm(&pcm).expect("normal frame");
     assert_eq!(
         receiver.decode_frame(&normal).expect("decode normal").len(),

@@ -280,10 +280,15 @@ class UdpMediaImpairment:
         if pt is None:
             return False
         with self.lock:
-            self.seen[direction] += 1
+            # Rotate the loss position so periodic RTP interleaving cannot
+            # lock all losses to one payload type. RTCP does not advance n.
             n = self.seen[direction]
-            wanted = (n * self.loss_pct + 50 + 13 * direction) // 100
-            drop = wanted > self.dropped[direction]
+            self.seen[direction] += 1
+            block = 100 // self.loss_pct if 100 % self.loss_pct == 0 else 100
+            index, position = divmod(n, block)
+            offset = 37 * index + 13 * direction
+            drop = any(position == (offset + 33 * k) % block
+                       for k in range(self.loss_pct if block == 100 else 1))
             self.dropped[direction] += int(drop)
             # RTP payload type is session-local; keep raw counts, not a
             # codec-name guess. This never changes the impairment schedule.

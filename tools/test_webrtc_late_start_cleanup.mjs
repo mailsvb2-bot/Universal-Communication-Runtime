@@ -59,6 +59,7 @@ function section(begin,end){
   return source.slice(from,to);
 }
 const functions=[
+  section("function ucrVoiceAudioSection(","function ucrVoicePtimeSdp("),
   "let ucrNativeRtpMode=false;",
   section("function ucrOfferUsesNativeRtp(","function ucrNativeRtpEndpoint("),
   section("async function api(","function endpointStateKey("),

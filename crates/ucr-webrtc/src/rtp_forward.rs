@@ -1593,7 +1593,7 @@ fn opus_capability() -> RTCRtpCodecCapability {
         clock_rate: RtpRouteKind::Audio.clock_hz(),
         channels: 2,
         // In-band FEC recovers isolated audio loss without a retransmission.
-        sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+        sdp_fmtp_line: "minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=40000".to_owned(),
         rtcp_feedback: vec![feedback("transport-cc", ""), feedback("nack", "")],
     }
 }

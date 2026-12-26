@@ -26,6 +26,8 @@ pub struct AdaptiveMediaController {
     current_stage: AdaptiveMediaStage,
     pending_stage: Option<AdaptiveMediaStage>,
     pending_samples: u8,
+    loss_basis_points: Option<u32>,
+    slides: bool,
 }
 
 impl AdaptiveMediaController {
@@ -35,12 +37,20 @@ impl AdaptiveMediaController {
             current_stage: initial_stage,
             pending_stage: None,
             pending_samples: 0,
+            loss_basis_points: None,
+            slides: false,
         }
     }
 
     #[must_use]
     pub const fn current_stage(&self) -> AdaptiveMediaStage {
         self.current_stage
+    }
+
+    /// Discard samples owned by the previous transport or source.
+    pub fn reset_network_history(&mut self) {
+        self.loss_basis_points = None;
+        self.clear_pending();
     }
 
     /// Observes one bounded telemetry sample and returns the currently actionable media decision.
@@ -55,12 +65,39 @@ impl AdaptiveMediaController {
         &mut self,
         telemetry: &AdaptiveMediaTelemetry,
     ) -> Result<AdaptiveMediaDecision, AdaptiveMediaError> {
-        let recommended = reference_stage_for_telemetry(telemetry)?;
+        let mut recommended = reference_stage_for_telemetry(telemetry)?;
         let pressures = adaptive_media_pressures(telemetry)?;
         let previous = self.current_stage;
-        let mut changed = false;
 
-        if recommended == self.current_stage {
+        let current = u32::from(telemetry.packet_loss_basis_points);
+        let loss = (35 * current + 65 * self.loss_basis_points.unwrap_or(current) + 50) / 100;
+        let mut smoothed = telemetry.clone();
+        smoothed.packet_loss_basis_points = u16::try_from(loss).unwrap_or(u16::MAX);
+        if current <= 1_500 {
+            recommended = reference_stage_for_telemetry(&smoothed)?;
+        }
+        let mut local = telemetry.clone();
+        local.packet_loss_basis_points = 0;
+        local.estimated_bandwidth_bps = 5_000_000;
+        let local_allows_video = reference_stage_for_telemetry(&local)? < AdaptiveMediaStage::Audio;
+        self.loss_basis_points = Some(loss);
+        let slides = previous < AdaptiveMediaStage::Audio
+            && local_allows_video
+            && telemetry.estimated_bandwidth_bps >= 60_000
+            && current <= 1_500
+            && (telemetry.estimated_bandwidth_bps <= 110_000 || (800..=1_400).contains(&loss));
+        if slides {
+            self.current_stage = AdaptiveMediaStage::VideoLowFps;
+            self.clear_pending();
+        } else if previous >= AdaptiveMediaStage::Audio
+            && recommended < AdaptiveMediaStage::Audio
+            && loss >= 500
+        {
+            self.clear_pending();
+        } else if self.slides && recommended >= AdaptiveMediaStage::Audio {
+            self.current_stage = recommended;
+            self.clear_pending();
+        } else if recommended == self.current_stage {
             self.clear_pending();
         } else if recommended > self.current_stage {
             let required = if recommended == AdaptiveMediaStage::EventualFallbackRequired
@@ -73,15 +110,34 @@ impl AdaptiveMediaController {
             if self.record_pending(recommended) >= required {
                 self.current_stage = recommended;
                 self.clear_pending();
-                changed = true;
             }
         } else if self.record_pending(recommended) >= ADAPTIVE_RECOVERY_CONFIRM_SAMPLES {
             self.current_stage = one_step_better(self.current_stage);
             self.clear_pending();
-            changed = self.current_stage != previous;
         }
 
-        self.decision(previous, changed, pressures)
+        let keep_slides = slides
+            || (self.slides
+                && self.current_stage == AdaptiveMediaStage::VideoLowFps
+                && recommended < AdaptiveMediaStage::VideoLowFps);
+        let profile_changed = self.slides != keep_slides;
+        self.slides = keep_slides;
+        let changed = previous != self.current_stage || profile_changed;
+        let mut decision = self.decision(previous, changed, pressures)?;
+        decision.requires_media_renegotiation |= profile_changed;
+        if self.slides
+            && let Some(video) = &mut decision.video
+        {
+            video.width = 160;
+            video.height = 90;
+            video.frame_rate = 2;
+            video.target_bitrate_bps = 16_000;
+        }
+        if self.current_stage < AdaptiveMediaStage::AudioLowBitrate && loss > 200 {
+            decision.opus_target_bitrate_bps =
+                Some(decision.opus_target_bitrate_bps.unwrap_or(0).max(28_000));
+        }
+        Ok(decision)
     }
 
     fn record_pending(&mut self, stage: AdaptiveMediaStage) -> u8 {
@@ -324,6 +380,39 @@ mod tests {
     };
 
     use super::AdaptiveMediaController;
+
+    #[test]
+    fn slide_profile_and_recovery_follow_network_history() {
+        let mut controller = AdaptiveMediaController::new(AdaptiveMediaStage::Video480p);
+        let mut network = ideal();
+        network.packet_loss_basis_points = 900;
+        let decision = controller.observe(&network).expect("slides");
+        let video = decision.video.expect("moving camera");
+        assert_eq!((video.frame_rate, video.target_bitrate_bps), (2, 16_000));
+        assert!(ucr_protocol::canonical_video_codec_config(&video).is_ok());
+        assert_eq!(decision.opus_target_bitrate_bps, Some(28_000));
+        network.estimated_bandwidth_bps = 0;
+        assert!(
+            controller
+                .observe(&network)
+                .expect("offline")
+                .video
+                .is_none()
+        );
+        controller.reset_network_history();
+        network = ideal();
+        network.packet_loss_basis_points = 600;
+        let mut paused = AdaptiveMediaController::new(AdaptiveMediaStage::Audio);
+        for _ in 0..10 {
+            assert!(
+                paused
+                    .observe(&network)
+                    .expect("hysteresis")
+                    .video
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn viewer_quality_follows_viewport_and_telemetry_not_conference_label_or_count() {

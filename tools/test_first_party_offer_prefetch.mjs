@@ -134,7 +134,7 @@ async function negotiate(stage,status){
       }
       return {json:async()=>({offer_id:offerId,sdp_type:"offer",sdp:"test"})};
     }};
-  runInNewContext(extract("function teardownPeer(","async function restartIce(")+activateCode,c);
+  runInNewContext(extract("function ucrVoiceAudioSection(","function ucrVoicePtimeSdp(")+extract("function teardownPeer(","async function restartIce(")+activateCode,c);
   const activation=c.activateAdmittedMedia();
   await signal;
   await c.startWebRtc.pending;

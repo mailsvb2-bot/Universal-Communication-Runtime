@@ -35,6 +35,17 @@ const OFFER=["v=0","o=- 1 2 IN IP4 127.0.0.1","s=-","t=0 0","a=group:BUNDLE 0 1"
   "m=audio 9 UDP/TLS/RTP/SAVPF 111","c=IN IP4 0.0.0.0","a=mid:0","a=rtpmap:111 opus/48000/2","a=fmtp:111 minptime=10;useinbandfec=1",
   "m=video 9 UDP/TLS/RTP/SAVPF 96","c=IN IP4 0.0.0.0","a=mid:1","a=rtpmap:96 VP8/90000",""].join("\r\n");
 
+await check("Opus FEC and DTX follow the negotiated payload and preserve video",async()=>{
+  const protect=vm.runInNewContext(voiceSrc+"\nucrOpusProtection");
+  for(const params of ["","a=fmtp:111 minptime=10;usedtx=0;useinbandfec=0;maxaveragebitrate=12000\r\n"]){
+    const offer=OFFER.replace(/a=fmtp:111 .*\r\n/,params).replaceAll("111","109");
+    const result=protect(offer);
+    assert.match(result,/a=fmtp:109 (?:minptime=10;)?useinbandfec=1;usedtx=1;maxaveragebitrate=40000\r\n/);
+    assert.equal(protect(result),result);
+    assert.equal(result.split("m=video")[1],offer.split("m=video")[1]);
+  }
+});
+
 await check("helpers",async()=>{
   assert.ok(has,"client has the voice packetization owner");
   const c={};vm.runInNewContext(voiceSrc+"\nthis.h={ucrVoicePtimeOf,ucrVoicePtimeSdp,ucrVoiceWireBps,ucrVoicePtimeForBudget};",c);
