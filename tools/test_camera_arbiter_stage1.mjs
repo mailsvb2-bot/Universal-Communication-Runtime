@@ -1656,9 +1656,10 @@ await check("4255: complete delivery can support a floor only with matching curr
   }
 });
 await check("4257: incoming handover keeps the working outgoing camera with fresh SFU evidence",async()=>{
-  for(const mode of ["cached","clean","continued","no-break","track","receiver","epoch","pair","stale","missing",
+  for(const mode of ["cached","clean","long","continued","no-break","track","receiver","epoch","pair","stale","missing",
       "raw-loss","publisher-loss","remote-loss","video-loss","queue","wire","intent","cpu","no-return"]){
     const s=makeHarness(318811),h=H(s);
+    if(mode==="long")s.remote.sdp=s.c.ucrVoicePtimeSdp(s.remote.sdp,40);
     let step=0;
     const original=s.pc.getStats;
     s.pc.getStats=async()=>{
@@ -1670,9 +1671,10 @@ await check("4257: incoming handover keeps the working outgoing camera with fres
     s.c.ucrRtpReceipt=()=>{
       const epoch=step>=3&&mode==="epoch"?2n:1n;
       const loss=step<3||mode==="continued"||mode==="cached"&&step===3?4:mode==="remote-loss"?40:0;
-      const pm={sent:38,received:step>=3&&mode==="publisher-loss"?35:38,
+      const count=mode==="long"?19:38;
+      const pm={sent:count,received:step>=3&&mode==="publisher-loss"?35:count,
         since:s.now-775,at:s.now-(step>=3&&mode==="stale"?500:31)};
-      return {at:s.now,version:7,flowing:10,sent:38,delta:38,
+      return {at:s.now,version:7,flowing:10,sent:count,delta:count,
         publisherEpoch:epoch,publisherGeneration:1n,
         publisherMotion:step>=3&&mode==="missing"?null:pm,
         merge:mode==="cached"&&step===3?null:{publisherEpoch:epoch,publisherGeneration:1n,
@@ -1680,6 +1682,7 @@ await check("4257: incoming handover keeps the working outgoing camera with fres
     };
     await s.c.window.__ucrApplyNativeCameraIntent(null,true);
     const tick=st=>{
+      if(mode==="long"){st.aOut-=25;st.sealed-=25;st.sealedBytes-=25*158;}
       st.bwe=step?318811:NaN;
       st.remoteLoss=step<3||mode==="continued"||mode==="cached"&&step===3?4/256:mode==="remote-loss"?40/256:0;
       if(step===1)st.remoteLost++;
@@ -1707,7 +1710,7 @@ await check("4257: incoming handover keeps the working outgoing camera with fres
     }
     await s.step(1,tick);
     const q=h.quality;
-    const holds=["cached","clean","continued"].includes(mode);
+    const holds=["cached","clean","long","continued"].includes(mode);
     assert.equal(q.cameraArbiter.reason==="hold-receive-interruption",holds,mode+JSON.stringify(q.cameraArbiter));
     if(!holds)continue;
     for(;step<=4;step++){
@@ -1752,6 +1755,48 @@ await check("4257: count all packets in at most three disjoint publisher interva
       assert.equal(q.cameraArbiter.speechCarriesBase,false);
       await s.step(1,tick);
       assert.equal(q.target,0);
+    }
+  }
+});
+await check("4258: measure publisher delivery over time when Opus reduces the packet rate",async()=>{
+  for(const mode of ["live","direct","short","overlap","stale","echo","epoch","duplicate","unconfirmed","deficit","video","queue","wire","early"]){
+    const s=makeHarness(283490);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    s.pc.__ucrRecoveredPath={at:s.now-3000,pairId:"p",kind:"handover"};
+    let phase=0;
+    s.c.ucrRtpReceipt=()=>{
+      const last=phase>=2;
+      const epoch=last&&mode==="epoch"?2n:1n;
+      const pm={sent:!phase?23:last?20:19,received:!phase?22:last&&mode==="deficit"?17:18,
+        at:s.now-(last&&mode==="stale"?500:217),
+        since:s.now-(last&&mode==="short"?705:last&&mode==="overlap"?1100:950)};
+      return {version:7,flowing:10,at:s.now-217,publisherGeneration:1n,publisherEpoch:epoch,
+        publisherMotion:pm,merge:(last&&mode!=="direct"&&mode!=="duplicate"||!phase&&mode==="early")?null:
+          {raw:phase===1?9:15,merged:15,heldSerial:phase===1?5:0,
+          publisherGeneration:1n,publisherEpoch:epoch,reportSerial:last&&mode==="duplicate"?11:10+phase,observedAt:s.now-930}};
+    };
+    s.remote.sdp=s.c.ucrVoicePtimeSdp(s.remote.sdp,40);
+    const tick=st=>{
+      st.rtt=0.18;
+      if(mode!=="unconfirmed"){st.aOut-=25;st.sealed-=25;st.sealedBytes-=25*158;}
+      st.remoteLoss=15/256;
+      if(phase<2||mode!=="echo")st.remoteLost+=2;
+      st.aIn-=3;st.localLost=(st.localLost||0)+3;st.concealed+=2443;
+      st.videoLoss=!phase?17/256:phase===2&&mode==="video"?30/256:0;
+      if(mode==="wire"&&phase===2)st.bwe=70000;
+      if(mode==="queue"&&phase===2)st.jbMsPerTick=350;
+    };
+    for(;phase<3;phase++)await s.step(1,tick);
+    assert.equal(H(s).voice.budgetPtime,mode==="unconfirmed"?20:40,mode);
+    const q=H(s).quality;
+    const keep=mode==="live"||mode==="direct";
+    assert.equal(q.cameraArbiter.pooledDelivery,keep,mode+JSON.stringify(q.cameraArbiter));
+    if(keep){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,tick);
+      assert.equal(q.target,0,"a continuing deficit takes priority");
     }
   }
 });

@@ -5285,26 +5285,42 @@ function ucrStartNativeRtpHealth(pc){
     const pm=currentPublisherMotion;
     const priorFloor=prev?.deliveredFloor;
     const reportAdvance=priorFloor&&matchedWrite?(rrWrite.reportSerial-priorFloor.serial)>>>0:0;
-    const sameFloor=reportAdvance>0&&reportAdvance<0x80000000&&rrWrite.observedAt>priorFloor.observedAt&&
-      priorFloor.generation===rrWrite.publisherGeneration&&priorFloor.epoch===rrWrite.publisherEpoch&&
-      priorFloor.track===canonicalTrack&&priorFloor.sender===canonicalLiveSender&&cur.videoSender===prev.videoSender&&
+    const sameFloorOwner=!!priorFloor&&priorFloor.generation===receipt?.publisherGeneration&&
+      priorFloor.epoch===receipt?.publisherEpoch&&priorFloor.track===canonicalTrack&&
+      priorFloor.sender===canonicalLiveSender&&cur.videoSender===prev.videoSender&&
       priorFloor.pair===selectedPairId&&priorFloor.repair===repaired&&now>prev.at&&now-prev.at<=1500;
-    // At 50 packets/s, one packet can move a window across 92%. Keep at
-    // most two previously good, disjoint SFU observations. Do not retain
-    // the whole history, overlap windows or bank a borrowed observation.
-    const disjoint=sameFloor&&pm&&Number.isFinite(cur.rtt)&&cur.rtt>=0&&
+    const sameFloor=sameFloorOwner&&reportAdvance>0&&reportAdvance<0x80000000&&
+      rrWrite.observedAt>priorFloor.observedAt;
+    // Keep at most two previously good, disjoint SFU observations. Do not
+    // retain the whole history, overlap windows or bank a borrowed observation.
+    const disjoint=sameFloorOwner&&pm&&Number.isFinite(cur.rtt)&&cur.rtt>=0&&
       pm.since-priorFloor.window.at>=Math.max(100,cur.rtt*1000);
+    const extendFloor=disjoint&&sameFloor;
     if(matchedWrite&&canonicalFlowing&&quality===1&&qualityVideoCap===startupCameraBps&&
        canonicalSpeechHealthy&&canonicalWireRawOk&&canonicalDeliverySample===pm&&
        arbiterPubMotion&&cur.videoSender&&canonicalConcealmentOk){
       cur.deliveredFloor={track:canonicalTrack,sender:canonicalLiveSender,pair:selectedPairId,repair:repaired,
         generation:rrWrite.publisherGeneration,epoch:rrWrite.publisherEpoch,serial:rrWrite.reportSerial,
         observedAt:rrWrite.observedAt,directWrite:directWrite&&canonicalLoss<0.05,window:pm,
-        sent:pm.sent+(disjoint?priorFloor.window.sent:0),
-        received:pm.received+(disjoint?priorFloor.window.received:0)};
+        sent:pm.sent+(extendFloor?priorFloor.window.sent:0),
+        received:pm.received+(extendFloor?priorFloor.window.received:0)};
     }
-    const pooledDelivery=directWrite&&disjoint&&canonicalVeto==="motion-sample"&&canonicalDeliverySample===pm&&
-      pm.sent>=30&&pm.received<pm.sent&&pm.received>=Math.floor(pm.sent*0.92)&&
+    // A 750ms publisher window cannot produce 30 Opus packets at 40ms.
+    // Use media time only when measured sender cadence confirms the ptime.
+    // Keep the V7 minimum count even for long frames.
+    const floorPacketMs=packetMs>20&&Number.isFinite(health.voice.packetsPerSecond)&&
+      Math.abs(health.voice.packetsPerSecond-1000/packetMs)<=2?packetMs:20;
+    const publisherCovers=ms=>pm&&pm.at-pm.since>=ms&&pm.sent>=Math.max(12,Math.ceil(ms/floorPacketMs));
+    // The V7 publisher window advances independently of RR metadata. In
+    // the absence of a write, require BOTH preceding good windows with
+    // advancing reports plus fresh, independent browser feedback. Never
+    // substitute this for a stale, conflicting or replayed write.
+    const independentWindow=disjoint&&!rrWrite&&!mixed&&receipt?.version===7&&
+      priorFloor.sent>priorFloor.window.sent&&cur.aRemoteFresh&&!canonicalEcho&&
+      canonicalLoss!==null&&canonicalLoss<0.08&&cur.vRemoteFresh;
+    const pooledDelivery=disjoint&&(sameFloor&&directWrite||independentWindow)&&
+      canonicalVeto==="motion-sample"&&canonicalDeliverySample===pm&&publisherCovers(600)&&
+      pm.received<pm.sent&&pm.received>=Math.floor(pm.sent*0.92)&&
       (pm.received+priorFloor.received)/(pm.sent+priorFloor.sent)>=0.92;
     const shortProgress=directWrite&&sameFloor&&priorFloor.directWrite&&
       boundary?.since>=prev.at&&boundary.at-boundary.since>=150&&boundary.at-boundary.since<=450&&
@@ -5381,7 +5397,7 @@ function ucrStartNativeRtpHealth(pc){
     const liveFloorPath=canonicalTransportOk&&canonicalFlowing&&quality===1&&
       qualityVideoCap===startupCameraBps&&cur.pair==="succeeded"&&canonicalWireRawOk&&
       !health.quality.transformPressure&&cur.videoSender&&cur.audioReceiver&&
-      canonicalDeliverySample===pm&&arbiterLosslessUplink&&pm.sent>=24&&
+      canonicalDeliverySample===pm&&arbiterLosslessUplink&&publisherCovers(480)&&
       typeof receipt.publisherGeneration==="bigint"&&typeof receipt.publisherEpoch==="bigint"&&
       canonicalLoss!==null&&canonicalLoss<0.08&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.08&&
       !(receipt.merge?.raw>0)&&!(direction?.fraction>=0.08*256)&&videoLossCap>=1&&
