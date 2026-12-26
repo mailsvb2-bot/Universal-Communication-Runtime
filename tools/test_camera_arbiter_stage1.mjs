@@ -1160,4 +1160,42 @@ await check("sustained shortage stops video; only fresh same-path proof restores
   }
 });
 
+await check("primed camera survives one receipt boundary while the aggregate rebuilds", async () => {
+  for (const mode of ["boundary", "missing", "stale", "surplus", "deficit", "slow",
+    "low", "harm", "video", "speech", "cached", "contradicted", "repaired"]) {
+    const s = makeHarness(286910);
+    let sample;
+    s.c.ucrRtpReceipt = () => ({
+      version: 6, flowing: 1, delta: 13, at: s.now, motionSample: sample,
+      ...(mode === "contradicted" ? { motionIngress: { windows: 2, sent: 25, received: 18, since: s.now - 650, at: s.now - 100 } } : {}),
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(1, st => { st.bwe = NaN; });
+    await s.step(1, st => {
+      if (mode === "repaired") s.pc.__ucrRecoveredPath = { pairId: "p", at: s.now - 750 };
+      st.bwe = mode === "low" ? 85000 : 286910;
+      st.remoteLoss = mode === "speech" ? .13 : 7 / 256;
+      st.remoteLost += 1;
+      st.videoLoss = mode === "video" ? .3 : 10 / 256;
+      st.videoLost += 1;
+      if (mode === "harm") st.concealed += 3500;
+      if (mode === "cached") st.reportTimestamp = s.now - 1000;
+      if (mode !== "missing") {
+        const at = s.now - (mode === "stale" ? 451 : 221);
+        sample = { at, since: at - (mode === "slow" ? 500 : 250), sent: 12,
+          received: mode === "surplus" ? 14 : mode === "deficit" ? 11 : 13 };
+      }
+    });
+    const q = H(s).quality;
+    const held = q.cameraArbiter?.reason === "hold-primed-boundary";
+    assert.equal(held, mode === "boundary", mode + ": " + JSON.stringify(q.cameraArbiter));
+    if (held) {
+      assert.equal(s.cameraActive, true);
+      assert.equal(q.videoCapBps, 24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase, false);
+      await s.step(1, st => { st.remoteLost++; sample.at += 1000; sample.since += 1000; });
+      assert.notEqual(H(s).quality.cameraArbiter.reason, "hold-primed-boundary");
+    }
+  }
+});
 assert.equal(failures.length, 0, failures.join("\n"));

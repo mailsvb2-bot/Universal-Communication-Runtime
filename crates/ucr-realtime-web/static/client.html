@@ -5009,6 +5009,20 @@ function ucrStartNativeRtpHealth(pc){
       motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&now>=motion.at&&now-motion.at<=450);
     const arbiterStartupVideoOk=cur.vRemoteLoss!==null&&cur.vRemoteLoss<=85/256&&
       (!interval||(Number.isInteger(interval.lost)&&interval.lost<=1&&Number.isInteger(interval.fraction)&&Math.abs(interval.fraction/256-cur.vRemoteLoss)<1e-8&&Number.isFinite(interval.observedAt)&&now>=interval.observedAt&&now-interval.observedAt<=1500));
+    // A single audio packet may cross the local sampling boundary before
+    // the two-window aggregate is available. Preserve only a primed, actively
+    // encoding floor for this first decision. This sample never authorizes
+    // return, promotion, new speech proof or a second window of grace.
+    const boundary=receipt?.motionSample;
+    const primedBoundary=!motion&&!receipt?.publisherMotion&&!receipt?.fast&&
+      !!boundary&&Number.isInteger(boundary.sent)&&boundary.sent>=8&&boundary.sent<=60&&
+      (boundary.received===boundary.sent||boundary.received===boundary.sent+1)&&
+      boundary.since>=startupPrimeAt&&boundary.at-boundary.since>=150&&boundary.at-boundary.since<=450&&
+      now>=boundary.at&&now-boundary.at<=450&&lastSentVideoAt===now&&cur.sealedVideo>prev?.sealedVideo&&
+      cur.pair==="succeeded"&&arbiterDirectWireOk&&!health.audio.lossPressure&&
+      health.neteq.last?.concealedPct<5&&health.neteq.last?.discarded===0&&
+      cur.aRemoteFresh&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.03&&
+      cur.vRemoteFresh&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.05;
     const arbiterPrimedStartup=quality===null&&startupPrimedSender!==null&&!!startupPrimedTrack&&!repaired&&lastHandoverAt===null&&
       now-startedAt<=8000&&prev&&prev.at>=startupPrimeAt&&now-prev.at<=1500&&
       cur.sealedVideo>startupPrimeSealed&&lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
@@ -5016,13 +5030,13 @@ function ucrStartNativeRtpHealth(pc){
         !!cur.primeVideoSender&&cur.primeVideoSender===prev.primeVideoSender)&&
       pc.getSenders().some(s=>s===startupPrimedSender&&!s.__ucrScreen&&s.track===startupPrimedTrack&&s.track.enabled&&s.track.readyState==="live")&&
       outboundLevel>0&&!cur.aRemoteEcho&&severeLossTicks<=1&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&
-      videoLossCap>=1&&arbiterStartupVideoOk&&arbiterStartupIngress;
+      videoLossCap>=1&&arbiterStartupVideoOk&&(arbiterStartupIngress||primedBoundary);
     const arbiterHoldReason=!(arbiterTransportOk&&arbiterAudioOk&&arbiterWireOk)?null:
       arbiterSingleSpeechSpike?"hold-single-remote-speech":
       arbiterHandoverProvedUplink?"hold-handover-proved-uplink":
       arbiterBriefConsent?"hold-brief-consent-check":
       arbiterVideoFeedbackHold?"hold-video-feedback":
-      arbiterPrimedStartup?"hold-startup-primed":null;
+      arbiterPrimedStartup?(primedBoundary?"hold-primed-boundary":"hold-startup-primed"):null;
     const arbiterHoldBase=arbiterHoldReason!==null;
     // Stage 1h: one canonical base-camera verdict. Physical ownership is the
     // live camera sender/track, not quality (null/1/0), not a clean video RR,
