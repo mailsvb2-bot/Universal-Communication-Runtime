@@ -6144,7 +6144,7 @@ function ucrStartNativeRtpHealth(pc){
       boundedBaseSpeechOk&&canonicalWireRawOk&&cur.vRemoteFresh&&cur.vRemoteLoss!==null
       ?repairCadence?budgetedCadence(0.75,Math.min(10,qualityVideoFps??5)):
         cur.vRemoteLoss<0.01?budgetedCadence(0.8,cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08?10:8):
-        cur.vRemoteLoss<0.05&&canonicalFlowing?budgetedCadence(0.75,8):5
+        cur.vRemoteLoss<0.05&&canonicalFlowing&&moderateReceiveBase?budgetedCadence(0.75,Math.min(8,qualityVideoFps??5)):5
       :5;
     // The primed sender already runs at up to 12 fps. A first sparse
     // picture report has no previous cadence baseline. Preserve at most
