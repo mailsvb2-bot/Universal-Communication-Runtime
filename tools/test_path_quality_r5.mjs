@@ -4589,6 +4589,50 @@ await check("R15 startupVideoHold allows single-frame startup concealment <10% w
   }
 });
 
+await check("R15 one quantized speech boundary protects only a flowing base with independent delivery",async()=>{
+  for(const mode of ["remote","local","second-local","second-remote","worse-local","worse-remote","stale","queue","concealed","missing-repair"]){
+    const s=audioQueue(senderWithFeedback(270000)),pc=s.c.peer,raw=pc.getStats;
+    let received=400,lost=0,phase=false;
+    s.cameraInitiallyFlowing=true;s.fixedPackets=true;
+    pc.getStats=async()=>{
+      const rows=await raw();
+      Object.assign(rows.get("oa"),{id:"speech",ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",ssrc:18,pliCount:0});
+      Object.assign(rows.get("ia"),{id:"incoming",ssrc:19,packetsReceived:received,packetsLost:lost,packetsDiscarded:0,timestamp:s.now});
+      return rows;
+    };
+    const local=mode.includes("local");
+    s.c.ucrRtpReceipt=()=>({version:7,flowing:3,delta:8,at:s.now,
+      publisherMotion:{sent:38,received:local||!phase?38:36,since:s.now-750,at:s.now-(phase&&mode==="stale"?600:20)}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.noFeedback=true;received+=50;});
+    await s.step(2,(st,i)=>{st.bwe=270000;st.noFeedback=false;st.remoteLoss=local&&!i?5/256:0;st.remoteLost=0;st.videoLoss=0;received+=50;});
+    const q=H(s).quality;
+    assert.equal(q.target,1,mode+" precondition");
+    if(!local&&mode!=="missing-repair")pc.__ucrRecoveredPath={at:s.now-90,pairId:"p",kind:"handover"};
+    phase=true;
+    const edge=st=>{
+      if(local)st.reportTimestamp??=st.now-1000;
+      received+=local?44:47;lost+=local?(mode==="worse-local"?5:4):3;
+      st.remoteLoss=local?0:(mode==="worse-remote"?22:21)/256;st.remoteLost+=local?0:4;
+      st.videoLoss=local?0:9/256;
+      st.concealed+=mode==="concealed"?5500:2700;
+      if(mode==="queue")st.bufferMs=400;
+    };
+    await s.step(1,edge);
+    const keep=["local","remote","second-local","second-remote"].includes(mode);
+    assert.equal(q.cameraArbiter.reason==="hold-loss-boundary",keep,mode+JSON.stringify(q.cameraArbiter));
+    if(keep){
+      assert.equal(q.videoCapBps,24000);
+      if(mode.startsWith("second")){
+        await s.step(1,edge);
+        assert.notEqual(q.cameraArbiter.reason,"hold-loss-boundary",mode);
+        assert.equal(q.target,0,mode+" sustained pressure wins");
+        if(local)assert.equal(q.cameraArbiter.baseVeto,"local-speech");
+      }
+    }
+  }
+});
 await check("R15 mixedHandoverActive tolerates moderate <=8% receive loss and <8% handover video loss while rejecting severe loss",async()=>{
   for(const mode of ["moderate-5pct","severe-receive","severe-video"]){
     const s=audioQueue(senderWithFeedback(310355)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
