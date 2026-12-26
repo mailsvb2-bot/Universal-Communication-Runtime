@@ -1425,5 +1425,31 @@ await check("R15 live sampler notices same-ID relay changes and rejects actual d
   s.local.candidateType="host";await s.step(1);
   assert.equal(s.stopped,1);
 });
+await check("empty initial mandatory TURN gather retries once without preempting ICE checks",async()=>{
+  for(const mode of ["empty","checking","pair","candidate","gathering","offline","negotiating","connected-before","all","late"]){
+    const s=harness(),pc=s.c.peer,stats=pc.getStats;
+    pc.iceConnectionState=mode==="checking"?"checking":"new";
+    pc.connectionState="new";pc.__ucrEverConnected=mode==="connected-before";
+    pc.iceGatheringState=mode==="gathering"?"gathering":"complete";
+    s.c.navigator.onLine=mode!=="offline";
+    s.signaling=mode==="negotiating"?"have-remote-offer":"stable";
+    Object.assign(s.c.ucrIceGather,{iceTransportPolicy:mode==="all"?"all":"relay",firstRelayMs:null});
+    pc.getStats=async()=>{
+      const rows=await stats();
+      if(mode!=="pair"){rows.delete("p");delete rows.get("t").selectedCandidatePairId;}
+      return rows;
+    };
+    s.stalled=true;
+    await s.step(4);assert.equal(s.requests,0,mode);
+    if(mode==="late"||mode==="candidate")s.local.candidateType="relay";
+    if(mode==="late")s.c.ucrIceGather.firstRelayMs=3800;
+    await s.step(2);
+    assert.equal(s.requests,mode==="empty"?1:0,mode);
+    if(mode==="empty"){
+      await s.step(20);assert.equal(s.requests,1,"preserve backoff");
+      await s.step(4);assert.equal(s.requests,2);
+    }
+  }
+});
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("netswitch r6 regression: all checks passed");

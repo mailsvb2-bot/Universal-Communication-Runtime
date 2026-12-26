@@ -5233,28 +5233,38 @@ function ucrStartNativeRtpHealth(pc){
     const matchedWrite=rrWrite?.reportSerial>0&&rrWrite.publisherGeneration!=null&&rrWrite.publisherEpoch!=null&&
       rrWrite.publisherGeneration===receipt.publisherGeneration&&rrWrite.publisherEpoch===receipt.publisherEpoch&&
       rrWrite.observedAt>=canonicalRouteSince&&now>=rrWrite.observedAt&&now-rrWrite.observedAt<=1500&&
-      cur.aRemoteFresh&&!canonicalEcho&&canonicalLoss!==null&&canonicalLoss<0.05&&rrWrite.merged/256===canonicalLoss;
+      cur.aRemoteFresh&&!canonicalEcho&&canonicalLoss!==null&&canonicalLoss<0.08&&rrWrite.merged/256===canonicalLoss;
     const directWrite=matchedWrite&&rrWrite.heldSerial===0&&rrWrite.raw===rrWrite.merged;
     const priorFloor=prev?.deliveredFloor;
-    if(directWrite&&canonicalFlowing&&quality===1&&qualityVideoCap===startupCameraBps&&
+    if(matchedWrite&&canonicalLoss<0.05&&canonicalFlowing&&quality===1&&qualityVideoCap===startupCameraBps&&
        canonicalSpeechHealthy&&canonicalWireRawOk&&canonicalDeliverySample===currentPublisherMotion&&
        arbiterPubMotion&&cur.videoSender&&canonicalConcealmentOk){
       cur.deliveredFloor={track:canonicalTrack,sender:canonicalLiveSender,pair:selectedPairId,repair:repaired,
         generation:rrWrite.publisherGeneration,epoch:rrWrite.publisherEpoch,serial:rrWrite.reportSerial,
-        observedAt:rrWrite.observedAt};
+        observedAt:rrWrite.observedAt,directWrite,window:currentPublisherMotion};
     }
     const reportAdvance=priorFloor&&directWrite?(rrWrite.reportSerial-priorFloor.serial)>>>0:0;
-    const shortProgress=reportAdvance>0&&reportAdvance<0x80000000&&rrWrite.observedAt>priorFloor.observedAt&&
+    const sameFloor=reportAdvance>0&&reportAdvance<0x80000000&&rrWrite.observedAt>priorFloor.observedAt&&
       priorFloor.generation===rrWrite.publisherGeneration&&priorFloor.epoch===rrWrite.publisherEpoch&&
       priorFloor.track===canonicalTrack&&priorFloor.sender===canonicalLiveSender&&cur.videoSender===prev.videoSender&&
-      priorFloor.pair===selectedPairId&&priorFloor.repair===repaired&&now>prev.at&&now-prev.at<=1500&&
+      priorFloor.pair===selectedPairId&&priorFloor.repair===repaired&&now>prev.at&&now-prev.at<=1500;
+    // At 50 packets/s, three misses can move either side of 92% as a
+    // window varies by one packet. Count packets, not averages. Require
+    // separated SFU observations (including a transit margin), plus a
+    // new direct report. Never bank the pooled result for the next tick.
+    const pm=currentPublisherMotion;
+    const pooledDelivery=sameFloor&&canonicalVeto==="motion-sample"&&pm&&canonicalDeliverySample===pm&&
+      pm.sent>=30&&pm.received<pm.sent&&pm.received>=Math.floor(pm.sent*0.92)&&
+      Number.isFinite(cur.rtt)&&cur.rtt>=0&&pm.since-priorFloor.window.at>=Math.max(100,cur.rtt*1000)&&
+      (pm.received+priorFloor.window.received)/(pm.sent+priorFloor.window.sent)>=0.92;
+    const shortProgress=sameFloor&&priorFloor.directWrite&&
       boundary?.since>=prev.at&&boundary.at-boundary.since>=150&&boundary.at-boundary.since<=450&&
       now>=boundary.at&&now-boundary.at<=450&&boundary.received>=8&&boundary.received<boundary.sent&&
       cur.vRemoteFresh&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.05;
     // A matching held report can only cover a missing interval. A short
     // deficit requires an advancing, unmerged RR plus prior SFU proof.
     const matchedReportGap=canonicalVeto==="motion-sample"&&!canonicalDeliveryMeasured&&
-      !receipt?.publisherMotion&&!receipt?.motionIngress&&!receipt?.fast&&matchedWrite&&
+      !receipt?.publisherMotion&&!receipt?.motionIngress&&!receipt?.fast&&matchedWrite&&canonicalLoss<0.05&&
       receipt.at>=canonicalRouteSince&&now>=receipt.at&&now-receipt.at<=1500&&
       receipt.flowing>0&&receipt.sent>=8&&receipt.delta>=8&&receipt.delta<=receipt.sent+1&&
       receipt.delta/receipt.sent>=0.92&&
@@ -5262,7 +5272,7 @@ function ucrStartNativeRtpHealth(pc){
     const boundaryLossHold=outboundLevel>0&&!boundaryLossUsed&&
       canonicalFlowing&&quality===1&&health.quality.videoCapBps===startupCameraBps&&
       canonicalTransportOk&&cur.pair==="succeeded"&&canonicalWireRawOk&&
-      (matchedReportGap||(remoteEdge||localEdge)&&canonicalDeliveryOk&&canonicalDeliverySample.sent>=30)&&
+      (pooledDelivery||matchedReportGap||(remoteEdge||localEdge)&&canonicalDeliveryOk&&canonicalDeliverySample.sent>=30)&&
       health.audio.freshPlayout&&!health.audio.queuePressure&&
       !health.audio.lossUncertain&&canonicalConcealmentOk&&health.neteq.last.jbMs<300&&
       health.neteq.last.discarded===0&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<(matchedReportGap?0.08:0.05)&&videoLossCap>=1;
@@ -5507,7 +5517,7 @@ function ucrStartNativeRtpHealth(pc){
     health.quality.cameraArbiter={action:resumeFloor&&target===1?"return":arbiterHoldBase||floorHeld||boundaryLossHold?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
       reason:boundaryLossHold?(matchedReportGap?"hold-report-gap":"hold-loss-boundary"):resumeFloor&&target===1?"resume-floor":floorHeld&&!arbiterHoldBase?"hold-wire-dip":honestArbiterReason,
       priorFloor:!!priorFloor,reportAdvanced:reportAdvance>0&&reportAdvance<0x80000000,
-      shortDownshift:!!(boundaryLossHold&&shortProgress),
+      shortDownshift:!!(boundaryLossHold&&shortProgress),pooledDelivery:!!(boundaryLossHold&&pooledDelivery),
       target,baseVoiceReserve,baseWireCost,wireLowTicks:canonicalWireLowTicks,wireRawOk:canonicalWireRawOk,
       floorReadyMs:floorReady?now-floorPause.since:0,speechCarriesBase:!!speechCarriesBase,existingCamera:!!existingCamera,baseVeto:canonicalVeto,
       decisionContextReason:canonicalVeto==="decision-context"?decisionContextReasons:[],decisionContextHold:!!decisionContextHold};
@@ -5921,7 +5931,7 @@ function ucrStartNativeRtpHealth(pc){
       canonicalConcealmentOk&&!health.audio.lossPressure&&canonicalRecv?.exact&&canonicalRecv.lost<=0&&
       health.neteq.last.discarded<=canonicalRecv.received*0.08;
     lowCameraFps=Math.max(lowCameraFps,boundedBaseCadence,primedRepair?budgetedCadence(0.75,10):5);
-    if(boundaryLossHold&&shortProgress){
+    if(boundaryLossHold&&(shortProgress||pooledDelivery)){
       lowCameraFps=Math.min(qualityVideoFps??5,budgetedCadence(0.75,8));
     }
     // Allocate movement before optional detail. Increasing the image cap
@@ -6370,8 +6380,9 @@ function ucrStartNativeRtpHealth(pc){
       neteq:{samples:0,silentConcealed:0,events:0,inserted:0,removed:0,jbDelay:0,jbTarget:0,jbEmitted:0,outputAvailable:false,discarded:0,fec:null,jitterMs:0}};
     cur.vRemoteLoss=null;cur.vRemoteFresh=false;cur.vFreshReports=0;cur.vSinglePacketLoss=false;cur.pli=null;cur.videoSender=null;
     const seenReports=new Set();
-    let bestDelta=-1;
+    let bestDelta=-1,hasRelayCandidate=false;
     stats.forEach(r=>{
+      if(r.type==="local-candidate"&&r.candidateType==="relay")hasRelayCandidate=true;
       if(r.type==="remote-inbound-rtp"&&(r.kind==="audio"||r.kind==="video")&&
          Number.isFinite(r.fractionLost)&&Number.isFinite(r.timestamp)){
         const id=r.kind+":"+(r.id??r.localId??r.ssrc??"default"),prior=remoteReports.get(id);
@@ -6585,7 +6596,7 @@ function ucrStartNativeRtpHealth(pc){
     }
     if(!health.turn.checked&&pc.iceGatheringState==="complete"){
       health.turn.checked=true;
-      stats.forEach(r=>{if(r.type==="local-candidate"&&r.candidateType==="relay")health.turn.relayObserved=true;});
+      health.turn.relayObserved=hasRelayCandidate;
       if(!health.turn.relayObserved&&ucrIceGather.turnHasUrls)
         ucrRecordDiagnostic("TURN configured but no relay candidate gathered","webrtc");
     }
@@ -7091,7 +7102,17 @@ function ucrStartNativeRtpHealth(pc){
     if(cur.ice==="connected"||cur.ice==="completed"){notConnectedSince=0;connectWatchMs=12000;}
     else{
       if(!notConnectedSince)notConnectedSince=now;
-      if(owned()&&navigator.onLine&&!restarting&&now-notConnectedSince>=connectWatchMs&&now-lastRecoveryAt>=connectWatchMs){
+      // During initial relay-only setup a completed gather with no
+      // candidate cannot perform checks. Confirm across consecutive polls
+      // before requesting the existing ICE owner once. Keep normal backoff.
+      const emptyGather=connectWatchMs===12000&&!lastRecoveryAt&&!pc.__ucrEverConnected&&
+        cur.ice==="new"&&!pairId&&pc.signalingState==="stable"&&pc.iceGatheringState==="complete"&&
+        sampledGather?.iceTransportPolicy==="relay"&&sampledGather.turnHasUrls&&
+        sampledGather.firstRelayMs===null&&!hasRelayCandidate&&!health.turn.relayObserved;
+      if(emptyGather)cur.emptyGather=sampledGather;
+      const confirmedEmpty=emptyGather&&prev?.emptyGather===sampledGather&&elapsed>0&&elapsed<=1500;
+      const waitMs=confirmedEmpty?4000:connectWatchMs;
+      if(owned()&&navigator.onLine&&!restarting&&now-notConnectedSince>=waitMs&&now-lastRecoveryAt>=waitMs){
         const waitedS=Math.round((now-notConnectedSince)/1000);
         lastRecoveryAt=now;notConnectedSince=now;connectWatchMs=Math.min(30000,connectWatchMs*2);
         health.recovery.requests++;

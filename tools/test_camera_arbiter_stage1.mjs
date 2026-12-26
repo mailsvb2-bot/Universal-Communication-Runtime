@@ -1430,4 +1430,40 @@ await check("4251: exact independent subscriber interval attributes a merged los
     }
   }
 });
+await check("4252: disjoint SFU intervals retain the existing floor across one packet rounding boundary", async () => {
+  for(const mode of ["live","overlap","sustained","prior-loss","stale","echo","repair","epoch","pressure"]){
+    const s=makeHarness(351888);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    s.pc.__ucrRecoveredPath={at:s.now-5000,pairId:"p",kind:"handover"};
+    let phase=0,serial=1;
+    s.c.ucrRtpReceipt=()=>{
+      const epoch=phase&&mode==="epoch"?4n:3n;
+      return {publisherGeneration:7n,publisherEpoch:epoch,flowing:8,sent:37,delta:phase?34:35,at:s.now-661,
+        publisherMotion:{sent:37,received:phase?(mode==="sustained"?32:34):(mode==="prior-loss"?34:35),
+          since:s.now-(phase&&mode==="overlap"?1200:917),at:s.now-(mode==="stale"&&phase?460:197)},
+        merge:{raw:phase?15:10,merged:phase?15:12,heldSerial:phase?0:4,reportSerial:serial,
+          publisherGeneration:7n,publisherEpoch:epoch,observedAt:s.now-929}};
+    };
+    const tick=st=>{
+      if(!phase||mode!=="echo")serial++;
+      st.remoteLoss=(phase?15:12)/256;st.remoteLost+=phase?3:2;
+      st.localLost=(st.localLost||0)+(phase?4:2);st.aIn-=3;
+      st.concealed+=mode==="pressure"&&phase?5100:2500;
+    };
+    await s.step(3,tick);
+    phase=1;
+    if(mode==="repair")s.pc.__ucrRecoveredPath={...s.pc.__ucrRecoveredPath};
+    await s.step(1,tick);
+    const q=H(s).quality;
+    const keep=mode==="live";
+    assert.equal(q.cameraArbiter.pooledDelivery,keep,mode+JSON.stringify(q.cameraArbiter));
+    if(keep){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,tick);
+      assert.equal(q.target,0,"second low interval cannot borrow again");
+    }
+  }
+});
 assert.equal(failures.length, 0, failures.join("\n"));
