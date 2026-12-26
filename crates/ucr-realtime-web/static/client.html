@@ -5870,7 +5870,18 @@ function ucrStartNativeRtpHealth(pc){
       ?repairCadence?budgetedCadence(0.75,Math.min(10,qualityVideoFps??5)):
         cur.vRemoteLoss<0.01?budgetedCadence(0.8,cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08?10:8):5
       :5;
-    lowCameraFps=Math.max(lowCameraFps,boundedBaseCadence);
+    // The primed sender already runs at up to 12 fps. A first sparse
+    // picture report has no previous cadence baseline. Preserve at most
+    // 10 fps for this decision when two actual speech windows arrived,
+    // with the same conservative framing reserve as ongoing repairs.
+    const primedRepair=quality===null&&primedCamera&&!repaired&&lastHandoverAt===null&&
+      boundedBaseRouteLive&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
+      canonicalFlowing&&speechCarriesBase&&canonicalWireRawOk&&!health.quality.transformPressure&&
+      cur.aRemoteFresh&&canonicalLoss<0.05&&cur.vRemoteFresh&&cur.vRemoteLoss>=0.01&&arbiterStartupVideoOk&&
+      currentCadenceReceipt&&fast.received===fast.sent&&fast.since>=startupPrimeAt&&
+      canonicalConcealmentOk&&!health.audio.lossPressure&&canonicalRecv?.exact&&canonicalRecv.lost<=0&&
+      health.neteq.last.discarded<=canonicalRecv.received*0.08;
+    lowCameraFps=Math.max(lowCameraFps,boundedBaseCadence,primedRepair?budgetedCadence(0.75,10):5);
     // Allocate movement before optional detail. Increasing the image cap
     // may consume the headroom previously used for framing 15 fps. Keep the
     // verified cadence by shrinking only the VIDEO payload allocation, never

@@ -1286,4 +1286,28 @@ await check("moderate video loss keeps the bounded frame cadence with fresh spee
   await s.step(1, st => { st.videoLoss = .15; st.videoLost += 2; });
   assert.ok(q.videoFps <= 5, "high loss ends the cadence allowance");
 });
+await check("first sparse video RR cannot halve primed cadence with clean ingress and framing room", async () => {
+  for (const mode of ["live", "narrow", "queue", "slow", "discard", "stale"]) {
+    const s = makeHarness(230126);
+    s.c.ucrRtpReceipt = () => ({
+      version: 6, flowing: 1, at: s.now,
+      fast: {windows: 2, sent: 25, received: 25, since: s.now - 675, at: s.now - (mode === "stale" ? 600 : 175)},
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(1, st => { st.bwe = NaN; });
+    await s.step(1, st => {
+      st.bwe = mode === "narrow" ? 165000 : 230126;
+      st.remoteLoss = 12 / 256; st.remoteLost += 2;
+      st.videoLoss = 51 / 256; st.videoLost += 1;
+      st.discarded = mode === "discard" ? 10 : 4;
+      st.concealed += mode === "slow" ? 5500 : 3200;
+      if (mode === "queue") st.jbMsPerTick = 500;
+    });
+    const q = H(s).quality;
+    if (mode === "live") {
+      assert.equal(q.videoCapBps, 24000);
+      assert.ok(q.videoFps >= 8 && q.videoFps <= 10, String(q.videoFps));
+    } else assert.ok(!q.videoFps || q.videoFps <= 5, mode);
+  }
+});
 assert.equal(failures.length, 0, failures.join("\n"));
