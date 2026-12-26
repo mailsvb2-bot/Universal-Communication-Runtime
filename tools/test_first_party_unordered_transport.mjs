@@ -231,6 +231,25 @@ console.log("PASS: v2 loss/reorder/replay bounds, keyframe metadata, v1 fallback
   ctx.e2eeChannelV2.readyState="closing";now+=1000;request();
   assert.equal(sent.length,2,"closing channel is never used");
 }
+// Native decoder repair has a distinct bounded admission, not a bypass of
+// the generic reconnect throttle or of the canonical SFU keyframe owner.
+{
+  const sent=[];let now=10_000;
+  const ctx={...constants,window:{},Date:{now:()=>now},ucrNativeRtpMode:true,
+    e2eeV2LossCounters:{...constants.e2eeV2LossCounters},e2eeChannelV2:{readyState:"open",send:b=>sent.push(new TextDecoder().decode(b))}};
+  vm.runInNewContext(receiver,ctx);
+  const request=ctx.window.ucrRequestRemoteVideoKeyframe;
+  assert.equal(request(),true);
+  now+=999;assert.equal(request("authenticated-decoder-stall"),false);
+  now+=1;assert.equal(request("authenticated-decoder-stall"),true);
+  now+=1000;assert.equal(request(),false,"generic hint remains rate limited");
+  now+=4000;assert.equal(request(),true);
+  assert.deepEqual(sent,["UCRKFRQ1","UCRKFRQ1","UCRKFRQ1"]);
+  now+=1000;ctx.e2eeChannelV2.send=()=>{throw Error("channel closed");};
+  assert.equal(request("authenticated-decoder-stall"),false);
+  assert.equal(ctx.e2eeV2LossCounters.keyframeRequestsSent,3);
+  assert.equal(request("authenticated-decoder-stall"),false,"failed attempt still throttles");
+}
 console.log("ok keyframe feedback");
 
 

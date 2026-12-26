@@ -31,13 +31,13 @@ function heartbeatContext({restoreError=null,policyError=null,apiError=null}={})
     ui:{status:{}},body:()=>({}),setTimeout:()=>0,clearTimeout(){},AbortController,Date,Error,
     suspendDirectNetworkMedia:Object.assign(()=>false,{generation:null}),
     joinedDirectMediaLifetime:()=>true,
-    api:async()=>{if(apiError)throw apiError;return {json:async()=>({admission_state:"admitted",media_policy:{}})};},
+    api:async()=>{if(apiError)throw apiError;return {json:async()=>({ok:true,code:"alive",admission_state:"admitted",media_policy:{}})};},
     applyMediaPolicy:async()=>{if(policyError)throw policyError;},
     recoverSuspendedDirectMedia:async()=>{if(restoreError)throw restoreError;return true;},
     applyAdmissionState:async()=>{}};
   const from=html.indexOf("let ucrLastHeartbeatOkAt=0;"),to=html.indexOf("\n}\n",html.indexOf("async function heartbeat(){",from));
   assert.ok(from>=0&&to>from,"Missing actual browser function: heartbeat()");
-  vm.runInNewContext(classifier+html.slice(from,to)+"\n}\n;this.hb=heartbeat;this.ok=()=>ucrLastHeartbeatOkAt;",c);
+  vm.runInNewContext(classifier+html.slice(from,to)+"\n}\n;this.hb=heartbeat;this.reprobe=ucrReprobeSuspendedNow;this.ok=()=>ucrLastHeartbeatOkAt;",c);
   return c;
 }
 
@@ -58,6 +58,24 @@ await check("P1-1 nested server status stays a server verdict",async()=>{
   assert.equal(t2.status,401);assert.notEqual(t2.code,"local_media_failure");
 });
 
+await check("E01: incomplete gateway response never completes the heartbeat",async()=>{
+  for(const response of [
+    new Response("<html>Temporarily unavailable</html>"),
+    Response.json({ok:true,code:"alive"}),
+    Response.json({ok:true,code:"alive",admission_state:"unknown"}),
+  ]){
+    const c=heartbeatContext(),states=[];
+    c.ucrRecordDiagnostic=()=>{};
+    c.api=async()=>response;
+    c.applyMediaPolicy=async()=>states.push("policy");
+    c.applyAdmissionState=async state=>states.push(state);
+    await assert.rejects(c.hb(),error=>error.code==="heartbeat_response_unavailable");
+    assert.equal(c.ok(),0);
+    assert.deepEqual(states,[]);
+    assert.equal(c.heartbeatInFlight,false);
+  }
+});
+
 await check("R12: local restore deadline is independent of HTTP authorization",async()=>{
   const c=heartbeatContext();const timers=new Map();let id=0,release,failures=[];
   c.setTimeout=(fn,ms)=>{timers.set(++id,{fn,ms});return id;};c.clearTimeout=id=>timers.delete(id);
@@ -71,7 +89,7 @@ await check("R12: local restore deadline is independent of HTTP authorization",a
 });
 await check("R12: withdrawal precedes asynchronous policy publication",async()=>{
   const c=heartbeatContext();const order=[];
-  c.api=async()=>({json:async()=>({admission_state:"closed",media_policy:{}})});
+  c.api=async()=>({json:async()=>({ok:true,code:"alive",admission_state:"closed",media_policy:{}})});
   c.applyAdmissionState=async()=>{order.push("closed");};c.applyMediaPolicy=async()=>{order.push("policy");};
   await c.hb();assert.deepEqual(order,["closed","policy"]);
 });
@@ -79,6 +97,7 @@ function ownerContext(){
   const st={ended:[],suspended:0,retries:0,counts:[],events:[],ticks:0,timers:[]};
   const c={sessionActive:true,sessionLifecycleGeneration:7,claims:{call_id:"fp-m-1",expires:Date.now()+3600e3},
     heartbeatInFlight:false,navigator:{onLine:true},Date,
+    ucrHeartbeatDeadlineAt:0,ucrActiveHeartbeatProbe:null,ucrHeartbeatBackoff:{generation:-1,until:0},HEARTBEAT_AUTH_TIMEOUT_MS:12000,
     joinedDirectMediaLifetime:()=>c.claims.call_id.startsWith("fp-m-"),
     endUnverifiedMedia:(g,msg,auto)=>{st.ended.push({msg,auto:!!auto});},
     suspendDirectNetworkMedia:Object.assign(()=>{st.suspended++;return c.joinedDirectMediaLifetime();},{generation:null}),
@@ -124,6 +143,20 @@ await check("P1-1 owner: server verdicts unchanged",async()=>{
   assert.match(html,/heartbeatTimer=setInterval\(ucrHeartbeatTick,interval\);/);
   assert.equal((html.match(/heartbeat\(\)\.catch\(e=>ucrHandleHeartbeatFailure\(generation,e\)\)/g)||[]).length,3);
 });
+await check("C04: only confirmed lost admission permits fresh Join",async()=>{
+  for(const [code,auto] of [["heartbeat_session_lost",true],["heartbeat_join_superseded",false],
+                           ["heartbeat_rejected",false],["request_failed",false]]){
+    const st=ownerContext();
+    st.c.fail(7,{status:409,code});
+    assert.equal(st.ended.length,1);
+    assert.equal(st.ended[0].auto,auto,code);
+  }
+  const st=ownerContext();
+  st.c.fail(7,{status:503,code:"heartbeat_unavailable"});
+  assert.equal(st.ended.length,0,"backend unavailability is not session expiry");
+  assert.equal(st.suspended,1);
+});
+
 await check("P1-2 fast resume 1/2/4 s",async()=>{
   const st=ownerContext();
   st.c.suspendDirectNetworkMedia.generation=7;
@@ -174,6 +207,83 @@ await check("R9: interface change wakes suspended canonical heartbeat",async()=>
   c.navigator.onLine=true;c.suspendDirectNetworkMedia.generation=null;c.mediaActive=true;
   c.navigator.connection.type="cellular";listener();assert.equal(routeRetries,1);
 });
+await check("B02: an active route change fences a hung fetch without interrupting good media",async()=>{
+  const c=heartbeatContext();const requests=[],timers=new Map();let id=0,applied=0;
+  c.mediaActive=true;c.setTimeout=(fn,ms)=>{timers.set(++id,{fn,ms});return id;};
+  c.clearTimeout=id=>timers.delete(id);
+  c.ucrRecordDiagnostic=()=>{};
+  const runs=[];c.ucrHeartbeatTick=()=>{runs.push(c.hb());};
+  c.api=async(_path,_body,signal)=>new Promise(resolve=>requests.push({resolve,signal}));
+  c.applyMediaPolicy=async()=>{applied++;};
+  const admitted={json:async()=>({ok:true,code:"alive",admission_state:"admitted",media_policy:{}})};
+  const older=c.hb();
+  assert.equal(requests.length,1);
+  assert.equal(c.reprobe("network interface changed"),true);
+  assert.equal(requests.length,2,"new HTTPS request begins within the same event");
+  assert.equal(requests[0].signal.aborted,true);
+  assert.equal(requests[1].signal.aborted,false);
+  assert.equal(c.mediaActive,true);
+  assert.equal([...timers.values()][0].ms,2500);
+  c.reprobe("browser online");
+  assert.equal(requests.length,2,"do not overlap the active probe");
+  ++c.sessionLifecycleGeneration;++c.heartbeatRequestGeneration;c.sessionActive=false;
+  requests[0].resolve(admitted);requests[1].resolve(admitted);
+  await Promise.all([older,...runs]);
+  assert.equal(applied,0,"neither request can apply a late admission after Leave");
+});
+
+await check("B02: Retry-After retains healthy media only inside the original absolute deadline",async()=>{
+  const c=heartbeatContext();let now=10000,writes=0,stops=0,timerId=0;
+  const timers=new Map();
+  c.Date={now:()=>now};
+  c.mediaActive=true;c.ucrRecordDiagnostic=()=>{};
+  c.setTimeout=(fn,ms)=>{timers.set(++timerId,{fn,ms,at:now+ms});return timerId;};
+  c.clearTimeout=id=>timers.delete(id);
+  c.suspendDirectNetworkMedia=Object.assign(()=>{stops++;c.mediaActive=false;return true;},{generation:null});
+  c.api=async()=>{
+    writes++;
+    throw Object.assign(new Error("rate limited"),{status:429,retryAfterMs:20000});
+  };
+  vm.runInNewContext(section("function ucrHeartbeatTick(){","// Canonical Device registration"),c);
+  c.reprobe("network interface changed");
+  for(let n=0;n<10;n++)await Promise.resolve();
+  assert.equal(writes,1);assert.equal(stops,0);assert.equal(c.mediaActive,true);
+  assert.equal(timers.size,1);
+  const [[id,timer]]=[...timers];
+  assert.equal(timer.at,22000,"Retry-After cannot extend capture authorization");
+  now=14000;c.reprobe("browser online");
+  assert.equal(writes,1,"do not bypass provider backoff on another network hint");
+  now=22000;timers.delete(id);timer.fn();
+  assert.equal(writes,1);assert.equal(stops,1);assert.equal(c.mediaActive,false);
+});
+
+await check("B02: bounded failed HTTPS attempts do not tear down still-authorized RTP",async()=>{
+  const c=heartbeatContext();let now=10000,writes=0,stops=0,timerId=0,applied=0;
+  const timers=new Map(),settle=async()=>{for(let n=0;n<16;n++)await Promise.resolve();};
+  c.Date={now:()=>now};
+  c.Math={min:Math.min,max:Math.max,floor:Math.floor,random:()=>0};
+  c.mediaActive=true;c.ucrRecordDiagnostic=()=>{};
+  c.setTimeout=(fn,ms)=>{timers.set(++timerId,{fn,at:now+ms});return timerId;};
+  c.clearTimeout=id=>timers.delete(id);
+  c.suspendDirectNetworkMedia=Object.assign(()=>{stops++;return true;},{generation:null});
+  c.applyMediaPolicy=async()=>{applied++;};
+  c.api=async()=>{
+    if(++writes===2)return new Response("<html>Gateway restarting</html>");
+    if(writes<=3)throw Object.assign(new Error("network timeout"),{name:"TimeoutError"});
+    return {json:async()=>({ok:true,code:"alive",admission_state:"admitted",media_policy:{}})};
+  };
+  vm.runInNewContext(section("function ucrHeartbeatTick(){","// Canonical Device registration"),c);
+  c.reprobe("network interface changed");await settle();
+  for(const delay of [1000,2000,4000]){
+    assert.equal(timers.size,1);
+    const [[id,timer]]=[...timers];
+    assert.equal(timer.at-now,delay);
+    now=timer.at;timers.delete(id);timer.fn();await settle();
+  }
+  assert.equal(writes,4);assert.equal(stops,0);assert.equal(applied,1);
+  assert.equal(c.mediaActive,true);assert.equal(timers.size,0);
+});
+
 await check("diagnostics: resume duration",async()=>{
   const c={window:{__ucrRecoveryTotals:{}},Date};
   vm.runInNewContext(section("function ucrCountRecovery(kind,reason){","\n}\n")+"\n}\n"+section("function ucrRecordResume(since){","\n}\n")+"\n}\nthis.r=ucrRecordResume;",c);

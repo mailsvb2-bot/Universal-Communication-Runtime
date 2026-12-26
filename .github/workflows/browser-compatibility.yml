@@ -5,6 +5,11 @@ on:
   push:
     branches: [main, cursor/local-room-1b1d]
   workflow_dispatch:
+    inputs:
+      full_udp_loss_matrix:
+        description: Run all nine browser UDP loss/RTT pairs instead of three
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -313,10 +318,13 @@ jobs:
           python3 -m pip install --only-binary=:all: --require-hashes --target "$RUNNER_TEMP/driver" \
             -r tools/requirements-turn-probe.txt
           # Extract verified packages without installing or starting a system relay.
-          if ! command -v turnserver; then
+          packages=()
+          command -v turnserver || packages+=(coturn)
+          command -v certutil || packages+=(libnss3-tools)
+          if (( ${#packages[@]} )); then
             mkdir -p "$RUNNER_TEMP/archives/partial"
             bash tools/ci_install_apt_packages.sh --download-only \
-              -o "Dir::Cache::archives=$RUNNER_TEMP/archives" coturn
+              -o "Dir::Cache::archives=$RUNNER_TEMP/archives" "${packages[@]}"
             for package in "$RUNNER_TEMP"/archives/*.deb; do
               dpkg-deb --extract "$package" "$RUNNER_TEMP/turn"
             done
@@ -324,19 +332,66 @@ jobs:
           fi
       - name: Exchange OpenMLS-protected Opus and VP8 across lost TURN allocations
         shell: bash
+        env:
+          UCR_FULL_LOSS_MATRIX: ${{ inputs.full_udp_loss_matrix }}
         run: |
           set -euo pipefail
           export PYTHONPATH="$RUNNER_TEMP/driver"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           command -v turnserver
+          command -v certutil
+          node --test tools/test_turn_camera_report.mjs
+          python3 -m unittest tools.test_rtp_turn_handover tools.test_rtp_qoe_evidence
+          mkdir -p "$RUNNER_TEMP/qoe-raw" "$RUNNER_TEMP/qoe-evidence"
+          # Run every case even if an earlier trial fails. The two profiles
+          # that previously flapped get two independent calls. This is not a
+          # retry: any failed trial still fails the job.
+          result=0
           run_handover() {
-            cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
-              --test rtp_turn_handover -- --ignored --nocapture
+            local label="$1"
+            echo "handover_trial=$label started"
+            local rc=0
+            if UCR_NATIVE_TWCC_DIAGNOSTICS=1 UCR_NATIVE_TWCC_CURRENT_PROOF=1 cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
+                --test rtp_turn_handover -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/qoe-raw/$label.log"; then
+              echo "handover_trial=$label passed"
+            else
+              rc=$?
+              echo "handover_trial=$label failed"
+              result=1
+            fi
+            if ! python3 tools/rtp_qoe_evidence.py fixture-trial --label "$label" --sha "$GITHUB_SHA" \
+                --exit-code "$rc" --log "$RUNNER_TEMP/qoe-raw/$label.log" \
+                --output "$RUNNER_TEMP/qoe-evidence/$label.json"; then
+              result=1
+            fi
           }
-          run_handover
-          UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover
-          UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_DOWNLINK=1 run_handover
-          UCR_TEST_PASSIVE_HANDOVER=1 UCR_TEST_LONG_HANDOVER=1 run_handover
+          run_handover tcp-default
+          UCR_TEST_SILENT_UPLINK=1 UCR_TEST_REPEAT_LOSS=1 run_handover tcp-silent-uplink
+          UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_DOWNLINK=1 run_handover tcp-silent-downlink-140-1
+          UCR_TEST_RTT_MS=140 UCR_TEST_SILENT_DOWNLINK=1 run_handover tcp-silent-downlink-140-2
+          UCR_TEST_PASSIVE_HANDOVER=1 UCR_TEST_LONG_HANDOVER=1 run_handover tcp-passive-long
+          UCR_TEST_BROWSER_RELAY=udp run_handover udp-default
+          UCR_TEST_BROWSER_RELAY=tls run_handover tls-default
+          UCR_TEST_BROWSER_RELAY=udp UCR_TEST_LOST_SDP_REPLY=1 run_handover udp-lost-sdp-reply
+          UCR_TEST_BROWSER_RELAY=udp UCR_TEST_HTTPS_ISOLATION=1 run_handover udp-https-isolation
+          trials=(1:40 3:100 5:180)
+          if [[ "$UCR_FULL_LOSS_MATRIX" == "true" ]]; then
+            trials=(1:40 1:100 1:180 3:40 3:100 3:180 5:40 5:100 5:180)
+          fi
+          for profile in "${trials[@]}"; do
+            UCR_TEST_BROWSER_RELAY=udp UCR_TEST_RTP_LOSS_PCT="${profile%:*}" UCR_TEST_RTT_MS="${profile#*:}" \
+              run_handover "udp-${profile%:*}-${profile#*:}-1"
+          done
+          UCR_TEST_BROWSER_RELAY=udp UCR_TEST_RTP_LOSS_PCT=5 UCR_TEST_RTT_MS=180 run_handover udp-5-180-2
+          exit "$result"
+      - name: Upload numeric fixture evidence (not physical acceptance)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r15-fixture-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/qoe-evidence/*.json
+          if-no-files-found: warn
+
 
   desktop-safari:
     name: desktop-safari

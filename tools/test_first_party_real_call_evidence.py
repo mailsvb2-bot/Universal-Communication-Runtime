@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Only measured two-device user journeys can pass real-call quality."""
+import hashlib
 import importlib.util
+import json
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from copy import deepcopy
@@ -275,6 +280,275 @@ class RealCallEvidenceTest(TestCase):
         a["recentEvents"] = []
         with self.assertRaisesRegex(gate.EvidenceError, "timing evidence missing"):
             gate.quality_gate(a, fixture(), 90, 120)
+
+
+class HandoverSeriesTest(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def trial(self, index, mode="recovered"):
+        marker = f"stand-{index}"
+        row = dict(marker=marker, independent_session=f"session-{index}", status=mode)
+        if mode != "recovered":
+            return row
+        row.update(path_available_ms=2000, endpoints={})
+        for role in ("computer", "phone"):
+            export = RealCallEvidenceTest.native_fixture()
+            export["ice"].update(privacyMode="private", iceTransportPolicy="relay",
+                                 localCandidateType="relay", observedPolicy="relay",
+                                 selectedAt=export["videoFrames"]["lastRenderedAt"], relayEvidence="relay",
+                                 relayProtocol="udp")
+            export["nativeRtpHealth"]["path"] = {"localType": "relay"}
+            export["recoveryTotals"].update(relaySamples=12, unverifiedRelaySamples=0)
+            export["_fixture"] = f"{marker}:{role}"
+            data = json.dumps(export).encode()
+            name = f"{marker}-{role}.json"
+            (self.root / name).write_bytes(data)
+            row["endpoints"][role] = dict(
+                marker=marker, role=role, device=f"fixture-{role}", diagnostics=name,
+                device_clock_correction_ms=0, export_sha256=hashlib.sha256(data).hexdigest(),
+                audio=dict(last_good_end_ms=1000, first_good_start_ms=2300, continuous_until_ms=3300),
+                video=dict(last_good_end_ms=900, first_good_start_ms=2500, continuous_until_ms=3500),
+            )
+        row["stand_capture_utc"] = export["capturedAt"]
+        return row
+
+    def evaluate(self, trials, profile="restored-path"):
+        return gate.handover_series(dict(schema="ucr.handover-measurements.v1", profile=profile,
+            revision="ab" * 20, started=len(trials), trials=trials), self.root)
+
+    def _bind(self, trial, revision="ab" * 20, assets="cd" * 16, role=None):
+        for who, endpoint in trial["endpoints"].items():
+            if role and role != who:
+                continue
+            path = self.root / endpoint["diagnostics"]
+            data = json.loads(path.read_bytes())
+            data["releaseEvidence"] = {"sourceSha":revision,"assetRevision":assets}
+            blob = json.dumps(data).encode()
+            path.write_bytes(blob)
+            endpoint["export_sha256"] = hashlib.sha256(blob).hexdigest()
+
+    def test_binding_detects_wrong_source_mixed_assets_and_absent_metadata(self):
+        a,b = self.trial(1),self.trial(2)
+        self._bind(a)
+        self.assertEqual(self.evaluate([a,b])["release_binding"]["gate"],"unverified")
+        self._bind(b)
+        proof = self.evaluate([a,b])["release_binding"]
+        self.assertEqual(proof,{"gate":"pass","bound_recovered_endpoints":4,
+                                "recovered_endpoints":4,"asset_revision":"cd"*16})
+        self._bind(b,revision="12"*20,role="phone")
+        with self.assertRaisesRegex(gate.EvidenceError,"another source revision"):
+            self.evaluate([a,b])
+        self._bind(b,assets="34"*16)
+        with self.assertRaisesRegex(gate.EvidenceError,"mixed source-bound assets"):
+            self.evaluate([a,b])
+
+    def test_release_binding_required_by_cli_never_uses_declared_sha_alone(self):
+        trials = [self.trial(i) for i in range(100)]
+        path = self.root / "series.json"
+        manifest = dict(schema="ucr.handover-measurements.v1", profile="restored-path",
+                        revision="ab"*20, started=len(trials), trials=trials)
+        path.write_text(json.dumps(manifest))
+        cmd = [sys.executable,str(FILE),"--handover-series",str(path),"--require-revision-binding"]
+        result = subprocess.run(cmd,check=False,capture_output=True,text=True)
+        self.assertEqual(result.returncode,1)
+        self.assertEqual(json.loads(result.stdout)["release_binding"]["gate"],"unverified")
+        for trial in trials:
+            self._bind(trial)
+        path.write_text(json.dumps(manifest))
+        result = subprocess.run(cmd,check=False,capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(json.loads(result.stdout)["release_binding"]["bound_recovered_endpoints"],200)
+
+    def test_short_series_reports_total_and_after_availability_but_is_insufficient(self):
+        report = self.evaluate([self.trial(1)])
+        self.assertEqual(report["series_gate"], "insufficient_data")
+        audio = report["directions"]["received_by_phone"]["audio"]
+        self.assertEqual(audio["p95_ms"], 300)
+        self.assertEqual(audio["total_pause"]["p95_ms"], 1300)
+        overlap = self.evaluate([self.trial(1)], "overlap")
+        self.assertEqual(overlap["directions"]["received_by_phone"]["audio"]["p95_ms"], 1300)
+        self.assertEqual(overlap["directions"]["received_by_phone"]["confirmed_turn_protocols"]["udp"], 1)
+        with self.assertRaisesRegex(gate.EvidenceError, "TLS not observed"):
+            self.evaluate([self.trial(1)], "tls-fallback")
+
+    def test_failures_are_infinity_not_discarded(self):
+        trials = [self.trial(i, "failed" if i >= 94 else "recovered") for i in range(100)]
+        report = self.evaluate(trials)
+        self.assertEqual(report["series_gate"], "fail")
+        direction = report["directions"]["received_by_computer"]
+        self.assertEqual(direction["audio"]["p95_ms"], "infinite")
+        self.assertEqual(direction["in_target_fraction"], .94)
+        trials[-1] = self.trial(99, "missing")
+        report = self.evaluate(trials)
+        self.assertEqual(report["series_gate"], "insufficient_data")
+        self.assertEqual(report["outcomes"]["missing"], 1)
+        self.assertEqual(report["success_fraction"], .94)
+        for i in range(94, 100):
+            trials[i] = self.trial(i)
+        self.assertEqual(self.evaluate(trials)["series_gate"], "pass")
+
+    def test_reliability_is_separate_from_latency_and_includes_every_started_trial(self):
+        trials = [self.trial(i) for i in range(600)]
+        preliminary = self.evaluate(trials[:100])
+        self.assertEqual(preliminary["series_gate"], "pass")
+        self.assertEqual(preliminary["success_fraction"], 1.0)
+        self.assertEqual(preliminary["reliability"]["gate"], "insufficient_data")
+        self.assertAlmostEqual(preliminary["reliability"]["lower_bound"], .97048695, places=7)
+
+        report = self.evaluate(trials)
+        self.assertEqual(report["reliability"]["gate"], "pass")
+        self.assertGreaterEqual(report["reliability"]["lower_bound"], .995)
+        self.assertEqual(report["both_directions_in_target_attempts"], 600)
+        trials[-1] = self.trial(599, "failed")
+        report = self.evaluate(trials)
+        self.assertEqual(report["series_gate"], "pass")
+        self.assertEqual(report["reliability"]["gate"], "fail")
+        self.assertAlmostEqual(report["reliability"]["lower_bound"], .99211818, places=6)
+        trials[-1] = self.trial(599, "missing")
+        report = self.evaluate(trials)
+        self.assertEqual(report["reliability"]["gate"], "insufficient_data")
+        self.assertIsNone(report["reliability"]["lower_bound"])
+        self.assertEqual(report["both_directions_in_target_fraction"], 599 / 600)
+
+    def test_joint_count_requires_both_receivers_in_the_same_attempt(self):
+        first, second = [self.trial(i) for i in range(2)]
+        for trial, role in [(first, "phone"), (second, "computer")]:
+            trial["endpoints"][role]["audio"].update(first_good_start_ms=5500, continuous_until_ms=6500)
+        report = self.evaluate([first, second])
+        self.assertEqual(report["directions"]["received_by_computer"]["in_target_attempts"], 1)
+        self.assertEqual(report["directions"]["received_by_phone"]["in_target_attempts"], 1)
+        self.assertEqual(report["both_directions_in_target_attempts"], 0)
+
+    def paired_manifest(self, trials, revision):
+        return dict(schema="ucr.handover-measurements.v1", profile="restored-path",
+                    revision=revision * 40, started=len(trials), trials=trials, measurement_conditions={
+                        "scenario_id": "wifi-to-lte-uplink", "trace_sha256": "c" * 64,
+                        "computer": {"label": "fixture-computer", "model": "Test Desktop",
+                                     "os": "Windows 11 24H2", "browser": "Chrome 150.0"},
+                        "phone": {"label": "fixture-phone", "model": "Test Phone",
+                                  "os": "Android 15", "browser": "Chrome 150.0"},
+                    })
+
+    def compare(self, baseline, candidate):
+        return gate.compare_handover_series(baseline, self.root, candidate, self.root)
+
+    def test_paired_cli_reports_deltas_by_direction_and_keeps_absolute_gate(self):
+        old = self.paired_manifest(
+            [self.trial(i, "failed" if i >= 94 else "recovered") for i in range(100)], "a",
+        )
+        new = self.paired_manifest([self.trial(i) for i in range(100, 200)], "b")
+        a, b = self.root / "r14.json", self.root / "r15.json"
+        a.write_text(json.dumps(old))
+        b.write_text(json.dumps(new))
+        cmd = [sys.executable, str(FILE), "--handover-series", str(b), "--baseline-handover-series", str(a)]
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["comparison"], "complete")
+        self.assertEqual(report["baseline"]["outcomes"]["failed"], 6)
+        self.assertEqual(report["candidate"]["outcomes"]["failed"], 0)
+        self.assertEqual(report["p95_by_direction"]["received_by_computer"]["audio"]["profile_p95"], {
+            "baseline_ms": "infinite", "candidate_ms": 300, "delta_ms": None, "relation": "better",
+        })
+        slower = deepcopy(new)
+        for trial in slower["trials"]:
+            trial["endpoints"]["phone"]["audio"].update(first_good_start_ms=5500, continuous_until_ms=6500)
+        b.write_text(json.dumps(slower))
+        rejected = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertEqual(json.loads(rejected.stdout)["candidate"]["series_gate"], "fail")
+        b.write_text(json.dumps(new))
+        old = self.paired_manifest([self.trial(i) for i in range(100)], "a")
+        for trial in new["trials"]:
+            trial["endpoints"]["phone"]["audio"].update(first_good_start_ms=2400, continuous_until_ms=3400)
+            trial["endpoints"]["computer"]["video"].update(first_good_start_ms=2400, continuous_until_ms=3400)
+        deltas = self.compare(old, new)["p95_by_direction"]
+        self.assertEqual(deltas["received_by_phone"]["audio"]["profile_p95"]["delta_ms"], 100)
+        self.assertEqual(deltas["received_by_computer"]["video"]["total_pause_p95"]["delta_ms"], -100)
+
+        old["trials"][-1] = self.trial(99, "missing")
+        a.write_text(json.dumps(old))
+        incomplete = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        self.assertEqual(incomplete.returncode, 1)
+        self.assertEqual(json.loads(incomplete.stdout)["comparison"], "insufficient_data")
+        self.assertEqual(json.loads(incomplete.stdout)["p95_by_direction"], {})
+
+    def test_paired_series_rejects_different_stand_and_shared_trials(self):
+        old = self.paired_manifest([self.trial(1)], "a")
+        new = self.paired_manifest([self.trial(2)], "b")
+        for key, replacement in (("trace_sha256", "d" * 64), ("scenario_id", "lte-to-wifi")):
+            mismatch = deepcopy(new)
+            mismatch["measurement_conditions"][key] = replacement
+            with self.assertRaisesRegex(gate.EvidenceError, "same scenario, trace"):
+                self.compare(old, mismatch)
+        with self.assertRaisesRegex(gate.EvidenceError, "same scenario, trace"):
+            self.compare(old, {**new, "profile": "overlap"})
+        wrong_browser = deepcopy(new)
+        wrong_browser["measurement_conditions"]["phone"]["browser"] = "Chrome 151.0"
+        with self.assertRaisesRegex(gate.EvidenceError, "same scenario, trace"):
+            self.compare(old, wrong_browser)
+        wrong_phone = deepcopy(new)
+        wrong_phone["trials"][0]["endpoints"]["phone"]["device"] = "wrong-device"
+        with self.assertRaisesRegex(gate.EvidenceError, "do not match"):
+            self.compare(old, wrong_phone)
+        self.assertEqual(self.compare(old, new)["comparison"], "insufficient_data")
+        with self.assertRaisesRegex(gate.EvidenceError, "different tested revisions"):
+            self.compare(old, {**new, "revision": old["revision"]})
+        repeated_session = deepcopy(new)
+        repeated_session["trials"][0]["independent_session"] = old["trials"][0]["independent_session"]
+        with self.assertRaisesRegex(gate.EvidenceError, "independent sessions"):
+            self.compare(old, repeated_session)
+        reused_export = deepcopy(new)
+        for key in ("diagnostics", "export_sha256"):
+            reused_export["trials"][0]["endpoints"]["phone"][key] = old["trials"][0]["endpoints"]["phone"][key]
+        with self.assertRaisesRegex(gate.EvidenceError, "reused diagnostics"):
+            self.compare(old, reused_export)
+
+    def test_pairing_missing_device_duplicate_session_and_reused_export_fail_closed(self):
+        trial = self.trial(1)
+        no_phone = deepcopy(trial)
+        del no_phone["endpoints"]["phone"]
+        with self.assertRaisesRegex(gate.EvidenceError, "two marked"):
+            self.evaluate([no_phone])
+        wrong_marker = deepcopy(trial)
+        wrong_marker["endpoints"]["phone"]["marker"] = "previous-trial"
+        with self.assertRaisesRegex(gate.EvidenceError, "matching fixture marker"):
+            self.evaluate([wrong_marker])
+        duplicate = self.trial(2)
+        duplicate["independent_session"] = trial["independent_session"]
+        with self.assertRaisesRegex(gate.EvidenceError, "independent sessions"):
+            self.evaluate([trial, duplicate])
+        reused = deepcopy(trial)
+        reused["endpoints"]["phone"]["export_sha256"] = reused["endpoints"]["computer"]["export_sha256"]
+        reused["endpoints"]["phone"]["diagnostics"] = reused["endpoints"]["computer"]["diagnostics"]
+        with self.assertRaisesRegex(gate.EvidenceError, "reused"):
+            self.evaluate([reused])
+
+    def test_unverified_or_stale_relay_and_bursts_never_qualify(self):
+        trial = self.trial(1)
+        phone = trial["endpoints"]["phone"]
+        phone["audio"]["continuous_until_ms"] = 2800
+        with self.assertRaisesRegex(gate.EvidenceError, "no sustained"):
+            self.evaluate([trial])
+        phone["audio"]["continuous_until_ms"] = 3300
+        original_stamp = trial["stand_capture_utc"]
+        trial["stand_capture_utc"] = "2026-11-18T09:05:00Z"
+        with self.assertRaisesRegex(gate.EvidenceError, "not from this fixture capture"):
+            self.evaluate([trial])
+        trial["stand_capture_utc"] = original_stamp
+        path = self.root / phone["diagnostics"]
+        for field, value in [("relayEvidence", "turn-reported"), ("selectedAt", 1)]:
+            export = json.loads(path.read_bytes())
+            original = export["ice"][field]
+            export["ice"][field] = value
+            path.write_text(json.dumps(export))
+            phone["export_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(gate.EvidenceError, "relay-only"):
+                self.evaluate([trial])
+            export["ice"][field] = original
+            path.write_text(json.dumps(export))
 
 
 if __name__ == "__main__":

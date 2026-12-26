@@ -59,3 +59,102 @@ Initial acceptance targets (not current achievements): Join→E2EE ≤10s, visib
 ## Closure map
 
 PR may merge after required code/security checks pass. RELEASE-INTEGRITY requires byte-matched public browser assets and Rust executable for one source SHA. USER-CALL-READY requires a real PC+phone call with measured A/V quality. Missing measurements remain BLOCKED; never report success from simulated browser tests or HTTP 200 alone.
+
+### Measured handover series (separate from ordinary call evidence)
+
+Run `python3 tools/check_first_party_real_call_evidence.py --handover-series measurements.json`
+on the local two-device fixture's manifest. Keep the two original diagnostics exports next
+to the manifest. Do not copy Call identifiers, addresses, credentials or SDP into it.
+This checker validates the fixture's records; it does not generate endpoint measurements.
+The conference export includes public `releaseEvidence` from the gateway's
+source-bound asset manifest. Use `--require-revision-binding` for release
+comparison: every recovered endpoint must identify the declared source SHA
+and one consistent asset revision. Mismatched source or mixed assets are
+rejected even without this option. Older or local unbound exports may be
+inspected, but cannot establish a source-bound R14/R15 comparison. This
+metadata is not a cryptographic attestation of the physical stand.
+
+* At the top level, provide `schema: "ucr.handover-measurements.v1"`, the 40-character
+  build `revision`, one `profile` (`overlap`, `restored-path`, `restored-path-no-hint`,
+  `tls-fallback` or `fresh-admission`), `started` and the complete `trials` list.
+* For every start, record a unique external `marker`, an independent fixture
+  `independent_session` label and the `status` (`recovered`, `failed` or `missing`).
+  Do not omit timed-out attempts or count repeated switches on one session as independent.
+* For a recovered attempt, record the stand's ISO UTC `stand_capture_utc` around the time
+  both active snapshots are taken. Include `path_available_ms` from the external network
+  observer except in the `overlap` profile. Supply an `endpoints` object containing
+  `computer` and `phone`. Each has the same `marker`, its `role`, a distinct device
+  label, the local `diagnostics` JSON filename, the exact `export_sha256` of that file
+  and `device_clock_correction_ms` (stand time minus device time, measured at capture).
+* Each endpoint has `audio` and `video` measurements of its **received** stream:
+  `last_good_end_ms`, `first_good_start_ms` and `continuous_until_ms` on the single
+  external measurement clock. The end of the last good unit and start of the next
+  sustained second define the gap; the confirmation second is never added to it.
+
+The result gives per-direction totals and median/P95/P99. Failed attempts have infinite
+duration; missing measurements block a pass, and fewer than 100 attempts are insufficient.
+The report includes the fraction meeting both audio/video limits in both directions
+on the same attempt, not the average of the two receiver fractions.
+
+The ordinary call's latency and steady-state thresholds remain unchanged. For a 99.5%
+recovery claim, add `--require-reliability` to the series command. This requires the
+exact one-sided 95% lower confidence bound of the recovery proportion to reach 99.5%.
+For example, 600 independent attempts with no failures are enough for this bound;
+100 successes can pass the preliminary P95 gate but cannot justify that claim.
+Missing outcomes prevent a reliability decision. This check does not validate the
+stand's independence, audible quality, or production readiness.
+
+
+### Repair observations during loss trials
+
+On a dedicated fixture, compare R14 and the candidate under the same loss (1%, 3%,
+5%) and RTT (40, 100, 180 ms), changing one factor at a time. Record the deltas in
+`live_stream_flows` on each side of the measured interval (audio, camera, screen).
+For each active subscriber stream, `repair` separates:
+
+- selection from actual successful SFU writes and write failures;
+- NACKs withheld by the repeat interval, expired on the old path, padding-only,
+  and absent from the history;
+- RTP bytes of successful retransmission writes, excluding TURN/IP overhead.
+
+Do not use a delta across an endpoint reset or a changed set of live endpoints.
+A write does not prove delivery or decode. Use the independent receiver measurements
+for useful or late playout and the browser's active concealment for speech quality.
+These counters do not change the repair policy or enable extra error correction.
+
+Browser Compatibility runs the three sentinel profiles (1%/40 ms, 3%/100 ms,
+5%/180 ms) through the same two-Chromium TURN allocation-recovery test. Dispatch the
+workflow with `full_udp_loss_matrix=true` to run all nine combinations. Loss is
+deterministically spaced RTP datagrams on a loopback TURN leg (not random loss and
+not a 256 kbit/s bandwidth profile). Signalling and TURN control aren't dropped;
+configured one-way delay is applied in both directions. Each recovery run requires
+actual RTP loss in both directions during the post-recovery window. The log shows
+counted ingress/drop, sampled continuity and active receiver concealment; a missing
+or reset counter yields null, not zero. This test does not measure LTE or acoustic output.
+
+#### Compare R14 and candidate on the same stand
+
+```bash
+python3 tools/check_first_party_real_call_evidence.py \
+  --handover-series r15/measurements.json \
+  --baseline-handover-series r14/measurements.json \
+  --require-revision-binding \
+  --output comparison.json
+```
+
+Use a distinct verified build SHA for each arm. Both manifests must carry the
+same handover profile and the same `measurement_conditions`: a lower-case,
+non-sensitive `scenario_id`, `trace_sha256` for the actual stand trace recipe
+(controlled network timings and loss pattern), and two objects `computer`
+and `phone` with `label`, `model`, `os` and `browser`. Include versions in the
+OS and browser values; use stand labels, never account or device identifiers.
+The endpoint `device` in each recovered attempt must match its stand label.
+Keep raw diagnostics local with their own manifest. Markers, independent
+session labels and diagnostic exports cannot be reused across builds.
+
+The comparison requires at least 100 complete attempts per arm in a key
+profile. It reports per-direction P95 changes for the profile metric and the
+total pause, keeping failures infinite and missing data non-passing. It
+doesn't turn a failed candidate gate into a pass merely because R14 was worse,
+and doesn't measure subjective intelligibility. The stand declaration and the
+mapping from deployed binaries to revisions still need separate evidence.

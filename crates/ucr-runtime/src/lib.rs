@@ -4742,7 +4742,7 @@ fn install_encrypted_rtp_route_authority(
             // mistaken for a media-path defect.
             let since = last_tick.elapsed();
             last_tick = std::time::Instant::now();
-            if since >= std::time::Duration::from_secs(2) {
+            if since >= ucr_webrtc::RTP_ROUTE_WARN_AGE {
                 eprintln!(
                     "UCR_RTP_PROTO loop_pause_ms={} unix={}",
                     since.as_millis(),
@@ -4756,10 +4756,11 @@ fn install_encrypted_rtp_route_authority(
                 let now = ucr_webrtc::rtp_forward_counters();
                 if now != last_report {
                     eprintln!(
-                        "UCR_RTP_PROTO forwarded={} unrouted={} pli_relayed={} audio_sealed={}/{} video_frame_starts_sealed={}/{} padding_only={} video_gap={} video_late={} sub_nacked={} resent={} unrecoverable={} loss_reports={} loss_relayed={}",
+                        "UCR_RTP_PROTO forwarded={} unrouted={} pli_relayed={} pli_write_timeouts={} audio_sealed={}/{} video_frame_starts_sealed={}/{} padding_only={} video_gap={} video_late={} sub_nacked={} resent={} unrecoverable={} loss_reports={} loss_stale={} loss_relayed={} loss_relay_timeouts={} route_publish_max_ms={} route_publish_late={} route_publish_expired={} live_stream_flows={:?}",
                         now.forwarded_packets,
                         now.unrouted_packets,
                         now.relayed_keyframe_requests,
+                        now.keyframe_write_timeouts,
                         now.audio_packets_sealed,
                         now.audio_packets,
                         now.video_frame_starts_sealed,
@@ -4771,83 +4772,176 @@ fn install_encrypted_rtp_route_authority(
                         now.resent_packets,
                         now.unrecoverable_gaps,
                         now.subscriber_loss_reports,
-                        now.relayed_loss_reports
+                        now.stale_loss_reports,
+                        now.relayed_loss_reports,
+                        now.loss_relay_timeouts,
+                        now.route_publish_max_ms,
+                        now.route_publish_late,
+                        now.route_publish_expired,
+                        now.active_stream_flows
                     );
                     last_report = now;
                 }
             }
             let registry = Arc::clone(&registry);
             let service = service.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                evaluate_encrypted_rtp_routes(&registry, &service);
-            })
-            .await;
+            refresh_encrypted_rtp_routes(registry, service, ticks).await;
         }
     });
+}
+
+async fn refresh_encrypted_rtp_routes(
+    registry: Arc<RealtimeSessionRegistry>,
+    service: GrpcRealtimeService<SystemServiceQuotaClock, SqliteLocalStore, SqliteLocalStore>,
+    ticks: u32,
+) {
+    let queued_at = std::time::Instant::now();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let started_at = std::time::Instant::now();
+        let result = evaluate_encrypted_rtp_routes(&registry, &service);
+        (
+            started_at.saturating_duration_since(queued_at),
+            started_at.elapsed(),
+            result,
+        )
+    });
+    // A warning must never start another publisher or renew any stale
+    // route. Still wait for the same worker before the next cycle.
+    let result = tokio::select! {
+        result = &mut worker => result,
+        () = tokio::time::sleep(ucr_webrtc::RTP_ROUTE_WARN_AGE) => {
+            eprintln!("UCR_RTP_PROTO route_refresh_pending_ms=750");
+            worker.await
+        }
+    };
+    match result {
+        Ok((queued, elapsed, counts)) => {
+            if queued + elapsed >= ucr_webrtc::RTP_ROUTE_WARN_AGE
+                || counts.registry_failed
+                || counts.clock_failed
+                || (ticks.is_multiple_of(20) && counts.publishers > 0)
+            {
+                eprintln!(
+                    "UCR_RTP_PROTO route_queue_ms={} route_compute_ms={} publishers={} no_recipient={} denied={} quota_errors={} registry_failed={} clock_failed={}",
+                    queued.as_millis(),
+                    elapsed.as_millis(),
+                    counts.publishers,
+                    counts.no_recipient,
+                    counts.denied,
+                    counts.quota_errors,
+                    counts.registry_failed,
+                    counts.clock_failed
+                );
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "UCR_RTP_PROTO route_worker_failed cancelled={} panic={}",
+                error.is_cancelled(),
+                error.is_panic()
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct RtpRouteEvaluation {
+    publishers: usize,
+    no_recipient: usize,
+    denied: usize,
+    quota_errors: usize,
+    registry_failed: bool,
+    clock_failed: bool,
 }
 
 fn evaluate_encrypted_rtp_routes(
     registry: &RealtimeSessionRegistry,
     service: &GrpcRealtimeService<SystemServiceQuotaClock, SqliteLocalStore, SqliteLocalStore>,
-) {
+) -> RtpRouteEvaluation {
     let publishers = ucr_webrtc::rtp_publisher_sessions();
+    let mut counts = RtpRouteEvaluation {
+        publishers: publishers.len(),
+        ..RtpRouteEvaluation::default()
+    };
     if publishers.is_empty() {
-        return;
+        return counts;
     }
     // Sessions that currently own a live RTP peer (the only possible recipients).
     let live = publishers.clone();
     let Ok(now_unix_ms) = runtime_now_unix_ms() else {
-        return;
+        counts.clock_failed = true;
+        return counts;
     };
     let Ok(active) = registry.active_claims_at(now_unix_ms) else {
-        return;
+        counts.registry_failed = true;
+        return counts;
     };
     for publisher in publishers {
         let mut own = active
             .iter()
             .filter(|claims| claims.session_id == publisher);
         let (Some(claims), None) = (own.next(), own.next()) else {
+            counts.denied += 1;
             ucr_webrtc::set_rtp_routes(&publisher, None, None, None, None);
             continue;
         };
         // Experimental path supports exactly one other participant and no group mixing.
         if !claims.uses_joined_connection_lifetime() {
+            counts.denied += 1;
             ucr_webrtc::set_rtp_routes(&publisher, None, None, None, None);
             continue;
         }
         let Some(recipient) = encrypted_rtp_route_recipient(&active, claims, &live) else {
-            ucr_webrtc::set_rtp_routes(&publisher, None, None, None, None);
+            counts.no_recipient += 1;
+            ucr_webrtc::set_rtp_routes(
+                &publisher,
+                Some(Vec::new()),
+                Some(Vec::new()),
+                Some(Vec::new()),
+                None,
+            );
             continue;
         };
         let targets = vec![recipient.session_id.clone()];
         // Per media kind: the publisher's send permission AND the recipient's
         // receive permission, as the DataChannel SFU path requires.
-        let allowed = |kind| {
-            (service
+        let mut allowed = |kind| {
+            let permitted = service
                 .authorize_encrypted_rtp_publish(claims, kind)
                 .is_ok()
                 && service
                     .authorize_encrypted_rtp_receive(recipient, kind)
-                    .is_ok())
-            .then(|| targets.clone())
+                    .is_ok();
+            if !permitted {
+                counts.denied += 1;
+            }
+            permitted.then(|| targets.clone())
         };
-        // Screen share: canonical screen-share publish policy (not camera)
-        // plus the recipient's video receive permission, as on DataChannel.
-        let screen = (service
+        // Screen uses its own canonical publish policy and the Video receive policy.
+        let screen_allowed = service
             .authorize_encrypted_rtp_screen_publish(claims)
             .is_ok()
             && service
                 .authorize_encrypted_rtp_receive(recipient, ucr_model::MediaKind::Video)
-                .is_ok())
-        .then(|| targets.clone());
+                .is_ok();
+        let audio = allowed(ucr_model::MediaKind::Audio);
+        let video = allowed(ucr_model::MediaKind::Video);
+        if !screen_allowed {
+            counts.denied += 1;
+        }
+        let charge = service.encrypted_rtp_bandwidth_charge(claims).ok();
+        if charge.is_none() {
+            counts.quota_errors += 1;
+        }
         ucr_webrtc::set_rtp_routes(
             &publisher,
-            allowed(ucr_model::MediaKind::Audio),
-            allowed(ucr_model::MediaKind::Video),
-            screen,
-            service.encrypted_rtp_bandwidth_charge(claims).ok(),
+            audio,
+            video,
+            screen_allowed.then(|| targets.clone()),
+            charge,
         );
     }
+    counts
 }
 
 /// The single counterpart of a Direct Call publisher on the experimental RTP

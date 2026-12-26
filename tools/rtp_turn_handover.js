@@ -1,12 +1,34 @@
 // Evaluated by the opt-in Playwright test on a disposable loopback origin.
 // Each page has an independent OpenMLS store, device key and synthetic tracks.
-async ({side,relays,holdMs})=>{
+async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
+  if(expectedRelays.length!==relays.length||expectedRelays.some(p=>!["tcp","udp","tls"].includes(p)))
+    throw Error("unsupported TURN fixture transport");
   const wasm=await window.ucrEndpointWasm.load();
   const media=await import("/endpoint-media/reference_browser_media_installer.js");
   const counters=media.ucrNativeRtpE2eeCounters;
   const state=new wasm.EndpointMlsState("tenant","namespace","fp-mg-handover","device-"+side);
   let relay=0,original,fragment,bridge,ctx,timer,accepted=false,verified=0,uplinkRequests=0;
+  let measureAttempt=0,measurePath=0,measureKey=null,measureTimer=null,collecting=null;
+  const samples=[];
+  let collected=0;
+  let lastTransport=null, restartResult=null, recoveryReason=null;
+  let droppedAnswer=null,answerRetries=0,releaseRtp=null,rtpGate=null;
+  const productionApi=api;
+
+
   const ufrag=()=>/^a=ice-ufrag:(.+)$/m.exec(peer.localDescription?.sdp||"")?.[1];
+  function localCameraReport(stats,track){
+    if(!track||track.kind!=="video")return {source:null,rtp:null};
+    const sources=[...stats.values()].filter(r=>r.type==="media-source"&&r.kind==="video"&&r.trackIdentifier===track.id);
+    // A source is identifiable even if no RTP encoder is producing frames.
+    // Unknown report linkage must not masquerade as an idle camera.
+    if(sources.length!==1)return {source:null,rtp:null};
+    const source=sources[0];
+    const linked=[...stats.values()].filter(r=>r.type==="outbound-rtp"&&r.kind==="video"&&r.mediaSourceId===source.id);
+    const active=linked.filter(r=>r.active!==false);
+    return {source,rtp:active.length===1?active[0]:linked.length===1?linked[0]:null};
+  }
+
   window.handover={
     invite(pack){
       state.create_endpoint_group();
@@ -67,6 +89,25 @@ async ({side,relays,holdMs})=>{
       receiveSubscriptionFingerprint='[{"media_kind":1},{"media_kind":2}]';
       requireCanonicalMediaHostReady=()=>{};
       syncReceiveSubscriptions=async()=>{};
+      // Keep the last pre-teardown observations. A rebuild still fails
+      // immediately. Never include a candidate, address, SDP or exception text.
+      const count=ucrCountRecovery;
+      ucrCountRecovery=(kind,reason)=>{
+        if(kind==="transportRecoveryRequests"||kind==="peerRebuildRequests")recoveryReason=reason;
+        count(kind,reason);
+      };
+      const restart=restartIce;
+      restartIce=async()=>{
+        restartResult="pending";
+        try{
+          const ok=await restart();
+          restartResult=ok?"verified":"unverified";
+          return ok;
+        }catch(error){
+          restartResult="exception";
+          throw error;
+        }
+      };
       const record=ucrRecordDiagnostic;
       ucrRecordDiagnostic=(m,c)=>{
         if(m==="ICE restart verified current encrypted media")verified++;
@@ -78,10 +119,21 @@ async ({side,relays,holdMs})=>{
         if(op==="receive-roster")return {ok:true,json:async()=>({})};
         if(op==="remote-description")await new Promise(resolve=>setTimeout(resolve,100));
         if(op==="restart"&&holdMs)await new Promise(resolve=>setTimeout(resolve,holdMs));
+        if(op==="restart"&&rtpGate)await rtpGate;
+
         if(op==="ice"&&(!accepted||!ucrRelayCandidate(payload.candidate)))throw Error("ICE ownership violation");
         const response=await signalLocal(side,op,payload);
         if(response.error)throw Error("local provider rejected "+op);
-        if(op==="remote-description")accepted=true;
+        if(op==="remote-description"){
+          if(side===0&&relay===1&&loseSdpReply){
+            // The real owner committed the answer. Drop only the response
+            // seen by the browser; leave the TURN allocation/peer intact.
+            const exact=JSON.stringify(payload);
+            if(droppedAnswer===null){droppedAnswer=exact;throw new TypeError("simulated lost SDP confirmation");}
+            if(exact!==droppedAnswer||++answerRetries!==1)throw Error("SDP retry changed identity or exceeded limit");
+          }
+          accepted=true;
+        }
         if(op==="start"||op==="restart"){
           accepted=false;
           if(!ucrOfferUsesNativeRtp(response.sdp))throw Error("missing native RTP offer");
@@ -91,43 +143,142 @@ async ({side,relays,holdMs})=>{
       };
       await startWebRtc(false);
       original=peer;
+      // Measure delivery on each browser's clock, independent of how fast
+      // Python alternates between its two pages.
+      measureTimer=setInterval(()=>{void this.stats().catch(()=>{});},100);
     },
-    switchRelay(){fragment=ufrag();relay++;},
+    beginMeasurement(attempt){
+      measureAttempt=attempt;
+    },
+    async checkFixtureHttps(){
+      if(!isolateHttps)throw Error("HTTPS isolation fixture not active");
+      try{
+        return (await productionApi("/v1/realtime/heartbeat",{})).status;
+      }catch(error){return error?.status??0;}
+    },
+    switchRelay(){
+      fragment=ufrag();relay++;
+      if(isolateHttps)rtpGate=new Promise(resolve=>releaseRtp=resolve);
+    },
+    allowRtpRecovery(){
+      releaseRtp?.();
+      rtpGate=releaseRtp=null;
+    },
+
     notify(){
       // Some engines report failed immediately, others need the same
       // network-change hint as the application receives from the browser.
       if(!restarting&&fragment===ufrag())scheduleWebRtcRetry(true);
     },
-    async stats(){
-      if(!peer||peer!==original)throw Error("peer was rebuilt");
+    async stats(cursor=null){
+      if(!collecting)collecting=this.collect().finally(()=>{collecting=null;});
+      const row=await collecting;
+      if(cursor===null)return row;
+      const first=collected-samples.length;
+      if(!Number.isSafeInteger(cursor)||cursor<first||cursor>collected)throw Error("handover sample history lost");
+      return {...row,cursor:collected,samples:samples.slice(cursor-first)};
+    },
+    async collect(){
+      if(!peer||peer!==original)throw Error("peer was rebuilt "+JSON.stringify({
+        side,relay,attempt:measureAttempt,recoveryReason,restartResult,lastTransport
+      }));
+      const attempt=measureAttempt;
+
       const stats=await peer.getStats(),transport=ucrSelectedIceTransport(stats);
       const pair=stats.get(transport?.selectedCandidatePairId),local=stats.get(pair?.localCandidateId);
-      const rows=[...stats.values()].filter(r=>r.type==="inbound-rtp");
+      const reports=[...stats.values()];
+      lastTransport={ice:original.iceConnectionState,gathering:original.iceGatheringState,
+        signaling:original.signalingState,dtls:transport?.dtlsState,pair:pair?.state,
+        relayCount:reports.filter(r=>r.type==="local-candidate"&&r.candidateType==="relay").length,
+        inbound:reports.some(r=>r.type==="inbound-rtp"&&r.packetsReceived>0),
+        outbound:reports.some(r=>r.type==="outbound-rtp"&&r.packetsSent>0)};
+      const rows=reports.filter(r=>r.type==="inbound-rtp");
       const audio=rows.find(r=>r.kind==="audio"),video=rows.find(r=>r.kind==="video");
-      const report=[...stats.values()].find(r=>r.type==="remote-inbound-rtp"&&r.kind==="audio");
+      const audioCounterKey=audio ? JSON.stringify([audio.id,audio.ssrc]) : null;
+      if(audioCounterKey!==this.audioCounterKey){
+        this.audioCounterKey=audioCounterKey;
+        this.audioCounterGeneration=(this.audioCounterGeneration??0)+1;
+      }
+      const report=reports.find(r=>r.type==="remote-inbound-rtp"&&r.kind==="audio");
+      const localCamera=localStream?.getVideoTracks()[0]??null;
+      const {source:cameraSource,rtp:sendVideo}=localCameraReport(stats,localCamera);
       const current=peer.connectionState==="connected"&&e2eeChannel?.readyState==="open"&&e2eeAdapterReady&&
         ["connected","completed"].includes(peer.iceConnectionState)&&transport?.dtlsState==="connected"&&
-        local?.candidateType==="relay"&&local.relayProtocol==="tcp"&&
+        local?.candidateType==="relay"&&local.relayProtocol===expectedRelays[relay]&&
         local.usernameFragment===ufrag()&&verified===relay&&(!relay||fragment!==ufrag());
       if(counters.clearPrefixMismatch)throw Error("transform prefix mismatch");
       const authenticated=window.__ucrMediaStageMetrics;
       const health=window.__ucrNativeRtpHealth;
-      return {ready:current&&pair.state==="succeeded",checking:current&&pair.state==="in-progress",
+      const key=pair?.id??transport?.selectedCandidatePairId??null;
+      if(key!==measureKey){measureKey=key;measurePath++;}
+      const row={ready:current&&pair.state==="succeeded",checking:current&&pair.state==="in-progress",
         played:audio?.jitterBufferEmittedCount||0,energy:audio?.totalAudioEnergy||0,
+        audioCounterGeneration:this.audioCounterGeneration??null,
+        audioTotalSamples:audio?.totalSamplesReceived??null,audioConcealedSamples:audio?.concealedSamples??null,
+        audioSilentSamples:audio?.silentConcealedSamples??null,
         decoded:video?.framesDecoded||0,painted:window.__ucrVideoCounters.rendered,
         audio:authenticated.audioAuthenticatedFrames,video:authenticated.videoAuthenticatedFrames,
-        openedAudio:counters.openedAudio,openedVideo:counters.openedVideo,verified,uplinkRequests,
+        openedAudio:counters.openedAudio,openedVideo:counters.openedVideo,verified,uplinkRequests,answerRetries,
         checks:pair?.consentRequestsSent,answers:pair?.responsesReceived,pair:pair?.state,
-        ice:peer.iceConnectionState,bwe:pair?.availableOutgoingBitrate,mediaLoss:report?.fractionLost,
+        gathering:peer.iceGatheringState,signaling:peer.signalingState,
+        relayCandidates:reports.filter(r=>r.type==="local-candidate"&&r.candidateType==="relay").length,
+        restartPhase:restarting?.phase??null,recoveryRequests:health?.recovery?.requests??null,
+        relayProtocol:local?.relayProtocol??null,ice:peer.iceConnectionState,bwe:pair?.availableOutgoingBitrate,mediaLoss:report?.fractionLost,
         rttMs:Math.round(1000*pair?.currentRoundTripTime),
         receipts:peer.__ucrReceipts?.last?.delta,flat:peer.__ucrReceipts?.last?.windows,
-        tier:health?.quality.target,cap:health?.quality.videoCapBps,rr:health?.last?.audioReportFresh,
+        receiptVersion:peer.__ucrReceipts?.version??null,
+        receiptLane:peer.__ucrReceipts?.channel===e2eeAudioChannel&&e2eeAudioChannel?"audio":peer.__ucrReceipts?.channel?"legacy":null,
+        receiptAgeMs:peer.__ucrReceipts?.last?Math.max(0,Date.now()-peer.__ucrReceipts.last.at):null,
+        receiptNegotiation:{audioState:e2eeAudioChannel?.readyState??null,audioOrdered:e2eeAudioChannel?.ordered??null,
+          hello:e2eeAudioSelected,audioBuffered:e2eeAudioChannel?.bufferedAmount??null,
+          hints:peer.__ucrReceipts?.audioRequests??null,failures:peer.__ucrReceipts?.audioFailures??null},
+        tier:health?.quality.target,cap:health?.quality.videoCapBps,basePicture:health?.quality.voiceFirstBasePicture,rr:health?.last?.audioReportFresh,
         wire:health?.voice.measuredWireBps,ptime:health?.voice.budgetPtime,
         pressure:health?.audio.outboundLossLevel,queue:health?.audio.queuePressure,playout:health?.audio.freshPlayout,
         recovering:!!restarting,repairAge:peer.__ucrRecoveredPath?Date.now()-peer.__ucrRecoveredPath.at:null};
+      const sample={attempt,path:measurePath,t:performance.now(),played:row.played,camera:row.painted,cameraAt:window.__ucrVideoCounters?.lastRenderedPerfMs??null,
+        energy:row.energy,openedAudio:row.openedAudio,ready:row.ready||row.checking,
+        // Diagnose a freeze at the stage it occurs. Missing reporting stays null;
+        // it must never be treated as evidence of zero progress.
+        senderKey:sendVideo?.id??null,sourceKey:cameraSource?.id??null,receiverKey:video?JSON.stringify([video.id,video.ssrc]):null,
+        captured:cameraSource?.frames??null,
+        encoded:sendVideo?.framesEncoded??null,keyEncoded:sendVideo?.keyFramesEncoded??null,sent:sendVideo?.packetsSent??null,
+        sendNack:sendVideo?.nackCount??null,sendPli:sendVideo?.pliCount??null,
+        retransmitted:sendVideo?.retransmittedPacketsSent??null,
+        received:video?.packetsReceived??null,lost:video?.packetsLost??null,
+        recvNack:video?.nackCount??null,recvPli:video?.pliCount??null,
+        openedVideo:row.openedVideo,keyDecoded:video?.keyFramesDecoded??null,decoded:video?.framesDecoded??null,
+        jbEmitted:video?.jitterBufferEmittedCount??null,jbDelay:video?.jitterBufferDelay??null,
+        jbTarget:video?.jitterBufferTargetDelay??null,procDelay:video?.totalProcessingDelay??null,
+        decodeTime:video?.totalDecodeTime??null,framesDropped:video?.framesDropped??null,
+        tier:row.tier??null,cap:row.cap??null,basePicture:row.basePicture??false,
+        admission:{recovery:health?.last?.cameraRecovery??null,bwe:row.bwe??null,wire:row.wire??null,rr:row.rr??null,
+          ptime:row.ptime??null,requestedPtime:health?.voice.ptime??null,audioCap:health?.quality.audioCapBps??null,
+          audioLoss:health?.voice?.remoteLoss??null,videoLoss:health?.video?.remoteLoss??null,
+          pressure:row.pressure??null,playout:row.playout??null,queue:row.queue??null,
+          localLossPressure:health?.audio?.lossPressure??null,localLossHoldAgeMs:health?.audio?.lossHoldAgeMs??null,
+          localLossUncertain:health?.audio?.lossUncertain??null,localReceiveInterval:health?.audio?.lossInterval??null,
+          directionalCadence:health?.quality.directionalCadence??null,
+          concealed:health?.neteq?.last?.concealedPct??null,concealedTotal:health?.neteq?.last?.concealedTotalPct??null,
+          audioDiscarded:health?.neteq?.last?.discarded??null,neteqCurrent:health?.audio?.sampledNetEq??null,
+          receiptFlow:peer.__ucrReceipts?.last?.flowing??null,
+          intent:health?.last?.cameraIntent??null,pair:health?.last?.pair??null,
+          cameraEnabled:localCamera?.enabled??null,cameraMuted:localCamera?.muted??null,
+          rtpActive:sendVideo?.active??null,cameraAppliedCap:health?.quality.appliedCameraCapBps??null,
+          cameraTargetFps:health?.quality.videoFps??null,cameraActualFps:sendVideo?.framesPerSecond??null}};
+      if(attempt===measureAttempt&&(samples.length===0||sample.t-samples.at(-1).t>=70)){
+        // Cover every increment since the previous retained sample, even when
+        // faster stats polls were skipped. A truncated/missing ring fails closed.
+        const previous=samples.at(-1);
+        sample.cameraEvents=previous?(window.__ucrVideoCounters?.renderEvents??[])
+          .filter(event=>event.seq>previous.camera && event.seq<=sample.camera):[];
+        samples.push(sample);collected++;
+        if(samples.length>800)samples.shift();
+      }
+      return {...row,attempt,path:measurePath,t:sample.t};
     },
     async close(){
-      clearInterval(timer);sessionActive=mediaActive=false;
+      clearInterval(timer);clearInterval(measureTimer);sessionActive=mediaActive=false;
       peer?.close();peer=null;
       for(const track of localStream.getTracks())track.stop();
       await window.ucrE2eeEndpoint.stop();

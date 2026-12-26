@@ -56,7 +56,7 @@ const beginCtx={
  navigating:false,active:{terminating:false,call:{callId:"fp-v-1",state:"active"}},
  accountScope:"scope",uiAuthGeneration:1,mlsPreparation:null,sessionCallInfo:{mlsPhase:"wait_welcome"},
  sessionStorage:{getItem:key=>key==="ucrConferenceMediaActive"?"1":null},
- authDiagnostic(){},callRoleOf:()=>"callee",activeCallLocator:()=>"loc",
+ authDiagnostic(){},callRoleOf:()=>"callee",activeCallLocator:()=>JSON.stringify({scope:"scope",callId:"fp-v-1"}),
  prepareFirstPartyEndpointMls:async()=>false,message:text=>messages.push(text),
  MLS_PHASES:new Set(["wait_welcome","ready"])
 };

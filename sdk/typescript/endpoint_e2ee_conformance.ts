@@ -1760,6 +1760,11 @@ assert.deepEqual(stoppedPhysical, ["microphone", "camera", "microphone", "camera
 assert.equal(admissionCtx.localStream, null, "closed conference must stop devices");
 assert.equal(protectedTeardowns, 2, "closed conference must not double teardown");
 
+// Mirror the realtime web acknowledgement, not just its admission field.
+const heartbeatAcknowledgement = (state: "admitted" | "waiting_room") => ({
+  json: async () => ({ok: true, code: "alive", admission_state: state, media_policy: null}),
+});
+
 // A heartbeat already in the network must not restore admission after Leave.
 let releaseHeartbeat: ((response: any) => void) | undefined;
 const heartbeatGate = new Promise<any>(resolve => {releaseHeartbeat = resolve;});
@@ -1769,7 +1774,7 @@ admissionCtx.api = async () => heartbeatGate;
 const lateHeartbeat = admissionCtx.heartbeat();
 admissionCtx.sessionLifecycleGeneration++;
 admissionCtx.sessionActive = false;
-releaseHeartbeat?.({json: async () => ({admission_state: "admitted"})});
+releaseHeartbeat?.(heartbeatAcknowledgement("admitted"));
 await lateHeartbeat;
 assert.equal(policyApplications, 0, "late heartbeat cannot change policy after Leave");
 assert.equal(admissionCtx.mediaActive, false);
@@ -1803,9 +1808,9 @@ const ignoredConcurrentHeartbeat = admissionCtx.heartbeat();
 assert.equal(pendingHeartbeatResponses.length, 1,
   "heartbeat must allow at most one in-flight authorization request");
 await ignoredConcurrentHeartbeat;
-pendingHeartbeatResponses[0]({json: async () =>
-  ({admission_state: "waiting_room", media_policy: null})});
+pendingHeartbeatResponses[0](heartbeatAcknowledgement("waiting_room"));
 await olderHeartbeat;
+assert.equal(policyApplications, 1, "the current runtime acknowledgement is processed exactly once");
 assert.equal(admissionCtx.mediaActive, false,
   "completed heartbeat must preserve withdrawn admission");
 
@@ -1914,11 +1919,17 @@ assert.equal(negotiationOfferCloses[0].claims, negotiationClaims,
 assert.equal(negotiationOfferCloses[0].grant, "fixture-signed-join",
   "revoked SDP cleanup must not borrow a renewed grant");
 
+const postRemoteAnswerCode = browser.slice(
+  browser.indexOf("async function ucrPostRemoteAnswer("),
+  browser.indexOf("async function startWebRtcOnce("),
+);
+assert.ok(postRemoteAnswerCode.startsWith("async function ucrPostRemoteAnswer("));
 const restartCode = browser.slice(
   browser.indexOf("async function restartIce(){"),
   browser.indexOf("async function recoverWebRtc(){"),
 );
 assert.ok(restartCode.startsWith("async function restartIce(){"));
+const restartHarness = postRemoteAnswerCode + restartCode + "\nthis.restart = restartIce;";
 let releaseRestartOffer: ((value: any) => void) | undefined;
 const pendingRestartOffer = new Promise<any>(resolve => {
   releaseRestartOffer = resolve;
@@ -1933,6 +1944,7 @@ const restartOwner = Object.freeze({
 const restartRequests: Array<{path: string; claims: unknown; grant: string}> = [];
 const staleRestartCloses: Array<{offerId: string; claims: unknown; grant: string}> = [];
 const iceCtx: Record<string, any> = {
+  AbortSignal,
   sessionActive: true, mediaActive: true, mediaCaptureGeneration: 3,
   navigator: {onLine: true}, restarting: false,
   startWebRtc: {offerId: restartOfferId, offerOwner: restartOwner},
@@ -1953,7 +1965,7 @@ const iceCtx: Record<string, any> = {
   },
   clearTimeout() {},
 };
-runInNewContext(restartCode + "\nthis.restart = restartIce;", iceCtx);
+runInNewContext(restartHarness, iceCtx);
 const staleIce = iceCtx.restart();
 iceCtx.mediaActive = false;
 iceCtx.mediaCaptureGeneration++;
@@ -1984,6 +1996,7 @@ let changedFenceConfigurationWrites = 0;
 const rotatedFence = "B".repeat(43);
 const rotatedRequests: Array<{path: string; payload: any; grant: string}> = [];
 const changedFenceCtx: Record<string, any> = {
+  AbortSignal,
   sessionActive: true, mediaActive: true, mediaCaptureGeneration: 3,
   navigator: {onLine: true}, restarting: false,
   startWebRtc: {offerId: restartOfferId, offerOwner: restartOwner},
@@ -2019,7 +2032,7 @@ const changedFenceCtx: Record<string, any> = {
   ucrResetIceGather() {}, ucrRecordDiagnostic() {},
   clearTimeout() {},
 };
-runInNewContext(restartCode + "\nthis.restart = restartIce;", changedFenceCtx);
+runInNewContext(restartHarness, changedFenceCtx);
 assert.equal(await changedFenceCtx.restart(), true);
 assert.equal(changedFenceConfigurationWrites, 1,
   "valid rotated ICE fence must reconfigure the original peer");
@@ -2044,7 +2057,7 @@ const missingOwnerCtx: Record<string, any> = {
   startWebRtc: {offerId: restartOfferId, offerOwner: null},
   api: async () => {missingOwnerRequests++; throw new Error("unexpected ICE request");},
 };
-runInNewContext(restartCode + "\nthis.restart = restartIce;", missingOwnerCtx);
+runInNewContext(restartHarness, missingOwnerCtx);
 await assert.rejects(missingOwnerCtx.restart(),
   /ICE restart requires the original WebRTC offer authority/);
 assert.equal(missingOwnerRequests, 0,

@@ -35,6 +35,17 @@ const OFFER=["v=0","o=- 1 2 IN IP4 127.0.0.1","s=-","t=0 0","a=group:BUNDLE 0 1"
   "m=audio 9 UDP/TLS/RTP/SAVPF 111","c=IN IP4 0.0.0.0","a=mid:0","a=rtpmap:111 opus/48000/2","a=fmtp:111 minptime=10;useinbandfec=1",
   "m=video 9 UDP/TLS/RTP/SAVPF 96","c=IN IP4 0.0.0.0","a=mid:1","a=rtpmap:96 VP8/90000",""].join("\r\n");
 
+await check("Opus FEC and DTX follow the negotiated payload and preserve video",async()=>{
+  const protect=vm.runInNewContext(voiceSrc+"\nucrOpusProtection");
+  for(const params of ["","a=fmtp:111 minptime=10;usedtx=0;useinbandfec=0;maxaveragebitrate=12000\r\n"]){
+    const offer=OFFER.replace(/a=fmtp:111 .*\r\n/,params).replaceAll("111","109");
+    const result=protect(offer);
+    assert.match(result,/a=fmtp:109 (?:minptime=10;)?useinbandfec=1;usedtx=1;maxaveragebitrate=40000\r\n/);
+    assert.equal(protect(result),result);
+    assert.equal(result.split("m=video")[1],offer.split("m=video")[1]);
+  }
+});
+
 await check("helpers",async()=>{
   assert.ok(has,"client has the voice packetization owner");
   const c={};vm.runInNewContext(voiceSrc+"\nthis.h={ucrVoicePtimeOf,ucrVoicePtimeSdp,ucrVoiceWireBps,ucrVoicePtimeForBudget};",c);
@@ -70,8 +81,9 @@ function harness({bwe=2000000}={}){
       ["oa",{type:"outbound-rtp",kind:"audio",bytesSent:st.aOut*200,packetsSent:st.aOut,targetBitrate:24000}],
       ["ra",{type:"remote-inbound-rtp",kind:"audio",fractionLost:st.remoteLoss,timestamp:st.reportTimestamp??st.now}],
       ["ia",{type:"inbound-rtp",kind:"audio",packetsReceived:st.aOut,totalSamplesReceived:st.samples,concealedSamples:st.concealed,
+        silentConcealedSamples:st.silent??0,
         removedSamplesForAcceleration:st.removed,insertedSamplesForDeceleration:0,jitterBufferDelay:st.samples*0.06,
-        jitterBufferEmittedCount:st.samples,jitterBufferTargetDelay:st.samples*0.05,jitter:0.004}],
+        jitterBufferEmittedCount:st.emitted??st.samples,jitterBufferTargetDelay:st.samples*0.05,jitter:0.004}],
       ["t",{type:"transport",selectedCandidatePairId:"p",dtlsState:"connected"}],
       ["p",{state:"succeeded",availableOutgoingBitrate:st.bwe,currentRoundTripTime:.05}]])};
   const e2ee={get sealedAudio(){return st.sealed;},get sealedAudioBytes(){return st.sealedBytes;},get plainAudioBytes(){return st.plainBytes;},
@@ -129,6 +141,23 @@ await check("rate-induced relayed loss lengthens; random loss is reverted",async
   await st2.step(20,s=>{s.remoteLoss=0.12;});
   assert.equal(st2.answers,answers,"no flapping: loss-triggered lengthening is blocked for 60 s");
 });
+await check("R15: don't renegotiate speculatively while the listener's audio is breaking up",async()=>{
+  const st=harness();
+  await st.step(2);
+  await st.step(4,s=>{s.remoteLoss=0.12;s.concealed+=7000;});
+  assert.ok(health(st).neteq.last.concealedPct>=10,"fixture models audible receive-side concealment");
+  assert.equal(st.ptime(),20,"loss alone does not interrupt an already degraded conversation");
+  assert.equal(st.answers,0);
+  await st.step(1,s=>{s.remoteLoss=0.12;});
+  assert.equal(st.answers,0,"old adverse reports do not count as a new healthy-listener window");
+  await st.step(1,s=>{s.remoteLoss=0.12;});
+  assert.equal(st.ptime(),40,"two independent reports can probe again once receive playout is steady");
+
+  const constrained=harness({bwe:56000});
+  await constrained.step(4,s=>{s.remoteLoss=0.12;s.concealed+=7000;});
+  assert.equal(constrained.ptime(),60,"measured wire-budget protection still takes effect");
+  assert.ok(constrained.events.some(e=>/wire-budget/.test(e)));
+});
 await check("failed re-answer rolls back and keeps the previous duration",async()=>{
   const st=harness({bwe:56000});
   st.c.peer.createAnswer=async()=>{throw new Error("boom");};
@@ -145,6 +174,25 @@ await check("NetEq and transform windows in diagnostics",async()=>{
   assert.equal(h.neteq.last.jbMs,60);assert.ok(h.neteq.stretchedWindows>=2);
   assert.equal(h.audioTransform.last.openMaxMs,0,"window maxima are reset by the owner each window");
   assert.equal(h.audioTransform.worst.openMaxMs,45);
+});
+await check("receiver telemetry distinguishes synthetic silence, flat output and counter resets",async()=>{
+  const st=harness();
+  await st.step(3,s=>{s.concealed+=4800;s.silent=(s.silent??0)+3600;s.removed+=960;});
+  let h=health(st);
+  assert.equal(h.neteq.last.concealedPct,2.5,"only non-silent concealment distorts active speech");
+  assert.equal(h.neteq.last.silentConcealedPct,7.5);
+  assert.equal(h.audio.jitterOutput,"advancing");
+  const count=h.neteq.windows;
+  const emitted=st.samples;
+  await st.step(1,s=>{s.emitted=emitted;s.removed=0;});
+  h=health(st);
+  assert.equal(h.neteq.windows,count,"a reset acceleration counter is not a clean window");
+  assert.equal(h.audio.jitterOutput,"flat","an available but frozen output counter differs from missing data");
+  assert.equal(h.audio.freshPlayout,false);
+  await st.step(1,s=>{s.now+=4000;s.emitted+=48000;});
+  assert.equal(health(st).neteq.windows,count,"a background timing gap is not a single quality window");
+  assert.equal(health(st).audio.jitterOutput,null);
+  assert.equal(st.ptime(),20,"receive-side loss and stale windows alone cannot change outgoing packetization");
 });
 await check("ICE restart and peer rebuild keep the chosen duration",async()=>{
   const restart=section("ICE restart refreshed canonical TURN configuration","const answer=await pc.createAnswer();");

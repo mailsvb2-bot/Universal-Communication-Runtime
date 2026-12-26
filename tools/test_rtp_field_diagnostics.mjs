@@ -25,9 +25,10 @@ vm.runInNewContext(part("const UCR_HISTORY_PREFIX=","function ucrFreezePreLeaveS
   'this.bind=id=>{ucrHistoryIdentity="test";ucrHistoryAttempt=id;}',c);
 c.bind("first");
 for(let i=0;i<1204;i++){
+  c.restarting=i===4?{}:i===5?{ice:true}:false;
   c.ucrRecordRtpSample(i,{samples:i%600,last:{bweKbps:127,rttMs:83,cameraIntent:true,
     cameraSourceMuted:false,videoEncodingActive:false,sourceVideoDelta:28,encodedVideoDelta:0,
-    sealedVideoDelta:0,openedVideoDelta:3,pair:"succeeded",consentAgeMs:32},quality:{target:0},
+    sealedVideoDelta:0,openedVideoDelta:3,pair:"succeeded",consentAgeMs:32},quality:{target:0,videoCapBps:1500000,appliedCameraCapBps:750000,appliedScreenCapBps:0},
     voice:{ptime:60},audio:{freshPlayout:false},video:{decodedFps:0},recovery:{videoState:"remote-video-paused"}});
 }
 c.ucrArchiveDiagnostics("rebuild",true);
@@ -38,13 +39,55 @@ assert.equal(a.timeline.dropped,4);
 assert.equal(a.timeline.rows[0][0],4);
 assert.equal(a.timeline.rows.at(-1)[1],3);
 assert.equal(a.timeline.rows[0].length,a.timeline.columns.length);
+const phase=a.timeline.columns.indexOf("transportRecoveryPhase"),ice=a.timeline.columns.indexOf("iceRestarting");
+assert.equal(a.timeline.rows[0][phase],"peer-rebuild");
+assert.equal(a.timeline.rows[0][ice],false,"full peer rebuild is not an ICE restart");
+assert.equal(a.timeline.rows[1][phase],"ice-restart");
+assert.equal(a.timeline.rows[1][ice],true);
 for(const [field,value] of Object.entries({cameraIntent:true,cameraSourceMuted:false,videoEncodingActive:false,
   sourceVideoDelta:28,encodedVideoDelta:0,sealedVideoDelta:0,openedVideoDelta:3,pairState:"succeeded",
-  consentAgeMs:32,measuredAudioWireKbps:null})){
+  consentAgeMs:32,measuredAudioWireKbps:null,videoCapBps:1500000,appliedCameraCapBps:750000,appliedScreenCapBps:0})){
   assert.equal(a.timeline.rows[0][a.timeline.columns.indexOf(field)],value,field);
 }
 assert.equal(b.timeline,undefined,"a new attempt must not inherit another's timeline");
 
+// Prove that the actual HTTP owner records headers, a local timeout and a
+// server refusal independently of media; never serialize request/error text.
+let now=10,status=200,fetchError=null,fetchPending=null;
+const controls={performance:{now:()=>now},Date,token:"test-bearer",sessionActive:false,
+  AbortSignal, ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic(){},
+  fetch:async()=>{
+    if(fetchPending)await fetchPending;
+    now+=25;
+    if(fetchError)throw fetchError;
+    return {ok:status<300,status,clone:()=>({json:async()=>({message:"private-denial"})})};
+  }};
+vm.runInNewContext(part("const UCR_HISTORY_PREFIX=","function ucrRecordRtpSample(")+
+  part("async function api(","function endpointStateKey(")+
+  'this.bind=id=>{ucrHistoryAttempt=id;};this.trace=ucrControlTraceSnapshot;this.request=api;',controls);
+controls.bind("first");
+await controls.request("/v1/realtime/heartbeat",{payload:"private-payload"});
+const before=controls.trace();
+fetchError=Object.assign(new Error("https://private.example/path"),{name:"TimeoutError"});
+await assert.rejects(controls.request("/v1/realtime/webrtc/restart",{}),/private.example/);
+fetchError=null;status=403;
+await assert.rejects(controls.request("/v1/realtime/webrtc/start",{}),/private-denial/);
+status=200;await controls.request("/not-recorded/secret?token=313", {});
+assert.deepEqual(Array.from(controls.trace().rows.map(r=>r.result)),["headers-ok","timeout","http-denied"]);
+assert.equal(before.rows.length,1,"saved reports must not mutate on later requests");
+assert.equal(controls.trace().rows[0].durationMs,25);
+assert.equal(controls.trace().rows[2].httpStatus,403);
+assert.doesNotMatch(JSON.stringify(controls.trace()),/private|bearer|secret|https/);
+let release;fetchPending=new Promise(resolve=>release=resolve);
+const pending=controls.request("/v1/realtime/webrtc/close",{});
+assert.equal(controls.trace().rows.at(-1).result,"pending");
+controls.bind("second");fetchPending=null;
+await controls.request("/v1/realtime/subscriptions",{});
+release();await pending;
+assert.deepEqual(Array.from(controls.trace().rows.map(r=>r.operation)),["subscriptions"],"retired request cannot write into new attempt");
+for(let i=0;i<100;i++)await controls.request("/v1/realtime/heartbeat",{});
+assert.equal(controls.trace().rows.length,96);
+assert.equal(controls.trace().dropped,5);
 for(let i=0;i<30;i++)c.ucrNoteIceCandidateError({url:"turn:secret@relay.invalid?transport=tcp&token=secret",errorCode:701,errorText:"private"});
 assert.equal(c.ucrIceGather.errors[0].count,30);
 assert.equal(events.length,1);
@@ -76,6 +119,12 @@ vm.runInNewContext(part("function ucrDiagnosticJson()","setInterval(()=>{if(sess
   part("function ucrShortHash(","const ucrInputLevelState=")+
   part("function ucrRecordDiagnostic(","// Rendering is the real user-visible success boundary")+
   "let ucrPreLeaveSnapshot=null;const ucrDiagnosticsHead=[],ucrDiagnosticsEvents=[];",c);
+let monotonic=200;
+c.performance={now:()=>monotonic};
+c.ucrRecordDiagnostic("Join requested");
+monotonic=480;
+c.ucrRecordDiagnostic("Safe recovery marker","lifecycle");
+assert.equal(vm.runInNewContext("ucrDiagnosticsEvents.at(-1).elapsedMs",c),280);
 c.ucrIceGather.privacyMode="private";
 c.ucrIceGather.servers=[{url:"turn:relay.invalid",errorCodes:[701]}];
 c.ucrRecordDiagnostic("Join requested");
@@ -128,6 +177,30 @@ await c.ucrCaptureIceStats(pc);
 assert.equal(snap().localCandidateType,"prflx");
 assert.equal(snap().relayEvidence,"turn-reported");assert.match(badge.textContent,/prflx/);
 assert.equal(c.window.__ucrRecoveryTotals.unverifiedRelaySamples,2,"missing pair and ambiguous pair");
+const recoveryTotals=c.window.__ucrRecoveryTotals;
+assert.equal(recoveryTotals.confirmedRelaySamples,1);
+assert.equal(recoveryTotals.unknownRelaySamples,1);
+assert.equal(recoveryTotals.turnReportedSamples,1);
+const livePair=stats.get("live");
+Object.assign(livePair,{bytesSent:1024,bytesReceived:2048});
+await c.ucrCaptureIceStats(pc);
+assert.equal(snap().routeTrafficAdvancing,null,"a new data baseline isn't progress");
+livePair.bytesReceived+=480;
+await c.ucrCaptureIceStats(pc);
+assert.equal(snap().routeTrafficAdvancing,true);
+assert.equal(recoveryTotals.unverifiedRelayTrafficSamples,1);
+assert.equal(snap().relayEvidence,"turn-reported","traffic does not certify relay privacy");
+await c.ucrCaptureIceStats(pc);
+assert.equal(snap().routeTrafficAdvancing,false,"repeated sample cannot count twice");
+assert.equal(recoveryTotals.unverifiedRelayTrafficSamples,1);
+livePair.bytesSent=1;livePair.bytesReceived=2;
+await c.ucrCaptureIceStats(pc);
+assert.equal(snap().routeTrafficAdvancing,null,"counter reset isn't a live interval");
+c.ucrIceGather={...c.ucrIceGather};
+livePair.bytesReceived=500;
+await c.ucrCaptureIceStats(pc);
+assert.equal(snap().routeTrafficAdvancing,null,"ICE generation change resets the comparison, not the call totals");
+assert.equal(recoveryTotals.unverifiedRelayTrafficSamples,1);
 stats.get("relay").relayProtocol="untrusted-value";
 await c.ucrCaptureIceStats(pc);
 assert.equal(snap().relayEvidence,"unverified");assert.equal(snap().relayProtocol,null);
@@ -156,6 +229,19 @@ stats.get("live").state="succeeded";
 stats.set("playout",{type:"inbound-rtp",kind:"audio",jitterBufferEmittedCount:960});
 await c.ucrCaptureIceStats(pc);
 assert.equal(pc.__ucrIceProof.emitted,960);
+Object.assign(stats.get("playout"),{id:"private-receiver-old",ssrc:17});
+await c.ucrCaptureIceStats(pc);
+const firstPlayoutKey=pc.__ucrIceProof.emittedKey;
+assert.equal(typeof firstPlayoutKey,"string");
+Object.assign(stats.get("playout"),{id:"private-receiver-new",ssrc:18,jitterBufferEmittedCount:0});
+await c.ucrCaptureIceStats(pc);
+assert.equal(pc.__ucrIceProof.emitted,0);
+assert.notEqual(pc.__ucrIceProof.emittedKey,firstPlayoutKey,"one selected pair can expose a new playout receiver generation");
+assert.doesNotMatch(JSON.stringify(snap()),/private-receiver|emittedKey/,"receiver identity is private verification state only");
+stats.set("incomplete-audio",{type:"inbound-rtp",kind:"audio",id:"other",ssrc:19});
+await c.ucrCaptureIceStats(pc);
+assert.equal(pc.__ucrIceProof.emitted,null,"partial aggregate cannot certify playout");
+stats.delete("incomplete-audio");
 assert.equal(snap().relayEvidence,"relay");
 assert.doesNotMatch(JSON.stringify(snap()),/current-generation|retired-generation|new-remote|old-remote|ice-ufrag/);
 const direct=structuredClone(stats);
@@ -180,15 +266,32 @@ assert.equal(stopped,0);
 direct.get("old").state="succeeded";
 await c.ucrCaptureIceStats(pc);
 assert.equal(stopped,1);assert.equal(snap().relayEvidence,"blocked");
+assert.equal(recoveryTotals.blockedRelaySamples,1);
 direct.get("host").candidateType="srflx";
 await c.ucrCaptureIceStats(pc);
 assert.equal(stopped,2);
+// Live advancing traffic on a prflx pair with NO TURN relayProtocol must
+// fail closed in elevated privacy mode, unlike a single non-advancing sample.
+pc.getStats=async()=>stats;policy="relay";
+Object.assign(stats.get("relay"),{candidateType:"prflx",relayProtocol:null,usernameFragment:"current-generation"});
+stats.get("t").iceLocalUsernameFragment="current-generation";
+stats.get("live").state="succeeded";
+livePair.bytesSent=10;livePair.bytesReceived=600;
+await c.ucrCaptureIceStats(pc);
+assert.equal(snap().relayEvidence,"unverified","first baseline sample is not advancing traffic");
+assert.equal(stopped,2);
+livePair.bytesReceived+=320;
+await c.ucrCaptureIceStats(pc);
+assert.equal(snap().relayEvidence,"blocked","advancing non-TURN prflx traffic fails closed");
+assert.equal(stopped,3);
+assert.equal(recoveryTotals.blockedRelaySamples,3);
+Object.assign(stats.get("relay"),{candidateType:"relay",relayProtocol:"tcp"});
 pc.getStats=async()=>stats;policy="all";
 await c.ucrCaptureIceStats(pc);
-assert.equal(stopped,3);
+assert.equal(stopped,4);
 assert.equal(reads,0);assert.equal(writes,0);
 c.ui.joinedPrivacyMode=c.ucrIceGather.privacyMode="secure";
 pc.getStats=async()=>direct;
 await c.ucrCaptureIceStats(pc);
-assert.equal(stopped,3);assert.equal(badge.hidden,true);
+assert.equal(stopped,4);assert.equal(badge.hidden,true);
 console.log("PASS: live relay evidence, stale route fencing and private policy enforcement");
