@@ -1800,4 +1800,81 @@ await check("4258: measure publisher delivery over time when Opus reduces the pa
     }
   }
 });
+await check("An ongoing authenticated media gap is visible before a new frame completes the gap",async()=>{
+  for(const mode of ["clean","sender","short","future","unknown","old","prior-rr","stale-rr","loss","severe","queue"]){
+    const s=makeHarness(308490);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    const raw=mode==="clean"?0:mode==="severe"?35:10;
+    let phase=0;
+    s.c.ucrRtpReceipt=()=>{
+      const fraction=phase<3?4:raw;
+      const count=phase<3||mode==="clean"?38:37;
+      return {at:s.now,version:7,flowing:10,sent:count,delta:count,
+        publisherEpoch:1n,publisherGeneration:1n,
+        publisherMotion:{sent:count,received:phase<3||mode==="clean"?38:mode==="loss"?33:36,
+          since:s.now-775,at:s.now-31},
+        merge:phase===3&&(mode==="stale-rr"||mode==="clean")?null:
+          {publisherEpoch:1n,publisherGeneration:1n,reportSerial:phase+1,
+           heldSerial:phase<3?2:0,raw:phase<3?0:raw,merged:fraction,observedAt:s.now-(mode==='prior-rr'?1100:27)}};
+    };
+    const stats=s.pc.getStats;
+    s.pc.getStats=async()=>{
+      if(phase===3){
+        const age={short:100,future:-100,old:2000,unknown:NaN}[mode]??260;
+        s.e2ee.lastAuthenticatedOpenAt=s.now-age;
+      }
+      return stats();
+    };
+    const tick=st=>{
+      st.bwe=phase?308490:NaN;
+      st.remoteLoss=phase<3||mode==="clean"?4/256:raw/256;
+      if(phase===1||phase===3&&mode!=="clean")st.remoteLost++;
+      if(phase===3&&mode==="clean")st.reportTimestamp=st.now-1000;
+      if(phase===3&&mode==="queue")st.jbMsPerTick=350;
+      // The regular 40ms maximum does not yet include the ongoing outage.
+      s.e2ee.openedVideo+=10;
+      if(phase===3){st.aIn-=13;s.e2ee.openedAudio-=13;}
+      st.concealed+=phase===3?11434:2688;
+    };
+    for(;phase<=3;phase++)await s.step(1,tick);
+    const q=H(s).quality;
+    const keep=mode==="clean"||mode==="sender";
+    assert.equal(q.cameraArbiter.reason==="hold-receive-interruption",keep,mode+JSON.stringify(q.cameraArbiter));
+    if(keep)assert.equal(q.videoCapBps,24000);
+  }
+});
+await check("A single delayed adverse RR needs newer sender evidence and cannot renew itself",async()=>{
+  for(const mode of ["live","overlap","concurrent","repeat","epoch","old","worse","held","local","video","severe"]){
+    const s=makeHarness(303424);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    s.pc.__ucrRecoveredPath={at:s.now-8000,pairId:"p",kind:"handover"};
+    let phase=0;
+    const fraction=()=>!phase?5:mode==="severe"?32:25;
+    s.c.ucrRtpReceipt=()=>{
+      const epoch=phase&&mode==="epoch"?2n:1n;
+      return {version:7,flowing:13,at:s.now-179,publisherGeneration:1n,publisherEpoch:epoch,
+        publisherMotion:{sent:38,received:phase&&mode!=="worse"?36:35,
+          since:s.now-(phase&&mode==="overlap"?1100:919),at:s.now-(phase&&mode==="old"?500:179)},
+        merge:{raw:phase&&mode==="held"?10:fraction(),merged:fraction(),heldSerial:phase&&mode==="held"?5:0,
+          publisherGeneration:1n,publisherEpoch:epoch,reportSerial:mode==="repeat"?10:10+phase,
+          observedAt:s.now-(phase&&mode==="concurrent"?400:925)}};
+    };
+    const tick=st=>{
+      st.rtt=0.18;st.remoteLoss=fraction()/256;st.remoteLost+=phase?5:1;
+      st.aIn-=3;st.localLost=(st.localLost||0)+(phase&&mode==="local"?6:3);
+      st.concealed+=phase?2966:1877;
+      st.videoLoss=!phase?0:mode==="video"?30/256:6/256;
+    };
+    for(;phase<2;phase++)await s.step(1,tick);
+    const q=H(s).quality;
+    assert.equal(!!q.cameraArbiter.newerDelivery,mode==="live",mode+JSON.stringify(q.cameraArbiter));
+    if(mode==="live"){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,tick);
+      assert.equal(q.target,0);
+    }
+  }
+});
 assert.equal(failures.length, 0, failures.join("\n"));

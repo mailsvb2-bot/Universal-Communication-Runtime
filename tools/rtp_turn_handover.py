@@ -575,6 +575,8 @@ def transition_stages(row, attempt):
             concealed=admission.get("concealed"), queue=admission.get("queue"),
             local_loss=admission.get("localLossPressure"), playout=admission.get("playout"),
             pressure=admission.get("pressure"), bwe=admission.get("bwe"), feedback=recovery.get("feedback"),
+            duplex_anchor=arbiter.get("duplexAnchor"), duplex_current=arbiter.get("duplexCurrent"),
+            open_gap=arbiter.get("openGap"), send_confirmed=arbiter.get("sendConfirmed"),
             publisher=[motion.get("sent"), motion.get("received")],
             raw=report.get("raw"), merged=report.get("merged"),
         ))
