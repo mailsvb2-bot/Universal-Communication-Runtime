@@ -521,6 +521,66 @@ def observed_transition_gaps(row, attempt):
 
 
 
+def transition_stages(row, attempt):
+    """Report each stage even when a long interruption eventually passes.
+
+    Times are relative to the first sample of this attempt on this page.
+    Preserve the gap across a route change, but never subtract counters
+    across a stats identity change, reset or missing observation.
+    """
+    series = [s for s in row.get("samples", []) if s["attempt"] == attempt]
+    if not series:
+        return []
+    origin = series[0]["t"]
+    groups = []
+    for sample in series:
+        if not groups or sample["t"] - groups[-1][0]["t"] >= 500 or (
+                sample["path"], sample.get("ready"), sample.get("cap")
+        ) != (groups[-1][-1]["path"], groups[-1][-1].get("ready"), groups[-1][-1].get("cap")):
+            groups.append([])
+        groups[-1].append(sample)
+
+    def advance(batch, key, identity=None):
+        if len(batch) < 2:
+            return None
+        for a, b in zip(batch, batch[1:]):
+            if a["path"] != b["path"] or not 0 < b["t"] - a["t"] <= 230:
+                return None
+            if identity and (a.get(identity) is None or a.get(identity) != b.get(identity)):
+                return None
+            if any(type(s.get(key)) is not int for s in (a, b)) or b[key] < a[key]:
+                return None
+        return batch[-1][key] - batch[0][key]
+
+    trace = []
+    previous = []
+    for group in groups:
+        batch = previous + group
+        last = group[-1]
+        previous = [last]
+        admission = last.get("admission") or {}
+        recovery = admission.get("recovery") or {}
+        arbiter = recovery.get("arbiter") or {}
+        report = recovery.get("mergedAudioReport") or {}
+        motion = recovery.get("publisherMotion") or {}
+        trace.append(dict(
+            ms=round(last["t"] - origin), ready=last.get("ready"), cap=last.get("cap"),
+            sent=advance(batch, "sent", "senderKey"), encoded=advance(batch, "encoded", "senderKey"),
+            key_sent=advance(batch, "keyEncoded", "senderKey"), pli=advance(batch, "sendPli", "senderKey"),
+            received=advance(batch, "received", "receiverKey"), opened=advance(batch, "openedVideo"),
+            key_decoded=advance(batch, "keyDecoded", "receiverKey"),
+            decoded=advance(batch, "decoded", "receiverKey"), painted=advance(batch, "camera"),
+            veto=arbiter.get("baseVeto"), reason=arbiter.get("reason"),
+            audio=admission.get("audioLoss"), video=admission.get("videoLoss"),
+            concealed=admission.get("concealed"), queue=admission.get("queue"),
+            local_loss=admission.get("localLossPressure"), playout=admission.get("playout"),
+            pressure=admission.get("pressure"), bwe=admission.get("bwe"), feedback=recovery.get("feedback"),
+            publisher=[motion.get("sent"), motion.get("received")],
+            raw=report.get("raw"), merged=report.get("merged"),
+        ))
+    return trace[-32:]
+
+
 def confirmed(rows, attempt):
     return [continuity(row.get("samples", []), attempt, row.get("path")) for row in rows]
 
@@ -832,6 +892,11 @@ def run():
                     if lose_sdp and changed and stats[0]["answerRetries"] != 1:
                         raise AssertionError("answer acknowledgement loss or exact retry not observed")
                     selected = [row["relayProtocol"] for row in stats]
+                    if changed:
+                        for endpoint, row in enumerate(stats):
+                            print("transition_stages=" + json.dumps(dict(
+                                turn=turn, endpoint=endpoint, stages=transition_stages(row, turn)
+                            ), separators=(",", ":"), allow_nan=False), file=sys.stderr)
                     print(f"switched={list(changed)} relay_transport={transport} selected_relay={selected} passive={passive} silent={silent} downlink={downlink} "
                           f"hold_ms={hold if changed else 0} "
                           f"rtt_added_ms={rtt_ms} confirmed_av_ms={elapsed} "

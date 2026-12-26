@@ -7,7 +7,7 @@ import time
 import unittest
 
 from tools.rtp_turn_handover import (
-    SampleHistory, all_continuous, browser_relay_protocols, browser_turn_url, confirmed, continuity,
+    SampleHistory, transition_stages, all_continuous, browser_relay_protocols, browser_turn_url, confirmed, continuity,
     handover_changes, observed_transition_gaps, assert_media_during_https_fault,
     assert_media_blocked_while_https_live, assert_https_code, _turn_rtp_payload,
     receive_concealment, UdpMediaImpairment, udp_test_link, camera_stage_trace, camera_admission_trace,
@@ -488,6 +488,30 @@ class ReceiptDispatchTests(unittest.TestCase):
                     [current, current | dict(age_ms=float("nan"))]):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 assert_current_receipt_dispatch(bad, expected_version=7)
+
+
+class TransitionStageTests(unittest.TestCase):
+    def test_successful_recovery_keeps_interruption_without_foreign_counters(self):
+        rows = [dict(t=100 * i, path=int(i >= 5), attempt=int(i > 0),
+                     cap=0 if 2 <= i <= 6 else 24000, sent=i, decoded=i, keyEncoded=1,
+                     senderKey="private-id", receiverKey="before" if i <= 7 else "after",
+                     admission={"recovery": {"arbiter": {"baseVeto": "local-speech"}}})
+                for i in range(10)]
+        stages = transition_stages({"samples": rows}, 1)
+        self.assertEqual([x["ms"] for x in stages], [0, 300, 500, 800])
+        self.assertEqual([x["cap"] for x in stages], [24000, 0, 0, 24000])
+        self.assertEqual([x["sent"] for x in stages], [None, 3, None, 3])
+        self.assertIsNone(stages[-1]["decoded"])
+        self.assertEqual(stages[-1]["key_sent"], 0)
+        self.assertEqual(stages[1]["veto"], "local-speech")
+        self.assertNotIn("private-id", json.dumps(stages))
+
+    def test_missing_measurements_are_unknown(self):
+        rows = [dict(t=i, attempt=1, path=1, sent=0, senderKey="x") for i in (0, 270, 400)]
+        group, = transition_stages({"samples": rows}, 1)
+        self.assertIsNone(group["sent"])
+        self.assertIsNone(group["key_decoded"])
+        self.assertEqual(transition_stages({"samples": rows}, 2), [])
 
 
 class SampleHistoryTests(unittest.TestCase):
