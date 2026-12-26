@@ -5205,9 +5205,18 @@ function ucrStartNativeRtpHealth(pc){
       severeLossTicks===1&&canonicalLoss>=0.08&&canonicalLoss<=Math.ceil(0.08*256)/256&&
       repaired?.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=2500&&
       canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08;
+    // Distinguish a held subscriber fraction from new uplink loss.
+    // The full one-packet tolerance requires both SFU measurements to
+    // show zero outgoing loss. Local playout and the one-shot limit stay binding.
+    const cleanEcho=canonicalEcho&&canonicalLoss!==null&&canonicalLoss<0.08&&arbiterCleanMergeRaw&&
+      now-receipt.merge.observedAt<=450&&receipt.merge.publisherGeneration!=null&&
+      receipt.merge.publisherGeneration===receipt.publisherGeneration&&receipt.merge.publisherEpoch!=null&&
+      receipt.merge.publisherEpoch===receipt.publisherEpoch&&arbiterLosslessUplink&&
+      canonicalDeliverySample===receipt.publisherMotion&&cur.vRemoteLoss===0;
     const localEdge=canonicalVeto==="local-speech"&&canonicalRecvRatio>0.08&&
-      canonicalRecvRatio<0.09&&canonicalRecv.lost<=Math.ceil(0.08*(canonicalRecv.received+canonicalRecv.lost))&&
-      canonicalLoss!==null&&canonicalLoss<0.01&&canonicalDeliveryRatio>=0.97;
+      canonicalRecv.lost<=Math.ceil(0.08*(canonicalRecv.received+canonicalRecv.lost))&&
+      (cleanEcho?canonicalRecvRatio<0.10:
+        canonicalRecvRatio<0.09&&canonicalLoss!==null&&canonicalLoss<0.01&&canonicalDeliveryRatio>=0.97);
     // The short motion window resets on receipt jitter. An independent
     // SFU RR write and actual progress on its longer interval can bridge
     // that absence once, never a contradictory short observation.

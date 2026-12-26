@@ -1310,4 +1310,32 @@ await check("first sparse video RR cannot halve primed cadence with clean ingres
     } else assert.ok(!q.videoFps || q.videoFps <= 5, mode);
   }
 });
+await check("held subscriber loss is not a new outgoing loss at a receive packet boundary", async () => {
+  for (const mode of ["echo", "stale", "local", "raw", "independent", "harm", "deficit"]) {
+    const s = makeHarness(258465);
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(2, st => { st.remoteLoss = 0; st.videoLoss = 0; });
+    const first = s.now + 1000;
+    s.c.ucrRtpReceipt = () => ({
+      publisherGeneration: 7n, publisherEpoch: 2n, flowing: 8, delta: 48, at: s.now,
+      publisherMotion: {sent: 38, received: mode === "deficit" ? 37 : 38, since: s.now-750, at: s.now-27},
+      merge: {raw: mode === "raw" ? 4 : 0, merged: 14, heldSerial: mode === "independent" && s.now > first ? 10 : 8, reportSerial: 9 + (s.now-first)/1000,
+        publisherGeneration: 7n, publisherEpoch: 2n, observedAt: s.now - (mode === "stale" ? 800 : 22)},
+    });
+    await s.step(1, st => {st.remoteLoss = 14/256; st.remoteLost += 3;});
+    const q = H(s).quality;
+    const edge = st => {
+      st.aIn -= 4; st.localLost = (st.localLost || 0) + (mode === "local" ? 6 : 5);
+      st.concealed += mode === "harm" ? 5200 : 4180;
+      if (mode === "independent") st.remoteLost += 3;
+    };
+    await s.step(1, edge);
+    assert.equal(q.cameraArbiter.reason === "hold-loss-boundary", mode === "echo", mode + JSON.stringify(q.cameraArbiter));
+    if (mode === "echo") {
+      assert.equal(q.videoCapBps, 24000);
+      await s.step(1, edge);
+      assert.equal(q.target, 0);
+    }
+  }
+});
 assert.equal(failures.length, 0, failures.join("\n"));
