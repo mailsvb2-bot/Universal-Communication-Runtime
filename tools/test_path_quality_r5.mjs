@@ -1804,8 +1804,9 @@ await check("R15 only verified fresh uplink progress can retain a small picture 
     if(mode==="camera-off")s.camera.enabled=false;
     if(mode==="screen"){
       const get=pc.getSenders;
-      pc.getSenders=()=>[...get(),{__ucrScreen:true,track:{kind:"video",enabled:true,readyState:"live"},
-        getParameters:()=>({encodings:[{}]}),setParameters:async()=>{}}];
+      const share={__ucrScreen:true,track:{kind:"video",enabled:true,readyState:"live"},
+        getParameters:()=>({encodings:[{}]}),setParameters:async()=>{}};
+      pc.getSenders=()=>[...get(),share];
     }
     await s.step(1,st=>{
       st.remoteLoss=mode==="downlink-ambiguous"?.125:.55;st.remoteLost+=28;
@@ -2184,6 +2185,25 @@ await check("R14 recover a queued mobile call when Opus cap changes keep resetti
       assert.equal(st.requests,1);
       assert.equal(H(st).quality.target,3);
     }
+  }
+});
+await check("sustained audio transform pressure sheds optional detail only, then re-earns it",async()=>{
+  for(const field of ["audioSealWindowMaxMs","audioOpenWindowMaxMs"]){
+    const s=senderWithFeedback(1587000);
+    await s.step(20);
+    const q=H(s).quality,voice=q.audioCapBps,tier=q.target;
+    assert.equal(q.extraDetail,true);
+    const slow=st=>{st.e2ee[field]=27;};
+    await s.step(1,slow);assert.equal(q.extraDetail,true);
+    await s.step(1,slow);
+    assert.equal(q.extraDetail,false);
+    assert.equal(q.detailBlock,"audio-transform");
+    assert.equal(q.target,tier);assert.equal(q.audioCapBps,voice);
+    assert.equal(s.requests,0);
+    await s.step(1);assert.equal(q.transformPressure,true);
+    await s.step(14,st=>{st.gap=180;});
+    assert.equal(q.transformPressure,false);
+    assert.equal(q.extraDetail,true,"network interarrival gaps are not crypto work");
   }
 });
 await check("R14 receive queue suppresses optional detail without disrupting a healthy video tier",async()=>{

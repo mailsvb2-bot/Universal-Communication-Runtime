@@ -219,6 +219,57 @@ await check('R11 camera intent waits for owned quality mutation',async()=>{
   release();for(let i=0;i<20;i++)await Promise.resolve();
   assert.equal(overlap,false);assert.equal(st.changes.filter(x=>x.kind==="video").at(-1).active,false);
 });
+for(const mode of ["route","gather","camera","rejected","screen"]){
+  await check("pending audio write retires its video plan on "+mode+" change",async()=>{
+    const s=harness(),pc=s.c.peer,[audio,video]=pc.getSenders();
+    let finish,writes=0;
+    const set=audio.setParameters;
+    audio.setParameters=()=>{writes++;return new Promise((ok,fail)=>{finish=mode==="rejected"?()=>fail(Error("late")):ok;});};
+    await s.step(3);
+    assert.equal(typeof finish,"function");
+    if(mode==="route"){
+      const stats=pc.getStats;
+      pc.getStats=async()=>{const m=await stats();m.get("t").selectedCandidatePairId="q";m.set("q",m.get("p"));return m;};
+      await s.step(1);
+    }else if(mode==="camera")video.track={...video.track};
+    else if(mode==="screen")pc.getSenders().push({...video,__ucrScreen:true,track:{...video.track}});
+    else s.c.ucrIceGather={...s.c.ucrIceGather};
+    finish();await new Promise(r=>setImmediate(r));
+    assert.equal(writes,1,"no stale fallback");
+    assert.equal(s.changes.length,0,"no stale camera write");
+    assert.equal(health(s).quality.changes,0);
+    assert.equal(health(s).quality.retiredPlans,1);
+    audio.setParameters=set;
+    if(mode==="screen")pc.getSenders().pop();
+    await s.step(4);
+    assert.ok(s.changes.some(x=>x.kind==="video"),"next sample reconciles");
+  });
+}
+await check("camera replacement leaves matching Opus encodings untouched and repairs drift",async()=>{
+  const s=harness(),[audio,video]=s.c.peer.getSenders();
+  let actual={encodings:[{},{}]},writes=0;
+  audio.getParameters=()=>structuredClone(actual);
+  audio.setParameters=async p=>{writes++;actual=structuredClone(p);};
+  await s.step(3);assert.equal(writes,1);
+  video.track={...video.track};await s.step(1);assert.equal(writes,1);
+  actual.encodings[1].maxBitrate=1;
+  video.track={...video.track};await s.step(1);assert.equal(writes,2);
+  assert.equal(actual.encodings[1].maxBitrate,actual.encodings[0].maxBitrate);
+});
+await check("a completed camera write cannot commit the tier after an ICE restart",async()=>{
+  const s=harness(),video=s.c.peer.getSenders()[1],set=video.setParameters;
+  let finish;
+  video.setParameters=()=>new Promise(ok=>{finish=ok;});
+  await s.step(3);
+  assert.equal(typeof finish,"function");
+  s.c.ucrIceGather={...s.c.ucrIceGather};
+  finish();await new Promise(r=>setImmediate(r));
+  assert.equal(health(s).quality.changes,0);
+  assert.equal(health(s).quality.retiredPlans,1);
+  video.setParameters=set;
+  await s.step(4);
+  assert.ok(health(s).quality.changes>0);
+});
 // ---- P1-4: the endpoint survives an owned peer rebuild of the same session.
 await check('P1-4',async()=>{
   const src=html.includes("let ucrNativeEndpointSession=null;")?section("let ucrNativeEndpointSession=null;","// Content-free RTP health watchdog")

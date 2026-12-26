@@ -3831,13 +3831,17 @@ function ucrStartNativeRtpHealth(pc){
   const startedAt=Date.now();
   let quality=null,qualityAudioTier=null,qualityVideoCap=null,qualityVideoFps=null,qualityProbing=false,previousDecision=null,qualityBusy=false;
   health.recovery={requests:0,keyframeHints:0,fastDecoderHints:0,authenticatedStallMs:0,videoStallMs:0};
-  health.quality={target:null,changes:0,failures:0};
+  health.quality={target:null,changes:0,failures:0,retiredPlans:0,unchangedSenders:0};
   health.turn={checked:false,relayObserved:false};
   // Selected pair, content-free (types, protocols, address family only).
   health.path={localType:null,remoteType:null,protocol:null,relayProtocol:null,networkType:null,family:null,changes:0,
     degraded:null,degradedRequests:0};
   const pathTicks=[];let selectedPairId=null,lastRateChangeAt=0;
   let lastHandoverAt=null,priorGather;
+  // A pair ID can return after a gap, or survive a restart. Invalidate
+  // pending writes independently of the longer-lived handover evidence.
+  let parameterEpoch=0,slowTransformWindows=0,clearTransformWindows=0;
+  const currentGather=()=>typeof ucrIceGather!=="undefined"?ucrIceGather:null;
   let recoveredRoute=null,independentOutage=null;
   // Own-leg liveness (r6 netswitch): consent responses on the selected pair
   // prove OUR leg to the SFU works; a receive stall then means the remote
@@ -5560,9 +5564,10 @@ function ucrStartNativeRtpHealth(pc){
       ["budget",validBwe&&bwe*0.85>=reserve(audioCap)+detailMinBps],
       ["transport",!health.pairChanged&&cur.dtls==="connected"&&cur.pair!=="failed"&&
         (cur.ice==="connected"||cur.ice==="completed")&&canSendCamera()],
-      ["path",pathReady],["video-progress",videoProgress],["video-report",cur.vRemoteLoss!==null]];
-    const detailFailed=detailChecks.find(c=>!c[1]);
-    const detailHardFail=detailChecks.slice(0,11).find(c=>!c[1]);
+      ["audio-transform",!health.quality.transformPressure]];
+    const detailHardFail=detailChecks.find(c=>!c[1]);
+    const detailFailed=detailHardFail||[["path",pathReady],["video-progress",videoProgress],
+      ["video-report",cur.vRemoteLoss!==null]].find(c=>!c[1]);
     const canImprove=!detailFailed;
     if(canImprove)detailLastProofAt=now;
     else if(detailHardFail)detailLastProofAt=0;
@@ -5860,6 +5865,30 @@ function ucrStartNativeRtpHealth(pc){
       cur.audioSender===prev?.audioSender&&canSendCamera()&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<.01&&
       lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
       pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video"&&configuredTracks.get(s)===s.track);
+    // setParameters can span several stats windows. A successful write
+    // cannot be cancelled, but it must not authorize the rest of an old
+    // plan, a fallback on a replacement track, or a stale tier commit.
+    const epoch=parameterEpoch,gather=currentGather();
+    const planned=new Map(senders.map(sender=>[sender,sender.track]));
+    const planCurrent=()=>{
+      if(!owned()||restarting||epoch!==parameterEpoch||gather!==currentGather())return false;
+      const live=pc.getSenders();
+      if(live.find(s=>s.__ucrScreen&&s.track?.readyState==="live")!==screenSender||
+         (screenSender?.track??null)!==screenTrack)return false;
+      let count=0;
+      for(const sender of live){
+        if(sender.__ucrScreen||!["audio","video"].includes(sender.track?.kind))continue;
+        if(planned.get(sender)!==sender.track)return false;
+        count++;
+      }
+      return count===planned.size;
+    };
+    const retirePlan=()=>{
+      if(!owned())return;
+      for(const sender of planned.keys())configuredTracks.delete(sender);
+      screenCapPlan=null;
+      health.quality.retiredPlans++;
+    };
     qualityBusy=true;cameraDirty=false;
     const caps=[{active:false,maxBitrate:12000,maxFramerate:3,scaleResolutionDownBy:4},
       {maxBitrate:100000,maxFramerate:8,scaleResolutionDownBy:3},
@@ -5885,14 +5914,14 @@ function ucrStartNativeRtpHealth(pc){
       screenCapPlan={sender:screenSender,track:screenTrack,cap:screenBps,tier:target,remainder:cameraRoom};
       const reducingScreen=screenOn&&previousScreen>screenBps;
       const screenReduced=!reducingScreen||await applyScreenParams(null,true);
-      if(!owned()||restarting||screenSender&&screenSender.track!==screenTrack)return;
+      if(!planCurrent())return retirePlan();
       const cameraCap=screenOn?Math.min(Math.round(caps[target].maxBitrate/2),
         availableVideo===null?(priorPlan?.track===screenTrack?priorPlan.cameraCap:0):
           Math.max(0,Math.min(cameraRoom,availableVideo-(screenReduced?screenBps:previousScreen)))):caps[target].maxBitrate;
       screenCapPlan.cameraCap=cameraCap;
       let cameraSettled=true;
       for(const sender of senders.sort((a,b)=>Number(b.track?.kind==="audio")-Number(a.track?.kind==="audio"))){
-        if(!owned()||restarting||screenSender&&screenSender.track!==screenTrack)return;
+        if(!planCurrent())return retirePlan();
         const track=sender.track,kind=track?.kind;
         if(kind!=="audio"&&kind!=="video")continue;
         configuredTracks.delete(sender);
@@ -5901,13 +5930,20 @@ function ucrStartNativeRtpHealth(pc){
         const videoParams=encodings=>({...caps[target],maxBitrate:Math.max(1,Math.floor(cameraCap/encodings)),
           active:target!==0&&cameraCap>0&&track.enabled&&track.readyState==="live"&&
             (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())});
-        for(const enc of params.encodings){
-          if(kind==="video")Object.assign(enc,videoParams(params.encodings.length),{priority:"low",networkPriority:"low"});
-          else Object.assign(enc,{maxBitrate:audioCap,priority:"high",networkPriority:"high"});
+        // Compare actual browser readback for every layer. A camera-only
+        // change need not rewrite Opus and vice versa.
+        const desired=kind==="video"?{...videoParams(params.encodings.length),priority:"low",networkPriority:"low"}:
+          {maxBitrate:audioCap,priority:"high",networkPriority:"high"};
+        const keys=Object.keys(desired);
+        if(params.encodings.every(enc=>keys.every(key=>enc[key]===desired[key]))){
+          configuredTracks.set(sender,track);
+          health.quality.unchangedSenders++;
+          continue;
         }
+        for(const enc of params.encodings)Object.assign(enc,desired);
         try{await sender.setParameters(params);}
         catch(error){
-          if(!owned()||restarting||screenSender&&screenSender.track!==screenTrack)return;
+          if(!planCurrent())return retirePlan();
           // Some implementations reject networkPriority. Retain the bitrate
           // cap and encoder priority without disabling E2EE or renegotiating.
           const fallback=sender.getParameters();
@@ -5919,15 +5955,15 @@ function ucrStartNativeRtpHealth(pc){
           }
           await sender.setParameters(fallback);
         }
-        if(owned()&&sender.track===track)configuredTracks.set(sender,track);
-        else if(kind==="video"&&track.enabled)cameraSettled=false;
+        if(!planCurrent())return retirePlan();
+        configuredTracks.set(sender,track);
       }
-      if(owned()&&!restarting){
-        if(cameraSettled)lastScreenTrack=screenTrack;
+      if(planCurrent()){
         if(screenOn&&cameraSettled&&(!screenReduced||!reducingScreen||screenParamsDirty)&&
            (compositionChanged||screenParamsDirty||quality!==target))await applyScreenParams(null,true);
         else if(!screenOn)appliedScreen=null;
-        if(!owned()||restarting)return;
+        if(!planCurrent())return retirePlan();
+        if(cameraSettled)lastScreenTrack=screenTrack;
         if(pausedSender&&pausedSender.track?.enabled&&pausedSender.track?.readyState==="live")
           stationaryPause={track:pausedSender.track,sender:cur.audioSender,pairId:selectedPairId,at:now};
         else if(enteringAudioOnly||target>0)stationaryPause=null;
@@ -5952,8 +5988,12 @@ function ucrStartNativeRtpHealth(pc){
         // Changes to the Opus cap or track while already audio-only must
         // not perpetually postpone a scheduled picture probe.
         else if(enteringAudioOnly)tierProbe.nextAt=Math.max(tierProbe.nextAt,now+tierProbe.backoffMs);
-        ucrRecordDiagnostic("Native RTP quality tier "+target+(probing?" (probe)":abortProbe?" (probe ended)":""),"media");}
-    }catch(_){if(owned()){health.quality.failures++;cameraDirty=true;}}
+        ucrRecordDiagnostic("Native RTP quality tier "+target+(probing?" (probe)":abortProbe?" (probe ended)":""),"media");
+      }else retirePlan();
+    }catch(_){
+      if(!planCurrent())return retirePlan();
+      health.quality.failures++;cameraDirty=true;
+    }
     finally{qualityBusy=false;if(cameraDirty&&owned())void applyCameraIntent();}
   }
   // A user-disabled camera stops the video encoding instead of sending
@@ -6047,7 +6087,9 @@ function ucrStartNativeRtpHealth(pc){
     if(retry.failures>=4)return false;
     if(Date.now()<retry.nextAt){screenParamsDirty=true;return false;}
     screenParamsBusy=true;screenParamsDirty=!!pauseFor||!plan;
-    const current=()=>owned()&&sender.track===track&&(pauseFor?verify():!restarting);
+    const epoch=parameterEpoch,gather=currentGather();
+    const current=()=>owned()&&sender.track===track&&gather===currentGather()&&
+      (pauseFor?verify():!restarting&&epoch===parameterEpoch);
     const build=full=>{
       const params=sender.getParameters();
       if(!params.encodings?.length)return null;
@@ -6063,7 +6105,15 @@ function ucrStartNativeRtpHealth(pc){
       let written=false;
       try{const params=build(true);if(params&&current()){await sender.setParameters(params);written=true;}}
       catch(_){const params=build(false);if(params&&current()){await sender.setParameters(params);written=true;}}
-      if(!current())return false;
+      if(!current()){
+        // An in-flight increase can still have reached the encoder. Reserve
+        // it until the next sample confirms a reduction on that track.
+        if(owned()){
+          if(written&&sender.track===track)appliedScreen={track,cap:Math.max(committed,bps)};
+          screenParamsDirty=true;
+        }
+        return false;
+      }
       if(!written){screenParamsDirty=true;return false;}
       appliedScreen={track,cap:bps};
       retry.failures=0;retry.nextAt=0;health.quality.screenParamsIssue=null;
@@ -6316,6 +6366,7 @@ function ucrStartNativeRtpHealth(pc){
     const reconfigured=priorGather!==undefined&&priorGather!==sampledGather;
     if(reconfigured)health.turn={checked:false,relayObserved:false};
     health.pairChanged=switched||reconfigured;
+    if(health.pairChanged||!pair||restarting||selectedPairId===null)parameterEpoch++;
     if(pair)priorGather=sampledGather;
     if(health.pairChanged||restarting){
       // A new route can earn one fast retry only after recovery had settled
@@ -6696,15 +6747,14 @@ function ucrStartNativeRtpHealth(pc){
     }
     if(speechHoldReleased&&releaseScope)deferredSpeechRelease={sender:cur.audioSender,repair:releaseRepair,pairId:selectedPairId,at:now};
     const currentSpeechRelease=speechHoldReleased||!!deferredSpeechRelease&&!!releaseScope&&cur.aRemoteFresh;
-    void adaptNativeSender(cur,now,outboundLevel,receipt,currentSpeechRelease,heldReport);
-    // A user toggle may have arrived mid-restart. Even when the estimate
-    // disappears or a promotion is waiting, apply the current camera intent.
-    if(cameraDirty)void applyCameraIntent();
-    adaptVoicePacketization(cur,now);
-    if(prev)updatePlayout(health.audio.freshPlayout?health.neteq.last:null);
     {// Per-window transform timing (reset each window by this owner only).
       const n=window.__ucrNativeRtpE2ee;
-      if(n&&"audioOpenWindowMaxMs" in n){
+      const measured=n&&"audioOpenWindowMaxMs" in n;
+      if(!measured||health.pairChanged||restarting||elapsed<=0||elapsed>3000){
+        slowTransformWindows=clearTransformWindows=0;
+        health.quality.transformPressure=false;
+      }
+      if(measured){
         const w={sealMaxMs:n.audioSealWindowMaxMs,openMaxMs:n.audioOpenWindowMaxMs,recvGapMaxMs:n.audioRecvGapWindowMaxMs};
         n.audioSealWindowMaxMs=0;n.audioOpenWindowMaxMs=0;n.audioRecvGapWindowMaxMs=0;
         const t=health.audioTransform||(health.audioTransform={windows:0,last:null,worst:null,slowWindows:0,remotePtime:null});
@@ -6712,8 +6762,23 @@ function ucrStartNativeRtpHealth(pc){
         t.windows++;t.last=w;
         const slowGap=typeof ucrSlowRecvGapMs==="function"?ucrSlowRecvGapMs(t.remotePtime):120;
         if(w.openMaxMs>20||w.sealMaxMs>20||w.recvGapMaxMs>slowGap)t.slowWindows++;
+        // Interarrival gaps can be network loss. Only repeated local
+        // transform delays veto optional detail, never speech or recovery.
+        if(!health.pairChanged&&!restarting&&elapsed>0&&elapsed<=3000){
+          const slow=w.openMaxMs>20||w.sealMaxMs>20;
+          slowTransformWindows=slow?Math.min(2,slowTransformWindows+1):0;
+          clearTransformWindows=slow?0:Math.min(3,clearTransformWindows+1);
+          if(slowTransformWindows===2)health.quality.transformPressure=true;
+          if(clearTransformWindows===3)health.quality.transformPressure=false;
+        }
         if(!t.worst||Math.max(w.openMaxMs,w.sealMaxMs,w.recvGapMaxMs/6)>Math.max(t.worst.openMaxMs,t.worst.sealMaxMs,t.worst.recvGapMaxMs/6))t.worst=w;
       }}
+    void adaptNativeSender(cur,now,outboundLevel,receipt,currentSpeechRelease,heldReport);
+    // A user toggle may have arrived mid-restart. Even when the estimate
+    // disappears or a promotion is waiting, apply the current camera intent.
+    if(cameraDirty)void applyCameraIntent();
+    adaptVoicePacketization(cur,now);
+    if(prev)updatePlayout(health.audio.freshPlayout?health.neteq.last:null);
     const authenticated=Number(window.__ucrNativeRtpE2ee?.lastAuthenticatedOpenAt)||0;
     const rendered=Number(window.__ucrVideoCounters?.lastRenderedAt)||0;
     if(authenticated>=startedAt&&authenticated>lastAuthenticatedAt)lastAuthenticatedAt=authenticated;
