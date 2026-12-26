@@ -1801,10 +1801,10 @@ await check("4258: measure publisher delivery over time when Opus reduces the pa
   }
 });
 await check("An ongoing authenticated media gap is visible before a new frame completes the gap",async()=>{
-  for(const mode of ["clean","sender","duplex","short","future","unknown","old","prior-rr","stale-rr","loss","severe","queue"]){
+  for(const mode of ["clean","sender","duplex","merged","short","future","unknown","old","prior-rr","stale-rr","loss","severe","queue"]){
     const s=makeHarness(308490);
     await s.c.window.__ucrApplyNativeCameraIntent(null,true);
-    const raw=mode==="clean"?0:mode==="severe"?35:mode==="duplex"?15:10;
+    const raw=mode==="clean"?0:mode==="severe"?35:mode==="duplex"?15:mode==="merged"?9:10;
     let phase=0;
     s.c.ucrRtpReceipt=()=>{
       const fraction=phase<3?4:raw;
@@ -1815,7 +1815,7 @@ await check("An ongoing authenticated media gap is visible before a new frame co
           since:s.now-775,at:s.now-31},
         merge:phase===3&&(mode==="stale-rr"||mode==="clean")?null:
           {publisherEpoch:1n,publisherGeneration:1n,reportSerial:phase+1,
-           heldSerial:phase<3?2:0,raw:phase<3?0:raw,merged:fraction,observedAt:s.now-(mode==='prior-rr'?1100:27)}};
+           heldSerial:phase<3?2:mode==="merged"?4:0,raw:phase<3?0:mode==="merged"?5:raw,merged:fraction,observedAt:s.now-(mode==='prior-rr'?1100:27)}};
     };
     const stats=s.pc.getStats;
     s.pc.getStats=async()=>{
@@ -1838,7 +1838,7 @@ await check("An ongoing authenticated media gap is visible before a new frame co
     };
     for(;phase<=3;phase++)await s.step(1,tick);
     const q=H(s).quality;
-    const keep=mode==="clean"||mode==="sender"||mode==="duplex";
+    const keep=mode==="clean"||mode==="sender"||mode==="duplex"||mode==="merged";
     assert.equal(q.cameraArbiter.reason==="hold-receive-interruption",keep,mode+JSON.stringify(q.cameraArbiter));
     if(keep)assert.equal(q.videoCapBps,24000);
   }
@@ -1910,6 +1910,61 @@ await check("ICE consent preserves an earned repair cadence without raising bitr
         assert.equal(q.target,0,mode);
       }
     }else assert.ok(q.videoFps<=5,mode);
+  }
+});
+await check("After a long ICE verification, a stale subscriber loss cannot undo current full duplex progress",async()=>{
+  for(const mode of ["live","repeat","current","raw","queue","wire","deficit","no-held","stale","short","missing","loss","cpu","no-video"]){
+    const s=makeHarness(348489);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(4);
+    s.c.restarting={ice:true,phase:"verify"};
+    const stalled=st=>{
+      st.reportTimestamp=104000;
+      st.aIn-=50;s.e2ee.openedAudio-=50;
+    };
+    await s.step(mode==="short"?1:6,stalled);
+    s.c.restarting=false;
+    const stats=s.pc.getStats;
+    s.pc.getStats=async()=>{
+      const rows=await stats();
+      if(mode==="cpu")rows.get("ov").qualityLimitationReason="cpu";
+      return rows;
+    };
+    s.c.ucrRtpReceipt=()=>({
+      version:7,flowing:1,at:s.now-21,publisherEpoch:1n,publisherGeneration:1n,
+      directional:mode==="missing"?null:{fraction:85,serial:8,observedAt:s.now-(mode==="current"?200:1181),receivedAt:s.now-21},
+      fast:{windows:2,sent:25,received:25,since:s.now-520,at:s.now-21},
+      publisherMotion:{sent:38,received:mode==="deficit"?37:38,since:s.now-775,at:s.now-(mode==="stale"?500:35)},
+      merge:{publisherEpoch:1n,publisherGeneration:1n,reportSerial:15,
+        heldSerial:mode==="no-held"?0:7,raw:mode==="raw"?5:0,merged:51,observedAt:s.now-22}});
+    const tick=st=>{
+      st.reportTimestamp=st.now;st.remoteLoss=51/256;st.remoteLost+=10;
+      if(mode!=="no-video")s.e2ee.openedVideo+=10;
+      if(mode==="wire")st.bwe=90000;
+      if(mode==="queue")st.jbMsPerTick=350;
+      if(mode==="loss")st.localLost=3;
+    };
+    await s.step(1,tick);
+    const q=H(s).quality;
+    const keep=mode==="live"||mode==="repeat";
+    assert.equal(q.cameraArbiter.reason==="hold-verified-gap",keep,mode);
+    if(keep){
+      assert.equal(q.videoCapBps,24000,mode);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      assert.equal(H(s).audio.outboundLossLevel,4);
+      if(mode==="repeat"){
+        // The next RR now also reports actual publisher loss.
+        const first=s.c.ucrRtpReceipt;
+        s.c.ucrRtpReceipt=()=>{
+          const receipt=first();
+          Object.assign(receipt.merge,{reportSerial:16,raw:51,heldSerial:0});
+          receipt.publisherMotion.received=31;
+          return receipt;
+        };
+        await s.step(1,tick);
+        assert.equal(q.target,0);
+      }
+    }
   }
 });
 assert.equal(failures.length, 0, failures.join("\n"));

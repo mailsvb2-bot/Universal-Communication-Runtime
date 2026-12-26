@@ -5105,10 +5105,11 @@ function ucrStartNativeRtpHealth(pc){
     const canonicalFlowing=existingCamera&&quality!==0;
     const canonicalPairOk=cur.pair==="succeeded"||singleConsentCheck;
     const canonicalRepairOk=!repaired||repaired.pairId===selectedPairId;
-    const canonicalLiveRoute=directMedia&&!screenSender&&validBwe&&!decisionGap&&!document.hidden&&!health.pairChanged&&
+    const canonicalConnected=directMedia&&!screenSender&&validBwe&&!document.hidden&&!health.pairChanged&&
       cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&canonicalRepairOk&&
       canSendCamera()&&!cur.videoCpuLimited&&!qualityProbing&&!smallPicture&&
       !!cur.audioSender&&cur.audioSender===prev?.audioSender;
+    const canonicalLiveRoute=canonicalConnected&&!decisionGap;
     const canonicalTransportOk=canonicalLiveRoute&&canonicalPairOk;
     const canonicalRecv=cur.inboundPacketInterval;
     const canonicalRecvRatio=canonicalRecv?.exact&&Number.isInteger(canonicalRecv.received)&&Number.isInteger(canonicalRecv.lost)&&
@@ -5442,12 +5443,30 @@ function ucrStartNativeRtpHealth(pc){
     // also losing packets require agreement from the current publisher
     // RR and the SFU sample. A cached RR cannot authorize it.
     const sendingWell=sameDuplex&&(arbiterLosslessUplink&&!(rrWrite?.raw>0)||
-      directWrite&&rrWrite.observedAt>prev.at&&rrWrite.raw>0&&canonicalDeliveryOk&&
+      matchedWrite&&rrWrite.observedAt>prev.at&&rrWrite.raw>0&&canonicalDeliveryOk&&
+        (directWrite||rrWrite.heldSerial>0&&rrWrite.raw<rrWrite.merged)&&
         cur.vRemoteFresh&&cur.vRemoteLoss<0.05);
     const receiveInterruption=!!(sendingWell&&canonicalVeto==="local-speech"&&
       (incomingBreak||priorDuplex.held===1&&health.audio.freshPlayout));
     if(receiveInterruption)cur.duplexFloor={...priorDuplex,through:pm.at,held:priorDuplex.held+1};
-    const canonicalBase=receiveInterruption||boundaryLossHold||canonicalBaseHold||resumeFloor||(canonicalReturn&&outboundLevel>0);
+    // A long ICE restart skips sender decisions while stats keep advancing.
+    // The first RR after verification can still carry a subscriber sample
+    // older than the entire current media interval. Separate its observation
+    // clock from the publisher write. Require fresh lossless progress on
+    // this route in both directions. The normal speech hold remains active.
+    const verifiedGap=decisionGap&&prev?.routeTransition&&canonicalConnected&&cur.pair==="succeeded"&&
+      canonicalVeto==="decision-context"&&canonicalFlowing&&quality===1&&qualityVideoCap===startupCameraBps&&
+      cur.videoSender&&cur.videoSender===prev.videoSender&&!health.quality.transformPressure&&
+      canonicalWireRawOk&&canonicalLocalOk&&canonicalRecvRatio===0&&canonicalRecv.elapsed>=700&&
+      canonicalRecv.elapsed<=1500&&!health.audio.lossPressure&&playout.concealedPct<5&&playout.discarded===0&&
+      cur.oA>prev.oA&&cur.oV>prev.oV&&cur.vRemoteFresh&&cur.vRemoteLoss===0&&
+      Number.isFinite(cur.aRemotePriorAt)&&now-cur.aRemotePriorAt>3000&&currentWrite&&
+      rrWrite.heldSerial>0&&rrWrite.raw===0&&rrWrite.merged>0&&rrWrite.observedAt>prev.at&&
+      direction?.serial>0&&Number.isFinite(cur.rtt)&&cur.rtt>=0&&
+      direction.observedAt+Math.max(100,cur.rtt*1000)<=prev.at&&
+      canonicalDeliverySample===pm&&arbiterLosslessUplink&&publisherCovers(600)&&
+      pm.since>=prev.at&&arbiterFastLossless&&fast.received===fast.sent&&fast.since>=prev.at;
+    const canonicalBase=verifiedGap||receiveInterruption||boundaryLossHold||canonicalBaseHold||resumeFloor||(canonicalReturn&&outboundLevel>0);
     const basePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBase||startupConcealmentBase||decisionContextHold;
     if(basePicture)target=1;
     else if(canonicalReturn&&target<1)target=1;
@@ -5684,8 +5703,8 @@ function ucrStartNativeRtpHealth(pc){
         !speechCarriesBase&&canonicalVeto&&canonicalVeto!=="camera-owner"?canonicalVeto:
         speechCarriesBase?"return-window":(canonicalLastVeto??"base-veto")):legacyArbiterReason;
     const floorHeld=canonicalBaseHold&&target===1&&!canonicalWireRawOk;
-    health.quality.cameraArbiter={action:resumeFloor&&target===1?"return":arbiterHoldBase||floorHeld||boundaryLossHold||receiveInterruption?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
-      reason:receiveInterruption?"hold-receive-interruption":boundaryLossHold?(matchedReportGap?"hold-report-gap":"hold-loss-boundary"):resumeFloor&&target===1?"resume-floor":floorHeld&&!arbiterHoldBase?"hold-wire-dip":honestArbiterReason,
+    health.quality.cameraArbiter={action:resumeFloor&&target===1?"return":arbiterHoldBase||floorHeld||boundaryLossHold||receiveInterruption||verifiedGap?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
+      reason:verifiedGap?"hold-verified-gap":receiveInterruption?"hold-receive-interruption":boundaryLossHold?(matchedReportGap?"hold-report-gap":"hold-loss-boundary"):resumeFloor&&target===1?"resume-floor":floorHeld&&!arbiterHoldBase?"hold-wire-dip":honestArbiterReason,
       completeInterval:!!(boundaryLossHold&&matchedReportGap&&completeInterval),
       postRepairCheck:!!(boundaryLossHold&&postRepairCheck),receiveEdge:!!(boundaryLossHold&&receiveEdge),
       duplexAnchor:!!priorDuplex,duplexCurrent:!!sameDuplex,openGap:!!openGap,sendConfirmed:!!sendingWell,
