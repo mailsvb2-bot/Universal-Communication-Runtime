@@ -1338,4 +1338,65 @@ await check("held subscriber loss is not a new outgoing loss at a receive packet
     }
   }
 });
+await check("4250: a short cross-clock deficit spends one proven camera interval, never a new admission", async () => {
+  // #4250 had a 9/14 short sample, 37/38 in the prior publisher window
+  // and a 10/256 direct report. The longer totals were not logged, so
+  // exercise both sides of their existing 92% threshold.
+  for (const mode of ["live", "repeat", "long-deficit", "no-prior", "generation", "epoch", "repair", "replay",
+    "echo", "contradicted", "silent", "stale", "bad-rr", "queue", "speech", "wire", "camera"]) {
+    const s = makeHarness(360293);
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(2);
+    s.pc.__ucrRecoveredPath = {at:s.now-2000, pairId:"p", kind:"handover"};
+    let phase=0, serial=70;
+    s.c.ucrRtpReceipt = () => {
+      const generation=phase && mode==="generation" ? 9n : 8n;
+      const epoch=phase && mode==="epoch" ? 4n : 3n;
+      const raw=phase && mode==="bad-rr" ? 9 : 10;
+      return {
+        version:7, publisherGeneration:generation, publisherEpoch:epoch,
+        at:s.now-195, flowing:phase && mode==="silent" ? 0 : 8, sent:50, delta:mode==="long-deficit" ? 45 : 46,
+        publisherMotion:phase ? (mode==="contradicted" ? {sent:38,received:30,since:s.now-900,at:s.now-195} : null) :
+          {sent:38,received:37,since:s.now-950,at:s.now-228},
+        motionSample:phase ? {sent:14,received:9,since:s.now-475,at:s.now-195} : null,
+        merge:!phase && mode==="no-prior" ? null : {raw,merged:raw,heldSerial:0,reportSerial:serial,
+          publisherGeneration:generation,publisherEpoch:epoch,observedAt:s.now-(phase && mode==="stale" ? 1600 : 972)}
+      };
+    };
+    const tick = st => {
+      if (!phase || mode!=="replay") serial++;
+      st.remoteLoss=10/256;
+      if (!phase || mode!=="echo") st.remoteLost+=2;
+      st.videoLoss=phase ? 6/256 : 0;
+      st.videoLost+=phase ? 1 : 0;
+      st.localLost=(st.localLost||0)+1;
+      st.concealed+=phase ? (mode==="speech" ? 5100 : 2450) : 580;
+      if (phase && mode==="queue") st.jbMsPerTick=450;
+      if (phase && mode==="wire") st.bwe=100000;
+    };
+    await s.step(3,tick);
+    const q=H(s).quality;
+    assert.equal(q.videoCapBps,24000,mode+" precondition");
+    phase=1;
+    if (mode==="camera") s.pc.getSenders()[1].track={...s.camera};
+    if (mode==="repair") s.pc.__ucrRecoveredPath={...s.pc.__ucrRecoveredPath};
+    await s.step(1,tick);
+    const keep=mode==="live"||mode==="repeat";
+    assert.equal(q.cameraArbiter.reason==="hold-report-gap",keep,mode+JSON.stringify(q.cameraArbiter));
+    if (keep) {
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.shortDownshift,true);
+      assert.equal(q.videoFps,8);
+      assert.equal(s.cameraActive,true);
+      if (mode==="repeat") {
+        await s.step(1,tick);
+        assert.equal(q.target,0,"second deficit must stop camera");
+      } else {
+        phase=0;await s.step(1,tick);
+        assert.equal(q.cameraArbiter.speechCarriesBase,true);
+      }
+    }
+  }
+});
 assert.equal(failures.length, 0, failures.join("\n"));
