@@ -1537,23 +1537,24 @@ await check("4253: one mixed loss report at verification needs both newer direct
   }
 });
 await check("4254: only a complete startup interval can cover a one-step RR edge", async () => {
-  for(const mode of ["live","short","old","deficit","high","downlink","video","harm","discard"]){
+  for(const mode of ["live","short","old","deficit","high","downlink","video","harm","discard","publisher","weak","absent"]){
     const s=makeHarness(212905);
     s.c.ucrRtpReceipt=()=>({
-      version:6,flowing:1,at:s.now,
-      motionIngress:{windows:mode==="short"?1:2,sent:26,received:mode==="deficit"?23:24,since:s.now-686,at:s.now-183},
+      version:["publisher","weak"].includes(mode)?7:6,flowing:1,at:s.now,
+      publisherMotion:["publisher","weak"].includes(mode)?{sent:38,received:mode==="weak"?34:36,since:s.now-856,at:s.now-164}:null,
+      motionIngress:["publisher","weak","absent"].includes(mode)?null:{windows:mode==="short"?1:2,sent:26,received:mode==="deficit"?23:24,since:s.now-686,at:s.now-183},
       directional:{serial:4,fraction:mode==="downlink"?20:11,observedAt:s.now-(mode==="old"?501:259),receivedAt:s.now-183}
     });
     await s.c.window.__ucrApplyNativeCameraIntent(null,true);
     await s.step(1,st=>{st.bwe=NaN;});
     const edge=st=>{
-      st.bwe=212905;st.remoteLoss=(mode==="high"?22:21)/256;st.remoteLost+=4;
-      st.videoLoss=mode==="video"?0.1:0;st.concealed+=mode==="harm"?5300:4560;
+      st.bwe=212905;st.remoteLoss=(mode==="high"?22:["publisher","weak","absent"].includes(mode)?23:21)/256;st.remoteLost+=4;
+      st.videoLoss=mode==="video"?0.1:0;st.concealed+=mode==="harm"?5300:["publisher","weak","absent"].includes(mode)?1900:4560;
       st.discarded+=mode==="discard"?6:3;
     };
     await s.step(1,edge);
     const q=H(s).quality;
-    assert.equal(q.cameraArbiter.reason==="hold-primed-edge",mode==="live",mode+JSON.stringify(q.cameraArbiter));
+    assert.equal(q.cameraArbiter.reason==="hold-primed-edge",mode==="live"||mode==="publisher",mode+JSON.stringify(q.cameraArbiter));
     if(mode==="live"){
       assert.equal(q.videoCapBps,24000);
       assert.equal(q.cameraArbiter.speechCarriesBase,false);
@@ -1617,6 +1618,39 @@ await check("4254: an isolated receive edge with repeated subscriber loss cannot
       assert.equal(q.videoCapBps,24000);
       assert.equal(q.cameraArbiter.speechCarriesBase,false);
       await s.step(1,edge);
+      assert.equal(q.target,0);
+    }
+  }
+});
+await check("4255: complete delivery can support a floor only with matching current counts",async()=>{
+  for(const mode of ["live","subscriber","old","short","gap","downlink","epoch","loss","motion","harm","video"]){
+    const s=makeHarness(188749);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    s.pc.__ucrRecoveredPath={at:s.now-4000,pairId:"p",kind:"handover"};
+    s.c.ucrRtpReceipt=()=>({
+      version:7,publisherGeneration:1n,publisherEpoch:2n,flowing:1,at:s.now-147,
+      since:s.now-(mode==="short"?750:897),sent:38,delta:mode==="loss"?34:36,
+      motionSample:{since:s.now-397,at:s.now-(mode==="gap"?149:147),sent:13,received:7},
+      publisherMotion:mode==="motion"?{sent:38,received:32,since:s.now-900,at:s.now-147}:null,
+      merge:{reportSerial:7,raw:5,merged:10,heldSerial:6,publisherGeneration:1n,
+        publisherEpoch:mode==="epoch"?1n:2n,observedAt:s.now-936},
+      directional:{serial:6,fraction:10,observedAt:s.now-(mode==="old"?1600:1272),receivedAt:s.now-147},
+      audioInterval:{serial:mode==="subscriber"?7:6,expected:226,lost:mode==="downlink"?21:9,
+        observedAt:s.now-(mode==="old"?1600:1272)}
+    });
+    const tick=st=>{
+      st.bwe=186381;st.remoteLoss=10/256;st.remoteLost+=2;
+      st.videoLoss=mode==="video"?0.22:28/256;st.videoLost+=2;
+      st.concealed+=mode==="harm"?5400:2304;
+    };
+    await s.step(1,tick);
+    const q=H(s).quality;
+    assert.equal(!!q.cameraArbiter.completeInterval,mode==="live",mode+JSON.stringify(q.cameraArbiter));
+    if(mode==="live"){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,tick);
       assert.equal(q.target,0);
     }
   }

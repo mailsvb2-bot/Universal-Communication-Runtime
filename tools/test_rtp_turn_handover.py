@@ -7,7 +7,7 @@ import time
 import unittest
 
 from tools.rtp_turn_handover import (
-    all_continuous, browser_relay_protocols, browser_turn_url, confirmed, continuity,
+    SampleHistory, all_continuous, browser_relay_protocols, browser_turn_url, confirmed, continuity,
     handover_changes, observed_transition_gaps, assert_media_during_https_fault,
     assert_media_blocked_while_https_live, assert_https_code, _turn_rtp_payload,
     receive_concealment, UdpMediaImpairment, udp_test_link, camera_stage_trace, camera_admission_trace,
@@ -488,6 +488,31 @@ class ReceiptDispatchTests(unittest.TestCase):
                     [current, current | dict(age_ms=float("nan"))]):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 assert_current_receipt_dispatch(bad, expected_version=7)
+
+
+class SampleHistoryTests(unittest.TestCase):
+    def test_batches_preserve_full_evidence_and_reject_gaps(self):
+        series = samples()
+        history = SampleHistory()
+
+        def poll(end):
+            def evaluate(_, cursor):
+                return {"cursor": end, "samples": series[cursor:end], "path": 2}
+            return history.poll(type("Page", (), {"evaluate": staticmethod(evaluate)})())
+
+        first = poll(4)
+        poll(4)
+        last = poll(len(series))
+        self.assertEqual(first["samples"], series[:4])
+        self.assertEqual(last["samples"], series)
+        self.assertEqual(confirmed([last], 1), [continuity(series, 1, 2)])
+        with self.assertRaisesRegex(AssertionError, "discontinuity"):
+            poll(len(series) + 1)
+
+    def test_sampling_delay_still_breaks_proof(self):
+        series = samples()
+        series[-1]["t"] = series[-2]["t"] + 268
+        self.assertIsNone(continuity(series, 1, 2))
 
 
 class HandoverContinuityTests(unittest.TestCase):

@@ -10,6 +10,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
   let relay=0,original,fragment,bridge,ctx,timer,accepted=false,verified=0,uplinkRequests=0;
   let measureAttempt=0,measurePath=0,measureKey=null,measureTimer=null,collecting=null;
   const samples=[];
+  let collected=0;
   let lastTransport=null, restartResult=null, recoveryReason=null;
   let droppedAnswer=null,answerRetries=0,releaseRtp=null,rtpGate=null;
   const productionApi=api;
@@ -169,10 +170,13 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
       // network-change hint as the application receives from the browser.
       if(!restarting&&fragment===ufrag())scheduleWebRtcRetry(true);
     },
-    async stats(){
+    async stats(cursor=null){
       if(!collecting)collecting=this.collect().finally(()=>{collecting=null;});
       const row=await collecting;
-      return {...row,samples:samples.slice()};
+      if(cursor===null)return row;
+      const first=collected-samples.length;
+      if(!Number.isSafeInteger(cursor)||cursor<first||cursor>collected)throw Error("handover sample history lost");
+      return {...row,cursor:collected,samples:samples.slice(cursor-first)};
     },
     async collect(){
       if(!peer||peer!==original)throw Error("peer was rebuilt "+JSON.stringify({
@@ -268,7 +272,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         const previous=samples.at(-1);
         sample.cameraEvents=previous?(window.__ucrVideoCounters?.renderEvents??[])
           .filter(event=>event.seq>previous.camera && event.seq<=sample.camera):[];
-        samples.push(sample);
+        samples.push(sample);collected++;
         if(samples.length>800)samples.shift();
       }
       return {...row,attempt,path:measurePath,t:sample.t};

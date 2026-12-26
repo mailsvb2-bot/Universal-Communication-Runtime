@@ -652,6 +652,24 @@ def handover_changes(transport, *, hold, silent, rtt_ms, passive, repeat):
     return [(0, 1)] if hold else [(0,), (1,), (0, 1)]
 
 
+class SampleHistory:
+    """Transfer each retained sample once. Keep the same rolling evidence per endpoint."""
+
+    def __init__(self):
+        self.cursor = 0
+        self.samples = []
+
+    def poll(self, page):
+        row = page.evaluate("cursor=>handover.stats(cursor)", self.cursor)
+        batch = row["samples"]
+        cursor = row.pop("cursor")
+        if cursor != self.cursor + len(batch):
+            raise AssertionError("handover sample history discontinuity")
+        self.cursor = cursor
+        self.samples = (self.samples + batch)[-800:]
+        return {**row, "samples": self.samples}
+
+
 def run():
     # Optional long mode delays only the local signalling fixture past the
     # webrtc-ice failed timeout. It does not change application deadlines.
@@ -739,6 +757,7 @@ def run():
         for side, page in enumerate(pages):
             page.evaluate("key=>handover.connect(key)", keys[1 - side])
 
+        histories = {page: SampleHistory() for page in pages}
         for turn, changed in enumerate([(), *changes]):
             for page in pages:
                 page.evaluate("async turn=>{handover.beginMeasurement(turn);await handover.stats();}", turn)
@@ -753,9 +772,9 @@ def run():
                 if isolate_https:
                     assert_https_code(pages, 204)
                     pages[0].wait_for_timeout(450)  # let already queued frames finish
-                    before_gap = [page.evaluate("handover.stats()") for page in pages]
+                    before_gap = [histories[page].poll(page) for page in pages]
                     pages[0].wait_for_timeout(750)
-                    after_gap = [page.evaluate("handover.stats()") for page in pages]
+                    after_gap = [histories[page].poll(page) for page in pages]
                     assert_https_code(pages, 204)
                     assert_media_blocked_while_https_live(before_gap, after_gap)
                     for side in changed:
@@ -770,7 +789,7 @@ def run():
             one_way = False
             previous = None
             while True:
-                stats = [page.evaluate("handover.stats()") for page in pages]
+                stats = [histories[page].poll(page) for page in pages]
                 elapsed = round(1000 * (time.monotonic() - start))
                 if silent and changed and elapsed // 1000 > traced:
                     traced = elapsed // 1000
@@ -827,10 +846,10 @@ def run():
             https_window = isolate_https and not changed
             if https_window:
                 assert_https_code(pages, 204)
-                before_https = [page.evaluate("handover.stats()") for page in pages]
+                before_https = [histories[page].poll(page) for page in pages]
                 control_outage.set()
                 assert_https_code(pages, 503)
-            impairment_baseline = [page.evaluate("handover.stats()") for page in pages] if impairment else None
+            impairment_baseline = [histories[page].poll(page) for page in pages] if impairment else None
             impairment_counts = impairment.snapshot() if impairment is not None else None
             impairment_payloads = impairment.snapshot_by_payload() if impairment is not None else None
             sfu_before = signal(0, "fixture-counters", {}) if impairment is not None else None
@@ -839,7 +858,7 @@ def run():
             maxima = [{"audio_gap_ms": 0, "camera_gap_ms": 0} for _ in pages]
             while (time.monotonic() - observed_at) * 1000 < observe_ms:
                 pages[0].wait_for_timeout(200)
-                after = [page.evaluate("handover.stats()") for page in pages]
+                after = [histories[page].poll(page) for page in pages]
                 measured = confirmed(after, turn)
                 if not all_continuous(measured):
                     # Snapshot browser counters for both transports before peers close.

@@ -3398,6 +3398,13 @@ function ucrReceiveRtpReceipt(channel,data){
   if(state.serial!==null&&(!step||step>=0x80000000))return true;
   state.serial=serial;
   const now=Date.now(),prev=state.last;
+  // Do not wait another full health tick after the first actual V6
+  // audio-lane receipt. Spend the first existing V7 request here. The
+  // normal negotiation owner retains the retry budget and backoff.
+  if(version===6&&channel===audio&&audio?.ordered===false&&state.requests?.[7]===0&&
+     typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")&&
+     e2eeChannelV2?.readyState==="open"&&now>=state.nextHintAt[7])
+    ucrRequestReceiptVersion(state,e2eeChannelV2,7,now);
   // The numeric receipt serial and the independent subscriber observation
   // serial are separate. Repeated proof cannot renew age or resurrect an
   // interval withdrawn by a newer unknown sample.
@@ -3554,7 +3561,7 @@ function ucrReceiveRtpReceipt(channel,data){
   const delta=continuous?(received-prev.received)>>>0:null;
   const sent=continuous?sealed-prev.sealed:0;
   const flat=continuous&&delta===0&&sent>=8&&prev.moving;
-  state.last={at:now,received,sealed,delta,sent,quietMs:flat&&prev.sent>=8?quietMs:0,
+  state.last={at:now,since:continuous?prev.at:null,received,sealed,delta,sent,quietMs:flat&&prev.sent>=8?quietMs:0,
     moving:flat||(delta>0&&delta<0x80000000),
     flowing:continuous&&sent>=8&&delta>=8&&delta<0x80000000?prev.flowing+1:0,
     windows:flat?prev.windows+1:0};
@@ -3566,6 +3573,20 @@ function ucrBoundedMotionWindow(windows,now,cleanOnly=false){
     sent:windows.reduce((sum,w)=>sum+w.sent,0),received:windows.reduce((sum,w)=>sum+w.delta,0),windows:windows.length};
   return motion.sent>=12&&motion.at-motion.since>=400&&motion.received<=motion.sent&&
     motion.received/motion.sent>=0.92&&(!cleanOnly||motion.received===motion.sent)?motion:null;
+}
+function ucrRequestReceiptVersion(state,legacy,hint,now){
+  const channel=state.channel;
+  const hintChannel=legacy&&(!legacy.bufferedAmount)?legacy:null;
+  if(hintChannel&&(channel===legacy||hint>=5)&&hint&&state.sendFailures<4&&now>=state.nextRequestAt){
+    try{
+      hintChannel.send(new TextEncoder().encode("UCRMON0"+hint));
+      state.requests[hint]++;state.nextHintAt[hint]=now+(hint>1?750:0);
+      state.sendFailures=0;state.nextRequestAt=0;
+    }catch(_){
+      state.sendFailures++;
+      state.nextRequestAt=now+1000*2**(state.sendFailures-1);
+    }
+  }
 }
 function ucrRtpReceipt(pc,now,reset){
   const legacy=typeof e2eeChannelV2!=="undefined"&&e2eeChannelV2?.readyState==="open"?e2eeChannelV2:null;
@@ -3618,17 +3639,7 @@ function ucrRtpReceipt(pc,now,reset){
   const desired=direct?(state.version>=6?[7]:[6,5,4,3,2,1]):[1];
   const hint=desired.filter(v=>state.version<v&&state.requests[v]<3&&now>=state.nextHintAt[v])
     .reduce((best,v)=>!best||state.requests[v]<state.requests[best]?v:best,0);
-  const hintChannel=legacy&&(!legacy.bufferedAmount)?legacy:null;
-  if(hintChannel&&(channel===legacy||hint>=5)&&hint&&state.sendFailures<4&&now>=state.nextRequestAt){
-    try{
-      hintChannel.send(new TextEncoder().encode("UCRMON0"+hint));
-      state.requests[hint]++;state.nextHintAt[hint]=now+(hint>1?750:0);
-      state.sendFailures=0;state.nextRequestAt=0;
-    }catch(_){
-      state.sendFailures++;
-      state.nextRequestAt=now+1000*2**(state.sendFailures-1);
-    }
-  }
+  ucrRequestReceiptVersion(state,legacy,hint,now);
   const row=state.last;
   if(!row||now<row.at||now-row.at>1500)return null;
   const event=state.eventProof;
@@ -5038,18 +5049,21 @@ function ucrStartNativeRtpHealth(pc){
       cur.aRemoteFresh&&cur.vRemoteFresh&&cur.vRemoteLoss===0&&
       cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.lost<=0&&
       health.neteq.last?.discarded<=cur.inboundPacketInterval.received*0.08;
-    // A first RR can round up to the loss boundary. Require the complete
-    // two-window measurement (no short-sample tolerance) and a separate
-    // current subscriber observation. This is only a startup hold.
-    const primedEdge=cur.aRemoteLoss===Math.ceil(0.08*256)/256&&severeLossTicks===1&&
-      motion===receipt?.motionIngress&&motion?.windows>=2&&motion.sent>=24&&
-      motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&
-      motion.since>=startupPrimeAt&&now>=motion.at&&now-motion.at<=450&&
+    // A first RR may overlap setup. Beyond a single rounding step,
+    // require the SFU's own interval and low concealment. Both cases
+    // require a separate current subscriber observation. Startup only.
+    const startupWindow=receipt?.publisherMotion??receipt?.motionIngress;
+    const primedEdge=cur.aRemoteLoss>=0.08&&cur.aRemoteLoss<0.12&&severeLossTicks===1&&
+      (cur.aRemoteLoss===Math.ceil(0.08*256)/256||
+        (receipt?.publisherMotion&&health.neteq?.last?.concealedPct<5))&&
+      (receipt?.publisherMotion||startupWindow?.windows>=2)&&startupWindow.sent>=24&&
+      startupWindow.received<=startupWindow.sent&&startupWindow.received/startupWindow.sent>=0.92&&
+      startupWindow.since>=startupPrimeAt&&now>=startupWindow.at&&now-startupWindow.at<=450&&
       direction?.serial>0&&direction.fraction>=0&&direction.fraction/256<0.05&&
       direction.observedAt>=startupPrimeAt&&now>=direction.observedAt&&now-direction.observedAt<=450&&
       cur.aRemoteFresh&&cur.vRemoteFresh&&cur.vRemoteLoss===0&&!health.audio.lossPressure&&
-      cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.lost===0&&
-      health.neteq.last?.discarded<=cur.inboundPacketInterval.received*0.08;
+      cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.lost<=0&&
+      health.neteq?.last?.discarded<=cur.inboundPacketInterval.received*0.08;
     const arbiterPrimedStartup=quality===null&&startupPrimedSender!==null&&!!startupPrimedTrack&&!repaired&&lastHandoverAt===null&&
       now-startedAt<=8000&&prev&&prev.at>=startupPrimeAt&&now-prev.at<=1500&&
       cur.sealedVideo>startupPrimeSealed&&lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
@@ -5296,12 +5310,26 @@ function ucrStartNativeRtpHealth(pc){
       cur.vRemoteFresh&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.05;
     // A matching held report can only cover a missing interval. A short
     // deficit requires an advancing, unmerged RR plus prior SFU proof.
+    // A subinterval can undercount when delivery bunches up. Use the
+    // complete advancing interval ending at the same instant, only with
+    // matching independent audio counts on the two legs. Never substitute
+    // this for a negative publisher measurement, or for speech readiness.
+    const completeInterval=matchedWrite&&rrWrite.heldSerial>0&&rrWrite.raw>=0&&rrWrite.raw<rrWrite.merged&&
+      direction?.serial===rrWrite.heldSerial&&direction.fraction===rrWrite.merged&&
+      audioInterval?.serial===direction.serial&&audioInterval.observedAt===direction.observedAt&&
+      direction.observedAt>=canonicalRouteSince&&now>=direction.observedAt&&now-direction.observedAt<=1500&&
+      audioInterval.expected>=30&&audioInterval.lost>0&&
+      Math.abs(Math.floor(256*audioInterval.lost/audioInterval.expected)-rrWrite.merged)<=1&&
+      Number.isFinite(receipt.since)&&receipt.since>=canonicalRouteSince&&receipt.at-receipt.since>=700&&receipt.at-receipt.since<=1500&&
+      receipt.at===boundary?.at&&boundary.since>=receipt.since&&boundary.received>0&&
+      receipt.sent>=30&&receipt.delta<=receipt.sent&&canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08&&
+      cur.vRemoteFresh&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.2&&health.neteq?.last?.concealedPct<5;
     const matchedReportGap=canonicalVeto==="motion-sample"&&!canonicalDeliveryMeasured&&
       !receipt?.publisherMotion&&!receipt?.motionIngress&&!receipt?.fast&&matchedWrite&&canonicalLoss<0.05&&
       receipt.at>=canonicalRouteSince&&now>=receipt.at&&now-receipt.at<=1500&&
       receipt.flowing>0&&receipt.sent>=8&&receipt.delta>=8&&receipt.delta<=receipt.sent+1&&
       receipt.delta/receipt.sent>=0.92&&
-      (shortProgress||!receipt.motionSample&&rrWrite.heldSerial>0&&rrWrite.raw>=0&&rrWrite.raw<rrWrite.merged);
+      (completeInterval||shortProgress||!receipt.motionSample&&rrWrite.heldSerial>0&&rrWrite.raw>=0&&rrWrite.raw<rrWrite.merged);
     // Count only complete post-verification samples. A mixed pair-change
     // tick is not a failed consent check on the verified route. Keep the
     // first actual interval only if both directions prove media progress.
@@ -5336,7 +5364,7 @@ function ucrStartNativeRtpHealth(pc){
         (remoteEdge||recoveredSpike||localEdge||receiveEdge)&&canonicalDeliveryOk&&canonicalDeliverySample.sent>=30)&&
       health.audio.freshPlayout&&!health.audio.queuePressure&&
       !health.audio.lossUncertain&&(canonicalConcealmentOk||receiveEdge)&&health.neteq.last.jbMs<300&&
-      health.neteq.last.discarded===0&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<(matchedReportGap?0.08:0.05)&&videoLossCap>=1;
+      health.neteq.last.discarded===0&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<(matchedReportGap?(completeInterval?0.2:0.08):0.05)&&videoLossCap>=1;
     if(boundaryLossHold)boundaryLossUsed=true;
     const canonicalBase=boundaryLossHold||canonicalBaseHold||resumeFloor||(canonicalReturn&&outboundLevel>0);
     const basePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBase||startupConcealmentBase||decisionContextHold;
@@ -5577,6 +5605,7 @@ function ucrStartNativeRtpHealth(pc){
     const floorHeld=canonicalBaseHold&&target===1&&!canonicalWireRawOk;
     health.quality.cameraArbiter={action:resumeFloor&&target===1?"return":arbiterHoldBase||floorHeld||boundaryLossHold?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
       reason:boundaryLossHold?(matchedReportGap?"hold-report-gap":"hold-loss-boundary"):resumeFloor&&target===1?"resume-floor":floorHeld&&!arbiterHoldBase?"hold-wire-dip":honestArbiterReason,
+      completeInterval:!!(boundaryLossHold&&matchedReportGap&&completeInterval),
       postRepairCheck:!!(boundaryLossHold&&postRepairCheck),receiveEdge:!!(boundaryLossHold&&receiveEdge),
       priorFloor:!!priorFloor,reportAdvanced:reportAdvance>0&&reportAdvance<0x80000000,
       shortDownshift:!!(boundaryLossHold&&shortProgress),pooledDelivery:!!(boundaryLossHold&&pooledDelivery),

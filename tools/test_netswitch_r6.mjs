@@ -897,9 +897,11 @@ await check("R15 negotiated unordered receipt lane survives handover without mix
       audio.onmessage({data:frame(1,100,{version:6})});
       assert.equal(c.peer.__ucrReceipts.channel,audio);
       assert.equal(c.peer.__ucrReceipts.version,6);
+      assert.equal(legacyHints.filter(h=>h==="UCRMON07").length,1,"request publisher counts on first numeric audio receipt");
       s.now+=250;s.sealed+=4;audio.onmessage({data:frame(2,104,{version:6})});
       s.now+=250;s.sealed+=4;audio.onmessage({data:frame(3,108,{version:6})});
       assert.equal(inspect().fast.received,8);
+      assert.equal(legacyHints.filter(h=>h==="UCRMON07").length,1,"same request budget and cooldown");
       audio.onmessage({data:frame(4,999)});
       assert.equal(c.peer.__ucrReceipts.serial,3,"late V4 cannot downgrade the first V6 lane");
       assert.ok(!legacyHints.includes("UCRMAU04"));
