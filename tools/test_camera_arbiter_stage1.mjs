@@ -6,7 +6,7 @@
 // 2. Hold invariant (remote-speech): active 24k holds over a single 8..12% speech RR
 //    with >=95% proved SFU uplink and intact local playout, and drops on sustained/severe/unproved loss (udp-default).
 // 3. Hold invariant (route-owner): active 24k holds and voiceFirstReports survives a single
-//    ICE consent-check pair="in-progress" tick, and drops on two consecutive complete in-progress ticks (udp-1-40-1).
+//    ICE consent-check pair="in-progress" tick, and drops on two consecutive complete in-progress ticks without a verified handover (udp-1-40-1).
 // 4. Hold invariant (video-feedback / 0->1 continuity): 24k recovered under videoLossCap===1
 //    stays at tier=1 on mild 3.5% video loss with proved uplink instead of wiping vf to 0 (udp-3-100-1).
 // 5. Local audio harm drops the floor unless direction-specific evidence
@@ -245,6 +245,44 @@ await check("Stage 1 Hold invariant (route-owner): active 24k holds over single 
       await s.step(1, st => { st.pair = "in-progress"; st.remoteLoss = 9 / 256; st.remoteLost += 2; st.videoLoss = 0; });
     }
     assert.equal(H(s).quality.target, mode === "single-in-progress" ? 1 : 0, mode);
+  }
+});
+
+await check("udp-3-100-1: repeated ICE checks retain only a proved post-handover 24k camera", async () => {
+  for (const mode of ["live", "completed", "stall", "wrong-pair", "old-window", "stale", "loss", "dtls", "ice", "queue"]) {
+    const s = makeHarness(242128);
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(2);
+    const repairAt = s.now;
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 16, delta: 8, at: s.now, publisherGeneration: 3n, publisherEpoch: 1n,
+      publisherMotion: { sent: 37, received: 36, since: mode === "old-window" ? repairAt - 1 : s.now - 750,
+        at: s.now - (mode === "stale" ? 500 : 10) },
+    });
+    s.pc.__ucrRecoveredPath = { at: repairAt, pairId: mode === "wrong-pair" ? "old" : "p",
+      kind: mode === "stall" ? "stall" : "handover" };
+    await s.step(1, st => { st.pair = "in-progress"; });
+    assert.equal(H(s).quality.videoCapBps, 24000, mode + " precondition");
+    await s.step(1, st => {
+      st.aIn--;
+      st.localLost = 1;
+      st.concealed += 860;
+      st.remoteLoss = mode === "loss" ? 0.08 : 10 / 256;
+      st.remoteLost += 2;
+      if (mode === "completed") st.ice = "completed";
+      if (mode === "dtls") st.dtls = "closed";
+      if (mode === "ice") st.ice = "disconnected";
+      if (mode === "queue") st.jbMsPerTick = 350;
+    });
+    const q = H(s).quality;
+    const keep = mode === "live" || mode === "completed";
+
+    assert.equal(q.target, keep ? 1 : 0, mode + " " + q.cameraArbiter?.baseVeto);
+    if (keep) {
+      assert.equal(q.videoCapBps, 24000, mode);
+      assert.equal(q.cameraArbiter.baseVeto, null, mode);
+      assert.notEqual(H(s).last.cameraRecovery.motionFloorDecision.block, "route-owner", mode);
+    }
   }
 });
 
@@ -1587,6 +1625,11 @@ await check("4254: verified route requires both directions on the first full con
     assert.equal(!!q.cameraArbiter.postRepairCheck,mode==="live",mode+JSON.stringify(q.cameraArbiter));
     if(mode==="live"){
       assert.equal(q.videoCapBps,24000);
+      await s.step(1,tick);
+      assert.equal(q.videoCapBps,24000,"fresh post-handover delivery continues");
+      assert.equal(q.cameraArbiter.postRepairCheck,false,"one-shot exception is spent");
+      const stale=s.c.ucrRtpReceipt();
+      s.c.ucrRtpReceipt=()=>stale;
       await s.step(1,tick);
       assert.equal(q.target,0);
     }

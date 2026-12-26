@@ -4792,10 +4792,21 @@ function ucrStartNativeRtpHealth(pc){
       health.audio.freshPlayout&&!health.audio.queuePressure&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
       health.neteq.last?.concealedPct<10&&health.neteq.last?.concealedTotalPct<10;
+    const arbiterActive24k=!!existingMotion&&quality===1&&qualityVideoCap===24000&&
+      lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500;
+    // ICE checks can span several samples after a verified handover. Only
+    // retain a flowing base camera with delivery measured on this path.
+    const handoverInProgress=cur.pair==="in-progress"&&arbiterActive24k&&
+      repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&
+      !!cur.videoSender&&cur.videoSender===prev?.videoSender&&
+      (independentMotion||(publisherDelivered&&receipt.publisherMotion.since>=repaired.at))&&
+      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&
+      health.audio.freshPlayout&&!health.audio.queuePressure;
+    const motionPairOk=cur.pair==="succeeded"||handoverInProgress;
     const motionFloorBlock=!directMedia||screenSender?"scope":!validBwe?"estimate":
       !(existingMotion||primedMotion)?"camera-owner":
       qualityProbing||smallPicture||decisionGap||document.hidden||health.pairChanged?"decision-context":
-      !cur.audioSender||cur.audioSender!==prev?.audioSender||cur.pair!=="succeeded"||cur.dtls!=="connected"||
+      !cur.audioSender||cur.audioSender!==prev?.audioSender||!motionPairOk||cur.dtls!=="connected"||
       (cur.ice!=="connected"&&cur.ice!=="completed")?"route-owner":
       !canSendCamera()||cur.videoCpuLimited?"camera-intent":
       !health.audio.freshPlayout||health.audio.queuePressure||(health.audio.lossPressure&&!receiveSpeechFloor&&!moderateReceiveBase)||
@@ -4972,7 +4983,7 @@ function ucrStartNativeRtpHealth(pc){
     // Canonical Stage-1 camera arbiter for the bounded 24k base picture.
     // Hard veto: never hold across broken transport, confirmed local audio harm,
     // insufficient wire reserve, or sustained severe remote speech loss.
-    const arbiterPairOk=cur.pair==="succeeded"||(singleConsentCheck&&vfMeasuredUplink&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08);
+    const arbiterPairOk=motionPairOk||(singleConsentCheck&&vfMeasuredUplink&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08);
     const arbiterTransportOk=directMedia&&!screenSender&&validBwe&&!decisionGap&&!document.hidden&&!health.pairChanged&&
       cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&arbiterPairOk&&
       canSendCamera()&&!cur.videoCpuLimited&&!qualityProbing&&!smallPicture&&
@@ -4988,8 +4999,6 @@ function ucrStartNativeRtpHealth(pc){
       (ucrVoicePtimeForBudget(bwe,audioTierBps[0],health.voice.overheadBytes??160)??packetMs):packetMs;
     const arbiterBaseVoiceWire=typeof ucrVoiceWireBps==="function"?
       ucrVoiceWireBps(audioTierBps[0],health.voice.overheadBytes??160,Math.max(packetMs,arbiterTargetPtime)):Infinity;
-    const arbiterActive24k=!!existingMotion&&quality===1&&qualityVideoCap===24000&&
-      lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500;
     const arbiterPubMotion=!!receipt?.publisherMotion&&receipt.publisherMotion.sent>=12&&
       receipt.publisherMotion.received<=receipt.publisherMotion.sent&&
       receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&
@@ -5103,7 +5112,7 @@ function ucrStartNativeRtpHealth(pc){
     const canonicalStartupOwned=quality!==null||!!startupPrimedTrack&&canonicalTrack===startupPrimedTrack;
     const existingCamera=directMedia&&!screenSender&&!!canonicalTrack&&canSendCamera()&&!canonicalForeign&&canonicalSameSender&&canonicalProgress&&canonicalStartupOwned;
     const canonicalFlowing=existingCamera&&quality!==0;
-    const canonicalPairOk=cur.pair==="succeeded"||singleConsentCheck;
+    const canonicalPairOk=cur.pair==="succeeded"||singleConsentCheck||(canonicalFlowing&&handoverInProgress);
     const canonicalRepairOk=!repaired||repaired.pairId===selectedPairId;
     const canonicalConnected=directMedia&&!screenSender&&validBwe&&!document.hidden&&!health.pairChanged&&
       cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&canonicalRepairOk&&
