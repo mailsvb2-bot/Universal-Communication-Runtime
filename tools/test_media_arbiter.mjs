@@ -46,4 +46,26 @@ assert.equal(step(base,{now:20000,inProgress:true}).mode,Mode.BASE);
 for (const appliedFps of [5,8,10])
   assert.equal(baseCadence({bwe:500000, voiceReserve:80000, overheadPerFrame:4000,
     videoLoss:0.03, moderateReceive:true, appliedFps}),Math.min(8,appliedFps));
+
+// udp-5-180-1, endpoint 0, 1400 ms after handover.
+const recovering = {...handover, repair:{...handover.repair, at:8600},
+  publisherMotion:{sent:37,received:34,since:9000,at:9800},
+  loss:0.0109375,bwe:237120,voiceWireBps:102548};
+const observed = normalizeMetrics(recovering);
+assert.equal(observed.inProgress,true);
+assert.equal(observed.routeAlive,true);
+assert.equal(observed.uplinkDeliveryRatio,34/37);
+assert.equal(stepArbiter(base,observed).mode,Mode.BASE);
+for (const received of [89,90]) {
+  const snapshot = normalizeMetrics({...recovering,
+    publisherMotion:{...recovering.publisherMotion,sent:100,received}});
+  assert.equal(snapshot.inProgress,true);
+  assert.equal(snapshot.routeAlive,received===90);
+}
+for (const patch of [{repair:null},{pairChanged:true},{pairId:"other"},
+    {audioSender:"new"},{videoSender:"new"},{ice:"failed"},{dtls:"closed"},{now:10451}]) {
+  const snapshot=normalizeMetrics({...recovering,...patch});
+  assert.equal(snapshot.inProgress,true);
+  assert.equal(snapshot.routeAlive,false);
+}
 console.log("PASS media arbiter normalization, five modes, hysteresis and cadence");

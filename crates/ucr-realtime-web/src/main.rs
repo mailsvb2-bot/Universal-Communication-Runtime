@@ -3241,6 +3241,7 @@ fn serve_revisioned_media_asset(revision: &str, route: &str) -> HttpResponse {
 /// Import map (module remapping + SRI) and a non-executable JSON description
 /// for the WASM binary, inserted at the top of `<head>` of an entry document.
 fn asset_revision_head(revision: &AssetRevision) -> String {
+    use sha2::{Digest as _, Sha256};
     let url = |route: &str| format!("{REVISIONED_ASSET_PREFIX}{}{route}", revision.revision);
     let mut imports = serde_json::Map::new();
     let mut integrity = serde_json::Map::new();
@@ -3257,7 +3258,6 @@ fn asset_revision_head(revision: &AssetRevision) -> String {
         );
     }
     // Shipped in the web binary alongside client.html.
-    use sha2::{Digest as _, Sha256};
     let digest = STANDARD.encode(Sha256::digest(MEDIA_ARBITER_JS.as_bytes()));
     integrity.insert(
         "/media_arbiter.js".to_owned(),

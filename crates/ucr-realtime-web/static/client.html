@@ -4818,10 +4818,23 @@ function ucrStartNativeRtpHealth(pc){
     const arbiterActive24k=!!existingMotion&&sending24kCamera;
     // ICE checks can span several samples after a verified handover. Only
     // retain a flowing base camera with delivery measured on this path.
+    const protectedVoice=ewmaRemoteSpeechLoss>0.02||cur.aRemoteLoss>0.02?28000:0;
+    const voiceWireBps=reserve(Math.max(24000,protectedVoice));
+    const signals=mediaArbiter.normalizeMetrics({
+      now,bwe,voiceWireBps,pairId:selectedPairId,pairChanged:health.pairChanged,repair:repaired,
+      pair:cur.pair,ice:cur.ice,dtls:cur.dtls,audioSender:cur.audioSender,videoSender:cur.videoSender,
+      previousAudioSender:prev?.audioSender,previousVideoSender:prev?.videoSender,
+      playout:health.audio.freshPlayout,queuePressure:health.audio.queuePressure,
+      concealed:health.neteq?.last?.concealedPct,jbMs:health.neteq?.last?.jbMs,
+      publisherMotion:receipt?.publisherMotion,motionIngress:receipt?.motionIngress,fastIngress:receipt?.fast
+    },speechHistory);
+    // A verified handover can retain an existing picture at 90% delivery.
+    // Keep the 92% gate for new pictures and speech recovery.
+    const handoverDelivery=signals.inProgress&&signals.routeAlive;
     const handoverInProgress=cur.pair==="in-progress"&&sending24kCamera&&
       repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&
       !!cur.videoSender&&cur.videoSender===prev?.videoSender&&
-      (independentMotion||(publisherDelivered&&receipt.publisherMotion.since>=repaired.at))&&
+      (independentMotion||handoverDelivery)&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&
       health.audio.freshPlayout&&!health.audio.queuePressure;
     const motionPairOk=cur.pair==="succeeded"||handoverInProgress;
@@ -4844,7 +4857,7 @@ function ucrStartNativeRtpHealth(pc){
       !(lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500)||
       !(cappedRepairMotion||returnedBaseRamp||lastCleanVideoAt>0&&now>=lastCleanVideoAt&&now-lastCleanVideoAt<=1500)?"video-progress":
       !(independentMotion||floorBridge||cleanPacingBridge||canonicalHeldMotion&&retainedModerateEcho||
-        (!!existingMotion&&quality===1&&qualityVideoCap===24000&&publisherDelivered&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08))?"motion-sample":
+        (!!existingMotion&&quality===1&&qualityVideoCap===24000&&(publisherDelivered||handoverInProgress&&handoverDelivery)&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08))?"motion-sample":
       !(health.voice.measuredWireBps>0&&bwe*0.85>=reserve(primedMotion?Math.max(voiceCap,audioTierBps[tierFor]):voiceCap)+28000+5*motionOverhead)?"wire-reserve":null;
     // One borderline speech report (5%..8%) is a single sample of a lossy
     // path, not proof that the base picture must stop. The grace it earns is
@@ -5171,7 +5184,7 @@ function ucrStartNativeRtpHealth(pc){
     const canonicalDeliverySample=[receipt?.publisherMotion,receipt?.motionIngress,receipt?.fast,motion].find(canonicalFresh)??null;
     const canonicalDeliveryMeasured=!!canonicalDeliverySample;
     const canonicalDeliveryRatio=canonicalDeliveryMeasured?canonicalDeliverySample.received/canonicalDeliverySample.sent:null;
-    const canonicalDeliveryOk=canonicalDeliveryMeasured&&canonicalDeliveryRatio>=0.92;
+    const canonicalDeliveryOk=canonicalDeliveryMeasured&&(canonicalDeliveryRatio>=0.92||handoverInProgress&&handoverDelivery);
     const canonicalLoss=cur.aRemoteLoss;
     const canonicalEcho=!!cur.aRemoteEcho||cur.aRemoteRepeatedHeld===true;
     const canonicalSpike=canonicalLoss!==null&&canonicalLoss>=0.08&&canonicalLoss<0.12&&
@@ -5727,16 +5740,6 @@ function ucrStartNativeRtpHealth(pc){
         }
       }
     }
-    const protectedVoice=ewmaRemoteSpeechLoss>0.02||cur.aRemoteLoss>0.02?28000:0;
-    const voiceWireBps=reserve(Math.max(24000,protectedVoice));
-    const signals=mediaArbiter.normalizeMetrics({
-      now,bwe,voiceWireBps,pairId:selectedPairId,pairChanged:health.pairChanged,repair:repaired,
-      pair:cur.pair,ice:cur.ice,dtls:cur.dtls,audioSender:cur.audioSender,videoSender:cur.videoSender,
-      previousAudioSender:prev?.audioSender,previousVideoSender:prev?.videoSender,
-      playout:health.audio.freshPlayout,queuePressure:health.audio.queuePressure,
-      concealed:health.neteq?.last?.concealedPct,jbMs:health.neteq?.last?.jbMs,
-      publisherMotion:receipt?.publisherMotion,motionIngress:receipt?.motionIngress,fastIngress:receipt?.fast
-    },speechHistory);
     const voiceStarved=directMedia&&!screenSender&&validBwe&&speechHistory.severeSince!==null&&
       now-speechHistory.severeSince>3000&&bwe<voiceWireBps;
     const admission={
