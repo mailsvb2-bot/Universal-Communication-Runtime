@@ -38,8 +38,9 @@ function delivery(raw) {
 
 export function normalizeMetrics(raw, speech = observeSpeech(raw.previousSpeech, raw)) {
   const uplinkDeliveryRatio = delivery(raw);
-  const verified = raw.pair === "in-progress" && raw.repair?.kind === "handover" &&
-    raw.repair.pairId === raw.pairId && uplinkDeliveryRatio >= 0.92;
+  const inProgress = raw.pair === "in-progress";
+  const verified = inProgress && raw.repair?.kind === "handover" &&
+    raw.repair.pairId === raw.pairId && uplinkDeliveryRatio >= 0.90;
   const routeAlive = !!raw.pairId && !raw.pairChanged && raw.dtls === "connected" &&
     ["connected", "completed"].includes(raw.ice) && (raw.pair === "succeeded" || verified) &&
     !!raw.audioSender && raw.audioSender === raw.previousAudioSender &&
@@ -50,7 +51,7 @@ export function normalizeMetrics(raw, speech = observeSpeech(raw.previousSpeech,
   const budget = raw.bwe * (raw.share ?? 0.8) - raw.voiceWireBps;
   return { routeAlive, localAudioHealthy, uplinkDeliveryRatio, smoothedSpeechLoss: speech.loss,
     availableVideoBudgetBps: Number.isFinite(budget) ? Math.max(0, budget) : 0,
-    now: raw.now, bwe: raw.bwe, inProgress: verified };
+    now: raw.now, bwe: raw.bwe, inProgress };
 }
 
 // The browser supplies its existing startup, probing and encoder limits as an
