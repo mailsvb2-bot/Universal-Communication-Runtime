@@ -4423,7 +4423,7 @@ mod tests {
             "/rnnoise.wasm",
         ] {
             let response = super::first_party_static_response(path).unwrap();
-            let mime = if path.ends_with(".wasm") {
+            let mime = if path == "/rnnoise.wasm" {
                 "application/wasm"
             } else {
                 "text/javascript; charset=utf-8"
