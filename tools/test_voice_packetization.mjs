@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Audio-quality regression (user report 2026-12-09: the PC voice sounds
 // "quacking" on the phone). Measured root cause on the harness: every sealed
 // Opus frame carries ~160 B of E2EE envelope (signature, nonce, tag, compact
@@ -96,6 +97,7 @@ function harness({bwe=2000000}={}){
     syncReceiveSubscriptions:async()=>{},
     window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:e2ee,__ucrVideoCounters:{lastRenderedAt:0},ucrRequestRemoteVideoKeyframe(){}},
     Date:{now:()=>st.now},setInterval:fn=>{st.tick=fn;return 1;},clearInterval(){}};
+  c.mediaArbiter=mediaArbiter;
   vm.runInNewContext(voiceSrc+healthSrc+"\nthis.start=ucrStartNativeRtpHealth;this.ptimeOf=ucrVoicePtimeOf;",c);
   c.start(pc);
   st.c=c;st.ptime=()=>c.ptimeOf(st.remote.sdp);

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Stage 1 canonical camera arbiter invariant tests (PR #450):
 // 1. Return invariant: paused camera returns to 24k on clean link with outboundLevel===0
 //    without losing accumulated readiness across the outboundLevel>0 -> 0 transition or
@@ -128,6 +129,7 @@ function makeHarness(bwe = 260000) {
     setInterval: fn => { st.tick = fn; return 1; },
     clearInterval() {},
   };
+  c.mediaArbiter=mediaArbiter;
   vm.runInNewContext(helpers + healthSrc + "\nthis.start=ucrStartNativeRtpHealth;", c);
   st.c = c; st.e2ee = e2ee; st.pc = pc;
   c.start(pc);

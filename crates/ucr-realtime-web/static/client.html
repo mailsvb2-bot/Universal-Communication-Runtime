@@ -185,6 +185,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visi
 </main>
 <script>
 "use strict";
+let mediaArbiter;
 const $=id=>document.getElementById(id);
 // Bounded, privacy-preserving local diagnostics. No bearer tokens, join grants,
 // participant IDs, device IDs, SDP, room messages, local paths or media payloads.
@@ -3865,7 +3866,7 @@ function ucrStartNativeRtpHealth(pc){
   // Selected pair, content-free (types, protocols, address family only).
   health.path={localType:null,remoteType:null,protocol:null,relayProtocol:null,networkType:null,family:null,changes:0,
     degraded:null,degradedRequests:0};
-  let ewmaRemoteSpeechLoss=null,speechLossPair=null,speechLossSender=null,severeSpeechSince=null;
+  let speechHistory=null,arbiterState=null;
   const pathTicks=[];let selectedPairId=null,lastRateChangeAt=0;
   let lastHandoverAt=null,priorGather;
   // A pair ID can return after a gap, or survive a restart. Invalidate
@@ -4811,6 +4812,7 @@ function ucrStartNativeRtpHealth(pc){
       health.audio.freshPlayout&&!health.audio.queuePressure&&
       Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
       health.neteq.last?.concealedPct<10&&health.neteq.last?.concealedTotalPct<10;
+    const ewmaRemoteSpeechLoss=speechHistory?.loss??null;
     const sending24kCamera=quality===1&&qualityVideoCap===24000&&!!boundedMotionTrack&&
       lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500;
     const arbiterActive24k=!!existingMotion&&sending24kCamera;
@@ -5721,24 +5723,44 @@ function ucrStartNativeRtpHealth(pc){
           videoReadySince=videoReadyReportAt=0;
         }
         if(quality!==null&&target>quality){
-          while(target>quality&&now-tierReadySince[target]<10000)target--;
+          target=mediaArbiter.stableTier(quality,target,tierReadySince,now);
         }
       }
     }
-    const speechRecoveryBlocked=directMedia&&!screenSender&&quality===0&&target>0&&ewmaRemoteSpeechLoss!==null&&ewmaRemoteSpeechLoss>=0.08;
     const protectedVoice=ewmaRemoteSpeechLoss>0.02||cur.aRemoteLoss>0.02?28000:0;
-    const prolongedLoss=severeSpeechSince!==null&&now-severeSpeechSince>3000;
-    const voiceStarved=directMedia&&!screenSender&&validBwe&&prolongedLoss&&bwe<reserve(Math.max(24000,protectedVoice));
-    const moderateLoss=ewmaRemoteSpeechLoss>=0.08&&ewmaRemoteSpeechLoss<=0.14&&
-      cur.aRemoteLoss>=0.08&&cur.aRemoteLoss<=0.15;
-    const isolatedSpike=cur.aRemoteFresh&&!cur.aRemoteEcho&&cur.aRemoteLoss>=0.09&&
-      cur.aRemoteLoss<=0.10&&ewmaRemoteSpeechLoss!==null&&ewmaRemoteSpeechLoss<0.08;
-    const slideMode=quality===1&&canonicalFlowing&&canonicalTransportOk&&!!boundedMotionTrack&&
-      health.audio.freshPlayout&&!health.audio.queuePressure&&health.neteq.last?.concealedPct<10&&
-      health.neteq.last?.jbMs<300&&validBwe&&bwe>=60000&&!voiceStarved&&!probing&&!thumbnail&&
-      (bwe<=110000||target===0&&(moderateLoss||isolatedSpike));
-    if(slideMode)target=1;
-    if(voiceStarved||speechRecoveryBlocked){
+    const voiceWireBps=reserve(Math.max(24000,protectedVoice));
+    const signals=mediaArbiter.normalizeMetrics({
+      now,bwe,voiceWireBps,pairId:selectedPairId,pairChanged:health.pairChanged,repair:repaired,
+      pair:cur.pair,ice:cur.ice,dtls:cur.dtls,audioSender:cur.audioSender,videoSender:cur.videoSender,
+      previousAudioSender:prev?.audioSender,previousVideoSender:prev?.videoSender,
+      playout:health.audio.freshPlayout,queuePressure:health.audio.queuePressure,
+      concealed:health.neteq?.last?.concealedPct,jbMs:health.neteq?.last?.jbMs,
+      publisherMotion:receipt?.publisherMotion,motionIngress:receipt?.motionIngress,fastIngress:receipt?.fast
+    },speechHistory);
+    const voiceStarved=directMedia&&!screenSender&&validBwe&&speechHistory.severeSince!==null&&
+      now-speechHistory.severeSince>3000&&bwe<voiceWireBps;
+    const admission={
+      tier:target,paused:quality===0,voiceStarved,rawLoss:cur.aRemoteLoss,
+      // Preserve separately proven startup, consent and one-window repair allowances.
+      protectedInterval:boundaryLossHold||receiveInterruption||verifiedGap||startupConcealmentBase||singleConsentCheck||
+        (cur.routeTransition&&cur.pair==="in-progress"&&cur.dtls==="connected"&&quality===1),
+      handoverWindow:!!repaired&&now>=repaired.at&&now-repaired.at<=1000,
+
+      partial:!cur.audioSender||!cur.videoSender||!prev?.audioSender||!prev?.videoSender||
+        !health.neteq?.last||!cur.dtls||!cur.ice||!cur.pair,
+      sustained:severeLossTicks>1,
+      canSlide:quality===1&&canonicalFlowing&&canonicalTransportOk&&!!boundedMotionTrack&&
+        validBwe&&bwe>=60000&&!probing&&!thumbnail,
+      isolatedSpike:cur.aRemoteFresh&&!cur.aRemoteEcho&&cur.aRemoteLoss>=0.09&&
+        cur.aRemoteLoss<=0.10&&ewmaRemoteSpeechLoss!==null&&ewmaRemoteSpeechLoss<0.08
+    };
+    const decision=mediaArbiter.stepArbiter(arbiterState,{...signals,admission});
+    const managed=directMedia&&!screenSender&&quality!==null;
+    if(managed)arbiterState=decision;
+    const speechRecoveryBlocked=managed&&decision.reason==="speech-recovery";
+    const slideMode=managed&&decision.mode==="SLIDE_1FPS";
+    if(managed)target=decision.tier;
+    if(voiceStarved||speechRecoveryBlocked||managed&&decision.tier===0&&admission.tier>0){
       target=0;
       probing=false;
       thumbnail=false;
@@ -5753,7 +5775,7 @@ function ucrStartNativeRtpHealth(pc){
         !speechCarriesBase&&canonicalVeto&&canonicalVeto!=="camera-owner"?canonicalVeto:
         speechCarriesBase?"return-window":(canonicalLastVeto??"base-veto")):legacyArbiterReason;
     const floorHeld=canonicalBaseHold&&target===1&&!canonicalWireRawOk;
-    health.quality.cameraArbiter={action:resumeFloor&&target===1?"return":arbiterHoldBase||floorHeld||boundaryLossHold||receiveInterruption||verifiedGap?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
+    health.quality.cameraArbiter={mode:managed?decision.mode:null,signals,action:resumeFloor&&target===1?"return":arbiterHoldBase||floorHeld||boundaryLossHold||receiveInterruption||verifiedGap?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
       reason:voiceStarved?"speech-starved":slideMode?"slide-mode":speechRecoveryBlocked?"speech-recovery":verifiedGap?"hold-verified-gap":receiveInterruption?"hold-receive-interruption":boundaryLossHold?(matchedReportGap?"hold-report-gap":"hold-loss-boundary"):resumeFloor&&target===1?"resume-floor":floorHeld&&!arbiterHoldBase?"hold-wire-dip":honestArbiterReason,
       completeInterval:!!(boundaryLossHold&&matchedReportGap&&completeInterval),
       postRepairCheck:!!(boundaryLossHold&&postRepairCheck),receiveEdge:!!(boundaryLossHold&&receiveEdge),
@@ -5894,7 +5916,7 @@ function ucrStartNativeRtpHealth(pc){
     const routeCap=routeCamera.tier===1?routeCamera.baseCap:tierFloors[routeCamera.tier];
     let videoCap=routeCameraLimit&&(requestedCameraCap??tierFloors[target])>routeCap?
       routeCap:requestedCameraCap;
-    if(slideMode)videoCap=16000;
+    if(slideMode)videoCap=decision.cap;
     if(verificationCeiling)videoCap=Math.min(videoCap??startupCameraBps,startupCameraBps);
     // A stable 324k link can carry more than 8 fps but cannot yet afford
     // the next full 300k tier. Earn the extra detail on the current peer
@@ -6184,9 +6206,9 @@ function ucrStartNativeRtpHealth(pc){
     const boundedBaseCadence=(boundedBaseRouteLive||retainConsent&&repairCadence&&!screenOn)&&
       target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
       boundedBaseSpeechOk&&canonicalWireRawOk&&cur.vRemoteFresh&&cur.vRemoteLoss!==null
-      ?repairCadence?budgetedCadence(0.75,Math.min(10,qualityVideoFps??5)):
-        cur.vRemoteLoss<0.01?budgetedCadence(0.8,cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08?10:8):
-        cur.vRemoteLoss<0.05&&canonicalFlowing&&moderateReceiveBase?budgetedCadence(0.75,Math.min(8,qualityVideoFps??5)):5
+      ?mediaArbiter.baseCadence({bwe,voiceReserve:voiceReserveForCadence,overheadPerFrame,
+        repairing:repairCadence,appliedFps:qualityVideoFps,videoLoss:cur.vRemoteLoss,
+        speechLoss:cur.aRemoteLoss,moderateReceive:canonicalFlowing&&moderateReceiveBase})
       :5;
     // The primed sender already runs at up to 12 fps. A first sparse
     // picture report has no previous cadence baseline. Preserve at most
@@ -6215,7 +6237,7 @@ function ucrStartNativeRtpHealth(pc){
         wideMotionFps=fps;videoCap=Math.min(videoCap??tierFloors[1],payloadRoom);
       }
     }
-    const boundedFps=slideMode?2:wideMotionFps??(videoCap===null||videoCap>=80000?boundedCamera.maxFramerate:lowCameraFps);
+    const boundedFps=slideMode?decision.fps:wideMotionFps??(videoCap===null||videoCap>=80000?boundedCamera.maxFramerate:lowCameraFps);
     const fasterLowCamera=lowCameraFps>5;
     health.quality.directionalCadence=fasterLowCamera&&!!directionalCadence;
     // Record the actual controller decision, not a reconstruction from
@@ -6295,7 +6317,7 @@ function ucrStartNativeRtpHealth(pc){
     // Bound a probe by the estimate left after the minimum voice allocation.
     if(thumbnail){caps[target].maxFramerate=2;caps[target].scaleResolutionDownBy=6;}
     else if(probing){caps[target].maxBitrate=Math.min(probeRoom,caps[target].maxBitrate,Math.max(24000,residual+16000));caps[target].maxFramerate=5;caps[target].scaleResolutionDownBy=4;}
-    if(slideMode)Object.assign(caps[1],{maxBitrate:16000,maxFramerate:2,scaleResolutionDownBy:4});
+    if(slideMode)Object.assign(caps[1],{maxBitrate:decision.cap,maxFramerate:decision.fps,scaleResolutionDownBy:4});
     try{
       const priorPlan=screenCapPlan;
       screenCapPlan={sender:screenSender,track:screenTrack,cap:screenBps,tier:target,remainder:cameraRoom};
@@ -6963,18 +6985,13 @@ function ucrStartNativeRtpHealth(pc){
       cur.aRemoteFresh=false;
       cur.aRemoteEcho=true;
     }
-    if(health.pairChanged||cur.verifiedRepair!==prev?.verifiedRepair||selectedPairId!==speechLossPair||cur.audioSender!==speechLossSender){
-      speechLossPair=selectedPairId;
-      speechLossSender=cur.audioSender;
-      ewmaRemoteSpeechLoss=null;
-      severeSpeechSince=null;
-    }
-    if(speechLossPair&&speechLossSender&&cur.aRemoteFresh&&!cur.aRemoteEcho&&Number.isFinite(cur.aRemoteLoss)){
-      ewmaRemoteSpeechLoss=ewmaRemoteSpeechLoss===null?cur.aRemoteLoss:
-        0.35*cur.aRemoteLoss+0.65*ewmaRemoteSpeechLoss;
-      severeSpeechSince=cur.aRemoteLoss>0.15?(severeSpeechSince??now):null;
-    }
-    health.audio.ewmaRemoteSpeechLoss=ewmaRemoteSpeechLoss;
+    if(health.pairChanged||cur.audioSender!==prev?.audioSender||cur.verifiedRepair!==prev?.verifiedRepair)
+      arbiterState=null;
+    speechHistory=mediaArbiter.observeSpeech(speechHistory,{
+      now,pairId:selectedPairId,pairChanged:health.pairChanged,audioSender:cur.audioSender,
+      repair:cur.verifiedRepair,loss:cur.aRemoteLoss,fresh:cur.aRemoteFresh,echo:cur.aRemoteEcho
+    });
+    health.audio.ewmaRemoteSpeechLoss=speechHistory.loss;
     // Observe pressure once at the normalized stats owner, even when a
     // pending camera/voice mutation prevents applying a decision this tick.
     // No repeated/held/missing report may create or clear a consecutive
@@ -9478,6 +9495,8 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       if(pc.__ucrScreenMid!=null&&mediaTransceivers.filter(t=>t.mid===pc.__ucrScreenMid&&t.receiver.track.kind==="video").length!==1)throw new Error("Invalid screen transceiver");
       if(mediaTransceivers.length<2||module.installUcrNativeRtpE2ee(pc,()=>peer===pc&&generation===mediaCaptureGeneration?ucrNativeRtpEndpoint():null,{screenMid:pc.__ucrScreenMid})!==mediaTransceivers.length)throw new Error("Native E2EE RTP transforms incomplete; refusing plaintext RTP");
       pc.__ucrNativeRtpTransforms=true;
+      mediaArbiter=await import("./media_arbiter.js");
+      ensureOwnedPeer();
       ucrStartNativeRtpHealth(pc);
       for(const transceiver of pc.getTransceivers()){
         const kind=transceiver.receiver.track?.kind;

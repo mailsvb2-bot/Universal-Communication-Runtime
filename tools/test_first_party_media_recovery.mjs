@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import vm from "node:vm";
@@ -755,6 +756,7 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  Date:{now:()=>now},setInterval:fn=>{tick=fn;return 1;},clearInterval(){}};
  const from=html.indexOf("function ucrStartNativeRtpHealth(pc){"),to=html.indexOf("function ucrShortHash(",from);
  const ownerHelper=html.slice(html.indexOf("function ucrComparableInboundAudio("),html.indexOf("// Per-window (health tick) receive playout evidence:"));
+  c.mediaArbiter=mediaArbiter;
  vm.runInNewContext(ownerHelper+html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
  c.start(pc);
  for(let i=0;i<9;i++){now+=1000;bytes+=100;c.window.__ucrNativeRtpE2ee.lastOpenAt=now;await tick();await Promise.resolve();}
