@@ -1,0 +1,280 @@
+// WebCodecs is an endpoint codec, never an alternative to MLS authorization.
+// The SDK already owns capture, pacing and sealing on its DataChannel route.
+// Standalone hosts must supply an authenticated envelope sink and opener.
+(function (global) {
+  "use strict";
+  const preferred = ["avc1.42001f", "avc1.4d0028", "vp8"];
+  const cameras = new WeakMap();
+  const supportedDecoders = new Set();
+  const maxBytes = 1_048_576;
+  const bytes = (data, bound = maxBytes) =>
+    data instanceof Uint8Array && data.length > 0 && data.length <= bound;
+  const envelope = data => bytes(data, maxBytes + 8192);
+  const encoderConfig = (codec, settings) => ({
+    width: 1280, height: 720, bitrate: 800000, framerate: 24,
+    ...settings, codec, hardwareAcceleration: "prefer-hardware", latencyMode: "realtime",
+    // Carry SPS/PPS inside the protected key frame, never out of band.
+    ...(codec.startsWith("avc1.") ? {avc: {format: "annexb"}} : {}),
+  });
+  const decoderConfig = codec => ({codec, hardwareAcceleration: "prefer-hardware", optimizeForLatency: true});
+
+  class HardwareVideoPipeline {
+    constructor({endpoint, streamId, sealChunk, openChunk, onEncodedPacket, onDecodedFrame, onFallback} = {}) {
+      // The endpoint reserves the sequence and authorizes, signs and seals the
+      // complete frame. A rejected promise or null never produces a packet.
+      if (endpoint && streamId) {
+        sealChunk = (data, meta) => endpoint.sealForNativeRtp({
+          mediaKind: "video", videoSourceKind: "camera", streamId,
+          timestamp: BigInt(meta.timestamp), keyframe: meta.isKey, bytes: data,
+        });
+      }
+      Object.assign(this, {sealChunk, openChunk, onEncodedPacket, onDecodedFrame, onFallback});
+      this.generation = 0;
+      this.encoder = this.decoder = this.reader = this.track = null;
+      this.codec = null;
+      this.active = false;
+      this.encodedCount = this.droppedBackpressure = 0;
+      this.pending = 0;
+      this.forceKeyFrame = this.needKey = true;
+      this.outgoing = this.incoming = Promise.resolve();
+    }
+
+    static async detectSupport({codecs = preferred, ...settings} = {}) {
+      if (global.VideoEncoder && global.VideoDecoder && global.MediaStreamTrackProcessor &&
+          global.EncodedVideoChunk) {
+        for (const codec of codecs) {
+          try {
+            const enc = await global.VideoEncoder.isConfigSupported(encoderConfig(codec, settings));
+            if (enc?.supported && (await global.VideoDecoder.isConfigSupported(decoderConfig(codec)))?.supported) {
+              supportedDecoders.add(codec);
+              return {supported: true, codec};
+            }
+          } catch { /* try the next permitted profile */ }
+        }
+      }
+      return {supported: false, codec: null};
+    }
+
+    static forCamera(track) { return cameras.get(track); }
+
+    // Reuse the SDK's single reader and canonical emit -> WASM -> send queue.
+    // No second track, replay window or keyframe scheduler is created.
+    static createManagedEncoder(track, {output, error}) {
+      const pipeline = new HardwareVideoPipeline({onFallback: (_, err) => error(err)});
+      pipeline._encoder(track, output);
+      return {
+        get encodeQueueSize() { return pipeline.encoder?.encodeQueueSize ?? Infinity; },
+        configure(config) {
+          try {
+            pipeline.encoder.configure(encoderConfig(config.codec, config));
+          } catch {
+            // A synchronous hardware rejection leaves the SDK configuration
+            // available. Asynchronous failures use the SDK software restart.
+            try { pipeline.encoder.configure({...config, hardwareAcceleration: "no-preference"}); }
+            catch (err) {
+              void pipeline.stop();
+              throw err;
+            }
+          }
+          pipeline.codec = config.codec;
+          pipeline.active = true;
+        },
+        encode(frame, options) {
+          pipeline.encoder.encode(frame, {keyFrame: pipeline.forceKeyFrame || options?.keyFrame});
+          pipeline.forceKeyFrame = false;
+        },
+        flush() { return pipeline.encoder.flush(); },
+        close() { void pipeline.stop(); },
+      };
+    }
+
+    static createManagedDecoder({output, error}) {
+      const decoder = new global.VideoDecoder({output, error});
+      return {
+        configure(config) {
+          if (supportedDecoders.has(config.codec)) {
+            try { decoder.configure(decoderConfig(config.codec)); return; }
+            catch { supportedDecoders.delete(config.codec); }
+          }
+          decoder.configure(config);
+        },
+        decode(chunk) { decoder.decode(chunk); },
+        close() { decoder.close(); },
+      };
+    }
+
+    _encoder(track, output) {
+      const id = this.generation;
+      this.encoder = new global.VideoEncoder({
+        output: (chunk, metadata) => {
+          if (id === this.generation && this.active) output(chunk, metadata);
+        },
+        error: err => this._fail(id, "encoder-error", err),
+      });
+      this.track = track;
+      cameras.set(track, this);
+    }
+
+    isActive() { return this.active && this.encoder?.state === "configured"; }
+    requestKeyFrame() { this.forceKeyFrame = true; }
+
+    async reconfigure(settings) {
+      if (!this.isActive()) return false;
+      try {
+        const config = encoderConfig(this.codec, settings);
+        this.encoder.configure(config);
+        this.intervalUs = 1e6 / config.framerate;
+        this.requestKeyFrame();
+        return true;
+      } catch (err) {
+        return this._fail(this.generation, "reconfigure-error", err);
+      }
+    }
+
+    async startSender(track, settings = {}) {
+      if (this.encoder || this.starting || cameras.has(track)) return false;
+      const id = this.generation;
+      this.starting = true;
+      try {
+        const probe = await HardwareVideoPipeline.detectSupport(settings);
+        if (id !== this.generation) return false;
+        if (!probe.supported) return this._fail(id, "unsupported");
+        if (cameras.has(track)) return this._fail(id, "camera-in-use");
+        if (!this.sealChunk || !this.onEncodedPacket) return this._fail(id, "missing-e2ee");
+        const {codecs, ...config} = settings;
+        this.codec = probe.codec;
+        this._encoder(track, (chunk, metadata) => this._seal(id, chunk, metadata));
+        const initial = encoderConfig(this.codec, config);
+        this.encoder.configure(initial);
+        this.intervalUs = 1e6 / initial.framerate;
+        this.reader = new global.MediaStreamTrackProcessor({track}).readable.getReader();
+        this.active = this.forceKeyFrame = true;
+        this.encodedCount = this.droppedBackpressure = 0;
+        void this._capture(id, this.reader);
+        return true;
+      } catch (err) {
+        return this._fail(id, "start-error", err);
+      } finally {
+        if (id === this.generation) this.starting = false;
+      }
+    }
+
+    async _capture(id, reader) {
+      let lastTimestamp = -Infinity;
+      try {
+        while (id === this.generation) {
+          const {value: frame, done} = await reader.read();
+          try {
+            if (id !== this.generation) return;
+            if (done || !frame) return this._fail(id, "capture-ended");
+            // The framerate option controls the encoder rate model, not
+            // capture cadence. Skip before encoding so references stay intact.
+            if (this.encoder.encodeQueueSize > 2 || this.pending >= 3) {
+              this.droppedBackpressure++;
+              continue;
+            }
+            if (!this.forceKeyFrame && frame.timestamp >= lastTimestamp &&
+                frame.timestamp - lastTimestamp < this.intervalUs - 1) continue;
+            lastTimestamp = frame.timestamp;
+            this.encoder.encode(frame, {keyFrame: this.forceKeyFrame || this.encodedCount % 60 === 0});
+            this.encodedCount++;
+            this.forceKeyFrame = false;
+          } finally { frame?.close(); }
+        }
+      } catch (err) { this._fail(id, "capture-error", err); }
+    }
+
+    _seal(id, chunk, metadata) {
+      if (!chunk.byteLength || chunk.byteLength > maxBytes || this.pending >= 3)
+        return this._fail(id, "encoder-overflow");
+      this.pending++;
+      this.outgoing = this.outgoing.then(async () => {
+        if (id !== this.generation) return;
+        const plain = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(plain);
+        const key = chunk.type === "key";
+        const wire = await this.sealChunk(plain, {codec: this.codec, isKey: key,
+          timestamp: chunk.timestamp, decoderConfig: metadata?.decoderConfig ?? null});
+        if (id !== this.generation) return;
+        if (!envelope(wire) || wire.buffer === plain.buffer ||
+            (wire.length === plain.length && wire.every((value, i) => value === plain[i])))
+          return this._fail(id, "seal-rejected");
+        await this.onEncodedPacket(wire, key);
+      }).catch(err => this._fail(id, "seal-error", err))
+        .finally(() => { if (id === this.generation) this.pending--; });
+    }
+
+    startReceiver(codec = this.codec ?? preferred[0]) {
+      const id = this.generation;
+      if (this.decoder) return false;
+      if (!global.VideoDecoder || !global.EncodedVideoChunk) return this._fail(id, "unsupported");
+      if (!this.openChunk || !this.onDecodedFrame) return this._fail(id, "missing-e2ee");
+      try {
+        this.decoder = new global.VideoDecoder({
+          output: frame => {
+            try { if (id === this.generation) this.onDecodedFrame(frame); }
+            catch (err) { this._fail(id, "render-error", err); }
+            finally { frame.close(); }
+          },
+          error: err => this._fail(id, "decoder-error", err),
+        });
+        this.decoder.configure(decoderConfig(codec));
+        this.needKey = true;
+        this.opening = 0;
+        return true;
+      } catch (err) { return this._fail(id, "receiver-error", err); }
+    }
+
+    pushIncomingWire(wire) {
+      const id = this.generation;
+      if (this.decoder?.state !== "configured" || !envelope(wire)) return false;
+      if (this.opening >= 5) return this._fail(id, "decoder-overflow");
+      this.opening++;
+      this.incoming = this.incoming.then(async () => {
+        if (id !== this.generation) return false;
+        const frame = await this.openChunk(wire);
+        if (id !== this.generation) return false;
+        if (!bytes(frame?.data) || !Number.isSafeInteger(frame.timestamp) || frame.timestamp < 0 ||
+            typeof frame.isKey !== "boolean") return this._fail(id, "open-rejected");
+        if (this.decoder.decodeQueueSize > 4) {
+          this.needKey = true;
+          return false;
+        }
+        if (this.needKey && !frame.isKey) return false;
+        this.decoder.decode(new global.EncodedVideoChunk({
+          type: frame.isKey ? "key" : "delta", timestamp: frame.timestamp, data: frame.data,
+        }));
+        this.needKey = false;
+        return true;
+      }).catch(err => this._fail(id, "decode-error", err))
+        .finally(() => { if (id === this.generation) this.opening--; });
+      return this.incoming;
+    }
+
+    _fail(id, reason, error) {
+      if (id === this.generation) {
+        void this.stop();
+        // Fallback notification cannot resurrect this generation.
+        try { Promise.resolve(this.onFallback?.(reason, error)).catch(() => {}); }
+        catch { /* the encrypted path is already retired */ }
+      }
+      return false;
+    }
+
+    async stop() {
+      this.generation++;
+      this.active = this.starting = false;
+      const reader = this.reader;
+      if (cameras.get(this.track) === this) cameras.delete(this.track);
+      for (const codec of [this.encoder, this.decoder]) {
+        try { if (codec && codec.state !== "closed") codec.close(); } catch { /* retired */ }
+      }
+      this.reader = this.encoder = this.decoder = this.track = null;
+      this.pending = 0;
+      this.outgoing = this.incoming = Promise.resolve();
+      try { await reader?.cancel(); } catch { /* already stopped */ }
+    }
+  }
+
+  global.UcrWebCodecs = Object.freeze({HardwareVideoPipeline});
+})(typeof window !== "undefined" ? window : globalThis);

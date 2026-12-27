@@ -11,7 +11,7 @@ import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.j
 //  - the shortest packet duration whose wire rate fits the budget is chosen;
 //  - a low budget lengthens packets to 60 ms through a LOCAL re-answer of the
 //    current remote offer (no server, no second negotiation owner);
-//  - loss that longer packets do not reduce is treated as random and reverted;
+//  - loss alone never triggers an experimental re-answer;
 //  - recovery back to 20 ms needs 20 s of fitting budget (hysteresis);
 //  - an ICE restart awaits an in-flight re-answer and keeps the duration;
 //  - NetEq and per-window transform evidence reach the diagnostics.
@@ -50,7 +50,7 @@ await check("Opus FEC and DTX follow the negotiated payload and preserve video",
 
 await check("helpers",async()=>{
   assert.ok(has,"client has the voice packetization owner");
-  const c={};vm.runInNewContext(voiceSrc+"\nthis.h={ucrVoicePtimeOf,ucrVoicePtimeSdp,ucrVoiceWireBps,ucrVoicePtimeForBudget};",c);
+  const c={mediaArbiter};vm.runInNewContext(voiceSrc+"\nthis.h={ucrVoicePtimeOf,ucrVoicePtimeSdp,ucrVoiceWireBps};",c);
   const h=c.h;
   assert.equal(h.ucrVoicePtimeOf(OFFER),20);
   const s60=h.ucrVoicePtimeSdp(OFFER,60);
@@ -63,11 +63,12 @@ await check("helpers",async()=>{
   // Measured: 158 B E2EE overhead per frame (harness, Chrome 156).
   assert.equal(Math.round(h.ucrVoiceWireBps(24000,158,20)/1000),106);
   assert.equal(Math.round(h.ucrVoiceWireBps(24000,158,60)/1000),51);
-  assert.equal(h.ucrVoicePtimeForBudget(2000000,64000,158),20,"healthy link keeps 20 ms");
-  assert.equal(h.ucrVoicePtimeForBudget(150000,24000,158),20);
-  assert.equal(h.ucrVoicePtimeForBudget(100000,24000,158),40);
-  assert.equal(h.ucrVoicePtimeForBudget(56000,24000,158),60,"phone uplink of the field dump (BWE 56 kbit/s)");
-  assert.equal(h.ucrVoicePtimeForBudget(NaN,24000,158),null,"no estimate, no decision");
+  const budget=(bwe,opusBps,overheadBytes)=>mediaArbiter.selectVoicePacketization({bwe,opusBps,overheadBytes}).targetPtime;
+  assert.equal(budget(2000000,64000,158),20,"healthy link keeps 20 ms");
+  assert.equal(budget(150000,24000,158),20);
+  assert.equal(budget(100000,24000,158),40);
+  assert.equal(budget(56000,24000,158),60,"phone uplink of the field dump (BWE 56 kbit/s)");
+  assert.equal(budget(NaN,24000,158),20,"no estimate, no decision");
 });
 
 function harness({bwe=2000000}={}){
@@ -128,21 +129,15 @@ await check("low budget lengthens to 60 ms, recovery needs 20 s",async()=>{
   await st.step(22);
   assert.equal(st.ptime(),20);
 });
-await check("rate-induced relayed loss lengthens; random loss is reverted",async()=>{
-  const st=harness();
-  await st.step(2);
-  await st.step(2,s=>{s.remoteLoss=0.12;});
-  assert.equal(st.ptime(),40,"sustained subscriber loss probes a longer packet");
-  await st.step(9,s=>{s.remoteLoss=0;});
-  assert.equal(st.ptime(),40,"loss disappeared with longer packets: keep them");
-  const st2=harness();
-  await st2.step(2);
-  await st2.step(12,s=>{s.remoteLoss=0.12;});
-  assert.equal(st2.ptime(),20,"loss unchanged by longer packets is random: back to 20 ms");
-  assert.ok(st2.events.some(e=>/loss-not-rate-induced/.test(e)));
-  const answers=st2.answers;
-  await st2.step(20,s=>{s.remoteLoss=0.12;});
-  assert.equal(st2.answers,answers,"no flapping: loss-triggered lengthening is blocked for 60 s");
+await check("R16 independent loss reports cannot lengthen packets on a fitting path",async()=>{
+  for(const loss of [0.03,0.05,0.12]){
+    const st=harness();
+    await st.step(2);
+    await st.step(30,s=>{s.remoteLoss=loss;});
+    assert.equal(st.ptime(),20);
+    assert.equal(st.answers,0);
+    assert.equal(health(st).voice.targetReason,"loss-protects-short-packets");
+  }
 });
 await check("R15: don't renegotiate speculatively while the listener's audio is breaking up",async()=>{
   const st=harness();
@@ -154,7 +149,7 @@ await check("R15: don't renegotiate speculatively while the listener's audio is 
   await st.step(1,s=>{s.remoteLoss=0.12;});
   assert.equal(st.answers,0,"old adverse reports do not count as a new healthy-listener window");
   await st.step(1,s=>{s.remoteLoss=0.12;});
-  assert.equal(st.ptime(),40,"two independent reports can probe again once receive playout is steady");
+  assert.equal(st.ptime(),20,"sustained remote loss still protects short packets");
 
   const constrained=harness({bwe:56000});
   await constrained.step(4,s=>{s.remoteLoss=0.12;s.concealed+=7000;});

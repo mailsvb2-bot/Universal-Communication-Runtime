@@ -4,6 +4,75 @@ export const Mode = Object.freeze({
   SLIDE: "SLIDE_1FPS", BASE: "BASE_24K", HD: "ADAPTIVE_HD",
 });
 
+const PTIMES_MS = [20, 40, 60];
+export const VOICE_HEADER_BYTES = 48;
+
+export function computeVoiceWireBps(opusBps, overheadBytes, ptimeMs) {
+  return opusBps + ((overheadBytes + VOICE_HEADER_BYTES) * 8000) / ptimeMs;
+}
+
+// Choose the wire target before applying signalling hysteresis. Never infer a
+// clean channel from missing feedback or spend unobserved packet savings.
+export function selectVoicePacketization({
+  bwe, overheadBytes, currentPtime = 20, opusBps = 24000, baseAudioBps = 24000,
+  smoothedSpeechLoss = null, remoteLoss = smoothedSpeechLoss, localLossPressure = false,
+  queuePressure = false, sinceRepairMs = Infinity, arbiterMode = Mode.BASE,
+  hasActiveCamera = false, allowSharing = true,
+}) {
+  if (!Number.isFinite(bwe) || bwe <= 0 || !Number.isFinite(overheadBytes) || overheadBytes < 0 ||
+      !Number.isFinite(opusBps) || opusBps <= 0) {
+    return { targetPtime: currentPtime, reason: "unmeasured" };
+  }
+  const wire = pt => computeVoiceWireBps(opusBps, overheadBytes, pt);
+  const budgetPtime = PTIMES_MS.find(pt => wire(pt) <= 0.8 * bwe) ?? 60;
+  const wire20 = computeVoiceWireBps(baseAudioBps, overheadBytes, 20);
+  if (smoothedSpeechLoss >= 0.03 || remoteLoss >= 0.03 || localLossPressure ||
+      queuePressure || sinceRepairMs <= 5000) {
+    if (wire20 + (hasActiveCamera ? 24000 : 0) <= 0.85 * bwe)
+      return { targetPtime: 20, reason: "loss-protects-short-packets" };
+    return { targetPtime: budgetPtime, reason: "constrained-budget" };
+  }
+  const clean = loss => Number.isFinite(loss) && loss >= 0 && loss < 0.01;
+  if (allowSharing && hasActiveCamera && arbiterMode === Mode.HD &&
+      clean(smoothedSpeechLoss) && clean(remoteLoss) && overheadBytes >= 100 &&
+      budgetPtime === 20 && 0.85 * bwe - wire20 < 100000 &&
+      0.85 * bwe - computeVoiceWireBps(baseAudioBps, overheadBytes, 40) >= 64000)
+    return { targetPtime: 40, reason: "clean-hd-amortization" };
+  return { targetPtime: budgetPtime, reason: "budget-fit" };
+}
+
+// Only a protective return to short packets can skip the normal 20 s
+// shortening interval. Optional HD never counts as a wire emergency.
+export function stepVoicePacketization(previous, inputs) {
+  const { currentPtime = 20, now, bwe, opusBps = 24000, overheadBytes } = inputs;
+  const { targetPtime, reason } = selectVoicePacketization(inputs);
+  const same = previous && previous.targetPtime === targetPtime && previous.reason === reason &&
+    previous.currentPtime === currentPtime && now > previous.at && now - previous.at <= 3000;
+  const state = { at: now, currentPtime, targetPtime, reason,
+    since: same ? previous.since : now, ticks: same ? previous.ticks + 1 : 1 };
+  const shared = reason === "clean-hd-amortization";
+  if (targetPtime > currentPtime && state.ticks >= (shared ? 4 : 2))
+    return { state, apply: targetPtime, reason: shared ? "shared-video-budget" : "wire-budget" };
+  if (targetPtime < currentPtime) {
+    if (reason === "loss-protects-short-packets") return { state, apply: 20, reason };
+    const next = PTIMES_MS[PTIMES_MS.indexOf(currentPtime) - 1];
+    if (computeVoiceWireBps(opusBps, overheadBytes, next) > bwe * 0.7) state.since = now;
+    else if (now - state.since >= 20000) return { state, apply: next, reason: "healthy" };
+  }
+  return { state, apply: null };
+}
+
+export function evaluateLocalAudioHealth({
+  playout, queuePressure, concealedPct, jbMs, prevBadPlayoutTicks = 0,
+}) {
+  // Missing samples cannot establish a healthy window.
+  if (!playout || queuePressure || !Number.isFinite(jbMs) || jbMs < 0 || jbMs >= 300 ||
+      !Number.isFinite(concealedPct) || concealedPct < 0 || concealedPct >= 20)
+    return { healthy: false, badTicks: prevBadPlayoutTicks + 1 };
+  if (concealedPct < 10) return { healthy: true, badTicks: 0 };
+  return { healthy: prevBadPlayoutTicks === 0, badTicks: prevBadPlayoutTicks + 1 };
+}
+
 export function observeSpeech(previous, raw) {
   const reset = !previous || raw.pairChanged || previous.pairId !== raw.pairId ||
     previous.sender !== raw.audioSender || previous.repair !== raw.repair;
@@ -45,9 +114,10 @@ export function normalizeMetrics(raw, speech = observeSpeech(raw.previousSpeech,
     ["connected", "completed"].includes(raw.ice) && (raw.pair === "succeeded" || verified) &&
     !!raw.audioSender && raw.audioSender === raw.previousAudioSender &&
     !!raw.videoSender && raw.videoSender === raw.previousVideoSender;
-  const localAudioHealthy = !!raw.playout && !raw.queuePressure &&
-    Number.isFinite(raw.concealed) && raw.concealed >= 0 && raw.concealed < 10 &&
-    Number.isFinite(raw.jbMs) && raw.jbMs >= 0 && raw.jbMs < 300;
+  const localAudioHealthy = (raw.playoutHealth ?? evaluateLocalAudioHealth({
+    playout: raw.playout, queuePressure: raw.queuePressure, concealedPct: raw.concealed,
+    jbMs: raw.jbMs, prevBadPlayoutTicks: raw.prevBadPlayoutTicks,
+  })).healthy;
   const budget = raw.bwe * (raw.share ?? 0.8) - raw.voiceWireBps;
   return { routeAlive, localAudioHealthy, uplinkDeliveryRatio, smoothedSpeechLoss: speech.loss,
     availableVideoBudgetBps: Number.isFinite(budget) ? Math.max(0, budget) : 0,
@@ -96,3 +166,8 @@ export function baseCadence({bwe, voiceReserve, overheadPerFrame, repairing,
   const fps = Math.floor(room / overheadPerFrame);
   return Number.isFinite(fps) ? Math.max(5, Math.min(ceiling, fps)) : 5;
 }
+
+export const UcrMediaArbiter = Object.freeze({
+  Mode, observeSpeech, stableTier, normalizeMetrics, stepArbiter, baseCadence,
+  VOICE_HEADER_BYTES, computeVoiceWireBps, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
+});
