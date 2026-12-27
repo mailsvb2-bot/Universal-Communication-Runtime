@@ -8,11 +8,11 @@
 // non-exact deviceId (crbug 370332086). The r6 test modelled only fitness
 // distance and missed it. This test models that override.
 // Executes the ACTUAL client.html microphone owner against mocked devices.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync(process.env.UCR_CLIENT_HTML||"crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+const html=browserClientSource();
 const failures=[];
 async function check(name,fn){
   try{await fn();console.log("ok   "+name);}

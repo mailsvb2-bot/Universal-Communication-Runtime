@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {browserClientSource} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Stage 1 canonical camera arbiter invariant tests (PR #450):
 // 1. Return invariant: paused camera returns to 24k on clean link with outboundLevel===0
@@ -14,10 +15,9 @@ import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.j
 //    proves an isolated receive edge or a bounded two-way interruption.
 //    or broken transport (DTLS/ICE).
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
-const html = readFileSync(process.env.UCR_CLIENT_HTML || "crates/ucr-realtime-web/static/client.html", "utf8").replace(/\r\n/g, "\n");
+const html = browserClientSource();
 const failures = [];
 async function check(name, fn) {
   try { await fn(); console.log("ok   " + name); }

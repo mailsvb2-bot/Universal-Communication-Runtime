@@ -264,7 +264,7 @@ fn browser_compatibility_matrix_runs_real_desktop_and_simulator_backed_mobile_br
     let android_first_run = read("tools/android_chrome_first_run.py");
     let android_probe_runner = read("tools/android_chrome_probe_runner.py");
     let mobile_probe_js = read("crates/ucr-realtime-web/static/mobile-browser-probe.js");
-    let client = read("crates/ucr-realtime-web/static/client.html");
+    let client = browser::CLIENT;
     let realtime = read("crates/ucr-api-grpc/src/realtime_service.rs");
     let universal = read("crates/ucr-api-grpc/src/universal_conference_service.rs");
     let spec = read("spec/browser-compatibility.md");
@@ -372,3 +372,6 @@ fn ci_runner_bootstrap_prefers_preinstalled_tools_and_bounds_apt_network_calls()
         );
     }
 }
+
+#[path = "support/browser.rs"]
+mod browser;

@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Fail-closed diagnostic classification: specific stages need explicit evidence.
 // Generic WebRTC connection failures must not be reported as TURN auth failures.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const html=browserClientSource();
 const begin=html.indexOf("function ucrDiagnosticReason(value){");
 const end=html.indexOf("// Receive failures from the actual codec/MLS media owner.",begin);
 assert.ok(begin>=0&&end>begin);

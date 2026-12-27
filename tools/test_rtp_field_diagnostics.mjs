@@ -1,8 +1,8 @@
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const html=browserClientSource();
 const part=(start,end)=>{
   const i=html.indexOf(start),j=html.indexOf(end,i+1);
   assert.ok(i>=0&&j>i);

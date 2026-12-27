@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {browserClientSource} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // r6 network-switch regression (field dump 2026-12-10, Windows Chrome PC +
 // Android Chrome phone, both behind VPNs, phone switched Wi-Fi -> mobile):
@@ -11,10 +12,9 @@ import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.j
 // still recovers at the old speed.
 // Executes the ACTUAL client helpers and the ACTUAL native RTP health owner.
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync(process.env.UCR_CLIENT_HTML||"crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+const html=browserClientSource();
 const failures=[];
 async function check(name,fn){
   try{await fn();console.log("ok   "+name);}

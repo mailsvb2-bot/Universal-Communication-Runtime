@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {browserClientSource} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Executes the ACTUAL native-RTP health owner (ucrStartNativeRtpHealth) and
 // endpoint gate against mocks. Regressions for audit findings P1-3/4/5/6/8
@@ -12,10 +13,9 @@ import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.j
 //       recovery of a healthy path;
 //  P1-8 a camera the user switched off was indistinguishable from lost video.
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync(process.env.UCR_CLIENT_HTML||"crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+const html=browserClientSource();
 function section(begin,end){
   const from=html.indexOf(begin),to=html.indexOf(end,from+begin.length);
   assert.ok(from>=0&&to>from,`Missing actual browser function: ${begin}`);

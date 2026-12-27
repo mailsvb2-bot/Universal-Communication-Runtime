@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Execute the actual browser functions with deferred HTTP responses. A model
 // server is used only for transport timing: this is NOT a live E2EE A/B call.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
 
-const source=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const source=browserClientSource();
 // This test is already wired into Windows First-Party UI Contract CI.
 // Keep the single canonical WebRTC worker responsive when stale encrypted
 // media frames flood its bounded queue: control must be queued independently

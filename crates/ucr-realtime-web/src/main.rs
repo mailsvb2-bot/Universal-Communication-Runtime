@@ -48,6 +48,9 @@ const DENOISE_JS: &str = include_str!("../static/audio_denoise.js");
 const DENOISE_WORKLET_JS: &str = include_str!("../static/audio_denoise_worklet.js");
 const RNNOISE_WASM: &[u8] = include_bytes!("../static/rnnoise.wasm");
 const MEDIA_ARBITER_JS: &str = include_str!("../static/media_arbiter.js");
+const MEDIA_DIAGNOSTICS_JS: &str = include_str!("../static/media_diagnostics.js");
+const WEBRTC_SESSION_JS: &str = include_str!("../static/webrtc_session.js");
+const CLIENT_JS: &str = include_str!("../static/client.js");
 const CLIENT_HTML: &str = include_str!("../static/client.html");
 const FIRST_PARTY_START_HTML: &str = include_str!("../static/start.html");
 const FIRST_PARTY_START_JS: &str = include_str!("../static/start.js");
@@ -725,9 +728,17 @@ async fn browser_ready_response(state: &AppState) -> HttpResponse {
 }
 
 fn static_script_response(source: &'static str) -> HttpResponse {
+    javascript_response(source, "text/javascript; charset=utf-8")
+}
+
+fn client_script_response(source: &'static str) -> HttpResponse {
+    javascript_response(source, "application/javascript; charset=utf-8")
+}
+
+fn javascript_response(source: &'static str, mime: &'static str) -> HttpResponse {
     Response::builder()
         .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "text/javascript; charset=utf-8")
+        .header(CONTENT_TYPE, mime)
         .header(CACHE_CONTROL, "no-store")
         .header("X-Content-Type-Options", "nosniff")
         .body(full_body(Bytes::from_static(source.as_bytes())))
@@ -763,6 +774,9 @@ fn first_party_static_response(path: &str) -> Option<HttpResponse> {
             .header("X-Content-Type-Options", "nosniff")
             .body(full_body(Bytes::from_static(RNNOISE_WASM)))
             .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR)),
+        "/media_diagnostics.js" => client_script_response(MEDIA_DIAGNOSTICS_JS),
+        "/webrtc_session.js" => client_script_response(WEBRTC_SESSION_JS),
+        "/client.js" => client_script_response(CLIENT_JS),
         "/media_arbiter.js" => static_script_response(MEDIA_ARBITER_JS),
         "/start.js" => first_party_start_js_response(),
         "/phonebook.js" => static_script_response(FIRST_PARTY_PHONEBOOK_JS),
@@ -3271,6 +3285,9 @@ fn asset_revision_head(revision: &AssetRevision) -> String {
     }
     // Shipped in the web binary alongside client.html.
     for (path, source) in [
+        ("/media_diagnostics.js", MEDIA_DIAGNOSTICS_JS),
+        ("/webrtc_session.js", WEBRTC_SESSION_JS),
+        ("/client.js", CLIENT_JS),
         ("/media_arbiter.js", MEDIA_ARBITER_JS),
         ("/audio_denoise.js", DENOISE_JS),
         ("/audio_denoise_worklet.js", DENOISE_WORKLET_JS),
@@ -4252,6 +4269,13 @@ fn empty_response(status: StatusCode) -> HttpResponse {
 
 #[cfg(test)]
 mod tests {
+    const CLIENT_SOURCE: &str = concat!(
+        include_str!("../static/client.html"),
+        include_str!("../static/media_diagnostics.js"),
+        include_str!("../static/webrtc_session.js"),
+        include_str!("../static/client.js"),
+    );
+
     fn viewing_test_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "ucr-viewing-test-{tag}-{}-{}",
@@ -4417,16 +4441,21 @@ mod tests {
         use sha2::{Digest as _, Sha256};
 
         for path in [
+            "/media_diagnostics.js",
+            "/webrtc_session.js",
+            "/client.js",
             "/media_arbiter.js",
             "/audio_denoise.js",
             "/audio_denoise_worklet.js",
             "/rnnoise.wasm",
         ] {
             let response = super::first_party_static_response(path).unwrap();
-            let mime = if path == "/rnnoise.wasm" {
-                "application/wasm"
-            } else {
-                "text/javascript; charset=utf-8"
+            let mime = match path {
+                "/rnnoise.wasm" => "application/wasm",
+                "/client.js" | "/media_diagnostics.js" | "/webrtc_session.js" => {
+                    "application/javascript; charset=utf-8"
+                }
+                _ => "text/javascript; charset=utf-8",
             };
             assert_eq!(response.headers()["content-type"], mime);
             assert_eq!(response.headers()["x-content-type-options"], "nosniff");
@@ -4438,7 +4467,7 @@ mod tests {
 
     #[test]
     fn client_viewing_requests_carry_the_room_bearer() {
-        let html = super::CLIENT_HTML;
+        let html = CLIENT_SOURCE;
         assert!(!html.contains("fetch(\"/room/viewings\");"));
         assert!(!html.contains("video.src=\"/room/viewings/\""));
         assert!(html.contains("fetch(\"/room/viewings\",{headers:auth})"));
@@ -4448,7 +4477,7 @@ mod tests {
     fn client_build_identifies_the_viewing_admission_probe_revision() {
         // #421 changed client.html (viewing admission probe) after
         // 2026-12-10-arch-audit-r2; dumps must tell the two clients apart.
-        let html = super::CLIENT_HTML;
+        let html = CLIENT_SOURCE;
         assert!(html.contains("const permission=await fetch(\"/room/viewings\""));
         assert!(!html.contains("UCR_CLIENT_BUILD=\"2026-12-10-arch-audit-r2\""));
         assert!(!html.contains("UCR_CLIENT_BUILD=\"2026-12-10-main-421-r1\""));
@@ -4466,7 +4495,7 @@ mod tests {
         assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-14-r16media-r2\";"));
         // R15 adds the monotonic control-plane log to the same diagnostic report.
         assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-17-r14-r1\";"));
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"r16-arbiter-opus-rnnoise\";"));
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"r17-session-diagnostics\";"));
         assert!(html.contains("controlPlane:ucrControlTraceSnapshot(),"));
         assert!(html.contains("function ucrReprobeSuspendedNow(reason){"));
         assert!(html.contains("own leg up, remote sender silent - transport kept, no rebuild"));
@@ -4482,7 +4511,7 @@ mod tests {
 
     #[test]
     fn client_reload_resumes_the_direct_call_only_through_start() {
-        let html = super::CLIENT_HTML;
+        let html = CLIENT_SOURCE;
         assert!(html.contains("||ucrResumeFirstPartyCallAfterReload()))){"));
         assert!(html.contains("location.replace(\"/start\");\n    return true;"));
         assert!(html.contains("if(attempts>=3)return false;"));
@@ -4570,7 +4599,7 @@ mod tests {
 
     #[test]
     fn call_document_stops_chat_timer_on_leave_and_pauses_hidden_ui_polling() {
-        let html = super::CLIENT_HTML;
+        let html = CLIENT_SOURCE;
         let leave = html
             .find("sessionActive=false;mediaActive=false;handRaised=false;reactionCursor=0;")
             .expect("leave reset");
@@ -4605,10 +4634,22 @@ mod tests {
             assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
         }
         let html = super::room_page();
-        let start = html.find("<script>").expect("inline script") + "<script>".len();
-        let end = start + html[start..].find("</script>").expect("end");
-        let hash = super::STANDARD.encode(Sha256::digest(&html.as_bytes()[start..end]).as_slice());
-        assert!(super::call_document_csp(&html, "'self'").contains(&format!("'sha256-{hash}'")));
+        assert!(!html.contains("<script>"));
+        for (name, source) in [
+            ("media_arbiter", super::MEDIA_ARBITER_JS),
+            ("media_diagnostics", super::MEDIA_DIAGNOSTICS_JS),
+            ("webrtc_session", super::WEBRTC_SESSION_JS),
+            ("client", super::CLIENT_JS),
+            ("mobile-browser-probe", super::MOBILE_BROWSER_PROBE_JS),
+        ] {
+            let hash = super::STANDARD.encode(Sha256::digest(source.as_bytes()));
+            assert!(
+                html.contains(&format!(
+                    r#"src="./{name}.js" defer integrity="sha256-{hash}""#
+                )),
+                "stale SRI for {name}, run node tools/update_client_integrity.mjs"
+            );
+        }
     }
 
     #[test]
@@ -4899,7 +4940,7 @@ mod tests {
 
     #[test]
     fn e2ee_failure_and_expired_renewal_revoke_capture() {
-        let client = super::CLIENT_HTML;
+        let client = CLIENT_SOURCE;
         assert!(client.contains("Protected media activation failed ("));
         assert!(client.contains("void endUnverifiedMedia(generation,"));
         assert!(client.contains("if(renewLocalRoomGrant.busy)return;"));
@@ -4912,7 +4953,7 @@ mod tests {
         // The old peer is torn down before join() retries. A rejected Join
         // preflight returns normally without setting sessionActive, so the
         // browser must not retain the old camera/microphone preview.
-        let client = super::CLIENT_HTML;
+        let client = CLIENT_SOURCE;
         let renewal = client
             .split("async function renewLocalRoomGrant(){")
             .nth(1)
@@ -4931,7 +4972,7 @@ mod tests {
 
     #[test]
     fn renewal_grant_issuance_stall_has_bounded_capture_lifetime() {
-        let renewal = super::CLIENT_HTML
+        let renewal = CLIENT_SOURCE
             .split("async function renewLocalRoomGrant(){")
             .nth(1)
             .expect("renewal coordinator")
@@ -4980,7 +5021,7 @@ mod tests {
 
     #[test]
     fn renewal_watchdog_revokes_pending_join_before_media_can_outlive_authority() {
-        let client = super::CLIENT_HTML;
+        let client = CLIENT_SOURCE;
         let renewal = client
             .split("async function renewLocalRoomGrant(){")
             .nth(1)
@@ -5014,7 +5055,7 @@ mod tests {
 
     #[test]
     fn renewal_handoff_transfers_old_expiry_only_after_canonical_trust() {
-        let client = super::CLIENT_HTML;
+        let client = CLIENT_SOURCE;
         let join = client
             .split("async function join(){")
             .nth(1)
@@ -5076,7 +5117,7 @@ mod tests {
 
     #[test]
     fn join_preflight_cannot_resurrect_a_retired_grant() {
-        let join = super::CLIENT_HTML
+        let join = CLIENT_SOURCE
             .split("async function join(){")
             .nth(1)
             .expect("canonical Join")
@@ -5127,7 +5168,7 @@ mod tests {
 
     #[test]
     fn call_diagnostics_are_bounded_exportable_and_do_not_include_credentials() {
-        let client = super::CLIENT_HTML;
+        let client = CLIENT_SOURCE;
         assert!(client.contains("id=\"ucr-diagnostics\""));
         assert!(client.contains("id=\"ucr-diagnostics-save\""));
         assert!(client.contains("id=\"ucr-diagnostics-copy\""));
@@ -5162,7 +5203,7 @@ mod tests {
 
     #[test]
     fn expired_realtime_grant_and_session_conflict_fail_closed() {
-        let client = super::CLIENT_HTML;
+        let client = CLIENT_SOURCE;
         assert!(client.contains("r.status===409&&sessionActive"));
         assert!(client.contains("\"/v1/realtime/audio-level\""));
         assert!(client.contains("\"/v1/realtime/active-speaker\""));
@@ -5176,7 +5217,7 @@ mod tests {
 
     #[test]
     fn accepted_direct_call_renews_via_canonical_owner_and_audio_can_be_unlocked() {
-        let client = super::CLIENT_HTML;
+        let client = CLIENT_SOURCE;
         let start = super::FIRST_PARTY_START_JS;
         assert!(start.contains("sessionStorage.setItem(\"ucrFirstPartyDirectCall\", callId)"));
         assert!(client.contains("host.getDirectCall(binding,directCallId)"));
@@ -5208,7 +5249,7 @@ mod tests {
     fn first_party_device_authority_installs_the_shared_admission_resolver() {
         // Regression: with Device authority alone, every /start call stopped at
         // "Canonical Device signing/trust integration is unavailable".
-        let client = super::CLIENT_HTML;
+        let client = CLIENT_SOURCE;
         assert_eq!(
             client
                 .matches(
@@ -5222,7 +5263,7 @@ mod tests {
 
     #[test]
     fn client_page_declares_raised_hand_state_in_strict_mode() {
-        assert!(super::CLIENT_HTML.contains("let handRaised=false,"));
+        assert!(CLIENT_SOURCE.contains("let handRaised=false,"));
     }
 
     #[test]
@@ -5245,7 +5286,7 @@ mod tests {
 
     #[test]
     fn client_page_scripts_are_served_with_nosniff() {
-        assert!(super::CLIENT_HTML.contains("<script src=\"./mobile-browser-probe.js\"></script>"));
+        assert!(super::CLIENT_HTML.contains("<script src=\"./mobile-browser-probe.js\" defer"));
         for response in [
             super::mobile_browser_probe_js_response(),
             super::first_party_readiness_js_response(),
@@ -5472,9 +5513,9 @@ mod tests {
             "\"%%UCR_ROOM_API%%\"",
             &serde_json::to_string("http://127.0.0.1:43999").expect("json"),
         );
-        assert!(absolute.contains("const configured = \"http://127.0.0.1:43999\";"));
-        let page = room_page();
-        assert!(page.contains("const configured = \"same-origin\";"));
+        assert!(absolute.contains("data-room-api=\"http://127.0.0.1:43999\""));
+        let page = room_page() + CLIENT_JS;
+        assert!(page.contains("data-room-api=\"same-origin\""));
         assert!(!page.contains("%%UCR_ROOM_API%%"));
         assert!(page.contains("/v1/room/enter"));
         assert!(page.contains("createUcrCanonicalDevicePreparation"));
@@ -5544,38 +5585,40 @@ mod tests {
 
     #[test]
     fn browser_privacy_modes_restrict_network_and_preserve_fragment_grant() {
-        assert!(CLIENT_HTML.contains("id=\"privacy-mode\""));
-        assert!(CLIENT_HTML.contains("iceTransportPolicy:mode===\"private\"?\"relay\":\"all\""));
-        assert!(CLIENT_HTML.contains("Higher privacy requires configured TURN relay"));
-        assert!(CLIENT_HTML.contains("ui.privacyMode.disabled=true"));
-        assert!(CLIENT_HTML.contains("ui.privacyMode.disabled=false"));
-        assert!(CLIENT_HTML.contains("token=params.get(\"ucr_join\")"));
-        assert!(CLIENT_HTML.contains("window.history.replaceState("));
-        assert!(CLIENT_HTML.contains("location.pathname+location.search"));
+        assert!(CLIENT_SOURCE.contains("id=\"privacy-mode\""));
+        assert!(CLIENT_SOURCE.contains("iceTransportPolicy:mode===\"private\"?\"relay\":\"all\""));
+        assert!(CLIENT_SOURCE.contains("Higher privacy requires configured TURN relay"));
+        assert!(CLIENT_SOURCE.contains("ui.privacyMode.disabled=true"));
+        assert!(CLIENT_SOURCE.contains("ui.privacyMode.disabled=false"));
+        assert!(CLIENT_SOURCE.contains("token=params.get(\"ucr_join\")"));
+        assert!(CLIENT_SOURCE.contains("window.history.replaceState("));
+        assert!(CLIENT_SOURCE.contains("location.pathname+location.search"));
         // Grant decoding, camera-consent reset and expiry check are separate
         // canonical steps. Do not freeze their whitespace or statement order.
-        assert!(CLIENT_HTML.contains("claims=readGrant(token);firstPartyAcceptedMediaKind=null;"));
         assert!(
-            CLIENT_HTML.contains(
+            CLIENT_SOURCE.contains("claims=readGrant(token);firstPartyAcceptedMediaKind=null;")
+        );
+        assert!(
+            CLIENT_SOURCE.contains(
                 "if(Date.now()>=claims.expires)throw new Error(\"Join grant has expired\")"
             )
         );
 
-        assert!(CLIENT_HTML.contains("Independent privacy relay is not configured"));
-        assert!(CLIENT_HTML.contains("adapter===e2eeManagedAdapter"));
-        assert!(CLIENT_HTML.contains("delete window.ucrE2eeEndpoint"));
-        assert!(CLIENT_HTML.contains("e2eeManagedAdapter=installed"));
+        assert!(CLIENT_SOURCE.contains("Independent privacy relay is not configured"));
+        assert!(CLIENT_SOURCE.contains("adapter===e2eeManagedAdapter"));
+        assert!(CLIENT_SOURCE.contains("delete window.ucrE2eeEndpoint"));
+        assert!(CLIENT_SOURCE.contains("e2eeManagedAdapter=installed"));
         assert!(
-            CLIENT_HTML
+            CLIENT_SOURCE
                 .contains("const config=rtcNetworkConfiguration(offer.ice_servers||[],mode);")
         );
-        assert!(CLIENT_HTML.contains("ucrResetIceGather(config,mode);"));
+        assert!(CLIENT_SOURCE.contains("ucrResetIceGather(config,mode);"));
         // ICE refresh must keep the construction-time E2EE transform flag.
         // Both branches retain the privacy-filtered ICE configuration.
-        assert!(CLIENT_HTML.contains(
+        assert!(CLIENT_SOURCE.contains(
             "pc.setConfiguration(typeof ucrNativeRtpMode!==\"undefined\"&&ucrNativeRtpMode?{...config,encodedInsertableStreams:true}:config);"
         ));
-        assert!(CLIENT_HTML.contains("Endpoint E2EE adapter failed; encrypted transport closed"));
+        assert!(CLIENT_SOURCE.contains("Endpoint E2EE adapter failed; encrypted transport closed"));
         // Closing the encrypted DataChannel is terminal for its old media
         // signer. A new peer and fresh canonical admission are required.
         // The previous single-line test rejected this stricter recovery path.
@@ -5598,7 +5641,7 @@ mod tests {
             "webrtcNeedsPeerRebuild=false;webrtcRecoveryAttempt=0;",
         ] {
             assert!(
-                CLIENT_HTML.contains(required),
+                CLIENT_SOURCE.contains(required),
                 "secure E2EE DataChannel rebuild contract missing: {required}"
             );
         }
@@ -5606,12 +5649,12 @@ mod tests {
 
     #[test]
     fn browser_e2ee_activation_rejects_stale_channels() {
-        assert!(CLIENT_HTML.contains("e2eeActivationGeneration"));
+        assert!(CLIENT_SOURCE.contains("e2eeActivationGeneration"));
         assert!(
-            CLIENT_HTML.contains("Encrypted media session changed during adapter installation")
+            CLIENT_SOURCE.contains("Encrypted media session changed during adapter installation")
         );
-        assert!(CLIENT_HTML.contains("Encrypted media session changed during startup"));
-        assert!(CLIENT_HTML.contains("if(e2eeChannel!==channel)return;"));
+        assert!(CLIENT_SOURCE.contains("Encrypted media session changed during startup"));
+        assert!(CLIENT_SOURCE.contains("if(e2eeChannel!==channel)return;"));
     }
 
     #[test]
@@ -5663,12 +5706,12 @@ mod tests {
             "Conference access ended by host or server policy.",
         ] {
             assert!(
-                CLIENT_HTML.contains(required),
+                CLIENT_SOURCE.contains(required),
                 "missing browser WebRTC proof: {required}"
             );
         }
-        assert!(!CLIENT_HTML.contains("UCR_WEBRTC_TURN_SECRET"));
-        assert!(!CLIENT_HTML.contains("randomUUID"));
+        assert!(!CLIENT_SOURCE.contains("UCR_WEBRTC_TURN_SECRET"));
+        assert!(!CLIENT_SOURCE.contains("randomUUID"));
     }
 
     #[test]

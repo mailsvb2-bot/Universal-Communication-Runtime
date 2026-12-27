@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Executable regression of the real WebRTC offer-scoped pending ICE drain.
 // Pending candidates must not be sent serially or outlive peer teardown.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const html=browserClientSource();
 const begin=html.indexOf("async function ucrDrainIceCandidates(");
 const end=html.indexOf("\n}",begin);
 assert.ok(begin>=0&&end>begin,"canonical WebRTC ICE drain unavailable");

@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Executable same-tab Call-resume regression. No server or fake E2EE evidence.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
 
 const source=readFileSync("crates/ucr-realtime-web/static/start.js","utf8");
-const mediaPage=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const mediaPage=browserClientSource();
 assert.match(source,/ucr-e2ee-state:fp-v1:/,"pre-Join MLS must use a scoped sealed snapshot");
 assert.match(mediaPage,/ucr-e2ee-state:fp-v1:/,"media page must restore the SAME scoped MLS snapshot");
 assert.match(mediaPage,/function endpointAdapterPersistenceStorageKey\(/,
@@ -347,7 +348,7 @@ assert.deepEqual(JSON.parse(values.get("ucrFirstPartyJoinPrefs")),{callId:accept
 prefs.clear();
 settings.ui={privacyMode:{value:"secure"}};
 settings.sessionStorage={getItem:k=>values.get(k)};
-runInNewContext(mediaPage.slice(mediaPage.indexOf("if(plConsumerPrefs().relayOnly)"),mediaPage.indexOf('let token="",claims=null')),settings);
+runInNewContext(mediaPage.slice(mediaPage.indexOf("if(plConsumerPrefs().relayOnly)"),mediaPage.indexOf('async function activateAdmittedMedia(')),settings);
 assert.equal(settings.ui.privacyMode.value,"private","a blocked preference store cannot silently downgrade the handoff");
 assert.equal(settings.plConsumerPrefs().mic,false);
 assert.equal(settings.plConsumerPrefs().video,false);
@@ -903,7 +904,7 @@ console.log("PASS: canonical Call resume, pre-auto-Join binding and 401-only med
 // fall back to the no-store logical URL when the page publishes none.
 for (const [label, source] of [
   ["start.js", readFileSync(new URL("../crates/ucr-realtime-web/static/start.js", import.meta.url), "utf8")],
-  ["client.html", readFileSync(new URL("../crates/ucr-realtime-web/static/client.html", import.meta.url), "utf8")],
+  ["client.html", browserClientSource()],
 ]) {
   const normalized = source.replace(/\r\n/g, "\n");
   const begin = normalized.indexOf("function revisionedAsset(route){");
@@ -1036,7 +1037,7 @@ console.log("PASS: public MLS WASM loads in parallel with ringing, without signi
 // A field export must never substitute a declared client/build label for the
 // server's verified source-bound asset metadata.
 {
-  const html = readFileSync(new URL("../crates/ucr-realtime-web/static/client.html", import.meta.url), "utf8");
+  const html = browserClientSource();
   const helper = html.slice(html.indexOf("function ucrReleaseEvidence(){"), html.indexOf("function revisionedAsset(route){"));
   const observed = (metadata) => {
     const context = {document:{getElementById:()=>metadata ? {textContent:JSON.stringify(metadata)} : null}};

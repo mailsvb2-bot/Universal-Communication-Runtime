@@ -8,10 +8,10 @@
 //  3. Leave persists a terminal media state for the /start session report.
 //  4. Screen sharing is not offered on native E2EE RTP (no screen sender);
 //     a network suspension resets the screen-share UI it stopped.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
-const html=readFileSync(process.env.UCR_CLIENT_HTML||"crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+const html=browserClientSource();
 const failures=[];
 async function check(name,fn){try{await fn();console.log("ok   "+name);}catch(e){failures.push(name);console.log("FAIL "+name+": "+String(e.message||e).split("\n")[0]);}}
 function slice(begin,end){const a=html.indexOf(begin),b=html.indexOf(end,a);assert.ok(a>0&&b>a,"not found: "+begin.slice(0,50));return html.slice(a,b);}

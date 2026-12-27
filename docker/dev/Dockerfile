@@ -36,6 +36,7 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/ucr /usr/local/bin/ucr
 COPY --from=builder /src/target/release/ucr-realtime-web /usr/local/bin/ucr-realtime-web
 COPY crates/ucr-realtime-web/static/client.html /opt/ucr/browser/client.html
+COPY crates/ucr-realtime-web/static/*.js crates/ucr-realtime-web/static/rnnoise.wasm /opt/ucr/browser/
 COPY --from=builder /src/crates/ucr-realtime-web/static/endpoint-wasm/ /opt/ucr/browser/endpoint-wasm/
 COPY --from=browser-sdk /out/endpoint-media/ /opt/ucr/browser/endpoint-media/
 COPY docker/dev/index.html /opt/ucr/browser/index.html

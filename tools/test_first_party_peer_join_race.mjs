@@ -1,9 +1,9 @@
 #!/usr/bin/env node
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
 
-const src=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const src=browserClientSource();
 const first=src.indexOf("const UCR_TRANSIENT_GATEWAY_CODES=");
 const last=src.indexOf("async function fetchEndpointMlsBootstrap(signal){",first);
 assert.ok(first>=0 && last>first,"canonical MLS rendezvous retry is missing");

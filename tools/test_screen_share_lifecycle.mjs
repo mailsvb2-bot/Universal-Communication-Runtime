@@ -1,8 +1,8 @@
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const html=browserClientSource();
 const start=html.indexOf("let screenPolicyEpoch=");
 const end=html.indexOf("let referenceMediaInstallerPromise",start);
 assert.ok(start>=0&&end>start);

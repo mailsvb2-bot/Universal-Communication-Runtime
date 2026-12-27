@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {browserClientSource} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Connection-quality regression for the r5 field dumps (2026-12-09, Windows
 // Chrome PC + Android Chrome phone, native E2EE RTP):
@@ -12,10 +13,9 @@ import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.j
 //  - Android noise suppression produced false "privacy mute" warnings.
 // Executes the ACTUAL client helpers and the ACTUAL native RTP health owner.
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync(process.env.UCR_CLIENT_HTML||"crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+const html=browserClientSource();
 const failures=[];
 async function check(name,fn){
   try{await fn();console.log("ok   "+name);}

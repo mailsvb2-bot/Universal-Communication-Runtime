@@ -13,8 +13,7 @@ fn conference_white_label_remains_presentation_only() {
     assert!(embed.contains("normalizeConferenceBranding"));
     assert!(embed.contains("withConferenceBranding"));
 
-    let browser = fs::read_to_string(workspace.join("crates/ucr-realtime-web/static/client.html"))
-        .expect("read conference browser client");
+    let browser = browser::CLIENT;
     assert!(browser.contains("const BRANDING_FRAGMENT_KEY=\"ucr_brand\""));
     assert!(browser.contains("function applyBrandingFromFragment(params)"));
 
@@ -38,3 +37,6 @@ fn conference_white_label_remains_presentation_only() {
         "canonical Conference owner must not depend on presentation branding"
     );
 }
+
+#[path = "support/browser.rs"]
+mod browser;

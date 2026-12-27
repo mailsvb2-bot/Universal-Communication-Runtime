@@ -1,9 +1,9 @@
 #!/usr/bin/env node
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
 
-const src=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const src=browserClientSource();
 const first=src.indexOf("function ucrSanitizeIceUrl(url){");
 const last=src.indexOf("function ucrRememberFailure(", first);
 assert.ok(first>=0 && last>first, "ICE gather helpers missing");

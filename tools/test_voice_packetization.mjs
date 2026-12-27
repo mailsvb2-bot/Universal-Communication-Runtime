@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {browserClientSource} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Audio-quality regression (user report 2026-12-09: the PC voice sounds
 // "quacking" on the phone). Measured root cause on the harness: every sealed
@@ -15,10 +16,9 @@ import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.j
 //  - an ICE restart awaits an in-flight re-answer and keeps the duration;
 //  - NetEq and per-window transform evidence reach the diagnostics.
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync(process.env.UCR_CLIENT_HTML||"crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+const html=browserClientSource();
 function section(begin,end){
   const from=html.indexOf(begin),to=html.indexOf(end,from+begin.length);
   assert.ok(from>=0&&to>from,`Missing actual browser function: ${begin}`);

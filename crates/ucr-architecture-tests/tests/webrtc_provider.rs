@@ -40,7 +40,7 @@ fn webrtc_provider_boundary_is_universal_ephemeral_and_truthful() {
     let realtime_service = read("crates/ucr-api-grpc/src/realtime_service.rs");
     let runtime = read("crates/ucr-runtime/src/lib.rs");
     let runtime_main = read("crates/ucr-runtime/src/main.rs");
-    let browser = read("crates/ucr-realtime-web/static/client.html");
+    let browser = browser::CLIENT;
     let realtime_spec = read("spec/realtime.md");
     let typescript_e2ee = read("sdk/typescript/src/webrtc_e2ee.ts");
 
@@ -137,7 +137,7 @@ fn webrtc_provider_boundary_is_universal_ephemeral_and_truthful() {
 fn browser_media_policy_is_server_projected_and_coexists_with_admission() {
     let realtime_proto = read("proto/ucr/v1/realtime.proto");
     let realtime_service = read("crates/ucr-api-grpc/src/realtime_service.rs");
-    let browser = read("crates/ucr-realtime-web/static/client.html");
+    let browser = browser::CLIENT;
 
     assert!(realtime_proto.contains("message RealtimeMediaPolicy"));
     assert!(realtime_proto.contains("RealtimeAdmissionState admission_state = 8;"));
@@ -160,7 +160,7 @@ fn browser_media_policy_is_server_projected_and_coexists_with_admission() {
 
 #[test]
 fn browser_screen_sharing_stays_endpoint_only_and_privacy_first() {
-    let browser = read("crates/ucr-realtime-web/static/client.html");
+    let browser = browser::CLIENT;
     let realtime_spec = read("spec/realtime.md");
 
     assert!(browser.contains("navigator.mediaDevices.getDisplayMedia"));
@@ -222,7 +222,7 @@ fn webrtc_e2ee_uses_protocol_owned_sfu_wire_codec() {
 
 #[test]
 fn cross_device_call_path_keeps_mobile_recovery_and_ice_diagnostics() {
-    let browser = read("crates/ucr-realtime-web/static/client.html");
+    let browser = browser::CLIENT;
     let launcher = read("scripts/windows/start-local-first-party-https.ps1");
     let remote = read("scripts/windows/start-remote-device-test.ps1");
     let android = read("docs/testing/android-cellular-remote-call.md");
@@ -263,7 +263,7 @@ fn cross_device_call_path_keeps_mobile_recovery_and_ice_diagnostics() {
 
 #[test]
 fn cross_device_call_survives_congestion_and_keeps_rejoin() {
-    let browser = read("crates/ucr-realtime-web/static/client.html");
+    let browser = browser::CLIENT;
     let adapter = read("sdk/typescript/src/portable_endpoint_media.ts");
 
     // ICE: distinguish "start not reached" from "start returned empty servers".
@@ -339,3 +339,6 @@ fn cross_device_call_survives_congestion_and_keeps_rejoin() {
     assert!(start.contains("ucrConferenceMediaActive"));
     assert!(start.contains("Защищённый звонок уже открыт на экране конференции."));
 }
+
+#[path = "support/browser.rs"]
+mod browser;

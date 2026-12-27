@@ -1,10 +1,10 @@
 #!/usr/bin/env node
+import {browserClientSource} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const html=browserClientSource();
 const lifetimeStart=html.indexOf("function joinedDirectMediaLifetime(){");
 const lifetimeEnd=html.indexOf("async function heartbeat(){",lifetimeStart);
 assert.ok(lifetimeStart>=0&&lifetimeEnd>lifetimeStart);
@@ -192,7 +192,7 @@ console.log("PASS: rejected ICE restart never rebuilds a revoked grant; transien
 // Retire one peer with the actual teardown code, install its replacement, then
 // deliver the old HTTP reply while ANOTHER ICE recovery owns the new peer.
 const transportCode=html.slice(html.indexOf("function teardownPeer("),html.indexOf("async function closeServerPeer("))+
-  html.slice(html.indexOf("async function restartIce("),html.indexOf("async function activateAdmittedMedia("));
+  html.slice(html.indexOf("async function restartIce("),html.indexOf("class WebRtcSessionController"));
 async function lateTransportReply(operation,outcome){
   const events=[],requests=[];
   const startWebRtc=async()=>events.push("start");
@@ -273,7 +273,7 @@ async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code=
       throw Object.assign(new Error("conflict"),{status:codes.shift(),code});
     }};
   vm.runInNewContext(lifetime+html.slice(html.indexOf("function teardownPeer("),
-    html.indexOf("async function activateAdmittedMedia(")),c);
+    html.indexOf("class WebRtcSessionController")),c);
   c.startWebRtc.offerId=old;
   c.startWebRtc.offerOwner={offerId:old,claims:identity,token:grant};
   for(let i=0;codes.length;i++){
