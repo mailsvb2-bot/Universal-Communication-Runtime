@@ -1274,16 +1274,19 @@ impl PacketHistory {
         true
     }
 
-    fn complete_proactive_copy(
+    fn note_proactive_repair_transmitted(
         &mut self,
         packet: &webrtc::rtp::packet::Packet,
-        stamp: LegStamp,
         now: u64,
+        epoch: (u64, u64),
     ) {
-        if let Some(sent) = self.proactive_slot(packet, stamp)
-            && sent.resent_at != 0
+        let seq = packet.header.sequence_number;
+        if let Some(sent) = self.slots[usize::from(seq) % RTP_HISTORY_SLOTS].as_mut()
+            && sent.packet.header == packet.header
+            && sent.packet.payload == packet.payload
         {
             sent.resent_at = sent.resent_at.max(now);
+            sent.transmitted_epoch = Some(epoch);
         }
     }
 
@@ -3598,7 +3601,7 @@ fn subscriber_loss_at_least(
         .is_ok_and(|history| valid_history_leg(&history, source, recipient, kind, stamp))
 }
 
-/// Protect compact VP8 frame starts and larger keyframe starts before NACK.
+/// Protect compact VP8 packets and larger keyframe starts before NACK.
 fn should_proactively_protect_video(
     kind: RtpRouteKind,
     source: (&str, &Arc<RtpEndpoint>),
@@ -3606,13 +3609,12 @@ fn should_proactively_protect_video(
     payload: &[u8],
     now: u64,
 ) -> bool {
-    if kind != RtpRouteKind::Video || payload.len() > 950 {
+    if kind != RtpRouteKind::Video || payload.is_empty() || payload.len() > 950 {
         return false;
     }
-    let Some(offset) = vp8_frame_start_payload_offset(payload) else {
-        return false;
-    };
-    if payload.len() > 750 && payload[offset] & 1 != 0 {
+    if payload.len() > 750
+        && !vp8_frame_start_payload_offset(payload).is_some_and(|offset| payload[offset] & 1 == 0)
+    {
         return false;
     }
     let last = recipient.1.last_ice_restart_ms.load(Ordering::Relaxed);
@@ -3678,7 +3680,7 @@ async fn forward_subscriber_write(
             && let Ok(mut history) = recipient.1.video_history.lock()
             && valid_history_leg(&history, publisher, recipient, kind, stamp)
         {
-            history.complete_proactive_copy(packet, stamp, now_ms());
+            history.note_proactive_repair_transmitted(packet, now_ms(), stamp.epoch);
         }
     }
 }
@@ -8404,8 +8406,10 @@ mod tests {
         assert!(protect(video, &frame[..950], 1000));
         assert!(!protect(video, &frame, 1000));
         assert!(!protect(video, &[], 1000));
-        assert!(!protect(video, &[0x90, 0x80], 1000));
-        assert!(!protect(video, &[0, 0], 1000));
+        frame[0] = 0; // VP8 continuation (S=0).
+        assert!(protect(video, &frame[..750], 7000));
+        assert!(!protect(video, &frame[..750], 7001));
+        assert!(!protect(video, &frame[..751], 1000));
         assert!(!protect(RtpRouteKind::Screen, &frame[..750], 1000));
         assert!(!protect(RtpRouteKind::Audio, &frame[..750], 1000));
     }
@@ -8437,7 +8441,7 @@ mod tests {
                 kind,
                 (&src, &publisher),
                 (&dst, &subscriber),
-                &[0x10, 1],
+                &[0, 1],
                 now,
             )
         };
@@ -9481,7 +9485,7 @@ mod tests {
                     .select_twcc_video_repair(row, start + 1, 0)
                     .is_none()
             );
-            history.complete_proactive_copy(&packet, stamp, start + 5);
+            history.note_proactive_repair_transmitted(&packet, start + 5, stamp.epoch);
             let end = start + 5 + RTP_RESEND_GAP_MS;
             assert!(history.select_twcc_video_repair(row, end - 1, 0).is_none());
             let (copies, _, counts) = history.answer_nack(&[100], end - 1, 0);
