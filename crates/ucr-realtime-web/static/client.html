@@ -3023,6 +3023,7 @@ function ucrVoicePtimeOf(sdp){
   return match?Number(match[2]):20;
 }
 function ucrOpusProtection(sdp){
+  if(!sdp)return sdp;
   const section=ucrVoiceAudioSection(sdp);
   if(!section)return sdp;
   const lines=sdp.slice(section.from,section.to).split("\r\n");
@@ -9463,7 +9464,9 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     // duration last chosen by the native RTP quality owner (local only).
     const voicePtime=typeof ucrVoiceCarriedPtime==="function"&&ucrNativeRtpMode&&offer.sdp_type==="offer"?ucrVoiceCarriedPtime():20;
     if(ucrNativeRtpMode)pc.__ucrScreenMid=ucrScreenMidOf(offer.sdp);
-    await pc.setRemoteDescription({type:offer.sdp_type,sdp:ucrOpusProtection(voicePtime!==20?ucrVoicePtimeSdp(offer.sdp,voicePtime):offer.sdp)});
+    const protectOpus=typeof ucrOpusProtection==="function"?ucrOpusProtection:sdp=>sdp;
+    const offerSdp=voicePtime!==20?ucrVoicePtimeSdp(offer.sdp,voicePtime):offer.sdp;
+    await pc.setRemoteDescription({type:offer.sdp_type,sdp:protectOpus(offerSdp)});
     ensureOwnedPeer();
     if(typeof ucrRecordDiagnostic==="function")
       ucrRecordDiagnostic("WebRTC remote offer applied","webrtc");
@@ -9501,7 +9504,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     const answer=await pc.createAnswer();
     ensureOwnedPeer();
     if(typeof ucrIceGather!=="undefined"&&!ucrIceGather.startedAt)ucrIceGather.startedAt=performance.now();
-    await pc.setLocalDescription({type:answer.type,sdp:ucrOpusProtection(answer.sdp)});
+    await pc.setLocalDescription({type:answer.type,sdp:protectOpus(answer.sdp)});
     ensureOwnedPeer();
     // Bound the already attached direct-call camera before remote answer
     // acceptance, rather than letting it burst until the first stats tick.
@@ -9600,11 +9603,13 @@ async function restartIce(){
     // Never interleave with a local voice re-answer; keep its packet duration.
     if(pc.__ucrVoiceReneg){try{await pc.__ucrVoiceReneg;}catch(_){}ensureCurrent();}
     const voicePtime=typeof ucrVoicePtimeOf==="function"&&typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode&&offer.sdp_type==="offer"?ucrVoicePtimeOf(pc.remoteDescription?.sdp):20;
-    await pc.setRemoteDescription({type:offer.sdp_type,sdp:ucrOpusProtection(voicePtime!==20?ucrVoicePtimeSdp(offer.sdp,voicePtime):offer.sdp)});
+    const protectOpus=typeof ucrOpusProtection==="function"?ucrOpusProtection:sdp=>sdp;
+    const offerSdp=voicePtime!==20?ucrVoicePtimeSdp(offer.sdp,voicePtime):offer.sdp;
+    await pc.setRemoteDescription({type:offer.sdp_type,sdp:protectOpus(offerSdp)});
     ensureCurrent();
     const answer=await pc.createAnswer();
     ensureCurrent();
-    await pc.setLocalDescription({type:answer.type,sdp:ucrOpusProtection(answer.sdp)});
+    await pc.setLocalDescription({type:answer.type,sdp:protectOpus(answer.sdp)});
     ensureCurrent();
     if(mode==="private")ucrRequireRelay(pc,pc.localDescription.sdp);
     await ucrPostRemoteAnswer(

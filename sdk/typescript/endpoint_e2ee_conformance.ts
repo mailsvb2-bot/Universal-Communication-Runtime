@@ -966,12 +966,18 @@ const earlyBlockedCtx: Record<string, any> = {
   ensureLocalMedia: async () => {unexpectedCapture++;},
   api: async () => {unexpectedSignalling++;},
 };
+const voiceSdpCode = browser.slice(
+  browser.indexOf("const UCR_VOICE_PTIMES="),
+  browser.indexOf("function ucrVoiceWireBps("),
+);
+assert.ok(voiceSdpCode.includes("function ucrOpusProtection("));
+assert.ok(voiceSdpCode.includes("function ucrVoicePtimeSdp("));
 const preflightStartCode = browser.slice(
   browser.indexOf("async function startWebRtc("),
   browser.indexOf("async function restartIce("),
 );
 assert.ok(preflightStartCode.startsWith("async function startWebRtc("));
-runInNewContext(preflightStartCode + "\nthis.start = startWebRtc;", earlyBlockedCtx);
+runInNewContext(voiceSdpCode + preflightStartCode + "\nthis.start = startWebRtc;", earlyBlockedCtx);
 await assert.rejects(earlyBlockedCtx.start(),
   /Canonical Device signing\/trust integration is unavailable/);
 assert.equal(unexpectedGrantReads, 0, "no grant inspection before canonical trust preflight");
@@ -1468,11 +1474,11 @@ for (const getItem of [() => { throw new Error("storage denied"); }, () => "{bro
   assert.equal(blockedPermissionAttempts, 1, "unknown device choices must not open either device");
 }
 
-const startCode = browser.slice(
+const startCode = voiceSdpCode + browser.slice(
   browser.indexOf("async function startWebRtc("),
   browser.indexOf("async function restartIce("),
 );
-assert.ok(startCode.startsWith("async function startWebRtc("));
+assert.ok(startCode.includes("async function startWebRtc("));
 let releaseStartCapture: () => void = () => {};
 const startCaptureGate = new Promise<void>(resolve => { releaseStartCapture = resolve; });
 let enterStartCapture: () => void = () => {};
@@ -1862,10 +1868,12 @@ let staleRemoteDescriptionPosts = 0;
 let negotiationPeerCloses = 0;
 const negotiationClaims = {session_id: "original-negotiation-session"};
 const negotiationOfferCloses: Array<{offerId: string; claims: unknown; grant: string}> = [];
+let receivedOfferSdp = "";
 class NegotiationPeer {
   connectionState = "connecting";
   localDescription = {type: "answer", sdp: "local-answer"};
-  async setRemoteDescription() {
+  async setRemoteDescription(offer: {sdp: string}) {
+    receivedOfferSdp = offer.sdp;
     signalRemoteDescriptionEntered();
     await remoteDescriptionGate;
   }
@@ -1884,7 +1892,7 @@ const negotiationCtx: Record<string, any> = {
   ensureLocalMedia: async () => ({}),
   api: async (path: string) => {
     if(path.endsWith("/webrtc/start"))return {json: async () => ({
-      ice_servers: [], offer_id: "A".repeat(43), sdp_type: "offer", sdp: "remote-offer",
+      ice_servers: [], offer_id: "A".repeat(43), sdp_type: "offer", sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 109\r\na=rtpmap:109 opus/48000/2\r\n",
     })};
     staleRemoteDescriptionPosts++;
     return {ok: true};
@@ -1903,6 +1911,7 @@ const negotiationCtx: Record<string, any> = {
 runInNewContext(activationStageFixture + startCode + "\nthis.start = startWebRtc;", negotiationCtx);
 const blockedNegotiation = negotiationCtx.start();
 await remoteDescriptionEntered;
+assert.match(receivedOfferSdp, /a=fmtp:109 useinbandfec=1;usedtx=1;maxaveragebitrate=40000/);
 negotiationCtx.mediaCaptureGeneration++;
 negotiationCtx.sessionActive = false;
 releaseRemoteDescription();
@@ -1929,7 +1938,7 @@ const restartCode = browser.slice(
   browser.indexOf("async function recoverWebRtc(){"),
 );
 assert.ok(restartCode.startsWith("async function restartIce(){"));
-const restartHarness = postRemoteAnswerCode + restartCode + "\nthis.restart = restartIce;";
+const restartHarness = voiceSdpCode + postRemoteAnswerCode + restartCode + "\nthis.restart = restartIce;";
 let releaseRestartOffer: ((value: any) => void) | undefined;
 const pendingRestartOffer = new Promise<any>(resolve => {
   releaseRestartOffer = resolve;
