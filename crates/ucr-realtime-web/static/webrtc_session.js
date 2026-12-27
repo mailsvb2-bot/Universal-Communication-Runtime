@@ -4810,11 +4810,15 @@ function ucrStartNativeRtpHealth(pc){
     const primedRepair=quality===null&&primedCamera&&!repaired&&lastHandoverAt===null&&
       boundedBaseRouteLive&&target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
       canonicalFlowing&&speechCarriesBase&&canonicalWireRawOk&&!health.quality.transformPressure&&
-      cur.aRemoteFresh&&canonicalLoss<0.05&&cur.vRemoteFresh&&cur.vRemoteLoss>=0.01&&arbiterStartupVideoOk&&
-      currentCadenceReceipt&&fast.received===fast.sent&&fast.since>=startupPrimeAt&&
+      cur.aRemoteFresh&&canonicalLoss!==null&&cur.vRemoteFresh&&cur.vRemoteLoss>=0.01&&arbiterStartupVideoOk&&
+      currentCadenceReceipt&&fast.since>=startupPrimeAt&&
       canonicalConcealmentOk&&!health.audio.lossPressure&&canonicalRecv?.exact&&canonicalRecv.lost<=0&&
       health.neteq.last.discarded<=canonicalRecv.received*0.08;
-    lowCameraFps=Math.max(lowCameraFps,boundedBaseCadence,primedRepair?budgetedCadence(0.75,10):5);
+    const primedLimit=primedRepair?mediaArbiter.primedCadenceLimit({
+      speechLoss:canonicalLoss,fast,primeAt:startupPrimeAt,concealed:concealment,
+      publisher:arbiterPubMotion&&canonicalDeliverySample===receipt?.publisherMotion?canonicalDeliverySample:null
+    }):5;
+    lowCameraFps=Math.max(lowCameraFps,boundedBaseCadence,budgetedCadence(0.75,primedLimit));
     if(receiveInterruption||boundaryLossHold&&(shortProgress||pooledDelivery||newerDelivery)){
       lowCameraFps=Math.min(qualityVideoFps??5,budgetedCadence(0.75,8));
     }

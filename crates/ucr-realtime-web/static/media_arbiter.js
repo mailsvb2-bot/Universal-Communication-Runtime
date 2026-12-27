@@ -155,6 +155,19 @@ export function stepArbiter(state, signals) {
   return result(Mode.BASE, 1, 24000, budget >= 56000 ? 10 : 5, "base-picture");
 }
 
+// A primed camera already runs at 12 fps. Keep enough movement for the
+// next packet to expose a missing sequence while a retransmit can help.
+// Only a longer, fully delivered publisher window can cover one missing
+// packet in the shorter observation. This never changes the payload cap.
+export function primedCadenceLimit({speechLoss, fast, publisher, primeAt, concealed}) {
+  if (speechLoss < 0.05 && fast.received === fast.sent) return 10;
+  if (speechLoss < 0.08 && concealed < 5 && fast.sent >= 20 &&
+      fast.received >= fast.sent - 1 && fast.received <= fast.sent &&
+      publisher?.sent >= 30 && publisher.sent > fast.sent && publisher.received === publisher.sent &&
+      publisher.since >= primeAt && publisher.since <= fast.since) return 8;
+  return 5;
+}
+
 // Loss may preserve a cadence the encoder already achieved, never raise it.
 export function baseCadence({bwe, voiceReserve, overheadPerFrame, repairing,
     appliedFps, videoLoss, speechLoss, moderateReceive}) {
@@ -168,6 +181,6 @@ export function baseCadence({bwe, voiceReserve, overheadPerFrame, repairing,
 }
 
 export const UcrMediaArbiter = Object.freeze({
-  Mode, observeSpeech, stableTier, normalizeMetrics, stepArbiter, baseCadence,
+  Mode, observeSpeech, stableTier, normalizeMetrics, stepArbiter, baseCadence, primedCadenceLimit,
   VOICE_HEADER_BYTES, computeVoiceWireBps, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
 });
