@@ -1243,6 +1243,53 @@ impl PacketHistory {
         self.escalated_missing.remove(&seq);
     }
 
+    fn proactive_slot(
+        &mut self,
+        packet: &webrtc::rtp::packet::Packet,
+        stamp: LegStamp,
+    ) -> Option<&mut SentPacket> {
+        let index = usize::from(packet.header.sequence_number) % RTP_HISTORY_SLOTS;
+        self.slots[index].as_mut().filter(|sent| {
+            sent.packet.header == packet.header
+                && sent.packet.payload == packet.payload
+                && sent.transmitted_epoch == Some(stamp.epoch)
+        })
+    }
+
+    // Claim the same slot as NACK/TWCC before yielding to the transport.
+    // A failed attempt ages out normally, even if the future is cancelled.
+    fn reserve_proactive_copy(
+        &mut self,
+        packet: &webrtc::rtp::packet::Packet,
+        stamp: LegStamp,
+        now: u64,
+    ) -> bool {
+        let Some(sent) = self.proactive_slot(packet, stamp) else {
+            return false;
+        };
+        if sent.resent_at != 0 && now.saturating_sub(sent.resent_at) < RTP_RESEND_GAP_MS {
+            return false;
+        }
+        sent.resent_at = now.max(1);
+        true
+    }
+
+    fn note_proactive_repair_transmitted(
+        &mut self,
+        packet: &webrtc::rtp::packet::Packet,
+        now: u64,
+        epoch: (u64, u64),
+    ) {
+        let seq = packet.header.sequence_number;
+        if let Some(sent) = self.slots[usize::from(seq) % RTP_HISTORY_SLOTS].as_mut()
+            && sent.packet.header == packet.header
+            && sent.packet.payload == packet.payload
+        {
+            sent.resent_at = sent.resent_at.max(now);
+            sent.transmitted_epoch = Some(epoch);
+        }
+    }
+
     /// A genuine repair write on the current leg may make an old sequence
     /// valid feedback evidence again. Never renew the media's original age.
     fn note_repair_transmitted(&mut self, packet: &webrtc::rtp::packet::Packet, epoch: (u64, u64)) {
@@ -3521,6 +3568,61 @@ async fn record_subscriber_egress(
     }
 }
 
+/// Receiver reports live on the publisher, keyed by subscriber. Reading an
+/// observation here must not consume the regular RTCP relay's one-shot report.
+fn subscriber_loss_at_least(
+    source: (&str, &Arc<RtpEndpoint>),
+    recipient: (&str, &Arc<RtpEndpoint>),
+    kind: RtpRouteKind,
+    threshold: u8,
+    now: u64,
+) -> bool {
+    let stamp = {
+        let Ok(loss) = source.1.feedback(kind).loss.lock() else {
+            return false;
+        };
+        let Some(report) = loss.reports.get(recipient.0) else {
+            return false;
+        };
+        if report.fraction < threshold
+            || !report.current_egress
+            || !report.owner.ptr_eq(&Arc::downgrade(recipient.1))
+            || !matches!(now.checked_sub(report.at), Some(age) if age < RTP_LOSS_REPORT_TTL_MS)
+        {
+            return false;
+        }
+        report.stamp
+    };
+    recipient
+        .1
+        .outbound(kind)
+        .0
+        .lock()
+        .is_ok_and(|history| valid_history_leg(&history, source, recipient, kind, stamp))
+}
+
+/// Protect compact VP8 packets and larger keyframe starts before NACK.
+fn should_proactively_protect_video(
+    kind: RtpRouteKind,
+    source: (&str, &Arc<RtpEndpoint>),
+    recipient: (&str, &Arc<RtpEndpoint>),
+    payload: &[u8],
+    now: u64,
+) -> bool {
+    if kind != RtpRouteKind::Video || payload.is_empty() || payload.len() > 950 {
+        return false;
+    }
+    if payload.len() > 750
+        && vp8_frame_start_payload_offset(payload).is_none_or(|offset| payload[offset] & 1 != 0)
+    {
+        return false;
+    }
+    let last = recipient.1.last_ice_restart_ms.load(Ordering::Relaxed);
+    (last > 0 && now.checked_sub(last).is_some_and(|age| age <= 6_000))
+        || subscriber_loss_at_least(source, recipient, RtpRouteKind::Video, 5, now)
+        || subscriber_loss_at_least(source, recipient, RtpRouteKind::Audio, 8, now)
+}
+
 async fn forward_subscriber_write(
     source: (&str, &Arc<RtpEndpoint>, Option<(u64, u64)>, u64),
     recipient: (&str, &Arc<RtpEndpoint>),
@@ -3545,6 +3647,42 @@ async fn forward_subscriber_write(
     .await;
     count_rtp_write(&write, flow);
     record_subscriber_egress((source.0, source.1), recipient, kind, stamp, packet, &write).await;
+    let publisher = (source.0, source.1);
+    if write.transmitted
+        && !write.timed_out
+        && should_proactively_protect_video(kind, publisher, recipient, &packet.payload, now_ms())
+    {
+        let reserved = recipient.1.video_history.lock().is_ok_and(|mut history| {
+            valid_history_leg(&history, publisher, recipient, kind, stamp)
+                && history.reserve_proactive_copy(packet, stamp, now_ms())
+        });
+        if !reserved {
+            return;
+        }
+        // Use the charged repair path so a revoked or rebound leg cannot
+        // receive a copy after the original write yielded.
+        recipient.1.flow[kind.index()]
+            .repair
+            .selected
+            .fetch_add(1, Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + RTP_VISUAL_REPAIR_BATCH_TIMEOUT;
+        let result = write_subscriber_repair(
+            publisher,
+            recipient,
+            kind,
+            stamp,
+            packet,
+            Some(deadline),
+            None,
+        )
+        .await;
+        if result == Some(true)
+            && let Ok(mut history) = recipient.1.video_history.lock()
+            && valid_history_leg(&history, publisher, recipient, kind, stamp)
+        {
+            history.note_proactive_repair_transmitted(packet, now_ms(), stamp.epoch);
+        }
+    }
 }
 
 /// SFU transmission is distinct from valid ingress and from receiver playout.
@@ -8242,6 +8380,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proactive_video_requires_eligible_vp8_and_recent_restart() {
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        let protect = |kind, payload: &[u8], now| {
+            should_proactively_protect_video(
+                kind,
+                ("src", &publisher),
+                ("dst", &subscriber),
+                payload,
+                now,
+            )
+        };
+        let video = RtpRouteKind::Video;
+        let mut frame = vec![1; 951];
+        frame[0] = 0x10;
+        assert!(!protect(video, &frame[..750], 1000));
+        subscriber
+            .last_ice_restart_ms
+            .store(1000, Ordering::Relaxed);
+        assert!(protect(video, &frame[..750], 7000));
+        assert!(!protect(video, &frame[..750], 7001));
+        assert!(!protect(video, &frame[..751], 1000));
+        frame[1] = 0;
+        assert!(protect(video, &frame[..950], 1000));
+        assert!(!protect(video, &frame, 1000));
+        assert!(!protect(video, &[], 1000));
+        frame[0] = 0; // VP8 continuation (S=0).
+        assert!(protect(video, &frame[..750], 7000));
+        assert!(!protect(video, &frame[..750], 7001));
+        assert!(!protect(video, &frame[..751], 1000));
+        assert!(!protect(RtpRouteKind::Screen, &frame[..750], 1000));
+        assert!(!protect(RtpRouteKind::Audio, &frame[..750], 1000));
+    }
+
+    #[tokio::test]
+    async fn proactive_video_uses_only_fresh_loss_for_the_selected_subscriber() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("proactive-loss-source");
+        let target = id("proactive-loss-target");
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), publisher.clone());
+            hub.insert(dst.clone(), subscriber.clone());
+        }
+        let kind = RtpRouteKind::Video;
+        set_rtp_routes(
+            &source,
+            Some(vec![target.clone()]),
+            Some(vec![target.clone()]),
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        let protect = |now| {
+            should_proactively_protect_video(
+                kind,
+                (&src, &publisher),
+                (&dst, &subscriber),
+                &[0, 1],
+                now,
+            )
+        };
+        for (stream, threshold) in [(RtpRouteKind::Video, 5), (RtpRouteKind::Audio, 8)] {
+            let stamp = {
+                let mut history = subscriber.outbound(stream).0.lock().unwrap();
+                history.bind(&src, &publisher, &subscriber, 100, 1000);
+                history.stamp(&publisher, &subscriber)
+            };
+            let feedback = &publisher.feedback(stream).loss;
+            let record = |fraction, owner| {
+                feedback
+                    .lock()
+                    .unwrap()
+                    .record(&dst, (fraction, true), 1000, owner, stamp);
+            };
+            record(threshold - 1, Arc::downgrade(&subscriber));
+            assert!(!protect(1000));
+            record(threshold, Arc::downgrade(&publisher));
+            assert!(!protect(1000));
+            record(threshold, Arc::downgrade(&subscriber));
+            assert!(protect(1000));
+            assert!(!protect(1000 + RTP_LOSS_REPORT_TTL_MS));
+            assert_eq!(feedback.lock().unwrap().take_worst(1000), Some(threshold));
+            subscriber.feedback_epoch.fetch_add(1, Ordering::Release);
+            assert!(!protect(1000));
+        }
+        set_rtp_routes(&source, None, None, None, None);
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
+    }
+
+    #[tokio::test]
     async fn video_interval_counts_the_actual_subscriber_packets_once_on_current_egress() {
         let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
         let source = id("video-interval-source");
@@ -9217,6 +9452,49 @@ mod tests {
             compound.overlaps(999),
             "truncated compound cannot prove an earlier TWCC signal"
         );
+    }
+
+    #[tokio::test]
+    async fn proactive_copy_shares_cooldown_with_twcc_and_nack() {
+        let (case, packet, stamp, ticket, egress_at) = camera_timing_case("proactive").await;
+        let report =
+            twcc_fixture_report(twcc_seq(ticket), 1, 1, &[SymbolTypeTcc::PacketNotReceived]);
+        let obs = observe_subscriber_twcc_with_context(
+            &case.dst,
+            &case.subscriber,
+            &report,
+            egress_at + 40,
+            egress_at + 40,
+            &CompoundNackEvidence::default(),
+        );
+        assert_eq!(
+            obs.video_repairs.len(),
+            1,
+            "TWCC video loss must select an early repair candidate before NACK arrives"
+        );
+        let row = &obs.video_repairs[0];
+        {
+            let mut history = case.subscriber.video_history.lock().unwrap();
+            let start = egress_at + 40;
+            let mut other = packet.clone();
+            other.payload = bytes::Bytes::from_static(&[0x10, 0x55]);
+            assert!(!history.reserve_proactive_copy(&other, stamp, start));
+            assert!(history.reserve_proactive_copy(&packet, stamp, start));
+            assert!(
+                history
+                    .select_twcc_video_repair(row, start + 1, 0)
+                    .is_none()
+            );
+            history.note_proactive_repair_transmitted(&packet, start + 5, stamp.epoch);
+            let end = start + 5 + RTP_RESEND_GAP_MS;
+            assert!(history.select_twcc_video_repair(row, end - 1, 0).is_none());
+            let (copies, _, counts) = history.answer_nack(&[100], end - 1, 0);
+            assert!(copies.is_empty());
+            assert_eq!(counts.cooldown, 1);
+            assert_eq!(history.answer_nack(&[100], end, 0).0.len(), 1);
+            assert!(!history.reserve_proactive_copy(&packet, stamp, end + 1));
+        }
+        case.cleanup();
     }
 
     #[tokio::test]
