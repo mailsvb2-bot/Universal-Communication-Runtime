@@ -3033,8 +3033,8 @@ function ucrOpusProtection(sdp){
     const prefix="a=fmtp:"+opus[1]+" ";
     const index=lines.findIndex(line=>line.startsWith(prefix));
     const params=index<0?[]:lines[index].slice(prefix.length).split(";")
-      .map(value=>value.trim()).filter(value=>value&&!/^(useinbandfec|usedtx|maxaveragebitrate)\s*=/i.test(value));
-    params.push("useinbandfec=1","usedtx=1","maxaveragebitrate=40000");
+      .map(value=>value.trim()).filter(value=>value&&!/^(useinbandfec|usedtx)\s*=/i.test(value));
+    params.push("useinbandfec=1","usedtx=1");
     if(index<0)lines.splice(i+1,0,prefix+params.join(";"));
     else lines[index]=prefix+params.join(";");
   }
@@ -5725,7 +5725,7 @@ function ucrStartNativeRtpHealth(pc){
         }
       }
     }
-    const speechRecoveryBlocked=directMedia&&!screenSender&&quality===0&&target>0&&ewmaRemoteSpeechLoss!==null&&ewmaRemoteSpeechLoss>=0.05;
+    const speechRecoveryBlocked=directMedia&&!screenSender&&quality===0&&target>0&&ewmaRemoteSpeechLoss!==null&&ewmaRemoteSpeechLoss>=0.08;
     const protectedVoice=ewmaRemoteSpeechLoss>0.02||cur.aRemoteLoss>0.02?28000:0;
     const prolongedLoss=severeSpeechSince!==null&&now-severeSpeechSince>3000;
     const voiceStarved=directMedia&&!screenSender&&validBwe&&prolongedLoss&&bwe<reserve(Math.max(24000,protectedVoice));

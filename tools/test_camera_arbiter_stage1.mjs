@@ -666,7 +666,8 @@ await check("Stage 1c No permanent tier=0 lock-out: recovering link returns acro
       await s.step(1, st => { st.remoteLoss = 13 / 256; st.remoteLost += 2; st.videoLoss = 0; });
       if (H(s).quality.target >= 1) { returned = true; break; }
     }
-    assert.equal(returned, false, "held reports cannot lower the EWMA below 5%");
+    assert.equal(returned, true, "camera recovers below 8% with confirmed delivery");
+    assert.ok(H(s).audio.ewmaRemoteSpeechLoss >= 0.05 && H(s).audio.ewmaRemoteSpeechLoss < 0.08);
   }
 });
 
@@ -752,7 +753,7 @@ await check("Stage 1d Fresh return ramp-up: tier=0 -> tier=1 is protected for on
     const s = await setup();
     s.bad = true;
     await s.step(1, st => { st.remoteLoss = 30 / 256; st.remoteLost += 6; st.videoLoss = 5 / 256; st.videoLost += 1; });
-    assert.equal(H(s).quality.target, 0, "severe speech drops");
+    assert.equal(H(s).quality.videoCapBps, 16000, "renewed pressure reduces the recovered camera to slides");
     assert.equal(H(s).last.cameraRecovery.voiceFirstReports, 0, "severe speech clears voiceFirstReports");
   }
 });

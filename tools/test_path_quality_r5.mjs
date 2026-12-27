@@ -4727,7 +4727,7 @@ await check("R15 single borderline 5-8% RR with >=92% proved uplink preserves vo
     // Phase 3: next sub-severe 4.7% report (now - voiceFirstSince >= 3000)
     phase=3;
     await s.step(1,st=>{st.remoteLoss=12/256;st.remoteLost+=2;st.videoLoss=0;recvPkts+=48;});
-    assert.equal(h.quality.target,0,mode+" one lower report is insufficient to cross the recovery threshold");
+    assert.equal(h.quality.target,mode==="severe-9pct"||mode==="unproved-uplink"?0:1,mode+" recovery needs delivery and sub-8% EWMA");
   }
 });
 

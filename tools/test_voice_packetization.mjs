@@ -40,7 +40,8 @@ await check("Opus FEC and DTX follow the negotiated payload and preserve video",
   for(const params of ["","a=fmtp:111 minptime=10;usedtx=0;useinbandfec=0;maxaveragebitrate=12000\r\n"]){
     const offer=OFFER.replace(/a=fmtp:111 .*\r\n/,params).replaceAll("111","109");
     const result=protect(offer);
-    assert.match(result,/a=fmtp:109 (?:minptime=10;)?useinbandfec=1;usedtx=1;maxaveragebitrate=40000\r\n/);
+    const existing=params?"minptime=10;maxaveragebitrate=12000;":"";
+    assert.ok(result.includes("a=fmtp:109 "+existing+"useinbandfec=1;usedtx=1\r\n"));
     assert.equal(protect(result),result);
     assert.equal(result.split("m=video")[1],offer.split("m=video")[1]);
   }

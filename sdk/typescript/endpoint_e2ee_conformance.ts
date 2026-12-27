@@ -1911,7 +1911,7 @@ const negotiationCtx: Record<string, any> = {
 runInNewContext(activationStageFixture + startCode + "\nthis.start = startWebRtc;", negotiationCtx);
 const blockedNegotiation = negotiationCtx.start();
 await remoteDescriptionEntered;
-assert.match(receivedOfferSdp, /a=fmtp:109 useinbandfec=1;usedtx=1;maxaveragebitrate=40000/);
+assert.match(receivedOfferSdp, /a=fmtp:109 useinbandfec=1;usedtx=1\r\n/);
 negotiationCtx.mediaCaptureGeneration++;
 negotiationCtx.sessionActive = false;
 releaseRemoteDescription();
