@@ -23,7 +23,7 @@ assert.ok(from>0&&to>from,"verification loop not found");
 const loop=html.slice(from,to);
 assert.match(html,/bundlePolicy:"max-bundle"/,"premise: one bundled transport");
 
-async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,hidden=false,priorPackets=0,proof}){
+async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,hidden=false,priorPackets=0,proof,previousPairId,stallAt,previousPlayoutKnown=false}){
   let clock=1_000_000,polls=0;
   const m={audioAuthenticatedFrames:100,videoAuthenticatedFrames:50};
   const c={
@@ -33,7 +33,7 @@ async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,
       return {...m};}},
     Date:{now:()=>clock},setTimeout:(f,ms)=>{clock+=ms;f();},Promise,JSON,Number,
     document:{hidden},pc:{connectionState:connected?"connected":"connecting",iceConnectionState:"connected",
-      __ucrNativeRtpTransforms:!!proof},e2eeAdapterReady:true,
+      __ucrNativeRtpTransforms:!!proof,__ucrPathStallAt:stallAt},previousPairId,previousPlayoutKnown,e2eeAdapterReady:true,
     async ucrCaptureIceStats(pc){pc.__ucrIceProof=proof?.(clock,polls);},
     receiveSubscriptionFingerprint:JSON.stringify(subscribe.map(k=>({media_kind:k}))),
     ui:{state:{},webrtcState:{},status:{}},ucrConnectedLabel:()=>"Connected",events:[],
@@ -41,7 +41,7 @@ async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,
   vm.runInNewContext("this.run=async()=>{\n"+loop+"\nreturn false;};",c);
   const ok=await c.run();
   if(ok)assert.match(c.ui.status.textContent,/Encrypted media transport connected/);
-  return {ok,elapsed:clock-1_000_000};
+  return {ok,elapsed:clock-1_000_000,repaired:c.pc.__ucrRecoveredPath};
 }
 
 await check("field case: audio resumes, remote sender paused video -> restart verified (no rebuild)",async()=>{
@@ -85,6 +85,40 @@ await check("native restart requires a current pair, new authenticated audio and
   assert.equal((await verify({audioSteps:50,proof:late})).ok,true);
   assert.equal((await verify({audioSteps:50,proof:at=>({at,pairId:"selected",emitted:null})})).ok,true,
     "engines without NetEq counters still require consecutive authenticated audio");
+});
+
+await check("same selected ICE pair rebaselines a replaced or rolled-back playout counter without reusing old audio",async()=>{
+  const restarted=(at,step)=>({at,pairId:"selected",emittedKey:step<=3?"old":"new",emitted:step<=3?900000:(step-4)*960});
+  const rolled=(at,step)=>({...restarted(at,step),emittedKey:"same"});
+  for(const proof of [restarted,rolled]){
+    const result=await verify({audioSteps:50,proof,previousPairId:"old"});
+    assert.equal(result.ok,true,"a live current receiver can reset cumulative counters during the existing ICE generation");
+    assert.ok(result.elapsed<5000,"must verify within the existing deadline, not rebuild or wait for old totals");
+    assert.equal((await verify({audioSteps:2,proof})).ok,false,"old authenticated advances cannot carry across a receiver boundary");
+  }
+  const larger=(at,step)=>({...restarted(at,step),emitted:step<=3?900000:1900000+step*960});
+  assert.equal((await verify({audioSteps:2,proof:larger})).ok,false,"larger counter of a different owner cannot combine with old authenticated media");
+  const missing=(at,step)=>({...restarted(at,step),emitted:step<=3?900000:null});
+  assert.equal((await verify({audioSteps:50,proof:missing})).ok,false,"once available playout disappears, do not downgrade to auth-only verification");
+  assert.equal((await verify({audioSteps:50,proof:at=>({at,pairId:"selected",emitted:null}),previousPlayoutKnown:true})).ok,false,"previously supported counters cannot be downgraded after the restart");
+  const frozen=(at,step)=>({...restarted(at,step),emitted:step<=3?900000:0});
+  assert.equal((await verify({audioSteps:50,proof:frozen})).ok,false,"new counters alone are not new playout");
+});
+
+await check("verified native pair switch without a stall alarm records the exact recovered path",async()=>{
+  const proof=(at,step)=>({at,pairId:"selected",emitted:step*960});
+  const switched=await verify({audioSteps:50,proof,previousPairId:"old"});
+  assert.equal(switched.ok,true);
+  assert.equal(switched.repaired?.pairId,"selected");
+  assert.equal(switched.repaired?.kind,"handover");
+  for(const previousPairId of [undefined,"selected"]){
+    const result=await verify({audioSteps:50,proof,previousPairId});
+    assert.equal(result.ok,true);assert.equal(result.repaired,undefined);
+  }
+  const partial=await verify({audioSteps:1,proof,previousPairId:"old"});
+  assert.equal(partial.ok,false);assert.equal(partial.repaired,undefined);
+  const stalled=await verify({audioSteps:50,proof,previousPairId:"selected",stallAt:999500});
+  assert.equal(stalled.repaired?.kind,"stall");
 });
 
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}

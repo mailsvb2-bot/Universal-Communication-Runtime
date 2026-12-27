@@ -105,7 +105,7 @@ async function negotiate(stage,status){
   let release,submitted;
   const mls=new Promise(resolve=>{release=resolve;});
   const signal=new Promise(resolve=>{submitted=resolve;});
-  const c={...ctx,sessionLifecycleGeneration:9,mediaCaptureGeneration:7,sessionActive:true,mediaActive:false,
+  const c={...ctx,AbortSignal,sessionLifecycleGeneration:9,mediaCaptureGeneration:7,sessionActive:true,mediaActive:false,
     claims:{call_id:"fp-m-test",expires:Date.now()+60_000},navigator:{onLine:true},peer:null,
     ui:{...ctx.ui,webrtcState:{},remoteVideo:{}},token:"current",
     ensureEndpointMlsReady:()=>mls,ucrSetMediaActivationStage(){},ucrCaptureIceStats(){},
@@ -134,7 +134,7 @@ async function negotiate(stage,status){
       }
       return {json:async()=>({offer_id:offerId,sdp_type:"offer",sdp:"test"})};
     }};
-  runInNewContext(extract("function teardownPeer(","async function restartIce(")+activateCode,c);
+  runInNewContext(extract("function ucrVoiceAudioSection(","function ucrVoicePtimeSdp(")+extract("function teardownPeer(","async function restartIce(")+activateCode,c);
   const activation=c.activateAdmittedMedia();
   await signal;
   await c.startWebRtc.pending;
@@ -150,7 +150,7 @@ for(const status of [401,403]){
   assert.deepEqual(denied.timers,[]);
 }
 const transient=await negotiate("remote-description",503);
-assert.deepEqual(transient.calls,["start","remote-description","close"]);
+assert.deepEqual(transient.calls,["start","remote-description","remote-description","close"]);
 assert.equal(transient.peer,null);
 assert.deepEqual(transient.timers,[500]);
 const switching=await negotiate("remote-description");

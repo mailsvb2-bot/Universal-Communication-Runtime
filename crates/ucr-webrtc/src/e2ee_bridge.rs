@@ -3,7 +3,7 @@ use std::{
     future::Future,
     sync::{
         Arc, LazyLock, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -384,11 +384,38 @@ pub(crate) struct LiveWebRtcE2eeChannel {
 // dependency on fragmented video. The existing peer and SFU remain owners.
 pub(crate) const AUDIO_CHANNEL_LABEL: &str = "ucr.e2ee.audio.v3";
 const AUDIO_CHANNEL_HELLO: &[u8; 8] = b"UCRAUD03";
+// Existing unordered audio lane; opt-in is a receipt transport capability,
+// never a media admission or an additional receipt stream.
+const AUDIO_RECEIPT_LANE_HINT: &[u8; 8] = b"UCRMAU04";
+const AUDIO_RECEIPT_LANE_HINT_V6: &[u8; 8] = b"UCRMAU06";
 const AUDIO_MAX_BUFFERED: usize = 32_000;
+
+fn accept_receipt_lane_hint(
+    wire: &[u8],
+    is_string: bool,
+    capable: bool,
+    receipt_lane: &AtomicBool,
+    mode: &AtomicU8,
+) -> bool {
+    if is_string || (wire != AUDIO_RECEIPT_LANE_HINT && wire != AUDIO_RECEIPT_LANE_HINT_V6) {
+        return false;
+    }
+    if capable {
+        // Publish the requested schema before making this lane selectable.
+        // V4 fallback cannot downgrade a previously accepted modern schema.
+        if wire == AUDIO_RECEIPT_LANE_HINT_V6 {
+            mode.fetch_max(6, Ordering::AcqRel);
+        }
+        receipt_lane.store(true, Ordering::Release);
+    }
+    true
+}
 
 pub(crate) struct LiveAudioChannel {
     channel: Arc<RTCDataChannel>,
     negotiated: Arc<AtomicBool>,
+    receipt_lane: Arc<AtomicBool>,
+    media_send_started: AtomicBool,
     pub(crate) send_lane: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -428,6 +455,8 @@ impl LiveAudioChannel {
             E2EE_EGRESS_AUDIO_CONGESTED.fetch_add(1, Ordering::Relaxed);
             return Err(crate::WebRtcProviderError::CapacityExceeded);
         }
+        // An ambiguous actual media send must still be drained on close.
+        self.media_send_started.store(true, Ordering::Release);
         cancellable_transport_operation(
             self.channel.send(&Bytes::from(wire)),
             deadline,
@@ -444,7 +473,15 @@ impl LiveAudioChannel {
         &self,
         deadline: Instant,
     ) -> Result<(), crate::WebRtcProviderError> {
+        let receipt_only = self.receipt_lane.swap(false, Ordering::AcqRel);
         let _lane = self.send_lane.lock().await;
+        // On native RTP the audio DataChannel may have carried only
+        // disposable path observations and HELLO. Their missing ACK must
+        // not block the caller's Close. If any encrypted audio could have
+        // been accepted, preserve the original media drain contract.
+        if receipt_only && !self.media_send_started.load(Ordering::Acquire) {
+            return Ok(());
+        }
         wait_for_buffered_amount_zero(
             || self.channel.buffered_amount(),
             || {
@@ -461,6 +498,8 @@ async fn create_audio_channel(
     peer: &RTCPeerConnection,
     session_id: &SessionId,
     ingress: mpsc::Sender<WebRtcE2eeIngressFrame>,
+    receipt_lane: Arc<AtomicBool>,
+    receipt_mode: Option<Arc<AtomicU8>>,
 ) -> Result<Arc<LiveAudioChannel>, crate::WebRtcProviderError> {
     // Audio has its own DataChannel so video bursts cannot HOL-block speech.
     // It must still retransmit: max_retransmits=0 on a TURN path lost 13-14%
@@ -479,10 +518,13 @@ async fn create_audio_channel(
         .map_err(|_| crate::WebRtcProviderError::Internal)?;
     let negotiated = Arc::new(AtomicBool::new(false));
     let ready = Arc::clone(&negotiated);
+    let receipt_opt_in = Arc::clone(&receipt_lane);
     let feedback = Arc::downgrade(&channel);
     let session_id = session_id.clone();
     channel.on_message(Box::new(move |message| {
         let ready = Arc::clone(&ready);
+        let receipt_opt_in = Arc::clone(&receipt_opt_in);
+        let receipt_mode = receipt_mode.clone();
         let feedback = feedback.clone();
         let ingress = ingress.clone();
         let session_id = session_id.clone();
@@ -498,6 +540,17 @@ async fn create_audio_channel(
                     ready.store(true, Ordering::Release);
                     let _ = channel.send(&Bytes::from_static(AUDIO_CHANNEL_HELLO)).await;
                 }
+                return;
+            }
+            if receipt_mode.as_ref().is_some_and(|mode| {
+                accept_receipt_lane_hint(
+                    message.data.as_ref(),
+                    message.is_string,
+                    ready.load(Ordering::Acquire),
+                    &receipt_opt_in,
+                    mode,
+                )
+            }) {
                 return;
             }
             if !ready.load(Ordering::Acquire)
@@ -521,6 +574,8 @@ async fn create_audio_channel(
     Ok(Arc::new(LiveAudioChannel {
         channel,
         negotiated,
+        receipt_lane,
+        media_send_started: AtomicBool::new(false),
         send_lane: Arc::new(tokio::sync::Mutex::new(())),
     }))
 }
@@ -528,7 +583,7 @@ async fn create_audio_channel(
 struct UnorderedE2eeChannel {
     channel: Arc<RTCDataChannel>,
     peer_speaks_v2: Arc<AtomicBool>,
-    wants_audio_receipts: Arc<AtomicBool>,
+    wants_audio_receipts: Arc<AtomicU8>,
     keyframe_wanted: Arc<AtomicBool>,
     /// This subscriber lost a video frame and asked for a fresh keyframe.
     subscriber_wants_keyframe: Arc<AtomicBool>,
@@ -539,7 +594,10 @@ impl LiveWebRtcE2eeChannel {
     pub(crate) fn audio_receipts(&self) -> Option<AudioReceipts> {
         self.unordered.as_ref().map(|u| AudioReceipts {
             channel: Arc::downgrade(&u.channel),
-            enabled: Arc::clone(&u.wants_audio_receipts),
+            mode: Arc::clone(&u.wants_audio_receipts),
+            audio_channel: Arc::downgrade(&self.audio.channel),
+            audio_lane: Arc::clone(&self.audio.receipt_lane),
+            recovery: ReceiptRecoveryBudget::default(),
         })
     }
 
@@ -556,35 +614,472 @@ impl LiveWebRtcE2eeChannel {
 // Optional feedback to the same publisher over its DTLS channel. No user
 // payload, participant, wall clock, RTP sequence number or media key crosses
 // this boundary. A control hint never selects the v2 media transport.
+/// Numeric path evidence only: no participant identity, SSRC, media or key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AudioMergeProvenance {
+    pub(crate) raw: u8,
+    pub(crate) merged: u8,
+    pub(crate) age_ms: u16,
+    /// Opaque observation IDs, not RTP sequences or participant identities.
+    pub(crate) report_serial: u32,
+    pub(crate) held_serial: u32,
+}
+
+/// Actual published RR spanning a confirmed previous publisher epoch.
+/// Kept separate from independent current-path merge provenance. The
+/// fraction is the original wire value, never rewritten as clean.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MixedAudioReport {
+    pub(crate) report: AudioMergeProvenance,
+    pub(crate) expected_current: u16,
+    pub(crate) received_current: u16,
+}
+
+/// Subscriber-side RTCP interval, restricted to opaque serial and counts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct VideoLossInterval {
+    pub(crate) serial: u32,
+    pub(crate) fraction: u8,
+    pub(crate) expected: u16,
+    pub(crate) lost: u16,
+    pub(crate) age_ms: u16,
+}
+
+/// Anonymous, current publisher ingress counts using the SFU clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PublisherMotionInterval {
+    pub(crate) expected: u16,
+    pub(crate) received: u16,
+    pub(crate) duration_ms: u16,
+    pub(crate) age_ms: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AudioReceiptProvenance {
+    pub(crate) generation: u64,
+    pub(crate) epoch: u64,
+    /// Latest independent report from the exact single authorized subscriber.
+    /// Missing is deliberately distinct from an observed zero-loss interval.
+    pub(crate) downlink: Option<(u8, u16)>,
+    pub(crate) downlink_serial: u32,
+    pub(crate) merge: Option<AudioMergeProvenance>,
+    pub(crate) video: Option<VideoLossInterval>,
+    pub(crate) mixed: Option<MixedAudioReport>,
+    /// Exact interval belongs to the same downlink serial/fraction above.
+    pub(crate) audio_interval: Option<(u16, u16)>,
+    pub(crate) publisher_motion: Option<PublisherMotionInterval>,
+}
+
 pub(crate) struct AudioReceipts {
     channel: Weak<RTCDataChannel>,
-    enabled: Arc<AtomicBool>,
+    mode: Arc<AtomicU8>,
+    audio_channel: Weak<RTCDataChannel>,
+    audio_lane: Arc<AtomicBool>,
+    recovery: ReceiptRecoveryBudget,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReceiptDispatch {
+    Retired,
+    Backlog,
+    Accepted { recovery: bool },
+    Failed { recovery: bool },
+    TimedOut,
+}
+
+// A path can regain RTP while SCTP still accounts for expired reports from
+// the previous route. One bounded current-path allowance prevents the old
+// four-report soft budget from indefinitely withholding fresh observations.
+// It never grants media capacity, changes the ordinary backlog limit, or
+// interprets an enqueue as evidence of delivery.
+const RECEIPT_RECOVERY_WINDOW_MS: u64 = 8_000;
+const RECEIPT_RECOVERY_PROBES: u8 = 3;
+#[derive(Default)]
+struct ReceiptRecoveryBudget {
+    restart: u64,
+    armed_at: Option<u64>,
+    remaining: u8,
+    last_count: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReceiptDispatchContext {
+    pub(crate) now: u64,
+    pub(crate) ice_restart: u64,
+    pub(crate) proof_only: bool,
+}
+
+impl ReceiptRecoveryBudget {
+    fn observe(&mut self, context: ReceiptDispatchContext, count: u32, periodic: bool) -> bool {
+        if !periodic {
+            return false;
+        }
+        let ReceiptDispatchContext {
+            now, ice_restart, ..
+        } = context;
+        let delta = count.wrapping_sub(self.last_count.replace(count).unwrap_or(count));
+        if ice_restart > self.restart && ice_restart <= now {
+            self.restart = ice_restart;
+            self.remaining = 0;
+            if now - ice_restart <= RECEIPT_RECOVERY_WINDOW_MS
+                && self
+                    .armed_at
+                    .is_none_or(|at| now.saturating_sub(at) >= RECEIPT_RECOVERY_WINDOW_MS)
+            {
+                self.armed_at = Some(now);
+                self.remaining = RECEIPT_RECOVERY_PROBES;
+            }
+        }
+        if now.saturating_sub(self.restart) > RECEIPT_RECOVERY_WINDOW_MS {
+            self.remaining = 0;
+        }
+        ice_restart == self.restart && ice_restart <= now && delta > 0 && delta < 0x8000_0000
+    }
+
+    fn permit(&mut self, buffered: usize, size: usize, current_ingress: bool) -> Option<bool> {
+        if buffered <= 3 * size {
+            return Some(false);
+        }
+        // At most eight tiny numeric reports may exist even after restart;
+        // the extra allowance cannot be consumed by proof-only RR events.
+        if current_ingress && self.remaining > 0 && buffered <= 7 * size {
+            self.remaining -= 1;
+            return Some(true);
+        }
+        None
+    }
+}
+
+fn receipt_transport(legacy_mode: u8, audio_opted_in: bool, audio_open: bool) -> (u8, bool) {
+    if audio_opted_in && audio_open {
+        (legacy_mode.max(4), true)
+    } else {
+        (legacy_mode, false)
+    }
 }
 
 impl AudioReceipts {
-    pub(crate) fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+    fn selection(&self) -> (u8, bool) {
+        use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+        let audio_opted_in = self.audio_lane.load(Ordering::Acquire);
+        receipt_transport(
+            self.mode.load(Ordering::Acquire),
+            audio_opted_in,
+            self.audio_channel
+                .upgrade()
+                .is_some_and(|channel| channel.ready_state() == RTCDataChannelState::Open),
+        )
     }
 
-    pub(crate) async fn report(&self, sample: u32, received: u32, quiet_ms: u16) {
-        let Some(channel) = self.channel.upgrade() else {
-            return;
+    pub(crate) fn mode(&self) -> u8 {
+        self.selection().0
+    }
+
+    fn selected_channel(&self, mode: u8) -> Option<Arc<RTCDataChannel>> {
+        let (current, audio) = self.selection();
+        if current != mode || mode == 0 {
+            return None;
+        }
+        if audio {
+            self.audio_channel.upgrade()
+        } else {
+            self.channel.upgrade()
+        }
+    }
+
+    pub(crate) async fn report(
+        &mut self,
+        mode: u8,
+        sample: u32,
+        received: u32,
+        quiet_ms: u16,
+        provenance: Option<AudioReceiptProvenance>,
+        context: ReceiptDispatchContext,
+    ) -> ReceiptDispatch {
+        let proof_only = context.proof_only;
+        let moving = self.recovery.observe(context, received, !proof_only);
+        if proof_only && mode < 4 {
+            return ReceiptDispatch::Retired;
+        }
+        let legacy;
+        let directional;
+        let merged;
+        let video;
+        let epoch_wire;
+        let motion_wire;
+        let wire: &[u8] = if matches!(mode, 6 | 7) {
+            let Some(provenance) = provenance else {
+                return ReceiptDispatch::Retired;
+            };
+            let Some(base) =
+                audio_receipt_epoch_wire(sample, received, quiet_ms, provenance, proof_only)
+            else {
+                return ReceiptDispatch::Retired;
+            };
+            if mode == 7 {
+                motion_wire = audio_receipt_wire_v7(base, provenance.publisher_motion, proof_only);
+                &motion_wire
+            } else {
+                epoch_wire = base;
+                &epoch_wire
+            }
+        } else if mode == 5 {
+            let Some(provenance) = provenance else {
+                return ReceiptDispatch::Retired;
+            };
+            let base = if proof_only {
+                let Some(wire) = audio_receipt_proof_wire_v4(provenance) else {
+                    return ReceiptDispatch::Retired;
+                };
+                wire
+            } else {
+                audio_receipt_wire_v4(sample, received, quiet_ms, provenance)
+            };
+            video = audio_receipt_wire_v5(base, provenance.video);
+            &video
+        } else if mode == 4 {
+            let Some(provenance) = provenance else {
+                return ReceiptDispatch::Retired;
+            };
+            merged = if proof_only {
+                let Some(wire) = audio_receipt_proof_wire_v4(provenance) else {
+                    return ReceiptDispatch::Retired;
+                };
+                wire
+            } else {
+                audio_receipt_wire_v4(sample, received, quiet_ms, provenance)
+            };
+            &merged
+        } else if mode == 3 {
+            let Some(provenance) = provenance else {
+                return ReceiptDispatch::Retired;
+            };
+            directional = audio_receipt_wire_v3(sample, received, quiet_ms, provenance);
+            &directional
+        } else {
+            let Some(value) = audio_receipt_wire(mode, sample, received, quiet_ms) else {
+                return ReceiptDispatch::Retired;
+            };
+            legacy = value;
+            &legacy
         };
-        // A one-way outage also delays SCTP selective acknowledgements.
-        // Allow up to four tiny reports in flight. Never queue a backlog
-        // against the media channel or the RTCP timer.
-        let _ = tokio::time::timeout(Duration::from_millis(40), async {
-            let mut wire = [0; 18];
-            if channel.buffered_amount().await <= 3 * wire.len() {
-                wire[..8].copy_from_slice(b"UCRRTP01");
-                wire[8..12].copy_from_slice(&sample.to_be_bytes());
-                wire[12..16].copy_from_slice(&received.to_be_bytes());
-                wire[16..].copy_from_slice(&quiet_ms.to_be_bytes());
-                let _ = channel.send(&Bytes::copy_from_slice(&wire)).await;
+        if self.mode() != mode {
+            return ReceiptDispatch::Retired; // a negotiated upgrade cannot send an old-version sample
+        }
+        let Some(channel) = self.selected_channel(mode) else {
+            return ReceiptDispatch::Retired;
+        };
+        // One authoritative stream, unchanged V4 wire and serial. The audio
+        // lane is unordered, so loss of an older control message on the
+        // ordered video lane cannot hold fresh evidence after a handover.
+        // Older peers stay on their original stream; never send duplicates.
+        let audio_lane = self.selection().1;
+        tokio::time::timeout(Duration::from_millis(40), async {
+            let buffered = channel.buffered_amount().await;
+            if !self
+                .selected_channel(mode)
+                .is_some_and(|current| Arc::ptr_eq(&channel, &current))
+            {
+                return ReceiptDispatch::Retired;
+            }
+            let Some(recovery) = self.recovery.permit(
+                buffered,
+                wire.len(),
+                audio_lane && mode >= 4 && !proof_only && quiet_ms <= 120 && moving,
+            ) else {
+                return ReceiptDispatch::Backlog;
+            };
+            match channel.send(&Bytes::copy_from_slice(wire)).await {
+                Ok(_) => ReceiptDispatch::Accepted { recovery },
+                Err(_) => ReceiptDispatch::Failed { recovery },
             }
         })
-        .await;
+        .await
+        .unwrap_or(ReceiptDispatch::TimedOut)
     }
+}
+
+// V1 is unchanged for older peers. V2 is an explicit opt-in to a faster
+// cadence using the same numeric receipt; no new channel or media authority.
+fn audio_receipt_hint(data: &[u8]) -> Option<u8> {
+    match data {
+        b"UCRMON01" => Some(1),
+        b"UCRMON02" => Some(2),
+        b"UCRMON03" => Some(3),
+        b"UCRMON04" => Some(4),
+        b"UCRMON05" => Some(5),
+        b"UCRMON06" => Some(6),
+        b"UCRMON07" => Some(7),
+        _ => None,
+    }
+}
+
+fn audio_receipt_wire(mode: u8, sample: u32, received: u32, quiet_ms: u16) -> Option<[u8; 18]> {
+    let magic = match mode {
+        1 => b"UCRRTP01",
+        2 => b"UCRRTP02",
+        _ => return None,
+    };
+    let mut wire = [0; 18];
+    wire[..8].copy_from_slice(magic);
+    wire[8..12].copy_from_slice(&sample.to_be_bytes());
+    wire[12..16].copy_from_slice(&received.to_be_bytes());
+    wire[16..].copy_from_slice(&quiet_ms.to_be_bytes());
+    Some(wire)
+}
+
+// V3 retains the original ingress counters and adds opaque publisher
+// transport epochs plus a bounded downstream loss observation. An absent
+// report has flag zero, not zero loss. Older peers keep the exact V1/V2 wire.
+fn audio_receipt_wire_v3(
+    sample: u32,
+    received: u32,
+    quiet_ms: u16,
+    provenance: AudioReceiptProvenance,
+) -> [u8; 38] {
+    let mut wire = [0; 38];
+    wire[..8].copy_from_slice(b"UCRRTP03");
+    wire[8..12].copy_from_slice(&sample.to_be_bytes());
+    wire[12..16].copy_from_slice(&received.to_be_bytes());
+    wire[16..18].copy_from_slice(&quiet_ms.to_be_bytes());
+    wire[18..26].copy_from_slice(&provenance.generation.to_be_bytes());
+    wire[26..34].copy_from_slice(&provenance.epoch.to_be_bytes());
+    if let Some((fraction, age_ms)) = provenance.downlink {
+        wire[34] = 1;
+        wire[35] = fraction;
+        wire[36..38].copy_from_slice(&age_ms.to_be_bytes());
+    }
+    wire
+}
+
+// V4 preserves V3 bytes and identifies the raw/merged RR that actually
+// passed the SFU writer. Repeated held downstream pressure retains one
+// opaque identity. Missing provenance cannot be interpreted as clean.
+fn audio_receipt_wire_v4(
+    sample: u32,
+    received: u32,
+    quiet_ms: u16,
+    provenance: AudioReceiptProvenance,
+) -> [u8; 55] {
+    let mut wire = [0; 55];
+    wire[..38].copy_from_slice(&audio_receipt_wire_v3(
+        sample, received, quiet_ms, provenance,
+    ));
+    wire[..8].copy_from_slice(b"UCRRTP04");
+    wire[51..55].copy_from_slice(&provenance.downlink_serial.to_be_bytes());
+    if let Some(row) = provenance.merge {
+        wire[38] = 1;
+        wire[39] = row.raw;
+        wire[40] = row.merged;
+        wire[41..43].copy_from_slice(&row.age_ms.to_be_bytes());
+        wire[43..47].copy_from_slice(&row.report_serial.to_be_bytes());
+        wire[47..51].copy_from_slice(&row.held_serial.to_be_bytes());
+    }
+    wire
+}
+
+// Flag 2 is a proof-only update. Older V4 receivers already reject this flag
+// without sending the frame to media. It can never count as an ingress sample.
+fn audio_receipt_proof_wire_v4(provenance: AudioReceiptProvenance) -> Option<[u8; 55]> {
+    provenance.merge?;
+    let mut wire = audio_receipt_wire_v4(0, 0, 0, provenance);
+    wire[38] = 2;
+    Some(wire)
+}
+
+/// V5 keeps every V4 field and adds a bounded subscriber-video interval.
+/// No remote sequence number, participant identity or media is sent.
+fn audio_receipt_wire_v5(base: [u8; 55], video: Option<VideoLossInterval>) -> [u8; 67] {
+    let mut wire = [0; 67];
+    wire[..55].copy_from_slice(&base);
+    wire[..8].copy_from_slice(b"UCRRTP05");
+    if let Some(row) = video {
+        wire[55] = 1;
+        wire[56] = row.fraction;
+        wire[57..59].copy_from_slice(&row.expected.to_be_bytes());
+        wire[59..61].copy_from_slice(&row.lost.to_be_bytes());
+        wire[61..63].copy_from_slice(&row.age_ms.to_be_bytes());
+        wire[63..67].copy_from_slice(&row.serial.to_be_bytes());
+    }
+    wire
+}
+
+/// V6 preserves every V5 field. An isolated mixed interval is carried in
+/// its own extension, never presented as independent current audio loss.
+/// All counters and serials are opaque; no RTP sequence leaves the SFU.
+fn audio_receipt_wire_v6(
+    base: [u8; 67],
+    provenance: AudioReceiptProvenance,
+    proof_only: bool,
+) -> [u8; 89] {
+    let mut wire = [0; 89];
+    wire[..67].copy_from_slice(&base);
+    wire[..8].copy_from_slice(b"UCRRTP06");
+    if let Some(row) = provenance.mixed {
+        debug_assert!(provenance.merge.is_none());
+        wire[67] = if proof_only { 2 } else { 1 };
+        wire[68] = row.report.raw;
+        wire[69] = row.report.merged;
+        wire[70..72].copy_from_slice(&row.report.age_ms.to_be_bytes());
+        wire[72..76].copy_from_slice(&row.report.report_serial.to_be_bytes());
+        wire[76..80].copy_from_slice(&row.report.held_serial.to_be_bytes());
+        wire[80..82].copy_from_slice(&row.expected_current.to_be_bytes());
+        wire[82..84].copy_from_slice(&row.received_current.to_be_bytes());
+    }
+    if let Some((expected, lost)) = provenance.audio_interval {
+        debug_assert!(provenance.downlink.is_some() && provenance.downlink_serial != 0);
+        wire[84] = 1;
+        wire[85..87].copy_from_slice(&expected.to_be_bytes());
+        wire[87..89].copy_from_slice(&lost.to_be_bytes());
+    }
+    wire
+}
+
+/// V7 is opt-in and preserves every byte of the V6 payload (except magic).
+/// Only periodic numeric samples carry publisher interval data. It is not
+/// a new RR, receiver proof, cadence sample or media authority.
+fn audio_receipt_wire_v7(
+    base: [u8; 89],
+    motion: Option<PublisherMotionInterval>,
+    proof_only: bool,
+) -> [u8; 98] {
+    let mut wire = [0; 98];
+    wire[..89].copy_from_slice(&base);
+    wire[..8].copy_from_slice(b"UCRRTP07");
+    if let Some(row) = motion.filter(|_| !proof_only) {
+        wire[89] = 1;
+        wire[90..92].copy_from_slice(&row.expected.to_be_bytes());
+        wire[92..94].copy_from_slice(&row.received.to_be_bytes());
+        wire[94..96].copy_from_slice(&row.duration_ms.to_be_bytes());
+        wire[96..98].copy_from_slice(&row.age_ms.to_be_bytes());
+    }
+    wire
+}
+
+fn audio_receipt_epoch_wire(
+    sample: u32,
+    received: u32,
+    quiet_ms: u16,
+    provenance: AudioReceiptProvenance,
+    proof_only: bool,
+) -> Option<[u8; 89]> {
+    // A mixed write has its own V6-only event flag. Never put mixed
+    // provenance in the legacy independent merge field.
+    let base = if proof_only && provenance.mixed.is_none() {
+        audio_receipt_proof_wire_v4(provenance)?
+    } else {
+        audio_receipt_wire_v4(
+            if proof_only { 0 } else { sample },
+            if proof_only { 0 } else { received },
+            if proof_only { 0 } else { quiet_ms },
+            provenance,
+        )
+    };
+    Some(audio_receipt_wire_v6(
+        audio_receipt_wire_v5(base, provenance.video),
+        provenance,
+        proof_only,
+    ))
 }
 
 async fn wait_for_matching_close(
@@ -776,9 +1271,7 @@ impl LiveWebRtcE2eeChannel {
         deadline: Instant,
     ) -> Result<(), crate::WebRtcProviderError> {
         if let Some(unordered) = &self.unordered {
-            unordered
-                .wants_audio_receipts
-                .store(false, Ordering::Relaxed);
+            unordered.wants_audio_receipts.store(0, Ordering::Relaxed);
         }
         wait_for_buffered_amount_zero(
             || self.channel.buffered_amount(),
@@ -813,7 +1306,7 @@ impl LiveWebRtcE2eeChannel {
 }
 
 pub(crate) async fn create_live_e2ee_data_channel(
-    peer_connection: &RTCPeerConnection,
+    peer_connection: &Arc<RTCPeerConnection>,
     session_id: &SessionId,
     ingress_tx: mpsc::Sender<WebRtcE2eeIngressFrame>,
 ) -> Result<LiveWebRtcE2eeChannel, crate::WebRtcProviderError> {
@@ -849,12 +1342,31 @@ pub(crate) async fn create_live_e2ee_data_channel(
             }
         })
     }));
+    let receipt_lane = Arc::new(AtomicBool::new(false));
     let unordered = if unordered_e2ee_enabled_from_env() {
-        Some(create_unordered_channel(peer_connection, session_id, ingress_tx_v2).await?)
+        Some(
+            create_unordered_channel(
+                peer_connection,
+                session_id,
+                ingress_tx_v2,
+                Arc::clone(&receipt_lane),
+            )
+            .await?,
+        )
     } else {
         None
     };
-    let audio = create_audio_channel(peer_connection, session_id, ingress_tx_audio).await?;
+    let receipt_mode = unordered
+        .as_ref()
+        .map(|u| Arc::clone(&u.wants_audio_receipts));
+    let audio = create_audio_channel(
+        peer_connection,
+        session_id,
+        ingress_tx_audio,
+        receipt_lane,
+        receipt_mode,
+    )
+    .await?;
     Ok(LiveWebRtcE2eeChannel {
         channel,
         next_message_id: 1,
@@ -982,9 +1494,10 @@ fn audio_channel_init(
 }
 
 async fn create_unordered_channel(
-    peer_connection: &RTCPeerConnection,
+    peer_connection: &Arc<RTCPeerConnection>,
     session_id: &SessionId,
     ingress_tx: mpsc::Sender<WebRtcE2eeIngressFrame>,
+    receipt_lane: Arc<AtomicBool>,
 ) -> Result<UnorderedE2eeChannel, crate::WebRtcProviderError> {
     let init = v2_channel_init(media_retransmit_deadline_from_env());
     let channel = peer_connection
@@ -992,7 +1505,7 @@ async fn create_unordered_channel(
         .await
         .map_err(|_| crate::WebRtcProviderError::Internal)?;
     let peer_speaks_v2 = Arc::new(AtomicBool::new(false));
-    let wants_audio_receipts = Arc::new(AtomicBool::new(false));
+    let wants_audio_receipts = Arc::new(AtomicU8::new(0));
     let receipt_opt_in = Arc::clone(&wants_audio_receipts);
     let keyframe_wanted = Arc::new(AtomicBool::new(false));
     let subscriber_wants_keyframe = Arc::new(AtomicBool::new(false));
@@ -1004,15 +1517,34 @@ async fn create_unordered_channel(
         Arc::clone(&subscriber_wants_keyframe),
         session_id.clone(),
     );
+    let peer = Arc::downgrade(peer_connection);
     channel.on_message(Box::new(move |message| {
-        if !message.is_string && message.data.as_ref() == b"UCRMON01" {
-            receipt_opt_in.store(true, Ordering::Relaxed);
+        // Explicit capability from the same authenticated SCTP association.
+        // Control negotiation need not wait for a media HELLO on the new
+        // lane; actual V4 delivery proves that lane to the receiving browser.
+        // It cannot activate encrypted media or change the receipt authority.
+        if accept_receipt_lane_hint(
+            message.data.as_ref(),
+            message.is_string,
+            true,
+            &receipt_lane,
+            &receipt_opt_in,
+        ) {
+            return Box::pin(async {});
+        }
+        if !message.is_string
+            && let Some(mode) = audio_receipt_hint(message.data.as_ref())
+        {
+            // A legacy fallback sent while the V2 response was in flight
+            // must not downgrade the already negotiated faster cadence.
+            receipt_opt_in.fetch_max(mode, Ordering::Relaxed);
             return Box::pin(async {});
         }
         let reassembler = Arc::clone(&reassembler);
         let ingress_tx = ingress_tx.clone();
         let session_id = cb_session.clone();
         let feedback = feedback.clone();
+        let peer = peer.clone();
         let (peer_speaks_v2, keyframe_wanted, subscriber_wants_keyframe) =
             (Arc::clone(&cb_v2), Arc::clone(&cb_key), Arc::clone(&cb_sub));
         Box::pin(async move {
@@ -1027,7 +1559,9 @@ async fn create_unordered_channel(
                 // Native RTP has no DataChannel video envelopes to drain this
                 // flag. Resolve the same subscriber through the current
                 // canonical RTP route snapshot and send a bounded RTCP PLI.
-                crate::rtp_forward::request_subscriber_keyframe(&session_id).await;
+                if let Some(peer) = peer.upgrade() {
+                    crate::rtp_forward::request_subscriber_keyframe(&session_id, &peer).await;
+                }
                 return;
             }
             let (decoded, wants_keyframe) = {
@@ -1767,6 +2301,180 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn recovered_receipt_budget_is_bounded_to_current_ingress_after_restart() {
+        let mut budget = ReceiptRecoveryBudget::default();
+        let context = |now, ice_restart| ReceiptDispatchContext {
+            now,
+            ice_restart,
+            proof_only: false,
+        };
+        assert!(!budget.observe(context(100, 0), 10, true));
+        assert_eq!(
+            budget.permit(220, 55, true),
+            None,
+            "old path budget remains unchanged"
+        );
+        // Fresh RTP on a recovered route, but old control receipts still
+        // occupy more than the ordinary four-report soft budget.
+        assert!(!budget.observe(context(1000, 1000), 10, true));
+        assert_eq!(
+            budget.permit(220, 55, false),
+            None,
+            "quiet route cannot borrow capacity"
+        );
+        assert!(budget.observe(context(1250, 1000), 20, true));
+        assert_eq!(budget.permit(220, 55, true), Some(true));
+        assert_eq!(
+            budget.permit(165, 55, false),
+            Some(false),
+            "ordinary allowance unchanged"
+        );
+        assert!(!budget.observe(context(1300, 1000), 20, false));
+        assert_eq!(
+            budget.permit(275, 55, false),
+            None,
+            "RR-only event has no recovery allowance"
+        );
+        assert!(budget.observe(context(1500, 1000), 30, true));
+        assert_eq!(
+            budget.permit(440, 55, true),
+            None,
+            "absolute bound cannot grow"
+        );
+        assert_eq!(budget.permit(275, 55, true), Some(true));
+        assert!(budget.observe(context(1750, 1000), 40, true));
+        assert_eq!(budget.permit(330, 55, true), Some(true));
+        assert!(budget.observe(context(2000, 1000), 50, true));
+        assert_eq!(
+            budget.permit(385, 55, true),
+            None,
+            "only three extra admissions"
+        );
+        assert!(budget.observe(context(2250, 2200), 60, true));
+        assert_eq!(
+            budget.permit(220, 55, true),
+            None,
+            "rapid restart cannot refill allowance"
+        );
+        assert!(budget.observe(context(11000, 11000), 70, true));
+        assert!(
+            !budget.observe(context(11250, 1000), 80, true),
+            "old restart cannot authorize probe"
+        );
+        assert!(budget.observe(context(11500, 11000), 90, true));
+        assert_eq!(budget.permit(220, 55, true), Some(true));
+        assert!(budget.observe(context(19200, 11000), 100, true));
+        assert_eq!(
+            budget.permit(275, 55, true),
+            None,
+            "recovery allowance expires"
+        );
+    }
+
+    #[test]
+    fn native_receipts_prefer_one_explicit_unordered_lane_without_duplicate_fallback() {
+        for legacy in 0..=4 {
+            assert_eq!(receipt_transport(legacy, false, true), (legacy, false));
+            assert_eq!(receipt_transport(legacy, true, false), (legacy, false));
+            assert_eq!(receipt_transport(legacy, true, true), (4, true));
+        }
+        assert_eq!(audio_receipt_hint(AUDIO_RECEIPT_LANE_HINT), None);
+        assert_ne!(AUDIO_RECEIPT_LANE_HINT, AUDIO_CHANNEL_HELLO);
+        // Same opt-in owner accepts a binary capability on legacy control;
+        // the audio lane itself requires its media HELLO before accepting it.
+        let opted_in = AtomicBool::new(false);
+        let mode = AtomicU8::new(0);
+        assert!(accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT,
+            false,
+            false,
+            &opted_in,
+            &mode
+        ));
+        assert!(!opted_in.load(Ordering::Acquire));
+        assert!(!accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT,
+            true,
+            true,
+            &opted_in,
+            &mode
+        ));
+        assert!(!accept_receipt_lane_hint(
+            b"UCRMAU04x",
+            false,
+            true,
+            &opted_in,
+            &mode
+        ));
+        assert!(!opted_in.load(Ordering::Acquire));
+        assert!(accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT,
+            false,
+            true,
+            &opted_in,
+            &mode
+        ));
+        assert!(opted_in.load(Ordering::Acquire));
+        assert_eq!(
+            receipt_transport(4, opted_in.load(Ordering::Acquire), false),
+            (4, false)
+        );
+        assert_eq!(
+            receipt_transport(4, opted_in.load(Ordering::Acquire), true),
+            (4, true)
+        );
+    }
+
+    #[test]
+    fn modern_receipt_lane_negotiates_schema_before_first_sample() {
+        let opted_in = AtomicBool::new(false);
+        let mode = AtomicU8::new(0);
+        let select = |open| {
+            let opted = opted_in.load(Ordering::Acquire);
+            receipt_transport(mode.load(Ordering::Acquire), opted, open)
+        };
+        assert!(accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT_V6,
+            false,
+            false,
+            &opted_in,
+            &mode
+        ));
+        assert!(!accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT_V6,
+            true,
+            true,
+            &opted_in,
+            &mode
+        ));
+        assert!(!accept_receipt_lane_hint(
+            b"UCRMAU06x",
+            false,
+            true,
+            &opted_in,
+            &mode
+        ));
+        assert_eq!(select(true), (0, false));
+        assert!(accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT_V6,
+            false,
+            true,
+            &opted_in,
+            &mode
+        ));
+        assert_eq!(select(true), (6, true));
+        assert_eq!(select(false), (6, false));
+        assert!(accept_receipt_lane_hint(
+            AUDIO_RECEIPT_LANE_HINT,
+            false,
+            true,
+            &opted_in,
+            &mode
+        ));
+        assert_eq!(select(true), (6, true));
+    }
+
+    #[test]
     fn source_free_feedback_retains_both_recent_publishers_and_expires_old_sources() {
         let mut sources = RecentVideoSources::default();
         sources.observe("publisher-b".to_owned(), 100);
@@ -2361,5 +3069,242 @@ pub(super) mod tests {
             decode_webrtc_e2ee_envelope(&wire),
             Err(WebRtcE2eeWireError::TooLarge)
         );
+    }
+}
+
+#[cfg(test)]
+mod audio_receipt_version_tests {
+    use super::*;
+
+    #[test]
+    fn fast_receipt_requires_exact_opt_in_and_preserves_legacy_wire() {
+        assert_eq!(audio_receipt_hint(b"UCRMON01"), Some(1));
+        assert_eq!(audio_receipt_hint(b"UCRMON02"), Some(2));
+        assert_eq!(audio_receipt_hint(b"UCRMON02extra"), None);
+        let mode = AtomicU8::new(0);
+        mode.fetch_max(2, Ordering::Relaxed);
+        mode.fetch_max(1, Ordering::Relaxed);
+        assert_eq!(mode.load(Ordering::Relaxed), 2);
+        let legacy = audio_receipt_wire(1, u32::MAX, 127, 42).unwrap();
+        let fast = audio_receipt_wire(2, u32::MAX, 127, 42).unwrap();
+        assert_eq!(&legacy[..8], b"UCRRTP01");
+        assert_eq!(&fast[..8], b"UCRRTP02");
+        assert_eq!(&legacy[8..], &fast[8..]);
+        assert_eq!(&fast[8..12], &u32::MAX.to_be_bytes());
+        assert_eq!(&fast[12..16], &127u32.to_be_bytes());
+        assert_eq!(&fast[16..], &42u16.to_be_bytes());
+        assert!(audio_receipt_wire(0, 0, 0, 0).is_none());
+    }
+
+    #[test]
+    fn directional_receipt_distinguishes_unknown_from_measured_zero_without_downgrade() {
+        assert_eq!(audio_receipt_hint(b"UCRMON03"), Some(3));
+        assert_eq!(audio_receipt_hint(b"UCRMON03extra"), None);
+        let mode = AtomicU8::new(0);
+        mode.fetch_max(3, Ordering::Relaxed);
+        mode.fetch_max(2, Ordering::Relaxed);
+        mode.fetch_max(1, Ordering::Relaxed);
+        assert_eq!(mode.load(Ordering::Relaxed), 3);
+        let proof = AudioReceiptProvenance {
+            generation: 7,
+            epoch: 11,
+            downlink: None,
+            downlink_serial: 0,
+            merge: None,
+            video: None,
+            mixed: None,
+            audio_interval: None,
+            publisher_motion: None,
+        };
+        let absent = audio_receipt_wire_v3(5, 80, 31, proof);
+        let clean = audio_receipt_wire_v3(
+            5,
+            80,
+            31,
+            AudioReceiptProvenance {
+                downlink: Some((0, 88)),
+                ..proof
+            },
+        );
+        let lossy = audio_receipt_wire_v3(
+            5,
+            80,
+            31,
+            AudioReceiptProvenance {
+                downlink: Some((37, 900)),
+                ..proof
+            },
+        );
+        assert_eq!(&absent[..8], b"UCRRTP03");
+        assert_eq!(
+            &absent[8..18],
+            &audio_receipt_wire(2, 5, 80, 31).unwrap()[8..]
+        );
+        assert_eq!(&absent[18..26], &7u64.to_be_bytes());
+        assert_eq!(&absent[26..34], &11u64.to_be_bytes());
+        assert_eq!(&absent[34..], &[0, 0, 0, 0]);
+        assert_eq!(&clean[34..], &[1, 0, 0, 88]);
+        assert_eq!(&lossy[34..], &[1, 37, 3, 132]);
+    }
+
+    #[test]
+    fn v7_publisher_motion_preserves_v6_bytes_and_is_never_an_event() {
+        assert_eq!(audio_receipt_hint(b"UCRMON07"), Some(7));
+        assert_eq!(audio_receipt_hint(b"UCRMON07extra"), None);
+        assert_eq!(receipt_transport(7, true, true), (7, true));
+        let mut base = [0; 89];
+        base[..8].copy_from_slice(b"UCRRTP06");
+        base[8..].copy_from_slice(&[42; 81]);
+        let interval = PublisherMotionInterval {
+            expected: 38,
+            received: 37,
+            duration_ms: 700,
+            age_ms: 20,
+        };
+        let wire = audio_receipt_wire_v7(base, Some(interval), false);
+        assert_eq!(&wire[..8], b"UCRRTP07");
+        assert_eq!(&wire[8..89], &base[8..]);
+        assert_eq!(&wire[89..], &[1, 0, 38, 0, 37, 2, 188, 0, 20]);
+        assert_eq!(
+            &audio_receipt_wire_v7(base, Some(interval), true)[89..],
+            &[0; 9]
+        );
+        assert_eq!(&audio_receipt_wire_v7(base, None, false)[89..], &[0; 9]);
+    }
+
+    #[test]
+    fn v5_video_interval_uses_opaque_counts_and_preserves_every_v4_field() {
+        assert_eq!(audio_receipt_hint(b"UCRMON05"), Some(5));
+        assert_eq!(audio_receipt_hint(b"UCRMON05extra"), None);
+        assert_eq!(receipt_transport(5, true, true), (5, true));
+        let provenance = AudioReceiptProvenance {
+            generation: 7,
+            epoch: 11,
+            downlink: None,
+            downlink_serial: 0,
+            merge: None,
+            video: Some(VideoLossInterval {
+                serial: 9,
+                fraction: 51,
+                expected: 5,
+                lost: 1,
+                age_ms: 100,
+            }),
+            mixed: None,
+            audio_interval: None,
+            publisher_motion: None,
+        };
+        let base = audio_receipt_wire_v4(5, 80, 31, provenance);
+        let modern = audio_receipt_wire_v5(base, provenance.video);
+        assert_eq!(&modern[..8], b"UCRRTP05");
+        assert_eq!(&modern[8..55], &base[8..]);
+        assert_eq!(&modern[55..], &[1, 51, 0, 5, 0, 1, 0, 100, 0, 0, 0, 9]);
+        assert_eq!(&audio_receipt_wire_v5(base, None)[55..], &[0; 12]);
+    }
+
+    #[test]
+    fn v6_mixed_report_is_separate_from_independent_v5_merge() {
+        assert_eq!(audio_receipt_hint(b"UCRMON06"), Some(6));
+        assert_eq!(audio_receipt_hint(b"UCRMON06extra"), None);
+        assert_eq!(receipt_transport(6, true, true), (6, true));
+        let provenance = AudioReceiptProvenance {
+            generation: 7,
+            epoch: 11,
+            downlink: Some((0, 25)),
+            downlink_serial: 9,
+            merge: None,
+            video: None,
+            mixed: Some(MixedAudioReport {
+                report: AudioMergeProvenance {
+                    raw: 128,
+                    merged: 128,
+                    age_ms: 60,
+                    report_serial: 12,
+                    held_serial: 0,
+                },
+                expected_current: 25,
+                received_current: 24,
+            }),
+            audio_interval: Some((20, 0)),
+            publisher_motion: None,
+        };
+        let base = audio_receipt_wire_v5(audio_receipt_wire_v4(5, 80, 31, provenance), None);
+        assert_eq!(
+            base[38], 0,
+            "mixed report never masquerades as independent merge"
+        );
+        let modern = audio_receipt_wire_v6(base, provenance, false);
+        assert_eq!(&modern[..8], b"UCRRTP06");
+        assert_eq!(&modern[8..67], &base[8..]);
+        assert_eq!(
+            &modern[67..],
+            &[
+                1, 128, 128, 0, 60, 0, 0, 0, 12, 0, 0, 0, 0, 0, 25, 0, 24, 1, 0, 20, 0, 0
+            ]
+        );
+        let event = audio_receipt_wire_v6(
+            audio_receipt_wire_v5(audio_receipt_wire_v4(0, 0, 0, provenance), None),
+            provenance,
+            true,
+        );
+        assert_eq!(event[67], 2);
+        assert_eq!(&event[8..18], &[0; 10]);
+        assert_eq!(&event[68..], &modern[68..]);
+    }
+
+    #[test]
+    fn merged_receipt_v4_preserves_legacy_wire_and_distinguishes_held_report_identity() {
+        assert_eq!(audio_receipt_hint(b"UCRMON04"), Some(4));
+        assert_eq!(audio_receipt_hint(b"UCRMON04extra"), None);
+        let proof = AudioReceiptProvenance {
+            generation: 7,
+            epoch: 11,
+            downlink: Some((14, 88)),
+            downlink_serial: 9,
+            merge: Some(AudioMergeProvenance {
+                raw: 0,
+                merged: 14,
+                age_ms: 91,
+                report_serial: 17,
+                held_serial: 9,
+            }),
+            video: None,
+            mixed: None,
+            audio_interval: None,
+            publisher_motion: None,
+        };
+        let modern = audio_receipt_wire_v4(5, 80, 31, proof);
+        let legacy = audio_receipt_wire_v3(5, 80, 31, proof);
+        assert_eq!(&modern[..8], b"UCRRTP04");
+        assert_eq!(&modern[8..38], &legacy[8..]);
+        assert_eq!(&modern[38..43], &[1, 0, 14, 0, 91]);
+        assert_eq!(&modern[43..47], &17u32.to_be_bytes());
+        assert_eq!(&modern[47..51], &9u32.to_be_bytes());
+        assert_eq!(&modern[51..55], &9u32.to_be_bytes());
+        let event = audio_receipt_proof_wire_v4(proof).unwrap();
+        assert_eq!(&event[..8], b"UCRRTP04");
+        assert_eq!(&event[8..18], &[0; 10]);
+        assert_eq!(&event[18..38], &modern[18..38]);
+        assert_eq!(event[38], 2);
+        assert_eq!(&event[39..], &modern[39..]);
+        assert!(
+            audio_receipt_proof_wire_v4(AudioReceiptProvenance {
+                merge: None,
+                ..proof
+            })
+            .is_none()
+        );
+        let absent = audio_receipt_wire_v4(
+            5,
+            80,
+            31,
+            AudioReceiptProvenance {
+                merge: None,
+                downlink: None,
+                downlink_serial: 0,
+                ..proof
+            },
+        );
+        assert_eq!(&absent[34..], &[0; 21]);
     }
 }

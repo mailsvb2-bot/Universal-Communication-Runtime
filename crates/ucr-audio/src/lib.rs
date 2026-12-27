@@ -164,12 +164,15 @@ where
             &descriptor,
             AUDIO_SEND_PERMISSION,
         )?;
-        let encoder = Encoder::new(
+        let mut encoder = Encoder::new(
             descriptor.codec.sample_rate_hz,
             opus_channels(descriptor.codec.channel_layout),
             Application::Voip,
         )
         .map_err(|_| AudioError::Codec)?;
+        encoder
+            .set_inband_fec(true)
+            .map_err(|_| AudioError::Codec)?;
         Ok(OpusAudioSender {
             authorization: self.authorization,
             store: self.store,
@@ -178,6 +181,7 @@ where
             subject: subject.clone(),
             descriptor,
             encoder,
+            loss_basis_points: None,
             next_sequence: 0,
             next_timestamp_samples: 0,
         })
@@ -230,6 +234,7 @@ pub struct OpusAudioSender<'a, A, S, C, N> {
     subject: ScopedPrincipal,
     descriptor: AudioStreamDescriptor,
     encoder: Encoder,
+    loss_basis_points: Option<u32>,
     next_sequence: u64,
     next_timestamp_samples: u64,
 }
@@ -256,6 +261,36 @@ where
     #[must_use]
     pub const fn descriptor(&self) -> &AudioStreamDescriptor {
         &self.descriptor
+    }
+
+    /// Apply one independent loss report in basis points (100 = 1%).
+    /// Pass None on route replacement to clear the encoder estimate.
+    ///
+    /// # Errors
+    /// Returns an error on lost send authority, invalid loss or codec failure.
+    pub fn update_packet_loss(&mut self, sample: Option<u16>) -> Result<(), AudioError> {
+        require_audio_authority(
+            self.authorization,
+            self.store,
+            self.capabilities,
+            self.negotiations,
+            &self.subject,
+            &self.descriptor,
+            AUDIO_SEND_PERMISSION,
+        )?;
+        if sample.is_some_and(|loss| loss > 10_000) {
+            return Err(AudioError::Codec);
+        }
+        let next = sample.map(|loss| {
+            let current = u32::from(loss);
+            (35 * current + 65 * self.loss_basis_points.unwrap_or(current) + 50) / 100
+        });
+        let percent = ((next.unwrap_or(0) + 50) / 100).min(15);
+        self.encoder
+            .set_packet_loss_perc(i32::try_from(percent).map_err(|_| AudioError::Codec)?)
+            .map_err(|_| AudioError::Codec)?;
+        self.loss_basis_points = next;
+        Ok(())
     }
 
     /// Changes the live Opus encoder target bitrate without changing codec identity or wire shape.

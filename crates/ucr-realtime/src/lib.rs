@@ -680,6 +680,8 @@ pub enum RealtimeRegistryError {
     ClaimMismatch,
     ClockRollback,
     SessionUnavailable,
+    HeartbeatSessionMissing,
+    HeartbeatBackendUnavailable,
     SequenceOverflow,
 }
 
@@ -1511,12 +1513,26 @@ impl RealtimeSessionRegistry {
         let mut entries = self
             .entries
             .lock()
-            .map_err(|_| RealtimeRegistryError::SessionUnavailable)?;
-        self.prune_expired(&mut entries, now_unix_ms)?;
-        let entry = entries
-            .iter_mut()
-            .find(|entry| same_session(entry, claims))
-            .ok_or(RealtimeRegistryError::SessionUnavailable)?;
+            .map_err(|_| RealtimeRegistryError::HeartbeatBackendUnavailable)?;
+        self.prune_expired(&mut entries, now_unix_ms)
+            .map_err(|_| RealtimeRegistryError::HeartbeatBackendUnavailable)?;
+        let Some(index) = entries.iter().position(|entry| same_session(entry, claims)) else {
+            // A different live Join for this same Device and accepted Call
+            // owns recovery. Never tell the superseded tab to start another.
+            if claims.uses_joined_connection_lifetime()
+                && expected_join_generation.is_some()
+                && entries.iter().any(|entry| {
+                    entry.claims.scope == claims.scope
+                        && entry.claims.call_id == claims.call_id
+                        && entry.claims.participant == claims.participant
+                        && entry.claims.device_id == claims.device_id
+                })
+            {
+                return Ok((0, false));
+            }
+            return Err(RealtimeRegistryError::HeartbeatSessionMissing);
+        };
+        let entry = &mut entries[index];
         if entry.claims != *claims {
             return Err(RealtimeRegistryError::ClaimMismatch);
         }
@@ -2356,6 +2372,84 @@ mod tests {
     }
 
     #[test]
+    fn direct_heartbeat_distinguishes_expired_route_from_stale_generation_and_unavailable_store() {
+        let start = 10_001;
+        let claims = issuer()
+            .issue(
+                scope(),
+                CallId::from_opaque(id("fp-m-heartbeat-boundary")),
+                participant(),
+                Some(DeviceId::from_opaque(id("heartbeat-boundary-device"))),
+                300,
+                start - 1,
+            )
+            .expect("issue")
+            .claims;
+        for elapsed in [119_999, 120_000, 120_001, 180_000] {
+            let registry = RealtimeSessionRegistry::default();
+            let joined = registry.join(claims.clone(), start).expect("join");
+            let now = start + elapsed;
+            let expected = if elapsed > CONNECTED_HEARTBEAT_GRACE_MS {
+                Err(RealtimeRegistryError::HeartbeatSessionMissing)
+            } else {
+                Ok(Some(joined.transition.session_sequence))
+            };
+            assert_eq!(
+                registry.heartbeat_if_join_generation(&claims, joined.join_generation, now),
+                expected
+            );
+        }
+        let registry = RealtimeSessionRegistry::default();
+        let old = registry.join(claims.clone(), start).expect("old join");
+        registry.join(claims.clone(), start + 1).expect("new join");
+        assert_eq!(
+            registry.heartbeat_if_join_generation(&claims, old.join_generation, start + 2),
+            Ok(None)
+        );
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = registry.entries.lock().unwrap();
+            panic!("simulated internal registry failure");
+        });
+        assert_eq!(
+            registry.heartbeat_if_join_generation(&claims, old.join_generation, start + 2),
+            Err(RealtimeRegistryError::HeartbeatBackendUnavailable)
+        );
+    }
+
+    #[test]
+    fn expired_tab_does_not_readmit_over_newer_join_for_same_device() {
+        let start = 10_001;
+        let registry = RealtimeSessionRegistry::default();
+        let issue = |now| {
+            issuer()
+                .issue(
+                    scope(),
+                    CallId::from_opaque(id("fp-m-newer-live-tab")),
+                    participant(),
+                    Some(DeviceId::from_opaque(id("newer-live-tab-device"))),
+                    300,
+                    now,
+                )
+                .expect("grant")
+                .claims
+        };
+        let first = issue(start - 1);
+        let first_join = registry.join(first.clone(), start).expect("old join");
+        let later = start + CONNECTED_HEARTBEAT_GRACE_MS;
+        let replacement = issue(later);
+        let active = registry.join(replacement.clone(), later).expect("new join");
+        assert_ne!(replacement.session_id, first.session_id);
+        assert_eq!(
+            registry.heartbeat_if_join_generation(&first, first_join.join_generation, later + 1),
+            Ok(None)
+        );
+        assert_eq!(
+            registry.heartbeat_if_join_generation(&replacement, active.join_generation, later + 1),
+            Ok(Some(active.transition.session_sequence))
+        );
+    }
+
+    #[test]
     fn lost_direct_connection_cannot_rejoin_while_provider_close_is_pending() {
         let registry = RealtimeSessionRegistry::default();
         let claims = issuer()
@@ -2378,6 +2472,110 @@ mod tests {
             Err(RealtimeRegistryError::SessionUnavailable)
         ));
         assert_eq!(registry.pending_webrtc_closes().expect("cleanup").len(), 1);
+    }
+
+    #[test]
+    fn expired_direct_media_can_receive_again_only_with_a_fresh_single_use_join() {
+        let start = 10_001;
+        let dead = start + CONNECTED_HEARTBEAT_GRACE_MS + 1;
+        let issuer = issuer();
+        let registry = RealtimeSessionRegistry::default();
+        let call_id = CallId::from_opaque(id("fp-m-controlled-outage"));
+        let alice = participant();
+        let bob = PrincipalRef {
+            principal_id: PrincipalId::from_opaque(id("call-peer")),
+            kind: PrincipalKind::Person,
+        };
+        let issue = |person: &PrincipalRef, device, at| {
+            issuer
+                .issue_with_policy(
+                    scope(),
+                    call_id.clone(),
+                    person.clone(),
+                    Some(DeviceId::from_opaque(id(device))),
+                    300,
+                    JoinGrantUsePolicy::SingleUse,
+                    None,
+                    None,
+                    at,
+                )
+                .expect("fresh accepted-call test grant")
+        };
+        let join = |grant: &IssuedJoinGrant, at| {
+            let bearer = token_from_url(&grant.join_url);
+            registry
+                .join(issuer.redeem(bearer, at).expect("redeem only once"), at)
+                .expect("admit exact session")
+        };
+        let old = issue(&alice, "same-device", start - 1);
+        let peer = issue(&bob, "peer-device", start - 1);
+        let former = join(&old, start);
+        let others = join(&peer, start);
+        assert!(
+            registry
+                .heartbeat_if_join_generation(&peer.claims, others.join_generation, dead - 1)
+                .expect("peer stays online")
+                .is_some()
+        );
+        assert_eq!(
+            registry.heartbeat_if_join_generation(&old.claims, former.join_generation, dead),
+            Err(RealtimeRegistryError::HeartbeatSessionMissing)
+        );
+        assert_eq!(
+            registry.active_session_ids_for_recipient(&old.claims.scope, &call_id, &alice, dead),
+            Ok(vec![])
+        );
+        assert_eq!(
+            registry.pending_webrtc_closes().unwrap(),
+            vec![(
+                old.claims.scope.clone(),
+                call_id.clone(),
+                old.claims.session_id.clone()
+            )]
+        );
+        assert_eq!(
+            issuer.redeem(token_from_url(&old.join_url), dead),
+            Err(JoinTokenError::AlreadyUsed)
+        );
+        let fresh = issue(&alice, "same-device", dead);
+        let returned = join(&fresh, dead + 1);
+        assert_ne!(returned.join_generation, former.join_generation);
+        assert_eq!(fresh.claims.device_id, old.claims.device_id);
+        assert_ne!(fresh.claims.session_id, old.claims.session_id);
+        registry
+            .acknowledge_webrtc_close(&old.claims.scope, &call_id, &old.claims.session_id)
+            .unwrap();
+        assert_eq!(
+            registry.heartbeat_if_join_generation(&old.claims, former.join_generation, dead + 2),
+            Ok(None)
+        );
+        assert_eq!(
+            registry.active_session_ids_for_recipient(
+                &fresh.claims.scope,
+                &call_id,
+                &alice,
+                dead + 2
+            ),
+            Ok(vec![fresh.claims.session_id.clone()])
+        );
+        assert_eq!(
+            registry.current_join_generation(&peer.claims, dead + 2),
+            Ok(others.join_generation)
+        );
+        assert!(
+            registry
+                .mark_media_ready(&fresh.claims, dead + 2)
+                .unwrap()
+                .is_some()
+        );
+        let revoked = issue(&alice, "same-device", dead + 2);
+        issuer
+            .revoke(&revoked.claims.scope, &revoked.claims.session_id)
+            .unwrap();
+        assert_eq!(
+            issuer.redeem(token_from_url(&revoked.join_url), dead + 3),
+            Err(JoinTokenError::Revoked)
+        );
     }
 
     #[test]

@@ -27,6 +27,7 @@ const healthSrc=voiceSrc+section("function ucrStartNativeRtpHealth(pc){","functi
 const cameraIntentSrc=html.includes("function ucrNativeCameraIntent(){")?section("function ucrNativeCameraIntent(){","function ucrNativeRtpEndpoint(){"):"";
 const videoSelection=JSON.stringify([{participant:"remote",media_kind:1},{participant:"remote",media_kind:2}]);
 
+const bothSelection=JSON.stringify([...JSON.parse(videoSelection),{media_kind:1}]);
 function harness({fingerprint=videoSelection,absentSince=0,cameraEnabled=true}={}){
   const st={now:100000,tick:null,requests:0,syncs:0,events:[],hints:0,changes:[],
     vIn:0,aIn:0,inBytes:0,outBytes:0,openedVideo:0,openedAudio:0,rendered:0,bwe:2000000,note:{textContent:"",hidden:true}};
@@ -49,7 +50,10 @@ function harness({fingerprint=videoSelection,absentSince=0,cameraEnabled=true}={
     setTimeout,clearTimeout,ucrIceGather:{turnHasUrls:true},
     ucrRecordDiagnostic:m=>st.events.push(m),ucrArchiveDiagnostics(){},
     scheduleWebRtcRetry:()=>st.requests++,ucrLocalTrackFor:()=>null,
-    syncReceiveSubscriptions:async()=>{st.syncs++;},
+    syncReceiveSubscriptions:async(_roster,_force,_presence,repair)=>{
+      st.syncs++;
+      if(repair&&repair.needed()){repair.attempt();repair.finish("acknowledged");}
+    },
     window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:e2ee,
       get __ucrVideoCounters(){return {lastRenderedAt:st.rendered};},ucrRequestRemoteVideoKeyframe:()=>st.hints++},
     Date:{now:()=>st.now},setInterval:fn=>{st.tick=fn;return 1;},clearInterval(){}};
@@ -65,6 +69,19 @@ async function check(name,fn){
   try{await fn();console.log("ok   "+name);}
   catch(e){failures.push(name);console.log("FAIL "+name+": "+(e.message||e).split("\n")[0]);}
 }
+
+await check("expected audio is checked promptly without disturbing live video",async()=>{
+  for(const absent of [false,true]){
+    const st=harness({fingerprint:bothSelection,absentSince:absent?50000:0});
+    await st.step(12,s=>{s.vIn+=20;s.aIn+=50;s.inBytes+=5000;s.openedVideo+=15;
+      s.openedAudio+=50;s.rendered=s.now;s.lastAuth=s.now;});
+    const syncs=st.syncs;
+    await st.step(2,s=>{s.vIn+=20;s.aIn+=50;s.inBytes+=5000;s.openedVideo+=15;
+      s.rendered=s.now;s.lastAuth=s.now;});
+    assert.equal(st.syncs,syncs+(absent?0:1),"check audio even if aggregate inbound traffic advances");
+    assert.equal(st.requests,0,"audio-specific check does not reset video");
+  }
+});
 
 // ---- P1-3: sender-side bottleneck must not rebuild the receiver's peer.
 await check('P1-3',async()=>{
@@ -128,6 +145,7 @@ await check('P1-8 receiver',async()=>{
   assert.equal(health(st).recovery.videoState,"remote-video-paused","P1-8/r5: distinguishable from lost video, neutral about the cause");
   assert.equal(st.note.hidden,false);
   assert.match(st.note.textContent,/Видео собеседника приостановлено/);
+  assert.doesNotMatch(st.note.textContent,/звук идёт/,"video notice does not infer actual sound from received packets");
   assert.doesNotMatch(st.note.textContent,/Камера собеседника выключена/,"r5: tier 0 pause must not claim camera off");
   const hints=st.hints;
   await st.step(10,s=>{s.aIn+=50;s.inBytes+=5000;s.openedAudio+=50;s.lastAuth=s.now;});
@@ -201,6 +219,57 @@ await check('R11 camera intent waits for owned quality mutation',async()=>{
   release();for(let i=0;i<20;i++)await Promise.resolve();
   assert.equal(overlap,false);assert.equal(st.changes.filter(x=>x.kind==="video").at(-1).active,false);
 });
+for(const mode of ["route","gather","camera","rejected","screen"]){
+  await check("pending audio write retires its video plan on "+mode+" change",async()=>{
+    const s=harness(),pc=s.c.peer,[audio,video]=pc.getSenders();
+    let finish,writes=0;
+    const set=audio.setParameters;
+    audio.setParameters=()=>{writes++;return new Promise((ok,fail)=>{finish=mode==="rejected"?()=>fail(Error("late")):ok;});};
+    await s.step(3);
+    assert.equal(typeof finish,"function");
+    if(mode==="route"){
+      const stats=pc.getStats;
+      pc.getStats=async()=>{const m=await stats();m.get("t").selectedCandidatePairId="q";m.set("q",m.get("p"));return m;};
+      await s.step(1);
+    }else if(mode==="camera")video.track={...video.track};
+    else if(mode==="screen")pc.getSenders().push({...video,__ucrScreen:true,track:{...video.track}});
+    else s.c.ucrIceGather={...s.c.ucrIceGather};
+    finish();await new Promise(r=>setImmediate(r));
+    assert.equal(writes,1,"no stale fallback");
+    assert.equal(s.changes.length,0,"no stale camera write");
+    assert.equal(health(s).quality.changes,0);
+    assert.equal(health(s).quality.retiredPlans,1);
+    audio.setParameters=set;
+    if(mode==="screen")pc.getSenders().pop();
+    await s.step(4);
+    assert.ok(s.changes.some(x=>x.kind==="video"),"next sample reconciles");
+  });
+}
+await check("camera replacement leaves matching Opus encodings untouched and repairs drift",async()=>{
+  const s=harness(),[audio,video]=s.c.peer.getSenders();
+  let actual={encodings:[{},{}]},writes=0;
+  audio.getParameters=()=>structuredClone(actual);
+  audio.setParameters=async p=>{writes++;actual=structuredClone(p);};
+  await s.step(3);assert.equal(writes,1);
+  video.track={...video.track};await s.step(1);assert.equal(writes,1);
+  actual.encodings[1].maxBitrate=1;
+  video.track={...video.track};await s.step(1);assert.equal(writes,2);
+  assert.equal(actual.encodings[1].maxBitrate,actual.encodings[0].maxBitrate);
+});
+await check("a completed camera write cannot commit the tier after an ICE restart",async()=>{
+  const s=harness(),video=s.c.peer.getSenders()[1],set=video.setParameters;
+  let finish;
+  video.setParameters=()=>new Promise(ok=>{finish=ok;});
+  await s.step(3);
+  assert.equal(typeof finish,"function");
+  s.c.ucrIceGather={...s.c.ucrIceGather};
+  finish();await new Promise(r=>setImmediate(r));
+  assert.equal(health(s).quality.changes,0);
+  assert.equal(health(s).quality.retiredPlans,1);
+  video.setParameters=set;
+  await s.step(4);
+  assert.ok(health(s).quality.changes>0);
+});
 // ---- P1-4: the endpoint survives an owned peer rebuild of the same session.
 await check('P1-4',async()=>{
   const src=html.includes("let ucrNativeEndpointSession=null;")?section("let ucrNativeEndpointSession=null;","// Content-free RTP health watchdog")
@@ -251,8 +320,10 @@ await check("R14 live video cannot mask missing audio from the first packet",asy
       s.vIn+=20;s.inBytes+=8000;s.openedVideo+=20;s.rendered=s.lastAuth=s.now;
       if(mode==="unverified")s.aIn+=25;
     };
-    await st.step(3,picture);
+    await st.step(1,picture);
     assert.equal(st.syncs,0,"allow initial delivery");
+    await st.step(2,picture);
+    assert.equal(st.syncs,mode==="unverified"?1:0,"faster repair requires arriving RTP");
     await st.step(1,picture);
     const expected=mode==="missing"||mode==="unverified"?1:0;
     assert.equal(st.syncs,expected,mode);
@@ -266,16 +337,51 @@ await check("R14 live video cannot mask missing audio from the first packet",asy
     }
   }
 });
+await check("N04 failed audio repair retries once, and pending intent observes actual audio return",async()=>{
+  for(const mode of ["retry","fails-twice","recovered"]){
+    const st=harness(),attempts=[];let pending;
+    const picture=s=>{s.aIn+=25;s.vIn+=20;s.openedVideo+=20;s.rendered=s.lastAuth=s.now;s.inBytes+=8000;};
+    st.c.syncReceiveSubscriptions=async(_roster,_force,_presence,repair)=>{
+      if(!repair)return;
+      pending=repair;
+      if(mode==="recovered")return;
+      attempts.push(st.now);repair.attempt();
+      repair.finish(mode==="fails-twice"||attempts.length===1?"failed":"acknowledged");
+    };
+    await st.step(5,s=>{voice(s);picture(s);});
+    await st.step(3,picture);
+    assert.ok(pending,mode);
+    if(mode==="recovered"){
+      assert.equal(health(st).recovery.audioRepairAttemptAt,undefined,"queueing is not an actual send");
+      await st.step(1,s=>{voice(s);picture(s);});
+      assert.equal(pending.needed(),false,"authentication recovered while queued");
+      pending.finish("cancelled");
+      assert.equal(health(st).recovery.audioRepairOutcome,"cancelled");
+      await st.step(12,s=>{voice(s);picture(s);});
+      assert.equal(attempts.length,0);
+    }else{
+      await st.step(15,picture);
+      assert.equal(attempts.length,2,mode);
+      assert.ok(attempts[1]-attempts[0]>=2000);
+      assert.equal(health(st).recovery.audioRepairOutcome,mode==="retry"?"acknowledged":"failed");
+      assert.equal(typeof health(st).recovery.audioRepairAckAt,mode==="retry"?"number":"undefined");
+    }
+    assert.equal(st.requests,0,"audio repair uses the existing subscription owner, not ICE");
+  }
+});
+
 await check("R14 a fresh final video frame cannot erase an earlier foreground freeze",async()=>{
   let now=100000,next;
   const totals={},window={__ucrRecoveryTotals:totals};
   const c={window,ui:{remoteVideo:{requestVideoFrameCallback:f=>{next=f;}}},document:{hidden:false},
-    ucrNativeRtpFrameLoop:0,ucrActivationStartedAt:0,Date:{now:()=>now}};
+    ucrNativeRtpFrameLoop:0,ucrActivationStartedAt:0,Date:{now:()=>now},performance:{now:()=>now-100000}};
   vm.runInNewContext(section("function ucrWatchNativeRtpVideo(){","function policyAllows(kind){"),c);
-  const frame=ms=>{now+=ms;next(0,{width:640,height:480});};
+  const frame=ms=>{now+=ms;next(now-100000-2,{width:640,height:480,presentationTime:now-100000-3});};
   c.ucrWatchNativeRtpVideo();
   frame(30);frame(40);
   assert.equal(totals.maxVideoRenderGapMs,40);
+  assert.deepEqual(JSON.parse(JSON.stringify(window.__ucrVideoCounters.renderEvents)),[
+    {seq:1,presentedAt:27,observedAt:30},{seq:2,presentedAt:67,observedAt:70}]);
   const retired=next;
   c.ucrWatchNativeRtpVideo();
   now+=2000;retired(0,{});frame(1500);frame(40);
@@ -285,6 +391,12 @@ await check("R14 a fresh final video frame cannot erase an earlier foreground fr
   assert.equal(totals.maxVideoRenderGapMs,3500,"do not count time spent hidden");
   window.__ucrRecoveryTotals={};c.ucrWatchNativeRtpVideo();frame(5000);frame(42);
   assert.equal(window.__ucrRecoveryTotals.maxVideoRenderGapMs,42);
+  for(let i=0;i<80;i++)frame(40);
+  const events=window.__ucrVideoCounters.renderEvents;
+  assert.equal(events.length,64);
+  assert.equal(events.at(-1).seq,window.__ucrVideoCounters.rendered);
+  assert.equal(events[0].seq,events.at(-1).seq-63);
+  assert.ok(events.every(e=>e.observedAt-e.presentedAt===3));
 });
 await check("R14 camera needs an enabled live track and current permission",async()=>{
   const c={localStream:null,policyAllows:()=>true};
@@ -354,6 +466,29 @@ await check("R13 an autoplay block on native audio remains actionable even with 
   audio.play=()=>new Promise(r=>done=r);button.click();
   audio.srcObject={};audio.paused=false;done();await new Promise(r=>setImmediate(r));
   assert.equal(button.disabled,false,"retired stream cannot claim successful playback");
+});
+await check("R15 returning to a live call retries the existing audio sink once and leaves autoplay to one button",async()=>{
+  let n=0, deny;
+  const audio={paused:true,muted:false,volume:1,srcObject:{getAudioTracks:()=>[{readyState:"live"}]},
+    play(){n++;return new Promise((_done,reject)=>deny=reject);}};
+  const button={addEventListener(_,fn){this.click=fn;}};
+  const c={sessionActive:true,mediaActive:true,ucrNativeRtpMode:true,ucrNativeRtpAudio:audio,
+    claims:{expires:Date.now()+60000},document:{hidden:false},
+    window:{ucrLocalRoomAudioContext:{state:"running"}},ui:{soundUnlock:button},tr:x=>x,ucrRecordDiagnostic(){}};
+  vm.runInNewContext(section("function ucrPlaybackRunning(","function holdRoomPresence(")+
+    section('ui.soundUnlock.addEventListener("click",','ui.micToggle.addEventListener("click",')+
+    "this.resumeVisible=ucrResumeVisibleNativeAudio",c);
+  c.document.hidden=true;c.resumeVisible();assert.equal(n,0,"hidden tab does not resume output");
+  c.document.hidden=false;c.resumeVisible();c.resumeVisible();assert.equal(n,1,"pageshow and visibility share one pending play");
+  deny({name:"NotAllowedError"});await new Promise(r=>setImmediate(r));
+  c.resumeVisible();assert.equal(n,1,"autoplay denial must not be retried behind the user's back");
+  assert.equal(button.textContent,"enableSound");assert.equal(button.disabled,false);
+  audio.play=async()=>{n++;audio.paused=false;};
+  button.click();await new Promise(r=>setImmediate(r));
+  assert.equal(n,2);assert.equal(button.disabled,true);
+  audio.paused=true;audio.muted=true;c.resumeVisible();assert.equal(n,2,"muted sink stays muted");
+  audio.muted=false;c.claims.expires=0;c.resumeVisible();assert.equal(n,2,"expired grant cannot restart playback");
+  c.claims.expires=Date.now()+60000;c.mediaActive=false;c.resumeVisible();assert.equal(n,2,"suspended session cannot restart playback");
 });
 assert.deepEqual(failures,[],"failed: "+failures.join(", "));
 console.log("PASS: sender-starved != local fault; opened video = subscribed; absent peer = no transport recovery; camera off is explicit on both ends; endpoint survives an owned peer rebuild");

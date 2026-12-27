@@ -72,6 +72,8 @@ fn signal(provider: &LiveWebRtcProvider, request: &Value) -> Result<Value, WebRt
             provider.add_remote_candidate_if_offer_matches(&candidate, offer_id)?;
             Ok(json!({}))
         }
+        // This is a private test subprocess operation, never an HTTP route.
+        "fixture-counters" => Ok(json!({"rtp": format!("{:?}", rtp_forward_counters())})),
         "close" => {
             provider.close_session_if_offer_matches(&session_id, offer_id)?;
             Ok(json!({}))
@@ -135,9 +137,9 @@ fn two_chromium_clients_survive_turn_handover() {
             Err(WebRtcProviderError::SessionUnavailable)
         );
     }
+    eprintln!("{counts:?}");
     assert!(result.success());
     assert!(counts.audio_packets > 0 && counts.video_frame_starts > 0);
     assert_eq!(counts.audio_packets, counts.audio_packets_sealed);
     assert_eq!(counts.video_frame_starts, counts.video_frame_starts_sealed);
-    eprintln!("{counts:?}");
 }

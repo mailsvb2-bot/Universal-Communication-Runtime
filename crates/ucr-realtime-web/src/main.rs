@@ -1170,6 +1170,35 @@ async fn heartbeat(state: &AppState, token: &str, input: HeartbeatRequest) -> Ht
                         "realtime call ended by a participant",
                     )
                 }
+                Some(pb::realtime_heartbeat_response::Result::Error(_))
+                    if response.failure_reason
+                        == Some(pb::RealtimeHeartbeatFailureReason::SessionLost as i32) =>
+                {
+                    api_error(
+                        StatusCode::CONFLICT,
+                        "heartbeat_session_lost",
+                        "joined media session no longer exists",
+                    )
+                }
+                Some(pb::realtime_heartbeat_response::Result::Error(_))
+                    if response.failure_reason
+                        == Some(pb::RealtimeHeartbeatFailureReason::JoinSuperseded as i32) =>
+                {
+                    api_error(
+                        StatusCode::CONFLICT,
+                        "heartbeat_join_superseded",
+                        "joined media session is no longer current",
+                    )
+                }
+                Some(pb::realtime_heartbeat_response::Result::Error(error))
+                    if error.code == pb::ErrorCode::TemporarilyUnavailable as i32 =>
+                {
+                    api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "heartbeat_unavailable",
+                        "realtime heartbeat temporarily unavailable",
+                    )
+                }
                 Some(pb::realtime_heartbeat_response::Result::Error(_)) | None => api_error(
                     StatusCode::CONFLICT,
                     "heartbeat_rejected",
@@ -3022,6 +3051,7 @@ struct RevisionedAsset {
 #[derive(Debug)]
 struct AssetRevision {
     revision: String,
+    source_sha: Option<String>,
     assets: Vec<RevisionedAsset>,
 }
 
@@ -3110,7 +3140,11 @@ fn compute_asset_revision(root: &std::path::Path) -> Option<AssetRevision> {
             return None;
         }
     }
-    Some(AssetRevision { revision, assets })
+    Some(AssetRevision {
+        revision,
+        source_sha: source.map(|sha| sha.to_ascii_lowercase()),
+        assets,
+    })
 }
 
 fn asset_fingerprint(root: &std::path::Path) -> Option<AssetFingerprint> {
@@ -3221,7 +3255,7 @@ fn asset_revision_head(revision: &AssetRevision) -> String {
         );
     }
     let map = serde_json::json!({"imports": imports, "integrity": integrity});
-    let data = serde_json::json!({"revision": revision.revision, "assets": assets});
+    let data = serde_json::json!({"revision": revision.revision, "sourceSha": revision.source_sha, "assets": assets});
     format!(
         "<script type=\"importmap\">{map}</script>\
          <script type=\"application/json\" id=\"ucr-asset-revision\">{data}</script>"
@@ -4381,7 +4415,10 @@ mod tests {
         // r10 audit: network re-probe while suspended, remote-silent ICE restart
         // keeps the transport, Leave persists a terminal media state.
         assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-14-r16media-r2\";"));
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-17-r14-r1\";"));
+        // R15 adds the monotonic control-plane log to the same diagnostic report.
+        assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-17-r14-r1\";"));
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-22-r15-feedback-epoch\";"));
+        assert!(html.contains("controlPlane:ucrControlTraceSnapshot(),"));
         assert!(html.contains("function ucrReprobeSuspendedNow(reason){"));
         assert!(html.contains("own leg up, remote sender silent - transport kept, no rebuild"));
         assert!(html.contains("webrtc:ended?\"ended\":report.webrtc,"));
@@ -4439,6 +4476,7 @@ mod tests {
     fn revision_head_is_import_map_with_sri_and_hash_pinned_by_csp() {
         let revision = super::AssetRevision {
             revision: "0123456789abcdef0123456789abcdef".to_owned(),
+            source_sha: Some("ab".repeat(20)),
             assets: super::REFERENCE_MEDIA_ASSETS
                 .iter()
                 .map(|(route, _, mime)| super::RevisionedAsset {
@@ -4471,6 +4509,7 @@ mod tests {
                 .is_none()
         );
         assert!(head.contains("id=\"ucr-asset-revision\""));
+        assert!(head.contains(&format!("\"sourceSha\":\"{}\"", "ab".repeat(20))));
         let page = format!("<html><head>{head}</head></html>");
         let hashes = super::inline_script_hashes(&page);
         assert_eq!(

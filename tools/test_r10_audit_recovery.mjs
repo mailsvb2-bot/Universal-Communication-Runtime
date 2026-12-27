@@ -58,6 +58,7 @@ await check("network event while suspended supersedes the hung probe and restart
   let aborted=0,ticks=0,sched=null;
   const c={sessionActive:true,sessionLifecycleGeneration:7,suspendDirectNetworkMedia:{generation:7},navigator:{onLine:true},
     heartbeatInFlight:true,heartbeatRequestGeneration:3,heartbeatWatchdog:42,clearTimeout(){},
+    mediaActive:false,ucrActiveHeartbeatProbe:null,Date,ucrHeartbeatBackoff:{generation:-1,until:0},
     ucrHeartbeatController:{abort(){aborted++;}},ucrCountRecovery(){},ucrRecordDiagnostic(){},
     ucrHeartbeatTick(){ticks++;},ucrScheduleSuspendedResume(g,n){sched=[g,n];}};
   vm.runInNewContext(fn+"\n}\nthis.f=ucrReprobeSuspendedNow;",c);

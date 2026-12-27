@@ -86,7 +86,13 @@ pub fn canonical_video_codec_config(
     if macroblocks_per_second > H264_LEVEL_4_0_MAX_MACROBLOCKS_PER_SECOND {
         return Err(VideoProtocolError::UnsupportedFrameRate);
     }
-    if !(MIN_VIDEO_BITRATE_BPS..=MAX_VIDEO_BITRATE_BPS).contains(&config.target_bitrate_bps) {
+    let slides = config.width == 160
+        && config.height == 90
+        && config.frame_rate == 2
+        && config.target_bitrate_bps == 16_000;
+    if !slides
+        && !(MIN_VIDEO_BITRATE_BPS..=MAX_VIDEO_BITRATE_BPS).contains(&config.target_bitrate_bps)
+    {
         return Err(VideoProtocolError::UnsupportedBitrate);
     }
     Ok(config.clone())

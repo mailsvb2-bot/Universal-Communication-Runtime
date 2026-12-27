@@ -71,6 +71,14 @@ message RealtimeHeartbeatResponse {
   }
   RealtimeAdmissionState admission_state = 3;
   optional RealtimeMediaPolicy media_policy = 4;
+  optional RealtimeHeartbeatFailureReason failure_reason = 5;
+}
+
+// Only emitted after signed-session and Call participant checks.
+enum RealtimeHeartbeatFailureReason {
+  REALTIME_HEARTBEAT_FAILURE_REASON_UNKNOWN = 0;
+  REALTIME_HEARTBEAT_FAILURE_REASON_SESSION_LOST = 1;
+  REALTIME_HEARTBEAT_FAILURE_REASON_JOIN_SUPERSEDED = 2;
 }
 
 message RealtimeLeaveRequest {

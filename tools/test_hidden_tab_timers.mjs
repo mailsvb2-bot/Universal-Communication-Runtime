@@ -34,4 +34,7 @@ const visTo=source.indexOf('window.addEventListener("pageshow"',visFrom);
 assert.ok(visFrom>0&&visTo>visFrom,"visibilitychange handler");
 const vis=source.slice(visFrom,visTo);
 for(const f of ["pollChat()","pollReactions()","pollActiveSpeaker()","refreshRoomRoster()"])assert.ok(vis.includes(f),`catch-up ${f}`);
+assert.match(vis,/ucrResumeVisibleNativeAudio\(\)/,"foreground resumes only the active native audio sink");
+const shown=source.slice(visTo,source.indexOf('window.addEventListener("pagehide"',visTo));
+assert.match(shown,/ucrResumeVisibleNativeAudio\(\)/,"pageshow uses the same native audio owner");
 console.log("hidden-tab timer policy: ok");

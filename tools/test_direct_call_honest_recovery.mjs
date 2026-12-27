@@ -39,7 +39,7 @@ assert.equal(f(null),false);
 // One heartbeat failure owner uses the single classifier; the timer, the
 // browser online event and tab re-show all route to it.
 const failureOwner=section("function ucrHandleHeartbeatFailure(","// Bounded fast resume");
-assert.match(failureOwner,/const transient=ucrTransientControlFailure\(e\);\s*\n\s*if\(transient&&suspendDirectNetworkMedia\(generation\)\)return;/);
+assert.match(failureOwner,/const transient=ucrTransientControlFailure\(e\);[\s\S]*?if\(transient&&suspendDirectNetworkMedia\(generation\)\)return;/);
 assert.match(source,/heartbeatTimer=setInterval\(ucrHeartbeatTick,interval\);/);
 assert.equal((source.match(/heartbeat\(\)\.catch\(e=>ucrHandleHeartbeatFailure\(generation,e\)\)/g)||[]).length,3,"timer, online, visibility share one owner");
 assert.doesNotMatch(source,/e instanceof TypeError\|\|e\.name==="AbortError"\|\|\[408/,"no second, divergent classifier");

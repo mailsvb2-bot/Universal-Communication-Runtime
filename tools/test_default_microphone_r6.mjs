@@ -140,6 +140,24 @@ await check("system default changed (headset plugged in): implicit mode follows 
   assert.ok(c.events.some(e=>/System default microphone changed/.test(e)));
 });
 
+await check("browser default alias remains system-following across a headset change",async()=>{
+  const c=env();
+  c.api.explicit="default"; // Older call preferences could save the browser alias.
+  c.localStream=stream(track("default","g-array"));
+  await c.api.refreshDevices();
+  assert.equal(c.api.explicit,"","the alias is an automatic choice, not a physical device");
+  assert.equal(c.ui.mic.value,"");
+  assert.equal(c.ui.mic.options.filter(option=>option.value===""||option.value==="default").length,1);
+  assert.ok(c.ui.mic.options.some(option=>option.value==="array-id"));
+  assert.deepEqual(c.replaced,[],"rendering the device list must not open the microphone");
+  c.devices=[{...ARRAY,groupId:"g-headset"},COMM,ARRAY2,VCABLE];
+  await c.api.handleMediaDeviceChange();
+  assert.deepEqual(c.replaced,["audio"],"the existing owner must replace only the microphone");
+  c.localStream=stream(track("default","g-headset"));
+  await c.api.handleMediaDeviceChange();
+  assert.deepEqual(c.replaced,["audio"],"unchanged headset must not replace the microphone again");
+});
+
 await check("explicit device present: never switched away",async()=>{
   const c=env();
   c.api.explicit="vpn-or-virtual-id";
