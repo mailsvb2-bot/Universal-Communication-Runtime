@@ -8,6 +8,7 @@ mod agent_transport_test;
 pub(crate) mod agent_vnet_test;
 
 pub mod agent_config;
+pub mod handover;
 pub mod agent_gather;
 pub(crate) mod agent_internal;
 pub mod agent_selector;
@@ -424,6 +425,7 @@ impl Agent {
             *checklist = vec![];
         }
 
+        self.internal.prepare_overlap().await;
         self.internal.set_selected_pair(None).await;
         self.internal.delete_all_candidates().await;
         self.internal.start().await;

@@ -309,6 +309,7 @@ impl AgentInternal {
         if self.connection_state.load(Ordering::SeqCst) != new_state as u8 {
             // Connection has gone to failed, release all gathered candidates
             if new_state == ConnectionState::Failed {
+                self.agent_conn.overlap.store(None);
                 self.delete_all_candidates().await;
             }
 
@@ -616,6 +617,7 @@ impl AgentInternal {
     }
 
     pub(crate) async fn close(&self) -> Result<()> {
+        self.agent_conn.overlap.store(None);
         {
             let mut done_tx = self.done_tx.lock().await;
             if done_tx.is_none() {

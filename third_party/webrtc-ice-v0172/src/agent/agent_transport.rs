@@ -84,6 +84,7 @@ impl Agent {
 
 pub(crate) struct AgentConn {
     pub(crate) selected_pair: ArcSwapOption<CandidatePair>,
+    pub(crate) overlap: ArcSwapOption<handover::Overlap>,
     pub(crate) checklist: Mutex<Vec<Arc<CandidatePair>>>,
 
     pub(crate) buffer: Buffer,
@@ -96,6 +97,7 @@ impl AgentConn {
     pub(crate) fn new() -> Self {
         Self {
             selected_pair: ArcSwapOption::empty(),
+            overlap: ArcSwapOption::empty(),
             checklist: Mutex::new(vec![]),
             // Make sure the buffer doesn't grow indefinitely.
             // NOTE: We actually won't get anywhere close to this limit.
@@ -205,6 +207,9 @@ impl Conn for AgentConn {
         }
 
         let result = if let Some(pair) = self.get_selected_pair() {
+            if let Some(window) = self.overlap.load().as_ref() {
+                window.copy_opus(&pair, buf);
+            }
             pair.write(buf).await
         } else if let Some(pair) = self.get_best_available_candidate_pair().await {
             pair.write(buf).await
