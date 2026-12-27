@@ -5180,8 +5180,11 @@ function ucrStartNativeRtpHealth(pc){
     // amortizes the encrypted envelope. Do this only for a material gain,
     // with an active camera and a clean outgoing leg. Never force 60 ms
     // for video, or override the loss experiment or its rollback.
+    const repaired=pc.__ucrRecoveredPath;
     const shareVideo=budgetPtime===20&&overhead>=100&&!voice.lossProbe&&!voice.shareUnsupported&&
-      now>=voice.lossBlockedUntil&&!health.audio.outboundLossPressure&&cur.aRemoteLoss!==null&&
+      now>=voice.lossBlockedUntil&&!health.audio.outboundLossPressure&&!health.audio.lossPressure&&!health.audio.queuePressure&&
+      cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.03&&
+      (!repaired||now-repaired.at>5000)&&
       typeof ucrNativeVideoBudget==="function"&&
       ucrNativeVideoBudget(cur.bwe,audioTierBps[0],overhead,20)<(current===20?100000:120000)&&
       ucrNativeVideoBudget(cur.bwe,audioTierBps[0],overhead,40)>=(current===20?(quality===0?40000:64000):32000)&&
