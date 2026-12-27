@@ -110,32 +110,42 @@ assert.equal(c.ucrResolvedIceServerKinds(null),"both");
 assert.equal(c.ucrResolvedIceServerKinds({getConfiguration:()=>({iceServers:[{urls:"stun:example.invalid"}]})}),"stun");
 console.log("PASS: bounded RTP timeline across peer replacement, redacted 701 counts and selected ICE route");
 
+// Session alias rotation has its own fixture, independent of the private export.
+const aliasCtx={window:{},ui:{privacyMode:{value:"private"}},TextEncoder,TextDecoder,URL};
+vm.runInNewContext(diagnosticsModuleSource,aliasCtx,{filename:"media_diagnostics.js"});
+vm.runInNewContext(part("function ucrShortHash(","const ucrInputLevelState="),aliasCtx);
+assert.equal(aliasCtx.ucrShortHash("mic-1"),aliasCtx.ucrShortHash("mic-1"));
+const oldAlias=aliasCtx.ucrShortHash("mic-2");
+aliasCtx.ucrRecordDiagnostic("Join requested");
+assert.notEqual(aliasCtx.ucrShortHash("mic-2"),oldAlias);
+
 // A relay-only Join may be exported by hand but must not import or modify
 // earlier normal diagnostics, even if the same Call is being resumed.
 const previous=storage.get("test");
 let reads=0,writes=0,monotonic=200;
 const diagCtx={
   Date, TextEncoder, TextDecoder, URL, performance:{now:()=>monotonic},
-  document:{hidden:false}, ui:{joinedPrivacyMode:"private"},
+  document:{hidden:false}, ui:{joinedPrivacyMode:"private",privacyMode:{value:"private"}},
   localStorage:{getItem:()=>{reads++;return previous;},setItem:()=>{writes++;}},
   sessionStorage:{setItem:()=>{writes++;}},
-  ucrIceGather:{errors:[],servers:[]}, ucrOfferedIceKinds:"both",
 };
 diagCtx.window=diagCtx;
 vm.runInNewContext(diagnosticsModuleSource+
   '\nthis.bind=id=>{ucrHistoryIdentity="test";ucrHistoryAttempt=id;};',
   diagCtx,{filename:"media_diagnostics.js"});
-// The alias helper belongs to the session. Load only that function.
-vm.runInNewContext(part("function ucrShortHash(","const ucrInputLevelState="),diagCtx);
 // Stub report assembly after loading the module, so it cannot overwrite the stub.
 diagCtx.ucrDiagnosticReport=()=>({capturedAt:new Date().toISOString()});
 diagCtx.ucrRecordDiagnostic("Join requested");
 monotonic=480;
 diagCtx.ucrRecordDiagnostic("Safe recovery marker","lifecycle");
 assert.equal(vm.runInNewContext("ucrDiagnosticsEvents.at(-1).elapsedMs",diagCtx),280);
-diagCtx.ucrIceGather.privacyMode="private";
-diagCtx.ucrIceGather.servers=[{url:"turn:relay.invalid",errorCodes:[701]}];
 diagCtx.ucrRecordDiagnostic("Join requested");
+// Join replaces the module's lexical ICE state. Seed the live state after reset.
+vm.runInNewContext('ucrIceGather.servers=[{url:"turn:relay.invalid",errorCodes:[701]}]',diagCtx);
+const route=diagCtx.ucrPrivacyRouteSnapshot();
+assert.equal(route.privacyMode,"private");
+assert.equal(route.iceServers.length,1);
+assert.equal(route.iceServers[0].url,null);
 diagCtx.bind("private");diagCtx.ucrPersistMediaDiagnostics();
 assert.doesNotMatch(JSON.stringify(diagCtx.ucrPrivacyRouteSnapshot()),/relay\.invalid/);
 diagCtx.ucrArchiveDiagnostics("start",true);
@@ -148,14 +158,14 @@ assert.equal(attempts[0].snapshots.length,12);
 assert.equal(attempts[0].snapshots.filter(s=>s.reason==="manual-export").length,1);
 assert.ok(attempts[0].snapshots.some(s=>s.reason==="network-suspension"));
 assert.equal(reads,0);assert.equal(writes,0);
-assert.equal(diagCtx.ucrShortHash("mic-1"),diagCtx.ucrShortHash("mic-1"));
-const oldAlias=diagCtx.ucrShortHash("mic-2");
 diagCtx.ucrRecordDiagnostic("Join requested");
-assert.notEqual(diagCtx.ucrShortHash("mic-2"),oldAlias);
 assert.equal(JSON.parse(diagCtx.ucrDiagnosticJson()).callHistory,undefined);
 console.log("PASS: private call history in memory, route redaction and per-Join diagnostic aliases");
 
+c.window.__ucrRecoveryTotals={};
 c.ui={joinedPrivacyMode:"private"};
+c.localStorage=diagCtx.localStorage;
+c.sessionStorage=diagCtx.sessionStorage;
 c.ucrIceGather.privacyMode="private";
 
 // No retired transport, stale promise or nominated alternative may substitute
