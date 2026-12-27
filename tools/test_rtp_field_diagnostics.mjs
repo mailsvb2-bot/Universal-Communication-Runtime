@@ -113,7 +113,8 @@ let reads=0,writes=0;
 c.ui={joinedPrivacyMode:"private"};
 c.localStorage={getItem:()=>{reads++;return previous;},setItem:()=>{writes++;}};
 c.sessionStorage={setItem:()=>{writes++;}};
-vm.runInNewContext(part("function ucrDiagnosticJson()","setInterval(()=>{if(sessionActive)ucrArchiveDiagnostics")+
+vm.runInNewContext(part("function ucrDiagnosticJson()","globalThis.UcrMediaDiagnostics")+
+  "const fieldDiagnostics = new MediaDiagnosticsCollector();"+
   part("function ucrPersistMediaDiagnostics(","function ucrDiagnosticReason(")+
   part("function ucrPrivacyRouteSnapshot()","let ucrLastFailure=")+
   part("function ucrShortHash(","const ucrInputLevelState=")+
