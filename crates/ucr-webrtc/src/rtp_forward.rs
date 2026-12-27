@@ -3613,7 +3613,7 @@ fn should_proactively_protect_video(
         return false;
     }
     if payload.len() > 750
-        && !vp8_frame_start_payload_offset(payload).is_some_and(|offset| payload[offset] & 1 == 0)
+        && vp8_frame_start_payload_offset(payload).is_none_or(|offset| payload[offset] & 1 != 0)
     {
         return false;
     }
