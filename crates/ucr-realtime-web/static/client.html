@@ -146,6 +146,8 @@ button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visi
 <div class="controls">
 <select id="privacy-mode" aria-label="Network privacy mode"><option value="secure">Protected call (normal network)</option><option value="private">Higher privacy (TURN relay only)</option><option value="maximum" disabled>Maximum privacy (independent relay not configured)</option></select>
 <select id="microphone" aria-label="Microphone"><option value="">Default microphone</option></select>
+<label for="denoise">Шумоподавление</label>
+<select id="denoise"><option value="auto">Авто</option><option value="off">Выкл</option></select>
 <select id="camera" aria-label="Camera"><option value="">Default camera</option></select>
 <button id="screen-toggle" class="secondary" disabled>Share screen</button>
 <button id="hand-toggle" class="secondary" disabled>Raise hand</button>
@@ -186,6 +188,23 @@ button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visi
 <script>
 "use strict";
 let mediaArbiter;
+let microphoneBinding=null;
+function ucrStopDenoise(){
+  if(microphoneBinding)microphoneBinding.pc.__ucrMicBinding=null;
+  microphoneBinding?.controller.abort();
+  microphoneBinding=null;
+}
+function ucrBindDenoise(pc,sender,input){
+  ucrStopDenoise();
+  if(!input||$("denoise").value==="off"||typeof AudioWorkletNode==="undefined")return;
+  const controller=new AbortController();
+  const binding=pc.__ucrMicBinding=microphoneBinding={pc,controller,signal:controller.signal,input,sender,status:"loading",
+    current:()=>microphoneBinding===binding&&pc===peer&&input.readyState==="live"&&
+      ucrLocalTrackFor("audio")===input};
+  input.addEventListener("ended",()=>{if(microphoneBinding===binding)ucrStopDenoise();},
+    {once:true,signal:controller.signal});
+  import("./audio_denoise.js").then(m=>m.connectDenoise(binding)).catch(()=>{binding.status="bypass";});
+}
 const $=id=>document.getElementById(id);
 // Bounded, privacy-preserving local diagnostics. No bearer tokens, join grants,
 // participant IDs, device IDs, SDP, room messages, local paths or media payloads.
@@ -1455,7 +1474,7 @@ let handRaised=false,reactionCursor=0,chatCursor=0,pendingChatPayload=null,audio
 const E2EE_CHANNEL_LABEL="ucr.e2ee.media.v1";
 const E2EE_UNORDERED_CHANNEL_LABEL="ucr.e2ee.media.v2";
 const E2EE_AUDIO_CHANNEL_LABEL="ucr.e2ee.audio.v3";
-const UCR_CLIENT_BUILD="2026-12-22-r15-feedback-epoch";
+const UCR_CLIENT_BUILD="r16-arbiter-opus-rnnoise";
 const E2EE_ENDPOINT_CONTRACT_VERSION="ucr.endpoint-e2ee.v1";
 const ENDPOINT_STATE_STORE_CONTRACT_VERSION="ucr.endpoint-state-store.v1";
 const ENDPOINT_WRAPPING_KEY_STORE_CONTRACT_VERSION="ucr.endpoint-wrapping-key.v1";
@@ -7625,7 +7644,7 @@ function ucrStartNativeRtpHealth(pc){
       const senderTrack=sender?.track||null;
       const aOut=cur.aOut-prev.aOut,aIn=cur.aIn-prev.aIn;
       if(prev.aOut>0&&aOut<=0&&!a.sendStalled){a.sendStalled=true;a.sendStalls++;
-        ucrRecordDiagnostic("RTP audio send stalled senderTrack="+(senderTrack?senderTrack.readyState+(senderTrack===ucrLocalTrackFor("audio")?"/published":"/stale"):"none"),"webrtc");}
+        ucrRecordDiagnostic("RTP audio send stalled senderTrack="+(senderTrack?senderTrack.readyState+(senderTrack===ucrLocalTrackFor("audio")||senderTrack===pc.__ucrMicBinding?.output?"/published":"/stale"):"none"),"webrtc");}
       else if(aOut>0&&a.sendStalled){a.sendStalled=false;ucrRecordDiagnostic("RTP audio send resumed","webrtc");}
       if(prev.aIn>0&&aIn<=0&&!a.recvStalled){a.recvStalled=true;a.recvStalls++;ucrRecordDiagnostic("RTP audio receive stalled "+why,"webrtc");}
       else if(aIn>0&&a.recvStalled){a.recvStalled=false;ucrRecordDiagnostic("RTP audio receive resumed","webrtc");}
@@ -7812,9 +7831,10 @@ function ucrAudioDiagnostics(){
       lastNonSilentAgoMs:st.lastNonSilentAt?Date.now()-st.lastNonSilentAt:null,rebinds:st.rebinds,
       analyserBound:!!(audioLevelSource&&audioLevelSource.mediaStream&&audioLevelSource.mediaStream.getAudioTracks()[0]===track&&track),
       contextState:audioLevelContext?audioLevelContext.state:"none",contextSampleRate:audioLevelContext?audioLevelContext.sampleRate:null},
+    denoise:typeof microphoneBinding!=="undefined"?microphoneBinding?.status??"off":"off",
     rtpAudioSenders:ucrNativeRtpMode&&peer?peer.getTransceivers().filter(t=>t.receiver.track?.kind==="audio").map(t=>({
       direction:t.currentDirection||t.direction,trackState:t.sender.track?t.sender.track.readyState:"none",
-      publishesCurrentTrack:!!track&&t.sender.track===track})):null,
+      publishesCurrentTrack:!!track&&(t.sender.track===track||!!t.sender.track&&peer.__ucrMicBinding?.input===track&&peer.__ucrMicBinding.output===t.sender.track)})):null,
     rtpAudio:ucrNativeRtpMode&&window.__ucrNativeRtpHealth?JSON.parse(JSON.stringify(window.__ucrNativeRtpHealth.audio)):null,
     playback:{rtpElement:element?{paused:element.paused,muted:element.muted,volume:element.volume,trackState:elementTrack?elementTrack.readyState:"none",trackMuted:elementTrack?elementTrack.muted:null}:null,
       roomContext:window.ucrLocalRoomAudioContext?window.ucrLocalRoomAudioContext.state:"none",
@@ -8493,7 +8513,7 @@ function ucrNoteSystemDefaultMic(devices){
 function preferredMicCapture(explicitId){
   // "default" is the browser's moving alias, not a physical input choice.
   const id=typeof explicitId==="string"&&explicitId!=="default"?explicitId:"";
-  return {echoCancellation:true,noiseSuppression:true,autoGainControl:true,
+  return {echoCancellation:true,noiseSuppression:typeof $!=="function"||$("denoise")?.value!=="off",autoGainControl:true,
     deviceId:id?{exact:id}:ucrSystemDefaultMic===true?{exact:"default"}:{ideal:"default"}};
 }
 // One getUserMedia owner for the exact system default: if "default" vanished
@@ -8796,8 +8816,15 @@ async function ucrPublishLocalTracks(kind){
   const rtpKind=kind==="audio"?"audio":"video";
   const track=ucrLocalTrackFor(rtpKind);
   let rtpSenders=0;
+  const owner=typeof peer==="undefined"?null:peer;
   for(const transceiver of ucrNativeRtpTransceivers(rtpKind)){
-    if(transceiver.sender.track!==track)await transceiver.sender.replaceTrack(track);
+    // Also queue a raw replacement when the previous worklet is still
+    // attaching and sender.track has not yet changed.
+    const attaching=owner?.__ucrMicBinding;
+    if(transceiver.sender.track!==track||attaching?.output&&attaching.sender===transceiver.sender)
+      await transceiver.sender.replaceTrack(track);
+    if(rtpKind==="audio"&&typeof ucrBindDenoise==="function"&&owner===peer&&track===ucrLocalTrackFor("audio"))
+      ucrBindDenoise(owner,transceiver.sender,track);
     rtpSenders++;
     if(track&&!/send/.test(transceiver.currentDirection||transceiver.direction||""))
       ucrRecordDiagnostic("Native RTP "+rtpKind+" sender is "+(transceiver.currentDirection||transceiver.direction)+"; publication needs renegotiation","webrtc");
@@ -8972,6 +8999,7 @@ function applyToggleLabels(){
   ui.cameraToggle.textContent=!policyAllows("camera")?tr("cameraUnavailable"):video?(video.enabled?tr("turnCameraOff"):tr("turnCameraOn")):tr("startCamera");
 }
 function stopLocalCapture(){
+  if(typeof ucrStopDenoise==="function")ucrStopDenoise();
   retireDeviceSwitch("audio");retireDeviceSwitch("camera");
   ++mediaCaptureGeneration;
   if(typeof roomGestureEpoch==="number")roomGestureEpoch++;
@@ -8981,6 +9009,7 @@ function stopLocalCapture(){
   ui.localVideo.srcObject=null;
 }
 function teardownPeer(options){
+  if(typeof ucrStopDenoise==="function")ucrStopDenoise();
   // An SDP failure retires only that unready peer. Its admission owner must
   // still observe the rejection, including 401/403, after concurrent MLS work.
   if(!options?.failedNegotiation){
@@ -9517,6 +9546,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
         // device switch is then one replaceTrack, never a renegotiation.
         transceiver.direction=track||policyAllows(kind==="audio"?"audio":"camera")?"sendrecv":"recvonly";
         if(track){await transceiver.sender.replaceTrack(track);ensureOwnedPeer();}
+        if(kind==="audio"&&typeof ucrBindDenoise==="function")ucrBindDenoise(pc,transceiver.sender,track);
       }
       ucrRecordDiagnostic("Native E2EE RTP transforms installed","webrtc");
     }
@@ -11614,7 +11644,20 @@ ui.soundUnlock.addEventListener("click",()=>{
     }).catch(e=>{if(sessionActive)ui.status.textContent="Audio playback failed: "+e.message;});
   }
 });
-ui.micToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getAudioTracks()[0];if(!track){await ensureLocalTrack("audio");ucrRememberRecoveryDevices();return;}track.enabled=!track.enabled;ucrRememberRecoveryDevices();applyToggleLabels();}catch(e){ui.status.textContent="Microphone failed: "+e.message;}});
+ui.micToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getAudioTracks()[0];if(!track){await ensureLocalTrack("audio");ucrRememberRecoveryDevices();return;}track.enabled=!track.enabled;if(microphoneBinding?.output)microphoneBinding.output.enabled=track.enabled;ucrRememberRecoveryDevices();applyToggleLabels();}catch(e){ui.status.textContent="Microphone failed: "+e.message;}});
+$("denoise").addEventListener("change",async()=>{
+  const input=ucrLocalTrackFor("audio");
+  if(!input)return;
+  const auto=$("denoise").value==="auto";
+  try{
+    const constraints=input.getConstraints?.()??{};
+    await input.applyConstraints({...constraints,noiseSuppression:auto&&!(peer?.__ucrNativeRtpTransforms&&typeof AudioWorkletNode!=="undefined")});
+  }catch(_){}
+  if(input===ucrLocalTrackFor("audio")&&peer?.__ucrNativeRtpTransforms){
+    try{await ucrPublishLocalTracks("audio");}
+    catch(_){ucrRecordDiagnostic("Microphone processing switch failed","media");}
+  }
+});
 ui.cameraToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getVideoTracks()[0];if(!track){await ensureLocalTrack("camera");ucrRememberRecoveryDevices();window.__ucrApplyNativeCameraIntent?.();return;}track.enabled=!track.enabled;ucrRememberRecoveryDevices();applyToggleLabels();window.__ucrApplyNativeCameraIntent?.();}catch(e){ui.status.textContent="Camera failed: "+e.message;}});
 ui.screenToggle.addEventListener("click",async()=>{try{if(screenStream){await stopScreenShare(true);ui.status.textContent="Screen sharing stopped.";}else{await startScreenShare();ui.status.textContent="Screen sharing active through the endpoint E2EE adapter.";}}catch(e){ui.status.textContent="Screen sharing failed: "+e.message;}});
 ui.mic.addEventListener("change",()=>{ucrMicExplicitId=ui.mic.value||"";if(sessionActive&&mediaActive)replaceLocalTrack("audio").catch(e=>{ui.status.textContent="Microphone switch failed: "+e.message;});});
