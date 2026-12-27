@@ -1243,6 +1243,50 @@ impl PacketHistory {
         self.escalated_missing.remove(&seq);
     }
 
+    fn proactive_slot(
+        &mut self,
+        packet: &webrtc::rtp::packet::Packet,
+        stamp: LegStamp,
+    ) -> Option<&mut SentPacket> {
+        let index = usize::from(packet.header.sequence_number) % RTP_HISTORY_SLOTS;
+        self.slots[index].as_mut().filter(|sent| {
+            sent.packet.header == packet.header
+                && sent.packet.payload == packet.payload
+                && sent.transmitted_epoch == Some(stamp.epoch)
+        })
+    }
+
+    // Claim the same slot as NACK/TWCC before yielding to the transport.
+    // A failed attempt ages out normally, even if the future is cancelled.
+    fn reserve_proactive_copy(
+        &mut self,
+        packet: &webrtc::rtp::packet::Packet,
+        stamp: LegStamp,
+        now: u64,
+    ) -> bool {
+        let Some(sent) = self.proactive_slot(packet, stamp) else {
+            return false;
+        };
+        if sent.resent_at != 0 && now.saturating_sub(sent.resent_at) < RTP_RESEND_GAP_MS {
+            return false;
+        }
+        sent.resent_at = now.max(1);
+        true
+    }
+
+    fn complete_proactive_copy(
+        &mut self,
+        packet: &webrtc::rtp::packet::Packet,
+        stamp: LegStamp,
+        now: u64,
+    ) {
+        if let Some(sent) = self.proactive_slot(packet, stamp)
+            && sent.resent_at != 0
+        {
+            sent.resent_at = sent.resent_at.max(now);
+        }
+    }
+
     /// A genuine repair write on the current leg may make an old sequence
     /// valid feedback evidence again. Never renew the media's original age.
     fn note_repair_transmitted(&mut self, packet: &webrtc::rtp::packet::Packet, epoch: (u64, u64)) {
@@ -3606,6 +3650,13 @@ async fn forward_subscriber_write(
         && !write.timed_out
         && should_proactively_protect_video(kind, publisher, recipient, &packet.payload, now_ms())
     {
+        let reserved = recipient.1.video_history.lock().is_ok_and(|mut history| {
+            valid_history_leg(&history, publisher, recipient, kind, stamp)
+                && history.reserve_proactive_copy(packet, stamp, now_ms())
+        });
+        if !reserved {
+            return;
+        }
         // Use the charged repair path so a revoked or rebound leg cannot
         // receive a copy after the original write yielded.
         recipient.1.flow[kind.index()]
@@ -3613,7 +3664,7 @@ async fn forward_subscriber_write(
             .selected
             .fetch_add(1, Ordering::Relaxed);
         let deadline = tokio::time::Instant::now() + RTP_VISUAL_REPAIR_BATCH_TIMEOUT;
-        let _ = write_subscriber_repair(
+        let result = write_subscriber_repair(
             publisher,
             recipient,
             kind,
@@ -3623,6 +3674,12 @@ async fn forward_subscriber_write(
             None,
         )
         .await;
+        if result == Some(true)
+            && let Ok(mut history) = recipient.1.video_history.lock()
+            && valid_history_leg(&history, publisher, recipient, kind, stamp)
+        {
+            history.complete_proactive_copy(packet, stamp, now_ms());
+        }
     }
 }
 
@@ -9391,6 +9448,49 @@ mod tests {
             compound.overlaps(999),
             "truncated compound cannot prove an earlier TWCC signal"
         );
+    }
+
+    #[tokio::test]
+    async fn proactive_copy_shares_cooldown_with_twcc_and_nack() {
+        let (case, packet, stamp, ticket, egress_at) = camera_timing_case("proactive").await;
+        let report =
+            twcc_fixture_report(twcc_seq(ticket), 1, 1, &[SymbolTypeTcc::PacketNotReceived]);
+        let obs = observe_subscriber_twcc_with_context(
+            &case.dst,
+            &case.subscriber,
+            &report,
+            egress_at + 40,
+            egress_at + 40,
+            &CompoundNackEvidence::default(),
+        );
+        assert_eq!(
+            obs.video_repairs.len(),
+            1,
+            "TWCC video loss must select an early repair candidate before NACK arrives"
+        );
+        let row = &obs.video_repairs[0];
+        {
+            let mut history = case.subscriber.video_history.lock().unwrap();
+            let start = egress_at + 40;
+            let mut other = packet.clone();
+            other.payload = bytes::Bytes::from_static(&[0x10, 0x55]);
+            assert!(!history.reserve_proactive_copy(&other, stamp, start));
+            assert!(history.reserve_proactive_copy(&packet, stamp, start));
+            assert!(
+                history
+                    .select_twcc_video_repair(row, start + 1, 0)
+                    .is_none()
+            );
+            history.complete_proactive_copy(&packet, stamp, start + 5);
+            let end = start + 5 + RTP_RESEND_GAP_MS;
+            assert!(history.select_twcc_video_repair(row, end - 1, 0).is_none());
+            let (copies, _, counts) = history.answer_nack(&[100], end - 1, 0);
+            assert!(copies.is_empty());
+            assert_eq!(counts.cooldown, 1);
+            assert_eq!(history.answer_nack(&[100], end, 0).0.len(), 1);
+            assert!(!history.reserve_proactive_copy(&packet, stamp, end + 1));
+        }
+        case.cleanup();
     }
 
     #[tokio::test]
