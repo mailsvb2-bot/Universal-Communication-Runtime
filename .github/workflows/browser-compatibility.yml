@@ -65,6 +65,9 @@ jobs:
       - name: Verify native RTP E2EE against built endpoint WASM
         if: matrix.browser == 'chrome'
         run: node --experimental-strip-types sdk/typescript/native_rtp_e2ee_conformance.ts
+      - name: Verify RNNoise worklet and asynchronous microphone ownership
+        if: matrix.browser == 'chrome'
+        run: node tools/test_audio_denoise.mjs
       - name: Bundle canonical browser endpoint media installer
         shell: bash
         run: |

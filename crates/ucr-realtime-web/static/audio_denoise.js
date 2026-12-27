@@ -43,8 +43,11 @@ export async function connectDenoise(binding) {
   try {
     const [module] = await Promise.all([loadModel(),
       context.audioWorklet.addModule("/audio_denoise_worklet.js")]);
-    if (context.state === "suspended") context.resume().catch(() => {});
-    if (closed || !current() || context.state !== "running" || sender.track !== input)
+    if (closed || !current() || signal.aborted || sender.track !== input)
+      return bypass();
+    // resume() settles asynchronously; the physical microphone stays active until then.
+    if (context.state === "suspended") await context.resume();
+    if (closed || !current() || signal.aborted || context.state !== "running" || sender.track !== input)
       return bypass();
     source = context.createMediaStreamSource(new MediaStream([input]));
     destination = context.createMediaStreamDestination();

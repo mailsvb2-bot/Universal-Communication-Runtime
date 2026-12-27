@@ -81,3 +81,77 @@ worklet.onprocessorerror();
 assert.equal(sender.track,replacement);
 assert.equal(closed,2);
 console.log("PASS worklet mute, bypass, retirement and microphone ownership");
+
+
+// A suspended context can resume asynchronously. Keep the physical track until
+// the resume promise settles, and never attach an obsolete or cancelled binding.
+const RunningAudioContext=globalThis.AudioContext;
+function suspendedBinding() {
+  let completeResume, rejectResume, signalStarted, owned=true;
+  const started=new Promise(resolve=>{signalStarted=resolve;});
+  globalThis.AudioContext=class extends RunningAudioContext {
+    state="suspended";
+    resume(){
+      return new Promise((resolve,reject)=>{
+        completeResume=()=>{this.state="running";resolve();};
+        rejectResume=reject;
+        signalStarted();
+      });
+    }
+  };
+  const input={enabled:true};
+  const sender={track:input,async replaceTrack(track){this.track=track;}};
+  const controller=new AbortController();
+  const binding={input,sender,current:()=>owned,signal:controller.signal,status:"loading"};
+  const pending=connectDenoise(binding);
+  return {input,sender,controller,binding,pending,started,
+    complete:()=>completeResume(),reject:()=>rejectResume(new Error("resume rejected")),
+    retire:()=>{owned=false;}};
+}
+let startClosed=closed;
+const resumed=suspendedBinding();
+await resumed.started;
+await new Promise(resolve=>setImmediate(resolve));
+assert.equal(resumed.sender.track,resumed.input,"pending resume must keep the physical microphone");
+assert.equal(resumed.binding.status,"loading","pending resume must not bypass a valid binding");
+assert.equal(closed,startClosed);
+resumed.complete();
+await resumed.pending;
+assert.equal(resumed.binding.status,"rnnoise");
+assert.equal(resumed.sender.track,resumed.binding.output);
+worklet.port.onmessage();
+await new Promise(resolve=>setImmediate(resolve));
+assert.equal(resumed.sender.track,resumed.input);
+resumed.controller.abort();
+assert.equal(closed,++startClosed);
+
+const denied=suspendedBinding();
+await denied.started;
+denied.reject();
+await denied.pending;
+assert.equal(denied.sender.track,denied.input);
+assert.equal(denied.binding.status,"bypass");
+assert.equal(closed,++startClosed);
+
+const aborted=suspendedBinding();
+await aborted.started;
+aborted.controller.abort();
+aborted.complete();
+await aborted.pending;
+assert.equal(aborted.sender.track,aborted.input);
+assert.equal(aborted.binding.output,undefined);
+assert.notEqual(aborted.binding.status,"rnnoise");
+assert.equal(closed,++startClosed);
+
+const retired=suspendedBinding();
+await retired.started;
+retired.retire();
+const replacementAfterResume=retired.sender.track={enabled:true};
+retired.complete();
+await retired.pending;
+assert.equal(retired.sender.track,replacementAfterResume);
+assert.equal(retired.binding.output,undefined);
+assert.notEqual(retired.binding.status,"rnnoise");
+assert.equal(closed,++startClosed);
+globalThis.AudioContext=RunningAudioContext;
+console.log("PASS suspended context resume, rejection, cancellation and ownership");
