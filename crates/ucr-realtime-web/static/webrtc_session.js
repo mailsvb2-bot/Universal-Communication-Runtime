@@ -3894,7 +3894,7 @@ function ucrStartNativeRtpHealth(pc){
     // 24k floor for one decision. Never count it as clean admission proof.
     if(canonicalSpeechHealthy&&cur.aRemoteFresh&&canonicalLoss<0.05&&
        !health.audio.lossPressure&&canonicalConcealmentOk)boundaryLossUsed=false;
-    const remoteEdge=canonicalVeto==="remote-speech"&&cur.aRemoteFresh&&!canonicalEcho&&
+    const remoteEdge=(canonicalVeto==="remote-speech"||canonicalVeto===null&&provedSpeechSpike)&&cur.aRemoteFresh&&!canonicalEcho&&
       severeLossTicks===1&&canonicalLoss>=0.08&&canonicalLoss<=Math.ceil(0.08*256)/256&&
       repaired?.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=2500&&
       canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08;
