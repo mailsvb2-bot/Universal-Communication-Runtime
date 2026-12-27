@@ -8395,7 +8395,7 @@ mod tests {
                 feedback
                     .lock()
                     .unwrap()
-                    .record(&dst, (fraction, true), 1000, owner, stamp)
+                    .record(&dst, (fraction, true), 1000, owner, stamp);
             };
             record(threshold - 1, Arc::downgrade(&subscriber));
             assert!(!protect(1000));
