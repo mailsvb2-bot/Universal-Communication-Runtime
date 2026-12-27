@@ -2474,7 +2474,18 @@ async fn restart_live_peer_connection(
         if command_expired(deadline) {
             return Err(WebRtcProviderError::TemporarilyUnavailable);
         }
-        match peer_connection.restart_ice().await {
+        // The native RTP offer pins Opus to PT 111. ICE may copy the
+        // already protected datagram only for this connected peer.
+        let overlap = rtp_media_transport_enabled_from_env()
+            && peer_connection.connection_state()
+                == webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Connected;
+        let restart = peer_connection.restart_ice();
+        let result = if overlap {
+            webrtc::ice::agent::handover::with_opus_overlap(restart).await
+        } else {
+            restart.await
+        };
+        match result {
             Ok(()) => {
                 rtp_forward::note_ice_restart(&config.session_id, peer_connection);
                 break;

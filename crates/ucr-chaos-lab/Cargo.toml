@@ -25,6 +25,7 @@ ucr-webrtc = { path = "../ucr-webrtc" }
 # as the main workspace, rather than resolving legacy crypto-bigint 0.5.5.
 [patch.crates-io]
 webrtc-util = { path = "../../third_party/webrtc-util-v0172" }
+webrtc-ice = { path = "../../third_party/webrtc-ice-v0172" }
 
 dtls = { path = "../../third_party/dtls" }
 webrtc-sctp = { path = "../../third_party/webrtc-sctp-v0172" }

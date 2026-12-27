@@ -44,6 +44,9 @@ const MAX_BEARER_BYTES: usize = 4096;
 const MAX_SIGNALING_SDP_BYTES: usize = 256 * 1024;
 const MAX_SIGNALING_ICE_CANDIDATE_BYTES: usize = 4096;
 const MAX_SIGNALING_ICE_MID_BYTES: usize = 256;
+const DENOISE_JS: &str = include_str!("../static/audio_denoise.js");
+const DENOISE_WORKLET_JS: &str = include_str!("../static/audio_denoise_worklet.js");
+const RNNOISE_WASM: &[u8] = include_bytes!("../static/rnnoise.wasm");
 const MEDIA_ARBITER_JS: &str = include_str!("../static/media_arbiter.js");
 const CLIENT_HTML: &str = include_str!("../static/client.html");
 const FIRST_PARTY_START_HTML: &str = include_str!("../static/start.html");
@@ -751,6 +754,15 @@ fn mobile_browser_probe_js_response() -> HttpResponse {
 fn first_party_static_response(path: &str) -> Option<HttpResponse> {
     Some(match path {
         "/start" | "/start.html" => first_party_start_response(),
+        "/audio_denoise.js" => static_script_response(DENOISE_JS),
+        "/audio_denoise_worklet.js" => static_script_response(DENOISE_WORKLET_JS),
+        "/rnnoise.wasm" => Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/wasm")
+            .header(CACHE_CONTROL, "no-store")
+            .header("X-Content-Type-Options", "nosniff")
+            .body(full_body(Bytes::from_static(RNNOISE_WASM)))
+            .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR)),
         "/media_arbiter.js" => static_script_response(MEDIA_ARBITER_JS),
         "/start.js" => first_party_start_js_response(),
         "/phonebook.js" => static_script_response(FIRST_PARTY_PHONEBOOK_JS),
@@ -3258,11 +3270,14 @@ fn asset_revision_head(revision: &AssetRevision) -> String {
         );
     }
     // Shipped in the web binary alongside client.html.
-    let digest = STANDARD.encode(Sha256::digest(MEDIA_ARBITER_JS.as_bytes()));
-    integrity.insert(
-        "/media_arbiter.js".to_owned(),
-        format!("sha256-{digest}").into(),
-    );
+    for (path, source) in [
+        ("/media_arbiter.js", MEDIA_ARBITER_JS),
+        ("/audio_denoise.js", DENOISE_JS),
+        ("/audio_denoise_worklet.js", DENOISE_WORKLET_JS),
+    ] {
+        let digest = STANDARD.encode(Sha256::digest(source.as_bytes()));
+        integrity.insert(path.to_owned(), format!("sha256-{digest}").into());
+    }
     let map = serde_json::json!({"imports": imports, "integrity": integrity});
     let data = serde_json::json!({"revision": revision.revision, "sourceSha": revision.source_sha, "assets": assets});
     format!(
@@ -4397,6 +4412,31 @@ mod tests {
     }
 
     #[test]
+    fn embedded_media_assets_use_strict_mime_and_pinned_model() {
+        use base64::Engine as _;
+        use sha2::{Digest as _, Sha256};
+
+        for path in [
+            "/media_arbiter.js",
+            "/audio_denoise.js",
+            "/audio_denoise_worklet.js",
+            "/rnnoise.wasm",
+        ] {
+            let response = super::first_party_static_response(path).unwrap();
+            let mime = if path == "/rnnoise.wasm" {
+                "application/wasm"
+            } else {
+                "text/javascript; charset=utf-8"
+            };
+            assert_eq!(response.headers()["content-type"], mime);
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+        let hash = super::STANDARD.encode(Sha256::digest(super::RNNOISE_WASM));
+        assert!(super::DENOISE_JS.contains(&format!("sha256-{hash}")));
+    }
+
+    #[test]
     fn client_viewing_requests_carry_the_room_bearer() {
         let html = super::CLIENT_HTML;
         assert!(!html.contains("fetch(\"/room/viewings\");"));
@@ -4426,7 +4466,7 @@ mod tests {
         assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-14-r16media-r2\";"));
         // R15 adds the monotonic control-plane log to the same diagnostic report.
         assert!(!html.contains("const UCR_CLIENT_BUILD=\"2026-12-17-r14-r1\";"));
-        assert!(html.contains("const UCR_CLIENT_BUILD=\"2026-12-22-r15-feedback-epoch\";"));
+        assert!(html.contains("const UCR_CLIENT_BUILD=\"r16-arbiter-opus-rnnoise\";"));
         assert!(html.contains("controlPlane:ucrControlTraceSnapshot(),"));
         assert!(html.contains("function ucrReprobeSuspendedNow(reason){"));
         assert!(html.contains("own leg up, remote sender silent - transport kept, no rebuild"));
