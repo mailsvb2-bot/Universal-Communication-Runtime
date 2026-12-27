@@ -307,7 +307,7 @@ fn browser_compatibility_matrix_runs_real_desktop_and_simulator_backed_mobile_br
         !workflow.contains("skip_first_run_experience"),
         "mobile evidence must not rely on the removed Chrome FRE shortcut"
     );
-    assert_endpoint_mls_binding(&client, &realtime, &universal);
+    assert_endpoint_mls_binding(client, &realtime, &universal);
 
     assert!(spec.contains("Android Chrome"));
     assert!(spec.contains("iOS Safari"));
