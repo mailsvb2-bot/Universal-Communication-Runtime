@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // r6 network-switch regression (field dump 2026-12-10, Windows Chrome PC +
 // Android Chrome phone, both behind VPNs, phone switched Wi-Fi -> mobile):
 // the PC's OWN leg stayed healthy (pair succeeded, ICE/DTLS connected,
@@ -62,6 +63,7 @@ function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
     window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:e2ee,__ucrVideoCounters:{lastRenderedAt:0},ucrRequestRemoteVideoKeyframe(){}},
     Date:{now:()=>st.now},setInterval:fn=>{st.tick=fn;return 1;},clearInterval(){}};
   st.requestAt=[];
+  c.mediaArbiter=mediaArbiter;
   vm.runInNewContext(helpers+healthSrc+"\nthis.start=ucrStartNativeRtpHealth;",c);
   st.c=c;st.e2ee=e2ee;st.start=()=>c.start(pc);st.start();
   st.step=async(n,mutate)=>{for(let i=0;i<n;i++){st.now+=1000;

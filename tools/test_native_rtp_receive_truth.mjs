@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Executes the ACTUAL native-RTP health owner (ucrStartNativeRtpHealth) and
 // endpoint gate against mocks. Regressions for audit findings P1-3/4/5/6/8
 // (field dumps 2026-12-09, Android + Windows, native E2EE RTP):
@@ -57,6 +58,7 @@ function harness({fingerprint=videoSelection,absentSince=0,cameraEnabled=true}={
     window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:e2ee,
       get __ucrVideoCounters(){return {lastRenderedAt:st.rendered};},ucrRequestRemoteVideoKeyframe:()=>st.hints++},
     Date:{now:()=>st.now},setInterval:fn=>{st.tick=fn;return 1;},clearInterval(){}};
+  c.mediaArbiter=mediaArbiter;
   vm.runInNewContext(cameraIntentSrc+healthSrc+"\nthis.start=ucrStartNativeRtpHealth;",c);
   c.start(pc);
   st.c=c;

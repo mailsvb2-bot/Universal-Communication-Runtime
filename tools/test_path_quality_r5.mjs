@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Connection-quality regression for the r5 field dumps (2026-12-09, Windows
 // Chrome PC + Android Chrome phone, native E2EE RTP):
 //  - the phone sat ~75 s on a pair that was "in-progress" in 44 % of ticks with
@@ -63,6 +64,7 @@ function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
     window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:e2ee,__ucrVideoCounters:{lastRenderedAt:0},ucrRequestRemoteVideoKeyframe(){}},
     Date:{now:()=>st.now},setInterval:fn=>{st.tick=fn;return 1;},clearInterval(){}};
   st.requestAt=[];
+  c.mediaArbiter=mediaArbiter;
   vm.runInNewContext(helpers+healthSrc+"\nthis.start=ucrStartNativeRtpHealth;",c);
   st.c=c;st.e2ee=e2ee;st.start=()=>c.start(pc);st.start();
   st.step=async(n,mutate)=>{for(let i=0;i<n;i++){st.now+=1000;

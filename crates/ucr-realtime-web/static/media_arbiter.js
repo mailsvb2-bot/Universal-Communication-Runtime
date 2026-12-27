@@ -1,0 +1,98 @@
+// Inputs are immutable snapshots. All clocks are milliseconds on the sampler clock.
+export const Mode = Object.freeze({
+  LOCKED: "AUDIO_ONLY_LOCKED", HOLD: "AUDIO_ONLY_HOLD",
+  SLIDE: "SLIDE_1FPS", BASE: "BASE_24K", HD: "ADAPTIVE_HD",
+});
+
+export function observeSpeech(previous, raw) {
+  const reset = !previous || raw.pairChanged || previous.pairId !== raw.pairId ||
+    previous.sender !== raw.audioSender || previous.repair !== raw.repair;
+  let loss = reset ? null : previous.loss;
+  let severeSince = reset ? null : previous.severeSince;
+  if (raw.pairId && raw.audioSender && raw.fresh && !raw.echo &&
+      Number.isFinite(raw.loss) && raw.loss >= 0 && raw.loss <= 1) {
+    loss = loss === null ? raw.loss : 0.35 * raw.loss + 0.65 * loss;
+    severeSince = raw.loss > 0.15 ? (severeSince ?? raw.now) : null;
+  }
+  return { pairId: raw.pairId, sender: raw.audioSender, repair: raw.repair, loss, severeSince };
+}
+
+// Tier readiness is cumulative only while each tier fits continuously.
+export function stableTier(current, candidate, readySince, now) {
+  while (candidate > current && now - readySince[candidate] < 10000) candidate--;
+  return candidate;
+}
+
+function delivery(raw) {
+  for (const sample of [raw.publisherMotion, raw.motionIngress, raw.fastIngress]) {
+    if (!sample || !Number.isInteger(sample.sent) || sample.sent < 8 ||
+        !Number.isInteger(sample.received) || sample.received < 0 ||
+        sample.received > sample.sent + 1 || !Number.isFinite(sample.at) ||
+        sample.at > raw.now || raw.now - sample.at > 450) continue;
+    if (raw.repair && (raw.repair.pairId !== raw.pairId ||
+        !Number.isFinite(sample.since) || !(sample.since >= raw.repair.at))) continue;
+    return Math.min(1, sample.received / sample.sent);
+  }
+  return null;
+}
+
+export function normalizeMetrics(raw, speech = observeSpeech(raw.previousSpeech, raw)) {
+  const uplinkDeliveryRatio = delivery(raw);
+  const inProgress = raw.pair === "in-progress";
+  const verified = inProgress && raw.repair?.kind === "handover" &&
+    raw.repair.pairId === raw.pairId && uplinkDeliveryRatio >= 0.90;
+  const routeAlive = !!raw.pairId && !raw.pairChanged && raw.dtls === "connected" &&
+    ["connected", "completed"].includes(raw.ice) && (raw.pair === "succeeded" || verified) &&
+    !!raw.audioSender && raw.audioSender === raw.previousAudioSender &&
+    !!raw.videoSender && raw.videoSender === raw.previousVideoSender;
+  const localAudioHealthy = !!raw.playout && !raw.queuePressure &&
+    Number.isFinite(raw.concealed) && raw.concealed >= 0 && raw.concealed < 10 &&
+    Number.isFinite(raw.jbMs) && raw.jbMs >= 0 && raw.jbMs < 300;
+  const budget = raw.bwe * (raw.share ?? 0.8) - raw.voiceWireBps;
+  return { routeAlive, localAudioHealthy, uplinkDeliveryRatio, smoothedSpeechLoss: speech.loss,
+    availableVideoBudgetBps: Number.isFinite(budget) ? Math.max(0, budget) : 0,
+    now: raw.now, bwe: raw.bwe, inProgress };
+}
+
+// The browser supplies its existing startup, probing and encoder limits as an
+// admission plan. Without a plan the machine chooses a profile from the budget.
+export function stepArbiter(state, signals) {
+  const { now, bwe, routeAlive, localAudioHealthy, uplinkDeliveryRatio: ratio,
+    smoothedSpeechLoss: loss, availableVideoBudgetBps: budget, admission } = signals;
+  const held = state?.held ? !(loss !== null && loss < 0.06 && ratio >= 0.92)
+    : loss >= 0.08 && ratio !== null && ratio < 0.90 && !admission?.handoverWindow && (!admission || admission.sustained);
+  const clean = routeAlive && localAudioHealthy && !signals.inProgress &&
+    loss !== null && loss < 0.02 && ratio >= 0.98 && budget >= 100000;
+  const cleanSince = clean ? (state?.cleanSince ?? now) : null;
+  const result = (mode, tier, cap, fps, reason) => ({mode, tier, cap, fps, reason, held, cleanSince});
+  const stop = reason => result(Mode.LOCKED, 0, 0, 0, reason);
+  if ((!routeAlive || !localAudioHealthy) && !admission?.protectedInterval && !admission?.partial)
+    return stop(!routeAlive ? "route-owner" : "local-speech");
+  if (held) return result(Mode.HOLD, 0, 0, 0, "speech-recovery");
+  if (admission?.voiceStarved) return stop("speech-starved");
+  if (admission?.paused && loss >= 0.08) return stop("speech-recovery");
+  const narrow = bwe >= 60000 && bwe <= 110000;
+  const moderate = loss >= 0.08 && loss <= 0.14 &&
+    (!admission || (admission.rawLoss >= 0.08 && admission.rawLoss <= 0.15));
+  if ((!admission || admission.canSlide) && (narrow ||
+      (!admission?.tier && (moderate || admission?.isolatedSpike)))) {
+    return result(Mode.SLIDE, 1, 16000, 2, "slide-mode");
+  }
+  if (admission?.tier === 0 || (!admission && budget < 24000)) return stop("admission");
+  if (admission ? admission.tier > 1 : clean && now - cleanSince >= 10000) {
+    return result(Mode.HD, admission?.tier ?? 2, Math.min(1500000, budget), 30, "tier");
+  }
+  return result(Mode.BASE, 1, 24000, budget >= 56000 ? 10 : 5, "base-picture");
+}
+
+// Loss may preserve a cadence the encoder already achieved, never raise it.
+export function baseCadence({bwe, voiceReserve, overheadPerFrame, repairing,
+    appliedFps, videoLoss, speechLoss, moderateReceive}) {
+  const clean = !repairing && videoLoss < 0.01;
+  if (!clean && !repairing && !(videoLoss < 0.05 && moderateReceive)) return 5;
+  const ceiling = clean ? (speechLoss !== null && speechLoss < 0.08 ? 10 : 8)
+    : Math.min(repairing ? 10 : 8, appliedFps ?? 5);
+  const room = bwe * (clean ? 0.8 : 0.75) - voiceReserve - 24000 - 4000;
+  const fps = Math.floor(room / overheadPerFrame);
+  return Number.isFinite(fps) ? Math.max(5, Math.min(ceiling, fps)) : 5;
+}
