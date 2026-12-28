@@ -907,22 +907,46 @@ await check("R17 clean hardware ramp, immediate speech rollback and PLI on the b
   await s.step(1);
   assert.equal(keys,1);
 });
-await check("R17 video loss interrupts the 2.5s software ramp and revokes 96k",async()=>{
+await check("R17 software ramp takes 2.5 seconds and a video loss revokes 96k",async()=>{
   const s=cameraWithReports(470000);
   await s.step(6);
   s.bwe=3100000;
-  await s.step(2);
-  s.videoLoss=0.01;
-  await s.step(1);
-  s.videoLoss=0;
   await s.step(3);
-  assert.equal(H(s).quality.target,1,"only two seconds since the first clean report");
+  assert.equal(H(s).quality.target,1);
   await s.step(1);
   assert.equal(H(s).quality.target,4);
   assert.equal(H(s).quality.audioCapBps,96000);
   s.videoLoss=0.01;
   await s.step(1);
   assert.equal(H(s).quality.audioCapBps,64000);
+});
+await check("R17 either loss resets both promotion windows and requires ten clean seconds",async()=>{
+  for(const metric of ["videoLoss","remoteLoss"]){
+    const s=cameraWithReports(470000);
+    const hw={isActive:()=>true,applyTargetBudget:async()=>{}};
+    s.camera.getSettings=()=>({width:1920,height:1080});
+    s.c.window.UcrWebCodecs={HardwareVideoPipeline:{forCamera:t=>t===s.camera?hw:null}};
+    await s.step(6);
+    s.bwe=3100000;
+    await s.step(2);
+    // Loss just before the accelerated upgrade, then another loss 8 s later.
+    for(let i=0;i<2;i++){
+      s[metric]=0.01;
+      await s.step(1);
+      assert.equal(H(s).quality.target,1,metric);
+      s[metric]=0;
+      await s.step(i?10:8);
+      assert.equal(H(s).quality.target,1,"no banked or accelerated window after "+metric);
+    }
+    await s.step(1);
+    if(metric==="remoteLoss"){
+      // Outbound speech pressure needs three clean reports before this tier
+      // is eligible to start its own ten-second capacity window.
+      assert.equal(H(s).quality.target,1);
+      await s.step(2);
+    }
+    assert.equal(H(s).quality.target,4,metric+" releases after ten eligible seconds");
+  }
 });
 await check("R17 high RTT retains ten-second promotion and missing BWE releases optional voice",async()=>{
   const s=cameraWithReports(470000);

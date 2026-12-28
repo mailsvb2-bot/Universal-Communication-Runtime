@@ -83,4 +83,66 @@ encoder.close();
 assert.equal(await pending, null);
 assert.equal(pipeline.currentProfile, null);
 assert.equal(HardwareVideoPipeline.forCamera(track), undefined);
+
+// Exercise the standalone capture loop too. It owns every input frame,
+// including paced, backpressured and late frames never handed to encode().
+let reads, encoders = 0, processors = 0, cancellations = 0;
+const inputs = [], encoded = [];
+globalThis.VideoEncoder = class {
+  static async isConfigSupported() { return {supported: true}; }
+  constructor() { encoders++; this.encodeQueueSize = 0; }
+  configure(config) { this.config = config; this.state = "configured"; }
+  encode(frame, {keyFrame}) {
+    assert.equal(frame.closed, 0);
+    encoded.push([this.config.width, this.config.height, keyFrame]);
+  }
+  close() { this.state = "closed"; }
+};
+globalThis.VideoDecoder = class {
+  static async isConfigSupported() { return {supported: true}; }
+};
+globalThis.EncodedVideoChunk = class {};
+globalThis.MediaStreamTrackProcessor = class {
+  constructor() { processors++; }
+  readable = {getReader: () => ({
+    read: () => new Promise(resolve => { reads = resolve; }),
+    cancel: () => { cancellations++; },
+  })};
+};
+function deliverFrame(timestamp) {
+  const frame = {timestamp, closed: 0, close() { this.closed++; }};
+  inputs.push(frame);
+  reads({value: frame, done: false});
+  return new Promise(resolve => setImmediate(resolve));
+}
+const capture = new HardwareVideoPipeline({sealChunk() {}, onEncodedPacket() {}});
+assert.equal(await capture.startSender(track, {codecs: ["vp8"]}), true);
+const original = capture.encoder, reader = capture.reader;
+let timestamp = 0, requests = 0;
+const requestKeyFrame = capture.requestKeyFrame.bind(capture);
+capture.requestKeyFrame = () => { requests++; requestKeyFrame(); };
+for (const [bps, width, height] of [[400000, 854, 480], [700000, 1280, 720], [1500000, 1920, 1080]]) {
+  await capture.applyTargetBudget(bps, 30);
+  assert.equal(capture.encoder, original);
+  assert.equal(capture.reader, reader);
+  assert.equal(original.state, "configured");
+  await deliverFrame(timestamp);
+  await deliverFrame(timestamp + 1000); // too soon
+  await deliverFrame(timestamp + 50000);
+  assert.deepEqual(encoded.slice(-2), [[width, height, true], [width, height, false]]);
+  timestamp += 100000;
+}
+original.encodeQueueSize = 3;
+await deliverFrame(timestamp);
+assert.equal(capture.droppedBackpressure, 1);
+assert.equal(encoded.length, 6);
+assert.equal(requests, 3);
+assert.equal(encoders, 1);
+assert.equal(processors, 1);
+await capture.stop();
+await deliverFrame(timestamp + 50000); // outstanding read resolves after cancellation
+assert.equal(cancellations, 1);
+assert.equal(original.state, "closed");
+assert.equal(inputs.length, 11);
+for (const frame of inputs) assert.equal(frame.closed, 1, "frame " + frame.timestamp + " closed exactly once");
 console.log("R17 premium quality, promotion windows and live profile changes passed");

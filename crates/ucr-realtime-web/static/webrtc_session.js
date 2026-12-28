@@ -2536,6 +2536,7 @@ function ucrStartNativeRtpHealth(pc){
   const audioTierBps=typeof UCR_AUDIO_TIER_BPS!=="undefined"?UCR_AUDIO_TIER_BPS:[24000,40000,48000,56000,64000];
   const tierFloors=typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"?UCR_VIDEO_TIER_FLOOR_BPS:[0,100000,300000,700000,1500000];
   const tierReadySince=tierFloors.map(()=>0),fastTierSince=tierFloors.map(()=>0);
+  let tierRecovery=null;
   let videoReadySince=0,videoReadyReportAt=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
   let voiceFirstOverlapOwner=null,videoReadyFloorOwner=null,deferredSpeechRelease=null,stationaryPause=null;
@@ -4213,9 +4214,10 @@ function ucrStartNativeRtpHealth(pc){
       // and the first clean report cannot inherit a fast window from a dip.
       const fastReadyAt=[];
       const hwVideoActive=!!hwPipeline?.isActive();
+      const canEarnTier=!promotionBlock&&(!tierRecovery||tierRecovery.since!==null);
       for(let i=1;i<tierReadySince.length;i++){
-        tierReadySince[i]=!promotionBlock&&i<=target?(tierReadySince[i]||now):0;
-        const hold=cleanCamera&&i<=target?mediaArbiter.computeTierHoldMs({
+        tierReadySince[i]=canEarnTier&&i<=target?(tierReadySince[i]||now):0;
+        const hold=!tierRecovery&&cleanCamera&&i<=target?mediaArbiter.computeTierHoldMs({
           ...link,requiredWireBps:reserve(Math.max(voiceCap,audioTierBps[i]))+tierFloors[i],
           rttMs:cur.rtt==null?null:cur.rtt*1000,hwVideoActive,cpuLimited:!!cur.videoCpuLimited,
           sinceRepairMs:repaired?now-repaired.at:Infinity,
@@ -4363,7 +4365,7 @@ function ucrStartNativeRtpHealth(pc){
           videoReadySince=videoReadyReportAt=0;
         }
         if(quality!==null&&target>quality){
-          target=mediaArbiter.stableTier(quality,target,tierReadySince,now,fastReadyAt);
+          target=tierRecovery?quality:mediaArbiter.stableTier(quality,target,tierReadySince,now,fastReadyAt);
         }
       }
     }
@@ -5579,6 +5581,24 @@ function ucrStartNativeRtpHealth(pc){
       now,pairId:selectedPairId,pairChanged:health.pairChanged,audioSender:cur.audioSender,
       repair:cur.verifiedRepair,loss:cur.aRemoteLoss,fresh:cur.aRemoteFresh,echo:cur.aRemoteEcho
     });
+    // Reset both promotion clocks at the sampler even if a pending sender
+    // write skips adaptation. A nonzero EWMA blocks acceleration, but its
+    // decaying tail is not another lost packet. Earn the normal ten seconds
+    // from the first clean report, restarting on any subsequent loss or gap.
+    const speechLossStarted=speechHistory.loss>0&&!(health.audio.ewmaRemoteSpeechLoss>0);
+    if(speechLossStarted||cur.aRemoteLoss>0||cur.vRemoteLoss>0){
+      tierReadySince.fill(0);fastTierSince.fill(0);
+      tierRecovery={since:null,video:cur.vRemoteLoss>0||!!tierRecovery?.video};
+    }else if(tierRecovery){
+      const quiet=cur.aRemoteLoss===0&&!cur.aRemoteEcho&&cur.aRemoteAgeMs<=1500&&
+        (!tierRecovery.video||cur.vRemoteLoss===0&&cur.vRemoteAgeMs<=1500)&&
+        !health.pairChanged&&!restarting&&prev&&now>=prev.at&&now-prev.at<=3000;
+      if(!quiet)tierRecovery.since=null;
+      else{
+        tierRecovery.since??=now;
+        if(now-tierRecovery.since>=10000)tierRecovery=null;
+      }
+    }
     health.audio.ewmaRemoteSpeechLoss=speechHistory.loss;
     // Observe pressure once at the normalized stats owner, even when a
     // pending camera/voice mutation prevents applying a decision this tick.
