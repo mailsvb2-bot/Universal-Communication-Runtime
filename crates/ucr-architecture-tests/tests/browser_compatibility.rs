@@ -9,19 +9,17 @@ fn read(path: &str) -> String {
 }
 
 fn assert_browser_workflow(workflow: &str) {
-    // Desktop Safari and iOS Simulator run on isolated macOS jobs.
     for browser in ["chrome", "edge", "firefox"] {
         assert!(
             workflow.contains(&format!("browser: {browser}")),
             "missing desktop browser matrix row {browser}"
         );
     }
-    // A real iOS simulator on a dedicated hosted VM is required, not a
-    // second host architecture whose runner availability blocks releases.
     assert!(
         workflow.contains("runner: [macos-15-intel]")
-            && !workflow.contains("continue-on-error: true"),
-        "real Safari must run on the supported Intel host without ignored failures",
+            && !workflow.contains("continue-on-error: true")
+            && workflow.matches("macos-15-intel]").count() == 1,
+        "real Safari must use one Intel lease without ignored failures",
     );
     assert!(
         workflow.contains("fail-fast: false")
@@ -29,46 +27,23 @@ fn assert_browser_workflow(workflow: &str) {
             && workflow.contains("if: always()"),
         "macOS Safari must preserve a mandatory fail-closed evidence gate",
     );
-    // Each macOS job must consume verified assets from the exact revision;
-    // never run the simulator after desktop WebDriver or Rust compilation.
-    let (_, safari_jobs) = workflow
-        .split_once("  desktop-safari:\n")
-        .expect("desktop Safari job");
-    let (desktop, remaining) = safari_jobs
+    let (build, consumers) = workflow
+        .split_once("  desktop-browser-smoke:\n")
+        .expect("one bundle owner and desktop matrix");
+    assert!(build.contains("  browser-media-bundle:\n"));
+    assert!(build.contains("sha256sum -c SHA256SUMS"));
+    assert!(build.contains("name: ucr-browser-media-${{ github.sha }}"));
+    assert_eq!(
+        workflow.matches("cargo install wasm-bindgen-cli").count(),
+        1
+    );
+    assert_eq!(workflow.matches("cargo build").count(), 1);
+    let (linux, safari_jobs) = consumers
         .split_once("  ios-safari-attempts:\n")
-        .expect("isolated simulator job");
-    let (ios, _) = remaining
-        .split_once("  ios-safari:\n")
-        .expect("evidence gate");
-    for job in [desktop, ios] {
-        assert!(job.contains("needs: desktop-browser-smoke"));
-        assert!(job.contains("name: ucr-browser-media-${{ github.sha }}"));
-        assert!(job.contains("shasum -a 256 -c SHA256SUMS"));
-        assert!(!job.contains("cargo build"));
-        assert!(!job.contains("cargo install"));
-    }
-    assert!(desktop.contains("Probe real Desktop Safari"));
-    assert!(!desktop.contains("ios_safari_probe_runner.py"));
-    assert!(ios.contains("ios_safari_probe_runner.py"));
-    assert!(ios.contains("--max-simulators 2"));
-    assert!(ios.contains("steps.ios_probe.outcome == 'success'"));
-    assert!(!ios.contains("safaridriver --enable"));
-    for proof in [
-        "Require real Desktop Safari WebDriver evidence",
-        "no successful REAL Desktop Safari WebDriver evidence",
-        "real-desktop-browser-webdriver-smoke",
-        "Require at least one valid real iOS Safari evidence artifact",
-        "no successful real iOS Safari simulator evidence",
-        "real-ios-simulator-safari-self-probe",
-        "and data.get(\"passed\") is True",
-        "if payload.get(\"passed\") is not True",
-        "probe.get(\"passed\") is not True",
-    ] {
-        assert!(
-            workflow.contains(proof),
-            "missing mandatory fail-closed Safari proof: {proof}",
-        );
-    }
+        .expect("actual simulator and desktop worker");
+    assert_eq!(linux.matches("needs: browser-media-bundle").count(), 3);
+    assert_eq!(linux.matches("sha256sum -c SHA256SUMS").count(), 3);
+    assert_safari_worker_and_evidence_gates(safari_jobs);
     for invariant in [
         "ubuntu-24.04",
         "macos-15-intel",
@@ -93,8 +68,6 @@ fn assert_browser_workflow(workflow: &str) {
         "DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer",
         "Verify pinned Xcode",
         "download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
-        "real-ios-simulator-safari-self-probe",
-        "no successful real iOS Safari simulator evidence",
         "ios_safari_probe_runner.py",
         "android_chrome_probe_runner.py",
     ] {
@@ -103,6 +76,47 @@ fn assert_browser_workflow(workflow: &str) {
             "missing browser workflow invariant {invariant}"
         );
     }
+}
+
+fn assert_safari_worker_and_evidence_gates(safari_jobs: &str) {
+    let (mac, gates) = safari_jobs
+        .split_once("  desktop-safari:\n")
+        .expect("independent desktop evidence gate");
+    assert!(mac.contains("needs: browser-media-bundle"));
+    assert!(mac.contains("name: ucr-browser-media-${{ github.sha }}"));
+    assert!(mac.contains("shasum -a 256 -c SHA256SUMS"));
+    assert!(!mac.contains("cargo build"));
+    assert!(!mac.contains("cargo install"));
+    let ios = mac
+        .find("ios_safari_probe_runner.py")
+        .expect("real mobile probe");
+    let cleanup = mac.find("--verify-shutdown").expect("verified shutdown");
+    let desktop = mac
+        .find("safaridriver --enable")
+        .expect("real desktop WebDriver");
+    assert!(ios < cleanup && cleanup < desktop);
+    assert!(mac.contains("--max-simulators 2"));
+    assert!(mac.contains("steps.ios_probe.outcome == 'success'"));
+    assert!(mac.contains("steps.safari_checksums.outcome == 'success'"));
+    assert!(mac.contains("steps.simulator_cleanup.outcome == 'success'"));
+    assert!(mac.contains("steps.desktop_probe.outcome == 'success'"));
+    assert!(mac.contains("Probe real Desktop Safari"));
+    let (desktop_gate, ios_gate) = gates
+        .split_once("  ios-safari:\n")
+        .expect("mandatory aggregate evidence gate");
+    assert!(desktop_gate.contains("needs: ios-safari-attempts"));
+    for gate in [desktop_gate, ios_gate] {
+        assert!(gate.contains("runs-on: ubuntu-24.04"));
+        assert!(gate.contains("if: always()"));
+        assert!(gate.contains("require_safari_evidence desktop"));
+        assert!(gate.contains(
+            "name: ucr-browser-compatibility-safari-attempt-macos-15-intel-${{ github.sha }}"
+        ));
+    }
+    assert!(ios_gate.contains("require_safari_evidence ios"));
+    assert!(ios_gate.contains(
+        "name: ucr-browser-compatibility-ios-safari-attempt-macos-15-intel-${{ github.sha }}"
+    ));
 }
 
 fn assert_desktop_probe(probe: &str) {
@@ -270,6 +284,23 @@ fn browser_compatibility_matrix_runs_real_desktop_and_simulator_backed_mobile_br
     let spec = read("spec/browser-compatibility.md");
 
     assert_browser_workflow(&workflow);
+    let evidence_gate = read("tools/require_safari_evidence.py");
+    for proof in [
+        "real-desktop-browser-webdriver-smoke",
+        "no successful REAL Desktop Safari WebDriver evidence",
+        "no successful real iOS Safari simulator evidence",
+        "validated_safari_evidence(path)",
+        "files == [path]",
+        "data.get(\"passed\") is True",
+        "data.get(\"failures\") == []",
+    ] {
+        assert!(
+            evidence_gate.contains(proof),
+            "missing mandatory Safari proof: {proof}"
+        );
+    }
+    assert!(ios_safari_runner.contains("device.get(\"state\") == \"Shutdown\""));
+    assert!(ios_safari_runner.contains("probe.get(\"passed\") is True"));
     assert_desktop_probe(&probe);
     assert_mobile_probe(&mobile_probe, &mobile_probe_js);
     assert_ios_probe_lifecycle(&ios_safari_runner, &mobile_probe);

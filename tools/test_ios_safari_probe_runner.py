@@ -93,6 +93,41 @@ class SimulatorBootTests(unittest.TestCase):
         self.assertTrue(all(call.kwargs["timeout"] > 0 for call in run.call_args_list))
 
 
+class SimulatorShutdownTests(unittest.TestCase):
+    @patch("tools.ios_safari_probe_runner.time.sleep")
+    @patch("tools.ios_safari_probe_runner.run")
+    def test_waits_until_every_device_is_shutdown(self, run, sleep):
+        from tools.ios_safari_probe_runner import verify_simulators_shutdown
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, ""),
+            subprocess.CompletedProcess([], 0, json.dumps(
+                {"devices": {"runtime": [{"state": "Booted"}, {"state": "Shutdown"}]}})),
+            subprocess.CompletedProcess([], 0, json.dumps(
+                {"devices": {"runtime": [{"state": "Shutdown"}, {"state": "Shutdown"}]}})),
+        ]
+        verify_simulators_shutdown()
+        self.assertEqual(run.call_count, 3)
+        sleep.assert_called_once_with(2)
+
+    @patch("tools.ios_safari_probe_runner.time.sleep")
+    @patch("tools.ios_safari_probe_runner.run")
+    def test_missing_malformed_active_or_unresponsive_proof_fails_closed(self, run, sleep):
+        from tools.ios_safari_probe_runner import verify_simulators_shutdown
+        for rejected in (
+            subprocess.CompletedProcess([], 0, "{}"),
+            subprocess.CompletedProcess([], 0, '{"devices":{"runtime":[]}}'),
+            subprocess.CompletedProcess([], 0, '{"devices":{"runtime":[{"state":"Booted"}]}}'),
+            subprocess.CompletedProcess([], 0, '{"devices":{"runtime":null}}'),
+            subprocess.TimeoutExpired("simctl", 15),
+        ):
+            with self.subTest(rejected=rejected):
+                run.reset_mock()
+                run.side_effect = [subprocess.CompletedProcess([], 0, "")] + [rejected] * 3
+                with self.assertRaisesRegex(RuntimeError, "shutdown not verified"):
+                    verify_simulators_shutdown()
+                self.assertEqual(run.call_count, 4)
+
+
 class NavigationBudgetTests(unittest.TestCase):
     @patch("tools.ios_safari_probe_runner.simulator_cleanup")
     @patch("tools.ios_safari_probe_runner.wait_for_listener")

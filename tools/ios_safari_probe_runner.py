@@ -140,6 +140,30 @@ def simulator_cleanup(udid: str) -> None:
     best_effort(["xcrun", "simctl", "shutdown", udid], timeout=20)
 
 
+def verify_simulators_shutdown() -> None:
+    """Before desktop WebDriver, require observed idle simulator state."""
+    best_effort(["xcrun", "simctl", "shutdown", "all"], timeout=20)
+    for attempt in range(3):
+        try:
+            result = run(["xcrun", "simctl", "list", "devices", "-j"], timeout=15)
+            devices = json.loads(result.stdout)["devices"]
+            if isinstance(devices, dict) and devices and all(
+                isinstance(group, list) for group in devices.values()
+            ):
+                rows = [device for group in devices.values() for device in group]
+                if rows and all(
+                    isinstance(device, dict) and device.get("state") == "Shutdown"
+                    for device in rows
+                ):
+                    print("All simulator devices verified Shutdown before desktop Safari")
+                    return
+        except (subprocess.SubprocessError, ValueError, TypeError, KeyError):
+            pass
+        if attempt < 2:
+            time.sleep(2)
+    raise RuntimeError("CoreSimulator shutdown not verified; desktop Safari cannot start")
+
+
 def recover_coresimulator() -> None:
     best_effort(["xcrun", "simctl", "shutdown", "all"], timeout=20)
     restart_coresimulator_control_plane()
@@ -373,13 +397,19 @@ def probe_device(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--output", type=Path)
+    mode.add_argument("--verify-shutdown", action="store_true")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--probe-timeout-seconds", type=int, default=210)
     parser.add_argument("--openurl-timeout-seconds", type=int, default=90)
     parser.add_argument("--open-attempts", type=int, default=4)
     parser.add_argument("--max-simulators", type=int, default=2)
     args = parser.parse_args()
+
+    if args.verify_shutdown:
+        verify_simulators_shutdown()
+        return 0
 
     candidates = available_iphones()
     if not candidates:
