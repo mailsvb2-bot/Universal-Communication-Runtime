@@ -2453,4 +2453,18 @@ await check("R20 actual camera path grants the new severe recovery hold only wit
   }
 });
 
+await check("R20 boundary decision never rearms on time, stale receipt or a route change", async () => {
+  let decision=mediaArbiter.stepSpeechBoundary(null,{freshClean:false,eligible:true});
+  assert.deepEqual(decision,{hold:true,used:true});
+  for(const now of [100,1500,10000]){
+    decision=mediaArbiter.stepSpeechBoundary(decision,{now,freshClean:false,eligible:true});
+    assert.deepEqual(decision,{hold:false,used:true});
+  }
+  decision=mediaArbiter.stepSpeechBoundary(decision,{freshClean:false,eligible:false,routeChanged:true});
+  assert.deepEqual(decision,{hold:false,used:true});
+  decision=mediaArbiter.stepSpeechBoundary(decision,{freshClean:true,eligible:false});
+  assert.deepEqual(decision,{hold:false,used:false});
+  assert.deepEqual(mediaArbiter.stepSpeechBoundary(decision,{freshClean:false,eligible:true}),{hold:true,used:true});
+});
+
 assert.equal(failures.length, 0, failures.join("\n"));

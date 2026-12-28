@@ -6131,6 +6131,71 @@ fn direct_audio_route(
     Some((subscriber, receiver))
 }
 
+/// A direct numeric receipt must not combine observations that were taken on
+/// different live subscriber legs. Capture the canonical route before reading
+/// any individual observation, then revalidate after all independent reads.
+/// This fence does not create routing authority or renew report clocks.
+struct AudioReceiptScope {
+    subscriber: String,
+    receiver: Arc<RtpEndpoint>,
+    stamp: LegStamp,
+    stream_revision: u64,
+}
+
+impl AudioReceiptScope {
+    fn capture(id: &str, publisher: &Arc<RtpEndpoint>) -> Option<Self> {
+        let (subscriber, receiver) = direct_audio_route(id, publisher)?;
+        let stream = publisher.feedback(RtpRouteKind::Audio);
+        let stream_revision = stream.binding_revision.load(Ordering::Acquire);
+        let stamp = {
+            let history = receiver.audio_history.lock().ok()?;
+            let stamp = history.stamp(publisher, &receiver);
+            valid_history_leg(
+                &history,
+                (id, publisher),
+                (&subscriber, &receiver),
+                RtpRouteKind::Audio,
+                stamp,
+            )
+            .then_some(stamp)?
+        };
+        let scope = Self {
+            subscriber,
+            receiver,
+            stamp,
+            stream_revision,
+        };
+        scope.current(id, publisher).then_some(scope)
+    }
+
+    fn current(&self, id: &str, publisher: &Arc<RtpEndpoint>) -> bool {
+        let stream = publisher.feedback(RtpRouteKind::Audio);
+        stream.ssrc.load(Ordering::Acquire) != 0
+            && stream.binding_revision.load(Ordering::Acquire) == self.stream_revision
+            && direct_audio_route(id, publisher).is_some_and(|(subscriber, receiver)| {
+                subscriber == self.subscriber && Arc::ptr_eq(&receiver, &self.receiver)
+            })
+            && self
+                .receiver
+                .audio_history
+                .lock()
+                .ok()
+                .is_some_and(|history| {
+                    valid_history_leg(
+                        &history,
+                        (id, publisher),
+                        (&self.subscriber, &self.receiver),
+                        RtpRouteKind::Audio,
+                        self.stamp,
+                    )
+                })
+    }
+
+    fn matches(&self, receiver: &Arc<RtpEndpoint>, stamp: LegStamp) -> bool {
+        Arc::ptr_eq(&self.receiver, receiver) && self.stamp == stamp
+    }
+}
+
 #[derive(Clone)]
 struct AudioDownlinkObservation {
     receiver: Arc<RtpEndpoint>,
@@ -6477,6 +6542,7 @@ fn audio_receipt_provenance_with_twcc(
 ) -> crate::e2ee_bridge::AudioReceiptProvenance {
     let stream = publisher.feedback(RtpRouteKind::Audio);
     let motion_revision = stream.binding_revision.load(Ordering::Acquire);
+    let scope = AudioReceiptScope::capture(id, publisher);
     let transmitted = (mode >= 4)
         .then(|| transmitted_audio_provenance(id, publisher, now))
         .flatten();
@@ -6532,34 +6598,54 @@ fn audio_receipt_provenance_with_twcc(
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
-    let exact_audio_interval = if mode >= 6 && (mixed.is_none() || same_leg) {
+    let exact_audio_interval = if mode >= 6 && (transmitted.is_none() || same_leg) {
         downlink.and_then(|row| row.interval)
     } else {
         None
     };
+    let video = (mode >= 5)
+        .then(|| direct_video_observation(id, publisher, now))
+        .flatten();
+    let publisher_motion = (mode >= 7)
+        .then(|| {
+            let ingress = stream.audio_ingress.lock().ok()?;
+            if stream.ssrc.load(Ordering::Acquire) == 0
+                || stream.binding_revision.load(Ordering::Acquire) != motion_revision
+                || publisher.ingress_epoch() != (generation, epoch)
+            {
+                return None;
+            }
+            ingress.motion_window((generation, epoch), now)
+        })
+        .flatten();
+    let coherent = scope.as_ref().is_some_and(|scope| {
+        scope.stream_revision == motion_revision
+            && scope.stamp.generations.0 == generation
+            && scope.stamp.epoch.0 == epoch
+            && scope.current(id, publisher)
+            && transmitted
+                .as_ref()
+                .is_none_or(|row| scope.matches(&row.receiver, row.stamp))
+            && downlink.is_none_or(|row| scope.matches(&row.receiver, row.stamp))
+    });
     crate::e2ee_bridge::AudioReceiptProvenance {
         generation,
         epoch,
-        downlink: downlink.map(|row| (row.fraction, row.age_ms)),
-        downlink_serial: downlink.map_or(0, |row| row.serial),
-        merge,
-        mixed,
-        audio_interval: exact_audio_interval,
-        publisher_motion: (mode >= 7)
-            .then(|| {
-                let ingress = stream.audio_ingress.lock().ok()?;
-                if stream.ssrc.load(Ordering::Acquire) == 0
-                    || stream.binding_revision.load(Ordering::Acquire) != motion_revision
-                    || publisher.ingress_epoch() != (generation, epoch)
-                {
-                    return None;
-                }
-                ingress.motion_window((generation, epoch), now)
-            })
-            .flatten(),
-        video: (mode >= 5)
-            .then(|| direct_video_observation(id, publisher, now))
-            .flatten(),
+        downlink: if coherent {
+            downlink.map(|row| (row.fraction, row.age_ms))
+        } else {
+            None
+        },
+        downlink_serial: if coherent {
+            downlink.map_or(0, |row| row.serial)
+        } else {
+            0
+        },
+        merge: if coherent { merge } else { None },
+        mixed: if coherent { mixed } else { None },
+        audio_interval: if coherent { exact_audio_interval } else { None },
+        publisher_motion,
+        video: if coherent { video } else { None },
     }
 }
 
@@ -6617,9 +6703,11 @@ async fn relay_subscriber_loss(
                     let provenance = (mode >= 3).then(|| {
                         audio_receipt_provenance(&id, &publisher, mode, generation, epoch, now)
                     });
-                    if mode < 3
-                        || (generation == publisher.transport_generation.load(Ordering::Acquire)
-                            && epoch == publisher.feedback_epoch.load(Ordering::Acquire))
+                    if receipt_allowed(&id, &publisher)
+                        && (mode < 3
+                            || (generation
+                                == publisher.transport_generation.load(Ordering::Acquire)
+                                && epoch == publisher.feedback_epoch.load(Ordering::Acquire)))
                     {
                         let dispatch = receipts
                             .report(
@@ -11400,6 +11488,76 @@ mod tests {
         HUB.lock().unwrap().remove(&src);
         HUB.lock().unwrap().remove(&dst);
         ROUTES.lock().unwrap().remove(&src);
+    }
+
+    #[test]
+    fn r20_receipt_scope_rejects_rebinding_and_mismatched_epoch_before_serialization() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("r20-receipt-source");
+        let target = id("r20-receipt-target");
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        let feedback = AudioDownlinkFeedback::default();
+        feedback.bind(src.clone(), &publisher).unwrap();
+        publisher.audio_feedback.bind(17);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), publisher.clone());
+            hub.insert(dst.clone(), subscriber.clone());
+        }
+        let admit = || {
+            set_rtp_routes(
+                &source,
+                Some(vec![target.clone()]),
+                None,
+                None,
+                Some(Arc::new(|_| true)),
+            )
+        };
+        admit();
+        record_bound_test_audio_loss((&src, &publisher), (&dst, &subscriber), 46, 1000);
+        feedback
+            .snapshot(1010)
+            .unwrap()
+            .record_write(0, 46, 100, 1020);
+        let original = AudioReceiptScope::capture(&src, &publisher).unwrap();
+        let proved = audio_receipt_provenance_with_twcc(&src, &publisher, 7, 0, 0, 1030, false);
+        assert_eq!(proved.downlink.map(|row| row.0), Some(46));
+        assert_eq!(proved.merge.unwrap().merged, 46);
+        assert!(original.current(&src, &publisher));
+
+        // A caller whose dispatch epoch was already retired cannot serialize
+        // otherwise genuine current direct observations under that old header.
+        let wrong = audio_receipt_provenance_with_twcc(&src, &publisher, 7, 0, 1, 1030, false);
+        assert_eq!(wrong.downlink, None);
+        assert_eq!(wrong.downlink_serial, 0);
+        assert!(wrong.merge.is_none() && wrong.mixed.is_none() && wrong.audio_interval.is_none());
+        assert!(wrong.publisher_motion.is_none() && wrong.video.is_none());
+
+        // Same SSRC rebind is a new publisher observation owner; same numeric
+        // session/SSRC does not make the old capsule safe.
+        publisher.audio_feedback.bind(17);
+        assert!(!original.current(&src, &publisher));
+        record_bound_test_audio_loss((&src, &publisher), (&dst, &subscriber), 46, 1040);
+        let rebound = AudioReceiptScope::capture(&src, &publisher).unwrap();
+        assert!(rebound.current(&src, &publisher));
+        subscriber.feedback_epoch.fetch_add(1, Ordering::Release);
+        assert!(!rebound.current(&src, &publisher));
+        record_bound_test_audio_loss((&src, &publisher), (&dst, &subscriber), 46, 1050);
+        let rotated = AudioReceiptScope::capture(&src, &publisher).unwrap();
+        assert!(rotated.current(&src, &publisher));
+        let other = Arc::new(RtpEndpoint::new(Weak::new()));
+        HUB.lock().unwrap().insert(dst.clone(), other);
+        assert!(!rotated.current(&src, &publisher));
+        HUB.lock().unwrap().insert(dst.clone(), subscriber.clone());
+        set_rtp_routes(&source, None, None, None, None);
+        assert!(!rotated.current(&src, &publisher));
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
     }
 
     #[test]

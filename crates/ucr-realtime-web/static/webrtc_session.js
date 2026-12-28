@@ -2553,7 +2553,7 @@ function ucrStartNativeRtpHealth(pc){
   let borderlineBaseHold=null;
   let startupBorderlineHold=null,borrowedVisualHold=null,heldSpeechObservation=null,motionFloorProof=null,mixedFloorUsed=null;
   let sparseVideoLossHold=null,sparseVideoLossUsed=false;
-  let boundaryLossUsed=false;
+  let speechBoundaryState=null;
   let floorPause=null,canonicalReturnSince=0,canonicalWireLowSince=0,canonicalWireLowTicks=0,verificationBoundActive=false,canonicalOwnerSender=null,canonicalOwnerTrack=null,canonicalLastVeto=null;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
@@ -4018,8 +4018,8 @@ function ucrStartNativeRtpHealth(pc){
     // A one-second speech interval can straddle 8% by less than one
     // packet (4/48), or a single RR step (21/256). Keep only the live
     // 24k floor for one decision. Never count it as clean admission proof.
-    if(canonicalSpeechHealthy&&cur.aRemoteFresh&&canonicalLoss<0.05&&
-       !health.audio.lossPressure&&canonicalConcealmentOk)boundaryLossUsed=false;
+    const freshBoundaryClean=canonicalSpeechHealthy&&cur.aRemoteFresh&&canonicalLoss<0.05&&
+       !health.audio.lossPressure&&canonicalConcealmentOk;
     // A publisher RR written just after verification can cover the
     // outage. A newer full SFU window and an independent subscriber
     // interval must BOTH show recovery. Spend the same one-shot hold as
@@ -4200,7 +4200,7 @@ function ucrStartNativeRtpHealth(pc){
       priorPlayout.concealed<5&&canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08&&
       canonicalRecv.received>=30&&playout?.concealedPct>=10&&
       playout.concealedPct<10+100/(canonicalRecv.received+canonicalRecv.lost);
-    const boundaryLossHold=outboundLevel>0&&!boundaryLossUsed&&
+    const boundaryEligible=outboundLevel>0&&
       canonicalFlowing&&quality===1&&health.quality.videoCapBps===startupCameraBps&&
       (canonicalTransportOk&&cur.pair==="succeeded"||postRepairCheck||consentDelivery)&&canonicalWireRawOk&&
       (postRepairCheck||consentDelivery||repairDelivery||pooledDelivery||newerDelivery||matchedReportGap||
@@ -4208,7 +4208,10 @@ function ucrStartNativeRtpHealth(pc){
       health.audio.freshPlayout&&!health.audio.queuePressure&&
       !health.audio.lossUncertain&&(canonicalConcealmentOk||receiveEdge)&&health.neteq.last.jbMs<300&&
       health.neteq.last.discarded===0&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<(matchedReportGap?(completeInterval?0.2:0.08):0.05)&&videoLossCap>=1;
-    if(boundaryLossHold)boundaryLossUsed=true;
+    speechBoundaryState=mediaArbiter.stepSpeechBoundary(speechBoundaryState,{
+      freshClean:freshBoundaryClean,eligible:!!boundaryEligible,
+    });
+    const boundaryLossHold=speechBoundaryState.hold;
     // The other endpoint can disappear briefly while our own path
     // keeps delivering. NetEq then conceals *incoming* audio. Pausing
     // this sender cannot repair that gap and prevents the SFU from

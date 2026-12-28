@@ -153,6 +153,15 @@ export function evaluateSpeechBoundary({
   return {remote: !!remote, local: !!local, holdOnly: !!(remote || local)};
 }
 
+// A transient recovery exception is a one-shot transition, not a clean
+// channel or a reusable timer. Only an independently fresh clean observation
+// rearms it; changing route, repeated feedback or waiting cannot do so.
+export function stepSpeechBoundary(previous, {freshClean, eligible}) {
+  const used = previous?.used === true && !freshClean;
+  const hold = eligible === true && !used;
+  return {hold, used: used || hold};
+}
+
 // Choose the wire target before applying signalling hysteresis. Never infer a
 // clean channel from missing feedback or spend unobserved packet savings.
 export function selectVoicePacketization({
@@ -368,5 +377,5 @@ export const UcrMediaArbiter = Object.freeze({
   computeTierHoldMs, selectPremiumVoiceBps,
   Mode, observeSpeech, stableTier, normalizeMetrics, stepArbiter, baseCadence, primedCadenceLimit,
   VOICE_HEADER_BYTES, BASE_CAMERA_FRAMING_BPS, WIRE_ADMIT_SHARE, WIRE_HOLD_SHARE, WIRE_HEALTHY_HOLD_SHARE,
-  computeVoiceWireBps, evaluateBaseCameraWire, evaluateSpeechQuorum, evaluateSpeechRecovery, evaluateSpeechBoundary, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
+  computeVoiceWireBps, evaluateBaseCameraWire, evaluateSpeechQuorum, evaluateSpeechRecovery, evaluateSpeechBoundary, stepSpeechBoundary, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
 });
