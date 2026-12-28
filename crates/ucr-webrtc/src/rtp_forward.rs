@@ -6531,6 +6531,23 @@ fn audio_receipt_provenance(
     )
 }
 
+fn current_publisher_motion(
+    publisher: &RtpEndpoint,
+    revision: u64,
+    epoch: (u64, u64),
+    now: u64,
+) -> Option<crate::e2ee_bridge::PublisherMotionInterval> {
+    let stream = publisher.feedback(RtpRouteKind::Audio);
+    let ingress = stream.audio_ingress.lock().ok()?;
+    if stream.ssrc.load(Ordering::Acquire) == 0
+        || stream.binding_revision.load(Ordering::Acquire) != revision
+        || publisher.ingress_epoch() != epoch
+    {
+        return None;
+    }
+    ingress.motion_window(epoch, now)
+}
+
 fn audio_receipt_provenance_with_twcc(
     id: &str,
     publisher: &Arc<RtpEndpoint>,
@@ -6607,16 +6624,7 @@ fn audio_receipt_provenance_with_twcc(
         .then(|| direct_video_observation(id, publisher, now))
         .flatten();
     let publisher_motion = (mode >= 7)
-        .then(|| {
-            let ingress = stream.audio_ingress.lock().ok()?;
-            if stream.ssrc.load(Ordering::Acquire) == 0
-                || stream.binding_revision.load(Ordering::Acquire) != motion_revision
-                || publisher.ingress_epoch() != (generation, epoch)
-            {
-                return None;
-            }
-            ingress.motion_window((generation, epoch), now)
-        })
+        .then(|| current_publisher_motion(publisher, motion_revision, (generation, epoch), now))
         .flatten();
     let coherent = scope.as_ref().is_some_and(|scope| {
         scope.stream_revision == motion_revision
@@ -11514,7 +11522,7 @@ mod tests {
                 None,
                 None,
                 Some(Arc::new(|_| true)),
-            )
+            );
         };
         admit();
         record_bound_test_audio_loss((&src, &publisher), (&dst, &subscriber), 46, 1000);

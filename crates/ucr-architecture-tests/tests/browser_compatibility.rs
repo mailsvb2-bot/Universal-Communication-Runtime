@@ -43,6 +43,42 @@ fn assert_browser_workflow(workflow: &str) {
         .expect("actual simulator and desktop worker");
     assert_eq!(linux.matches("needs: browser-media-bundle").count(), 3);
     assert_eq!(linux.matches("sha256sum -c SHA256SUMS").count(), 3);
+    assert_safari_worker_and_evidence_gates(safari_jobs);
+    for invariant in [
+        "ubuntu-24.04",
+        "macos-15-intel",
+        "safaridriver --enable",
+        "browser_compatibility_probe.py",
+        "wasm-bindgen-cli --version 0.2.128 --locked",
+        "--manifest-path crates/ucr-endpoint-wasm/Cargo.toml",
+        "--target web",
+        "--out-name ucr_endpoint_wasm",
+        "upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+        "name: mobile-android-chrome",
+        "google_apis_playstore;x86_64",
+        "pm path com.android.chrome",
+        "adb reverse tcp:8765 tcp:8765",
+        "android_chrome_probe_runner.py",
+        "--navigation-attempts 4",
+        "--evidence-wait-seconds 40",
+        "name: mobile-ios-safari",
+        "Probe real Desktop Safari",
+        "Require real Desktop Safari WebDriver evidence",
+        "ios-safari-attempts",
+        "DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer",
+        "Verify pinned Xcode",
+        "download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+        "ios_safari_probe_runner.py",
+        "android_chrome_probe_runner.py",
+    ] {
+        assert!(
+            workflow.contains(invariant),
+            "missing browser workflow invariant {invariant}"
+        );
+    }
+}
+
+fn assert_safari_worker_and_evidence_gates(safari_jobs: &str) {
     let (mac, gates) = safari_jobs
         .split_once("  desktop-safari:\n")
         .expect("independent desktop evidence gate");
@@ -81,38 +117,6 @@ fn assert_browser_workflow(workflow: &str) {
     assert!(ios_gate.contains(
         "name: ucr-browser-compatibility-ios-safari-attempt-macos-15-intel-${{ github.sha }}"
     ));
-    for invariant in [
-        "ubuntu-24.04",
-        "macos-15-intel",
-        "safaridriver --enable",
-        "browser_compatibility_probe.py",
-        "wasm-bindgen-cli --version 0.2.128 --locked",
-        "--manifest-path crates/ucr-endpoint-wasm/Cargo.toml",
-        "--target web",
-        "--out-name ucr_endpoint_wasm",
-        "upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
-        "name: mobile-android-chrome",
-        "google_apis_playstore;x86_64",
-        "pm path com.android.chrome",
-        "adb reverse tcp:8765 tcp:8765",
-        "android_chrome_probe_runner.py",
-        "--navigation-attempts 4",
-        "--evidence-wait-seconds 40",
-        "name: mobile-ios-safari",
-        "Probe real Desktop Safari",
-        "Require real Desktop Safari WebDriver evidence",
-        "ios-safari-attempts",
-        "DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer",
-        "Verify pinned Xcode",
-        "download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
-        "ios_safari_probe_runner.py",
-        "android_chrome_probe_runner.py",
-    ] {
-        assert!(
-            workflow.contains(invariant),
-            "missing browser workflow invariant {invariant}"
-        );
-    }
 }
 
 fn assert_desktop_probe(probe: &str) {
