@@ -3902,14 +3902,11 @@ function ucrStartNativeRtpHealth(pc){
     const canonicalRecv=cur.inboundPacketInterval;
     const canonicalRecvRatio=canonicalRecv?.exact&&Number.isInteger(canonicalRecv.received)&&Number.isInteger(canonicalRecv.lost)&&
       canonicalRecv.received+canonicalRecv.lost>0?canonicalRecv.lost/(canonicalRecv.received+canonicalRecv.lost):null;
-    const canonicalSevereReceive=!!health.audio.lossPressure&&(canonicalRecvRatio===null||canonicalRecvRatio>0.08||health.audio.lossUncertain);
     const canonicalConcealmentOk=Number.isFinite(health.neteq?.last?.concealedPct)&&health.neteq.last.concealedPct<10;
     // A single NetEq adjustment can preserve a flowing camera. It cannot
     // authorize a paused camera or override an independent severe receive loss.
     const startupConcealmentHold=!canonicalConcealmentOk&&startupPlayoutWindows===1&&
       existingCamera&&quality!==0&&signals.localAudioHealthy&&!health.audio.lossPressure;
-    const canonicalLocalOk=!canonicalSevereReceive&&signals.localAudioHealthy&&
-      (canonicalConcealmentOk||startupConcealmentHold);
     const canonicalRouteSince=repaired?repaired.at:0;
     const canonicalFresh=sample=>!!sample&&Number.isFinite(sample.at)&&now>=sample.at&&now-sample.at<=450&&
       (!canonicalRouteSince||(Number.isFinite(sample.since)&&sample.since>=canonicalRouteSince))&&
@@ -3921,14 +3918,18 @@ function ucrStartNativeRtpHealth(pc){
     const canonicalDeliveryOk=canonicalDeliveryMeasured&&(canonicalDeliveryRatio>=0.92||handoverInProgress&&handoverDelivery);
     const canonicalLoss=cur.aRemoteLoss;
     const canonicalEcho=!!cur.aRemoteEcho||cur.aRemoteRepeatedHeld===true;
-    const canonicalSpike=canonicalLoss!==null&&canonicalLoss>=0.08&&canonicalLoss<0.12&&
-      severeLossTicks<=1&&canonicalDeliveryMeasured&&canonicalDeliveryRatio>=0.95;
-    const canonicalEchoHeld=canonicalEcho&&canonicalLoss!==null&&canonicalLoss<0.12&&
-      (quality===1||quality===null)&&canonicalDeliveryOk;
-    const canonicalRemoteOk=canonicalLoss!==null&&(canonicalLoss<0.08||provedSpeechSpike||canonicalSpike||canonicalEchoHeld);
+    const speechQuorum=mediaArbiter.evaluateSpeechQuorum({
+      transportOk:canonicalTransportOk,localHealthy:signals.localAudioHealthy,
+      receiveLossRatio:canonicalRecvRatio,receivePressure:health.audio.lossPressure,
+      receiveUncertain:health.audio.lossUncertain,concealmentOk:canonicalConcealmentOk,
+      startupConcealmentHold,remoteLoss:canonicalLoss,remoteEcho:canonicalEcho,severeLossTicks,
+      deliveryMeasured:canonicalDeliveryMeasured,deliveryRatio:canonicalDeliveryRatio,
+      deliveryOk:canonicalDeliveryOk,quality,provedSpeechSpike,
+    });
+    const {severeReceive:canonicalSevereReceive,localOk:canonicalLocalOk,
+      remoteOk:canonicalRemoteOk,healthy:canonicalSpeechHealthy}=speechQuorum;
     // Use the same wire contract for hold, restart, voice packetization and diagnostics.
     const baseVoiceReserve=reserve(Math.max(voiceCap,audioTierBps[0]));
-    const canonicalSpeechHealthy=canonicalTransportOk&&canonicalLocalOk&&canonicalRemoteOk&&canonicalDeliveryOk;
     const baseWireEval=mediaArbiter.evaluateBaseCameraWire({
       bwe:validBwe?bwe:0,voiceReserveBps:baseVoiceReserve,cameraBps:startupCameraBps,
       active:existingCamera&&quality>=1,speechHealthy:canonicalSpeechHealthy,
@@ -4019,29 +4020,18 @@ function ucrStartNativeRtpHealth(pc){
     // 24k floor for one decision. Never count it as clean admission proof.
     if(canonicalSpeechHealthy&&cur.aRemoteFresh&&canonicalLoss<0.05&&
        !health.audio.lossPressure&&canonicalConcealmentOk)boundaryLossUsed=false;
-    const remoteEdge=(canonicalVeto==="remote-speech"||canonicalVeto===null&&provedSpeechSpike)&&cur.aRemoteFresh&&!canonicalEcho&&
-      severeLossTicks===1&&canonicalLoss>=0.08&&canonicalLoss<=Math.ceil(0.08*256)/256&&
-      repaired?.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=2500&&
-      canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08;
     // A publisher RR written just after verification can cover the
     // outage. A newer full SFU window and an independent subscriber
     // interval must BOTH show recovery. Spend the same one-shot hold as
     // a rounding edge, never change the loss level or admit a camera.
-    const recoveredSpike=canonicalVeto==="remote-speech"&&firstAdverseReport&&severeLossTicks===1&&
-      cur.aRemoteFresh&&!canonicalEcho&&canonicalLoss>=0.08&&canonicalLoss<0.12&&
-      repaired?.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=2500&&
-      canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08&&cur.vRemoteLoss===0&&
-      mixed?.reportSerial>0&&mixed.heldSerial===0&&mixed.raw===mixed.merged&&mixed.raw/256===canonicalLoss&&
-      typeof receipt.publisherGeneration==="bigint"&&mixed.publisherGeneration===receipt.publisherGeneration&&
-      typeof receipt.publisherEpoch==="bigint"&&mixed.publisherEpoch===receipt.publisherEpoch&&
-      mixed.observedAt>=repaired.at&&mixed.observedAt-repaired.at<=450&&now-mixed.observedAt<=1500&&
-      Number.isInteger(mixed.expected)&&mixed.expected>=30&&Number.isInteger(mixed.received)&&
-      Math.floor(256*(mixed.expected-mixed.received)/mixed.expected)===mixed.raw&&
-      canonicalDeliverySample===currentPublisherMotion&&arbiterPubMotion&&currentPublisherMotion.sent>=30&&
-      currentPublisherMotion.at-mixed.observedAt>=500&&canonicalDeliveryRatio>mixed.received/mixed.expected&&
-      direction?.fraction===0&&audioInterval?.serial>0&&audioInterval.serial===direction.serial&&
-      audioInterval.lost===0&&audioInterval.expected>=8&&audioInterval.observedAt===direction.observedAt&&
-      direction.observedAt>mixed.observedAt&&now>=direction.observedAt&&now-direction.observedAt<=450;
+    const recoveredSpike=mediaArbiter.evaluateSpeechRecovery({
+      veto:canonicalVeto,firstAdverse:firstAdverseReport,severeLossTicks,
+      fresh:cur.aRemoteFresh,echo:canonicalEcho,remoteLoss:canonicalLoss,receiveRatio:canonicalRecvRatio,
+      videoLoss:cur.vRemoteLoss,now,repairAt:repaired?.at,repairCurrent:repaired?.pairId===selectedPairId,
+      mixed,generation:receipt?.publisherGeneration,epoch:receipt?.publisherEpoch,
+      publisher:currentPublisherMotion,publisherCurrent:canonicalDeliverySample===currentPublisherMotion&&arbiterPubMotion,
+      deliveryRatio:canonicalDeliveryRatio,direction,interval:audioInterval,
+    });
     // Distinguish a held subscriber fraction from new uplink loss.
     // The full one-packet tolerance requires both SFU measurements to
     // show zero outgoing loss. Local playout and the one-shot limit stay binding.
@@ -4058,10 +4048,11 @@ function ucrStartNativeRtpHealth(pc){
       receipt.merge.publisherGeneration===receipt.publisherGeneration&&receipt.merge.publisherEpoch!=null&&
       receipt.merge.publisherEpoch===receipt.publisherEpoch&&arbiterLosslessUplink&&
       canonicalDeliverySample===receipt.publisherMotion&&cur.vRemoteLoss===0;
-    const localEdge=canonicalVeto==="local-speech"&&canonicalRecvRatio>0.08&&
-      canonicalRecv.lost<=Math.ceil(0.08*(canonicalRecv.received+canonicalRecv.lost))&&
-      (cleanPublisher?canonicalRecvRatio<0.10:
-        canonicalRecvRatio<0.09&&canonicalLoss!==null&&canonicalLoss<0.08&&canonicalDeliveryRatio>=0.92);
+    const speechBoundary=mediaArbiter.evaluateSpeechBoundary({
+      veto:canonicalVeto,provedSpeechSpike,remoteFresh:cur.aRemoteFresh,remoteEcho:canonicalEcho,severeLossTicks,
+      remoteLoss:canonicalLoss,repairCurrent:repaired?.pairId===selectedPairId,repairAt:repaired?.at,now,
+      receiveRatio:canonicalRecvRatio,receiveInterval:canonicalRecv,cleanPublisher,deliveryRatio:canonicalDeliveryRatio,
+    });
     // A short sample compares local sealing with SFU delivery on different
     // clocks. Only the immediately preceding stats interval can back a
     // downshift when these disagree. Never carry this across a route,
@@ -4213,7 +4204,7 @@ function ucrStartNativeRtpHealth(pc){
       canonicalFlowing&&quality===1&&health.quality.videoCapBps===startupCameraBps&&
       (canonicalTransportOk&&cur.pair==="succeeded"||postRepairCheck||consentDelivery)&&canonicalWireRawOk&&
       (postRepairCheck||consentDelivery||repairDelivery||pooledDelivery||newerDelivery||matchedReportGap||
-        (remoteEdge||recoveredSpike||localEdge||receiveEdge)&&canonicalDeliveryOk&&canonicalDeliverySample.sent>=30)&&
+        (speechBoundary.holdOnly||recoveredSpike||receiveEdge)&&canonicalDeliveryOk&&canonicalDeliverySample.sent>=30)&&
       health.audio.freshPlayout&&!health.audio.queuePressure&&
       !health.audio.lossUncertain&&(canonicalConcealmentOk||receiveEdge)&&health.neteq.last.jbMs<300&&
       health.neteq.last.discarded===0&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<(matchedReportGap?(completeInterval?0.2:0.08):0.05)&&videoLossCap>=1;

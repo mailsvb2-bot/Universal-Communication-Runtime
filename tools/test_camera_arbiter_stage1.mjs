@@ -2376,4 +2376,81 @@ await check("R18 exact main UDP 5/180: one-packet bidirectional receive boundary
   }
 });
 
+await check("R20 directional quorum never treats reverse playout as proof of remote speech", async () => {
+  const clean = {
+    transportOk:true,localHealthy:true,receiveLossRatio:0,receivePressure:false,
+    receiveUncertain:false,concealmentOk:true,startupConcealmentHold:false,
+    remoteLoss:0,remoteEcho:false,severeLossTicks:0,deliveryMeasured:true,
+    deliveryRatio:1,deliveryOk:true,quality:1,provedSpeechSpike:false,
+  };
+  assert.equal(mediaArbiter.evaluateSpeechQuorum(clean).healthy,true);
+  for (const edit of [
+    {remoteLoss:46/256,severeLossTicks:1},
+    {remoteLoss:46/256,severeLossTicks:2},
+    {remoteLoss:null}, {remoteLoss:NaN}, {deliveryOk:false}, {transportOk:false},
+    {receivePressure:true,receiveLossRatio:0.11}, {concealmentOk:false},
+  ]) assert.equal(mediaArbiter.evaluateSpeechQuorum({...clean,...edit}).healthy,false);
+});
+
+await check("R20 severe historical report permits one hold only with full newer scoped duplex proof", async () => {
+  const base = {
+    veto:"remote-speech",firstAdverse:true,severeLossTicks:1,fresh:true,echo:false,
+    remoteLoss:46/256,receiveRatio:0,videoLoss:0,now:1940,repairAt:1000,repairCurrent:true,
+    generation:1n,epoch:2n,
+    mixed:{reportSerial:9,heldSerial:0,raw:46,merged:46,expected:50,received:41,
+      observedAt:1100,publisherGeneration:1n,publisherEpoch:2n},
+    publisher:{sent:38,received:38,since:1200,at:1900},publisherCurrent:true,
+    deliveryRatio:1,direction:{fraction:0,serial:8,observedAt:1900},
+    interval:{serial:8,lost:0,expected:35,observedAt:1900},
+  };
+  assert.equal(mediaArbiter.evaluateSpeechRecovery(base),true);
+  for (const edit of [
+    {mixed:null}, {interval:null}, {direction:{...base.direction,fraction:46}},
+    {epoch:3n},{repairCurrent:false},{severeLossTicks:2},{firstAdverse:false},{echo:true},
+    {publisher:{...base.publisher,since:900}},
+    {publisher:{...base.publisher,received:37}},
+    {interval:{...base.interval,expected:13}},
+    {interval:{...base.interval,lost:1}},
+    {interval:{...base.interval,serial:7}},
+    {direction:{...base.direction,observedAt:1200}},
+    {receiveRatio:1/50},{remoteLoss:0.25},{videoLoss:0.01},{fresh:false},
+  ]) assert.equal(mediaArbiter.evaluateSpeechRecovery({...base,...edit}),false,
+    JSON.stringify(edit,(_,v)=>typeof v==="bigint"?String(v):v));
+});
+
+await check("R20 actual camera path grants the new severe recovery hold only with both newer lossless intervals", async () => {
+  for (const mode of ["proved","missing","adverse","old","foreign","partial","local-harm"]) {
+    const s=makeHarness(280000);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    const q=H(s).quality;
+    const at=s.now-120;
+    s.pc.__ucrRecoveredPath={at,pairId:"p",kind:"stall"};
+    s.c.ucrRtpReceipt=()=>({
+      version:7,publisherGeneration:1n,publisherEpoch:2n,flowing:2,delta:38,at:s.now,
+      publisherMotion:{sent:38,received:mode==="partial"?37:38,since:s.now-700,at:s.now-20},
+      mixed:mode==="missing"?null:{raw:46,merged:46,heldSerial:0,reportSerial:9,publisherGeneration:1n,
+        publisherEpoch:mode==="foreign"?3n:2n,expected:50,received:41,observedAt:at+185},
+      directional:{fraction:mode==="adverse"?46:0,serial:8,observedAt:s.now-(mode==="old"?960:20),receivedAt:s.now-10},
+      audioInterval:mode==="missing"?null:{serial:8,lost:mode==="adverse"?9:0,expected:38,
+        observedAt:s.now-(mode==="old"?960:20)}
+    });
+    const tick=st=>{
+      st.remoteLoss=46/256;st.remoteLost+=9;
+      if(mode==="local-harm")st.concealed+=9600;
+    };
+    await s.step(1,tick);
+    assert.equal(q.cameraArbiter.reason==="hold-loss-boundary",mode==="proved",mode+JSON.stringify(q.cameraArbiter));
+    assert.equal(q.cameraArbiter.speechCarriesBase,false,mode);
+    if(mode==="proved"){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(H(s).audio.outboundLossLevel,4,"recovery cannot clear speech severity");
+      await s.step(1,tick);
+      assert.equal(q.videoCapBps,0,"one report cannot renew retention");
+    }else{
+      assert.ok(q.videoCapBps<=24000,mode+" cannot promote via missing recovery proof");
+    }
+  }
+});
+
 assert.equal(failures.length, 0, failures.join("\n"));
