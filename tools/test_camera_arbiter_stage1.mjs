@@ -1019,7 +1019,8 @@ await check("Stage 1h udp-5-180-1: disc=4, concealment 5.98%, video 24.6%, speec
 
 
 await check("Fix A udp-5-180-1: GCC BWE dip (329k->92k) keeps a moving camera in slide mode; starting/returning or severe collapse drops immediately", async () => {
-  // 1. Active tier=1/24k survives a 1-window GCC dip (92.2k) and drops on 2nd consecutive low-BWE window
+  // 1. Existing motion switches to slides on a narrow link. The base
+  // wire veto requires three healthy-speech shortage windows, not two.
   const s = makeHarness(329350);
   s.c.ucrRtpReceipt = () => ({
     version: 7, flowing: 1, delta: 8, at: s.now,
@@ -1035,10 +1036,15 @@ await check("Fix A udp-5-180-1: GCC BWE dip (329k->92k) keeps a moving camera in
   assert.equal(H(s).quality.target, 1, "single-tick GCC BWE dip keeps camera active");
   assert.equal(H(s).quality.videoCapBps, 16000);
   assert.equal(H(s).quality.videoFps, 2, "BWE dip switches to slides");
-  // The 24k wire veto still explains why only slides fit.
   await s.step(1, st => { st.bwe = 92228; st.remoteLoss = 15 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2900; });
   assert.equal(H(s).quality.target, 1, "healthy audio keeps the slide active");
-  assert.equal(H(s).quality.cameraArbiter?.baseVeto, "wire-reserve", "honest wire-reserve veto");
+  assert.equal(H(s).quality.cameraArbiter?.wireRawOk,false);
+  assert.equal(H(s).quality.cameraArbiter?.wireLowTicks,2);
+  assert.equal(H(s).quality.cameraArbiter?.baseVeto,null,"second window retains the proved floor");
+  await s.step(1, st => { st.bwe = 92228; st.remoteLoss = 15 / 256; st.remoteLost += 3; st.videoLoss = 0; st.concealed += 2900; });
+  assert.equal(H(s).quality.cameraArbiter?.wireLowTicks,3);
+  assert.equal(H(s).quality.cameraArbiter?.baseVeto, "wire-reserve", "honest sustained wire-reserve veto");
+  assert.equal(H(s).quality.videoCapBps,16000,"only existing slides remain");
 
   // 2. Starting from null/tier=0 with low BWE (92k) vetoes immediately
   const sStart = makeHarness(92228);
@@ -1137,7 +1143,7 @@ await check("Fix B2 outboundLevel===0 and decision-context: active tier=1/24k ke
   assert.equal(H(s).quality.videoFps, 5, "tight BWE falls back to 5 fps, got " + H(s).quality.videoFps);
 });
 
-await check("decision-context holds an already-running 24k camera with outboundLevel>=1 when route and speech are healthy; hard vetoes still drop; paused camera is not unpaused", async () => {
+await check("R18 a hidden page pauses the running camera while retaining diagnostic vetoes", async () => {
   const start = async () => {
     const s = makeHarness(250000);
     s.c.ucrRtpReceipt = () => ({
@@ -1161,8 +1167,9 @@ await check("decision-context holds an already-running 24k camera with outboundL
   assert.ok(h.audio.outboundLossLevel >= 1, "outboundLevel>=1, got " + h.audio.outboundLossLevel);
   assert.equal(h.quality.cameraArbiter?.baseVeto, "decision-context");
   assert.ok(h.quality.cameraArbiter.decisionContextReason.includes("documentHidden"), "sub-reason logged");
-  assert.equal(h.quality.target, 1, "decision-context holds running 24k camera");
-  assert.equal(h.quality.videoCapBps, 24000);
+  assert.equal(h.quality.target, 0, "visibility takes priority over a retention allowance");
+  assert.equal(h.quality.videoCapBps, 0);
+  assert.equal(h.quality.deviceGuard, "pocket-hidden-audio-only");
   s.c.document.hidden = false;
 
   const vis = await start();
@@ -1389,7 +1396,7 @@ await check("moderate video loss keeps the bounded frame cadence with fresh spee
   assert.ok(q.videoFps <= 5, "high loss ends the cadence allowance");
 });
 await check("R16: sparse startup RR retains bounded motion only with complete publisher delivery",async()=>{
-  for(const mode of ["live","short","deficit","stale","two-loss","speech","concealment","narrow","queue"]){
+  for(const mode of ["live","moderate","short","deficit","stale","two-loss","speech","concealment","boundary","narrow","queue"]){
     const s=makeHarness(236532);
     s.c.ucrRtpReceipt=()=>({
       version:7,flowing:1,at:s.now,
@@ -1404,11 +1411,12 @@ await check("R16: sparse startup RR retains bounded motion only with complete pu
       st.remoteLoss=mode==="speech"?21/256:13/256;st.remoteLost+=3;
       st.videoLoss=85/256;st.videoLost+=1;
       st.aIn+=2;st.localLost=-1;
-      st.discarded=2;st.concealed+=mode==="concealment"?5400:754;
+      st.discarded=mode==="moderate"?3:2;
+      st.concealed+=mode==="concealment"?5400:mode==="boundary"?3840:mode==="moderate"?2621:754;
       if(mode==="queue")st.jbMsPerTick=320;
     });
     const h=H(s);
-    if(mode==="live"){
+    if(mode==="live"||mode==="moderate"){
       assert.equal(h.voice.ptime,20);
       assert.equal(h.quality.videoCapBps,24000);
       assert.equal(h.quality.videoFps,8,JSON.stringify(h.quality.cameraArbiter));
@@ -1618,8 +1626,17 @@ await check("R16: a live base cannot trigger packet sharing, even on the first w
       assert.equal(h.quality.videoCapBps,24000);
       assert.equal(h.voice.budgetPtime,20,"no speculative savings");
       await s.step(1,st=>{st.bwe=142468;st.sealedBytes+=4000;st.plainBytes+=4000;});
-      assert.equal(h.quality.target,0,"a second low window cannot borrow bandwidth");
+      assert.equal(h.quality.cameraArbiter.wireRawOk,false);
+      assert.equal(h.quality.cameraArbiter.wireLowTicks,2);
+      assert.equal(h.quality.videoCapBps,24000,"second healthy shortage window retains the existing floor");
       assert.equal(h.voice.budgetPtime,20);
+      await s.step(1,st=>{st.bwe=142468;st.sealedBytes+=4000;st.plainBytes+=4000;});
+      assert.equal(h.quality.cameraArbiter.wireLowTicks,3);
+      assert.equal(h.quality.cameraArbiter.baseVeto,"wire-reserve");
+      assert.equal(h.quality.videoCapBps,16000,"sustained shortage above 110k falls back to existing slides");
+      assert.equal(h.voice.budgetPtime,20);
+      assert.equal(h.voice.ptime,20);
+      assert.equal(h.voice.switches,0);
     }
   }
 });
@@ -2097,4 +2114,231 @@ await check("After a long ICE verification, a stale subscriber loss cannot undo 
     }
   }
 });
+await check("After handover a single short publisher deficit needs two disjoint windows and fresh corroboration",async()=>{
+  for(const mode of ["live","epoch","prior","late","loss","fast","gap","wire","queue","concealed","echo"]){
+    const s=makeHarness(247757);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    s.pc.__ucrRecoveredPath={at:s.now-538,pairId:"p",kind:"handover"};
+    let phase=0;
+    s.c.ucrRtpReceipt=()=>{
+      const publisherEpoch=mode==="epoch"&&phase===0?1n:2n;
+      return {version:7,flowing:10,at:s.now-183,publisherGeneration:1n,publisherEpoch,
+        fast:{windows:2,sent:24,received:phase?(mode==="fast"?21:23):24,since:s.now-683,at:s.now-183},
+        publisherMotion:{sent:38,received:phase?(mode==="loss"?33:34):(mode==="prior"?37:38),
+          since:s.now-(phase&&mode==="gap"?1300:952),at:s.now-(phase&&mode==="late"?490:202)},
+        merge:phase?{raw:mode==="echo"?0:5,merged:5,heldSerial:mode==="echo"?3:0,
+          publisherGeneration:1n,publisherEpoch,reportSerial:4,observedAt:s.now-933}:null};
+    };
+    const tick=st=>{
+      st.pair=phase?"succeeded":"in-progress";
+      st.remoteLoss=(phase?5:20)/256;st.remoteLost+=phase?1:4;
+      st.aIn-=2;st.localLost=(st.localLost||0)+2;
+      st.concealed+=mode==="concealed"&&phase?6000:1800;
+      if(mode==="queue")st.jbMsPerTick=350;
+      if(mode==="wire"&&phase)st.bwe=80000;
+    };
+    await s.step(1,tick);phase++;
+    await s.step(1,tick);
+    const q=H(s).quality;
+    assert.equal(q.cameraArbiter.repairDelivery,mode==="live",mode+JSON.stringify(q.cameraArbiter));
+    if(mode==="live"){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,tick);
+      assert.equal(q.target,0,"a second deficit cannot borrow the same interval");
+    }
+  }
+});
+await check("A stationary queue pause recovers only after three fully delivered playout windows",async()=>{
+  for(const mode of ["live","stale","queue","receipt","conceal","report","wire","early-loss"]){
+    const s=makeHarness(316843);
+    s.c.ucrRtpReceipt=()=>({version:7,flowing:10,delta:8,at:s.now,
+      fast:{windows:3,sent:38,received:mode==="receipt"?37:38,since:s.now-750,at:s.now-(mode==="stale"?600:20)}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(3);
+    await s.step(3,st=>{st.jbMsPerTick=420;});
+    const q=H(s).quality;
+    assert.equal(q.target,0,"queue pressure still stops the camera");
+    await s.step(2,(st,i)=>{
+      st.jbMsPerTick=45;
+      if(mode==="early-loss"&&i===0)st.localLost=1;
+    });
+    assert.equal(q.target,0);
+    await s.step(1,st=>{
+      if(mode==="queue")st.jbMsPerTick=320;
+      if(mode==="report")st.reportTimestamp=st.now-1000;
+      if(mode==="conceal")st.concealed+=4000;
+      if(mode==="wire")st.bwe=80000;
+    });
+    assert.equal(q.target,mode==="live"?1:0,mode+JSON.stringify(q.cameraArbiter));
+    if(mode==="live")assert.equal(q.videoCapBps,24000);
+  }
+});
+await check("A single ICE consent poll can use a second complete delivery interval after repair",async()=>{
+  for(const mode of ["live","epoch","old","overlap","short","low","second-low","loss","queue","harm","wire"]){
+    const s=makeHarness(239073);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    s.pc.__ucrRecoveredPath={at:s.now-579,pairId:"p",kind:"handover"};
+    s.c.ucrRtpReceipt=()=>({version:7,flowing:2,publisherGeneration:1n,publisherEpoch:2n,
+      at:s.now-(mode==="old"?780:679),since:s.now-(mode==="overlap"?1700:1429),
+      sent:mode==="short"?18:37,delta:mode==="second-low"?32:mode==="short"?18:35,
+      publisherMotion:{sent:38,received:mode==="low"?33:34,since:s.now-940,at:s.now-192},
+      merge:{raw:10,merged:10,heldSerial:0,publisherGeneration:1n,publisherEpoch:mode==="epoch"?1n:2n,
+        reportSerial:5,observedAt:s.now-929}});
+    const tick=st=>{
+      st.pair="in-progress";st.remoteLoss=(mode==="loss"?22:10)/256;st.remoteLost+=2;
+      st.aIn-=3;st.localLost=(st.localLost||0)+3;st.concealed+=mode==="harm"?6800:2875;
+      if(mode==="queue")st.jbMsPerTick=350;
+      if(mode==="wire")st.bwe=80000;
+    };
+    await s.step(1,tick);
+    const q=H(s).quality;
+    assert.equal(q.cameraArbiter.consentDelivery,mode==="live",mode+JSON.stringify(q.cameraArbiter));
+    if(mode==="live"){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,tick);
+      assert.equal(q.target,0);
+    }
+  }
+});
+await check("Clean speech reports during TCP drain can release only a previously active base camera",async()=>{
+  for(const mode of ["live","async-rr","cached-exit","late","epoch","repeat","reverse","still-high","loss","missing","deficit","concealed","wire"]){
+    const s=makeHarness(302655);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(3);
+    await s.step(2,st=>{st.jbMsPerTick=410;});
+    const q=H(s).quality;
+    assert.equal(q.target,0);
+    let serial=0;
+    s.c.ucrRtpReceipt=()=>{
+      const publisherEpoch=mode==="epoch"&&serial===1?1n:2n;
+      return {version:7,flowing:18,publisherGeneration:1n,publisherEpoch,delta:12,at:s.now,
+        fast:{windows:3,sent:37,received:mode==="deficit"?36:38,since:s.now-750,at:s.now-21},
+        publisherMotion:{sent:38,received:38,since:s.now-789,at:s.now-(mode==="late"?500:39)},
+        merge:mode==="missing"||mode==="async-rr"&&serial===2?null:{raw:0,merged:0,heldSerial:0,reportSerial:mode==="repeat"?7:mode==="reverse"?10-serial:serial,
+          publisherGeneration:1n,publisherEpoch,observedAt:s.now-20}};
+    };
+    await s.step(2,st=>{
+      serial++;
+      if(mode==="async-rr"&&serial===2)st.reportTimestamp=st.now-1000;
+      if(mode==="loss")st.localLost=(st.localLost||0)+1;
+      if(mode==="concealed")st.concealed+=480;
+    });
+    assert.equal(q.target,0);
+    await s.step(1,st=>{
+      serial++;
+      st.reportTimestamp=mode==="cached-exit"?st.now-1000:st.now;
+      st.jbMsPerTick=mode==="still-high"?320:150;
+      if(mode==="wire")st.bwe=80000;
+    });
+    const release=mode==="live"||mode==="async-rr";
+    assert.equal(q.target,release?1:0,mode+JSON.stringify(q.cameraArbiter));
+    if(release)assert.equal(q.videoCapBps,24000);
+  }
+});
+await check("Video feedback cannot halve proven 24k motion while waiting for the next NACK",async()=>{
+  for(const mode of ["live","video","speech","discard","queue","wire","low","old","repeat"]){
+    const s=makeHarness(239072);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    s.pc.__ucrRecoveredPath={at:s.now-(mode==="old"?3000:450),pairId:"p",kind:"handover"};
+    s.c.ucrRtpReceipt=()=>({version:7,flowing:2,at:s.now-180,publisherGeneration:1n,publisherEpoch:2n,
+      publisherMotion:{sent:38,received:35,since:s.now-942,at:s.now-192}});
+    const q=H(s).quality;
+    const before=q.videoFps;
+    assert.ok(before>=8);
+    await s.step(1,st=>{
+      st.remoteLoss=(mode==="speech"?14:10)/256;st.remoteLost+=2;
+      st.videoLoss=(mode==="video"?54:42)/256;st.videoLost+=2;
+      st.localLost=4;st.aIn-=3;st.concealed+=3880;
+      if(mode==="discard")st.discarded+=2;
+      if(mode==="queue")st.jbMsPerTick=340;
+      if(mode==="wire")st.bwe=164000;
+    });
+    if(mode==="live"||mode==="low"||mode==="repeat"){
+      assert.equal(q.videoCapBps,24000);
+      assert.ok(q.videoFps>=8&&q.videoFps<=Math.min(before,10),JSON.stringify(q.cameraArbiter));
+      if(mode!=="live"){
+        await s.step(1,st=>{if(mode==="low")st.bwe=164000;st.remoteLost+=2;st.videoLost+=2;});
+        assert.ok(!q.videoFps||q.videoFps<=5);
+      }
+    }else assert.ok(!q.videoFps||q.videoFps<=5,mode);
+  }
+});
+await check("Healthy active camera retains real measured wire cost in the 85–88% hysteresis band",async()=>{
+  const s=await flowingCamera();
+  await s.step(2,st=>{st.remoteLoss=13/256;st.remoteLost+=2;});
+  const required=H(s).quality.cameraArbiter.baseWireCost;
+  const bwe=Math.ceil(required/0.86);
+  for(let i=0;i<3;i++){
+    await s.step(1,st=>{st.bwe=bwe;st.remoteLoss=13/256;st.remoteLost+=2;});
+    const q=H(s).quality.cameraArbiter;
+    assert.ok(0.85*bwe<q.baseWireCost&&0.88*bwe>=q.baseWireCost);
+    assert.equal(q.wireRawOk,true,"healthy hold uses real measured reserve, not a dip loan");
+    assert.equal(q.wireLowTicks,0);
+    assert.equal(q.speechCarriesBase,true);
+    assert.equal(H(s).quality.videoCapBps,24000);
+    assert.equal(s.cameraActive,true);
+    assert.equal(H(s).quality.videoProbe,false);
+  }
+});
+
+await check("Base camera wire hysteresis and packetization agree across the complete BWE sweep", () => {
+  const {evaluateBaseCameraWire: evaluate, selectVoicePacketization: packetize,
+    computeVoiceWireBps: voiceWire, WIRE_ADMIT_SHARE, WIRE_HOLD_SHARE,
+    WIRE_HEALTHY_HOLD_SHARE, BASE_CAMERA_FRAMING_BPS} = mediaArbiter.UcrMediaArbiter;
+  assert.equal(WIRE_ADMIT_SHARE, 0.80);
+  assert.equal(WIRE_HOLD_SHARE, 0.85);
+  assert.equal(WIRE_HEALTHY_HOLD_SHARE, 0.88);
+  assert.equal(BASE_CAMERA_FRAMING_BPS, 4000);
+  const regression = {bwe:163085, voiceReserveBps:103600, cameraBps:24000};
+  assert.equal(evaluate(regression).ok, false, "cold start must not borrow active headroom");
+  assert.equal(evaluate({...regression,active:true}).ok, true);
+  assert.equal(evaluate({...regression,active:true,speechHealthy:true}).ok, true);
+  const healthyOnly = {bwe:150000, voiceReserveBps:103600, cameraBps:24000, active:true};
+  assert.equal(evaluate(healthyOnly).ok, false);
+  assert.equal(evaluate({...healthyOnly,speechHealthy:true}).ok, true);
+  assert.equal(evaluate({...healthyOnly,active:false,speechHealthy:true}).ok, false);
+  for (const patch of [{bwe:NaN},{bwe:0},{bwe:-1},{voiceReserveBps:NaN},
+    {voiceReserveBps:-1},{cameraBps:-1},{framingBps:-1},{framingBps:Infinity}])
+    assert.equal(evaluate({...regression,active:true,speechHealthy:true,...patch}).ok,false);
+  for (const overheadBytes of [0,48,100,151,200,256]) {
+    const voiceReserveBps = voiceWire(24000,overheadBytes,20);
+    for (const loss of [0,0.02,0.03,0.05,0.08]) {
+      let prevAdmit=false,prevHold=false,prevHealthy=false;
+      for (let bwe=50000;bwe<=300000;bwe+=500) {
+        const input={bwe,voiceReserveBps,cameraBps:24000};
+        const admit=evaluate(input);
+        const hold=evaluate({...input,active:true});
+        const healthy=evaluate({...input,active:true,speechHealthy:true});
+        const pkt=packetize({bwe,overheadBytes,currentPtime:20,smoothedSpeechLoss:loss,
+          localLossPressure:loss>=0.03,hasActiveCamera:true});
+        const at=`bwe=${bwe}, loss=${loss}, overhead=${overheadBytes}`;
+        if(admit.ok) assert.ok(hold.ok,at+" admission exceeds retention");
+        if(hold.ok) assert.ok(healthy.ok,at+" retention exceeds healthy retention");
+        if(prevAdmit) assert.ok(admit.ok,at+" non-monotonic admission");
+        if(prevHold) assert.ok(hold.ok,at+" non-monotonic retention");
+        if(prevHealthy) assert.ok(healthy.ok,at+" non-monotonic healthy retention");
+        if(pkt.reason==="loss-protects-short-packets"&&pkt.targetPtime===20)
+          assert.ok(hold.ok,at+" packetizer omitted full active camera wire cost");
+        prevAdmit=admit.ok;prevHold=hold.ok;prevHealthy=healthy.ok;
+      }
+    }
+  }
+  const metrics={now:1000,bwe:120000,routeAlive:true,localAudioHealthy:true,
+    uplinkDeliveryRatio:0.99,smoothedSpeechLoss:0.05,availableVideoBudgetBps:20000};
+  assert.equal(mediaArbiter.stepArbiter(null,{...metrics,admission:{tier:0,canSlide:false}}).tier,0);
+  assert.equal(mediaArbiter.stepArbiter(null,{...metrics,admission:{tier:0,canSlide:true,baseWireShortage:true}}).mode,
+    mediaArbiter.Mode.SLIDE);
+  assert.equal(mediaArbiter.stepArbiter(null,{...metrics,admission:{tier:1,canSlide:true,baseWireShortage:false}}).mode,
+    mediaArbiter.Mode.BASE);
+  assert.equal(mediaArbiter.stepArbiter(null,{...metrics,admission:{tier:0,canSlide:true,baseWireShortage:false}}).tier,0);
+  assert.equal(mediaArbiter.stepArbiter(null,{...metrics,routeAlive:false,
+    admission:{tier:0,canSlide:true,baseWireShortage:true,partial:true}}).tier,0,
+    "an incomplete route cannot earn the extended slide fallback");
+});
+
 assert.equal(failures.length, 0, failures.join("\n"));

@@ -67,3 +67,15 @@ assert.equal(closed,1);
 assert.equal(tick,null);
 assert.equal(diagnostics.samples.length,0);
 console.log("PASS field telemetry, safe export, ring rollover, SDP and pending peer teardown");
+
+const timed=new context.UcrMediaDiagnostics.MediaDiagnosticsCollector();
+const timing=(framesEncoded,totalEncodeTime,ssrc=3)=>timed.collect(new Map([
+  ["v",{id:"v",type:"outbound-rtp",kind:"video",ssrc,framesEncoded,totalEncodeTime}],
+])).avgEncodeTimeMs;
+assert.equal(timing(100,5),0);
+assert.equal(timing(110,5.301),30.1);
+assert.equal(timing(110,5.301),0);
+assert.equal(timing(120,1),0);
+assert.equal(timing(130,3,7),0);
+timed.resetInterval();
+assert.equal(timing(140,5,7),0);

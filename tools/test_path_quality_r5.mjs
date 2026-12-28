@@ -670,14 +670,14 @@ await check("video promotion cannot borrow hidden, CPU-limited or queued speech 
     })(st.c.peer.getStats);
     st.c.document.hidden=reason==="background";
     await st.step(14);
-    assert.equal(H(st).quality.target,1,reason);
+    assert.equal(H(st).quality.target,reason==="background"?0:1,reason);
     assert.equal(H(st).quality.promotionBlock,reason);
     assert.equal(st.requests,0,"a display or playout limit isn't by itself a network outage");
     constrained=false;st.c.document.hidden=false;
     await st.step(5);
     assert.equal(H(st).quality.target,1,"blocked samples cannot carry into a clean promotion");
-    await st.step(6);
-    assert.equal(H(st).quality.target,4);
+    await st.step(reason==="background"?8:6);
+    assert.equal(H(st).quality.target,4,reason);
     assert.equal(H(st).quality.promotionBlock,null);
   }
 });
@@ -875,6 +875,119 @@ function cameraWithReports(bwe){
   };
   return s;
 }
+await check("R18 tunnel backs off probes, preserves transport and immediately resumes the 24k camera",async()=>{
+  const s=cameraWithReports(2100000),pc=s.c.peer,alarms=new Map();
+  const note={hidden:true};
+  s.c.document.getElementById=id=>id==="ucr-tunnel-note"?note:null;
+  pc.__ucrEverConnected=true;
+  s.c.setTimeout=(fn,delay)=>{const ticket={fn,delay};alarms.set(ticket,delay);return ticket;};
+  s.c.clearTimeout=ticket=>alarms.delete(ticket);
+  await s.step(8);
+  const old=pc.getStats;
+  let blackout=true;
+  pc.getStats=async()=>{
+    const rows=await old();
+    if(blackout){rows.delete("ra");rows.delete("rv");}
+    return rows;
+  };
+  s.stalled=true;
+  await s.step(3);
+  assert.equal(pc.__ucrTunnelHold?.mode,"TUNNEL_HOLD");
+  assert.equal(H(s).quality.videoCapBps,0);
+  assert.equal(videoChanges(s).at(-1).active,false);
+  assert.equal(note.hidden,false);
+  assert.deepEqual([...alarms.values()],[0],"do not add another 2.5 seconds after measured silence");
+  const [probe]=alarms.keys();
+  alarms.delete(probe);probe.fn();
+  assert.equal(s.requests,1);
+  assert.deepEqual([...alarms.values()],[2500],"the next attempt must wait its full interval");
+  await s.step(18);
+  assert.equal(pc.__ucrTunnelHold.probeIntervalMs,6000);
+  assert.equal(s.requests,1);
+  assert.deepEqual([...alarms.values()],[6000]);
+  blackout=false;s.stalled=false;
+  await s.step(1);
+  assert.equal(s.c.peer,pc);
+  assert.equal(note.hidden,true);
+  assert.equal(alarms.size,0);
+  assert.equal(videoChanges(s).at(-1).active,true);
+  assert.equal(videoChanges(s).at(-1).maxBitrate,24000);
+  assert.equal(H(s).quality.cameraArbiter.mode,"BASE_24K");
+});
+await check("R18 unsafe tunnel exit keeps the previous high camera cap inactive",async()=>{
+  const s=cameraWithReports(2100000),pc=s.c.peer,alarms=new Map();
+  const sender=pc.getSenders()[1],set=sender.setParameters;
+  let applied={encodings:[{}]};
+  sender.getParameters=()=>structuredClone(applied);
+  sender.setParameters=async p=>{applied=structuredClone(p);await set(p);};
+  pc.__ucrEverConnected=true;
+  s.c.setTimeout=(fn,delay)=>{alarms.set(fn,delay);return fn;};
+  s.c.clearTimeout=fn=>alarms.delete(fn);
+  await s.step(25);
+  assert.equal(H(s).quality.target,4);
+  assert.equal(applied.encodings[0].active,true);
+  assert.ok(applied.encodings[0].maxBitrate>=1500000);
+  pc.__ucrEnterTunnel();
+  for(let i=0;i<8;i++)await Promise.resolve();
+  assert.equal(applied.encodings[0].active,false);
+  s.remoteLoss=0.08;
+  const start=s.changes.length;
+  await s.step(1);
+  assert.equal(pc.__ucrTunnelHold,null);
+  assert.ok(!s.changes.slice(start).some(x=>x.kind==="video"&&x.active&&x.maxBitrate>24000),"unsafe tunnel exit reactivated the old high cap");
+  assert.equal(applied.encodings[0].active,false);
+  assert.equal(H(s).quality.target,0);
+  s.remoteLoss=0;
+  await s.step(25);
+  assert.equal(applied.encodings[0].active,true,"fresh healthy evidence must permit normal camera return");
+  assert.ok(H(s).quality.target>=1);
+});
+await check("R18 early disconnect schedules one probe relative to the last response",async()=>{
+  const s=cameraWithReports(2100000),pc=s.c.peer,alarms=new Map();
+  pc.__ucrEverConnected=true;
+  s.c.setTimeout=(fn,delay)=>{alarms.set(fn,delay);return fn;};
+  s.c.clearTimeout=fn=>alarms.delete(fn);
+  await s.step(8);
+  s.now+=400;
+  pc.__ucrEnterTunnel();
+  s.now+=300;
+  pc.__ucrEnterTunnel();
+  assert.deepEqual([...alarms.values()],[2100],"repeat disconnect cannot postpone the first probe");
+  const [expired]=alarms.keys();
+  await s.step(1);
+  assert.equal(alarms.size,0);
+  expired();
+  assert.equal(s.requests,0,"a recovered transport must ignore its retired timer");
+});
+await check("R18 rural slides require a proven 60ms wire reserve and request at most one key per two seconds",async()=>{
+  const s=cameraWithReports(59000),pc=s.c.peer,keys=[];
+  s.overhead=100;
+  pc.getSenders()[1].transform={generateKeyFrame:()=>keys.push(s.now)};
+  await s.step(16);
+  assert.equal(H(s).voice.ptime,60);
+  assert.equal(H(s).quality.extremeMode,"RURAL_SLIDE_05FPS");
+  const v=videoChanges(s).at(-1);
+  assert.equal(v.maxFramerate,0.5);assert.equal(v.maxBitrate,10000);
+  assert.ok(keys.length>1);
+  assert.ok(keys.slice(1).every((at,i)=>at-keys[i]===2000));
+  s.bwe=28000;await s.step(2);
+  assert.equal(videoChanges(s).at(-1).active,false);
+});
+await check("R18 a real encode-time delta limits the applied camera cap and cooling unwinds the steps",async()=>{
+  const s=cameraWithReports(3100000);
+  const raw=s.c.peer.getStats;
+  let ms=9;
+  s.c.peer.__ucrSession={collect:()=>({avgEncodeTimeMs:ms})};
+  s.c.peer.getStats=async()=>{const rows=await raw();rows.get("ov").totalEncodeTime=1;return rows;};
+  await s.step(6);
+  ms=30;await s.step(3);
+  assert.equal(H(s).quality.thermalStep,3);
+  assert.equal(videoChanges(s).at(-1).maxBitrate,24000);
+  ms=18;await s.step(2);
+  assert.equal(H(s).quality.thermalStep,3);
+  ms=10;await s.step(3);
+  assert.equal(H(s).quality.thermalStep,0);
+});
 await check("R17 clean hardware ramp, immediate speech rollback and PLI on the bound encoder",async()=>{
   const s=cameraWithReports(470000);
   let keys=0,active=true;
@@ -1035,7 +1148,9 @@ await check("R14 use stable spare bandwidth between tiers, release on CPU or los
     await st.step(1,s=>s.cpuLimited=true);
     assert.ok(videoChanges(st).at(-1).maxBitrate<cap);
     st.cpuLimited=false;
-    await st.step(12);assert.ok(isDetail(videoChanges(st).at(-1)));
+    await st.step(12);
+    if(cap>144000)await st.step(10); // earn the tier again before its optional detail
+    assert.ok(isDetail(videoChanges(st).at(-1)),String(bwe));
     await st.step(1,s=>s.remoteLoss=.01);
     assert.ok(videoChanges(st).at(-1).maxBitrate<cap);
     assert.equal(H(st).quality.extraDetail,false);
@@ -2848,6 +2963,14 @@ await check("R15 exact SFU merge provenance retains only the original bounded lo
     if(mode==="narrow"){
       assert.equal(H(s).quality.target,1,"single-tick narrow BWE dip holds active base");
       await s.step(1,st=>{st.remoteLoss=14/256;st.remoteLost+=1;st.bwe=150000;});
+      assert.equal(H(s).quality.cameraArbiter.wireRawOk,false);
+      assert.equal(H(s).quality.cameraArbiter.wireLowTicks,2);
+      assert.equal(H(s).quality.videoCapBps,24000,"second healthy shortage window holds only existing base");
+      await s.step(1,st=>{st.remoteLoss=14/256;st.remoteLost+=1;st.bwe=150000;});
+      assert.equal(H(s).quality.cameraArbiter.wireLowTicks,3);
+      assert.equal(H(s).quality.cameraArbiter.baseVeto,"wire-reserve");
+      assert.equal(H(s).quality.cameraArbiter.signals.routeAlive,false,
+        "an incomplete route cannot qualify for extended slides");
     }
     const h=H(s);
     assert.equal(h.audio.outboundLossLevel,4,"raw merged speech loss continues to own the voice hold");
@@ -2992,11 +3115,9 @@ await check("R15 delayed first sealed camera progress uses a fresh same-sender d
       assert.equal(h.quality.measuredMotionRetained,false,mode);
       }
       if(mode==="hidden"){
-        // New invariant: documentHidden is decision-context, an absence of
-        // confirmation; an already-encoding base camera on a live route with
-        // healthy speech is held at 24k instead of being zeroed.
-        assert.equal(h.quality.target,1,"hidden holds the running base picture");
-        assert.equal(h.quality.videoCapBps,24000,"hidden hold stays bounded at 24k");
+        assert.equal(h.quality.target,0,"hidden pauses even a primed camera");
+        assert.equal(h.quality.videoCapBps,0);
+        assert.equal(videoChanges(s).at(-1).active,false);
       }else if(mode!=="stale-stats")assert.equal(h.quality.target,0,mode);
     }
   }

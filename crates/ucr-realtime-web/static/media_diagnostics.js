@@ -1136,6 +1136,7 @@ class MediaDiagnosticsCollector {
   #history = new Array(300);
   #written = 0;
   #previous = null;
+  #video = new Map();
 
   get samples() {
     const n = Math.min(this.#written, this.#history.length);
@@ -1143,7 +1144,19 @@ class MediaDiagnosticsCollector {
       this.#history[(this.#written - n + i) % this.#history.length]);
   }
 
-  resetInterval() { this.#previous = null; }
+  resetInterval() { this.#previous = null; this.#video.clear(); }
+
+  _computeEncodeTimeMs(current) {
+    let frames = 0, seconds = 0;
+    for (const [id, row] of current) {
+      const prior = this.#video.get(id);
+      if (!prior || row.ssrc !== prior.ssrc || row.frames <= prior.frames || row.time < prior.time) continue;
+      frames += row.frames - prior.frames;
+      seconds += row.time - prior.time;
+    }
+    this.#video = current;
+    return frames ? Number((1000 * seconds / frames).toFixed(2)) : 0;
+  }
   reset() {
     this.resetInterval();
     this.#written = 0;
@@ -1153,6 +1166,7 @@ class MediaDiagnosticsCollector {
   collect(report, context = {}) {
     const at = Date.now();
     let transport, nominated, audio;
+    const video = new Map();
     let videoFramesEncoded = 0, videoBytesSent = 0, audioBytesSent = 0;
     const count = v => Number.isSafeInteger(v) && v >= 0 ? v : 0;
     report.forEach(s => {
@@ -1166,6 +1180,8 @@ class MediaDiagnosticsCollector {
       if (kind === "video") {
         videoBytesSent += count(s.bytesSent);
         videoFramesEncoded += count(s.framesEncoded);
+        if (Number.isFinite(s.totalEncodeTime) && s.totalEncodeTime >= 0 && Number.isSafeInteger(s.framesEncoded))
+          video.set(s.id ?? s.ssrc, {ssrc:s.ssrc, frames:s.framesEncoded, time:s.totalEncodeTime});
       }
       if (kind === "audio") audioBytesSent += count(s.bytesSent);
     });
@@ -1197,8 +1213,9 @@ class MediaDiagnosticsCollector {
         ? pair.state : "unknown",
       rttMs:Number.isFinite(pair?.currentRoundTripTime) ? Math.round(pair.currentRoundTripTime * 1000) : null,
       availableOutgoingBitrate:Number.isFinite(pair?.availableOutgoingBitrate) ? pair.availableOutgoingBitrate : null,
+      avgEncodeTimeMs:this._computeEncodeTimeMs(video),
       localReceiveInterval, concealedPct, jitterBufferMs, videoFramesEncoded, videoBytesSent, audioBytesSent,
-      arbiterMode:["AUDIO_ONLY_LOCKED","AUDIO_ONLY_HOLD","SLIDE_1FPS","BASE_24K","ADAPTIVE_HD"]
+      arbiterMode:["AUDIO_ONLY_LOCKED","AUDIO_ONLY_HOLD","SLIDE_1FPS","BASE_24K","ADAPTIVE_HD","TUNNEL_HOLD","RURAL_SLIDE_05FPS"]
         .includes(context.arbiterMode) ? context.arbiterMode : null,
       hwVideoActive:context.hwVideoActive === true,
     });
