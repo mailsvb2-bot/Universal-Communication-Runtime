@@ -2467,4 +2467,38 @@ await check("R20 boundary decision never rearms on time, stale receipt or a rout
   assert.deepEqual(mediaArbiter.stepSpeechBoundary(decision,{freshClean:false,eligible:true}),{hold:true,used:true});
 });
 
+await check("R20 V8 newer downstream transport recovery authorizes one camera hold without treating speech as clean",async()=>{
+  for(const mode of ["live","missing","wrong-serial","foreign-epoch","stale","partial","local-harm","real-uplink-loss","repeat"]){
+    const s=makeHarness(348489);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(4);
+    s.c.restarting={ice:true,phase:"verify"};
+    await s.step(1,st=>{st.reportTimestamp=104000;st.aIn-=50;s.e2ee.openedAudio-=50;});
+    s.c.restarting=false;
+    s.c.ucrRtpReceipt=()=>({
+      version:8,flowing:1,at:s.now-21,publisherEpoch:1n,publisherGeneration:1n,
+      directional:{fraction:35,serial:9,observedAt:s.now-800,receivedAt:s.now-21},
+      publisherMotion:{sent:38,received:mode==="partial"?37:38,since:s.now-775,at:s.now-35},
+      merge:{publisherEpoch:mode==="foreign-epoch"?2n:1n,publisherGeneration:1n,reportSerial:15,
+        heldSerial:9,raw:mode==="real-uplink-loss"?5:0,merged:35,observedAt:s.now-350},
+      downlinkRecovery:mode==="missing"?null:{heldSerial:mode==="wrong-serial"?8:9,expected:30,
+        duration:580,observedAt:s.now-(mode==="stale"?300:50),reportSerial:15},
+    });
+    const tick=st=>{
+      st.reportTimestamp=st.now;st.remoteLoss=35/256;st.remoteLost+=7;
+      s.e2ee.openedVideo+=10;if(mode==="local-harm")st.concealed+=9600;
+    };
+    await s.step(1,tick);
+    const q=H(s).quality;
+    const valid=["live","repeat"].includes(mode);
+    assert.equal(q.cameraArbiter.reason==="hold-loss-boundary",valid,mode+JSON.stringify(q.cameraArbiter));
+    assert.equal(q.cameraArbiter.speechCarriesBase,false);
+    if(valid){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(H(s).audio.outboundLossLevel,4);
+      if(mode==="repeat"){await s.step(1,tick);assert.notEqual(q.cameraArbiter.reason,"hold-loss-boundary");}
+    }
+  }
+});
+
 assert.equal(failures.length, 0, failures.join("\n"));

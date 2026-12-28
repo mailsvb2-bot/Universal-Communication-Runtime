@@ -51,6 +51,36 @@ The mobile self-probe is inert during ordinary product use and activates only wi
 
 This is simulator/emulator-backed browser evidence, not a claim about physical-device camera quality, microphone permission UX, hardware codec behavior, radio handoff, battery behavior, or every OEM/browser build. Those require device-lab evidence. It is nevertheless materially stronger than desktop UA/viewport spoofing because the page executes inside the actual Android Chrome or iOS Safari runtime.
 
+## Direction-specific recovery after a held speech report (R20)
+
+Publisher ingress at the SFU, local receiver playout, and subscriber
+delivery are distinct observations. Neither healthy ingress nor reverse
+direction playout can override an adverse subscriber receiver report.
+
+The optional direct-call V8 numeric receipt preserves every V7 field
+except version magic. It adds only opaque held-report serial, count,
+duration and age of a newer consecutive primary audio delivery window
+on the same authorized subscriber leg. A window requires at least 24
+nonempty unique acknowledged packets over 450–800 ms after the original
+adverse report, with no intervening loss, repair, duplicate, or gap over
+100 ms. Its last packet must be at most 250 ms old and after the
+confirmed raw-zero merged publisher write that identifies that same
+held report. Changing the route, publisher/subscriber binding or
+transport epoch invalidates the proof. Old negotiated versions remain
+unchanged; no proof-only event can carry the added window.
+
+The client binds that window to the existing adverse report and its
+original clock, checks actual current local playout, the independently
+measured publisher delivery and full base wire reserve. The result can
+retain only an already-flowing base camera for one decision.
+It never clears the voice-loss state, promotes video, admits a stopped
+camera, gives media authority, or implies remote audible playout.
+Missing or contradictory evidence remains unknown/adverse. The
+ordinary user-visible 500 ms camera continuity threshold is unchanged.
+The new transport proof is available only under the existing explicit
+TWCC current-proof option; no audio content, keys, remote address,
+participant identifier or RTP sequence is added to the receipt.
+
 ## Browser MLS core boundary
 
 The canonical `ucr-group-mls` crate keeps its native SQLite adapter as the default feature, while

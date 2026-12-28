@@ -1455,5 +1455,51 @@ await check("empty initial mandatory TURN gather retries once without preempting
     }
   }
 });
+await check("R20 V8 exact downstream recovery is opt-in and cannot overwrite the adverse RR",async()=>{
+  for(const mode of ["live","unsolicited","bad-owner","bad-count","stale","overlap","no-merge","wrong-fraction","missing","replay","epoch"]){
+    const s=privateEndpoint("wifi"),c=s.c,hints=[];
+    const channel={readyState:"open",send:wire=>hints.push(new TextDecoder().decode(wire))};
+    Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+    vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);await s.step(1);
+    const frame=(version,seq,count,edit={})=>{
+      const wire=new Uint8Array(version===8?109:version===7?98:89);
+      wire.set(new TextEncoder().encode("UCRRTP0"+version));
+      const d=new DataView(wire.buffer);
+      d.setUint32(8,seq);d.setUint32(12,count);d.setUint16(16,60);d.setBigUint64(18,4n);d.setBigUint64(26,edit.epoch??7n);
+      // Fixed adverse report and exact held write; original clocks age on
+      // our advancing numeric sample, never renewed by delayed proof.
+      d.setUint8(34,1);d.setUint8(35,35);d.setUint16(36,edit.dirAge??800);d.setUint32(51,9);
+      if(!edit.noMerge){d.setUint8(38,1);d.setUint8(40,edit.fraction??35);d.setUint16(41,edit.mergeAge??350);d.setUint32(43,15);d.setUint32(47,9);}
+      if(version>=7){d.setUint8(89,1);d.setUint16(90,38);d.setUint16(92,38);d.setUint16(94,700);d.setUint16(96,20);}
+      if(version===8&&!edit.missing){d.setUint8(98,1);d.setUint32(99,edit.serial??9);d.setUint16(103,edit.expected??30);d.setUint16(105,edit.span??580);d.setUint16(107,edit.age??50);}
+      assert.equal(c.ucrReceiveRtpReceipt(channel,wire.buffer),true);
+    };
+    frame(6,1,100);s.now+=250;s.sealed+=13;c.ucrRtpReceipt(c.peer,s.now,false);
+    frame(7,2,113,{dirAge:1050,mergeAge:600});s.now+=250;s.sealed+=13;
+    if(mode!=="unsolicited")c.ucrRtpReceipt(c.peer,s.now,false);
+    frame(8,3,126,{dirAge:1300,mergeAge:850,serial:mode==="bad-owner"?10:9,
+      expected:mode==="bad-count"?23:30,age:mode==="stale"?251:50,
+      span:mode==="overlap"?1100:580,noMerge:mode==="no-merge",fraction:mode==="wrong-fraction"?34:35,missing:mode==="missing"});
+    const row=c.ucrRtpReceipt(c.peer,s.now,false);
+    const valid=["live","replay","epoch"].includes(mode);
+    assert.equal(Boolean(row?.downlinkRecovery),valid,mode);
+    if(!valid)continue;
+    assert.ok(hints.includes("UCRMON08"));
+    assert.equal(row.directional.fraction,35);
+    assert.equal(row.merge.merged,35);
+    assert.equal(row.downlinkRecovery.expected,30);
+    assert.equal(row.downlinkRecovery.observedAt,s.now-50);
+    s.now+=150;s.sealed+=8;
+    if(mode==="replay"){
+      // Same original egress clock in a later numeric receipt may not rearm.
+      frame(8,4,134,{dirAge:1450,mergeAge:1000,age:200});
+      assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.downlinkRecovery??null,null);
+    }else if(mode==="epoch"){
+      frame(8,4,134,{epoch:8n,dirAge:1450,mergeAge:1000});
+      assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.downlinkRecovery??null,null);
+    }
+  }
+});
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("netswitch r6 regression: all checks passed");

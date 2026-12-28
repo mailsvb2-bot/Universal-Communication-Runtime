@@ -153,6 +153,36 @@ export function evaluateSpeechBoundary({
   return {remote: !!remote, local: !!local, holdOnly: !!(remote || local)};
 }
 
+// V8 carries a genuinely newer downstream transport window separately
+// from the adverse held RR. Its packet delivery proof is not playout and
+// cannot change speech severity. The caller must enforce existing base
+// camera ownership, wire budget, fresh local playout and one-shot retention.
+export function evaluateHeldDownlinkRecovery({
+  receipt, now, remoteLoss, remoteFresh, remoteEcho, firstAdverse, severeLossTicks,
+  localReceiveRatio, localHealthy, publisherCurrent, routeCurrent, videoLoss,
+}) {
+  if (receipt?.version !== 8 || !routeCurrent || !remoteFresh || remoteEcho ||
+      !firstAdverse || severeLossTicks !== 1 || !localHealthy || localReceiveRatio !== 0 ||
+      !publisherCurrent || videoLoss !== 0 || !Number.isFinite(remoteLoss) ||
+      remoteLoss < 0.08 || remoteLoss >= 0.25) return false;
+  const {directional, merge, downlinkRecovery: proof, publisherMotion: publisher} = receipt;
+  if (!directional || !merge || !proof || !publisher) return false;
+  return Number.isInteger(directional.serial) && directional.serial > 0 &&
+    merge.reportSerial === proof.reportSerial && merge.heldSerial === proof.heldSerial &&
+    directional.serial === proof.heldSerial && merge.raw === 0 &&
+    merge.merged === directional.fraction && merge.merged / 256 === remoteLoss &&
+    typeof receipt.publisherGeneration === "bigint" && typeof receipt.publisherEpoch === "bigint" &&
+    merge.publisherGeneration === receipt.publisherGeneration && merge.publisherEpoch === receipt.publisherEpoch &&
+    Number.isInteger(proof.expected) && proof.expected >= 24 && proof.expected <= 64 &&
+    Number.isInteger(proof.duration) && proof.duration >= 450 && proof.duration <= 800 &&
+    Number.isFinite(proof.observedAt) && proof.observedAt <= now && now-proof.observedAt <= 250 &&
+    proof.observedAt > merge.observedAt && proof.observedAt-proof.duration > directional.observedAt &&
+    now >= directional.observedAt && now-directional.observedAt <= 1500 &&
+    now >= merge.observedAt && now-merge.observedAt <= 1500 &&
+    Number.isInteger(publisher.sent) && publisher.sent >= 30 && publisher.received === publisher.sent &&
+    Number.isFinite(publisher.at) && now >= publisher.at && now-publisher.at <= 450;
+}
+
 // A transient recovery exception is a one-shot transition, not a clean
 // channel or a reusable timer. Only an independently fresh clean observation
 // rearms it; changing route, repeated feedback or waiting cannot do so.
@@ -377,5 +407,5 @@ export const UcrMediaArbiter = Object.freeze({
   computeTierHoldMs, selectPremiumVoiceBps,
   Mode, observeSpeech, stableTier, normalizeMetrics, stepArbiter, baseCadence, primedCadenceLimit,
   VOICE_HEADER_BYTES, BASE_CAMERA_FRAMING_BPS, WIRE_ADMIT_SHARE, WIRE_HOLD_SHARE, WIRE_HEALTHY_HOLD_SHARE,
-  computeVoiceWireBps, evaluateBaseCameraWire, evaluateSpeechQuorum, evaluateSpeechRecovery, evaluateSpeechBoundary, stepSpeechBoundary, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
+  computeVoiceWireBps, evaluateBaseCameraWire, evaluateSpeechQuorum, evaluateSpeechRecovery, evaluateSpeechBoundary, evaluateHeldDownlinkRecovery, stepSpeechBoundary, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
 });

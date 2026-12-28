@@ -3318,9 +3318,13 @@ impl TwccCleanRun {
         if !last.nonempty || now.checked_sub(last.at)? > 450 {
             return None;
         }
-        let first = self.samples.iter().find(|row| row.nonempty)?;
-        let expected =
-            u16::try_from(self.samples.iter().filter(|row| row.nonempty).count()).ok()?;
+        let recent = self
+            .samples
+            .iter()
+            .skip(self.samples.len().saturating_sub(32))
+            .filter(|row| row.nonempty && last.at.saturating_sub(row.at) <= 450);
+        let first = recent.clone().next()?;
+        let expected = u16::try_from(recent.count()).ok()?;
         (expected >= 8 && last.at.checked_sub(first.at)? >= 120).then_some(TwccCleanProof {
             source: self.source.clone(),
             stamp: self.stamp,
@@ -3328,6 +3332,46 @@ impl TwccCleanRun {
             last: last.clone(),
             expected,
         })
+    }
+
+    // Stronger recovery uses only unique nonempty primary packets written
+    // strictly after the original adverse RR was received, including an
+    // actual arrival acknowledged after the merged publisher RR was sent.
+    // The existing 450ms V6 proof above still sees exactly its old suffix.
+    fn recovery_after(
+        &self,
+        held_serial: u32,
+        held_at: u64,
+        merged_at: u64,
+        now: u64,
+    ) -> Option<crate::e2ee_bridge::DownlinkRecoveryInterval> {
+        let last = self.samples.back()?;
+        let age_ms = u16::try_from(now.checked_sub(last.at)?).ok()?;
+        if !last.nonempty || last.at <= merged_at || age_ms > 250 {
+            return None;
+        }
+        let recent = self
+            .samples
+            .iter()
+            .filter(|row| row.nonempty && row.at > held_at);
+        let first = recent.clone().next()?;
+        let mut previous = first.at;
+        for row in recent.clone() {
+            if row.at.checked_sub(previous)? > 100 {
+                return None; // a transport stall or DTX cannot certify continuous speech
+            }
+            previous = row.at;
+        }
+        let expected = u16::try_from(recent.count()).ok()?;
+        let duration_ms = u16::try_from(last.at.checked_sub(first.at)?).ok()?;
+        (held_serial != 0 && expected >= 24 && (450..=800).contains(&duration_ms)).then_some(
+            crate::e2ee_bridge::DownlinkRecoveryInterval {
+                held_serial,
+                expected,
+                duration_ms,
+                age_ms,
+            },
+        )
     }
 }
 
@@ -3409,11 +3453,11 @@ impl TwccLedger {
             at: row.at,
             nonempty: row.nonempty,
         });
-        while run.samples.len() > 32
+        while run.samples.len() > 64
             || run
                 .samples
                 .front()
-                .is_some_and(|first| row.at.saturating_sub(first.at) > 450)
+                .is_some_and(|first| row.at.saturating_sub(first.at) > 800)
         {
             run.samples.pop_front();
         }
@@ -6356,6 +6400,56 @@ fn direct_audio_twcc_observation(
     })
 }
 
+/// A held adverse RR is preserved unchanged. Return newer same-direction
+/// transport evidence only when the exact confirmed upstream write identifies
+/// that exact original subscriber observation, on the same live leg.
+fn direct_audio_recovery_observation(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    scope: &AudioReceiptScope,
+    actual: &AudioReportObservation,
+    downlink: &AudioDownlinkObservation,
+    now: u64,
+) -> Option<crate::e2ee_bridge::DownlinkRecoveryInterval> {
+    if actual.interval != PublisherReportInterval::Current
+        || actual.report.raw != 0
+        || actual.report.merged < 21
+        || actual.report.merged != downlink.fraction
+        || actual.report.held_serial == 0
+        || actual.report.held_serial != downlink.serial
+        || !scope.matches(&actual.receiver, actual.stamp)
+        || !scope.matches(&downlink.receiver, downlink.stamp)
+        || !scope.current(id, publisher)
+    {
+        return None;
+    }
+    let stream = publisher.feedback(RtpRouteKind::Audio);
+    let loss = stream.loss.lock().ok()?;
+    let held = loss.reports.get(&scope.subscriber)?;
+    let write = loss.transmitted_audio.as_ref()?;
+    if held.serial != downlink.serial
+        || held.fraction != downlink.fraction
+        || !held.owner.ptr_eq(&Arc::downgrade(&scope.receiver))
+        || held.stamp != scope.stamp
+        || write.serial != actual.report.report_serial
+        || write.raw != 0
+        || write.held_serial != held.serial
+        || write.merged != held.fraction
+        || write.at < held.at
+    {
+        return None;
+    }
+    let ledger = scope.receiver.twcc.as_ref()?.lock().ok()?;
+    let run = ledger.clean_audio.as_ref()?;
+    if !run.source.ptr_eq(&Arc::downgrade(publisher))
+        || run.stamp != scope.stamp
+        || run.revision != scope.stream_revision
+    {
+        return None;
+    }
+    run.recovery_after(held.serial, held.at, write.at, now)
+}
+
 #[cfg(test)]
 fn direct_audio_observation(
     id: &str,
@@ -6548,6 +6642,22 @@ fn current_publisher_motion(
     ingress.motion_window(epoch, now)
 }
 
+fn record_mixed_downlink_diagnostics(
+    downstream: &Result<AudioDownlinkObservation, AudioDownlinkUnavailable>,
+    same_leg: bool,
+) {
+    // Aggregate only, for actual mixed-report opportunities; ordinary
+    // receipt reads cannot inflate these absence-reason counters.
+    let counter = match downstream {
+        Err(reason) => reason.mixed_counter(),
+        Ok(_) if !same_leg => &RTP_MIXED_DOWNLINK_BINDING,
+        Ok(row) if row.fraction > 0 => &RTP_MIXED_DOWNLINK_ADVERSE,
+        Ok(row) if row.interval.is_none() => &RTP_MIXED_DOWNLINK_NO_INTERVAL,
+        Ok(_) => &RTP_MIXED_DOWNLINK_PROVED,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
 fn audio_receipt_provenance_with_twcc(
     id: &str,
     publisher: &Arc<RtpEndpoint>,
@@ -6604,22 +6714,25 @@ fn audio_receipt_provenance_with_twcc(
         None => (None, None),
     };
     if mixed.is_some() {
-        // Aggregate only, for actual mixed-report opportunities; ordinary
-        // receipt reads cannot inflate these absence-reason counters.
-        let counter = match &downstream {
-            Err(reason) => reason.mixed_counter(),
-            Ok(_) if !same_leg => &RTP_MIXED_DOWNLINK_BINDING,
-            Ok(row) if row.fraction > 0 => &RTP_MIXED_DOWNLINK_ADVERSE,
-            Ok(row) if row.interval.is_none() => &RTP_MIXED_DOWNLINK_NO_INTERVAL,
-            Ok(_) => &RTP_MIXED_DOWNLINK_PROVED,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
+        record_mixed_downlink_diagnostics(&downstream, same_leg);
     }
     let exact_audio_interval = if mode >= 6 && (transmitted.is_none() || same_leg) {
         downlink.and_then(|row| row.interval)
     } else {
         None
     };
+    let recovery = (mode >= 8 && allow_twcc)
+        .then(|| {
+            direct_audio_recovery_observation(
+                id,
+                publisher,
+                scope.as_ref()?,
+                transmitted.as_ref()?,
+                downlink?,
+                now,
+            )
+        })
+        .flatten();
     let video = (mode >= 5)
         .then(|| direct_video_observation(id, publisher, now))
         .flatten();
@@ -6653,6 +6766,7 @@ fn audio_receipt_provenance_with_twcc(
         mixed: if coherent { mixed } else { None },
         audio_interval: if coherent { exact_audio_interval } else { None },
         publisher_motion,
+        downlink_recovery: if coherent { recovery } else { None },
         video: if coherent { video } else { None },
     }
 }
@@ -6688,7 +6802,7 @@ async fn relay_subscriber_loss(
         if let Some(ref mut receipts) = receipts {
             let mode = receipts.mode();
             let proof_only = !periodic && mode >= 4;
-            if proof_only || (periodic && ((2..=7).contains(&mode) || (mode == 1 && ticks == 0))) {
+            if proof_only || (periodic && ((2..=8).contains(&mode) || (mode == 1 && ticks == 0))) {
                 if periodic {
                     sample = sample.wrapping_add(1);
                 }
@@ -11496,6 +11610,106 @@ mod tests {
         HUB.lock().unwrap().remove(&src);
         HUB.lock().unwrap().remove(&dst);
         ROUTES.lock().unwrap().remove(&src);
+    }
+
+    #[test]
+    fn r20_v8_recovery_proves_only_new_primary_delivery_after_exact_held_rr() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("r20-recovery-source");
+        let target = id("r20-recovery-target");
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let mut receiver = RtpEndpoint::new(Weak::new());
+        receiver.twcc = Some(Mutex::new(TwccLedger::default()));
+        let receiver = Arc::new(receiver);
+        let feedback = AudioDownlinkFeedback::default();
+        feedback.bind(src.clone(), &publisher).unwrap();
+        let revision = publisher.audio_feedback.bind(17);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), publisher.clone());
+            hub.insert(dst.clone(), receiver.clone());
+        }
+        set_rtp_routes(
+            &source,
+            Some(vec![target]),
+            None,
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        record_bound_test_audio_loss((&src, &publisher), (&dst, &receiver), 35, 1000);
+        feedback
+            .snapshot(1100)
+            .unwrap()
+            .record_write(0, 35, 100, 1100);
+        let stamp = receiver
+            .audio_history
+            .lock()
+            .unwrap()
+            .stamp(&publisher, &receiver);
+        let push = |seq: u16, at: u64, acknowledged: bool| {
+            let mut ledger = receiver.twcc.as_ref().unwrap().lock().unwrap();
+            let packet = short_route_packet(seq);
+            let ticket = ledger.reserve(RtpRouteKind::Audio, &publisher, stamp, &packet, at);
+            ledger.mark_primary(ticket, Some(revision));
+            ledger.mark_wire(ticket, seq);
+            ledger.complete(ticket, true);
+            let row = ledger.take(twcc_seq(ticket), at).unwrap();
+            ledger.observe_clean_audio(&row, acknowledged);
+        };
+        for seq in 100..130 {
+            push(seq, 1020 + 20 * u64::from(seq - 100), true);
+        }
+        let v7 = audio_receipt_provenance_with_twcc(&src, &publisher, 7, 0, 0, 1650, true);
+        let v8 = audio_receipt_provenance_with_twcc(&src, &publisher, 8, 0, 0, 1650, true);
+        assert_eq!(v7.downlink, v8.downlink);
+        assert_eq!(v7.merge, v8.merge);
+        assert!(v7.downlink_recovery.is_none());
+        assert!(
+            audio_receipt_provenance_with_twcc(&src, &publisher, 8, 0, 0, 1650, false)
+                .downlink_recovery
+                .is_none()
+        );
+        let proof = v8.downlink_recovery.unwrap();
+        assert_eq!(proof.held_serial, v8.downlink_serial);
+        assert_eq!(
+            (proof.expected, proof.duration_ms, proof.age_ms),
+            (30, 580, 50)
+        );
+        assert_eq!(v8.downlink.unwrap().0, 35);
+        assert!(
+            audio_receipt_provenance_with_twcc(&src, &publisher, 8, 0, 0, 1851, true)
+                .downlink_recovery
+                .is_none()
+        );
+        push(130, 1620, false);
+        assert!(
+            audio_receipt_provenance_with_twcc(&src, &publisher, 8, 0, 0, 1650, true)
+                .downlink_recovery
+                .is_none()
+        );
+        for seq in 131..155 {
+            let at = 1640 + 20 * u64::from(seq - 131) + if seq >= 139 { 120 } else { 0 };
+            push(seq, at, true);
+        }
+        assert!(
+            audio_receipt_provenance_with_twcc(&src, &publisher, 8, 0, 0, 2270, true)
+                .downlink_recovery
+                .is_none(),
+            "nonempty cadence gap cannot certify recovery"
+        );
+        receiver.feedback_epoch.fetch_add(1, Ordering::Release);
+        assert!(
+            audio_receipt_provenance_with_twcc(&src, &publisher, 8, 0, 0, 1650, true)
+                .downlink_recovery
+                .is_none()
+        );
+        set_rtp_routes(&source, None, None, None, None);
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
     }
 
     #[test]

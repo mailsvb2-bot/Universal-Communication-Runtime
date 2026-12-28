@@ -654,6 +654,17 @@ pub(crate) struct PublisherMotionInterval {
     pub(crate) age_ms: u16,
 }
 
+/// V8: a newer consecutive nonempty primary delivery window on the exact
+/// subscriber leg of an adverse held RR. This is separate transport evidence,
+/// not a replacement for the adverse RR, not proof of playout, and not authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DownlinkRecoveryInterval {
+    pub(crate) held_serial: u32,
+    pub(crate) expected: u16,
+    pub(crate) duration_ms: u16,
+    pub(crate) age_ms: u16,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AudioReceiptProvenance {
     pub(crate) generation: u64,
@@ -668,6 +679,7 @@ pub(crate) struct AudioReceiptProvenance {
     /// Exact interval belongs to the same downlink serial/fraction above.
     pub(crate) audio_interval: Option<(u16, u16)>,
     pub(crate) publisher_motion: Option<PublisherMotionInterval>,
+    pub(crate) downlink_recovery: Option<DownlinkRecoveryInterval>,
 }
 
 pub(crate) struct AudioReceipts {
@@ -801,67 +813,10 @@ impl AudioReceipts {
         if proof_only && mode < 4 {
             return ReceiptDispatch::Retired;
         }
-        let legacy;
-        let directional;
-        let merged;
-        let video;
-        let epoch_wire;
-        let motion_wire;
-        let wire: &[u8] = if matches!(mode, 6 | 7) {
-            let Some(provenance) = provenance else {
-                return ReceiptDispatch::Retired;
-            };
-            let Some(base) =
-                audio_receipt_epoch_wire(sample, received, quiet_ms, provenance, proof_only)
-            else {
-                return ReceiptDispatch::Retired;
-            };
-            if mode == 7 {
-                motion_wire = audio_receipt_wire_v7(base, provenance.publisher_motion, proof_only);
-                &motion_wire
-            } else {
-                epoch_wire = base;
-                &epoch_wire
-            }
-        } else if mode == 5 {
-            let Some(provenance) = provenance else {
-                return ReceiptDispatch::Retired;
-            };
-            let base = if proof_only {
-                let Some(wire) = audio_receipt_proof_wire_v4(provenance) else {
-                    return ReceiptDispatch::Retired;
-                };
-                wire
-            } else {
-                audio_receipt_wire_v4(sample, received, quiet_ms, provenance)
-            };
-            video = audio_receipt_wire_v5(base, provenance.video);
-            &video
-        } else if mode == 4 {
-            let Some(provenance) = provenance else {
-                return ReceiptDispatch::Retired;
-            };
-            merged = if proof_only {
-                let Some(wire) = audio_receipt_proof_wire_v4(provenance) else {
-                    return ReceiptDispatch::Retired;
-                };
-                wire
-            } else {
-                audio_receipt_wire_v4(sample, received, quiet_ms, provenance)
-            };
-            &merged
-        } else if mode == 3 {
-            let Some(provenance) = provenance else {
-                return ReceiptDispatch::Retired;
-            };
-            directional = audio_receipt_wire_v3(sample, received, quiet_ms, provenance);
-            &directional
-        } else {
-            let Some(value) = audio_receipt_wire(mode, sample, received, quiet_ms) else {
-                return ReceiptDispatch::Retired;
-            };
-            legacy = value;
-            &legacy
+        let Some(wire) =
+            audio_receipt_payload(mode, sample, received, quiet_ms, provenance, proof_only)
+        else {
+            return ReceiptDispatch::Retired;
         };
         if self.mode() != mode {
             return ReceiptDispatch::Retired; // a negotiated upgrade cannot send an old-version sample
@@ -889,13 +844,72 @@ impl AudioReceipts {
             ) else {
                 return ReceiptDispatch::Backlog;
             };
-            match channel.send(&Bytes::copy_from_slice(wire)).await {
+            match channel.send(&wire).await {
                 Ok(_) => ReceiptDispatch::Accepted { recovery },
                 Err(_) => ReceiptDispatch::Failed { recovery },
             }
         })
         .await
         .unwrap_or(ReceiptDispatch::TimedOut)
+    }
+}
+
+// Keep wire ownership separate from the asynchronous channel/backlog owner.
+// Only one small bounded copy is made, with the exact negotiated payload.
+fn audio_receipt_payload(
+    mode: u8,
+    sample: u32,
+    received: u32,
+    quiet_ms: u16,
+    provenance: Option<AudioReceiptProvenance>,
+    proof_only: bool,
+) -> Option<Bytes> {
+    if proof_only && mode < 4 {
+        return None;
+    }
+    match mode {
+        6..=8 => {
+            let provenance = provenance?;
+            let base =
+                audio_receipt_epoch_wire(sample, received, quiet_ms, provenance, proof_only)?;
+            if mode == 6 {
+                return Some(Bytes::copy_from_slice(&base));
+            }
+            let motion = audio_receipt_wire_v7(base, provenance.publisher_motion, proof_only);
+            if mode == 7 {
+                return Some(Bytes::copy_from_slice(&motion));
+            }
+            Some(Bytes::copy_from_slice(&audio_receipt_wire_v8(
+                motion,
+                provenance.downlink_recovery,
+                proof_only,
+            )))
+        }
+        4..=5 => {
+            let provenance = provenance?;
+            let base = if proof_only {
+                audio_receipt_proof_wire_v4(provenance)?
+            } else {
+                audio_receipt_wire_v4(sample, received, quiet_ms, provenance)
+            };
+            if mode == 4 {
+                Some(Bytes::copy_from_slice(&base))
+            } else {
+                Some(Bytes::copy_from_slice(&audio_receipt_wire_v5(
+                    base,
+                    provenance.video,
+                )))
+            }
+        }
+        3 => Some(Bytes::copy_from_slice(&audio_receipt_wire_v3(
+            sample,
+            received,
+            quiet_ms,
+            provenance?,
+        ))),
+        _ => Some(Bytes::copy_from_slice(&audio_receipt_wire(
+            mode, sample, received, quiet_ms,
+        )?)),
     }
 }
 
@@ -910,6 +924,7 @@ fn audio_receipt_hint(data: &[u8]) -> Option<u8> {
         b"UCRMON05" => Some(5),
         b"UCRMON06" => Some(6),
         b"UCRMON07" => Some(7),
+        b"UCRMON08" => Some(8),
         _ => None,
     }
 }
@@ -1052,6 +1067,26 @@ fn audio_receipt_wire_v7(
         wire[92..94].copy_from_slice(&row.received.to_be_bytes());
         wire[94..96].copy_from_slice(&row.duration_ms.to_be_bytes());
         wire[96..98].copy_from_slice(&row.age_ms.to_be_bytes());
+    }
+    wire
+}
+
+/// V8 preserves V7, including the original adverse downlink fraction and
+/// RR-write identity; a periodic opt-in sample alone may carry recovery.
+fn audio_receipt_wire_v8(
+    base: [u8; 98],
+    recovery: Option<DownlinkRecoveryInterval>,
+    proof_only: bool,
+) -> [u8; 109] {
+    let mut wire = [0; 109];
+    wire[..98].copy_from_slice(&base);
+    wire[..8].copy_from_slice(b"UCRRTP08");
+    if let Some(row) = recovery.filter(|_| !proof_only) {
+        wire[98] = 1;
+        wire[99..103].copy_from_slice(&row.held_serial.to_be_bytes());
+        wire[103..105].copy_from_slice(&row.expected.to_be_bytes());
+        wire[105..107].copy_from_slice(&row.duration_ms.to_be_bytes());
+        wire[107..109].copy_from_slice(&row.age_ms.to_be_bytes());
     }
     wire
 }
@@ -3115,6 +3150,7 @@ mod audio_receipt_version_tests {
             mixed: None,
             audio_interval: None,
             publisher_motion: None,
+            downlink_recovery: None,
         };
         let absent = audio_receipt_wire_v3(5, 80, 31, proof);
         let clean = audio_receipt_wire_v3(
@@ -3173,6 +3209,30 @@ mod audio_receipt_version_tests {
     }
 
     #[test]
+    fn v8_recovery_keeps_original_rr_bytes_and_never_appears_in_events() {
+        assert_eq!(audio_receipt_hint(b"UCRMON08"), Some(8));
+        assert_eq!(audio_receipt_hint(b"UCRMON08extra"), None);
+        let mut base = [0; 98];
+        base[..8].copy_from_slice(b"UCRRTP07");
+        base[8..].copy_from_slice(&[35; 90]);
+        let proof = DownlinkRecoveryInterval {
+            held_serial: 17,
+            expected: 30,
+            duration_ms: 580,
+            age_ms: 50,
+        };
+        let wire = audio_receipt_wire_v8(base, Some(proof), false);
+        assert_eq!(&wire[..8], b"UCRRTP08");
+        assert_eq!(&wire[8..98], &base[8..]);
+        assert_eq!(&wire[98..], &[1, 0, 0, 0, 17, 0, 30, 2, 68, 0, 50]);
+        assert_eq!(
+            &audio_receipt_wire_v8(base, Some(proof), true)[98..],
+            &[0; 11]
+        );
+        assert_eq!(&audio_receipt_wire_v8(base, None, false)[98..], &[0; 11]);
+    }
+
+    #[test]
     fn v5_video_interval_uses_opaque_counts_and_preserves_every_v4_field() {
         assert_eq!(audio_receipt_hint(b"UCRMON05"), Some(5));
         assert_eq!(audio_receipt_hint(b"UCRMON05extra"), None);
@@ -3193,6 +3253,7 @@ mod audio_receipt_version_tests {
             mixed: None,
             audio_interval: None,
             publisher_motion: None,
+            downlink_recovery: None,
         };
         let base = audio_receipt_wire_v4(5, 80, 31, provenance);
         let modern = audio_receipt_wire_v5(base, provenance.video);
@@ -3227,6 +3288,7 @@ mod audio_receipt_version_tests {
             }),
             audio_interval: Some((20, 0)),
             publisher_motion: None,
+            downlink_recovery: None,
         };
         let base = audio_receipt_wire_v5(audio_receipt_wire_v4(5, 80, 31, provenance), None);
         assert_eq!(
@@ -3272,6 +3334,7 @@ mod audio_receipt_version_tests {
             mixed: None,
             audio_interval: None,
             publisher_motion: None,
+            downlink_recovery: None,
         };
         let modern = audio_receipt_wire_v4(5, 80, 31, proof);
         let legacy = audio_receipt_wire_v3(5, 80, 31, proof);
