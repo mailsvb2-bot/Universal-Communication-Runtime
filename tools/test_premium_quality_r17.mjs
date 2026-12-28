@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {UcrMediaArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
 import "../crates/ucr-realtime-web/static/webcodecs_pipeline.js";
 
-const {computeTierHoldMs, selectPremiumVoiceBps, stableTier} = UcrMediaArbiter;
+const {computeTierHoldMs, selectPremiumVoiceBps, stableTier, observeSpeech} = UcrMediaArbiter;
 const {HardwareVideoPipeline, selectVideoProfile} = globalThis.UcrWebCodecs;
 const clean = {
   bwe: 2_500_000, requiredWireBps: 1_500_000, hwVideoActive: true, rttMs: 25,
@@ -18,12 +18,27 @@ for (const patch of [{rttMs: 81}, {rttMs: null}, {rttMs: 0}, {sinceRepairMs: 800
   {cpuLimited: true}, {bwe: 2_399_999}, {requiredWireBps: 0}, {requiredWireBps: NaN}])
   assert.equal(hold(patch), 10000);
 
+// Only independent zero reports can clear the residual EWMA. Neither
+// a cached sample nor a small positive raw fraction starts the clean window.
+const raw = {pairId: "p", audioSender: "a", fresh: true, loss: 0};
+let speech = observeSpeech(null, {...raw, loss: 1 / 256});
+for (const patch of [{}, {fresh: false}, {echo: true}, {}]) {
+  speech = observeSpeech(speech, {...raw, ...patch});
+  assert.ok(speech.loss > 0);
+}
+assert.equal(observeSpeech(speech, raw).loss, 0);
+assert.ok(observeSpeech(speech, {...raw, loss: 0.0001}).loss > 0);
+let severe = observeSpeech(null, {...raw, loss: 0.1});
+for (let i = 0; i < 3; i++) severe = observeSpeech(severe, raw);
+assert.ok(severe.loss > 0, "a material EWMA cannot be cleared by three reports");
+
 const ready = [0, 1000, 3000, 3000, 4000];
 const accelerated = [undefined, undefined, 4500, 4500, 5500];
 assert.equal(stableTier(1, 4, ready, 4499, accelerated), 1);
 assert.equal(stableTier(1, 4, ready, 4500, accelerated), 3);
 assert.equal(stableTier(1, 4, ready, 5500, accelerated), 4);
 assert.equal(stableTier(1, 4, ready, 5500), 1);
+assert.equal(stableTier(1, 4, ready, 12999), 1);
 assert.equal(stableTier(1, 4, ready, 13000), 3);
 assert.equal(stableTier(1, 4, ready, 14000), 4);
 
@@ -87,6 +102,7 @@ assert.equal(HardwareVideoPipeline.forCamera(track), undefined);
 // Exercise the standalone capture loop too. It owns every input frame,
 // including paced, backpressured and late frames never handed to encode().
 let reads, encoders = 0, processors = 0, cancellations = 0;
+let readFrames = 0, closedFrames = 0;
 const inputs = [], encoded = [];
 globalThis.VideoEncoder = class {
   static async isConfigSupported() { return {supported: true}; }
@@ -105,12 +121,16 @@ globalThis.EncodedVideoChunk = class {};
 globalThis.MediaStreamTrackProcessor = class {
   constructor() { processors++; }
   readable = {getReader: () => ({
-    read: () => new Promise(resolve => { reads = resolve; }),
+    read: async () => {
+      const result = await new Promise(resolve => { reads = resolve; });
+      if (result.value) readFrames++;
+      return result;
+    },
     cancel: () => { cancellations++; },
   })};
 };
 function deliverFrame(timestamp) {
-  const frame = {timestamp, closed: 0, close() { this.closed++; }};
+  const frame = {timestamp, closed: 0, close() { this.closed++; closedFrames++; }};
   inputs.push(frame);
   reads({value: frame, done: false});
   return new Promise(resolve => setImmediate(resolve));
@@ -122,7 +142,9 @@ let timestamp = 0, requests = 0;
 const requestKeyFrame = capture.requestKeyFrame.bind(capture);
 capture.requestKeyFrame = () => { requests++; requestKeyFrame(); };
 for (const [bps, width, height] of [[400000, 854, 480], [700000, 1280, 720], [1500000, 1920, 1080]]) {
+  const previousRequests = requests;
   await capture.applyTargetBudget(bps, 30);
+  assert.equal(requests, previousRequests + 1);
   assert.equal(capture.encoder, original);
   assert.equal(capture.reader, reader);
   assert.equal(original.state, "configured");
@@ -130,6 +152,7 @@ for (const [bps, width, height] of [[400000, 854, 480], [700000, 1280, 720], [15
   await deliverFrame(timestamp + 1000); // too soon
   await deliverFrame(timestamp + 50000);
   assert.deepEqual(encoded.slice(-2), [[width, height, true], [width, height, false]]);
+  assert.equal(closedFrames, readFrames);
   timestamp += 100000;
 }
 original.encodeQueueSize = 3;
@@ -143,6 +166,8 @@ await capture.stop();
 await deliverFrame(timestamp + 50000); // outstanding read resolves after cancellation
 assert.equal(cancellations, 1);
 assert.equal(original.state, "closed");
-assert.equal(inputs.length, 11);
+assert.equal(readFrames, 11);
+assert.equal(closedFrames, readFrames);
+assert.equal(inputs.length, readFrames);
 for (const frame of inputs) assert.equal(frame.closed, 1, "frame " + frame.timestamp + " closed exactly once");
 console.log("R17 premium quality, promotion windows and live profile changes passed");

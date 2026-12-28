@@ -78,12 +78,18 @@ export function observeSpeech(previous, raw) {
     previous.sender !== raw.audioSender || previous.repair !== raw.repair;
   let loss = reset ? null : previous.loss;
   let severeSince = reset ? null : previous.severeSince;
+  let zeroReports = reset ? 0 : previous.zeroReports ?? 0;
   if (raw.pairId && raw.audioSender && raw.fresh && !raw.echo &&
       Number.isFinite(raw.loss) && raw.loss >= 0 && raw.loss <= 1) {
     loss = loss === null ? raw.loss : 0.35 * raw.loss + 0.65 * loss;
+    // A positive EWMA multiplied by 0.65 never reaches exact zero in
+    // practice. Retire only the tail below half an RTCP fraction-lost
+    // unit after three independent zero reports. Never round a loss away.
+    zeroReports = raw.loss === 0 ? Math.min(3, zeroReports + 1) : 0;
+    if (zeroReports === 3 && loss < 0.5 / 256) loss = 0;
     severeSince = raw.loss > 0.15 ? (severeSince ?? raw.now) : null;
   }
-  return { pairId: raw.pairId, sender: raw.audioSender, repair: raw.repair, loss, severeSince };
+  return { pairId: raw.pairId, sender: raw.audioSender, repair: raw.repair, loss, severeSince, zeroReports };
 }
 
 // Promotion needs headroom for the complete wire cost of the candidate tier.

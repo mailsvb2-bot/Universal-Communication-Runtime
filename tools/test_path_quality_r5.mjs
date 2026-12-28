@@ -929,23 +929,28 @@ await check("R17 either loss resets both promotion windows and requires ten clea
     await s.step(6);
     s.bwe=3100000;
     await s.step(2);
-    // Loss just before the accelerated upgrade, then another loss 8 s later.
+    // Force a second loss after several seconds of recovery. No part of
+    // the first clean window may count toward the second one.
     for(let i=0;i<2;i++){
       s[metric]=0.01;
       await s.step(1);
       assert.equal(H(s).quality.target,1,metric);
       s[metric]=0;
-      await s.step(i?10:8);
+      if(metric==="remoteLoss"){
+        await s.step(2);
+        assert.ok(H(s).audio.ewmaRemoteSpeechLoss>0,"raw zero still has a positive EWMA");
+      }
+      await s.step(1);
+      assert.equal(H(s).audio.ewmaRemoteSpeechLoss,0);
+      const normalizedAt=s.now;
+      await s.step(i?9:7);
       assert.equal(H(s).quality.target,1,"no banked or accelerated window after "+metric);
+      if(i){
+        await s.step(1);
+        assert.equal(s.now-normalizedAt,10000);
+        assert.equal(H(s).quality.target,4,metric+" permits promotion at ten seconds");
+      }
     }
-    await s.step(1);
-    if(metric==="remoteLoss"){
-      // Outbound speech pressure needs three clean reports before this tier
-      // is eligible to start its own ten-second capacity window.
-      assert.equal(H(s).quality.target,1);
-      await s.step(2);
-    }
-    assert.equal(H(s).quality.target,4,metric+" releases after ten eligible seconds");
   }
 });
 await check("R17 high RTT retains ten-second promotion and missing BWE releases optional voice",async()=>{
