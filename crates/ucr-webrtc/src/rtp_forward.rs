@@ -1024,7 +1024,8 @@ struct LegNumbering {
 
 impl LegNumbering {
     fn wire_sequence(position: i64) -> u16 {
-        (position & 0xffff) as u16
+        let bytes = position.to_le_bytes();
+        u16::from_le_bytes([bytes[0], bytes[1]])
     }
 
     fn clear_mapping_epoch(&mut self) {
@@ -1103,7 +1104,7 @@ impl LegNumbering {
         // The first position after each omitted packet is the subscriber
         // interval boundary. Consecutive omissions share a boundary.
         for &(omitted, after) in self.omissions.iter().rev() {
-            if position >= omitted + after + 1 {
+            if position > omitted + after {
                 offset = after;
                 break;
             }
