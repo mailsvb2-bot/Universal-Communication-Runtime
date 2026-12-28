@@ -2,11 +2,11 @@
 let mediaArbiter;
 let microphoneBinding=null;
 function ucrStopDenoise(){
-  if(microphoneBinding)microphoneBinding.pc.__ucrMicBinding=null;
+  if(microphoneBinding){microphoneBinding.pc.__ucrMicBinding=null;clearTimeout(microphoneBinding.retryTimer);}
   microphoneBinding?.controller.abort();
   microphoneBinding=null;
 }
-function ucrBindDenoise(pc,sender,input){
+function ucrBindDenoise(pc,sender,input,attempt=0){
   ucrStopDenoise();
   if(!input||$("denoise").value==="off"||typeof AudioWorkletNode==="undefined")return;
   const controller=new AbortController();
@@ -14,7 +14,14 @@ function ucrBindDenoise(pc,sender,input){
     current:()=>microphoneBinding===binding&&pc===peer&&input.readyState==="live"&&
       ucrLocalTrackFor("audio")===input,
     shouldRestore:()=>input.readyState==="live"&&ucrLocalTrackFor("audio")===input,
-    noiseRequested:()=>$("denoise").value!=="off"};
+    noiseRequested:()=>$("denoise").value!=="off",
+    retryTimer:null,retryAttempt:attempt,
+    onBypass:delay=>{
+      if(!binding.current()||!binding.noiseRequested()||sender.track!==input)return;
+      binding.retryTimer=setTimeout(()=>{
+        if(binding.current()&&binding.noiseRequested()&&sender.track===input)ucrBindDenoise(pc,sender,input,attempt+1);
+      },delay);
+    }};
   input.addEventListener("ended",()=>{if(microphoneBinding===binding)ucrStopDenoise();},
     {once:true,signal:controller.signal});
   import("./audio_denoise.js").then(m=>m.connectDenoise(binding)).catch(()=>{binding.status="bypass";});
