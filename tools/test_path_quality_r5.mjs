@@ -600,7 +600,8 @@ await check("late packets and concealment bound playout delay and release it aft
   st.c.peer.getReceivers=()=>[receiver];
   let late=0;
   st.c.peer.getStats=(original=>async()=>{
-    const m=await original();Object.assign(m.get("ia"),{packetsDiscarded:late,jitter:.035,
+    const m=await original();Object.assign(m.get("ia"),{id:"voice",ssrc:17,packetsLost:0,timestamp:st.now,
+      packetsDiscarded:late,jitter:.035,
       jitterBufferEmittedCount:st.samples,jitterBufferDelay:st.samples*.03});
     return m;
   })(st.c.peer.getStats);
@@ -609,7 +610,88 @@ await check("late packets and concealment bound playout delay and release it aft
   await st.step(4,s=>{s.concealed+=2400;late++;});
   assert.ok(receiver.jitterBufferTarget>=40&&receiver.jitterBufferTarget<=80);
   assert.equal(H(st).neteq.last.fec,null,"missing RTP FEC evidence is unknown");
+  assert.equal(H(st).neteq.last.fecDiscarded,null);
   await st.step(12);assert.equal(receiver.jitterBufferTarget,null);
+});
+await check("FEC packets received and discarded are independent intervals with unknown on reset",async()=>{
+  const st=harness();
+  let received=100,discarded=70;
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();
+    Object.assign(m.get("ia"),{id:"voice",ssrc:17,packetsLost:0,timestamp:st.now,
+      jitterBufferEmittedCount:st.samples,fecPacketsReceived:received,fecPacketsDiscarded:discarded});
+    return m;
+  })(st.c.peer.getStats);
+  const step=async(expectedReceived,expectedDiscarded)=>{
+    await st.step(1);
+    const w=H(st).neteq.last;
+    assert.equal(w.fec,expectedReceived);
+    assert.equal(w.fecDiscarded,expectedDiscarded);
+  };
+  await st.step(1);
+  received+=3;await step(3,0);
+  discarded+=2;await step(0,2);
+  received=0;discarded=0;await step(null,null);
+  received=2;discarded=undefined;await step(2,null);
+});
+await check("NetEq target, network minimum and receiver ownership bound the playout hint",async()=>{
+  const st=harness(),receiver={track:{kind:"audio"},jitterBufferTarget:null};
+  st.c.peer.getReceivers=()=>[receiver];
+  let target=0,minimum=0,ssrc=17,requested=90,network=25;
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();
+    target+=requested*48;minimum+=network*48;
+    Object.assign(m.get("ia"),{id:"voice",ssrc,packetsLost:0,timestamp:st.now,
+      packetsDiscarded:st.aIn/50,jitter:.035,jitterBufferEmittedCount:st.samples,
+      jitterBufferDelay:st.samples*.03,jitterBufferTargetDelay:target,jitterBufferMinimumDelay:minimum});
+    return m;
+  })(st.c.peer.getStats);
+  const late=n=>st.step(n,s=>s.concealed+=2400);
+  await late(5);
+  assert.equal(H(st).neteq.last.jbTargetMs,90);
+  assert.equal(H(st).neteq.last.jbMinimumMs,25);
+  assert.equal(receiver.jitterBufferTarget,null,"existing target already covers the proposed delay");
+  requested=30;
+  await late(2);
+  ssrc++;
+  await late(3);
+  assert.equal(receiver.jitterBufferTarget,null,"new SSRC cannot inherit the old streak");
+  await late(1);
+  assert.equal(receiver.jitterBufferTarget,70);
+  network=75;requested=75;
+  await late(1);
+  assert.equal(receiver.jitterBufferTarget,null,"network minimum caught up with our floor");
+  requested=30;network=25;
+  await late(3);
+  assert.equal(receiver.jitterBufferTarget,70);
+  receiver.jitterBufferTarget=45;
+  await late(1);
+  assert.equal(H(st).audio.playoutFloorMs,null);
+  assert.equal(receiver.jitterBufferTarget,45,"application takes ownership");
+  minimum=target=0;
+  await late(1);
+  assert.equal(H(st).audio.freshPlayout,true,"optional counter reset does not erase real playout");
+  assert.equal(H(st).neteq.last.jbMinimumMs,null);
+  assert.equal(H(st).neteq.last.jbTargetMs,null);
+});
+await check("Mixed or unidentified inbound audio cannot raise the playout floor",async()=>{
+  const st=harness(),receiver={track:{kind:"audio"},jitterBufferTarget:null};
+  st.c.peer.getReceivers=()=>[receiver];
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original(),r=m.get("ia");
+    Object.assign(r,{packetsDiscarded:st.aIn,jitter:.04,jitterBufferEmittedCount:st.samples,
+      jitterBufferDelay:st.samples*.03});
+    if(st.mixed){
+      Object.assign(r,{id:"voice",ssrc:17,packetsLost:0,timestamp:st.now});
+      m.set("other",{...r,id:"other",ssrc:18});
+    }
+    return m;
+  })(st.c.peer.getStats);
+  await st.step(5,s=>s.concealed+=2400);
+  assert.equal(receiver.jitterBufferTarget,null);
+  st.mixed=true;
+  await st.step(5,s=>s.concealed+=2400);
+  assert.equal(receiver.jitterBufferTarget,null);
 });
 await check("alternating higher estimates promote the sustainable tier only",async()=>{
   const st=harness({bwe:300000});await st.step(5);
@@ -631,7 +713,8 @@ await check("playout leaves an existing application target unchanged",async()=>{
   const st=harness(),receiver={track:{kind:"audio"},jitterBufferTarget:35};
   st.c.peer.getReceivers=()=>[receiver];
   st.c.peer.getStats=(original=>async()=>{
-    const m=await original();Object.assign(m.get("ia"),{packetsDiscarded:st.aIn,jitter:.04,
+    const m=await original();Object.assign(m.get("ia"),{id:"voice",ssrc:17,packetsLost:0,timestamp:st.now,
+      packetsDiscarded:st.aIn,jitter:.04,
       jitterBufferEmittedCount:st.samples,jitterBufferDelay:st.samples*.03});return m;
   })(st.c.peer.getStats);
   await st.step(6,s=>s.concealed+=2400);

@@ -154,6 +154,103 @@ function makeHarness(bwe = 260000) {
 }
 const H = st => st.c.window.__ucrNativeRtpHealth;
 
+function cameraWithSendDelay() {
+  const s = makeHarness(3000000), stats = s.pc.getStats;
+  let total = 0, responses = 12;
+  s.pc.getStats = async () => {
+    const report = await stats(), camera = report.get("ov");
+    total += (s.sendDelayMs ?? 5) * 20 / 1000;
+    Object.assign(camera, {packetsSent: s.vFrames * 4, timestamp: s.now, totalPacketSendDelay: total});
+    report.get("p").responsesReceived = s.holdConsent ? responses : ++responses;
+    if (s.ambiguous) report.set("ov2", {type: "outbound-rtp", kind: "video", id: "another-video", ssrc: 44});
+    return report;
+  };
+  return s;
+}
+
+await check("Sender queue and rising consent RTT shed optional video before loss, once per episode", async () => {
+  const s = cameraWithSendDelay(), h = H(s);
+  await s.step(20);
+  assert.equal(h.quality.target, 4);
+  assert.equal(h.quality.extraDetail, true);
+  assert.equal(h.quality.videoCapBps, 2200000);
+  assert.equal(h.quality.audioCapBps, 96000);
+  assert.equal(h.quality.routeBaselineRttMs, 50);
+  s.rtt = .22; s.sendDelayMs = 85;
+  await s.step(1);
+  assert.equal(h.quality.extraDetail, true, "one burst");
+  await s.step(1);
+  assert.equal(h.quality.sendQueueState, "congested");
+  assert.equal(h.quality.promotionBlock, "send-queue");
+  assert.equal(h.quality.videoSendDelayMs, 85);
+  assert.equal(h.quality.extraDetail, false);
+  assert.equal(h.quality.target, 3);
+  assert.equal(s.changes.filter(x => x.kind === "video").at(-1).maxBitrate, 700000);
+  assert.equal(h.quality.audioCapBps, 64000);
+  assert.equal(h.audio.outboundLossLevel, 0);
+  assert.equal(h.audio.queuePressure, false);
+  assert.equal(h.recovery.requests, 0);
+  assert.doesNotMatch(JSON.stringify(h), /"pairId"|"ssrc"|"track"|"history"/);
+  await s.step(7);
+  assert.equal(h.quality.target, 3, "no repeated step-down");
+  s.rtt = .05; s.sendDelayMs = 3;
+  await s.step(3);
+  assert.equal(h.quality.sendQueueState, "normal");
+  assert.equal(h.quality.target, 3, "earn promotion again");
+  await s.step(4);
+  assert.equal(h.quality.target, 4);
+  assert.equal(h.quality.videoCapBps, 1500000);
+  await s.step(11);
+  assert.equal(h.quality.videoCapBps, 2200000);
+  assert.equal(h.recovery.requests, 0);
+});
+
+await check("An outgoing queue cannot veto stronger speech protection or spend a screen budget", async () => {
+  const s = cameraWithSendDelay(), h = H(s);
+  await s.step(12);
+  s.rtt = .22; s.sendDelayMs = 85;
+  await s.step(2);
+  assert.equal(h.quality.sendQueueState, "congested");
+  s.jbMsPerTick = 330;
+  await s.step(2);
+  assert.equal(h.audio.queuePressure, true);
+  assert.equal(s.cameraActive, false);
+
+  const shared = cameraWithSendDelay();
+  await shared.step(12);
+  shared.pc.getSenders().push({__ucrScreen:true, track:{kind:"video",readyState:"live",enabled:true},
+    getParameters: () => ({encodings:[{}]}), setParameters: async () => {}});
+  shared.rtt = .22; shared.sendDelayMs = 85;
+  await shared.step(4);
+  assert.equal(H(shared).quality.sendQueueState, null);
+  assert.equal(H(shared).quality.routeBaselineRttMs, null);
+});
+
+await check("An unconfirmed queue ends detail only and retires on an ambiguous or changed path", async () => {
+  const s = cameraWithSendDelay(), h = H(s);
+  await s.step(20);
+  s.rtt = .22; s.holdConsent = true; s.sendDelayMs = 85;
+  await s.step(3);
+  assert.equal(h.quality.sendQueueState, "warning");
+  assert.equal(h.quality.target, 4);
+  assert.equal(h.quality.extraDetail, false);
+  assert.equal(h.quality.videoCapBps, 1500000);
+  s.ambiguous = true;
+  await s.step(1);
+  assert.equal(h.quality.videoSendDelayMs, null);
+  assert.equal(h.quality.sendQueueState, null);
+  s.ambiguous = false;
+  await s.step(3);
+  assert.equal(h.quality.sendQueueState, "warning");
+  s.c.ucrIceGather = {turnHasUrls: true};
+  await s.step(1);
+  assert.equal(h.pairChanged, true);
+  assert.equal(h.quality.sendQueueState, null);
+  assert.equal(h.quality.routeBaselineRttMs, null);
+  await s.step(1);
+  assert.equal(h.quality.sendQueueState, null, "same pair ID, new baseline");
+});
+
 await check("Independent reports smooth speech loss once per sender and route", async () => {
   const s = makeHarness(280000);
   await s.c.window.__ucrApplyNativeCameraIntent(null, true);

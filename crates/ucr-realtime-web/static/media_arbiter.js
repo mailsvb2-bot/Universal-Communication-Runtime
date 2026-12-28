@@ -258,6 +258,65 @@ export function evaluateLocalAudioHealth({
   return { healthy: prevBadPlayoutTicks === 0, badTicks: prevBadPlayoutTicks + 1 };
 }
 
+// Share the upward probe's relative and absolute margins across both guards.
+export function rttAboveBaseline(rttMs, baselineMs) {
+  return Number.isFinite(rttMs) && Number.isFinite(baselineMs) &&
+    rttMs > Math.max(baselineMs * 1.5, baselineMs + 50);
+}
+
+// totalPacketSendDelay ends at the OS socket. It measures the sender queue,
+// not the router. Keep independent evidence from the selected ICE pair.
+// Only the scalar observations below belong in diagnostics, never this state.
+export function observeSendQueue(previous, {now, pairId, track, rtp, responses, rttMs, tier}) {
+  const {id, ssrc, timestamp, packetsSent: packets, totalPacketSendDelay: seconds} = rtp ?? {};
+  const counter = v => Number.isSafeInteger(v) && v >= 0;
+  if (!pairId || !track || !id || !counter(ssrc) || rtp.active === false ||
+      !Number.isFinite(now) || !Number.isFinite(timestamp) || !counter(packets) ||
+      !Number.isFinite(seconds) || seconds < 0 || !counter(responses) ||
+      !Number.isInteger(tier) || tier < 1 || tier > 4) return null;
+  const sample = {now, pairId, track, id, ssrc, timestamp, packets, seconds, responses,
+    delayMs: null, baselineMs: null, history: [], lastRise: null, rises: 0,
+    queued: 0, clear: 0, state: "normal", ceiling: null};
+  const p = previous;
+  if (!p || p.pairId !== pairId || p.track !== track || p.id !== id || p.ssrc !== ssrc) return sample;
+  if (timestamp <= p.timestamp || now <= p.now) return null;
+  if (now - p.now > 2000 || now - p.now < 500 || timestamp - p.timestamp > 2000 ||
+      timestamp - p.timestamp < 500 || packets - p.packets < 5 || seconds < p.seconds ||
+      responses < p.responses) return sample;
+  const delay = 1000 * (seconds - p.seconds) / (packets - p.packets);
+  if (!Number.isFinite(delay)) return null;
+  sample.delayMs = Math.round(delay);
+  sample.queued = sample.delayMs >= 60 ? Math.min(2, p.queued + 1) : 0;
+
+  // A poll is not a new STUN response. Use a short route-local history and
+  // ignore a single exceptionally low RTT when estimating the baseline.
+  const history = p.history.filter(point => now - point.at <= 30000);
+  if (history.length >= 3)
+    sample.baselineMs = history.map(point => point.ms).sort((a, b) => a - b)[1];
+  if (p.lastRise !== null && now - p.lastRise <= 6000) {
+    sample.rises = p.rises;
+    sample.lastRise = p.lastRise;
+  }
+  if (responses > p.responses) {
+    const rising = rttAboveBaseline(rttMs, sample.baselineMs);
+    sample.rises = rising ? Math.min(2, sample.rises + 1) : 0;
+    sample.lastRise = rising ? now : null;
+    if (Number.isFinite(rttMs) && rttMs > 0) history.push({at: now, ms: rttMs});
+  }
+  sample.history = history.slice(-32);
+
+  // One sustained signal stops spending optional headroom. Only corroborated
+  // pressure costs one tier, once per episode. Allow the queues to drain
+  // before the ordinary promotion clocks can start again.
+  const local = sample.queued === 2, path = sample.rises === 2;
+  sample.clear = !sample.queued && !sample.rises ? Math.min(3, p.clear + 1) : 0;
+  if (local || path || (p.state !== "normal" && sample.clear < 3)) {
+    sample.ceiling = p.ceiling ?? (local && path ? Math.max(1, tier - 1) : null);
+    sample.state = sample.ceiling === null ? "warning" : "congested";
+  }
+  return sample;
+}
+
 export function observeSpeech(previous, raw) {
   const reset = !previous || raw.pairChanged || previous.pairId !== raw.pairId ||
     previous.sender !== raw.audioSender || previous.repair !== raw.repair;
@@ -405,7 +464,7 @@ export function baseCadence({bwe, voiceReserve, overheadPerFrame, repairing,
 export const UcrMediaArbiter = Object.freeze({
   evaluateExtremeCondition, applyDeviceThermalAndVisibilityGuard,
   computeTierHoldMs, selectPremiumVoiceBps,
-  Mode, observeSpeech, stableTier, normalizeMetrics, stepArbiter, baseCadence, primedCadenceLimit,
+  Mode, observeSpeech, observeSendQueue, rttAboveBaseline, stableTier, normalizeMetrics, stepArbiter, baseCadence, primedCadenceLimit,
   VOICE_HEADER_BYTES, BASE_CAMERA_FRAMING_BPS, WIRE_ADMIT_SHARE, WIRE_HOLD_SHARE, WIRE_HEALTHY_HOLD_SHARE,
   computeVoiceWireBps, evaluateBaseCameraWire, evaluateSpeechQuorum, evaluateSpeechRecovery, evaluateSpeechBoundary, evaluateHeldDownlinkRecovery, stepSpeechBoundary, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
 });

@@ -40,7 +40,7 @@ function harness({fingerprint=videoSelection,absentSince=0,cameraEnabled=true}={
     getStats:async()=>new Map([
       ["oa",{type:"outbound-rtp",kind:"audio",bytesSent:st.outBytes,packetsSent:st.outBytes}],
       ["ia",{type:"inbound-rtp",kind:"audio",bytesReceived:st.inBytes,packetsReceived:st.aIn}],
-      ["iv",{type:"inbound-rtp",kind:"video",bytesReceived:st.vPayload??st.vIn*1000,packetsReceived:st.vIn}],
+      ["iv",{type:"inbound-rtp",kind:"video",bytesReceived:st.vPayload??st.vIn*1000,packetsReceived:st.vIn,framesDecoded:st.decoded??0}],
       ["t",{type:"transport",selectedCandidatePairId:"p",dtlsState:"connected"}],
       ["p",{state:"succeeded",availableOutgoingBitrate:st.bwe,currentRoundTripTime:.05}]])};
   const e2ee={get lastAuthenticatedOpenAt(){return st.lastAuth||0;},get openedVideo(){return st.openedVideo;},get openedAudio(){return st.openedAudio;}};
@@ -97,6 +97,32 @@ await check('P1-3',async()=>{
   assert.ok(st.hints>0,"keyframe hints still ask the sender for recovery");
   assert.ok(st.events.some(e=>e.startsWith("Remote video starved at sender")));
   assert.ok(st.events.some(e=>/\d+ packets, \d+ payload bytes/.test(e)),"R9: packet and payload evidence is recorded");
+});
+await check("Only accepted hints count and throttling does not delay a retry",async()=>{
+  const st=harness(),sent=[],counted=[];
+  st.c.ucrCountRecovery=(key,reason)=>{if(key==="keyframeHints")counted.push(reason);};
+  st.c.window.ucrRequestRemoteVideoKeyframe=()=>{
+    if(st.now-(sent.at(-1)??0)<5000)return false;
+    sent.push(st.now);return true;
+  };
+  const flow=s=>{s.vIn+=50;s.aIn+=50;s.inBytes+=5000;s.openedAudio+=50;s.lastAuth=s.now;};
+  await st.step(7,flow);
+  assert.equal(health(st).recovery.keyframeHints,1);
+  assert.equal(counted.length,1);
+  await st.step(1,flow);
+  assert.deepEqual(sent,[103000,108000]);
+  assert.equal(health(st).recovery.keyframeHints,2);
+  assert.equal(counted.length,2);
+  assert.equal(st.requests,0);
+});
+await check("A working decoder with a stuck display does not need a keyframe",async()=>{
+  const st=harness();
+  st.c.ui={remoteVideo:{paused:false,requestVideoFrameCallback(){}}};
+  await st.step(12,s=>{s.vIn+=50;s.aIn+=50;s.inBytes+=5000;s.openedAudio+=50;
+    s.lastAuth=s.now;s.openedVideo+=10;s.decoded=(s.decoded??0)+10;});
+  assert.equal(health(st).recovery.videoState,"render-stalled");
+  assert.equal(st.hints,0);
+  assert.equal(st.requests,0);
 });
 await check('R10 padding is not video payload',async()=>{
   const st=harness();

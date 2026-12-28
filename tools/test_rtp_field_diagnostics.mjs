@@ -32,8 +32,10 @@ for(let i=0;i<1204;i++){
   c.restarting=i===4?{}:i===5?{ice:true}:false;
   c.ucrRecordRtpSample(i,{samples:i%600,last:{bweKbps:127,rttMs:83,cameraIntent:true,
     cameraSourceMuted:false,videoEncodingActive:false,sourceVideoDelta:28,encodedVideoDelta:0,
-    sealedVideoDelta:0,openedVideoDelta:3,pair:"succeeded",consentAgeMs:32},quality:{target:0,videoCapBps:1500000,appliedCameraCapBps:750000,appliedScreenCapBps:0},
-    voice:{ptime:60},audio:{freshPlayout:false},video:{decodedFps:0},recovery:{videoState:"remote-video-paused"}});
+    sealedVideoDelta:0,openedVideoDelta:3,pair:"succeeded",consentAgeMs:32},quality:{target:0,videoCapBps:1500000,appliedCameraCapBps:750000,appliedScreenCapBps:0,
+      videoSendDelayMs:75,routeBaselineRttMs:42,sendQueueState:"warning"},
+    voice:{ptime:60},audio:{freshPlayout:false,sampledNetEq:i===4,playoutFloorMs:60},
+    neteq:{last:{jbTargetMs:63,jbMinimumMs:37,fec:1,fecDiscarded:2}},video:{decodedFps:0},recovery:{videoState:"remote-video-paused"}});
 }
 c.ucrArchiveDiagnostics("rebuild",true);
 c.bind("second");c.ucrArchiveDiagnostics("admission",true);
@@ -50,9 +52,13 @@ assert.equal(a.timeline.rows[1][phase],"ice-restart");
 assert.equal(a.timeline.rows[1][ice],true);
 for(const [field,value] of Object.entries({cameraIntent:true,cameraSourceMuted:false,videoEncodingActive:false,
   sourceVideoDelta:28,encodedVideoDelta:0,sealedVideoDelta:0,openedVideoDelta:3,pairState:"succeeded",
-  consentAgeMs:32,measuredAudioWireKbps:null,videoCapBps:1500000,appliedCameraCapBps:750000,appliedScreenCapBps:0})){
+  consentAgeMs:32,measuredAudioWireKbps:null,videoCapBps:1500000,appliedCameraCapBps:750000,appliedScreenCapBps:0,
+  videoSendDelayMs:75,routeBaselineRttMs:42,sendQueueState:"warning",bufferTargetMs:63,bufferMinimumMs:37,
+  playoutFloorMs:60,fecPackets:1,fecPacketsDiscarded:2})){
   assert.equal(a.timeline.rows[0][a.timeline.columns.indexOf(field)],value,field);
 }
+for(const field of ["bufferTargetMs","bufferMinimumMs","fecPackets","fecPacketsDiscarded"])
+  assert.equal(a.timeline.rows[1][a.timeline.columns.indexOf(field)],null,"do not replay a stale NetEq sample");
 assert.equal(b.timeline,undefined,"a new attempt must not inherit another's timeline");
 
 // Prove that the actual HTTP owner records headers, a local timeout and a
