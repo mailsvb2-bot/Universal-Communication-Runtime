@@ -63,11 +63,24 @@ class DenoiseProcessor extends AudioWorkletProcessor {
     const api = this.api = new WebAssembly.Instance(module, {env}).exports;
     this.bytes = new Uint8Array(api.memory.buffer);
     api.__wasm_call_ctors();
-    this.state = api.rnnoise_create(0);
     this.ptr = api.malloc(480 * 4);
-    if (!this.state || !this.ptr || sampleRate !== 48000 || api.rnnoise_get_frame_size() !== 480)
+    if (!this.ptr || sampleRate !== 48000 || api.rnnoise_get_frame_size() !== 480)
       throw new Error("Invalid RNNoise audio format");
     this.frame = new Float32Array(api.memory.buffer, this.ptr, 480);
+    // Prime the exact neural code on two dummy frames before admitting live
+    // capture. Throw away the warm-up state: no synthetic history enters the
+    // microphone filter. The owning graph keeps sending the unprocessed track
+    // until the ready message. The live 5 ms deadline is unchanged.
+    const warm = api.rnnoise_create(0);
+    if (!warm) throw new Error("RNNoise warmup unavailable");
+    try {
+      for(let n=0;n<2;n++) {
+        for(let i=0;i<480;i++) this.frame[i]=Math.sin(i*0.17)*1024 + Math.sin(i*0.073)*512;
+        api.rnnoise_process_frame(warm,this.ptr,this.ptr);
+      }
+    } finally { api.rnnoise_destroy(warm); }
+    this.state = api.rnnoise_create(0);
+    if (!this.state) throw new Error("RNNoise capture state unavailable");
     this.filter = new CabinAcousticFilter(sampleRate);
     this.blender = new AdaptiveNoiseBlender();
     // The overlap-add output belongs to the previous 10 ms input block.
@@ -78,6 +91,7 @@ class DenoiseProcessor extends AudioWorkletProcessor {
     this.bypass = false;
     this.now = globalThis.performance?.now.bind(globalThis.performance) ?? Date.now;
     this.port.onmessage = () => { this.bypass = true; };
+    this.port.postMessage("ready");
   }
 
   process(inputs, outputs) {

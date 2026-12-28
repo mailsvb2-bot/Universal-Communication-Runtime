@@ -19,6 +19,23 @@ The probe loads the exact committed `crates/ucr-realtime-web/static/client.html`
 
 Display-capture API presence is recorded separately rather than used to falsify the whole browser row. The reference client already disables screen sharing when `getDisplayMedia` is absent, because browser/OS capture support is not universal.
 
+## Shared build and Safari runner ownership
+
+One Ubuntu job builds and uploads the exact-revision public endpoint WASM and media
+installer with SHA-256 checksums. Every browser consumer verifies these assets
+before running its unchanged probe. Desktop Chrome/Edge/Firefox, Android, native
+encrypted handover, and the Safari worker can acquire runners independently after
+that bundle is ready; they do not wait on the whole desktop matrix.
+
+One Intel macOS lease runs the real iOS Simulator Safari probe first, verifies
+that all simulator devices are shut down, and only then runs real desktop Safari
+WebDriver. Neither probe is replaced with emulation or ignored on failure.
+Independent Linux evidence gates require the exact-run desktop artifact and both
+desktop and iOS artifacts respectively, including successful real-probe schemas.
+Unavailable hosted capacity remains an explicit failure, not successful evidence.
+This arrangement reduces duplicate builds and scarce runner allocations; it
+changes no media encryption, routing, or browser privacy behavior.
+
 ## Mobile matrix
 
 The product requirement also includes Android Chrome and iOS Safari. Desktop user-agent or viewport emulation is **not** accepted as production evidence for those rows.
@@ -33,6 +50,36 @@ The `Browser Compatibility` workflow now runs the exact reference `client.html` 
 The mobile self-probe is inert during ordinary product use and activates only with the CI probe query parameter. Inside the mobile browser it verifies the committed Conference controls, WebRTC/ICE-restart API surface, media-device API presence, secure-context WebCrypto, IndexedDB, the generated Endpoint WASM/OpenMLS package, non-empty KeyPackage generation, pre-join epoch fail-closed behavior, and an IndexedDB save/reload/delete round trip. The host accepts only the expected mobile-browser row and uploads the bounded JSON artifact.
 
 This is simulator/emulator-backed browser evidence, not a claim about physical-device camera quality, microphone permission UX, hardware codec behavior, radio handoff, battery behavior, or every OEM/browser build. Those require device-lab evidence. It is nevertheless materially stronger than desktop UA/viewport spoofing because the page executes inside the actual Android Chrome or iOS Safari runtime.
+
+## Direction-specific recovery after a held speech report (R20)
+
+Publisher ingress at the SFU, local receiver playout, and subscriber
+delivery are distinct observations. Neither healthy ingress nor reverse
+direction playout can override an adverse subscriber receiver report.
+
+The optional direct-call V8 numeric receipt preserves every V7 field
+except version magic. It adds only opaque held-report serial, count,
+duration and age of a newer consecutive primary audio delivery window
+on the same authorized subscriber leg. A window requires at least 24
+nonempty unique acknowledged packets over 450–800 ms after the original
+adverse report, with no intervening loss, repair, duplicate, or gap over
+100 ms. Its last packet must be at most 250 ms old and after the
+confirmed raw-zero merged publisher write that identifies that same
+held report. Changing the route, publisher/subscriber binding or
+transport epoch invalidates the proof. Old negotiated versions remain
+unchanged; no proof-only event can carry the added window.
+
+The client binds that window to the existing adverse report and its
+original clock, checks actual current local playout, the independently
+measured publisher delivery and full base wire reserve. The result can
+retain only an already-flowing base camera for one decision.
+It never clears the voice-loss state, promotes video, admits a stopped
+camera, gives media authority, or implies remote audible playout.
+Missing or contradictory evidence remains unknown/adverse. The
+ordinary user-visible 500 ms camera continuity threshold is unchanged.
+The new transport proof is available only under the existing explicit
+TWCC current-proof option; no audio content, keys, remote address,
+participant identifier or RTP sequence is added to the receipt.
 
 ## Browser MLS core boundary
 

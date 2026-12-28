@@ -472,7 +472,7 @@ class ReceiptDispatchTests(unittest.TestCase):
         for ages in ((102, 176), (664, 322), (29, 652), (386, 574), (576, 426), (74, 611)):
             proof = [dict(version=7, lane="audio", age_ms=age) for age in ages]
             with self.subTest(ages=ages):
-                assert_current_receipt_dispatch(proof)
+                assert_current_receipt_dispatch(proof, expected_version=7)
                 with self.assertRaises(AssertionError):
                     assert_current_receipt_dispatch(proof, expected_version=6)
 
@@ -488,6 +488,19 @@ class ReceiptDispatchTests(unittest.TestCase):
                     [current, current | dict(age_ms=float("nan"))]):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 assert_current_receipt_dispatch(bad, expected_version=7)
+
+    def test_current_v8_exact_negotiation_is_not_a_legacy_fallback(self):
+        # Actual 93f984b: twelve media-complete profiles negotiated V8 on
+        # both audio lanes, then were rejected by the old V7-only oracle.
+        # The receipt contract is now explicitly V8, never >= or fallback.
+        for ages in ((568,670),(45,722),(348,281),(501,352),
+                     (394,741),(334,436),(385,480),(491,93),
+                     (368,240),(639,296),(510,452),(562,503)):
+            proof = [dict(version=8,lane="audio",age_ms=age) for age in ages]
+            assert_current_receipt_dispatch(proof)
+            for field in (dict(version=7),dict(version=9),dict(lane="legacy"),dict(age_ms=1501)):
+                with self.subTest(ages=ages,field=field), self.assertRaises(AssertionError):
+                    assert_current_receipt_dispatch([proof[0],proof[1] | field])
 
 
 class TransitionStageTests(unittest.TestCase):

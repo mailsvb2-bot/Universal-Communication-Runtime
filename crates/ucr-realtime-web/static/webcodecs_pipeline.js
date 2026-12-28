@@ -37,6 +37,22 @@
     };
   }
 
+  // Keep the first reference small without upscaling or distorting the source.
+  function instantFirstFrameConfig(config) {
+    const w = config.width || 1280, h = config.height || 720;
+    const scale = Math.min(1, 640 / w, 360 / h);
+    const even = x => Math.max(2, 2 * Math.floor(x * scale / 2));
+    return {...config, width: even(w), height: even(h),
+      bitrate: Math.min(config.bitrate || 250000, 250000), framerate: Math.min(config.framerate || 24, 24)};
+  }
+
+  // Never synthesize temporal IDs by counting frames. Only the encoder
+  // knows which reference dependencies may safely be discarded.
+  function temporalLayerId(chunk, metadata) {
+    const tid = metadata?.svc?.temporalLayerId;
+    return chunk.type !== "key" && (tid === 1 || tid === 2) ? tid : 0;
+  }
+
   class HardwareVideoPipeline {
     constructor({endpoint, streamId, sealChunk, openChunk, onEncodedPacket, onDecodedFrame, onFallback} = {}) {
       // The endpoint reserves the sequence and authorizes, signs and seals the
@@ -49,6 +65,8 @@
       }
       Object.assign(this, {sealChunk, openChunk, onEncodedPacket, onDecodedFrame, onFallback});
       this.generation = 0;
+      this.instantTarget = this.instantTimer = null;
+      this.scalabilityMode = null;
       this.encoder = this.decoder = this.reader = this.track = null;
       this.codec = null;
       this.currentProfile = null;
@@ -75,6 +93,17 @@
       return {supported: false, codec: null};
     }
 
+    static instantFirstFrameConfig(config) { return instantFirstFrameConfig(config); }
+    static async supportsTemporalLayers(config) {
+      try {
+        const result = await global.VideoEncoder?.isConfigSupported?.({...config, scalabilityMode: "L1T3"});
+        // An older WebIDL implementation can silently drop an unknown field.
+        return result?.supported === true && result.config?.scalabilityMode === "L1T3";
+      } catch { return false; }
+    }
+
+    static temporalLayerId(chunk, metadata) { return temporalLayerId(chunk, metadata); }
+
     static forCamera(track) { return cameras.get(track); }
 
     // Reuse the SDK's single reader and canonical emit -> WASM -> send queue.
@@ -98,6 +127,7 @@
           }
           pipeline.currentProfile = null;
           pipeline.codec = config.codec;
+          pipeline.scalabilityMode = config.scalabilityMode ?? null;
           pipeline.active = true;
         },
         encode(frame, options) {
@@ -158,7 +188,9 @@
     async reconfigure(settings) {
       if (!this.isActive()) return false;
       try {
+        this._cancelInstant();
         const config = encoderConfig(this.codec, settings);
+        if (this.scalabilityMode) config.scalabilityMode = this.scalabilityMode;
         this.encoder.configure(config);
         this.currentProfile = null;
         this.intervalUs = 1e6 / config.framerate;
@@ -167,6 +199,35 @@
       } catch (err) {
         return this._fail(this.generation, "reconfigure-error", err);
       }
+    }
+
+    _cancelInstant() {
+      if (this.instantTimer !== null) global.clearTimeout(this.instantTimer);
+      this.instantTarget = this.instantTimer = null;
+    }
+
+    async startSenderWithInstantFirstFrame(track, targetConfig = {}) {
+      if (this.encoder || this.starting || cameras.has(track)) return false;
+      const native = track.getSettings?.() ?? {};
+      const target = {...targetConfig, width: Math.min(native.width || 1920, targetConfig.width || 1920),
+        height: Math.min(native.height || 1080, targetConfig.height || 1080),
+        framerate: Math.min(native.frameRate || 30, targetConfig.framerate || 30)};
+      const config = instantFirstFrameConfig(target);
+      this.instantTarget = target;
+      const id = this.generation;
+      if (!await this.startSender(track, config) || id !== this.generation) return false;
+      this.currentProfile = {...config, label: "instant-360p"};
+      return true;
+    }
+
+    _firstReferenceSent(id) {
+      const target = this.instantTarget;
+      if (id !== this.generation || !target || this.instantTimer !== null || !(target.bitrate > 250000)) return;
+      this.instantTimer = global.setTimeout(() => {
+        if (id !== this.generation || !this.isActive() || this.instantTarget !== target) return;
+        this.instantTimer = this.instantTarget = null;
+        void this.applyTargetBudget(target.bitrate, target.framerate, target);
+      }, 1500);
     }
 
     async startSender(track, settings = {}) {
@@ -182,6 +243,7 @@
         const {codecs, ...config} = settings;
         this.codec = probe.codec;
         this._encoder(track, (chunk, metadata) => this._seal(id, chunk, metadata));
+        this.scalabilityMode = config.scalabilityMode ?? null;
         const initial = encoderConfig(this.codec, config);
         this.encoder.configure(initial);
         this.intervalUs = 1e6 / initial.framerate;
@@ -231,13 +293,17 @@
         const plain = new Uint8Array(chunk.byteLength);
         chunk.copyTo(plain);
         const key = chunk.type === "key";
-        const wire = await this.sealChunk(plain, {codec: this.codec, isKey: key,
+        const tid = temporalLayerId(chunk, metadata);
+        const wire = await this.sealChunk(plain, {codec: this.codec, isKey: key, temporalLayerId: tid,
           timestamp: chunk.timestamp, decoderConfig: metadata?.decoderConfig ?? null});
         if (id !== this.generation) return;
         if (!envelope(wire) || wire.buffer === plain.buffer ||
             (wire.length === plain.length && wire.every((value, i) => value === plain[i])))
           return this._fail(id, "seal-rejected");
-        await this.onEncodedPacket(wire, key);
+        // The native packetizer receives only the negotiated one-byte
+        // extension alongside the sealed envelope, never the clear frame.
+        const sent = await this.onEncodedPacket(wire, key, Uint8Array.of(tid));
+        if (sent !== false && key) this._firstReferenceSent(id);
       }).catch(err => this._fail(id, "seal-error", err))
         .finally(() => { if (id === this.generation) this.pending--; });
     }
@@ -301,6 +367,8 @@
 
     async stop() {
       this.generation++;
+      this._cancelInstant();
+      this.scalabilityMode = null;
       this.active = this.starting = false;
       this.currentProfile = null;
       const reader = this.reader;
@@ -315,5 +383,5 @@
     }
   }
 
-  global.UcrWebCodecs = Object.freeze({HardwareVideoPipeline, QUALITY_PROFILES, selectVideoProfile});
+  global.UcrWebCodecs = Object.freeze({HardwareVideoPipeline, QUALITY_PROFILES, selectVideoProfile, temporalLayerId});
 })(typeof window !== "undefined" ? window : globalThis);

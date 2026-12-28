@@ -1,5 +1,11 @@
 #![forbid(unsafe_code)]
 
+mod hardware;
+pub use hardware::{
+    EncodedHardwareFrame, FallbackVideoEncoder, HardwareCodecKind, HardwareEncoderConfig,
+    VideoHardwareBackend,
+};
+
 use core::fmt;
 
 use h264_reader::nal::{

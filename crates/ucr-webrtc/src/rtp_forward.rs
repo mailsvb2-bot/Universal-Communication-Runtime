@@ -43,7 +43,10 @@ use webrtc::{
     rtp::extension::{HeaderExtension, transport_cc_extension::TransportCcExtension},
     rtp_transceiver::{
         RTCPFeedback, RTCRtpTransceiver, RTCRtpTransceiverInit,
-        rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
+        rtp_codec::{
+            RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability,
+            RTPCodecType,
+        },
         rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
     track::{
@@ -362,6 +365,207 @@ fn observe_sealed_payload(kind: RtpRouteKind, payload: &[u8]) {
                 RTP_VIDEO_FRAME_STARTS_SEALED.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+}
+
+/// Negotiated independently on each hop. Only the two-bit temporal ID is
+/// exposed. Browsers without custom extension support use RFC 7741's T field.
+const TEMPORAL_LAYER_URI: &str = "urn:ucr:rtp-hdrext:temporal-layer-id";
+
+/// RFC 7741 TID and Y (layer-sync). The Y bit proves a frame only
+/// depends on the base layer; a custom TID extension alone cannot prove this.
+fn vp8_temporal_descriptor(payload: &[u8]) -> Option<(u8, bool)> {
+    let ext = *payload.get(1)?;
+    if payload[0] & 0x80 == 0 || ext & 0x20 == 0 {
+        return None;
+    }
+    let mut at = 2;
+    if ext & 0x80 != 0 {
+        at += if payload.get(at)? & 0x80 == 0 { 1 } else { 2 };
+    }
+    at += usize::from(ext & 0x40 != 0);
+    let layer = *payload.get(at)?;
+    let tid = layer >> 6;
+    (tid <= 2).then_some((tid, layer & 0x20 != 0))
+}
+
+fn vp8_temporal_layer(payload: &[u8]) -> Option<u8> {
+    vp8_temporal_descriptor(payload).map(|(tid, _)| tid)
+}
+
+fn temporal_layer(packet: &webrtc::rtp::packet::Packet, id: Option<u8>) -> Option<u8> {
+    if let Some(value) = id.and_then(|id| packet.header.get_extension(id)) {
+        return match value.as_ref() {
+            [tid @ 0..=2] => Some(*tid),
+            _ => None,
+        };
+    }
+    vp8_temporal_layer(&packet.payload)
+}
+
+fn subscriber_max_temporal_layer(
+    publisher: (&str, &Arc<RtpEndpoint>),
+    viewer: (&str, &Arc<RtpEndpoint>),
+    now: u64,
+) -> u8 {
+    // The RTCP fraction is in 1/256 units. Decisions are per current,
+    // authorized leg. A viewer cannot reduce another viewer's frame rate.
+    if subscriber_loss_at_least(publisher, viewer, RtpRouteKind::Video, 13, now) {
+        0
+    } else if subscriber_loss_at_least(publisher, viewer, RtpRouteKind::Video, 6, now) {
+        1
+    } else {
+        2
+    }
+}
+
+fn keyframe_packet_pacing_delay(
+    kind: RtpRouteKind,
+    packet_index_in_frame: usize,
+    total_packets_in_frame: usize,
+) -> Option<Duration> {
+    if !kind.is_video() || total_packets_in_frame <= 8 || packet_index_in_frame < 2 {
+        return None;
+    }
+    Some(Duration::from_millis(
+        (packet_index_in_frame / 2).min(25) as u64
+    ))
+}
+
+#[derive(Default)]
+struct KeyframePacer {
+    frame: Option<(u32, u16, Instant)>,
+}
+
+impl KeyframePacer {
+    // No lookahead or payload buffering. The ninth packet proves this is a
+    // large frame. Deadlines are relative to the first arrival, never additive.
+    fn deadline(
+        &mut self,
+        kind: RtpRouteKind,
+        packet: &webrtc::rtp::packet::Packet,
+        now: Instant,
+    ) -> Option<Instant> {
+        if !kind.is_video() || packet.payload.is_empty() {
+            return None;
+        }
+        let header = &packet.header;
+        if let Some(offset) = vp8_frame_start_payload_offset(&packet.payload) {
+            self.frame = (packet.payload[offset] & 1 == 0).then_some((
+                header.timestamp,
+                header.sequence_number,
+                now,
+            ));
+        }
+        let (timestamp, first, start) = self.frame?;
+        if timestamp != header.timestamp {
+            return None;
+        }
+        let index = usize::from(header.sequence_number.wrapping_sub(first));
+        if header.marker {
+            self.frame = None;
+        }
+        if index >= 0x8000 {
+            return None;
+        }
+        let due = start + keyframe_packet_pacing_delay(kind, index, index + 1)?;
+        (due > now).then_some(due)
+    }
+}
+
+const TEMPORAL_OFFSET_HISTORY_CAP: usize = 128;
+
+#[derive(Default)]
+struct TemporalSelection {
+    stream: Option<u32>,
+    // Keep an admitted/omitted frame decision across delayed packet repairs.
+    // The recent ring is per publisher stream, never shared across epochs.
+    frames: VecDeque<(u32, bool)>,
+    // The target may rise immediately, but the decodable ceiling may only
+    // rise at a verified forward switching point, never from a delayed repair.
+    active_ceiling: Option<u8>,
+    newest_frame: Option<u32>,
+}
+
+impl TemporalSelection {
+    fn admit(
+        &mut self,
+        packet: &webrtc::rtp::packet::Packet,
+        tid: Option<u8>,
+        ceiling: u8,
+        numbering: &mut LegNumbering,
+    ) -> bool {
+        let header = &packet.header;
+        let seq = header.sequence_number;
+        if self.stream != Some(header.ssrc) {
+            self.stream = Some(header.ssrc);
+            self.frames.clear();
+            self.active_ceiling = None;
+            self.newest_frame = None;
+        }
+        let current_stream = numbering.stream == Some(header.ssrc);
+        // A compressed packet has no subscriber sequence of its own.
+        // Retired offset history is likewise not safe to map speculatively.
+        if current_stream && numbering.map_seq(seq).is_none() {
+            return false;
+        }
+        let keep = if let Some((_, keep)) = self
+            .frames
+            .iter()
+            .rev()
+            .find(|(ts, _)| *ts == header.timestamp)
+        {
+            *keep
+        } else {
+            let is_new = self
+                .newest_frame
+                .is_none_or(|last| header.timestamp.wrapping_sub(last).cast_signed() > 0);
+            let keep = if is_new {
+                self.newest_frame = Some(header.timestamp);
+                // A new route/SSRC has not received any enhancement
+                // dependencies. Start base-only until a real switch point.
+                let active = self.active_ceiling.get_or_insert(0);
+                if let Some(layer) = tid {
+                    *active = (*active).min(ceiling);
+                    // Parse only the already clear first packet header. A
+                    // missing/contradictory Y flag or non-start fragment is
+                    // never a switching proof. A keyframe refreshes all layers.
+                    if let Some(offset) = vp8_frame_start_payload_offset(&packet.payload) {
+                        if packet.payload[offset] & 1 == 0 && layer == 0 {
+                            *active = ceiling;
+                        } else if layer <= ceiling
+                            && layer == active.saturating_add(1)
+                            && vp8_temporal_descriptor(&packet.payload) == Some((layer, true))
+                        {
+                            *active = layer;
+                        }
+                    }
+                    layer <= *active
+                } else {
+                    // A non-scalable VP8 keyframe is also a complete reference.
+                    // No TID means no filtering decision for this payload.
+                    if vp8_frame_start_payload_offset(&packet.payload)
+                        .is_some_and(|offset| packet.payload[offset] & 1 == 0)
+                    {
+                        *active = ceiling;
+                    }
+                    true
+                }
+            } else {
+                // A late base repair retains its original packet mapping. An
+                // uncached enhancement repair cannot raise the current layer.
+                tid.is_none_or(|layer| layer <= self.active_ceiling.unwrap_or(ceiling).min(ceiling))
+            };
+            if self.frames.len() == TEMPORAL_OFFSET_HISTORY_CAP {
+                self.frames.pop_front();
+            }
+            self.frames.push_back((header.timestamp, keep));
+            keep
+        };
+        if !keep && current_stream {
+            numbering.record_omission(seq);
+        }
+        keep
     }
 }
 
@@ -802,6 +1006,7 @@ struct PacketHistory {
     reference_pending: bool,
     /// Subscriber-leg numbering, see [`LegNumbering`]. Survives `bind`.
     numbering: LegNumbering,
+    temporal: TemporalSelection,
     /// Highest independently observed RTCP report for this continuous leg.
     /// The receiver's sequence space does not reset on ICE or publisher rebind.
     receiver_report_highest: Option<u32>,
@@ -845,39 +1050,139 @@ struct SentPacket {
 /// and jitter buffer then drop everything until the numbers catch up
 /// (measured: subscriber video stayed black after a publisher recovery).
 /// Every new publisher stream (owner or SSRC change) therefore continues the
-/// leg at `last + 1` / `last + elapsed`, and all packets of that stream are
-/// shifted by one constant offset, so retransmissions and NACKs stay exact.
+/// leg at `last + 1` / `last + elapsed`. Intentional temporal omissions shift
+/// only subsequent publisher positions, keeping earlier repairs and NACKs exact.
 #[derive(Default)]
 struct LegNumbering {
     stream: Option<u32>,
-    seq_offset: u16,
+    // Extended coordinates are local to one stream. RTP numbers on the wire
+    // are modulo 65536; keeping boundaries extended prevents stale omissions
+    // from a previous cycle from shadowing a newly arrived packet.
+    seq_offset: i64,
     ts_offset: u32,
     last: Option<(u16, u32, u64)>,
     /// Distance from the first packet of a rebased stream. An older
     /// retransmission would reuse the preceding stream's SRTP index.
     span: u16,
+    publisher_highest: Option<i64>,
+    subscriber_highest: Option<i64>,
+    /// (omitted publisher position, offset immediately after that omission).
+    /// The omitted position itself has no subscriber sequence.
+    omissions: VecDeque<(i64, i64)>,
+    /// Positions below the retained mapping floor cannot be reconstructed.
+    mapping_floor: Option<i64>,
 }
 
 impl LegNumbering {
+    fn wire_sequence(position: i64) -> u16 {
+        let bytes = position.to_le_bytes();
+        u16::from_le_bytes([bytes[0], bytes[1]])
+    }
+
+    fn clear_mapping_epoch(&mut self) {
+        self.publisher_highest = None;
+        self.subscriber_highest = None;
+        self.omissions.clear();
+        self.mapping_floor = None;
+    }
+
     /// Forget the current publisher stream; the next packet starts a new
     /// epoch that continues this leg's numbering.
     fn restart(&mut self) {
         self.stream = None;
+        self.clear_mapping_epoch();
+    }
+
+    fn publisher_position(&self, sequence: u16) -> i64 {
+        self.publisher_highest.map_or(i64::from(sequence), |high| {
+            high + i64::from(
+                sequence
+                    .wrapping_sub(Self::wire_sequence(high))
+                    .cast_signed(),
+            )
+        })
+    }
+
+    fn offset_for_position(&self, position: i64) -> Option<i64> {
+        if self.mapping_floor.is_some_and(|floor| position < floor) {
+            return None;
+        }
+        let mut active = self.seq_offset;
+        for &(omitted, after) in self.omissions.iter().rev() {
+            if position == omitted {
+                return None;
+            }
+            if position > omitted {
+                return Some(after);
+            }
+            active = after + 1;
+        }
+        Some(active)
+    }
+
+    fn record_omission(&mut self, sequence: u16) {
+        let position = self.publisher_position(sequence);
+        let Some(last) = self.subscriber_highest else {
+            return;
+        };
+        // Only a new forward omission may move the boundary. An old unused
+        // enhancement packet does not retroactively close an allocated gap.
+        if self.publisher_highest.is_none_or(|high| position <= high)
+            || !(1..=i64::from(i16::MAX)).contains(&(position + self.seq_offset - last))
+        {
+            return;
+        }
+        self.seq_offset -= 1;
+        if self.omissions.len() == TEMPORAL_OFFSET_HISTORY_CAP
+            && let Some((retired, _)) = self.omissions.pop_front()
+        {
+            self.mapping_floor = Some(retired + 1);
+        }
+        self.omissions.push_back((position, self.seq_offset));
+        self.publisher_highest = Some(position);
+    }
+
+    fn unmap_seq(&self, subscriber_seq: u16) -> Option<u16> {
+        let high = self.subscriber_highest?;
+        let delta = subscriber_seq
+            .wrapping_sub(Self::wire_sequence(high))
+            .cast_signed();
+        if delta > 0 || delta.unsigned_abs() > self.span {
+            return None;
+        }
+        let position = high + i64::from(delta);
+        let mut offset = self.seq_offset;
+        // The first position after each omitted packet is the subscriber
+        // interval boundary. Consecutive omissions share a boundary.
+        for &(omitted, after) in self.omissions.iter().rev() {
+            if position > omitted + after {
+                offset = after;
+                break;
+            }
+            offset = after + 1;
+        }
+        let publisher = position - offset;
+        if publisher > self.publisher_highest?
+            || self.offset_for_position(publisher) != Some(offset)
+        {
+            return None;
+        }
+        Some(Self::wire_sequence(publisher))
     }
 
     fn map(&mut self, packet: &mut webrtc::rtp::packet::Packet, clock_hz: u32, now: u64) -> bool {
         let ssrc = packet.header.ssrc;
+        let pub_seq = packet.header.sequence_number;
         let changed = self.stream != Some(ssrc);
         if changed {
             self.stream = Some(ssrc);
+            self.clear_mapping_epoch();
             if let Some((seq, ts, at)) = self.last {
                 self.span = 0;
                 let elapsed = now.saturating_sub(at).saturating_mul(u64::from(clock_hz)) / 1_000;
                 let advance =
                     u32::try_from(elapsed.clamp(1, u64::from(u32::MAX >> 2))).unwrap_or(1);
-                self.seq_offset = seq
-                    .wrapping_add(1)
-                    .wrapping_sub(packet.header.sequence_number);
+                self.seq_offset = i64::from(seq.wrapping_add(1)) - i64::from(pub_seq);
                 self.ts_offset = ts
                     .wrapping_add(advance)
                     .wrapping_sub(packet.header.timestamp);
@@ -887,11 +1192,23 @@ impl LegNumbering {
                 self.ts_offset = 0;
             }
         }
-        packet.header.sequence_number = packet.header.sequence_number.wrapping_add(self.seq_offset);
+        let position = self.publisher_position(pub_seq);
+        let Some(offset) = self.offset_for_position(position) else {
+            return false;
+        };
+        let subscriber_position = position + offset;
+        packet.header.sequence_number = Self::wire_sequence(subscriber_position);
         packet.header.timestamp = packet.header.timestamp.wrapping_add(self.ts_offset);
         let seq = packet.header.sequence_number;
         if let Some((last, _, _)) = self.last {
             let delta = seq.wrapping_sub(last).cast_signed();
+            if !changed
+                && self
+                    .subscriber_highest
+                    .is_some_and(|high| subscriber_position - high != i64::from(delta))
+            {
+                return false;
+            }
             if delta <= 0 {
                 return delta.unsigned_abs() <= self.span;
             }
@@ -899,12 +1216,19 @@ impl LegNumbering {
                 self.span = self.span.saturating_add(delta.unsigned_abs());
             }
         }
+        self.publisher_highest = Some(
+            self.publisher_highest
+                .map_or(position, |high| high.max(position)),
+        );
+        self.subscriber_highest = Some(subscriber_position);
         self.last = Some((seq, packet.header.timestamp, now));
         true
     }
 
-    fn map_seq(&self, publisher_seq: u16) -> u16 {
-        publisher_seq.wrapping_add(self.seq_offset)
+    fn map_seq(&self, publisher_seq: u16) -> Option<u16> {
+        let position = self.publisher_position(publisher_seq);
+        self.offset_for_position(position)
+            .map(|offset| Self::wire_sequence(position + offset))
     }
 }
 
@@ -934,6 +1258,7 @@ impl PacketHistory {
             binding_revision: 0,
             reference_pending: false,
             numbering: LegNumbering::default(),
+            temporal: TemporalSelection::default(),
             receiver_report_highest: None,
             receiver_interval_baseline: None,
             recorded_highest: None,
@@ -1153,9 +1478,7 @@ impl PacketHistory {
                     && self
                         .numbering
                         .map_seq(publisher_seq)
-                        .wrapping_sub(seq)
-                        .cast_signed()
-                        > 8
+                        .is_some_and(|mapped| mapped.wrapping_sub(seq).cast_signed() > 8)
             });
             if !gap {
                 return false;
@@ -1684,6 +2007,13 @@ pub fn register_rtp_codecs(engine: &mut MediaEngine) -> Result<(), webrtc::Error
         },
         RTPCodecType::Video,
     )?;
+    engine.register_header_extension(
+        RTCRtpHeaderExtensionCapability {
+            uri: TEMPORAL_LAYER_URI.to_owned(),
+        },
+        RTPCodecType::Video,
+        None,
+    )?;
     Ok(())
 }
 
@@ -2090,8 +2420,11 @@ async fn serve_subscriber_nack(
                         let slot = usize::from(seq) % RTP_HISTORY_SLOTS;
                         let stored = matches!(&history.slots[slot], Some(sent) if sent.packet.header.sequence_number == seq);
                         let padding = history.padding_gaps[slot] == Some(seq);
-                        if !stored && !padding {
-                            uplink_misses.push(seq.wrapping_sub(history.numbering.seq_offset));
+                        if !stored
+                            && !padding
+                            && let Some(publisher_seq) = history.numbering.unmap_seq(seq)
+                        {
+                            uplink_misses.push(publisher_seq);
                         }
                     }
                 }
@@ -2720,6 +3053,82 @@ fn refresh_track_routes(
     next
 }
 
+fn negotiated_temporal_extension(track: &TrackRemote) -> Option<u8> {
+    track
+        .params()
+        .header_extensions
+        .iter()
+        .find(|ext| ext.uri == TEMPORAL_LAYER_URI)
+        .and_then(|ext| u8::try_from(ext.id).ok())
+        .filter(|id| *id != 0)
+}
+
+fn prepare_subscriber_packet(
+    source: (&str, &Arc<RtpEndpoint>),
+    recipient: (&str, &Arc<RtpEndpoint>),
+    kind: RtpRouteKind,
+    packet: &webrtc::rtp::packet::Packet,
+    tid: Option<u8>,
+    padding_gap: Option<(u16, u16)>,
+    ingress_bytes: usize,
+) -> Option<(webrtc::rtp::packet::Packet, LegStamp)> {
+    let (source_id, own) = source;
+    let (target_id, target) = recipient;
+    if !authorize_packet_egress(
+        source,
+        recipient,
+        kind,
+        ingress_bytes.saturating_add(packet.marshal_size()),
+        &own.flow[kind.index()],
+    ) {
+        return None;
+    }
+    let ceiling = if tid.is_some() {
+        subscriber_max_temporal_layer(source, recipient, now_ms())
+    } else {
+        2
+    };
+    let (history, _) = target.outbound(kind);
+    // Subscriber-leg numbering (see `LegNumbering`); padding gaps are
+    // recorded in the same leg space the subscriber NACKs in.
+    let mut out = packet.clone();
+    let (rebound, stamp);
+    if let Ok(mut history) = history.lock() {
+        if !route_allowed(source_id, own, target_id, target, kind) {
+            return None;
+        }
+        // ICE may recover on the same SSRC after a complete outage.
+        // Packets lost while no route existed must not turn into a
+        // burst of subscriber NACKs for the entire missing interval.
+        let now = now_ms();
+        rebound = history.bind(source_id, own, target, out.header.sequence_number, now);
+        stamp = history.stamp(own, target);
+        if kind == RtpRouteKind::Video {
+            let PacketHistory {
+                temporal,
+                numbering,
+                ..
+            } = &mut *history;
+            if !temporal.admit(&out, tid, ceiling, numbering) {
+                return None;
+            }
+        }
+        if !history.numbering.map(&mut out, kind.clock_hz(), now) {
+            return None;
+        }
+        if !rebound
+            && let Some((first, count)) = padding_gap
+            && route_allowed(source_id, own, target_id, target, kind)
+            && let Some(first) = history.numbering.map_seq(first)
+        {
+            history.mark_padding_gap(first, count);
+        }
+    } else {
+        return None;
+    }
+    Some((out, stamp))
+}
+
 async fn forward_track(
     track: Arc<TrackRemote>,
     kind: RtpRouteKind,
@@ -2733,6 +3142,8 @@ async fn forward_track(
     let mut routes: Vec<(String, Arc<RtpEndpoint>)> = Vec::new();
     let mut refreshed: Option<Instant> = None;
     let mut sequence = PublisherSequence::default();
+    let mut pacer = KeyframePacer::default();
+    let layer_id = negotiated_temporal_extension(&track);
     let mut empty_reason = RouteDrop::NoRecipient;
     loop {
         let ingress_epoch = own.ingress_epoch();
@@ -2779,46 +3190,35 @@ async fn forward_track(
         }
         // Publisher-leg header extensions (transport-cc sequence, mid) are
         // hop-local; never replay them on another leg.
+        let tid = (kind == RtpRouteKind::Video)
+            .then(|| temporal_layer(&packet, layer_id))
+            .flatten();
+        if let Some(deadline) = pacer.deadline(kind, &packet, Instant::now()) {
+            tokio::time::sleep_until(deadline.into()).await;
+            if feedback.binding_revision.load(Ordering::Acquire) != stream_revision
+                || !endpoint_is_current(&source_id, &own)
+            {
+                break;
+            }
+            if ingress_epoch != own.ingress_epoch() {
+                continue;
+            }
+        }
         let ingress_bytes = packet.marshal_size();
         clear_hop_extensions(&mut packet.header);
         for (target_id, target) in &routes {
-            if !authorize_packet_egress(
+            let Some((out, stamp)) = prepare_subscriber_packet(
                 (&source_id, &own),
                 (target_id, target),
                 kind,
-                ingress_bytes.saturating_add(packet.marshal_size()),
-                flow,
-            ) {
+                &packet,
+                tid,
+                padding_gap,
+                ingress_bytes,
+            ) else {
                 continue;
-            }
-            let (history, local) = target.outbound(kind);
-            // Subscriber-leg numbering (see `LegNumbering`); padding gaps are
-            // recorded in the same leg space the subscriber NACKs in.
-            let mut out = packet.clone();
-            let (rebound, stamp);
-            if let Ok(mut history) = history.lock() {
-                if !route_allowed(&source_id, &own, target_id, target, kind) {
-                    continue;
-                }
-                // ICE may recover on the same SSRC after a complete outage.
-                // Packets lost while no route existed must not turn into a
-                // burst of subscriber NACKs for the entire missing interval.
-                let now = now_ms();
-                rebound = history.bind(&source_id, &own, target, out.header.sequence_number, now);
-                stamp = history.stamp(&own, target);
-                if !history.numbering.map(&mut out, kind.clock_hz(), now) {
-                    continue;
-                }
-                if !rebound
-                    && let Some((first, count)) = padding_gap
-                    && route_allowed(&source_id, &own, target_id, target, kind)
-                {
-                    let first = history.numbering.map_seq(first);
-                    history.mark_padding_gap(first, count);
-                }
-            } else {
-                continue;
-            }
+            };
+            let (_, local) = target.outbound(kind);
             forward_subscriber_write(
                 (&source_id, &own, current_ingress, stream_revision),
                 (target_id, target),
@@ -2918,9 +3318,13 @@ impl TwccCleanRun {
         if !last.nonempty || now.checked_sub(last.at)? > 450 {
             return None;
         }
-        let first = self.samples.iter().find(|row| row.nonempty)?;
-        let expected =
-            u16::try_from(self.samples.iter().filter(|row| row.nonempty).count()).ok()?;
+        let recent = self
+            .samples
+            .iter()
+            .skip(self.samples.len().saturating_sub(32))
+            .filter(|row| row.nonempty && last.at.saturating_sub(row.at) <= 450);
+        let first = recent.clone().next()?;
+        let expected = u16::try_from(recent.count()).ok()?;
         (expected >= 8 && last.at.checked_sub(first.at)? >= 120).then_some(TwccCleanProof {
             source: self.source.clone(),
             stamp: self.stamp,
@@ -2928,6 +3332,46 @@ impl TwccCleanRun {
             last: last.clone(),
             expected,
         })
+    }
+
+    // Stronger recovery uses only unique nonempty primary packets written
+    // strictly after the original adverse RR was received, including an
+    // actual arrival acknowledged after the merged publisher RR was sent.
+    // The existing 450ms V6 proof above still sees exactly its old suffix.
+    fn recovery_after(
+        &self,
+        held_serial: u32,
+        held_at: u64,
+        merged_at: u64,
+        now: u64,
+    ) -> Option<crate::e2ee_bridge::DownlinkRecoveryInterval> {
+        let last = self.samples.back()?;
+        let age_ms = u16::try_from(now.checked_sub(last.at)?).ok()?;
+        if !last.nonempty || last.at <= merged_at || age_ms > 250 {
+            return None;
+        }
+        let recent = self
+            .samples
+            .iter()
+            .filter(|row| row.nonempty && row.at > held_at);
+        let first = recent.clone().next()?;
+        let mut previous = first.at;
+        for row in recent.clone() {
+            if row.at.checked_sub(previous)? > 100 {
+                return None; // a transport stall or DTX cannot certify continuous speech
+            }
+            previous = row.at;
+        }
+        let expected = u16::try_from(recent.count()).ok()?;
+        let duration_ms = u16::try_from(last.at.checked_sub(first.at)?).ok()?;
+        (held_serial != 0 && expected >= 24 && (450..=800).contains(&duration_ms)).then_some(
+            crate::e2ee_bridge::DownlinkRecoveryInterval {
+                held_serial,
+                expected,
+                duration_ms,
+                age_ms,
+            },
+        )
     }
 }
 
@@ -3009,11 +3453,11 @@ impl TwccLedger {
             at: row.at,
             nonempty: row.nonempty,
         });
-        while run.samples.len() > 32
+        while run.samples.len() > 64
             || run
                 .samples
                 .front()
-                .is_some_and(|first| row.at.saturating_sub(first.at) > 450)
+                .is_some_and(|first| row.at.saturating_sub(first.at) > 800)
         {
             run.samples.pop_front();
         }
@@ -5731,6 +6175,71 @@ fn direct_audio_route(
     Some((subscriber, receiver))
 }
 
+/// A direct numeric receipt must not combine observations that were taken on
+/// different live subscriber legs. Capture the canonical route before reading
+/// any individual observation, then revalidate after all independent reads.
+/// This fence does not create routing authority or renew report clocks.
+struct AudioReceiptScope {
+    subscriber: String,
+    receiver: Arc<RtpEndpoint>,
+    stamp: LegStamp,
+    stream_revision: u64,
+}
+
+impl AudioReceiptScope {
+    fn capture(id: &str, publisher: &Arc<RtpEndpoint>) -> Option<Self> {
+        let (subscriber, receiver) = direct_audio_route(id, publisher)?;
+        let stream = publisher.feedback(RtpRouteKind::Audio);
+        let stream_revision = stream.binding_revision.load(Ordering::Acquire);
+        let stamp = {
+            let history = receiver.audio_history.lock().ok()?;
+            let stamp = history.stamp(publisher, &receiver);
+            valid_history_leg(
+                &history,
+                (id, publisher),
+                (&subscriber, &receiver),
+                RtpRouteKind::Audio,
+                stamp,
+            )
+            .then_some(stamp)?
+        };
+        let scope = Self {
+            subscriber,
+            receiver,
+            stamp,
+            stream_revision,
+        };
+        scope.current(id, publisher).then_some(scope)
+    }
+
+    fn current(&self, id: &str, publisher: &Arc<RtpEndpoint>) -> bool {
+        let stream = publisher.feedback(RtpRouteKind::Audio);
+        stream.ssrc.load(Ordering::Acquire) != 0
+            && stream.binding_revision.load(Ordering::Acquire) == self.stream_revision
+            && direct_audio_route(id, publisher).is_some_and(|(subscriber, receiver)| {
+                subscriber == self.subscriber && Arc::ptr_eq(&receiver, &self.receiver)
+            })
+            && self
+                .receiver
+                .audio_history
+                .lock()
+                .ok()
+                .is_some_and(|history| {
+                    valid_history_leg(
+                        &history,
+                        (id, publisher),
+                        (&self.subscriber, &self.receiver),
+                        RtpRouteKind::Audio,
+                        self.stamp,
+                    )
+                })
+    }
+
+    fn matches(&self, receiver: &Arc<RtpEndpoint>, stamp: LegStamp) -> bool {
+        Arc::ptr_eq(&self.receiver, receiver) && self.stamp == stamp
+    }
+}
+
 #[derive(Clone)]
 struct AudioDownlinkObservation {
     receiver: Arc<RtpEndpoint>,
@@ -5889,6 +6398,57 @@ fn direct_audio_twcc_observation(
         serial,
         interval: Some((proof.expected, 0)),
     })
+}
+
+/// A held adverse RR is preserved unchanged. Return newer same-direction
+/// transport evidence only when the exact confirmed upstream write identifies
+/// that exact original subscriber observation, on the same live leg.
+fn direct_audio_recovery_observation(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    scope: &AudioReceiptScope,
+    actual: &AudioReportObservation,
+    downlink: &AudioDownlinkObservation,
+    now: u64,
+) -> Option<crate::e2ee_bridge::DownlinkRecoveryInterval> {
+    if actual.interval != PublisherReportInterval::Current
+        || actual.report.raw != 0
+        || !(21..64).contains(&actual.report.merged)
+        || downlink.age_ms > 1500
+        || actual.report.merged != downlink.fraction
+        || actual.report.held_serial == 0
+        || actual.report.held_serial != downlink.serial
+        || !scope.matches(&actual.receiver, actual.stamp)
+        || !scope.matches(&downlink.receiver, downlink.stamp)
+        || !scope.current(id, publisher)
+    {
+        return None;
+    }
+    let stream = publisher.feedback(RtpRouteKind::Audio);
+    let loss = stream.loss.lock().ok()?;
+    let held = loss.reports.get(&scope.subscriber)?;
+    let write = loss.transmitted_audio.as_ref()?;
+    if held.serial != downlink.serial
+        || held.fraction != downlink.fraction
+        || !held.owner.ptr_eq(&Arc::downgrade(&scope.receiver))
+        || held.stamp != scope.stamp
+        || write.serial != actual.report.report_serial
+        || write.raw != 0
+        || write.held_serial != held.serial
+        || write.merged != held.fraction
+        || write.at < held.at
+    {
+        return None;
+    }
+    let ledger = scope.receiver.twcc.as_ref()?.lock().ok()?;
+    let run = ledger.clean_audio.as_ref()?;
+    if !run.source.ptr_eq(&Arc::downgrade(publisher))
+        || run.stamp != scope.stamp
+        || run.revision != scope.stream_revision
+    {
+        return None;
+    }
+    run.recovery_after(held.serial, held.at, write.at, now)
 }
 
 #[cfg(test)]
@@ -6066,6 +6626,39 @@ fn audio_receipt_provenance(
     )
 }
 
+fn current_publisher_motion(
+    publisher: &RtpEndpoint,
+    revision: u64,
+    epoch: (u64, u64),
+    now: u64,
+) -> Option<crate::e2ee_bridge::PublisherMotionInterval> {
+    let stream = publisher.feedback(RtpRouteKind::Audio);
+    let ingress = stream.audio_ingress.lock().ok()?;
+    if stream.ssrc.load(Ordering::Acquire) == 0
+        || stream.binding_revision.load(Ordering::Acquire) != revision
+        || publisher.ingress_epoch() != epoch
+    {
+        return None;
+    }
+    ingress.motion_window(epoch, now)
+}
+
+fn record_mixed_downlink_diagnostics(
+    downstream: &Result<AudioDownlinkObservation, AudioDownlinkUnavailable>,
+    same_leg: bool,
+) {
+    // Aggregate only, for actual mixed-report opportunities; ordinary
+    // receipt reads cannot inflate these absence-reason counters.
+    let counter = match downstream {
+        Err(reason) => reason.mixed_counter(),
+        Ok(_) if !same_leg => &RTP_MIXED_DOWNLINK_BINDING,
+        Ok(row) if row.fraction > 0 => &RTP_MIXED_DOWNLINK_ADVERSE,
+        Ok(row) if row.interval.is_none() => &RTP_MIXED_DOWNLINK_NO_INTERVAL,
+        Ok(_) => &RTP_MIXED_DOWNLINK_PROVED,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
 fn audio_receipt_provenance_with_twcc(
     id: &str,
     publisher: &Arc<RtpEndpoint>,
@@ -6077,6 +6670,7 @@ fn audio_receipt_provenance_with_twcc(
 ) -> crate::e2ee_bridge::AudioReceiptProvenance {
     let stream = publisher.feedback(RtpRouteKind::Audio);
     let motion_revision = stream.binding_revision.load(Ordering::Acquire);
+    let scope = AudioReceiptScope::capture(id, publisher);
     let transmitted = (mode >= 4)
         .then(|| transmitted_audio_provenance(id, publisher, now))
         .flatten();
@@ -6121,45 +6715,60 @@ fn audio_receipt_provenance_with_twcc(
         None => (None, None),
     };
     if mixed.is_some() {
-        // Aggregate only, for actual mixed-report opportunities; ordinary
-        // receipt reads cannot inflate these absence-reason counters.
-        let counter = match &downstream {
-            Err(reason) => reason.mixed_counter(),
-            Ok(_) if !same_leg => &RTP_MIXED_DOWNLINK_BINDING,
-            Ok(row) if row.fraction > 0 => &RTP_MIXED_DOWNLINK_ADVERSE,
-            Ok(row) if row.interval.is_none() => &RTP_MIXED_DOWNLINK_NO_INTERVAL,
-            Ok(_) => &RTP_MIXED_DOWNLINK_PROVED,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
+        record_mixed_downlink_diagnostics(&downstream, same_leg);
     }
-    let exact_audio_interval = if mode >= 6 && (mixed.is_none() || same_leg) {
+    let exact_audio_interval = if mode >= 6 && (transmitted.is_none() || same_leg) {
         downlink.and_then(|row| row.interval)
     } else {
         None
     };
+    let recovery = (mode >= 8 && allow_twcc)
+        .then(|| {
+            direct_audio_recovery_observation(
+                id,
+                publisher,
+                scope.as_ref()?,
+                transmitted.as_ref()?,
+                downlink?,
+                now,
+            )
+        })
+        .flatten();
+    let video = (mode >= 5)
+        .then(|| direct_video_observation(id, publisher, now))
+        .flatten();
+    let publisher_motion = (mode >= 7)
+        .then(|| current_publisher_motion(publisher, motion_revision, (generation, epoch), now))
+        .flatten();
+    let coherent = scope.as_ref().is_some_and(|scope| {
+        scope.stream_revision == motion_revision
+            && scope.stamp.generations.0 == generation
+            && scope.stamp.epoch.0 == epoch
+            && scope.current(id, publisher)
+            && transmitted
+                .as_ref()
+                .is_none_or(|row| scope.matches(&row.receiver, row.stamp))
+            && downlink.is_none_or(|row| scope.matches(&row.receiver, row.stamp))
+    });
     crate::e2ee_bridge::AudioReceiptProvenance {
         generation,
         epoch,
-        downlink: downlink.map(|row| (row.fraction, row.age_ms)),
-        downlink_serial: downlink.map_or(0, |row| row.serial),
-        merge,
-        mixed,
-        audio_interval: exact_audio_interval,
-        publisher_motion: (mode >= 7)
-            .then(|| {
-                let ingress = stream.audio_ingress.lock().ok()?;
-                if stream.ssrc.load(Ordering::Acquire) == 0
-                    || stream.binding_revision.load(Ordering::Acquire) != motion_revision
-                    || publisher.ingress_epoch() != (generation, epoch)
-                {
-                    return None;
-                }
-                ingress.motion_window((generation, epoch), now)
-            })
-            .flatten(),
-        video: (mode >= 5)
-            .then(|| direct_video_observation(id, publisher, now))
-            .flatten(),
+        downlink: if coherent {
+            downlink.map(|row| (row.fraction, row.age_ms))
+        } else {
+            None
+        },
+        downlink_serial: if coherent {
+            downlink.map_or(0, |row| row.serial)
+        } else {
+            0
+        },
+        merge: if coherent { merge } else { None },
+        mixed: if coherent { mixed } else { None },
+        audio_interval: if coherent { exact_audio_interval } else { None },
+        publisher_motion,
+        downlink_recovery: if coherent { recovery } else { None },
+        video: if coherent { video } else { None },
     }
 }
 
@@ -6194,7 +6803,7 @@ async fn relay_subscriber_loss(
         if let Some(ref mut receipts) = receipts {
             let mode = receipts.mode();
             let proof_only = !periodic && mode >= 4;
-            if proof_only || (periodic && ((2..=7).contains(&mode) || (mode == 1 && ticks == 0))) {
+            if proof_only || (periodic && ((2..=8).contains(&mode) || (mode == 1 && ticks == 0))) {
                 if periodic {
                     sample = sample.wrapping_add(1);
                 }
@@ -6217,9 +6826,11 @@ async fn relay_subscriber_loss(
                     let provenance = (mode >= 3).then(|| {
                         audio_receipt_provenance(&id, &publisher, mode, generation, epoch, now)
                     });
-                    if mode < 3
-                        || (generation == publisher.transport_generation.load(Ordering::Acquire)
-                            && epoch == publisher.feedback_epoch.load(Ordering::Acquire))
+                    if receipt_allowed(&id, &publisher)
+                        && (mode < 3
+                            || (generation
+                                == publisher.transport_generation.load(Ordering::Acquire)
+                                && epoch == publisher.feedback_epoch.load(Ordering::Acquire)))
                     {
                         let dispatch = receipts
                             .report(
@@ -6476,7 +7087,7 @@ mod tests {
         let mut repair = packet(2, 30_000, 7);
         assert!(leg.map(&mut repair, 48_000, 10_561));
         assert_eq!(repair.header.sequence_number, 0);
-        assert_eq!(leg.map_seq(30_005), 5);
+        assert_eq!(leg.map_seq(30_005), Some(5));
         // Resetting history (new owner / revoked route) never rewinds the leg.
         let mut history = PacketHistory::new();
         history.numbering = leg;
@@ -6535,6 +7146,252 @@ mod tests {
                 ..Default::default()
             },
             payload: bytes::Bytes::from_static(&[0x10, 0x11]),
+        }
+    }
+
+    #[test]
+    fn svc_uses_negotiated_tid_and_preserves_every_subscriber_sequence() {
+        assert_eq!(
+            vp8_temporal_layer(&[0x90, 0xe0, 0x80, 1, 7, 0x80, 1]),
+            Some(2)
+        );
+        assert_eq!(vp8_temporal_layer(&[0x90, 0xe0, 0x80]), None);
+        assert_eq!(vp8_temporal_layer(&[0x90, 0x20, 0xc0]), None);
+        let mut sample = short_route_packet(1);
+        sample
+            .header
+            .set_extension(5, bytes::Bytes::from_static(&[1]))
+            .unwrap();
+        assert_eq!(temporal_layer(&sample, Some(5)), Some(1));
+        assert_eq!(temporal_layer(&sample, Some(3)), None);
+        clear_hop_extensions(&mut sample.header);
+        assert_eq!(temporal_layer(&sample, Some(5)), None);
+        for ceiling in 0..=2 {
+            let mut numbers = LegNumbering::default();
+            let mut selection = TemporalSelection::default();
+            let mut delivered = Vec::new();
+            for frame in 0_u16..8 {
+                let tid = [0, 2, 1, 2][usize::from(frame % 4)];
+                for part in 0..2 {
+                    let mut packet = short_route_packet(65530_u16.wrapping_add(frame * 2 + part));
+                    packet.header.timestamp = u32::from(frame) * 3000;
+                    let first = (part == 0).then_some(tid);
+                    if frame == 0 && part == 0 {
+                        // Real frame-start keyframe establishes the reference
+                        // for all requested layers before filtering begins.
+                        packet.payload = bytes::Bytes::from_static(&[0x10, 0x00]);
+                    }
+                    if selection.admit(&packet, first, ceiling, &mut numbers) {
+                        assert!(numbers.map(&mut packet, 90000, 0));
+                        delivered.push(packet.header.sequence_number);
+                        assert!(tid <= ceiling);
+                    }
+                }
+            }
+            assert_eq!(delivered.len(), 4 << ceiling);
+            assert!(delivered.windows(2).all(|p| p[1] == p[0].wrapping_add(1)));
+        }
+    }
+
+    #[test]
+    fn temporal_ceiling_only_rises_on_forward_layer_sync_or_keyframe() {
+        let mut selection = TemporalSelection::default();
+        let mut numbering = LegNumbering::default();
+        let frame = |seq: u16, tid: u8, sync: bool, key: bool| {
+            let mut p = short_route_packet(seq);
+            p.payload = bytes::Bytes::from(vec![
+                0x90,
+                0x20,
+                (tid << 6) | (u8::from(sync) << 5),
+                u8::from(!key),
+            ]);
+            p
+        };
+        let mut deliver = |seq, tid, sync, key, ceiling| {
+            let mut p = frame(seq, tid, sync, key);
+            let keep = selection.admit(&p, Some(tid), ceiling, &mut numbering);
+            if keep {
+                assert!(numbering.map(&mut p, 90_000, u64::from(seq)));
+            }
+            keep
+        };
+        assert!(deliver(1, 0, false, true, 2));
+        assert!(deliver(2, 1, false, false, 2));
+        assert!(!deliver(3, 2, false, false, 0));
+        assert!(deliver(4, 0, false, false, 0));
+        assert!(!deliver(5, 1, false, false, 2));
+        assert!(!deliver(6, 2, true, false, 2)); // cannot skip the lower layer
+        assert!(deliver(7, 1, true, false, 2));
+        assert!(!deliver(8, 2, false, false, 2));
+        assert!(deliver(9, 2, true, false, 2));
+        assert!(deliver(10, 2, false, false, 2));
+        assert!(!deliver(11, 1, false, false, 0));
+        assert!(deliver(7, 1, true, false, 2)); // old sync cannot change current ceiling
+        assert!(!deliver(12, 1, false, false, 2));
+        assert!(deliver(13, 0, false, true, 2));
+        assert!(deliver(14, 2, false, false, 2));
+    }
+
+    #[test]
+    fn new_temporal_stream_cannot_begin_at_an_unverified_enhancement() {
+        let mut selection = TemporalSelection::default();
+        let mut numbering = LegNumbering::default();
+        let first = short_route_packet(1);
+        assert!(!selection.admit(&first, Some(2), 2, &mut numbering));
+        let mut base = short_route_packet(2);
+        assert!(selection.admit(&base, Some(0), 2, &mut numbering));
+        assert!(numbering.map(&mut base, 90_000, 100));
+        let next = short_route_packet(3);
+        assert!(!selection.admit(&next, Some(1), 2, &mut numbering));
+        let mut reference = short_route_packet(4);
+        reference.payload = bytes::Bytes::from_static(&[0x10, 0x00]);
+        assert!(selection.admit(&reference, Some(0), 2, &mut numbering));
+        assert!(numbering.map(&mut reference, 90_000, 133));
+        assert!(selection.admit(&short_route_packet(5), Some(2), 2, &mut numbering));
+    }
+
+    #[test]
+    fn temporal_omission_preserves_earlier_base_repair_mapping() {
+        let mut numbering = LegNumbering::default();
+        let mut temporal = TemporalSelection::default();
+        let mut packet = short_route_packet(99);
+        assert!(temporal.admit(&packet, Some(0), 0, &mut numbering));
+        assert!(numbering.map(&mut packet, 90_000, 100));
+        assert_eq!(packet.header.sequence_number, 99);
+
+        let mut packet = short_route_packet(101);
+        assert!(temporal.admit(&packet, Some(0), 0, &mut numbering));
+        assert!(numbering.map(&mut packet, 90_000, 133));
+        assert_eq!(packet.header.sequence_number, 101);
+
+        let omitted = short_route_packet(102);
+        assert!(!temporal.admit(&omitted, Some(1), 0, &mut numbering));
+        assert_eq!(numbering.seq_offset, -1);
+        let mut same_frame = short_route_packet(103);
+        same_frame.header.timestamp = omitted.header.timestamp;
+        assert!(!temporal.admit(&same_frame, None, 0, &mut numbering));
+        assert_eq!(numbering.seq_offset, -2);
+
+        let mut packet = short_route_packet(104);
+        assert!(temporal.admit(&packet, Some(0), 0, &mut numbering));
+        assert!(numbering.map(&mut packet, 90_000, 166));
+        assert_eq!(packet.header.sequence_number, 102);
+        assert_eq!(numbering.unmap_seq(100), Some(100));
+        assert_eq!(numbering.unmap_seq(102), Some(104));
+
+        let mut repair = short_route_packet(100);
+        assert!(temporal.admit(&repair, Some(0), 0, &mut numbering));
+        assert!(numbering.map(&mut repair, 90_000, 180));
+        assert_eq!(repair.header.sequence_number, 100);
+        // Raising the ceiling or missing an extension cannot re-admit a
+        // previously compressed sequence, nor change the current offset.
+        assert!(!temporal.admit(&omitted, Some(1), 2, &mut numbering));
+        assert!(!temporal.admit(&same_frame, None, 2, &mut numbering));
+        assert_eq!(numbering.seq_offset, -2);
+        assert_eq!(numbering.unmap_seq(100), Some(100));
+    }
+
+    #[test]
+    fn temporal_mapping_wrap_and_stream_restart_are_exact() {
+        let mut numbering = LegNumbering::default();
+        let mut temporal = TemporalSelection::default();
+        for seq in [65_533, 65_535] {
+            let mut packet = short_route_packet(seq);
+            assert!(temporal.admit(&packet, Some(0), 0, &mut numbering));
+            assert!(numbering.map(&mut packet, 90_000, 100));
+            assert_eq!(packet.header.sequence_number, seq);
+        }
+        let omitted = short_route_packet(0);
+        assert!(!temporal.admit(&omitted, Some(1), 0, &mut numbering));
+        let mut packet = short_route_packet(1);
+        assert!(temporal.admit(&packet, Some(0), 0, &mut numbering));
+        assert!(numbering.map(&mut packet, 90_000, 133));
+        assert_eq!(packet.header.sequence_number, 0);
+        assert_eq!(numbering.unmap_seq(65_534), Some(65_534));
+        assert_eq!(numbering.unmap_seq(0), Some(1));
+        let mut repair = short_route_packet(65_534);
+        assert!(temporal.admit(&repair, Some(0), 0, &mut numbering));
+        assert!(numbering.map(&mut repair, 90_000, 140));
+        assert_eq!(repair.header.sequence_number, 65_534);
+
+        // A replacement SSRC may legitimately use the same raw sequence
+        // and timestamp as an earlier omitted packet.
+        let mut replacement = short_route_packet(0);
+        replacement.header.ssrc = 18;
+        assert!(temporal.admit(&replacement, Some(0), 0, &mut numbering));
+        assert!(numbering.map(&mut replacement, 90_000, 150));
+        assert_eq!(replacement.header.sequence_number, 1);
+        assert_eq!(numbering.unmap_seq(1), Some(0));
+        assert_eq!(numbering.unmap_seq(0), None);
+        assert!(numbering.omissions.is_empty());
+    }
+
+    #[test]
+    fn temporal_mapping_history_eviction_never_guesses_or_reuses_a_gap() {
+        let mut numbering = LegNumbering::default();
+        let mut temporal = TemporalSelection::default();
+        let mut first = short_route_packet(1);
+        assert!(temporal.admit(&first, Some(0), 0, &mut numbering));
+        assert!(numbering.map(&mut first, 90_000, 0));
+        // Packet 2 is missing before the oldest compressed interval.
+        let mut base = short_route_packet(3);
+        assert!(temporal.admit(&base, Some(0), 0, &mut numbering));
+        assert!(numbering.map(&mut base, 90_000, 0));
+        for n in 0..=u16::try_from(TEMPORAL_OFFSET_HISTORY_CAP).unwrap() {
+            let omitted = short_route_packet(4 + n * 2);
+            assert!(!temporal.admit(&omitted, Some(1), 0, &mut numbering));
+            let mut base = short_route_packet(5 + n * 2);
+            assert!(temporal.admit(&base, Some(0), 0, &mut numbering));
+            assert!(numbering.map(&mut base, 90_000, 0));
+            assert_eq!(base.header.sequence_number, 4 + n);
+        }
+        assert_eq!(numbering.omissions.len(), TEMPORAL_OFFSET_HISTORY_CAP);
+        assert_eq!(numbering.unmap_seq(2), None);
+        assert_eq!(numbering.map_seq(2), None);
+        let old = short_route_packet(4);
+        assert!(!temporal.admit(&old, None, 2, &mut numbering));
+        let mut old_base = short_route_packet(2);
+        assert!(!numbering.map(&mut old_base, 90_000, 0));
+
+        let next = 7 + 2 * u16::try_from(TEMPORAL_OFFSET_HISTORY_CAP).unwrap();
+        let mut later = short_route_packet(next);
+        assert!(temporal.admit(&later, Some(0), 0, &mut numbering));
+        assert!(numbering.map(&mut later, 90_000, 0));
+        let missing = next - 1;
+        assert_eq!(
+            numbering.unmap_seq(later.header.sequence_number - 1),
+            Some(missing)
+        );
+        let mut repair = short_route_packet(missing);
+        assert!(temporal.admit(&repair, Some(0), 0, &mut numbering));
+        assert!(numbering.map(&mut repair, 90_000, 0));
+        assert_eq!(
+            repair.header.sequence_number,
+            later.header.sequence_number - 1
+        );
+    }
+
+    #[test]
+    fn pacing_deadlines_are_absolute_and_only_large_keyframes_wait() {
+        let start = Instant::now();
+        for (kind, key) in [
+            (RtpRouteKind::Video, true),
+            (RtpRouteKind::Video, false),
+            (RtpRouteKind::Audio, true),
+        ] {
+            let mut pacer = KeyframePacer::default();
+            for index in 0_u16..60 {
+                let mut packet = short_route_packet(index);
+                packet.header.timestamp = 1;
+                packet.header.marker = index == 59;
+                packet.payload =
+                    bytes::Bytes::from(vec![if index == 0 { 0x10 } else { 0 }, u8::from(!key)]);
+                let deadline = pacer.deadline(kind, &packet, start);
+                let expected = (kind.is_video() && key && index >= 8)
+                    .then(|| start + Duration::from_millis(u64::from((index / 2).min(25))));
+                assert_eq!(deadline, expected);
+            }
+            assert!(pacer.frame.is_none());
         }
     }
 
@@ -10754,6 +11611,206 @@ mod tests {
         HUB.lock().unwrap().remove(&src);
         HUB.lock().unwrap().remove(&dst);
         ROUTES.lock().unwrap().remove(&src);
+    }
+
+    fn assert_expired_r20_recovery(
+        src: &str,
+        publisher: &Arc<RtpEndpoint>,
+        feedback: &AudioDownlinkFeedback,
+        push: &impl Fn(u16, u64, bool),
+    ) {
+        // A recoverable-looking transport window can outlive the 1500ms
+        // independent RR envelope. It must not emit an invalid extension and
+        // cause the browser to discard fresh numeric publisher receipts.
+        feedback
+            .snapshot(2700)
+            .unwrap()
+            .record_write(0, 35, 101, 2700);
+        for seq in 155..185 {
+            push(seq, 2300 + 20 * u64::from(seq - 155), true);
+        }
+        let old_rr = audio_receipt_provenance_with_twcc(src, publisher, 8, 0, 0, 2920, true);
+        assert!(
+            old_rr.downlink.is_some(),
+            "original adverse RR remains visible"
+        );
+        assert_eq!(old_rr.downlink.unwrap().0, 35);
+        assert!(old_rr.merge.is_some());
+        assert!(
+            old_rr.downlink_recovery.is_none(),
+            "old optional proof must not poison fresh base receipt"
+        );
+    }
+
+    #[test]
+    fn r20_v8_recovery_proves_only_new_primary_delivery_after_exact_held_rr() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("r20-recovery-source");
+        let target = id("r20-recovery-target");
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let mut receiver = RtpEndpoint::new(Weak::new());
+        receiver.twcc = Some(Mutex::new(TwccLedger::default()));
+        let receiver = Arc::new(receiver);
+        let feedback = AudioDownlinkFeedback::default();
+        feedback.bind(src.clone(), &publisher).unwrap();
+        let revision = publisher.audio_feedback.bind(17);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), publisher.clone());
+            hub.insert(dst.clone(), receiver.clone());
+        }
+        set_rtp_routes(
+            &source,
+            Some(vec![target]),
+            None,
+            None,
+            Some(Arc::new(|_| true)),
+        );
+        record_bound_test_audio_loss((&src, &publisher), (&dst, &receiver), 35, 1000);
+        feedback
+            .snapshot(1100)
+            .unwrap()
+            .record_write(0, 35, 100, 1100);
+        let stamp = receiver
+            .audio_history
+            .lock()
+            .unwrap()
+            .stamp(&publisher, &receiver);
+        let push = |seq: u16, at: u64, acknowledged: bool| {
+            let mut ledger = receiver.twcc.as_ref().unwrap().lock().unwrap();
+            let packet = short_route_packet(seq);
+            let ticket = ledger.reserve(RtpRouteKind::Audio, &publisher, stamp, &packet, at);
+            ledger.mark_primary(ticket, Some(revision));
+            ledger.mark_wire(ticket, seq);
+            ledger.complete(ticket, true);
+            let row = ledger.take(twcc_seq(ticket), at).unwrap();
+            ledger.observe_clean_audio(&row, acknowledged);
+        };
+        for seq in 100..130 {
+            push(seq, 1020 + 20 * u64::from(seq - 100), true);
+        }
+        let v7 = audio_receipt_provenance_with_twcc(&src, &publisher, 7, 0, 0, 1650, true);
+        let v8 = audio_receipt_provenance_with_twcc(&src, &publisher, 8, 0, 0, 1650, true);
+        assert_eq!(v7.downlink, v8.downlink);
+        assert_eq!(v7.merge, v8.merge);
+        assert!(v7.downlink_recovery.is_none());
+        assert!(
+            audio_receipt_provenance_with_twcc(&src, &publisher, 8, 0, 0, 1650, false)
+                .downlink_recovery
+                .is_none()
+        );
+        let proof = v8.downlink_recovery.unwrap();
+        assert_eq!(proof.held_serial, v8.downlink_serial);
+        assert_eq!(
+            (proof.expected, proof.duration_ms, proof.age_ms),
+            (30, 580, 50)
+        );
+        assert_eq!(v8.downlink.unwrap().0, 35);
+        assert!(
+            audio_receipt_provenance_with_twcc(&src, &publisher, 8, 0, 0, 1851, true)
+                .downlink_recovery
+                .is_none()
+        );
+        push(130, 1620, false);
+        assert!(
+            audio_receipt_provenance_with_twcc(&src, &publisher, 8, 0, 0, 1650, true)
+                .downlink_recovery
+                .is_none()
+        );
+        for seq in 131..155 {
+            let at = 1640 + 20 * u64::from(seq - 131) + if seq >= 139 { 120 } else { 0 };
+            push(seq, at, true);
+        }
+        assert!(
+            audio_receipt_provenance_with_twcc(&src, &publisher, 8, 0, 0, 2270, true)
+                .downlink_recovery
+                .is_none(),
+            "nonempty cadence gap cannot certify recovery"
+        );
+        assert_expired_r20_recovery(&src, &publisher, &feedback, &push);
+        receiver.feedback_epoch.fetch_add(1, Ordering::Release);
+        assert!(
+            audio_receipt_provenance_with_twcc(&src, &publisher, 8, 0, 0, 1650, true)
+                .downlink_recovery
+                .is_none()
+        );
+        set_rtp_routes(&source, None, None, None, None);
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
+    }
+
+    #[test]
+    fn r20_receipt_scope_rejects_rebinding_and_mismatched_epoch_before_serialization() {
+        let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
+        let source = id("r20-receipt-source");
+        let target = id("r20-receipt-target");
+        let src = key(&source);
+        let dst = key(&target);
+        let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+        let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));
+        let feedback = AudioDownlinkFeedback::default();
+        feedback.bind(src.clone(), &publisher).unwrap();
+        publisher.audio_feedback.bind(17);
+        {
+            let mut hub = HUB.lock().unwrap();
+            hub.insert(src.clone(), publisher.clone());
+            hub.insert(dst.clone(), subscriber.clone());
+        }
+        let admit = || {
+            set_rtp_routes(
+                &source,
+                Some(vec![target.clone()]),
+                None,
+                None,
+                Some(Arc::new(|_| true)),
+            );
+        };
+        admit();
+        record_bound_test_audio_loss((&src, &publisher), (&dst, &subscriber), 46, 1000);
+        feedback
+            .snapshot(1010)
+            .unwrap()
+            .record_write(0, 46, 100, 1020);
+        let original = AudioReceiptScope::capture(&src, &publisher).unwrap();
+        let proved = audio_receipt_provenance_with_twcc(&src, &publisher, 7, 0, 0, 1030, false);
+        assert_eq!(proved.downlink.map(|row| row.0), Some(46));
+        assert_eq!(proved.merge.unwrap().merged, 46);
+        assert!(original.current(&src, &publisher));
+
+        // A caller whose dispatch epoch was already retired cannot serialize
+        // otherwise genuine current direct observations under that old header.
+        let wrong = audio_receipt_provenance_with_twcc(&src, &publisher, 7, 0, 1, 1030, false);
+        assert_eq!(wrong.downlink, None);
+        assert_eq!(wrong.downlink_serial, 0);
+        assert!(wrong.merge.is_none() && wrong.mixed.is_none() && wrong.audio_interval.is_none());
+        assert!(wrong.publisher_motion.is_none() && wrong.video.is_none());
+
+        // Same SSRC rebind is a new publisher observation owner; same numeric
+        // session/SSRC does not make the old capsule safe.
+        publisher.audio_feedback.bind(17);
+        assert!(!original.current(&src, &publisher));
+        record_bound_test_audio_loss((&src, &publisher), (&dst, &subscriber), 46, 1040);
+        let rebound = AudioReceiptScope::capture(&src, &publisher).unwrap();
+        assert!(rebound.current(&src, &publisher));
+        subscriber.feedback_epoch.fetch_add(1, Ordering::Release);
+        assert!(!rebound.current(&src, &publisher));
+        record_bound_test_audio_loss((&src, &publisher), (&dst, &subscriber), 46, 1050);
+        let rotated = AudioReceiptScope::capture(&src, &publisher).unwrap();
+        assert!(rotated.current(&src, &publisher));
+        let other = Arc::new(RtpEndpoint::new(Weak::new()));
+        HUB.lock().unwrap().insert(dst.clone(), other);
+        assert!(!rotated.current(&src, &publisher));
+        HUB.lock().unwrap().insert(dst.clone(), subscriber.clone());
+        set_rtp_routes(&source, None, None, None, None);
+        assert!(!rotated.current(&src, &publisher));
+        ROUTES.lock().unwrap().remove(&src);
+        let mut hub = HUB.lock().unwrap();
+        hub.remove(&src);
+        hub.remove(&dst);
     }
 
     #[test]

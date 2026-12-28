@@ -28,10 +28,10 @@ for(let i=0;i<100;i++){
   peak=Math.max(peak,...output);
 }
 assert.ok(peak>0);
-assert.deepEqual(events,[]);
+assert.deepEqual(events,["ready"]);
 elapsed=5.1;
 for(let i=0;i<6;i++)tick();
-assert.deepEqual(events,["bypass"]);
+assert.deepEqual(events,["ready","bypass"]);
 assert.deepEqual(output,input);
 processor.process([[]],[[output]]);
 assert.ok(output.every(x=>x===0));
@@ -43,7 +43,7 @@ globalThis.fetch=async()=>new Response(bytes);
 globalThis.MediaStream=class {constructor(tracks){this.tracks=tracks;}};
 let worklet, closed=0;
 globalThis.AudioWorkletNode=class {
-  constructor(){worklet=this;}
+  constructor(){worklet=this;queueMicrotask(()=>this.port.onmessage?.({data:"ready"}));}
   connect(){}
   disconnect(){}
   port={postMessage(){},close(){}};
@@ -155,3 +155,86 @@ assert.notEqual(retired.binding.status,"rnnoise");
 assert.equal(closed,++startClosed);
 globalThis.AudioContext=RunningAudioContext;
 console.log("PASS suspended context resume, rejection, cancellation and ownership");
+
+// A real capture keeps AEC/AGC/device constraints and restores browser noise
+// reduction after RNNoise overload, including a disable that completes late.
+const {setBrowserNoiseSuppression}=await import("../crates/ucr-realtime-web/static/audio_denoise.js");
+function constrainedInput(){
+ let noise=true, releaseDisable=null, delayDisable=false;
+ const calls=[];
+ const input={enabled:true,readyState:"live",getSettings:()=>({noiseSuppression:noise}),
+  getConstraints:()=>({echoCancellation:true,autoGainControl:true,deviceId:{exact:"physical"}}),
+  async applyConstraints(value){calls.push(value);if(!value.noiseSuppression&&delayDisable)await new Promise(r=>releaseDisable=r);noise=value.noiseSuppression;}};
+ return {input,calls,noise:()=>noise,delay:()=>{delayDisable=true;},release:()=>releaseDisable?.()};
+}
+const c=constrainedInput(), s={track:c.input,async replaceTrack(t){this.track=t;}};
+let auto=true;const owned=new AbortController();const cb={input:c.input,sender:s,current:()=>true,signal:owned.signal,noiseRequested:()=>auto};
+await connectDenoise(cb);assert.equal(c.noise(),false);assert.equal(cb.status,"rnnoise");
+worklet.port.onmessage();await new Promise(r=>setImmediate(r));assert.equal(s.track,c.input);assert.equal(c.noise(),true);
+assert.ok(c.calls.every(v=>v.echoCancellation&&v.autoGainControl&&v.deviceId.exact==="physical"));
+const d=constrainedInput();d.delay();const ds={track:d.input,async replaceTrack(t){this.track=t;}};
+const db={input:d.input,sender:ds,current:()=>true,signal:new AbortController().signal,noiseRequested:()=>auto};
+const attach=connectDenoise(db);while(db.status!=="rnnoise")await new Promise(r=>setImmediate(r));
+worklet.onprocessorerror();d.release();await attach;await new Promise(r=>setImmediate(r));
+assert.equal(ds.track,d.input);assert.equal(d.noise(),true,"late disable must never win over fallback");
+const e=constrainedInput();const es={track:e.input,async replaceTrack(t){this.track=t;}};
+const eb={input:e.input,sender:es,current:()=>true,signal:new AbortController().signal,noiseRequested:()=>auto};
+await connectDenoise(eb);auto=false;await setBrowserNoiseSuppression(e.input,false);worklet.port.onmessage();await new Promise(r=>setImmediate(r));assert.equal(e.noise(),false,"explicit off remains off after fallback");
+console.log("PASS native noise recovery, constraint serialization and exact current user choice");
+
+// The WebCodecs graph has the same RNNoise worklet without replacing the
+// outgoing audio source or touching the camera. CPU fallback stays on the
+// identical output track; only an unusable audio context requires reattach.
+const {createDenoiseCapture,refreshDenoiseCapture,syncDenoiseCaptureMute,denoiseCaptureStatus}=await import("../crates/ucr-realtime-web/static/audio_denoise.js");
+const listeners=new Map(),edges=new Set();let recoveries=0,stopped=0,workletBuilds=0;
+const graphOutput={enabled:true,stop(){stopped++;}};
+const graphDestination={stream:{getAudioTracks:()=>[graphOutput]}};
+const graphSource={connect(t){edges.add(t);return t;},disconnect(){edges.clear();}};
+const graphContext={sampleRate:48000,state:"running",audioWorklet:{async addModule(){workletBuilds++;}},
+ createMediaStreamSource(){return graphSource;},createMediaStreamDestination(){return graphDestination;},
+ addEventListener(name,fn){listeners.set(name,fn);},removeEventListener(name){listeners.delete(name);}};
+let captureAuto=true;const g=constrainedInput();
+const graph=createDenoiseCapture(g.input,graphContext,()=>captureAuto,()=>recoveries++);
+assert.ok(graph);assert.equal(graph.track,graphOutput);assert.ok(edges.has(graphDestination));
+await new Promise(r=>setImmediate(r));assert.equal(denoiseCaptureStatus(g.input),"rnnoise");assert.equal(g.noise(),false);assert.ok(edges.has(worklet));
+const neural=worklet;g.input.enabled=false;syncDenoiseCaptureMute(g.input);assert.equal(graphOutput.enabled,false);
+g.input.enabled=true;syncDenoiseCaptureMute(g.input);assert.equal(graphOutput.enabled,true);
+worklet.port.onmessage();await new Promise(r=>setImmediate(r));assert.equal(denoiseCaptureStatus(g.input),"bypass");assert.equal(g.noise(),true);assert.ok(edges.has(graphDestination));assert.equal(graph.track,graphOutput);assert.equal(recoveries,0);
+assert.equal(stopped,0,"ordinary fallback must retain the outgoing track");
+captureAuto=false;await refreshDenoiseCapture(g.input);await new Promise(r=>setImmediate(r));assert.equal(g.noise(),false);assert.equal(denoiseCaptureStatus(g.input),"off");assert.ok(edges.has(graphDestination));
+captureAuto=true;await refreshDenoiseCapture(g.input);assert.equal(denoiseCaptureStatus(g.input),"rnnoise");assert.notEqual(neural,worklet);assert.equal(workletBuilds,1,"worklet module registered once per context");
+graphContext.state="suspended";listeners.get("statechange")();assert.equal(recoveries,1);assert.equal(stopped,1);assert.equal(listeners.size,0);
+await new Promise(r=>setImmediate(r));assert.equal(g.noise(),true);graph.stop();assert.equal(stopped,1,"graph cleanup is idempotent");
+graphContext.state="running";assert.equal(createDenoiseCapture(g.input,graphContext,()=>true,()=>recoveries++),null,"do not loop on a failed context for the same microphone");
+console.log("PASS stable WebCodecs capture, mode/mute changes, shared RNNoise and bounded fallback");
+
+// A warmed processor is not admitted on an absent readiness acknowledgement.
+// A transient overload may retry twice, but raw voice keeps the same track.
+const fakeTimers=new Map();let timerId=0;
+const timers={setTimeout(fn,delay){const id=++timerId;fakeTimers.set(id,{fn,delay});return id;},clearTimeout(id){fakeTimers.delete(id);}};
+const retryInput=constrainedInput();const retryGraph=createDenoiseCapture(retryInput.input,graphContext,()=>true,()=>assert.fail("ordinary overload is not a source failure"),timers);
+assert.ok(retryGraph);const retryTrack=retryGraph.track;
+await new Promise(r=>setImmediate(r));assert.equal(retryGraph.status,"rnnoise");
+for(const delay of [10000,30000]){
+  worklet.port.onmessage({data:"bypass"});await new Promise(r=>setImmediate(r));
+  assert.equal(retryGraph.status,"bypass");assert.equal(retryInput.noise(),true);assert.equal(retryGraph.track,retryTrack);
+  assert.equal(fakeTimers.size,1);const [id,item]=[...fakeTimers][0];assert.equal(item.delay,delay);fakeTimers.delete(id);item.fn();
+  await new Promise(r=>setImmediate(r));assert.equal(retryGraph.status,"rnnoise");assert.equal(retryInput.noise(),false);assert.equal(retryGraph.track,retryTrack);
+}
+worklet.port.onmessage({data:"bypass"});await new Promise(r=>setImmediate(r));assert.equal(fakeTimers.size,0,"do not churn forever on a slow device");assert.equal(retryGraph.status,"bypass");assert.equal(retryInput.noise(),true);retryGraph.stop();
+const noReadyInput=constrainedInput(),noReadySender={track:noReadyInput.input,async replaceTrack(t){this.track=t;}};
+const ReadyNode=globalThis.AudioWorkletNode;
+// Test an explicit startup processor error before the ready callback, rather
+// than sleeping through a wall-clock deadline or attaching an unready track.
+globalThis.AudioWorkletNode=class{constructor(){worklet=this;queueMicrotask(()=>this.onprocessorerror?.());}connect(){}disconnect(){}port={postMessage(){},close(){}};};
+const startupBinding={input:noReadyInput.input,sender:noReadySender,current:()=>true,signal:new AbortController().signal};
+await connectDenoise(startupBinding);assert.equal(noReadySender.track,noReadyInput.input);assert.equal(startupBinding.status,"bypass");assert.equal(noReadyInput.noise(),true);
+globalThis.AudioWorkletNode=ReadyNode;
+console.log("PASS warm-up readiness and bounded 10s/30s retry without weakening the 5 ms deadline");
+for(const attempt of [0,1,2]){
+  const capture=constrainedInput(),sender={track:capture.input,async replaceTrack(t){this.track=t;}};const delays=[];
+  const binding={input:capture.input,sender,current:()=>true,signal:new AbortController().signal,retryAttempt:attempt,onBypass:delay=>delays.push(delay)};
+  await connectDenoise(binding);worklet.port.onmessage({data:"bypass"});await new Promise(r=>setImmediate(r));
+  assert.deepEqual(delays,attempt===0?[10000]:attempt===1?[30000]:[]);assert.equal(sender.track,capture.input);assert.equal(capture.noise(),true);
+}
+console.log("PASS native retries share the same bounded delay policy as WebCodecs");

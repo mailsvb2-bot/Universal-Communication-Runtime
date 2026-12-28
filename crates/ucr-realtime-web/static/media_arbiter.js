@@ -66,6 +66,132 @@ export function evaluateBaseCameraWire({
   return {ok: availableWireBps >= requiredWireBps, share, requiredWireBps, availableWireBps};
 }
 
+// R20 normalizes independent speech observations before camera decisions.
+// Incoming NetEq and local publisher ingress are NOT evidence that the remote
+// subscriber hears speech. Preserve the existing narrow soft-loss allowances;
+// a severe remote RR remains adverse until proven newer same-direction
+// recovery. Neither a hold nor a missing measurement is clean admission.
+export function evaluateSpeechQuorum({
+  transportOk, localHealthy, receiveLossRatio, receivePressure, receiveUncertain,
+  concealmentOk, startupConcealmentHold, remoteLoss, remoteEcho, severeLossTicks,
+  deliveryMeasured, deliveryRatio, deliveryOk, quality, provedSpeechSpike,
+}) {
+  const validLoss = Number.isFinite(remoteLoss) && remoteLoss >= 0 && remoteLoss <= 1;
+  const severeReceive = !!receivePressure &&
+    (receiveLossRatio === null || receiveLossRatio > 0.08 || receiveUncertain);
+  const localOk = !severeReceive && localHealthy &&
+    (concealmentOk || startupConcealmentHold);
+  const spike = validLoss && remoteLoss >= 0.08 && remoteLoss < 0.12 &&
+    severeLossTicks <= 1 && deliveryMeasured && deliveryRatio >= 0.95;
+  const echoed = validLoss && remoteEcho && remoteLoss < 0.12 &&
+    (quality === 1 || quality === null) && deliveryOk;
+  const remoteOk = validLoss && (remoteLoss < 0.08 || provedSpeechSpike || spike || echoed);
+  const reason = !transportOk ? "route-owner" : !localOk ? "local-speech" :
+    !remoteOk ? "remote-speech" : !deliveryOk ? "motion-sample" : null;
+  return {localOk, remoteOk, severeReceive, healthy: reason === null, reason};
+}
+
+// Only exact, newer, same-leg publisher AND subscriber packet intervals
+// establish recovery from an earlier adverse report. The output is hold-only,
+// not permission to promote, return a paused camera, or relax speech state.
+export function evaluateSpeechRecovery({
+  veto, firstAdverse, severeLossTicks, fresh, echo, remoteLoss, receiveRatio,
+  videoLoss, now, repairAt, repairCurrent, mixed, generation, epoch,
+  publisher, publisherCurrent, deliveryRatio, direction, interval,
+}) {
+  if (veto !== "remote-speech" || !firstAdverse || severeLossTicks !== 1 ||
+      !fresh || echo || !Number.isFinite(remoteLoss) || remoteLoss < 0.08 ||
+      remoteLoss >= 0.25 || !repairCurrent || !Number.isFinite(repairAt) ||
+      now < repairAt || now - repairAt > 2500 || !Number.isFinite(receiveRatio) || receiveRatio < 0 ||
+      receiveRatio > 0.08 || videoLoss !== 0 ||
+      typeof generation !== "bigint" || typeof epoch !== "bigint" ||
+      !mixed || !Number.isInteger(mixed.reportSerial) || mixed.reportSerial <= 0 || mixed.heldSerial !== 0 ||
+      mixed.raw !== mixed.merged || mixed.raw / 256 !== remoteLoss ||
+      mixed.publisherGeneration !== generation || mixed.publisherEpoch !== epoch ||
+      !Number.isFinite(mixed.observedAt) || mixed.observedAt < repairAt || mixed.observedAt - repairAt > 450 ||
+      now < mixed.observedAt || now - mixed.observedAt > 1500 ||
+      !Number.isInteger(mixed.expected) || mixed.expected < 30 ||
+      !Number.isInteger(mixed.received) || mixed.received < 0 ||
+      mixed.received > mixed.expected ||
+      Math.floor(256 * (mixed.expected - mixed.received) / mixed.expected) !== mixed.raw ||
+      !publisherCurrent || !publisher || !Number.isInteger(publisher.sent) || publisher.sent < 30 ||
+      !Number.isFinite(publisher.at) || publisher.at > now || publisher.at - mixed.observedAt < 500 ||
+      !Number.isFinite(deliveryRatio) || deliveryRatio <= mixed.received / mixed.expected ||
+      direction?.fraction !== 0 || !Number.isInteger(interval?.serial) || interval.serial <= 0 ||
+      interval?.serial !== direction.serial || interval.lost !== 0 ||
+      !Number.isInteger(interval.expected) || interval.expected < 8 ||
+      !Number.isFinite(direction.observedAt) || interval.observedAt !== direction.observedAt || direction.observedAt <= mixed.observedAt ||
+      now < direction.observedAt || now - direction.observedAt > 450)
+    return false;
+  // Severe (>12%) reports need stronger current evidence than the old
+  // rounding allowance: both complete, lossless windows after the write.
+  if (remoteLoss >= 0.12) {
+    return publisher.received === publisher.sent &&
+      Number.isFinite(publisher.since) && publisher.since >= mixed.observedAt &&
+      interval.expected >= 30 && receiveRatio === 0;
+  }
+  return true;
+}
+
+// The packet-rounding boundary belongs to the observation layer. Return
+// individual reasons without turning a short measurement into clean speech.
+export function evaluateSpeechBoundary({
+  veto, provedSpeechSpike, remoteFresh, remoteEcho, severeLossTicks,
+  remoteLoss, repairCurrent, repairAt, now, receiveRatio, receiveInterval,
+  cleanPublisher, deliveryRatio,
+}) {
+  const remote = (veto === "remote-speech" || veto === null && provedSpeechSpike) &&
+    remoteFresh && !remoteEcho && severeLossTicks === 1 &&
+    remoteLoss >= 0.08 && remoteLoss <= Math.ceil(0.08 * 256) / 256 &&
+    repairCurrent && now >= repairAt && now - repairAt <= 2500 &&
+    receiveRatio !== null && receiveRatio <= 0.08;
+  const local = veto === "local-speech" && receiveRatio > 0.08 &&
+    receiveInterval?.exact && Number.isInteger(receiveInterval.lost) && Number.isInteger(receiveInterval.received) &&
+    receiveInterval.lost <= Math.ceil(0.08 * (receiveInterval.received + receiveInterval.lost)) &&
+    (cleanPublisher ? receiveRatio < 0.10 :
+      receiveRatio < 0.09 && remoteLoss !== null && remoteLoss < 0.08 && deliveryRatio >= 0.92);
+  return {remote: !!remote, local: !!local, holdOnly: !!(remote || local)};
+}
+
+// V8 carries a genuinely newer downstream transport window separately
+// from the adverse held RR. Its packet delivery proof is not playout and
+// cannot change speech severity. The caller must enforce existing base
+// camera ownership, wire budget, fresh local playout and one-shot retention.
+export function evaluateHeldDownlinkRecovery({
+  receipt, now, remoteLoss, remoteFresh, remoteEcho, firstAdverse, severeLossTicks,
+  localReceiveRatio, localHealthy, publisherCurrent, routeCurrent, videoLoss,
+}) {
+  if (receipt?.version !== 8 || !routeCurrent || !remoteFresh || remoteEcho ||
+      !firstAdverse || severeLossTicks !== 1 || !localHealthy || localReceiveRatio !== 0 ||
+      !publisherCurrent || videoLoss !== 0 || !Number.isFinite(remoteLoss) ||
+      remoteLoss < 0.08 || remoteLoss >= 0.25) return false;
+  const {directional, merge, downlinkRecovery: proof, publisherMotion: publisher} = receipt;
+  if (!directional || !merge || !proof || !publisher) return false;
+  return Number.isInteger(directional.serial) && directional.serial > 0 &&
+    merge.reportSerial === proof.reportSerial && merge.heldSerial === proof.heldSerial &&
+    directional.serial === proof.heldSerial && merge.raw === 0 &&
+    merge.merged === directional.fraction && merge.merged / 256 === remoteLoss &&
+    typeof receipt.publisherGeneration === "bigint" && typeof receipt.publisherEpoch === "bigint" &&
+    merge.publisherGeneration === receipt.publisherGeneration && merge.publisherEpoch === receipt.publisherEpoch &&
+    Number.isInteger(proof.expected) && proof.expected >= 24 && proof.expected <= 64 &&
+    Number.isInteger(proof.duration) && proof.duration >= 450 && proof.duration <= 800 &&
+    Number.isFinite(proof.observedAt) && proof.observedAt <= now && now-proof.observedAt <= 250 &&
+    proof.observedAt > merge.observedAt && proof.observedAt-proof.duration > directional.observedAt &&
+    now >= directional.observedAt && now-directional.observedAt <= 1500 &&
+    now >= merge.observedAt && now-merge.observedAt <= 1500 &&
+    Number.isInteger(publisher.sent) && publisher.sent >= 30 && publisher.received === publisher.sent &&
+    Number.isFinite(publisher.at) && now >= publisher.at && now-publisher.at <= 450;
+}
+
+// A transient recovery exception is a one-shot transition, not a clean
+// channel or a reusable timer. Only an independently fresh clean observation
+// rearms it; changing route, repeated feedback or waiting cannot do so.
+export function stepSpeechBoundary(previous, {freshClean, eligible}) {
+  const used = previous?.used === true && !freshClean;
+  const hold = eligible === true && !used;
+  return {hold, used: used || hold};
+}
+
 // Choose the wire target before applying signalling hysteresis. Never infer a
 // clean channel from missing feedback or spend unobserved packet savings.
 export function selectVoicePacketization({
@@ -340,5 +466,5 @@ export const UcrMediaArbiter = Object.freeze({
   computeTierHoldMs, selectPremiumVoiceBps,
   Mode, observeSpeech, observeSendQueue, rttAboveBaseline, stableTier, normalizeMetrics, stepArbiter, baseCadence, primedCadenceLimit,
   VOICE_HEADER_BYTES, BASE_CAMERA_FRAMING_BPS, WIRE_ADMIT_SHARE, WIRE_HOLD_SHARE, WIRE_HEALTHY_HOLD_SHARE,
-  computeVoiceWireBps, evaluateBaseCameraWire, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
+  computeVoiceWireBps, evaluateBaseCameraWire, evaluateSpeechQuorum, evaluateSpeechRecovery, evaluateSpeechBoundary, evaluateHeldDownlinkRecovery, stepSpeechBoundary, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
 });

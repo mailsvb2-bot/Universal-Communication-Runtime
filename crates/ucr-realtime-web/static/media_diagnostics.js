@@ -978,6 +978,8 @@ function ucrDiagnosticReport(){
       videoQueueFull:window.__ucrMediaStageMetrics.videoQueueFull,
       videoKeyframeRequests:window.__ucrMediaStageMetrics.videoKeyframeRequests,
       videoSequenceGaps:window.__ucrMediaStageMetrics.videoSequenceGaps,
+      videoEnhancementSequenceGaps:window.__ucrMediaStageMetrics.videoEnhancementSequenceGaps,
+      videoEnhancementDeferred:window.__ucrMediaStageMetrics.videoEnhancementDeferred,
       videoDeltaDiscardedAfterGap:window.__ucrMediaStageMetrics.videoDeltaDiscardedAfterGap,
       videoKeyframeResyncs:window.__ucrMediaStageMetrics.videoKeyframeResyncs,
       videoLateReorderedDiscarded:window.__ucrMediaStageMetrics.videoLateReorderedDiscarded,

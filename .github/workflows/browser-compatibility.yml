@@ -19,19 +19,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  desktop-browser-smoke:
-    name: desktop-${{ matrix.browser }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            browser: chrome
-          - runner: ubuntu-24.04
-            browser: edge
-          - runner: ubuntu-24.04
-            browser: firefox
-    runs-on: ${{ matrix.runner }}
+  browser-media-bundle:
+    # Build once. Consumers verify exact-revision assets independently.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -62,12 +52,6 @@ jobs:
           wasm-bindgen             "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/ucr_endpoint_wasm.wasm"             --target web             --out-dir crates/ucr-realtime-web/static/endpoint-wasm             --out-name ucr_endpoint_wasm
           test -s crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm.js
           test -s crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm_bg.wasm
-      - name: Verify native RTP E2EE against built endpoint WASM
-        if: matrix.browser == 'chrome'
-        run: node --experimental-strip-types sdk/typescript/native_rtp_e2ee_conformance.ts
-      - name: Verify RNNoise worklet and asynchronous microphone ownership
-        if: matrix.browser == 'chrome'
-        run: node tools/test_audio_denoise.mjs
       - name: Bundle canonical browser endpoint media installer
         shell: bash
         run: |
@@ -79,9 +63,61 @@ jobs:
             --outfile=crates/ucr-realtime-web/static/endpoint-media/reference_browser_media_installer.js
           test -s crates/ucr-realtime-web/static/endpoint-media/reference_browser_media_installer.js
           grep -F 'createUcrFirstPartyHttpHost' sdk/typescript/src/reference_browser_media_installer.ts
-      - name: Enable Safari WebDriver
-        if: matrix.browser == 'safari'
-        run: sudo safaridriver --enable
+      - name: Prepare revision-matched public media bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd crates/ucr-realtime-web/static
+          sha256sum \
+            endpoint-wasm/ucr_endpoint_wasm.js \
+            endpoint-wasm/ucr_endpoint_wasm_bg.wasm \
+            endpoint-media/reference_browser_media_installer.js \
+            > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload revision-matched public media bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ucr-browser-media-${{ github.sha }}
+          path: |
+            crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm.js
+            crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm_bg.wasm
+            crates/ucr-realtime-web/static/endpoint-media/reference_browser_media_installer.js
+            crates/ucr-realtime-web/static/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+
+  desktop-browser-smoke:
+    name: desktop-${{ matrix.browser }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            browser: chrome
+          - runner: ubuntu-24.04
+            browser: edge
+          - runner: ubuntu-24.04
+            browser: firefox
+    runs-on: ${{ matrix.runner }}
+    needs: browser-media-bundle
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Download exact revision browser media
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ucr-browser-media-${{ github.sha }}
+          path: crates/ucr-realtime-web/static
+      - name: Verify browser media checksums
+        run: (cd crates/ucr-realtime-web/static && sha256sum -c SHA256SUMS)
+      - name: Verify native RTP E2EE against built endpoint WASM
+        if: matrix.browser == 'chrome'
+        run: node --experimental-strip-types sdk/typescript/native_rtp_e2ee_conformance.ts
+      - name: Verify RNNoise worklet and asynchronous microphone ownership
+        if: matrix.browser == 'chrome'
+        run: node tools/test_audio_denoise.mjs
       - name: Probe reference browser contract
         shell: bash
         run: |
@@ -108,75 +144,22 @@ jobs:
           retention-days: 14
 
 
-      - name: Prepare revision-matched public media bundle
-        if: matrix.browser == 'chrome'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd crates/ucr-realtime-web/static
-          sha256sum \
-            endpoint-wasm/ucr_endpoint_wasm.js \
-            endpoint-wasm/ucr_endpoint_wasm_bg.wasm \
-            endpoint-media/reference_browser_media_installer.js \
-            > SHA256SUMS
-          sha256sum -c SHA256SUMS
-
-      - name: Upload revision-matched public media bundle
-        if: matrix.browser == 'chrome'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ucr-browser-media-${{ github.sha }}
-          path: |
-            crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm.js
-            crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm_bg.wasm
-            crates/ucr-realtime-web/static/endpoint-media/reference_browser_media_installer.js
-            crates/ucr-realtime-web/static/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 14
-
-
   android-chrome:
     name: mobile-android-chrome
     runs-on: ubuntu-24.04
+    needs: browser-media-bundle
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Verify Chrome package-manager readiness regressions
         run: python3 -m unittest tools.test_android_chrome_probe_runner
-      - name: Install pinned Rust toolchain
-        run: rustup show
-      - name: Install browser WASM target
-        run: rustup target add wasm32-unknown-unknown
-      - name: Install pinned wasm-bindgen CLI
-        shell: bash
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            if CARGO_NET_RETRY=5 cargo install wasm-bindgen-cli --version 0.2.128 --locked; then
-              exit 0
-            fi
-            if [ "$attempt" -eq 5 ]; then
-              exit 1
-            fi
-            sleep $((attempt * 5))
-          done
-      - name: Build endpoint WASM browser package
-        shell: bash
-        run: |
-          set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/ucr-endpoint-wasm-target"
-          cargo build \
-            --manifest-path crates/ucr-endpoint-wasm/Cargo.toml \
-            --target wasm32-unknown-unknown \
-            --release
-          mkdir -p crates/ucr-realtime-web/static/endpoint-wasm
-          wasm-bindgen \
-            "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/ucr_endpoint_wasm.wasm" \
-            --target web \
-            --out-dir crates/ucr-realtime-web/static/endpoint-wasm \
-            --out-name ucr_endpoint_wasm
-          test -s crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm.js
-          test -s crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm_bg.wasm
+      - name: Download exact revision browser media
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ucr-browser-media-${{ github.sha }}
+          path: crates/ucr-realtime-web/static
+      - name: Verify browser media checksums
+        run: (cd crates/ucr-realtime-web/static && sha256sum -c SHA256SUMS)
       - name: Boot Android emulator with Google Chrome
         shell: bash
         run: |
@@ -296,7 +279,7 @@ jobs:
   encrypted-handover:
     name: encrypted-audio-video-handover
     runs-on: ubuntu-24.04
-    needs: desktop-browser-smoke
+    needs: browser-media-bundle
     timeout-minutes: 20
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -396,50 +379,8 @@ jobs:
           if-no-files-found: warn
 
 
-  desktop-safari:
-    name: desktop-safari
-    runs-on: macos-15-intel
-    needs: desktop-browser-smoke
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
-      - name: Download exact revision browser media
-        id: safari_assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: ucr-browser-media-${{ github.sha }}
-          path: crates/ucr-realtime-web/static
-      - name: Verify browser media checksums
-        run: (cd crates/ucr-realtime-web/static && shasum -a 256 -c SHA256SUMS)
-      - name: Enable Desktop Safari WebDriver
-        shell: bash
-        run: sudo safaridriver --enable
-      - name: Probe real Desktop Safari
-        shell: bash
-        run: |
-          set -euo pipefail
-          for attempt in 1 2; do
-            if python3 tools/browser_compatibility_probe.py \
-              --browser safari \
-              --output "dist/browser-compatibility/safari-macos-15-intel.json"; then
-              break
-            fi
-            if [ "$attempt" -eq 2 ]; then
-              echo "real Desktop Safari failed twice on iOS-evidence macOS runner" >&2
-              exit 1
-            fi
-            sleep 2
-          done
-      - name: Upload real Desktop Safari evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ucr-browser-compatibility-safari-attempt-macos-15-intel-${{ github.sha }}
-          path: dist/browser-compatibility/safari-macos-15-intel.json
-          if-no-files-found: error
-          retention-days: 14
-
   ios-safari-attempts:
-    # Isolate CoreSimulator from compilation and desktop WebDriver.
+    # One hosted lease; no compilation. Simulator must prove shutdown before desktop.
     name: mobile-ios-safari-attempt-${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -449,8 +390,8 @@ jobs:
         # The downstream evidence gate still requires a real passing probe.
         runner: [macos-15-intel]
     runs-on: ${{ matrix.runner }}
-    needs: desktop-browser-smoke
-    timeout-minutes: 50
+    needs: browser-media-bundle
+    timeout-minutes: 75
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
@@ -467,12 +408,14 @@ jobs:
           name: ucr-browser-media-${{ github.sha }}
           path: crates/ucr-realtime-web/static
       - name: Verify browser media checksums
+        id: safari_checksums
         run: (cd crates/ucr-realtime-web/static && shasum -a 256 -c SHA256SUMS)
       - name: Verify iOS Safari runner regressions
         id: safari_runner_tests
         run: python3 -m unittest tools.test_ios_safari_probe_runner
       - name: Probe iOS Safari on Simulator
         id: ios_probe
+        timeout-minutes: 50
         if: success()
         shell: bash
         run: |
@@ -492,10 +435,60 @@ jobs:
           path: dist/browser-compatibility/ios-safari-${{ matrix.runner }}.json
           if-no-files-found: error
           retention-days: 14
-      - name: Stop iOS Simulators
-        if: always()
+      - name: Verify all iOS Simulators are stopped
+        id: simulator_cleanup
+        if: ${{ !cancelled() && steps.safari_checksums.outcome == 'success' }}
+        run: python3 tools/ios_safari_probe_runner.py --verify-shutdown
+      - name: Enable Desktop Safari WebDriver
+        id: desktop_enable
+        if: ${{ !cancelled() && steps.safari_checksums.outcome == 'success' && steps.simulator_cleanup.outcome == 'success' }}
         shell: bash
-        run: xcrun simctl shutdown all >/dev/null 2>&1 || true
+        run: sudo safaridriver --enable
+      - name: Probe real Desktop Safari
+        id: desktop_probe
+        timeout-minutes: 20
+        if: ${{ !cancelled() && steps.desktop_enable.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2; do
+            if python3 tools/browser_compatibility_probe.py \
+              --browser safari \
+              --output "dist/browser-compatibility/safari-macos-15-intel.json"; then
+              break
+            fi
+            if [ "$attempt" -eq 2 ]; then
+              echo "real Desktop Safari failed twice on iOS-evidence macOS runner" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+      - name: Upload real Desktop Safari evidence
+        if: ${{ !cancelled() && steps.desktop_probe.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ucr-browser-compatibility-safari-attempt-macos-15-intel-${{ github.sha }}
+          path: dist/browser-compatibility/safari-macos-15-intel.json
+          if-no-files-found: error
+          retention-days: 14
+
+  desktop-safari:
+    name: desktop-safari
+    needs: ios-safari-attempts
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Download real Desktop Safari evidence attempts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ucr-browser-compatibility-safari-attempt-macos-15-intel-${{ github.sha }}
+          path: dist/browser-compatibility/safari-attempts
+      - name: Verify evidence gate regressions
+        run: python3 -m unittest tools.test_require_safari_evidence
+      - name: Require real Desktop Safari WebDriver evidence
+        run: python3 -m tools.require_safari_evidence desktop dist/browser-compatibility/safari-attempts
 
   ios-safari:
     name: mobile-ios-safari
@@ -504,88 +497,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - name: Download successful iOS Safari evidence attempts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          pattern: ucr-browser-compatibility-ios-safari-attempt-*-${{ github.sha }}
+          name: ucr-browser-compatibility-ios-safari-attempt-macos-15-intel-${{ github.sha }}
           path: dist/browser-compatibility/ios-safari-attempts
-          merge-multiple: true
       - name: Download real Desktop Safari evidence attempts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          pattern: ucr-browser-compatibility-safari-attempt-*-${{ github.sha }}
+          name: ucr-browser-compatibility-safari-attempt-macos-15-intel-${{ github.sha }}
           path: dist/browser-compatibility/safari-attempts
-          merge-multiple: true
       - name: Require real Desktop Safari WebDriver evidence
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          root = Path("dist/browser-compatibility/safari-attempts")
-          files = sorted(root.rglob("*.json")) if root.exists() else []
-          valid = []
-          for path in files:
-              try:
-                  data = json.loads(path.read_text(encoding="utf-8"))
-                  if (
-                      data.get("schema") == "ucr.browser-compatibility.v1"
-                      and data.get("browser_requested") == "safari"
-                      and data.get("evidence_kind") == "real-desktop-browser-webdriver-smoke"
-                      and data.get("passed") is True
-                  ):
-                      valid.append(path)
-              except (ValueError, OSError):
-                  continue
-          if not valid:
-              raise SystemExit("no successful REAL Desktop Safari WebDriver evidence")
-          print("validated real Desktop Safari evidence:", *valid)
-          PY
+        run: python3 -m tools.require_safari_evidence desktop dist/browser-compatibility/safari-attempts
       - name: Require at least one valid real iOS Safari evidence artifact
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          root = Path("dist/browser-compatibility/ios-safari-attempts")
-          files = sorted(root.rglob("*.json")) if root.exists() else []
-          valid = []
-          errors = []
-          for path in files:
-              try:
-                  payload = json.loads(path.read_text(encoding="utf-8"))
-              except Exception as error:
-                  errors.append(f"{path}: invalid JSON: {error}")
-                  continue
-              if payload.get("schema") != "ucr.mobile-browser-compatibility.v1":
-                  errors.append(f"{path}: wrong schema")
-                  continue
-              if payload.get("browser_requested") != "ios-safari":
-                  errors.append(f"{path}: wrong browser_requested")
-                  continue
-              if payload.get("evidence_kind") != "real-ios-simulator-safari-self-probe":
-                  errors.append(f"{path}: wrong evidence_kind")
-                  continue
-              if payload.get("passed") is not True:
-                  errors.append(f"{path}: passed is not true")
-                  continue
-              probe = payload.get("probe")
-              if not isinstance(probe, dict) or probe.get("passed") is not True:
-                  errors.append(f"{path}: nested probe did not pass")
-                  continue
-              valid.append(path)
-
-          if not valid:
-              detail = " | ".join(errors) if errors else "no evidence artifacts downloaded"
-              raise SystemExit(
-                  "no successful real iOS Safari simulator evidence: " + detail
-              )
-
-          print("validated iOS Safari evidence: " + ", ".join(map(str, valid)))
-          PY
+        run: python3 -m tools.require_safari_evidence ios dist/browser-compatibility/ios-safari-attempts
       - name: Publish canonical iOS Safari evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
