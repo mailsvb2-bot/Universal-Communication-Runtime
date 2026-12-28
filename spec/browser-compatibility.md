@@ -19,6 +19,23 @@ The probe loads the exact committed `crates/ucr-realtime-web/static/client.html`
 
 Display-capture API presence is recorded separately rather than used to falsify the whole browser row. The reference client already disables screen sharing when `getDisplayMedia` is absent, because browser/OS capture support is not universal.
 
+## Shared build and Safari runner ownership
+
+One Ubuntu job builds and uploads the exact-revision public endpoint WASM and media
+installer with SHA-256 checksums. Every browser consumer verifies these assets
+before running its unchanged probe. Desktop Chrome/Edge/Firefox, Android, native
+encrypted handover, and the Safari worker can acquire runners independently after
+that bundle is ready; they do not wait on the whole desktop matrix.
+
+One Intel macOS lease runs the real iOS Simulator Safari probe first, verifies
+that all simulator devices are shut down, and only then runs real desktop Safari
+WebDriver. Neither probe is replaced with emulation or ignored on failure.
+Independent Linux evidence gates require the exact-run desktop artifact and both
+desktop and iOS artifacts respectively, including successful real-probe schemas.
+Unavailable hosted capacity remains an explicit failure, not successful evidence.
+This arrangement reduces duplicate builds and scarce runner allocations; it
+changes no media encryption, routing, or browser privacy behavior.
+
 ## Mobile matrix
 
 The product requirement also includes Android Chrome and iOS Safari. Desktop user-agent or viewport emulation is **not** accepted as production evidence for those rows.
