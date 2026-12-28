@@ -1,14 +1,69 @@
 // Inputs are immutable snapshots. All clocks are milliseconds on the sampler clock.
 export const Mode = Object.freeze({
   LOCKED: "AUDIO_ONLY_LOCKED", HOLD: "AUDIO_ONLY_HOLD",
+  TUNNEL_HOLD: "TUNNEL_HOLD", RURAL_SLIDE_05FPS: "RURAL_SLIDE_05FPS",
   SLIDE: "SLIDE_1FPS", BASE: "BASE_24K", HD: "ADAPTIVE_HD",
 });
+
+export function evaluateExtremeCondition({
+  callActive = true, routeAlive = true, silenceDurationMs = 0, bwe = null,
+  localAudioHealthy = true, smoothedSpeechLoss = 0,
+}) {
+  if (!callActive) return {mode: "IDLE", probeIntervalMs: null, videoCapBps: 0, videoFps: 0};
+  if (!routeAlive || silenceDurationMs >= 2500) {
+    return {mode: Mode.TUNNEL_HOLD, probeIntervalMs: silenceDurationMs > 20000 ? 6000 : 2500,
+      comfortNoise: true, videoCapBps: 0, videoFps: 0};
+  }
+  if (localAudioHealthy && Number.isFinite(smoothedSpeechLoss) && smoothedSpeechLoss >= 0 &&
+      smoothedSpeechLoss < 0.12 && Number.isFinite(bwe) && bwe >= 28000 && bwe < 60000) {
+    return {mode: Mode.RURAL_SLIDE_05FPS, probeIntervalMs: null, comfortNoise: false,
+      videoCapBps: 10000, videoFps: 0.5, preferredPtime: 60};
+  }
+  return null;
+}
+
+const THERMAL_CAPS = [0, 24000, 300000, 700000, 1500000];
+export function applyDeviceThermalAndVisibilityGuard({
+  targetTier, videoCapBps, documentHidden = false, cpuLimited = false,
+  avgEncodeTimeMs = 0, prevThermalStep = 0,
+}) {
+  if (documentHidden) return {tier: 0, videoCapBps: 0, thermalStep: prevThermalStep,
+    reason: "pocket-hidden-audio-only"};
+  let thermalStep = prevThermalStep;
+  if (cpuLimited || avgEncodeTimeMs > 26) thermalStep = Math.min(3, thermalStep + 1);
+  else if (avgEncodeTimeMs > 0 && avgEncodeTimeMs < 14) thermalStep = Math.max(0, thermalStep - 1);
+  if (!thermalStep || targetTier <= 1) return {tier: targetTier, videoCapBps, thermalStep, reason: null};
+  const tier = Math.max(1, targetTier - thermalStep);
+  return {tier, videoCapBps: Math.min(videoCapBps, THERMAL_CAPS[tier]), thermalStep,
+    reason: "thermal-throttling-guard"};
+}
 
 const PTIMES_MS = [20, 40, 60];
 export const VOICE_HEADER_BYTES = 48;
 
 export function computeVoiceWireBps(opusBps, overheadBytes, ptimeMs) {
   return opusBps + ((overheadBytes + VOICE_HEADER_BYTES) * 8000) / ptimeMs;
+}
+
+export const BASE_CAMERA_FRAMING_BPS = 4000;
+export const WIRE_ADMIT_SHARE = 0.80;
+export const WIRE_HOLD_SHARE = 0.85;
+export const WIRE_HEALTHY_HOLD_SHARE = 0.88;
+
+// Single budget contract: admitting a stopped camera needs more headroom
+// than retaining an active one, with all wire costs accounted for.
+export function evaluateBaseCameraWire({
+  bwe, voiceReserveBps, cameraBps = 24000,
+  framingBps = BASE_CAMERA_FRAMING_BPS, active = false, speechHealthy = false,
+}) {
+  const validCost = value => Number.isFinite(value) && value >= 0;
+  const requiredWireBps = [voiceReserveBps, cameraBps, framingBps].every(validCost)
+    ? voiceReserveBps + cameraBps + framingBps : Infinity;
+  const share = active ? (speechHealthy ? WIRE_HEALTHY_HOLD_SHARE : WIRE_HOLD_SHARE) : WIRE_ADMIT_SHARE;
+  if (!Number.isFinite(bwe) || bwe <= 0 || !Number.isFinite(requiredWireBps))
+    return {ok: false, share, requiredWireBps, availableWireBps: 0};
+  const availableWireBps = bwe * share;
+  return {ok: availableWireBps >= requiredWireBps, share, requiredWireBps, availableWireBps};
 }
 
 // Choose the wire target before applying signalling hysteresis. Never infer a
@@ -23,12 +78,16 @@ export function selectVoicePacketization({
       !Number.isFinite(opusBps) || opusBps <= 0) {
     return { targetPtime: currentPtime, reason: "unmeasured" };
   }
+  if (arbiterMode === Mode.RURAL_SLIDE_05FPS) return {targetPtime: 60, reason: "rural-slides"};
   const wire = pt => computeVoiceWireBps(opusBps, overheadBytes, pt);
   const budgetPtime = PTIMES_MS.find(pt => wire(pt) <= 0.8 * bwe) ?? 60;
   const wire20 = computeVoiceWireBps(baseAudioBps, overheadBytes, 20);
   if (smoothedSpeechLoss >= 0.03 || remoteLoss >= 0.03 || localLossPressure ||
       queuePressure || sinceRepairMs <= 5000) {
-    if (wire20 + (hasActiveCamera ? 24000 : 0) <= 0.85 * bwe)
+    const cameraFits = hasActiveCamera
+      ? evaluateBaseCameraWire({bwe, voiceReserveBps: wire20, active: true}).ok
+      : wire20 <= WIRE_HOLD_SHARE * bwe;
+    if (cameraFits)
       return { targetPtime: 20, reason: "loss-protects-short-packets" };
     return { targetPtime: budgetPtime, reason: "constrained-budget" };
   }
@@ -172,7 +231,11 @@ export function stepArbiter(state, signals) {
   if (held) return result(Mode.HOLD, 0, 0, 0, "speech-recovery");
   if (admission?.voiceStarved) return stop("speech-starved");
   if (admission?.paused && loss >= 0.08) return stop("speech-recovery");
-  const narrow = bwe >= 60000 && bwe <= 110000;
+  // The extended slide fallback is for a proved budget stop, not for
+  // downgrading an admitted 24k camera using the cold-start budget.
+  const narrow = bwe >= 60000 && (bwe <= 110000 ||
+    (routeAlive && localAudioHealthy && admission?.canSlide &&
+      admission.tier === 0 && admission.baseWireShortage));
   const moderate = loss >= 0.08 && loss <= 0.14 &&
     (!admission || (admission.rawLoss >= 0.08 && admission.rawLoss <= 0.15));
   if ((!admission || admission.canSlide) && (narrow ||
@@ -192,7 +255,9 @@ export function stepArbiter(state, signals) {
 // packet in the shorter observation. This never changes the payload cap.
 export function primedCadenceLimit({speechLoss, fast, publisher, primeAt, concealed}) {
   if (speechLoss < 0.05 && fast.received === fast.sent) return 10;
-  if (speechLoss < 0.08 && concealed < 5 && fast.sent >= 20 &&
+  // Use the same 8% ceiling as the primed packet-loss guard when
+  // the complete publisher window independently confirms delivery.
+  if (speechLoss < 0.08 && concealed < 8 && fast.sent >= 20 &&
       fast.received >= fast.sent - 1 && fast.received <= fast.sent &&
       publisher?.sent >= 30 && publisher.sent > fast.sent && publisher.received === publisher.sent &&
       publisher.since >= primeAt && publisher.since <= fast.since) return 8;
@@ -212,7 +277,9 @@ export function baseCadence({bwe, voiceReserve, overheadPerFrame, repairing,
 }
 
 export const UcrMediaArbiter = Object.freeze({
+  evaluateExtremeCondition, applyDeviceThermalAndVisibilityGuard,
   computeTierHoldMs, selectPremiumVoiceBps,
   Mode, observeSpeech, stableTier, normalizeMetrics, stepArbiter, baseCadence, primedCadenceLimit,
-  VOICE_HEADER_BYTES, computeVoiceWireBps, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
+  VOICE_HEADER_BYTES, BASE_CAMERA_FRAMING_BPS, WIRE_ADMIT_SHARE, WIRE_HOLD_SHARE, WIRE_HEALTHY_HOLD_SHARE,
+  computeVoiceWireBps, evaluateBaseCameraWire, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
 });

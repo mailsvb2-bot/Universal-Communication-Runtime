@@ -127,6 +127,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visi
 </div>
 </details>
 <div id="ucr-call-banner" class="ucr-call-banner" role="status" aria-live="polite" hidden><b id="ucr-call-state"></b><span id="ucr-call-reason"></span><span id="ucr-e2ee-verified" class="ucr-badge" hidden title="Каждый принятый кадр проверен: подпись устройства собеседника, ключ MLS и защита от повтора (в WASM)">🔒 шифрование проверено</span><span id="ucr-relay-only" class="ucr-badge" hidden title="Режим приватности: медиа идут только через TURN-relay, прямой маршрут запрещён">только через relay</span></div>
+<div id="ucr-tunnel-note" role="status" hidden>Слабый сигнал / ожидание сети…</div>
 <div id="status" role="status" aria-live="polite">Reading signed join grant…</div>
 <div class="media">
 <div class="video-card"><header id="local-label">You</header><video id="local-video" autoplay muted playsinline></video></div>
@@ -186,10 +187,10 @@ button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visi
 <p id="footer-note" class="small">Media permission is requested only after joining. Recording is a отдельная возможность PetrelLink with consent and retention policy.</p>
 </section>
 </main>
-<script type="module" src="./media_arbiter.js" defer integrity="sha256-uuFG0JsvPkqSWPOaAc8/95pjvybeN8cRbKSkfv/MLT0="></script>
-<script src="./media_diagnostics.js" defer integrity="sha256-Q06TMZw0FhIleXbMTR1WvLlulaJ1voy8vD3W3vN5C8Q="></script>
+<script type="module" src="./media_arbiter.js" defer integrity="sha256-+gJ5+HjgajNExyK2IIlf05SbE351oLB/pyyfhpdtv4w="></script>
+<script src="./media_diagnostics.js" defer integrity="sha256-gFnTBtVv26LLz/0wVObGSryVgwKZHtBmCtdF8WsT5CI="></script>
 <script src="./webcodecs_pipeline.js" defer integrity="sha256-xsLyBB9XjZeU8QyjYpbd3lVc/Uu8ZOJ54SyjhzStow4="></script>
-<script src="./webrtc_session.js" defer integrity="sha256-p68+fTJGL8iq28ztExbvjLD6ir4A21BIjURcEycr2DE="></script>
+<script src="./webrtc_session.js" defer integrity="sha256-l3wmUX+4OinMiEjcfBPtzKD+9UnB/YmBlPCC8eQXbpI="></script>
 <script src="./client.js" defer integrity="sha256-sXTBtIJpznH4JtDne5YOwfzd3SD4eBQGWVGT3a48+to="></script>
 <script src="./mobile-browser-probe.js" defer integrity="sha256-dgMX8M5TbbX/KnhE+rfZWiUrMG1MtuIJVDK6MRHliYc="></script>
 </body>
