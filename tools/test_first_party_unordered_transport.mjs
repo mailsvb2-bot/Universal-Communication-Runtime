@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Source-executable contracts for Rust-offered optional unordered v2 ciphertext.
 // No second crypto owner: both v1 and v2 go through the SAME adapter.onEnvelope.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const html=browserClientSource();
 // Exercise the shared sender selector and actual diagnostic expressions.
 const selectorStart=html.indexOf("function ucrActiveE2eeMediaChannel(){");
 const selectorEnd=html.indexOf("function sendE2eeEnvelope(",selectorStart);

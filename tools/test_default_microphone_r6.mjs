@@ -7,11 +7,11 @@
 // scoring pick another device, and the captured device was then persisted
 // and shown as if the user had chosen it.
 // Executes the ACTUAL client.html microphone owner against mocked devices.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync(process.env.UCR_CLIENT_HTML||"crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+const html=browserClientSource();
 const failures=[];
 async function check(name,fn){
   try{await fn();console.log("ok   "+name);}

@@ -18,6 +18,7 @@ on:
       - 'crates/ucr-realtime-web/static/audio-playout-worklet.js'
       - 'sdk/typescript/src/browser_webcodecs_media.ts'
       - 'crates/ucr-realtime-web/static/client.html'
+      - 'crates/ucr-realtime-web/static/*.js'
       - 'crates/ucr-realtime-web/src/main.rs'
       - 'tests/consumer_room_availability.test.mjs'
       - 'tests/consumer_phonebook.test.mjs'

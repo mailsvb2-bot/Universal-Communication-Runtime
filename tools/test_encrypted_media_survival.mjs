@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Behavioral contract for phone↔PC media survival without weakening E2EE.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
-const browser=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const browser=browserClientSource();
 const start=readFileSync("crates/ucr-realtime-web/static/start.js","utf8");
 assert.match(browser,/function detachE2eeChannel\(\)\{/);
 assert.match(browser,/teardownPeer\(\{keepAdapter:true\}\)/);

@@ -1,8 +1,12 @@
-import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
+import {TextEncoder, TextDecoder} from "node:util";
+import {browserClientSource} from "./browser_client_source.mjs";
+import assert from "node:assert/strict";
 import vm from "node:vm";
 
-const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const diagnosticsModuleSource=readFileSync(
+  new URL("../crates/ucr-realtime-web/static/media_diagnostics.js",import.meta.url),"utf8");
+const html=browserClientSource();
 const part=(start,end)=>{
   const i=html.indexOf(start),j=html.indexOf(end,i+1);
   assert.ok(i>=0&&j>i);
@@ -106,46 +110,63 @@ assert.equal(c.ucrResolvedIceServerKinds(null),"both");
 assert.equal(c.ucrResolvedIceServerKinds({getConfiguration:()=>({iceServers:[{urls:"stun:example.invalid"}]})}),"stun");
 console.log("PASS: bounded RTP timeline across peer replacement, redacted 701 counts and selected ICE route");
 
+// Session alias rotation has its own fixture, independent of the private export.
+const aliasCtx={window:{},ui:{privacyMode:{value:"private"}},TextEncoder,TextDecoder,URL};
+vm.runInNewContext(diagnosticsModuleSource,aliasCtx,{filename:"media_diagnostics.js"});
+vm.runInNewContext(part("function ucrShortHash(","const ucrInputLevelState="),aliasCtx);
+assert.equal(aliasCtx.ucrShortHash("mic-1"),aliasCtx.ucrShortHash("mic-1"));
+const oldAlias=aliasCtx.ucrShortHash("mic-2");
+aliasCtx.ucrRecordDiagnostic("Join requested");
+assert.notEqual(aliasCtx.ucrShortHash("mic-2"),oldAlias);
+
 // A relay-only Join may be exported by hand but must not import or modify
 // earlier normal diagnostics, even if the same Call is being resumed.
 const previous=storage.get("test");
-let reads=0,writes=0;
-c.ui={joinedPrivacyMode:"private"};
-c.localStorage={getItem:()=>{reads++;return previous;},setItem:()=>{writes++;}};
-c.sessionStorage={setItem:()=>{writes++;}};
-vm.runInNewContext(part("function ucrDiagnosticJson()","setInterval(()=>{if(sessionActive)ucrArchiveDiagnostics")+
-  part("function ucrPersistMediaDiagnostics(","function ucrDiagnosticReason(")+
-  part("function ucrPrivacyRouteSnapshot()","let ucrLastFailure=")+
-  part("function ucrShortHash(","const ucrInputLevelState=")+
-  part("function ucrRecordDiagnostic(","// Rendering is the real user-visible success boundary")+
-  "let ucrPreLeaveSnapshot=null;const ucrDiagnosticsHead=[],ucrDiagnosticsEvents=[];",c);
-let monotonic=200;
-c.performance={now:()=>monotonic};
-c.ucrRecordDiagnostic("Join requested");
+let reads=0,writes=0,monotonic=200;
+const diagCtx={
+  Date, TextEncoder, TextDecoder, URL, performance:{now:()=>monotonic},
+  document:{hidden:false}, ui:{joinedPrivacyMode:"private",privacyMode:{value:"private"}},
+  localStorage:{getItem:()=>{reads++;return previous;},setItem:()=>{writes++;}},
+  sessionStorage:{setItem:()=>{writes++;}},
+};
+diagCtx.window=diagCtx;
+vm.runInNewContext(diagnosticsModuleSource+
+  '\nthis.bind=id=>{ucrHistoryIdentity="test";ucrHistoryAttempt=id;};',
+  diagCtx,{filename:"media_diagnostics.js"});
+// Stub report assembly after loading the module, so it cannot overwrite the stub.
+diagCtx.ucrDiagnosticReport=()=>({capturedAt:new Date().toISOString()});
+diagCtx.ucrRecordDiagnostic("Join requested");
 monotonic=480;
-c.ucrRecordDiagnostic("Safe recovery marker","lifecycle");
-assert.equal(vm.runInNewContext("ucrDiagnosticsEvents.at(-1).elapsedMs",c),280);
-c.ucrIceGather.privacyMode="private";
-c.ucrIceGather.servers=[{url:"turn:relay.invalid",errorCodes:[701]}];
-c.ucrRecordDiagnostic("Join requested");
-c.bind("private");c.ucrPersistMediaDiagnostics();
-assert.doesNotMatch(JSON.stringify(c.ucrPrivacyRouteSnapshot()),/relay\.invalid/);
-c.ucrArchiveDiagnostics("start",true);
-c.ucrArchiveDiagnostics("network-suspension",true);
-for(let i=0;i<18;i++)c.ucrArchiveDiagnostics("periodic",true);
-for(let i=0;i<15;i++)c.ucrDiagnosticJson();
-const {attempts}=JSON.parse(c.ucrDiagnosticJson()).callHistory;
+diagCtx.ucrRecordDiagnostic("Safe recovery marker","lifecycle");
+assert.equal(vm.runInNewContext("ucrDiagnosticsEvents.at(-1).elapsedMs",diagCtx),280);
+diagCtx.ucrRecordDiagnostic("Join requested");
+// Join replaces the module's lexical ICE state. Seed the live state after reset.
+vm.runInNewContext('ucrIceGather.servers=[{url:"turn:relay.invalid",errorCodes:[701]}]',diagCtx);
+const route=diagCtx.ucrPrivacyRouteSnapshot();
+assert.equal(route.privacyMode,"private");
+assert.equal(route.iceServers.length,1);
+assert.equal(route.iceServers[0].url,null);
+diagCtx.bind("private");diagCtx.ucrPersistMediaDiagnostics();
+assert.doesNotMatch(JSON.stringify(diagCtx.ucrPrivacyRouteSnapshot()),/relay\.invalid/);
+diagCtx.ucrArchiveDiagnostics("start",true);
+diagCtx.ucrArchiveDiagnostics("network-suspension",true);
+for(let i=0;i<18;i++)diagCtx.ucrArchiveDiagnostics("periodic",true);
+for(let i=0;i<15;i++)diagCtx.ucrDiagnosticJson();
+const {attempts}=JSON.parse(diagCtx.ucrDiagnosticJson()).callHistory;
 assert.equal(attempts.length,1);assert.equal(attempts[0].id,"private");
 assert.equal(attempts[0].snapshots.length,12);
 assert.equal(attempts[0].snapshots.filter(s=>s.reason==="manual-export").length,1);
 assert.ok(attempts[0].snapshots.some(s=>s.reason==="network-suspension"));
 assert.equal(reads,0);assert.equal(writes,0);
-assert.equal(c.ucrShortHash("mic-1"),c.ucrShortHash("mic-1"));
-const oldAlias=c.ucrShortHash("mic-2");
-c.ucrRecordDiagnostic("Join requested");
-assert.notEqual(c.ucrShortHash("mic-2"),oldAlias);
-assert.equal(JSON.parse(c.ucrDiagnosticJson()).callHistory,undefined);
+diagCtx.ucrRecordDiagnostic("Join requested");
+assert.equal(JSON.parse(diagCtx.ucrDiagnosticJson()).callHistory,undefined);
 console.log("PASS: private call history in memory, route redaction and per-Join diagnostic aliases");
+
+c.window.__ucrRecoveryTotals={};
+c.ui={joinedPrivacyMode:"private"};
+c.localStorage=diagCtx.localStorage;
+c.sessionStorage=diagCtx.sessionStorage;
+c.ucrIceGather.privacyMode="private";
 
 // No retired transport, stale promise or nominated alternative may substitute
 // for the selected pair. A protocol alone is not certified relay evidence.

@@ -1,3 +1,4 @@
+import {browserClientSource} from "../../tools/browser_client_source.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { generateKeyPairSync, sign, webcrypto } from "node:crypto";
@@ -684,7 +685,7 @@ await Promise.all([firstStop, secondStop]);
 assert.equal(retireCalls, 1);
 await delayedStop.stop();
 
-const browser = readFileSync("crates/ucr-realtime-web/static/client.html", "utf8");
+const browser = browserClientSource();
 // The first successful E2EE activation permanently settles its startup timer.
 // A later MLS refresh can temporarily reset readiness without reviving it.
 const startupGuardSnippet = browser.slice(
@@ -2679,7 +2680,7 @@ assert.match(endpointPipelineSource,
   "the real endpoint send path must reserve fresh-audio capacity during video bursts");
 assert.match(endpointPipelineSource, /this\.#videoBackpressureNeedsKeyframe\.add\(frame\.streamId\)/,
   "closed and congested channels must both schedule a replacement publisher keyframe");
-const conferenceSource = readFileSync("crates/ucr-realtime-web/static/client.html", "utf8");
+const conferenceSource = browserClientSource();
 assert.match(conferenceSource, /const freshSince=Math\.max\(activatedAt,lastRenderedAt\)/,
   "receiver must continue monitoring real rendered video across the whole call");
 assert.match(conferenceSource, /if\(document\.hidden\)return;/,

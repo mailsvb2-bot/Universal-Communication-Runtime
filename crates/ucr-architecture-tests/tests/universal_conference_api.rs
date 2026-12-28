@@ -473,7 +473,7 @@ fn realtime_browser_gateway_enforces_exact_origin_policy() {
 
 #[test]
 fn realtime_browser_waiting_room_uses_join_grant_window() {
-    let client = read("crates/ucr-realtime-web/static/client.html");
+    let client = browser::CLIENT;
 
     assert!(client.contains("scheduleWaitingRoom"));
     assert!(client.contains("claims.not_before-Date.now()"));
@@ -491,7 +491,7 @@ fn waiting_room_separates_entry_from_media_admission_and_auto_promotes_on_live()
     let realtime = read("crates/ucr-api-grpc/src/realtime_service.rs");
     let registry = read("crates/ucr-realtime/src/lib.rs");
     let gateway = read("crates/ucr-realtime-web/src/main.rs");
-    let client = read("crates/ucr-realtime-web/static/client.html");
+    let client = browser::CLIENT;
 
     assert!(!universal.contains("|| !conference.entry_open\n        || !matches!("));
     assert!(realtime_proto.contains("REALTIME_ADMISSION_STATE_WAITING_ROOM"));
@@ -542,3 +542,6 @@ fn universal_join_grants_are_durable_idempotent_and_restart_safe() {
     assert!(realtime.contains(".redeem_conference_join_grant(scope, session_id)"));
     assert!(spec.contains("process restart does not reactivate a revoked grant"));
 }
+
+#[path = "support/browser.rs"]
+mod browser;

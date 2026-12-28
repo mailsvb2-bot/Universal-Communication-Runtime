@@ -23,7 +23,7 @@ for (const change of [{now:10001}, {now:9500}, {repair:null}, {pairId:"q"},
   {publisherMotion:{...raw.publisherMotion,since:9199}}])
   assert.equal(normalizeMetrics({...handover,...change}).routeAlive, false);
 for (const change of [{ice:"failed"}, {dtls:"closed"}, {audioSender:"other"},
-  {videoSender:"other"}, {playout:false}, {concealed:10}, {jbMs:300}, {queuePressure:true}])
+  {videoSender:"other"}, {playout:false}, {concealed:20}, {concealed:10,prevBadPlayoutTicks:1}, {jbMs:300}, {queuePressure:true}])
   assert.equal(stepArbiter(null,normalizeMetrics({...raw,...change})).mode, Mode.LOCKED);
 const step = (state, patch) => stepArbiter(state, {...clean,...patch});
 const held = step(null, {smoothedSpeechLoss:0.08,uplinkDeliveryRatio:0.89});

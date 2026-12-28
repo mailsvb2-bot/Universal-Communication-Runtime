@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Encrypted media activation is single-flight, and only lifecycle races (not
 // authorization failures) are treated as recoverable by a peer rebuild.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const html=browserClientSource();
 const start=html.indexOf("let e2eeActivationTail=Promise.resolve();");
 const end=html.indexOf("async function activateE2eeAdapter(){",start);
 assert.ok(start>=0&&end>start,"single-flight wrapper must precede the canonical activation");

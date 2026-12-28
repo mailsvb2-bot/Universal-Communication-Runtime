@@ -7,11 +7,11 @@
 // (r7 logs/meter): speech ticks with an empty meter 18 % (peak 0.5) and 31 %
 // (peak 0.1) -> 0 % with fftSize 2048 + peak hold.
 // Executes the ACTUAL meter tick of client.html.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync(process.env.UCR_CLIENT_HTML||"crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+const html=browserClientSource();
 const failures=[];
 async function check(name,fn){
   try{await fn();console.log("ok   "+name);}

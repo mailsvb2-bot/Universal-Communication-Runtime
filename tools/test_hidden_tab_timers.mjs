@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Item C8: UI-only polling must pause in a hidden tab, while call-critical
 // timers (heartbeat, presence, membership refresh, adaptive media) must not.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
 
-const source=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const source=browserClientSource();
 const helper=source.slice(source.indexOf("function ucrBackgroundIdle("),source.indexOf("\n",source.indexOf("function ucrBackgroundIdle(")));
 for(const hidden of [true,false]){
   const ctx={document:{hidden}};

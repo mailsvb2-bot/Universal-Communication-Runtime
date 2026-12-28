@@ -264,7 +264,7 @@ fn browser_compatibility_matrix_runs_real_desktop_and_simulator_backed_mobile_br
     let android_first_run = read("tools/android_chrome_first_run.py");
     let android_probe_runner = read("tools/android_chrome_probe_runner.py");
     let mobile_probe_js = read("crates/ucr-realtime-web/static/mobile-browser-probe.js");
-    let client = read("crates/ucr-realtime-web/static/client.html");
+    let client = browser::CLIENT;
     let realtime = read("crates/ucr-api-grpc/src/realtime_service.rs");
     let universal = read("crates/ucr-api-grpc/src/universal_conference_service.rs");
     let spec = read("spec/browser-compatibility.md");
@@ -307,7 +307,7 @@ fn browser_compatibility_matrix_runs_real_desktop_and_simulator_backed_mobile_br
         !workflow.contains("skip_first_run_experience"),
         "mobile evidence must not rely on the removed Chrome FRE shortcut"
     );
-    assert_endpoint_mls_binding(&client, &realtime, &universal);
+    assert_endpoint_mls_binding(client, &realtime, &universal);
 
     assert!(spec.contains("Android Chrome"));
     assert!(spec.contains("iOS Safari"));
@@ -371,4 +371,19 @@ fn ci_runner_bootstrap_prefers_preinstalled_tools_and_bounds_apt_network_calls()
             "missing bounded and signed APT fallback invariant {invariant}"
         );
     }
+}
+
+#[path = "support/browser.rs"]
+mod browser;
+
+#[test]
+fn webcodecs_is_a_pinned_first_party_script_before_session_start() {
+    let gateway = read("crates/ucr-realtime-web/src/main.rs");
+    let page = read("crates/ucr-realtime-web/static/client.html");
+    assert!(gateway.contains(r#"include_str!("../static/webcodecs_pipeline.js")"#));
+    assert!(gateway.contains(r#""/webcodecs_pipeline.js" => client_script_response("#));
+    let (scripts, _) = page
+        .split_once(r#"<script src="./webrtc_session.js""#)
+        .expect("deferred session owner");
+    assert!(scripts.contains(r#"<script src="./webcodecs_pipeline.js" defer integrity="sha256-"#));
 }

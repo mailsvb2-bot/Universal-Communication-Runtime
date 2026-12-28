@@ -7,11 +7,11 @@
 //  P1-2 after a network suspension media waited for the next periodic
 //       heartbeat (up to 15 s) instead of a bounded 1/2/4 s resume.
 // Server verdicts (401/403/409/heartbeat_rejected) must stay terminal.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import vm from "node:vm";
 
-const html=readFileSync(process.env.UCR_CLIENT_HTML||"crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+const html=browserClientSource();
 function section(begin,end){
   const from=html.indexOf(begin),to=html.indexOf(end,from+begin.length);
   assert.ok(from>=0&&to>from,`Missing actual browser function: ${begin}`);

@@ -1,0 +1,6 @@
+pub const CLIENT: &str = concat!(
+    include_str!("../../../ucr-realtime-web/static/client.html"),
+    include_str!("../../../ucr-realtime-web/static/media_diagnostics.js"),
+    include_str!("../../../ucr-realtime-web/static/webrtc_session.js"),
+    include_str!("../../../ucr-realtime-web/static/client.js"),
+);

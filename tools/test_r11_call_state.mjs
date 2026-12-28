@@ -1,9 +1,10 @@
 // r11: canonical call-state owner (4 states from authenticated media only),
 // server call_ended is terminal, screen m-line detection.
+import {browserClientSource} from "./browser_client_source.mjs";
 import fs from "node:fs";
 import vm from "node:vm";
 import assert from "node:assert/strict";
-const html=fs.readFileSync(new URL("../crates/ucr-realtime-web/static/client.html",import.meta.url),"utf8");
+const html=browserClientSource();
 const slice=(start,end)=>{const i=html.indexOf(start);assert.ok(i>=0,"missing "+start);const j=html.indexOf(end,i);assert.ok(j>i,"unterminated "+start);return html.slice(i,j+end.length);};
 const failures=[];
 async function check(name,fn){try{await fn();console.log("ok",name);}catch(e){failures.push(name);console.log("FAIL",name+":",e.message);}}

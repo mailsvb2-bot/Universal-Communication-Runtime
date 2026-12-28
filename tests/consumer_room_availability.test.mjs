@@ -1,9 +1,10 @@
+import {browserClientSource} from "../tools/browser_client_source.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {readFileSync} from "node:fs";
 
 const root=readFileSync("crates/ucr-realtime-web/src/main.rs","utf8");
-const client=readFileSync("crates/ucr-realtime-web/static/client.html","utf8");
+const client=browserClientSource();
 const start=readFileSync("crates/ucr-realtime-web/static/start.html","utf8");
 const roomAnchor='function beginLocalRoomLobby(){';
 const begin=client.indexOf(roomAnchor);
@@ -34,7 +35,7 @@ test("room lobby does not offer capture or enrollment before room preflight",()=
 });
 test("public live navigation still targets the existing same-origin room page",()=>{
  assert.match(start,/<a href="\/room" id="pl-entry-broadcast"/);
- assert.match(client,/const configured = "%%UCR_ROOM_API%%"/);
+ assert.match(client,/data-room-api="%%UCR_ROOM_API%%"/);
  assert.match(root,/fn room_page\(\) -> String/);
  assert.doesNotMatch(room,/\bwindow\.location\s*=/);
 });

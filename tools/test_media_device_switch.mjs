@@ -4,11 +4,11 @@
 // field dump 2026-12-07 (PC sealed 678 audio frames, then nothing): a
 // microphone switch replaced the track in localStream but never on the live
 // native-RTP sender, which kept sending from the stopped track.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
 
-const source=readFileSync("crates/ucr-realtime-web/static/client.html","utf8").replace(/\r\n/g,"\n");
+const source=browserClientSource();
 function section(begin,end){
   const from=source.indexOf(begin),to=source.indexOf(end,from+begin.length);
   assert.ok(from>=0&&to>from,`Missing actual browser function: ${begin}`);

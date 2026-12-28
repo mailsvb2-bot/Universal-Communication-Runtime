@@ -2,11 +2,11 @@
 // Execute the real canonical browser prefetch & activation owners: early ICE
 // offer allocation is allowed after signed Join, but E2EE media never starts
 // without finished MLS, and cancelled/stale offers must close by their own ID.
+import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
 
-const html=readFileSync(new URL("../crates/ucr-realtime-web/static/client.html",import.meta.url),"utf8");
+const html=browserClientSource();
 const extract=(start,end)=>{
   const from=html.indexOf(start),to=html.indexOf(end,from);
   assert.ok(from>=0&&to>from,`missing browser owner: ${start}`);
