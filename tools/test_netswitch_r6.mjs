@@ -1456,7 +1456,7 @@ await check("empty initial mandatory TURN gather retries once without preempting
   }
 });
 await check("R20 V8 exact downstream recovery is opt-in and cannot overwrite the adverse RR",async()=>{
-  for(const mode of ["live","unsolicited","bad-owner","bad-count","stale","overlap","no-merge","wrong-fraction","missing","replay","epoch"]){
+  for(const mode of ["live","unsolicited","bad-owner","bad-count","stale","overlap","no-merge","wrong-fraction","old-rr","missing","replay","epoch"]){
     const s=privateEndpoint("wifi"),c=s.c,hints=[];
     const channel={readyState:"open",send:wire=>hints.push(new TextDecoder().decode(wire))};
     Object.assign(c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
@@ -1477,13 +1477,20 @@ await check("R20 V8 exact downstream recovery is opt-in and cannot overwrite the
     frame(6,1,100);s.now+=250;s.sealed+=13;c.ucrRtpReceipt(c.peer,s.now,false);
     frame(7,2,113,{dirAge:1050,mergeAge:600});s.now+=250;s.sealed+=13;
     if(mode!=="unsolicited")c.ucrRtpReceipt(c.peer,s.now,false);
-    frame(8,3,126,{dirAge:1300,mergeAge:850,serial:mode==="bad-owner"?10:9,
+    frame(8,3,126,{dirAge:mode==="old-rr"?1550:1300,mergeAge:850,serial:mode==="bad-owner"?10:9,
       expected:mode==="bad-count"?23:30,age:mode==="stale"?251:50,
       span:mode==="overlap"?1100:580,noMerge:mode==="no-merge",fraction:mode==="wrong-fraction"?34:35,missing:mode==="missing"});
     const row=c.ucrRtpReceipt(c.peer,s.now,false);
     const valid=["live","replay","epoch"].includes(mode);
     assert.equal(Boolean(row?.downlinkRecovery),valid,mode);
-    if(!valid)continue;
+    if(!valid){
+      if(mode!=="unsolicited"){
+        assert.equal(c.peer.__ucrReceipts.version,8,mode);
+        assert.equal(c.peer.__ucrReceipts.serial,3,mode+" optional proof cannot drop otherwise valid base");
+        assert.equal(row?.publisherMotion?.received,38,mode+" ingress remains available");
+      }
+      continue;
+    }
     assert.ok(hints.includes("UCRMON08"));
     assert.equal(row.directional.fraction,35);
     assert.equal(row.merge.merged,35);

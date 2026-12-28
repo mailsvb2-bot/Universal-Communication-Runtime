@@ -1959,12 +1959,16 @@ function ucrReceiveRtpReceipt(channel,data){
   if(version===8){
     const flag=wire.getUint8(98),heldSerial=wire.getUint32(99),expected=wire.getUint16(103);
     const duration=wire.getUint16(105),ageMs=wire.getUint16(107);
-    if(flag>1||(!flag&&(heldSerial||expected||duration||ageMs))||
-       (flag&&(proofOnly||!heldSerial||expected<24||expected>64||duration<450||duration>800||ageMs>250||
-         !direction||direction.serial!==heldSerial||direction.fraction<21||direction.ageMs>1500||
-         !merge||merge.raw!==0||merge.merged!==direction.fraction||merge.heldSerial!==heldSerial||
-         ageMs>=merge.ageMs||ageMs+duration>=direction.ageMs)))return true;
-    if(flag)downlinkRecovery={heldSerial,expected,duration,ageMs,reportSerial:merge.reportSerial};
+    const recoveryValid=flag===1&&!proofOnly&&heldSerial>0&&expected>=24&&expected<=64&&
+      duration>=450&&duration<=800&&ageMs<=250&&direction?.serial===heldSerial&&
+      direction.fraction>=21&&direction.fraction<64&&direction.ageMs<=1500&&
+      merge?.raw===0&&merge.merged===direction.fraction&&merge.heldSerial===heldSerial&&
+      ageMs<merge.ageMs&&ageMs+duration<direction.ageMs;
+    // This optional observation is orthogonal to the validated V7 base.
+    // Malformed/stale proof grants nothing and is withdrawn by this numeric
+    // sample. Never discard the independently valid adverse RR or primary
+    // ingress counts merely because this optional proof has gone stale.
+    if(recoveryValid)downlinkRecovery={heldSerial,expected,duration,ageMs,reportSerial:merge.reportSerial};
   }
   if(adoptingAudio){
     if(proofOnly)return true;
@@ -4673,7 +4677,7 @@ function ucrStartNativeRtpHealth(pc){
       postRepairCheck:!!(boundaryLossHold&&postRepairCheck),receiveEdge:!!(boundaryLossHold&&receiveEdge),
       duplexAnchor:!!priorDuplex,duplexCurrent:!!sameDuplex,openGap:!!openGap,sendConfirmed:!!sendingWell,
       consentDelivery:!!(boundaryLossHold&&consentDelivery),repairDelivery:!!(boundaryLossHold&&repairDelivery),newerDelivery:!!(boundaryLossHold&&newerDelivery),
-      priorFloor:!!priorFloor,reportAdvanced:reportAdvance>0&&reportAdvance<0x80000000,
+      priorFloor:!!priorFloor,reportAdvanced:reportAdvance>0&&reportAdvance<0x80000000,heldDownlinkRecovery:!!(boundaryLossHold&&heldDownlinkRecovery),
       shortDownshift:!!(boundaryLossHold&&shortProgress),pooledDelivery:!!(boundaryLossHold&&pooledDelivery),
       target,baseVoiceReserve,baseWireCost,wireLowTicks:canonicalWireLowTicks,wireRawOk:canonicalWireRawOk,
       floorReadyMs:floorReady?now-floorPause.since:0,speechCarriesBase:!!speechCarriesBase,existingCamera:!!existingCamera,baseVeto:canonicalVeto,
@@ -6609,6 +6613,10 @@ function ucrStartNativeRtpHealth(pc){
       cadenceProof:health.quality.cadenceProof??null,
       downlink:receipt?.directional?{fraction:receipt.directional.fraction,ageMs:age(receipt.directional.observedAt)}:null,
       historicalDownlink:receipt?.heldDirection?{fraction:receipt.heldDirection.fraction,ageMs:age(receipt.heldDirection.observedAt)}:null,
+      downlinkRecovery:receipt?.downlinkRecovery?{
+        expected:receipt.downlinkRecovery.expected,durationMs:receipt.downlinkRecovery.duration,
+        ageMs:age(receipt.downlinkRecovery.observedAt)
+      }:null,
       receiptVersion:pc.__ucrReceipts?.version??null,
       receiptLane:typeof e2eeAudioChannel!=="undefined"&&e2eeAudioChannel&&pc.__ucrReceipts?.channel===e2eeAudioChannel?"audio":pc.__ucrReceipts?.channel?"legacy":null,
       mergedAudioReport:receipt?.merge?{raw:receipt.merge.raw,merged:receipt.merge.merged,ageMs:age(receipt.merge.observedAt),held:!!receipt.merge.heldSerial}:null,

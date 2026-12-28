@@ -6413,7 +6413,8 @@ fn direct_audio_recovery_observation(
 ) -> Option<crate::e2ee_bridge::DownlinkRecoveryInterval> {
     if actual.interval != PublisherReportInterval::Current
         || actual.report.raw != 0
-        || actual.report.merged < 21
+        || !(21..64).contains(&actual.report.merged)
+        || downlink.age_ms > 1500
         || actual.report.merged != downlink.fraction
         || actual.report.held_serial == 0
         || actual.report.held_serial != downlink.serial
@@ -11612,6 +11613,35 @@ mod tests {
         ROUTES.lock().unwrap().remove(&src);
     }
 
+    fn assert_expired_r20_recovery(
+        src: &str,
+        publisher: &Arc<RtpEndpoint>,
+        feedback: &AudioDownlinkFeedback,
+        push: &impl Fn(u16, u64, bool),
+    ) {
+        // A recoverable-looking transport window can outlive the 1500ms
+        // independent RR envelope. It must not emit an invalid extension and
+        // cause the browser to discard fresh numeric publisher receipts.
+        feedback
+            .snapshot(2700)
+            .unwrap()
+            .record_write(0, 35, 101, 2700);
+        for seq in 155..185 {
+            push(seq, 2300 + 20 * u64::from(seq - 155), true);
+        }
+        let old_rr = audio_receipt_provenance_with_twcc(src, publisher, 8, 0, 0, 2920, true);
+        assert!(
+            old_rr.downlink.is_some(),
+            "original adverse RR remains visible"
+        );
+        assert_eq!(old_rr.downlink.unwrap().0, 35);
+        assert!(old_rr.merge.is_some());
+        assert!(
+            old_rr.downlink_recovery.is_none(),
+            "old optional proof must not poison fresh base receipt"
+        );
+    }
+
     #[test]
     fn r20_v8_recovery_proves_only_new_primary_delivery_after_exact_held_rr() {
         let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
@@ -11699,6 +11729,7 @@ mod tests {
                 .is_none(),
             "nonempty cadence gap cannot certify recovery"
         );
+        assert_expired_r20_recovery(&src, &publisher, &feedback, &push);
         receiver.feedback_epoch.fetch_add(1, Ordering::Release);
         assert!(
             audio_receipt_provenance_with_twcc(&src, &publisher, 8, 0, 0, 1650, true)
