@@ -2366,7 +2366,7 @@ function ucrStartNativeRtpHealth(pc){
     audio:{outPackets:0,inPackets:0,captureEnergy:null,captureLevel:null,inEnergy:0,inLevel:null,inRms:0,inRmsAt:0,
       concealedSamples:0,sendStalls:0,recvStalls:0,sendStalled:false,recvStalled:false,silentSeconds:0,silentCapture:0}};
   let prev=null,sendStalled=false,recvStalled=false,sampling=false;
-  let receiveStallSince=0,lastRecoveryAt=0,lastVideoHintAt=0,lastFastDecoderHintAt=0;
+  let receiveStallSince=0,lastRecoveryAt=0,lastVideoRepairCheckAt=0,lastFastDecoderHintAt=0;
   let lastAuthenticatedAt=0,lastVideoAt=0,staleVideoSince=0,lastRosterRetryAt=0;
   let lastVideoRecoveryAt=0,lastLossPressureAt=0,lastOutboundLossPressureAt=0;
   let lastRenderRepairAt=0,visibleAt=0;
@@ -6210,7 +6210,7 @@ function ucrStartNativeRtpHealth(pc){
       health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&outboundLevel===0&&
       health.neteq.last?.concealedPct<5;
     if(earlyDecoderStall&&window.ucrRequestRemoteVideoKeyframe?.("authenticated-decoder-stall")===true){
-      lastFastDecoderHintAt=lastVideoHintAt=now;health.recovery.keyframeHints++;health.recovery.fastDecoderHints++;
+      lastFastDecoderHintAt=lastVideoRepairCheckAt=now;health.recovery.keyframeHints++;health.recovery.fastDecoderHints++;
       if(typeof ucrCountRecovery==="function")ucrCountRecovery("keyframeHints","authenticated-decoder-stall");
     }
     // Repair an audio-only outage even when video masks it in aggregate
@@ -6334,10 +6334,15 @@ function ucrStartNativeRtpHealth(pc){
       ucrRecordDiagnostic("Remote video starved at sender/path (packets without authenticated frames: "+videoPacketsSince+" packets, "+
         videoPayloadSince+" payload bytes) - keyframe only and no local rebuild","webrtc");
     }
-    if(owned()&&videoStalled&&!remoteCameraOff&&now-lastVideoHintAt>=3000&&(videoPayloadSince>0||videoRepairAttempts<2)){
-      lastVideoHintAt=now;health.recovery.keyframeHints++;
+    const repairVideo=owned()&&videoStalled&&!remoteCameraOff&&(videoPayloadSince>0||videoRepairAttempts<2);
+    // The channel owns the send cooldown. A denied hint must not consume
+    // another roster interval. Decode progress calls for local sink repair.
+    if(repairVideo&&!decoded&&lastFastDecoderHintAt!==now&&window.ucrRequestRemoteVideoKeyframe?.()===true){
+      health.recovery.keyframeHints++;
       if(typeof ucrCountRecovery==="function")ucrCountRecovery("keyframeHints","video-stalled");
-      window.ucrRequestRemoteVideoKeyframe?.();
+    }
+    if(repairVideo&&now-lastVideoRepairCheckAt>=3000){
+      lastVideoRepairCheckAt=now;
       if(!videoRepairPending&&now-staleVideoSince>=2000&&now-lastRosterRetryAt>=6000){
         lastRosterRetryAt=now;videoRepairPending=true;videoRepairAttempts++;
         syncReceiveSubscriptions(null,true).catch(()=>{}).finally(()=>{videoRepairPending=false;});
