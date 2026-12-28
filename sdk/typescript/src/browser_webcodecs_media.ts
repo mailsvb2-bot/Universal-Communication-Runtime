@@ -104,6 +104,14 @@ interface DecoderLike {
 type WebCodecsGlobals = Omit<typeof globalThis,
   "MediaStreamTrackProcessor" | "AudioEncoder" | "VideoEncoder" | "AudioDecoder" |
   "VideoDecoder" | "EncodedAudioChunk" | "EncodedVideoChunk"> & {
+  UcrWebCodecs?: {HardwareVideoPipeline: {
+    detectSupport(options: {codecs: string[]; width: number; height: number; framerate: number;
+      bitrate: number}): Promise<{supported: boolean}>;
+    createManagedEncoder(track: MediaStreamTrack, callbacks: {
+      output(chunk: EncodedChunkLike): void; error(error: Error): void;
+    }): EncoderLike;
+    createManagedDecoder(callbacks: {output(frame: VideoFrame): void; error(error: Error): void}): DecoderLike;
+  }};
   MediaStreamTrackProcessor?: new (options: {track: MediaStreamTrack}) => {
     readable: ReadableStream<VideoFrame | AudioData>;
   };
@@ -702,7 +710,24 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     if (audio) this.#capture(audio, "audio", undefined, generation);
     if (video || screen) await ucrProbeH264Hardware();
     if (generation !== this.#generation) return;
-    if (video) this.#capture(video, "video", "camera", generation);
+    if (video) {
+      // Some browsers accept configure(prefer-hardware) but fail on the
+      // very first frame. Probe only the peer-compatible codec and size.
+      const pipeline = browser().UcrWebCodecs?.HardwareVideoPipeline;
+      let accelerated = false;
+      if (pipeline && !ucrVideoForceSoftware) {
+        const {width = VIDEO_WIDTH, height = VIDEO_HEIGHT, frameRate = VIDEO_FRAMERATE} = video.getSettings();
+        const size = ucrVideoEncodeSize(width, height, 1, !ucrVideoUsesH264());
+        const support = await pipeline.detectSupport({
+          codecs: [ucrVideoCodecConfig().codec], width: size.width, height: size.height,
+          framerate: ucrVideoStageTargetFrameRate(frameRate, 0, !ucrVideoUsesH264()),
+          bitrate: ucrVideoEncodingTarget(width, height).bitrate,
+        }).catch(() => null);
+        if (generation !== this.#generation) return;
+        accelerated = support?.supported === true;
+      }
+      this.#capture(video, "video", "camera", generation, accelerated);
+    }
     if (screen) this.#capture(screen, "video", "screen_share", generation);
   }
 
@@ -711,6 +736,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     kind: "audio" | "video",
     source: "camera" | "screen_share" | undefined,
     generation: number,
+    accelerated = false,
   ): void {
     const b = browser();
     const processor = new b.MediaStreamTrackProcessor!({track});
@@ -813,9 +839,13 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
         void this.updateSources(this.#currentSources).catch(this.#onError);
       }, delay);
     };
-    const encoder = kind === "audio"
-      ? new b.AudioEncoder!({output: emitChunkFor(encodedStreamId), error: onError})
-      : new b.VideoEncoder!({output: emitChunkFor(encodedStreamId), error: onError});
+    // A managed camera uses the existing capture, pacing and authorized
+    // publish callback. Never attach a second producer to the track.
+    const callbacks = {output: emitChunkFor(encodedStreamId), error: onError};
+    const pipeline = accelerated && !ucrVideoForceSoftware
+      ? b.UcrWebCodecs?.HardwareVideoPipeline : undefined;
+    const encoder = kind === "audio" ? new b.AudioEncoder!(callbacks)
+      : pipeline ? pipeline.createManagedEncoder(track, callbacks) : new b.VideoEncoder!(callbacks);
     const captureFrameRate = (stage: number): number =>
       ucrVideoStageTargetFrameRate(track.getSettings().frameRate ?? VIDEO_FRAMERATE,
         stage, !ucrVideoUsesH264());
@@ -836,9 +866,8 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
       lastEncodeSize = {width: size.width, height: size.height, fps: captureFrameRate(0)};
       // On some Windows GPU stacks configure(prefer-hardware) succeeds but
       // the asynchronous first encode fails, leaving a live camera and zero
-      // encoded video frames. Prefer a software VP8 encoder for the first call;
-      // preserve resolution and bitrate, and fall back to default negotiation
-      // only if this browser rejects that preference synchronously.
+      // encoded video frames. The error callback restarts with software
+      // on that device, keeping the same endpoint and authorization.
       try {
         encoder.configure({...config, hardwareAcceleration: ucrVideoHw()});
       } catch {
@@ -1247,6 +1276,7 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
   readonly #videoCanvas?: HTMLCanvasElement | OffscreenCanvas;
   readonly #audioContext?: AudioContext;
   readonly #decoders = new Map<string, DecoderLike>();
+  #hardwareDecoderFailed = false;
   readonly #decoderCodecs = new Map<string, string>();
   #audioNode: AudioWorkletNode | null = null;
   #audioLoading: Promise<void> | null = null;
@@ -1492,8 +1522,10 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
         const renderGeneration = this.#renderGeneration;
         const selectedSourceKey = videoSourceKey;
         const selectedStreamId = frame.streamId;
-        decoder = new b.VideoDecoder!({
-          output: (video) => {
+        const pipeline = !this.#hardwareDecoderFailed && frame.videoSourceKind === "camera"
+          ? b.UcrWebCodecs?.HardwareVideoPipeline : undefined;
+        const callbacks = {
+          output: (video: VideoFrame) => {
             try {
               if (!this.#videoEnabled || this.#renderGeneration !== renderGeneration) return;
               // Late decoded output from retired sources may never replace the
@@ -1579,13 +1611,15 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
               this.#onError(new Error("UCR_MEDIA_VIDEO_RENDER_FAILURE", {cause: error}));
             } finally { video.close(); }
           },
-          error: (error) => {
+          error: (error: Error) => {
+            if (pipeline) this.#hardwareDecoderFailed = true;
             ucrVideoCounters.decoderFailures++;
             ucrVideoCounters.decoderAsyncFailures++;
             this.#retireFailedVideoDecoder(key, selectedSourceKey, selectedStreamId);
             this.#onError(new Error("UCR_MEDIA_VIDEO_DECODER_FAILURE", {cause: error}));
           },
-        });
+        };
+        decoder = pipeline ? pipeline.createManagedDecoder(callbacks) : new b.VideoDecoder!(callbacks);
         const codec = ucrDetectVideoCodec(frame.bytes);
         ucrVideoCounters.receivedCodec = codec;
         try {

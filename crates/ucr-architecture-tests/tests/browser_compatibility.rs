@@ -375,3 +375,15 @@ fn ci_runner_bootstrap_prefers_preinstalled_tools_and_bounds_apt_network_calls()
 
 #[path = "support/browser.rs"]
 mod browser;
+
+#[test]
+fn webcodecs_is_a_pinned_first_party_script_before_session_start() {
+    let gateway = read("crates/ucr-realtime-web/src/main.rs");
+    let page = read("crates/ucr-realtime-web/static/client.html");
+    assert!(gateway.contains(r#"include_str!("../static/webcodecs_pipeline.js")"#));
+    assert!(gateway.contains(r#""/webcodecs_pipeline.js" => client_script_response("#));
+    let (scripts, _) = page
+        .split_once(r#"<script src="./webrtc_session.js""#)
+        .expect("deferred session owner");
+    assert!(scripts.contains(r#"<script src="./webcodecs_pipeline.js" defer integrity="sha256-"#));
+}

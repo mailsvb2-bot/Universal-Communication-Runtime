@@ -48,6 +48,7 @@ const DENOISE_JS: &str = include_str!("../static/audio_denoise.js");
 const DENOISE_WORKLET_JS: &str = include_str!("../static/audio_denoise_worklet.js");
 const RNNOISE_WASM: &[u8] = include_bytes!("../static/rnnoise.wasm");
 const MEDIA_ARBITER_JS: &str = include_str!("../static/media_arbiter.js");
+const WEBCODECS_PIPELINE_JS: &str = include_str!("../static/webcodecs_pipeline.js");
 const MEDIA_DIAGNOSTICS_JS: &str = include_str!("../static/media_diagnostics.js");
 const WEBRTC_SESSION_JS: &str = include_str!("../static/webrtc_session.js");
 const CLIENT_JS: &str = include_str!("../static/client.js");
@@ -778,6 +779,7 @@ fn first_party_static_response(path: &str) -> Option<HttpResponse> {
         "/webrtc_session.js" => client_script_response(WEBRTC_SESSION_JS),
         "/client.js" => client_script_response(CLIENT_JS),
         "/media_arbiter.js" => static_script_response(MEDIA_ARBITER_JS),
+        "/webcodecs_pipeline.js" => client_script_response(WEBCODECS_PIPELINE_JS),
         "/start.js" => first_party_start_js_response(),
         "/phonebook.js" => static_script_response(FIRST_PARTY_PHONEBOOK_JS),
         "/bridges.js" => static_script_response(FIRST_PARTY_BRIDGES_JS),
@@ -3289,6 +3291,7 @@ fn asset_revision_head(revision: &AssetRevision) -> String {
         ("/webrtc_session.js", WEBRTC_SESSION_JS),
         ("/client.js", CLIENT_JS),
         ("/media_arbiter.js", MEDIA_ARBITER_JS),
+        ("/webcodecs_pipeline.js", WEBCODECS_PIPELINE_JS),
         ("/audio_denoise.js", DENOISE_JS),
         ("/audio_denoise_worklet.js", DENOISE_WORKLET_JS),
     ] {
@@ -4272,6 +4275,7 @@ mod tests {
     const CLIENT_SOURCE: &str = concat!(
         include_str!("../static/client.html"),
         include_str!("../static/media_diagnostics.js"),
+        include_str!("../static/webcodecs_pipeline.js"),
         include_str!("../static/webrtc_session.js"),
         include_str!("../static/client.js"),
     );
@@ -4445,6 +4449,7 @@ mod tests {
             "/webrtc_session.js",
             "/client.js",
             "/media_arbiter.js",
+            "/webcodecs_pipeline.js",
             "/audio_denoise.js",
             "/audio_denoise_worklet.js",
             "/rnnoise.wasm",
@@ -4452,9 +4457,10 @@ mod tests {
             let response = super::first_party_static_response(path).unwrap();
             let mime = match path {
                 "/rnnoise.wasm" => "application/wasm",
-                "/client.js" | "/media_diagnostics.js" | "/webrtc_session.js" => {
-                    "application/javascript; charset=utf-8"
-                }
+                "/client.js"
+                | "/media_diagnostics.js"
+                | "/webrtc_session.js"
+                | "/webcodecs_pipeline.js" => "application/javascript; charset=utf-8",
                 _ => "text/javascript; charset=utf-8",
             };
             assert_eq!(response.headers()["content-type"], mime);
@@ -4637,6 +4643,7 @@ mod tests {
         assert!(!html.contains("<script>"));
         for (name, source) in [
             ("media_arbiter", super::MEDIA_ARBITER_JS),
+            ("webcodecs_pipeline", super::WEBCODECS_PIPELINE_JS),
             ("media_diagnostics", super::MEDIA_DIAGNOSTICS_JS),
             ("webrtc_session", super::WEBRTC_SESSION_JS),
             ("client", super::CLIENT_JS),

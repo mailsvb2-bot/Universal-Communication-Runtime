@@ -112,7 +112,7 @@ await check("R15 first direct camera encoding is capped before the first stats s
 });
 
 await check("degraded-path evidence (pure)",async()=>{
-  const c={};vm.runInNewContext(helpers+"\nthis.f=ucrPathDegradedReason;this.g=ucrSlowRecvGapMs;this.t=ucrNativeTierFor;",c);
+  const c={mediaArbiter};vm.runInNewContext(helpers+"\nthis.f=ucrPathDegradedReason;this.g=ucrSlowRecvGapMs;this.t=ucrNativeTierFor;",c);
   const t=(o={})=>({inProgress:false,loss:0,rttMs:50,audioIn:true,concealedPct:0,...o});
   assert.equal(c.f(Array(9).fill(t({inProgress:true}))),null,"needs 10 s of evidence");
   assert.equal(c.f(Array(10).fill(0).map((_,i)=>t({inProgress:i%2===0}))),"pair-in-progress-5/10");
@@ -160,8 +160,8 @@ await check("sustained relayed loss >=10 % recovers; 5 % does not",async()=>{
   const st=harness();
   await st.step(40,s=>{s.remoteLoss=0.15;});
   assert.equal(st.requests,1);
-  const iProbe=st.events.findIndex(e=>/loss-not-rate-induced/.test(e)),iReq=st.events.findIndex(e=>/relayed-loss-15%/.test(e));
-  assert.ok(iProbe>=0&&iReq>iProbe,"path recovery only after the voice owner showed the loss is not rate-induced");
+  assert.ok(st.events.some(e=>/relayed-loss-15%/.test(e)));
+  assert.equal(H(st).voice.switches,0,"path recovery does not require lengthening voice packets");
   // Loss explained by our own rate (voice does not fit the estimate) is not path evidence.
   const st3=harness({bwe:56000});
   await st3.step(60,s=>{s.remoteLoss=0.15;});
@@ -228,6 +228,10 @@ await check("R11: successful bounded probe restores normal encoder limits",async
   assert.equal(H(st).quality.probes,1);
   assert.ok(videoChanges(st).at(-1).maxBitrate<100000);
   await st.step(25,s=>{s.bwe=250000;});
+  assert.equal(H(st).quality.target,1);
+  assert.equal(H(st).voice.ptime,20);
+  assert.equal(videoChanges(st).at(-1).scaleResolutionDownBy,4);
+  await st.step(5,s=>{s.bwe=280000;});
   assert.equal(H(st).quality.target,1);
   const video=videoChanges(st).at(-1);
   assert.equal(video.maxBitrate,100000);
@@ -369,7 +373,7 @@ await check("R11: stale report cannot request path recovery",async()=>{
   assert.equal(st.requests,0,"one report is not sustained path degradation");
 });
 await check("R11: tier and residual budget use same headroom",async()=>{
-  const c={};vm.runInNewContext(helpers+"\nthis.f=ucrNativeTierFor;this.b=ucrNativeVideoBudget;",c);
+  const c={mediaArbiter};vm.runInNewContext(helpers+"\nthis.f=ucrNativeTierFor;this.b=ucrNativeVideoBudget;",c);
   for(const p of [20,40,60])for(let bwe=50000;bwe<=2500000;bwe+=10000){
     const t=c.f(bwe,160,p);if(t>0)assert.ok(c.b(bwe,[24000,40000,48000,56000,64000][t],160,p)>=[0,100000,300000,700000,1500000][t]);
   }
@@ -425,7 +429,7 @@ await check("selected pair type, protocol, relay protocol, family",async()=>{
 await check("ptime shortens only with 0.7 x BWE headroom",async()=>{
   const st=harness({bwe:56000});
   await st.step(4);
-  const c={};vm.runInNewContext(helpers+"\nthis.p=ucrVoicePtimeOf;",c);
+  const c={mediaArbiter};vm.runInNewContext(helpers+"\nthis.p=ucrVoicePtimeOf;",c);
   assert.equal(c.p(st.remote.sdp),60);
   // 40 ms fits 0.8 x 90k (=72k: 24k+41k=65k) but not 0.7 x 90k (=63k)
   await st.step(45,s=>{s.bwe=90000;});
@@ -434,15 +438,15 @@ await check("ptime shortens only with 0.7 x BWE headroom",async()=>{
   assert.ok(c.p(st.remote.sdp)<60);
 });
 
-await check("field uplinks: share measured encrypted overhead without starving speech",async()=>{
-  for(const [bwe,overhead,expected] of [[175000,145,80000],[227000,154,100000]]){
+await check("R16 field uplinks: reserve short packets before choosing a base cap",async()=>{
+  for(const [bwe,overhead,expected] of [[175000,145,40000],[227000,154,88000]]){
     const st=harness({bwe});st.overhead=overhead;
     await st.step(50);
-    assert.equal(H(st).voice.ptime,40);
-    assert.equal(H(st).voice.switches,1,"steady link must not oscillate");
+    assert.equal(H(st).voice.ptime,20);
+    assert.equal(H(st).voice.switches,0,"a base camera cannot extend packets");
     assert.equal(H(st).quality.videoCapBps,expected);
-    assert.equal(videoChanges(st).at(-1).maxFramerate,8);
-    assert.ok(H(st).voice.wireKbps*1000+expected<=0.85*bwe);
+    assert.equal(videoChanges(st).at(-1).maxFramerate,expected<80000?5:8);
+    assert.ok(H(st).voice.measuredWireBps+expected<=0.85*bwe);
     assert.equal(videoChanges(st).at(-1).active,true);
     await st.step(32,s=>{s.bwe=2500000;});
     assert.equal(H(st).voice.ptime,20);
@@ -495,9 +499,11 @@ await check("no repeated packet changes around the shared budget boundary",async
   const st=harness({bwe:175000});
   await st.step(12);
   await st.step(90,(s,i)=>{s.bwe=i%2?145000:175000;});
-  assert.equal(H(st).voice.switches,1);
-  assert.equal(H(st).quality.target,1);
+  assert.equal(H(st).voice.switches,0);
+  assert.equal(H(st).quality.target,0,"145k cannot cover short voice packets and the base");
   assert.ok(H(st).quality.changes<25);
+  await st.step(12,s=>s.bwe=180000);
+  assert.equal(H(st).quality.target,1,"return once the base fits continuously");
 });
 await check("missing loss feedback cannot justify a video-driven ptime change",async()=>{
   const st=harness({bwe:175000});st.remoteLoss=null;
@@ -537,12 +543,12 @@ await check("field loss: protect speech at 19.9% and restore video after a clean
   await st.step(6);assert.equal(H(st).quality.target,1);
   await st.step(10);assert.equal(H(st).quality.target,4);
 });
-await check("failed optional packet change does not cause a renegotiation loop",async()=>{
+await check("base video never attempts optional packet renegotiation",async()=>{
   const st=harness({bwe:175000});
   let attempts=0;
   st.c.peer.createAnswer=async()=>{attempts++;throw new Error("unsupported");};
   await st.step(50);
-  assert.equal(attempts,1);
+  assert.equal(attempts,0);
   assert.equal(st.signaling,"stable");
   assert.equal(H(st).voice.ptime,20);
   assert.equal(H(st).quality.target,1);
@@ -784,12 +790,15 @@ await check("R13 mobile tail protects voice, resumes a bounded picture, then HD"
   await st.step(50,s=>s.bwe=3647000);
   assert.equal(H(st).quality.target,4);assert.equal(H(st).voice.ptime,20);
 });
-await check("R13 stable 140k cold start can recover from audio-only within 10 seconds",async()=>{
+await check("R16 cold start waits for enough residual room with 20 ms audio",async()=>{
   const st=harness({bwe:140000});await st.step(10);
+  assert.equal(H(st).quality.target,0);
+  assert.equal(H(st).voice.ptime,20);
+  await st.step(10,s=>s.bwe=175000);
   assert.equal(H(st).quality.target,1);
-  assert.equal(H(st).voice.ptime,40);
+  assert.equal(H(st).voice.ptime,20);
   assert.ok(H(st).quality.videoCapBps>=40000);
-  assert.ok(H(st).quality.videoCapBps+H(st).voice.wireKbps*1000<=119000);
+  assert.ok(H(st).quality.videoCapBps+H(st).voice.wireKbps*1000<=175000*.85);
 });
 await check("R13 ignore closed transport rows and avoid retrying a failed SDP change every second",async()=>{
   const st=harness({bwe:56000});let attempts=0;
@@ -855,6 +864,109 @@ function senderWithFeedback(bwe=38000){
   };
   return st;
 }
+function cameraWithReports(bwe){
+  const s=audioQueue(senderWithFeedback(bwe)),pc=s.c.peer,raw=pc.getStats;
+  s.pli=0;
+  pc.getStats=async()=>{
+    const rows=await raw();
+    Object.assign(rows.get("ov"),{id:"camera",pliCount:s.pli});
+    Object.assign(rows.get("oa"),{id:"audio",ssrc:17});
+    return rows;
+  };
+  return s;
+}
+await check("R17 clean hardware ramp, immediate speech rollback and PLI on the bound encoder",async()=>{
+  const s=cameraWithReports(470000);
+  let keys=0,active=true;
+  const plans=[];
+  const hw={isActive:()=>active,requestKeyFrame:()=>keys++,
+    applyTargetBudget:(bitrate,framerate,dims)=>plans.push({bitrate,framerate,...dims})};
+  s.camera.getSettings=()=>({width:1280,height:720});
+  s.c.window.UcrWebCodecs={HardwareVideoPipeline:{forCamera:t=>t===s.camera?hw:null}};
+  await s.step(6);
+  assert.equal(plans.at(-1).bitrate,100000);
+  s.bwe=3100000;
+  await s.step(2);
+  assert.equal(H(s).quality.target,1);
+  await s.step(1);
+  assert.equal(H(s).quality.target,4);
+  assert.equal(H(s).quality.audioCapBps,96000);
+  assert.equal(s.changes.filter(c=>c.kind==="audio").at(-1).maxBitrate,96000);
+  assert.equal(H(s).quality.cameraArbiter.mode,"ADAPTIVE_HD");
+  const applied=videoChanges(s).at(-1);
+  assert.deepEqual({...plans.at(-1)},{width:1280,height:720,
+    bitrate:applied.maxBitrate,framerate:applied.maxFramerate});
+  s.remoteLoss=0.01;
+  await s.step(1);
+  assert.equal(H(s).quality.audioCapBps,64000);
+  assert.equal(s.changes.filter(c=>c.kind==="audio").at(-1).maxBitrate,64000);
+  s.pli++;
+  await s.step(2);
+  assert.equal(keys,1,"repeated polls cannot request the same key frame");
+  active=false;s.pli++;
+  await s.step(1);
+  assert.equal(keys,1);
+});
+await check("R17 software ramp takes 2.5 seconds and a video loss revokes 96k",async()=>{
+  const s=cameraWithReports(470000);
+  await s.step(6);
+  s.bwe=3100000;
+  await s.step(3);
+  assert.equal(H(s).quality.target,1);
+  await s.step(1);
+  assert.equal(H(s).quality.target,4);
+  assert.equal(H(s).quality.audioCapBps,96000);
+  s.videoLoss=0.01;
+  await s.step(1);
+  assert.equal(H(s).quality.audioCapBps,64000);
+});
+await check("R17 either loss resets both promotion windows and requires ten clean seconds",async()=>{
+  for(const metric of ["videoLoss","remoteLoss"]){
+    const s=cameraWithReports(470000);
+    const hw={isActive:()=>true,applyTargetBudget:async()=>{}};
+    s.camera.getSettings=()=>({width:1920,height:1080});
+    s.c.window.UcrWebCodecs={HardwareVideoPipeline:{forCamera:t=>t===s.camera?hw:null}};
+    await s.step(6);
+    s.bwe=3100000;
+    await s.step(2);
+    // Force a second loss after several seconds of recovery. No part of
+    // the first clean window may count toward the second one.
+    for(let i=0;i<2;i++){
+      s[metric]=0.01;
+      await s.step(1);
+      assert.equal(H(s).quality.target,1,metric);
+      s[metric]=0;
+      if(metric==="remoteLoss"){
+        await s.step(2);
+        assert.ok(H(s).audio.ewmaRemoteSpeechLoss>0,"raw zero still has a positive EWMA");
+      }
+      await s.step(1);
+      assert.equal(H(s).audio.ewmaRemoteSpeechLoss,0);
+      const normalizedAt=s.now;
+      await s.step(i?9:7);
+      assert.equal(H(s).quality.target,1,"no banked or accelerated window after "+metric);
+      if(i){
+        await s.step(1);
+        assert.equal(s.now-normalizedAt,10000);
+        assert.equal(H(s).quality.target,4,metric+" permits promotion at ten seconds");
+      }
+    }
+  }
+});
+await check("R17 high RTT retains ten-second promotion and missing BWE releases optional voice",async()=>{
+  const s=cameraWithReports(470000);
+  await s.step(6);
+  s.rtt=0.081;s.bwe=3100000;
+  await s.step(10);
+  assert.equal(H(s).quality.target,1);
+  await s.step(1);
+  assert.equal(H(s).quality.target,4);
+  assert.equal(H(s).quality.audioCapBps,96000);
+  s.bwe=undefined;
+  await s.step(1);
+  assert.equal(H(s).quality.target,4);
+  assert.equal(H(s).quality.audioCapBps,64000);
+});
 await check("R14 recover a measured low-rate picture, protect speech and graduate to HD",async()=>{
   const st=senderWithFeedback();await st.step(12);
   assert.equal(H(st).quality.audioCapBps,16000);
@@ -988,7 +1100,7 @@ await check("R13 bounded low-tier probe: audio first, aborts on loss, backs off"
   for(let i=0;i<330&&!h.quality.upProbeCapBps;i++)await st.step(1);
   assert.ok(h.quality.upProbeCapBps,"next probe starts");
   await st.step(1,s=>s.remoteLoss=.02);
-  assert.equal(videoChanges(st).at(-1).maxBitrate,100000);
+  assert.equal(videoChanges(st).at(-1).maxBitrate,72000);
   assert.ok(h.quality.upProbeAborts>=1);
   assert.equal(h.quality.audioCapBps,audioCap);
   const probes=h.quality.upProbes;
@@ -1016,6 +1128,8 @@ await check("R13 low-tier probe aborts on a missing receiver report or a failed 
 });
 await check("R13 active low-tier probe releases immediately when voice wire reserve grows",async()=>{
   const st=senderWithFeedback(214000);
+  // Start with a carried 40 ms offer, independent of the current tier.
+  st.remote.sdp=st.c.ucrVoicePtimeSdp(st.remote.sdp,40);
   for(let i=0;i<60&&!H(st).quality.upProbeCapBps;i++)await st.step(1);
   const h=H(st),before=videoChanges(st).at(-1).maxBitrate;
   assert.ok(h.quality.upProbeCapBps&&before>100000,"probe starts");
@@ -2334,15 +2448,15 @@ await check("R16 prolonged two-way damage with sparse 60 ms loss reports gets on
     }
   }
 });
-await check("R15 do not double packet overhead during a constrained two-way outage",async()=>{
+await check("R16 a fitting 20 ms budget survives a two-way outage",async()=>{
   const st=audioQueue(harness({bwe:172000}));
   st.rtt=.16;st.remoteLoss=.19;st.bufferMs=125;
   await st.step(14,s=>s.concealed+=9600);
-  assert.equal(H(st).voice.ptime,40);
-  assert.ok(H(st).voice.wireKbps<80);
+  assert.equal(H(st).voice.ptime,20);
+  assert.ok(H(st).voice.wireKbps*1000+24000<=0.85*st.bwe);
   st.bwe=2000000;st.remoteLoss=0;
   await st.step(30);
-  assert.equal(H(st).voice.ptime,40,"still observing the quiet interval");
+  assert.equal(H(st).voice.switches,0,"no speculative loss probe");
   await st.step(12);
   assert.equal(H(st).voice.ptime,20);
 });
@@ -2862,7 +2976,7 @@ await check("R15 delayed first sealed camera progress uses a fresh same-sender d
     if(mode==="expired")s.now+=8000;
     await s.step(1,st=>{st.bwe=mode==="lower-budget"?150000:239172;st.noFeedback=false;st.noAudioReport=false;
       st.noVideo=mode==="no-current-frames";st.remoteLoss=mode==="severe-speech"?.12:14/256;
-      st.remoteLost=4;st.videoLoss=0;st.concealed+=mode==="local-damage"?6000:2654;});
+      st.remoteLost=4;st.videoLoss=0;st.concealed+=mode==="local-damage"?9600:2654;});
     const h=H(s),eligible=mode==="delayed"||mode==="actual-moderate";
     if(eligible){
       assert.equal(h.quality.target,1,mode);assert.equal(h.quality.videoCapBps,24000);
@@ -3543,7 +3657,7 @@ await check("R15 completed clean speech hold admits only a narrow proven camera 
     assert.equal(h.quality.target,0,mode+" severe speech loss stops picture");
     const at=s.now;
     pc.__ucrRecoveredPath={at,pairId:mode==="wrong-pair"?"old":route,kind:"handover"};
-    const over=h.voice.overheadBytes??160,ptime=h.voice.budgetPtime??h.voice.ptime;
+    const over=h.voice.overheadBytes??160,ptime=h.voice.targetPtime;
     const reserve=Math.max(h.voice.measuredWireBps||0,s.c.ucrVoiceWireBps(Math.max(voice,h.voice.encoderBps||0),over,ptime));
     // Enough to add 24k picture + 8k margin but not the normal 100k camera.
     s.bwe=Math.ceil((reserve+50000)/.8);
@@ -3586,7 +3700,7 @@ await check("R15 release of a completed speech hold survives one busy camera mut
     const h=H(s),voice=h.quality.audioCapBps;assert.equal(h.quality.target,0);
     const at=s.now;pc.__ucrRecoveredPath={at,pairId:route,kind:"handover"};
     if(mode==="same-route-narrow"){
-      const reserve=Math.max(h.voice.measuredWireBps||0,s.c.ucrVoiceWireBps(Math.max(voice,h.voice.encoderBps||0),h.voice.overheadBytes??160,h.voice.budgetPtime??h.voice.ptime));
+      const reserve=Math.max(h.voice.measuredWireBps||0,s.c.ucrVoiceWireBps(Math.max(voice,h.voice.encoderBps||0),h.voice.overheadBytes??160,h.voice.targetPtime));
       s.bwe=Math.ceil((reserve+50000)/.8);
       assert.ok(s.bwe*.85<reserve+100000);
     }
@@ -3785,7 +3899,7 @@ await check("R15 actual downstream interval preserves a sparse camera despite th
     phase=1;
     await s.step(1,st=>{st.remoteLoss=mode==="severe-speech"?.12:10/256;st.remoteLost+=2;st.videoLoss=51/256;
       if(mode==="concealment-moderate")st.concealed+=2726;
-      if(mode==="concealment-severe")st.concealed+=6000;});
+      if(mode==="concealment-severe")st.concealed+=9600;});
     if(mode==="single"||mode==="concealment-moderate"){
       assert.equal(h.quality.target,1);assert.equal(h.quality.videoCapBps,24000);
       assert.equal(h.quality.audioCapBps,voice);assert.equal(h.quality.sparseVideoRetained,true);
@@ -4565,8 +4679,8 @@ await check("R15 cleanPacingBridge retains 24k floor across transient TCP pacing
   }
 });
 
-await check("R15 startupVideoHold allows single-frame startup concealment <10% with zero discards and rejects >=10% or discards",async()=>{
-  for(const mode of ["conc-8pct","conc-11pct","discarded-1"]){
+await check("R16 a moderate spike may preserve a camera without earning startupVideoHold",async()=>{
+  for(const mode of ["conc-8pct","conc-11pct","conc-20pct","discarded-1"]){
     const s=audioQueue(senderWithFeedback(236932));s.cameraInitiallyFlowing=true;
     const raw=s.c.peer.getStats;let discarded=0;
     s.c.peer.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:"speech",ssrc:17});
@@ -4583,11 +4697,12 @@ await check("R15 startupVideoHold allows single-frame startup concealment <10% w
       st.videoLoss=63/256;
       if(mode==="conc-8pct")st.concealed+=3840;
       if(mode==="conc-11pct")st.concealed+=5280;
+      if(mode==="conc-20pct")st.concealed+=9600;
       if(mode==="discarded-1"){st.concealed+=1920;discarded=1;}
     });
     const h=H(s);
     assert.equal(h.quality.startupVideoHold,mode==="conc-8pct",mode);
-    assert.equal(h.quality.target,mode!=="conc-11pct"?1:0,mode+" Stage 1h: discards alone are not speech harm");
+    assert.equal(h.quality.target,mode!=="conc-20pct"?1:0,mode+" Stage 1h: discards alone are not speech harm");
   }
 });
 
