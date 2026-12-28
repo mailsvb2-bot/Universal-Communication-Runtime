@@ -53,7 +53,7 @@ function ucrRecordRtpSample(now,h){
       "cameraIntent","cameraSourceMuted","videoEncodingActive","sourceVideoDelta","encodedVideoDelta",
       "sfuAudioDelta","sfuAudioStallMs","fecPackets","detailBlock","upProbeBlock","captureLevel","inAudioRms",
       "appliedCameraCapBps","appliedScreenCapBps","transportRecoveryPhase","routeTrafficAdvancing","jitterOutput",
-      "videoSendDelayMs","routeBaselineRttMs","sendQueueState","bufferTargetMs","bufferMinimumMs","playoutFloorMs","fecPacketsDiscarded"]};
+      "videoSendDelayMs","routeBaselineRttMs","sendQueueState","bufferTargetMs","bufferMinimumMs","playoutFloorMs","fecPacketsDiscarded","cameraTargetFps","retainedRepairHighCadence","playoutFloorReleaseReason"]};
   const w=h.neteq?.last;
   const recovery=typeof restarting!=="undefined"?restarting:null;
   const recoveryPhase=recovery?(recovery.ice===true?"ice-restart":"peer-rebuild"):
@@ -81,7 +81,9 @@ function ucrRecordRtpSample(now,h){
     recoveryPhase,window.__ucrIceSnapshot?.routeTrafficAdvancing??null,h.audio.jitterOutput??null,
     h.quality.videoSendDelayMs??null,h.quality.routeBaselineRttMs??null,h.quality.sendQueueState??null,
     h.audio.sampledNetEq?w.jbTargetMs??null:null,h.audio.sampledNetEq?w.jbMinimumMs??null:null,
-    h.audio.playoutFloorMs??null,h.audio.sampledNetEq?w.fecDiscarded??null:null]);
+    h.audio.playoutFloorMs??null,h.audio.sampledNetEq?w.fecDiscarded??null:null,
+    h.quality.videoFps??null,h.quality.cadenceProof?.retainedRepairHigh??null,
+    h.audio.playoutFloorReleaseReason??null]);
   if(ucrTimeline.rows.length>1200){ucrTimeline.rows.shift();ucrTimeline.dropped++;}
 }
 async function ucrBindDiagnosticHistory(){

@@ -2545,16 +2545,17 @@ function ucrStartNativeRtpHealth(pc){
     sealed:0,sealedBytes:0,plainBytes:0};
   // Respect browser/application defaults. A small, reversible floor only
   // helps late arrivals, never missing packets alone. Do not mix receivers.
-  let playoutReceiver=null,playoutTarget=null,lateWindows=0,stableWindows=0;
+  let playoutReceiver=null,playoutTarget=null,lateWindows=0,stableWindows=0,cleanLatencyWindows=0;
   function releasePlayout(){
     try{
       if(playoutTarget!==null&&playoutReceiver?.jitterBufferTarget===playoutTarget)
         playoutReceiver.jitterBufferTarget=null;
     }catch(_){}
-    playoutReceiver=playoutTarget=null;lateWindows=stableWindows=0;
+    playoutReceiver=playoutTarget=null;lateWindows=stableWindows=cleanLatencyWindows=0;
     health.audio.playoutFloorMs=null;
   }
   function updatePlayout(cur){
+    health.audio.playoutFloorReleaseReason=null;
     if(typeof pc.getReceivers!=="function")return;
     const audio=pc.getReceivers().filter(r=>r.track?.kind==="audio"&&r.track.readyState!=="ended");
     const receiver=audio.length===1?audio[0]:null;
@@ -2566,7 +2567,7 @@ function ucrStartNativeRtpHealth(pc){
     if(!cur.neteq.floorCounters||!prev.neteq.floorCounters)return releasePlayout();
     const w=health.audio.freshPlayout?health.neteq.last:null;
     if(!w){
-      lateWindows=stableWindows=0;
+      lateWindows=stableWindows=cleanLatencyWindows=0;
       if(health.audio.gapMs>=10000)releasePlayout();
       return;
     }
@@ -2576,8 +2577,11 @@ function ucrStartNativeRtpHealth(pc){
         // NetEq's network-only minimum excludes our own hint and A/V sync.
         // Retire a redundant hint promptly. Preserve an application override.
         stableWindows=late?0:stableWindows+1;
-        if(receiver.jitterBufferTarget!==playoutTarget||w.jbMinimumMs>=playoutTarget||stableWindows>=10)
-          releasePlayout();
+        cleanLatencyWindows=mediaArbiter.cleanPlayoutForLatency(w,health.audio)?cleanLatencyWindows+1:0;
+        const retireReason=receiver.jitterBufferTarget!==playoutTarget?"application-override":
+          w.jbMinimumMs>=playoutTarget?"network-minimum":cleanLatencyWindows>=3?"verified-clean-path":
+          stableWindows>=10?"stable-windows":null;
+        if(retireReason){health.audio.playoutFloorReleaseReason=retireReason;releasePlayout();}
         return;
       }
       const target=Math.min(80,Math.max(40,2*w.jitterMs));
@@ -4141,6 +4145,7 @@ function ucrStartNativeRtpHealth(pc){
       cur.deliveredFloor={track:canonicalTrack,sender:canonicalLiveSender,pair:selectedPairId,repair:repaired,
         generation:rrWrite.publisherGeneration,epoch:rrWrite.publisherEpoch,serial:rrWrite.reportSerial,
         observedAt:rrWrite.observedAt,directWrite:directWrite&&canonicalLoss<0.05,window:pm,
+        heldSerial:rrWrite.heldSerial,raw:rrWrite.raw,merged:rrWrite.merged,
         sent:pm.sent+(extendFloor?priorFloor.window.sent:0),
         received:pm.received+(extendFloor?priorFloor.window.received:0)};
     }
@@ -4157,7 +4162,21 @@ function ucrStartNativeRtpHealth(pc){
     const independentWindow=disjoint&&!rrWrite&&!mixed&&receipt?.version>=7&&
       priorFloor.sent>priorFloor.window.sent&&cur.aRemoteFresh&&!canonicalEcho&&
       canonicalLoss!==null&&canonicalLoss<0.08&&cur.vRemoteFresh;
-    const pooledDelivery=disjoint&&(sameFloor&&directWrite||independentWindow)&&
+    // Publisher intervals are independent of a held subscriber RR. The
+    // same non-adverse held observation is neither fresh speech evidence nor
+    // a reason to discard two genuinely disjoint publisher windows. Require
+    // an advancing matching write, exact identical held identity and values,
+    // a fresh current local playout check and the original aggregate floor.
+    // It may retain only the existing picture through the one-shot boundary.
+    const stableHeldPool=sameFloor&&receipt?.version===8&&rrWrite.heldSerial>0&&
+      rrWrite.heldSerial===priorFloor.heldSerial&&rrWrite.raw===priorFloor.raw&&
+      rrWrite.merged===priorFloor.merged&&Number.isInteger(rrWrite.raw)&&
+      rrWrite.raw>=0&&rrWrite.raw<rrWrite.merged&&rrWrite.merged<0.08*256&&
+      canonicalLocalOk&&canonicalRemoteOk&&cur.vRemoteFresh&&
+      canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08&&
+      health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossUncertain&&
+      health.neteq.last?.concealedPct<5&&health.neteq.last?.discarded===0;
+    const pooledDelivery=disjoint&&(sameFloor&&(directWrite||stableHeldPool)||independentWindow)&&
       canonicalVeto==="motion-sample"&&canonicalDeliverySample===pm&&publisherCovers(600)&&
       pm.received<pm.sent&&pm.received>=Math.floor(pm.sent*0.92)&&
       (pm.received+priorFloor.received)/(pm.sent+priorFloor.sent)>=0.92;
@@ -5137,12 +5156,21 @@ function ucrStartNativeRtpHealth(pc){
       cur.vRemoteFresh&&cur.vRemoteLoss!==null&&(retainConsent||cur.vRemoteLoss>=0.01)&&
       (cur.vRemoteLoss<0.08||transitionSpike)&&
       !health.quality.transformPressure&&canonicalDeliverySample===receipt?.publisherMotion&&arbiterPubMotion;
+    // Only retain an already earned high cadence during a current repair:
+    // exact publisher progress, active same encoder, healthy speech and
+    // reserved framing budget. Never promote on loss or CPU/queue pressure.
+    const priorCadenceProof=health.quality.cadenceProof;
+    const retainRepairHigh=repairCadence&&existingBoundedCamera&&qualityVideoFps>10&&
+      priorCadenceProof?.boundedChosen===qualityVideoFps&&
+      (priorCadenceProof.independentHigh||priorCadenceProof.retainedHigh||priorCadenceProof.retainedRepairHigh)&&
+      cur.videoSender===prev?.videoSender&&videoProgress&&cur.vRemoteLoss<0.08&&
+      !cur.videoCpuLimited&&!thermalStep&&!sendPressure&&!document.hidden;
     const boundedBaseCadence=(boundedBaseRouteLive||retainConsent&&repairCadence&&!screenOn)&&
       target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
       boundedBaseSpeechOk&&canonicalWireRawOk&&cur.vRemoteFresh&&cur.vRemoteLoss!==null
       ?mediaArbiter.baseCadence({bwe,voiceReserve:voiceReserveForCadence,overheadPerFrame,
         repairing:repairCadence,appliedFps:qualityVideoFps,videoLoss:cur.vRemoteLoss,
-        speechLoss:cur.aRemoteLoss,moderateReceive:canonicalFlowing&&moderateReceiveBase})
+        speechLoss:cur.aRemoteLoss,moderateReceive:canonicalFlowing&&moderateReceiveBase,preserveProvenHigh:retainRepairHigh})
       :5;
     // The primed sender already runs at up to 12 fps. A first sparse
     // picture report has no previous cadence baseline. Preserve at most
@@ -5183,7 +5211,7 @@ function ucrStartNativeRtpHealth(pc){
     // report, a shrinking wire budget, and a real encoder limitation.
     health.quality.cadenceProof={appliedBefore:qualityVideoFps,boundedChosen:target===1&&videoCap!==null?boundedFps:null,
       receiptCurrent:!!currentCadenceReceipt,independentHigh:!!higherCadenceProof,
-      retainedHigh:!!retainedHighCadence,measuredMotion:!!motionCadence,
+      retainedHigh:!!retainedHighCadence,retainedRepairHigh:!!retainRepairHigh&&boundedBaseCadence>10,measuredMotion:!!motionCadence,
       roomFps:validBwe&&Number.isFinite(voiceReserveForCadence)?budgetedCadence(0.8,15):null,block:cadenceAdmission||motionCadence?null:
         !directMedia||screenOn||target!==1||(videoCap!==24000&&!wideCadenceMode)||probing||thumbnail||improve?"picture-mode":
         !validBwe?"unknown-budget":!videoProgress?"no-encoded-progress":

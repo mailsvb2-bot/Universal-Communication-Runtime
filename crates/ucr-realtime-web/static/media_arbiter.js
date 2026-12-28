@@ -258,6 +258,16 @@ export function evaluateLocalAudioHealth({
   return { healthy: prevBadPlayoutTicks === 0, badTicks: prevBadPlayoutTicks + 1 };
 }
 
+// Release an owned, optional buffer floor promptly when independent measured
+// windows show the network has recovered. Unknown counters are not clean.
+export function cleanPlayoutForLatency(w, {lossPressure, queuePressure}) {
+  return !!w && !lossPressure && !queuePressure &&
+    w.discarded === 0 && Number.isFinite(w.concealedTotalPct) &&
+    w.concealedTotalPct >= 0 && w.concealedTotalPct < 1 &&
+    Number.isFinite(w.jitterMs) && w.jitterMs >= 0 && w.jitterMs <= 10 &&
+    Number.isFinite(w.jbMinimumMs) && w.jbMinimumMs >= 0 && w.jbMinimumMs <= 20;
+}
+
 // Share the upward probe's relative and absolute margins across both guards.
 export function rttAboveBaseline(rttMs, baselineMs) {
   return Number.isFinite(rttMs) && Number.isFinite(baselineMs) &&
@@ -451,11 +461,11 @@ export function primedCadenceLimit({speechLoss, fast, publisher, primeAt, concea
 
 // Loss may preserve a cadence the encoder already achieved, never raise it.
 export function baseCadence({bwe, voiceReserve, overheadPerFrame, repairing,
-    appliedFps, videoLoss, speechLoss, moderateReceive}) {
+    appliedFps, videoLoss, speechLoss, moderateReceive, preserveProvenHigh = false}) {
   const clean = !repairing && videoLoss < 0.01;
   if (!clean && !repairing && !(videoLoss < 0.05 && moderateReceive)) return 5;
   const ceiling = clean ? (speechLoss !== null && speechLoss < 0.08 ? 10 : 8)
-    : Math.min(repairing ? 10 : 8, appliedFps ?? 5);
+    : Math.min(repairing ? (preserveProvenHigh ? 15 : 10) : 8, appliedFps ?? 5);
   const room = bwe * (clean ? 0.8 : 0.75) - voiceReserve - 24000 - 4000;
   const fps = Math.floor(room / overheadPerFrame);
   return Number.isFinite(fps) ? Math.max(5, Math.min(ceiling, fps)) : 5;
@@ -466,5 +476,5 @@ export const UcrMediaArbiter = Object.freeze({
   computeTierHoldMs, selectPremiumVoiceBps,
   Mode, observeSpeech, observeSendQueue, rttAboveBaseline, stableTier, normalizeMetrics, stepArbiter, baseCadence, primedCadenceLimit,
   VOICE_HEADER_BYTES, BASE_CAMERA_FRAMING_BPS, WIRE_ADMIT_SHARE, WIRE_HOLD_SHARE, WIRE_HEALTHY_HOLD_SHARE,
-  computeVoiceWireBps, evaluateBaseCameraWire, evaluateSpeechQuorum, evaluateSpeechRecovery, evaluateSpeechBoundary, evaluateHeldDownlinkRecovery, stepSpeechBoundary, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
+  computeVoiceWireBps, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateSpeechQuorum, evaluateSpeechRecovery, evaluateSpeechBoundary, evaluateHeldDownlinkRecovery, stepSpeechBoundary, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
 });

@@ -1700,6 +1700,42 @@ await check("4252: disjoint SFU intervals retain the existing floor across one p
     }
   }
 });
+await check("R21 disjoint publisher windows and an unchanged held non-adverse report preserve only an active floor",async()=>{
+  for(const mode of ["live","overlap","changed-held","changed-raw","replay","epoch","deficit","pressure","video","continued"]){
+    const s=makeHarness(272926);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    s.pc.__ucrRecoveredPath={at:s.now-6000,pairId:"p",kind:"handover"};
+    let phase=0,serial=1;
+    s.c.ucrRtpReceipt=()=>{
+      const epoch=phase&&mode==="epoch"?4n:3n;
+      return {version:8,publisherGeneration:7n,publisherEpoch:epoch,flowing:10,sent:38,delta:phase?33:37,at:s.now-182,
+        publisherMotion:{sent:38,received:phase?(mode==="deficit"?33:34):37,
+          since:s.now-(phase&&mode==="overlap"?1200:950),at:s.now-206},
+        merge:{raw:phase&&mode==="changed-raw"?11:10,merged:13,heldSerial:phase&&mode==="changed-held"?5:4,reportSerial:serial,
+          publisherGeneration:7n,publisherEpoch:epoch,observedAt:s.now-934}};
+    };
+    const tick=st=>{
+      if(!phase||mode!=="replay")serial++;
+      st.remoteLoss=13/256;st.remoteLost+=3;
+      st.localLost=(st.localLost||0)+3;st.aIn-=2;
+      st.concealed+=mode==="pressure"&&phase?5100:1900;
+      st.videoLoss=phase&&mode==="video"?.15:phase?4/256:0;
+      if(phase)st.videoLost+=1;
+    };
+    await s.step(3,tick);
+    phase=1;
+    await s.step(1,tick);
+    const q=H(s).quality,keep=mode==="live"||mode==="continued";
+    assert.equal(q.cameraArbiter.pooledDelivery,keep,mode+JSON.stringify(q.cameraArbiter));
+    if(keep){
+      assert.equal(q.videoCapBps,24000,mode);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,tick);
+      assert.equal(q.target,0,"a continuing deficit takes priority");
+    }
+  }
+});
 await check("R16: a live base cannot trigger packet sharing, even on the first wire dip", async () => {
   for (const mode of ["clean","loss","no-repair","stale","route","queue","collapse"]) {
     const s=makeHarness(315112);
