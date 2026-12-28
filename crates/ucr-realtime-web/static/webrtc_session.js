@@ -2534,7 +2534,8 @@ function ucrStartNativeRtpHealth(pc){
   // supports it after 8 s, and backs off 30 s .. 5 min otherwise. Relayed or
   // local audio loss ends a probe at once.
   const audioTierBps=typeof UCR_AUDIO_TIER_BPS!=="undefined"?UCR_AUDIO_TIER_BPS:[24000,40000,48000,56000,64000];
-  const tierReadySince=[0,0,0,0,0];
+  const tierFloors=typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"?UCR_VIDEO_TIER_FLOOR_BPS:[0,100000,300000,700000,1500000];
+  const tierReadySince=tierFloors.map(()=>0),fastTierSince=tierFloors.map(()=>0);
   let videoReadySince=0,videoReadyReportAt=0,cameraDirty=false,mediaMutation=null;
   let voiceFirstPicture=false,voiceFirstSince=0,voiceFirstReportAt=0,voiceFirstReports=0,startupBaseUntil=0,startupVideoGraceAt=0;
   let voiceFirstOverlapOwner=null,videoReadyFloorOwner=null,deferredSpeechRelease=null,stationaryPause=null;
@@ -2592,6 +2593,7 @@ function ucrStartNativeRtpHealth(pc){
     let bwe=cur.bwe;
     if(!owned()||qualityBusy||voice.busy||mediaMutation)return;
     if(restarting){
+      fastTierSince.fill(0);
       videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
       handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;motionFloorProof=null;mixedFloorUsed=null;health.quality.historicHandoverReceipt=false;
       const attempt=restarting;
@@ -2634,7 +2636,7 @@ function ucrStartNativeRtpHealth(pc){
     // capacity evidence. Require consecutive observations again.
     const decisionGap=lastDecisionAt&&(now-lastDecisionAt>3000||now<lastDecisionAt);
     if(decisionGap){
-      previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=startupBaseUntil=startupVideoGraceAt=0;
+      previousDecision=null;tierReadySince.fill(0);fastTierSince.fill(0);videoReadySince=videoReadyReportAt=startupBaseUntil=startupVideoGraceAt=0;
       handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;motionFloorProof=null;
       voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;canonicalWireLowSince=canonicalWireLowTicks=0;
       tierProbe.smallSince=0;tierProbe.retrySmall=false;
@@ -2651,9 +2653,10 @@ function ucrStartNativeRtpHealth(pc){
     // No capacity estimate means no proof that an existing voice rate needs
     // to change or that any optional video budget remains.
     const lossWithoutBwe=!validBwe&&outboundLevel>=4;
+    const premiumActive=health.quality.audioCapBps>64000;
     if(!validBwe){
-      previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=0;tierProbe.smallSince=detailSince=0;
-      if(!lossWithoutBwe&&!tierProbe.until&&!qualityProbing&&!smallPicture&&!detailActive&&!upProbe.applied&&!voiceFirstPicture)return;
+      previousDecision=null;tierReadySince.fill(0);fastTierSince.fill(0);videoReadySince=videoReadyReportAt=0;tierProbe.smallSince=detailSince=0;
+      if(!lossWithoutBwe&&!premiumActive&&!tierProbe.until&&!qualityProbing&&!smallPicture&&!detailActive&&!upProbe.applied&&!voiceFirstPicture)return;
     }
     const packetMs=health.voice.budgetPtime??health.voice.ptime;
     if(!validBwe)bwe=0;
@@ -2661,7 +2664,7 @@ function ucrStartNativeRtpHealth(pc){
     const reserve=cap=>typeof ucrVoiceWireBps==="function"?
       Math.max(health.voice.measuredWireBps??0,ucrVoiceWireBps(
         Math.max(cap,health.voice.encoderBps||0),health.voice.overheadBytes??160,packetMs)):Infinity;
-    const tierFor=!validBwe&&detailActive&&!lossWithoutBwe?quality:typeof ucrNativeTierFor==="function"?
+    const tierFor=!validBwe&&(detailActive||premiumActive)&&!lossWithoutBwe?quality:typeof ucrNativeTierFor==="function"?
       ucrNativeTierFor(bwe,health.voice?.overheadBytes,packetMs,Number.isFinite(health.voice.measuredWireBps)?
         Math.max(0,health.voice.measuredWireBps-(health.quality.audioUpliftWireBps||0)):health.voice.measuredWireBps)
       :bwe<160000?0:bwe<400000?1:bwe<900000?2:bwe<1800000?3:4;
@@ -4190,15 +4193,36 @@ function ucrStartNativeRtpHealth(pc){
     }else if(quality===0&&target===0&&probeFits&&pathReady&&!cur.videoCpuLimited&&tierProbe.nextAt&&now>=tierProbe.nextAt){
       target=1;probing=true;
     }
+    const hwPipeline=window.UcrWebCodecs?.HardwareVideoPipeline?.forCamera?.(canonicalTrack);
+    // RTCP and the stats sampler can run on adjacent ticks. Never grant a
+    // faster promotion or extra voice bandwidth on missing or stale reports.
+    const cleanCamera=!!canonicalTrack&&!canonicalForeign&&!screenSender&&canSendCamera()&&videoProgress&&
+      signals.routeAlive&&!signals.inProgress&&signals.localAudioHealthy&&!promotionBlock&&
+      !health.audio.lossPressure&&!health.audio.outboundLossPressure&&!health.quality.transformPressure&&
+      outboundLevel===0&&videoLossCap===4&&!cur.aRemoteEcho&&cur.aRemoteLoss===0&&
+      cur.aRemoteAgeMs<=1500&&cur.vRemoteAgeMs<=1500&&!probing&&!abortProbe;
+    const link={bwe,smoothedSpeechLoss:ewmaRemoteSpeechLoss,videoLoss:cur.vRemoteLoss,
+      localAudioHealthy:signals.localAudioHealthy};
+    if(!cleanCamera)fastTierSince.fill(0);
     if(!probing&&!abortProbe){
       // Two successive estimates below the current tier are sufficient.
       // Requiring the SAME tier starves both startup and downshifts at a boundary.
       const prior=previousDecision;
       previousDecision=target;
-      // Each supported tier earns its own promotion window. A 3/4
-      // oscillation can still sustain 3 for ten seconds.
-      for(let i=1;i<tierReadySince.length;i++)
+      // Track both windows per tier. A 3/4 oscillation can still earn 3,
+      // and the first clean report cannot inherit a fast window from a dip.
+      const fastReadyAt=[];
+      const hwVideoActive=!!hwPipeline?.isActive();
+      for(let i=1;i<tierReadySince.length;i++){
         tierReadySince[i]=!promotionBlock&&i<=target?(tierReadySince[i]||now):0;
+        const hold=cleanCamera&&i<=target?mediaArbiter.computeTierHoldMs({
+          ...link,requiredWireBps:reserve(Math.max(voiceCap,audioTierBps[i]))+tierFloors[i],
+          rttMs:cur.rtt==null?null:cur.rtt*1000,hwVideoActive,cpuLimited:!!cur.videoCpuLimited,
+          sinceRepairMs:repaired?now-repaired.at:Infinity,
+        }):10000;
+        fastTierSince[i]=hold<10000?(fastTierSince[i]||now):0;
+        if(fastTierSince[i])fastReadyAt[i]=fastTierSince[i]+hold;
+      }
       // Do not bank invisible frames or extra speech latency as upgrading
       // evidence. Leave the existing audio allocation and downshifts live.
       if(promotionBlock&&quality!==null&&target>quality)target=quality;
@@ -4339,7 +4363,7 @@ function ucrStartNativeRtpHealth(pc){
           videoReadySince=videoReadyReportAt=0;
         }
         if(quality!==null&&target>quality){
-          target=mediaArbiter.stableTier(quality,target,tierReadySince,now);
+          target=mediaArbiter.stableTier(quality,target,tierReadySince,now,fastReadyAt);
         }
       }
     }
@@ -4433,7 +4457,8 @@ function ucrStartNativeRtpHealth(pc){
     }
     const speechOnly=target===0&&validBwe&&bwe>0&&bwe<(health.quality.audioCapBps===16000?80000:64000);
     const plannedVoice=thumbnail||preserveBaseVoice||preserveUnmeasuredVoice?voiceCap:speechOnly?16000:audioTierBps[audioTier];
-    const audioCap=Math.max(protectedVoice,quality===0&&target>0?voiceCap:0,slideMode?audioTierBps[0]:plannedVoice);
+    // Never carry the optional 96k rate into a preserved baseline plan.
+    let audioCap=Math.min(64000,Math.max(protectedVoice,quality===0&&target>0?voiceCap:0,slideMode?audioTierBps[0]:plannedVoice));
     // A wide estimate alone is not evidence that the first HD burst is
     // safe. On a direct call, keep the already admitted picture small
     // until playout and independent speech reports corroborate it.
@@ -4471,7 +4496,6 @@ function ucrStartNativeRtpHealth(pc){
     // ICE readiness and a large estimate do not prove that the *new* path
     // can carry the old HD allocation. Lower an already running direct-call
     // camera first, then earn each step on this path with fresh A/V evidence.
-    const tierFloors=typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"?UCR_VIDEO_TIER_FLOOR_BPS:[0,100000,300000,700000,1500000];
     if(lastHandoverAt!==routeCamera.at){
       // A handover is a downgrade boundary, never evidence for a raise.
       // Keep the actual reduced picture if it was already below tier 1;
@@ -4511,6 +4535,15 @@ function ucrStartNativeRtpHealth(pc){
       routeCap:requestedCameraCap;
     if(slideMode)videoCap=decision.cap;
     if(verificationCeiling)videoCap=Math.min(videoCap??startupCameraBps,startupCameraBps);
+    // Check the actual bounded picture before spending residual bandwidth
+    // on Opus. Include the uplift in subsequent detail and wire estimates.
+    const pictureBps=videoCap??tierFloors[target];
+    if(cleanCamera&&validBwe&&bwe*0.85>=reserve(96000)+pictureBps){
+      const premium=mediaArbiter.selectPremiumVoiceBps({...link,basePlannedBps:audioCap,
+        queuePressure:health.audio.queuePressure,targetVideoTier:target,videoCapBps:pictureBps});
+      upliftWire+=premium-audioCap;
+      audioCap=premium;
+    }
     // A stable 324k link can carry more than 8 fps but cannot yet afford
     // the next full 300k tier. Earn the extra detail on the current peer
     // only, then drop it immediately if CPU, feedback or the budget changes.
@@ -4863,7 +4896,7 @@ function ucrStartNativeRtpHealth(pc){
     if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!cadenceChanged&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&
        videoCap===qualityVideoCap&&probing===qualityProbing&&improve===detailActive&&!detailStep&&!upChanged)return;
     // Do not chase noisy residual estimates upward every second.
-    if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!cadenceChanged&&!smallPicture&&target===quality&&audioTier===qualityAudioTier&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000&&!upChanged&&!startupProofCompleted&&!(routeCameraLimit&&videoCap===routeCap))return;
+    if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!cadenceChanged&&!smallPicture&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000&&!upChanged&&!startupProofCompleted&&!(routeCameraLimit&&videoCap===routeCap))return;
     const enteringAudioOnly=target===0&&quality!==0;
     const pausedSender=enteringAudioOnly&&directMedia&&!screenOn&&quality===1&&!qualityProbing&&!smallPicture&&
       outboundLevel>0&&lastHandoverAt===null&&!repaired&&!health.pairChanged&&cur.audioSender&&
@@ -4972,16 +5005,11 @@ function ucrStartNativeRtpHealth(pc){
         if(cameraSettled)lastScreenTrack=screenTrack;
         // Only configure the encoder already bound to this track. Native
         // encoded transforms own VP8 and cannot accept arbitrary AVC chunks.
-        if(cameraSettled&&target>=2&&decision.mode===mediaArbiter.Mode.HD&&cameraCap>0){
-          const camera=senders.find(s=>s.track?.kind==="video"&&!s.__ucrScreen)?.track;
-          const hwPipeline=window.UcrWebCodecs?.HardwareVideoPipeline?.forCamera?.(camera);
-          if(hwPipeline?.isActive()&&camera.enabled&&camera.readyState==="live"){
-            const {width,height}=camera.getSettings();
-            const scale=caps[target].scaleResolutionDownBy;
-            const even=n=>Math.max(2,2*Math.floor(n/(2*scale)));
-            if(width&&height)void hwPipeline.reconfigure({width:even(width),height:even(height),
-              bitrate:Math.floor(cameraCap),framerate:caps[target].maxFramerate});
-          }
+        if(cameraSettled&&target>=1&&cameraCap>0&&canonicalTrack&&planned.get(canonicalLiveSender)===canonicalTrack&&
+           canonicalTrack.enabled&&canonicalTrack.readyState==="live"&&hwPipeline?.isActive()){
+          const {width,height}=canonicalTrack.getSettings();
+          await hwPipeline.applyTargetBudget(Math.floor(cameraCap),caps[target].maxFramerate,{width,height});
+          if(!planCurrent())return retirePlan();
         }
         if(pausedSender&&pausedSender.track?.enabled&&pausedSender.track?.readyState==="live")
           stationaryPause={track:pausedSender.track,sender:cur.audioSender,pairId:selectedPairId,at:now};
@@ -5387,7 +5415,7 @@ function ucrStartNativeRtpHealth(pc){
           lastOutboundLossPressureAt=lastOutboundReductionAt=lastOutboundProbeAbortAt=lastOutboundSevereAt=0;
           echoPressureAt=echoPressureLevel=0;heldSpeechObservation=null;
           for(const report of remoteReports.values())if(report.at!==now)report.at=-Infinity;
-          previousDecision=null;tierReadySince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=voiceFirstReports=startupBaseUntil=startupVideoGraceAt=0;startupBorderlineHold=null;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
+          previousDecision=null;tierReadySince.fill(0);fastTierSince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=voiceFirstReports=startupBaseUntil=startupVideoGraceAt=0;startupBorderlineHold=null;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
           retiredSmall=smallPicture;
           tierProbe.until=0;tierProbe.backoffMs=30000;tierProbe.smallSince=0;tierProbe.small=false;tierProbe.retrySmall=false;
           lastSentVideoAt=lastCleanVideoAt=detailSince=detailLastProofAt=0;motionFloorProof=null;mixedFloorUsed=null;

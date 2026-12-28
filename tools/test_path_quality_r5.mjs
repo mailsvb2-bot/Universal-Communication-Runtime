@@ -864,30 +864,79 @@ function senderWithFeedback(bwe=38000){
   };
   return st;
 }
-await check("R16 HD forwards applied limits and fresh camera PLIs to the bound encoder only",async()=>{
-  const s=audioQueue(senderWithFeedback(2600000)),pc=s.c.peer,raw=pc.getStats;
-  let pli=0,keys=0,active=true;
-  const plans=[];
-  const hw={isActive:()=>active,requestKeyFrame:()=>keys++,reconfigure:plan=>plans.push(plan)};
-  s.camera.getSettings=()=>({width:1280,height:720});
-  s.c.window.UcrWebCodecs={HardwareVideoPipeline:{forCamera:t=>t===s.camera?hw:null}};
+function cameraWithReports(bwe){
+  const s=audioQueue(senderWithFeedback(bwe)),pc=s.c.peer,raw=pc.getStats;
+  s.pli=0;
   pc.getStats=async()=>{
     const rows=await raw();
-    Object.assign(rows.get("ov"),{id:"camera",pliCount:pli});
+    Object.assign(rows.get("ov"),{id:"camera",pliCount:s.pli});
     Object.assign(rows.get("oa"),{id:"audio",ssrc:17});
     return rows;
   };
-  await s.step(16);
+  return s;
+}
+await check("R17 clean hardware ramp, immediate speech rollback and PLI on the bound encoder",async()=>{
+  const s=cameraWithReports(470000);
+  let keys=0,active=true;
+  const plans=[];
+  const hw={isActive:()=>active,requestKeyFrame:()=>keys++,
+    applyTargetBudget:(bitrate,framerate,dims)=>plans.push({bitrate,framerate,...dims})};
+  s.camera.getSettings=()=>({width:1280,height:720});
+  s.c.window.UcrWebCodecs={HardwareVideoPipeline:{forCamera:t=>t===s.camera?hw:null}};
+  await s.step(6);
+  assert.equal(plans.at(-1).bitrate,100000);
+  s.bwe=3100000;
+  await s.step(2);
+  assert.equal(H(s).quality.target,1);
+  await s.step(1);
+  assert.equal(H(s).quality.target,4);
+  assert.equal(H(s).quality.audioCapBps,96000);
+  assert.equal(s.changes.filter(c=>c.kind==="audio").at(-1).maxBitrate,96000);
   assert.equal(H(s).quality.cameraArbiter.mode,"ADAPTIVE_HD");
   const applied=videoChanges(s).at(-1);
   assert.deepEqual({...plans.at(-1)},{width:1280,height:720,
     bitrate:applied.maxBitrate,framerate:applied.maxFramerate});
-  pli++;
+  s.remoteLoss=0.01;
+  await s.step(1);
+  assert.equal(H(s).quality.audioCapBps,64000);
+  assert.equal(s.changes.filter(c=>c.kind==="audio").at(-1).maxBitrate,64000);
+  s.pli++;
   await s.step(2);
   assert.equal(keys,1,"repeated polls cannot request the same key frame");
-  active=false;pli++;
+  active=false;s.pli++;
   await s.step(1);
   assert.equal(keys,1);
+});
+await check("R17 video loss interrupts the 2.5s software ramp and revokes 96k",async()=>{
+  const s=cameraWithReports(470000);
+  await s.step(6);
+  s.bwe=3100000;
+  await s.step(2);
+  s.videoLoss=0.01;
+  await s.step(1);
+  s.videoLoss=0;
+  await s.step(3);
+  assert.equal(H(s).quality.target,1,"only two seconds since the first clean report");
+  await s.step(1);
+  assert.equal(H(s).quality.target,4);
+  assert.equal(H(s).quality.audioCapBps,96000);
+  s.videoLoss=0.01;
+  await s.step(1);
+  assert.equal(H(s).quality.audioCapBps,64000);
+});
+await check("R17 high RTT retains ten-second promotion and missing BWE releases optional voice",async()=>{
+  const s=cameraWithReports(470000);
+  await s.step(6);
+  s.rtt=0.081;s.bwe=3100000;
+  await s.step(10);
+  assert.equal(H(s).quality.target,1);
+  await s.step(1);
+  assert.equal(H(s).quality.target,4);
+  assert.equal(H(s).quality.audioCapBps,96000);
+  s.bwe=undefined;
+  await s.step(1);
+  assert.equal(H(s).quality.target,4);
+  assert.equal(H(s).quality.audioCapBps,64000);
 });
 await check("R14 recover a measured low-rate picture, protect speech and graduate to HD",async()=>{
   const st=senderWithFeedback();await st.step(12);

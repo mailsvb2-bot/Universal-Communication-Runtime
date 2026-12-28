@@ -18,6 +18,25 @@
   });
   const decoderConfig = codec => ({codec, hardwareAcceleration: "prefer-hardware", optimizeForLatency: true});
 
+  const QUALITY_PROFILES = Object.freeze([
+    {minBps: 1400000, width: 1920, height: 1080, fps: 30, label: "1080p30"},
+    {minBps: 650000, width: 1280, height: 720, fps: 30, label: "720p30"},
+    {minBps: 280000, width: 854, height: 480, fps: 24, label: "480p24"},
+    {minBps: 90000, width: 640, height: 360, fps: 15, label: "360p15"},
+    {minBps: 0, width: 320, height: 180, fps: 10, label: "180p10"},
+  ].map(Object.freeze));
+
+  function selectVideoProfile(bitrateBps, maxFps = 30, nativeWidth = 1920, nativeHeight = 1080) {
+    const chosen = QUALITY_PROFILES.find(p => bitrateBps >= p.minBps) ?? QUALITY_PROFILES.at(-1);
+    return {
+      width: Math.min(chosen.width, nativeWidth || chosen.width),
+      height: Math.min(chosen.height, nativeHeight || chosen.height),
+      framerate: Math.min(chosen.fps, maxFps || chosen.fps),
+      bitrate: Math.max(24000, bitrateBps),
+      label: chosen.label,
+    };
+  }
+
   class HardwareVideoPipeline {
     constructor({endpoint, streamId, sealChunk, openChunk, onEncodedPacket, onDecodedFrame, onFallback} = {}) {
       // The endpoint reserves the sequence and authorizes, signs and seals the
@@ -32,6 +51,7 @@
       this.generation = 0;
       this.encoder = this.decoder = this.reader = this.track = null;
       this.codec = null;
+      this.currentProfile = null;
       this.active = false;
       this.encodedCount = this.droppedBackpressure = 0;
       this.pending = 0;
@@ -76,6 +96,7 @@
               throw err;
             }
           }
+          pipeline.currentProfile = null;
           pipeline.codec = config.codec;
           pipeline.active = true;
         },
@@ -118,11 +139,28 @@
     isActive() { return this.active && this.encoder?.state === "configured"; }
     requestKeyFrame() { this.forceKeyFrame = true; }
 
+    async applyTargetBudget(bitrateBps, maxFps = 30, nativeDims = {}) {
+      if (!this.isActive() || !Number.isFinite(bitrateBps) || bitrateBps <= 0) return null;
+      const next = selectVideoProfile(bitrateBps, maxFps, nativeDims.width, nativeDims.height);
+      // The arbiter can explicitly budget slides below the moving-picture floor.
+      next.bitrate = Math.min(next.bitrate, bitrateBps);
+      const old = this.currentProfile;
+      if (old && old.width === next.width && old.height === next.height &&
+          old.framerate === next.framerate && old.label === next.label &&
+          (old.bitrate === next.bitrate || (Math.min(old.bitrate, next.bitrate) >= 24000 &&
+           Math.abs(old.bitrate - next.bitrate) < 50000))) return old;
+      const id = this.generation;
+      if (!await this.reconfigure(next) || id !== this.generation) return null;
+      this.currentProfile = next;
+      return next;
+    }
+
     async reconfigure(settings) {
       if (!this.isActive()) return false;
       try {
         const config = encoderConfig(this.codec, settings);
         this.encoder.configure(config);
+        this.currentProfile = null;
         this.intervalUs = 1e6 / config.framerate;
         this.requestKeyFrame();
         return true;
@@ -264,6 +302,7 @@
     async stop() {
       this.generation++;
       this.active = this.starting = false;
+      this.currentProfile = null;
       const reader = this.reader;
       if (cameras.get(this.track) === this) cameras.delete(this.track);
       for (const codec of [this.encoder, this.decoder]) {
@@ -276,5 +315,5 @@
     }
   }
 
-  global.UcrWebCodecs = Object.freeze({HardwareVideoPipeline});
+  global.UcrWebCodecs = Object.freeze({HardwareVideoPipeline, QUALITY_PROFILES, selectVideoProfile});
 })(typeof window !== "undefined" ? window : globalThis);
