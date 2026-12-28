@@ -1043,7 +1043,11 @@ impl LegNumbering {
 
     fn publisher_position(&self, sequence: u16) -> i64 {
         self.publisher_highest.map_or(i64::from(sequence), |high| {
-            high + i64::from(sequence.wrapping_sub(Self::wire_sequence(high)).cast_signed())
+            high + i64::from(
+                sequence
+                    .wrapping_sub(Self::wire_sequence(high))
+                    .cast_signed(),
+            )
         })
     }
 
@@ -1147,9 +1151,9 @@ impl LegNumbering {
         if let Some((last, _, _)) = self.last {
             let delta = seq.wrapping_sub(last).cast_signed();
             if !changed
-                && self.subscriber_highest.is_some_and(|high| {
-                    subscriber_position - high != i64::from(delta)
-                })
+                && self
+                    .subscriber_highest
+                    .is_some_and(|high| subscriber_position - high != i64::from(delta))
             {
                 return false;
             }
@@ -2364,7 +2368,8 @@ async fn serve_subscriber_nack(
                         let slot = usize::from(seq) % RTP_HISTORY_SLOTS;
                         let stored = matches!(&history.slots[slot], Some(sent) if sent.packet.header.sequence_number == seq);
                         let padding = history.padding_gaps[slot] == Some(seq);
-                        if !stored && !padding
+                        if !stored
+                            && !padding
                             && let Some(publisher_seq) = history.numbering.unmap_seq(seq)
                         {
                             uplink_misses.push(publisher_seq);
@@ -7035,7 +7040,10 @@ mod tests {
         let mut repair = short_route_packet(missing);
         assert!(temporal.admit(&repair, Some(0), 0, &mut numbering));
         assert!(numbering.map(&mut repair, 90_000, 0));
-        assert_eq!(repair.header.sequence_number, later.header.sequence_number - 1);
+        assert_eq!(
+            repair.header.sequence_number,
+            later.header.sequence_number - 1
+        );
     }
 
     #[test]
