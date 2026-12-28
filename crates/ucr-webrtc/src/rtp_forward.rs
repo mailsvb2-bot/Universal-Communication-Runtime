@@ -372,7 +372,9 @@ fn observe_sealed_payload(kind: RtpRouteKind, payload: &[u8]) {
 /// exposed. Browsers without custom extension support use RFC 7741's T field.
 const TEMPORAL_LAYER_URI: &str = "urn:ucr:rtp-hdrext:temporal-layer-id";
 
-fn vp8_temporal_layer(payload: &[u8]) -> Option<u8> {
+/// RFC 7741 TID and Y (layer-sync). The Y bit proves a frame only
+/// depends on the base layer; a custom TID extension alone cannot prove this.
+fn vp8_temporal_descriptor(payload: &[u8]) -> Option<(u8, bool)> {
     let ext = *payload.get(1)?;
     if payload[0] & 0x80 == 0 || ext & 0x20 == 0 {
         return None;
@@ -382,8 +384,13 @@ fn vp8_temporal_layer(payload: &[u8]) -> Option<u8> {
         at += if payload.get(at)? & 0x80 == 0 { 1 } else { 2 };
     }
     at += usize::from(ext & 0x40 != 0);
-    let tid = payload.get(at)? >> 6;
-    (tid <= 2).then_some(tid)
+    let layer = *payload.get(at)?;
+    let tid = layer >> 6;
+    (tid <= 2).then_some((tid, layer & 0x20 != 0))
+}
+
+fn vp8_temporal_layer(payload: &[u8]) -> Option<u8> {
+    vp8_temporal_descriptor(payload).map(|(tid, _)| tid)
 }
 
 fn temporal_layer(packet: &webrtc::rtp::packet::Packet, id: Option<u8>) -> Option<u8> {
@@ -474,6 +481,10 @@ struct TemporalSelection {
     // Keep an admitted/omitted frame decision across delayed packet repairs.
     // The recent ring is per publisher stream, never shared across epochs.
     frames: VecDeque<(u32, bool)>,
+    // The target may rise immediately, but the decodable ceiling may only
+    // rise at a verified forward switching point, never from a delayed repair.
+    active_ceiling: Option<u8>,
+    newest_frame: Option<u32>,
 }
 
 impl TemporalSelection {
@@ -489,6 +500,8 @@ impl TemporalSelection {
         if self.stream != Some(header.ssrc) {
             self.stream = Some(header.ssrc);
             self.frames.clear();
+            self.active_ceiling = None;
+            self.newest_frame = None;
         }
         let current_stream = numbering.stream == Some(header.ssrc);
         // A compressed packet has no subscriber sequence of its own.
@@ -504,7 +517,45 @@ impl TemporalSelection {
         {
             *keep
         } else {
-            let keep = tid.is_none_or(|layer| layer <= ceiling);
+            let is_new = self
+                .newest_frame
+                .is_none_or(|last| header.timestamp.wrapping_sub(last).cast_signed() > 0);
+            let keep = if is_new {
+                self.newest_frame = Some(header.timestamp);
+                // A new route/SSRC has not received any enhancement
+                // dependencies. Start base-only until a real switch point.
+                let active = self.active_ceiling.get_or_insert(0);
+                if let Some(layer) = tid {
+                    *active = (*active).min(ceiling);
+                    // Parse only the already clear first packet header. A
+                    // missing/contradictory Y flag or non-start fragment is
+                    // never a switching proof. A keyframe refreshes all layers.
+                    if let Some(offset) = vp8_frame_start_payload_offset(&packet.payload) {
+                        if packet.payload[offset] & 1 == 0 && layer == 0 {
+                            *active = ceiling;
+                        } else if layer <= ceiling
+                            && layer == active.saturating_add(1)
+                            && vp8_temporal_descriptor(&packet.payload) == Some((layer, true))
+                        {
+                            *active = layer;
+                        }
+                    }
+                    layer <= *active
+                } else {
+                    // A non-scalable VP8 keyframe is also a complete reference.
+                    // No TID means no filtering decision for this payload.
+                    if vp8_frame_start_payload_offset(&packet.payload)
+                        .is_some_and(|offset| packet.payload[offset] & 1 == 0)
+                    {
+                        *active = ceiling;
+                    }
+                    true
+                }
+            } else {
+                // A late base repair retains its original packet mapping. An
+                // uncached enhancement repair cannot raise the current layer.
+                tid.is_none_or(|layer| layer <= self.active_ceiling.unwrap_or(ceiling).min(ceiling))
+            };
             if self.frames.len() == TEMPORAL_OFFSET_HISTORY_CAP {
                 self.frames.pop_front();
             }
@@ -6914,6 +6965,11 @@ mod tests {
                     let mut packet = short_route_packet(65530_u16.wrapping_add(frame * 2 + part));
                     packet.header.timestamp = u32::from(frame) * 3000;
                     let first = (part == 0).then_some(tid);
+                    if frame == 0 && part == 0 {
+                        // Real frame-start keyframe establishes the reference
+                        // for all requested layers before filtering begins.
+                        packet.payload = bytes::Bytes::from_static(&[0x10, 0x00]);
+                    }
                     if selection.admit(&packet, first, ceiling, &mut numbers) {
                         assert!(numbers.map(&mut packet, 90000, 0));
                         delivered.push(packet.header.sequence_number);
@@ -6924,6 +6980,63 @@ mod tests {
             assert_eq!(delivered.len(), 4 << ceiling);
             assert!(delivered.windows(2).all(|p| p[1] == p[0].wrapping_add(1)));
         }
+    }
+
+    #[test]
+    fn temporal_ceiling_only_rises_on_forward_layer_sync_or_keyframe() {
+        let mut selection = TemporalSelection::default();
+        let mut numbering = LegNumbering::default();
+        let frame = |seq: u16, tid: u8, sync: bool, key: bool| {
+            let mut p = short_route_packet(seq);
+            p.payload = bytes::Bytes::from(vec![
+                0x90,
+                0x20,
+                (tid << 6) | (u8::from(sync) << 5),
+                u8::from(!key),
+            ]);
+            p
+        };
+        let mut deliver = |seq, tid, sync, key, ceiling| {
+            let mut p = frame(seq, tid, sync, key);
+            let keep = selection.admit(&p, Some(tid), ceiling, &mut numbering);
+            if keep {
+                assert!(numbering.map(&mut p, 90_000, u64::from(seq)));
+            }
+            keep
+        };
+        assert!(deliver(1, 0, false, true, 2));
+        assert!(deliver(2, 1, false, false, 2));
+        assert!(!deliver(3, 2, false, false, 0));
+        assert!(deliver(4, 0, false, false, 0));
+        assert!(!deliver(5, 1, false, false, 2));
+        assert!(!deliver(6, 2, true, false, 2)); // cannot skip the lower layer
+        assert!(deliver(7, 1, true, false, 2));
+        assert!(!deliver(8, 2, false, false, 2));
+        assert!(deliver(9, 2, true, false, 2));
+        assert!(deliver(10, 2, false, false, 2));
+        assert!(!deliver(11, 1, false, false, 0));
+        assert!(deliver(7, 1, true, false, 2)); // old sync cannot change current ceiling
+        assert!(!deliver(12, 1, false, false, 2));
+        assert!(deliver(13, 0, false, true, 2));
+        assert!(deliver(14, 2, false, false, 2));
+    }
+
+    #[test]
+    fn new_temporal_stream_cannot_begin_at_an_unverified_enhancement() {
+        let mut selection = TemporalSelection::default();
+        let mut numbering = LegNumbering::default();
+        let first = short_route_packet(1);
+        assert!(!selection.admit(&first, Some(2), 2, &mut numbering));
+        let mut base = short_route_packet(2);
+        assert!(selection.admit(&base, Some(0), 2, &mut numbering));
+        assert!(numbering.map(&mut base, 90_000, 100));
+        let next = short_route_packet(3);
+        assert!(!selection.admit(&next, Some(1), 2, &mut numbering));
+        let mut reference = short_route_packet(4);
+        reference.payload = bytes::Bytes::from_static(&[0x10, 0x00]);
+        assert!(selection.admit(&reference, Some(0), 2, &mut numbering));
+        assert!(numbering.map(&mut reference, 90_000, 133));
+        assert!(selection.admit(&short_route_packet(5), Some(2), 2, &mut numbering));
     }
 
     #[test]

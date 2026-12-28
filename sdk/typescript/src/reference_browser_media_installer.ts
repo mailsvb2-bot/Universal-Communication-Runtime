@@ -48,6 +48,19 @@ const createInstaller = createUcrAuthorizedMediaInstaller(
     const options = await factory(bootstrap);
     // Independent sanity checks happen inside createUcrAuthorizedMediaInstaller.
     // The trusted factory never receives or asks for a server MLS exporter.
+    if (typeof document !== "undefined" && !options.prepareAudioCapture) {
+      try {
+        // Same-origin local DSP; load only the small graph owner here, not the
+        // model. The real microphone starts immediately with browser AEC/NS.
+        const path = new URL("/audio_denoise.js", document.location.href).href;
+        const {createDenoiseCapture,denoiseCaptureStatus} = await import(path);
+        if (typeof denoiseCaptureStatus === "function") target.ucrDenoiseCaptureStatus = denoiseCaptureStatus;
+        if (typeof createDenoiseCapture === "function") return {...options,
+          prepareAudioCapture: (input, recover) => createDenoiseCapture(input, options.audioContext,
+            () => (document.getElementById("denoise") as HTMLSelectElement | null)?.value !== "off", recover),
+        };
+      } catch { /* Browser processing remains active; never block a call. */ }
+    }
     return options;
   },
 );

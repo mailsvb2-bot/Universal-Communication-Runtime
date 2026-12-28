@@ -587,6 +587,12 @@ export interface UcrBrowserCodecOptions {
   readonly onError?: (error: unknown) => void;
 }
 
+export interface UcrPreparedAudioCapture {
+  readonly track: MediaStreamTrack;
+  stop(): void;
+}
+export type UcrPrepareAudioCapture = (track: MediaStreamTrack, recover: () => void) => UcrPreparedAudioCapture | null;
+
 /** WebCodecs capture/encode owner. No crypto or transport access. */
 export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
   readonly #onError: (error: unknown) => void;
@@ -596,6 +602,8 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
   #emit: UcrPublishFrame | null = null;
   #sourceUpdateTail: Promise<void> = Promise.resolve();
   readonly #layeredCamera: boolean;
+  readonly #prepareAudioCapture?: UcrPrepareAudioCapture;
+  #audioCapture: UcrPreparedAudioCapture | null = null;
   #currentSources: UcrEndpointMediaSources | null = null;
   #codecRecoveryAttempts = 0;
   #lastCodecFailureAt = 0;
@@ -607,9 +615,11 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
   constructor(
     onError: (error: unknown) => void = () => {},
     layeredCamera = false,
+    prepareAudioCapture?: UcrPrepareAudioCapture,
   ) {
     this.#onError = onError;
     this.#layeredCamera = layeredCamera;
+    this.#prepareAudioCapture = prepareAudioCapture;
   }
 
   async start(
@@ -706,13 +716,25 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     for (const encoder of this.#encoders.splice(0)) {
       try { encoder.close(); } catch (_) { /* already closed */ }
     }
+    this.#audioCapture?.stop();
+    this.#audioCapture = null;
   }
 
   async #attach(sources: UcrEndpointMediaSources, generation: number): Promise<void> {
     const audio = sources.stream.getAudioTracks()[0];
     const video = sources.cameraStream.getVideoTracks()[0];
     const screen = sources.screenStream?.getVideoTracks()[0];
-    if (audio) this.#capture(audio, "audio", undefined, generation);
+    if (audio) {
+      // Keep the existing authenticated source/stream owner. The optional
+      // endpoint-local graph does not re-encode or publish any frames itself.
+      try {
+        this.#audioCapture = this.#prepareAudioCapture?.(audio, () => {
+          if (generation === this.#generation && this.#emit && this.#currentSources)
+            void this.updateSources(this.#currentSources).catch(this.#onError);
+        }) ?? null;
+      } catch { this.#audioCapture = null; }
+      this.#capture(this.#audioCapture?.track ?? audio, "audio", undefined, generation, false, false, audio);
+    }
     if (video || screen) await ucrProbeH264Hardware();
     if (generation !== this.#generation) return;
     if (video) {
@@ -753,10 +775,11 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     generation: number,
     accelerated = false,
     temporal = false,
+    physicalAudio?: MediaStreamTrack,
   ): void {
     const b = browser();
     const processor = new b.MediaStreamTrackProcessor!({track});
-    const streamId = this.#qualifyStream(track.id);
+    const streamId = this.#qualifyStream(physicalAudio?.id ?? track.id);
     if (!streamId) throw new Error("media track must have stream identity");
     const instant = source === "camera" && !this.#layeredCamera
       ? b.UcrWebCodecs?.HardwareVideoPipeline?.instantFirstFrameConfig : undefined;
@@ -781,6 +804,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     };
     const emitChunkFor = (encodedStreamId: string) => (chunk: EncodedChunkLike, metadata?: ChunkMetadata) => {
       if (generation !== this.#generation || !this.#emit) return;
+      if (physicalAudio && (physicalAudio.readyState === "ended" || physicalAudio.enabled === false && track !== physicalAudio)) return;
       if (chunk.byteLength < 1 || chunk.byteLength > MAX_CAPTURE_FRAME_BYTES) {
         this.#onError(new Error("WebCodecs frame exceeds bounded E2EE payload"));
         return;

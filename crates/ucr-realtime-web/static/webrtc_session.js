@@ -12,7 +12,9 @@ function ucrBindDenoise(pc,sender,input){
   const controller=new AbortController();
   const binding=pc.__ucrMicBinding=microphoneBinding={pc,controller,signal:controller.signal,input,sender,status:"loading",
     current:()=>microphoneBinding===binding&&pc===peer&&input.readyState==="live"&&
-      ucrLocalTrackFor("audio")===input};
+      ucrLocalTrackFor("audio")===input,
+    shouldRestore:()=>input.readyState==="live"&&ucrLocalTrackFor("audio")===input,
+    noiseRequested:()=>$("denoise").value!=="off"};
   input.addEventListener("ended",()=>{if(microphoneBinding===binding)ucrStopDenoise();},
     {once:true,signal:controller.signal});
   import("./audio_denoise.js").then(m=>m.connectDenoise(binding)).catch(()=>{binding.status="bypass";});
@@ -6689,6 +6691,8 @@ function ucrAudioDiagnostics(){
   const st=ucrInputLevelState;
   const element=typeof ucrNativeRtpAudio!=="undefined"?ucrNativeRtpAudio:null;
   const elementTrack=element&&element.srcObject&&element.srcObject.getAudioTracks?element.srcObject.getAudioTracks()[0]:null;
+  const graphStatus=track&&typeof window.ucrDenoiseCaptureStatus==="function"?window.ucrDenoiseCaptureStatus(track):"off";
+  const effectiveDenoise=microphoneBinding?.status??(graphStatus!=="off"?graphStatus:settings.noiseSuppression?"browser":"off");
   return {
     transport:ucrNativeRtpMode?"native-e2ee-rtp":"e2ee-datachannel",
     input:track?{state:track.readyState,enabled:track.enabled,muted:track.muted,
@@ -6701,7 +6705,7 @@ function ucrAudioDiagnostics(){
       lastNonSilentAgoMs:st.lastNonSilentAt?Date.now()-st.lastNonSilentAt:null,rebinds:st.rebinds,
       analyserBound:!!(audioLevelSource&&audioLevelSource.mediaStream&&audioLevelSource.mediaStream.getAudioTracks()[0]===track&&track),
       contextState:audioLevelContext?audioLevelContext.state:"none",contextSampleRate:audioLevelContext?audioLevelContext.sampleRate:null},
-    denoise:typeof microphoneBinding!=="undefined"?microphoneBinding?.status??"off":"off",
+    denoise:["loading","rnnoise","bypass","browser","off"].includes(effectiveDenoise)?effectiveDenoise:"off",
     rtpAudioSenders:ucrNativeRtpMode&&peer?peer.getTransceivers().filter(t=>t.receiver.track?.kind==="audio").map(t=>({
       direction:t.currentDirection||t.direction,trackState:t.sender.track?t.sender.track.readyState:"none",
       publishesCurrentTrack:!!track&&(t.sender.track===track||!!t.sender.track&&peer.__ucrMicBinding?.input===track&&peer.__ucrMicBinding.output===t.sender.track)})):null,

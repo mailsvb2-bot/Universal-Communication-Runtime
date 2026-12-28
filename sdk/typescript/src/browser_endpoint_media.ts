@@ -10,6 +10,7 @@ import {
   UcrBrowserWebCodecsProducer,
   ucrBrowserMediaPath,
   ucrWebCodecsSupported,
+  type UcrPrepareAudioCapture,
 } from "./browser_webcodecs_media.ts";
 
 /**
@@ -40,6 +41,7 @@ export interface UcrBrowserEndpointMediaOptions {
    * Disabled by default to avoid a second encoder on phones.
    */
   readonly enableCameraLayerPair?: boolean;
+  readonly prepareAudioCapture?: UcrPrepareAudioCapture;
 }
 
 export function createUcrBrowserEndpointMediaAdapter(
@@ -88,7 +90,7 @@ export function createUcrBrowserEndpointMediaAdapter(
   return createUcrPortableEndpointMediaAdapter({
     bridge: options.bridge,
     producer: new UcrBrowserWebCodecsProducer(
-      codecError("PRODUCER"), options.enableCameraLayerPair === true,
+      codecError("PRODUCER"), options.enableCameraLayerPair === true, options.prepareAudioCapture,
     ),
     consumer: new UcrBrowserWebCodecsConsumer({
       videoCanvas: remoteVideoCanvas,

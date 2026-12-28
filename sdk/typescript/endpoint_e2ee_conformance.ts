@@ -3332,6 +3332,48 @@ try {
     else Reflect.deleteProperty(globalThis, "ucrEncryptedTransportBufferedAmount");
   }
 
+  // Execute the actual producer with one physical microphone, its prepared
+  // endpoint-local capture, and the same authenticated stream on fallback.
+  {
+    const beforeTrackProcessor = Object.getOwnPropertyDescriptor(globalThis,"MediaStreamTrackProcessor")!;
+    const beforeAudioEncoder = Object.getOwnPropertyDescriptor(globalThis,"AudioEncoder")!;
+    const raw = {id:"physicalMic",enabled:true,readyState:"live"};
+    const processed = {id:"filteredMic",enabled:true,readyState:"live"};
+    let cleanup = 0, attaches = 0, recover: (()=>void) | undefined;
+    const readers: string[] = [], published: string[] = [], audioErrors: unknown[] = [];
+    Object.defineProperty(globalThis,"MediaStreamTrackProcessor",{configurable:true,value:class {
+      readonly readable;
+      constructor({track}:{track:typeof raw}) {
+        readers.push(track.id);let n=0;
+        this.readable={getReader:()=>({async read(){return n++<3?{done:false,value:{timestamp:n*10_000,sampleRate:48000,numberOfChannels:1,numberOfFrames:480,copyTo(samples:Float32Array){samples.fill(0.1);},close(){}}}:{done:true};},async cancel(){}})};
+      }
+    }});
+    Object.defineProperty(globalThis,"AudioEncoder",{configurable:true,value:class {
+      readonly encodeQueueSize=0; readonly out:(chunk:unknown)=>void;
+      constructor({output}:{output:(chunk:unknown)=>void}){this.out=output;}
+      configure(){}
+      encode(frame:{timestamp:number}){this.out({timestamp:frame.timestamp,byteLength:2,type:"key",copyTo(out:Uint8Array){out.set([1,2]);}});}
+      close(){} async flush(){}
+    }});
+    const producer=new UcrBrowserWebCodecsProducer(err=>audioErrors.push(err),false,(track,callback)=>{
+      assert.equal(track.id,raw.id);recover=callback;
+      return attaches++===0?{track:processed as MediaStreamTrack,stop(){cleanup++;}}:null;
+    });
+    try {
+      await producer.start({stream:{getAudioTracks:()=>[raw]},cameraStream:{getVideoTracks:()=>[]},screenStream:null} as any,
+        f=>{assert.equal(f.mediaKind,"audio");published.push(f.streamId);});
+      for(let spin=0;spin<40;spin++)await Promise.resolve();
+      assert.deepEqual(readers,[processed.id]);assert.ok(published.length>0);
+      recover!();
+      for(let spin=0;spin<80;spin++)await Promise.resolve();
+      assert.deepEqual(readers,[processed.id,raw.id]);assert.equal(cleanup,1);
+      assert.equal(new Set(published).size,1,"capture fallback must preserve the physical stream identity");
+      assert.ok(published.length>3,"raw audio continued after fallback");
+      assert.deepEqual(audioErrors,[]);
+    } finally {await producer.stop();Object.defineProperty(globalThis,"MediaStreamTrackProcessor",beforeTrackProcessor);Object.defineProperty(globalThis,"AudioEncoder",beforeAudioEncoder);}
+    assert.equal(cleanup,1);
+  }
+
   // A revoked screen source must never re-attach after an earlier async reader
   // cancellation finishes. This exercises the real producer's updateSources.
   captureCount = 12;

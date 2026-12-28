@@ -1566,6 +1566,49 @@ const done = arguments[arguments.length - 1];
                     f"{blocked_upgrade_browser!r}"
                 )
 
+        # A real Chrome AudioWorklet receives a synthetic local cabin hum.
+        # This is a deterministic DSP/continuity check, not a human speech MOS test.
+        acoustic_graph_probe = {"exercised": False}
+        if args.browser == "chrome":
+            acoustic_graph_probe = execute_async(
+                base,
+                r"""
+const done=arguments[arguments.length-1];
+(async()=>{
+  const {createDenoiseCapture,refreshDenoiseCapture,denoiseCaptureStatus}=await import("/audio_denoise.js");
+  const ctx=new AudioContext({sampleRate:48000,latencyHint:"interactive"});
+  let graph,osc,physical,analysisSource;
+  try {
+    await ctx.resume();
+    if(ctx.state!=="running"||ctx.sampleRate!==48000)throw Error("48k audio context unavailable");
+    const source=ctx.createMediaStreamDestination();source.channelCount=1;
+    osc=ctx.createOscillator();osc.frequency.value=30;
+    const gain=ctx.createGain();gain.gain.value=0.25;osc.connect(gain).connect(source);osc.start();
+    physical=source.stream.getAudioTracks()[0];let enabled=false,recoveries=0;
+    graph=createDenoiseCapture(physical,ctx,()=>enabled,()=>recoveries++);
+    if(!graph)throw Error("stable microphone capture unavailable");
+    const output=graph.track;
+    analysisSource=ctx.createMediaStreamSource(new MediaStream([output]));
+    const analyser=ctx.createAnalyser();analyser.fftSize=2048;
+    const silent=ctx.createGain();silent.gain.value=0;analysisSource.connect(analyser).connect(silent).connect(ctx.destination);
+    const pause=ms=>new Promise(r=>setTimeout(r,ms));
+    const rms=()=>{const v=new Float32Array(analyser.fftSize);analyser.getFloatTimeDomainData(v);return Math.sqrt(v.reduce((a,x)=>a+x*x,0)/v.length);};
+    await pause(500);const raw=rms();
+    enabled=true;await refreshDenoiseCapture(physical);await pause(600);
+    const neural=denoiseCaptureStatus(physical),filtered=rms();
+    enabled=false;await refreshDenoiseCapture(physical);await pause(500);const restored=rms();
+    const stable=output===graph.track&&output.readyState==="live"&&physical.readyState==="live";
+    if(!(raw>0.04&&neural==="rnnoise"&&filtered<raw*0.4&&restored>raw*0.65&&stable&&recoveries===0))
+      throw Error(JSON.stringify({raw,neural,filtered,restored,stable,recoveries}));
+    graph.stop();if(output.readyState!=="ended"||physical.readyState!=="live")throw Error("capture stop touched physical source");
+    return {ok:true,exercised:true,rawRms:raw,filteredRms:filtered,restoredRms:restored,stableTrack:stable,recoveries};
+  } finally {graph?.stop();analysisSource?.disconnect();osc?.stop();physical?.stop();await ctx.close();}
+})().then(done).catch(error=>done({ok:false,exercised:true,error:String(error)}));
+""",
+            )
+            if not isinstance(acoustic_graph_probe, dict) or acoustic_graph_probe.get("ok") is not True:
+                raise RuntimeError(f"Chrome real acoustic graph regression failed: {acoustic_graph_probe!r}")
+
         branding_failures = []
         if probe.get("brandName") != "UCR Browser Probe":
             branding_failures.append("brandName")
@@ -1647,6 +1690,7 @@ const done = arguments[arguments.length - 1];
             "call_layouts": call_layouts,
             "full_hd_local_codec_probe": full_hd_codec_probe,
             "full_hd_local_codec_probe_kind": "real-browser-synthetic-frame-no-network",
+            "acoustic_graph_probe": acoustic_graph_probe,
             "endpoint_media_installer": {
                 "module_imported": media_installer_verified,
                 "no_authority_fails_closed": media_installer_probe.get("noAuthorityRejected") is True,

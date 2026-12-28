@@ -1845,14 +1845,17 @@ ui.soundUnlock.addEventListener("click",()=>{
     }).catch(e=>{if(sessionActive)ui.status.textContent="Audio playback failed: "+e.message;});
   }
 });
-ui.micToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getAudioTracks()[0];if(!track){await ensureLocalTrack("audio");ucrRememberRecoveryDevices();return;}track.enabled=!track.enabled;if(microphoneBinding?.output)microphoneBinding.output.enabled=track.enabled;ucrRememberRecoveryDevices();applyToggleLabels();}catch(e){ui.status.textContent="Microphone failed: "+e.message;}});
+ui.micToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getAudioTracks()[0];if(!track){await ensureLocalTrack("audio");ucrRememberRecoveryDevices();return;}track.enabled=!track.enabled;if(microphoneBinding?.output)microphoneBinding.output.enabled=track.enabled;void import("./audio_denoise.js").then(m=>m.syncDenoiseCaptureMute(track)).catch(()=>{});ucrRememberRecoveryDevices();applyToggleLabels();}catch(e){ui.status.textContent="Microphone failed: "+e.message;}});
 $("denoise").addEventListener("change",async()=>{
   const input=ucrLocalTrackFor("audio");
   if(!input)return;
-  const auto=$("denoise").value==="auto";
   try{
-    const constraints=input.getConstraints?.()??{};
-    await input.applyConstraints({...constraints,noiseSuppression:auto&&!(peer?.__ucrNativeRtpTransforms&&typeof AudioWorkletNode!=="undefined")});
+    // Keep browser noise reduction until the neural processor actually owns
+    // the outgoing track. The shared ordered controller restores it on failure.
+    const {setBrowserNoiseSuppression,refreshDenoiseCapture}=await import("./audio_denoise.js");
+    if(input!==ucrLocalTrackFor("audio"))return;
+    await setBrowserNoiseSuppression(input,$("denoise").value==="auto");
+    if(input===ucrLocalTrackFor("audio"))void refreshDenoiseCapture(input);
   }catch(_){}
   if(input===ucrLocalTrackFor("audio")&&peer?.__ucrNativeRtpTransforms){
     try{await ucrPublishLocalTracks("audio");}

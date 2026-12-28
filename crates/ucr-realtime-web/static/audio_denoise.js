@@ -13,14 +13,39 @@ function loadModel() {
     });
 }
 
+// A physical track has exactly one ordered constraint transition. A delayed
+// disable from an old worklet cannot win over a later fallback or user choice.
+const noiseTransitions = new WeakMap();
+export function setBrowserNoiseSuppression(input, enabled) {
+  if (!input || typeof input.applyConstraints !== "function") return Promise.resolve(false);
+  const previous = noiseTransitions.get(input) ?? Promise.resolve();
+  const pending = previous.catch(() => {}).then(async () => {
+    if (input.readyState === "ended") return false;
+    if (input.getSettings?.().noiseSuppression === enabled) return true;
+    try {
+      await input.applyConstraints({...input.getConstraints?.(),noiseSuppression:enabled});
+      return input.getSettings?.().noiseSuppression === enabled;
+    } catch { return false; }
+  });
+  noiseTransitions.set(input,pending);
+  return pending;
+}
+
 export async function connectDenoise(binding) {
   const {input, sender, current, signal} = binding;
   if (!current() || signal.aborted || sender.track !== input) return;
   const context = new AudioContext({sampleRate:48000, latencyHint:"interactive"});
   let source, node, destination, closed = false;
+  // The user's choice is read at the time of return, not captured when the
+  // worklet was created. Keep AEC/AGC and the selected device unchanged.
+  function restore() {
+    if (binding.shouldRestore?.() === false) return Promise.resolve(false);
+    return setBrowserNoiseSuppression(input,binding.noiseRequested?.() !== false);
+  }
   function close() {
     if (closed) return;
     closed = true;
+    void restore();
     context.onstatechange = null;
     source?.disconnect();
     node?.disconnect();
@@ -33,6 +58,9 @@ export async function connectDenoise(binding) {
   async function bypass() {
     if (closed || binding.status === "bypass") return;
     binding.status = "bypass";
+    // Restore even if the raw replacement fails and the graph must stay in
+    // pass-through mode. Do not wait on browser constraints before resuming.
+    void restore();
     node?.port.postMessage("bypass");
     if (current() && binding.output && sender.track === binding.output) {
       // If replacement fails, keep the pass-through graph connected.
@@ -72,10 +100,8 @@ export async function connectDenoise(binding) {
     binding.status = "rnnoise";
     // Avoid cascading two suppressors. Preserve the selected physical
     // device, echo cancellation, gain control and all other constraints.
-    if (input.getSettings?.().noiseSuppression) {
-      try {
-        await input.applyConstraints({...input.getConstraints(),noiseSuppression:false});
-      } catch { /* Some microphones have fixed hardware processing. */ }
+    if (current() && !closed && binding.status === "rnnoise") {
+      await setBrowserNoiseSuppression(input,false);
     }
   } catch {
     await bypass();
@@ -116,3 +142,99 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
+
+// The WebCodecs producer has no RTCRtpSender. Give it a stable audio track
+// with a direct path immediately and switch the graph internally once the
+// same RNNoise worklet is ready. Camera/encoder ownership is unchanged.
+const captureGraphs = new WeakMap();
+const unusableCaptureTracks = new WeakSet();
+const workletModules = new WeakMap();
+function loadWorklet(context) {
+  let pending = workletModules.get(context);
+  if (!pending) {
+    pending = context.audioWorklet.addModule("/audio_denoise_worklet.js").catch(error=>{
+      workletModules.delete(context);throw error;
+    });
+    workletModules.set(context,pending);
+  }
+  return pending;
+}
+export function syncDenoiseCaptureMute(input) {
+  const graph=captureGraphs.get(input);
+  if(graph)graph.track.enabled=input.enabled;
+}
+export function refreshDenoiseCapture(input) {
+  return captureGraphs.get(input)?.refresh();
+}
+export function denoiseCaptureStatus(input) {
+  return captureGraphs.get(input)?.status??"off";
+}
+export function createDenoiseCapture(input, context, noiseRequested, onUnavailable) {
+  if (!input || input.readyState==="ended" || typeof AudioWorkletNode==="undefined" || unusableCaptureTracks.has(input)) return null;
+  if(captureGraphs.has(input))return null;
+  let ownContext=false;
+  // Playback may run at 44.1 kHz. A dedicated 48 kHz capture graph is
+  // permitted only if already running; never await a gesture to send speech.
+  if(!context||context.state!=="running"||context.sampleRate!==48000){
+    try{context=new AudioContext({sampleRate:48000,latencyHint:"interactive"});ownContext=true;}
+    catch{return null;}
+    if(context.state!=="running"||context.sampleRate!==48000){void context.close().catch(()=>{});return null;}
+  }
+  let source,destination,node,closed=false,generation=0;
+  try {
+    source=context.createMediaStreamSource(new MediaStream([input]));
+    destination=context.createMediaStreamDestination();destination.channelCount=1;
+    source.connect(destination);
+  } catch { source?.disconnect();if(ownContext)void context.close().catch(()=>{});return null; }
+  const track=destination.stream.getAudioTracks()[0];
+  track.enabled=input.enabled;
+  let direct=true;
+  const restore=()=>setBrowserNoiseSuppression(input,noiseRequested()!==false);
+  const raw=()=>{
+    if(!direct){source.disconnect();source.connect(destination);direct=true;}
+    if(node){node.onprocessorerror=null;node.port.onmessage=null;node.disconnect();node.port.close();node=null;}
+  };
+  const stop=()=>{
+    if(closed)return;closed=true;generation++;
+    context.removeEventListener?.("statechange",stateChanged);
+    input.removeEventListener?.("ended",stop);
+    if(captureGraphs.get(input)===graph)captureGraphs.delete(input);
+    source.disconnect();if(node){node.onprocessorerror=null;node.port.onmessage=null;node.disconnect();node.port.close();}
+    track.stop();if(ownContext)void context.close().catch(()=>{});void restore();
+  };
+  const stateChanged=()=>{
+    if(closed||context.state==="running")return;
+    // A suspended/closed graph itself cannot carry speech. Reuse the existing
+    // producer recovery just once; the next attach uses the physical track.
+    unusableCaptureTracks.add(input);graph.status="bypass";void restore();stop();onUnavailable();
+  };
+  const refresh=async()=>{
+    const epoch=++generation;
+    if(closed)return;
+    raw();graph.status=noiseRequested()!==false?"loading":"off";
+    void restore();
+    if(noiseRequested()===false)return;
+    try {
+      const [module]=await Promise.all([loadModel(),loadWorklet(context)]);
+      if(closed||generation!==epoch||context.state!=="running"||noiseRequested()===false)return;
+      const worklet=new AudioWorkletNode(context,"ucr-rnnoise",{channelCount:1,channelCountMode:"explicit",outputChannelCount:[1],processorOptions:{module}});
+      node=worklet;
+      const fallback=()=>{
+        if(closed||generation!==epoch||node!==worklet)return;
+        ++generation;raw();graph.status="bypass";void restore();
+      };
+      node.onprocessorerror=fallback;node.port.onmessage=fallback;
+      // No duplicate contribution and no new capture/transceiver. The output
+      // track and its timestamp owner remain stable for the whole graph life.
+      source.disconnect();direct=false;source.connect(node).connect(destination);
+      graph.status="rnnoise";
+      await setBrowserNoiseSuppression(input,false);
+    } catch { if(!closed&&generation===epoch){raw();graph.status="bypass";void restore();} }
+  };
+  const graph={track,stop,refresh,status:"loading"};
+  captureGraphs.set(input,graph);
+  context.addEventListener?.("statechange",stateChanged);
+  input.addEventListener?.("ended",stop,{once:true});
+  void refresh();
+  return graph;
+}
