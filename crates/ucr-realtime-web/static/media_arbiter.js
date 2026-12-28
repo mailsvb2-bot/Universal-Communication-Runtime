@@ -78,17 +78,48 @@ export function observeSpeech(previous, raw) {
     previous.sender !== raw.audioSender || previous.repair !== raw.repair;
   let loss = reset ? null : previous.loss;
   let severeSince = reset ? null : previous.severeSince;
+  let zeroReports = reset ? 0 : previous.zeroReports ?? 0;
   if (raw.pairId && raw.audioSender && raw.fresh && !raw.echo &&
       Number.isFinite(raw.loss) && raw.loss >= 0 && raw.loss <= 1) {
     loss = loss === null ? raw.loss : 0.35 * raw.loss + 0.65 * loss;
+    // A positive EWMA multiplied by 0.65 never reaches exact zero in
+    // practice. Retire only the tail below half an RTCP fraction-lost
+    // unit after three independent zero reports. Never round a loss away.
+    zeroReports = raw.loss === 0 ? Math.min(3, zeroReports + 1) : 0;
+    if (zeroReports === 3 && loss < 0.5 / 256) loss = 0;
     severeSince = raw.loss > 0.15 ? (severeSince ?? raw.now) : null;
   }
-  return { pairId: raw.pairId, sender: raw.audioSender, repair: raw.repair, loss, severeSince };
+  return { pairId: raw.pairId, sender: raw.audioSender, repair: raw.repair, loss, severeSince, zeroReports };
 }
 
-// Tier readiness is cumulative only while each tier fits continuously.
-export function stableTier(current, candidate, readySince, now) {
-  while (candidate > current && now - readySince[candidate] < 10000) candidate--;
+// Promotion needs headroom for the complete wire cost of the candidate tier.
+// A recent repair, missing feedback or a busy encoder keeps the normal hold.
+export function computeTierHoldMs({
+  bwe, requiredWireBps, smoothedSpeechLoss = 0, videoLoss = 0, rttMs = null,
+  localAudioHealthy = true, hwVideoActive = false, cpuLimited = false, sinceRepairMs = Infinity,
+}) {
+  const pristine = localAudioHealthy && !cpuLimited && smoothedSpeechLoss === 0 && videoLoss === 0 &&
+    Number.isFinite(rttMs) && rttMs > 0 && rttMs <= 80 && sinceRepairMs > 8000 &&
+    Number.isFinite(bwe) && Number.isFinite(requiredWireBps) && requiredWireBps > 0 &&
+    bwe >= requiredWireBps * 1.6;
+  return pristine ? (hwVideoActive ? 1500 : 2500) : 10000;
+}
+
+// A startup or repair ceiling may still bind an otherwise HD tier.
+export function selectPremiumVoiceBps({
+  basePlannedBps, bwe, smoothedSpeechLoss = 0, videoLoss = 0, localAudioHealthy = true,
+  queuePressure = false, targetVideoTier = 0, videoCapBps = targetVideoTier >= 3 ? 700000 : 0,
+}) {
+  return localAudioHealthy && !queuePressure && smoothedSpeechLoss === 0 && videoLoss === 0 &&
+    targetVideoTier >= 3 && videoCapBps >= 700000 && Number.isFinite(bwe) && bwe >= 1500000
+    ? 96000 : Math.min(basePlannedBps, 64000);
+}
+
+// A tier can earn the normal window continuously even if it loses the
+// accelerated one. Time spent on a marginal path never counts as pristine.
+export function stableTier(current, candidate, readySince, now, fastReadyAt = []) {
+  while (candidate > current && now - readySince[candidate] < 10000 &&
+      now < (fastReadyAt[candidate] ?? Infinity)) candidate--;
   return candidate;
 }
 
@@ -181,6 +212,7 @@ export function baseCadence({bwe, voiceReserve, overheadPerFrame, repairing,
 }
 
 export const UcrMediaArbiter = Object.freeze({
+  computeTierHoldMs, selectPremiumVoiceBps,
   Mode, observeSpeech, stableTier, normalizeMetrics, stepArbiter, baseCadence, primedCadenceLimit,
   VOICE_HEADER_BYTES, computeVoiceWireBps, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
 });
