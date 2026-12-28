@@ -1,5 +1,8 @@
 # Private call handover
 
+For route-local send delay, NetEq and FEC counters, see the
+[network adaptation notes and upstream sources (Russian)](rtc-network-adaptation.ru.md).
+
 The browser, HTTP gateway and Realtime service must be upgraded together.
 Version R16 sends the current `offer_id` on WebRTC restart, answer, ICE and
 close. A successful restart rotates it. The field is optional on the protobuf
