@@ -2113,6 +2113,7 @@ runInNewContext(rosterCode +
   "\nthis.updateSpeaker = updateReceiveActiveSpeaker;" +
   "\nthis.resetRoster = resetReceiveRoster;" +
   "\nthis.planRoster = planReceiveSubscriptions;" +
+  "\nthis.applyRoster = applyReceiveSubscriptions;" +
   "\nthis.validRoster = validReceiveRoster;",
   rosterCtx);
 await rosterCtx.syncRoster();
@@ -2180,6 +2181,7 @@ const svcStreams = svcLayers.map(streamId => ({sourceId: "bob", sourceDeviceId: 
 const svcAdapter = {
   getVerifiedReceiveVideoStreams: () => svcStreams,
   getActiveReceiveVideoStreams: () => svcStreams.slice(0, 1),
+  prepareReceiveTemporalUpgrade() {},
 };
 for (const [stage, count] of [["video_1080p", 3], ["video_720p", 2], ["video_480p", 1],
   ["video_low_fps", 1], ["audio", 0]] as const) {
@@ -2193,6 +2195,45 @@ assert.deepEqual(selectedVideoIds(rosterCtx.planRoster(sourceList.slice(1), "bob
   ...svcAdapter, getVerifiedReceiveVideoStreams: () => svcStreams.map((item, index) =>
     index === 1 ? {...item, sourceDeviceId: "other-device"} : item),
 })), [null], "a layer authenticated on a different device cannot qualify this camera");
+// The actual browser subscription owner fences restored layers before a
+// request goes on the wire and asks for a clean reference only after ACK.
+{
+  const saved = {...rosterCtx};
+  const source = sourceList.slice(1);
+  const events: string[] = [];
+  let acknowledge: (() => void) | undefined;
+  const gate = new Promise<void>(resolve => { acknowledge = resolve; });
+  rosterCtx.appliedAdaptiveQuality = JSON.stringify({stage: "video_480p"});
+  rosterCtx.receiveSubscriptionFingerprint = JSON.stringify(rosterCtx.planRoster(source, "bob", svcAdapter));
+  rosterCtx.appliedAdaptiveQuality = JSON.stringify({stage: "video_1080p"});
+  rosterCtx.e2eeAdapter = () => ({...svcAdapter,
+    prepareReceiveTemporalUpgrade(_source: string, stream: string) { events.push("fence:" + stream); }});
+  rosterCtx.window = {ucrRequestRemoteVideoKeyframe() { events.push("keyframe"); }};
+  rosterCtx.api = async (_path: string, payload: any) => {
+    events.push("request");
+    assert.deepEqual(selectedVideoIds(payload.subscriptions), svcLayers);
+    await gate;
+    return {ok: true, json: async () => ({ok: true})};
+  };
+  const transaction = rosterCtx.applyRoster(source, "bob", 0, rosterClaims, rosterChannel);
+  assert.deepEqual(events, ["fence:" + svcLayers[1], "fence:" + svcLayers[2], "request"]);
+  acknowledge?.();
+  await transaction;
+  assert.equal(events.at(-1), "keyframe", "only an acknowledged upgrade requests the reference");
+  assert.deepEqual(selectedVideoIds(JSON.parse(rosterCtx.receiveSubscriptionFingerprint)), svcLayers);
+  rosterCtx.appliedAdaptiveQuality = JSON.stringify({stage: "video_480p"});
+  const before = JSON.stringify(rosterCtx.planRoster(source, "bob", svcAdapter));
+  rosterCtx.receiveSubscriptionFingerprint = before;
+  rosterCtx.appliedAdaptiveQuality = JSON.stringify({stage: "video_1080p"});
+  events.length = 0;
+  rosterCtx.api = async () => ({ok: false, status: 403});
+  await assert.rejects(rosterCtx.applyRoster(source, "bob", 0, rosterClaims, rosterChannel),
+    /canonical receive subscriptions rejected/);
+  assert.deepEqual(events, ["fence:" + svcLayers[1], "fence:" + svcLayers[2]],
+    "a rejected subscription must not release the fence or request an unauthorized reference");
+  assert.equal(rosterCtx.receiveSubscriptionFingerprint, before);
+  Object.assign(rosterCtx, saved);
+}
 rosterCtx.appliedAdaptiveQuality = JSON.stringify({stage: "audio"});
 const audioFallback = rosterCtx.planRoster(sourceList.slice(1), "bob", layerAdapter);
 assert.equal(audioFallback.some((x: any) => x.media_kind === 2), false,
@@ -3816,7 +3857,7 @@ const inbound = new UcrPortableEndpointMediaAdapter({
   authorizeFrame: () => true, authorizePublish: () => true,
 });
 const inboundWire = (sequence: bigint, principalId: string,
-  mediaKind: "audio" | "video" = "video", keyframe = true, streamId = "camera") =>
+  mediaKind: "audio" | "video" = "video", keyframe = true, streamId = "camera", mediaTimestamp = sequence) =>
   encodeSfuForwardEnvelopeWire({frame: {
     header: {
       tenantId: "tenant", namespaceId: null, callId: "call", groupId: "group",
@@ -3824,7 +3865,7 @@ const inboundWire = (sequence: bigint, principalId: string,
       streamId, negotiationRef: "current", negotiationGeneration: 1n,
       cryptoEpoch: 3n, cryptoStateRef: "state", cryptoSuite: "ucr.v1",
       headerVersion: 2, mediaKind, videoSourceKind: mediaKind === "video" ? "camera" : null,
-      sequence, mediaTimestamp: sequence, keyframe: mediaKind === "video" && keyframe,
+      sequence, mediaTimestamp, keyframe: mediaKind === "video" && keyframe,
     },
     nonce: new Uint8Array(24), ciphertext: Uint8Array.of(1),
     sourceSignature: {keyId: "trusted", algorithmId: "ed25519",
@@ -3954,8 +3995,9 @@ assert.match(ucrNewMediaSessionId(), /^[a-f0-9]{8}$/);
   assert.equal(metrics.videoDeltaDiscardedAfterGap,before.videoDeltaDiscardedAfterGap+2);
   assert.equal(metrics.videoKeyframeResyncs,before.videoKeyframeResyncs+1);
   await receiver.onEnvelope(inboundWire(7n,"alice","audio",false));
-  const sendLayer = (tid: number, sequence: bigint, key = false) =>
-    receiver.onEnvelope(inboundWire(sequence, "alice", "video", key, svcLayers[tid]));
+  let temporalTimestamp = 0n;
+  const sendLayer = (tid: number, sequence: bigint, key = false, timestamp = ++temporalTimestamp) =>
+    receiver.onEnvelope(inboundWire(sequence, "alice", "video", key, svcLayers[tid], timestamp));
   played.length = 0;
   await sendLayer(0, 1n, true);
   await sendLayer(2, 1n);
@@ -3963,12 +4005,40 @@ assert.match(ucrNewMediaSessionId(), /^[a-f0-9]{8}$/);
   await assert.rejects(sendLayer(1, 1n), /replayed endpoint media frame/);
   await sendLayer(0, 2n);
   assert.deepEqual(played, [1n, 1n, 1n, 2n], "each layer has its own replay cursor");
+  // An intentional subscription upgrade fences only the returned suffix.
+  receiver.prepareReceiveTemporalUpgrade("alice", svcLayers[1]);
+  await sendLayer(0, 3n);
   await sendLayer(1, 3n);
   await sendLayer(2, 2n);
-  assert.equal(played.length, 4, "all layers wait for the missing reference");
-  await sendLayer(0, 3n, true);
+  await sendLayer(0, 4n);
+  assert.deepEqual(played.slice(4), [3n, 4n],
+    "missing enhancement references never stop independently decodable base video");
+  await assert.rejects(sendLayer(1, 3n), /replayed endpoint media frame/,
+    "a fenced enhancement still advances the original authenticated replay cursor");
+  await sendLayer(0, 5n, true);
   await sendLayer(1, 4n);
-  assert.deepEqual(played.slice(4), [3n, 4n], "one verified base key repairs all layers");
+  await sendLayer(2, 3n);
+  assert.deepEqual(played.slice(6), [5n, 4n, 3n], "verified base key restores enhancement without resetting replay");
+  // A real upper layer gap must not block base or an unaffected lower layer,
+  // even without any local subscription hint. A base gap still fences all.
+  await sendLayer(2, 5n);
+  await sendLayer(0, 6n);
+  await sendLayer(1, 5n);
+  assert.deepEqual(played.slice(9), [6n, 5n]);
+  await sendLayer(0, 8n);
+  await sendLayer(1, 6n);
+  assert.deepEqual(played.slice(9), [6n, 5n], "actual base loss still blocks every dependent layer");
+  await sendLayer(0, 9n, true);
+  await sendLayer(1, 7n);
+  assert.deepEqual(played.slice(11), [9n, 7n]);
+  receiver.prepareReceiveTemporalUpgrade("alice", svcLayers[1]);
+  await sendLayer(1, 8n);
+  await sendLayer(0, 10n, true, temporalTimestamp - 1n);
+  await sendLayer(1, 9n);
+  assert.deepEqual(played.slice(13), [10n], "a delayed base reference cannot release a newer enhancement fence");
+  await sendLayer(0, 11n, true);
+  await sendLayer(1, 10n);
+  assert.deepEqual(played.slice(14), [11n, 10n]);
   await receiver.stop();
 }
 

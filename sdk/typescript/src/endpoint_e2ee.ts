@@ -53,6 +53,9 @@ export interface UcrEndpointE2eeAdapterV1 {
   getReceiveMediaTelemetry?(): unknown | Promise<unknown>;
   getVerifiedReceiveVideoStreams?(): readonly UcrVerifiedReceiveVideoStream[];
   getActiveReceiveVideoStreams?(): readonly UcrVerifiedReceiveVideoStream[];
+  /** Fence a known enhancement stream before its authorized subscription is restored.
+   * Never changes the replay cursor, source authority or base decoder. */
+  prepareReceiveTemporalUpgrade?(sourceId: string, streamId: string): void;
   /** Endpoint-local keyframe request when a canonically admitted peer joins.
    * No authority, key material or media control is delegated to the caller. */
   requestPublishedVideoKeyframes?(): void;
@@ -105,7 +108,7 @@ export function resolveUcrEndpointE2eeAdapter(
       throw new Error("ucr.endpoint-e2ee.v1 receive telemetry must be a function");
     }
     for (const method of ["getVerifiedReceiveVideoStreams", "getActiveReceiveVideoStreams",
-                          "requestPublishedVideoKeyframes"]) {
+                          "requestPublishedVideoKeyframes", "prepareReceiveTemporalUpgrade"]) {
       if (value[method] !== undefined && typeof value[method] !== "function") {
         throw new Error("ucr.endpoint-e2ee.v1 authenticated stream inspection must be a function");
       }

@@ -16,8 +16,13 @@ import {
 // A single VP8 reference chain spans the three authenticated temporal streams.
 // Only codec queues share an ID. Sequence, signature and replay checks always
 // use the original stream ID, including its layer.
+function ucrTemporalEnhancementLayer(streamId: string): 1 | 2 | undefined {
+  const match = /-m[0-9a-f]{8}-svc([12])$/.exec(streamId);
+  return match?.[1] === "1" ? 1 : match?.[1] === "2" ? 2 : undefined;
+}
+
 export function ucrTemporalBaseStream(streamId: string): string {
-  return /-m[0-9a-f]{8}-svc[12]$/.test(streamId) ? streamId.slice(0, -5) : streamId;
+  return ucrTemporalEnhancementLayer(streamId) !== undefined ? streamId.slice(0, -5) : streamId;
 }
 
 /** Encrypted-send-queue latency bound. A video delta older than this in the
@@ -227,6 +232,7 @@ const ucrMediaStageMetrics = {
   videoExpired: 0, videoQueueFull: 0, videoKeyframeRequests: 0,
   videoSequenceGaps: 0, videoDeltaDiscardedAfterGap: 0, videoKeyframeResyncs: 0,
   videoLateReorderedDiscarded: 0,
+  videoEnhancementSequenceGaps: 0, videoEnhancementDeferred: 0,
   sendChannelClosed: 0, sendQueueCongested: 0, audioSendQueueCongested: 0,
   videoSendQueueCongested: 0, sendInvalidEnvelope: 0,
   sendUnexpectedFailure: 0, sendUnavailable: 0,
@@ -294,6 +300,12 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
   /** Verified video stream lost a reference frame: never feed undecodable
    * deltas to WebCodecs, but still authenticate and advance replay state. */
   readonly #videoAwaitKeyframe = new Set<string>();
+  // Lower temporal IDs never depend on a higher ID. A missing enhancement
+  // reference (including an intentional subscription omission) must not
+  // revoke the independently decodable base. Only a verified base keyframe
+  // can release a fenced enhancement suffix; replay cursors are not reset.
+  readonly #enhancementAwaitBase = new Map<string, {layer: 1 | 2; afterTimestamp: bigint | null}>();
+  readonly #temporalBaseReference = new Map<string, bigint>();
   /** Peer endpoints (principal/device) already offered one fresh local
    * reference frame after their first authenticated media arrived. */
   readonly #peersOfferedKeyframe = new Set<string>();
@@ -303,7 +315,9 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
   // parallel. Bounded by #pending/#maxPendingFrames, never a global queue.
   readonly #receiveTails = new Map<string, Promise<void>>();
   /** Endpoint-only, bounded authenticated video layer observations. */
-  readonly #verifiedVideoStreams = new Map<string, UcrVerifiedReceiveVideoStream>();
+  readonly #verifiedVideoStreams = new Map<string, {
+    metadata: UcrVerifiedReceiveVideoStream; decodeQueueKey: string;
+  }>();
   // Serialize emission for each stream: concurrent async authorization must never
   // reuse a media sequence/nonce or reorder authenticated frames.
   readonly #sendTails = new Map<string, Promise<void>>();
@@ -408,12 +422,32 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
   }
 
   getVerifiedReceiveVideoStreams(): readonly UcrVerifiedReceiveVideoStream[] {
-    return this.#active && !this.#retired ? [...this.#verifiedVideoStreams.values()] : [];
+    return this.#active && !this.#retired ? [...this.#verifiedVideoStreams.values()].map(row => row.metadata) : [];
   }
 
   getActiveReceiveVideoStreams(): readonly UcrVerifiedReceiveVideoStream[] {
     if (!this.#active || this.#retired) return [];
     return this.#consumer.getActiveReceiveVideoStreams?.() ?? [];
+  }
+
+  #fenceEnhancement(decodeQueueKey: string, layer: 1 | 2, timestamp: bigint | null = null): void {
+    const prior = this.#enhancementAwaitBase.get(decodeQueueKey);
+    const last = prior?.afterTimestamp ?? this.#temporalBaseReference.get(decodeQueueKey) ?? null;
+    this.#enhancementAwaitBase.set(decodeQueueKey, {
+      layer: prior?.layer === 1 || layer === 1 ? 1 : 2,
+      afterTimestamp: last === null || (timestamp !== null && timestamp > last) ? timestamp : last,
+    });
+  }
+
+  prepareReceiveTemporalUpgrade(sourceId: string, streamId: string): void {
+    const layer = ucrTemporalEnhancementLayer(streamId);
+    if (!this.#active || this.#retired || layer === undefined) return;
+    // Match only previously authenticated streams for this exact source and
+    // device-scoped decode queue. A local hint cannot admit a frame.
+    for (const {metadata, decodeQueueKey} of this.#verifiedVideoStreams.values()) {
+      if (metadata.sourceId === sourceId && metadata.streamId === streamId)
+        this.#fenceEnhancement(decodeQueueKey, layer);
+    }
   }
 
   /** Applies only local decoder/receive policy, after canonical authorization and MLS binding.
@@ -498,8 +532,9 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       const replayKey = [header.tenantId, header.callId, header.groupId,
         header.source.principalId, header.sourceDeviceId, header.cryptoEpoch.toString(),
         header.mediaKind, header.videoSourceKind ?? "", header.streamId].join("\u0000");
-      const decodeQueueKey = header.mediaKind === "video" && header.videoSourceKind === "camera"
-        ? ucrTemporalBaseStream(replayKey) : replayKey;
+      const enhancementLayer = header.mediaKind === "video" && header.videoSourceKind === "camera"
+        ? ucrTemporalEnhancementLayer(header.streamId) : undefined;
+      const decodeQueueKey = enhancementLayer !== undefined ? ucrTemporalBaseStream(replayKey) : replayKey;
       const last = this.#received.get(replayKey);
       const reservation = replayKey + "\u0000" + header.sequence.toString();
       const early = ucrReplayDecide(last, header.sequence);
@@ -540,8 +575,15 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       const priorVideo = header.mediaKind === "video" ? latest : undefined;
       if (!browserOrdersFrames && header.mediaKind === "video" && priorVideo &&
           header.sequence > priorVideo.highest + 1n) {
-        ucrMediaStageMetrics.videoSequenceGaps++;
-        this.#videoAwaitKeyframe.add(decodeQueueKey);
+        if (enhancementLayer !== undefined) {
+          // A per-enhancement gap may be a deliberate SFU omission. Either
+          // way its references are not proven, but lower layers are intact.
+          ucrMediaStageMetrics.videoEnhancementSequenceGaps++;
+          this.#fenceEnhancement(decodeQueueKey, enhancementLayer, header.mediaTimestamp);
+        } else {
+          ucrMediaStageMetrics.videoSequenceGaps++;
+          this.#videoAwaitKeyframe.add(decodeQueueKey);
+        }
         ucrRequestRemoteVideoKeyframe();
       }
       ucrReplayCommit(this.#received, replayKey, header.sequence);
@@ -565,7 +607,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
         return;
       }
       if (header.mediaKind === "video" && this.#videoAwaitKeyframe.has(decodeQueueKey)) {
-        if (!header.keyframe) {
+        if (!header.keyframe || enhancementLayer !== undefined) {
           ucrMediaStageMetrics.videoDeltaDiscardedAfterGap++;
           // The first request (or the keyframe answering it) may be lost too;
           // the transport hook throttles repeats to one per interval.
@@ -574,6 +616,31 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
         }
         this.#videoAwaitKeyframe.delete(decodeQueueKey);
         ucrMediaStageMetrics.videoKeyframeResyncs++;
+      }
+      if (!browserOrdersFrames && header.mediaKind === "video") {
+        if (enhancementLayer === undefined && header.keyframe &&
+            header.videoSourceKind === "camera" && /-m[0-9a-f]{8}$/.test(header.streamId)) {
+          const last = this.#temporalBaseReference.get(decodeQueueKey);
+          const fenced = this.#enhancementAwaitBase.get(decodeQueueKey);
+          if (last === undefined || header.mediaTimestamp > last) {
+            this.#temporalBaseReference.set(decodeQueueKey, header.mediaTimestamp);
+            if (fenced && (fenced.afterTimestamp === null || header.mediaTimestamp > fenced.afterTimestamp))
+              this.#enhancementAwaitBase.delete(decodeQueueKey);
+          }
+        } else if (enhancementLayer !== undefined) {
+          const base = this.#temporalBaseReference.get(decodeQueueKey);
+          const fenced = this.#enhancementAwaitBase.get(decodeQueueKey);
+          // A delayed pre-reference enhancement cannot be used to recover
+          // this shared decoder. Commit replay above, never rewind the codec.
+          if (base === undefined || header.mediaTimestamp <= base ||
+              (fenced && enhancementLayer >= fenced.layer)) {
+            if (base === undefined || (fenced && enhancementLayer >= fenced.layer))
+              this.#fenceEnhancement(decodeQueueKey, enhancementLayer, header.mediaTimestamp);
+            ucrMediaStageMetrics.videoEnhancementDeferred++;
+            ucrRequestRemoteVideoKeyframe();
+            return;
+          }
+        }
       }
       inboundStage = "DECODE_AND_PLAY";
       const decoded: UcrEncodedMediaFrame = {
@@ -595,7 +662,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
         };
         const id = JSON.stringify([metadata.sourceId, metadata.sourceDeviceId, metadata.streamId]);
         if (this.#verifiedVideoStreams.has(id) || this.#verifiedVideoStreams.size < 128) {
-          this.#verifiedVideoStreams.set(id, metadata);
+          this.#verifiedVideoStreams.set(id, {metadata, decodeQueueKey});
         }
       }
       });
@@ -636,6 +703,8 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
     this.#sequences.clear();
     this.#received.clear();
     this.#videoAwaitKeyframe.clear();
+    this.#enhancementAwaitBase.clear();
+    this.#temporalBaseReference.clear();
     this.#peersOfferedKeyframe.clear();
     this.#reserved.clear();
     this.#receiveTails.clear();

@@ -1335,7 +1335,7 @@ function planReceiveSubscriptions(sources,preferredId,adapter=e2eeAdapter()){
           const known=id=>verified.some(x=>x&&x.sourceId===video.source_id&&
             x.sourceDeviceId===current.sourceDeviceId&&x.streamId===id);
           const layers=/-m[0-9a-f]{8}$/.test(full)?[full,full+"-svc1",full+"-svc2"]:null;
-          if(layers&&layers.every(known)){
+          if(layers&&layers.every(known)&&typeof adapter.prepareReceiveTemporalUpgrade==="function"){
             videoStreams=layers.slice(0,target.stage==="video_1080p"?3:target.stage==="video_720p"?2:1);
           }else if(known(full)&&known(low)){
             const desired=target.stage==="video_1080p"?full:low;
@@ -1389,6 +1389,18 @@ async function applyReceiveSubscriptions(sources,preferredId,generation,session,
   if(!force&&!audioRepair&&fingerprint===receiveSubscriptionFingerprint)return;
   receiveSubscriptionInFlight=true;
   try{
+    // Fence newly restored authenticated enhancement subscriptions BEFORE
+    // publishing the new plan. The base subscription stays live. A failed
+    // or ambiguous ACK never lifts the decoder fence or grants authority.
+    const adapter=e2eeAdapter();
+    const previous=receiveSubscriptionFingerprint?JSON.parse(receiveSubscriptionFingerprint):[];
+    const restored=subscriptions.filter(s=>s.media_kind===2&&
+      typeof s.stream_id==="string"&&/-m[0-9a-f]{8}-svc[12]$/.test(s.stream_id)&&
+      previous.some(p=>p.media_kind===2&&p.source_id===s.source_id&&
+        p.source_kind===s.source_kind&&p.stream_id===s.stream_id.slice(0,-5))&&
+      !previous.some(p=>p.media_kind===2&&p.source_id===s.source_id&&
+        p.source_kind===s.source_kind&&(p.stream_id===null||p.stream_id===s.stream_id)));
+    for(const s of restored)adapter?.prepareReceiveTemporalUpgrade?.(s.source_id,s.stream_id);
     audioRepair?.attempt();
     const response=await api("/v1/realtime/subscriptions",{...body(),subscriptions});
     if(!response.ok){
@@ -1400,6 +1412,10 @@ async function applyReceiveSubscriptions(sources,preferredId,generation,session,
     if(acknowledgement?.ok!==true)throw new Error("canonical subscription acknowledgement rejected");
     if(current()){
       receiveSubscriptionFingerprint=fingerprint;
+      // Request one current publisher reference only after the canonical SFU
+      // acknowledges the new plan. The receiving adapter holds any missing
+      // enhancement dependencies until that authenticated base keyframe.
+      if(restored.length)window.ucrRequestRemoteVideoKeyframe?.();
       audioRepair?.finish("acknowledged");
     }else audioRepair?.finish("cancelled");
   }catch(e){audioRepair?.finish(current()?receiveRepairFailure(e):"cancelled");throw e;}
