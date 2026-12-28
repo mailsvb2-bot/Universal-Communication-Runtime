@@ -3881,7 +3881,8 @@ function ucrStartNativeRtpHealth(pc){
     const canonicalStartupOwned=quality!==null||!!startupPrimedTrack&&canonicalTrack===startupPrimedTrack;
     const existingCamera=directMedia&&!screenSender&&!!canonicalTrack&&canSendCamera()&&!canonicalForeign&&canonicalSameSender&&canonicalProgress&&canonicalStartupOwned;
     const canonicalFlowing=existingCamera&&quality!==0;
-    const canonicalPairOk=cur.pair==="succeeded"||singleConsentCheck||(canonicalFlowing&&handoverInProgress);
+    const consentInFlight=canonicalFlowing&&!health.pairChanged&&cur.pair==="in-progress"&&prev?.pair==="succeeded";
+    const canonicalPairOk=cur.pair==="succeeded"||singleConsentCheck||consentInFlight||(canonicalFlowing&&handoverInProgress);
     const canonicalRepairOk=!repaired||repaired.pairId===selectedPairId;
     const canonicalConnected=directMedia&&!screenSender&&validBwe&&!document.hidden&&!health.pairChanged&&
       cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&canonicalRepairOk&&
@@ -4051,7 +4052,7 @@ function ucrStartNativeRtpHealth(pc){
     const localEdge=canonicalVeto==="local-speech"&&canonicalRecvRatio>0.08&&
       canonicalRecv.lost<=Math.ceil(0.08*(canonicalRecv.received+canonicalRecv.lost))&&
       (cleanPublisher?canonicalRecvRatio<0.10:
-        canonicalRecvRatio<0.09&&canonicalLoss!==null&&canonicalLoss<0.01&&canonicalDeliveryRatio>=0.97);
+        canonicalRecvRatio<0.09&&canonicalLoss!==null&&canonicalLoss<0.08&&canonicalDeliveryRatio>=0.92);
     // A short sample compares local sealing with SFU delivery on different
     // clocks. Only the immediately preceding stats interval can back a
     // downshift when these disagree. Never carry this across a route,

@@ -2341,4 +2341,39 @@ await check("Base camera wire hysteresis and packetization agree across the comp
     "an incomplete route cannot earn the extended slide fallback");
 });
 
+await check("R18 exact main UDP 5/180: one-packet bidirectional receive boundary", async () => {
+  for (const mode of ["live", "live-37", "stale", "low-delivery", "severe-rr", "extra-packet", "conceal", "queue", "repeat"]) {
+    const s = makeHarness(289085);
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(2);
+    assert.equal(H(s).quality.videoCapBps, 24000, "precondition");
+    let phase=0;
+    s.c.ucrRtpReceipt = () => ({
+      version:7, flowing:12, at:s.now, publisherGeneration:1n, publisherEpoch:2n,
+      publisherMotion:{sent:38,received:phase===0?37:mode==="low-delivery"?34:mode==="live-37"?37:36,
+        since:s.now-750,at:s.now-(phase&&mode==="stale"?600:20)},
+      merge:{raw:phase===0?12:mode==="severe-rr"?21:15,merged:phase===0?12:mode==="severe-rr"?21:15,
+        heldSerial:0,reportSerial:6+(phase===0?0:phase),publisherGeneration:1n,publisherEpoch:2n,observedAt:s.now-933}
+    });
+    await s.step(1,st=>{st.remoteLoss=12/256;st.remoteLost+=2;st.localLost=1;st.concealed+=2400;});
+    phase=1;
+    const edge=st=>{
+      st.remoteLoss=(mode==="severe-rr"?21:15)/256;st.remoteLost+=3;st.aIn-=6;
+      st.localLost=(st.localLost||0)+(mode==="extra-packet"?5:4);
+      st.concealed+=mode==="conceal"?6000:3288;
+      if(mode==="queue")st.jbMsPerTick=350;
+    };
+    await s.step(1,edge);
+    const q=H(s).quality;
+    const keep=["live","live-37","repeat"].includes(mode);
+    assert.equal(q.target,keep?1:0,mode);
+    if(keep){
+      assert.equal(q.videoCapBps,24000,mode);
+      assert.equal(q.cameraArbiter.reason,"hold-loss-boundary",mode);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      if(mode==="repeat"){phase=2;await s.step(1,edge);assert.equal(q.target,0,"repeat must not renew one-shot");}
+    }
+  }
+});
+
 assert.equal(failures.length, 0, failures.join("\n"));
