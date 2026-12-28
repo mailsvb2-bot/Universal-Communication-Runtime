@@ -2,9 +2,11 @@ import type {
   UcrEncodedMediaFrame,
   UcrMediaConsumer,
   UcrMediaProducer,
+  UcrPublishFrame,
 } from "./portable_endpoint_media.ts";
 import {
   ucrRequestRemoteVideoKeyframe,
+  ucrTemporalBaseStream,
   ucrVideoQueueDelayMs,
   ucrVideoTransportMayEncode,
 } from "./portable_endpoint_media.ts";
@@ -80,6 +82,7 @@ export function ucrQualifyMediaStreamId(trackId: string, sessionId: string): str
 }
 (globalThis as unknown as {__ucrVideoCounters?: typeof ucrVideoCounters}).__ucrVideoCounters = ucrVideoCounters;
 (globalThis as unknown as {__ucrAudioCounters?: typeof ucrAudioCounters}).__ucrAudioCounters = ucrAudioCounters;
+interface ChunkMetadata {svc?: {temporalLayerId?: number}}
 interface EncodedChunkLike {
   readonly byteLength: number;
   readonly timestamp: number;
@@ -105,10 +108,13 @@ type WebCodecsGlobals = Omit<typeof globalThis,
   "MediaStreamTrackProcessor" | "AudioEncoder" | "VideoEncoder" | "AudioDecoder" |
   "VideoDecoder" | "EncodedAudioChunk" | "EncodedVideoChunk"> & {
   UcrWebCodecs?: {HardwareVideoPipeline: {
+    instantFirstFrameConfig<T extends object>(config: T): T;
+    supportsTemporalLayers(config: object): Promise<boolean>;
+    temporalLayerId(chunk: EncodedChunkLike, metadata?: ChunkMetadata): number;
     detectSupport(options: {codecs: string[]; width: number; height: number; framerate: number;
       bitrate: number}): Promise<{supported: boolean}>;
     createManagedEncoder(track: MediaStreamTrack, callbacks: {
-      output(chunk: EncodedChunkLike): void; error(error: Error): void;
+      output(chunk: EncodedChunkLike, metadata?: ChunkMetadata): void; error(error: Error): void;
     }): EncoderLike;
     createManagedDecoder(callbacks: {output(frame: VideoFrame): void; error(error: Error): void}): DecoderLike;
   }};
@@ -116,7 +122,7 @@ type WebCodecsGlobals = Omit<typeof globalThis,
     readable: ReadableStream<VideoFrame | AudioData>;
   };
   AudioEncoder?: new (options: {output: (chunk: EncodedChunkLike) => void; error: (error: Error) => void}) => EncoderLike;
-  VideoEncoder?: new (options: {output: (chunk: EncodedChunkLike) => void; error: (error: Error) => void}) => EncoderLike;
+  VideoEncoder?: new (options: {output: (chunk: EncodedChunkLike, metadata?: ChunkMetadata) => void; error: (error: Error) => void}) => EncoderLike;
   AudioDecoder?: new (options: {output: (data: AudioData) => void; error: (error: Error) => void}) => DecoderLike;
   VideoDecoder?: new (options: {output: (frame: VideoFrame) => void; error: (error: Error) => void}) => DecoderLike;
   EncodedAudioChunk?: new (config: {type: "key"; timestamp: number; data: Uint8Array}) => unknown;
@@ -160,8 +166,7 @@ export function ucrBrowserMediaPath(globals: object = globalThis): UcrBrowserMed
  * Item C3 (preparatory): picks ONE encoder configuration with temporal
  * scalability (L1T3, then L1T2) so a single encode can feed both full and
  * reduced-frame-rate receivers, preferring hardware. Returns null when the
- * browser supports neither, so callers keep the existing path. Not yet wired
- * into the producer (needs SFU temporal-layer selection).
+ * browser supports neither. The camera producer requires confirmed L1T3.
  */
 export async function ucrSelectTemporalScalableConfig(
   encoderClass: {isConfigSupported?(config: unknown): Promise<{supported?: boolean}>} | undefined,
@@ -237,21 +242,21 @@ const VIDEO_FRAMERATE = 30;
 const MAX_CAPTURE_FRAME_BYTES = 1_048_576;
 
 /** Source bitrate from actual camera dimensions, never from a weak viewer's downlink. */
-export function ucrVideoEncodingTarget(width: number, height: number): {
+export function ucrVideoEncodingTarget(width: number, height: number, fullHd = false): {
   frameRate: number; bitrate: number;
 } {
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
       width < 1 || height < 1 || width > 7680 || height > 4320) {
     throw new Error("invalid measured source video dimensions");
   }
-  const {width: w, height: h} = ucrVideoEncodeSize(width, height, 1);
+  const {width: w, height: h} = ucrVideoEncodeSize(width, height, 1, false, fullHd);
   const bitrate = Math.round(Math.min(2_500_000, Math.max(600_000, w * h * 30 * 0.09)) / 1000) * 1000;
   return {frameRate: 30, bitrate};
 }
-export function ucrVideoEncodeSize(width: number, height: number, scale: number, software = false): {
+export function ucrVideoEncodeSize(width: number, height: number, scale: number, software = false, fullHd = false): {
   width: number; height: number;
 } {
-  const [longCap, shortCap] = software ? [960, 540] : [1280, 720];
+  const [longCap, shortCap] = software ? [960, 540] : fullHd ? [1920, 1080] : [1280, 720];
   const cap = Math.min(1, longCap / Math.max(width, height), shortCap / Math.min(width, height));
   const f = Math.min(1, cap) * Math.min(1, Math.max(0.25, scale));
   const even = (v: number) => Math.max(2, Math.round(v * f / 2) * 2);
@@ -588,7 +593,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
   readonly #encoders: EncoderLike[] = [];
   readonly #readers: ReadableStreamDefaultReader<VideoFrame | AudioData>[] = [];
   #generation = 0;
-  #emit: ((frame: UcrEncodedMediaFrame) => void | Promise<void>) | null = null;
+  #emit: UcrPublishFrame | null = null;
   #sourceUpdateTail: Promise<void> = Promise.resolve();
   readonly #layeredCamera: boolean;
   #currentSources: UcrEndpointMediaSources | null = null;
@@ -609,7 +614,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
 
   async start(
     sources: UcrEndpointMediaSources,
-    emit: (frame: UcrEncodedMediaFrame) => void | Promise<void>,
+    emit: UcrPublishFrame,
   ): Promise<void> {
     if (!ucrWebCodecsSupported()) throw new Error("WebCodecs media capture/codec unavailable");
     if (this.#emit) throw new Error("WebCodecs producer already started");
@@ -631,7 +636,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
   }
 
   requestVideoKeyframe(streamId: string): void {
-    this.#keyframeRequests.get(streamId)?.();
+    this.#keyframeRequests.get(ucrTemporalBaseStream(streamId))?.();
   }
 
   /** A verified new subscriber should see a fresh decoder reference frame,
@@ -714,19 +719,29 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
       // Some browsers accept configure(prefer-hardware) but fail on the
       // very first frame. Probe only the peer-compatible codec and size.
       const pipeline = browser().UcrWebCodecs?.HardwareVideoPipeline;
-      let accelerated = false;
+      let accelerated = false, temporal = false;
       if (pipeline && !ucrVideoForceSoftware) {
         const {width = VIDEO_WIDTH, height = VIDEO_HEIGHT, frameRate = VIDEO_FRAMERATE} = video.getSettings();
-        const size = ucrVideoEncodeSize(width, height, 1, !ucrVideoUsesH264());
+        const size = ucrVideoEncodeSize(width, height, 1, false, true);
         const support = await pipeline.detectSupport({
           codecs: [ucrVideoCodecConfig().codec], width: size.width, height: size.height,
-          framerate: ucrVideoStageTargetFrameRate(frameRate, 0, !ucrVideoUsesH264()),
-          bitrate: ucrVideoEncodingTarget(width, height).bitrate,
+          framerate: ucrVideoStageTargetFrameRate(frameRate, 0, false),
+          bitrate: ucrVideoEncodingTarget(width, height, true).bitrate,
         }).catch(() => null);
         if (generation !== this.#generation) return;
         accelerated = support?.supported === true;
+        if (!this.#layeredCamera && pipeline.supportsTemporalLayers) {
+          const dims = ucrVideoEncodeSize(width, height, 1, false, accelerated);
+          temporal = await pipeline.supportsTemporalLayers({
+            ...ucrVideoCodecConfig(), ...dims, latencyMode: "realtime", bitrateMode: "variable",
+            framerate: ucrVideoStageTargetFrameRate(frameRate, 0, false),
+            bitrate: ucrVideoEncodingTarget(width, height, accelerated).bitrate,
+            hardwareAcceleration: accelerated ? "prefer-hardware" : ucrVideoHw(),
+          });
+          if (generation !== this.#generation) return;
+        }
       }
-      this.#capture(video, "video", "camera", generation, accelerated);
+      this.#capture(video, "video", "camera", generation, accelerated, temporal);
     }
     if (screen) this.#capture(screen, "video", "screen_share", generation);
   }
@@ -737,12 +752,18 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     source: "camera" | "screen_share" | undefined,
     generation: number,
     accelerated = false,
+    temporal = false,
   ): void {
     const b = browser();
     const processor = new b.MediaStreamTrackProcessor!({track});
     const streamId = this.#qualifyStream(track.id);
     if (!streamId) throw new Error("media track must have stream identity");
-    let forceKeyframe = false;
+    const instant = source === "camera" && !this.#layeredCamera
+      ? b.UcrWebCodecs?.HardwareVideoPipeline?.instantFirstFrameConfig : undefined;
+    let instantPending = !!instant;
+    let firstKeySentAt: number | null = null;
+    const coding = {...ucrVideoCodecConfig(), ...(temporal ? {scalabilityMode: "L1T3"} : {})};
+    let forceKeyframe = !!instant;
     let forceLowKeyframe = false;
     const encodeStartTimes = new Map<number, number>();
     let pendingVideoConfig: {
@@ -755,7 +776,10 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     // Bound asynchronous seal/send work as well as the codec queue. A slow
     // publisher must not retain an unbounded chain of obsolete speech.
     let pendingAudioPublishes = 0;
-    const emitChunkFor = (encodedStreamId: string) => (chunk: EncodedChunkLike) => {
+    const confirmReference = () => {
+      if (generation === this.#generation && firstKeySentAt === null) firstKeySentAt = performance.now();
+    };
+    const emitChunkFor = (encodedStreamId: string) => (chunk: EncodedChunkLike, metadata?: ChunkMetadata) => {
       if (generation !== this.#generation || !this.#emit) return;
       if (chunk.byteLength < 1 || chunk.byteLength > MAX_CAPTURE_FRAME_BYTES) {
         this.#onError(new Error("WebCodecs frame exceeds bounded E2EE payload"));
@@ -790,19 +814,22 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
           }
         }
         if (kind === "audio") pendingAudioPublishes++;
+        const tid = temporal ? b.UcrWebCodecs!.HardwareVideoPipeline.temporalLayerId(chunk, metadata) : 0;
         let published: Promise<unknown>;
         try { published = Promise.resolve(this.#emit({
           mediaKind: kind,
           videoSourceKind: source,
-          streamId: encodedStreamId,
+          // The DataChannel SFU already authorizes exact signed stream IDs.
+          // Keep the base ID usable on a hardware-to-software fallback.
+          streamId: tid ? encodedStreamId + "-svc" + tid : encodedStreamId,
           timestamp: wireTimestamp(chunk.timestamp),
           keyframe: kind === "video" && chunk.type === "key",
           bytes,
-        })); } catch (error) {
+        }, instantPending && chunk.type === "key" ? confirmReference : undefined)); } catch (error) {
           if (kind === "audio") pendingAudioPublishes--;
           throw error;
         }
-        void Promise.resolve(published).catch((error) => {
+        void published.catch((error) => {
           if (kind === "video") {
             if (encodedStreamId.endsWith("-low") && this.#layeredCamera) {
               forceLowKeyframe = true;
@@ -848,7 +875,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
       : pipeline ? pipeline.createManagedEncoder(track, callbacks) : new b.VideoEncoder!(callbacks);
     const captureFrameRate = (stage: number): number =>
       ucrVideoStageTargetFrameRate(track.getSettings().frameRate ?? VIDEO_FRAMERATE,
-        stage, !ucrVideoUsesH264());
+        stage, !accelerated && !temporal && !ucrVideoUsesH264());
     if (kind === "audio") {
       encoder.configure({codec: AUDIO_CODEC, sampleRate: AUDIO_RATE,
         numberOfChannels: AUDIO_CHANNELS, bitrate: 48_000,
@@ -857,13 +884,14 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
       const settings = track.getSettings();
       const width = settings.width ?? VIDEO_WIDTH;
       const height = settings.height ?? VIDEO_HEIGHT;
-      const quality = ucrVideoEncodingTarget(width, height);
-      const software = !ucrVideoUsesH264();
-      const size = ucrVideoEncodeSize(width, height, 1, software);
-      const config = {...ucrVideoCodecConfig(), width: size.width, height: size.height,
+      const quality = ucrVideoEncodingTarget(width, height, accelerated);
+      const software = !accelerated && !temporal && !ucrVideoUsesH264();
+      const size = ucrVideoEncodeSize(width, height, 1, software, accelerated);
+      const target = {...coding, width: size.width, height: size.height,
         framerate: captureFrameRate(0),
         bitrate: quality.bitrate, bitrateMode: "variable", latencyMode: "realtime"};
-      lastEncodeSize = {width: size.width, height: size.height, fps: captureFrameRate(0)};
+      const config = instant ? instant(target) : target;
+      lastEncodeSize = {width: config.width, height: config.height, fps: config.framerate};
       // On some Windows GPU stacks configure(prefer-hardware) succeeds but
       // the asynchronous first encode fails, leaving a live camera and zero
       // encoded video frames. The error callback restarts with software
@@ -905,7 +933,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
     let qualityStage = 0, lastQualitySample = 0, lastQualityWall = performance.now();
     // Matches the initial encoder configuration above (full source target).
     let appliedBitrate = kind === "video" ? ucrVideoEncodingTarget(
-      track.getSettings().width ?? VIDEO_WIDTH, track.getSettings().height ?? VIDEO_HEIGHT).bitrate : 0;
+      track.getSettings().width ?? VIDEO_WIDTH, track.getSettings().height ?? VIDEO_HEIGHT, accelerated).bitrate : 0;
     let rateState: UcrVideoRateState | null = null;
     // Transport publishes aggregate congestion counters from the SAME
     // authenticated ordered E2EE DataChannel. A short send() pressure spike
@@ -1008,7 +1036,9 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
         if (result.done) break;
         const frame = result.value;
         try {
-          if (readBuffered() < 0) {
+          // A hidden call tab must not suspend an explicitly shared screen.
+          const suppressHiddenCamera = kind === "video" && source !== "screen_share" && globalThis.document?.hidden;
+          if (readBuffered() < 0 || suppressHiddenCamera) {
             if (kind === "video") {
               forceKeyframe = true;
               forceLowKeyframe = true;
@@ -1060,7 +1090,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
             const settings = track.getSettings();
             const width = settings.width ?? VIDEO_WIDTH;
             const height = settings.height ?? VIDEO_HEIGHT;
-            const full = ucrVideoEncodingTarget(width, height);
+            const full = ucrVideoEncodingTarget(width, height, accelerated);
             const buffered = readBuffered();
             const wall = performance.now();
             // A closed channel is not congestion. Leave the last real target
@@ -1094,7 +1124,8 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
               const stageChanged = next.stage !== qualityStage;
               // Reconfigure on a stage change or a >15 % bitrate move; a
               // bitrate-only change keeps the size, so no keyframe is forced.
-              if (stageChanged || appliedBitrate === 0 ||
+              const promote = instantPending && firstKeySentAt !== null && wall - firstKeySentAt >= 1500;
+              if (promote || stageChanged || appliedBitrate === 0 ||
                   Math.abs(next.bitrate - appliedBitrate) > appliedBitrate * 0.15) {
                 if (stageChanged) {
                   ucrVideoAdaptation.changes++;
@@ -1103,16 +1134,18 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
                   nextVideoEncodeTimestamp = lastVideoEncodeTimestamp +
                     1_000_000 / captureFrameRate(qualityStage);
                 }
+                if (promote) instantPending = false;
                 appliedBitrate = next.bitrate;
                 const profile = ucrVideoStageProfile(qualityStage);
-                const software = !ucrVideoUsesH264();
-                const size = ucrVideoEncodeSize(width, height, profile.scale, software);
+                const software = !accelerated && !temporal && !ucrVideoUsesH264();
+                const size = ucrVideoEncodeSize(width, height, profile.scale, software, accelerated);
                 const fps = captureFrameRate(qualityStage);
-                const config = {...ucrVideoCodecConfig(), width: size.width, height: size.height,
+                const target = {...coding, width: size.width, height: size.height,
                   framerate: fps, bitrate: next.bitrate, bitrateMode: "variable",
                   latencyMode: "realtime"};
-                const sizeChanged = !lastEncodeSize || lastEncodeSize.width !== size.width ||
-                  lastEncodeSize.height !== size.height || lastEncodeSize.fps !== fps;
+                const config = instantPending && instant ? instant(target) : target;
+                const sizeChanged = !lastEncodeSize || lastEncodeSize.width !== config.width ||
+                  lastEncodeSize.height !== config.height || lastEncodeSize.fps !== config.framerate;
                 // Never call encoder.configure while earlier frames are still
                 // in the hardware queue: on Windows that stalls the next
                 // keyframe for more than a second.
@@ -1190,7 +1223,7 @@ export class UcrBrowserWebCodecsProducer implements UcrMediaProducer {
           }
           const videoPacing = kind === "video" ?
             ucrAdvanceVideoPacing(frame.timestamp, nextVideoEncodeTimestamp,
-              captureFrameRate(qualityStage)) : null;
+              lastEncodeSize?.fps ?? captureFrameRate(qualityStage)) : null;
           const videoPacingOk = videoPacing?.publish ?? true;
           if (videoPacingOk && ucrCodecCanEnqueue(kind, encoder.encodeQueueSize)) {
             const requestedKeyframe = kind === "video" && keyframeWanted;
@@ -1325,7 +1358,7 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
   }
 
   /** Receiver-only downgrade: video decoding stops at the local endpoint.
-   * Higher stages remain advisory until actual E2EE SVC/simulcast layering exists.
+   * Verified temporal layers share a decoder. The SFU subscription chooses their ceiling.
    */
   setReceiveQuality(target: UcrEndpointAdaptiveQualityV1): void {
     const video = target.stage.startsWith("video_");
@@ -1420,6 +1453,10 @@ export class UcrBrowserWebCodecsConsumer implements UcrMediaConsumer {
   ): void {
     if (this.#audioStopped) return;
     if (frame.mediaKind === "video" && !this.#videoEnabled) return;
+    if (frame.mediaKind === "video" && frame.videoSourceKind === "camera") {
+      const base = ucrTemporalBaseStream(frame.streamId);
+      if (base !== frame.streamId) frame = {...frame, streamId: base};
+    }
     const key = this.#decoderKey(frame.mediaKind, frame.videoSourceKind, frame.streamId, source);
     const doc = (globalThis as {document?: {hidden?: boolean}}).document;
     const timestampUs = Number(frame.timestamp);

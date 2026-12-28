@@ -2175,6 +2175,25 @@ const missingLow = rosterCtx.planRoster(sourceList.slice(1), "bob", {
 assert.deepEqual(selectedVideoIds(missingLow), [null],
   "missing real layer cannot be invented or prematurely unsubscribe video");
 rosterCtx.appliedAdaptiveQuality = JSON.stringify({stage: "audio"});
+const svcLayers = ["cam-m11223344", "cam-m11223344-svc1", "cam-m11223344-svc2"];
+const svcStreams = svcLayers.map(streamId => ({sourceId: "bob", sourceDeviceId: "device-b", streamId}));
+const svcAdapter = {
+  getVerifiedReceiveVideoStreams: () => svcStreams,
+  getActiveReceiveVideoStreams: () => svcStreams.slice(0, 1),
+};
+for (const [stage, count] of [["video_1080p", 3], ["video_720p", 2], ["video_480p", 1],
+  ["video_low_fps", 1], ["audio", 0]] as const) {
+  rosterCtx.appliedAdaptiveQuality = JSON.stringify({stage});
+  const plan = rosterCtx.planRoster([...sourceList.slice(1), ...many], "bob", svcAdapter);
+  assert.equal(plan.length, 32);
+  assert.deepEqual(selectedVideoIds(plan), svcLayers.slice(0, count));
+}
+rosterCtx.appliedAdaptiveQuality = JSON.stringify({stage: "video_480p"});
+assert.deepEqual(selectedVideoIds(rosterCtx.planRoster(sourceList.slice(1), "bob", {
+  ...svcAdapter, getVerifiedReceiveVideoStreams: () => svcStreams.map((item, index) =>
+    index === 1 ? {...item, sourceDeviceId: "other-device"} : item),
+})), [null], "a layer authenticated on a different device cannot qualify this camera");
+rosterCtx.appliedAdaptiveQuality = JSON.stringify({stage: "audio"});
 const audioFallback = rosterCtx.planRoster(sourceList.slice(1), "bob", layerAdapter);
 assert.equal(audioFallback.some((x: any) => x.media_kind === 2), false,
   "audio-only policy must stop forwarding encrypted video");
@@ -3247,6 +3266,72 @@ try {
   assert.ok([...firstAfterDrain.values()].every(Boolean),
     "both video layers must restart with independently decodable keyframes");
 
+  // Keep the existing publisher active for hidden screen sharing without
+  // relaxing the camera power policy or closed-transport admission.
+  const previousCaptureDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const previousCaptureProbe = Object.getOwnPropertyDescriptor(globalThis, "ucrEncryptedTransportBufferedAmount");
+  let hiddenAfter = 4;
+  let closedUntil = 0;
+  Object.defineProperty(globalThis, "document", {
+    configurable: true, value: {get hidden() {return captureCount > hiddenAfter;}},
+  });
+  Object.defineProperty(globalThis, "ucrEncryptedTransportBufferedAmount", {
+    configurable: true, value: () => captureCount <= closedUntil ? -1 : 0,
+  });
+  try {
+    const captureVideo = async (source: "camera" | "screen_share") => {
+      captureCount = 0;
+      const outputs: {source: string | undefined; streamId: string; timestamp: bigint; keyframe: boolean}[] = [];
+      const errors: unknown[] = [];
+      const track = {id: source === "camera" ? "visibility-camera" : "visibility-screen",
+        getSettings: () => ({width: 1280, height: 720, frameRate: 30})};
+      const publisher = new UcrBrowserWebCodecsProducer(error => errors.push(error));
+      try {
+        await publisher.start({
+          stream: {getAudioTracks: () => []},
+          cameraStream: {getVideoTracks: () => source === "camera" ? [track] : []},
+          screenStream: source === "screen_share" ? {getVideoTracks: () => [track]} : null,
+        } as any, frame => {
+          outputs.push({source: frame.videoSourceKind, streamId: frame.streamId,
+            timestamp: frame.timestamp, keyframe: frame.keyframe});
+        });
+        for (let spin = 0; spin < 30; spin++) await Promise.resolve();
+        assert.equal(captureCount, 12, "fixture must drain the actual capture loop");
+      } finally { await publisher.stop(); }
+      assert.deepEqual(errors, [], "visibility changes must not fail the codec");
+      assert.ok(outputs.every(frame => frame.source === source));
+      assert.ok(new Set(outputs.map(frame => frame.streamId)).size <= 1,
+        "visibility changes must preserve the authenticated source");
+      return outputs;
+    };
+    const cameraVisibilityFrames = await captureVideo("camera");
+    assert.ok(cameraVisibilityFrames.length > 0, "camera must encode while visible");
+    assert.ok(cameraVisibilityFrames.every(frame => frame.timestamp < 4n * 33_333n),
+      "camera must pause when the call tab becomes hidden");
+    const sharedVisibilityFrames = await captureVideo("screen_share");
+    assert.ok(sharedVisibilityFrames.some(frame => frame.timestamp < 4n * 33_333n),
+      "screen must encode while visible");
+    assert.ok(sharedVisibilityFrames.some(frame => frame.timestamp >= 4n * 33_333n),
+      "screen must continue encoding after the call tab becomes hidden");
+
+    hiddenAfter = 0;
+    closedUntil = 12;
+    assert.deepEqual(await captureVideo("screen_share"), [],
+      "hidden screen sharing must not encode against a closed transport");
+    closedUntil = 6;
+    const resumedScreenFrames = await captureVideo("screen_share");
+    assert.ok(resumedScreenFrames.length > 0, "hidden screen must resume when the transport opens");
+    assert.ok(resumedScreenFrames.every(frame => frame.timestamp >= 6n * 33_333n),
+      "closed transport frames must not leak into the resumed source");
+    assert.equal(resumedScreenFrames[0].keyframe, true,
+      "reopened screen transport must first emit an independently decodable reference");
+  } finally {
+    if (previousCaptureDocument) Object.defineProperty(globalThis, "document", previousCaptureDocument);
+    else Reflect.deleteProperty(globalThis, "document");
+    if (previousCaptureProbe) Object.defineProperty(globalThis, "ucrEncryptedTransportBufferedAmount", previousCaptureProbe);
+    else Reflect.deleteProperty(globalThis, "ucrEncryptedTransportBufferedAmount");
+  }
+
   // A revoked screen source must never re-attach after an earlier async reader
   // cancellation finishes. This exercises the real producer's updateSources.
   captureCount = 12;
@@ -3689,12 +3774,12 @@ const inbound = new UcrPortableEndpointMediaAdapter({
   authorizeFrame: () => true, authorizePublish: () => true,
 });
 const inboundWire = (sequence: bigint, principalId: string,
-  mediaKind: "audio" | "video" = "video", keyframe = true) =>
+  mediaKind: "audio" | "video" = "video", keyframe = true, streamId = "camera") =>
   encodeSfuForwardEnvelopeWire({frame: {
     header: {
       tenantId: "tenant", namespaceId: null, callId: "call", groupId: "group",
       source: {principalId, kind: "person"}, sourceDeviceId: principalId + "-dev",
-      streamId: "camera", negotiationRef: "current", negotiationGeneration: 1n,
+      streamId, negotiationRef: "current", negotiationGeneration: 1n,
       cryptoEpoch: 3n, cryptoStateRef: "state", cryptoSuite: "ucr.v1",
       headerVersion: 2, mediaKind, videoSourceKind: mediaKind === "video" ? "camera" : null,
       sequence, mediaTimestamp: sequence, keyframe: mediaKind === "video" && keyframe,
@@ -3827,6 +3912,21 @@ assert.match(ucrNewMediaSessionId(), /^[a-f0-9]{8}$/);
   assert.equal(metrics.videoDeltaDiscardedAfterGap,before.videoDeltaDiscardedAfterGap+2);
   assert.equal(metrics.videoKeyframeResyncs,before.videoKeyframeResyncs+1);
   await receiver.onEnvelope(inboundWire(7n,"alice","audio",false));
+  const sendLayer = (tid: number, sequence: bigint, key = false) =>
+    receiver.onEnvelope(inboundWire(sequence, "alice", "video", key, svcLayers[tid]));
+  played.length = 0;
+  await sendLayer(0, 1n, true);
+  await sendLayer(2, 1n);
+  await sendLayer(1, 1n);
+  await assert.rejects(sendLayer(1, 1n), /replayed endpoint media frame/);
+  await sendLayer(0, 2n);
+  assert.deepEqual(played, [1n, 1n, 1n, 2n], "each layer has its own replay cursor");
+  await sendLayer(1, 3n);
+  await sendLayer(2, 2n);
+  assert.equal(played.length, 4, "all layers wait for the missing reference");
+  await sendLayer(0, 3n, true);
+  await sendLayer(1, 4n);
+  assert.deepEqual(played.slice(4), [3n, 4n], "one verified base key repairs all layers");
   await receiver.stop();
 }
 

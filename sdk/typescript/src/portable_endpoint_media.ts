@@ -13,6 +13,13 @@ import {
   type VideoSourceKind,
 } from "./sfu_forward_wire.ts";
 
+// A single VP8 reference chain spans the three authenticated temporal streams.
+// Only codec queues share an ID. Sequence, signature and replay checks always
+// use the original stream ID, including its layer.
+export function ucrTemporalBaseStream(streamId: string): string {
+  return /-m[0-9a-f]{8}-svc[12]$/.test(streamId) ? streamId.slice(0, -5) : streamId;
+}
+
 /** Encrypted-send-queue latency bound. A video delta older than this in the
  * DataChannel is already late for real-time playout; sending more deltas
  * behind it only extends the freeze. Keyframes may still go out so the
@@ -85,10 +92,13 @@ export interface UcrEncodedMediaFrame {
   readonly bytes: Uint8Array;
 }
 
+/** Admission is a local send receipt. An expired or rejected frame has none. */
+export type UcrPublishFrame = (frame: UcrEncodedMediaFrame, admitted?: () => void) => void | Promise<void>;
+
 export interface UcrMediaProducer {
   start(
     sources: UcrEndpointMediaSources,
-    emit: (frame: UcrEncodedMediaFrame) => void | Promise<void>,
+    emit: UcrPublishFrame,
   ): void | Promise<void>;
   updateSources?(sources: UcrEndpointMediaSources): void | Promise<void>;
   /** Request a clean reference frame after a pre-encryption video drop. */
@@ -341,7 +351,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
     const generation = ++this.#generation;
     this.#sender = input.sendEnvelope;
     try {
-      await this.#producer.start(input, (frame) => this.#sendFrame(frame, generation));
+      await this.#producer.start(input, (frame, admitted) => this.#sendFrame(frame, generation, undefined, admitted));
     } catch (error) {
       this.#active = false;
       this.#retired = true;
@@ -488,6 +498,8 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       const replayKey = [header.tenantId, header.callId, header.groupId,
         header.source.principalId, header.sourceDeviceId, header.cryptoEpoch.toString(),
         header.mediaKind, header.videoSourceKind ?? "", header.streamId].join("\u0000");
+      const decodeQueueKey = header.mediaKind === "video" && header.videoSourceKind === "camera"
+        ? ucrTemporalBaseStream(replayKey) : replayKey;
       const last = this.#received.get(replayKey);
       const reservation = replayKey + "\u0000" + header.sequence.toString();
       const early = ucrReplayDecide(last, header.sequence);
@@ -498,7 +510,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
         throw new Error("endpoint verification queue capacity exceeded");
       }
       this.#reserved.add(reservation);
-      const previous = this.#receiveTails.get(replayKey) ?? Promise.resolve();
+      const previous = this.#receiveTails.get(decodeQueueKey) ?? Promise.resolve();
       let inboundStage = "RECEIVE_AUTHORIZATION";
       const current: Promise<void> = previous.catch(() => {}).then(async () => {
       if (!this.#active || this.#generation !== generation) return;
@@ -529,7 +541,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       if (!browserOrdersFrames && header.mediaKind === "video" && priorVideo &&
           header.sequence > priorVideo.highest + 1n) {
         ucrMediaStageMetrics.videoSequenceGaps++;
-        this.#videoAwaitKeyframe.add(replayKey);
+        this.#videoAwaitKeyframe.add(decodeQueueKey);
         ucrRequestRemoteVideoKeyframe();
       }
       ucrReplayCommit(this.#received, replayKey, header.sequence);
@@ -552,7 +564,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
         ucrMediaStageMetrics.videoLateReorderedDiscarded++;
         return;
       }
-      if (header.mediaKind === "video" && this.#videoAwaitKeyframe.has(replayKey)) {
+      if (header.mediaKind === "video" && this.#videoAwaitKeyframe.has(decodeQueueKey)) {
         if (!header.keyframe) {
           ucrMediaStageMetrics.videoDeltaDiscardedAfterGap++;
           // The first request (or the keyframe answering it) may be lost too;
@@ -560,7 +572,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
           ucrRequestRemoteVideoKeyframe();
           return;
         }
-        this.#videoAwaitKeyframe.delete(replayKey);
+        this.#videoAwaitKeyframe.delete(decodeQueueKey);
         ucrMediaStageMetrics.videoKeyframeResyncs++;
       }
       inboundStage = "DECODE_AND_PLAY";
@@ -587,7 +599,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
         }
       }
       });
-      this.#receiveTails.set(replayKey, current);
+      this.#receiveTails.set(decodeQueueKey, current);
       try {
         await current;
       } catch (_error) {
@@ -603,8 +615,8 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
         throw _error;
       } finally {
         this.#reserved.delete(reservation);
-        if (this.#receiveTails.get(replayKey) === current) {
-          this.#receiveTails.delete(replayKey);
+        if (this.#receiveTails.get(decodeQueueKey) === current) {
+          this.#receiveTails.delete(decodeQueueKey);
         }
       }
     } finally {
@@ -660,6 +672,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
   async #sendFrame(
     frame: UcrEncodedMediaFrame, generation: number,
     rtpSink?: (wire: Uint8Array) => void,
+    admitted?: () => void,
   ): Promise<void> {
     if (!this.#active || generation !== this.#generation) return;
     if (!(frame.bytes instanceof Uint8Array) || frame.bytes.length === 0 ||
@@ -699,7 +712,9 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
     // Fresh voice matters more than an old frame: asynchronous authorization
     // or sealing can otherwise accumulate seconds of *valid but obsolete* media.
     const maxQueueAgeMs = frame.mediaKind === "audio" ? 150 : 250;
-    const previous = this.#sendTails.get(streamKey) ?? Promise.resolve();
+    const publishQueueKey = frame.mediaKind === "video" && frame.videoSourceKind === "camera"
+      ? ucrTemporalBaseStream(streamKey) : streamKey;
+    const previous = this.#sendTails.get(publishQueueKey) ?? Promise.resolve();
     this.#pendingOutbound++;
     let outboundStage = "PUBLISH_AUTHORIZATION";
     const current: Promise<void> = previous.then(async () => {
@@ -791,6 +806,7 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
         }
       }
       this.#sender(wire, ownedFrame.mediaKind, ownedFrame.keyframe === true);
+      admitted?.();
       // A video reference may have been lost while the video channel was
       // congested. Opus can drain first; use that successful media send as
       // proof of transport recovery instead of waiting for another successful
@@ -866,11 +882,11 @@ export class UcrPortableEndpointMediaAdapter implements UcrEndpointE2eeAdapterV1
       this.#onError(new Error("UCR_MEDIA_OUTBOUND_" + outboundStage));
     }).finally(() => {
       this.#pendingOutbound--;
-      if (this.#sendTails.get(streamKey) === current) {
-        this.#sendTails.delete(streamKey);
+      if (this.#sendTails.get(publishQueueKey) === current) {
+        this.#sendTails.delete(publishQueueKey);
       }
     });
-    this.#sendTails.set(streamKey, current);
+    this.#sendTails.set(publishQueueKey, current);
     await current;
   }
 }

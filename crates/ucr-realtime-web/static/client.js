@@ -1334,7 +1334,10 @@ function planReceiveSubscriptions(sources,preferredId,adapter=e2eeAdapter()){
           // authenticated ciphertext from this source/device, else wildcard.
           const known=id=>verified.some(x=>x&&x.sourceId===video.source_id&&
             x.sourceDeviceId===current.sourceDeviceId&&x.streamId===id);
-          if(known(full)&&known(low)){
+          const layers=/-m[0-9a-f]{8}$/.test(full)?[full,full+"-svc1",full+"-svc2"]:null;
+          if(layers&&layers.every(known)){
+            videoStreams=layers.slice(0,target.stage==="video_1080p"?3:target.stage==="video_720p"?2:1);
+          }else if(known(full)&&known(low)){
             const desired=target.stage==="video_1080p"?full:low;
             videoStreams=current.streamId===desired?[desired]:[current.streamId,desired];
           }
