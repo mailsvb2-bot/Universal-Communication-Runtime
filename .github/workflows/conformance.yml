@@ -47,6 +47,7 @@ jobs:
               python3 -m unittest discover -s tools/security -p 'test_metadata_exposure_audit.py'
               ;;
             typescript)
+              npm exec --yes --package=typescript@5.9.3 -- tsc --project sdk/typescript/tsconfig.strict.json
               node --experimental-strip-types sdk/typescript/phase41_conformance.ts
               node --experimental-strip-types sdk/typescript/sfu_forward_wire_conformance.ts
               node --experimental-strip-types sdk/typescript/keyframe_feedback_conformance.ts

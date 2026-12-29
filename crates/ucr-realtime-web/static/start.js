@@ -1339,7 +1339,6 @@ async function prepareFirstPartyEndpointMls(callId,selectedScope,locator){
   }
 }
 async function prepareFirstPartyEndpointMlsAt(callId,selectedScope,locator,seen,refusal){
-  const selected=active;
   // Synchronous local fence: this page must still own the same selected Call.
   const fence=()=>{
     if(navigating||accountScope!==selectedScope||!active||

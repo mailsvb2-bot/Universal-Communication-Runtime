@@ -2350,7 +2350,7 @@ function installLocalRoomMediaHost(){
         }:null
       };
     },
-    async approveNewDevice(binding,signer){
+    async approveNewDevice(_binding,signer){
       await roomPost("/v1/room/trust",{
         externalUserId:sessionStorage.getItem("ucrRoomUser")||"",
         keyId:signer.keyId,

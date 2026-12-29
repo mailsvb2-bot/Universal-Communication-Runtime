@@ -9,7 +9,6 @@ import type {
 import type {
   UcrAuthenticatedFirstEntry,
   UcrCanonicalJoinIssuance,
-  UcrFirstPartyAuthenticatedUserHost,
 } from "./canonical_first_party_call_entry.ts";
 
 /**

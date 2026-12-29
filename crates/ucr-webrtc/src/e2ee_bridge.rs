@@ -584,7 +584,6 @@ struct UnorderedE2eeChannel {
     channel: Arc<RTCDataChannel>,
     peer_speaks_v2: Arc<AtomicBool>,
     wants_audio_receipts: Arc<AtomicU8>,
-    keyframe_wanted: Arc<AtomicBool>,
     /// This subscriber lost a video frame and asked for a fresh keyframe.
     subscriber_wants_keyframe: Arc<AtomicBool>,
     recent_video_sources: RecentVideoSources,
@@ -599,15 +598,6 @@ impl LiveWebRtcE2eeChannel {
             audio_lane: Arc::clone(&self.audio.receipt_lane),
             recovery: ReceiptRecoveryBudget::default(),
         })
-    }
-
-    /// Returns (and clears) a pending request for a keyframe caused by an
-    /// unrecoverable loss on the unordered channel.
-    #[allow(dead_code)] // Consumed once the media source path is wired.
-    pub(crate) fn take_keyframe_request(&self) -> bool {
-        self.unordered
-            .as_ref()
-            .is_some_and(|u| u.keyframe_wanted.swap(false, Ordering::SeqCst))
     }
 }
 
@@ -1542,13 +1532,11 @@ async fn create_unordered_channel(
     let peer_speaks_v2 = Arc::new(AtomicBool::new(false));
     let wants_audio_receipts = Arc::new(AtomicU8::new(0));
     let receipt_opt_in = Arc::clone(&wants_audio_receipts);
-    let keyframe_wanted = Arc::new(AtomicBool::new(false));
     let subscriber_wants_keyframe = Arc::new(AtomicBool::new(false));
     let reassembler = Arc::new(tokio::sync::Mutex::new(WebRtcE2eeLossyReassembler::new()));
     let feedback = Arc::downgrade(&channel);
-    let (cb_v2, cb_key, cb_sub, cb_session) = (
+    let (cb_v2, cb_sub, cb_session) = (
         Arc::clone(&peer_speaks_v2),
-        Arc::clone(&keyframe_wanted),
         Arc::clone(&subscriber_wants_keyframe),
         session_id.clone(),
     );
@@ -1580,8 +1568,7 @@ async fn create_unordered_channel(
         let session_id = cb_session.clone();
         let feedback = feedback.clone();
         let peer = peer.clone();
-        let (peer_speaks_v2, keyframe_wanted, subscriber_wants_keyframe) =
-            (Arc::clone(&cb_v2), Arc::clone(&cb_key), Arc::clone(&cb_sub));
+        let (peer_speaks_v2, subscriber_wants_keyframe) = (Arc::clone(&cb_v2), Arc::clone(&cb_sub));
         Box::pin(async move {
             if message.is_string {
                 return;
@@ -1605,7 +1592,6 @@ async fn create_unordered_channel(
                 (decoded, reassembler.take_keyframe_request())
             };
             if wants_keyframe {
-                keyframe_wanted.store(true, Ordering::SeqCst);
                 // Ask the publisher for one fresh keyframe. A lost request
                 // still falls back to the periodic encoder interval. Spawned
                 // so this receive callback cannot block on the send lock.
@@ -1640,7 +1626,6 @@ async fn create_unordered_channel(
         channel,
         peer_speaks_v2,
         wants_audio_receipts,
-        keyframe_wanted,
         subscriber_wants_keyframe,
         recent_video_sources: RecentVideoSources::default(),
     })
@@ -1800,6 +1785,7 @@ pub struct WebRtcE2eeLossyReassembler {
     forget_through: Option<u64>,
     keyframe_needed: bool,
     keyframe_request: bool,
+    #[cfg(test)]
     lost: u64,
 }
 
@@ -1811,7 +1797,7 @@ impl WebRtcE2eeLossyReassembler {
 
     /// Number of messages known to be lost.
     #[must_use]
-    #[cfg_attr(not(test), allow(dead_code))] // Diagnostics hook; read by tests.
+    #[cfg(test)]
     pub const fn lost(&self) -> u64 {
         self.lost
     }
@@ -1842,7 +1828,10 @@ impl WebRtcE2eeLossyReassembler {
 
     fn mark_lost(&mut self, count: u64) {
         if count > 0 {
-            self.lost = self.lost.saturating_add(count);
+            #[cfg(test)]
+            {
+                self.lost = self.lost.saturating_add(count);
+            }
             if !self.keyframe_needed {
                 self.keyframe_request = true;
             }
