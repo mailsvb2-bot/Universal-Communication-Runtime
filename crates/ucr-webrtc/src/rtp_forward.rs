@@ -1011,13 +1011,26 @@ struct PacketHistory {
     /// The receiver's sequence space does not reset on ICE or publisher rebind.
     receiver_report_highest: Option<u32>,
     // Subscriber's own cumulative loss baseline, not the publisher's RR
-    // counter. It can prove an interval only within the same egress epoch.
-    receiver_interval_baseline: Option<(u32, i32, (u64, u64), bool)>,
+    // counter. A retained boundary can identify a crossing, but it can
+    // prove an interval only within the same egress epoch AND binding.
+    receiver_interval_baseline: Option<ReceiverIntervalBaseline>,
+    // Last actually attempted slot on the retired binding. An RR spanning
+    // this boundary is positive evidence of mixed-route accounting.
+    retired_receiver_end: Option<u32>,
     // Keep the subscriber's extended transmitted/attempted sequence space
     // across a leg reset, just as numbering survives. A low 16-bit slot
     // alone must never certify a padding interval from a different cycle.
     recorded_highest: Option<u32>,
     last_twcc_audio_repair_at: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct ReceiverIntervalBaseline {
+    highest: u32,
+    total: i32,
+    epoch: (u64, u64),
+    binding_revision: u64,
+    media_end: bool,
 }
 
 enum ReceiverLossObservation {
@@ -1261,6 +1274,7 @@ impl PacketHistory {
             temporal: TemporalSelection::default(),
             receiver_report_highest: None,
             receiver_interval_baseline: None,
+            retired_receiver_end: None,
             recorded_highest: None,
             last_twcc_audio_repair_at: None,
         }
@@ -1272,12 +1286,18 @@ impl PacketHistory {
         let mut numbering = std::mem::take(&mut self.numbering);
         numbering.restart();
         let receiver_report_highest = self.receiver_report_highest;
+        // RR sequence and cumulative loss belong to the continuous subscriber
+        // sequence space, which is not reset when a leg is rebound. Retain
+        // only the boundary, not the retired packets or their authorization.
+        let receiver_interval_baseline = self.receiver_interval_baseline;
         let recorded_highest = self.recorded_highest;
         let last_twcc_audio_repair_at = self.last_twcc_audio_repair_at;
         let binding_revision = self.binding_revision.wrapping_add(1);
         *self = Self::new();
         self.numbering = numbering;
         self.receiver_report_highest = receiver_report_highest;
+        self.receiver_interval_baseline = receiver_interval_baseline;
+        self.retired_receiver_end = recorded_highest;
         self.recorded_highest = recorded_highest;
         self.last_twcc_audio_repair_at = last_twcc_audio_repair_at;
         self.binding_revision = binding_revision;
@@ -1326,13 +1346,33 @@ impl PacketHistory {
         // RTCP cumulative loss is signed 24-bit. Negative values may
         // arise after duplicates/reordering; they are not damage evidence.
         let total = (raw << 8).cast_signed() >> 8;
-        self.receiver_interval_baseline = Some((highest, total, epoch, media_end));
-        let (old_highest, old_total, old_epoch, old_media_end) = baseline?;
-        if old_epoch != epoch {
+        self.receiver_interval_baseline = Some(ReceiverIntervalBaseline {
+            highest,
+            total,
+            epoch,
+            binding_revision: self.binding_revision,
+            media_end,
+        });
+        let old = baseline?;
+        let expected = highest.wrapping_sub(old.highest);
+        // A reset is not itself evidence that this loss is historical. If the
+        // previous RR already covered the retired binding, a new contiguous
+        // interval may be entirely current. Never discard such genuine loss.
+        if old.binding_revision != self.binding_revision {
+            if self.retired_receiver_end.is_some_and(|end| {
+                end.wrapping_sub(old.highest).cast_signed() > 0
+                    && highest.wrapping_sub(end).cast_signed() > 0
+            }) {
+                return Some(ReceiverLossObservation::CrossEpoch);
+            }
+            // No positive crossing evidence. Keep the conservative legacy
+            // fraction, including a real adverse first report. The retired
+            // baseline can never confer a new affirmative interval proof.
+            return None;
+        } else if old.epoch != epoch {
             return Some(ReceiverLossObservation::CrossEpoch);
         }
-        let expected = highest.wrapping_sub(old_highest);
-        let lost = u32::try_from(total.checked_sub(old_total)?).ok()?;
+        let lost = u32::try_from(total.checked_sub(old.total)?).ok()?;
         if !(1..=512).contains(&expected) || lost >= expected {
             return None;
         }
@@ -1349,13 +1389,13 @@ impl PacketHistory {
             // clear a genuine media observation with a synthetic clean RR.
             if padding_end {
                 return self
-                    .confirmed_video_padding_span(old_highest, expected, epoch)
+                    .confirmed_video_padding_span(old.highest, expected, epoch)
                     .then_some(ReceiverLossObservation::PaddingOnly);
             }
             // Retain legacy positive interval semantics: a prior padding
             // endpoint is a boundary only for classifying padding, never
             // new evidence for a sparse video frame or camera admission.
-            if !old_media_end {
+            if !old.media_end {
                 return None;
             }
         }
@@ -1368,7 +1408,7 @@ impl PacketHistory {
             // accepted, missing, retired or padding-only span grants none.
             if fraction != 0
                 || lost != 0
-                || !self.confirmed_audio_span(old_highest, expected, epoch)
+                || !self.confirmed_audio_span(old.highest, expected, epoch)
             {
                 return None;
             }
@@ -12886,31 +12926,14 @@ mod fast_audio_receipt_tests {
         feedback.bind(src.clone(), &publisher).unwrap();
 
         let generations = publisher.leg_generations(&subscriber);
-        let send_egress = |seq: u16, epoch: (u64, u64)| {
-            let src = src.clone();
-            let dst = dst.clone();
-            let publisher = publisher.clone();
-            let subscriber = subscriber.clone();
-            async move {
-                for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
-                    let packet = webrtc::rtp::packet::Packet {
-                        header: webrtc::rtp::header::Header {
-                            sequence_number: seq,
-                            ..Default::default()
-                        },
-                        payload: bytes::Bytes::from_static(&[0x10, 0x20, 0x30]),
-                    };
-                    record_subscriber_egress(
-                        (&src, &publisher),
-                        (&dst, &subscriber),
-                        kind,
-                        test_leg_stamp(&subscriber, kind, generations, epoch),
-                        &packet,
-                        &RtpWriteOutcome::from_write(Ok(1)),
-                    )
-                    .await;
-                }
-            }
+        let send_egress = |seq, epoch| {
+            send_downlink_rr_test_egress(
+                (&src, &publisher),
+                (&dst, &subscriber),
+                generations,
+                seq,
+                epoch,
+            )
         };
 
         // Epoch (0, 0): establish baseline on both audio and video.
@@ -12955,11 +12978,145 @@ mod fast_audio_receipt_tests {
             .expect("same-epoch video loss must be recorded");
         assert_eq!(video_rr.reports[0].fraction_lost, 51);
 
+        assert_rebound_downlink_intervals(
+            (&src, &publisher),
+            (&dst, &subscriber),
+            &feedback,
+            audio_ssrc,
+            send_egress,
+        )
+        .await;
+
         set_rtp_routes(&source, None, None, None, None);
         ROUTES.lock().unwrap().remove(&src);
         let mut hub = HUB.lock().unwrap();
         hub.remove(&src);
         hub.remove(&dst);
+    }
+
+    async fn send_downlink_rr_test_egress(
+        source: (&str, &Arc<RtpEndpoint>),
+        target: (&str, &Arc<RtpEndpoint>),
+        generations: (u64, u64),
+        seq: u16,
+        epoch: (u64, u64),
+    ) {
+        for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+            let packet = webrtc::rtp::packet::Packet {
+                header: webrtc::rtp::header::Header {
+                    sequence_number: seq,
+                    ..Default::default()
+                },
+                payload: bytes::Bytes::from_static(&[0x10, 0x20, 0x30]),
+            };
+            record_subscriber_egress(
+                source,
+                target,
+                kind,
+                test_leg_stamp(target.1, kind, generations, epoch),
+                &packet,
+                &RtpWriteOutcome::from_write(Ok(1)),
+            )
+            .await;
+        }
+    }
+
+    async fn assert_rebound_downlink_intervals<Fut: std::future::Future<Output = ()>>(
+        (src, publisher): (&str, &Arc<RtpEndpoint>),
+        (dst, subscriber): (&str, &Arc<RtpEndpoint>),
+        feedback: &AudioDownlinkFeedback,
+        audio_ssrc: u32,
+        send_egress: impl Fn(u16, (u64, u64)) -> Fut,
+    ) {
+        // The active restart can also reset the forwarding history while
+        // retaining the receiver's outbound sequence space. The old code
+        // discarded the RR boundary here and recorded the first mixed 40/256
+        // fraction as current. Test both a new epoch and a rebind in the same
+        // epoch: neither can grant clean proof or veto the current route using
+        // the retired interval. A genuinely adverse next interval still wins.
+        for (previous_epoch, epoch, start, old_total) in
+            [((0, 1), (0, 2), 171_u16, 41_u32), ((0, 2), (0, 2), 221, 49)]
+        {
+            // These packets were attempted on the old binding after its last
+            // RR, so an interval covering them is positively mixed.
+            for seq in start - 5..start {
+                send_egress(seq, previous_epoch).await;
+            }
+            subscriber.feedback_epoch.store(epoch.1, Ordering::Release);
+            for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+                let mut history = subscriber.outbound(kind).0.lock().unwrap();
+                history.reset_keep_numbering();
+                history.bind(src, publisher, subscriber, start, 2_000);
+            }
+            for seq in start..start + 45 {
+                send_egress(seq, epoch).await;
+            }
+            let first = u32::from(start + 19);
+            for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+                record_subscriber_loss_with_total(
+                    dst,
+                    subscriber,
+                    kind,
+                    40,
+                    first,
+                    Some(old_total + 4),
+                );
+            }
+            assert_eq!(
+                feedback.held(now_ms()),
+                None,
+                "mixed report after history reset"
+            );
+            assert!(take_feedback(src, publisher, RtpRouteKind::Video).is_none());
+            for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+                record_subscriber_loss_with_total(
+                    dst,
+                    subscriber,
+                    kind,
+                    40,
+                    first + 25,
+                    Some(old_total + 8),
+                );
+            }
+            assert_eq!(
+                feedback.held(now_ms()),
+                Some((audio_ssrc, 40)),
+                "genuine current adverse interval"
+            );
+            assert_eq!(
+                take_feedback(src, publisher, RtpRouteKind::Video)
+                    .unwrap()
+                    .reports[0]
+                    .fraction_lost,
+                40
+            );
+        }
+
+        // Control: after the RR at 265 the old leg has no uncovered slots.
+        // A new binding's first fully current RR must retain true adverse loss.
+        for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+            let mut history = subscriber.outbound(kind).0.lock().unwrap();
+            history.reset_keep_numbering();
+            history.bind(src, publisher, subscriber, 266, 3_000);
+        }
+        for seq in 266..=290 {
+            send_egress(seq, (0, 2)).await;
+        }
+        for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+            record_subscriber_loss_with_total(dst, subscriber, kind, 40, 290, Some(61));
+        }
+        assert_eq!(
+            feedback.held(now_ms()),
+            Some((audio_ssrc, 40)),
+            "genuine first current interval after reset"
+        );
+        assert_eq!(
+            take_feedback(src, publisher, RtpRouteKind::Video)
+                .unwrap()
+                .reports[0]
+                .fraction_lost,
+            40
+        );
     }
 
     #[test]

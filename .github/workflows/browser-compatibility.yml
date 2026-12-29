@@ -327,7 +327,7 @@ jobs:
           command -v turnserver
           command -v certutil
           node --test tools/test_turn_camera_report.mjs
-          python3 -m unittest tools.test_rtp_turn_handover tools.test_rtp_qoe_evidence
+          python3 -m unittest tools.test_rtp_turn_handover tools.test_rtp_qoe_evidence tools.test_summarize_handover_slo
           mkdir -p "$RUNNER_TEMP/qoe-raw" "$RUNNER_TEMP/qoe-evidence"
           # Run every case even if an earlier trial fails. The two profiles
           # that previously flapped get two independent calls. This is not a
@@ -370,6 +370,15 @@ jobs:
           done
           UCR_TEST_BROWSER_RELAY=udp UCR_TEST_RTP_LOSS_PCT=5 UCR_TEST_RTT_MS=180 run_handover udp-5-180-2
           exit "$result"
+      - name: Publish source-bound media QoE summary
+        if: always()
+        shell: bash
+        env:
+          UCR_FULL_LOSS_MATRIX: ${{ inputs.full_udp_loss_matrix }}
+        run: |
+          full=()
+          if [[ "$UCR_FULL_LOSS_MATRIX" == "true" ]]; then full=(--full); fi
+          python3 -m tools.summarize_handover_slo --directory "$RUNNER_TEMP/qoe-evidence" --sha "$GITHUB_SHA" "${full[@]}" --output "$GITHUB_STEP_SUMMARY"
       - name: Upload numeric fixture evidence (not physical acceptance)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

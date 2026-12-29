@@ -613,6 +613,32 @@ await check("late packets and concealment bound playout delay and release it aft
   assert.equal(H(st).neteq.last.fecDiscarded,null);
   await st.step(12);assert.equal(receiver.jitterBufferTarget,null);
 });
+await check("An owned NetEq floor retires after three explicitly clean network windows",async()=>{
+  for(const mode of ["clean","concealed","unknown","discarded","jitter"]){
+    const st=harness(),receiver={track:{kind:"audio"},jitterBufferTarget:null};
+    st.c.peer.getReceivers=()=>[receiver];
+    let late=0,target=0,minimum=0,healthy=false;
+    st.c.peer.getStats=(original=>async()=>{
+      const m=await original();
+      target+=30*48; minimum+=(healthy?15:25)*48;
+      Object.assign(m.get("ia"),{id:"voice",ssrc:17,packetsLost:0,timestamp:st.now,
+        packetsDiscarded:late,jitter:healthy&&mode!=="jitter"?.008:.035,
+        jitterBufferEmittedCount:st.samples,jitterBufferDelay:st.samples*.03,
+        jitterBufferTargetDelay:target,jitterBufferMinimumDelay:healthy&&mode==="unknown"?undefined:minimum});
+      return m;
+    })(st.c.peer.getStats);
+    await st.step(5,x=>{x.concealed+=2400;late++;});
+    assert.equal(receiver.jitterBufferTarget,70,mode);
+    healthy=true;
+    const recover=x=>{if(mode==="discarded")late++;if(mode==="concealed")x.concealed+=960;};
+    await st.step(2,recover);
+    assert.equal(receiver.jitterBufferTarget,70,mode+" not one or two observations");
+    await st.step(1,recover);
+    assert.equal(receiver.jitterBufferTarget,mode==="clean"?null:70,mode);
+    assert.equal(H(st).audio.playoutFloorMs,mode==="clean"?null:70,mode);
+    assert.equal(H(st).audio.playoutFloorReleaseReason,mode==="clean"?"verified-clean-path":null,mode);
+  }
+});
 await check("FEC packets received and discarded are independent intervals with unknown on reset",async()=>{
   const st=harness();
   let received=100,discarded=70;
@@ -3397,6 +3423,38 @@ await check("R15 a proven high-motion floor survives a cached clean report only 
     }else if(mode==="stale-report"||mode==="missing-receipt"||mode==="stale-receipt"||mode==="new-sender"||mode==="background")
       assert.ok(h.quality.videoFps<=10,mode+" cannot reuse stale high-motion proof above the bounded base cadence");
     else assert.ok(h.quality.videoFps<=8,mode+" cannot reuse stale high-motion proof");
+  }
+});
+
+await check("R21 independently earned cadence holds across a bounded fresh video repair",async()=>{
+  for(const mode of ["live","narrow","stale","queue","severe-video"]){
+    const s=audioQueue(senderWithFeedback(302274)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
+    const raw=pc.getStats;let phase=0;
+    pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:"speech",ssrc:17});
+      Object.assign(rows.get("ov"),{id:"camera",ssrc:18,pliCount:0});return rows;};
+    s.c.ucrRtpReceipt=()=>({version:7,flowing:3,delta:8,at:s.now,
+      fast:{windows:3,sent:37,received:37,since:s.now-750,at:s.now-17},
+      publisherMotion:{sent:38,received:38,since:s.now-950,at:s.now-(phase&&mode==="stale"?600:17)}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.bwe=NaN;st.remoteLoss=0;st.videoLoss=0;});
+    await s.step(2,st=>{st.bwe=302274;st.remoteLoss=0;st.videoLoss=0;});
+    const h=H(s),earned=h.quality.videoFps;
+    assert.equal(earned,15,mode+" precondition");
+    assert.equal(h.quality.cadenceProof.independentHigh,true,mode+" independent proof");
+    phase=1;
+    await s.step(1,st=>{
+      st.bwe=mode==="narrow"?200000:302274;st.remoteLoss=.02;st.remoteLost+=1;
+      st.videoLoss=mode==="severe-video"?.15:.04;st.videoLost+=1;
+      if(mode==="queue")st.bufferMs=500;
+    });
+    if(mode==="live"){
+      assert.equal(h.quality.videoCapBps,24000,JSON.stringify(h.quality.cadenceProof));
+      assert.ok(h.quality.videoFps>10&&h.quality.videoFps<=earned,JSON.stringify(h.quality.cadenceProof));
+      assert.equal(h.quality.cadenceProof.retainedRepairHigh,true);
+    }else{
+      assert.ok(h.quality.videoFps<=10,mode+JSON.stringify(h.quality.cadenceProof));
+      assert.equal(h.quality.cadenceProof.retainedRepairHigh,false,mode);
+    }
   }
 });
 

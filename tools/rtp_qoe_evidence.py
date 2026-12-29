@@ -319,6 +319,93 @@ def _transition_metrics(line, match):
             for row in rows]
 
 
+# Improvement goals are not substitutes for the existing hard gate. A
+# synthetic profile's within-window frame distribution is not fleet P95.
+FRAME_GOALS_MS = {"udp-default":100, "tcp-default":100,
+                  "udp-1-40-1":200, "udp-3-100-1":250,
+                  "udp-5-180-1":350, "udp-5-180-2":350}
+RENDER_INTERVALS = re.compile(r"stable_render_intervals=")
+VERIFIED_RECOVERY = re.compile(r"verified_route_recovery=")
+AUDIO_PROGRESS_INTERVALS = re.compile(r"stable_audio_progress_intervals=")
+
+
+def fixture_profile(label):
+    if label in {"udp-default","tcp-default","tls-default"}:
+        return "clean"
+    if label in {"udp-1-40-1","udp-3-100-1"}:
+        return "moderate"
+    if label in {"udp-5-180-1","udp-5-180-2"}:
+        return "severe_5_180"
+    if label.startswith("tcp-silent-") or label=="tcp-passive-long":
+        return "outage_recovery"
+    if label in {"udp-lost-sdp-reply","udp-https-isolation"}:
+        return "control_fault_recovery"
+    return "unclassified"
+
+
+def _verified_recovery_metrics(line,match):
+    row,_=json.JSONDecoder().raw_decode(line[match.end():])
+    if row is None:
+        return None
+    if (not isinstance(row,dict) or row.get("clock")!="per_endpoint_monotonic_poll_ms" or
+            row.get("origin")!="both_endpoints_verified_route"):
+        raise ValueError("unverified recovery clock")
+    result={"clock":row["clock"],"origin":row["origin"]}
+    for key in ("audio_observed_ms","video_observed_ms"):
+        values=row.get(key)
+        if not isinstance(values,list) or len(values)!=2:
+            raise ValueError("two directions required")
+        result[key]=[None if v is None else _number(v) for v in values]
+    return result
+
+
+
+def _audio_progress_metrics(line,match):
+    rows,_=json.JSONDecoder().raw_decode(line[match.end():])
+    if not isinstance(rows,list) or len(rows)!=2:
+        raise ValueError("two directions required")
+    result=[]
+    for row in rows:
+        if row is None:
+            result.append(None)
+            continue
+        if (not isinstance(row,dict) or row.get("measurement")!="sampled_authenticated_playout_progress"
+                or type(row.get("count")) is not int or row["count"]<1):
+            raise ValueError("invalid audio observation")
+        p50,p95,p99,maximum,spacing=(_number(row[k]) for k in
+            ("p50_ms","p95_ms","p99_ms","max_ms","max_poll_spacing_ms"))
+        if not 0<p50<=p95<=p99<=maximum or not 0<spacing<=230:
+            raise ValueError("invalid audio progress distribution")
+        result.append({"measurement":row["measurement"],"count":row["count"],"p50_ms":p50,
+                       "p95_ms":p95,"p99_ms":p99,"max_ms":maximum,"max_poll_spacing_ms":spacing})
+    return result
+
+
+def _render_interval_metrics(line, match, label):
+    rows, _ = json.JSONDecoder().raw_decode(line[match.end():])
+    if not isinstance(rows,list) or len(rows) != 2:
+        raise ValueError("two directions required")
+    result = []
+    for row in rows:
+        if row is None:
+            result.append(None)
+            continue
+        if not isinstance(row,dict) or type(row.get("count")) is not int or row["count"] < 1:
+            raise ValueError("invalid render interval count")
+        p50,p95,p99,maximum,window_max = (_number(row[k]) for k in
+            ("p50_ms","p95_ms","p99_ms","max_ms","complete_window_max_ms"))
+        if not p50 <= p95 <= p99 <= maximum <= window_max:
+            raise ValueError("invalid render interval distribution")
+        goal = FRAME_GOALS_MS.get(label)
+        result.append({"count":row["count"],"p50_ms":p50,"p95_ms":p95,"p99_ms":p99,
+                       "max_ms":maximum,"complete_window_max_ms":window_max,
+                       "diagnostic_goal_ms":goal,
+                       "within_diagnostic_goal":None if goal is None else p95<=goal,
+                       "stretch_goal_ms":250 if fixture_profile(label)=="severe_5_180" else None,
+                       "within_stretch_goal":p95<=250 if fixture_profile(label)=="severe_5_180" else None})
+    return result
+
+
 def fixture_trial(label, log, exit_code, sha):
     """Read only numeric verification fields from local browser fixture logs."""
     _id(label)
@@ -336,6 +423,10 @@ def fixture_trial(label, log, exit_code, sha):
                 pending = {"switched": switched, "confirmed_av_ms": int(match[2]),
                            "directions": _fixture_metrics(line, match, confirmed=True),
                            "transition_observed": _transition_metrics(line, match)}
+            elif match := VERIFIED_RECOVERY.search(line):
+                if pending is None or not pending["switched"] or "verified_route_recovery" in pending:
+                    raise ValueError("orphaned or duplicate verified recovery")
+                pending["verified_route_recovery"]=_verified_recovery_metrics(line,match)
             elif match := STABLE.search(line):
                 if pending is None:
                     raise ValueError("orphaned continuity window")
@@ -348,6 +439,14 @@ def fixture_trial(label, log, exit_code, sha):
                         earlier[key] = max(earlier[key], later[key])
                 turns.append(pending)
                 pending = None
+            elif match := RENDER_INTERVALS.search(line):
+                if not turns or pending is not None or "render_intervals" in turns[-1]:
+                    raise ValueError("orphaned or duplicate frame distribution")
+                turns[-1]["render_intervals"] = _render_interval_metrics(line,match,label)
+            elif match := AUDIO_PROGRESS_INTERVALS.search(line):
+                if not turns or pending is not None or "audio_progress_intervals" in turns[-1]:
+                    raise ValueError("orphaned or duplicate audio distribution")
+                turns[-1]["audio_progress_intervals"]=_audio_progress_metrics(line,match)
         expected = 4 if label == "tcp-default" else 3 if label in {"tcp-silent-uplink", "tls-default"} else 2
         if exit_code == 0 and (pending is not None or len(turns) != expected or turns[0]["switched"]
                                or any(not row["switched"] for row in turns[1:])):
@@ -359,6 +458,7 @@ def fixture_trial(label, log, exit_code, sha):
              "continuity_failure" if re.search(r"(?:udp_camera_failure|media_continuity_failure)=", log) else "fixture_failed")
     return {"schema": "r15-fixture-trial-v1", "sha": _sha(sha), "profile": label,
             "source": "synthetic_loopback_chromium", "outcome": status,
+            "quality_profile":fixture_profile(label),
             "completed_turns": turns, "unfinished_turn": pending,
             "reason_code": cause if exit_code != 0 else error,
             "physical_acceptance": False}

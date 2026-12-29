@@ -2,7 +2,7 @@ import copy
 import json
 import unittest
 
-from tools.rtp_qoe_evidence import compare_physical, fixture_trial, METRICS, _lower_95
+from tools.rtp_qoe_evidence import compare_physical, fixture_trial, fixture_profile, FRAME_GOALS_MS, METRICS, _lower_95
 
 BASE = "a" * 40
 CANDIDATE = "b" * 40
@@ -130,6 +130,33 @@ def fixture_log(turns=2, vgap=300):
 
 
 class FixtureEvidence(unittest.TestCase):
+    def test_exact_profile_classification_and_goals(self):
+        expected={"udp-default":("clean",100),"tcp-default":("clean",100),
+                  "udp-1-40-1":("moderate",200),"udp-3-100-1":("moderate",250),
+                  "udp-5-180-1":("severe_5_180",350),"udp-5-180-2":("severe_5_180",350),
+                  "tcp-silent-uplink":("outage_recovery",None),"tcp-passive-long":("outage_recovery",None),
+                  "udp-https-isolation":("control_fault_recovery",None),
+                  "udp-lost-sdp-reply":("control_fault_recovery",None),
+                  "unknown":("unclassified",None)}
+        for label,(tier,goal) in expected.items():
+            self.assertEqual(fixture_profile(label),tier)
+            self.assertEqual(FRAME_GOALS_MS.get(label),goal)
+
+    def test_goal_stretch_hard_limit_and_empty_evidence_are_distinct(self):
+        row={"count":20,"p50_ms":150,"p95_ms":310,"p99_ms":420,"max_ms":420,
+             "complete_window_max_ms":420}
+        log=fixture_log(vgap=420)+"\nstable_render_intervals="+json.dumps([row,None])
+        result=fixture_trial("udp-5-180-1",log,0,CANDIDATE)
+        self.assertEqual(result["outcome"],"passed")
+        measured=result["completed_turns"][-1]["render_intervals"][0]
+        self.assertTrue(measured["within_diagnostic_goal"])
+        self.assertFalse(measured["within_stretch_goal"])
+        self.assertEqual(measured["stretch_goal_ms"],250)
+        self.assertIsNone(result["completed_turns"][-1]["render_intervals"][1])
+        self.assertEqual(fixture_trial("udp-5-180-1",log.replace('"camera_gap_ms": 420','"camera_gap_ms": 501'),0,CANDIDATE)["outcome"],"incomplete")
+        empty=fixture_trial("udp-5-180-1",fixture_log()+"\nstable_render_intervals=[null,null]",0,CANDIDATE)
+        self.assertEqual(empty["completed_turns"][-1]["render_intervals"],[None,None])
+
     def test_two_complete_local_turns_never_count_as_physical(self):
         result = fixture_trial("udp-default", fixture_log(), 0, CANDIDATE)
         self.assertEqual(result["outcome"], "passed")
@@ -152,6 +179,45 @@ class FixtureEvidence(unittest.TestCase):
         self.assertEqual(fixture_trial("udp-default", fixture_log(1), 0, CANDIDATE)["outcome"], "incomplete")
         self.assertEqual(fixture_trial("udp-default", fixture_log(vgap=505), 0, CANDIDATE)["outcome"], "incomplete")
         self.assertEqual(fixture_trial("udp-default", fixture_log().replace("post_recovery_av_ms=6000", "post_recovery_av_ms=100"), 0, CANDIDATE)["outcome"], "incomplete")
+
+    def test_audio_progress_distribution_never_claims_acoustic_quality(self):
+        row={"measurement":"sampled_authenticated_playout_progress","count":20,"p50_ms":70,
+             "p95_ms":140,"p99_ms":140,"max_ms":140,"max_poll_spacing_ms":70,"secret":"excluded"}
+        log=fixture_log()+"\nstable_audio_progress_intervals="+json.dumps([row,None])
+        result=fixture_trial("udp-default",log,0,CANDIDATE)
+        self.assertEqual(result["outcome"],"passed")
+        measured=result["completed_turns"][-1]["audio_progress_intervals"][0]
+        self.assertEqual(measured["p95_ms"],140)
+        self.assertNotIn("target_met",measured)
+        self.assertNotIn("excluded",json.dumps(result))
+        self.assertEqual(fixture_trial("udp-default",log.replace('"max_poll_spacing_ms": 70','"max_poll_spacing_ms": 500'),0,CANDIDATE)["outcome"],"incomplete")
+
+    def test_verified_route_recovery_is_a_separate_bounded_observation(self):
+        row={"clock":"per_endpoint_monotonic_poll_ms","origin":"both_endpoints_verified_route",
+             "audio_observed_ms":[70,None],"video_observed_ms":[140,210],"secret":"excluded"}
+        lines=fixture_log().splitlines()
+        lines.insert(3,"verified_route_recovery="+json.dumps(row))
+        log="\n".join(lines)
+        result=fixture_trial("udp-default",log,0,CANDIDATE)
+        self.assertEqual(result["outcome"],"passed")
+        self.assertEqual(result["quality_profile"],"clean")
+        self.assertEqual(result["completed_turns"][-1]["verified_route_recovery"]["audio_observed_ms"],[70,None])
+        self.assertNotIn("excluded",json.dumps(result))
+        self.assertEqual(fixture_trial("udp-default",log.replace('"audio_observed_ms": [70, null]','"audio_observed_ms": [-70, null]'),0,CANDIDATE)["outcome"],"incomplete")
+        self.assertEqual(fixture_trial("udp-default",log.replace("both_endpoints_verified_route","physical_network_return"),0,CANDIDATE)["outcome"],"incomplete")
+
+    def test_render_distribution_is_diagnostic_and_does_not_weaken_hard_gate(self):
+        row={"count":30,"p50_ms":40,"p95_ms":120,"p99_ms":180,"max_ms":200,
+             "complete_window_max_ms":250,"secret":"excluded"}
+        log=fixture_log()+"\nstable_render_intervals="+json.dumps([row,row])
+        result=fixture_trial("udp-default",log,0,CANDIDATE)
+        self.assertEqual(result["outcome"],"passed")
+        measured=result["completed_turns"][-1]["render_intervals"][0]
+        self.assertEqual(measured["diagnostic_goal_ms"],100)
+        self.assertFalse(measured["within_diagnostic_goal"])
+        self.assertNotIn("excluded",json.dumps(result))
+        self.assertEqual(fixture_trial("udp-default",log.replace('"p95_ms": 120','"p95_ms": 500'),0,CANDIDATE)["outcome"],"incomplete")
+        self.assertEqual(fixture_trial("udp-default",log+"\nstable_render_intervals="+json.dumps([row,row]),0,CANDIDATE)["outcome"],"incomplete")
 
     def test_failure_logs_export_reason_only_not_secret(self):
         result = fixture_trial("udp-default", "media_recovery_timeout={\"token\":\"do-not-export\"}", 1, CANDIDATE)
