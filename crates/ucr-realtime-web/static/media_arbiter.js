@@ -106,6 +106,172 @@ export function evaluateBaseCameraWire({
   return {ok, share, requiredWireBps, availableWireBps};
 }
 
+// Physical transport and decision context are independent facts. A clock
+// gap is not a failed route; neither is a camera preference a route signal.
+// Only a currently verified physical path can anchor continuity. The
+// caller supplies the existing bounded consent proof, not a new allowance.
+export function evaluateCameraObservationContext({pair, dtls, ice, pairChanged, repairMatches,
+    consentProved, direct, screen, estimateValid, hidden, intent, cpuLimited,
+    qualityProbing, smallPicture, audioSenderMatches, decisionGap}) {
+  const physicalConnected = !pairChanged && repairMatches && dtls === "connected" &&
+    (ice === "connected" || ice === "completed");
+  const pairOk = pair === "succeeded" || consentProved;
+  const reasons = [];
+  if (!direct) reasons.push("notDirectMedia");
+  if (screen) reasons.push("screenSender");
+  if (decisionGap) reasons.push("decisionGap");
+  if (hidden) reasons.push("documentHidden");
+  if (qualityProbing) reasons.push("qualityProbing");
+  if (smallPicture) reasons.push("smallPicture");
+  if (!intent) reasons.push("cameraIntentOff");
+  if (cpuLimited) reasons.push("videoCpuLimited");
+  if (!audioSenderMatches) reasons.push("audioSenderChanged");
+  const contextConnected = physicalConnected && direct && !screen && estimateValid && !hidden &&
+    intent && !cpuLimited && !qualityProbing && !smallPicture && audioSenderMatches;
+  const liveRoute = contextConnected && !decisionGap;
+  const transportOk = liveRoute && pairOk;
+  const veto = transportOk ? null : !physicalConnected || !pairOk ? "route-owner" :
+    !estimateValid ? "estimate" : "decision-context";
+  const absenceOnly = reasons.length > 0 && reasons.every(reason =>
+    ["decisionGap", "documentHidden", "qualityProbing", "smallPicture"].includes(reason));
+  return Object.freeze({physicalConnected, pairOk, contextConnected, liveRoute, transportOk,
+    verifiedRoute: contextConnected && pair === "succeeded", veto, reasons: Object.freeze(reasons),
+    absenceOnly, decisionGapOnly: veto === "decision-context" && reasons.length === 1 && reasons[0] === "decisionGap"});
+}
+
+// The SFU delivery observation is independent of route readiness and the
+// camera decision clock. A route change makes old measurements ineligible;
+// a mere decision-clock gap does not. Keep source identity and distinguish
+// missing data from a measured deficit; never infer subscriber playout from
+// publisher ingress. All consumers use the same validated packet interval.
+export function readPublisherDelivery({now, routeSince = null, publisherMotion,
+    motionIngress, fastIngress, fallback, routeMatches = true}) {
+  const valid = sample => routeMatches && !!sample && Number.isFinite(now) &&
+    Number.isFinite(sample.at) && sample.at <= now && now - sample.at <= 450 &&
+    (routeSince === null || Number.isFinite(routeSince) && Number.isFinite(sample.since) &&
+      sample.since >= routeSince) &&
+    (!Number.isFinite(sample.since) || sample.since <= sample.at) &&
+    Number.isInteger(sample.sent) && sample.sent >= 8 &&
+    Number.isInteger(sample.received) && sample.received >= 0 && sample.received <= sample.sent + 1;
+  const candidates = [["publisher", publisherMotion], ["motion", motionIngress], ["fast", fastIngress]];
+  const primary = candidates.find(([, value]) => valid(value)) ?? null;
+  const [source, sample] = primary ?? (valid(fallback) ? ["fallback", fallback] : ["missing", null]);
+  const publisherCurrent = valid(publisherMotion) && publisherMotion.sent >= 12 &&
+    publisherMotion.received <= publisherMotion.sent && publisherMotion.received / publisherMotion.sent >= 0.92;
+  return Object.freeze({source, sample, measured: !!sample,
+    ratio: sample ? sample.received / sample.sent : null,
+    primaryRatio: primary ? Math.min(1, primary[1].received / primary[1].sent) : null,
+    publisherCurrent, losslessPublisher: publisherCurrent && publisherMotion.received === publisherMotion.sent,
+    valid});
+}
+
+// Validate exact RR identity and clock once: the write describes publisher
+// report provenance, NOT proof of remote playout. A mixed suffix only
+// anchors a later disjoint publisher window; it never upgrades readiness.
+export function readPublisherReport({receipt, now, routeSince = 0, remoteLoss, fresh, echo, routeMatches = true}) {
+  const rrWrite = receipt?.merge, mixed = receipt?.mixed;
+  const sameEpoch = row => typeof row?.publisherGeneration === "bigint" && typeof row.publisherEpoch === "bigint" &&
+    row.publisherGeneration === receipt?.publisherGeneration && row.publisherEpoch === receipt?.publisherEpoch;
+  const currentClock = row => Number.isFinite(row?.observedAt) && row.observedAt >= routeSince &&
+    row.observedAt <= now && now - row.observedAt <= 1500;
+  const exact = routeMatches && !!fresh && !echo && Number.isFinite(remoteLoss) && remoteLoss >= 0 && remoteLoss <= 1;
+  const serial = value => Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+  const fraction = value => Number.isInteger(value) && value >= 0 && value <= 255;
+  const currentWrite = exact && serial(rrWrite?.reportSerial) && rrWrite.reportSerial > 0 &&
+    serial(rrWrite.heldSerial) && fraction(rrWrite.raw) && fraction(rrWrite.merged) &&
+    sameEpoch(rrWrite) && currentClock(rrWrite) && rrWrite.merged / 256 === remoteLoss;
+  const matchedWrite = currentWrite && remoteLoss < 0.08;
+  const directWrite = matchedWrite && rrWrite.heldSerial === 0 && rrWrite.raw === rrWrite.merged;
+  const mixedAnchor = receipt?.version === 8 && !rrWrite && !!mixed && exact && remoteLoss < 0.05 &&
+    mixed.raw === mixed.merged && mixed.raw / 256 === remoteLoss && mixed.heldSerial === 0 &&
+    serial(mixed.reportSerial) && mixed.reportSerial > 0 && fraction(mixed.raw) &&
+    typeof receipt.publisherGeneration === "bigint" && typeof receipt.publisherEpoch === "bigint" &&
+    sameEpoch(mixed) && currentClock(mixed) &&
+    Number.isInteger(mixed.expected) && mixed.expected >= 30 && mixed.expected <= 512 &&
+    Number.isInteger(mixed.received) && mixed.received >= 0 && mixed.received <= mixed.expected &&
+    mixed.received / mixed.expected >= 0.92 &&
+    Math.floor(256 * (mixed.expected - mixed.received) / mixed.expected) === mixed.raw;
+  return Object.freeze({rrWrite, mixed, currentWrite, matchedWrite, directWrite, mixedAnchor,
+    anchorWrite: matchedWrite ? rrWrite : mixedAnchor ? mixed : null});
+}
+
+export function publisherIntervalCovers(sample, ms, packetMs, packetsPerSecond) {
+  // Do not assume packetization savings: measured cadence must confirm
+  // long frames, while both the minimum count and duration stay binding.
+  const floorPacketMs = packetMs > 20 && Number.isFinite(packetsPerSecond) &&
+    Math.abs(packetsPerSecond - 1000 / packetMs) <= 2 ? packetMs : 20;
+  return !!sample && Number.isFinite(sample.since) && Number.isFinite(sample.at) &&
+    sample.at - sample.since >= ms && Number.isInteger(sample.sent) &&
+    sample.sent >= Math.max(12, Math.ceil(ms / floorPacketMs));
+}
+
+// Single lifecycle for the immediately previous publisher floor evidence.
+// Store a frozen observation, not an admission result. The only continuity
+// possible through a decision gap is a new, exact mixed anchor on the
+// still-verified route. It carries no clean readiness or speech verdict.
+export function advancePublisherFloor({previous, previousAt, now, scope, receipt, report,
+    delivery, rtt, packetMs, packetsPerSecond, cameraActive, speechHealthy,
+    wireOk, concealmentOk, routeConnected, decisionGapOnly, receive, localOk,
+    remoteOk, freshPlayout, queuePressure, lossUncertain, concealedPct, discarded,
+    remoteFresh, remoteEcho, remoteLoss, videoFresh, videoLoss, severeLossTicks, veto}) {
+  const {rrWrite, mixed, currentWrite, matchedWrite, directWrite, mixedAnchor, anchorWrite} = report;
+  const pm = receipt?.publisherMotion;
+  const covers = ms => publisherIntervalCovers(pm, ms, packetMs, packetsPerSecond);
+  const publisherSelected = delivery.source === "publisher" && delivery.sample === pm;
+  // Scope includes identities (not media, keys or content) and must be
+  // complete. No reuse after track/route/repair/sender/publisher epoch change.
+  const completeScope = !!scope?.track && !!scope.sender && !!scope.pair && !!scope.videoSender && !!scope.audioSender &&
+    Number.isSafeInteger(scope.parameterEpoch) && typeof scope.generation === "bigint" && typeof scope.epoch === "bigint";
+  const scopeMatches = completeScope && !!previous?.scope && !!previous.window &&
+    previous.scope.track === scope.track && previous.scope.sender === scope.sender &&
+    previous.scope.pair === scope.pair && previous.scope.repair === scope.repair &&
+    previous.scope.videoSender === scope.videoSender && previous.scope.audioSender === scope.audioSender &&
+    previous.scope.parameterEpoch === scope.parameterEpoch &&
+    previous.scope.generation === scope.generation && previous.scope.epoch === scope.epoch &&
+    now > previousAt && now - previousAt <= 1500 && previous.at === previousAt;
+  const reportAdvance = previous && currentWrite ? (rrWrite.reportSerial - previous.serial) >>> 0 : 0;
+  const advancingWrite = scopeMatches && reportAdvance > 0 && reportAdvance < 0x80000000 &&
+    rrWrite.observedAt > previous.observedAt;
+  const disjoint = scopeMatches && !!pm && Number.isFinite(rtt) && rtt >= 0 &&
+    pm.since - previous.window.at >= Math.max(100, rtt * 1000);
+  const sameFloor = advancingWrite && matchedWrite && !previous.mixedAnchor;
+  const extendFloor = disjoint && sameFloor;
+  const receiveOk = receive?.ratio !== null && Number.isFinite(receive?.ratio) && receive.ratio >= 0 && receive.ratio <= 0.08;
+  const playoutCurrent = freshPlayout && !queuePressure && !lossUncertain && discarded === 0;
+  const gapAnchor = mixedAnchor && decisionGapOnly && routeConnected && localOk && remoteOk &&
+    delivery.measured && delivery.ratio >= 0.92 && receive?.exact &&
+    receive.elapsed >= 700 && receive.elapsed <= 1500 && receiveOk && covers(600) &&
+    playoutCurrent && videoFresh && videoLoss === 0;
+  const next = anchorWrite && completeScope && cameraActive && (speechHealthy || gapAnchor) &&
+    wireOk && publisherSelected && delivery.publisherCurrent && concealmentOk
+    ? Object.freeze({scope: Object.freeze({...scope}), at: now, serial: anchorWrite.reportSerial,
+      observedAt: anchorWrite.observedAt, directWrite: directWrite && remoteLoss < 0.05,
+      window: Object.freeze({...pm}), mixedAnchor: !!mixedAnchor, heldSerial: anchorWrite.heldSerial,
+      raw: anchorWrite.raw, merged: anchorWrite.merged, sent: pm.sent + (extendFloor ? previous.window.sent : 0),
+      received: pm.received + (extendFloor ? previous.window.received : 0)}) : null;
+  // All borrowing paths share the same disjoint-window and one-packet
+  // boundary. A held report is not new speech evidence; no conflicting
+  // or replayed write can create further credit.
+  const independentWindow = disjoint && !rrWrite && !mixed && receipt?.version >= 7 &&
+    previous.sent > previous.window.sent && remoteFresh && !remoteEcho &&
+    remoteLoss !== null && remoteLoss < 0.08 && videoFresh;
+  const stableHeldPool = sameFloor && receipt?.version === 8 && rrWrite.heldSerial > 0 &&
+    rrWrite.heldSerial === previous.heldSerial && rrWrite.raw === previous.raw &&
+    rrWrite.merged === previous.merged && Number.isInteger(rrWrite.raw) &&
+    rrWrite.raw >= 0 && rrWrite.raw < rrWrite.merged && rrWrite.merged < 0.08 * 256 &&
+    localOk && remoteOk && videoFresh && receiveOk && playoutCurrent && concealedPct < 5;
+  const mixedToDirect = advancingWrite && previous.mixedAnchor && directWrite && severeLossTicks === 1 &&
+    localOk && remoteOk && videoFresh && videoLoss !== null && videoLoss < 0.05;
+  const pooledDelivery = cameraActive && disjoint && (sameFloor && (directWrite || stableHeldPool) || independentWindow || mixedToDirect) &&
+    veto === "motion-sample" && publisherSelected && covers(600) &&
+    pm.received < pm.sent && pm.received >= Math.floor(pm.sent * 0.92) &&
+    (pm.received + previous.received) / (pm.sent + previous.sent) >= 0.92;
+  // "pooledDelivery" is only evidence eligibility. The existing speech
+  // boundary owner grants at most ONE hold; never admit, promote or rearm.
+  return Object.freeze({next, reportAdvance, advancingWrite: !!advancingWrite,
+    sameFloor: !!sameFloor, disjoint: !!disjoint, pooledDelivery: !!pooledDelivery});
+}
+
 // R20 normalizes independent speech observations before camera decisions.
 // Incoming NetEq and local publisher ingress are NOT evidence that the remote
 // subscriber hears speech. Preserve the existing narrow soft-loss allowances;
@@ -417,21 +583,11 @@ export function stableTier(current, candidate, readySince, now, fastReadyAt = []
   return candidate;
 }
 
-function delivery(raw) {
-  for (const sample of [raw.publisherMotion, raw.motionIngress, raw.fastIngress]) {
-    if (!sample || !Number.isInteger(sample.sent) || sample.sent < 8 ||
-        !Number.isInteger(sample.received) || sample.received < 0 ||
-        sample.received > sample.sent + 1 || !Number.isFinite(sample.at) ||
-        sample.at > raw.now || raw.now - sample.at > 450) continue;
-    if (raw.repair && (raw.repair.pairId !== raw.pairId ||
-        !Number.isFinite(sample.since) || !(sample.since >= raw.repair.at))) continue;
-    return Math.min(1, sample.received / sample.sent);
-  }
-  return null;
-}
-
-export function normalizeMetrics(raw, speech = observeSpeech(raw.previousSpeech, raw)) {
-  const uplinkDeliveryRatio = delivery(raw);
+export function normalizeMetrics(raw, speech = observeSpeech(raw.previousSpeech, raw),
+    evidence = readPublisherDelivery({now: raw.now, routeSince: raw.repair ? raw.repair.at : null,
+      routeMatches: !raw.repair || raw.repair.pairId === raw.pairId,
+      publisherMotion: raw.publisherMotion, motionIngress: raw.motionIngress, fastIngress: raw.fastIngress})) {
+  const uplinkDeliveryRatio = evidence.primaryRatio;
   const inProgress = raw.pair === "in-progress";
   const verified = inProgress && raw.repair?.kind === "handover" &&
     raw.repair.pairId === raw.pairId && uplinkDeliveryRatio >= 0.90;

@@ -2961,7 +2961,7 @@ await check("R20 V8 newer downstream transport recovery authorizes one camera ho
 });
 
 await check("R21 recovered decision gap retains exact mixed publisher anchor for one later rounding window", async()=>{
-  for(const mode of ["live","overlap","stale","epoch","replay","bad-suffix","held","deficit","severe","queue","wire","prior-low","no-return","video-harm","local-harm","changed-camera","repair","prior-stale","prior-short"]){
+  for(const mode of ["live","overlap","stale","epoch","replay","bad-suffix","held","deficit","severe","queue","wire","prior-low","no-return","video-harm","local-harm","changed-camera","intent-off-on","repair","prior-stale","prior-short"]){
     const s=makeHarness(270876);
     s.rtt=.181;
     await s.c.window.__ucrApplyNativeCameraIntent(null,true);
@@ -3001,6 +3001,10 @@ await check("R21 recovered decision gap retains exact mixed publisher anchor for
     if(mode==="no-return")await s.step(1,st=>{st.remoteLoss=.3;st.remoteLost+=15;});
     phase=1;
     if(mode==="changed-camera")s.pc.getSenders()[1].track={...s.camera};
+    if(mode==="intent-off-on"){
+      s.camera.enabled=false;await s.c.window.__ucrApplyNativeCameraIntent();
+      s.camera.enabled=true;await s.c.window.__ucrApplyNativeCameraIntent();
+    }
     if(mode==="repair")s.pc.__ucrRecoveredPath={...s.pc.__ucrRecoveredPath};
     await s.step(1,tick);
     const keep=mode==="live";

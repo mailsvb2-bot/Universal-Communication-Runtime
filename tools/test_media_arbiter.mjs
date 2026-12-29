@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { Mode, normalizeMetrics, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
-  createCameraWireBudget, planVisualCadence } from
+  createCameraWireBudget, planVisualCadence, readPublisherDelivery, readPublisherReport,
+  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
 const raw = Object.freeze({
@@ -170,3 +171,111 @@ for (const patch of [{repair:null},{pairChanged:true},{pairId:"other"},
   assert.equal(snapshot.routeAlive,false);
 }
 console.log("PASS media arbiter normalization, five modes, hysteresis and cadence");
+
+{
+// Evidence lifecycle is a pure tested contract: by source and clock first,
+// by route-scoped continuity next, and only then by the existing one-shot
+// decision permit. The publisher sample never asserts subscriber playout.
+const route={pair:"succeeded",dtls:"connected",ice:"completed",pairChanged:false,repairMatches:true,
+  consentProved:false,direct:true,screen:false,estimateValid:true,hidden:false,intent:true,
+  cpuLimited:false,qualityProbing:false,smallPicture:false,audioSenderMatches:true,decisionGap:false};
+const routeClean=evaluateCameraObservationContext(route);
+assert.equal(routeClean.transportOk,true);assert.equal(routeClean.veto,null);
+const gap=evaluateCameraObservationContext({...route,decisionGap:true});
+assert.equal(gap.physicalConnected,true);assert.equal(gap.verifiedRoute,true);
+assert.equal(gap.transportOk,false);assert.equal(gap.decisionGapOnly,true);assert.equal(gap.veto,"decision-context");
+for(const patch of [{pairChanged:true},{repairMatches:false},{dtls:"closed"},{ice:"disconnected"},
+    {pair:"failed"},{pair:"in-progress"}]){
+  const broken=evaluateCameraObservationContext({...route,...patch,decisionGap:true});
+  assert.equal(broken.veto,"route-owner");assert.equal(broken.decisionGapOnly,false);
+}
+for(const patch of [{hidden:true},{intent:false},{cpuLimited:true},{audioSenderMatches:false},{screen:true}]){
+  const closed=evaluateCameraObservationContext({...route,...patch,decisionGap:true});
+  assert.equal(closed.verifiedRoute,false);assert.equal(closed.decisionGapOnly,false);
+}
+assert.equal(evaluateCameraObservationContext({...route,estimateValid:false}).veto,"estimate");
+assert.equal(evaluateCameraObservationContext({...route,pair:"in-progress",consentProved:true}).transportOk,true);
+assert.equal(evaluateCameraObservationContext({...route,pair:"in-progress",consentProved:true}).verifiedRoute,false);
+const now=10000, routeSince=8000, pm={sent:38,received:36,since:9050,at:9810};
+const invalidSamples=[
+  {...pm,at:now+1},{...pm,at:now-451},{...pm,since:routeSince-1},
+  {...pm,since:pm.at+1},{...pm,sent:7},{...pm,received:-1},
+  {...pm,received:40},{...pm,sent:38.2},{...pm,received:36.1},
+];
+for(const invalid of invalidSamples){
+  const read=readPublisherDelivery({now,routeSince,publisherMotion:invalid});
+  assert.equal(read.source,"missing");assert.equal(read.ratio,null);
+  assert.equal(read.publisherCurrent,false);
+  const fallback=readPublisherDelivery({now,routeSince,publisherMotion:invalid,motionIngress:pm});
+  assert.equal(fallback.source,"motion");assert.equal(fallback.ratio,36/38);
+}
+const measurement=readPublisherDelivery({now,routeSince,publisherMotion:pm,motionIngress:{...pm,received:38}});
+assert.equal(measurement.source,"publisher");assert.equal(measurement.ratio,36/38);
+assert.equal(measurement.losslessPublisher,false);assert.equal(measurement.publisherCurrent,true);
+const fallbackOnly=readPublisherDelivery({now,routeSince,fallback:pm});
+assert.equal(fallbackOnly.source,"fallback");assert.equal(fallbackOnly.primaryRatio,null);
+assert.equal(readPublisherDelivery({now,routeSince,routeMatches:false,publisherMotion:pm}).measured,false);
+const measuredBad=readPublisherDelivery({now,routeSince,publisherMotion:{...pm,received:34},
+  motionIngress:{...pm,received:38}});
+assert.equal(measuredBad.source,"publisher");assert.equal(measuredBad.ratio,34/38);
+assert.equal(measuredBad.publisherCurrent,false,"do not replace measured deficit with older good fallback");
+assert.equal(publisherIntervalCovers(pm,600,20,50),true);
+assert.equal(publisherIntervalCovers({...pm,sent:19},600,40,25),true);
+assert.equal(publisherIntervalCovers({...pm,sent:19},600,40,50),false);
+
+const generation=7n,epoch=3n;
+const scope={track:{},sender:{},pair:"p",repair:{},audioSender:"a",videoSender:"v",parameterEpoch:8,generation,epoch};
+const first={version:8,publisherGeneration:generation,publisherEpoch:epoch,publisherMotion:pm,
+  mixed:{raw:8,merged:8,expected:32,received:31,heldSerial:0,reportSerial:15,
+    publisherGeneration:generation,publisherEpoch:epoch,observedAt:9071}};
+const cleanFacts={scope,rtt:.181,packetMs:20,packetsPerSecond:50,cameraActive:true,
+  speechHealthy:false,wireOk:true,concealmentOk:true,routeConnected:true,decisionGapOnly:true,
+  receive:{exact:true,elapsed:1001,ratio:3/50},localOk:true,remoteOk:true,freshPlayout:true,
+  queuePressure:false,lossUncertain:false,concealedPct:4.8,discarded:0,remoteFresh:true,remoteEcho:false,
+  remoteLoss:8/256,videoFresh:true,videoLoss:0,severeLossTicks:0,veto:"decision-context"};
+const firstReport=readPublisherReport({receipt:first,now,routeSince,remoteLoss:8/256,fresh:true,echo:false});
+assert.equal(firstReport.mixedAnchor,true);assert.equal(firstReport.directWrite,false);
+const firstArgs={...cleanFacts,now,receipt:first,report:firstReport,delivery:measurement};
+const anchored=advancePublisherFloor(firstArgs);
+assert.ok(anchored.next);assert.ok(Object.isFrozen(anchored.next.scope));assert.ok(Object.isFrozen(anchored.next.window));
+assert.equal(anchored.pooledDelivery,false);
+for(const patch of [{cameraActive:false},{decisionGapOnly:false},{routeConnected:false},{localOk:false},
+    {remoteOk:false},{wireOk:false},{freshPlayout:false},{queuePressure:true},{lossUncertain:true},{discarded:1},
+    {receive:{exact:false,elapsed:1001,ratio:3/50}},{receive:{exact:true,elapsed:1001,ratio:.09}},
+    {videoLoss:.01}]){
+  assert.equal(advancePublisherFloor({...firstArgs,...patch}).next,null,JSON.stringify(patch));
+}
+for(const patch of [{received:30},{publisherEpoch:4n},{observedAt:now-1501},{reportSerial:1.5},
+    {heldSerial:1},{expected:29}]){
+  const bad={...first,mixed:{...first.mixed,...patch}};
+  assert.equal(readPublisherReport({receipt:bad,now,routeSince,remoteLoss:8/256,fresh:true,echo:false}).mixedAnchor,false);
+}
+const later=now+1000, low={sent:38,received:34,since:10050,at:10815};
+const second={version:8,publisherGeneration:generation,publisherEpoch:epoch,publisherMotion:low,
+  merge:{raw:15,merged:15,heldSerial:0,reportSerial:16,publisherGeneration:generation,publisherEpoch:epoch,observedAt:10072}};
+const secondReport=readPublisherReport({receipt:second,now:later,routeSince,remoteLoss:15/256,fresh:true,echo:false});
+assert.equal(secondReport.directWrite,true);
+const secondArgs={...cleanFacts,previous:anchored.next,previousAt:now,now:later,receipt:second,report:secondReport,
+  delivery:readPublisherDelivery({now:later,routeSince,publisherMotion:low}),decisionGapOnly:false,
+  remoteLoss:15/256,videoLoss:9/256,concealedPct:6.26,severeLossTicks:1,veto:"motion-sample"};
+const continuity=advancePublisherFloor(secondArgs);
+assert.equal(continuity.pooledDelivery,true);assert.equal(continuity.next,null,"borrowed evidence does not seed a new anchor");
+const permit=stepSpeechBoundary(null,{freshClean:false,eligible:continuity.pooledDelivery});
+assert.equal(permit.hold,true);assert.equal(stepSpeechBoundary(permit,{freshClean:false,eligible:true}).hold,false);
+for(const key of ["track","sender","pair","repair","audioSender","videoSender","parameterEpoch","generation","epoch"]){
+  const replacement=key==="generation"||key==="epoch"?9n:key==="parameterEpoch"?9:{};
+  assert.equal(advancePublisherFloor({...secondArgs,scope:{...scope,[key]:replacement}}).pooledDelivery,false,key);
+}
+for(const patch of [{cameraActive:false},{previousAt:now-1},{now:now-1},{now:now+1501},{rtt:.3},
+    {videoLoss:.05},{localOk:false},{remoteOk:false},{severeLossTicks:2},{veto:"local-speech"}]){
+  assert.equal(advancePublisherFloor({...secondArgs,...patch}).pooledDelivery,false,JSON.stringify(patch));
+}
+for(const patch of [{publisherEpoch:4n},{reportSerial:15},{reportSerial:14},{reportSerial:16.5},
+    {heldSerial:8},{raw:-1},{observedAt:now-929}]){
+  const receipt={...second,merge:{...second.merge,...patch}};
+  const report=readPublisherReport({receipt,now:later,routeSince,remoteLoss:15/256,fresh:true,echo:false});
+  assert.equal(advancePublisherFloor({...secondArgs,receipt,report}).pooledDelivery,false,Object.keys(patch)+":"+Object.values(patch));
+}
+assert.equal(readPublisherReport({receipt:second,now:later,routeSince,remoteLoss:15/256,fresh:true,echo:false,routeMatches:false}).currentWrite,false);
+console.log("PASS route-scoped publisher evidence lifecycle, immutable observations, provenance and one-shot continuity");
+}
