@@ -675,6 +675,7 @@ def transition_stages(row, attempt):
             # The last applied veto can predate a fresh wait on a new path.
             veto=arbiter.get("baseVeto"), reason=arbiter.get("reason"),
             wait=recovery.get("wait"), ready_ms=recovery.get("readyMs"),
+            tcp_wait=recovery.get("tcpWait"), tcp_return=recovery.get("tcpFloorReturn"),
             pair=admission.get("pair"), switched=recovery.get("pairChanged"),
             repaired=recovery.get("repairOnSampledPair"), repair_ms=recovery.get("repairAgeMs"),
             clean=recovery.get("cleanReportStreak"), jb=admission.get("bufferMs"),
