@@ -3406,6 +3406,12 @@ function ucrStartNativeRtpHealth(pc){
       now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450?
       {...receipt.publisherMotion,windows:2}:null;
     const motion=receipt?.motionIngress??boundaryMotion??pubMotionFallback;
+    const canonicalRouteSince=repaired?repaired.at:0;
+    const deliveryEvidence=mediaArbiter.readPublisherDelivery({
+      now,routeSince:repaired?repaired.at:null,routeMatches:!repaired||repaired.pairId===selectedPairId,
+      publisherMotion:receipt?.publisherMotion,motionIngress:receipt?.motionIngress,
+      fastIngress:receipt?.fast,fallback:motion,
+    });
     const motionOverhead=2*8*Math.max(160,health.voice.overheadBytes??160);
     const boundedMotionTrack=pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
       configuredTracks.get(s)===s.track&&s.track.enabled&&s.track.readyState==="live")?.track??null;
@@ -3576,9 +3582,9 @@ function ucrStartNativeRtpHealth(pc){
       echoMerge.raw===0&&echoMerge.merged===0&&echoMerge.heldSerial===0&&
       Number.isFinite(echoMerge.observedAt)&&now>=echoMerge.observedAt&&now-echoMerge.observedAt<=1500&&
       (!echoDirection||echoDirection.fraction===0);
-    const independentMotion=!!motion&&motion.windows>=2&&motion.sent>=12&&motion.at-motion.since>=400&&
-      motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&now>=motion.at&&now-motion.at<=450&&
-      (!repaired||motion.since>=repaired.at);
+    const independentMotion=deliveryEvidence.valid(motion)&&motion.windows>=2&&motion.sent>=12&&
+      motion.at-motion.since>=400&&motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&
+      (deliveryEvidence.source!=="publisher"||deliveryEvidence.publisherCurrent);
     // Incoming packet loss is not evidence that our outgoing encoder is
     // consuming the speech reservation. The 5%/180ms trace showed
     // fresh authenticated playout and no audible concealment while the
@@ -3602,10 +3608,7 @@ function ucrStartNativeRtpHealth(pc){
     // Stage 1g: moderate one-way receive loss (<=8%) with healthy playout is not
     // local speech harm for the flowing 24k base picture when the SFU proves
     // current outgoing delivery, regardless of the remote speech fraction.
-    const publisherDelivered=!!receipt?.publisherMotion&&receipt.publisherMotion.sent>=12&&
-      receipt.publisherMotion.received<=receipt.publisherMotion.sent&&
-      receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.92&&
-      now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450;
+    const publisherDelivered=deliveryEvidence.publisherCurrent;
     const moderateReceiveBase=!!existingMotion&&quality===1&&qualityVideoCap===24000&&health.audio.lossPressure&&
       (independentMotion||publisherDelivered)&&
       cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.elapsed>=700&&cur.inboundPacketInterval.elapsed<=1500&&
@@ -3622,12 +3625,6 @@ function ucrStartNativeRtpHealth(pc){
     // retain a flowing base camera with delivery measured on this path.
     const protectedVoice=ewmaRemoteSpeechLoss>0.02||cur.aRemoteLoss>0.02?28000:0;
     const voiceWireBps=reserve(Math.max(24000,protectedVoice));
-    const canonicalRouteSince=repaired?repaired.at:0;
-    const deliveryEvidence=mediaArbiter.readPublisherDelivery({
-      now,routeSince:repaired?repaired.at:null,routeMatches:!repaired||repaired.pairId===selectedPairId,
-      publisherMotion:receipt?.publisherMotion,motionIngress:receipt?.motionIngress,
-      fastIngress:receipt?.fast,fallback:motion,
-    });
     const signals=mediaArbiter.normalizeMetrics({
       now,bwe,voiceWireBps,pairId:selectedPairId,pairChanged:health.pairChanged,repair:repaired,
       pair:cur.pair,ice:cur.ice,dtls:cur.dtls,audioSender:cur.audioSender,videoSender:cur.videoSender,
@@ -3852,8 +3849,7 @@ function ucrStartNativeRtpHealth(pc){
       health.voice.overheadBytes??160,Math.max(packetMs,basePlan.targetPtime));
     const arbiterPubMotion=deliveryEvidence.publisherCurrent;
     const arbiterLosslessUplink=deliveryEvidence.losslessPublisher;
-    const arbiterFastLossless=!!fast&&fast.windows>=2&&fast.sent>=12&&fast.received>=fast.sent&&
-      now>=fast.at&&now-fast.at<=450;
+    const arbiterFastLossless=deliveryEvidence.valid(fast)&&fast.windows>=2&&fast.sent>=12&&fast.received>=fast.sent;
     const arbiterCleanMergeRaw=receipt?.merge?.raw===0&&Number.isInteger(receipt.merge.heldSerial)&&receipt.merge.heldSerial>0&&
       cur.aRemoteLoss!==null&&Math.abs(cur.aRemoteLoss-receipt.merge.merged/256)<1e-8&&
       Number.isFinite(receipt.merge.observedAt)&&now>=receipt.merge.observedAt&&now-receipt.merge.observedAt<=1500;
@@ -3864,10 +3860,7 @@ function ucrStartNativeRtpHealth(pc){
     const arbiterSingleSpeechSpike=arbiterActive24k&&outboundLevel>0&&!cur.aRemoteEcho&&cur.aRemoteFresh&&
       severeLossTicks===1&&cur.aRemoteLoss!==null&&cur.aRemoteLoss>=0.08&&cur.aRemoteLoss<0.12&&
       cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
-      !!receipt?.publisherMotion&&receipt.publisherMotion.sent>=12&&
-      receipt.publisherMotion.received<=receipt.publisherMotion.sent&&
-      receipt.publisherMotion.received/receipt.publisherMotion.sent>=0.95&&
-      now>=receipt.publisherMotion.at&&now-receipt.publisherMotion.at<=450;
+      arbiterPubMotion&&deliveryEvidence.source==="publisher"&&deliveryEvidence.ratio>=0.95;
     const arbiterBriefConsent=arbiterActive24k&&outboundLevel>0&&singleConsentCheck&&vfMeasuredUplink&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08;
     const arbiterHandoverProvedUplink=arbiterActive24k&&outboundLevel>0&&videoLossCap>=1&&
@@ -3878,8 +3871,11 @@ function ucrStartNativeRtpHealth(pc){
             (severeLossTicks<=1&&arbiterPubMotion&&arbiterFastLossless&&fast.since>=repaired.at))));
     const arbiterVideoFeedbackHold=arbiterActive24k&&outboundLevel>0&&arbiterPubMotion&&videoLossCap>=1&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.05&&cur.vRemoteLoss!==null&&(cur.vRemoteLoss>0||videoLossCap<4);
-    const arbiterStartupIngress=arbiterPubMotion||(!!motion&&motion.windows>=2&&motion.sent>=12&&
-      motion.received<=motion.sent&&motion.received/motion.sent>=0.92&&now>=motion.at&&now-motion.at<=450);
+    // The primed startup fallback remains legitimate only when it is
+    // the selected current observation, never to mask a measured deficit.
+    const arbiterStartupIngress=arbiterPubMotion||(deliveryEvidence.source!=="publisher"&&
+      deliveryEvidence.sample===motion&&deliveryEvidence.valid(motion)&&motion.windows>=2&&motion.sent>=12&&
+      motion.received<=motion.sent&&deliveryEvidence.ratio>=0.92);
     const arbiterStartupVideoOk=cur.vRemoteLoss!==null&&cur.vRemoteLoss<=85/256&&
       (!interval||(Number.isInteger(interval.lost)&&interval.lost<=1&&Number.isInteger(interval.fraction)&&Math.abs(interval.fraction/256-cur.vRemoteLoss)<1e-8&&Number.isFinite(interval.observedAt)&&now>=interval.observedAt&&now-interval.observedAt<=1500));
     // A single audio packet may cross the local sampling boundary before

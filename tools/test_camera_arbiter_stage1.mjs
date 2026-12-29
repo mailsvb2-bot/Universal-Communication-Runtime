@@ -574,17 +574,18 @@ await check("Stage 1 Return invariant: stationary peer does not reset videoReady
 });
 
 await check("Stage 1 Hold invariant (remote-speech): active 24k holds over single 8.6% RR with 38/38 proved uplink, retains a second proved report below the EWMA threshold (udp-default)", async () => {
-  for (const mode of ["single-8.6pct-proved", "double-8.6pct", "single-14pct", "single-8.6pct-unproved"]) {
+  for (const mode of ["single-8.6pct-proved", "double-8.6pct", "single-14pct", "single-8.6pct-unproved","pre-repair-window","future-window"]) {
     const s = makeHarness(242128);
     let phase = 0;
+    const invalid=mode==="pre-repair-window"||mode==="future-window";
     s.c.ucrRtpReceipt = () => ({
       version: 7, flowing: 12, delta: 8, at: s.now,
       publisherGeneration: 2n, publisherEpoch: 1n,
-      fast: { windows: 3, sent: 38, received: 38, since: s.now - 750, at: s.now - 10 },
-      motionIngress: { windows: 3, sent: 38, received: 38, since: s.now - 750, at: s.now - 10 },
+      fast: invalid&&phase ? null : { windows: 3, sent: 38, received: 38, since: s.now - 750, at: s.now - 10 },
+      motionIngress: invalid&&phase ? null : { windows: 3, sent: 38, received: 38, since: s.now - 750, at: s.now - 10 },
       publisherMotion: mode === "single-8.6pct-unproved" && phase === 1
         ? { sent: 38, received: 33, since: s.now - 750, at: s.now - 10 }
-        : { sent: 38, received: 38, since: s.now - 750, at: s.now - 10 },
+        : { sent: 38, received: 38, since: invalid&&phase?(mode==="pre-repair-window"?s.pc.__ucrRecoveredPath.at-1:s.now+1):s.now - 750, at: s.now - 10 },
     });
     // Establish flowing 24k base picture (tier=1, cap=24000)
     await s.c.window.__ucrApplyNativeCameraIntent(null, true);
@@ -593,6 +594,7 @@ await check("Stage 1 Hold invariant (remote-speech): active 24k holds over singl
     assert.equal(H(s).quality.target, 1, mode + " precondition");
     assert.equal(H(s).quality.videoCapBps, 24000, mode + " at 24k");
     phase = 1;
+    if(mode==="pre-repair-window")s.pc.__ucrRecoveredPath={at:s.now-3000,pairId:"p",kind:"handover"};
     await s.step(1, st => {
       st.remoteLoss = mode === "single-14pct" ? 0.14 : 22 / 256;
       st.remoteLost += 4; st.videoLoss = 0;
@@ -601,7 +603,10 @@ await check("Stage 1 Hold invariant (remote-speech): active 24k holds over singl
       await s.step(1, st => { st.remoteLoss = 22 / 256; st.remoteLost += 4; st.videoLoss = 0; });
     }
     const h = H(s);
-    assert.equal(h.quality.target, ["single-8.6pct-proved","double-8.6pct"].includes(mode) ? 1 : 0, mode);
+    if(invalid){
+      assert.notEqual(h.quality.videoCapBps,24000,mode+" invalid publisher must not retain base; conservative slides remain independent");
+      assert.notEqual(h.quality.cameraArbiter?.reason,"hold-single-remote-speech",mode);
+    }else assert.equal(h.quality.target, ["single-8.6pct-proved","double-8.6pct"].includes(mode) ? 1 : 0, mode);
     if (mode === "single-8.6pct-proved") {
       assert.equal(h.quality.cameraArbiter?.reason, "hold-single-remote-speech", "diagnostic reason");
     }
@@ -1169,10 +1174,11 @@ await check("Stage 1e verified path switch resets retired-path 6s outboundLevel 
 });
 
 await check("Stage 1g Primed startup base picture: vRemoteLoss 19.9% + aRemoteLoss 5.08% with 2 NetEq discards but 1.59% concealment stays tier=1 24k; severe speech, concealment >=10% or no BWE reserve still drops (udp-5-180-1)", async () => {
-  for (const mode of ["ci-sample-holds", "severe-speech-drops", "concealment-drops", "low-bwe-drops", "discards-with-concealment-drops"]) {
+  for (const mode of ["ci-sample-holds", "severe-speech-drops", "concealment-drops", "low-bwe-drops", "discards-with-concealment-drops","measured-publisher-deficit"]) {
     const s = makeHarness(238975);
     s.c.ucrRtpReceipt = () => ({
       version: 7, flowing: 2, delta: 8, at: s.now,
+      publisherMotion: mode==="measured-publisher-deficit"?{sent:25,received:20,since:s.now-500,at:s.now-180}:null,
       fast: { windows: 2, sent: 25, received: 24, since: s.now - 500, at: s.now - 180 },
       motionIngress: { windows: 2, sent: 25, received: 24, since: s.now - 500, at: s.now - 180 },
       motionSample: { sent: 12, received: 11, since: s.now - 500, at: s.now - 180 },
