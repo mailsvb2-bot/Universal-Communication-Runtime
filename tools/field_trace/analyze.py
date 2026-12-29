@@ -31,7 +31,7 @@ ENUMS = {
     "state": set("flowing hidden absent not-subscribed render-stalled decode-stalled sender-starved remote-video-paused source-unconfirmed normal warning congested advancing flat unknown AUDIO_ONLY_LOCKED AUDIO_ONLY_HOLD BASE_24K ADAPTIVE_HD SLIDE_1FPS TUNNEL_HOLD RURAL_SLIDE_05FPS".split()),
 }
 ENUMS["veto"] = ENUMS["reason"]
-SFU_EVENTS = {"Ingress", "Egress", "RouteDrop", "RouteRefresh", "Pacing", "Transport", "ReceiverReport", "ReceiptDispatch", "FixtureLink"}
+SFU_EVENTS = {"Ingress", "Egress", "EgressPadding", "RouteDrop", "RouteRefresh", "Pacing", "Transport", "ReceiverReport", "ReceiptDispatch", "FixtureLink"}
 SFU_PATH = re.compile(r"(?:crates/ucr-webrtc/)?src/(?:field_trace\.rs|e2ee_bridge\.rs|rtp_forward/(?:mod|history|feedback|twcc)\.rs)")
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -109,8 +109,9 @@ def browser_trace(path, label):
 
 def sfu_trace(path):
     lines = safe_read(path).splitlines()
-    if not lines or not re.match(r"^# ucr-sfu-test-v[12] ", lines[0]):
+    if not lines or not re.match(r"^# ucr-sfu-test-v[123] ", lines[0]):
         raise ValueError("invalid SFU trace header")
+    payload_distinguished = lines[0].startswith("# ucr-sfu-test-v3 ")
     header = dict(item.split("=", 1) for item in lines[0].split()[2:] if "=" in item)
     if not SHA.fullmatch(header.get("git_head", "")):
         raise ValueError("invalid SFU source identity")
@@ -136,7 +137,8 @@ def sfu_trace(path):
         if end is not None:
             raise ValueError("unexpected SFU record after footer")
         cols = line.split("\t")
-        if len(cols) not in (7, 9) or cols[2] not in SFU_EVENTS:
+        if (len(cols) not in (7, 9) or cols[2] not in SFU_EVENTS
+                or cols[2] == "EgressPadding" and not payload_distinguished):
             raise ValueError("invalid SFU event schema")
         seq, us = int(cols[0]), int(cols[1])
         file, line_no, column = cols[3].rsplit(":", 2)
@@ -154,7 +156,7 @@ def sfu_trace(path):
         if len(rows) > 250000:
             raise ValueError("SFU trace exceeds record limit")
     complete = bool(rows) and end is not None and int(end.get("dropped", -1)) == 0 and int(end.get("attempted", -1)) == len(rows) and len(rows) == max(seen, default=0)
-    return header["git_head"], rows, complete, fingerprints
+    return header["git_head"], rows, complete, fingerprints, payload_distinguished
 
 
 def gap_stats(rows):
@@ -193,9 +195,21 @@ def gap_windows(browser_rows, all_rows, same_host, links):
     """Correlate the biggest observed callback gaps without claiming causality."""
     frames = [r for r in browser_rows if r["event"] == "framePresented"]
     gaps = [(b["local_ms"]-a["local_ms"], a, b) for a,b in zip(frames,frames[1:]) if b["local_ms"]-a["local_ms"]>500]
+    # A failed fixture can stop while video is still frozen. The final observed
+    # timestamp is only a lower bound, not a fictional next presented frame.
+    # End the observation at an explicit leave if one occurs after the frame.
+    tail = None
+    if frames:
+        start = frames[-1]
+        end = next((r for r in browser_rows if r["local_ms"] > start["local_ms"] and r["event"] == "leave"), browser_rows[-1])
+        if end["local_ms"] - start["local_ms"] > 500:
+            tail = (end["local_ms"] - start["local_ms"], start, end)
     times = [r["timeline_ms"] for r in all_rows]
     windows = []
-    for gap, start, end in sorted(gaps,key=lambda x:x[0],reverse=True)[:100]:
+    selected = sorted(gaps,key=lambda x:x[0],reverse=True)[:100]
+    if tail is not None:
+        selected.append(tail)
+    for gap, start, end in selected:
         events = all_rows[bisect_left(times,start["timeline_ms"]-250):bisect_right(times,end["timeline_ms"]+250)]
         focus = []
         peer_focus = []
@@ -213,26 +227,31 @@ def gap_windows(browser_rows, all_rows, same_host, links):
                 # Sender-side evidence is critical when the receiving browser
                 # stops rendering. Clock order across physical devices is approximate.
                 peer_focus.append(detail)
-            elif same_host and row["stream"] == "SFU" and row["event"] in ("Ingress","Egress","RouteDrop","ReceiverReport","ReceiptDispatch","Pacing","Transport","RouteRefresh"):
+            elif same_host and row["stream"] == "SFU" and row["event"] in ("Ingress","Egress","EgressPadding","RouteDrop","ReceiverReport","ReceiptDispatch","Pacing","Transport","RouteRefresh"):
                 route = row["route"]
                 if start["timeline_ms"] <= row["timeline_ms"] <= end["timeline_ms"]:
-                    kind = row["values"]["a"] if row["event"] in ("Ingress","Egress","Pacing","RouteRefresh") else -1
-                    outcome = ("transmitted" if row["values"]["b"] == 1 else "not-transmitted") if row["event"] == "Egress" else "observed"
+                    kind = row["values"]["a"] if row["event"] in ("Ingress","Egress","EgressPadding","Pacing","RouteRefresh") else -1
+                    outcome = (("transmitted" if row["values"]["b"] == 1 else "not-transmitted")
+                               if row["event"] in ("Egress", "EgressPadding") else
+                               "observed-padding" if row["event"] == "Ingress" and row["values"]["b"] == 0 else "observed")
                     counts[(row["event"],links.get(route[0],str(route[0])),links.get(route[1],str(route[1])),kind,outcome)] += 1
-        windows.append({"observed_callback_gap_ms":gap,"start_local_ms":start["local_ms"],"end_local_ms":end["local_ms"],
+        is_tail = end["event"] != "framePresented"
+        windows.append({"observed_callback_gap_ms":None if is_tail else gap,
+                        "open_tail_lower_bound_ms":gap if is_tail else None,
+                        "start_local_ms":start["local_ms"],"end_local_ms":end["local_ms"],
                         "source":end["source"],"nearby_browser_events":focus[:150],
                         "nearby_events_truncated":len(focus)>150,
                         "nearby_peer_events":peer_focus[:150],"peer_events_truncated":len(peer_focus)>150,
                         "peer_clock_same_host":same_host,
                         "same_host_sfu_window_counts":[{"event":kind,"from":src,"to":dst,"media_kind":media,"outcome":outcome,"count":n}
                             for (kind,src,dst,media,outcome),n in sorted(counts.items())] if same_host else None})
-    return {"total_gaps_over_500_ms": len(gaps), "largest_windows": windows,
+    return {"total_gaps_over_500_ms": len(gaps), "open_tail_over_500_ms": tail is not None, "largest_windows": windows,
             "note":"Whole trace includes startup/handover. These are time correlations, not causal proof. Full timeline retains every validated observation."}
 
 def analyze(directory, offsets=(0.0, 0.0, 0.0), same_host=False):
     a_sha, a, a_complete, a_sources = browser_trace(directory / "browser-0.json", "A")
     b_sha, b, b_complete, b_sources = browser_trace(directory / "browser-1.json", "B")
-    s_sha, s, s_complete, s_sources = sfu_trace(directory / "sfu.tsv")
+    s_sha, s, s_complete, s_sources, payload_distinguished = sfu_trace(directory / "sfu.tsv")
     if len({a_sha, b_sha, s_sha}) != 1 or a_sources != b_sources:
         raise ValueError("mismatched source revision: do not compare traces from different builds")
     all_rows = a + b + s
@@ -266,6 +285,7 @@ def analyze(directory, offsets=(0.0, 0.0, 0.0), same_host=False):
               "clock_alignment": "shared test host wall clock; relative times monotonic" if same_host else "approximate wall-clock alignment; cross-device skew unknown unless independently measured",
               "applied_offsets_ms": offset_map, "browser_A": stats_a, "browser_B": stats_b,
               "sfu_events": dict(Counter(r["event"] for r in s)), "synthetic_endpoint_links": links,
+              "sfu_payload_distinguished": payload_distinguished,
               "sfu_transmitted_direction_counts": [{"source": src, "target": dst, "kind": kind, "count": n} for (src, dst, kind), n in sorted(directions.items())],
               "browser_A_gap_windows": gap_windows(a,all_rows,same_host,links), "browser_B_gap_windows": gap_windows(b,all_rows,same_host,links),
               "isolated_fixture_trace_complete": proof,

@@ -19,6 +19,7 @@ const QUEUE: usize = 4096;
 pub(crate) enum Event {
     Ingress,
     Egress,
+    EgressPadding,
     RouteDrop,
     RouteRefresh,
     Pacing,
@@ -118,7 +119,7 @@ fn start(file: File) -> Result<Guard, String> {
             // Fixed schema, event enums and source locations are compiled constants.
             if writeln!(
                 output,
-                "# ucr-sfu-test-v2 unix_start_us={unix_us} limit={LIMIT} git_head={} source_git_blobs={}", env!("UCR_FIELD_TRACE_GIT_HEAD"), env!("UCR_FIELD_TRACE_SOURCE_BLOBS")
+                "# ucr-sfu-test-v3 unix_start_us={unix_us} limit={LIMIT} git_head={} source_git_blobs={}", env!("UCR_FIELD_TRACE_GIT_HEAD"), env!("UCR_FIELD_TRACE_SOURCE_BLOBS")
             )
             .is_err()
             {

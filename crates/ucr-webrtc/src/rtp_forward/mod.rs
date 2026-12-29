@@ -1684,7 +1684,11 @@ async fn forward_subscriber_write(
     .await;
     #[cfg(feature = "field-trace")]
     crate::field_trace::record_route(
-        crate::field_trace::Event::Egress,
+        if packet.payload.is_empty() {
+            crate::field_trace::Event::EgressPadding
+        } else {
+            crate::field_trace::Event::Egress
+        },
         (file!(), line!(), column!()),
         [
             kind.index() as u64,

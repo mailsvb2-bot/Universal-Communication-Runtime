@@ -32,7 +32,7 @@ def sfu_file(directory, dropped=0):
     for a, b in ((1, 2), (2, 1)):
         for kind in (0, 1):
             rows.append(f"{len(rows)+1}\t1000\tEgress\tsrc/rtp_forward/mod.rs:50:1\t{kind}\t1\t0\t{a}\t{b}")
-    (directory / "sfu.tsv").write_text(f"# ucr-sfu-test-v2 unix_start_us=1000000 limit=250000 git_head={SHA} source_git_blobs=src/rtp_forward/mod.rs={SHA};\n"
+    (directory / "sfu.tsv").write_text(f"# ucr-sfu-test-v3 unix_start_us=1000000 limit=250000 git_head={SHA} source_git_blobs=src/rtp_forward/mod.rs={SHA};\n"
                                        + "\n".join(rows) + f"\n# end attempted={len(rows)+dropped} dropped={dropped} limit=250000\n", encoding="utf-8")
 
 
@@ -88,6 +88,47 @@ class TraceReviewTests(unittest.TestCase):
             path.write_text(json.dumps(data))
             with self.assertRaisesRegex(ValueError, "invalid scenario marker"):
                 analyze(directory, same_host=True)
+
+    def test_padding_is_not_media_delivery_proof(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            browser_file(directory, 1)
+            sfu_file(directory)
+            path = directory / "sfu.tsv"
+            source = path.read_text().replace("Egress\tsrc/rtp_forward/mod.rs:50:1\t1\t1\t0\t2\t1", "EgressPadding\tsrc/rtp_forward/mod.rs:50:1\t1\t1\t0\t2\t1")
+            path.write_text(source)
+            report, _ = analyze(directory, same_host=True)
+            self.assertTrue(report["sfu_payload_distinguished"])
+            self.assertFalse(report["isolated_fixture_trace_complete"])
+            self.assertEqual(len(report["sfu_transmitted_direction_counts"]), 3)
+            self.assertEqual(report["sfu_events"]["EgressPadding"], 1)
+            path.write_text(source.replace("ucr-sfu-test-v3", "ucr-sfu-test-v2"))
+            with self.assertRaisesRegex(ValueError, "invalid SFU event schema"):
+                analyze(directory)
+
+    def test_unfinished_video_gap_is_lower_bound_not_a_presented_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            browser_file(directory, 1)
+            sfu_file(directory)
+            path = directory / "browser-0.json"
+            data = json.loads(path.read_text())
+            data["rows"].append({"n": 7, "ms": 1900, "event": "cached-counters", "source": None})
+            path.write_text(json.dumps(data))
+            report, _ = analyze(directory, same_host=True)
+            gaps = report["browser_A_gap_windows"]
+            self.assertEqual(gaps["total_gaps_over_500_ms"], 1)
+            self.assertTrue(gaps["open_tail_over_500_ms"])
+            self.assertEqual(gaps["largest_windows"][-1]["open_tail_lower_bound_ms"], 1200)
+            self.assertIsNone(gaps["largest_windows"][-1]["observed_callback_gap_ms"])
+            self.assertEqual(report["browser_A"]["max_observed_callback_gap_ms"], 600)
+            data["rows"][-1] = {"n": 7, "ms": 750, "event": "leave", "source": None}
+            data["rows"].append({"n": 8, "ms": 1900, "event": "cached-counters", "source": None})
+            path.write_text(json.dumps(data))
+            report, _ = analyze(directory, same_host=True)
+            self.assertFalse(report["browser_A_gap_windows"]["open_tail_over_500_ms"])
 
     def test_mismatched_sha_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

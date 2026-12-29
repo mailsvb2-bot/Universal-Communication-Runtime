@@ -44,7 +44,12 @@ fn assert_browser_workflow(workflow: &str) {
     let (ordinary_linux, diagnostic) = linux
         .split_once("  field-trace-matrix:\n")
         .expect("separate, conditional field trace matrix");
-    assert_eq!(ordinary_linux.matches("needs: browser-media-bundle").count(), 3);
+    assert_eq!(
+        ordinary_linux
+            .matches("needs: browser-media-bundle")
+            .count(),
+        3
+    );
     assert_eq!(ordinary_linux.matches("sha256sum -c SHA256SUMS").count(), 3);
     assert!(!ordinary_linux.contains("experimental-native-rtp,field-trace"));
     assert_eq!(diagnostic.matches("needs: browser-media-bundle").count(), 1);
