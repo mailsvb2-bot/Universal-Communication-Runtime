@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Offline, content-free three-way field trace review. No network or uploads."""
+import argparse
+from collections import Counter
+from bisect import bisect_left, bisect_right
+import json
+import math
+from pathlib import Path
+import re
+
+MAX_BYTES = 128 * 1024 * 1024
+BROWSER_FILES = {"client.js", "webrtc_session.js", "media_diagnostics.js", "media_arbiter.js"}
+EVENTS = set("""trace-start cached-counters rtp-sample diagnostic-other join leave network-suspension authorization-probe authorization-retry authorization-unavailable local-media-restore-failed interface-change offline online loop-pause ice-verified remote-silent-own-leg-kept ice-verification-timeout ice-server-error selected-path uplink-stalled path-stalled path-degraded audio-receive-stalled audio-receive-resumed receive-stalled receive-resumed remote-silent video-tier voice-packetization remote-video-state offer-received answer-ready ice-connected e2ee-active first-frame mls-admitted call-state media-retired controlBegin controlResult suspendRequest suspendCommit restoreAttempt heartbeatBegin heartbeatAdmitted heartbeatFailure networkHint foregroundChange voiceReanswer rtpOwner cameraDecision routeDecision framePresented speechQuorum cameraBudget cameraHold""".split())
+NUMBERS = set("""bwe rtt tier cap fps ptime loss videoLoss concealment buffer audioGap wire sent received openedAudio openedVideo sealedAudio sealedVideo rendered presented observed consentAge status deadline budget attempts since age duration sample delta audioRate videoRate ratio queueMs discarded visibleGap captureLevel bweKbps wireKbps measuredWireBps captureDelta encodedDelta sealedVideoDelta sfuAudioDelta sfuAudioStallMs decodedFps receivedKbps videoSendDelayMs routeBaselineRttMs""".split())
+BOOLEANS = set("""hidden freshPlayout routeAlive pairChanged ownLegAlive unhealthy authenticatedMissing wanted fired cameraIntent localHealthy wireFits active enabled suspended transient ready inProgress measured continuousVoice held paused audioReportFresh videoReportFresh cameraMuted encodingActive sampledNetEq routeAdvanced""".split())
+ENUMS = {
+    "phase": set("idle ice-restart peer-rebuild backoff verify pending admitted waiting_room closed connected checking failed disconnected completed in-progress succeeded new audio video transport-error timeout cancelled headers-ok http-denied http-server-error http-rejected".split()),
+    "reason": set("route-owner camera-owner decision-context local-speech remote-speech motion-sample wire-reserve return-window speech-recovery speech-starved hold allow drop return base-picture tier background encoder-cpu adaptive none transport-silence unknown no-extra no-admission base-veto slide-mode hold-verified-gap hold-receive-interruption hold-loss-boundary hold-report-gap hold-wire-dip resume-floor pocket-hidden-audio-only thermal-throttling-guard rural-slides wire-budget healthy loss-protects-short-packets".split()),
+    "network": set("wifi cellular ethernet vpn bluetooth wimax none other unknown".split()),
+    "relay": set("udp tcp tls relay turn-reported unknown unverified unverified-relay-traffic host srflx prflx".split()),
+    "op": set("heartbeat start restart answer close roster subscriptions".split()),
+    "state": set("flowing hidden absent not-subscribed render-stalled decode-stalled sender-starved remote-video-paused source-unconfirmed normal warning congested advancing flat unknown AUDIO_ONLY_LOCKED AUDIO_ONLY_HOLD BASE_24K ADAPTIVE_HD SLIDE_1FPS TUNNEL_HOLD RURAL_SLIDE_05FPS".split()),
+}
+SFU_EVENTS = {"Ingress", "Egress", "RouteDrop", "RouteRefresh", "Pacing", "Transport", "ReceiverReport", "ReceiptDispatch", "FixtureLink"}
+SFU_PATH = re.compile(r"(?:crates/ucr-webrtc/)?src/(?:field_trace\.rs|e2ee_bridge\.rs|rtp_forward/(?:mod|history|feedback|twcc)\.rs)")
+SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def number(value):
+    return type(value) in (float, int) and math.isfinite(value) and abs(value) <= 2**53
+
+
+def safe_read(path):
+    if path.stat().st_size > MAX_BYTES:
+        raise ValueError("trace exceeds review size limit")
+    return path.read_text(encoding="utf-8")
+
+
+def clean_values(row):
+    result = {}
+    for key, value in row.items():
+        if key in NUMBERS and (value is None or number(value)):
+            result[key] = value
+        elif key in BOOLEANS and (value is None or type(value) is bool):
+            result[key] = value
+        elif key in ENUMS and (value is None or isinstance(value, str) and value in ENUMS[key]):
+            result[key] = value
+    return result
+
+
+def browser_trace(path, label):
+    data = json.loads(safe_read(path))
+    if (data.get("schema") != "ucr-test-sidecar-v1" or not number(data.get("wallStartUnixMs"))
+            or not SHA.fullmatch(str(data.get("sourceSha", ""))) or not isinstance(data.get("rows"), list)
+            or len(data["rows"]) > 100000):
+        raise ValueError("invalid browser trace envelope")
+    manifest = data.get("originalSources")
+    if not isinstance(manifest, dict) or set(manifest) != BROWSER_FILES:
+        raise ValueError("missing browser source manifest")
+    fingerprints = {}
+    for file, value in manifest.items():
+        if not isinstance(value, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(value.get("sha256",""))) or type(value.get("lines")) is not int or value["lines"] < 1:
+            raise ValueError("invalid browser source manifest")
+        fingerprints[file] = value["sha256"]
+    rows = []
+    for i, original in enumerate(data["rows"], 1):
+        if (not isinstance(original, dict) or original.get("n") != i or not number(original.get("ms"))
+                or original["ms"] < 0 or original.get("event") not in EVENTS):
+            raise ValueError("invalid browser event sequence or schema")
+        source = original.get("source")
+        if source is not None:
+            if not isinstance(source, dict) or source.get("file") not in BROWSER_FILES:
+                raise ValueError("unexpected browser source")
+            file = source["file"]
+            line, col = source.get("line"), source.get("column")
+            bound = manifest.get(file, {}).get("lines")
+            if type(line) is not int or type(col) is not int or type(bound) is not int or not 1 <= line <= bound or col < 1:
+                raise ValueError("browser source outside manifest")
+            source = {"file": file, "line": line, "column": col}
+        rows.append({"stream": label, "sequence": i, "local_ms": original["ms"],
+                     "wall_ms": data["wallStartUnixMs"] + original["ms"],
+                     "event": original["event"], "source": source, "values": clean_values(original)})
+    complete = bool(rows) and data.get("active") is False and data.get("full") is False
+    return data["sourceSha"], rows, complete, fingerprints
+
+
+def sfu_trace(path):
+    lines = safe_read(path).splitlines()
+    if not lines or not re.match(r"^# ucr-sfu-test-v[12] ", lines[0]):
+        raise ValueError("invalid SFU trace header")
+    header = dict(item.split("=", 1) for item in lines[0].split()[2:] if "=" in item)
+    if not SHA.fullmatch(header.get("git_head", "")):
+        raise ValueError("invalid SFU source identity")
+    fingerprints = {}
+    for item in header.get("source_git_blobs","").split(";"):
+        if not item:
+            continue
+        path, digest = item.split("=",1)
+        if not SFU_PATH.fullmatch(path) or not SHA.fullmatch(digest) or path in fingerprints:
+            raise ValueError("invalid SFU source blob manifest")
+        fingerprints[path] = digest
+    if not fingerprints:
+        raise ValueError("missing SFU source blob manifest")
+    anchor = int(header["unix_start_us"]) / 1000
+    rows, seen = [], set()
+    end = None
+    for line in lines[1:]:
+        if line.startswith("# end "):
+            if end is not None:
+                raise ValueError("duplicate SFU footer")
+            end = dict(item.split("=", 1) for item in line.split()[2:] if "=" in item)
+            continue
+        if end is not None:
+            raise ValueError("unexpected SFU record after footer")
+        cols = line.split("\t")
+        if len(cols) not in (7, 9) or cols[2] not in SFU_EVENTS:
+            raise ValueError("invalid SFU event schema")
+        seq, us = int(cols[0]), int(cols[1])
+        file, line_no, column = cols[3].rsplit(":", 2)
+        if seq <= 0 or seq in seen or us < 0 or not SFU_PATH.fullmatch(file) or min(int(line_no), int(column)) <= 0:
+            raise ValueError("invalid SFU event source or sequence")
+        seen.add(seq)
+        values = [int(x) for x in cols[4:]]
+        if any(x < 0 or x > 2**64 - 1 for x in values):
+            raise ValueError("invalid SFU numeric field")
+        route = values[3:] if len(values) == 5 else [0, 0]
+        rows.append({"stream": "SFU", "sequence": seq, "local_ms": us / 1000,
+                     "wall_ms": anchor + us / 1000, "event": cols[2],
+                     "source": {"file": file, "line": int(line_no), "column": int(column)},
+                     "values": dict(zip(("a", "b", "c"), values[:3], strict=True)), "route": route})
+        if len(rows) > 250000:
+            raise ValueError("SFU trace exceeds record limit")
+    complete = bool(rows) and end is not None and int(end.get("dropped", -1)) == 0 and int(end.get("attempted", -1)) == len(rows) and len(rows) == max(seen, default=0)
+    return header["git_head"], rows, complete, fingerprints
+
+
+def gap_stats(rows):
+    frame_ms = [r["local_ms"] for r in rows if r["event"] == "framePresented"]
+    # Across the entire recording, including handover, not a calibrated SLO.
+    gaps = [b - a for a, b in zip(frame_ms, frame_ms[1:])]
+    worst = max(gaps, default=None)
+    pauses = [r for r in rows if r["event"] == "cached-counters" and (r["values"].get("delta") or 0) > 500]
+    audio = [r["values"]["audioGap"] for r in rows if number(r["values"].get("audioGap"))]
+    changes = []
+    previous = None
+    for r in rows:
+        if r["event"] == "cameraDecision":
+            value = (r["values"].get("cap"), r["values"].get("state"), r["values"].get("reason"))
+            if value != previous:
+                changes.append({"local_ms": r["local_ms"], "source": r["source"], "cap_bps": value[0], "mode": value[1], "reason": value[2]})
+                previous = value
+    applied = []
+    prior_cap = object()
+    for r in rows:
+        if r["event"] == "rtp-sample" and "cap" in r["values"]:
+            cap = r["values"]["cap"]
+            if cap != prior_cap:
+                applied.append({"local_ms":r["local_ms"], "source":r["source"], "applied_cap_bps":cap,
+                                "bwe_kbps":r["values"].get("bweKbps"), "reported_loss":r["values"].get("loss")})
+                prior_cap = cap
+    return {"frames": len(frame_ms), "max_observed_callback_gap_ms": worst, "max_reported_audio_gap_ms": max(audio, default=None),
+            "cached_timer_gaps_over_500_ms": [{"local_ms": r["local_ms"], "delta_ms": r["values"]["delta"], "hidden": r["values"].get("hidden")} for r in pauses],
+            "planned_camera_changes": changes, "applied_camera_changes": applied, "events": dict(Counter(r["event"] for r in rows))}
+
+
+
+def gap_windows(browser_rows, all_rows, same_host, links):
+    """Correlate the biggest observed callback gaps without claiming causality."""
+    frames = [r for r in browser_rows if r["event"] == "framePresented"]
+    gaps = [(b["local_ms"]-a["local_ms"], a, b) for a,b in zip(frames,frames[1:]) if b["local_ms"]-a["local_ms"]>500]
+    times = [r["timeline_ms"] for r in all_rows]
+    windows = []
+    for gap, start, end in sorted(gaps,key=lambda x:x[0],reverse=True)[:100]:
+        events = all_rows[bisect_left(times,start["timeline_ms"]-250):bisect_right(times,end["timeline_ms"]+250)]
+        focus = []
+        counts = Counter()
+        for row in events:
+            if row["stream"] == start["stream"] and (row["event"] not in ("cached-counters","framePresented") or
+                    (row["values"].get("delta") or 0)>500):
+                focus.append({"local_ms":row["local_ms"],"event":row["event"],"source":row["source"],"values":row["values"]})
+            elif same_host and row["stream"] == "SFU" and row["event"] in ("Ingress","Egress","RouteDrop","ReceiverReport","ReceiptDispatch"):
+                route = row["route"]
+                if start["timeline_ms"] <= row["timeline_ms"] <= end["timeline_ms"]:
+                    kind = row["values"]["a"] if row["event"] in ("Ingress","Egress") else -1
+                    counts[(row["event"],links.get(route[0],str(route[0])),links.get(route[1],str(route[1])),kind)] += 1
+        windows.append({"observed_callback_gap_ms":gap,"start_local_ms":start["local_ms"],"end_local_ms":end["local_ms"],
+                        "source":end["source"],"nearby_browser_events":focus[:150],
+                        "nearby_events_truncated":len(focus)>150,
+                        "same_host_sfu_window_counts":[{"event":kind,"from":src,"to":dst,"media_kind":media,"count":n}
+                            for (kind,src,dst,media),n in sorted(counts.items())] if same_host else None})
+    return {"total_gaps_over_500_ms": len(gaps), "largest_windows": windows,
+            "note":"Whole trace includes startup/handover. These are time correlations, not causal proof. Full timeline retains every validated observation."}
+
+def analyze(directory, offsets=(0.0, 0.0, 0.0), same_host=False):
+    a_sha, a, a_complete, a_sources = browser_trace(directory / "browser-0.json", "A")
+    b_sha, b, b_complete, b_sources = browser_trace(directory / "browser-1.json", "B")
+    s_sha, s, s_complete, s_sources = sfu_trace(directory / "sfu.tsv")
+    if len({a_sha, b_sha, s_sha}) != 1 or a_sources != b_sources:
+        raise ValueError("mismatched source revision: do not compare traces from different builds")
+    all_rows = a + b + s
+    offset_map = dict(zip(("A", "B", "SFU"), offsets, strict=True))
+    for row in all_rows:
+        row["approx_wall_ms"] = row["wall_ms"] + offset_map[row["stream"]]
+    origin = min(r["approx_wall_ms"] for r in all_rows)
+    for row in all_rows:
+        row["timeline_ms"] = round(row["approx_wall_ms"] - origin, 3)
+    all_rows.sort(key=lambda r: (r["timeline_ms"], r["stream"], r["sequence"]))
+    links = {}
+    for row in s:
+        if row["event"] == "FixtureLink" and row["values"]["a"] in (0, 1) and row["route"][0] > 0:
+            label = "AB"[row["values"]["a"]]
+            ordinal = row["route"][0]
+            if ordinal in links and links[ordinal] != label:
+                raise ValueError("conflicting synthetic endpoint linkage")
+            links[ordinal] = label
+    directions = Counter()
+    for r in s:
+        if r["event"] == "Egress" and r["values"]["b"] == 1 and all(r["route"]):
+            source, target = r["route"]
+            directions[(links.get(source, f"endpoint-{source}"), links.get(target, f"endpoint-{target}"), r["values"]["a"])] += 1
+    stats_a, stats_b = gap_stats(a), gap_stats(b)
+    complete = all((a_complete, b_complete, s_complete))
+    both_media = all(directions[(source, target, kind)] > 0 for source, target in (("A", "B"), ("B", "A")) for kind in (0, 1))
+    proof = (complete and stats_a["frames"] > 0 and stats_b["frames"] > 0 and both_media and
+             stats_a["events"].get("rtp-sample", 0) > 0 and stats_b["events"].get("rtp-sample", 0) > 0)
+    report = {"schema": "ucr-field-review-v1", "source_sha": a_sha, "complete_recording": complete,
+              "browser_source_sha256": a_sources, "sfu_source_git_blobs": s_sources,
+              "clock_alignment": "shared test host wall clock; relative times monotonic" if same_host else "approximate wall-clock alignment; cross-device skew unknown unless independently measured",
+              "applied_offsets_ms": offset_map, "browser_A": stats_a, "browser_B": stats_b,
+              "sfu_events": dict(Counter(r["event"] for r in s)), "synthetic_endpoint_links": links,
+              "sfu_transmitted_direction_counts": [{"source": src, "target": dst, "kind": kind, "count": n} for (src, dst, kind), n in sorted(directions.items())],
+              "browser_A_gap_windows": gap_windows(a,all_rows,same_host,links), "browser_B_gap_windows": gap_windows(b,all_rows,same_host,links),
+              "isolated_fixture_trace_complete": proof,
+              "note": "Events are observations, not causal proof. Whole-trace gaps include startup and recovery. No physical device or production acceptance."}
+    return report, all_rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--directory", type=Path, required=True)
+    parser.add_argument("--same-host", action="store_true", help="Only for the same-host synthetic fixture.")
+    parser.add_argument("--offset-a-ms", type=float, default=0)
+    parser.add_argument("--offset-b-ms", type=float, default=0)
+    parser.add_argument("--offset-sfu-ms", type=float, default=0)
+    parser.add_argument("--require-complete", action="store_true")
+    args = parser.parse_args()
+    offsets = (args.offset_a_ms, args.offset_b_ms, args.offset_sfu_ms)
+    if not all(number(x) for x in offsets):
+        raise ValueError("invalid clock offset")
+    report, timeline = analyze(args.directory, offsets, args.same_host)
+    with (args.directory / "review.json").open("x", encoding="utf-8") as file:
+        json.dump(report, file, indent=2, allow_nan=False)
+    with (args.directory / "timeline.jsonl").open("x", encoding="utf-8") as file:
+        for row in timeline:
+            file.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
+    print(json.dumps({key: report[key] for key in ("source_sha", "complete_recording", "isolated_fixture_trace_complete")}))
+    if args.require_complete and not report["isolated_fixture_trace_complete"]:
+        raise SystemExit("field trace incomplete; cannot certify diagnostic coverage")
+
+
+if __name__ == "__main__":
+    main()

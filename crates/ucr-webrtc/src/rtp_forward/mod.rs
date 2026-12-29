@@ -710,6 +710,8 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
 }
 
 struct RtpEndpoint {
+    #[cfg(feature = "field-trace")]
+    trace_ordinal: u64,
     peer: Weak<RTCPeerConnection>,
     send_transceivers: OnceLock<[Weak<RTCRtpTransceiver>; 3]>,
     dtls_ready: AtomicBool,
@@ -1013,22 +1015,23 @@ fn update_endpoint_transport(id: &str, endpoint: &Arc<RtpEndpoint>, state: RTCPe
         return;
     }
     #[cfg(feature = "field-trace")]
-    crate::field_trace::record(
+    crate::field_trace::record_route(
         crate::field_trace::Event::Transport,
-        file!(),
-        line!(),
-        column!(),
-        match state {
-            RTCPeerConnectionState::New => 1,
-            RTCPeerConnectionState::Connecting => 2,
-            RTCPeerConnectionState::Connected => 3,
-            RTCPeerConnectionState::Disconnected => 4,
-            RTCPeerConnectionState::Failed => 5,
-            RTCPeerConnectionState::Closed => 6,
-            RTCPeerConnectionState::Unspecified => 0,
-        },
-        0,
-        0,
+        (file!(), line!(), column!()),
+        [
+            match state {
+                RTCPeerConnectionState::New => 1,
+                RTCPeerConnectionState::Connecting => 2,
+                RTCPeerConnectionState::Connected => 3,
+                RTCPeerConnectionState::Disconnected => 4,
+                RTCPeerConnectionState::Failed => 5,
+                RTCPeerConnectionState::Closed => 6,
+                RTCPeerConnectionState::Unspecified => 0,
+            },
+            0,
+            0,
+        ],
+        [endpoint.trace_ordinal, 0],
     );
     match state {
         RTCPeerConnectionState::Closed => {
@@ -1431,6 +1434,24 @@ fn refresh_track_routes(
     next
 }
 
+/// Associate the two synthetic fixture side numbers with ephemeral ordinals.
+#[cfg(feature = "field-trace")]
+pub fn trace_fixture_link(session: &SessionId, side: u64) {
+    if side > 1 {
+        return;
+    }
+    if let Ok(hub) = HUB.lock()
+        && let Some(endpoint) = hub.get(&key(session))
+    {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::FixtureLink,
+            (file!(), line!(), column!()),
+            [side, 0, 0],
+            [endpoint.trace_ordinal, 0],
+        );
+    }
+}
+
 fn negotiated_temporal_extension(track: &TrackRemote) -> Option<u8> {
     track
         .params()
@@ -1444,33 +1465,35 @@ fn negotiated_temporal_extension(track: &TrackRemote) -> Option<u8> {
 // Keep source attribution at the call site while compiling out the
 // observation and all its arguments from normal builds.
 macro_rules! trace_track {
-    (Pacing, $kind:expr, $deadline:expr) => {
+    (Pacing, $owner:expr, $kind:expr, $deadline:expr) => {
         #[cfg(feature = "field-trace")]
-        crate::field_trace::record(
+        crate::field_trace::record_route(
             crate::field_trace::Event::Pacing,
-            file!(),
-            line!(),
-            column!(),
-            $kind.index() as u64,
-            u64::try_from(
-                $deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_micros(),
-            )
-            .unwrap_or(u64::MAX),
-            0,
+            (file!(), line!(), column!()),
+            [
+                $kind.index() as u64,
+                u64::try_from(
+                    $deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_micros(),
+                )
+                .unwrap_or(u64::MAX),
+                0,
+            ],
+            [$owner.trace_ordinal, 0],
         )
     };
-    ($event:ident, $kind:expr, $value:expr) => {
+    ($event:ident, $owner:expr, $kind:expr, $value:expr) => {
         #[cfg(feature = "field-trace")]
-        crate::field_trace::record(
+        crate::field_trace::record_route(
             crate::field_trace::Event::$event,
-            file!(),
-            line!(),
-            column!(),
-            $kind.index() as u64,
-            u64::try_from($value).unwrap_or(u64::MAX),
-            0,
+            (file!(), line!(), column!()),
+            [
+                $kind.index() as u64,
+                u64::try_from($value).unwrap_or(u64::MAX),
+                0,
+            ],
+            [$owner.trace_ordinal, 0],
         )
     };
 }
@@ -1496,7 +1519,7 @@ async fn forward_track(
         let Ok((mut packet, _)) = track.read_rtp().await else {
             break;
         };
-        trace_track!(Ingress, kind, packet.payload.len());
+        trace_track!(Ingress, own, kind, packet.payload.len());
         observe_sealed_payload(kind, &packet.payload);
         if feedback.ssrc.load(Ordering::Relaxed) != track.ssrc()
             || feedback.binding_revision.load(Ordering::Acquire) != stream_revision
@@ -1525,7 +1548,7 @@ async fn forward_track(
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
             let next = refresh_track_routes(&source, &source_id, &own, kind, &routes);
             routes = next;
-            trace_track!(RouteRefresh, kind, routes.len());
+            trace_track!(RouteRefresh, own, kind, routes.len());
             if routes.is_empty() {
                 empty_reason = empty_route_reason(&source_id, &own, kind);
             }
@@ -1542,7 +1565,7 @@ async fn forward_track(
             .then(|| temporal_layer(&packet, layer_id))
             .flatten();
         if let Some(deadline) = pacer.deadline(kind, &packet, Instant::now()) {
-            trace_track!(Pacing, kind, deadline);
+            trace_track!(Pacing, own, kind, deadline);
             tokio::time::sleep_until(deadline.into()).await;
             if feedback.binding_revision.load(Ordering::Acquire) != stream_revision
                 || !endpoint_is_current(&source_id, &own)
@@ -1660,14 +1683,15 @@ async fn forward_subscriber_write(
     )
     .await;
     #[cfg(feature = "field-trace")]
-    crate::field_trace::record(
+    crate::field_trace::record_route(
         crate::field_trace::Event::Egress,
-        file!(),
-        line!(),
-        column!(),
-        kind.index() as u64,
-        u64::from(write.transmitted),
-        u64::from(write.timed_out),
+        (file!(), line!(), column!()),
+        [
+            kind.index() as u64,
+            u64::from(write.transmitted),
+            u64::from(write.timed_out),
+        ],
+        [source.1.trace_ordinal, recipient.1.trace_ordinal],
     );
     count_rtp_write(&write, flow);
     record_subscriber_egress((source.0, source.1), recipient, kind, stamp, packet, &write).await;
@@ -1870,6 +1894,8 @@ impl RtpEndpoint {
             ))
         };
         Self {
+            #[cfg(feature = "field-trace")]
+            trace_ordinal: crate::field_trace::endpoint_ordinal(),
             peer,
             send_transceivers: OnceLock::new(),
             dtls_ready: AtomicBool::new(false),

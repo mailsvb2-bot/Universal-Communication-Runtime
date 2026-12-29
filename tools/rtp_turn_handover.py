@@ -894,6 +894,34 @@ class SampleHistory:
         return {**row, "samples": self.samples}
 
 
+def fixture_trace_overlay(stack, original=WEB):
+    """Only an explicitly enabled, private test directory gets trace exports."""
+    configured = os.environ.get("UCR_FIXTURE_FIELD_TRACE_DIR")
+    if not configured:
+        return original, None
+    if os.environ.get("UCR_ENABLE_FIELD_TRACE_TEST") != "1":
+        raise RuntimeError("field trace fixture requires explicit test opt-in")
+    directory = Path(configured)
+    if not directory.is_absolute() or directory.resolve(strict=True) != directory or not directory.is_dir():
+        raise ValueError("trace directory must be an existing absolute, non-symlink path")
+    temporary = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+    overlay = temporary / "static"
+    shutil.copytree(original, overlay)
+    subprocess.run(["node", str(HERE / "field_trace/generate.mjs"), str(original), str(overlay)],
+                   check=True, stdout=sys.stderr, stderr=sys.stderr)
+    return overlay, directory
+
+
+def export_fixture_trace(page, directory, side):
+    data = page.evaluate("()=>{const t=globalThis.__ucrFieldTrace;if(!t)throw Error('test trace unavailable');t.stop();return t.exportTrace();}")
+    if data.get("schema") != "ucr-test-sidecar-v1" or not data.get("rows"):
+        raise RuntimeError("browser trace is empty or unexpected")
+    name = directory / f"browser-{side}.json"
+    descriptor = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+        json.dump(data, file, allow_nan=False, separators=(",", ":"))
+
+
 def run():
     # Optional long mode delays only the local signalling fixture past the
     # webrtc-ice failed timeout. It does not change application deadlines.
@@ -940,7 +968,8 @@ def run():
             browser_env |= {"HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share"),
                             "XDG_CONFIG_HOME": str(home / ".config")}
         control_outage = threading.Event()
-        files = control_handler(WEB, control_outage) if isolate_https else functools.partial(QuietFiles, directory=str(WEB))
+        web, trace_directory = fixture_trace_overlay(stack)
+        files = control_handler(web, control_outage) if isolate_https else functools.partial(QuietFiles, directory=str(web))
         server = stack.enter_context(http.server.ThreadingHTTPServer((LOCAL, 0), files))
         if isolate_https:
             web_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -974,6 +1003,11 @@ def run():
             page.route("**/*", lambda route: route.continue_()
                        if route.request.url.startswith(origin + "/") else route.abort())
             page.goto(origin + "/client.html")
+            if trace_directory is not None:
+                page.evaluate("()=>{const t=globalThis.__ucrFieldTrace;if(!t)throw Error('test trace not loaded');t.start();}")
+                # ExitStack exports even when an actual media gate fails, and
+                # does so before the browser and its temporary overlay close.
+                stack.callback(export_fixture_trace, page, trace_directory, side)
             page.expose_function("signalLocal", signal)
             package = page.evaluate(script, dict(side=side, relays=urls, holdMs=hold, expectedRelays=protocols, loseSdpReply=lose_sdp, isolateHttps=isolate_https))
         welcome = pages[0].evaluate("pack=>handover.invite(pack)", package)
@@ -1160,6 +1194,8 @@ def run():
             if not all(r and r["passed"] for r in results):
                 raise AssertionError(f"quiet microphone lost RTP cadence or video: {results}")
         for page in pages:
+            if trace_directory is not None:
+                page.evaluate("globalThis.__ucrFieldTrace.stop()")
             page.evaluate("handover.close()")
 
 

@@ -327,7 +327,7 @@ jobs:
           command -v turnserver
           command -v certutil
           node --test tools/test_turn_camera_report.mjs tools/test_turn_sampler.mjs
-          python3 -m unittest tools.test_rtp_turn_handover tools.test_rtp_qoe_evidence tools.test_summarize_handover_slo
+          python3 -m unittest tools.test_rtp_turn_handover tools.test_rtp_qoe_evidence tools.test_summarize_handover_slo tools.test_field_trace_analyze
           mkdir -p "$RUNNER_TEMP/qoe-raw" "$RUNNER_TEMP/qoe-evidence"
           # Run every case even if an earlier trial fails. The two profiles
           # that previously flapped get two independent calls. This is not a
@@ -387,6 +387,47 @@ jobs:
           path: ${{ runner.temp }}/qoe-evidence/*.json
           if-no-files-found: warn
 
+
+      - name: Record and review actual isolated two-browser and SFU test traces
+        if: ${{ !cancelled() && startsWith(github.head_ref, 'diagnostics/') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$RUNNER_TEMP/driver"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export UCR_ENABLE_FIELD_TRACE_TEST=1
+          export UCR_NATIVE_TWCC_DIAGNOSTICS=1 UCR_NATIVE_TWCC_CURRENT_PROOF=1
+          export UCR_TEST_BROWSER_RELAY=udp
+          mkdir -m 700 "$RUNNER_TEMP/field-trace"
+          result=0
+          for profile in clean severe-5-180; do
+            export UCR_TEST_RTP_LOSS_PCT=0 UCR_TEST_RTT_MS=0
+            if [[ "$profile" == severe-5-180 ]]; then
+              export UCR_TEST_RTP_LOSS_PCT=5 UCR_TEST_RTT_MS=180
+            fi
+            export UCR_FIXTURE_FIELD_TRACE_DIR="$RUNNER_TEMP/field-trace/$profile"
+            mkdir -m 700 "$UCR_FIXTURE_FIELD_TRACE_DIR"
+            export UCR_FIELD_TRACE_FILE="$UCR_FIXTURE_FIELD_TRACE_DIR/sfu.tsv"
+            rc=0
+            cargo test --locked -p ucr-webrtc --features experimental-native-rtp,field-trace \
+              --test rtp_turn_handover -- --ignored --nocapture || rc=$?
+            if [[ "$rc" == 0 ]]; then
+              python3 tools/field_trace/analyze.py --directory "$UCR_FIXTURE_FIELD_TRACE_DIR" --same-host --require-complete || result=1
+            else
+              result=1
+              # Keep partial evidence when available; the failed media gate stays red.
+              python3 tools/field_trace/analyze.py --directory "$UCR_FIXTURE_FIELD_TRACE_DIR" --same-host || true
+            fi
+          done
+          exit "$result"
+      - name: Upload synthetic diagnostic timelines (not production or physical acceptance)
+        if: ${{ always() && startsWith(github.head_ref, 'diagnostics/') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: isolated-field-trace-${{ github.sha }}
+          path: ${{ runner.temp }}/field-trace/
+          if-no-files-found: warn
+          retention-days: 7
 
   ios-safari-attempts:
     # One hosted lease; no compilation. Simulator must prove shutdown before desktop.

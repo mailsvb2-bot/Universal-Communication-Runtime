@@ -71,3 +71,42 @@ an incomplete trace. No SSRC, IP, session/account identifiers, RTP payload
 contents, authorization tokens, or keys are recorded. Encrypted packet sizes
 and timing are sensitive test metadata: retain locally only as needed.
 Normal binaries have no SFU trace calls or writer.
+
+## Three-way trace review of an actual isolated call
+
+The diagnostic PR Browser Compatibility job runs two additional **real
+synthetic browser calls**, clean UDP and 5% loss / 180 ms RTT, on the same
+isolated local-only TURN and encrypted RTP fixture as the original matrix.
+No original media check is removed or relaxed. It compiles the separate
+SFU field-trace feature, instruments a temporary browser asset overlay,
+records both browser endpoints and writes a local SFU file; on a failed
+media check it preserves whatever evidence was actually obtained. It
+requires complete trace evidence, including authenticated fixture video
+callbacks and successfully forwarded audio/video in both linked directions,
+for a successful diagnostic pass. Synthetic acceptance does not prove a
+physical Android/iOS device or production behavior.
+
+The v2 SFU trace appends two process-local anonymous endpoint ordinals.
+They are zero where unavailable and are never derived from account or
+session identity, addresses, tokens or keys. Only the two synthetic
+fixture endpoints are explicitly linked to labels A and B. On physical
+traces, do not assume anonymous endpoint numbering identifies either user.
+
+To review exported files from one test session, place two browser JSON
+exports as `browser-0.json` and `browser-1.json` and SFU trace as `sfu.tsv`
+in a private local directory. Run:
+
+```sh
+python3 tools/field_trace/analyze.py --directory /absolute/private/test-traces
+```
+
+This creates `review.json` (quantitative summary, camera plan versus
+applied cap transitions, timer pauses, callback gaps, source lines and
+nearby events) and `timeline.jsonl` (every validated event in approximate
+wall-clock order). Nothing is uploaded. Mixed source revisions, unknown
+source files, invalid schemas and incomplete traces cannot be presented
+as verified acceptance. For real phones/computers the clock skew is
+unknown unless independently measured; optional offset arguments may
+apply measured corrections, but never invent causal order. Only the
+same-host fixture passes `--same-host --require-complete`; actual device
+media measurements and separate physical acceptance are still required.
