@@ -50,20 +50,60 @@ export const WIRE_ADMIT_SHARE = 0.80;
 export const WIRE_HOLD_SHARE = 0.85;
 export const WIRE_HEALTHY_HOLD_SHARE = 0.88;
 
+// One accounting owner for admission, cadence, and optional detail. BWE is
+// an estimate; wire fit is a budget proof, not a delivery/latency guarantee.
+// A missing measurement never creates positive headroom.
+export function evaluateMediaWireBudget({bwe, share, voiceReserveBps, videoPayloadBps,
+    framingBps, repairReserveBps}) {
+  const valid = value => Number.isFinite(value) && value >= 0;
+  const costsValid = [voiceReserveBps, videoPayloadBps, framingBps, repairReserveBps].every(valid);
+  const requiredWireBps = costsValid ? voiceReserveBps + videoPayloadBps + framingBps + repairReserveBps : Infinity;
+  const estimateValid = Number.isFinite(bwe) && bwe > 0 && Number.isFinite(share) && share > 0 && share <= 1;
+  const availableWireBps = estimateValid && costsValid ? bwe * share : 0;
+  return {ok: estimateValid && costsValid && availableWireBps >= requiredWireBps,
+    requiredWireBps, availableWireBps, headroomBps: estimateValid && costsValid ? availableWireBps - requiredWireBps : null};
+}
+
+// The cadence planner spends the existing fixed 4k allowance plus the
+// estimated per-frame packet overhead. Its 5 fps fallback is an already
+// admitted base-camera policy, NOT proof that the stricter cadence share
+// fits; the final ledger reports that distinction explicitly.
+export function createCameraWireBudget({bwe, voiceReserveBps, overheadPerFrameBps}) {
+  const fixed = BASE_CAMERA_FRAMING_BPS;
+  const valid = Number.isFinite(overheadPerFrameBps) && overheadPerFrameBps > 0;
+  const fit = (share, payloadBps, fps) => evaluateMediaWireBudget({bwe, share, voiceReserveBps,
+    videoPayloadBps: payloadBps, framingBps: valid && Number.isFinite(fps) && fps >= 0 ? overheadPerFrameBps * fps : Infinity,
+    repairReserveBps: fixed});
+  const maxFps = (share, ceiling = 8, payloadBps = 24000) => {
+    const budget = fit(share, payloadBps, 0);
+    if (!valid || !Number.isFinite(budget.headroomBps) || !Number.isFinite(ceiling)) return 5;
+    return Math.max(5, Math.min(ceiling, Math.floor(budget.headroomBps / overheadPerFrameBps)));
+  };
+  const payloadRoom = (share, fps) => {
+    const budget = fit(share, 0, fps);
+    return Number.isFinite(budget.headroomBps) ? Math.floor(budget.headroomBps / 8000) * 8000 : 0;
+  };
+  const ledger = (share, payloadBps, fps) => {
+    const result = fit(share, payloadBps, fps);
+    return {share, fits: result.ok, voiceBps: Number.isFinite(voiceReserveBps) ? voiceReserveBps : null,
+      payloadBps, framingBps: valid && Number.isFinite(fps) ? overheadPerFrameBps * fps : null,
+      repairReserveBps: fixed, availableBps: result.availableWireBps,
+      requiredBps: Number.isFinite(result.requiredWireBps) ? result.requiredWireBps : null,
+      headroomBps: result.headroomBps};
+  };
+  return Object.freeze({maxFps, payloadRoom, ledger});
+}
+
 // Single budget contract: admitting a stopped camera needs more headroom
 // than retaining an active one, with all wire costs accounted for.
 export function evaluateBaseCameraWire({
   bwe, voiceReserveBps, cameraBps = 24000,
   framingBps = BASE_CAMERA_FRAMING_BPS, active = false, speechHealthy = false,
 }) {
-  const validCost = value => Number.isFinite(value) && value >= 0;
-  const requiredWireBps = [voiceReserveBps, cameraBps, framingBps].every(validCost)
-    ? voiceReserveBps + cameraBps + framingBps : Infinity;
   const share = active ? (speechHealthy ? WIRE_HEALTHY_HOLD_SHARE : WIRE_HOLD_SHARE) : WIRE_ADMIT_SHARE;
-  if (!Number.isFinite(bwe) || bwe <= 0 || !Number.isFinite(requiredWireBps))
-    return {ok: false, share, requiredWireBps, availableWireBps: 0};
-  const availableWireBps = bwe * share;
-  return {ok: availableWireBps >= requiredWireBps, share, requiredWireBps, availableWireBps};
+  const {ok, requiredWireBps, availableWireBps} = evaluateMediaWireBudget({bwe, share,
+    voiceReserveBps, videoPayloadBps: cameraBps, framingBps, repairReserveBps: 0});
+  return {ok, share, requiredWireBps, availableWireBps};
 }
 
 // R20 normalizes independent speech observations before camera decisions.
@@ -403,9 +443,10 @@ export function normalizeMetrics(raw, speech = observeSpeech(raw.previousSpeech,
     playout: raw.playout, queuePressure: raw.queuePressure, concealedPct: raw.concealed,
     jbMs: raw.jbMs, prevBadPlayoutTicks: raw.prevBadPlayoutTicks,
   })).healthy;
-  const budget = raw.bwe * (raw.share ?? 0.8) - raw.voiceWireBps;
+  const budget = evaluateMediaWireBudget({bwe: raw.bwe, share: raw.share ?? 0.8,
+    voiceReserveBps: raw.voiceWireBps, videoPayloadBps: 0, framingBps: 0, repairReserveBps: 0});
   return { routeAlive, localAudioHealthy, uplinkDeliveryRatio, smoothedSpeechLoss: speech.loss,
-    availableVideoBudgetBps: Number.isFinite(budget) ? Math.max(0, budget) : 0,
+    availableVideoBudgetBps: Number.isFinite(budget.headroomBps) ? Math.max(0, budget.headroomBps) : 0,
     now: raw.now, bwe: raw.bwe, inProgress };
 }
 
@@ -460,21 +501,101 @@ export function primedCadenceLimit({speechLoss, fast, publisher, primeAt, concea
 }
 
 // Loss may preserve a cadence the encoder already achieved, never raise it.
-export function baseCadence({bwe, voiceReserve, overheadPerFrame, repairing,
-    appliedFps, videoLoss, speechLoss, moderateReceive, preserveProvenHigh = false}) {
+function baseCadenceRequest({repairing, appliedFps, videoLoss, speechLoss, moderateReceive, preserveProvenHigh = false}) {
+  if (!Number.isFinite(videoLoss) || videoLoss < 0) return null;
   const clean = !repairing && videoLoss < 0.01;
-  if (!clean && !repairing && !(videoLoss < 0.05 && moderateReceive)) return 5;
-  const ceiling = clean ? (speechLoss !== null && speechLoss < 0.08 ? 10 : 8)
+  if (!clean && !repairing && !(videoLoss < 0.05 && moderateReceive)) return null;
+  const ceiling = clean ? (Number.isFinite(speechLoss) && speechLoss >= 0 && speechLoss < 0.08 ? 10 : 8)
     : Math.min(repairing ? (preserveProvenHigh ? 15 : 10) : 8, appliedFps ?? 5);
-  const room = bwe * (clean ? 0.8 : 0.75) - voiceReserve - 24000 - 4000;
-  const fps = Math.floor(room / overheadPerFrame);
-  return Number.isFinite(fps) ? Math.max(5, Math.min(ceiling, fps)) : 5;
+  return {share: clean ? 0.8 : 0.75, ceiling};
 }
-
-export const UcrMediaArbiter = Object.freeze({
-  evaluateExtremeCondition, applyDeviceThermalAndVisibilityGuard,
-  computeTierHoldMs, selectPremiumVoiceBps,
-  Mode, observeSpeech, observeSendQueue, rttAboveBaseline, stableTier, normalizeMetrics, stepArbiter, baseCadence, primedCadenceLimit,
-  VOICE_HEADER_BYTES, BASE_CAMERA_FRAMING_BPS, WIRE_ADMIT_SHARE, WIRE_HOLD_SHARE, WIRE_HEALTHY_HOLD_SHARE,
-  computeVoiceWireBps, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateSpeechQuorum, evaluateSpeechRecovery, evaluateSpeechBoundary, evaluateHeldDownlinkRecovery, stepSpeechBoundary, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
-});
+// This is the single final selection owner. The browser provides already
+// validated route/speech/receipt evidence; it cannot change the cap by a
+// second independent cadence calculation. Neither a hold nor a fallback
+// grants new camera admission. All spendable cadence requests use the same
+// measured/planned speech reservation and the same framing/repair ledger.
+export function planVisualCadence({budget, payloadBps, target, baseAdmitted, boundedPicture = baseAdmitted,
+    appliedFps, startupCameraFps = 5, startupMotionFps = 5, earnedCadence = 5,
+    mixedBase, startupVideoHold, sparseVideoRetained, startupReceiptPicture,
+    motionCadence, motionCeiling = 5, motionRetainOnly, cadenceAdmission,
+    moderateReceive, receiveOnly, directional, startupUnobserved,
+    baseEvidence, primedLimit = 5, startupAdjustment, receiveHold, verifiedTcpReturn,
+    wideAdmitted, wideFallbackCap = 24000, rttMs = null}) {
+  const applied = Number.isFinite(appliedFps) && appliedFps > 0 ? appliedFps : 5;
+  const baseEligible = target === 1 && baseAdmitted === true && payloadBps === 24000;
+  const wideEligible = target === 1 && wideAdmitted === true && (payloadBps === null ||
+    Number.isFinite(payloadBps) && payloadBps >= 80000 && payloadBps <= 100000);
+  const holdOnly = !!(receiveHold || mixedBase || sparseVideoRetained || startupVideoHold);
+  // The wide path reserves at least the existing admitted 24k payload, then
+  // allocates optional detail only after frame overhead has been charged.
+  const payload = target === 1 && Number.isFinite(payloadBps) && payloadBps < 80000 ? payloadBps : 24000;
+  const request = (mode, share, ceiling) => ({mode, share,
+    fps: budget.maxFps(share, ceiling, payload)});
+  const retain = (mode, share, ceiling) => ({...request(mode, share, ceiling),
+    fps: Math.min(applied, budget.maxFps(share, ceiling, payload))});
+  const emergency = {mode: "conservative-fallback", share: 0.75, fps: 5};
+  const higher = (a, b) => a.fps > b.fps ? a : b.fps > a.fps ? b :
+    a.mode === emergency.mode && budget.ledger(b.share, payload, b.fps).fits ? b : a;
+  let selected = emergency;
+  let baseFps = 5, startupAdjustmentFps = 5;
+  if (baseEligible || wideEligible) {
+    const motionMeasured = higher(request("measured-motion", 0.85, 8), request("measured-motion", 0.75, motionCeiling));
+    const motion = motionRetainOnly ? {...motionMeasured, mode: "retained-motion", fps: Math.min(applied, motionMeasured.fps)} : motionMeasured;
+    if (mixedBase) selected = retain("mixed-boundary", 0.8, 8);
+    else if (startupVideoHold) selected = request("startup-picture-hold", 0.85, startupCameraFps);
+    else if (sparseVideoRetained) selected = retain("sparse-video", 0.8, 8);
+    else if (startupReceiptPicture) selected = motionCadence ? higher(request("startup-receipt", 0.8, 8), motion) : request("startup-receipt", 0.8, 8);
+    else if (motionCadence) selected = motion;
+    else if (cadenceAdmission) selected = moderateReceive ? request("moderate-receive", 0.75, 8) :
+      receiveOnly ? request("receive-only", 0.75, 10) : request("earned", directional ? 0.65 : 0.8, earnedCadence);
+    else if (startupUnobserved) selected = request("primed-unobserved", 0.8, startupMotionFps);
+    // A verified TCP restart has already paid for the minimum 24k/5fps
+    // picture at the canonical admission share. Keep that exact ledger if
+    // no independent frame evidence can earn a higher cadence. Do not
+    // extend any hold-only or unadmitted picture on this signal.
+    if (!holdOnly && baseEligible && verifiedTcpReturn === true &&
+        budget.ledger(WIRE_ADMIT_SHARE, payload, 5).fits && selected.fps === 5 &&
+        !budget.ledger(selected.share, payload, 5).fits)
+      selected = request("verified-tcp-return", WIRE_ADMIT_SHARE, 5);
+    // Hold-only evidence can keep the previously verified/primed ceiling;
+    // do not let an independent reward path promote a boundary picture.
+    if (!holdOnly && baseEvidence) {
+      const base = baseCadenceRequest(baseEvidence);
+      if (base) {
+        const candidate = request("proved-base", base.share, base.ceiling);
+        baseFps = candidate.fps; selected = higher(selected, candidate);
+      }
+    }
+    if (!holdOnly) {
+      selected = higher(selected, emergency);
+      if (primedLimit > 5) selected = higher(selected, request("primed-repair", 0.75, primedLimit));
+    }
+    if (!holdOnly && startupAdjustment) {
+      const candidate = request("startup-adjustment", 0.75, 8);
+      startupAdjustmentFps = candidate.fps; selected = higher(selected, candidate);
+    }
+    // A receive interruption is a final ceiling, not a vote that any
+    // independent promotion may override. The wide path is not a bypass.
+    if (receiveHold) selected = retain("receive-boundary", 0.75, 8);
+  }
+  let wideFps = null, finalPayload = payloadBps;
+  if (wideEligible && !holdOnly) {
+    const fps = budget.maxFps(0.8, earnedCadence);
+    const room = budget.payloadRoom(0.8, fps);
+    if (fps > 8 && room >= 24000) {
+      wideFps = fps; finalPayload = Math.min(payloadBps ?? wideFallbackCap, room);
+    }
+  }
+  if (holdOnly && wideEligible) finalPayload = 24000;
+  const wire = wideFps !== null ? budget.ledger(0.8, finalPayload, wideFps) :
+    target === 1 && (boundedPicture || holdOnly && wideEligible) ? budget.ledger(selected.share, finalPayload, selected.fps) : null;
+  // Explain the interaction with packet recovery without claiming the
+  // selected ICE-leg RTT is an end-to-end NACK/decoder deadline. This is
+  // an estimate from the *same* applied plan, never admission authority.
+  const frameIntervalMs = wire && Number.isFinite(wideFps ?? selected.fps) && (wideFps ?? selected.fps) > 0 ? 1000 / (wideFps ?? selected.fps) : null;
+  const localRouteRttMs = Number.isFinite(rttMs) && rttMs >= 0 ? rttMs : null;
+  const recovery = frameIntervalMs === null ? null : {frameIntervalMs, localRouteRttMs,
+    framePlusRttEstimateMs: localRouteRttMs === null ? null : frameIntervalMs + localRouteRttMs};
+  return {lowFps: selected.fps, wideFps, payloadBps: finalPayload, baseFps, startupAdjustmentFps,
+    mode: wideFps !== null ? "wide-earned" : selected.mode, wire, recovery};
+}

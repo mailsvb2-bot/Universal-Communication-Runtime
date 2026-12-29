@@ -218,6 +218,32 @@ await check("A verified TCP stall returns only the previous 24k picture after a 
   assert.equal(h.quality.videoCapBps,100000,"earned the next step from live media");
 });
 
+await check("TCP restart must pay the actual frame and repair ledger, not the former fixed 32k estimate",async()=>{
+  // 106.4k speech + 24k picture + 12.8k frame envelopes + 4k
+  // repair reserve = 147.2k at the existing 80% admission share.
+  for(const [bwe,expected] of [[180000,false],[183999,false],[184000,true],[190000,true],[235000,true],[275000,true],[315000,true]]){
+    const s=await pausedTcpCamera(),h=H(s),voice=h.quality.audioCapBps;
+    s.bwe=bwe;
+    await s.step(1);
+    assert.equal(h.last.cameraRecovery.tcpFloorReturn,expected,String(bwe));
+    assert.equal(s.cameraActive,expected,String(bwe));
+    assert.equal(h.quality.audioCapBps,voice,String(bwe));
+    if(!expected){
+      assert.equal(h.last.cameraRecovery.tcpWait,"wire-budget",String(bwe));
+      continue;
+    }
+    const proof=h.quality.cadenceProof,wire=proof.wirePlan;
+    const applied=s.changes.filter(x=>x.kind==="video").at(-1);
+    assert.equal(applied.maxBitrate,24000);
+    assert.equal(applied.maxFramerate,proof.boundedChosen);
+    assert.equal(wire.payloadBps,24000);
+    assert.equal(wire.fits,true,String(bwe));
+    assert.equal(wire.requiredBps,wire.voiceBps+wire.payloadBps+wire.framingBps+wire.repairReserveBps);
+    assert.ok(wire.headroomBps>=0,String(bwe));
+    if(bwe===184000){assert.equal(proof.visualPlanMode,"verified-tcp-return");assert.equal(wire.headroomBps,0);}
+  }
+});
+
 await check("TCP camera return requires current independent publisher, route and speech evidence",async()=>{
   const blocked = {
     handover: s => s.pc.__ucrRecoveredPath.kind = "handover",
@@ -1670,6 +1696,55 @@ await check("R16: sparse startup RR retains bounded motion only with complete pu
     }else assert.ok(!h.quality.videoFps||h.quality.videoFps<=5,mode);
   }
 });
+await check("first NetEq startup adjustment keeps the already-admitted 24k picture moving on a proved path", async () => {
+  for (const mode of ["live", "stale", "stale-fast", "missing-publisher", "wrong-window", "deficit", "short", "speech", "video", "queue", "concealment", "discards", "positive-receive-loss", "narrow", "second", "foreign"]) {
+    const s = makeHarness(239039);
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 1, at: s.now,
+      fast: {windows: 2, sent: 25, received: 24, since: s.now - 675, at: s.now - (mode === "stale-fast" ? 600 : 178)},
+      motionIngress: {windows: 2, sent: 25, received: 24, since: s.now - 675, at: s.now - (mode === "stale-fast" ? 600 : 178)},
+      publisherMotion: mode === "missing-publisher" ? null : {sent: mode === "short" ? 15 : 38, received: mode === "short" ? 15 : mode === "deficit" ? 34 : 37,
+        since: s.now - (mode === "wrong-window" ? 500 : 960), at: s.now - (mode === "stale" ? 600 : 178)},
+      downlink: {fraction: 4, at: s.now - 255}
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(1, st => { st.bwe = NaN; });
+    const bad = st => {
+      st.bwe = mode === "narrow" ? 165000 : 239039;
+      st.remoteLoss = mode === "speech" ? 21/256 : 13/256; st.remoteLost += 3;
+      st.videoLoss = mode === "video" ? 0.15 : 0;
+      st.aIn -= 1; st.localLost = mode === "positive-receive-loss" ? 2 : -1;
+      st.discarded += mode === "discards" ? 5 : 2;
+      st.concealed += Math.round((mode === "concealment" ? 0.21 : 0.1456) * 48000);
+      if (mode === "queue") st.jbMsPerTick = 350;
+      if (mode === "foreign") s.pc.getSenders()[1].track = {kind: "video", enabled: true, readyState: "live"};
+    };
+    await s.step(1, bad);
+    const h = H(s), q = h.quality;
+    if (mode === "live" || mode === "second") {
+      assert.equal(q.videoCapBps, 24000, JSON.stringify(q.cameraArbiter));
+      assert.equal(q.cameraArbiter.speechCarriesBase, true);
+      assert.equal(q.videoFps, 8, JSON.stringify({cadence:q.cadenceProof, arbiter:q.cameraArbiter, voice:h.voice, neteq:h.neteq.last}));
+      assert.equal(q.cadenceProof.startupAdjustment, true);
+      assert.equal(q.cadenceProof.visualPlanMode, "startup-adjustment");
+      const wire = q.cadenceProof.wirePlan;
+      assert.equal(wire.fits, true); assert.equal(wire.payloadBps, 24000);
+      assert.ok(wire.voiceBps >= q.cameraArbiter.baseVoiceReserve && wire.voiceBps >= h.voice.measuredWireBps);
+      assert.equal(wire.requiredBps, wire.voiceBps + wire.payloadBps + wire.framingBps + wire.repairReserveBps);
+      assert.equal(q.cadenceProof.recoveryEstimate.frameIntervalMs, 125);
+      assert.equal(h.voice.ptime, 20, "the cadence does not borrow voice packetization budget");
+      const applied = s.changes.filter(x => x.kind === "video").at(-1);
+      assert.equal(applied.maxFramerate, 8); assert.equal(applied.maxBitrate, 24000);
+      if (mode === "second") {
+        await s.step(1, bad);
+        assert.equal(q.target, 0, "second adverse playout window cannot inherit the startup hold");
+      }
+    } else {
+      assert.ok(!q.videoFps || q.videoFps <= 5, mode + JSON.stringify(q.cadenceProof));
+      assert.notEqual(q.cadenceProof?.startupAdjustment, true, mode);
+    }
+  }
+});
 await check("first sparse video RR cannot halve primed cadence with clean ingress and framing room", async () => {
   for (const mode of ["live", "narrow", "queue", "slow", "discard", "stale"]) {
     const s = makeHarness(230126);
@@ -1847,6 +1922,49 @@ await check("4252: disjoint SFU intervals retain the existing floor across one p
       assert.equal(q.cameraArbiter.speechCarriesBase,false);
       await s.step(1,tick);
       assert.equal(q.target,0,"second low interval cannot borrow again");
+    }
+  }
+});
+await check("R21 mixed publisher suffix may anchor one later direct rounding window without changing speech evidence", async () => {
+  for(const mode of ["live","overlap","stale","epoch","replay","bad-suffix","held","deficit","severe","queue","wire","prior-low","no-return"]){
+    const s=makeHarness(249631);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    s.pc.__ucrRecoveredPath={at:s.now-5000,pairId:"p",kind:"handover"};
+    let phase=0,serial=1;
+    s.c.ucrRtpReceipt=()=>{
+      const generation=7n,epoch=phase&&mode==="epoch"?4n:3n;
+      const base={version:8,publisherGeneration:generation,publisherEpoch:epoch,flowing:3,sent:37,
+        delta:phase?33:35,at:s.now-183,
+        publisherMotion:{sent:38,received:phase?(mode==="deficit"?33:34):(mode==="prior-low"?34:36),
+          since:s.now-(phase&&mode==="overlap"?1200:950),at:s.now-(phase&&mode==="stale"?500:198)}};
+      if(!phase)return {...base,
+        mixed:{raw:5,merged:5,expected:46,received:mode==="bad-suffix"?44:45,heldSerial:0,
+          reportSerial:serial,publisherGeneration:generation,publisherEpoch:epoch,observedAt:s.now-933}};
+      return {...base,merge:{raw:mode==="severe"?23:15,merged:mode==="severe"?23:15,
+        heldSerial:mode==="held"?8:0,reportSerial:mode==="replay"?serial:serial+1,
+        publisherGeneration:generation,publisherEpoch:epoch,observedAt:s.now-933}};
+    };
+    s.rtt=.18;
+    const tick=st=>{
+      if(!phase)serial++;
+      st.remoteLoss=(phase?(mode==="severe"?23:15):5)/256;st.remoteLost+=phase?3:1;
+      st.localLost=(st.localLost||0)+(phase?2:3);st.aIn-=2;st.concealed+=2011;
+      if(phase&&mode==="queue")st.jbMsPerTick=350;
+      if(phase&&mode==="wire")st.bwe=70000;
+    };
+    await s.step(3,tick);
+    if(mode==="no-return")await s.step(1,st=>{st.remoteLoss=.3;st.remoteLost+=15;});
+    phase=1;
+    await s.step(1,tick);
+    const q=H(s).quality,keep=mode==="live";
+    assert.equal(q.cameraArbiter.pooledDelivery,keep,mode+JSON.stringify(q.cameraArbiter));
+    if(mode==="bad-suffix")assert.equal(q.cameraArbiter.reason,"motion-sample","healthy local playout is not a local speech veto");
+    if(keep){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,tick);
+      assert.equal(q.target,0,"a second unproved low interval must not borrow again");
     }
   }
 });
@@ -2572,7 +2690,7 @@ await check("Healthy active camera retains real measured wire cost in the 85–8
 await check("Base camera wire hysteresis and packetization agree across the complete BWE sweep", () => {
   const {evaluateBaseCameraWire: evaluate, selectVoicePacketization: packetize,
     computeVoiceWireBps: voiceWire, WIRE_ADMIT_SHARE, WIRE_HOLD_SHARE,
-    WIRE_HEALTHY_HOLD_SHARE, BASE_CAMERA_FRAMING_BPS} = mediaArbiter.UcrMediaArbiter;
+    WIRE_HEALTHY_HOLD_SHARE, BASE_CAMERA_FRAMING_BPS} = mediaArbiter;
   assert.equal(WIRE_ADMIT_SHARE, 0.80);
   assert.equal(WIRE_HOLD_SHARE, 0.85);
   assert.equal(WIRE_HEALTHY_HOLD_SHARE, 0.88);

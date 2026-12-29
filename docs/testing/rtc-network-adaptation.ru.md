@@ -43,7 +43,7 @@
 
 * [LiveKit](https://github.com/livekit/livekit/blob/59d5b8cc0c52e8325b08966eaba82f272d31bd24/pkg/sfu/bwe/sendsidebwe/packet_group.go#L233-L247) накапливает разность интервалов получения и отправки по группам пакетов. [Детектор](https://github.com/livekit/livekit/blob/59d5b8cc0c52e8325b08966eaba82f272d31bd24/pkg/sfu/bwe/sendsidebwe/congestion_detector.go#L958-L976) разделяет предупреждение и подтверждение перегрузки. У [Pion](https://github.com/pion/interceptor/blob/0c0499fe804415ca88b20c6313d14b1e42fb15d2/pkg/gcc/send_side_bwe.go#L224-L236) задержка и потери также обрабатываются раздельно. [mediasoup](https://github.com/versatica/mediasoup/blob/7ac5d26a0f2b91900b60ac23f381454360048844/worker/src/RTC/BWE/TrendlineEstimator.cpp#L259-L288) проверяет длительность и направление тренда перед подтверждением перегрузки.
 * [Селектор слоёв LiveKit](https://github.com/livekit/livekit/blob/59d5b8cc0c52e8325b08966eaba82f272d31bd24/pkg/sfu/videolayerselector/dependencydescriptor.go#L258-L275) отслеживает ранее пропущенные опорные кадры. [Селектор VP9](https://github.com/livekit/livekit/blob/59d5b8cc0c52e8325b08966eaba82f272d31bd24/pkg/sfu/videolayerselector/vp9.go#L46-L72) проверяет ключевой кадр при старте. Ограничение отправителя в этом изменении не выполняет выбор слоя на SFU. Эту задачу отдельно рассматривает [PR #462](https://github.com/mailsvb2-bot/Universal-Communication-Runtime/pull/462).
-* [NACK в libwebrtc](https://webrtc.googlesource.com/src/+/6a7de967cad47f48ae88634ffe84ed0c537e78f2/modules/video_coding/nack_requester.cc#243) учитывает RTT, [Pion](https://github.com/pion/interceptor/blob/0c0499fe804415ca88b20c6313d14b1e42fb15d2/pkg/nack/generator_option.go#L26-L43) предоставляет настраиваемые ограничения. В [UCR](../../crates/ucr-webrtc/src/rtp_forward.rs) уже есть немедленный первый NACK для потерь на входе SFU, интервал повторов 60 мс, до шести попыток и срок 450 мс. [RFC 8854, раздел 8](https://www.rfc-editor.org/rfc/rfc8854.html#section-8) привязывает выбор FEC или повтора к оставшемуся бюджету задержки. Универсального порога 120 мс в этих источниках нет.
+* [NACK в libwebrtc](https://webrtc.googlesource.com/src/+/6a7de967cad47f48ae88634ffe84ed0c537e78f2/modules/video_coding/nack_requester.cc#243) учитывает RTT, [Pion](https://github.com/pion/interceptor/blob/0c0499fe804415ca88b20c6313d14b1e42fb15d2/pkg/nack/generator_option.go#L26-L43) предоставляет настраиваемые ограничения. В [UCR](../../crates/ucr-webrtc/src/rtp_forward/feedback.rs) уже есть немедленный первый NACK для потерь на входе SFU, интервал повторов 60 мс, до шести попыток и срок 450 мс. [RFC 8854, раздел 8](https://www.rfc-editor.org/rfc/rfc8854.html#section-8) привязывает выбор FEC или повтора к оставшемуся бюджету задержки. Универсального порога 120 мс в этих источниках нет.
 
 ## Как читать диагностику
 
@@ -202,7 +202,13 @@ node tools/test_rtp_field_diagnostics.mjs
   задержка буфера, доступная полоса и текущие ограничения. Ускорение
   действует только в первые четыре секунды после подтверждения маршрута
   и только на этапе ожидания обычного таймера. Если данных недостаточно,
-  остаётся штатный порядок восстановления.
+  остаётся штатный порядок восстановления. Для раннего возврата общий
+  арбитр должен подтвердить полный расход на 24 кбит/с и минимум 5 кадров/с:
+  фактическая и планируемая речь, покадровые сетевые заголовки и резерв
+  восстановления входят в тот же бюджет 80%, что и обычный допуск камеры.
+  Недостаток полосы отражается в `tcp_wait=wire-budget`. Уже работающая
+  камера может иметь обычный резервный режим 5 кадров/с, но новый ранний
+  возврат не заимствует это разрешение без оплаченного бюджета.
 * Первый лимит составляет 24 кбит/с. Возврат к 100 кбит/с требует штатного
   подтверждения по свежим аудио- и видеоданным и достаточной полосы для
   всей ступени. Пока её нет, камера может дольше оставаться на 24 кбит/с.

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {parseSingleVcard,readSelectedVcard,normalizeSelectedPhone,smsDraftHref,pickSystemContact,PhonebookUnavailable,checkedPublicInvite} from "../crates/ucr-realtime-web/static/phonebook.js";
-import {friendlyCallError,sharePublicInvite,supportedContactMethods} from "../crates/ucr-realtime-web/static/consumer-actions.js";
+import {friendlyCallError,sharePublicInvite} from "../crates/ucr-realtime-web/static/consumer-actions.js";
 const origin="https://app.petrellink.ru";
 test("one selected vCard",()=>{
  assert.deepEqual(parseSingleVcard("BEGIN:VCARD\r\nFN:Василий \r\n Петров\r\nTEL:+7 (999) 111-22-33\r\nEND:VCARD"),{displayName:"Василий Петров",phone:"+79991112233"});
@@ -29,7 +29,11 @@ test("no automatic resend after sharing cancelled",async()=>{
  const state=await sharePublicInvite({url:origin+"/start?contact=a",origin,navigatorLike:{share:async()=>{const e=new Error("no");e.name="AbortError";throw e;}},copyFallback:async()=>{copies++;}});
  assert.equal(state,"cancelled");assert.equal(copies,0);
 });
-test("technical errors hidden; external apps not guessed",()=>{
+test("technical errors hidden; the actual one-shot picker never infers Identity or external apps",async()=>{
  assert.doesNotMatch(friendlyCallError(new Error("HTTP 401 bearer password xyz")),/password|xyz|bearer/);
- assert.match(supportedContactMethods({hasPetrelLinkIdentity:true}).otherApps,/не определяется/);
+ const picked=await pickSystemContact({contacts:{select:async(keys,options)=>{
+  assert.deepEqual(keys,["name","tel"]); assert.deepEqual(options,{multiple:false});
+  return [{name:["Вася"],tel:["+79991112233"],hasPetrelLinkIdentity:true,otherApps:["untrusted"],identity:"untrusted"}];
+ }}});
+ assert.deepEqual(picked,{displayName:"Вася",phone:"+79991112233"});
 });
