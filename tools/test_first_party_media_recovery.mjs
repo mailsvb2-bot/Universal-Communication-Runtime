@@ -688,6 +688,36 @@ console.log("PASS: terminal-only Device reconciliation never hangs up an active 
   await c.resume(5,{admission_state:"admitted"},c.heartbeatRequestGeneration);
   assert.equal(events.at(-1),"retire");
 }
+// 29 Dec field: several admitted HTTPS responses started replacement offers
+// on a sleeping mobile browser, with no authenticated playout in between.
+// Never defer policy/authorization, only redundant device/offer restoration.
+{
+  let now=10000,closes=0,starts=0;const states=[];
+  const c={sessionActive:true,mediaActive:true,claims:{call_id:"fp-m-call"},
+    sessionLifecycleGeneration:5,heartbeatRequestGeneration:10,Date:{now:()=>now},
+    document:{hidden:true},heartbeatWatchdog:null,heartbeatInFlight:true,webrtcRetryTimer:null,
+    ucrHeartbeatController:null,ucrHeartbeatDeadlineAt:0,ucrActiveHeartbeatProbe:null,
+    streamRetryTimer:null,streamAbort:null,navigator:{onLine:true},
+    clearTimeout(){},stopBackgroundCallPolls(){},stopActiveSpeakerMonitoring(){},stopAdaptiveMediaMonitoring(){},
+    screenStream:null,ucrArchiveDiagnostics(){},teardownPeer(){},stopLocalCapture(){},refreshLocalMediaControls(){},
+    ucrRecordDiagnostic(){},ui:{state:{},webrtcState:{},status:{}},
+    closeServerPeer:async()=>{closes++;},applyAdmissionState:async state=>{states.push(state);if(state==="admitted"){starts++;c.mediaActive=true;}},endUnverifiedMedia(){}};
+  vm.runInNewContext(lifetime+"\nthis.suspend=suspendDirectNetworkMedia;this.resume=recoverSuspendedDirectMedia;",c);
+  const admit=()=>c.resume(5,{admission_state:"admitted"},c.heartbeatRequestGeneration);
+  c.suspend(5);await admit();assert.equal(starts,1);
+  now+=19000;c.suspend(5);await admit();
+  assert.equal(starts,1,"new admitted heartbeat cannot start a second unproved hidden offer immediately");assert.equal(closes,1);
+  now+=3999;await admit();assert.equal(starts,1);
+  now++;await admit();assert.equal(starts,2);
+  now+=1000;c.suspend(5);await admit();assert.equal(starts,2);
+  // Policy withdrawal remains immediate while local restoration is deferred.
+  await c.resume(5,{admission_state:"closed"},c.heartbeatRequestGeneration);assert.equal(states.at(-1),"closed");
+  c.mediaActive=true;c.suspend(5);c.document.hidden=false;await admit();assert.equal(starts,3,"foreground recovery does not inherit hidden backoff");
+  // Proven replacement RTP ends the unproved-attempt episode, even if a
+  // later ordinary outage occurs while the tab is hidden again.
+  c.peer={__ucrNativeHealth:{audio:{playout:{lastPlayoutAt:now}}}};
+  c.document.hidden=true;c.suspend(5);await admit();assert.equal(starts,4);
+}
 {
   const values=new Map();
   const audio={enabled:false,getSettings:()=>({deviceId:"selected-mic"})};

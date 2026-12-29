@@ -49,7 +49,8 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
       const tone=ctx.createOscillator(),dest=ctx.createMediaStreamDestination();
       await ctx.resume();
       tone.frequency.value=side?330:440;
-      tone.connect(dest);tone.start();
+      const gain=ctx.createGain();
+      tone.connect(gain);gain.connect(dest);tone.start();this.toneGain=gain;
       const canvas=document.createElement("canvas");
       canvas.width=640;canvas.height=480;
       const draw=canvas.getContext("2d");
@@ -149,6 +150,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
       sampler=createHandoverSampler({collect:timing=>this.collect(timing)});
       sampler.start();
     },
+    quietSource(quiet){this.toneGain.gain.value=quiet?0:1;},
     beginMeasurement(attempt){
       measureAttempt=attempt;
     },
@@ -207,6 +209,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         this.audioCounterGeneration=(this.audioCounterGeneration??0)+1;
       }
       const report=reports.find(r=>r.type==="remote-inbound-rtp"&&r.kind==="audio");
+      const outgoingAudio=reports.find(r=>r.type==="outbound-rtp"&&r.kind==="audio");
       const localCamera=localStream?.getVideoTracks()[0]??null;
       const {source:cameraSource,rtp:sendVideo}=localCameraReport(stats,localCamera);
       const current=peer.connectionState==="connected"&&e2eeChannel?.readyState==="open"&&e2eeAdapterReady&&
@@ -245,6 +248,8 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         recovering:!!restarting,repairAge:peer.__ucrRecoveredPath?Date.now()-peer.__ucrRecoveredPath.at:null};
       const sample={attempt,path:measurePath,t:performance.now(),played:row.played,camera:row.painted,cameraAt:window.__ucrVideoCounters?.lastRenderedPerfMs??null,
         energy:row.energy,openedAudio:row.openedAudio,audioGeneration:row.audioCounterGeneration,ready:row.ready||row.checking,
+        sentAudioPackets:outgoingAudio?.packetsSent??null,
+        continuousVoice:peer.__ucrContinuousVoice===true&&/usedtx=0(?:;|\r\n)/.test(peer.remoteDescription?.sdp??""),
         // Diagnose a freeze at the stage it occurs. Missing reporting stays null;
         // it must never be treated as evidence of zero progress.
         senderKey:sendVideo?.id??null,sourceKey:cameraSource?.id??null,receiverKey:video?JSON.stringify([video.id,video.ssrc]):null,

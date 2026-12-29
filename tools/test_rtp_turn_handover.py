@@ -11,7 +11,7 @@ from tools.rtp_turn_handover import (
     handover_changes, observed_transition_gaps, assert_media_during_https_fault,
     assert_media_blocked_while_https_live, assert_https_code, _turn_rtp_payload,
     receive_concealment, stable_frame_intervals, stable_audio_progress_intervals, observe_verified_route_recovery, verified_route_recovery_result, UdpMediaImpairment, udp_test_link, camera_stage_trace, camera_admission_trace,
-    continuity_failure_evidence, recovery_timeout_evidence, write_failure_evidence, assert_current_receipt_dispatch,
+    continuity_failure_evidence, recovery_timeout_evidence, write_failure_evidence, assert_current_receipt_dispatch, quiet_media_continuity,
 )
 
 
@@ -35,6 +35,37 @@ def channel_data(body):
 def data_indication(body):
     value = b"\x00\x13" + len(body).to_bytes(2, "big") + body + b"\x00" * ((-len(body)) % 4)
     return b"\x00\x17" + len(value).to_bytes(2, "big") + bytes.fromhex("2112a442") + b"\x00" * 12 + value
+
+
+class QuietSourceContinuityTests(unittest.TestCase):
+    def rows(self):
+        return [dict(t=t, attempt=1, path=2, audioGeneration=1, ready=True,
+                     continuousVoice=True, sentAudioPackets=t//20, openedAudio=t//20,
+                     camera=t//100, played=48*t, energy=0) for t in range(0, 3300, 100)]
+
+    def test_intentional_silence_only_proves_cadence_and_video(self):
+        result = quiet_media_continuity(self.rows())
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["sent_pps"], 50)
+        # Ordinary speech proof is unchanged, and the fixture still fails
+        # if DTX leaves only four packets/s despite healthy decoded output.
+        rows = self.rows()
+        for row in rows:
+            row["sentAudioPackets"] = row["t"] // 250
+        self.assertFalse(quiet_media_continuity(rows)["passed"])
+        rows = self.rows()
+        for row in rows[5:]:
+            row["camera"] = rows[4]["camera"]
+        self.assertFalse(quiet_media_continuity(rows)["passed"])
+        rows = self.rows()
+        rows[7]["continuousVoice"] = False
+        self.assertIsNone(quiet_media_continuity(rows))
+        rows = self.rows()
+        rows[5]["audioGeneration"] = 2
+        self.assertIsNone(quiet_media_continuity(rows))
+        rows = self.rows()
+        del rows[10:13]
+        self.assertIsNone(quiet_media_continuity(rows))
 
 
 class VerifiedRouteRecoveryTests(unittest.TestCase):

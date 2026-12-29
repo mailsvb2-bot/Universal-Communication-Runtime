@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { Mode, normalizeMetrics, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
   createCameraWireBudget, planVisualCadence, readPublisherDelivery, readPublisherReport,
-  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext } from
+  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
 const raw = Object.freeze({
@@ -40,6 +40,30 @@ for (const patch of [{bwe:60000},{bwe:110000},{smoothedSpeechLoss:0.09,uplinkDel
   const slide=step(null,patch);
   assert.deepEqual([slide.mode,slide.cap,slide.fps],[Mode.SLIDE,16000,2]);
 }
+// Field Windows/Android: a paused camera may release only after independently
+// verified speech recovery; a perfect publisher ratio alone cannot override
+// an adverse speech report. Null is absence, never zero-loss evidence.
+const fieldHold=step(null,{smoothedSpeechLoss:.12,uplinkDeliveryRatio:.85,
+  admission:{tier:1,paused:false,sustained:true,rawLoss:.12}});
+assert.equal(fieldHold.mode,Mode.HOLD);
+const fieldRecovered=step(fieldHold,{smoothedSpeechLoss:.0058,uplinkDeliveryRatio:1,
+  admission:{tier:1,paused:true,sustained:false,rawLoss:0}});
+assert.equal(fieldRecovered.mode,Mode.BASE);assert.equal(fieldRecovered.held,false);
+for(const ratio of [.88,1,null]){
+  const adverse=step(fieldHold,{smoothedSpeechLoss:.09,uplinkDeliveryRatio:ratio,
+    admission:{tier:1,paused:true,sustained:true,rawLoss:.09}});
+  assert.equal(adverse.tier,0);assert.equal(adverse.mode,Mode.HOLD);
+}
+assert.equal(step(null,{smoothedSpeechLoss:.09,uplinkDeliveryRatio:1,
+  admission:{tier:1,paused:true,sustained:true,rawLoss:.09}}).tier,0);
+let decay=observeSpeech(null,{...raw,loss:.114});
+for(let i=1;i<=15;i++)decay=observeSpeech(decay,{...raw,now:raw.now+i*1000,loss:0});
+assert.equal(decay.loss,0);
+const visiblePlan={targetTier:3,videoCapBps:700000,cpuLimited:false,avgEncodeTimeMs:10,prevThermalStep:0};
+const hiddenPlan=applyDeviceThermalAndVisibilityGuard({...visiblePlan,documentHidden:true});
+assert.equal(hiddenPlan.tier,0);assert.equal(hiddenPlan.videoCapBps,0);
+assert.equal(hiddenPlan.reason,"pocket-hidden-audio-only");
+assert.equal(applyDeviceThermalAndVisibilityGuard({...visiblePlan,documentHidden:false}).tier,3);
 const base=step(null,{});
 assert.equal(base.mode,Mode.BASE);
 assert.equal(step(base,{now:19999}).mode,Mode.BASE);

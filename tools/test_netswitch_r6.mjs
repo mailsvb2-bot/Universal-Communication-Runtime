@@ -315,6 +315,26 @@ await check("remote goes silent, own leg alive: no rebuild churn, deferred with 
   assert.equal(st.requests,3);
 });
 
+await check("Field 29 Dec: a historical check and our own restart cannot reset a remote silence episode",async()=>{
+  const st=privateEndpoint("ethernet");
+  await st.step(12);const at=st.now;
+  // The actual PC had connected DTLS, advancing own consent and no
+  // authenticated remote audio. A single checking tick was historical by
+  // the time the repeated recovery was requested.
+  await st.step(15,(s,i)=>{s.stalled=true;s.pair=i===0?"in-progress":"succeeded";});
+  assert.equal(st.requests,0,"old checking tick must not override proven current own leg");
+  await st.step(10,s=>{s.stalled=true;});
+  assert.equal(st.requests,1);assert.ok(st.requestAt[0]-at>=20000);
+  const first=st.requestAt[0];
+  // Our completed ICE restart changes the selected pair, but does not
+  // resurrect the remote sender. Raw, unauthenticated traffic is not proof.
+  await st.step(30,(s,i)=>{s.stalled=true;if(i===0)s.route++;if(i===4)s.inBytes+=200;});
+  assert.equal(st.requests,1,"new own pair and isolated raw packets cannot erase silence backoff");
+  await st.step(15,s=>{s.stalled=true;});
+  assert.equal(st.requests,2,"remote silence cannot disable bounded recovery permanently");
+  assert.ok(st.requestAt[1]-first>=40000);
+});
+
 await check("dead own leg (consent stopped) still recovers at the old speed",async()=>{
   const st=harness();
   await st.step(12);

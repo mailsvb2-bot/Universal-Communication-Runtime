@@ -1647,7 +1647,7 @@ function ucrVoicePtimeOf(sdp){
   const match=/(^|\r\n)a=ptime:(\d+)/.exec(String(sdp).slice(section.from,section.to));
   return match?Number(match[2]):20;
 }
-function ucrOpusProtection(sdp){
+function ucrOpusProtection(sdp,continuousVoice=false){
   if(!sdp)return sdp;
   const section=ucrVoiceAudioSection(sdp);
   if(!section)return sdp;
@@ -1659,7 +1659,12 @@ function ucrOpusProtection(sdp){
     const index=lines.findIndex(line=>line.startsWith(prefix));
     const params=index<0?[]:lines[index].slice(prefix.length).split(";")
       .map(value=>value.trim()).filter(value=>value&&!/^(useinbandfec|usedtx)\s*=/i.test(value));
-    params.push("useinbandfec=1","usedtx=1");
+    // The native direct-call recovery and base-camera arbiter require actual
+    // intervals of RTP delivery. DTX makes a silent but healthy microphone
+    // emit only a few packets per second, starving this evidence and locking
+    // video. Retain the fully budgeted voice cadence on this transport; other
+    // call types keep the existing DTX policy. FEC is always unchanged.
+    params.push("useinbandfec=1",continuousVoice?"usedtx=0":"usedtx=1");
     if(index<0)lines.splice(i+1,0,prefix+params.join(";"));
     else lines[index]=prefix+params.join(";");
   }
@@ -1789,7 +1794,7 @@ async function ucrApplyVoicePtime(pc,ptime){
     await pc.setRemoteDescription({type:"offer",sdp});
     try{
       const answer=await pc.createAnswer();
-      await pc.setLocalDescription({type:answer.type,sdp:ucrOpusProtection(answer.sdp)});
+      await pc.setLocalDescription({type:answer.type,sdp:ucrOpusProtection(answer.sdp,pc.__ucrContinuousVoice===true)});
     }catch(error){
       if(pc.signalingState==="have-remote-offer"){try{await pc.setRemoteDescription({type:"rollback"});}catch(_){}}
       throw error;
@@ -2403,6 +2408,9 @@ function ucrStartNativeRtpHealth(pc){
     loopPauses:0,maxLoopPauseMs:0,pairStates:{},last:null,
     audio:{outPackets:0,inPackets:0,captureEnergy:null,captureLevel:null,inEnergy:0,inLevel:null,inRms:0,inRmsAt:0,
       concealedSamples:0,sendStalls:0,recvStalls:0,sendStalled:false,recvStalled:false,silentSeconds:0,silentCapture:0}};
+  // The heartbeat owner may inspect this exact peer's canonical sampler; a
+  // replaced peer cannot borrow the previous peer's window-level evidence.
+  pc.__ucrNativeHealth=health;
   let prev=null,sendStalled=false,recvStalled=false,sampling=false;
   let receiveStallSince=0,lastRecoveryAt=0,lastVideoRepairCheckAt=0,lastFastDecoderHintAt=0;
   let lastAuthenticatedAt=0,lastVideoAt=0,staleVideoSince=0,lastRosterRetryAt=0;
@@ -3954,7 +3962,8 @@ function ucrStartNativeRtpHealth(pc){
     const canonicalProgress=lastSentVideoAt===now&&cur.sealedVideo>0;
     const canonicalSameSender=!prev?.videoSender||!cur.videoSender||cur.videoSender===prev.videoSender;
     const canonicalStartupOwned=quality!==null||!!startupPrimedTrack&&canonicalTrack===startupPrimedTrack;
-    const existingCamera=directMedia&&!screenSender&&!!canonicalTrack&&canSendCamera()&&!canonicalForeign&&canonicalSameSender&&canonicalProgress&&canonicalStartupOwned;
+    const cameraTrackOwned=directMedia&&!screenSender&&!!canonicalTrack&&canSendCamera()&&!canonicalForeign&&canonicalSameSender&&canonicalStartupOwned;
+    const existingCamera=cameraTrackOwned&&canonicalProgress;
     const canonicalFlowing=existingCamera&&quality!==0;
     const consentInFlight=canonicalFlowing&&!health.pairChanged&&cur.pair==="in-progress"&&prev?.pair==="succeeded";
     const routeContext=mediaArbiter.evaluateCameraObservationContext({
@@ -4020,11 +4029,16 @@ function ucrStartNativeRtpHealth(pc){
     }
     const speechCarriesBase=canonicalSpeechHealthy&&canonicalWireOk;
     const decisionContextReasons=routeContext.reasons;
-    const canonicalVeto=!existingCamera?"camera-owner":routeContext.veto??(
+    const currentBaseVeto=routeContext.veto??(
       !canonicalLocalOk?"local-speech":
       !canonicalRemoteOk?"remote-speech":
       !canonicalDeliveryOk?"motion-sample":
       !canonicalWireOk?"wire-reserve":null);
+    // Keep hold authority tied to actual moving media. Report a paused OWNED
+    // camera's current reason honestly, but never let that diagnostic make
+    // the track eligible for the existing-camera recovery exceptions.
+    const canonicalVeto=!existingCamera?"camera-owner":currentBaseVeto;
+    const diagnosticVeto=quality===0&&cameraTrackOwned?(currentBaseVeto??"return-window"):canonicalVeto;
     // A picture stopped solely for bandwidth can reclaim its *existing*
     // floor on the same transport. A new camera still needs cold-start room.
     // Invalidate ownership even if the old track later reappears.
@@ -4713,9 +4727,8 @@ function ucrStartNativeRtpHealth(pc){
     // must not label a measured outgoing delivery veto as local speech harm.
     const deliveryVeto=target===0&&existingCamera&&canonicalLocalOk&&canonicalVeto==="motion-sample"&&legacyArbiterReason==="local-speech";
     const honestArbiterReason=deliveryVeto?canonicalVeto:
-      target===0&&legacyArbiterReason==="camera-owner"&&(existingCamera||(!!canonicalTrack&&canSendCamera()&&!canonicalForeign))?
-      (canonicalVeto&&canonicalVeto!=="camera-owner"?canonicalVeto:
-        !speechCarriesBase&&canonicalVeto&&canonicalVeto!=="camera-owner"?canonicalVeto:
+      target===0&&legacyArbiterReason==="camera-owner"&&(existingCamera||cameraTrackOwned)?
+      (diagnosticVeto&&diagnosticVeto!=="camera-owner"?diagnosticVeto:
         speechCarriesBase?"return-window":(canonicalLastVeto??"base-veto")):legacyArbiterReason;
     const floorHeld=canonicalBaseHold&&target===1&&!canonicalWireRawOk;
     health.quality.cameraArbiter={mode:managed?decision.mode:null,signals,action:resumeFloor&&target===1?"return":arbiterHoldBase||floorHeld||boundaryLossHold||receiveInterruption||verifiedGap?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
@@ -4727,7 +4740,7 @@ function ucrStartNativeRtpHealth(pc){
       priorFloor:!!priorFloor,reportAdvanced:reportAdvance>0&&reportAdvance<0x80000000,heldDownlinkRecovery:!!(boundaryLossHold&&heldDownlinkRecovery),
       shortDownshift:!!(boundaryLossHold&&shortProgress),pooledDelivery:!!(boundaryLossHold&&pooledDelivery),
       target,baseVoiceReserve,baseWireCost,wireLowTicks:canonicalWireLowTicks,wireRawOk:canonicalWireRawOk,
-      floorReadyMs:floorReady?now-floorPause.since:0,speechCarriesBase:!!speechCarriesBase,existingCamera:!!existingCamera,baseVeto:canonicalVeto,
+      floorReadyMs:floorReady?now-floorPause.since:0,speechCarriesBase:!!speechCarriesBase,existingCamera:!!existingCamera,baseVeto:diagnosticVeto,
       decisionContextReason:canonicalVeto==="decision-context"?decisionContextReasons:[],decisionContextHold:!!decisionContextHold};
     const arbiterStepDownAudio=arbiterHoldBase&&arbiterStepDownVoice;
     let audioTier=lowVideo||probing||thumbnail||arbiterStepDownAudio?0:outboundLevel>0?Math.max(target,tierFor):
@@ -5800,7 +5813,9 @@ function ucrStartNativeRtpHealth(pc){
           // Keep the RTP counters for this peer. Changing only the selected
           // pair neither proves a recovery nor invalidates NetEq playout.
           resetVideoEvidence();lastVideoOpenAt=0;visibleAt=now;
-          lastConsentAt=0;prevConsentResponses=null;ownAliveStallMs=20000;
+          lastConsentAt=0;prevConsentResponses=null;
+          // A restart may itself change the selected pair. Only renewed
+          // authenticated remote media can end a remote-silence episode.
           cleanReports=outboundModerateSamples=severeLossTicks=0;
           detailMemory.pairId=null;detailProvenAt=0;
           isolatedAudioLoss=firstAdverseReport=false;
@@ -6500,7 +6515,8 @@ function ucrStartNativeRtpHealth(pc){
       else if(out>0&&sendStalled){sendStalled=false;ucrRecordDiagnostic("RTP send resumed","webrtc");}
       if(inb<=0&&!recvStalled){recvStalled=true;health.recvStalls++;ucrRecordDiagnostic("RTP receive stalled "+why,"webrtc");}
       else if(inb>0&&recvStalled){recvStalled=false;ucrRecordDiagnostic("RTP receive resumed","webrtc");}
-      if(inb>0||cur.oA>prev.oA||cur.oV>prev.oV)receiveStallSince=0;
+      const authenticatedProgress=cur.oA>prev.oA||cur.oV>prev.oV;
+      if(authenticatedProgress){receiveStallSince=0;ownAliveStallMs=20000;ownAliveNoted=false;}
       else if(prev.inBytes>0&&!receiveStallSince)receiveStallSince=now;
       // Do not infer a broken network from a muted remote source alone.
       // Combine missing packets with ICE/path degradation and coalesce through
@@ -6554,11 +6570,14 @@ function ucrStartNativeRtpHealth(pc){
       // only slow ICE checks since the last verified flow on this route count.
       const recentPath=pathTicks.slice(-5);
       const verifiedAt=recentPath.findLastIndex(t=>t.verifiedFlow);
+      // A fresh consent plus advancing outbound traffic on the current leg
+      // disproves a historical check as independent *own-path* failure.
+      // It does not prove remote audio, so the bounded receive-stall owner
+      // still probes after its original backoff. Current hard failure wins.
       const unhealthy=cur.ice==="disconnected"||cur.ice==="failed"||
-        cur.pair==="failed"||recentPath.slice(verifiedAt+1).some(t=>t.inProgress)||(cur.rtt!==null&&cur.rtt>=3);
+        cur.pair==="failed"||(!ownLegAlive&&recentPath.slice(verifiedAt+1).some(t=>t.inProgress))||(cur.rtt!==null&&cur.rtt>=3);
       pc.__ucrVerifiedHandover=verifiedFlow&&lastHandoverAt!==null&&now>lastHandoverAt&&
         now-lastHandoverAt<=3000?{at:now,networkType}:null;
-      if(inb>0){ownAliveStallMs=20000;ownAliveNoted=false;}
       // A healthy own leg does not prove the SFU still routes to us (stale
       // route after a restart), so recovery is DEFERRED with backoff, never
       // disabled: 20 s, 40 s, 80 s, 160 s while the remote stays silent.
@@ -8380,6 +8399,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     ucrNativeRtpMode=ucrOfferUsesNativeRtp(offer.sdp);
     // Chrome's encoded-transform API must be enabled at construction.
     pc=new RTCPeerConnection(ucrNativeRtpMode?{...rtcConfig,encodedInsertableStreams:true}:rtcConfig);
+    pc.__ucrContinuousVoice=ucrNativeRtpMode&&startingClaims?.call_id?.startsWith("fp-m-")===true;
     if(mode==="private")ucrRequireRelay(pc);
     if(typeof ucrAttachIceGatherDiagnostics==="function")
       ucrAttachIceGatherDiagnostics(pc,rtcConfig,mode);
@@ -8560,7 +8580,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     // duration last chosen by the native RTP quality owner (local only).
     const voicePtime=typeof ucrVoiceCarriedPtime==="function"&&ucrNativeRtpMode&&offer.sdp_type==="offer"?ucrVoiceCarriedPtime():20;
     if(ucrNativeRtpMode)pc.__ucrScreenMid=ucrScreenMidOf(offer.sdp);
-    const protectOpus=typeof ucrOpusProtection==="function"?ucrOpusProtection:sdp=>sdp;
+    const protectOpus=typeof ucrOpusProtection==="function"?sdp=>ucrOpusProtection(sdp,pc.__ucrContinuousVoice===true):sdp=>sdp;
     const offerSdp=pc.__ucrSession?pc.__ucrSession.prepareRemoteSdp(offer.sdp,voicePtime):
       protectOpus(voicePtime!==20?ucrVoicePtimeSdp(offer.sdp,voicePtime):offer.sdp);
     await pc.setRemoteDescription({type:offer.sdp_type,sdp:offerSdp});
@@ -8703,7 +8723,7 @@ async function restartIce(){
     // Never interleave with a local voice re-answer; keep its packet duration.
     if(pc.__ucrVoiceReneg){try{await pc.__ucrVoiceReneg;}catch(_){}ensureCurrent();}
     const voicePtime=typeof ucrVoicePtimeOf==="function"&&typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode&&offer.sdp_type==="offer"?ucrVoicePtimeOf(pc.remoteDescription?.sdp):20;
-    const protectOpus=typeof ucrOpusProtection==="function"?ucrOpusProtection:sdp=>sdp;
+    const protectOpus=typeof ucrOpusProtection==="function"?sdp=>ucrOpusProtection(sdp,pc.__ucrContinuousVoice===true):sdp=>sdp;
     const offerSdp=pc.__ucrSession?pc.__ucrSession.prepareRemoteSdp(offer.sdp,voicePtime):
       protectOpus(voicePtime!==20?ucrVoicePtimeSdp(offer.sdp,voicePtime):offer.sdp);
     await pc.setRemoteDescription({type:offer.sdp_type,sdp:offerSdp});
@@ -8962,7 +8982,7 @@ class WebRtcSessionController {
   }
 
   prepareRemoteSdp(sdp, ptime = 20) {
-    return ucrOpusProtection(ptime === 20 ? sdp : ucrVoicePtimeSdp(sdp, ptime));
+    return ucrOpusProtection(ptime === 20 ? sdp : ucrVoicePtimeSdp(sdp, ptime),this.pc?.__ucrContinuousVoice===true);
   }
 
   collect(report, arbiterMode) {

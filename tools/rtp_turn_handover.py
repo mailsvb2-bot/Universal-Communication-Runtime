@@ -525,6 +525,41 @@ def bounded_gaps(rows, *, clocks=None, frame_intervals=None):
     return a_gap, v_gap
 
 
+def quiet_media_continuity(rows):
+    """Separate deliberate digital-silence fixture: count actual authenticated
+    frames and NetEq output instead of requiring audible-energy growth.
+    Never use this predicate to claim speech intelligibility or relax an
+    ordinary call's audio/video continuity gates.
+    """
+    if (len(rows) < 2 or type(rows[0].get("audioGeneration")) is not int or
+            not all(r.get("ready") and r.get("continuousVoice") is True for r in rows)):
+        return None
+    if any((r.get("attempt"), r.get("path"), r.get("audioGeneration")) !=
+           (rows[0].get("attempt"), rows[0].get("path"), rows[0].get("audioGeneration")) for r in rows):
+        return None
+    for before, after in zip(rows, rows[1:]):
+        if not 0 < after["t"] - before["t"] <= 230:
+            return None
+        if any(type(r.get(k)) not in (int, float) or not math.isfinite(r[k]) or r[k] < 0
+               for r in (before, after) for k in ("sentAudioPackets", "openedAudio", "played")):
+            return None
+        if any(after[k] < before[k] for k in ("sentAudioPackets", "openedAudio", "played")):
+            return None
+    duration = rows[-1]["t"] - rows[0]["t"]
+    if duration < 3000:
+        return None
+    counts = {k: (rows[-1][k] - rows[0][k]) * 1000 / duration for k in ("sentAudioPackets", "openedAudio")}
+    ratio = (rows[-1]["played"] - rows[0]["played"]) / (48 * duration)
+    observed = [dict(r, energy=r["openedAudio"]) for r in rows]
+    gaps = bounded_gaps(observed)
+    if gaps is None:
+        return None
+    return dict(audio_gap_ms=gaps[0], camera_gap_ms=gaps[1], playout_ratio=ratio,
+                sent_pps=counts["sentAudioPackets"], opened_pps=counts["openedAudio"],
+                passed=gaps[0] <= 350 and gaps[1] <= 500 and ratio >= .8 and
+                min(counts.values()) >= 12)
+
+
 def stable_frame_intervals(row, start_t, attempt):
     """Summarize non-overlapping exact render intervals, never rolling-window maxima."""
     rows = [r for r in row.get("samples", []) if r["t"] >= start_t]
@@ -1109,6 +1144,21 @@ def run():
         assert_current_receipt_dispatch(proof, expected_version=8)
         if passive and hold >= 30_000 and any(row["lane"] != "audio" for row in proof):
             raise AssertionError(f"unordered receipt lane not proved after long path outage: {proof}")
+        # A real, clean UDP call with one quiet (but still live) microphone
+        # must keep the actual RTP cadence and both rendered cameras. This
+        # separate observation never replaces the spoken-tone handover proof.
+        if transport == "udp" and not (loss_pct or rtt_ms or silent or lose_sdp or isolate_https or passive or repeat):
+            pages[0].evaluate("handover.quietSource(true)")
+            pages[0].wait_for_timeout(1200)
+            before = [histories[page].poll(page) for page in pages]
+            quiet_start = [r["samples"][-1]["t"] for r in before]
+            pages[0].wait_for_timeout(3300)
+            after_quiet = [histories[page].poll(page) for page in pages]
+            results = [quiet_media_continuity([x for x in r["samples"] if x["t"] >= t])
+                       for r, t in zip(after_quiet, quiet_start, strict=True)]
+            print("quiet_source_continuity=" + json.dumps(results), file=sys.stderr)
+            if not all(r and r["passed"] for r in results):
+                raise AssertionError(f"quiet microphone lost RTP cadence or video: {results}")
         for page in pages:
             page.evaluate("handover.close()")
 

@@ -48,6 +48,22 @@ await check("Opus FEC and DTX follow the negotiated payload and preserve video",
   }
 });
 
+await check("Field: direct native RTP negotiates continuous Opus cadence without disabling FEC",async()=>{
+  const c={mediaArbiter};vm.runInNewContext(voiceSrc+"\nthis.p=ucrOpusProtection;this.apply=ucrApplyVoicePtime;",c);
+  const remote=c.p(OFFER,true);
+  assert.match(remote,/a=fmtp:111 .*useinbandfec=1;usedtx=0/);
+  assert.equal(remote.split("m=video")[1],OFFER.split("m=video")[1]);
+  assert.equal(c.p(remote,true),remote);
+  assert.match(c.p(OFFER),/useinbandfec=1;usedtx=1/,"legacy/other sessions retain their policy");
+  const answers=[];
+  const pc={__ucrContinuousVoice:true,signalingState:"stable",remoteDescription:{type:"offer",sdp:remote},localDescription:{type:"answer",sdp:remote},
+    async setRemoteDescription(d){this.remoteDescription=d;this.signalingState="have-remote-offer";},
+    async createAnswer(){return {type:"answer",sdp:OFFER};},async setLocalDescription(d){answers.push(d.sdp);this.signalingState="stable";}};
+  for(const ms of [60,40,20]){assert.equal(await c.apply(pc,ms),true);assert.match(answers.at(-1),/useinbandfec=1;usedtx=0/);assert.match(pc.remoteDescription.sdp,/usedtx=0/);}
+  assert.match(html,/pc.__ucrContinuousVoice=ucrNativeRtpMode&&startingClaims\?\.call_id\?\.startsWith\("fp-m-"\)===true/);
+  assert.equal((html.match(/sdp=>ucrOpusProtection\(sdp,pc.__ucrContinuousVoice===true\)/g)||[]).length,2,"initial/restart fallback use peer-scoped policy");
+});
+
 await check("helpers",async()=>{
   assert.ok(has,"client has the voice packetization owner");
   const c={mediaArbiter};vm.runInNewContext(voiceSrc+"\nthis.h={ucrVoicePtimeOf,ucrVoicePtimeSdp,ucrVoiceWireBps};",c);
