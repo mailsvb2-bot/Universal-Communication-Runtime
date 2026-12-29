@@ -50,7 +50,10 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={file}");
         let hash = git(&["hash-object", "--no-filters", file]);
-        manifest.push_str(&format!("{file}={hash};"));
+        manifest.push_str(file);
+        manifest.push('=');
+        manifest.push_str(&hash);
+        manifest.push(';');
     }
     println!("cargo:rustc-env=UCR_FIELD_TRACE_SOURCE_BLOBS={manifest}");
 }
