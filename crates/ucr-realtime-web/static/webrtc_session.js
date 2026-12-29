@@ -5922,17 +5922,20 @@ function ucrStartNativeRtpHealth(pc){
     // Compare one unambiguous active camera only. Store counter baselines
     // privately even on ticks when setParameters is still in flight.
     cur.queueEpoch=parameterEpoch;
+    const sameQueue=prev&&cur.queueEpoch===prev.queueEpoch&&cur.verifiedRepair===prev.verifiedRepair;
     const videoSenders=pc.getSenders().filter(s=>s.track?.kind==="video"&&s.track.readyState==="live");
     const queueTrack=videoSenders.length===1&&!videoSenders[0].__ucrScreen?videoSenders[0].track:null;
     // A user action, different sender or multiple video sources invalidate
     // the old camera even while ICE or a parameter write owns the sender.
+    // Once we have seen the post-pause verification, retire it permanently
+    // on a second reset, even if the browser keeps the same pair ID.
     if(tcpPause&&(now<tcpPause.at||now-tcpPause.at>10000||document.hidden||!canSendCamera()||
+       (prev?.verifiedRepair?.at>=tcpPause.at&&!sameQueue)||
        videoSenders[0]!==tcpPause.sender||queueTrack!==tcpPause.track||
        cur.audioSender!==tcpPause.audio||cur.videoSender!==tcpPause.video))tcpPause=null;
     const queueEligible=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")&&
       !cur.routeTransition&&!document.hidden&&!pc.__ucrTunnelHold&&cur.pair==="succeeded"&&
       cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&queueTrack&&canSendCamera();
-    const sameQueue=prev&&cur.queueEpoch===prev.queueEpoch&&cur.verifiedRepair===prev.verifiedRepair;
     cur.sendQueue=queueEligible?mediaArbiter.observeSendQueue(sameQueue?prev.sendQueue:null,{
       now,pairId,track:queueTrack,rtp:videoRtp,responses:cur.resp,rttMs:cur.rtt==null?null:cur.rtt*1000,tier:quality
     }):null;

@@ -266,6 +266,21 @@ await check("TCP camera return requires current independent publisher, route and
   }
 });
 
+await check("A second ICE generation cannot reuse the first verification on the next clean tick",async()=>{
+  for (const change of ["gather", "repair"]) {
+    const s = await pausedTcpCamera();
+    if (change === "gather") s.c.ucrIceGather = {...s.c.ucrIceGather};
+    else s.pc.__ucrRecoveredPath = {...s.pc.__ucrRecoveredPath};
+    for (let i=0; i<2; i++) {
+      await s.step(1);
+      assert.equal(H(s).last.cameraRecovery.tcpFloorReturn, false, change);
+      assert.equal(s.cameraActive, false, change);
+    }
+    await s.step(2);
+    assert.ok(s.cameraActive, "ordinary readiness still works after " + change);
+  }
+});
+
 await check("A missing receipt keeps normal readiness, a new loss still stops the returned floor",async()=>{
   const missing = await pausedTcpCamera();
   missing.noReceipt = true;
