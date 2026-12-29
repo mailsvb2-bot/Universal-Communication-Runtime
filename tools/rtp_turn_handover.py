@@ -140,6 +140,18 @@ def relay(index, tls=None):
 
 
 class QuietFiles(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/__ucr_handover_sampler.mjs":
+            # Exact test-only module on the disposable loopback origin.
+            body = (HERE / "rtp_turn_sampler.mjs").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        super().do_GET()
+
     def log_message(self, *_):
         pass
 
@@ -753,6 +765,11 @@ def camera_stage_trace(row, attempt, *, horizon_ms=1400):
                      receiver_mean_ms=receiver_mean_ms,
                      tier=after.get("tier"), cap=after.get("cap"), base_picture=after.get("basePicture"),
                      **deltas)
+        timing = after.get("sampling")
+        if isinstance(timing, dict):
+            entry["sampling"] = {key: round(timing[key], 3) if type(timing.get(key)) in (int, float)
+                                 and math.isfinite(timing[key]) and timing[key] >= 0 else None
+                                 for key in ("statsMs", "collectMs", "schedulerLateMs")}
         # Clock-only evidence, no media or endpoint identifiers. A missing
         # interval now exposes exactly which frame notification was absent.
         if "cameraEvents" in after:
@@ -834,7 +851,8 @@ class SampleHistory:
         row = page.evaluate("cursor=>handover.stats(cursor)", self.cursor)
         batch = row["samples"]
         cursor = row.pop("cursor")
-        if cursor != self.cursor + len(batch):
+        if (not batch or cursor != self.cursor + len(batch) or
+                any(row.get(key) != batch[-1].get(key) for key in ("t", "path", "attempt"))):
             raise AssertionError("handover sample history discontinuity")
         self.cursor = cursor
         self.samples = (self.samples + batch)[-800:]

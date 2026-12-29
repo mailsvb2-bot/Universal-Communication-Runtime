@@ -647,17 +647,38 @@ class SampleHistoryTests(unittest.TestCase):
 
         def poll(end):
             def evaluate(_, cursor):
-                return {"cursor": end, "samples": series[cursor:end], "path": 2}
+                return {"cursor": end, "samples": series[cursor:end], **{k: series[min(end, len(series))-1][k] for k in ("t", "path", "attempt")}}
             return history.poll(type("Page", (), {"evaluate": staticmethod(evaluate)})())
 
         first = poll(4)
-        poll(4)
+        with self.assertRaisesRegex(AssertionError, "discontinuity"):
+            poll(4)  # a fresh reader must wait for actual new producer evidence
         last = poll(len(series))
         self.assertEqual(first["samples"], series[:4])
         self.assertEqual(last["samples"], series)
         self.assertEqual(confirmed([last], 1), [continuity(series, 1, 2)])
         with self.assertRaisesRegex(AssertionError, "discontinuity"):
             poll(len(series) + 1)
+
+    def test_snapshot_and_last_retained_row_must_be_the_same_measurement(self):
+        history = SampleHistory()
+        sample = samples()[0]
+        for key in ("t", "attempt", "path"):
+            def evaluate(_, cursor):
+                return {"cursor": 1, "samples": [sample], **{k: sample[k] for k in ("t", "path", "attempt")}, key: sample[key] + 1}
+            with self.assertRaisesRegex(AssertionError, "discontinuity"):
+                history.poll(type("Page", (), {"evaluate": staticmethod(evaluate)})())
+
+    def test_actual_late_369ms_observation_never_becomes_a_pass(self):
+        rows = samples()
+        rows[-1].update(t=rows[-2]["t"] + 369,
+                        sampling={"statsMs": 310.0, "collectMs": 311.0, "schedulerLateMs": 28.0})
+        self.assertIsNone(continuity(rows, 1, 2))
+        self.assertIsNone(observed_transition_gaps({"samples": rows}, 1))
+        trace = camera_stage_trace(dict(t=rows[-1]["t"], path=2, samples=rows), 1)
+        self.assertEqual(trace[-1]["interval_ms"], 369)
+        self.assertIsNone(trace[-1]["camera"])
+        self.assertEqual(trace[-1]["sampling"], rows[-1]["sampling"])
 
     def test_sampling_delay_still_breaks_proof(self):
         series = samples()
