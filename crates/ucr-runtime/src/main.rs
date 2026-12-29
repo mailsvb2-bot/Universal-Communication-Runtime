@@ -36,6 +36,13 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let parsed = parse_args()?;
+    // This special binary is intentionally not a production artifact.
+    #[cfg(feature = "field-trace")]
+    let _field_trace = if parsed.command.starts_with("serve") {
+        Some(ucr_webrtc::field_trace::start_from_env()?)
+    } else {
+        None
+    };
     let command = parsed.command;
     let database = parsed.database;
     let bind = parsed.bind;

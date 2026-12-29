@@ -505,6 +505,22 @@ struct StreamFlow {
 
 impl StreamFlow {
     fn record_drop(&self, reason: RouteDrop) {
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record(
+            crate::field_trace::Event::RouteDrop,
+            file!(),
+            line!(),
+            column!(),
+            match reason {
+                RouteDrop::Stale => 1,
+                RouteDrop::NoRecipient => 2,
+                RouteDrop::PeerReplaced => 3,
+                RouteDrop::Denied => 4,
+                RouteDrop::Quota => 5,
+            },
+            0,
+            0,
+        );
         let count = match reason {
             RouteDrop::Stale => &self.stale,
             RouteDrop::NoRecipient => &self.missing,
@@ -996,6 +1012,24 @@ fn update_endpoint_transport(id: &str, endpoint: &Arc<RtpEndpoint>, state: RTCPe
     {
         return;
     }
+    #[cfg(feature = "field-trace")]
+    crate::field_trace::record(
+        crate::field_trace::Event::Transport,
+        file!(),
+        line!(),
+        column!(),
+        match state {
+            RTCPeerConnectionState::New => 1,
+            RTCPeerConnectionState::Connecting => 2,
+            RTCPeerConnectionState::Connected => 3,
+            RTCPeerConnectionState::Disconnected => 4,
+            RTCPeerConnectionState::Failed => 5,
+            RTCPeerConnectionState::Closed => 6,
+            _ => 0,
+        },
+        0,
+        0,
+    );
     match state {
         RTCPeerConnectionState::Closed => {
             hub.remove(id);
@@ -1428,6 +1462,16 @@ async fn forward_track(
         let Ok((mut packet, _)) = track.read_rtp().await else {
             break;
         };
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record(
+            crate::field_trace::Event::Ingress,
+            file!(),
+            line!(),
+            column!(),
+            kind.index() as u64,
+            packet.payload.len() as u64,
+            0,
+        );
         observe_sealed_payload(kind, &packet.payload);
         if feedback.ssrc.load(Ordering::Relaxed) != track.ssrc()
             || feedback.binding_revision.load(Ordering::Acquire) != stream_revision
@@ -1456,6 +1500,16 @@ async fn forward_track(
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
             let next = refresh_track_routes(&source, &source_id, &own, kind, &routes);
             routes = next;
+            #[cfg(feature = "field-trace")]
+            crate::field_trace::record(
+                crate::field_trace::Event::RouteRefresh,
+                file!(),
+                line!(),
+                column!(),
+                kind.index() as u64,
+                routes.len() as u64,
+                0,
+            );
             if routes.is_empty() {
                 empty_reason = empty_route_reason(&source_id, &own, kind);
             }
@@ -1472,6 +1526,18 @@ async fn forward_track(
             .then(|| temporal_layer(&packet, layer_id))
             .flatten();
         if let Some(deadline) = pacer.deadline(kind, &packet, Instant::now()) {
+            #[cfg(feature = "field-trace")]
+            crate::field_trace::record(
+                crate::field_trace::Event::Pacing,
+                file!(),
+                line!(),
+                column!(),
+                kind.index() as u64,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_micros() as u64,
+                0,
+            );
             tokio::time::sleep_until(deadline.into()).await;
             if feedback.binding_revision.load(Ordering::Acquire) != stream_revision
                 || !endpoint_is_current(&source_id, &own)
@@ -1588,6 +1654,16 @@ async fn forward_subscriber_write(
         stamp,
     )
     .await;
+    #[cfg(feature = "field-trace")]
+    crate::field_trace::record(
+        crate::field_trace::Event::Egress,
+        file!(),
+        line!(),
+        column!(),
+        kind.index() as u64,
+        u64::from(write.transmitted),
+        u64::from(write.timed_out),
+    );
     count_rtp_write(&write, flow);
     record_subscriber_egress((source.0, source.1), recipient, kind, stamp, packet, &write).await;
     let publisher = (source.0, source.1);

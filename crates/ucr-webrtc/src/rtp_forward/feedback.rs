@@ -889,6 +889,16 @@ impl AudioLossSnapshot {
     }
 
     fn record_report(&self, raw: u8, merged: u8, highest: u32, now: u64, check_ingress: bool) {
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record(
+            crate::field_trace::Event::ReceiverReport,
+            file!(),
+            line!(),
+            column!(),
+            u64::from(raw),
+            u64::from(merged),
+            u64::from(check_ingress),
+        );
         let Some(leg) = self.direct.as_ref() else {
             return;
         };
@@ -2213,6 +2223,22 @@ pub(super) async fn bounded_loss_relay<E>(
 
 fn record_receipt_dispatch(dispatch: crate::e2ee_bridge::ReceiptDispatch) {
     use crate::e2ee_bridge::ReceiptDispatch;
+    #[cfg(feature = "field-trace")]
+    crate::field_trace::record(
+        crate::field_trace::Event::ReceiptDispatch,
+        file!(),
+        line!(),
+        column!(),
+        match dispatch {
+            ReceiptDispatch::Accepted { .. } => 1,
+            ReceiptDispatch::Failed { .. } => 2,
+            ReceiptDispatch::Backlog => 3,
+            ReceiptDispatch::TimedOut => 4,
+            ReceiptDispatch::Retired => 5,
+        },
+        0,
+        0,
+    );
     match dispatch {
         ReceiptDispatch::Accepted { recovery } => {
             RTP_RECEIPT_ACCEPTED.fetch_add(1, Ordering::Relaxed);

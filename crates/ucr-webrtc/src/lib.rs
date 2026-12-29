@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod e2ee_bridge;
+#[cfg(feature = "field-trace")]
+pub mod field_trace;
 mod rtp_forward;
 pub use e2ee_bridge::{
     LIVE_WEBRTC_E2EE_INGRESS_CAPACITY, MAX_WEBRTC_E2EE_DATA_MESSAGE_BYTES,

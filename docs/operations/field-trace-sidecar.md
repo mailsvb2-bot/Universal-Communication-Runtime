@@ -42,3 +42,32 @@ or includes these assets and never starts the recorder.
 Verification: `node --test tools/test_field_trace_sidecar.mjs`; the existing
 Rust SRI contract must pass in both build variants. Real device trace is
 additional evidence, not proof of speech quality by itself.
+
+## Test-only SFU/runtime trace
+
+Build a separate ucr-runtime using --features field-trace. Run only on an
+isolated test runtime with the normal authorized configuration,
+UCR_ENABLE_FIELD_TRACE_TEST=1 and an absolute new local UCR_FIELD_TRACE_FILE.
+The file is created exclusively (0600 on Unix). TSV records monotonic
+microseconds, sequence, compile-time file/line/column, Git HEAD and exact
+Git blob hashes of instrumented sources. The wall-clock anchor lets operators
+approximately align browser/server traces, subject to clock skew.
+
+Events and numeric columns (a,b,c):
+
+- Ingress: kind (0 audio, 1 camera, 2 screen), encrypted payload length, 0.
+- Egress: kind, transmitted boolean, timed-out boolean.
+- RouteDrop: 1 stale, 2 no recipient, 3 replaced peer, 4 denied, 5 quota.
+- RouteRefresh: kind, recipient count, 0.
+- Pacing: kind, planned wait microseconds, 0.
+- Transport: 1 new, 2 connecting, 3 connected, 4 disconnected, 5 failed, 6 closed, 0 other.
+- ReceiverReport: raw and merged loss fraction (1/256 units), ingress-check flag.
+- ReceiptDispatch: 1 accepted, 2 failed, 3 backlog, 4 timeout, 5 retired.
+
+The fixed queue of 4096 records uses nonblocking sends, with explicit loss
+counters and sequence gaps, and stops at 250,000 attempted observations.
+The writer flushes periodically; an abrupt kill or disk error can leave
+an incomplete trace. No SSRC, IP, session/account identifiers, RTP payload
+contents, authorization tokens, or keys are recorded. Encrypted packet sizes
+and timing are sensitive test metadata: retain locally only as needed.
+Normal binaries have no SFU trace calls or writer.
