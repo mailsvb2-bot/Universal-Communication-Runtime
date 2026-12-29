@@ -2960,4 +2960,58 @@ await check("R20 V8 newer downstream transport recovery authorizes one camera ho
   }
 });
 
+await check("R21 recovered decision gap retains exact mixed publisher anchor for one later rounding window", async()=>{
+  for(const mode of ["live","overlap","stale","epoch","replay","bad-suffix","held","deficit","severe","queue","wire","prior-low","no-return","video-harm","local-harm","changed-camera","repair","prior-stale","prior-short"]){
+    const s=makeHarness(270876);
+    s.rtt=.181;
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(4);
+    s.c.restarting={ice:true,phase:"verify"};
+    await s.step(4,st=>{st.reportTimestamp=104000;});
+    s.c.restarting=false;
+    s.pc.__ucrRecoveredPath={at:s.now-1500,pairId:"p",kind:"handover"};
+    let phase=0;
+    s.c.ucrRtpReceipt=()=>{
+      const generation=7n,epoch=phase&&mode==="epoch"?4n:3n;
+      const base={version:8,publisherGeneration:generation,publisherEpoch:epoch,flowing:3,sent:38,
+        delta:phase?33:35,at:s.now-178,
+        publisherMotion:{sent:38,received:phase?(mode==="deficit"?33:34):(mode==="prior-low"?34:36),
+          since:s.now-(phase&&mode==="overlap"?1200:!phase&&mode==="prior-short"?600:950),at:s.now-(phase&&mode==="stale"||!phase&&mode==="prior-stale"?500:190)}};
+      if(!phase)return {...base,
+        mixed:{raw:8,merged:8,expected:32,received:mode==="bad-suffix"?30:31,heldSerial:0,
+          reportSerial:15,publisherGeneration:generation,publisherEpoch:epoch,observedAt:s.now-929}};
+      return {...base,merge:{raw:mode==="severe"?23:15,merged:mode==="severe"?23:15,
+        heldSerial:mode==="held"?8:0,reportSerial:mode==="replay"?15:16,
+        publisherGeneration:generation,publisherEpoch:epoch,observedAt:s.now-928}};
+    };
+    const tick=st=>{
+      st.reportTimestamp=st.now;
+      st.remoteLoss=(phase?(mode==="severe"?23:15):8)/256;st.remoteLost+=phase?3:1;
+      st.localLost=(st.localLost||0)+3;st.aIn-=3;st.concealed+=phase?3005:2304;
+      st.videoLoss=phase?(mode==="video-harm"?15/256:9/256):0;
+      if(phase&&mode==="local-harm")st.concealed+=3000;
+      if(phase)st.videoLost+=1;
+      if(phase&&mode==="queue")st.jbMsPerTick=350;
+      if(phase&&mode==="wire")st.bwe=70000;
+    };
+    await s.step(1,tick);
+    const q=H(s).quality;
+    if(mode==="live")assert.equal(q.cameraArbiter.decisionContextHold,true,mode+" previous healthy camera: "+JSON.stringify(q.cameraArbiter));
+    assert.equal(q.cameraArbiter.speechCarriesBase,false);
+    if(mode==="no-return")await s.step(1,st=>{st.remoteLoss=.3;st.remoteLost+=15;});
+    phase=1;
+    if(mode==="changed-camera")s.pc.getSenders()[1].track={...s.camera};
+    if(mode==="repair")s.pc.__ucrRecoveredPath={...s.pc.__ucrRecoveredPath};
+    await s.step(1,tick);
+    const keep=mode==="live";
+    assert.equal(q.cameraArbiter.pooledDelivery,keep,mode+JSON.stringify(q.cameraArbiter));
+    if(keep){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,tick);
+      assert.equal(q.target,0,"a second unproved low interval must not borrow again");
+    }
+  }
+});
+
 assert.equal(failures.length, 0, failures.join("\n"));

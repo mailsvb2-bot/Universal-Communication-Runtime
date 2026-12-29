@@ -4166,8 +4166,26 @@ function ucrStartNativeRtpHealth(pc){
       pm.since-priorFloor.window.at>=Math.max(100,cur.rtt*1000);
     const sameFloor=advancingWrite&&matchedWrite&&!priorFloor.mixedAnchor;
     const extendFloor=disjoint&&sameFloor;
+    // A 750ms publisher window cannot produce 30 Opus packets at 40ms.
+    // Use media time only when measured sender cadence confirms the ptime.
+    // Keep the V7 minimum count even for long frames.
+    const floorPacketMs=packetMs>20&&Number.isFinite(health.voice.packetsPerSecond)&&
+      Math.abs(health.voice.packetsPerSecond-1000/packetMs)<=2?packetMs:20;
+    const publisherCovers=ms=>pm&&pm.at-pm.since>=ms&&pm.sent>=Math.max(12,Math.ceil(ms/floorPacketMs));
+    // A verified, pure decision-clock gap invalidates readiness, not a
+    // newly measured same-route publisher interval. The mixed receipt
+    // already proves its exact publisher suffix independently of subscriber
+    // delivery. Keep it only as the preceding observation for the existing
+    // one-shot, disjoint-window rounding rule; do not make speech healthy,
+    // rearm the boundary, admit/return video, or retain it on another route.
+    const gapMixedAnchor=mixedAnchor&&decisionContextHold&&decisionContextReasons.length===1&&
+      decisionContextReasons[0]==="decisionGap"&&canonicalConnected&&cur.pair==="succeeded"&&
+      canonicalLocalOk&&canonicalRemoteOk&&canonicalDeliveryOk&&canonicalRecv?.exact&&
+      canonicalRecv.elapsed>=700&&canonicalRecv.elapsed<=1500&&canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08&&
+      publisherCovers(600)&&health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossUncertain&&
+      health.neteq.last?.discarded===0&&cur.vRemoteFresh&&cur.vRemoteLoss===0;
     if(anchorWrite&&canonicalFlowing&&quality===1&&qualityVideoCap===startupCameraBps&&
-       canonicalSpeechHealthy&&canonicalWireRawOk&&canonicalDeliverySample===pm&&
+       (canonicalSpeechHealthy||gapMixedAnchor)&&canonicalWireRawOk&&canonicalDeliverySample===pm&&
        arbiterPubMotion&&cur.videoSender&&canonicalConcealmentOk){
       cur.deliveredFloor={track:canonicalTrack,sender:canonicalLiveSender,pair:selectedPairId,repair:repaired,
         generation:anchorWrite.publisherGeneration,epoch:anchorWrite.publisherEpoch,serial:anchorWrite.reportSerial,
@@ -4176,12 +4194,6 @@ function ucrStartNativeRtpHealth(pc){
         sent:pm.sent+(extendFloor?priorFloor.window.sent:0),
         received:pm.received+(extendFloor?priorFloor.window.received:0)};
     }
-    // A 750ms publisher window cannot produce 30 Opus packets at 40ms.
-    // Use media time only when measured sender cadence confirms the ptime.
-    // Keep the V7 minimum count even for long frames.
-    const floorPacketMs=packetMs>20&&Number.isFinite(health.voice.packetsPerSecond)&&
-      Math.abs(health.voice.packetsPerSecond-1000/packetMs)<=2?packetMs:20;
-    const publisherCovers=ms=>pm&&pm.at-pm.since>=ms&&pm.sent>=Math.max(12,Math.ceil(ms/floorPacketMs));
     // The V7 publisher window advances independently of RR metadata. In
     // the absence of a write, require BOTH preceding good windows with
     // advancing reports plus fresh, independent browser feedback. Never
@@ -4208,7 +4220,8 @@ function ucrStartNativeRtpHealth(pc){
     // the speech veto, and the same one-shot aggregate floor is satisfied.
     // No new lower delivery threshold or credit for a severe/missing RR.
     const mixedToDirect=advancingWrite&&priorFloor.mixedAnchor&&directWrite&&severeLossTicks===1&&
-      canonicalLocalOk&&canonicalRemoteOk&&cur.vRemoteFresh&&cur.vRemoteLoss===0;
+      canonicalLocalOk&&canonicalRemoteOk&&cur.vRemoteFresh&&
+      cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.05;
     const pooledDelivery=disjoint&&(sameFloor&&(directWrite||stableHeldPool)||independentWindow||mixedToDirect)&&
       canonicalVeto==="motion-sample"&&canonicalDeliverySample===pm&&publisherCovers(600)&&
       pm.received<pm.sent&&pm.received>=Math.floor(pm.sent*0.92)&&
