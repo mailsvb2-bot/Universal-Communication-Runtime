@@ -1,0 +1,66 @@
+;(()=>{
+  "use strict";
+  // Generated test-only build. No fetch, storage, media samples, RTC stats
+  // polling or raw identifiers. Event time is the monotonic browser clock.
+  const manifest=__UCR_TRACE_MANIFEST__;
+  const LIMIT=100000, rows=[];
+  const files=new Set(Object.keys(manifest.files));
+  const enumKeys={
+    phase:/^(idle|ice-restart|peer-rebuild|backoff|verify|pending|admitted|waiting_room|closed|connected|checking|failed|disconnected|completed|in-progress|succeeded|new|audio|video|transport-error|timeout|cancelled|headers-ok|http-denied|http-server-error|http-rejected)$/,
+    reason:/^(route-owner|camera-owner|decision-context|local-speech|remote-speech|motion-sample|wire-reserve|return-window|speech-recovery|speech-starved|hold|allow|drop|return|base-picture|tier|background|encoder-cpu|adaptive|none|transport-silence|unknown|no-extra|no-admission|base-veto|slide-mode|hold-verified-gap|hold-receive-interruption|hold-loss-boundary|hold-report-gap|hold-wire-dip|resume-floor|pocket-hidden-audio-only|thermal-throttling-guard|rural-slides|wire-budget|healthy|loss-protects-short-packets)$/,
+    network:/^(wifi|cellular|ethernet|vpn|bluetooth|wimax|none|other|unknown)$/,
+    relay:/^(udp|tcp|tls|relay|turn-reported|unknown|unverified|unverified-relay-traffic|host|srflx|prflx)$/,
+    op:/^(heartbeat|start|restart|answer|close|roster|subscriptions)$/,
+    state:/^(flowing|hidden|absent|not-subscribed|render-stalled|decode-stalled|sender-starved|remote-video-paused|source-unconfirmed|normal|warning|congested|advancing|flat|unknown|AUDIO_ONLY_LOCKED|AUDIO_ONLY_HOLD|BASE_24K|ADAPTIVE_HD|SLIDE_1FPS|TUNNEL_HOLD|RURAL_SLIDE_05FPS)$/,
+  };
+  const numbers=new Set(["bwe","rtt","tier","cap","fps","ptime","loss","videoLoss","concealment","buffer","audioGap","wire","sent","received","openedAudio","openedVideo","sealedAudio","sealedVideo","rendered","presented","observed","consentAge","status","deadline","budget","attempts","since","age","duration","sample","delta","audioRate","videoRate","ratio","queueMs","discarded","visibleGap","captureLevel"]);
+  const bools=new Set(["hidden","freshPlayout","routeAlive","pairChanged","ownLegAlive","unhealthy","authenticatedMissing","wanted","fired","cameraIntent","localHealthy","wireFits","active","enabled","suspended","transient","ready","inProgress","measured","continuousVoice","held","paused"]);
+  const eventReasons=[[/^Join requested$/,"join"],[/^Leave requested$/,"leave"],[/^Network suspension/,"network-suspension"],[/^Re-probing admission/,"authorization-probe"],[/^HTTPS heartbeat interrupted/,"authorization-retry"],[/^Heartbeat still failing/,"authorization-unavailable"],[/^Local media restore failed/,"local-media-restore-failed"],[/^Network interface changed/,"interface-change"],[/^Browser network offline/,"offline"],[/^Browser network online/,"online"],[/^Event loop paused/,"loop-pause"],[/^ICE restart verified/,"ice-verified"],[/^ICE restart: own leg up/,"remote-silent-own-leg-kept"],[/^ICE restart media verification timed out/,"ice-verification-timeout"],[/^ICE server error/,"ice-server-error"],[/^Selected path/,"selected-path"],[/^RTP uplink stalled/,"uplink-stalled"],[/^RTP path stalled/,"path-stalled"],[/^RTP path degraded/,"path-degraded"],[/^RTP audio receive stalled/,"audio-receive-stalled"],[/^RTP audio receive resumed/,"audio-receive-resumed"],[/^RTP receive stalled/,"receive-stalled"],[/^RTP receive resumed/,"receive-resumed"],[/^Receive stall with live own path/,"remote-silent"],[/^Native RTP quality tier/,"video-tier"],[/^Voice packets/,"voice-packetization"],[/^Remote video state/,"remote-video-state"],[/^WebRTC server offer received/,"offer-received"],[/^WebRTC local answer ready/,"answer-ready"],[/^WebRTC ICE connected/,"ice-connected"],[/^Endpoint E2EE transport active/,"e2ee-active"],[/^First authenticated video rendered/,"first-frame"],[/^MLS admission ready/,"mls-admitted"],[/^Call state/,"call-state"],[/^Automatic media retirement/,"media-retired"]];
+  let enabled=false,full=false,origin=0,seq=0,timer=null,lastTick=0,uiStatus=null;
+  const clock=()=>Math.round(performance.now()*1000)/1000;
+  function clean(values){const out={};if(!values)return out;for(const [k,v] of Object.entries(values)){
+    if(numbers.has(k)&&typeof v==="number"&&Number.isFinite(v)&&Math.abs(v)<=Number.MAX_SAFE_INTEGER)out[k]=Math.round(v*1000)/1000;
+    else if(bools.has(k)&&typeof v==="boolean")out[k]=v;
+    else if(enumKeys[k]&&typeof v==="string"&&enumKeys[k].test(v))out[k]=v;
+    else if(v===null&&(numbers.has(k)||bools.has(k)||enumKeys[k]))out[k]=null;
+  }return out;}
+  function sourceFromStack(stack){
+    // Never preserve stack text, URLs, query strings, exception messages or
+    // raw function names. Only known original repository files and numbers.
+    for(const line of String(stack||"").split("\n")){
+      const m=/(?:\/|\\|\b)([\w-]+\.js)(?:\?[^:\s)]*)?:(\d+):(\d+)/.exec(line);
+      if(!m||!files.has(m[1]))continue;
+      const number=Number(m[2]),column=Number(m[3]);
+      if(number<1||number>manifest.files[m[1]].lines||column<1)continue;
+      if(m[1]==="media_diagnostics.js"&&number===manifest.sites.diagnostic.line)continue;
+      return {file:m[1],line:number,column};
+    }return null;
+  }
+  function stop(){enabled=false;if(timer!==null){clearInterval(timer);timer=null;}if(uiStatus)uiStatus.textContent=full?"Трасса заполнена. Сохраните JSON.":"Трассировка остановлена.";}
+  function record(kind,site,values){
+    if(!enabled)return;
+    if(rows.length>=LIMIT){full=true;stop();return;}
+    const source=typeof site==="string"?manifest.sites[site]:site;
+    rows.push({n:++seq,ms:Math.max(0,clock()-origin),event:kind,source:source?{file:source.file,line:source.line,column:source.column,function:source.function??null}:null,...clean(values)});
+  }
+  function point(site,values){if(enabled&&Object.hasOwn(manifest.sites,site))record(site,site,values);}
+  function diagnostic(event,category){if(!enabled)return;
+    const reason=typeof event==="string"?(eventReasons.find(([p])=>p.test(event))?.[1]??"diagnostic-other"):"diagnostic-other";
+    const source=sourceFromStack(new Error().stack)||manifest.sites.diagnostic;
+    record(reason,source,{});
+  }
+  function sample(h){if(!enabled||!h)return;
+    const q=h.quality??{},a=h.audio??{},last=h.last??{},p=h.path??{},n=h.neteq?.last??{},arb=q.cameraArbiter??{};
+    record("rtp-sample","rtpSample",{sample:h.samples,bwe:last.bweKbps,rtt:last.rttMs,tier:q.target,cap:q.appliedCameraCapBps,fps:q.videoFps,ptime:h.voice?.ptime,loss:h.voice?.remoteLoss,videoLoss:h.video?.remoteLoss,concealment:n.concealedPct,buffer:n.jbMs,audioGap:a.gapMs,wire:h.voice?.wireKbps,network:p.networkType,relay:p.relayProtocol,openedAudio:last.openedAudioDelta,openedVideo:last.openedVideoDelta,sent:a.outPackets,received:a.inPackets,consentAge:last.consentAgeMs,freshPlayout:a.freshPlayout,routeAlive:arb.signals?.routeAlive,cameraIntent:last.cameraIntent,reason:arb.baseVeto??arb.reason,state:h.recovery?.videoState,hidden:document.hidden});
+  }
+  function cached(){if(!enabled)return;const now=clock(),delta=now-lastTick;lastTick=now;const m=window.__ucrNativeRtpE2ee??{},v=window.__ucrVideoCounters??{},h=window.__ucrNativeRtpHealth;
+    // These are cached counters, not a new network observation. The explicit
+    // timer delta exposes background freeze; never fabricate the missing ticks.
+    record("cached-counters","rtpSample",{delta,openedAudio:m.openedAudio,openedVideo:m.openedVideo,sealedAudio:m.sealedAudio,sealedVideo:m.sealedVideo,rendered:v.rendered,hidden:document.hidden,sample:h?.samples});
+  }
+  function start(){if(enabled)return;rows.length=0;seq=0;full=false;origin=lastTick=clock();enabled=true;record("trace-start",null,{});timer=setInterval(cached,100);if(uiStatus)uiStatus.textContent="Трасса включена только для этого теста.";}
+  function exportTrace(){return {schema:"ucr-test-sidecar-v1",clock:"monotonic-ms",originalSources:manifest.files,sites:manifest.sites,sourceSha:manifest.sourceSha,limit:LIMIT,full,active:enabled,rows:rows.slice()};}
+  function save(){const link=document.createElement("a"),url=URL.createObjectURL(new Blob([JSON.stringify(exportTrace())],{type:"application/json"}));link.href=url;link.download="ucr-field-trace.json";link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+  globalThis.__ucrFieldTrace=Object.freeze({point,diagnostic,sample,start,stop,exportTrace});
+  const panel=document.getElementById("ucr-diagnostics");if(panel){const b=(title,fn)=>{const el=document.createElement("button");el.type="button";el.className="secondary";el.textContent=title;el.addEventListener("click",fn);panel.append(el);};uiStatus=document.createElement("p");uiStatus.textContent="ТЕСТОВАЯ СБОРКА: трасса выключена.";panel.append(uiStatus);b("Начать подробную трассу",start);b("Остановить трассу",stop);b("Сохранить подробную трассу",save);}
+})();

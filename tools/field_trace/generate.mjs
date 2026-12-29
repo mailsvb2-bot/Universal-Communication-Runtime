@@ -1,0 +1,64 @@
+// Build-time ONLY. Sources remain byte-identical in the normal gateway build.
+import {createHash} from 'node:crypto';
+import {readFileSync,writeFileSync,mkdirSync,realpathSync} from 'node:fs';
+import {resolve,dirname,join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {execFileSync} from 'node:child_process';
+const here=dirname(fileURLToPath(import.meta.url));
+const input=realpathSync(process.argv[2]??'');
+const output=resolve(process.argv[3]??'');
+if(!process.argv[2]||!process.argv[3]||input===output||output.startsWith(input+'/'))throw Error('require separate source and output directories');
+mkdirSync(output,{recursive:true});
+if(realpathSync(output)===input||realpathSync(output).startsWith(input+'/'))throw Error('output must not mutate canonical static source');
+const sourceSha=execFileSync('git',['-C',input,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
+if(!/^[a-f0-9]{40}$/.test(sourceSha)||process.env.UCR_FIELD_TRACE_SOURCE_SHA&&process.env.UCR_FIELD_TRACE_SOURCE_SHA!==sourceSha)throw Error('exact source identity required');
+execFileSync('git',['-C',input,'diff','--quiet','HEAD','--','client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js']);
+const sha=s=>createHash('sha256').update(s).digest('hex');
+const base=Object.fromEntries(['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js'].map(f=>[f,readFileSync(join(input,f),'utf8')]));
+const files=Object.fromEntries(Object.entries(base).filter(([f])=>f.endsWith('.js')).map(([f,s])=>[f,{sha256:sha(s),lines:s.split('\n').length}]));
+const sites={}, edits={};
+// Anchors are exact and mandatory. Do not silently instrument a different
+// function after a refactor. Insertion has NO newline, preserving source
+// line numbers. Static site column points to the original anchor line.
+function hook(file,name,fn,anchor,code){
+  const s=base[file],i=s.indexOf(anchor);
+  if(i<0||s.indexOf(anchor,i+anchor.length)>=0)throw Error(`missing/ambiguous trace anchor ${name} in ${file}`);
+  const pos=i+anchor.length;
+  const line=s.slice(0,i).split('\n').length,column=i-s.lastIndexOf('\n',i-1);
+  sites[name]={file,line,column,function:fn};
+  (edits[file]??=[]).push({pos,code});
+}
+function p(file,name,fn,anchor,values='{}'){hook(file,name,fn,anchor,`;globalThis.__ucrFieldTrace?.point(${JSON.stringify(name)},${values});`);}
+hook('media_diagnostics.js','diagnostic','ucrRecordDiagnostic','function ucrRecordDiagnostic(event,category="runtime"){','globalThis.__ucrFieldTrace?.diagnostic(event,category);');
+hook('media_diagnostics.js','rtpSample','ucrRecordRtpSample','function ucrRecordRtpSample(now,h){','globalThis.__ucrFieldTrace?.sample(h);');
+p('media_diagnostics.js','controlBegin','ucrBeginControlTrace','const row={n:++trace.next,operation,startedMs:Math.round(performance.now()),result:"pending"};','{op:operation}');
+p('media_diagnostics.js','controlResult','ucrFinishControlTrace','row.durationMs=Math.max(0,Math.round(performance.now())-row.startedMs);','{op:row.operation,duration:row.durationMs,status:typeof result==="number"?result:null,phase:typeof result==="number"?null:result?.name==="TimeoutError"?"timeout":result?.name==="AbortError"?"cancelled":"transport-error"}');
+p('client.js','suspendRequest','suspendDirectNetworkMedia','function suspendDirectNetworkMedia(generation){','{active:mediaActive,hidden:document.hidden}');
+p('client.js','suspendCommit','suspendDirectNetworkMedia','suspendDirectNetworkMedia.restoreBudget=budget;','{attempts:budget.starts,budget:Math.max(0,budget.nextAt-now),hidden:document.hidden}');
+p('client.js','restoreAttempt','recoverSuspendedDirectMedia','async function recoverSuspendedDirectMedia(generation,data,request){','{phase:data?.admission_state,hidden:document.hidden}');
+p('client.js','heartbeatBegin','heartbeat','ucrHeartbeatDeadlineAt=now+networkBudget;','{budget:networkBudget,suspended,hidden:document.hidden}');
+p('client.js','heartbeatAdmitted','heartbeat','ucrLastHeartbeatOkGeneration=generation;','{phase:data.admission_state}');
+p('client.js','heartbeatFailure','ucrHandleHeartbeatFailure','const transient=ucrTransientControlFailure(e);','{transient,status:typeof e?.status==="number"?e.status:null,hidden:document.hidden}');
+p('client.js','networkHint','network change listener','ucrNetworkFingerprint=next;','{network:next,hidden:document.hidden}');
+p('client.js','foregroundChange','visibilitychange listener','document.addEventListener("visibilitychange",()=>{','{hidden:document.hidden}');
+p('webrtc_session.js','voiceReanswer','ucrApplyVoicePtime','async function ucrApplyVoicePtime(pc,ptime){','{ptime,continuousVoice:pc.__ucrContinuousVoice===true}');
+p('webrtc_session.js','rtpOwner','ucrStartNativeRtpHealth','pc.__ucrNativeHealth=health;','{active:true,continuousVoice:pc.__ucrContinuousVoice===true}');
+p('webrtc_session.js','cameraDecision','adaptNativeSender','decisionContextHold:!!decisionContextHold};','{tier:target,reason:diagnosticVeto,localHealthy:canonicalLocalOk,routeAlive:signals.routeAlive,wireFits:canonicalWireRawOk,measured:canonicalDeliveryMeasured,loss:canonicalLoss,videoLoss:cur.vRemoteLoss,bwe:validBwe?bwe/1000:null,hidden:document.hidden,active:existingCamera,state:decision.mode}');
+p('webrtc_session.js','routeDecision','native RTP sampler','const fired=recoveryWanted&&!remoteAbsent&&presenceKnown&&scheduleWebRtcRetry(true)!==false;','{ownLegAlive,unhealthy,authenticatedMissing,wanted:!!recoveryWanted,fired:!!fired,delta:out,consentAge:lastConsentAt?now-lastConsentAt:null,relay:health.path.relayProtocol,network:health.path.networkType}');
+p('webrtc_session.js','framePresented','ucrWatchNativeRtpVideo','events.push({seq:counters.rendered,presentedAt:presented,observedAt:observed});','{rendered:counters.rendered,presented,observed,hidden:document.hidden}');
+p('media_arbiter.js','speechQuorum','evaluateSpeechQuorum','!remoteOk ? "remote-speech" : !deliveryOk ? "motion-sample" : null;','{reason,localHealthy:localOk,routeAlive:transportOk,loss:remoteLoss,measured:deliveryMeasured}');
+p('media_arbiter.js','cameraBudget','evaluateBaseCameraWire','videoPayloadBps: cameraBps, framingBps, repairReserveBps: 0});','{bwe,cap:cameraBps,wire:requiredWireBps,wireFits:ok}');
+p('media_arbiter.js','cameraHold','stepArbiter','const cleanSince = clean ? (state?.cleanSince ?? now) : null;','{held,paused:admission?.paused,loss,ratio,routeAlive,localHealthy:localAudioHealthy,bwe,wire:budget}');
+for(const [file,s] of Object.entries(base)){
+  if(file==='client.html')continue;
+  let content=s;
+  for(const edit of (edits[file]??[]).sort((a,b)=>b.pos-a.pos))content=content.slice(0,edit.pos)+edit.code+content.slice(edit.pos);
+  if(file==='media_diagnostics.js')content+='\n'+readFileSync(join(here,'sidecar.js'),'utf8').replace('__UCR_TRACE_MANIFEST__',JSON.stringify({sourceSha,files,sites}));
+  writeFileSync(join(output,file),content);
+}
+const html=base['client.html'].replace(/(src="\.\/([\w-]+\.js)" defer integrity=")sha256-[^"]*/g,(whole,prefix,name)=>{
+  if(!Object.hasOwn(base,name))return whole;
+  return prefix+'sha256-'+createHash('sha256').update(readFileSync(join(output,name))).digest('base64');
+});
+writeFileSync(join(output,'client.html'),html);
+console.log(`UCR test-only trace ${sourceSha.slice(0,12)}: ${Object.keys(sites).length} source-bound observation points`);

@@ -11,6 +11,10 @@ publish = false
 name = "ucr-realtime-web"
 path = "src/main.rs"
 
+[features]
+# Test-only trace assets: instrumentation is absent from default builds.
+field-trace = []
+
 [dependencies]
 base64 = "=0.22.1"
 bytes = "=1.12.1"
