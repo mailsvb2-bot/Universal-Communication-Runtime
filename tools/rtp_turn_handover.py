@@ -672,7 +672,13 @@ def transition_stages(row, attempt):
             received=advance(batch, "received", "receiverKey"), opened=advance(batch, "openedVideo"),
             key_decoded=advance(batch, "keyDecoded", "receiverKey"),
             decoded=advance(batch, "decoded", "receiverKey"), painted=advance(batch, "camera"),
+            # The last applied veto can predate a fresh wait on a new path.
             veto=arbiter.get("baseVeto"), reason=arbiter.get("reason"),
+            wait=recovery.get("wait"), ready_ms=recovery.get("readyMs"),
+            pair=admission.get("pair"), switched=recovery.get("pairChanged"),
+            repaired=recovery.get("repairOnSampledPair"), repair_ms=recovery.get("repairAgeMs"),
+            clean=recovery.get("cleanReportStreak"), jb=admission.get("bufferMs"),
+            pm_age=motion.get("ageMs"), raw_age=report.get("ageMs"),
             audio=admission.get("audioLoss"), video=admission.get("videoLoss"),
             concealed=admission.get("concealed"), queue=admission.get("queue"),
             local_loss=admission.get("localLossPressure"), playout=admission.get("playout"),

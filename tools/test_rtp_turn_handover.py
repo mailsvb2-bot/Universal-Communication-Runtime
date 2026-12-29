@@ -619,6 +619,18 @@ class TransitionStageTests(unittest.TestCase):
         self.assertEqual(stages[1]["veto"], "local-speech")
         self.assertNotIn("private-id", json.dumps(stages))
 
+    def test_current_wait_is_distinct_from_the_previous_camera_veto(self):
+        recovery = dict(wait="readiness", readyMs=1000, repairAgeMs=1500, repairOnSampledPair=True,
+                        pairChanged=False, cleanReportStreak=2, arbiter={"baseVeto": "route-owner"},
+                        publisherMotion={"ageMs": 80}, mergedAudioReport={"ageMs": 230})
+        sample = dict(t=42, attempt=1, path=1, cap=0, ready=True,
+                      admission=dict(recovery=recovery, pair="succeeded", bufferMs=53))
+        stage, = transition_stages({"samples": [sample]}, 1)
+        self.assertEqual((stage["veto"], stage["wait"], stage["ready_ms"]), ("route-owner", "readiness", 1000))
+        self.assertEqual((stage["pair"], stage["switched"], stage["repaired"]), ("succeeded", False, True))
+        self.assertEqual((stage["repair_ms"], stage["clean"], stage["jb"]), (1500, 2, 53))
+        self.assertEqual((stage["pm_age"], stage["raw_age"]), (80, 230))
+
     def test_missing_measurements_are_unknown(self):
         rows = [dict(t=i, attempt=1, path=1, sent=0, senderKey="x") for i in (0, 270, 400)]
         group, = transition_stages({"samples": rows}, 1)

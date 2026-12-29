@@ -4639,7 +4639,7 @@ function ucrStartNativeRtpHealth(pc){
         if(videoReadyReportAt){
           if((!currentReadiness&&!cleanReturnSample&&!cleanReturnEcho)||now-videoReadyReportAt>2400)
             videoReadySince=videoReadyReportAt=0;
-          else if(!cur.aRemoteFresh&&!cleanReturnEcho)return;
+          else if(!cur.aRemoteFresh&&!cleanReturnEcho){cur.cameraWait="report";return;}
           else videoReadyReportAt=now;
         }
         if(!videoReadySince)videoReadySince=(priorVoiceFirstSince&&(cleanReturnSample||cleanReturnEcho))?priorVoiceFirstSince:now;
@@ -4662,7 +4662,7 @@ function ucrStartNativeRtpHealth(pc){
         const fullBaseFits=completedSpeechHold&&!stationaryCompleted&&bwe*0.85>=reserve(voiceCap)+100000;
         completedHoldFloor=!!(completedSpeechHold&&!fullBaseFits&&narrowFloorProof&&(queueRecovered||videoReadyFloorOwner?.reports>=3));
         completedHoldPicture=!!(fullBaseFits||completedHoldFloor);
-        if(now-videoReadySince<3000&&!completedHoldPicture)return;
+        if(now-videoReadySince<3000&&!completedHoldPicture){cur.cameraWait="readiness";return;}
         videoReadyReportAt=0;videoReadyFloorOwner=null;
         if(completedHoldPicture)deferredSpeechRelease=null;
         target=1;
@@ -6682,6 +6682,9 @@ function ucrStartNativeRtpHealth(pc){
     const sampledRepair=pc.__ucrRecoveredPath;
     const age=t=>Number.isFinite(t)&&t>0&&now>=t?now-t:null;
     const cameraRecovery={
+      // A pending return can exit before the arbiter replaces the last
+      // applied verdict. Expose this sample separately from that verdict.
+      wait:cur.cameraWait??null,readyMs:age(videoReadySince),pairChanged:health.pairChanged,
       feedback:cur.aRemoteRepeatedHeld||cur.aRemoteEcho?"echo":cur.aRemoteFresh?"independent":cur.aRemoteLoss===null?"missing":"cached",
       exactHistoricalEcho:cur.aRemoteHistoricalHeld===true,motionFloorDecision:cur.motionFloorDecision??null,
       cleanReportStreak:cleanReports,severeReportStreak:severeLossTicks,

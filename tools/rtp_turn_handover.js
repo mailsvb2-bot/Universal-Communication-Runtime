@@ -260,6 +260,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
           localLossUncertain:health?.audio?.lossUncertain??null,localReceiveInterval:health?.audio?.lossInterval??null,
           directionalCadence:health?.quality.directionalCadence??null,
           concealed:health?.neteq?.last?.concealedPct??null,concealedTotal:health?.neteq?.last?.concealedTotalPct??null,
+          bufferMs:health?.neteq?.last?.jbMs??null,
           audioDiscarded:health?.neteq?.last?.discarded??null,neteqCurrent:health?.audio?.sampledNetEq??null,
           receiptFlow:peer.__ucrReceipts?.last?.flowing??null,
           intent:health?.last?.cameraIntent??null,pair:health?.last?.pair??null,
