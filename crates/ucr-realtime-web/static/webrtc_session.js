@@ -136,7 +136,6 @@ const E2EE_V2_PAYLOAD_BYTES=E2EE_DATA_MESSAGE_BYTES-E2EE_V2_HEADER_BYTES;
 const E2EE_V2_PENDING_LIMIT=32;
 const E2EE_V2_COMPLETED_MEMORY=64;
 const E2EE_MAX_WIRE_BYTES=2*1024*1024+8192;
-const E2EE_MAX_BUFFERED_SEND_BYTES=2*1024*1024;
 const ENTRY_RETRY_MS=2000;
 const STREAM_RETRY_MS=1500;
 // Recovery is bounded; only a newly authenticated E2EE DataChannel resets it.
@@ -1541,8 +1540,8 @@ function sendE2eeEnvelope(wire,mediaKind,keyframe=false){
   const v2=typeof e2eeChannelV2!=="undefined"&&channel===e2eeChannelV2;
   const header=v2?E2EE_V2_HEADER_BYTES:E2EE_CHUNK_HEADER_BYTES;
   const payloadSize=v2?E2EE_V2_PAYLOAD_BYTES:E2EE_CHUNK_PAYLOAD_BYTES;
-  // Video must not consume the final 512 KiB of the same ordered data channel:
-  // small encrypted Opus frames need space even during keyframe bursts.
+  // The shared data channel reserves 128 KiB beyond the video ceiling for
+  // small encrypted Opus frames, even during keyframe bursts.
   // This is a congestion preference, NEVER an authorization bypass.
   // Bound queueing delay on the shared reliable ordered channel: large video
   // backlogs block subsequent Opus even when the audio packets are small.
@@ -2657,6 +2656,13 @@ function ucrStartNativeRtpHealth(pc){
   function canSendCamera(){
     return (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&
       pc.getSenders().some(s=>s.track?.kind==="video"&&!s.__ucrScreen&&s.track.enabled&&!s.track.muted&&s.track.readyState==="live");
+  }
+  // One identity check is shared by the stats sampler and immediate
+  // camera intent changes. A different live source cannot inherit a pause,
+  // even when a user changes it and changes back between stats windows.
+  function ownsPausedTcpCamera(pause,videoSenders=pc.getSenders().filter(s=>s.track?.kind==="video"&&s.track.readyState==="live")){
+    return !!pause&&!document.hidden&&canSendCamera()&&videoSenders.length===1&&videoSenders[0]===pause.sender&&
+      !pause.sender.__ucrScreen&&pause.sender.track===pause.track;
   }
   health.quality.probes=0;health.quality.probeFailures=0;
   // Only an established transport can enter a tunnel. Startup, authorization
@@ -5436,7 +5442,10 @@ function ucrStartNativeRtpHealth(pc){
           await hwPipeline.applyTargetBudget(Math.floor(cameraCap),caps[target].maxFramerate,{width,height});
           if(!planCurrent())return retirePlan();
         }
-        if(enteringAudioOnly||target>0)tcpPause=pausedTcpCamera&&cameraSettled?
+        // OFF/ON or source selection may arrive during an asynchronous
+        // setParameters. Do not recreate the old pause after the newer
+        // intent handler has invalidated it. Ordinary readiness owns return.
+        if(enteringAudioOnly||target>0)tcpPause=pausedTcpCamera&&cameraSettled&&!cameraDirty&&canSendCamera()?
           {sender:canonicalLiveSender,track:canonicalTrack,audio:cur.audioSender,video:cur.videoSender,
             pair:selectedPairId,at:now}:null;
         if(pausedSender&&pausedSender.track?.enabled&&pausedSender.track?.readyState==="live")
@@ -5478,7 +5487,7 @@ function ucrStartNativeRtpHealth(pc){
   // video packets) from lost video. Re-enabling restarts it with a keyframe.
   async function applyCameraIntent(pauseFor=null,primeStartup=false,boundForVerification=false){
     if(!owned()||(boundForVerification&&(!pauseFor||primeStartup)))return;
-    if(tcpPause&&!canSendCamera())tcpPause=null;
+    if(tcpPause&&!ownsPausedTcpCamera(tcpPause))tcpPause=null;
     if(primeStartup&&(quality!==null||typeof claims==="undefined"||
        claims?.call_id?.startsWith("fp-m-")!==true||
        pc.getSenders().some(s=>s.__ucrScreen&&s.track?.readyState==="live")))return;
@@ -5972,9 +5981,8 @@ function ucrStartNativeRtpHealth(pc){
     // the old camera even while ICE or a parameter write owns the sender.
     // Once we have seen the post-pause verification, retire it permanently
     // on a second reset, even if the browser keeps the same pair ID.
-    if(tcpPause&&(now<tcpPause.at||now-tcpPause.at>10000||document.hidden||!canSendCamera()||
+    if(tcpPause&&(now<tcpPause.at||now-tcpPause.at>10000||!ownsPausedTcpCamera(tcpPause,videoSenders)||
        (prev?.verifiedRepair?.at>=tcpPause.at&&!sameQueue)||
-       videoSenders[0]!==tcpPause.sender||queueTrack!==tcpPause.track||
        cur.audioSender!==tcpPause.audio||cur.videoSender!==tcpPause.video))tcpPause=null;
     const queueEligible=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")&&
       !cur.routeTransition&&!document.hidden&&!pc.__ucrTunnelHold&&cur.pair==="succeeded"&&

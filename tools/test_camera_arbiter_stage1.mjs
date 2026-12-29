@@ -156,7 +156,7 @@ const H = st => st.c.window.__ucrNativeRtpHealth;
 
 // The local camera was already sending when a one-way TCP loss left
 // consent checks in flight. The restarted transport has a new pair.
-async function pausedTcpCamera() {
+async function pausedTcpCamera(interleaveIntent=false) {
   const s = makeHarness(300000);
   s.local.relayProtocol = "tcp";
   s.route = "old";
@@ -183,9 +183,24 @@ async function pausedTcpCamera() {
   await s.c.window.__ucrApplyNativeCameraIntent(null, true);
   await s.step(6);
   assert.ok(s.cameraActive && H(s).quality.target >= 1);
+  // Interleave a rapid user OFF/ON with the real async sender pause.
+  if(interleaveIntent){
+    const sender=s.pc.getSenders()[1],set=sender.setParameters;
+    sender.setParameters=async p=>{
+      if(p.encodings[0].active===false&&!s.interleavedIntent){
+        s.interleavedIntent=true;
+        s.camera.enabled=false;
+        await s.c.window.__ucrApplyNativeCameraIntent();
+        s.camera.enabled=true;
+        await s.c.window.__ucrApplyNativeCameraIntent();
+      }
+      await set(p);
+    };
+  }
   s.noReceipt = true;
   s.pair = "in-progress";
   await s.step(2);
+  for(let k=0;k<30;k++)await Promise.resolve();
   assert.equal(s.cameraActive, false, "lost uplink stops the camera");
   s.c.restarting = {ice: true, phase: "offer"};
   await s.step(1);
@@ -216,6 +231,42 @@ await check("A verified TCP stall returns only the previous 24k picture after a 
   assert.equal(h.quality.videoCapBps,24000,"no instant promotion");
   await s.step(1);
   assert.equal(h.quality.videoCapBps,100000,"earned the next step from live media");
+});
+
+await check("An asynchronous camera pause cannot resurrect proof retired by newer camera intent",async()=>{
+  const s=await pausedTcpCamera(true),h=H(s);
+  assert.equal(s.interleavedIntent,true,"real sender write was interleaved");
+  await s.step(1);
+  assert.equal(h.last.cameraRecovery.tcpFloorReturn,false);
+  assert.equal(s.cameraActive,false,"new intent requires ordinary readiness");
+  await s.step(2);
+  assert.equal(s.cameraActive,true,"ordinary readiness still returns the re-enabled camera");
+});
+
+await check("A source change and change back between stats windows retires an old TCP pause",async()=>{
+  const s=await pausedTcpCamera(),h=H(s),sender=s.pc.getSenders()[1];
+  sender.track={...s.camera};
+  await s.c.window.__ucrApplyNativeCameraIntent();
+  sender.track=s.camera;
+  await s.c.window.__ucrApplyNativeCameraIntent();
+  await s.step(1);
+  assert.equal(h.last.cameraRecovery.tcpFloorReturn,false);
+  assert.equal(s.cameraActive,false,"old proof cannot cross user source selection");
+  await s.step(2);
+  assert.equal(s.cameraActive,true,"ordinary readiness remains available");
+});
+
+await check("A hidden and visible camera between stats windows must not reuse a retired TCP pause",async()=>{
+  const s=await pausedTcpCamera(),h=H(s);
+  s.c.document.hidden=true;
+  await s.c.window.__ucrApplyNativeCameraIntent();
+  s.c.document.hidden=false;
+  await s.c.window.__ucrApplyNativeCameraIntent();
+  await s.step(1);
+  assert.equal(h.last.cameraRecovery.tcpFloorReturn,false);
+  assert.equal(s.cameraActive,false);
+  await s.step(2);
+  assert.equal(s.cameraActive,true,"ordinary readiness remains available");
 });
 
 await check("TCP restart must pay the actual frame and repair ledger, not the former fixed 32k estimate",async()=>{
