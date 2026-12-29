@@ -1550,6 +1550,12 @@ await check("first NetEq startup adjustment keeps the already-admitted 24k pictu
       assert.equal(q.cameraArbiter.speechCarriesBase, true);
       assert.equal(q.videoFps, 8, JSON.stringify({cadence:q.cadenceProof, arbiter:q.cameraArbiter, voice:h.voice, neteq:h.neteq.last}));
       assert.equal(q.cadenceProof.startupAdjustment, true);
+      assert.equal(q.cadenceProof.visualPlanMode, "startup-adjustment");
+      const wire = q.cadenceProof.wirePlan;
+      assert.equal(wire.fits, true); assert.equal(wire.payloadBps, 24000);
+      assert.ok(wire.voiceBps >= q.cameraArbiter.baseVoiceReserve && wire.voiceBps >= h.voice.measuredWireBps);
+      assert.equal(wire.requiredBps, wire.voiceBps + wire.payloadBps + wire.framingBps + wire.repairReserveBps);
+      assert.equal(q.cadenceProof.recoveryEstimate.frameIntervalMs, 125);
       assert.equal(h.voice.ptime, 20, "the cadence does not borrow voice packetization budget");
       const applied = s.changes.filter(x => x.kind === "video").at(-1);
       assert.equal(applied.maxFramerate, 8); assert.equal(applied.maxBitrate, 24000);

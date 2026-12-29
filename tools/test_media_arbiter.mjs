@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { Mode, normalizeMetrics, observeSpeech, stepArbiter, baseCadence, cleanPlayoutForLatency } from
+import { Mode, normalizeMetrics, observeSpeech, stepArbiter, baseCadence, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
+  createCameraWireBudget, planVisualCadence } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
 const raw = Object.freeze({
@@ -55,6 +56,66 @@ assert.equal(baseCadence({...repairedCadence,preserveProvenHigh:true}),15);
 assert.equal(baseCadence({...repairedCadence,preserveProvenHigh:true,appliedFps:8}),8);
 assert.equal(baseCadence({...repairedCadence,preserveProvenHigh:true,bwe:200000}),10);
 assert.equal(baseCadence({...repairedCadence,preserveProvenHigh:true,repairing:false,moderateReceive:true}),8);
+// A single budget accounts for planned/measured speech, media payload,
+// per-frame envelope and the existing fixed reserve. Admission and cadence
+// must agree on their cost arithmetic, while preserving their policy shares.
+const rawBudget = {bwe:239039,share:.75,voiceReserveBps:115200,
+  videoPayloadBps:24000,framingBps:8*2560,repairReserveBps:4000};
+const wire = evaluateMediaWireBudget(rawBudget);
+assert.equal(wire.requiredWireBps,163680);
+assert.equal(wire.availableWireBps,179279.25);
+assert.equal(wire.ok,true);
+assert.equal(wire.headroomBps,15599.25);
+for (const patch of [{bwe:null},{bwe:NaN},{voiceReserveBps:null},{videoPayloadBps:-1},
+  {framingBps:Infinity},{repairReserveBps:-1},{share:0},{share:1.1}])
+  assert.equal(evaluateMediaWireBudget({...rawBudget,...patch}).ok,false);
+const baseAdmission = evaluateBaseCameraWire({bwe:239039,voiceReserveBps:115200,active:true,speechHealthy:true});
+assert.equal(baseAdmission.requiredWireBps, evaluateMediaWireBudget({bwe:239039,share:.88,
+  voiceReserveBps:115200,videoPayloadBps:24000,framingBps:4000,repairReserveBps:0}).requiredWireBps);
+const measuredBudget=createCameraWireBudget({bwe:239039,voiceReserveBps:115200,overheadPerFrameBps:2560});
+const planInput={budget:measuredBudget,target:1,payloadBps:24000,baseAdmitted:true,boundedPicture:true,
+  appliedFps:12,startupMotionFps:12,startupCameraFps:8,earnedCadence:15,motionCeiling:15,primedLimit:5,rttMs:180};
+const firstAdjustment=planVisualCadence({...planInput,startupAdjustment:true});
+assert.equal(firstAdjustment.lowFps,8);assert.equal(firstAdjustment.payloadBps,24000);
+assert.equal(firstAdjustment.mode,"startup-adjustment");assert.equal(firstAdjustment.wire.fits,true);
+assert.equal(firstAdjustment.wire.voiceBps,115200);assert.equal(firstAdjustment.wire.framingBps,20480);
+assert.equal(firstAdjustment.wire.repairReserveBps,4000);assert.equal(firstAdjustment.recovery.framePlusRttEstimateMs,305);
+// An adverse hold is an upper bound even when a separate clean/planned
+// reward path requests 15. In particular no wide-payload increase can bypass it.
+const reward={...planInput,cadenceAdmission:true,motionCadence:true,baseEvidence:{videoLoss:0,speechLoss:0},
+  primedLimit:10,startupAdjustment:true,appliedFps:6};
+for(const hold of ["mixedBase","sparseVideoRetained","receiveHold"]){
+  const chosen=planVisualCadence({...reward,[hold]:true});
+  assert.ok(chosen.lowFps<=6,hold);assert.equal(chosen.startupAdjustmentFps,5,hold);
+  assert.equal(chosen.payloadBps,24000);assert.equal(chosen.wire.fits,true);
+}
+const wideBudget=createCameraWireBudget({bwe:320000,voiceReserveBps:100000,overheadPerFrameBps:2560});
+const wide={...reward,budget:wideBudget,baseAdmitted:false,boundedPicture:false,payloadBps:100000,wideAdmitted:true,wideFallbackCap:100000};
+const expanded=planVisualCadence(wide);
+assert.equal(expanded.wideFps,15);assert.equal(expanded.mode,"wide-earned");
+assert.ok(expanded.payloadBps>=24000&&expanded.payloadBps<=100000);assert.equal(expanded.wire.fits,true);
+assert.equal(expanded.wire.requiredBps,expanded.wire.voiceBps+expanded.wire.payloadBps+expanded.wire.framingBps+expanded.wire.repairReserveBps);
+const wideHold=planVisualCadence({...wide,receiveHold:true});
+assert.equal(wideHold.wideFps,null);assert.equal(wideHold.payloadBps,24000);assert.ok(wideHold.lowFps<=6);
+const paused=planVisualCadence({...wide,target:0,baseAdmitted:true,wideAdmitted:true});
+assert.equal(paused.wideFps,null);assert.equal(paused.lowFps,5);assert.equal(paused.wire,null);assert.equal(paused.recovery,null);
+const unknown=planVisualCadence({...planInput,budget:createCameraWireBudget({bwe:NaN,voiceReserveBps:115200,overheadPerFrameBps:2560}),startupAdjustment:true});
+assert.equal(unknown.lowFps,5);assert.equal(unknown.wire.fits,false);assert.equal(unknown.wire.headroomBps,null);
+const tight=planVisualCadence({...planInput,budget:createCameraWireBudget({bwe:150000,voiceReserveBps:115200,overheadPerFrameBps:2560}),startupAdjustment:true});
+assert.equal(tight.lowFps,5);assert.equal(tight.wire.fits,false);assert.ok(tight.wire.headroomBps<0);
+// Sweep estimates and overhead; 5 fps is the existing admitted baseline
+// fallback, not an assertion that the stricter motion budget fits.
+for (const overhead of [2560,3200,4096]) for (const voice of [80000,115200,160000]) {
+  let last=5;
+  for(let bwe=100000;bwe<=500000;bwe+=1000){
+    const budget=createCameraWireBudget({bwe,voiceReserveBps:voice,overheadPerFrameBps:overhead});
+    const p=planVisualCadence({...planInput,budget,startupAdjustment:true});
+    assert.ok(p.lowFps>=last&&p.lowFps<=8);last=p.lowFps;
+    if(p.lowFps>5) assert.equal(p.wire.fits,true,JSON.stringify(p));
+    assert.equal(p.wire.voiceBps,voice);
+  }
+}
+
 const recoveredPlayout={discarded:0,concealedTotalPct:0,jitterMs:8,jbMinimumMs:15};
 assert.equal(cleanPlayoutForLatency(recoveredPlayout,{}),true);
 for(const patch of [{discarded:1},{concealedTotalPct:1},{jitterMs:11},{jbMinimumMs:null},{jbMinimumMs:21}])
