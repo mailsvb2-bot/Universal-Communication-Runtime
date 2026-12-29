@@ -41,7 +41,15 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   trace.start();now+=1.234;trace.point('cameraDecision',{loss:0.0058,tier:0,reason:'motion-sample',token:'SUPERSECRET',ip:'185.100.10.1',network:'bad secret string',bwe:472});
   trace.diagnostic('Network suspension; secret: SUPERSECRET','lifecycle');
   trace.sample({samples:7,last:{bweKbps:265,rttMs:180,sourceVideoDelta:3,encodedVideoDelta:0,sealedVideoDelta:0,openedVideoDelta:2,openedAudioDelta:45,cameraIntent:true,videoEncodingActive:false,pair:'succeeded',audioReportFresh:true,sfuAudioStallMs:0},audio:{freshPlayout:true,sampledNetEq:true,gapMs:100},quality:{appliedCameraCapBps:16000,videoFps:2,cameraArbiter:{baseVeto:'remote-speech'},videoSendDelayMs:12},video:{decodedFps:5},voice:{measuredWireBps:102522},neteq:{last:{concealedPct:4.68}}});
+  assert.equal(trace.mark('wifi-to-mobile','before'),true);
+  assert.equal(trace.mark('vpn-enable','after'),true);
+  assert.equal(trace.mark('wifi-to-mobile','verified'),false);
+  assert.equal(trace.mark('SUPERSECRET','before'),false);
+  assert.equal(trace.mark('variable-network','before',1,5,180,true),true);
+  assert.equal(trace.mark('variable-network','verified',1,5,180,true),true);
+  assert.equal(trace.mark('variable-network','after',1,5,180,'SUPERSECRET'),false);
   now+=101;timer();trace.stop();trace.point('cameraDecision',{loss:0});
+  assert.equal(trace.mark('vpn-disable','after'),false);
   const out=trace.exportTrace(),event=out.rows.find(r=>r.event==='cameraDecision');
   assert.equal(event.source.file,'webrtc_session.js');assert.equal(event.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf('decisionContextHold:!!decisionContextHold};')).split('\n').length);
   assert.equal(event.reason,'motion-sample');assert.equal(event.loss,.006);assert.ok(Math.abs(event.ms-1.234)<1e-6);assert.equal(event.bwe,472);
@@ -51,6 +59,11 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   assert.equal(sample.bweKbps,265);assert.equal(sample.rtt,180);assert.equal(sample.captureDelta,3);assert.equal(sample.encodedDelta,0);
   assert.equal(sample.sealedVideoDelta,0);assert.equal(sample.openedAudio,45);assert.equal(sample.cap,16000);assert.equal(sample.reason,'remote-speech');
   assert.equal(sample.measuredWireBps,102522);assert.equal(sample.audioReportFresh,true);assert.equal(sample.phase,'succeeded');
+  const marked=out.rows.filter(r=>r.event==='scenario-marker');
+  assert.equal(marked.length,4);assert.ok(marked.every(r=>r.source===null));
+  assert.equal(marked[0].markerOrigin,'operator');assert.equal(marked[0].configuredRttMs,null);
+  assert.equal(marked[2].markerOrigin,'fixture');assert.equal(marked[2].configuredRttMs,180);
+  assert.equal(marked[2].affected,true);
   assert.equal(sets,1);assert.equal(clears,1);assert.equal(out.active,false);assert.equal(out.rows.filter(r=>r.event==='cameraDecision').length,1);
   assert.ok(out.rows.some(r=>r.event==='cached-counters'&&r.delta===102.234));
 });

@@ -330,6 +330,10 @@ AUDIO_PROGRESS_INTERVALS = re.compile(r"stable_audio_progress_intervals=")
 
 
 def fixture_profile(label):
+    if label in {"udp-variable-a", "udp-variable-b", "udp-variable-both"}:
+        return "variable_network"
+    if label in {"relay-variable-a", "relay-variable-b", "relay-variable-both"}:
+        return "variable_transport"
     if label in {"udp-default","tcp-default","tls-default"}:
         return "clean"
     if label in {"udp-1-40-1","udp-3-100-1"}:
@@ -447,7 +451,7 @@ def fixture_trial(label, log, exit_code, sha):
                 if not turns or pending is not None or "audio_progress_intervals" in turns[-1]:
                     raise ValueError("orphaned or duplicate audio distribution")
                 turns[-1]["audio_progress_intervals"]=_audio_progress_metrics(line,match)
-        expected = 4 if label == "tcp-default" else 3 if label in {"tcp-silent-uplink", "tls-default"} else 2
+        expected = 4 if label in {"tcp-default", "udp-variable-a", "udp-variable-b", "udp-variable-both", "relay-variable-a", "relay-variable-b", "relay-variable-both"} else 3 if label in {"tcp-silent-uplink", "tls-default"} else 2
         if exit_code == 0 and (pending is not None or len(turns) != expected or turns[0]["switched"]
                                or any(not row["switched"] for row in turns[1:])):
             raise ValueError("missing exact startup or handover evidence")

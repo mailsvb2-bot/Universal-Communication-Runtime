@@ -10,17 +10,23 @@ import re
 
 MAX_BYTES = 128 * 1024 * 1024
 BROWSER_FILES = {"client.js", "webrtc_session.js", "media_diagnostics.js", "media_arbiter.js"}
-EVENTS = set("""trace-start cached-counters rtp-sample diagnostic-other join leave network-suspension authorization-probe authorization-retry authorization-unavailable local-media-restore-failed interface-change offline online loop-pause ice-verified remote-silent-own-leg-kept ice-verification-timeout ice-server-error selected-path uplink-stalled path-stalled path-degraded audio-receive-stalled audio-receive-resumed receive-stalled receive-resumed remote-silent video-tier voice-packetization remote-video-state offer-received answer-ready ice-connected e2ee-active first-frame mls-admitted call-state media-retired controlBegin controlResult suspendRequest suspendCommit restoreAttempt heartbeatBegin heartbeatAdmitted heartbeatFailure networkHint foregroundChange voiceReanswer rtpOwner cameraDecision routeDecision framePresented speechQuorum cameraBudget cameraHold""".split())
-NUMBERS = set("""bwe rtt tier cap fps ptime loss videoLoss concealment buffer audioGap wire sent received openedAudio openedVideo sealedAudio sealedVideo rendered presented observed consentAge status deadline budget attempts since age duration sample delta audioRate videoRate ratio queueMs discarded visibleGap captureLevel bweKbps wireKbps measuredWireBps captureDelta encodedDelta sealedVideoDelta sfuAudioDelta sfuAudioStallMs decodedFps receivedKbps videoSendDelayMs routeBaselineRttMs""".split())
-BOOLEANS = set("""hidden freshPlayout routeAlive pairChanged ownLegAlive unhealthy authenticatedMissing wanted fired cameraIntent localHealthy wireFits active enabled suspended transient ready inProgress measured continuousVoice held paused audioReportFresh videoReportFresh cameraMuted encodingActive sampledNetEq routeAdvanced""".split())
+EVENTS = set("""trace-start scenario-marker cached-counters rtp-sample diagnostic-other join leave network-suspension authorization-probe authorization-retry authorization-unavailable local-media-restore-failed interface-change offline online loop-pause ice-verified remote-silent-own-leg-kept ice-verification-timeout ice-server-error selected-path uplink-stalled path-stalled path-degraded audio-receive-stalled audio-receive-resumed receive-stalled receive-resumed remote-silent video-tier voice-packetization remote-video-state offer-received answer-ready ice-connected e2ee-active first-frame mls-admitted call-state media-retired controlBegin controlResult suspendRequest suspendCommit restoreAttempt heartbeatBegin heartbeatAdmitted heartbeatFailure networkHint foregroundChange voiceReanswer rtpOwner cameraDecision cameraWaitReport cameraWaitReadiness routeDecision framePresented speechQuorum cameraBudget cameraHold""".split())
+NUMBERS = set("""bwe rtt tier cap fps ptime loss videoLoss concealment buffer audioGap wire sent received openedAudio openedVideo sealedAudio sealedVideo rendered presented observed consentAge status deadline budget attempts since age duration sample delta audioRate videoRate ratio queueMs discarded visibleGap captureLevel bweKbps wireKbps measuredWireBps captureDelta encodedDelta sealedVideoDelta sfuAudioDelta sfuAudioStallMs decodedFps receivedKbps videoSendDelayMs routeBaselineRttMs turn configuredLossPct configuredRttMs localReceiveLoss receiveLost receiveReceived receiveElapsed localConcealedPct deliveryRatio deliveryAgeMs severeTicks cleanReports waitElapsedMs waitRemainingMs""".split())
+BOOLEANS = set("""hidden freshPlayout routeAlive pairChanged ownLegAlive unhealthy authenticatedMissing wanted fired cameraIntent localHealthy wireFits active enabled suspended transient ready inProgress measured continuousVoice held paused audioReportFresh videoReportFresh cameraMuted encodingActive sampledNetEq routeAdvanced affected remoteHealthy receiveExact queuePressure lossPressure lossUncertain remoteFresh remoteEcho""".split())
+FIXTURE_SCENARIOS = set("fixture-baseline relay-retire silent-uplink silent-downlink lost-sdp-reply https-isolation variable-network https-down https-up quiet-source relay-sequence-udp relay-sequence-tcp relay-sequence-tls".split())
+OPERATOR_SCENARIOS = set("wifi-to-mobile mobile-to-wifi wifi-change vpn-enable vpn-disable vpn-change bad-network network-recovery airplane-on airplane-off tunnel-enter tunnel-exit background foreground screen-lock screen-unlock headset-change camera-toggle microphone-toggle device-load audio-problem video-problem".split())
 ENUMS = {
+    "scenario": FIXTURE_SCENARIOS | OPERATOR_SCENARIOS,
+    "stage": {"before", "after", "verified"},
+    "markerOrigin": {"fixture", "operator"},
     "phase": set("idle ice-restart peer-rebuild backoff verify pending admitted waiting_room closed connected checking failed disconnected completed in-progress succeeded new audio video transport-error timeout cancelled headers-ok http-denied http-server-error http-rejected".split()),
-    "reason": set("route-owner camera-owner decision-context local-speech remote-speech motion-sample wire-reserve return-window speech-recovery speech-starved hold allow drop return base-picture tier background encoder-cpu adaptive none transport-silence unknown no-extra no-admission base-veto slide-mode hold-verified-gap hold-receive-interruption hold-loss-boundary hold-report-gap hold-wire-dip resume-floor pocket-hidden-audio-only thermal-throttling-guard rural-slides wire-budget healthy loss-protects-short-packets".split()),
+    "reason": set("route-owner camera-owner decision-context local-speech remote-speech motion-sample wire-reserve return-window speech-recovery speech-starved hold allow drop return base-picture tier background encoder-cpu adaptive none transport-silence unknown no-extra no-admission base-veto slide-mode hold-verified-gap hold-receive-interruption hold-loss-boundary hold-report-gap hold-wire-dip resume-floor pocket-hidden-audio-only thermal-throttling-guard rural-slides wire-budget healthy loss-protects-short-packets report readiness clean-return pressure speech-or-budget route delivery".split()),
     "network": set("wifi cellular ethernet vpn bluetooth wimax none other unknown".split()),
     "relay": set("udp tcp tls relay turn-reported unknown unverified unverified-relay-traffic host srflx prflx".split()),
     "op": set("heartbeat start restart answer close roster subscriptions".split()),
     "state": set("flowing hidden absent not-subscribed render-stalled decode-stalled sender-starved remote-video-paused source-unconfirmed normal warning congested advancing flat unknown AUDIO_ONLY_LOCKED AUDIO_ONLY_HOLD BASE_24K ADAPTIVE_HD SLIDE_1FPS TUNNEL_HOLD RURAL_SLIDE_05FPS".split()),
 }
+ENUMS["veto"] = ENUMS["reason"]
 SFU_EVENTS = {"Ingress", "Egress", "RouteDrop", "RouteRefresh", "Pacing", "Transport", "ReceiverReport", "ReceiptDispatch", "FixtureLink"}
 SFU_PATH = re.compile(r"(?:crates/ucr-webrtc/)?src/(?:field_trace\.rs|e2ee_bridge\.rs|rtp_forward/(?:mod|history|feedback|twcc)\.rs)")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -77,6 +83,19 @@ def browser_trace(path, label):
             if type(line) is not int or type(col) is not int or type(bound) is not int or not 1 <= line <= bound or col < 1:
                 raise ValueError("browser source outside manifest")
             source = {"file": file, "line": line, "column": col}
+        if original["event"] == "scenario-marker":
+            values = clean_values(original)
+            scenario, stage, origin = (values.get(key) for key in ("scenario", "stage", "markerOrigin"))
+            if source is not None or not stage or (
+                origin == "fixture" and (scenario not in FIXTURE_SCENARIOS or type(values.get("turn")) is not int
+                    or not 0 <= values["turn"] <= 1000 or values.get("configuredLossPct") not in (0, 1, 3, 5)
+                    or type(values.get("configuredRttMs")) is not int or not 0 <= values["configuredRttMs"] <= 400
+                    or type(values.get("affected")) is not bool)
+            ) or (
+                origin == "operator" and (scenario not in OPERATOR_SCENARIOS or stage == "verified"
+                    or any(values.get(k) is not None for k in ("turn", "configuredLossPct", "configuredRttMs", "affected")))
+            ) or origin not in ("fixture", "operator"):
+                raise ValueError("invalid scenario marker")
         rows.append({"stream": label, "sequence": i, "local_ms": original["ms"],
                      "wall_ms": data["wallStartUnixMs"] + original["ms"],
                      "event": original["event"], "source": source, "values": clean_values(original)})
@@ -160,7 +179,9 @@ def gap_stats(rows):
                 prior_cap = cap
     return {"frames": len(frame_ms), "max_observed_callback_gap_ms": worst, "max_reported_audio_gap_ms": max(audio, default=None),
             "cached_timer_gaps_over_500_ms": [{"local_ms": r["local_ms"], "delta_ms": r["values"]["delta"], "hidden": r["values"].get("hidden")} for r in pauses],
-            "planned_camera_changes": changes, "applied_camera_changes": applied, "events": dict(Counter(r["event"] for r in rows))}
+            "planned_camera_changes": changes, "applied_camera_changes": applied,
+            "scenario_markers": [{"local_ms":r["local_ms"], **r["values"]} for r in rows if r["event"] == "scenario-marker"],
+            "events": dict(Counter(r["event"] for r in rows))}
 
 
 
@@ -173,21 +194,34 @@ def gap_windows(browser_rows, all_rows, same_host, links):
     for gap, start, end in sorted(gaps,key=lambda x:x[0],reverse=True)[:100]:
         events = all_rows[bisect_left(times,start["timeline_ms"]-250):bisect_right(times,end["timeline_ms"]+250)]
         focus = []
+        peer_focus = []
         counts = Counter()
         for row in events:
+            detail = {"local_ms":row["local_ms"],"timeline_ms":row["timeline_ms"],"event":row["event"],
+                      "source":row["source"],"values":row["values"]}
             if row["stream"] == start["stream"] and (row["event"] not in ("cached-counters","framePresented") or
                     (row["values"].get("delta") or 0)>500):
-                focus.append({"local_ms":row["local_ms"],"event":row["event"],"source":row["source"],"values":row["values"]})
-            elif same_host and row["stream"] == "SFU" and row["event"] in ("Ingress","Egress","RouteDrop","ReceiverReport","ReceiptDispatch"):
+                focus.append(detail)
+            elif row["stream"] in ("A","B") and row["stream"] != start["stream"] and row["event"] in (
+                    "scenario-marker","rtp-sample","cameraDecision","cameraWaitReport","cameraWaitReadiness","video-tier","routeDecision","speechQuorum",
+                    "cameraBudget","cameraHold","selected-path","networkHint","heartbeatFailure","network-suspension",
+                    "foregroundChange","ice-verified","ice-verification-timeout","rtpOwner","media-retired"):
+                # Sender-side evidence is critical when the receiving browser
+                # stops rendering. Clock order across physical devices is approximate.
+                peer_focus.append(detail)
+            elif same_host and row["stream"] == "SFU" and row["event"] in ("Ingress","Egress","RouteDrop","ReceiverReport","ReceiptDispatch","Pacing","Transport","RouteRefresh"):
                 route = row["route"]
                 if start["timeline_ms"] <= row["timeline_ms"] <= end["timeline_ms"]:
-                    kind = row["values"]["a"] if row["event"] in ("Ingress","Egress") else -1
-                    counts[(row["event"],links.get(route[0],str(route[0])),links.get(route[1],str(route[1])),kind)] += 1
+                    kind = row["values"]["a"] if row["event"] in ("Ingress","Egress","Pacing","RouteRefresh") else -1
+                    outcome = ("transmitted" if row["values"]["b"] == 1 else "not-transmitted") if row["event"] == "Egress" else "observed"
+                    counts[(row["event"],links.get(route[0],str(route[0])),links.get(route[1],str(route[1])),kind,outcome)] += 1
         windows.append({"observed_callback_gap_ms":gap,"start_local_ms":start["local_ms"],"end_local_ms":end["local_ms"],
                         "source":end["source"],"nearby_browser_events":focus[:150],
                         "nearby_events_truncated":len(focus)>150,
-                        "same_host_sfu_window_counts":[{"event":kind,"from":src,"to":dst,"media_kind":media,"count":n}
-                            for (kind,src,dst,media),n in sorted(counts.items())] if same_host else None})
+                        "nearby_peer_events":peer_focus[:150],"peer_events_truncated":len(peer_focus)>150,
+                        "peer_clock_same_host":same_host,
+                        "same_host_sfu_window_counts":[{"event":kind,"from":src,"to":dst,"media_kind":media,"outcome":outcome,"count":n}
+                            for (kind,src,dst,media,outcome),n in sorted(counts.items())] if same_host else None})
     return {"total_gaps_over_500_ms": len(gaps), "largest_windows": windows,
             "note":"Whole trace includes startup/handover. These are time correlations, not causal proof. Full timeline retains every validated observation."}
 

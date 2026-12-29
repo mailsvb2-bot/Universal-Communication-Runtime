@@ -74,17 +74,71 @@ Normal binaries have no SFU trace calls or writer.
 
 ## Three-way trace review of an actual isolated call
 
-The diagnostic PR Browser Compatibility job runs two additional **real
-synthetic browser calls**, clean UDP and 5% loss / 180 ms RTT, on the same
-isolated local-only TURN and encrypted RTP fixture as the original matrix.
-No original media check is removed or relaxed. It compiles the separate
-SFU field-trace feature, instruments a temporary browser asset overlay,
-records both browser endpoints and writes a local SFU file; on a failed
-media check it preserves whatever evidence was actually obtained. It
-requires complete trace evidence, including authenticated fixture video
-callbacks and successfully forwarded audio/video in both linked directions,
-for a successful diagnostic pass. Synthetic acceptance does not prove a
-physical Android/iOS device or production behavior.
+The diagnostic PR Browser Compatibility workflow runs all nineteen existing
+fixture profiles with full source-bound tracing, plus three variable-network and three mixed-transport
+profiles (25 total) in five independent shards, not two smoke tests. Every
+case uses a real encrypted two-browser synthetic call and isolated loopback
+TURN. The ordinary browser media gate remains unchanged and independent.
+
+- TCP: ordinary route loss on either side and both sides; repeat silent uplink,
+  two separate silent downlink/140 ms trials, long passive recovery.
+- UDP/TLS: clean UDP; TLS → UDP → TLS; lost SDP response; HTTPS control fault
+  isolated from media; the quiet-but-live microphone check.
+- UDP loss/RTT: every 1%, 3%, 5% × 40, 100, 180 ms pair; independent severe
+  5%/180 ms repeated call. These are configured impairments, not inferred
+  device radio conditions.
+- Variable networks: within one continuous call, separately on endpoint A,
+  endpoint B and both endpoints, replace clean → worse → severe → clean routes.
+  A/B are 3%/100 ms then 5%/180 ms; both uses 1%/40 ms then 3%/100 ms on each
+  independent leg (loss and delays can compound). The fixture requires actual
+  dropped RTP evidence on every changed impaired leg.
+- Mixed TURN transports: UDP → TCP → TLS → UDP in the same call on A, B and
+  both endpoints; the fixture verifies the actually selected protocol on each
+  side at every step. This models transport fallback, not an actual VPN.
+
+The test-only matrix verifies the exact route-change sequence, each endpoint's
+before/after/verified markers, numeric media gates and all three traces.
+One profile failure never skips another; a failed, missing or incomplete
+trace remains red. Each shard uploads distinct synthetic artifacts with a
+matrix result, numeric evidence and per-call three-way timeline. No user
+call content or physical-device trace is automatically uploaded.
+The **500 ms video / 350 ms audio hard limits remain unchanged**.
+A loopback relay change does not constitute a real Wi-Fi, cellular or VPN test.
+
+## Physical device field protocol
+
+Use the isolated diagnostic build and trace both endpoints. In Diagnostics
+choose a fixed scenario and click **Метка: перед действием** before changing
+an OS setting or network; click **Метка: после действия** after returning
+to the browser. The trace labels these as operator annotations, never
+verified network facts. The browser's measured network hints, actual ICE
+pair/relay state, end-to-end media counters and SFU route data independently
+show what happened. When the OS suspends the browser, no false observations
+are inserted. The application does not access VPN settings, SSIDs, location,
+credentials or network addresses.
+
+Run the following on A alone, B alone, and both endpoints (simultaneous
+where meaningful), keeping the same call alive:
+
+| Initial condition | Action / return path |
+| --- | --- |
+| Stable Wi-Fi | switch to cellular, then Wi-Fi; switch between Wi-Fi networks |
+| Cellular | enter/leave poor coverage or tunnel; Wi-Fi recovery |
+| Wi-Fi, then cellular | VPN off → on → off, then change network with VPN on |
+| VPN on | change permitted VPN route, disconnect/reconnect VPN |
+| Wi-Fi and cellular | full outage/airplane on → off; short and sustained outage |
+| One endpoint | background/foreground, screen lock/unlock, headset change |
+| Either endpoint | camera or microphone toggle; ordinary CPU/device load |
+
+Use configured test accounts, ordinary user controls, and an isolated
+runtime. Repeat with supported Android, iOS and desktop browsers/devices.
+Keep an audible two-way test conversation or synthetic source and check both
+directions of sound, camera, first-frame and post-recovery continuity.
+If an audio/video problem occurs, mark it immediately when possible.
+Record what was actually performed; no synthetic marker or CI status proves
+a real radio/VPN handover. Never enable the test recorder on the ordinary
+production gateway or runtime. Preserve local trace files for review;
+separate consent is needed before sharing them outside the test participants.
 
 The v2 SFU trace appends two process-local anonymous endpoint ordinals.
 They are zero where unavailable and are never derived from account or

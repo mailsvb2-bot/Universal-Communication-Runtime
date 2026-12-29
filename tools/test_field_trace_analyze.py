@@ -65,6 +65,30 @@ class TraceReviewTests(unittest.TestCase):
             self.assertIn("skew unknown", report["clock_alignment"])
             self.assertTrue(any(r["stream"] == "A" and abs(r["timeline_ms"] - 10) < 0.01 for r in timeline))
 
+    def test_manual_and_fixture_markers_keep_only_typed_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            browser_file(directory, 1)
+            sfu_file(directory)
+            path = directory / "browser-0.json"
+            data = json.loads(path.read_text())
+            data["rows"].append({"n":7,"ms":702,"event":"scenario-marker","source":None,
+                                 "scenario":"vpn-enable","stage":"before","markerOrigin":"operator",
+                                 "token":"PRIVATE_TOKEN"})
+            data["rows"].append({"n":8,"ms":703,"event":"scenario-marker","source":None,
+                                 "scenario":"variable-network","stage":"after","markerOrigin":"fixture",
+                                 "turn":1,"configuredLossPct":5,"configuredRttMs":180,"affected":True})
+            path.write_text(json.dumps(data))
+            report, timeline = analyze(directory, same_host=True)
+            self.assertEqual(report["browser_A"]["scenario_markers"][0]["scenario"], "vpn-enable")
+            self.assertEqual(report["browser_A"]["scenario_markers"][1]["configuredRttMs"], 180)
+            self.assertNotIn("PRIVATE_TOKEN", json.dumps(timeline))
+            data["rows"][-2]["stage"] = "verified"
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "invalid scenario marker"):
+                analyze(directory, same_host=True)
+
     def test_mismatched_sha_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

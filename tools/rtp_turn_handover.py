@@ -875,6 +875,23 @@ def handover_changes(transport, *, hold, silent, rtt_ms, passive, repeat):
     return [(0, 1)] if hold else [(0,), (1,), (0, 1)]
 
 
+def trace_network_sequence_plan(scope):
+    """Diagnostic-only route replacements: stable, poor, severe, restored."""
+    sides = {"a": (0,), "b": (1,), "both": (0, 1)}
+    if scope not in sides:
+        raise ValueError("invalid trace network sequence")
+    # Simultaneous impairment of two independently routed endpoints can compound
+    # loss/delay; use a different explicit profile rather than calling it 5%.
+    profiles = (None, (1, 40), (3, 100), None) if scope == "both" else (None, (3, 100), (5, 180), None)
+    return [sides[scope]] * 3, profiles
+
+
+def mark_fixture(page, scenario, stage, turn, loss=0, rtt=0, affected=False):
+    if not page.evaluate("""args=>globalThis.__ucrFieldTrace.mark(...args)""",
+                         [scenario, stage, turn, loss, rtt, affected]):
+        raise AssertionError("diagnostic scenario marker rejected")
+
+
 class SampleHistory:
     """Transfer each retained sample once. Keep the same rolling evidence per endpoint."""
 
@@ -949,6 +966,24 @@ def run():
     impairment = UdpMediaImpairment(loss_pct, rtt_ms) if loss_pct else None
     changes = handover_changes(transport, hold=hold, silent=silent, rtt_ms=0 if impairment else rtt_ms,
                                passive=passive, repeat=repeat)
+    sequence = os.getenv("UCR_TEST_TRACE_NETWORK_SEQUENCE", "")
+    sequence_profiles = ()
+    sequence_links = {}
+    if sequence:
+        if (os.getenv("UCR_ENABLE_FIELD_TRACE_TEST") != "1" or not os.getenv("UCR_FIXTURE_FIELD_TRACE_DIR")
+                or transport != "udp" or isolate_https or lose_sdp or hold or silent or passive or repeat or impairment or rtt_ms):
+            raise ValueError("network sequence requires the otherwise clean, opt-in field-trace UDP fixture")
+        changes, sequence_profiles = trace_network_sequence_plan(sequence)
+        sequence_links = {(side, index): UdpMediaImpairment(*profile)
+                          for side in changes[0] for index, profile in enumerate(sequence_profiles) if profile is not None}
+    relay_sequence = os.getenv("UCR_TEST_TRACE_RELAY_SEQUENCE", "")
+    relay_protocol_sequence = ("udp", "tcp", "tls", "udp")
+    if relay_sequence:
+        if (os.getenv("UCR_ENABLE_FIELD_TRACE_TEST") != "1" or not os.getenv("UCR_FIXTURE_FIELD_TRACE_DIR")
+                or transport != "udp" or isolate_https or lose_sdp or hold or silent or passive or repeat
+                or impairment or rtt_ms or sequence):
+            raise ValueError("relay sequence requires the otherwise clean, opt-in field-trace UDP fixture")
+        changes, _ = trace_network_sequence_plan(relay_sequence)
     drops = [threading.Event() for _ in changes]
     with contextlib.ExitStack() as stack:
         server_port, credential = stack.enter_context(relay(0))
@@ -962,7 +997,7 @@ def run():
         executable = shutil.which("chromium") or shutil.which("google-chrome")
         browser_env = dict(os.environ)
         tls = None
-        if transport == "tls" or isolate_https:
+        if transport == "tls" or isolate_https or relay_sequence:
             home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             tls = create_test_tls(home)
             browser_env |= {"HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share"),
@@ -988,11 +1023,14 @@ def run():
         allocations = [[], []]
         for side, page in enumerate(pages):
             urls = []
-            protocols = browser_relay_protocols(transport, 1 + sum(side in pair for pair in changes))
+            protocols = (list(relay_protocol_sequence) if relay_sequence and side in changes[0]
+                         else browser_relay_protocols(transport, 1 + sum(side in pair for pair in changes)))
             for n, protocol in enumerate(protocols):
                 allocation = stack.enter_context(contextlib.ExitStack())
                 port, password = allocation.enter_context(relay(1 + 4 * side + n, tls if protocol == "tls" else None))
-                if side == 0 and impairment is not None:
+                if (side, n) in sequence_links:
+                    port = allocation.enter_context(udp_test_link(port, sequence_links[(side, n)]))
+                elif side == 0 and impairment is not None:
                     port = allocation.enter_context(udp_test_link(port, impairment))
                 elif side == 0 and (rtt_ms or (silent and n < len(changes))):
                     drop = drops[n] if silent and n < len(changes) else threading.Event()
@@ -1017,7 +1055,17 @@ def run():
 
         histories = {page: SampleHistory() for page in pages}
         for turn, changed in enumerate([(), *changes]):
-            for page in pages:
+            active_links = [sequence_links[(side, turn)] for side in changed if (side, turn) in sequence_links]
+            if sequence:
+                loss_pct, rtt_ms = sequence_profiles[turn] or (0, 0)
+                impairment = active_links[0] if active_links else None
+            scenario = ("relay-sequence-" + relay_protocol_sequence[turn] if relay_sequence else
+                        "variable-network" if sequence else "fixture-baseline" if not changed else
+                        "silent-downlink" if downlink else "silent-uplink" if uplink else
+                        "lost-sdp-reply" if lose_sdp else "https-isolation" if isolate_https else "relay-retire")
+            for side, page in enumerate(pages):
+                if trace_directory is not None:
+                    mark_fixture(page, scenario, "before", turn, loss_pct, rtt_ms, side in changed)
                 page.evaluate("async turn=>{handover.beginMeasurement(turn);await handover.stats();}", turn)
             start = time.monotonic()
             if changed:
@@ -1042,6 +1090,9 @@ def run():
                     pages[0].wait_for_timeout(160)
                     for side in changed:
                         pages[side].evaluate("handover.notify()")
+                if trace_directory is not None:
+                    for side in changed:
+                        mark_fixture(pages[side], scenario, "after", turn, loss_pct, rtt_ms, True)
             baseline = None
             verified_route_recovery = None
             traced = -1
@@ -1093,6 +1144,10 @@ def run():
                     if lose_sdp and changed and stats[0]["answerRetries"] != 1:
                         raise AssertionError("answer acknowledgement loss or exact retry not observed")
                     selected = [row["relayProtocol"] for row in stats]
+                    if relay_sequence:
+                        expected = [relay_protocol_sequence[turn] if side in changes[0] else "udp" for side in range(2)]
+                        if selected != expected:
+                            raise AssertionError("diagnostic transport sequence did not select the expected relay protocols")
                     if changed:
                         for endpoint, row in enumerate(stats):
                             print("transition_stages=" + json.dumps(dict(
@@ -1107,6 +1162,9 @@ def run():
                     if changed:
                         print("verified_route_recovery="+json.dumps(verified_route_recovery_result(verified_route_recovery)),
                               file=sys.stderr)
+                    if trace_directory is not None:
+                        for side, page in enumerate(pages):
+                            mark_fixture(page, scenario, "verified", turn, loss_pct, rtt_ms, side in changed)
                     break
                 pages[0].wait_for_timeout(60)
             # Observe the entire stable period continuously on both sides.
@@ -1116,11 +1174,18 @@ def run():
             if https_window:
                 assert_https_code(pages, 204)
                 before_https = [histories[page].poll(page) for page in pages]
+                if trace_directory is not None:
+                    for page in pages:
+                        mark_fixture(page, "https-down", "before", turn, affected=True)
                 control_outage.set()
                 assert_https_code(pages, 503)
+                if trace_directory is not None:
+                    for page in pages:
+                        mark_fixture(page, "https-down", "after", turn, affected=True)
             impairment_baseline = [histories[page].poll(page) for page in pages] if impairment else None
             impairment_counts = impairment.snapshot() if impairment is not None else None
             impairment_payloads = impairment.snapshot_by_payload() if impairment is not None else None
+            sequence_counts = {link: link.snapshot() for link in active_links}
             sfu_before = signal(0, "fixture-counters", {}) if impairment is not None else None
             after = [histories[page].poll(page) for page in pages]
             stable_start = [row["samples"][-1]["t"] for row in after]
@@ -1151,8 +1216,14 @@ def run():
             if https_window:
                 assert_https_code(pages, 503)
                 assert_media_during_https_fault(before_https, after)
+                if trace_directory is not None:
+                    for page in pages:
+                        mark_fixture(page, "https-up", "before", turn, affected=True)
                 control_outage.clear()
                 assert_https_code(pages, 204)
+                if trace_directory is not None:
+                    for page in pages:
+                        mark_fixture(page, "https-up", "after", turn, affected=True)
                 print("https_outage=503 https_recovered=204 av_same_path_both_directions=true", file=sys.stderr)
             print(f"post_recovery_av_ms={observe_ms} direction_maxima={json.dumps(maxima)}", file=sys.stderr)
             frame_intervals = [stable_frame_intervals(row, start, turn)
@@ -1169,6 +1240,12 @@ def run():
                     impairment.effective_loss_by_payload(impairment_payloads)), file=sys.stderr)
             if impairment is not None and changed:
                 print(f"udp_link_evidence={json.dumps(impairment.evidence(impairment_counts))}", file=sys.stderr)
+            if sequence:
+                for side in changed:
+                    link = sequence_links.get((side, turn))
+                    if link is not None:
+                        mark = link.evidence(sequence_counts[link])
+                        print("variable_udp_link_evidence=" + json.dumps(dict(turn=turn, endpoint=side, **mark)), file=sys.stderr)
         # No successful same-build fixture may silently exercise only legacy
         # receipt semantics. Verify actual browser DataChannel delivery on the
         # recovered path *after* continuity measurement, without extending it.
@@ -1181,8 +1258,12 @@ def run():
         # A real, clean UDP call with one quiet (but still live) microphone
         # must keep the actual RTP cadence and both rendered cameras. This
         # separate observation never replaces the spoken-tone handover proof.
-        if transport == "udp" and not (loss_pct or rtt_ms or silent or lose_sdp or isolate_https or passive or repeat):
+        if transport == "udp" and not (sequence or relay_sequence or loss_pct or rtt_ms or silent or lose_sdp or isolate_https or passive or repeat):
+            if trace_directory is not None:
+                mark_fixture(pages[0], "quiet-source", "before", turn, affected=True)
             pages[0].evaluate("handover.quietSource(true)")
+            if trace_directory is not None:
+                mark_fixture(pages[0], "quiet-source", "after", turn, affected=True)
             pages[0].wait_for_timeout(1200)
             before = [histories[page].poll(page) for page in pages]
             quiet_start = [r["samples"][-1]["t"] for r in before]

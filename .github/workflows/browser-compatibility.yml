@@ -388,43 +388,68 @@ jobs:
           if-no-files-found: warn
 
 
-      - name: Record and review actual isolated two-browser and SFU test traces
-        if: ${{ !cancelled() && startsWith(github.head_ref, 'diagnostics/') }}
+  field-trace-matrix:
+    name: isolated-field-trace-${{ matrix.shard }}
+    if: ${{ startsWith(github.head_ref, 'diagnostics/') }}
+    needs: browser-media-bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [tcp, relay, udp-low, udp-high, variable]
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      UCR_MEDIA_TRANSPORT: rtp
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Download exact revision browser media
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ucr-browser-media-${{ github.sha }}
+          path: crates/ucr-realtime-web/static
+      - name: Verify browser media and build the real SFU fixture
+        run: |
+          (cd crates/ucr-realtime-web/static && sha256sum -c SHA256SUMS)
+          rustup show
+          cargo test --locked -p ucr-webrtc --features experimental-native-rtp,field-trace --test rtp_turn_handover --no-run
+      - name: Prepare local-only TURN and browser driver
         shell: bash
+        run: |
+          set -euo pipefail
+          google-chrome --version
+          python3 -m pip install --only-binary=:all: --require-hashes --target "$RUNNER_TEMP/driver" \
+            -r tools/requirements-turn-probe.txt
+          # Extract verified packages without installing or starting a system relay.
+          packages=()
+          command -v turnserver || packages+=(coturn)
+          command -v certutil || packages+=(libnss3-tools)
+          if (( ${#packages[@]} )); then
+            mkdir -p "$RUNNER_TEMP/archives/partial"
+            bash tools/ci_install_apt_packages.sh --download-only \
+              -o "Dir::Cache::archives=$RUNNER_TEMP/archives" "${packages[@]}"
+            for package in "$RUNNER_TEMP"/archives/*.deb; do
+              dpkg-deb --extract "$package" "$RUNNER_TEMP/turn"
+            done
+            echo "$RUNNER_TEMP/turn/usr/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Run every case in this diagnostic shard and keep incomplete evidence
+        shell: bash
+        env:
+          TRACE_SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           export PYTHONPATH="$RUNNER_TEMP/driver"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          export UCR_ENABLE_FIELD_TRACE_TEST=1
-          export UCR_NATIVE_TWCC_DIAGNOSTICS=1 UCR_NATIVE_TWCC_CURRENT_PROOF=1
-          export UCR_TEST_BROWSER_RELAY=udp
-          mkdir -m 700 "$RUNNER_TEMP/field-trace"
-          result=0
-          for profile in clean severe-5-180; do
-            export UCR_TEST_RTP_LOSS_PCT=0 UCR_TEST_RTT_MS=0
-            if [[ "$profile" == severe-5-180 ]]; then
-              export UCR_TEST_RTP_LOSS_PCT=5 UCR_TEST_RTT_MS=180
-            fi
-            export UCR_FIXTURE_FIELD_TRACE_DIR="$RUNNER_TEMP/field-trace/$profile"
-            mkdir -m 700 "$UCR_FIXTURE_FIELD_TRACE_DIR"
-            export UCR_FIELD_TRACE_FILE="$UCR_FIXTURE_FIELD_TRACE_DIR/sfu.tsv"
-            rc=0
-            cargo test --locked -p ucr-webrtc --features experimental-native-rtp,field-trace \
-              --test rtp_turn_handover -- --ignored --nocapture || rc=$?
-            if [[ "$rc" == 0 ]]; then
-              python3 tools/field_trace/analyze.py --directory "$UCR_FIXTURE_FIELD_TRACE_DIR" --same-host --require-complete || result=1
-            else
-              result=1
-              # Keep partial evidence when available; the failed media gate stays red.
-              python3 tools/field_trace/analyze.py --directory "$UCR_FIXTURE_FIELD_TRACE_DIR" --same-host || true
-            fi
-          done
-          exit "$result"
+          command -v turnserver
+          command -v certutil
+          python3 -m unittest tools.test_field_trace_matrix tools.test_field_trace_analyze
+          python3 -m tools.field_trace.matrix --directory "$RUNNER_TEMP/field-trace" --sha "$GITHUB_SHA" --shard "$TRACE_SHARD"
       - name: Upload synthetic diagnostic timelines (not production or physical acceptance)
-        if: ${{ always() && startsWith(github.head_ref, 'diagnostics/') }}
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: isolated-field-trace-${{ github.sha }}
+          name: isolated-field-trace-${{ matrix.shard }}-${{ github.sha }}
           path: ${{ runner.temp }}/field-trace/
           if-no-files-found: warn
           retention-days: 7
