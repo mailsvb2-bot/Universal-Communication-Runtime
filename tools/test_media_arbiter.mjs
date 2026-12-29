@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Mode, normalizeMetrics, activeCameraConsentProof, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
-  createCameraWireBudget, planVisualCadence, readPublisherDelivery, readPublisherReport,
+  createCameraWireBudget, planVisualCadence, planConstrainedCamera, readPublisherDelivery, readPublisherReport,
   publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
@@ -38,6 +38,22 @@ for (const patch of [{primaryRatio:0.91},{source:"fallback"},{measured:false},
 }
 assert.equal(activeCameraConsentProof(activeConsent,measuredConsent,false),false);
 assert.equal(activeCameraConsentProof({...activeConsent,cameraConsent:{...activeConsent.cameraConsent,responses:10,lastConsentAt:4000}},measuredConsent,true),true);
+// Exact wire budget from the variable-network field fixture. A smaller
+// already-owned picture can fit five frames without changing speech cost;
+// the 24k admission/hold budget and 500 ms quality gate remain unchanged.
+const narrowBudget=createCameraWireBudget({bwe:153826,voiceReserveBps:103200,overheadPerFrameBps:2560});
+const narrow=planConstrainedCamera(narrowBudget);
+assert.equal(narrow.payloadBps,8000);assert.equal(narrow.fps,5);
+assert.equal(narrow.wire.fits,true);assert.equal(narrow.wire.requiredBps,128000);
+assert.equal(narrowBudget.ledger(0.85,16000,5).fits,false);
+assert.equal(planConstrainedCamera(narrowBudget,7000),null);
+const constrainedTight=createCameraWireBudget({bwe:120000,voiceReserveBps:103200,overheadPerFrameBps:2560});
+assert.equal(planConstrainedCamera(constrainedTight),null);
+const repriced=planVisualCadence({budget:constrainedTight,payloadBps:8000,target:1,baseAdmitted:false,constrainedHold:true});
+assert.equal(repriced.payloadBps,0);assert.equal(repriced.mode,"constrained-unfit");
+const finalNarrow=planVisualCadence({budget:narrowBudget,payloadBps:8000,target:1,baseAdmitted:false,constrainedHold:true,rttMs:181});
+assert.equal(finalNarrow.payloadBps,8000);assert.equal(finalNarrow.wire.fits,true);
+assert.equal(finalNarrow.recovery.framePlusRttEstimateMs,381);
 const clean = normalizeMetrics(raw);
 assert.equal(clean.availableVideoBudgetBps, 1540000);
 const first = observeSpeech(null, {...raw, loss: 0.1});

@@ -3,7 +3,7 @@ import tempfile
 import unittest
 
 from tools.field_trace.matrix import (SHARDS, VARIABLE, RELAY_VARIABLE, environment, expected_switches,
-                                      group, marker_plan, markers_complete, numeric_failure, profiles, run_shard)
+                                      group, marker_plan, markers_complete, numeric_failure, fixture_failure_detail, profiles, run_shard)
 from tools.summarize_handover_slo import expected_profiles
 from tools.rtp_turn_handover import trace_network_sequence_plan
 
@@ -58,6 +58,16 @@ class TraceMatrixTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", str(result))
         self.assertIsNone(numeric_failure("media_recovery_timeout={invalid"))
         self.assertIsNone(numeric_failure('udp_camera_failure={"turn":"PRIVATE"}'))
+
+    def test_fixture_start_failure_exports_only_class_and_repository_line(self):
+        raw = '  File "/private/runner/tools/rtp_turn_handover.py", line 986, in run\nplaywright._impl._errors.TargetClosedError: PRIVATE browser path or token\nthread panicked at crates/ucr-webrtc/tests/rtp_turn_handover.rs:163:5:'
+        proof = fixture_failure_detail(raw, {"completed_turns":[]})
+        self.assertEqual(proof["phase"], "before-first-completed-turn")
+        self.assertEqual(proof["exception_class"], "TargetClosedError")
+        self.assertEqual(proof["python_source"], {"file":"tools/rtp_turn_handover.py","line":986})
+        self.assertEqual(proof["rust_source"], {"file":"crates/ucr-webrtc/tests/rtp_turn_handover.rs","line":163,"column":5})
+        self.assertNotIn("PRIVATE", str(proof))
+        self.assertNotIn("/private/runner", str(proof))
 
     def test_marker_gate_requires_every_direction_and_transition(self):
         report = {}

@@ -2874,6 +2874,90 @@ await check("R18 exact main UDP 5/180: one-packet bidirectional receive boundary
   }
 });
 
+await check("R21 UDP 5/180: one local packet boundary is not compounded by moderate video feedback", async () => {
+  for (const mode of ["live", "video-severe", "publisher-deficit", "stale", "extra-packet", "conceal", "queue", "repeat"]) {
+    const s = makeHarness(311348);
+    s.rtt=.181;
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    assert.equal(H(s).quality.videoCapBps,24000,mode+" precondition");
+    let phase=0;
+    s.c.ucrRtpReceipt=()=>({
+      version:8,flowing:12,at:s.now,publisherGeneration:1n,publisherEpoch:2n,
+      publisherMotion:{sent:38,received:phase===0?37:mode==="publisher-deficit"?37:38,
+        since:s.now-950,at:s.now-(phase&&mode==="stale"?600:202)},
+      merge:{raw:phase===0?15:10,merged:phase===0?15:10,heldSerial:0,reportSerial:6+phase,
+        publisherGeneration:1n,publisherEpoch:2n,observedAt:s.now-928},
+    });
+    await s.step(1,st=>{st.remoteLoss=15/256;st.remoteLost+=3;st.localLost=1;st.concealed+=1013;st.videoLoss=11/256;st.videoLost+=1;});
+    phase=1;
+    const edge=st=>{
+      st.remoteLoss=10/256;st.remoteLost+=2;st.aIn-=5;
+      st.localLost=(st.localLost||0)+(mode==="extra-packet"?5:4);
+      st.concealed+=mode==="conceal"?6000:3590;
+      st.videoLoss=mode==="video-severe"?22/256:14/256;st.videoLost+=1;
+      if(mode==="queue")st.jbMsPerTick=350;
+    };
+    await s.step(1,edge);
+    const q=H(s).quality;
+    const keep=mode==="live"||mode==="repeat";
+    assert.equal(q.cameraArbiter.reason==="hold-loss-boundary",keep,mode+JSON.stringify(q.cameraArbiter));
+    if(keep){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      if(mode==="repeat"){phase=2;await s.step(1,edge);assert.notEqual(q.cameraArbiter.reason,"hold-loss-boundary");}
+    }
+  }
+});
+
+await check("R21 verified restart with narrow measured wire: pay for a smaller existing picture", async () => {
+  for(const mode of ["live", "queue", "too-narrow", "remote-harm", "changed-sender", "expired-proof", "negative-delivery"]){
+    const s=makeHarness(289000);s.rtt=.181;s.responses=1;
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    assert.equal(H(s).quality.videoCapBps,24000,mode+" precondition");
+    s.c.restarting={ice:true,phase:"verify"};
+    await s.step(4,st=>{st.reportTimestamp=102000;s.e2ee.openedVideo+=7;});
+    s.c.restarting=false;
+    s.pc.__ucrRecoveredPath={at:s.now-400,pairId:"p",kind:"handover"};
+    let phase=0;
+    s.c.ucrRtpReceipt=()=>{
+      const base={version:8,flowing:12,at:s.now,publisherGeneration:1n,publisherEpoch:1n};
+      if(phase===0&&mode!=="negative-delivery")return base;
+      return {...base,publisherMotion:{sent:38,received:mode==="negative-delivery"?30:36,
+        since:s.now-800,at:s.now-143}};
+    };
+    const stats=s.pc.getStats;
+    s.pc.getStats=async()=>{const r=await stats();if(phase&&mode==="changed-sender")r.get("ov").id="different";return r;};
+    const edge=st=>{
+      st.pair="in-progress";st.bwe=mode==="too-narrow"?120000:174000;st.remoteLoss=mode==="remote-harm"?25/256:17/256;
+      st.remoteLost+=3;st.reportTimestamp=st.now;st.localLost=(st.localLost||0)+3;st.aIn-=3;
+      st.concealed+=2400;s.e2ee.openedVideo+=8;st.videoLoss=0;
+      if(mode==="queue")st.jbMsPerTick=350;
+      if(mode==="expired-proof")s.pc.__ucrRecoveredPath={at:st.now-2000,pairId:"p",kind:"handover"};
+      if(phase)st.responses++;
+    };
+    await s.step(1,edge);
+    const q=H(s).quality;
+    if(mode==="live"||mode==="changed-sender"){
+      assert.equal(q.target,1,mode+JSON.stringify(q.cameraArbiter));
+      assert.ok(q.videoCapBps>0&&q.videoCapBps<24000,mode+" narrow "+q.videoCapBps);
+      assert.equal(q.cadenceProof.visualPlanMode,"constrained-continuity");
+      assert.equal(q.cadenceProof.wirePlan.fits,true);
+      assert.equal(q.videoFps,5);
+      const cap=q.videoCapBps;
+      phase=1;await s.step(1,edge);
+      if(mode==="live"){
+        assert.equal(q.target,1,mode+JSON.stringify(q.cameraArbiter));
+        assert.ok(q.videoCapBps>0&&q.videoCapBps<=cap,"no promotion on pending consent");
+        assert.equal(q.cadenceProof.wirePlan.fits,true);
+      }else assert.notEqual(q.cadenceProof?.visualPlanMode,"constrained-continuity","new sender cannot inherit lease");
+    }else{
+      assert.notEqual(q.cadenceProof?.visualPlanMode,"constrained-continuity",mode);
+    }
+  }
+});
+
 await check("R20 directional quorum never treats reverse playout as proof of remote speech", async () => {
   const clean = {
     transportOk:true,localHealthy:true,receiveLossRatio:0,receivePressure:false,

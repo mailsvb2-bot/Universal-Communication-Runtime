@@ -94,6 +94,19 @@ export function createCameraWireBudget({bwe, voiceReserveBps, overheadPerFrameBp
   return Object.freeze({maxFps, payloadRoom, ledger});
 }
 
+// Retain a smaller version of a currently owned base camera only when
+// the full framing/repair ledger pays for it. The caller supplies the
+// existing owner's eligibility; this is a budget plan, not admission.
+export function planConstrainedCamera(budget, upperPayload = 24000) {
+  const fps = 5;
+  if (!Number.isFinite(upperPayload) || upperPayload < 8000) return null;
+  const room = budget.payloadRoom(WIRE_HOLD_SHARE, fps);
+  const payloadBps = Math.min(24000, Math.floor(upperPayload / 8000) * 8000, room);
+  if (!Number.isFinite(payloadBps) || payloadBps < 8000) return null;
+  const wire = budget.ledger(WIRE_HOLD_SHARE, payloadBps, fps);
+  return wire.fits ? {payloadBps, fps, wire} : null;
+}
+
 // Single budget contract: admitting a stopped camera needs more headroom
 // than retaining an active one, with all wire costs accounted for.
 export function evaluateBaseCameraWire({
@@ -717,7 +730,17 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
     motionCadence, motionCeiling = 5, motionRetainOnly, cadenceAdmission,
     moderateReceive, receiveOnly, directional, startupUnobserved,
     baseEvidence, primedLimit = 5, startupAdjustment, receiveHold, verifiedTcpReturn,
-    wideAdmitted, wideFallbackCap = 24000, rttMs = null}) {
+    wideAdmitted, wideFallbackCap = 24000, rttMs = null, constrainedHold = false}) {
+  if (constrainedHold && target === 1) {
+    // Reprice after the actual Opus plan. The provisional owner choice
+    // cannot spend a byte that the final framing ledger cannot cover.
+    const plan = planConstrainedCamera(budget, payloadBps);
+    const localRouteRttMs = Number.isFinite(rttMs) && rttMs >= 0 ? rttMs : null;
+    return {lowFps: plan?.fps ?? 0, wideFps: null, payloadBps: plan?.payloadBps ?? 0, baseFps: 0,
+      startupAdjustmentFps: 0, mode: plan ? "constrained-continuity" : "constrained-unfit",
+      wire: plan?.wire ?? null, recovery: plan ? {frameIntervalMs: 200, localRouteRttMs,
+        framePlusRttEstimateMs: localRouteRttMs === null ? null : 200 + localRouteRttMs} : null};
+  }
   const applied = Number.isFinite(appliedFps) && appliedFps > 0 ? appliedFps : 5;
   const baseEligible = target === 1 && baseAdmitted === true && payloadBps === 24000;
   const wideEligible = target === 1 && wideAdmitted === true && (payloadBps === null ||

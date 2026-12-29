@@ -153,6 +153,31 @@ def numeric_failure(log):
     return None
 
 
+def fixture_failure_detail(log, qoe):
+    """Bounded diagnostic class and repository line only, never raw errors."""
+    classes = ("AssertionError", "TimeoutError", "RuntimeError", "OSError",
+               "ConnectionRefusedError", "BrokenPipeError", "ValueError",
+               "CalledProcessError", "TargetClosedError", "TimeoutExpired",
+               "FileNotFoundError", "Error")
+    allowed = "|".join(classes)
+    exception = None
+    source = None
+    rust_source = None
+    for line in log.splitlines():
+        # Python traceback exception names may carry a module prefix.
+        match = re.search(r"^\s*(?:[a-zA-Z_][a-zA-Z0-9_]*\.)*(" + allowed + r"):", line)
+        if match:
+            exception = match[1]
+        match = re.search(r'File "[^"]*/tools/(rtp_turn_handover\.py)", line (\d+), in ', line)
+        if match and 1 <= int(match[2]) <= 100000:
+            source = {"file": "tools/" + match[1], "line": int(match[2])}
+        match = re.search(r"panicked at (crates/ucr-webrtc/tests/rtp_turn_handover\.rs):(\d+):(\d+):", line)
+        if match and 1 <= int(match[2]) <= 100000 and 1 <= int(match[3]) <= 100000:
+            rust_source = {"file": match[1], "line": int(match[2]), "column": int(match[3])}
+    return {"phase": "before-first-completed-turn" if not qoe.get("completed_turns") else "after-media-start",
+            "exception_class": exception, "python_source": source, "rust_source": rust_source}
+
+
 def run_case(label, directory, values, sha):
     directory.mkdir(mode=0o700)
     env = environment(os.environ, directory, values)
@@ -165,6 +190,7 @@ def run_case(label, directory, values, sha):
         qoe = fixture_trial(label, captured, rc, sha)
         if rc != 0:
             qoe["numeric_failure"] = numeric_failure(captured)
+            qoe["fixture_failure_detail"] = fixture_failure_detail(captured, qoe)
     (directory / "qoe.json").write_text(json.dumps(qoe, indent=2, allow_nan=False) + "\n")
     analysis = subprocess.run(
         [sys.executable, "-m", "tools.field_trace.analyze", "--directory", str(directory), "--same-host", "--require-complete"],
