@@ -444,7 +444,7 @@ def continuity(rows, attempt, path, *, window_ms=1000):
                 **clocks, duration_ms=duration, passed=a_gap <= 350 and v_gap <= 500 and ratio >= .8 and opened >= 8)
 
 
-def bounded_gaps(rows, *, clocks=None):
+def bounded_gaps(rows, *, clocks=None, frame_intervals=None):
     callback_gap = presentation_gap = 0
     last_audio = last_video = rows[0]["t"]
     exact = any("cameraEvents" in row for row in rows)
@@ -484,6 +484,10 @@ def bounded_gaps(rows, *, clocks=None):
                 # exact frame sequence and independently monotonic clocks, each
                 # bounded by the completed sample, prove the actual event. No
                 # rounding or tolerance is applied to either continuity gap.
+                if frame_intervals is not None and last_observed_event is not None and last_presented is not None:
+                    # Only complete intervals between two observed frames.
+                    # A leading/trailing censored gap remains in the hard max.
+                    frame_intervals.append(max(observed-last_observed_event, presented-last_presented))
                 last_observed_event = observed
                 callback_gap = max(callback_gap, observed - last_video)
                 previous = last_presented if last_presented is not None else rows[0]["t"]
@@ -507,6 +511,104 @@ def bounded_gaps(rows, *, clocks=None):
         clocks["presentation_gap_ms"] = max(
             presentation_gap, rows[-1]["t"] - (last_presented if last_presented is not None else rows[0]["t"]))
     return a_gap, v_gap
+
+
+def stable_frame_intervals(row, start_t, attempt):
+    """Summarize non-overlapping exact render intervals, never rolling-window maxima."""
+    rows = [r for r in row.get("samples", []) if r["t"] >= start_t]
+    if (len(rows) < 2 or rows[0]["t"] != start_t or
+            any(r.get("attempt") != attempt or r.get("path") != row["path"] or not r.get("ready")
+                or not isinstance(r.get("cameraEvents"), list) for r in rows) or
+            any(not 0 < b["t"]-a["t"] <= 230 for a,b in zip(rows,rows[1:]))):
+        return None
+    intervals = []
+    gaps = bounded_gaps(rows, frame_intervals=intervals)
+    if gaps is None or not intervals:
+        return None
+    ordered = sorted(intervals)
+    return {"count": len(ordered), "p50_ms": ordered[math.ceil(.5*len(ordered))-1],
+            "p95_ms": ordered[math.ceil(.95*len(ordered))-1],
+            "p99_ms": ordered[math.ceil(.99*len(ordered))-1],
+            "max_ms": ordered[-1], "complete_window_max_ms": gaps[1]}
+
+
+def stable_audio_progress_intervals(row,start_t,attempt):
+    """Poll-resolution evidence of authenticated playout progress, not acoustic latency."""
+    rows=[r for r in row.get("samples",[]) if r["t"]>=start_t]
+    keys=("played","energy","openedAudio")
+    if len(rows)<2 or rows[0]["t"]!=start_t:
+        return None
+    generation=rows[0].get("audioGeneration")
+    if type(generation) is not int or any(
+        r.get("attempt")!=attempt or r.get("path")!=row["path"] or not r.get("ready") or
+        r.get("audioGeneration")!=generation or any(type(r.get(k)) not in (int,float) or
+        not math.isfinite(r[k]) or r[k]<0 for k in keys) for r in rows):
+        return None
+    spacing=[]
+    for a,b in zip(rows,rows[1:]):
+        if not 0<b["t"]-a["t"]<=230 or any(b[k]<a[k] for k in keys):
+            return None
+        spacing.append(b["t"]-a["t"])
+    start=last=rows[0]
+    intervals=[]
+    for r in rows[1:]:
+        if all(r[k]>last[k] for k in keys):
+            if last is not start:
+                intervals.append(r["t"]-last["t"])
+            last=r
+    if not intervals:
+        return None
+    ordered=sorted(intervals)
+    return {"count":len(ordered),"p50_ms":ordered[math.ceil(.5*len(ordered))-1],
+            "p95_ms":ordered[math.ceil(.95*len(ordered))-1],
+            "p99_ms":ordered[math.ceil(.99*len(ordered))-1],"max_ms":ordered[-1],
+            "max_poll_spacing_ms":max(spacing),"measurement":"sampled_authenticated_playout_progress"}
+
+
+def observe_verified_route_recovery(previous, rows):
+    """Observe progress after both peers verify the route, not physical RF availability.
+
+    Clocks are per browser. Counter generations and path changes invalidate
+    the observation; a decoded packet by itself is not playout or rendering.
+    Returns sampled upper bounds, not exact acoustic/physical timestamps.
+    """
+    required = ("played", "energy", "openedAudio", "painted", "decoded", "openedVideo", "t")
+    if len(rows) != 2 or any(
+        any(type(r.get(k)) not in (int,float) or not math.isfinite(r[k]) or r[k]<0 for k in required)
+        or type(r.get("audioCounterGeneration")) is not int
+        or type(r.get("path")) is not int or type(r.get("attempt")) is not int
+        for r in rows):
+        return None
+    if previous is not None:
+        for original, last, row in zip(previous["baseline"],previous["last"],rows,strict=True):
+            if (not (row.get("ready") or row.get("checking")) or
+                    any(row[k]!=original[k] for k in ("path","attempt","audioCounterGeneration")) or
+                    row["t"]<=last["t"] or row["t"]-last["t"]>230 or
+                    any(row[k]<last[k] for k in required[:-1])):
+                previous=None
+                break
+    if previous is None:
+        if not all(row.get("ready") is True for row in rows):
+            return None
+        return {"baseline":[{k:r[k] for k in (*required,"path","attempt","audioCounterGeneration")} for r in rows],
+                "last":[{k:r[k] for k in required} for r in rows],
+                "audio_ms":[None,None],"video_ms":[None,None]}
+    for i,(before,row) in enumerate(zip(previous["baseline"],rows,strict=True)):
+        elapsed=row["t"]-before["t"]
+        if previous["audio_ms"][i] is None and all(row[k]>before[k] for k in ("played","energy","openedAudio")):
+            previous["audio_ms"][i]=elapsed
+        if previous["video_ms"][i] is None and all(row[k]>before[k] for k in ("painted","decoded","openedVideo")):
+            previous["video_ms"][i]=elapsed
+    previous["last"]=[{k:r[k] for k in required} for r in rows]
+    return previous
+
+
+def verified_route_recovery_result(state):
+    if state is None:
+        return None
+    return {"clock":"per_endpoint_monotonic_poll_ms",
+            "origin":"both_endpoints_verified_route",
+            "audio_observed_ms":state["audio_ms"],"video_observed_ms":state["video_ms"]}
 
 
 def observed_transition_gaps(row, attempt):
@@ -847,6 +949,7 @@ def run():
                     for side in changed:
                         pages[side].evaluate("handover.notify()")
             baseline = None
+            verified_route_recovery = None
             traced = -1
             one_way = False
             previous = None
@@ -871,6 +974,8 @@ def run():
                     baseline = None
                 if baseline is None and all(row["ready"] for row in stats):
                     baseline = stats
+                if changed:
+                    verified_route_recovery=observe_verified_route_recovery(verified_route_recovery,stats)
                 continuity_proof = confirmed(stats, turn)
                 if elapsed > 15000 + (hold if changed else 0):
                     evidence = recovery_timeout_evidence(
@@ -905,6 +1010,9 @@ def run():
                           f"direction_proof={json.dumps(continuity_proof)} "
                           f"transition_observed={json.dumps([observed_transition_gaps(row, turn) for row in stats])}",
                           file=sys.stderr)
+                    if changed:
+                        print("verified_route_recovery="+json.dumps(verified_route_recovery_result(verified_route_recovery)),
+                              file=sys.stderr)
                     break
                 pages[0].wait_for_timeout(60)
             # Observe the entire stable period continuously on both sides.
@@ -920,7 +1028,8 @@ def run():
             impairment_counts = impairment.snapshot() if impairment is not None else None
             impairment_payloads = impairment.snapshot_by_payload() if impairment is not None else None
             sfu_before = signal(0, "fixture-counters", {}) if impairment is not None else None
-            after = stats
+            after = [histories[page].poll(page) for page in pages]
+            stable_start = [row["samples"][-1]["t"] for row in after]
             observed_at = time.monotonic()
             maxima = [{"audio_gap_ms": 0, "camera_gap_ms": 0} for _ in pages]
             while (time.monotonic() - observed_at) * 1000 < observe_ms:
@@ -952,6 +1061,12 @@ def run():
                 assert_https_code(pages, 204)
                 print("https_outage=503 https_recovered=204 av_same_path_both_directions=true", file=sys.stderr)
             print(f"post_recovery_av_ms={observe_ms} direction_maxima={json.dumps(maxima)}", file=sys.stderr)
+            frame_intervals = [stable_frame_intervals(row, start, turn)
+                               for row,start in zip(after,stable_start,strict=True)]
+            print(f"stable_render_intervals={json.dumps(frame_intervals)}", file=sys.stderr)
+            audio_intervals=[stable_audio_progress_intervals(row,start,turn)
+                             for row,start in zip(after,stable_start,strict=True)]
+            print(f"stable_audio_progress_intervals={json.dumps(audio_intervals)}",file=sys.stderr)
             if impairment_baseline is not None:
                 values = [receive_concealment(old, new) for old, new in zip(impairment_baseline, after, strict=True)]
                 print(f"udp_receiver_trial={turn} active_concealment={json.dumps(values)}", file=sys.stderr)

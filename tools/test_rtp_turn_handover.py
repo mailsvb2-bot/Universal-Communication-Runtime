@@ -10,7 +10,7 @@ from tools.rtp_turn_handover import (
     SampleHistory, transition_stages, all_continuous, browser_relay_protocols, browser_turn_url, confirmed, continuity,
     handover_changes, observed_transition_gaps, assert_media_during_https_fault,
     assert_media_blocked_while_https_live, assert_https_code, _turn_rtp_payload,
-    receive_concealment, UdpMediaImpairment, udp_test_link, camera_stage_trace, camera_admission_trace,
+    receive_concealment, stable_frame_intervals, stable_audio_progress_intervals, observe_verified_route_recovery, verified_route_recovery_result, UdpMediaImpairment, udp_test_link, camera_stage_trace, camera_admission_trace,
     continuity_failure_evidence, recovery_timeout_evidence, write_failure_evidence, assert_current_receipt_dispatch,
 )
 
@@ -35,6 +35,106 @@ def channel_data(body):
 def data_indication(body):
     value = b"\x00\x13" + len(body).to_bytes(2, "big") + body + b"\x00" * ((-len(body)) % 4)
     return b"\x00\x17" + len(value).to_bytes(2, "big") + bytes.fromhex("2112a442") + b"\x00" * 12 + value
+
+
+class VerifiedRouteRecoveryTests(unittest.TestCase):
+    def row(self,t,**overrides):
+        return dict(t=t,attempt=1,path=2,ready=True,checking=False,audioCounterGeneration=1,
+                    played=100,energy=1,openedAudio=10,painted=1,decoded=1,openedVideo=1,**overrides)
+
+    def test_requires_both_routes_and_authentication_plus_playout_or_render(self):
+        a,b=self.row(100),self.row(500)
+        pending={**b,"ready":False}
+        self.assertIsNone(observe_verified_route_recovery(None,[a,pending]))
+        state=observe_verified_route_recovery(None,[a,b])
+        state=observe_verified_route_recovery(state,[{**a,"t":170,"openedAudio":12,"openedVideo":2},
+                                                     {**b,"t":575,"played":200,"energy":2}])
+        self.assertEqual(state["audio_ms"],[None,None])
+        self.assertEqual(state["video_ms"],[None,None])
+        state=observe_verified_route_recovery(state,[{**a,"t":240,"openedAudio":14,"played":200,"energy":2,
+                                                       "openedVideo":3,"painted":2,"decoded":2},
+                                                     {**b,"t":650,"played":300,"energy":3,"openedAudio":11}])
+        result=verified_route_recovery_result(state)
+        self.assertEqual(result["audio_observed_ms"],[140,150])
+        self.assertEqual(result["video_observed_ms"],[140,None])
+        self.assertEqual(result["origin"],"both_endpoints_verified_route")
+
+    def test_route_or_counter_reset_and_missing_poll_cannot_inherit_progress(self):
+        a,b=self.row(100),self.row(500)
+        for override in ({"path":3},{"audioCounterGeneration":2},{"attempt":2},{"t":500},{"openedAudio":1}):
+            state=observe_verified_route_recovery(None,[a,b])
+            next_a={**a,"t":170,**override}
+            state=observe_verified_route_recovery(state,[next_a,{**b,"t":570}])
+            self.assertEqual(state["audio_ms"],[None,None])
+            self.assertEqual(state["baseline"][0]["t"],next_a["t"])
+        state=observe_verified_route_recovery(None,[a,b])
+        self.assertIsNone(observe_verified_route_recovery(state,[{**a,"t":170,"ready":False},{**b,"t":570}]))
+
+
+class StableAudioProgressTests(unittest.TestCase):
+    def test_only_complete_authenticated_playout_progress_intervals(self):
+        rows=[dict(t=100,attempt=1,path=2,ready=True,audioGeneration=1,played=100,energy=1,openedAudio=10),
+              dict(t=170,attempt=1,path=2,ready=True,audioGeneration=1,played=100,energy=1,openedAudio=12),
+              dict(t=240,attempt=1,path=2,ready=True,audioGeneration=1,played=200,energy=2,openedAudio=14),
+              dict(t=310,attempt=1,path=2,ready=True,audioGeneration=1,played=300,energy=3,openedAudio=16),
+              dict(t=380,attempt=1,path=2,ready=True,audioGeneration=1,played=300,energy=3,openedAudio=18),
+              dict(t=450,attempt=1,path=2,ready=True,audioGeneration=1,played=400,energy=4,openedAudio=20)]
+        row=dict(path=2,samples=rows)
+        stats=stable_audio_progress_intervals(row,100,1)
+        self.assertEqual(stats["count"],2)
+        self.assertEqual(stats["p50_ms"],70)
+        self.assertEqual(stats["p95_ms"],140)
+        self.assertEqual(stats["max_poll_spacing_ms"],70)
+        self.assertEqual(stats["measurement"],"sampled_authenticated_playout_progress")
+        rows[-1]["audioGeneration"]=2
+        self.assertIsNone(stable_audio_progress_intervals(row,100,1))
+
+class StableFrameIntervalTests(unittest.TestCase):
+    def test_twenty_actual_frame_intervals_keep_the_outlier_and_nearest_rank_percentiles(self):
+        # The proposed 20 samples are frame intervals, not overlapping
+        # rolling-window maxima. Poll often enough to observe even a freeze.
+        gaps=[150]*10+[240]*8+[310,420]
+        times=[150]
+        for gap in gaps:
+            times.append(times[-1]+gap)
+        end=50*((times[-1]+49)//50)
+        rows=[dict(t=100,attempt=1,path=2,ready=True,camera=1,cameraAt=80,
+                   cameraEvents=[],played=0,energy=0)]
+        current=80
+        cursor=0
+        for t in range(150,end+1,50):
+            events=[]
+            while cursor<len(times) and times[cursor]<=t:
+                current=times[cursor]
+                events.append(dict(seq=cursor+2,presentedAt=current,observedAt=current))
+                cursor+=1
+            rows.append(dict(t=t,attempt=1,path=2,ready=True,camera=1+cursor,cameraAt=current,
+                             cameraEvents=events,played=(t-100)*48,energy=t-100))
+        measured=stable_frame_intervals(dict(path=2,samples=rows),100,1)
+        self.assertEqual(measured["count"],20)
+        self.assertEqual(measured["p50_ms"],150)
+        self.assertEqual(measured["p95_ms"],310)
+        self.assertEqual(measured["p99_ms"],420)
+        self.assertEqual(measured["max_ms"],420)
+        self.assertEqual(measured["complete_window_max_ms"],420)
+
+    def test_exact_intervals_no_censored_edges_in_distribution(self):
+        rows = [dict(t=100,attempt=1,path=2,ready=True,camera=1,cameraAt=80,
+                     cameraEvents=[],played=0,energy=0)]
+        rows.append(dict(t=200,attempt=1,path=2,ready=True,camera=3,cameraAt=180,
+                         cameraEvents=[dict(seq=2,presentedAt=120,observedAt=125),
+                                       dict(seq=3,presentedAt=180,observedAt=185)],played=4800,energy=1))
+        rows.append(dict(t=300,attempt=1,path=2,ready=True,camera=4,cameraAt=250,
+                         cameraEvents=[dict(seq=4,presentedAt=250,observedAt=255)],played=9600,energy=2))
+        row=dict(path=2,samples=rows)
+        stats=stable_frame_intervals(row,100,1)
+        self.assertEqual(stats["count"],2)
+        self.assertEqual(stats["p50_ms"],60)
+        self.assertEqual(stats["p95_ms"],70)
+        self.assertEqual(stats["max_ms"],70)
+        self.assertIsNone(stable_frame_intervals(row,99,1))
+        rows[-1]["cameraEvents"]=[]
+        self.assertIsNone(stable_frame_intervals(row,100,1))
 
 
 class FailureEvidenceTransportTests(unittest.TestCase):

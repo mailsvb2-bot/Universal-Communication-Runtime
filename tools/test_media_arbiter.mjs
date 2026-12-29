@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { Mode, normalizeMetrics, observeSpeech, stepArbiter, baseCadence } from
+import { Mode, normalizeMetrics, observeSpeech, stepArbiter, baseCadence, cleanPlayoutForLatency } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
 const raw = Object.freeze({
@@ -46,6 +46,21 @@ assert.equal(step(base,{now:20000,inProgress:true}).mode,Mode.BASE);
 for (const appliedFps of [5,8,10])
   assert.equal(baseCadence({bwe:500000, voiceReserve:80000, overheadPerFrame:4000,
     videoLoss:0.03, moderateReceive:true, appliedFps}),Math.min(8,appliedFps));
+
+// Already earned cadence may survive repair without promotion or a larger payload.
+const repairedCadence = {bwe:500000, voiceReserve:80000, overheadPerFrame:4000,
+  repairing:true, videoLoss:.04, speechLoss:.02, appliedFps:15};
+assert.equal(baseCadence(repairedCadence),10);
+assert.equal(baseCadence({...repairedCadence,preserveProvenHigh:true}),15);
+assert.equal(baseCadence({...repairedCadence,preserveProvenHigh:true,appliedFps:8}),8);
+assert.equal(baseCadence({...repairedCadence,preserveProvenHigh:true,bwe:200000}),10);
+assert.equal(baseCadence({...repairedCadence,preserveProvenHigh:true,repairing:false,moderateReceive:true}),8);
+const recoveredPlayout={discarded:0,concealedTotalPct:0,jitterMs:8,jbMinimumMs:15};
+assert.equal(cleanPlayoutForLatency(recoveredPlayout,{}),true);
+for(const patch of [{discarded:1},{concealedTotalPct:1},{jitterMs:11},{jbMinimumMs:null},{jbMinimumMs:21}])
+  assert.equal(cleanPlayoutForLatency({...recoveredPlayout,...patch},{}),false);
+assert.equal(cleanPlayoutForLatency(recoveredPlayout,{lossPressure:true}),false);
+assert.equal(cleanPlayoutForLatency(recoveredPlayout,{queuePressure:true}),false);
 
 // udp-5-180-1, endpoint 0, 1400 ms after handover.
 const recovering = {...handover, repair:{...handover.repair, at:8600},

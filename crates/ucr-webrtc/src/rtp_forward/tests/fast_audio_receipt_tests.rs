@@ -588,31 +588,14 @@ async fn downlink_cross_epoch_subscriber_rr_is_not_recorded_or_merged() {
     feedback.bind(src.clone(), &publisher).unwrap();
 
     let generations = publisher.leg_generations(&subscriber);
-    let send_egress = |seq: u16, epoch: (u64, u64)| {
-        let src = src.clone();
-        let dst = dst.clone();
-        let publisher = publisher.clone();
-        let subscriber = subscriber.clone();
-        async move {
-            for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
-                let packet = webrtc::rtp::packet::Packet {
-                    header: webrtc::rtp::header::Header {
-                        sequence_number: seq,
-                        ..Default::default()
-                    },
-                    payload: bytes::Bytes::from_static(&[0x10, 0x20, 0x30]),
-                };
-                record_subscriber_egress(
-                    (&src, &publisher),
-                    (&dst, &subscriber),
-                    kind,
-                    test_leg_stamp(&subscriber, kind, generations, epoch),
-                    &packet,
-                    &RtpWriteOutcome::from_write(Ok(1)),
-                )
-                .await;
-            }
-        }
+    let send_egress = |seq, epoch| {
+        send_downlink_rr_test_egress(
+            (&src, &publisher),
+            (&dst, &subscriber),
+            generations,
+            seq,
+            epoch,
+        )
     };
 
     // Epoch (0, 0): establish baseline on both audio and video.
@@ -657,11 +640,145 @@ async fn downlink_cross_epoch_subscriber_rr_is_not_recorded_or_merged() {
         .expect("same-epoch video loss must be recorded");
     assert_eq!(video_rr.reports[0].fraction_lost, 51);
 
+    assert_rebound_downlink_intervals(
+        (&src, &publisher),
+        (&dst, &subscriber),
+        &feedback,
+        audio_ssrc,
+        send_egress,
+    )
+    .await;
+
     set_rtp_routes(&source, None, None, None, None);
     ROUTES.lock().unwrap().remove(&src);
     let mut hub = HUB.lock().unwrap();
     hub.remove(&src);
     hub.remove(&dst);
+}
+
+async fn send_downlink_rr_test_egress(
+    source: (&str, &Arc<RtpEndpoint>),
+    target: (&str, &Arc<RtpEndpoint>),
+    generations: (u64, u64),
+    seq: u16,
+    epoch: (u64, u64),
+) {
+    for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+        let packet = webrtc::rtp::packet::Packet {
+            header: webrtc::rtp::header::Header {
+                sequence_number: seq,
+                ..Default::default()
+            },
+            payload: bytes::Bytes::from_static(&[0x10, 0x20, 0x30]),
+        };
+        record_subscriber_egress(
+            source,
+            target,
+            kind,
+            test_leg_stamp(target.1, kind, generations, epoch),
+            &packet,
+            &RtpWriteOutcome::from_write(Ok(1)),
+        )
+        .await;
+    }
+}
+
+async fn assert_rebound_downlink_intervals<Fut: std::future::Future<Output = ()>>(
+    (src, publisher): (&str, &Arc<RtpEndpoint>),
+    (dst, subscriber): (&str, &Arc<RtpEndpoint>),
+    feedback: &AudioDownlinkFeedback,
+    audio_ssrc: u32,
+    send_egress: impl Fn(u16, (u64, u64)) -> Fut,
+) {
+    // The active restart can also reset the forwarding history while
+    // retaining the receiver's outbound sequence space. The old code
+    // discarded the RR boundary here and recorded the first mixed 40/256
+    // fraction as current. Test both a new epoch and a rebind in the same
+    // epoch: neither can grant clean proof or veto the current route using
+    // the retired interval. A genuinely adverse next interval still wins.
+    for (previous_epoch, epoch, start, old_total) in
+        [((0, 1), (0, 2), 171_u16, 41_u32), ((0, 2), (0, 2), 221, 49)]
+    {
+        // These packets were attempted on the old binding after its last
+        // RR, so an interval covering them is positively mixed.
+        for seq in start - 5..start {
+            send_egress(seq, previous_epoch).await;
+        }
+        subscriber.feedback_epoch.store(epoch.1, Ordering::Release);
+        for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+            let mut history = subscriber.outbound(kind).0.lock().unwrap();
+            history.reset_keep_numbering();
+            history.bind(src, publisher, subscriber, start, 2_000);
+        }
+        for seq in start..start + 45 {
+            send_egress(seq, epoch).await;
+        }
+        let first = u32::from(start + 19);
+        for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+            record_subscriber_loss_with_total(
+                dst,
+                subscriber,
+                kind,
+                40,
+                first,
+                Some(old_total + 4),
+            );
+        }
+        assert_eq!(
+            feedback.held(now_ms()),
+            None,
+            "mixed report after history reset"
+        );
+        assert!(take_feedback(src, publisher, RtpRouteKind::Video).is_none());
+        for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+            record_subscriber_loss_with_total(
+                dst,
+                subscriber,
+                kind,
+                40,
+                first + 25,
+                Some(old_total + 8),
+            );
+        }
+        assert_eq!(
+            feedback.held(now_ms()),
+            Some((audio_ssrc, 40)),
+            "genuine current adverse interval"
+        );
+        assert_eq!(
+            take_feedback(src, publisher, RtpRouteKind::Video)
+                .unwrap()
+                .reports[0]
+                .fraction_lost,
+            40
+        );
+    }
+
+    // Control: after the RR at 265 the old leg has no uncovered slots.
+    // A new binding's first fully current RR must retain true adverse loss.
+    for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+        let mut history = subscriber.outbound(kind).0.lock().unwrap();
+        history.reset_keep_numbering();
+        history.bind(src, publisher, subscriber, 266, 3_000);
+    }
+    for seq in 266..=290 {
+        send_egress(seq, (0, 2)).await;
+    }
+    for kind in [RtpRouteKind::Audio, RtpRouteKind::Video] {
+        record_subscriber_loss_with_total(dst, subscriber, kind, 40, 290, Some(61));
+    }
+    assert_eq!(
+        feedback.held(now_ms()),
+        Some((audio_ssrc, 40)),
+        "genuine first current interval after reset"
+    );
+    assert_eq!(
+        take_feedback(src, publisher, RtpRouteKind::Video)
+            .unwrap()
+            .reports[0]
+            .fraction_lost,
+        40
+    );
 }
 
 #[test]

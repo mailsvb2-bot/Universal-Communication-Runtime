@@ -33,8 +33,8 @@ for(let i=0;i<1204;i++){
   c.ucrRecordRtpSample(i,{samples:i%600,last:{bweKbps:127,rttMs:83,cameraIntent:true,
     cameraSourceMuted:false,videoEncodingActive:false,sourceVideoDelta:28,encodedVideoDelta:0,
     sealedVideoDelta:0,openedVideoDelta:3,pair:"succeeded",consentAgeMs:32},quality:{target:0,videoCapBps:1500000,appliedCameraCapBps:750000,appliedScreenCapBps:0,
-      videoSendDelayMs:75,routeBaselineRttMs:42,sendQueueState:"warning"},
-    voice:{ptime:60},audio:{freshPlayout:false,sampledNetEq:i===4,playoutFloorMs:60},
+      videoSendDelayMs:75,routeBaselineRttMs:42,sendQueueState:"warning",videoFps:15,cadenceProof:{retainedRepairHigh:true}},
+    voice:{ptime:60},audio:{freshPlayout:false,sampledNetEq:i===4,playoutFloorMs:60,playoutFloorReleaseReason:"verified-clean-path"},
     neteq:{last:{jbTargetMs:63,jbMinimumMs:37,fec:1,fecDiscarded:2}},video:{decodedFps:0},recovery:{videoState:"remote-video-paused"}});
 }
 c.ucrArchiveDiagnostics("rebuild",true);
@@ -54,7 +54,7 @@ for(const [field,value] of Object.entries({cameraIntent:true,cameraSourceMuted:f
   sourceVideoDelta:28,encodedVideoDelta:0,sealedVideoDelta:0,openedVideoDelta:3,pairState:"succeeded",
   consentAgeMs:32,measuredAudioWireKbps:null,videoCapBps:1500000,appliedCameraCapBps:750000,appliedScreenCapBps:0,
   videoSendDelayMs:75,routeBaselineRttMs:42,sendQueueState:"warning",bufferTargetMs:63,bufferMinimumMs:37,
-  playoutFloorMs:60,fecPackets:1,fecPacketsDiscarded:2})){
+  playoutFloorMs:60,fecPackets:1,fecPacketsDiscarded:2,cameraTargetFps:15,retainedRepairHighCadence:true,playoutFloorReleaseReason:"verified-clean-path"})){
   assert.equal(a.timeline.rows[0][a.timeline.columns.indexOf(field)],value,field);
 }
 for(const field of ["bufferTargetMs","bufferMinimumMs","fecPackets","fecPacketsDiscarded"])
