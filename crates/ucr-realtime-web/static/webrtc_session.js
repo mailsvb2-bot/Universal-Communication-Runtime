@@ -3638,6 +3638,16 @@ function ucrStartNativeRtpHealth(pc){
       pair:cur.pair,ice:cur.ice,dtls:cur.dtls,audioSender:cur.audioSender,videoSender:cur.videoSender,
       previousAudioSender:prev?.audioSender,previousVideoSender:prev?.videoSender,
       playoutHealth:cur.playoutHealth,
+      cameraConsent:cur.pair==="in-progress"&&sending24kCamera?{activeBase:directMedia&&!screenSender&&canSendCamera()&&validBwe&&!health.quality.transformPressure&&
+          !qualityProbing&&!smallPicture&&!decisionGap&&!document.hidden&&!cur.videoCpuLimited,
+        previousAt:prev?.at,responses:cur.resp,previousResponses:prev?.resp,lastConsentAt,
+        freshPlayout:health.audio.freshPlayout,queuePressure:health.audio.queuePressure,
+        lossUncertain:health.audio.lossUncertain,receive:cur.inboundPacketInterval,
+        concealedPct:health.neteq?.last?.concealedPct,jbMs:health.neteq?.last?.jbMs,
+        authenticatedAudioProgress:!!prev&&cur.oA>prev.oA,
+        encryptedAudioProgress:!!prev&&cur.aOut>prev.aOut&&cur.sealedAudioBytes>prev.sealedAudioBytes,
+        encodedVideoProgress:!!prev&&cur.framesEncoded>prev.framesEncoded&&cur.sealedVideo>prev.sealedVideo,
+        remoteFresh:cur.aRemoteFresh,remoteEcho:cur.aRemoteEcho||cur.aRemoteRepeatedHeld===true,remoteLoss:cur.aRemoteLoss}:null,
       publisherMotion:receipt?.publisherMotion,motionIngress:receipt?.motionIngress,fastIngress:receipt?.fast
     },speechHistory,deliveryEvidence);
     // A verified handover can retain an existing picture at 90% delivery.
@@ -3649,7 +3659,7 @@ function ucrStartNativeRtpHealth(pc){
       (independentMotion||handoverDelivery)&&
       cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&
       health.audio.freshPlayout&&!health.audio.queuePressure;
-    const motionPairOk=cur.pair==="succeeded"||handoverInProgress;
+    const motionPairOk=cur.pair==="succeeded"||handoverInProgress||signals.activeConsentHold;
     const provedSpeechSpike=sending24kCamera&&cur.audioSender===prev?.audioSender&&cur.aRemoteFresh&&!cur.aRemoteEcho&&
       cur.aRemoteLoss>=0.08&&cur.aRemoteLoss<0.10&&ewmaRemoteSpeechLoss!==null&&ewmaRemoteSpeechLoss<0.09&&
       (receipt?.publisherMotion?publisherDelivered&&(!repaired||receipt.publisherMotion.since>=repaired.at):independentMotion);
@@ -3969,7 +3979,7 @@ function ucrStartNativeRtpHealth(pc){
     const routeContext=mediaArbiter.evaluateCameraObservationContext({
       pair:cur.pair,dtls:cur.dtls,ice:cur.ice,pairChanged:health.pairChanged,
       repairMatches:!repaired||repaired.pairId===selectedPairId,
-      consentProved:singleConsentCheck||consentInFlight||(canonicalFlowing&&handoverInProgress),
+      consentProved:singleConsentCheck||consentInFlight||(canonicalFlowing&&(handoverInProgress||signals.activeConsentHold)),
       direct:directMedia,screen:screenSender,estimateValid:validBwe,hidden:document.hidden,
       intent:canSendCamera(),cpuLimited:cur.videoCpuLimited,qualityProbing,smallPicture,
       audioSenderMatches:!!cur.audioSender&&cur.audioSender===prev?.audioSender,decisionGap,
@@ -4686,6 +4696,9 @@ function ucrStartNativeRtpHealth(pc){
     }
     const voiceStarved=directMedia&&!screenSender&&validBwe&&speechHistory.severeSince!==null&&
       now-speechHistory.severeSince>3000&&bwe<voiceWireBps;
+    // Current consent evidence only retains the existing base. Other
+    // budget, speech and intent vetoes remain authoritative.
+    if(signals.activeConsentHold&&target>0){target=1;probing=thumbnail=false;}
     const admission={
       tier:target,paused:quality===0,voiceStarved,rawLoss:cur.aRemoteLoss,
       // Preserve separately proven startup, consent and one-window repair allowances.
@@ -4868,7 +4881,7 @@ function ucrStartNativeRtpHealth(pc){
     if(slideMode)videoCap=decision.cap;
     if(guard.reason==="thermal-throttling-guard"&&target===guard.tier)
       videoCap=Math.min(videoCap??tierFloors[target],guard.videoCapBps);
-    if(verificationCeiling)videoCap=Math.min(videoCap??startupCameraBps,startupCameraBps);
+    if(verificationCeiling||signals.activeConsentHold&&target>0)videoCap=Math.min(videoCap??startupCameraBps,startupCameraBps);
     if(sendPressure&&target>0&&qualityVideoCap!==null)
       videoCap=Math.min(videoCap??tierFloors[target],qualityVideoCap);
     // Check the actual bounded picture before spending residual bandwidth
@@ -5136,11 +5149,10 @@ function ucrStartNativeRtpHealth(pc){
     // Loss recovery needs the next frame to expose a missing sequence.
     // Halving a proven 10 fps floor to 5 doubles that wait before NACK.
     // Keep the 24k payload fixed and reserve extra room for retransmits.
-    // The pair owner also accepts one consent check on a verified route.
-    // Carry only the already applied cadence across it, under the repair
-    // budget. The next in-progress tick, new route or missing evidence
-    // cannot inherit this decision.
-    const retainConsent=singleConsentCheck&&canonicalTransportOk&&existingBoundedCamera&&
+    // The pair owner accepts a single pending consent check or renews
+    // pending checks with current independent consent and media evidence.
+    // Carry only the applied cadence, not the right to promote or restart.
+    const retainConsent=(singleConsentCheck||signals.activeConsentHold)&&canonicalTransportOk&&existingBoundedCamera&&
       qualityVideoCap===startupCameraBps&&cur.videoSender&&cur.videoSender===prev?.videoSender&&
       !health.audio.lossUncertain;
     // A first video RR on the repaired pair may include losses from the

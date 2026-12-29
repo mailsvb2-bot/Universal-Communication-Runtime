@@ -86,7 +86,7 @@ function makeHarness(bwe = 260000) {
         removedSamplesForAcceleration: 0, insertedSamplesForDeceleration: 0,
         jitterBufferDelay: st.jbDelay, jitterBufferEmittedCount: st.jbEmitted, timestamp: st.now }],
       ["t", { type: "transport", selectedCandidatePairId: "p", dtlsState: st.dtls }],
-      ["p", { state: st.pair, availableOutgoingBitrate: st.bwe, currentRoundTripTime: st.rtt, localCandidateId: "lc", remoteCandidateId: "rc" }],
+      ["p", { state: st.pair, responsesReceived: st.responses, availableOutgoingBitrate: st.bwe, currentRoundTripTime: st.rtt, localCandidateId: "lc", remoteCandidateId: "rc" }],
       ["lc", { type: "local-candidate", ...st.local }],
       ["rc", { type: "remote-candidate", ...st.remoteCand }],
     ]),
@@ -632,6 +632,46 @@ await check("Stage 1 Hold invariant (route-owner): active 24k holds over single 
       await s.step(1, st => { st.pair = "in-progress"; st.remoteLoss = 9 / 256; st.remoteLost += 2; st.videoLoss = 0; });
     }
     assert.equal(H(s).quality.target, mode === "single-in-progress" ? 1 : 0, mode);
+  }
+});
+
+await check("variable UDP route: fresh consent and independently delivered speech retain an existing 24k camera, never authorize new video", async () => {
+  for (const mode of ["fresh", "no-consent", "stale-delivery", "loss", "receive", "queue", "dtls", "ice", "stopped"]) {
+    const s = makeHarness(295000);
+    s.responses = 1;
+    let phase = 0;
+    s.c.ucrRtpReceipt = () => ({
+      version: 8, flowing: 16, delta: 8, at: s.now,
+      publisherGeneration: 3n, publisherEpoch: 1n,
+      publisherMotion: { sent: 38, received: 36, since: s.now - 750,
+        at: s.now - (phase === 2 && mode === "stale-delivery" ? 500 : 143) },
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(2);
+    assert.equal(H(s).quality.videoCapBps, 24000, mode + " precondition");
+    phase = 1;
+    await s.step(1, st => {
+      st.pair = "in-progress"; st.remoteLoss = 9/256; st.remoteLost += 2;
+    });
+    assert.equal(H(s).quality.target, 1, mode + " first check");
+    phase = 2;
+    await s.step(1, st => {
+      st.remoteLoss = mode === "loss" ? 0.10 : 15/256; st.remoteLost += 3;
+      st.localLost = mode === "receive" ? 8 : 2;
+      st.concealed += 1580;
+      if (mode !== "no-consent") st.responses++;
+      if (mode === "queue") st.jbMsPerTick = 350;
+      if (mode === "dtls") st.dtls = "closed";
+      if (mode === "ice") st.ice = "disconnected";
+      if (mode === "stopped") { st.cameraActive = false; st.camera.enabled = false; }
+    });
+    const h = H(s);
+    if (mode === "fresh") {
+      assert.equal(h.quality.target, 1, mode + " must keep same healthy flowing camera");
+      assert.equal(h.quality.videoCapBps, 24000, mode + " cannot promote");
+    } else {
+      assert.notEqual(h.quality.videoCapBps, 24000, mode + " cannot earn consent hold");
+    }
   }
 });
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { Mode, normalizeMetrics, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
+import { Mode, normalizeMetrics, activeCameraConsentProof, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
   createCameraWireBudget, planVisualCadence, readPublisherDelivery, readPublisherReport,
   publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
@@ -11,6 +11,33 @@ const raw = Object.freeze({
   publisherMotion: { sent: 50, received: 49, since: 9300, at: 9550 },
   bwe: 2e6, share: 0.8, voiceWireBps: 60000,
 });
+const activeConsent = {...raw,pair:"in-progress",cameraConsent:{
+  activeBase:true, previousAt:9000, responses:11, previousResponses:10, lastConsentAt:0,
+  freshPlayout:true, queuePressure:false, lossUncertain:false, authenticatedAudioProgress:true,
+  encryptedAudioProgress:true, encodedVideoProgress:true, remoteFresh:true, remoteEcho:false,
+  remoteLoss:15/256, concealedPct:3.29, jbMs:63,
+  receive:{exact:true,received:49,lost:2,elapsed:1000},
+}};
+const measuredConsent = {measured:true,primaryRatio:36/38,source:"publisher",sample:{sent:38,received:36,at:9857}};
+assert.equal(activeCameraConsentProof(activeConsent,measuredConsent,true),true);
+assert.equal(normalizeMetrics(activeConsent,observeSpeech(undefined,activeConsent),measuredConsent).routeAlive,true);
+for (const patch of [{activeBase:false},{remoteFresh:false},{remoteEcho:true},{remoteLoss:0.08},
+  {queuePressure:true},{lossUncertain:true},{concealedPct:10},{jbMs:300},{authenticatedAudioProgress:false},
+  {encodedVideoProgress:false},{encryptedAudioProgress:false},{responses:9},
+  {responses:10,lastConsentAt:3999},{receive:{exact:true,received:44,lost:4,elapsed:1000}}]) {
+  assert.equal(activeCameraConsentProof({...activeConsent,cameraConsent:{...activeConsent.cameraConsent,...patch}},measuredConsent,true),false);
+}
+for (const patch of [{pairChanged:true},{repair:{pairId:"old"}},{dtls:"closed"},{ice:"disconnected"},
+  {videoSender:"different"},{audioSender:"different"}]) {
+  assert.equal(activeCameraConsentProof({...activeConsent,...patch},measuredConsent,true),false);
+}
+for (const patch of [{primaryRatio:0.91},{source:"fallback"},{measured:false},
+  {sample:{sent:38,received:36,at:9000}},{sample:{sent:38,received:36,at:9500}},
+  {sample:{sent:38,received:39,at:9857}},{sample:{sent:38,received:36,at:10001}}]) {
+  assert.equal(activeCameraConsentProof(activeConsent,{...measuredConsent,...patch},true),false);
+}
+assert.equal(activeCameraConsentProof(activeConsent,measuredConsent,false),false);
+assert.equal(activeCameraConsentProof({...activeConsent,cameraConsent:{...activeConsent.cameraConsent,responses:10,lastConsentAt:4000}},measuredConsent,true),true);
 const clean = normalizeMetrics(raw);
 assert.equal(clean.availableVideoBudgetBps, 1540000);
 const first = observeSpeech(null, {...raw, loss: 0.1});
