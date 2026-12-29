@@ -7037,7 +7037,7 @@ mod tests {
         register_rtp_codecs(&mut engine).expect("codecs");
         // No header extension is registered here; the audio-level URI must
         // never be part of the RTP prototype configuration.
-        let source = include_str!("rtp_forward.rs");
+        let source = include_str!("mod.rs");
         for name in ["ssrc-audio-level", "csrc-audio-level"] {
             let uri = format!("\"urn:ietf:params:rtp-hdrext:{name}\"");
             assert!(!source.contains(&uri));
