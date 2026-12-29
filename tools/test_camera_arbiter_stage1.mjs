@@ -2518,7 +2518,14 @@ await check("R20 directional quorum never treats reverse playout as proof of rem
   };
   assert.equal(mediaArbiter.evaluateSpeechQuorum(clean).healthy,true);
   for (const edit of [
+    // tcp-default R21 turn 3: local ingress and reverse speech were perfect,
+    // but no newer proof from the actual receiving leg accompanied the RR.
+    // A genuinely current report must still protect the far-end speech.
+    {remoteLoss:40/256,severeLossTicks:1},
     {remoteLoss:46/256,severeLossTicks:1},
+    {remoteLoss:61/256,severeLossTicks:1},
+    {remoteLoss:1,severeLossTicks:1},
+    {remoteLoss:40/256,severeLossTicks:2},
     {remoteLoss:46/256,severeLossTicks:2},
     {remoteLoss:null}, {remoteLoss:NaN}, {deliveryOk:false}, {transportOk:false},
     {receivePressure:true,receiveLossRatio:0.11}, {concealmentOk:false},
