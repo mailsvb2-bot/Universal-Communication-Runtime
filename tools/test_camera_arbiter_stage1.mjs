@@ -1520,6 +1520,49 @@ await check("R16: sparse startup RR retains bounded motion only with complete pu
     }else assert.ok(!h.quality.videoFps||h.quality.videoFps<=5,mode);
   }
 });
+await check("first NetEq startup adjustment keeps the already-admitted 24k picture moving on a proved path", async () => {
+  for (const mode of ["live", "stale", "stale-fast", "missing-publisher", "wrong-window", "deficit", "short", "speech", "video", "queue", "concealment", "discards", "positive-receive-loss", "narrow", "second", "foreign"]) {
+    const s = makeHarness(239039);
+    s.c.ucrRtpReceipt = () => ({
+      version: 7, flowing: 1, at: s.now,
+      fast: {windows: 2, sent: 25, received: 24, since: s.now - 675, at: s.now - (mode === "stale-fast" ? 600 : 178)},
+      motionIngress: {windows: 2, sent: 25, received: 24, since: s.now - 675, at: s.now - (mode === "stale-fast" ? 600 : 178)},
+      publisherMotion: mode === "missing-publisher" ? null : {sent: mode === "short" ? 15 : 38, received: mode === "short" ? 15 : mode === "deficit" ? 34 : 37,
+        since: s.now - (mode === "wrong-window" ? 500 : 960), at: s.now - (mode === "stale" ? 600 : 178)},
+      downlink: {fraction: 4, at: s.now - 255}
+    });
+    await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+    await s.step(1, st => { st.bwe = NaN; });
+    const bad = st => {
+      st.bwe = mode === "narrow" ? 165000 : 239039;
+      st.remoteLoss = mode === "speech" ? 21/256 : 13/256; st.remoteLost += 3;
+      st.videoLoss = mode === "video" ? 0.15 : 0;
+      st.aIn -= 1; st.localLost = mode === "positive-receive-loss" ? 2 : -1;
+      st.discarded += mode === "discards" ? 5 : 2;
+      st.concealed += Math.round((mode === "concealment" ? 0.21 : 0.1456) * 48000);
+      if (mode === "queue") st.jbMsPerTick = 350;
+      if (mode === "foreign") s.pc.getSenders()[1].track = {kind: "video", enabled: true, readyState: "live"};
+    };
+    await s.step(1, bad);
+    const h = H(s), q = h.quality;
+    if (mode === "live" || mode === "second") {
+      assert.equal(q.videoCapBps, 24000, JSON.stringify(q.cameraArbiter));
+      assert.equal(q.cameraArbiter.speechCarriesBase, true);
+      assert.equal(q.videoFps, 8, JSON.stringify({cadence:q.cadenceProof, arbiter:q.cameraArbiter, voice:h.voice, neteq:h.neteq.last}));
+      assert.equal(q.cadenceProof.startupAdjustment, true);
+      assert.equal(h.voice.ptime, 20, "the cadence does not borrow voice packetization budget");
+      const applied = s.changes.filter(x => x.kind === "video").at(-1);
+      assert.equal(applied.maxFramerate, 8); assert.equal(applied.maxBitrate, 24000);
+      if (mode === "second") {
+        await s.step(1, bad);
+        assert.equal(q.target, 0, "second adverse playout window cannot inherit the startup hold");
+      }
+    } else {
+      assert.ok(!q.videoFps || q.videoFps <= 5, mode + JSON.stringify(q.cadenceProof));
+      assert.notEqual(q.cadenceProof?.startupAdjustment, true, mode);
+    }
+  }
+});
 await check("first sparse video RR cannot halve primed cadence with clean ingress and framing room", async () => {
   for (const mode of ["live", "narrow", "queue", "slow", "discard", "stale"]) {
     const s = makeHarness(230126);

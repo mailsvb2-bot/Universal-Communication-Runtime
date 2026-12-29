@@ -5211,7 +5211,33 @@ function ucrStartNativeRtpHealth(pc){
       speechLoss:canonicalLoss,fast,primeAt:startupPrimeAt,concealed:concealment,
       publisher:arbiterPubMotion&&canonicalDeliverySample===receipt?.publisherMotion?canonicalDeliverySample:null
     }):5;
-    lowCameraFps=Math.max(lowCameraFps,boundedBaseCadence,budgetedCadence(0.75,primedLimit));
+    // The camera owner already admits the primed 24k picture during one
+    // first NetEq adjustment. Do not independently halve its cadence while
+    // the same fresh, almost-complete outgoing publisher interval and the
+    // conservative framing budget still cover it. This is a startup-only
+    // retention of <=8 fps (primed at 12), not a new speech-health decision.
+    // A second adverse window, positive receive loss, unsafe discards,
+    // changed route/track, pressure or missing proof gets no extra cadence.
+    const startupAdjustmentCadence=quality===null&&primedCamera&&!repaired&&lastHandoverAt===null&&
+      startupConcealmentHold&&health.audio.sampledNetEq&&health.audio.freshPlayout&&
+      boundedBaseRouteLive&&canonicalTransportOk&&canonicalFlowing&&speechCarriesBase&&canonicalWireRawOk&&
+      target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&videoProgress&&
+      cur.videoSender&&cur.videoSender===prev?.videoSender&&!health.quality.transformPressure&&!thermalStep&&!sendPressure&&
+      !canonicalSevereReceive&&!health.audio.lossPressure&&!health.audio.lossUncertain&&!health.audio.queuePressure&&
+      canonicalRecv?.exact&&canonicalRecv.elapsed>=700&&canonicalRecv.elapsed<=1500&&
+      Number.isInteger(canonicalRecv.received)&&canonicalRecv.received>=10&&
+      Number.isInteger(canonicalRecv.lost)&&canonicalRecv.lost<=0&&
+      Number.isFinite(concealment)&&concealment<20&&Number.isFinite(health.neteq.last?.jbMs)&&health.neteq.last.jbMs<300&&
+      Number.isFinite(health.neteq.last?.discarded)&&health.neteq.last.discarded<=canonicalRecv.received*0.08&&
+      cur.aRemoteFresh&&!canonicalEcho&&canonicalLoss!==null&&canonicalLoss>=0&&canonicalLoss<0.08&&
+      cur.vRemoteFresh&&cur.vRemoteLoss!==null&&cur.vRemoteLoss>=0&&cur.vRemoteLoss<0.01&&
+      currentCadenceReceipt&&fast.received<=fast.sent&&fast.received>=fast.sent-1&&Number.isFinite(fast.since)&&fast.since>=startupPrimeAt&&
+      canonicalDeliveryMeasured&&canonicalDeliverySample===receipt?.publisherMotion&&canonicalDeliverySample.sent>=30&&
+      canonicalDeliverySample.sent>fast.sent&&canonicalDeliverySample.received<=canonicalDeliverySample.sent&&
+      canonicalDeliverySample.received>=canonicalDeliverySample.sent-1&&
+      Number.isFinite(canonicalDeliverySample.since)&&canonicalDeliverySample.since>=startupPrimeAt&&canonicalDeliverySample.since<=fast.since;
+    const startupAdjustmentFps=startupAdjustmentCadence?budgetedCadence(0.75,8):5;
+    lowCameraFps=Math.max(lowCameraFps,boundedBaseCadence,budgetedCadence(0.75,primedLimit),startupAdjustmentFps);
     if(receiveInterruption||boundaryLossHold&&(shortProgress||pooledDelivery||newerDelivery)){
       lowCameraFps=Math.min(qualityVideoFps??5,budgetedCadence(0.75,8));
     }
@@ -5236,7 +5262,8 @@ function ucrStartNativeRtpHealth(pc){
     health.quality.cadenceProof={appliedBefore:qualityVideoFps,boundedChosen:target===1&&videoCap!==null?boundedFps:null,
       receiptCurrent:!!currentCadenceReceipt,independentHigh:!!higherCadenceProof,
       retainedHigh:!!retainedHighCadence,retainedRepairHigh:!!retainRepairHigh&&boundedBaseCadence>10,measuredMotion:!!motionCadence,
-      roomFps:validBwe&&Number.isFinite(voiceReserveForCadence)?budgetedCadence(0.8,15):null,block:cadenceAdmission||motionCadence?null:
+      startupAdjustment:startupAdjustmentFps>5,
+      roomFps:validBwe&&Number.isFinite(voiceReserveForCadence)?budgetedCadence(0.8,15):null,block:cadenceAdmission||motionCadence||startupAdjustmentFps>5?null:
         !directMedia||screenOn||target!==1||(videoCap!==24000&&!wideCadenceMode)||probing||thumbnail||improve?"picture-mode":
         !validBwe?"unknown-budget":!videoProgress?"no-encoded-progress":
         health.pairChanged||decisionGap||document.hidden||cur.pair!=="succeeded"||cur.dtls!=="connected"||
