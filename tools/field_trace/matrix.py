@@ -1,6 +1,7 @@
 """Run the complete, isolated diagnostic matrix; never retry a failed call."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -122,6 +123,36 @@ def markers_complete(report, label):
     return True
 
 
+def numeric_failure(log):
+    """Retain the exact failing measured gaps; never retain raw peer/log data."""
+    prefixes = ("udp_camera_failure=", "media_continuity_failure=", "media_recovery_timeout=")
+    for line in reversed(log.splitlines()):
+        for prefix in prefixes:
+            if prefix not in line:
+                continue
+            try:
+                row, _ = json.JSONDecoder().raw_decode(line.split(prefix, 1)[1])
+                turn = row.get("turn")
+                if type(turn) is not int or not 0 <= turn <= 1000:
+                    continue
+                directions = []
+                for item in row.get("directions", []):
+                    endpoint, proof = item.get("endpoint"), item.get("continuity")
+                    if type(endpoint) is not int or endpoint not in (0, 1) or not isinstance(proof, dict):
+                        continue
+                    safe = {"endpoint": endpoint}
+                    for key in ("audio_gap_ms", "camera_gap_ms", "audio_playout_ratio"):
+                        value = proof.get(key)
+                        if type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 3600000:
+                            safe[key] = value
+                    if len(safe) > 1:
+                        directions.append(safe)
+                return {"turn": turn, "kind": prefix.removesuffix("="), "directions": directions}
+            except (ValueError, TypeError, AttributeError):
+                continue
+    return None
+
+
 def run_case(label, directory, values, sha):
     directory.mkdir(mode=0o700)
     env = environment(os.environ, directory, values)
@@ -130,7 +161,10 @@ def run_case(label, directory, values, sha):
     with tempfile.TemporaryFile(mode="w+b") as log:
         rc = subprocess.run(COMMAND, env=env, stdout=log, stderr=subprocess.STDOUT, check=False).returncode
         log.seek(0)
-        qoe = fixture_trial(label, log.read().decode("utf-8", errors="replace"), rc, sha)
+        captured = log.read().decode("utf-8", errors="replace")
+        qoe = fixture_trial(label, captured, rc, sha)
+        if rc != 0:
+            qoe["numeric_failure"] = numeric_failure(captured)
     (directory / "qoe.json").write_text(json.dumps(qoe, indent=2, allow_nan=False) + "\n")
     analysis = subprocess.run(
         [sys.executable, "-m", "tools.field_trace.analyze", "--directory", str(directory), "--same-host", "--require-complete"],

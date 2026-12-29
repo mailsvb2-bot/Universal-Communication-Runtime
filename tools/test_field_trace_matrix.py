@@ -3,7 +3,7 @@ import tempfile
 import unittest
 
 from tools.field_trace.matrix import (SHARDS, VARIABLE, RELAY_VARIABLE, environment, expected_switches,
-                                      group, marker_plan, markers_complete, profiles, run_shard)
+                                      group, marker_plan, markers_complete, numeric_failure, profiles, run_shard)
 from tools.summarize_handover_slo import expected_profiles
 from tools.rtp_turn_handover import trace_network_sequence_plan
 
@@ -49,6 +49,15 @@ class TraceMatrixTests(unittest.TestCase):
             self.assertTrue((out / "matrix.json").exists())
             with self.assertRaises(ValueError):
                 run_shard(out, "relay", "a"*40, run=run)
+
+    def test_failure_retains_only_exact_bounded_numeric_gaps(self):
+        raw = 'udp_camera_failure={"turn":2,"token":"PRIVATE","directions":[{"endpoint":1,"path":"PRIVATE","continuity":{"audio_gap_ms":120,"camera_gap_ms":534.3,"audio_playout_ratio":0.95,"secret":"PRIVATE"}}]}'
+        result = numeric_failure(raw)
+        self.assertEqual(result, {"turn":2,"kind":"udp_camera_failure","directions":[
+            {"endpoint":1,"audio_gap_ms":120,"camera_gap_ms":534.3,"audio_playout_ratio":0.95}]})
+        self.assertNotIn("PRIVATE", str(result))
+        self.assertIsNone(numeric_failure("media_recovery_timeout={invalid"))
+        self.assertIsNone(numeric_failure('udp_camera_failure={"turn":"PRIVATE"}'))
 
     def test_marker_gate_requires_every_direction_and_transition(self):
         report = {}

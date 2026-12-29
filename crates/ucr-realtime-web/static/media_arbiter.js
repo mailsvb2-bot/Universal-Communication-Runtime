@@ -583,6 +583,46 @@ export function stableTier(current, candidate, readySince, now, fastReadyAt = []
   return candidate;
 }
 
+// A selected pair can expose prolonged ICE consent checks even though an
+// already sending camera has current, authenticated, bidirectional speech.
+// Renew the existing floor on actual observations, not the number of
+// "in-progress" labels. Never use this proof for startup, promotion, a new
+// sender or a changed/broken route. The own-leg consent horizon is the
+// existing six-second bound; each camera observation also needs new media
+// and a new exact publisher interval.
+export function activeCameraConsentProof(raw, evidence, localAudioHealthy) {
+  const c = raw.cameraConsent, receive = c?.receive;
+  if (!c?.activeBase || raw.pair !== "in-progress" || !raw.pairId || raw.pairChanged ||
+      raw.repair && raw.repair.pairId !== raw.pairId || raw.dtls !== "connected" ||
+      !["connected", "completed"].includes(raw.ice) || !raw.audioSender || !raw.videoSender ||
+      raw.audioSender !== raw.previousAudioSender || raw.videoSender !== raw.previousVideoSender ||
+      !localAudioHealthy || !c.freshPlayout || c.queuePressure || c.lossUncertain ||
+      !c.authenticatedAudioProgress || !c.encryptedAudioProgress || !c.encodedVideoProgress ||
+      !c.remoteFresh || c.remoteEcho || !Number.isFinite(c.remoteLoss) || c.remoteLoss < 0 ||
+      c.remoteLoss >= 0.08 || !Number.isFinite(c.concealedPct) || c.concealedPct >= 10 ||
+      !Number.isFinite(c.jbMs) || c.jbMs >= 300 || !receive?.exact ||
+      !Number.isInteger(receive.received) || receive.received < 10 ||
+      !Number.isInteger(receive.lost) || receive.lost < 0 ||
+      receive.lost / (receive.received + receive.lost) > 0.08 ||
+      !Number.isFinite(receive.elapsed) || receive.elapsed < 700 || receive.elapsed > 1500)
+    return false;
+  const since = c.previousAt;
+  if (!Number.isFinite(since) || !Number.isFinite(raw.now) || raw.now - since < 700 ||
+      raw.now - since > 1500 || !Number.isSafeInteger(c.responses) ||
+      !Number.isSafeInteger(c.previousResponses) || c.previousResponses < 0 || c.responses < c.previousResponses)
+    return false;
+  const consentAt = c.responses > c.previousResponses ? raw.now : c.lastConsentAt;
+  if (!Number.isFinite(consentAt) || consentAt <= 0 || raw.now < consentAt || raw.now - consentAt > 6000)
+    return false;
+  const sample = evidence?.sample;
+  return !!evidence?.measured && evidence.primaryRatio >= 0.92 &&
+    ["publisher", "motion", "fast"].includes(evidence.source) &&
+    Number.isInteger(sample?.sent) && sample.sent >= 12 &&
+    Number.isInteger(sample?.received) && sample.received <= sample.sent &&
+    sample.received / sample.sent >= 0.92 && Number.isFinite(sample.at) &&
+    sample.at > since && sample.at <= raw.now && raw.now - sample.at <= 450;
+}
+
 export function normalizeMetrics(raw, speech = observeSpeech(raw.previousSpeech, raw),
     evidence = readPublisherDelivery({now: raw.now, routeSince: raw.repair ? raw.repair.at : null,
       routeMatches: !raw.repair || raw.repair.pairId === raw.pairId,
@@ -591,19 +631,20 @@ export function normalizeMetrics(raw, speech = observeSpeech(raw.previousSpeech,
   const inProgress = raw.pair === "in-progress";
   const verified = inProgress && raw.repair?.kind === "handover" &&
     raw.repair.pairId === raw.pairId && uplinkDeliveryRatio >= 0.90;
-  const routeAlive = !!raw.pairId && !raw.pairChanged && raw.dtls === "connected" &&
-    ["connected", "completed"].includes(raw.ice) && (raw.pair === "succeeded" || verified) &&
-    !!raw.audioSender && raw.audioSender === raw.previousAudioSender &&
-    !!raw.videoSender && raw.videoSender === raw.previousVideoSender;
   const localAudioHealthy = (raw.playoutHealth ?? evaluateLocalAudioHealth({
     playout: raw.playout, queuePressure: raw.queuePressure, concealedPct: raw.concealed,
     jbMs: raw.jbMs, prevBadPlayoutTicks: raw.prevBadPlayoutTicks,
   })).healthy;
+  const activeConsentHold = activeCameraConsentProof(raw, evidence, localAudioHealthy);
+  const routeAlive = !!raw.pairId && !raw.pairChanged && raw.dtls === "connected" &&
+    ["connected", "completed"].includes(raw.ice) && (raw.pair === "succeeded" || verified || activeConsentHold) &&
+    !!raw.audioSender && raw.audioSender === raw.previousAudioSender &&
+    !!raw.videoSender && raw.videoSender === raw.previousVideoSender;
   const budget = evaluateMediaWireBudget({bwe: raw.bwe, share: raw.share ?? 0.8,
     voiceReserveBps: raw.voiceWireBps, videoPayloadBps: 0, framingBps: 0, repairReserveBps: 0});
   return { routeAlive, localAudioHealthy, uplinkDeliveryRatio, smoothedSpeechLoss: speech.loss,
     availableVideoBudgetBps: Number.isFinite(budget.headroomBps) ? Math.max(0, budget.headroomBps) : 0,
-    now: raw.now, bwe: raw.bwe, inProgress };
+    now: raw.now, bwe: raw.bwe, inProgress, activeConsentHold };
 }
 
 // The browser supplies its existing startup, probing and encoder limits as an
