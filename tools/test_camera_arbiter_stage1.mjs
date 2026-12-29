@@ -1700,6 +1700,49 @@ await check("4252: disjoint SFU intervals retain the existing floor across one p
     }
   }
 });
+await check("R21 mixed publisher suffix may anchor one later direct rounding window without changing speech evidence", async () => {
+  for(const mode of ["live","overlap","stale","epoch","replay","bad-suffix","held","deficit","severe","queue","wire","prior-low","no-return"]){
+    const s=makeHarness(249631);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    s.pc.__ucrRecoveredPath={at:s.now-5000,pairId:"p",kind:"handover"};
+    let phase=0,serial=1;
+    s.c.ucrRtpReceipt=()=>{
+      const generation=7n,epoch=phase&&mode==="epoch"?4n:3n;
+      const base={version:8,publisherGeneration:generation,publisherEpoch:epoch,flowing:3,sent:37,
+        delta:phase?33:35,at:s.now-183,
+        publisherMotion:{sent:38,received:phase?(mode==="deficit"?33:34):(mode==="prior-low"?34:36),
+          since:s.now-(phase&&mode==="overlap"?1200:950),at:s.now-(phase&&mode==="stale"?500:198)}};
+      if(!phase)return {...base,
+        mixed:{raw:5,merged:5,expected:46,received:mode==="bad-suffix"?44:45,heldSerial:0,
+          reportSerial:serial,publisherGeneration:generation,publisherEpoch:epoch,observedAt:s.now-933}};
+      return {...base,merge:{raw:mode==="severe"?23:15,merged:mode==="severe"?23:15,
+        heldSerial:mode==="held"?8:0,reportSerial:mode==="replay"?serial:serial+1,
+        publisherGeneration:generation,publisherEpoch:epoch,observedAt:s.now-933}};
+    };
+    s.rtt=.18;
+    const tick=st=>{
+      if(!phase)serial++;
+      st.remoteLoss=(phase?(mode==="severe"?23:15):5)/256;st.remoteLost+=phase?3:1;
+      st.localLost=(st.localLost||0)+(phase?2:3);st.aIn-=2;st.concealed+=2011;
+      if(phase&&mode==="queue")st.jbMsPerTick=350;
+      if(phase&&mode==="wire")st.bwe=70000;
+    };
+    await s.step(3,tick);
+    if(mode==="no-return")await s.step(1,st=>{st.remoteLoss=.3;st.remoteLost+=15;});
+    phase=1;
+    await s.step(1,tick);
+    const q=H(s).quality,keep=mode==="live";
+    assert.equal(q.cameraArbiter.pooledDelivery,keep,mode+JSON.stringify(q.cameraArbiter));
+    if(mode==="bad-suffix")assert.equal(q.cameraArbiter.reason,"motion-sample","healthy local playout is not a local speech veto");
+    if(keep){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      await s.step(1,tick);
+      assert.equal(q.target,0,"a second unproved low interval must not borrow again");
+    }
+  }
+});
 await check("R21 disjoint publisher windows and an unchanged held non-adverse report preserve only an active floor",async()=>{
   for(const mode of ["live","overlap","changed-held","changed-raw","replay","epoch","deficit","pressure","video","continued"]){
     const s=makeHarness(272926);

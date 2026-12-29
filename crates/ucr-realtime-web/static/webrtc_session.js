@@ -4124,6 +4124,20 @@ function ucrStartNativeRtpHealth(pc){
       cur.aRemoteFresh&&!canonicalEcho&&canonicalLoss!==null&&rrWrite.merged/256===canonicalLoss;
     const matchedWrite=currentWrite&&canonicalLoss<0.08;
     const directWrite=matchedWrite&&rrWrite.heldSerial===0&&rrWrite.raw===rrWrite.merged;
+    // A V6+ mixed RR is deliberately not ordinary merge provenance. Its
+    // exact current publisher suffix can nevertheless anchor a *previous*
+    // independently measured, healthy publisher window. Do not treat it
+    // as subscriber delivery, and never let it authorize a fresh camera.
+    const mixedAnchor=receipt?.version===8&&!rrWrite&&!!mixed&&cur.aRemoteFresh&&!canonicalEcho&&
+      canonicalLoss!==null&&canonicalLoss<0.05&&mixed.raw===mixed.merged&&mixed.raw/256===canonicalLoss&&
+      mixed.heldSerial===0&&Number.isInteger(mixed.reportSerial)&&mixed.reportSerial>0&&
+      typeof receipt.publisherGeneration==="bigint"&&typeof receipt.publisherEpoch==="bigint"&&
+      mixed.publisherGeneration===receipt.publisherGeneration&&mixed.publisherEpoch===receipt.publisherEpoch&&
+      Number.isFinite(mixed.observedAt)&&mixed.observedAt>=canonicalRouteSince&&now>=mixed.observedAt&&now-mixed.observedAt<=1500&&
+      Number.isInteger(mixed.expected)&&mixed.expected>=30&&mixed.expected<=512&&Number.isInteger(mixed.received)&&
+      mixed.received>=0&&mixed.received<=mixed.expected&&mixed.received/mixed.expected>=0.92&&
+      Math.floor(256*(mixed.expected-mixed.received)/mixed.expected)===mixed.raw;
+    const anchorWrite=matchedWrite?rrWrite:mixedAnchor?mixed:null;
     const pm=currentPublisherMotion;
     const priorFloor=prev?.deliveredFloor;
     const reportAdvance=priorFloor&&currentWrite?(rrWrite.reportSerial-priorFloor.serial)>>>0:0;
@@ -4137,15 +4151,15 @@ function ucrStartNativeRtpHealth(pc){
     // retain the whole history, overlap windows or bank a borrowed observation.
     const disjoint=sameFloorOwner&&pm&&Number.isFinite(cur.rtt)&&cur.rtt>=0&&
       pm.since-priorFloor.window.at>=Math.max(100,cur.rtt*1000);
-    const sameFloor=advancingWrite&&matchedWrite;
+    const sameFloor=advancingWrite&&matchedWrite&&!priorFloor.mixedAnchor;
     const extendFloor=disjoint&&sameFloor;
-    if(matchedWrite&&canonicalFlowing&&quality===1&&qualityVideoCap===startupCameraBps&&
+    if(anchorWrite&&canonicalFlowing&&quality===1&&qualityVideoCap===startupCameraBps&&
        canonicalSpeechHealthy&&canonicalWireRawOk&&canonicalDeliverySample===pm&&
        arbiterPubMotion&&cur.videoSender&&canonicalConcealmentOk){
       cur.deliveredFloor={track:canonicalTrack,sender:canonicalLiveSender,pair:selectedPairId,repair:repaired,
-        generation:rrWrite.publisherGeneration,epoch:rrWrite.publisherEpoch,serial:rrWrite.reportSerial,
-        observedAt:rrWrite.observedAt,directWrite:directWrite&&canonicalLoss<0.05,window:pm,
-        heldSerial:rrWrite.heldSerial,raw:rrWrite.raw,merged:rrWrite.merged,
+        generation:anchorWrite.publisherGeneration,epoch:anchorWrite.publisherEpoch,serial:anchorWrite.reportSerial,
+        observedAt:anchorWrite.observedAt,directWrite:directWrite&&canonicalLoss<0.05,window:pm,mixedAnchor:!!mixedAnchor,
+        heldSerial:anchorWrite.heldSerial,raw:anchorWrite.raw,merged:anchorWrite.merged,
         sent:pm.sent+(extendFloor?priorFloor.window.sent:0),
         received:pm.received+(extendFloor?priorFloor.window.received:0)};
     }
@@ -4176,7 +4190,13 @@ function ucrStartNativeRtpHealth(pc){
       canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08&&
       health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossUncertain&&
       health.neteq.last?.concealedPct<5&&health.neteq.last?.discarded===0;
-    const pooledDelivery=disjoint&&(sameFloor&&(directWrite||stableHeldPool)||independentWindow)&&
+    // Transition from mixed suffix to a fresh direct report only when the
+    // two publisher windows are disjoint, the direct report remains below
+    // the speech veto, and the same one-shot aggregate floor is satisfied.
+    // No new lower delivery threshold or credit for a severe/missing RR.
+    const mixedToDirect=advancingWrite&&priorFloor.mixedAnchor&&directWrite&&severeLossTicks===1&&
+      canonicalLocalOk&&canonicalRemoteOk&&cur.vRemoteFresh&&cur.vRemoteLoss===0;
+    const pooledDelivery=disjoint&&(sameFloor&&(directWrite||stableHeldPool)||independentWindow||mixedToDirect)&&
       canonicalVeto==="motion-sample"&&canonicalDeliverySample===pm&&publisherCovers(600)&&
       pm.received<pm.sent&&pm.received>=Math.floor(pm.sent*0.92)&&
       (pm.received+priorFloor.received)/(pm.sent+priorFloor.sent)>=0.92;
@@ -4217,7 +4237,7 @@ function ucrStartNativeRtpHealth(pc){
     // one-packet rounding difference from the 95% spike criterion.
     // The full unrounded 92% safety floor still applies to both samples.
     const newerDelivery=canonicalVeto==="remote-speech"&&severeLossTicks===1&&
-      canonicalLoss>=0.08&&canonicalLoss<0.12&&advancingWrite&&disjoint&&
+      canonicalLoss>=0.08&&canonicalLoss<0.12&&advancingWrite&&!priorFloor.mixedAnchor&&disjoint&&
       rrWrite.heldSerial===0&&rrWrite.raw===rrWrite.merged&&canonicalDeliverySample===pm&&
       arbiterPubMotion&&publisherCovers(600)&&pm.at-rrWrite.observedAt>=600&&
       pm.received>=Math.floor(pm.sent*0.95)&&canonicalDeliveryRatio>1-canonicalLoss&&
@@ -4716,7 +4736,11 @@ function ucrStartNativeRtpHealth(pc){
     // A live existing camera that stops reports the verdict that actually failed.
     if(target===0&&canonicalVeto&&canonicalVeto!=="camera-owner")canonicalLastVeto=canonicalVeto;
     else if(target>=1)canonicalLastVeto=null;
-    const honestArbiterReason=target===0&&legacyArbiterReason==="camera-owner"&&(existingCamera||(!!canonicalTrack&&canSendCamera()&&!canonicalForeign))?
+    // When the local playout proof is healthy, a legacy motion classifier
+    // must not label a measured outgoing delivery veto as local speech harm.
+    const deliveryVeto=target===0&&existingCamera&&canonicalLocalOk&&canonicalVeto==="motion-sample"&&legacyArbiterReason==="local-speech";
+    const honestArbiterReason=deliveryVeto?canonicalVeto:
+      target===0&&legacyArbiterReason==="camera-owner"&&(existingCamera||(!!canonicalTrack&&canSendCamera()&&!canonicalForeign))?
       (canonicalVeto&&canonicalVeto!=="camera-owner"?canonicalVeto:
         !speechCarriesBase&&canonicalVeto&&canonicalVeto!=="camera-owner"?canonicalVeto:
         speechCarriesBase?"return-window":(canonicalLastVeto??"base-veto")):legacyArbiterReason;
