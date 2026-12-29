@@ -1,7 +1,45 @@
 mod fast_audio_receipt_tests;
 mod route_age_tests;
 
+use std::collections::{HashSet, VecDeque};
+
+use webrtc::{
+    rtcp::{
+        receiver_report::ReceiverReport,
+        reception_report::ReceptionReport,
+        sender_report::SenderReport,
+        transport_feedbacks::transport_layer_cc::{PacketStatusChunk, SymbolTypeTcc},
+    },
+    track::track_local::TrackLocalWriter,
+};
+
 use super::*;
+use super::{
+    feedback::{
+        AudioDownlinkObservation, AudioDownlinkUnavailable, AudioReceiptScope, BoxedFuture,
+        DownlinkLossWriter, ImmediateNackBatch, InterceptorResult, PUBLISHER_NACK_MAX_AGE_MS,
+        PUBLISHER_NACK_MAX_ATTEMPTS, PUBLISHER_NACK_MAX_GAP, PUBLISHER_NACK_RETRY_MS,
+        PUBLISHER_VIDEO_NACK_STREAMS, PendingPublisherNack, PublisherIngressInterval,
+        PublisherNackStream, PublisherReportInterval, RtcpBatch, RtcpWriterArc, RtpReaderArc,
+        StreamInfo, SubscriberLoss, audio_receipt_provenance, audio_receipt_provenance_with_twcc,
+        bounded_loss_relay, direct_audio_downlink, direct_audio_observation,
+        direct_audio_observation_checked, direct_audio_twcc_observation, direct_video_observation,
+        extend_sequence, loss_feedback_report, merge_downlink_loss, receipt_allowed,
+        record_subscriber_loss, take_feedback, transmitted_audio_provenance,
+        transmitted_audio_report,
+    },
+    history::{
+        LegNumbering, RTP_HISTORY_SLOTS, RTP_RESEND_GAP_MS, RTP_UNRECOVERABLE_AFTER_MS,
+        ReceiverLossObservation, TEMPORAL_OFFSET_HISTORY_CAP, TemporalSelection,
+        repair_epoch_current, take_due_video_repair, video_repair_deadline, vp8_picture_id,
+        vp8_temporal_layer,
+    },
+    twcc::{
+        TWCC_SLOTS, TWCC_TICKET, TWCC_TTL_MS, TwccWireWriter, observe_subscriber_twcc_at,
+        observe_subscriber_twcc_with_context, select_current_twcc_audio_repair,
+        select_current_twcc_video_repair, twcc_seq, twcc_statuses,
+    },
+};
 
 const UNBOUND_TEST_STAMP: LegStamp = LegStamp {
     generations: (0, 0),
@@ -62,7 +100,12 @@ fn codecs_never_offer_audio_level() {
     register_rtp_codecs(&mut engine).expect("codecs");
     // No header extension is registered here; the audio-level URI must
     // never be part of the RTP prototype configuration.
-    let source = include_str!("../mod.rs");
+    let source = concat!(
+        include_str!("../mod.rs"),
+        include_str!("../feedback.rs"),
+        include_str!("../history.rs"),
+        include_str!("../twcc.rs"),
+    );
     for name in ["ssrc-audio-level", "csrc-audio-level"] {
         let uri = format!("\"urn:ietf:params:rtp-hdrext:{name}\"");
         assert!(!source.contains(&uri));
