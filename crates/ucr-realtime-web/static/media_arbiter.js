@@ -519,7 +519,7 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
     mixedBase, startupVideoHold, sparseVideoRetained, startupReceiptPicture,
     motionCadence, motionCeiling = 5, motionRetainOnly, cadenceAdmission,
     moderateReceive, receiveOnly, directional, startupUnobserved,
-    baseEvidence, primedLimit = 5, startupAdjustment, receiveHold,
+    baseEvidence, primedLimit = 5, startupAdjustment, receiveHold, verifiedTcpReturn,
     wideAdmitted, wideFallbackCap = 24000, rttMs = null}) {
   const applied = Number.isFinite(appliedFps) && appliedFps > 0 ? appliedFps : 5;
   const baseEligible = target === 1 && baseAdmitted === true && payloadBps === 24000;
@@ -549,6 +549,14 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
     else if (cadenceAdmission) selected = moderateReceive ? request("moderate-receive", 0.75, 8) :
       receiveOnly ? request("receive-only", 0.75, 10) : request("earned", directional ? 0.65 : 0.8, earnedCadence);
     else if (startupUnobserved) selected = request("primed-unobserved", 0.8, startupMotionFps);
+    // A verified TCP restart has already paid for the minimum 24k/5fps
+    // picture at the canonical admission share. Keep that exact ledger if
+    // no independent frame evidence can earn a higher cadence. Do not
+    // extend any hold-only or unadmitted picture on this signal.
+    if (!holdOnly && baseEligible && verifiedTcpReturn === true &&
+        budget.ledger(WIRE_ADMIT_SHARE, payload, 5).fits && selected.fps === 5 &&
+        !budget.ledger(selected.share, payload, 5).fits)
+      selected = request("verified-tcp-return", WIRE_ADMIT_SHARE, 5);
     // Hold-only evidence can keep the previously verified/primed ceiling;
     // do not let an independent reward path promote a boundary picture.
     if (!holdOnly && baseEvidence) {

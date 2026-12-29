@@ -108,6 +108,26 @@ const unknown=planVisualCadence({...planInput,budget:createCameraWireBudget({bwe
 assert.equal(unknown.lowFps,5);assert.equal(unknown.wire.fits,false);assert.equal(unknown.wire.headroomBps,null);
 const tight=planVisualCadence({...planInput,budget:createCameraWireBudget({bwe:150000,voiceReserveBps:115200,overheadPerFrameBps:2560}),startupAdjustment:true});
 assert.equal(tight.lowFps,5);assert.equal(tight.wire.fits,false);assert.ok(tight.wire.headroomBps<0);
+// A stopped TCP camera may only use the exact paid 80% admission ledger.
+// A cold camera without that evidence still has no new admission, and an
+// interruption/hold-only ceiling cannot be overridden by the return proof.
+const tcpBudget=createCameraWireBudget({bwe:184000,voiceReserveBps:106400,overheadPerFrameBps:2560});
+const tcpReturn={...planInput,budget:tcpBudget,verifiedTcpReturn:true};
+const paidReturn=planVisualCadence(tcpReturn);
+assert.equal(paidReturn.lowFps,5);assert.equal(paidReturn.mode,"verified-tcp-return");
+assert.equal(paidReturn.wire.fits,true);assert.equal(paidReturn.wire.headroomBps,0);
+const unprovedReturn=planVisualCadence({...tcpReturn,verifiedTcpReturn:false});
+assert.equal(unprovedReturn.wire.fits,false);
+for(const hold of ["mixedBase","sparseVideoRetained","receiveHold"]){
+  const heldReturn=planVisualCadence({...tcpReturn,[hold]:true});
+  assert.notEqual(heldReturn.mode,"verified-tcp-return",hold);
+  assert.equal(heldReturn.payloadBps,24000);
+}
+const blockedReturn=planVisualCadence({...tcpReturn,target:0,baseAdmitted:false});
+assert.equal(blockedReturn.wire,null);assert.notEqual(blockedReturn.mode,"verified-tcp-return");
+const unpaidReturn=planVisualCadence({...tcpReturn,budget:createCameraWireBudget({bwe:183999,voiceReserveBps:106400,overheadPerFrameBps:2560})});
+assert.equal(unpaidReturn.wire.fits,false);assert.notEqual(unpaidReturn.mode,"verified-tcp-return");
+
 // Sweep estimates and overhead; 5 fps is the existing admitted baseline
 // fallback, not an assertion that the stricter motion budget fits.
 for (const overhead of [2560,3200,4096]) for (const voice of [80000,115200,160000]) {

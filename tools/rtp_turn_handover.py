@@ -140,6 +140,18 @@ def relay(index, tls=None):
 
 
 class QuietFiles(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/__ucr_handover_sampler.mjs":
+            # Exact test-only module on the disposable loopback origin.
+            body = (HERE / "rtp_turn_sampler.mjs").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        super().do_GET()
+
     def log_message(self, *_):
         pass
 
@@ -672,7 +684,14 @@ def transition_stages(row, attempt):
             received=advance(batch, "received", "receiverKey"), opened=advance(batch, "openedVideo"),
             key_decoded=advance(batch, "keyDecoded", "receiverKey"),
             decoded=advance(batch, "decoded", "receiverKey"), painted=advance(batch, "camera"),
+            # The last applied veto can predate a fresh wait on a new path.
             veto=arbiter.get("baseVeto"), reason=arbiter.get("reason"),
+            wait=recovery.get("wait"), ready_ms=recovery.get("readyMs"),
+            tcp_wait=recovery.get("tcpWait"), tcp_return=recovery.get("tcpFloorReturn"),
+            pair=admission.get("pair"), switched=recovery.get("pairChanged"),
+            repaired=recovery.get("repairOnSampledPair"), repair_ms=recovery.get("repairAgeMs"),
+            clean=recovery.get("cleanReportStreak"), jb=admission.get("bufferMs"),
+            pm_age=motion.get("ageMs"), raw_age=report.get("ageMs"),
             audio=admission.get("audioLoss"), video=admission.get("videoLoss"),
             concealed=admission.get("concealed"), queue=admission.get("queue"),
             local_loss=admission.get("localLossPressure"), playout=admission.get("playout"),
@@ -746,6 +765,11 @@ def camera_stage_trace(row, attempt, *, horizon_ms=1400):
                      receiver_mean_ms=receiver_mean_ms,
                      tier=after.get("tier"), cap=after.get("cap"), base_picture=after.get("basePicture"),
                      **deltas)
+        timing = after.get("sampling")
+        if isinstance(timing, dict):
+            entry["sampling"] = {key: round(timing[key], 3) if type(timing.get(key)) in (int, float)
+                                 and math.isfinite(timing[key]) and timing[key] >= 0 else None
+                                 for key in ("statsMs", "collectMs", "schedulerLateMs")}
         # Clock-only evidence, no media or endpoint identifiers. A missing
         # interval now exposes exactly which frame notification was absent.
         if "cameraEvents" in after:
@@ -827,7 +851,8 @@ class SampleHistory:
         row = page.evaluate("cursor=>handover.stats(cursor)", self.cursor)
         batch = row["samples"]
         cursor = row.pop("cursor")
-        if cursor != self.cursor + len(batch):
+        if (not batch or cursor != self.cursor + len(batch) or
+                any(row.get(key) != batch[-1].get(key) for key in ("t", "path", "attempt"))):
             raise AssertionError("handover sample history discontinuity")
         self.cursor = cursor
         self.samples = (self.samples + batch)[-800:]

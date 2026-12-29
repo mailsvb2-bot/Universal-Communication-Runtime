@@ -3,12 +3,13 @@
 async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
   if(expectedRelays.length!==relays.length||expectedRelays.some(p=>!["tcp","udp","tls"].includes(p)))
     throw Error("unsupported TURN fixture transport");
+  const {createHandoverSampler}=await import("/__ucr_handover_sampler.mjs");
   const wasm=await window.ucrEndpointWasm.load();
   const media=await import("/endpoint-media/reference_browser_media_installer.js");
   const counters=media.ucrNativeRtpE2eeCounters;
   const state=new wasm.EndpointMlsState("tenant","namespace","fp-mg-handover","device-"+side);
   let relay=0,original,fragment,bridge,ctx,timer,accepted=false,verified=0,uplinkRequests=0;
-  let measureAttempt=0,measurePath=0,measureKey=null,measureTimer=null,collecting=null;
+  let measureAttempt=0,measurePath=0,measureKey=null,sampler=null;
   const samples=[];
   let collected=0;
   let lastTransport=null, restartResult=null, recoveryReason=null;
@@ -145,7 +146,8 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
       original=peer;
       // Measure delivery on each browser's clock, independent of how fast
       // Python alternates between its two pages.
-      measureTimer=setInterval(()=>{void this.stats().catch(()=>{});},100);
+      sampler=createHandoverSampler({collect:timing=>this.collect(timing)});
+      sampler.start();
     },
     beginMeasurement(attempt){
       measureAttempt=attempt;
@@ -171,20 +173,25 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
       if(!restarting&&fragment===ufrag())scheduleWebRtcRetry(true);
     },
     async stats(cursor=null){
-      if(!collecting)collecting=this.collect().finally(()=>{collecting=null;});
-      const row=await collecting;
+      if(cursor!==null&&(!Number.isSafeInteger(cursor)||cursor<0||cursor>collected))throw Error("handover sample history lost");
+      // A poll only reads from the one producer; it cannot start another
+      // expensive getStats call, or consume an unretained fresh snapshot.
+      const row=await sampler.read(r=>r.attempt===measureAttempt&&(cursor===null||r.cursor>cursor));
       if(cursor===null)return row;
       const first=collected-samples.length;
-      if(!Number.isSafeInteger(cursor)||cursor<first||cursor>collected)throw Error("handover sample history lost");
-      return {...row,cursor:collected,samples:samples.slice(cursor-first)};
+      if(cursor<first||row.cursor>collected||cursor>row.cursor)throw Error("handover sample history lost");
+      return {...row,samples:samples.slice(cursor-first,row.cursor-first)};
     },
-    async collect(){
+    async collect({startedAt,scheduledAt}){
       if(!peer||peer!==original)throw Error("peer was rebuilt "+JSON.stringify({
         side,relay,attempt:measureAttempt,recoveryReason,restartResult,lastTransport
       }));
       const attempt=measureAttempt;
 
-      const stats=await peer.getStats(),transport=ucrSelectedIceTransport(stats);
+      const stats=await peer.getStats();
+      const statsMs=performance.now()-startedAt;
+      if(attempt!==measureAttempt)return null;
+      const transport=ucrSelectedIceTransport(stats);
       const pair=stats.get(transport?.selectedCandidatePairId),local=stats.get(pair?.localCandidateId);
       const reports=[...stats.values()];
       lastTransport={ice:original.iceConnectionState,gathering:original.iceGatheringState,
@@ -260,25 +267,25 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
           localLossUncertain:health?.audio?.lossUncertain??null,localReceiveInterval:health?.audio?.lossInterval??null,
           directionalCadence:health?.quality.directionalCadence??null,
           concealed:health?.neteq?.last?.concealedPct??null,concealedTotal:health?.neteq?.last?.concealedTotalPct??null,
+          bufferMs:health?.neteq?.last?.jbMs??null,
           audioDiscarded:health?.neteq?.last?.discarded??null,neteqCurrent:health?.audio?.sampledNetEq??null,
           receiptFlow:peer.__ucrReceipts?.last?.flowing??null,
           intent:health?.last?.cameraIntent??null,pair:health?.last?.pair??null,
           cameraEnabled:localCamera?.enabled??null,cameraMuted:localCamera?.muted??null,
           rtpActive:sendVideo?.active??null,cameraAppliedCap:health?.quality.appliedCameraCapBps??null,
           cameraTargetFps:health?.quality.videoFps??null,cameraActualFps:sendVideo?.framesPerSecond??null}};
-      if(attempt===measureAttempt&&(samples.length===0||sample.t-samples.at(-1).t>=70)){
-        // Cover every increment since the previous retained sample, even when
-        // faster stats polls were skipped. A truncated/missing ring fails closed.
-        const previous=samples.at(-1);
-        sample.cameraEvents=previous?(window.__ucrVideoCounters?.renderEvents??[])
-          .filter(event=>event.seq>previous.camera && event.seq<=sample.camera):[];
-        samples.push(sample);collected++;
-        if(samples.length>800)samples.shift();
-      }
-      return {...row,attempt,path:measurePath,t:sample.t};
+      sample.sampling={statsMs,collectMs:sample.t-startedAt,schedulerLateMs:Math.max(0,startedAt-scheduledAt)};
+      // Every producer snapshot is kept. Do not remove a delayed interval;
+      // the continuity gate rejects an unobserved one exactly as before.
+      const previous=samples.at(-1);
+      sample.cameraEvents=previous?(window.__ucrVideoCounters?.renderEvents??[])
+        .filter(event=>event.seq>previous.camera && event.seq<=sample.camera):[];
+      samples.push(sample);collected++;
+      if(samples.length>800)samples.shift();
+      return {...row,attempt,path:measurePath,t:sample.t,cursor:collected};
     },
     async close(){
-      clearInterval(timer);clearInterval(measureTimer);sessionActive=mediaActive=false;
+      clearInterval(timer);sampler?.stop();sessionActive=mediaActive=false;
       peer?.close();peer=null;
       for(const track of localStream.getTracks())track.stop();
       await window.ucrE2eeEndpoint.stop();

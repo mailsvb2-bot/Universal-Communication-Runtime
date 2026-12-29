@@ -3473,7 +3473,6 @@ try {
     e2eeChannel: {readyState: "open", bufferedAmount: 300_000,
       send(chunk: Uint8Array) {sentChunks.push(chunk);}},
     e2eeMessageId: 1, E2EE_MAX_WIRE_BYTES: 2 * 1024 * 1024 + 8192,
-    E2EE_MAX_BUFFERED_SEND_BYTES: 2 * 1024 * 1024,
     E2EE_CHUNK_HEADER_BYTES: 24, E2EE_CHUNK_PAYLOAD_BYTES: 16000 - 24,
     E2EE_CHUNK_MAGIC: "UCRCHK01", window: {__ucrAudioCounters: {transportQueued: 0}},
     packetCount: 0, ui: {packets: {textContent: "0"}},

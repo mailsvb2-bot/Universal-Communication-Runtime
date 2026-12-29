@@ -136,7 +136,6 @@ const E2EE_V2_PAYLOAD_BYTES=E2EE_DATA_MESSAGE_BYTES-E2EE_V2_HEADER_BYTES;
 const E2EE_V2_PENDING_LIMIT=32;
 const E2EE_V2_COMPLETED_MEMORY=64;
 const E2EE_MAX_WIRE_BYTES=2*1024*1024+8192;
-const E2EE_MAX_BUFFERED_SEND_BYTES=2*1024*1024;
 const ENTRY_RETRY_MS=2000;
 const STREAM_RETRY_MS=1500;
 // Recovery is bounded; only a newly authenticated E2EE DataChannel resets it.
@@ -1541,8 +1540,8 @@ function sendE2eeEnvelope(wire,mediaKind,keyframe=false){
   const v2=typeof e2eeChannelV2!=="undefined"&&channel===e2eeChannelV2;
   const header=v2?E2EE_V2_HEADER_BYTES:E2EE_CHUNK_HEADER_BYTES;
   const payloadSize=v2?E2EE_V2_PAYLOAD_BYTES:E2EE_CHUNK_PAYLOAD_BYTES;
-  // Video must not consume the final 512 KiB of the same ordered data channel:
-  // small encrypted Opus frames need space even during keyframe bursts.
+  // The shared data channel reserves 128 KiB beyond the video ceiling for
+  // small encrypted Opus frames, even during keyframe bursts.
   // This is a congestion preference, NEVER an authorization bypass.
   // Bound queueing delay on the shared reliable ordered channel: large video
   // backlogs block subsequent Opus even when the audio packets are small.
@@ -2613,6 +2612,7 @@ function ucrStartNativeRtpHealth(pc){
   let startupBorderlineHold=null,borrowedVisualHold=null,heldSpeechObservation=null,motionFloorProof=null,mixedFloorUsed=null;
   let sparseVideoLossHold=null,sparseVideoLossUsed=false;
   let speechBoundaryState=null;
+  let tcpPause=null;
   let floorPause=null,canonicalReturnSince=0,canonicalWireLowSince=0,canonicalWireLowTicks=0,verificationBoundActive=false,canonicalOwnerSender=null,canonicalOwnerTrack=null,canonicalLastVeto=null;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
@@ -2656,6 +2656,13 @@ function ucrStartNativeRtpHealth(pc){
   function canSendCamera(){
     return (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&
       pc.getSenders().some(s=>s.track?.kind==="video"&&!s.__ucrScreen&&s.track.enabled&&!s.track.muted&&s.track.readyState==="live");
+  }
+  // One identity check is shared by the stats sampler and immediate
+  // camera intent changes. A different live source cannot inherit a pause,
+  // even when a user changes it and changes back between stats windows.
+  function ownsPausedTcpCamera(pause,videoSenders=pc.getSenders().filter(s=>s.track?.kind==="video"&&s.track.readyState==="live")){
+    return !!pause&&!document.hidden&&canSendCamera()&&videoSenders.length===1&&videoSenders[0]===pause.sender&&
+      !pause.sender.__ucrScreen&&pause.sender.track===pause.track;
   }
   health.quality.probes=0;health.quality.probeFailures=0;
   // Only an established transport can enter a tunnel. Startup, authorization
@@ -3990,6 +3997,12 @@ function ucrStartNativeRtpHealth(pc){
       remoteOk:canonicalRemoteOk,healthy:canonicalSpeechHealthy}=speechQuorum;
     // Use the same wire contract for hold, restart, voice packetization and diagnostics.
     const baseVoiceReserve=reserve(Math.max(voiceCap,audioTierBps[0]));
+    // Freeze the same measured/planned speech reservation and packet costs
+    // for early recovery as for the final cadence plan. A stopped camera
+    // cannot use the already-admitted camera's unbudgeted 5 fps fallback.
+    const cameraVoiceReserve=cap=>Math.max(baseVoiceReserve,reserve(cap),health.voice.measuredWireBps);
+    const cameraBudgetForVoice=cap=>mediaArbiter.createCameraWireBudget({bwe,
+      voiceReserveBps:cameraVoiceReserve(cap),overheadPerFrameBps:2*8*Math.max(160,health.voice.overheadBytes??160)});
     const baseWireEval=mediaArbiter.evaluateBaseCameraWire({
       bwe:validBwe?bwe:0,voiceReserveBps:baseVoiceReserve,cameraBps:startupCameraBps,
       active:existingCamera&&quality>=1,speechHealthy:canonicalSpeechHealthy,
@@ -4659,7 +4672,7 @@ function ucrStartNativeRtpHealth(pc){
         if(videoReadyReportAt){
           if((!currentReadiness&&!cleanReturnSample&&!cleanReturnEcho)||now-videoReadyReportAt>2400)
             videoReadySince=videoReadyReportAt=0;
-          else if(!cur.aRemoteFresh&&!cleanReturnEcho)return;
+          else if(!cur.aRemoteFresh&&!cleanReturnEcho){cur.cameraWait="report";return;}
           else videoReadyReportAt=now;
         }
         if(!videoReadySince)videoReadySince=(priorVoiceFirstSince&&(cleanReturnSample||cleanReturnEcho))?priorVoiceFirstSince:now;
@@ -4682,7 +4695,42 @@ function ucrStartNativeRtpHealth(pc){
         const fullBaseFits=completedSpeechHold&&!stationaryCompleted&&bwe*0.85>=reserve(voiceCap)+100000;
         completedHoldFloor=!!(completedSpeechHold&&!fullBaseFits&&narrowFloorProof&&(queueRecovered||videoReadyFloorOwner?.reports>=3));
         completedHoldPicture=!!(fullBaseFits||completedHoldFloor);
-        if(now-videoReadySince<3000&&!completedHoldPicture)return;
+        if(now-videoReadySince<3000&&!completedHoldPicture){
+          // A TCP stall can retire ICE proof before the restart snapshots
+          // the old pair. Bind the pause to the last sending track and pair.
+          // Only a full new interval on the verified route earns the floor.
+          const tcpRoute=tcpPause&&directMedia&&!screenSender&&repaired?.kind==="stall"&&repaired===prev?.verifiedRepair&&
+            repaired.pairId===selectedPairId&&selectedPairId!==tcpPause.pair&&
+            (!repaired.previousPairId||repaired.previousPairId===tcpPause.pair)&&
+            repaired.at>=tcpPause.at&&repaired.at>=lastHandoverAt-1500&&
+            prev.at>=repaired.at&&now-repaired.at<=4000&&prev.queueEpoch===cur.queueEpoch&&
+            prev.pair==="succeeded"&&prev.dtls==="connected"&&
+            health.path.localType==="relay"&&health.path.relayProtocol==="tcp"&&
+            configuredTracks.get(canonicalLiveSender)===canonicalTrack&&signals.routeAlive&&
+            !cameraDirty&&!pc.__ucrTunnelHold&&!health.quality.transformPressure;
+          // Local playout alone says nothing about the previous one-way
+          // outage. Match a new independent zero RR to its SFU write and
+          // require lossless publisher ingress entirely after verification.
+          const delivered=tcpRoute&&directWrite&&canonicalLoss===0&&rrWrite.observedAt>prev.at&&
+            typeof receipt.publisherGeneration==="bigint"&&typeof receipt.publisherEpoch==="bigint"&&
+            !(receipt.directional?.fraction>0)&&canonicalDeliverySample===pm&&
+            arbiterLosslessUplink&&publisherCovers(600)&&pm.since>=prev.at;
+          const tcpWireFits=delivered&&cameraBudgetForVoice(Math.max(voiceCap,protectedVoice))
+            .ledger(mediaArbiter.WIRE_ADMIT_SHARE,startupCameraBps,5).fits;
+          const tcpReady=delivered&&recoverySpeech&&speechCarriesBase&&canonicalWireRawOk&&
+            tcpWireFits&&!mixedBase&&!startupVideoHold&&!sparseVideoRetained&&!receiveInterruption&&!boundaryLossHold&&
+            videoLossCap===4&&(cur.vRemoteLoss===null||cur.vRemoteLoss===0)&&
+            canonicalRecv?.exact&&canonicalRecv.elapsed>=700&&canonicalRecv.elapsed<=1500&&
+            canonicalRecv.lost===0&&canonicalRecv.received>=12&&cur.oA>prev.oA&&
+            !health.audio.lossUncertain&&health.audio.sampledNetEq&&playout?.discarded===0&&
+            Number.isFinite(playout.jbMs)&&playout.jbMs<300;
+          if(!tcpReady){
+            cur.cameraWait="readiness";
+            if(tcpPause)cur.tcpWait=!tcpRoute?"route":!delivered?"delivery":!tcpWireFits?"wire-budget":"speech-or-budget";
+            return;
+          }
+          cur.tcpFloorReturn=completedHoldFloor=completedHoldPicture=true;
+        }
         videoReadyReportAt=0;videoReadyFloorOwner=null;
         if(completedHoldPicture)deferredSpeechRelease=null;
         target=1;
@@ -4730,6 +4778,7 @@ function ucrStartNativeRtpHealth(pc){
       thumbnail=false;
     }
     if(document.hidden){target=0;probing=thumbnail=false;}
+    if(cur.tcpFloorReturn&&target!==1)cur.tcpFloorReturn=false;
     health.quality.extremeMode=rural?cur.rural.mode:null;
     const legacyArbiterReason=arbiterHoldReason??(quality===0&&target>=1&&!basePicture?"clean-return":basePicture?"base-picture":target>0?"tier":(promotionBlock??motionFloorBlock??"pressure"));
     // Stage 1h: camera-owner is only a foreign, stopped or disabled camera.
@@ -4844,6 +4893,12 @@ function ucrStartNativeRtpHealth(pc){
       const baseCap=Number.isFinite(currentCap)&&currentCap>0?Math.min(tierFloors[1],currentCap):tierFloors[1];
       Object.assign(routeCamera,{at:lastHandoverAt,tier:1,baseCap,healthySince:0});
     }
+    if(cur.tcpFloorReturn&&target===1){
+      // A stopped sender has a zero cap. Do not inherit the 100k default
+      // on the next tick. Earn that step with the normal A/V proof below.
+      routeCamera.baseCap=startupCameraBps;
+      routeCamera.healthySince=0;
+    }
     if(directMedia&&routeCamera.at!==null&&routeCamera.tier<4){
       const proving=!sendPressure&&!screenSender&&!health.pairChanged&&!decisionGap&&!document.hidden&&validBwe&&
         health.voice.measuredWireBps>0&&bwe*0.85>=reserve(audioCap)+tierFloors[routeCamera.tier]&&
@@ -4882,7 +4937,7 @@ function ucrStartNativeRtpHealth(pc){
     // Check the actual bounded picture before spending residual bandwidth
     // on Opus. Include the uplift in subsequent detail and wire estimates.
     const pictureBps=videoCap??tierFloors[target];
-    if(cleanCamera&&validBwe&&bwe*0.85>=reserve(96000)+pictureBps){
+    if(cleanCamera&&!cur.tcpFloorReturn&&validBwe&&bwe*0.85>=reserve(96000)+pictureBps){
       const premium=mediaArbiter.selectPremiumVoiceBps({...link,basePlannedBps:audioCap,
         queuePressure:health.audio.queuePressure,targetVideoTier:target,videoCapBps:pictureBps});
       upliftWire+=premium-audioCap;
@@ -5034,12 +5089,11 @@ function ucrStartNativeRtpHealth(pc){
     // wire budget instead of jumping 5→8 or doing nothing when only 6–7
     // fps fits. Count two RTP packets/frame at at least 160 bytes overhead
     // and reserve the same 4k extra margin used by the former 8fps gate.
-    const overheadPerFrame=2*8*Math.max(160,health.voice.overheadBytes??160);
     // Freeze one speech reservation for camera admission/cadence accounting.
     // Never spend a smaller value than the canonical base reservation, the
     // final Opus plan, or the actually measured speech wire rate.
-    const voiceReserveForCadence=Math.max(baseVoiceReserve,reserve(audioCap),health.voice.measuredWireBps);
-    const cameraWireBudget=mediaArbiter.createCameraWireBudget({bwe,voiceReserveBps:voiceReserveForCadence,overheadPerFrameBps:overheadPerFrame});
+    const voiceReserveForCadence=cameraVoiceReserve(audioCap);
+    const cameraWireBudget=cameraBudgetForVoice(audioCap);
     const budgetedCadence=cameraWireBudget.maxFps;
     const currentCadenceReceipt=fast&&fast.windows>=2&&fast.sent>=8&&Math.abs(fast.received-fast.sent)<=1&&
       now>=fast.at&&now-fast.at<=450;
@@ -5229,6 +5283,7 @@ function ucrStartNativeRtpHealth(pc){
       motionCadence,motionCeiling,motionRetainOnly,cadenceAdmission,moderateReceive:moderateReceiveBase,
       receiveOnly:receiveOnlyCadence,directional:directionalCadence,startupUnobserved:startupCadenceUnobserved,
       baseEvidence:boundedBaseEvidence,primedLimit,startupAdjustment:startupAdjustmentCadence,
+      verifiedTcpReturn:cur.tcpFloorReturn===true,
       receiveHold:receiveInterruption||boundaryLossHold&&(shortProgress||pooledDelivery||newerDelivery),
       wideAdmitted:wideCadenceMode&&(higherCadenceProof||retainedHighCadence),wideFallbackCap:tierFloors[1],
       rttMs:Number.isFinite(cur.rtt)?cur.rtt*1000:null});
@@ -5268,6 +5323,12 @@ function ucrStartNativeRtpHealth(pc){
     // Do not chase noisy residual estimates upward every second.
     if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!cadenceChanged&&!smallPicture&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000&&!upChanged&&!startupProofCompleted&&!(routeCameraLimit&&videoCap===routeCap))return;
     const enteringAudioOnly=target===0&&quality!==0;
+    const pausedTcpCamera=enteringAudioOnly&&quality>=1&&!qualityProbing&&!smallPicture&&!health.pairChanged&&
+      directMedia&&!screenOn&&canonicalTrack&&canSendCamera()&&!canonicalForeign&&!document.hidden&&
+      health.path.localType==="relay"&&health.path.relayProtocol==="tcp"&&selectedPairId&&
+      lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&
+      cur.audioSender&&cur.videoSender&&canonicalSameSender&&
+      senders.filter(s=>s.track?.kind==="video").length===1&&configuredTracks.get(canonicalLiveSender)===canonicalTrack;
     const pausedSender=enteringAudioOnly&&directMedia&&!screenOn&&quality===1&&!qualityProbing&&!smallPicture&&
       (outboundLevel>0||health.audio.lossPressure||health.neteq.last?.jbMs>=300)&&lastHandoverAt===null&&!repaired&&!health.pairChanged&&cur.audioSender&&
       cur.audioSender===prev?.audioSender&&canSendCamera()&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<.01&&
@@ -5381,6 +5442,12 @@ function ucrStartNativeRtpHealth(pc){
           await hwPipeline.applyTargetBudget(Math.floor(cameraCap),caps[target].maxFramerate,{width,height});
           if(!planCurrent())return retirePlan();
         }
+        // OFF/ON or source selection may arrive during an asynchronous
+        // setParameters. Do not recreate the old pause after the newer
+        // intent handler has invalidated it. Ordinary readiness owns return.
+        if(enteringAudioOnly||target>0)tcpPause=pausedTcpCamera&&cameraSettled&&!cameraDirty&&canSendCamera()?
+          {sender:canonicalLiveSender,track:canonicalTrack,audio:cur.audioSender,video:cur.videoSender,
+            pair:selectedPairId,at:now}:null;
         if(pausedSender&&pausedSender.track?.enabled&&pausedSender.track?.readyState==="live")
           stationaryPause={track:pausedSender.track,sender:cur.audioSender,pairId:selectedPairId,at:now,queued:health.audio.queuePressure};
         else if(enteringAudioOnly||target>0)stationaryPause=null;
@@ -5420,6 +5487,7 @@ function ucrStartNativeRtpHealth(pc){
   // video packets) from lost video. Re-enabling restarts it with a keyframe.
   async function applyCameraIntent(pauseFor=null,primeStartup=false,boundForVerification=false){
     if(!owned()||(boundForVerification&&(!pauseFor||primeStartup)))return;
+    if(tcpPause&&!ownsPausedTcpCamera(tcpPause))tcpPause=null;
     if(primeStartup&&(quality!==null||typeof claims==="undefined"||
        claims?.call_id?.startsWith("fp-m-")!==true||
        pc.getSenders().some(s=>s.__ucrScreen&&s.track?.readyState==="live")))return;
@@ -5906,12 +5974,19 @@ function ucrStartNativeRtpHealth(pc){
     // Compare one unambiguous active camera only. Store counter baselines
     // privately even on ticks when setParameters is still in flight.
     cur.queueEpoch=parameterEpoch;
+    const sameQueue=prev&&cur.queueEpoch===prev.queueEpoch&&cur.verifiedRepair===prev.verifiedRepair;
     const videoSenders=pc.getSenders().filter(s=>s.track?.kind==="video"&&s.track.readyState==="live");
     const queueTrack=videoSenders.length===1&&!videoSenders[0].__ucrScreen?videoSenders[0].track:null;
+    // A user action, different sender or multiple video sources invalidate
+    // the old camera even while ICE or a parameter write owns the sender.
+    // Once we have seen the post-pause verification, retire it permanently
+    // on a second reset, even if the browser keeps the same pair ID.
+    if(tcpPause&&(now<tcpPause.at||now-tcpPause.at>10000||!ownsPausedTcpCamera(tcpPause,videoSenders)||
+       (prev?.verifiedRepair?.at>=tcpPause.at&&!sameQueue)||
+       cur.audioSender!==tcpPause.audio||cur.videoSender!==tcpPause.video))tcpPause=null;
     const queueEligible=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")&&
       !cur.routeTransition&&!document.hidden&&!pc.__ucrTunnelHold&&cur.pair==="succeeded"&&
       cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&queueTrack&&canSendCamera();
-    const sameQueue=prev&&cur.queueEpoch===prev.queueEpoch&&cur.verifiedRepair===prev.verifiedRepair;
     cur.sendQueue=queueEligible?mediaArbiter.observeSendQueue(sameQueue?prev.sendQueue:null,{
       now,pairId,track:queueTrack,rtp:videoRtp,responses:cur.resp,rttMs:cur.rtt==null?null:cur.rtt*1000,tier:quality
     }):null;
@@ -6715,6 +6790,10 @@ function ucrStartNativeRtpHealth(pc){
     const sampledRepair=pc.__ucrRecoveredPath;
     const age=t=>Number.isFinite(t)&&t>0&&now>=t?now-t:null;
     const cameraRecovery={
+      // A pending return can exit before the arbiter replaces the last
+      // applied verdict. Expose this sample separately from that verdict.
+      tcpFloorReturn:cur.tcpFloorReturn===true,tcpWait:cur.tcpWait??null,
+      wait:cur.cameraWait??null,readyMs:age(videoReadySince),pairChanged:health.pairChanged,
       feedback:cur.aRemoteRepeatedHeld||cur.aRemoteEcho?"echo":cur.aRemoteFresh?"independent":cur.aRemoteLoss===null?"missing":"cached",
       exactHistoricalEcho:cur.aRemoteHistoricalHeld===true,motionFloorDecision:cur.motionFloorDecision??null,
       cleanReportStreak:cleanReports,severeReportStreak:severeLossTicks,

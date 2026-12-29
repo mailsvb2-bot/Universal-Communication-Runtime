@@ -154,6 +154,233 @@ function makeHarness(bwe = 260000) {
 }
 const H = st => st.c.window.__ucrNativeRtpHealth;
 
+// The local camera was already sending when a one-way TCP loss left
+// consent checks in flight. The restarted transport has a new pair.
+async function pausedTcpCamera(interleaveIntent=false) {
+  const s = makeHarness(300000);
+  s.local.relayProtocol = "tcp";
+  s.route = "old";
+  const stats = s.pc.getStats;
+  s.pc.getStats = async () => {
+    const rows = await stats();
+    rows.get("t").selectedCandidatePairId = s.route;
+    rows.set(s.route, rows.get("p"));
+    rows.delete("p");
+    if (s.videoId) rows.get("ov").id = s.videoId;
+    if (s.audioId) rows.get("oa").id = s.audioId;
+    if (s.cpu) rows.get("ov").qualityLimitationReason = "cpu";
+    return rows;
+  };
+  s.c.ucrRtpReceipt = () => {
+    if (s.noReceipt) return null;
+    const r = {publisherGeneration: 1n, publisherEpoch: 1n, flowing: 3, at: s.now, delta: 50,
+      publisherMotion: {sent: 38, received: 38, since: s.now - 800, at: s.now - 50}};
+    r.merge = {raw: 0, merged: 0, heldSerial: 0, reportSerial: s.now / 1000,
+      publisherGeneration: 1n, publisherEpoch: 1n, observedAt: s.now - 100};
+    s.editReceipt?.(r);
+    return r;
+  };
+  await s.c.window.__ucrApplyNativeCameraIntent(null, true);
+  await s.step(6);
+  assert.ok(s.cameraActive && H(s).quality.target >= 1);
+  // Interleave a rapid user OFF/ON with the real async sender pause.
+  if(interleaveIntent){
+    const sender=s.pc.getSenders()[1],set=sender.setParameters;
+    sender.setParameters=async p=>{
+      if(p.encodings[0].active===false&&!s.interleavedIntent){
+        s.interleavedIntent=true;
+        s.camera.enabled=false;
+        await s.c.window.__ucrApplyNativeCameraIntent();
+        s.camera.enabled=true;
+        await s.c.window.__ucrApplyNativeCameraIntent();
+      }
+      await set(p);
+    };
+  }
+  s.noReceipt = true;
+  s.pair = "in-progress";
+  await s.step(2);
+  for(let k=0;k<30;k++)await Promise.resolve();
+  assert.equal(s.cameraActive, false, "lost uplink stops the camera");
+  s.c.restarting = {ice: true, phase: "offer"};
+  await s.step(1);
+  s.c.restarting = false;
+  s.route = "new";
+  s.pair = "succeeded";
+  s.pc.__ucrRecoveredPath = {at: s.now + 900, pairId: s.route, previousPairId: null, kind: "stall"};
+  await s.step(1);
+  assert.equal(s.cameraActive, false, "verification alone cannot admit video");
+  assert.equal(H(s).last.cameraRecovery.wait, "readiness");
+  s.noReceipt = false;
+  return s;
+}
+
+await check("A verified TCP stall returns only the previous 24k picture after a full clean interval",async()=>{
+  const s=await pausedTcpCamera(),h=H(s);
+  const voice=h.quality.audioCapBps;
+  await s.step(1);
+  assert.equal(s.cameraActive,true,"fresh SFU delivery and playout should release the floor");
+  assert.equal(h.quality.target,1);
+  assert.equal(h.quality.videoCapBps,24000);
+  assert.equal(h.quality.audioCapBps,voice);
+  assert.equal(h.recovery.requests,0);
+  assert.equal(h.quality.probes,0);
+  assert.equal(h.last.cameraRecovery.tcpFloorReturn,true);
+  assert.equal(s.changes.filter(x=>x.kind==="video").at(-1).maxBitrate,24000);
+  await s.step(3);
+  assert.equal(h.quality.videoCapBps,24000,"no instant promotion");
+  await s.step(1);
+  assert.equal(h.quality.videoCapBps,100000,"earned the next step from live media");
+});
+
+await check("An asynchronous camera pause cannot resurrect proof retired by newer camera intent",async()=>{
+  const s=await pausedTcpCamera(true),h=H(s);
+  assert.equal(s.interleavedIntent,true,"real sender write was interleaved");
+  await s.step(1);
+  assert.equal(h.last.cameraRecovery.tcpFloorReturn,false);
+  assert.equal(s.cameraActive,false,"new intent requires ordinary readiness");
+  await s.step(2);
+  assert.equal(s.cameraActive,true,"ordinary readiness still returns the re-enabled camera");
+});
+
+await check("A source change and change back between stats windows retires an old TCP pause",async()=>{
+  const s=await pausedTcpCamera(),h=H(s),sender=s.pc.getSenders()[1];
+  sender.track={...s.camera};
+  await s.c.window.__ucrApplyNativeCameraIntent();
+  sender.track=s.camera;
+  await s.c.window.__ucrApplyNativeCameraIntent();
+  await s.step(1);
+  assert.equal(h.last.cameraRecovery.tcpFloorReturn,false);
+  assert.equal(s.cameraActive,false,"old proof cannot cross user source selection");
+  await s.step(2);
+  assert.equal(s.cameraActive,true,"ordinary readiness remains available");
+});
+
+await check("A hidden and visible camera between stats windows must not reuse a retired TCP pause",async()=>{
+  const s=await pausedTcpCamera(),h=H(s);
+  s.c.document.hidden=true;
+  await s.c.window.__ucrApplyNativeCameraIntent();
+  s.c.document.hidden=false;
+  await s.c.window.__ucrApplyNativeCameraIntent();
+  await s.step(1);
+  assert.equal(h.last.cameraRecovery.tcpFloorReturn,false);
+  assert.equal(s.cameraActive,false);
+  await s.step(2);
+  assert.equal(s.cameraActive,true,"ordinary readiness remains available");
+});
+
+await check("TCP restart must pay the actual frame and repair ledger, not the former fixed 32k estimate",async()=>{
+  // 106.4k speech + 24k picture + 12.8k frame envelopes + 4k
+  // repair reserve = 147.2k at the existing 80% admission share.
+  for(const [bwe,expected] of [[180000,false],[183999,false],[184000,true],[190000,true],[235000,true],[275000,true],[315000,true]]){
+    const s=await pausedTcpCamera(),h=H(s),voice=h.quality.audioCapBps;
+    s.bwe=bwe;
+    await s.step(1);
+    assert.equal(h.last.cameraRecovery.tcpFloorReturn,expected,String(bwe));
+    assert.equal(s.cameraActive,expected,String(bwe));
+    assert.equal(h.quality.audioCapBps,voice,String(bwe));
+    if(!expected){
+      assert.equal(h.last.cameraRecovery.tcpWait,"wire-budget",String(bwe));
+      continue;
+    }
+    const proof=h.quality.cadenceProof,wire=proof.wirePlan;
+    const applied=s.changes.filter(x=>x.kind==="video").at(-1);
+    assert.equal(applied.maxBitrate,24000);
+    assert.equal(applied.maxFramerate,proof.boundedChosen);
+    assert.equal(wire.payloadBps,24000);
+    assert.equal(wire.fits,true,String(bwe));
+    assert.equal(wire.requiredBps,wire.voiceBps+wire.payloadBps+wire.framingBps+wire.repairReserveBps);
+    assert.ok(wire.headroomBps>=0,String(bwe));
+    if(bwe===184000){assert.equal(proof.visualPlanMode,"verified-tcp-return");assert.equal(wire.headroomBps,0);}
+  }
+});
+
+await check("TCP camera return requires current independent publisher, route and speech evidence",async()=>{
+  const blocked = {
+    handover: s => s.pc.__ucrRecoveredPath.kind = "handover",
+    unverified: s => s.pc.__ucrRecoveredPath = null,
+    "same pair": s => {s.route = "old";s.pc.__ucrRecoveredPath.pairId = "old";},
+    "wrong pair": s => s.pc.__ucrRecoveredPath.pairId = "other",
+    "wrong origin": s => s.pc.__ucrRecoveredPath.previousPairId = "foreign",
+    "changed repair": s => s.pc.__ucrRecoveredPath = {...s.pc.__ucrRecoveredPath},
+    "expired repair": s => s.pc.__ucrRecoveredPath.at -= 5000,
+    "new ICE generation": s => s.c.ucrIceGather = {...s.c.ucrIceGather},
+    "rechecking": s => s.pair = "in-progress",
+    dtls: s => s.dtls = "connecting",
+    udp: s => s.local.relayProtocol = "udp",
+    hidden: s => s.c.document.hidden = true,
+    disabled: s => s.c.ucrNativeCameraIntent = () => false,
+    "new track": s => s.pc.getSenders()[1].track = {...s.camera},
+    "new camera sender": s => s.videoId = "replacement",
+    "new audio sender": s => s.audioId = "replacement",
+    CPU: s => s.cpu = true,
+    bandwidth: s => s.bwe = 115000,
+    delay: s => s.jbMsPerTick = 350,
+    discarded: s => s.discarded++,
+    concealed: s => s.concealed += 5000,
+    "incoming loss": s => s.localLost = 1,
+    "outgoing loss": s => s.remoteLoss = 0.1,
+    "video loss": s => s.videoLoss = 0.02,
+    "cached RR": s => s.reportTimestamp = s.now,
+    "no receipts": s => s.noReceipt = true,
+    "stale RR": s => s.editReceipt = r => r.merge.observedAt = s.now - 1000,
+    "held RR": s => s.editReceipt = r => r.merge.heldSerial = 4,
+    "missing RR": s => s.editReceipt = r => delete r.merge,
+    "mismatched epoch": s => s.editReceipt = r => r.merge.publisherEpoch = 2n,
+    "subscriber loss": s => s.editReceipt = r => r.directional = {fraction: 8},
+    "missing publisher": s => s.editReceipt = r => delete r.publisherMotion,
+    "stale publisher": s => s.editReceipt = r => r.publisherMotion.at = s.now - 500,
+    "old window": s => s.editReceipt = r => r.publisherMotion.since = s.now - 1200,
+    "short window": s => s.editReceipt = r => r.publisherMotion.since = s.now - 400,
+    "publisher loss": s => s.editReceipt = r => r.publisherMotion.received--,
+  };
+  for (const [mode, change] of Object.entries(blocked)) {
+    const s = await pausedTcpCamera();
+    change(s);
+    await s.step(1);
+    assert.equal(H(s).last.cameraRecovery.tcpFloorReturn, false, mode);
+    assert.equal(s.cameraActive, false, mode);
+  }
+});
+
+await check("A second ICE generation cannot reuse the first verification on the next clean tick",async()=>{
+  for (const change of ["gather", "repair"]) {
+    const s = await pausedTcpCamera();
+    if (change === "gather") s.c.ucrIceGather = {...s.c.ucrIceGather};
+    else s.pc.__ucrRecoveredPath = {...s.pc.__ucrRecoveredPath};
+    for (let i=0; i<2; i++) {
+      await s.step(1);
+      assert.equal(H(s).last.cameraRecovery.tcpFloorReturn, false, change);
+      assert.equal(s.cameraActive, false, change);
+    }
+    await s.step(2);
+    assert.ok(s.cameraActive, "ordinary readiness still works after " + change);
+  }
+});
+
+await check("A missing receipt keeps normal readiness, a new loss still stops the returned floor",async()=>{
+  const missing = await pausedTcpCamera();
+  missing.noReceipt = true;
+  await missing.step(2);
+  assert.equal(missing.cameraActive, false);
+  await missing.step(1);
+  assert.equal(missing.cameraActive, true);
+  assert.equal(H(missing).last.cameraRecovery.tcpFloorReturn, false);
+
+  const s = await pausedTcpCamera();
+  s.reportTimestamp = s.now;
+  await s.step(1);
+  assert.equal(s.cameraActive, false);
+  s.reportTimestamp = null;
+  await s.step(1);
+  assert.equal(H(s).last.cameraRecovery.tcpFloorReturn, true);
+  assert.equal(H(s).quality.videoCapBps, 24000);
+  s.noReceipt = true;
+  await s.step(2, st => {st.remoteLoss = 0.25;st.remoteLost += 12;});
+  assert.equal(s.cameraActive, false);
+  assert.equal(H(s).audio.outboundLossLevel, 4);
+});
+
 function cameraWithSendDelay() {
   const s = makeHarness(3000000), stats = s.pc.getStats;
   let total = 0, responses = 12;
