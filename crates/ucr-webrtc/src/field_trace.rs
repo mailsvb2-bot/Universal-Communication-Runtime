@@ -64,6 +64,10 @@ impl Drop for Guard {
 
 /// Only a separately launched test runtime may create a new local trace file.
 /// No caller may append to or overwrite a preexisting file.
+///
+/// # Errors
+/// Returns an error if explicit test opt-in, an absolute fresh path,
+/// or initialization of the local trace writer is unavailable.
 pub fn start_from_env() -> Result<Guard, String> {
     if std::env::var("UCR_ENABLE_FIELD_TRACE_TEST").as_deref() != Ok("1") {
         return Err("test-only runtime requires UCR_ENABLE_FIELD_TRACE_TEST=1".into());

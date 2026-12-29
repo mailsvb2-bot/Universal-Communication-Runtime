@@ -109,9 +109,10 @@ class SimulatorShutdownTests(unittest.TestCase):
         self.assertEqual(run.call_count, 3)
         sleep.assert_called_once_with(2)
 
+    @patch("tools.ios_safari_probe_runner.restart_coresimulator_control_plane")
     @patch("tools.ios_safari_probe_runner.time.sleep")
     @patch("tools.ios_safari_probe_runner.run")
-    def test_missing_malformed_active_or_unresponsive_proof_fails_closed(self, run, sleep):
+    def test_missing_malformed_active_or_unresponsive_proof_fails_closed(self, run, sleep, restart):
         from tools.ios_safari_probe_runner import verify_simulators_shutdown
         for rejected in (
             subprocess.CompletedProcess([], 0, "{}"),
@@ -122,10 +123,28 @@ class SimulatorShutdownTests(unittest.TestCase):
         ):
             with self.subTest(rejected=rejected):
                 run.reset_mock()
-                run.side_effect = [subprocess.CompletedProcess([], 0, "")] + [rejected] * 3
+                restart.reset_mock()
+                run.side_effect = ([subprocess.CompletedProcess([], 0, "")] + [rejected] * 3) * 2
                 with self.assertRaisesRegex(RuntimeError, "shutdown not verified"):
                     verify_simulators_shutdown()
-                self.assertEqual(run.call_count, 4)
+                self.assertEqual(run.call_count, 8)
+                restart.assert_called_once_with()
+
+
+    @patch("tools.ios_safari_probe_runner.restart_coresimulator_control_plane")
+    @patch("tools.ios_safari_probe_runner.time.sleep")
+    @patch("tools.ios_safari_probe_runner.run")
+    def test_wedged_control_plane_recovers_only_on_exact_shutdown_proof(self, run, sleep, restart):
+        from tools.ios_safari_probe_runner import verify_simulators_shutdown
+        run.side_effect = [
+            subprocess.TimeoutExpired("shutdown", 20),
+            *[subprocess.TimeoutExpired("list", 15)] * 3,
+            subprocess.CompletedProcess([], 0, ""),
+            subprocess.CompletedProcess([], 0, '{"devices":{"runtime":[{"state":"Shutdown"}]}}'),
+        ]
+        verify_simulators_shutdown()
+        restart.assert_called_once_with()
+        self.assertEqual(run.call_count, 6)
 
 
 class NavigationBudgetTests(unittest.TestCase):

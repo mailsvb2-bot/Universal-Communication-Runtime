@@ -142,25 +142,31 @@ def simulator_cleanup(udid: str) -> None:
 
 def verify_simulators_shutdown() -> None:
     """Before desktop WebDriver, require observed idle simulator state."""
-    best_effort(["xcrun", "simctl", "shutdown", "all"], timeout=20)
-    for attempt in range(3):
-        try:
-            result = run(["xcrun", "simctl", "list", "devices", "-j"], timeout=15)
-            devices = json.loads(result.stdout)["devices"]
-            if isinstance(devices, dict) and devices and all(
-                isinstance(group, list) for group in devices.values()
-            ):
-                rows = [device for group in devices.values() for device in group]
-                if rows and all(
-                    isinstance(device, dict) and device.get("state") == "Shutdown"
-                    for device in rows
+    for recovery in range(2):
+        if recovery:
+            # On the disposable macOS runner the simulator control service may
+            # remain wedged after a successful iOS probe. Recover its existing
+            # owner once, then require exactly the same observed Shutdown proof.
+            restart_coresimulator_control_plane()
+        best_effort(["xcrun", "simctl", "shutdown", "all"], timeout=20)
+        for attempt in range(3):
+            try:
+                result = run(["xcrun", "simctl", "list", "devices", "-j"], timeout=15)
+                devices = json.loads(result.stdout)["devices"]
+                if isinstance(devices, dict) and devices and all(
+                    isinstance(group, list) for group in devices.values()
                 ):
-                    print("All simulator devices verified Shutdown before desktop Safari")
-                    return
-        except (subprocess.SubprocessError, ValueError, TypeError, KeyError):
-            pass
-        if attempt < 2:
-            time.sleep(2)
+                    rows = [device for group in devices.values() for device in group]
+                    if rows and all(
+                        isinstance(device, dict) and device.get("state") == "Shutdown"
+                        for device in rows
+                    ):
+                        print("All simulator devices verified Shutdown before desktop Safari")
+                        return
+            except (subprocess.SubprocessError, ValueError, TypeError, KeyError):
+                pass
+            if attempt < 2:
+                time.sleep(2)
     raise RuntimeError("CoreSimulator shutdown not verified; desktop Safari cannot start")
 
 

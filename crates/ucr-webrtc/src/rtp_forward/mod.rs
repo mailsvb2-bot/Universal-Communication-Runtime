@@ -1025,7 +1025,7 @@ fn update_endpoint_transport(id: &str, endpoint: &Arc<RtpEndpoint>, state: RTCPe
             RTCPeerConnectionState::Disconnected => 4,
             RTCPeerConnectionState::Failed => 5,
             RTCPeerConnectionState::Closed => 6,
-            _ => 0,
+            RTCPeerConnectionState::Unspecified => 0,
         },
         0,
         0,
@@ -1441,6 +1441,40 @@ fn negotiated_temporal_extension(track: &TrackRemote) -> Option<u8> {
         .filter(|id| *id != 0)
 }
 
+// Keep source attribution at the call site while compiling out the
+// observation and all its arguments from normal builds.
+macro_rules! trace_track {
+    (Pacing, $kind:expr, $deadline:expr) => {
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record(
+            crate::field_trace::Event::Pacing,
+            file!(),
+            line!(),
+            column!(),
+            $kind.index() as u64,
+            u64::try_from(
+                $deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_micros(),
+            )
+            .unwrap_or(u64::MAX),
+            0,
+        )
+    };
+    ($event:ident, $kind:expr, $value:expr) => {
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record(
+            crate::field_trace::Event::$event,
+            file!(),
+            line!(),
+            column!(),
+            $kind.index() as u64,
+            u64::try_from($value).unwrap_or(u64::MAX),
+            0,
+        )
+    };
+}
+
 async fn forward_track(
     track: Arc<TrackRemote>,
     kind: RtpRouteKind,
@@ -1462,16 +1496,7 @@ async fn forward_track(
         let Ok((mut packet, _)) = track.read_rtp().await else {
             break;
         };
-        #[cfg(feature = "field-trace")]
-        crate::field_trace::record(
-            crate::field_trace::Event::Ingress,
-            file!(),
-            line!(),
-            column!(),
-            kind.index() as u64,
-            packet.payload.len() as u64,
-            0,
-        );
+        trace_track!(Ingress, kind, packet.payload.len());
         observe_sealed_payload(kind, &packet.payload);
         if feedback.ssrc.load(Ordering::Relaxed) != track.ssrc()
             || feedback.binding_revision.load(Ordering::Acquire) != stream_revision
@@ -1500,16 +1525,7 @@ async fn forward_track(
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
             let next = refresh_track_routes(&source, &source_id, &own, kind, &routes);
             routes = next;
-            #[cfg(feature = "field-trace")]
-            crate::field_trace::record(
-                crate::field_trace::Event::RouteRefresh,
-                file!(),
-                line!(),
-                column!(),
-                kind.index() as u64,
-                routes.len() as u64,
-                0,
-            );
+            trace_track!(RouteRefresh, kind, routes.len());
             if routes.is_empty() {
                 empty_reason = empty_route_reason(&source_id, &own, kind);
             }
@@ -1526,18 +1542,7 @@ async fn forward_track(
             .then(|| temporal_layer(&packet, layer_id))
             .flatten();
         if let Some(deadline) = pacer.deadline(kind, &packet, Instant::now()) {
-            #[cfg(feature = "field-trace")]
-            crate::field_trace::record(
-                crate::field_trace::Event::Pacing,
-                file!(),
-                line!(),
-                column!(),
-                kind.index() as u64,
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_micros() as u64,
-                0,
-            );
+            trace_track!(Pacing, kind, deadline);
             tokio::time::sleep_until(deadline.into()).await;
             if feedback.binding_revision.load(Ordering::Acquire) != stream_revision
                 || !endpoint_is_current(&source_id, &own)
