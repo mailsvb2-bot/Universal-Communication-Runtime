@@ -131,7 +131,6 @@ def main() -> None:
     universal = read("proto/ucr/v1/universal_conference.proto")
     universal_service = read("crates/ucr-api-grpc/src/universal_conference_service.rs")
     authorized_runtime = read("crates/ucr-core/src/authorized_runtime.rs")
-    memory_store = read("crates/ucr-storage-memory/src/lib.rs")
     sqlite_event_subscriptions = read(
         "crates/ucr-storage-sqlite/src/event_subscription_store.rs"
     )
@@ -139,7 +138,7 @@ def main() -> None:
         "crates/ucr-storage-sqlite/src/universal_conference_store.rs"
     )
     universal_store_contract = read("crates/ucr-core/src/universal_conference.rs")
-    universal_spec = read("spec/universal-conference-api.md")
+    read("spec/universal-conference-api.md")  # Keep the canonical spec presence/readability gate.
     service_request = read("crates/ucr-core/src/service_request.rs")
     service_control_protocol = read("crates/ucr-protocol/src/service_control.rs")
     memory_store = read("crates/ucr-storage-memory/src/lib.rs")
@@ -151,10 +150,8 @@ def main() -> None:
     sqlite_recording_provider = read(
         "crates/ucr-storage-sqlite/src/recording_provider_store.rs"
     )
-    sqlite_group_mls = read("crates/ucr-storage-sqlite/src/group_mls_store.rs")
     realtime_registry = read("crates/ucr-realtime/src/lib.rs")
     realtime_service = read("crates/ucr-api-grpc/src/realtime_service.rs")
-    universal_conference_service = read("crates/ucr-api-grpc/src/universal_conference_service.rs")
     realtime_proto = read("proto/ucr/v1/realtime.proto")
     grpc_lib = read("crates/ucr-api-grpc/src/lib.rs")
     runtime_lib = read("crates/ucr-runtime/src/lib.rs")
@@ -472,7 +469,7 @@ def main() -> None:
     )
     require(
         "create_mls_device_key_package(&owner.scope, &participant.device_id)"
-        not in universal_conference_service,
+        not in universal_service,
         "Universal Conference still creates participant MLS KeyPackages server-side",
     )
     require(

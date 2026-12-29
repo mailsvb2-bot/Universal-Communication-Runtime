@@ -2,6 +2,9 @@
   "//": "Strict type check of the SDK sources: npx -p typescript@5.9 tsc -p sdk/typescript/tsconfig.strict.json",
   "compilerOptions": {
     "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "allowUnreachableCode": false,
     "noEmit": true,
     "target": "es2022",
     "lib": ["es2022", "dom"],

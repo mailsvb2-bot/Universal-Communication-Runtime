@@ -8458,7 +8458,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       if(typ){
         ucrNoteLocalCandidateType(typ);
         const url=ucrSanitizeIceUrl(event.candidate.url||event.candidate.relatedAddress||"");
-        const row=ucrIceGather.servers.find(item=>ucrIceUrlMatchesCandidate(item.url,event.candidate.candidate,event.candidate.url));
+        const row=ucrIceGather.servers.find(item=>ucrIceUrlMatchesCandidate(item.url,event.candidate.url));
         if(row)row.gathered++;
         else if(url){
           const existing=ucrIceGather.servers.find(item=>item.url===url);

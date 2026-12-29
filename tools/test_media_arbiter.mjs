@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { Mode, normalizeMetrics, observeSpeech, stepArbiter, baseCadence, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
+import { Mode, normalizeMetrics, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
   createCameraWireBudget, planVisualCadence } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
@@ -44,18 +44,23 @@ assert.equal(base.mode,Mode.BASE);
 assert.equal(step(base,{now:19999}).mode,Mode.BASE);
 assert.equal(step(base,{now:20000}).mode,Mode.HD);
 assert.equal(step(base,{now:20000,inProgress:true}).mode,Mode.BASE);
+// Exercise the actual final plan owner, not a second exported cadence path.
+const provedBaseCadence = ({bwe,voiceReserve,overheadPerFrame,...evidence}) => planVisualCadence({
+  budget:createCameraWireBudget({bwe,voiceReserveBps:voiceReserve,overheadPerFrameBps:overheadPerFrame}),
+  target:1,payloadBps:24000,baseAdmitted:true,boundedPicture:true,appliedFps:evidence.appliedFps,
+  baseEvidence:evidence}).lowFps;
 for (const appliedFps of [5,8,10])
-  assert.equal(baseCadence({bwe:500000, voiceReserve:80000, overheadPerFrame:4000,
+  assert.equal(provedBaseCadence({bwe:500000, voiceReserve:80000, overheadPerFrame:4000,
     videoLoss:0.03, moderateReceive:true, appliedFps}),Math.min(8,appliedFps));
 
 // Already earned cadence may survive repair without promotion or a larger payload.
 const repairedCadence = {bwe:500000, voiceReserve:80000, overheadPerFrame:4000,
   repairing:true, videoLoss:.04, speechLoss:.02, appliedFps:15};
-assert.equal(baseCadence(repairedCadence),10);
-assert.equal(baseCadence({...repairedCadence,preserveProvenHigh:true}),15);
-assert.equal(baseCadence({...repairedCadence,preserveProvenHigh:true,appliedFps:8}),8);
-assert.equal(baseCadence({...repairedCadence,preserveProvenHigh:true,bwe:200000}),10);
-assert.equal(baseCadence({...repairedCadence,preserveProvenHigh:true,repairing:false,moderateReceive:true}),8);
+assert.equal(provedBaseCadence(repairedCadence),10);
+assert.equal(provedBaseCadence({...repairedCadence,preserveProvenHigh:true}),15);
+assert.equal(provedBaseCadence({...repairedCadence,preserveProvenHigh:true,appliedFps:8}),8);
+assert.equal(provedBaseCadence({...repairedCadence,preserveProvenHigh:true,bwe:200000}),10);
+assert.equal(provedBaseCadence({...repairedCadence,preserveProvenHigh:true,repairing:false,moderateReceive:true}),8);
 // A single budget accounts for planned/measured speech, media payload,
 // per-frame envelope and the existing fixed reserve. Admission and cadence
 // must agree on their cost arithmetic, while preserving their policy shares.

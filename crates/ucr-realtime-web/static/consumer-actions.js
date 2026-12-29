@@ -8,9 +8,6 @@ export function friendlyCallError(error){
  if(/offline|unavailable|connect|timeout|network|503/i.test(v))return "Нет соединения. Проверьте интернет.";
  return "Звонок не начался. Попробуйте снова.";
 }
-export function supportedContactMethods({hasPetrelLinkIdentity=false,hasSelectedPhone=false}={}){
- return Object.freeze({audio:Boolean(hasPetrelLinkIdentity),video:Boolean(hasPetrelLinkIdentity),telephone:Boolean(hasSelectedPhone),sms:Boolean(hasSelectedPhone),otherApps:"Наличие других мессенджеров не определяется"});
-}
 export function invitationText(url,origin){return "Приглашаю в PetrelLink: "+checkedPublicInvite(url,origin)+"\nПроверь мой контакт лично или через доверенный канал.";}
 export async function sharePublicInvite({url,origin,navigatorLike,copyFallback}){
  const safe=checkedPublicInvite(url,origin);

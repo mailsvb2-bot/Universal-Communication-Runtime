@@ -2514,7 +2514,7 @@ await check("Healthy active camera retains real measured wire cost in the 85–8
 await check("Base camera wire hysteresis and packetization agree across the complete BWE sweep", () => {
   const {evaluateBaseCameraWire: evaluate, selectVoicePacketization: packetize,
     computeVoiceWireBps: voiceWire, WIRE_ADMIT_SHARE, WIRE_HOLD_SHARE,
-    WIRE_HEALTHY_HOLD_SHARE, BASE_CAMERA_FRAMING_BPS} = mediaArbiter.UcrMediaArbiter;
+    WIRE_HEALTHY_HOLD_SHARE, BASE_CAMERA_FRAMING_BPS} = mediaArbiter;
   assert.equal(WIRE_ADMIT_SHARE, 0.80);
   assert.equal(WIRE_HOLD_SHARE, 0.85);
   assert.equal(WIRE_HEALTHY_HOLD_SHARE, 0.88);

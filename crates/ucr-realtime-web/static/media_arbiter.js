@@ -509,12 +509,6 @@ function baseCadenceRequest({repairing, appliedFps, videoLoss, speechLoss, moder
     : Math.min(repairing ? (preserveProvenHigh ? 15 : 10) : 8, appliedFps ?? 5);
   return {share: clean ? 0.8 : 0.75, ceiling};
 }
-export function baseCadence({bwe, voiceReserve, overheadPerFrame, ...evidence}) {
-  const request = baseCadenceRequest(evidence);
-  return request ? createCameraWireBudget({bwe, voiceReserveBps: voiceReserve,
-    overheadPerFrameBps: overheadPerFrame}).maxFps(request.share, request.ceiling) : 5;
-}
-
 // This is the single final selection owner. The browser provides already
 // validated route/speech/receipt evidence; it cannot change the cap by a
 // second independent cadence calculation. Neither a hold nor a fallback
@@ -597,12 +591,3 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
   return {lowFps: selected.fps, wideFps, payloadBps: finalPayload, baseFps, startupAdjustmentFps,
     mode: wideFps !== null ? "wide-earned" : selected.mode, wire, recovery};
 }
-
-export const UcrMediaArbiter = Object.freeze({
-  evaluateExtremeCondition, applyDeviceThermalAndVisibilityGuard,
-  computeTierHoldMs, selectPremiumVoiceBps,
-  Mode, observeSpeech, observeSendQueue, rttAboveBaseline, stableTier, normalizeMetrics, stepArbiter, baseCadence, primedCadenceLimit,
-  evaluateMediaWireBudget, createCameraWireBudget, planVisualCadence,
-  VOICE_HEADER_BYTES, BASE_CAMERA_FRAMING_BPS, WIRE_ADMIT_SHARE, WIRE_HOLD_SHARE, WIRE_HEALTHY_HOLD_SHARE,
-  computeVoiceWireBps, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateSpeechQuorum, evaluateSpeechRecovery, evaluateSpeechBoundary, evaluateHeldDownlinkRecovery, stepSpeechBoundary, selectVoicePacketization, stepVoicePacketization, evaluateLocalAudioHealth,
-});

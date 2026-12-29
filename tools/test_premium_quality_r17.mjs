@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import {UcrMediaArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
+import {computeTierHoldMs, selectPremiumVoiceBps, stableTier, observeSpeech} from "../crates/ucr-realtime-web/static/media_arbiter.js";
 import "../crates/ucr-realtime-web/static/webcodecs_pipeline.js";
 
-const {computeTierHoldMs, selectPremiumVoiceBps, stableTier, observeSpeech} = UcrMediaArbiter;
 const {HardwareVideoPipeline, selectVideoProfile} = globalThis.UcrWebCodecs;
 const clean = {
   bwe: 2_500_000, requiredWireBps: 1_500_000, hwVideoActive: true, rttMs: 25,

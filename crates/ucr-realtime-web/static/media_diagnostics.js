@@ -353,7 +353,7 @@ function ucrNoteLocalCandidateType(type){
   if(type==="srflx"&&ucrIceGather.firstSrflxMs===null)ucrIceGather.firstSrflxMs=elapsed;
   if(type==="relay"&&ucrIceGather.firstRelayMs===null)ucrIceGather.firstRelayMs=elapsed;
 }
-function ucrIceUrlMatchesCandidate(safeUrl,candidate,urlHint){
+function ucrIceUrlMatchesCandidate(safeUrl,urlHint){
   // Attribute only when Chrome reports the server URL. A typ relay/srflx
   // line must not increment every turn:/stun: entry in the list.
   const hint=ucrSanitizeIceUrl(urlHint||"")||"";

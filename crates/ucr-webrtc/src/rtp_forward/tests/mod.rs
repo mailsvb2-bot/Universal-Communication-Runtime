@@ -2769,11 +2769,19 @@ struct AudioPaddingCase {
     feedback: AudioDownlinkFeedback,
 }
 
+// Cases sharing a mode still own independent live entries in the global
+// route registry. Parallel tests must never overwrite or retire each other.
+static NEXT_AUDIO_PADDING_CASE: AtomicU64 = AtomicU64::new(0);
+// These tests sample process-wide video TWCC diagnostic deltas. Serialize
+// only this fixture group, not the forwarding test suite or runtime.
+static VIDEO_TWCC_METRICS_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl AudioPaddingCase {
     fn new(mode: &str) -> Self {
         let id = |s: &str| SessionId::from_opaque(ucr_model::OpaqueId::new(s).unwrap());
-        let source = id(&format!("audio-rr-padding-{mode}-src"));
-        let target = id(&format!("audio-rr-padding-{mode}-dst"));
+        let instance = NEXT_AUDIO_PADDING_CASE.fetch_add(1, Ordering::Relaxed);
+        let source = id(&format!("audio-rr-padding-{mode}-{instance}-src"));
+        let target = id(&format!("audio-rr-padding-{mode}-{instance}-dst"));
         let src = key(&source);
         let dst = key(&target);
         let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
@@ -2911,6 +2919,29 @@ impl AudioPaddingCase {
         hub.remove(&self.src);
         hub.remove(&self.dst);
     }
+}
+
+#[tokio::test]
+async fn shared_fixture_mode_has_independent_live_routes_and_cleanup() {
+    let first = AudioPaddingCase::new("fixture-isolation");
+    let second = AudioPaddingCase::new("fixture-isolation");
+    assert_ne!(first.src, second.src);
+    assert_ne!(first.dst, second.dst);
+    first.write(0, true, 1).await;
+    second.write(0, true, 1).await;
+    first.cleanup();
+    assert!(Arc::ptr_eq(
+        HUB.lock().unwrap().get(&second.src).unwrap(),
+        &second.publisher
+    ));
+    assert!(ROUTES.lock().unwrap().contains_key(&second.src));
+    second.write(1, true, 1).await;
+    assert!(
+        second.subscriber.audio_history.lock().unwrap().slots
+            [usize::from(second.seq16(1)) % RTP_HISTORY_SLOTS]
+            .is_some()
+    );
+    second.cleanup();
 }
 
 async fn record_audio_padding_case(case: &AudioPaddingCase, mode: &str) {
@@ -3279,6 +3310,7 @@ fn assert_camera_timing_counts(
 #[tokio::test]
 async fn twcc_camera_timing_correlates_only_current_actual_original_with_later_nack() {
     use rtcp::transport_feedbacks::transport_layer_nack::NackPair;
+    let _metrics_guard = VIDEO_TWCC_METRICS_TEST.lock().await;
     for mode in [
         "early",
         "prior-nack",
@@ -3363,6 +3395,7 @@ async fn twcc_camera_timing_correlates_only_current_actual_original_with_later_n
 
 #[tokio::test]
 async fn proactive_copy_shares_cooldown_with_twcc_and_nack() {
+    let _metrics_guard = VIDEO_TWCC_METRICS_TEST.lock().await;
     let (case, packet, stamp, ticket, egress_at) = camera_timing_case("proactive").await;
     let report = twcc_fixture_report(twcc_seq(ticket), 1, 1, &[SymbolTypeTcc::PacketNotReceived]);
     let obs = observe_subscriber_twcc_with_context(
@@ -3405,6 +3438,7 @@ async fn proactive_copy_shares_cooldown_with_twcc_and_nack() {
 
 #[tokio::test]
 async fn twcc_video_loss_triggers_bounded_early_repair_and_respects_nack_cooldown() {
+    let _metrics_guard = VIDEO_TWCC_METRICS_TEST.lock().await;
     let (case, packet, _stamp, ticket, egress_at) = camera_timing_case("early").await;
     let report = twcc_fixture_report(twcc_seq(ticket), 1, 1, &[SymbolTypeTcc::PacketNotReceived]);
     let obs = observe_subscriber_twcc_with_context(
@@ -3455,6 +3489,7 @@ async fn twcc_video_loss_triggers_bounded_early_repair_and_respects_nack_cooldow
 
 #[tokio::test]
 async fn twcc_video_unproven_is_not_a_repair_candidate_and_counters_stay_quiet() {
+    let _metrics_guard = VIDEO_TWCC_METRICS_TEST.lock().await;
     for mode in ["wrong-ticket", "old-epoch", "rebind", "revoked"] {
         let (case, _packet, _stamp, ticket, egress_at) = camera_timing_case(mode).await;
         let report =
@@ -3494,6 +3529,7 @@ async fn twcc_video_unproven_is_not_a_repair_candidate_and_counters_stay_quiet()
 
 #[tokio::test]
 async fn twcc_video_repair_rejects_route_reset_and_epoch_change() {
+    let _metrics_guard = VIDEO_TWCC_METRICS_TEST.lock().await;
     for mode in ["rebind", "old-epoch"] {
         let (case, _packet, _stamp, ticket, egress_at) = camera_timing_case(mode).await;
         let report =
@@ -3516,6 +3552,7 @@ async fn twcc_video_repair_rejects_route_reset_and_epoch_change() {
 
 #[tokio::test]
 async fn twcc_video_repair_is_bounded_per_report_on_burst_loss() {
+    let _metrics_guard = VIDEO_TWCC_METRICS_TEST.lock().await;
     let case = AudioPaddingCase::new("twcc-video-burst");
     let target = SessionId::from_opaque(ucr_model::OpaqueId::new(&case.dst).unwrap());
     set_rtp_routes(
