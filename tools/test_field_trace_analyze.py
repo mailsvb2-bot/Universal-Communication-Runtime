@@ -1,9 +1,10 @@
 import json
+import re
 from pathlib import Path
 import tempfile
 import unittest
 
-from tools.field_trace.analyze import analyze, browser_trace, sfu_trace
+from tools.field_trace.analyze import PREDICATE_SOURCE_OWNERS, analyze, browser_trace, sfu_trace
 
 SHA = "a" * 40
 
@@ -293,6 +294,48 @@ class TraceReviewTests(unittest.TestCase):
                 path.write_text(json.dumps(original))
                 with self.assertRaises(ValueError):
                     browser_trace(path, "A")
+
+    def test_predicate_analyzer_owners_match_the_actual_instrumentation(self):
+        generator_path = Path(__file__).parent / "field_trace" / "generate.mjs"
+        declared = re.findall(r"^p\('([^']+)','([^']+)'", generator_path.read_text(), re.M)
+        for event, expected in PREDICATE_SOURCE_OWNERS.items():
+            with self.subTest(event=event):
+                owners = [file for file, name in declared if name == event]
+                self.assertEqual(owners, [expected])
+
+    def test_receipt_predicates_require_their_distinct_canonical_owners(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            original = json.loads(path.read_text())
+            publisher = {"n": 7, "ms": 750, "event": "publisherDeliveryGate",
+                         "source": {"file": "media_arbiter.js", "line": 12, "column": 2},
+                         "publisherEligible": False, "transitionGap": True,
+                         "publisherId": "PRIVATE_TOKEN"}
+            gap = {"n": 8, "ms": 751, "event": "verifiedReceiptGapGate",
+                   "source": {"file": "webrtc_session.js", "line": 13, "column": 2},
+                   "verifiedReceiptGap": False, "gapFlowing": True}
+            original["rows"].extend([publisher, gap])
+            path.write_text(json.dumps(original))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertTrue(rows[-2]["values"]["transitionGap"])
+            self.assertFalse(rows[-2]["values"]["publisherEligible"])
+            self.assertNotIn("publisherId", rows[-2]["values"])
+            self.assertTrue(rows[-1]["values"]["gapFlowing"])
+            for event, wrong in ((publisher, "webrtc_session.js"), (gap, "media_arbiter.js")):
+                correct = event["source"]["file"]
+                event["source"]["file"] = wrong
+                path.write_text(json.dumps(original))
+                with self.assertRaisesRegex(ValueError, "camera predicate outside"):
+                    browser_trace(path, "A")
+                event["source"]["file"] = correct
+                source = event["source"]
+                event["source"] = None
+                path.write_text(json.dumps(original))
+                with self.assertRaisesRegex(ValueError, "camera predicate outside"):
+                    browser_trace(path, "A")
+                event["source"] = source
 
     def test_failed_call_observation_marker_cannot_claim_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
