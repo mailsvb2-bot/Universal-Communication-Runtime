@@ -29,6 +29,8 @@ pub(crate) enum Event {
     ReceiverReport,
     ReceiptDispatch,
     ReceiptEvidence,
+    ReceiptMode,
+    PublisherMotionEvidence,
     FixtureLink,
 }
 

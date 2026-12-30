@@ -597,6 +597,42 @@ class TraceReviewTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid receipt evidence"):
                     analyze(directory, same_host=True)
 
+    def test_receipt_mode_and_publisher_motion_are_bounded_and_source_scoped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            browser_file(directory, 1)
+            sfu_file(directory)
+            path = directory / "sfu.tsv"
+            original = path.read_text()
+            mode = "7\t1100\tReceiptMode\tsrc/rtp_forward/feedback.rs:78:1\t6\t0\t0\t1\t0"
+            motion = "8\t1200\tPublisherMotionEvidence\tsrc/rtp_forward/feedback.rs:79:1\t6\t1\t65535\t1\t0"
+            success = "9\t1300\tPublisherMotionEvidence\tsrc/rtp_forward/feedback.rs:79:1\t8\t0\t30\t2\t0"
+            absent = "10\t1400\tReceiptMode\tsrc/rtp_forward/feedback.rs:78:1\t9\t0\t0\t2\t0"
+            source = original.replace("# end attempted=6", "\n".join([mode, motion, success, absent, "# end attempted=10"]))
+            path.write_text(source)
+            report, timeline = analyze(directory, same_host=True)
+            self.assertTrue(report["complete_recording"])
+            self.assertEqual(report["receipt_mode_counts"], [
+                {"source": "A", "mode": 6, "count": 1},
+                {"source": "B", "mode": None, "count": 1},
+            ])
+            self.assertEqual(report["publisher_motion_reason_counts"], [
+                {"source": "A", "mode": 6, "reason": "mode-below-7", "count": 1},
+                {"source": "B", "mode": 8, "reason": "observed", "count": 1},
+            ])
+            self.assertTrue(any(row["event"] == "PublisherMotionEvidence" for row in timeline))
+            for old, bad in [
+                (mode, mode.replace("\t6\t0", "\t10\t0")),
+                (mode, mode.replace("\t1\t0", "\t1\t2")),
+                (motion, motion.replace("\t6\t1", "\t6\t0")),
+                (success, success.replace("\t8\t0", "\t8\t22")),
+                (success, success.replace("\t0\t30", "\t0\t121")),
+            ]:
+                path.write_text(source.replace(old, bad))
+                with self.assertRaisesRegex(ValueError, "invalid (receipt mode|publisher motion)"):
+                    analyze(directory, same_host=True)
+
     def test_missing_evidence_and_clock_skew_not_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

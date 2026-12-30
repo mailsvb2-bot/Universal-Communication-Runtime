@@ -171,22 +171,41 @@ impl PublisherIngressInterval {
     /// those clocks here. Count only advancing, non-empty packets from the
     /// same epoch. Known padding is excluded from expected speech; every
     /// unknown sequence position is conservatively counted as missing.
+    #[cfg(test)]
     pub(super) fn motion_window(
         &self,
         epoch: (u64, u64),
         now: u64,
     ) -> Option<crate::e2ee_bridge::PublisherMotionInterval> {
-        if self.ingress?.0 != epoch {
-            return None;
+        self.motion_window_checked(epoch, now).ok()
+    }
+
+    fn motion_window_checked(
+        &self,
+        epoch: (u64, u64),
+        now: u64,
+    ) -> Result<crate::e2ee_bridge::PublisherMotionInterval, MotionUnavailable> {
+        if self.ingress.ok_or(MotionUnavailable::NoIngress)?.0 != epoch {
+            return Err(MotionUnavailable::IngressEpoch);
         }
-        let (_, _, last) = *self.observed.iter().rev().find(|row| row.1)?;
-        let age = now.checked_sub(last)?;
+        let (_, _, last) = *self
+            .observed
+            .iter()
+            .rev()
+            .find(|row| row.1)
+            .ok_or(MotionUnavailable::NoMedia)?;
+        let age = now
+            .checked_sub(last)
+            .ok_or(MotionUnavailable::ClockBackwards)?;
         if age > 120 {
-            return None;
+            return Err(MotionUnavailable::Stale);
         }
         let from = last.saturating_sub(750);
         let mut rows = self.observed.iter().filter(|row| row.2 >= from);
-        let &(first_seq, _, first_at) = rows.by_ref().find(|row| row.1)?;
+        let &(first_seq, _, first_at) = rows
+            .by_ref()
+            .find(|row| row.1)
+            .ok_or(MotionUnavailable::NoFirstMedia)?;
         let mut previous_at = first_at;
         let mut last_seq = first_seq;
         let mut previous_seq = first_seq;
@@ -194,16 +213,23 @@ impl PublisherIngressInterval {
         let mut padding = 0_u32;
         let mut between_padding = 0_u32;
         for &(seq, is_media, at) in rows {
-            if at < previous_at || at > now || seq.wrapping_sub(previous_seq).cast_signed() <= 0 {
-                return None;
+            if at < previous_at || at > now {
+                return Err(MotionUnavailable::RowClock);
+            }
+            if seq.wrapping_sub(previous_seq).cast_signed() <= 0 {
+                return Err(MotionUnavailable::Sequence);
             }
             previous_seq = seq;
             if !is_media {
                 between_padding += 1;
                 continue;
             }
-            if at.checked_sub(previous_at)? > 120 {
-                return None; // silence, backlog or an unmeasured burst
+            if at
+                .checked_sub(previous_at)
+                .ok_or(MotionUnavailable::RowClock)?
+                > 120
+            {
+                return Err(MotionUnavailable::Gap);
             }
             previous_at = at;
             last_seq = seq;
@@ -211,23 +237,31 @@ impl PublisherIngressInterval {
             padding += between_padding;
             between_padding = 0;
         }
-        let duration = last.checked_sub(first_at)?;
+        let duration = last
+            .checked_sub(first_at)
+            .ok_or(MotionUnavailable::DurationClock)?;
         let expected = last_seq
             .wrapping_sub(first_seq)
-            .checked_add(1)?
-            .checked_sub(padding)?;
-        if !(400..=750).contains(&duration)
-            || !(12..=512).contains(&expected)
-            || media < 12
-            || media > expected
-        {
-            return None;
+            .checked_add(1)
+            .and_then(|value| value.checked_sub(padding))
+            .ok_or(MotionUnavailable::ExpectedCount)?;
+        if !(400..=750).contains(&duration) {
+            return Err(MotionUnavailable::Duration);
         }
-        Some(crate::e2ee_bridge::PublisherMotionInterval {
-            expected: u16::try_from(expected).ok()?,
-            received: u16::try_from(media).ok()?,
-            duration_ms: u16::try_from(duration).ok()?,
-            age_ms: u16::try_from(age).ok()?,
+        if !(12..=512).contains(&expected) {
+            return Err(MotionUnavailable::ExpectedRange);
+        }
+        if media < 12 {
+            return Err(MotionUnavailable::TooLittleMedia);
+        }
+        if media > expected {
+            return Err(MotionUnavailable::ExcessMedia);
+        }
+        Ok(crate::e2ee_bridge::PublisherMotionInterval {
+            expected: u16::try_from(expected).map_err(|_| MotionUnavailable::Conversion)?,
+            received: u16::try_from(media).map_err(|_| MotionUnavailable::Conversion)?,
+            duration_ms: u16::try_from(duration).map_err(|_| MotionUnavailable::Conversion)?,
+            age_ms: u16::try_from(age).map_err(|_| MotionUnavailable::Conversion)?,
         })
     }
 
@@ -2347,21 +2381,100 @@ pub(super) fn audio_receipt_provenance(
     )
 }
 
+// A typed outcome of the exact publisher check, not an additional
+// observation or a receipt. Diagnostic codes are append-only and bounded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum MotionUnavailable {
+    Mode = 1,
+    IngressLock = 2,
+    NoBinding = 3,
+    Revision = 4,
+    PublisherEpoch = 5,
+    NoIngress = 6,
+    IngressEpoch = 7,
+    NoMedia = 8,
+    ClockBackwards = 9,
+    Stale = 10,
+    NoFirstMedia = 11,
+    RowClock = 12,
+    Sequence = 13,
+    Gap = 14,
+    DurationClock = 15,
+    ExpectedCount = 16,
+    Duration = 17,
+    ExpectedRange = 18,
+    TooLittleMedia = 19,
+    ExcessMedia = 20,
+    Conversion = 21,
+}
+
 fn current_publisher_motion(
     publisher: &RtpEndpoint,
     revision: u64,
     epoch: (u64, u64),
     now: u64,
-) -> Option<crate::e2ee_bridge::PublisherMotionInterval> {
+) -> Result<crate::e2ee_bridge::PublisherMotionInterval, MotionUnavailable> {
     let stream = publisher.feedback(RtpRouteKind::Audio);
-    let ingress = stream.audio_ingress.lock().ok()?;
-    if stream.ssrc.load(Ordering::Acquire) == 0
-        || stream.binding_revision.load(Ordering::Acquire) != revision
-        || publisher.ingress_epoch() != epoch
-    {
-        return None;
+    let ingress = stream
+        .audio_ingress
+        .lock()
+        .map_err(|_| MotionUnavailable::IngressLock)?;
+    if stream.ssrc.load(Ordering::Acquire) == 0 {
+        return Err(MotionUnavailable::NoBinding);
     }
-    ingress.motion_window(epoch, now)
+    if stream.binding_revision.load(Ordering::Acquire) != revision {
+        return Err(MotionUnavailable::Revision);
+    }
+    if publisher.ingress_epoch() != epoch {
+        return Err(MotionUnavailable::PublisherEpoch);
+    }
+    ingress.motion_window_checked(epoch, now)
+}
+
+fn publisher_motion_for_receipt(
+    publisher: &RtpEndpoint,
+    mode: u8,
+    revision: u64,
+    epoch: (u64, u64),
+    now: u64,
+) -> Option<crate::e2ee_bridge::PublisherMotionInterval> {
+    let result = if mode >= 7 {
+        current_publisher_motion(publisher, revision, epoch, now)
+    } else {
+        Err(MotionUnavailable::Mode)
+    };
+    #[cfg(feature = "field-trace")]
+    trace_publisher_motion_evidence(publisher, mode, &result);
+    result.ok()
+}
+
+#[cfg(feature = "field-trace")]
+fn trace_publisher_motion_evidence(
+    publisher: &RtpEndpoint,
+    mode: u8,
+    result: &Result<crate::e2ee_bridge::PublisherMotionInterval, MotionUnavailable>,
+) {
+    let (reason, age) = match result {
+        Ok(interval) => (0, u64::from(interval.age_ms)),
+        Err(reason) => (u64::from(*reason as u8), u64::from(u16::MAX)),
+    };
+    crate::field_trace::record_route(
+        crate::field_trace::Event::PublisherMotionEvidence,
+        (file!(), line!(), column!()),
+        [u64::from(mode), reason, age],
+        [publisher.trace_ordinal, 0],
+    );
+}
+
+#[cfg(feature = "field-trace")]
+fn trace_receipt_mode(publisher: &RtpEndpoint, mode: u8) {
+    crate::field_trace::record_route(
+        crate::field_trace::Event::ReceiptMode,
+        (file!(), line!(), column!()),
+        [u64::from(mode), 0, 0],
+        [publisher.trace_ordinal, 0],
+    );
 }
 
 fn record_mixed_downlink_diagnostics(
@@ -2442,9 +2555,8 @@ pub(super) fn audio_receipt_provenance_with_twcc(
     let video = (mode >= 5)
         .then(|| direct_video_observation(id, publisher, now))
         .flatten();
-    let publisher_motion = (mode >= 7)
-        .then(|| current_publisher_motion(publisher, motion_revision, (generation, epoch), now))
-        .flatten();
+    let publisher_motion =
+        publisher_motion_for_receipt(publisher, mode, motion_revision, (generation, epoch), now);
     let coherent = scope.as_ref().is_some_and(|scope| {
         scope.stream_revision == motion_revision
             && scope.stamp.generations.0 == generation
@@ -2584,6 +2696,10 @@ pub(super) async fn relay_subscriber_loss(
         }
         if let Some(ref mut receipts) = receipts {
             let mode = receipts.mode();
+            #[cfg(feature = "field-trace")]
+            if periodic {
+                trace_receipt_mode(&publisher, mode);
+            }
             let proof_only = !periodic && mode >= 4;
             if proof_only || (periodic && ((2..=8).contains(&mode) || (mode == 1 && ticks == 0))) {
                 if periodic {
@@ -2636,6 +2752,12 @@ pub(super) async fn relay_subscriber_loss(
                     RTP_RECEIPT_ROUTE_UNAVAILABLE.fetch_add(1, Ordering::Relaxed);
                 }
             }
+        } else {
+            // 9 is a test-only sentinel for absence, never a negotiated mode.
+            #[cfg(feature = "field-trace")]
+            if periodic {
+                trace_receipt_mode(&publisher, 9);
+            }
         }
         if !periodic {
             continue;
@@ -2649,6 +2771,55 @@ pub(super) async fn relay_subscriber_loss(
                 RTP_RELAYED_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod publisher_motion_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn exact_window_reports_rejection_without_crediting_unavailable_media() {
+        let epoch = (3, 7);
+        let mut ledger = PublisherIngressInterval::default();
+        assert_eq!(
+            ledger.motion_window_checked(epoch, 1000),
+            Err(MotionUnavailable::NoIngress)
+        );
+        for n in 0..38_u32 {
+            ledger.observe_packet(epoch, 100 + n, true, 1000 + u64::from(n) * 20);
+        }
+        let good = ledger.motion_window_checked(epoch, 1760).unwrap();
+        assert_eq!(ledger.motion_window(epoch, 1760), Some(good));
+        assert_eq!(
+            ledger.motion_window_checked(epoch, 1861),
+            Err(MotionUnavailable::Stale)
+        );
+        assert_eq!(
+            ledger.motion_window_checked((3, 8), 1760),
+            Err(MotionUnavailable::IngressEpoch)
+        );
+        let mut padding = PublisherIngressInterval::default();
+        padding.observe_packet(epoch, 1, false, 1000);
+        assert_eq!(
+            padding.motion_window_checked(epoch, 1010),
+            Err(MotionUnavailable::NoMedia)
+        );
+        let mut short = PublisherIngressInterval::default();
+        for n in 0..12_u32 {
+            short.observe_packet(epoch, 100 + n, true, 1000 + u64::from(n) * 20);
+        }
+        assert_eq!(
+            short.motion_window_checked(epoch, 1230),
+            Err(MotionUnavailable::Duration)
+        );
+        let mut gap = PublisherIngressInterval::default();
+        gap.observe_packet(epoch, 1, true, 1000);
+        gap.observe_packet(epoch, 2, true, 1200);
+        assert_eq!(
+            gap.motion_window_checked(epoch, 1210),
+            Err(MotionUnavailable::Gap)
+        );
     }
 }
 

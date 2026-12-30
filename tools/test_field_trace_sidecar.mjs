@@ -665,3 +665,104 @@ test("exact audio sender counters and pre-enqueue aggregate bytes remain distinc
   assert.equal(rows[0].source.file,'webrtc_session.js');assert.equal(rows[0].source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf('health.voice.encoderBps=cur.aTarget;')).split('\n').length);
   assert.equal(rows.at(-1).opusCapBps,undefined);assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET/);
 });
+
+test('actual publisher receipt gate distinguishes overlapping and current intervals without changing the owner',async t=>{
+  const d=generate(t),diag=readFileSync(join(d,'media_diagnostics.js'),'utf8');
+  const generated=readFileSync(join(d,'media_arbiter.js'),'utf8');
+  const sidecar=diag.slice(diag.lastIndexOf(';(()=>{',diag.indexOf('// Generated test-only build.')));
+  const context={performance:{now:()=>20000},document:{getElementById:()=>null},window:{},setInterval:()=>1,clearInterval(){}};
+  vm.runInNewContext(sidecar,context);
+  const a=generated.indexOf('export function readPublisherDelivery('),b=generated.indexOf('// Validate exact RR identity',a);
+  assert.ok(a>=0&&b>a);
+  vm.runInNewContext(generated.slice(a,b).replace('export function','function'),context);
+  const canonical=await import(new URL('../crates/ucr-realtime-web/static/media_arbiter.js',import.meta.url));
+  const trace=context.__ucrFieldTrace;trace.start();
+  const base={now:19749,routeSince:19031,publisherMotion:{at:19507,since:18757,sent:38,received:37,routeId:'SUPERSECRET-route'},
+    partial:{at:19527,since:19277,sent:13,received:12}};
+  const cases=[
+    [base,true],
+    [{...base,partial:{...base.partial,since:19030}},false],
+    [{...base,publisherMotion:{...base.publisherMotion,at:19100}},false],
+    [{...base,motionIngress:{at:19550,since:19100,sent:20,received:20}},false],
+    [{...base,partial:{...base.partial,since:base.partial.at-149}},false],
+    [{...base,partial:{...base.partial,since:base.partial.at-451}},false],
+    [{...base,partial:{...base.partial,received:10}},false],
+    [{...base,partial:undefined},false],
+    [{...base,partial:{...base.partial,sent:0,received:0}},false],
+    [{...base,routeMatches:false},false],
+    [{...base,routeSince:null},false],
+    [{...base,publisherMotion:{...base.publisherMotion,since:19200}},false],
+  ];
+  for(const [input,gap] of cases){
+    const normal=canonical.readPublisherDelivery(input);
+    const observed=context.readPublisherDelivery(input);
+    assert.deepEqual(JSON.parse(JSON.stringify(observed)),JSON.parse(JSON.stringify(normal)));
+    assert.equal(observed.transitionGap,gap);
+  }
+  trace.stop();const out=trace.exportTrace();
+  const rows=out.rows.filter(r=>r.event==='publisherDeliveryGate');
+  assert.equal(rows.length,cases.length);
+  assert.equal(rows[0].publisherEligible,false);assert.equal(rows[0].publisherOverlap,true);
+  assert.equal(rows[0].partialPostRoute,true);assert.equal(rows[0].transitionGap,true);
+  assert.equal(rows[0].deliverySource,'missing');assert.equal(rows[0].publisherAgeMs,242);
+  assert.equal(rows[1].partialPostRoute,false);assert.equal(rows[2].publisherFresh,false);
+  assert.equal(rows[9].routeMatches,false);assert.equal(rows[10].routeBoundaryKnown,false);
+  assert.equal(rows[11].publisherEligible,true);assert.equal(rows[11].deliverySource,'publisher');
+  assert.equal(rows[0].source.file,'media_arbiter.js');
+  assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET/);
+});
+
+test('verified receipt gap trace gives individual actual refusals without changing the predicate',t=>{
+  const d=generate(t),diag=readFileSync(join(d,'media_diagnostics.js'),'utf8');
+  const generated=readFileSync(join(d,'webrtc_session.js'),'utf8');
+  const sidecar=diag.slice(diag.lastIndexOf(';(()=>{',diag.indexOf('// Generated test-only build.')));
+  const c={performance:{now:()=>20000},document:{getElementById:()=>null},window:{},setInterval:()=>1,clearInterval(){}};
+  vm.runInNewContext(sidecar,c);
+  const trace=c.__ucrFieldTrace;trace.start();
+  const start='const verifiedReceiptGap=',end='const constrainedKeep=';
+  const extract=source=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
+  const normal=extract(original['webrtc_session.js']),observed=extract(generated);
+  assert.match(observed,/verifiedReceiptGapGate/);
+  const sender={id:'SUPERSECRET-sender'},audioSender={id:'SUPERSECRET-audio'},track={id:'SUPERSECRET-track'};
+  const repaired={kind:'handover',pairId:'SUPERSECRET-pair',at:1000};
+  const base={canonicalFlowing:true,quality:1,qualityVideoCap:24000,startupCameraBps:24000,canonicalVeto:'motion-sample',
+    missingPublisher:false,noCurrentPartialDeficit:true,deliveryEvidence:{transitionGap:true},receipt:{version:8,publisherGeneration:1n,publisherEpoch:1n},
+    canonicalTransportOk:true,cur:{pair:'succeeded',audioSender,videoSender:sender,resp:2},repaired,selectedPairId:repaired.pairId,
+    verifiedReceiptHoldRepair:null,prev:{at:1000,routeTransition:true,audioSender,videoSender:sender,resp:1},now:1800,
+    configuredTracks:new Map([[sender,track]]),canonicalLiveSender:sender,canonicalTrack:track,playout:{discarded:0}};
+  const cases=[
+    [{},null],
+    [{canonicalFlowing:false},'gapFlowing'],
+    [{qualityVideoCap:16000},'gapBase'],
+    [{canonicalVeto:'local-speech'},'gapMotionVeto'],
+    [{deliveryEvidence:{transitionGap:false}},'transitionGap'],
+    [{receipt:{...base.receipt,version:6}},null],
+    [{receipt:{version:8}},'gapReceiptScopeKnown'],
+    [{canonicalTransportOk:false},'routeTransportOk'],
+    [{cur:{...base.cur,pair:'in-progress'}},'gapPairSucceeded'],
+    [{repaired:{...repaired,kind:'other'}},'gapHandover'],
+    [{selectedPairId:'SUPERSECRET-other'},'repairMatches'],
+    [{verifiedReceiptHoldRepair:repaired},'gapUnused'],
+    [{prev:{...base.prev,routeTransition:false}},'gapPriorTransition'],
+    [{repaired:{...repaired,at:100}},'gapRepairWindow'],
+    [{prev:{...base.prev,at:1400}},'gapDecisionWindow'],
+    [{cur:{...base.cur,audioSender:{}}},'gapAudioSame'],
+    [{cur:{...base.cur,videoSender:{}}},'gapVideoSame'],
+    [{cur:{...base.cur,resp:1}},'consentAdvanced'],
+    [{configuredTracks:new Map()},'gapConfigured'],
+    [{playout:{discarded:1}},'gapNoDiscard'],
+  ];
+  for(const [index,[changes]] of cases.entries()){
+    Object.assign(c,base,changes);
+    const verdict=body=>vm.runInNewContext('(()=>{'+body+';return !!verifiedReceiptGap;})()',c);
+    assert.equal(verdict(observed),verdict(normal));
+    assert.equal(verdict(normal),index===0);
+  }
+  trace.point('verifiedReceiptGapGate',{receiptVersion:999,pairId:'SUPERSECRET-id'});
+  trace.stop();const out=trace.exportTrace(),rows=out.rows.filter(r=>r.event==='verifiedReceiptGapGate');
+  assert.equal(rows.length,cases.length+1);assert.equal(rows[0].verifiedReceiptGap,true);
+  for(const [index,[,flag]] of cases.entries())if(flag)assert.equal(rows[index][flag],false,flag);
+  assert.equal(rows[5].receiptVersion,6);
+  assert.equal(rows.at(-1).receiptVersion,undefined);
+  assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET/);
+});

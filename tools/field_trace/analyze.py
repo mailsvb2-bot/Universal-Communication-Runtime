@@ -24,6 +24,10 @@ PEER_EVENTS = {"peerNegotiationBegin", "peerOfferOwned", "peerAnswerAcknowledged
 OBSERVATION_EVENTS = {"rtcpCandidate", "rtcpPausedEcho", "rtcpReportClassified", "rtcpAbsent", "rtcpRouteInvalidate", "rtcpProjection"}
 NUMBERS = set("""bwe rtt tier cap fps ptime loss videoLoss concealment buffer audioGap wire sent received openedAudio openedVideo sealedAudio sealedVideo rendered presented observed consentAge status deadline budget attempts since age duration sample delta audioRate videoRate ratio queueMs discarded visibleGap captureLevel bweKbps wireKbps measuredWireBps captureDelta encodedDelta sealedVideoDelta sfuAudioDelta sfuAudioStallMs decodedFps receivedKbps videoSendDelayMs routeBaselineRttMs turn configuredLossPct configuredRttMs localReceiveLoss receiveLost receiveReceived receiveElapsed localConcealedPct deliveryRatio deliveryAgeMs severeTicks cleanReports waitElapsedMs waitRemainingMs constrainedPayload constrainedFps wireShare opusCapBps opusConfiguredBps opusEncoderBps opusTier budgetPtime audioPacketDelta audioRetransmitDelta audioRtpPayloadBytes audioRtpRetransmitBytes aggregateSealedAudioBytes aggregatePlainAudioBytes aggregateSealedAudioFrames wirePayloadBps wireFps wireFramingBps wireRepairBps wireAvailableBps wireHeadroomBps voiceReserveBps repairEstimateMs remoteReportAgeMs heldMergeRaw heldMergeFraction heldMergeAgeMs downlinkAgeMs downlinkFraction sampleElapsedMs adapterOpenedDelta receivePacketDelta neteqSamplesDelta neteqEmittedDelta neteqConcealedDelta speechPauseAgeMs downlinkExpected downlinkLost downlinkReceivedAgeMs ownerAgeMs provedFps targetTier priorAppliedFps chosenFps roomFps returnCadence sourceObservedFps primedRepairFps primedLimit primedPriorAppliedFps primedRetentionCeiling publishedSenders publisherSent publisherReceived partialSent partialReceived fastSent fastReceived voiceFirstReports voiceFirstElapsedMs voiceFirstReportAgeMs lastOutboundSevereAgeMs remoteLoss cameraEncoderFps""".split())
 BOOLEANS = set("""hidden freshPlayout routeAlive pairChanged ownLegAlive unhealthy authenticatedMissing wanted fired cameraIntent localHealthy wireFits active enabled suspended transient ready inProgress measured continuousVoice held paused audioReportFresh videoReportFresh cameraMuted encodingActive sampledNetEq routeAdvanced affected remoteHealthy receiveExact queuePressure lossPressure lossUncertain remoteFresh remoteEcho activeConsentHold routeTransportOk physicalConnected pairOk repairMatches consentAdvanced constrainedHold constrainedReturn pausedWireReady retainedRepairInterval localRoundingWithMotion verifiedReceiptGap missingPublisher noCurrentPartialDeficit heldMergePresent heldMergeBorrowed downlinkPresent downlinkRecoveryPresent baselinePresent receiverKnown priorReceiverKnown sameReceiver reportAdvanced comparable counterRollback outputCounterAvailable adapterReady earlyBaseline boundaryEligible boundaryFreshClean boundaryUsed measuredBoundaryCredit boundaryLocalCredit measuredLocalSuccessor speechPauseOwned speechPauseReady speechPauseReturn recoveryPlayoutPresent recoveryPlayoutPostPause publisherPostPause subscriberPostPause downlinkIntervalPresent downlinkIntervalMatches downlinkWithinWindows speechOwnerContext ownerAnchor enteringAudioOnly pausedSpeechCamera cameraSettled receiptCurrent independentHigh retainedHigh measuredMotion privateMode privacyBlocked trafficAdvancing gatherComplete verifiedRouteSeen failedNegotiatedRoute sourceEncodedAdvanced sourceSealedAdvanced deliveryReportFresh primedRepairRetained captureAudio captureVideo audioOnlyFallback candidateIdentityKnown multipleEncoderCandidates candidateActiveKnown candidateInactive candidateMidKnown cameraMidKnown candidateCameraMidMatches reportOutboundKnown reportOutboundActiveKnown reportOutboundInactive reportOutboundMidKnown reportCameraMidMatches singleEncoding readbackCapMatches readbackFpsKnown primedRepair startupAdjustmentCadence primedOwnerGate primedPathGate primedSpeechGate primedReceiveGate primedReportGate primedVideoGate primedEncoderGate primedPictureGate primedDeliveryGate primedRepairLossRange primedLegacyFastLossless primedLegacyPublisherLossless startupAdjustmentHold startupAdjustmentVideoGate startupAdjustmentRouteGate startupAdjustmentSpeechGate startupAdjustmentPublisherGate currentEncoderCounter priorEncoderCounter encoderIdentityKnown priorEncoderIdentityKnown encoderIdentityMatches encoderEpochMatches encoderEpochCurrent encoderActivationMatches encoderActivationCurrent pairUnchanged decisionGapFree pairSettled priorPairSettled dtlsConnected priorDtlsConnected counterWindowValid encodedDeltaValid sealedDeltaValid encoderComparable primedCurrentDelivery publisherSelected publisherEligible publisherSizeValid publisherAlmostComplete publisherPostPrime fastPostPrime fastCountsValid partialPresent partialFresh partialLossless partialSizeValid partialAfterPublisherStart partialAtAfterPublisher partialSpanValid voiceFirstCandidate accumulateVoiceProof cappedSpeechProof overlapRetired keepReturnProof freshHeldClean heldSubSevere provedEcho reportCountEligible echoOnly resumeBase repairProofNeeded currentRepairProof historicSevere boundedEchoReturn calmRepairEcho voiceFirstPicture cameraEncoderComparable cameraEncoderAdvanced opusCapStable audioActiveKnown""".split())
+EVENTS.update({"publisherDeliveryGate", "verifiedReceiptGapGate"})
+PREDICATE_EVENTS.update({"publisherDeliveryGate", "verifiedReceiptGapGate"})
+NUMBERS.update({'publisherAgeMs', 'receiptVersion', 'partialAgeMs', 'routeBoundaryAgeMs', 'partialStartAgeMs', 'publisherStartAgeMs'})
+BOOLEANS.update({'gapNoDiscard', 'gapRepairWindow', 'repairMatches', 'noCurrentPartialDeficit', 'partialBounded', 'publisherOverlap', 'partialPostRoute', 'gapAudioSame', 'gapFlowing', 'gapPriorTransition', 'transitionGap', 'partialSpanValid', 'fallbackOverlap', 'missingPublisher', 'motionFresh', 'gapPairSucceeded', 'fastFresh', 'fallbackFresh', 'partialPresent', 'fallbackPresent', 'verifiedReceiptGap', 'motionOverlap', 'gapMotionVeto', 'gapHandover', 'gapVideoSame', 'gapConfigured', 'overlapAll', 'fastOverlap', 'deliveryMeasured', 'routeBoundaryKnown', 'motionPresent', 'publisherPresent', 'gapDecisionWindow', 'publisherEligible', 'overlapExists', 'gapBase', 'gapReceiptScopeKnown', 'gapUnused', 'routeTransportOk', 'fastPresent', 'consentAdvanced', 'publisherFresh', 'routeMatches'})
 FIXTURE_SCENARIOS = set("fixture-baseline relay-retire silent-uplink silent-downlink lost-sdp-reply https-isolation variable-network https-down https-up quiet-source relay-sequence-udp relay-sequence-tcp relay-sequence-tls failure-observation".split())
 OPERATOR_SCENARIOS = set("wifi-to-mobile mobile-to-wifi wifi-change vpn-enable vpn-disable vpn-change bad-network network-recovery airplane-on airplane-off tunnel-enter tunnel-exit background foreground screen-lock screen-unlock headset-change camera-toggle microphone-toggle device-load audio-problem video-problem".split())
 ENUMS = {
@@ -56,10 +60,16 @@ ENUMS = {
     "state": set("flowing hidden absent not-subscribed render-stalled decode-stalled sender-starved remote-video-paused source-unconfirmed normal warning congested advancing flat unknown AUDIO_ONLY_LOCKED AUDIO_ONLY_HOLD BASE_24K ADAPTIVE_HD SLIDE_1FPS TUNNEL_HOLD RURAL_SLIDE_05FPS".split()),
 }
 ENUMS["veto"] = ENUMS["reason"]
-SFU_EVENTS = {"Ingress", "AudioIngressEnvelope", "AudioRepairWrite", "Egress", "EgressPadding", "RouteDrop", "RouteRefresh", "Pacing", "Transport", "ReceiverReport", "ReceiptDispatch", "ReceiptEvidence", "FixtureLink"}
+SFU_EVENTS = {"Ingress", "AudioIngressEnvelope", "AudioRepairWrite", "Egress", "EgressPadding", "RouteDrop", "RouteRefresh", "Pacing", "Transport", "ReceiverReport", "ReceiptDispatch", "ReceiptEvidence", "ReceiptMode", "PublisherMotionEvidence", "FixtureLink"}
 SFU_PATH = re.compile(r"(?:crates/ucr-webrtc/)?src/(?:field_trace\.rs|e2ee_bridge\.rs|rtp_forward/(?:mod|history|feedback|twcc)\.rs)")
 SHA = re.compile(r"[0-9a-f]{40}")
 RECEIPT_REASON = ("observed", "no-route", "no-report", "binding", "unconfirmed-zero", "expired")
+MOTION_REASON = (
+    "observed", "mode-below-7", "ingress-lock", "no-binding", "revision",
+    "publisher-epoch", "no-ingress", "ingress-epoch", "no-media", "clock-backwards",
+    "stale", "no-first-media", "row-clock", "sequence", "gap", "duration-clock",
+    "expected-count", "duration", "expected-range", "too-little-media", "excess-media", "conversion",
+)
 
 
 def number(value):
@@ -75,6 +85,8 @@ def safe_read(path):
 def clean_values(row):
     result = {}
     for key, value in row.items():
+        if key == "receiptVersion" and value is not None and (type(value) is not int or not 0 <= value <= 8):
+            continue
         if key in NUMBERS and (value is None or number(value)):
             result[key] = value
         elif key in BOOLEANS and (value is None or type(value) is bool):
@@ -198,6 +210,17 @@ def sfu_trace(path):
         if cols[2] == "ReceiptEvidence" and (
                 len(values) != 5 or values[0] > 5 or values[1] > 65535 or values[2] > 63):
             raise ValueError("invalid receipt evidence event")
+        if cols[2] == "ReceiptMode" and (
+                len(values) != 5 or values[0] > 9 or values[1] != 0 or values[2] != 0
+                or route[0] == 0 or route[1] != 0):
+            raise ValueError("invalid receipt mode observation")
+        if cols[2] == "PublisherMotionEvidence" and (
+                len(values) != 5 or not 3 <= values[0] <= 8 or values[1] > 21
+                or values[2] > 65535 or route[0] == 0 or route[1] != 0
+                or (values[0] < 7 and values[1] != 1)
+                or (values[0] >= 7 and values[1] == 1)
+                or (values[1] == 0 and values[2] > 120)):
+            raise ValueError("invalid publisher motion evidence")
         if cols[2] == "AudioIngressEnvelope" and (
                 len(values) != 5 or values[0] not in (1, 2, 3) or values[1] == 0
                 or values[2] == 0 or route[0] == 0 or route[1] != 0):
@@ -318,12 +341,12 @@ def gap_windows(browser_rows, all_rows, same_host, links):
                 focus.append(detail)
             elif row["stream"] in ("A","B") and row["stream"] != start["stream"] and row["event"] in (
                     "scenario-marker","rtp-sample","cameraDecision","cameraWaitReport","cameraWaitReadiness","video-tier","routeDecision","speechQuorum","boundaryEvidence","speechPauseEvidence",
-                    "cameraBudget","cameraHold","visualPlan","transportObservation","recoveryNegotiated","recoveryRouteChecked","recoveryTimeout","recoveryReplacement","encoderStatsCandidate","visualSourceProof","cameraEncoderInterval","primedDeliveryProof","primedRepairReadback","primedCadenceEligibility","returnStreakBefore","returnStreakAfter","returnGate","floorOwnerEligibility","floorOwnerObserved","floorOwnerCommitted","cadenceEvidence","audioWireInterval","cameraWireRetained","cameraWireDeferred","cameraWireRetired","cameraWireSettled","cameraWireFailed","selected-path","networkHint","heartbeatFailure","network-suspension",
+                    "cameraBudget","cameraHold","visualPlan","transportObservation","recoveryNegotiated","recoveryRouteChecked","recoveryTimeout","recoveryReplacement","encoderStatsCandidate","visualSourceProof","cameraEncoderInterval","primedDeliveryProof","publisherDeliveryGate","verifiedReceiptGapGate","primedRepairReadback","primedCadenceEligibility","returnStreakBefore","returnStreakAfter","returnGate","floorOwnerEligibility","floorOwnerObserved","floorOwnerCommitted","cadenceEvidence","audioWireInterval","cameraWireRetained","cameraWireDeferred","cameraWireRetired","cameraWireSettled","cameraWireFailed","selected-path","networkHint","heartbeatFailure","network-suspension",
                     "foregroundChange","visibleVideoResume","peerNegotiationBegin","peerOfferOwned","peerAnswerAcknowledged","peerPrefetchClose","peerCloseAcknowledged","peerLocalTeardown","rtcpCandidate","rtcpPausedEcho","rtcpReportClassified","rtcpAbsent","rtcpRouteInvalidate","rtcpProjection","ice-verified","ice-verification-timeout","rtpOwner","playoutWindow","playoutProof","media-retired"):
                 # Sender-side evidence is critical when the receiving browser
                 # stops rendering. Clock order across physical devices is approximate.
                 peer_focus.append(detail)
-            elif same_host and row["stream"] == "SFU" and row["event"] in ("Ingress","AudioIngressEnvelope","AudioRepairWrite","Egress","EgressPadding","RouteDrop","ReceiverReport","ReceiptDispatch","ReceiptEvidence","Pacing","Transport","RouteRefresh"):
+            elif same_host and row["stream"] == "SFU" and row["event"] in ("Ingress","AudioIngressEnvelope","AudioRepairWrite","Egress","EgressPadding","RouteDrop","ReceiverReport","ReceiptDispatch","ReceiptEvidence","ReceiptMode","PublisherMotionEvidence","Pacing","Transport","RouteRefresh"):
                 route = row["route"]
                 if row["event"] == "ReceiptEvidence":
                     values = row["values"]
@@ -387,6 +410,13 @@ def analyze(directory, offsets=(0.0, 0.0, 0.0), same_host=False):
          links.get(r["route"][1], f"endpoint-{r['route'][1]}"),
          RECEIPT_REASON[r["values"]["a"]], bool(r["values"]["c"] & 1))
         for r in s if r["event"] == "ReceiptEvidence")
+    mode_counts = Counter(
+        (links.get(r["route"][0], f"endpoint-{r['route'][0]}"), r["values"]["a"])
+        for r in s if r["event"] == "ReceiptMode")
+    motion_counts = Counter(
+        (links.get(r["route"][0], f"endpoint-{r['route'][0]}"),
+         r["values"]["a"], MOTION_REASON[r["values"]["b"]])
+        for r in s if r["event"] == "PublisherMotionEvidence")
     stats_a, stats_b = gap_stats(a), gap_stats(b)
     complete = all((a_complete, b_complete, s_complete))
     both_media = all(directions[(source, target, kind)] > 0 for source, target in (("A", "B"), ("B", "A")) for kind in (0, 1))
@@ -401,6 +431,12 @@ def analyze(directory, offsets=(0.0, 0.0, 0.0), same_host=False):
               "receipt_evidence_counts": [
                   {"source": src, "target": dst, "reason": reason, "coherent": coherent, "count": n}
                   for (src, dst, reason, coherent), n in sorted(evidence_counts.items())],
+              "receipt_mode_counts": [
+                  {"source": src, "mode": None if mode == 9 else mode, "count": n}
+                  for (src, mode), n in sorted(mode_counts.items())],
+              "publisher_motion_reason_counts": [
+                  {"source": src, "mode": mode, "reason": reason, "count": n}
+                  for (src, mode, reason), n in sorted(motion_counts.items())],
               "sfu_transmitted_direction_counts": [{"source": src, "target": dst, "kind": kind, "count": n} for (src, dst, kind), n in sorted(directions.items())],
               "browser_A_gap_windows": gap_windows(a,all_rows,same_host,links), "browser_B_gap_windows": gap_windows(b,all_rows,same_host,links),
               "isolated_fixture_trace_complete": proof,
