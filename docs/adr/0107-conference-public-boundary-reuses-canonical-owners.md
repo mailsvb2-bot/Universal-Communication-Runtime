@@ -14,6 +14,10 @@ The service delegates to canonical `CallSession`, Group, MLS and SFU owners. `Co
 
 Join grants are short-lived and exact-scope. They bind TenantScope, Call, participant, optional Device, session and expiry. Browser join credentials are placed in URL fragments and then presented as Authorization metadata, reducing accidental URL-log/referrer disclosure.
 
+An issuance retry may return the same unconsumed short admission, but once a single-use admission is consumed, or any grant is revoked/expired, the issuance operation must reject its replay. An accepted command receipt is not a new authorization. It is not a mechanism for recovering a live session credential. A longer active-conference lifecycle must remain independently bounded and cannot be inferred from this short invitation.
+
+The participant attendance read model reconstructs the causal sequence within each exact session from existing journal events. It may read a complete history even when an event was appended late, but rejects a missing, contradictory or mismatched sequence instead of inventing an outcome. These transport observations, particularly an open journal interval, are not proof that the endpoint decoded or played media, that a consultation concluded, or that a commercial obligation was fulfilled. Independently authenticated Device trust and the actual endpoint media journey remain separate requirements.
+
 ## Consequences
 
 ClientPlatform or another product can depend on a stable UCR Conference API without embedding UCR internals or gaining a privileged hidden API. Durable signalling/membership stays single-owned.

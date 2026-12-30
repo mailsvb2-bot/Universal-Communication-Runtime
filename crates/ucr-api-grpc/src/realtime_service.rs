@@ -4848,7 +4848,7 @@ where
     })
 }
 
-fn attendance_event<S>(
+pub(crate) fn attendance_event<S>(
     store: &S,
     transition: &AttendanceTransition,
 ) -> Result<EventEnvelope, CanonicalError>
