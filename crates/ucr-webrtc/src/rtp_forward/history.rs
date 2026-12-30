@@ -1791,6 +1791,15 @@ async fn request_pending_reference(
             && history.media_egress_epoch == Some(stamp.epoch)
             && valid_history_leg(&history, source, recipient, kind, stamp)
     });
+    #[cfg(feature = "field-trace")]
+    if pending {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::PliReferencePending,
+            (file!(), line!(), column!()),
+            [kind.index() as u64, 1, 0],
+            [source.1.trace_ordinal, recipient.1.trace_ordinal],
+        );
+    }
     if pending
         && request_keyframe(source.1, kind).await
         && let Ok(mut history) = history.lock()
@@ -1798,6 +1807,13 @@ async fn request_pending_reference(
         && valid_history_leg(&history, source, recipient, kind, stamp)
     {
         history.reference_pending = false;
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record_route(
+            crate::field_trace::Event::PliReferencePending,
+            (file!(), line!(), column!()),
+            [kind.index() as u64, 0, 0],
+            [source.1.trace_ordinal, recipient.1.trace_ordinal],
+        );
     }
 }
 

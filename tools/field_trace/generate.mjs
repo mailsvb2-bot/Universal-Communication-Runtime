@@ -1,6 +1,7 @@
 // Build-time ONLY. Sources remain byte-identical in the normal gateway build.
 import {createHash} from 'node:crypto';
-import {readFileSync,writeFileSync,mkdirSync,realpathSync} from 'node:fs';
+import {readFileSync,writeFileSync,mkdirSync,realpathSync,mkdtempSync,rmSync,existsSync} from 'node:fs';
+import {tmpdir} from 'node:os';
 import {resolve,dirname,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {execFileSync} from 'node:child_process';
@@ -20,6 +21,49 @@ const sha=s=>createHash('sha256').update(s).digest('hex');
 const base=Object.fromEntries(sourceNames.map(f=>[f,readFileSync(join(input,f),'utf8')]));
 const files=Object.fromEntries(Object.entries(base).filter(([f])=>f.endsWith('.js')).map(([f,s])=>[f,{sha256:sha(s),lines:s.split('\n').length}]));
 const sites={}, edits={};
+// Optional typed native-frame observations are included ONLY from a diagnostic
+// SDK artifact built from this exact checkout. Recompute the source anchors
+// independently here; the bundle/manifest may not assert their own provenance.
+if(process.argv[4]){
+  const sdkDir=realpathSync(process.argv[4]), nativePath='sdk/typescript/src/native_rtp_e2ee.ts';
+  const git=(...args)=>execFileSync('git',['-C',input,...args],{encoding:'utf8'}).trim();
+  const root=git('rev-parse','--show-toplevel'), original=join(root,nativePath);
+  git('diff','--quiet','HEAD','--','sdk/typescript/src');
+  const originalBlob=git('rev-parse','HEAD:'+nativePath);
+  const manifest=JSON.parse(readFileSync(join(sdkDir,'manifest.json'),'utf8'));
+  const bundle=readFileSync(join(sdkDir,'reference_browser_media_installer.js'));
+  if(manifest.sourceSha!==sourceSha||manifest.originalBlob!==originalBlob||
+      manifest.bundleSha256!==sha(bundle)||!bundle.includes(Buffer.from('nativeCameraEnqueued')))
+    throw Error('diagnostic SDK identity mismatch');
+  const temporary=mkdtempSync(join(tmpdir(),'ucr-sdk-source-proof-'));
+  try{
+    const instrumented=join(temporary,'native_rtp_e2ee.ts');
+    execFileSync(process.execPath,[join(here,'instrument_native_frame.mjs'),original,instrumented,originalBlob]);
+    const expected=JSON.parse(readFileSync(instrumented+'.manifest.json','utf8'));
+    if(JSON.stringify(manifest.files)!==JSON.stringify(expected.files)||
+       JSON.stringify(manifest.sites)!==JSON.stringify(expected.sites))
+      throw Error('diagnostic SDK source anchors mismatch');
+    Object.assign(files,expected.files);Object.assign(sites,expected.sites);
+    const destination=join(output,'endpoint-media');mkdirSync(destination,{recursive:true});
+    if(realpathSync(destination)!==destination)throw Error('diagnostic SDK output path mismatch');
+    writeFileSync(join(destination,'reference_browser_media_installer.js'),bundle);
+    // The test overlay should not retain a misleading normal-bundle digest.
+    // Validate the original public bundle's checksum, update ONLY its private
+    // isolated copy, and leave the deployed/static source byte-identical.
+    const asset='endpoint-media/reference_browser_media_installer.js';
+    const checksums=join(input,'SHA256SUMS');
+    if(existsSync(checksums)){
+      const normalSha=sha(readFileSync(join(input,asset)));
+      const original=readFileSync(checksums,'utf8');
+      const entry=normalSha+'  '+asset;
+      if(original.split('\n').filter(line=>line===entry).length!==1)
+        throw Error('normal SDK checksum entry missing or changed');
+      writeFileSync(join(output,'SHA256SUMS'),original.replace(entry,manifest.bundleSha256+'  '+asset));
+    }
+
+  }finally{rmSync(temporary,{recursive:true,force:true});}
+}
+
 // Anchors are exact and mandatory. Do not silently instrument a different
 // function after a refactor. Insertion has NO newline, preserving source
 // line numbers. Static site column points to the original anchor line.

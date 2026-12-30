@@ -38,6 +38,62 @@ def sfu_file(directory, dropped=0):
 
 
 class TraceReviewTests(unittest.TestCase):
+    def test_native_reference_sfu_trace_requires_canonical_routes_and_outcomes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            sfu_file(directory)
+            path = directory / "sfu.tsv"
+            original = path.read_text().split("# end")[0].replace(
+                "\n", f"src/rtp_forward/history.rs={SHA};\n", 1)
+            rows = [
+                "7\t1100\tVideoIngressFrameType\tsrc/rtp_forward/mod.rs:12:1\t1\t1\t0\t1\t0",
+                "8\t1200\tVideoEgressFrameType\tsrc/rtp_forward/mod.rs:14:1\t1\t1\t1\t1\t2",
+                "9\t1300\tPliReferencePending\tsrc/rtp_forward/history.rs:15:1\t1\t1\t0\t1\t2",
+                "10\t1400\tPliOutcome\tsrc/rtp_forward/mod.rs:16:1\t1\t3\t0\t1\t0",
+                "11\t1500\tPliReferencePending\tsrc/rtp_forward/history.rs:17:1\t1\t0\t0\t1\t2",
+            ]
+            def write(events):
+                path.write_text(original + "\n".join(events) + "\n# end attempted=11 dropped=0 limit=250000\n")
+            write(rows)
+            _, parsed, complete, _, _ = sfu_trace(path)
+            self.assertTrue(complete)
+            self.assertEqual([row["event"] for row in parsed[-5:]], [
+                "VideoIngressFrameType", "VideoEgressFrameType", "PliReferencePending", "PliOutcome", "PliReferencePending"])
+            for index, replacement in ((0, rows[0].replace("\t1\t1\t0\t1\t0", "\t9\t1\t0\t1\t0")),
+                                       (1, rows[1][:-1] + "0"), (2, rows[2].replace("history.rs", "mod.rs")),
+                                       (3, rows[3].replace("\t1\t3\t0", "\t1\t8\t0"))):
+                corrupt = list(rows)
+                corrupt[index] = replacement
+                write(corrupt)
+                with self.assertRaises(ValueError):
+                    sfu_trace(path)
+
+    def test_native_frame_schema_requires_exact_source_and_only_typed_fields(self):
+        from tools.field_trace.analyze import BROWSER_FILES, NATIVE_SDK_FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            data = json.loads(path.read_text())
+            data["originalSources"] = {name: {"lines": 100, "sha256": "a"*64} for name in BROWSER_FILES | {NATIVE_SDK_FILE}}
+            for row in data["rows"]:
+                if row["event"] == "framePresented":
+                    row["source"] = {"file": "media_visual.js", "line": 10, "column": 1}
+            loc = {"file": NATIVE_SDK_FILE, "line": 10, "column": 1}
+            valid = {"n": 7, "ms": 750, "event": "nativeCameraOpened", "source": loc,
+                     "frameType": "key", "signedKeyframe": True}
+            data["rows"].append(valid)
+            path.write_text(json.dumps(data))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertEqual(rows[-1]["values"], {"frameType": "key", "signedKeyframe": True})
+            for corrupt in ({"source": None}, {"source": {"file": "media_visual.js", "line": 10, "column": 1}},
+                            {"frameType": "SECRET"}, {"signedKeyframe": 1}, {"ssrc": "SECRET"}, {"bwe": 1},
+                            {"event": "cameraDecision"}):
+                data["rows"][-1] = {**valid, **corrupt}
+                path.write_text(json.dumps(data))
+                with self.assertRaises(ValueError):
+                    browser_trace(path, "A")
+
     def test_audio_wire_and_sfu_marker_observations_are_separate_and_typed(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

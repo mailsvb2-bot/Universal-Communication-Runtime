@@ -961,8 +961,14 @@ def fixture_trace_overlay(stack, original=WEB):
     temporary = Path(stack.enter_context(tempfile.TemporaryDirectory()))
     overlay = temporary / "static"
     shutil.copytree(original, overlay)
-    subprocess.run(["node", str(HERE / "field_trace/generate.mjs"), str(original), str(overlay)],
-                   check=True, stdout=sys.stderr, stderr=sys.stderr)
+    command = ["node", str(HERE / "field_trace/generate.mjs"), str(original), str(overlay)]
+    native_sdk = os.environ.get("UCR_FIXTURE_NATIVE_SDK_DIR")
+    if native_sdk:
+        sdk = Path(native_sdk)
+        if not sdk.is_absolute() or sdk.resolve(strict=True) != sdk or not sdk.is_dir():
+            raise ValueError("diagnostic SDK must be an existing absolute, non-symlink directory")
+        command.append(str(sdk))
+    subprocess.run(command, check=True, stdout=sys.stderr, stderr=sys.stderr)
     return overlay, directory
 
 

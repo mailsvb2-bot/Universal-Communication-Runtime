@@ -10,6 +10,12 @@ from unittest.mock import Mock, patch
 
 
 class FailureTailTests(unittest.TestCase):
+    def test_native_sdk_artifact_path_is_only_explicitly_injected(self):
+        out = Path("/tmp/trace")
+        parent = {"UCR_FIXTURE_NATIVE_SDK_DIR": "/untrusted", "PATH": "/bin"}
+        self.assertNotIn("UCR_FIXTURE_NATIVE_SDK_DIR", environment(parent, out, {}))
+        self.assertEqual(environment(parent, out, {}, Path("/tmp/verified"))["UCR_FIXTURE_NATIVE_SDK_DIR"], "/tmp/verified")
+
     def test_normal_calls_are_not_delayed(self):
         pages = [Mock(), Mock()]
         with patch("tools.rtp_turn_handover.mark_fixture") as mark:

@@ -18,6 +18,10 @@ VISUAL_BROWSER_FILES = DEVICE_BROWSER_FILES | {"media_visual.js"}
 PEER_BROWSER_FILES = VISUAL_BROWSER_FILES | {"media_peer.js"}
 BROWSER_FILES = PEER_BROWSER_FILES | {"media_rtp_observation.js"}
 EVENTS = set("""trace-start scenario-marker cached-counters rtp-sample diagnostic-other join leave network-suspension authorization-probe authorization-retry authorization-unavailable local-media-restore-failed interface-change offline online loop-pause ice-verified remote-silent-own-leg-kept ice-verification-timeout ice-server-error selected-path uplink-stalled path-stalled path-degraded audio-receive-stalled audio-receive-resumed receive-stalled receive-resumed remote-silent video-tier voice-packetization remote-video-state offer-received answer-ready ice-connected e2ee-active first-frame mls-admitted call-state media-retired controlBegin controlResult suspendRequest suspendCommit restoreAttempt heartbeatBegin heartbeatAdmitted heartbeatFailure networkHint foregroundChange voiceReanswer rtpOwner playoutWindow playoutProof cameraDecision cameraWaitReport cameraWaitReadiness routeDecision framePresented visibleVideoResume peerNegotiationBegin peerOfferOwned peerAnswerAcknowledged peerPrefetchClose peerCloseAcknowledged peerLocalTeardown speechQuorum cameraBudget cameraHold visualPlan boundaryEvidence speechPauseEvidence floorOwnerEligibility floorOwnerObserved floorOwnerCommitted cadenceEvidence audioWireInterval cameraWireRetained cameraWireDeferred cameraWireRetired cameraWireSettled cameraWireFailed transportObservation recoveryNegotiated recoveryRouteChecked recoveryTimeout recoveryReplacement audioBinding audioLoaderBypass audioPreference deviceCaptureRequest deviceCaptureRetired deviceCaptureCommit deviceSwitchBegin deviceSwitchCommit deviceStop encoderStatsCandidate rtcpCandidate rtcpPausedEcho rtcpReportClassified rtcpAbsent rtcpRouteInvalidate rtcpProjection visualSourceProof cameraEncoderInterval primedDeliveryProof primedRepairReadback primedCadenceEligibility returnStreakBefore returnStreakAfter returnGate""".split())
+NATIVE_SDK_FILE = "sdk/typescript/src/native_rtp_e2ee.ts"
+NATIVE_FRAME_FIELDS = {"nativeCameraSealed": {"frameType"}, "nativeCameraOpened": {"frameType", "signedKeyframe"},
+                       "nativeCameraEnqueued": {"frameType", "frameDirection"}}
+EVENTS.update(NATIVE_FRAME_FIELDS)
 PREDICATE_EVENTS = {"visualSourceProof", "cameraEncoderInterval", "primedDeliveryProof", "returnStreakBefore", "returnStreakAfter", "returnGate", "floorOwnerEligibility", "primedRepairReadback", "primedCadenceEligibility", "cameraWireRetained", "cameraWireDeferred", "cameraWireRetired", "cameraWireSettled", "cameraWireFailed", "audioWireInterval"}
 DEVICE_EVENTS = {"deviceCaptureRequest", "deviceCaptureRetired", "deviceCaptureCommit", "deviceSwitchBegin", "deviceSwitchCommit", "deviceStop"}
 PEER_EVENTS = {"peerNegotiationBegin", "peerOfferOwned", "peerAnswerAcknowledged", "peerPrefetchClose", "peerCloseAcknowledged", "peerLocalTeardown"}
@@ -65,7 +69,7 @@ ENUMS = {
     "state": set("flowing hidden absent not-subscribed render-stalled decode-stalled sender-starved remote-video-paused source-unconfirmed normal warning congested advancing flat unknown AUDIO_ONLY_LOCKED AUDIO_ONLY_HOLD BASE_24K ADAPTIVE_HD SLIDE_1FPS TUNNEL_HOLD RURAL_SLIDE_05FPS".split()),
 }
 ENUMS["veto"] = ENUMS["reason"]
-SFU_EVENTS = {"Ingress", "AudioIngressEnvelope", "AudioRepairWrite", "Egress", "EgressPadding", "RouteDrop", "RouteRefresh", "Pacing", "Transport", "ReceiverReport", "ReceiptDispatch", "ReceiptEvidence", "ReceiptMode", "PublisherMotionEvidence", "FixtureLink"}
+SFU_EVENTS = {"Ingress", "AudioIngressEnvelope", "AudioRepairWrite", "Egress", "EgressPadding", "RouteDrop", "RouteRefresh", "Pacing", "Transport", "ReceiverReport", "ReceiptDispatch", "ReceiptEvidence", "ReceiptMode", "PublisherMotionEvidence", "FixtureLink", "VideoIngressFrameType", "VideoEgressFrameType", "PliOutcome", "PliReferencePending"}
 SFU_PATH = re.compile(r"(?:crates/ucr-webrtc/)?src/(?:field_trace\.rs|e2ee_bridge\.rs|rtp_forward/(?:mod|history|feedback|twcc)\.rs)")
 SHA = re.compile(r"[0-9a-f]{40}")
 RECEIPT_REASON = ("observed", "no-route", "no-report", "binding", "unconfirmed-zero", "expired")
@@ -108,7 +112,7 @@ def browser_trace(path, label):
             or len(data["rows"]) > 100000):
         raise ValueError("invalid browser trace envelope")
     manifest = data.get("originalSources")
-    if not isinstance(manifest, dict) or set(manifest) not in (BROWSER_FILES, PEER_BROWSER_FILES, VISUAL_BROWSER_FILES, DEVICE_BROWSER_FILES, AUDIO_BROWSER_FILES, RECOVERY_BROWSER_FILES, ROUTE_BROWSER_FILES, LEGACY_BROWSER_FILES):
+    if not isinstance(manifest, dict) or set(manifest) not in (BROWSER_FILES | {NATIVE_SDK_FILE}, BROWSER_FILES, PEER_BROWSER_FILES, VISUAL_BROWSER_FILES, DEVICE_BROWSER_FILES, AUDIO_BROWSER_FILES, RECOVERY_BROWSER_FILES, ROUTE_BROWSER_FILES, LEGACY_BROWSER_FILES):
         raise ValueError("missing browser source manifest")
     fingerprints = {}
     for file, value in manifest.items():
@@ -124,7 +128,7 @@ def browser_trace(path, label):
         previous_ms = original["ms"]
         source = original.get("source")
         if source is not None:
-            if not isinstance(source, dict) or source.get("file") not in BROWSER_FILES:
+            if not isinstance(source, dict) or source.get("file") not in (BROWSER_FILES | {NATIVE_SDK_FILE}):
                 raise ValueError("unexpected browser source")
             file = source["file"]
             line, col = source.get("line"), source.get("column")
@@ -132,6 +136,16 @@ def browser_trace(path, label):
             if type(line) is not int or type(col) is not int or type(bound) is not int or not 1 <= line <= bound or col < 1:
                 raise ValueError("browser source outside manifest")
             source = {"file": file, "line": line, "column": col}
+        native_fields = NATIVE_FRAME_FIELDS.get(original["event"])
+        if native_fields is not None:
+            values = {key: value for key, value in original.items() if key not in {"n", "ms", "event", "source"}}
+            if (source is None or source["file"] != NATIVE_SDK_FILE or set(values) != native_fields
+                    or values.get("frameType") not in ("key", "delta", "unknown")
+                    or ("signedKeyframe" in native_fields and type(values["signedKeyframe"]) is not bool)
+                    or ("frameDirection" in native_fields and values["frameDirection"] not in ("send", "receive"))):
+                raise ValueError("invalid native frame observation or source")
+        elif source is not None and source["file"] == NATIVE_SDK_FILE:
+            raise ValueError("unexpected native SDK event source")
         if original["event"] in DEVICE_EVENTS and (source is None or source["file"] != "media_devices.js"):
             raise ValueError("device event outside physical owner provenance")
         predicate_owner = PREDICATE_SOURCE_OWNERS.get(original["event"])
@@ -166,7 +180,7 @@ def browser_trace(path, label):
                 raise ValueError("invalid scenario marker")
         rows.append({"stream": label, "sequence": i, "local_ms": original["ms"],
                      "wall_ms": data["wallStartUnixMs"] + original["ms"],
-                     "event": original["event"], "source": source, "values": clean_values(original)})
+                     "event": original["event"], "source": source, "values": values if native_fields is not None else clean_values(original)})
     complete = bool(rows) and data.get("active") is False and data.get("full") is False
     return data["sourceSha"], rows, complete, fingerprints
 
@@ -235,6 +249,22 @@ def sfu_trace(path):
                 len(values) != 5 or values[0] not in (0, 1) or values[1] == 0
                 or values[2] not in (0, 1) or route[0] == 0 or route[1] == 0):
             raise ValueError("invalid audio repair write observation")
+        if cols[2] == "VideoIngressFrameType" and (
+                len(values) != 5 or values[0] not in (1, 2) or values[1] not in (0, 1) or values[2] != 0
+                or route[0] == 0 or route[1] != 0 or not file.endswith("rtp_forward/mod.rs")):
+            raise ValueError("invalid ingress frame-start observation")
+        if cols[2] == "VideoEgressFrameType" and (
+                len(values) != 5 or values[0] not in (1, 2) or values[1] not in (0, 1) or values[2] not in (0, 1)
+                or route[0] == 0 or route[1] == 0 or not file.endswith("rtp_forward/mod.rs")):
+            raise ValueError("invalid egress frame-start observation")
+        if cols[2] == "PliOutcome" and (
+                len(values) != 5 or values[0] not in (0, 1, 2) or values[1] not in (0, 1, 2, 3, 4)
+                or values[2] != 0 or route[0] == 0 or route[1] != 0 or not file.endswith("rtp_forward/mod.rs")):
+            raise ValueError("invalid PLI outcome")
+        if cols[2] == "PliReferencePending" and (
+                len(values) != 5 or values[0] not in (0, 1, 2) or values[1] not in (0, 1) or values[2] != 0
+                or route[0] == 0 or route[1] == 0 or not file.endswith("rtp_forward/history.rs")):
+            raise ValueError("invalid pending reference observation")
         rows.append({"stream": "SFU", "sequence": seq, "local_ms": us / 1000,
                      "wall_ms": anchor + us / 1000, "event": cols[2],
                      "source": {"file": file, "line": int(line_no), "column": int(column)},
@@ -339,9 +369,24 @@ def gap_windows(browser_rows, all_rows, same_host, links):
         peer_focus = []
         counts = Counter()
         evidence = []
+        native_reference = []
         for row in events:
             detail = {"local_ms":row["local_ms"],"timeline_ms":row["timeline_ms"],"event":row["event"],
                       "source":row["source"],"values":row["values"]}
+            if row["event"] in NATIVE_FRAME_FIELDS or same_host and row["event"] in ("VideoIngressFrameType", "VideoEgressFrameType", "PliOutcome", "PliReferencePending"):
+                item = {**detail, "stream": row["stream"]}
+                if row["stream"] == "SFU":
+                    a, b, c = (row["values"][key] for key in ("a", "b", "c"))
+                    item["from"], item["to"] = (links.get(ordinal, str(ordinal)) for ordinal in row["route"])
+                    if row["event"] in ("VideoIngressFrameType", "VideoEgressFrameType"):
+                        item["values"] = {"visibleFrameType": ("key", "delta")[a-1], "sealedMarker": bool(b)}
+                        if row["event"] == "VideoEgressFrameType":
+                            item["values"]["transmitted"] = bool(c)
+                    elif row["event"] == "PliOutcome":
+                        item["values"] = {"kind": a, "outcome": ("peer-absent", "binding-absent", "throttled", "written", "not-written")[b]}
+                    else:
+                        item["values"] = {"kind": a, "pending": bool(b)}
+                native_reference.append(item)
             if row["stream"] == start["stream"] and (row["event"] not in ("cached-counters","framePresented") or
                     (row["values"].get("delta") or 0)>500):
                 focus.append(detail)
@@ -376,6 +421,7 @@ def gap_windows(browser_rows, all_rows, same_host, links):
                         "source":end["source"],"nearby_browser_events":focus[:150],
                         "nearby_events_truncated":len(focus)>150,
                         "nearby_peer_events":peer_focus[:150],"peer_events_truncated":len(peer_focus)>150,
+                        "nearby_native_reference_events":native_reference[:300],"native_reference_events_truncated":len(native_reference)>300,
                         "peer_clock_same_host":same_host,
                         "nearby_receipt_evidence": evidence[:150] if same_host else None,
                         "receipt_evidence_truncated": len(evidence) > 150,

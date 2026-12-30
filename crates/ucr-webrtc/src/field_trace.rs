@@ -32,6 +32,10 @@ pub(crate) enum Event {
     ReceiptMode,
     PublisherMotionEvidence,
     FixtureLink,
+    VideoIngressFrameType,
+    VideoEgressFrameType,
+    PliOutcome,
+    PliReferencePending,
 }
 
 #[derive(Clone, Copy)]

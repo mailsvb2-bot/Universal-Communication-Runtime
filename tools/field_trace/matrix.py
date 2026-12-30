@@ -1,5 +1,6 @@
 """Run the complete, isolated diagnostic matrix; never retry a failed call."""
 import argparse
+from functools import partial
 import json
 import math
 import os
@@ -58,12 +59,14 @@ def group(label):
     return "udp-high" if label.startswith("udp-5-") else "udp-low"
 
 
-def environment(parent, directory, values):
+def environment(parent, directory, values, sdk_dir=None):
     env = {key: value for key, value in parent.items()
-           if not key.startswith(("UCR_TEST_", "UCR_FIXTURE_FIELD_TRACE_", "UCR_FIELD_TRACE_", "UCR_ENABLE_FIELD_TRACE_"))}
+           if key != "UCR_FIXTURE_NATIVE_SDK_DIR" and not key.startswith(("UCR_TEST_", "UCR_FIXTURE_FIELD_TRACE_", "UCR_FIELD_TRACE_", "UCR_ENABLE_FIELD_TRACE_"))}
     env.update(values, UCR_ENABLE_FIELD_TRACE_TEST="1", UCR_NATIVE_TWCC_DIAGNOSTICS="1",
                UCR_NATIVE_TWCC_CURRENT_PROOF="1", UCR_FIXTURE_FIELD_TRACE_DIR=str(directory),
                UCR_FIELD_TRACE_FILE=str(directory / "sfu.tsv"))
+    if sdk_dir is not None:
+        env["UCR_FIXTURE_NATIVE_SDK_DIR"] = str(sdk_dir)
     return env
 
 
@@ -305,9 +308,9 @@ def fixture_failure_detail(log, qoe):
     return detail
 
 
-def run_case(label, directory, values, sha):
+def run_case(label, directory, values, sha, sdk_dir=None):
     directory.mkdir(mode=0o700)
-    env = environment(os.environ, directory, values)
+    env = environment(os.environ, directory, values, sdk_dir)
     print(f"trace_trial={label} started", flush=True)
     # Temporary unredacted fixture log is never part of the uploaded artifact.
     with tempfile.TemporaryFile(mode="w+b") as log:
@@ -359,12 +362,16 @@ def main():
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--shard", choices=SHARDS, required=True)
     parser.add_argument("--sha", required=True)
+    parser.add_argument("--native-sdk-dir", type=Path)
     args = parser.parse_args()
     if not re.fullmatch(r"[a-f0-9]{40}", args.sha):
         parser.error("exact checkout SHA required")
     if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != args.sha:
         parser.error("checkout SHA mismatch")
-    return 0 if run_shard(args.directory, args.shard, args.sha)["passed"] else 1
+    sdk_dir = args.native_sdk_dir
+    if sdk_dir is not None and (not sdk_dir.is_absolute() or sdk_dir.resolve(strict=True) != sdk_dir or not sdk_dir.is_dir()):
+        parser.error("native SDK artifact directory must be absolute and non-symlink")
+    return 0 if run_shard(args.directory, args.shard, args.sha, run=partial(run_case, sdk_dir=sdk_dir))["passed"] else 1
 
 
 if __name__ == "__main__":

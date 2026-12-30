@@ -115,11 +115,25 @@
   }
   let cameraSnapshots=new WeakMap(),audioSnapshots=new WeakMap(),traceEpoch=0;
   function stop(){enabled=false;cameraSnapshots=new WeakMap();audioSnapshots=new WeakMap();if(timer!==null){clearInterval(timer);timer=null;}if(uiStatus)uiStatus.textContent=full?"Трасса заполнена. Сохраните JSON.":"Трассировка остановлена.";}
+  // A native frame event carries exactly the enum/boolean appropriate to
+  // its source boundary; it must never accept general diagnostic fields.
+  const nativeFrameFields={nativeCameraSealed:['frameType'],nativeCameraOpened:['frameType','signedKeyframe'],nativeCameraEnqueued:['frameType','frameDirection']};
+  function nativeFrameValues(kind,values){
+    const expected=nativeFrameFields[kind];
+    if(!expected||!values||Object.keys(values).length!==expected.length||
+      !expected.every(key=>Object.hasOwn(values,key))||!['key','delta','unknown'].includes(values.frameType))return null;
+    if(kind==='nativeCameraOpened'&&typeof values.signedKeyframe!=='boolean')return null;
+    if(kind==='nativeCameraEnqueued'&&!['send','receive'].includes(values.frameDirection))return null;
+    return Object.fromEntries(expected.map(key=>[key,values[key]]));
+  }
   function record(kind,site,values){
     if(!enabled)return;
     if(rows.length>=LIMIT){full=true;stop();return;}
     const source=typeof site==="string"?manifest.sites[site]:site;
-    rows.push({n:++seq,ms:Math.max(0,clock()-origin),event:kind,source:source?{file:source.file,line:source.line,column:source.column,function:source.function??null}:null,...clean(values)});
+    const native=Object.hasOwn(nativeFrameFields,kind);
+    const safe=native?nativeFrameValues(kind,values):clean(values);
+    if(native&&(!safe||source?.file!=='sdk/typescript/src/native_rtp_e2ee.ts'))return;
+    rows.push({n:++seq,ms:Math.max(0,clock()-origin),event:kind,source:source?{file:source.file,line:source.line,column:source.column,function:source.function??null}:null,...safe});
   }
   function mark(scenario,stage,turn=null,configuredLossPct=null,configuredRttMs=null,affected=null){
     if(!enabled)return false;

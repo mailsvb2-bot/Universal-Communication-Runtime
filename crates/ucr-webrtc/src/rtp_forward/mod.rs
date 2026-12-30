@@ -412,6 +412,48 @@ fn observe_sealed_payload(kind: RtpRouteKind, payload: &[u8]) {
     }
 }
 
+// Only visible VP8 frame-start classification, not authentication or a
+// complete frame. Never emit a header, SSRC, timestamp, payload, or sequence.
+#[cfg(feature = "field-trace")]
+fn trace_video_frame_shape(kind: RtpRouteKind, payload: &[u8]) -> Option<(u64, u64)> {
+    if kind != RtpRouteKind::Video {
+        return None;
+    }
+    let body = payload.get(vp8_frame_start_payload_offset(payload)?..)?;
+    let key = body.first()? & 1 == 0;
+    let clear = if key { 10 } else { 3 };
+    let sealed = looks_sealed(body.get(clear..)?);
+    Some((if key { 1 } else { 2 }, u64::from(sealed)))
+}
+
+#[cfg(all(test, feature = "field-trace"))]
+#[test]
+fn field_trace_requires_a_visible_camera_frame_start() {
+    // VP8 descriptor: start of partition zero. The first clear header byte
+    // distinguishes key/delta. A non-start fragment is never a new frame.
+    let mut key = vec![0x10];
+    key.extend_from_slice(&[0; 10]);
+    let mut delta = vec![0x10, 1, 0, 0];
+    delta.extend_from_slice(&[UCR_COMPACT_FRAME_MARKER, 0]);
+    assert_eq!(
+        trace_video_frame_shape(RtpRouteKind::Video, &key),
+        Some((1, 0))
+    );
+    assert_eq!(
+        trace_video_frame_shape(RtpRouteKind::Video, &delta).map(|p| p.0),
+        Some(2)
+    );
+    assert_eq!(
+        trace_video_frame_shape(RtpRouteKind::Video, &[0x00, 0]),
+        None
+    );
+    assert_eq!(
+        trace_video_frame_shape(RtpRouteKind::Video, &[0x10, 0]),
+        None
+    );
+    assert_eq!(trace_video_frame_shape(RtpRouteKind::Screen, &key), None);
+}
+
 /// Negotiated independently on each hop. Only the two-bit temporal ID is
 /// exposed. Browsers without custom extension support use RFC 7741's T field.
 const TEMPORAL_LAYER_URI: &str = "urn:ucr:rtp-hdrext:temporal-layer-id";
@@ -1613,6 +1655,18 @@ async fn forward_track(
             break;
         }
         trace_audio_ingress!(own, kind, current_ingress, packet, stream_revision);
+        #[cfg(feature = "field-trace")]
+        if current_ingress.is_some()
+            && let Some((frame_type, marker)) = trace_video_frame_shape(kind, &packet.payload)
+        {
+            crate::field_trace::record_route(
+                crate::field_trace::Event::VideoIngressFrameType,
+                (file!(), line!(), column!()),
+                [frame_type, marker, 0],
+                [own.trace_ordinal, 0],
+            );
+        }
+
         let padding_gap = sequence.observe_forwarded_packet(&own, kind, &packet);
         if kind == RtpRouteKind::Video {
             own.attach_publisher_video_nack(track.ssrc());
@@ -1769,6 +1823,15 @@ async fn forward_subscriber_write(
         ],
         [source.1.trace_ordinal, recipient.1.trace_ordinal],
     );
+    #[cfg(feature = "field-trace")]
+    if let Some((frame_type, marker)) = trace_video_frame_shape(kind, &packet.payload) {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::VideoEgressFrameType,
+            (file!(), line!(), column!()),
+            [frame_type, marker, u64::from(write.transmitted)],
+            [source.1.trace_ordinal, recipient.1.trace_ordinal],
+        );
+    }
     count_rtp_write(&write, flow);
     record_subscriber_egress((source.0, source.1), recipient, kind, stamp, packet, &write).await;
     let publisher = (source.0, source.1);
@@ -2172,11 +2235,24 @@ async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) -> bool {
             &publisher.next_pli_ms,
         ),
     };
+    #[cfg(feature = "field-trace")]
+    let trace_outcome = |outcome| {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::PliOutcome,
+            (file!(), line!(), column!()),
+            [kind.index() as u64, outcome, 0],
+            [publisher.trace_ordinal, 0],
+        )
+    };
     let Some(peer) = publisher.peer.upgrade() else {
+        #[cfg(feature = "field-trace")]
+        trace_outcome(0);
         return false;
     };
     let now = now_ms();
     if ssrc == 0 || !reserve_keyframe(next, now) {
+        #[cfg(feature = "field-trace")]
+        trace_outcome(if ssrc == 0 { 1 } else { 2 });
         return false;
     }
     let pli: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(PictureLossIndication {
@@ -2185,8 +2261,12 @@ async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) -> bool {
     });
     if write_keyframe_request(next, now, peer.write_rtcp(&[pli])).await {
         RTP_RELAYED_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "field-trace")]
+        trace_outcome(3);
         true
     } else {
+        #[cfg(feature = "field-trace")]
+        trace_outcome(4);
         false
     }
 }

@@ -448,7 +448,10 @@ jobs:
           command -v turnserver
           command -v certutil
           python3 -m unittest tools.test_field_trace_matrix tools.test_field_trace_analyze
-          python3 -m tools.field_trace.matrix --directory "$RUNNER_TEMP/field-trace" --sha "$GITHUB_SHA" --shard "$TRACE_SHARD"
+          node tools/test_field_trace_native_sdk.mjs
+          npm exec --yes --package=esbuild@0.25.5 -- sh -c 'node tools/field_trace/build_native_sdk.mjs "$1" "$(command -v esbuild)"' sh "$RUNNER_TEMP/field-trace-native-sdk"
+          node tools/test_field_trace_native_bundle.mjs "$RUNNER_TEMP/field-trace-native-sdk"
+          python3 -m tools.field_trace.matrix --directory "$RUNNER_TEMP/field-trace" --sha "$GITHUB_SHA" --shard "$TRACE_SHARD" --native-sdk-dir "$RUNNER_TEMP/field-trace-native-sdk"
       - name: Upload synthetic diagnostic timelines (not production or physical acceptance)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
