@@ -53,8 +53,10 @@ const denoiseRetryDelay=attempt=>[10000,30000][attempt]??null;
 export async function connectDenoise(binding) {
   const {input, sender, current, signal} = binding;
   if (!current() || signal.aborted || sender.track !== input) return;
-  const context = new AudioContext({sampleRate:48000, latencyHint:"interactive"});
-  let source, node, destination, closed = false;
+  // Context allocation can fail before any graph exists (browser/device
+  // limits). Let the same local bypass owner restore browser NS and schedule
+  // its bounded retry; raw RTP stays attached throughout.
+  let context, source, node, destination, closed = false;
   // The user's choice is read at the time of return, not captured when the
   // worklet was created. Keep AEC/AGC and the selected device unchanged.
   function restore() {
@@ -65,12 +67,12 @@ export async function connectDenoise(binding) {
     if (closed) return;
     closed = true;
     void restore();
-    context.onstatechange = null;
+    if(context) context.onstatechange = null;
     source?.disconnect();
     node?.disconnect();
     node?.port.close();
     destination?.stream.getTracks().forEach(track => track.stop());
-    context.close().catch(() => {});
+    context?.close().catch(() => {});
     signal.removeEventListener("abort", close);
   }
   signal.addEventListener("abort", close, {once:true});
@@ -90,6 +92,7 @@ export async function connectDenoise(binding) {
     if(delay!==null&&current()&&!signal.aborted&&binding.noiseRequested?.()!==false)binding.onBypass?.(delay);
   }
   try {
+    context = new AudioContext({sampleRate:48000, latencyHint:"interactive"});
     const [module] = await Promise.all([loadModel(),
       context.audioWorklet.addModule("/audio_denoise_worklet.js")]);
     if (closed || !current() || signal.aborted || sender.track !== input)

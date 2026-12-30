@@ -141,12 +141,17 @@ vm.runInNewContext(diagnosticsModuleSource+
   diagCtx,{filename:"media_diagnostics.js"});
 // Stub report assembly after loading the module, so it cannot overwrite the stub.
 diagCtx.ucrDiagnosticReport=()=>({capturedAt:new Date().toISOString()});
+assert.match(part("async function join(){","// Every fresh Join owns its local loss window"),/ucrResetIceGather\(null,ui\.privacyMode\.value\)/);
+const routeOwner=vm.runInNewContext("ucrIceGather",diagCtx);
 diagCtx.ucrRecordDiagnostic("Join requested");
+assert.equal(vm.runInNewContext("ucrIceGather",diagCtx),routeOwner,"logging an event must not reset actual ICE owner");
 monotonic=480;
 diagCtx.ucrRecordDiagnostic("Safe recovery marker","lifecycle");
 assert.equal(vm.runInNewContext("ucrDiagnosticsEvents.at(-1).elapsedMs",diagCtx),280);
 diagCtx.ucrRecordDiagnostic("Join requested");
-// Join replaces the module's lexical ICE state. Seed the live state after reset.
+// Explicit transport initialization belongs to Join, not logging.
+diagCtx.ucrResetIceGather(null,"private");
+// Seed the live state after the real owner reset.
 vm.runInNewContext('ucrIceGather.servers=[{url:"turn:relay.invalid",errorCodes:[701]}]',diagCtx);
 const route=diagCtx.ucrPrivacyRouteSnapshot();
 assert.equal(route.privacyMode,"private");
@@ -322,3 +327,32 @@ pc.getStats=async()=>direct;
 await c.ucrCaptureIceStats(pc);
 assert.equal(stopped,4);assert.equal(badge.hidden,true);
 console.log("PASS: live relay evidence, stale route fencing and private policy enforcement");
+
+// Diagnostics are a projection, never the authority that can cancel a
+// selected-route observation or suppress mandatory private-mode retirement.
+{
+  c.ui.joinedPrivacyMode=c.ucrIceGather.privacyMode="private";
+  policy="relay";
+  const before=stopped;
+  let resolve;
+  pc.getStats=()=>new Promise(r=>resolve=r);
+  const pending=c.ucrCaptureIceStats(pc);
+  c.window.__ucrIceSnapshot=null; // export/UI projection reset only
+  resolve(direct);await pending;
+  assert.equal(stopped,before+1,"resetting diagnostics must not cancel an authoritative private-route observation");
+  assert.equal(pc.__ucrIceProof,null);
+
+  const projection=c.ucrPrivacyRouteSnapshot;
+  c.ucrPrivacyRouteSnapshot=()=>{throw Error("diagnostic render unavailable");};
+  pc.getStats=async()=>direct;
+  await c.ucrCaptureIceStats(pc);
+  assert.equal(stopped,before+2,"a failed projection must not suppress mandatory privacy retirement");
+  assert.equal(pc.__ucrIceProof,null);
+  assert.equal(snap(),null,"projection failure must not retain an old relay verdict");
+  c.ucrPrivacyRouteSnapshot=projection;
+  const recorder=c.ucrRecordDiagnostic;
+  c.ucrRecordDiagnostic=()=>{throw Error("diagnostic recorder unavailable");};
+  await c.ucrCaptureIceStats(pc);
+  assert.equal(stopped,before+3,"event logging failure cannot bypass private-mode retirement");
+  c.ucrRecordDiagnostic=recorder;
+}

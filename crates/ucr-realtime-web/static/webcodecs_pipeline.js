@@ -175,10 +175,13 @@
       // The arbiter can explicitly budget slides below the moving-picture floor.
       next.bitrate = Math.min(next.bitrate, bitrateBps);
       const old = this.currentProfile;
+      // The codec may retain a conservative lower allocation to avoid
+      // needless keyframes on small upward noise. A decrease is a hard
+      // ceiling from the arbiter and must never be swallowed by hysteresis.
       if (old && old.width === next.width && old.height === next.height &&
           old.framerate === next.framerate && old.label === next.label &&
-          (old.bitrate === next.bitrate || (Math.min(old.bitrate, next.bitrate) >= 24000 &&
-           Math.abs(old.bitrate - next.bitrate) < 50000))) return old;
+          (old.bitrate === next.bitrate || (old.bitrate >= 24000 &&
+           old.bitrate < next.bitrate && next.bitrate - old.bitrate < 50000))) return old;
       const id = this.generation;
       if (!await this.reconfigure(next) || id !== this.generation) return null;
       this.currentProfile = next;

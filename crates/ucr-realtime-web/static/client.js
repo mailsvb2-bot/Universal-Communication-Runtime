@@ -719,6 +719,12 @@ async function join(){
     return;
   }
   if(Date.now()<claims.not_before){scheduleWaitingRoom();return;}
+  // Reset the authoritative transport observation explicitly. Diagnostic
+  // events can be disabled or projected independently of this Join.
+  if(typeof ucrResetIceGather==="function"){
+    ucrOfferedIceKinds="pending";
+    ucrResetIceGather(null,ui.privacyMode.value);
+  }
   // Every fresh Join owns its local loss window; never mix earlier calls.
   for(const metric of Object.keys(e2eeV2LossCounters))e2eeV2LossCounters[metric]=0;
   // A signed join URL alone does not provision an authorized media signer.

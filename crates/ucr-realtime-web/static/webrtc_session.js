@@ -1694,22 +1694,12 @@ function ucrVoiceCarriedPtime(){
 // Quality tiers. The video cap of a tier must fit what the estimate leaves
 // AFTER the measured E2EE voice wire rate: field dump r5 tier 1 = 100k video
 // + ~82k voice on a 164k estimate flapped 0<->1 four times per minute.
-const UCR_AUDIO_TIER_BPS=[24000,40000,48000,56000,64000];
-const UCR_VIDEO_TIER_FLOOR_BPS=[0,100000,300000,700000,1500000];
-// A small video cap fits residual bandwidth without forcing a full 100k tier.
+// The session adapts the canonical arbiter's estimates to its live RTC owner.
 function ucrNativeVideoBudget(bwe,audioBps,overhead,ptime,measured=0){
-  if(!Number.isFinite(bwe)||bwe<0)return 0;
-  const over=Number.isFinite(overhead)?overhead:160;
-  const p=UCR_VOICE_PTIMES.includes(ptime)?ptime:20;
-  const voice=Math.max(ucrVoiceWireBps(audioBps,over,p),Number.isFinite(measured)?measured:0);
-  return Math.max(0,Math.floor((0.85*bwe-voice)/1000)*1000);
+  return mediaArbiter.estimateNominalVideoRoom(bwe,audioBps,overhead,ptime,measured);
 }
 function ucrNativeTierFor(bwe,overheadBytes,ptime,measured=0){
-  if(!Number.isFinite(bwe)||bwe<0)return null;
-  const over=Number.isFinite(overheadBytes)?overheadBytes:160,p=UCR_VOICE_PTIMES.includes(ptime)?ptime:20;
-  for(let tier=UCR_VIDEO_TIER_FLOOR_BPS.length-1;tier>0;tier--)
-    if(ucrNativeVideoBudget(bwe,UCR_AUDIO_TIER_BPS[tier],over,p,measured)>=UCR_VIDEO_TIER_FLOOR_BPS[tier])return tier;
-  return 0;
+  return mediaArbiter.estimateNativeTier(bwe,overheadBytes,ptime,measured);
 }
 // A receive gap is "slow" relative to the sender's packet duration (40/60 ms
 // packets arrive 40/60 ms apart by design).
@@ -2704,8 +2694,8 @@ function ucrStartNativeRtpHealth(pc){
   // (the raised allocation makes the sender probe), keeps it if the estimate
   // supports it after 8 s, and backs off 30 s .. 5 min otherwise. Relayed or
   // local audio loss ends a probe at once.
-  const audioTierBps=typeof UCR_AUDIO_TIER_BPS!=="undefined"?UCR_AUDIO_TIER_BPS:[24000,40000,48000,56000,64000];
-  const tierFloors=typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"?UCR_VIDEO_TIER_FLOOR_BPS:[0,100000,300000,700000,1500000];
+  const audioTierBps=mediaArbiter.AUDIO_TIER_BPS;
+  const tierFloors=mediaArbiter.VIDEO_TIER_FLOOR_BPS;
   const tierReadySince=tierFloors.map(()=>0),fastTierSince=tierFloors.map(()=>0);
   let tierRecovery=null;
   let videoReadySince=0,videoReadyReportAt=0,cameraDirty=false,mediaMutation=null;
@@ -2961,18 +2951,16 @@ function ucrStartNativeRtpHealth(pc){
     const packetMs=health.voice.budgetPtime??health.voice.ptime;
     if(!validBwe)bwe=0;
     const voiceCap=health.quality.audioCapBps??audioTierBps[0];
-    const reserve=cap=>typeof ucrVoiceWireBps==="function"?
-      Math.max(health.voice.measuredWireBps??0,ucrVoiceWireBps(
-        Math.max(cap,health.voice.encoderBps||0),health.voice.overheadBytes??160,packetMs)):Infinity;
-    const tierFor=!validBwe&&(detailActive||premiumActive)&&!lossWithoutBwe?quality:typeof ucrNativeTierFor==="function"?
+    const reserve=cap=>Math.max(health.voice.measuredWireBps??0,ucrVoiceWireBps(
+        Math.max(cap,health.voice.encoderBps||0),health.voice.overheadBytes??160,packetMs));
+    const tierFor=!validBwe&&(detailActive||premiumActive)&&!lossWithoutBwe?quality:
       ucrNativeTierFor(bwe,health.voice?.overheadBytes,packetMs,Number.isFinite(health.voice.measuredWireBps)?
-        Math.max(0,health.voice.measuredWireBps-(health.quality.audioUpliftWireBps||0)):health.voice.measuredWireBps)
-      :bwe<160000?0:bwe<400000?1:bwe<900000?2:bwe<1800000?3:4;
+        Math.max(0,health.voice.measuredWireBps-(health.quality.audioUpliftWireBps||0)):health.voice.measuredWireBps);
     // Severe outbound audio loss caps video at tier 1 but never takes
     // voice below the tier the link fits: random loss is not cured by a lower
     // Opus rate, and tier 0 (24 kbit/s Opus) measurably hurt speech under loss.
-    const residual=typeof ucrNativeVideoBudget==="function"?ucrNativeVideoBudget(
-      bwe,audioTierBps[0],health.voice.overheadBytes,packetMs,health.voice.measuredWireBps):0;
+    const residual=ucrNativeVideoBudget(
+      bwe,audioTierBps[0],health.voice.overheadBytes,packetMs,health.voice.measuredWireBps);
     let target=tierFor,probing=false,abortProbe=false,thumbnail=false,completedHoldPicture=false,completedHoldFloor=false;
     const videoProgress=lastSentVideoAt>0&&lastCleanVideoAt>0&&now-lastSentVideoAt<3000&&now-lastCleanVideoAt<6000;
     // Retaining a flowing picture at 24k needs less than starting one.
@@ -5043,11 +5031,10 @@ function ucrStartNativeRtpHealth(pc){
     const preserveUnmeasuredVoice=lossWithoutBwe&&qualityAudioTier!==null;
     if(preserveBaseVoice||preserveUnmeasuredVoice)audioTier=qualityAudioTier??audioTier;
     if(!basePicture&&!completedHoldPicture&&validBwe&&target>=1&&!lowVideo&&!probing&&!thumbnail&&videoLossCap===4&&
-       health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
-       typeof ucrVoiceWireBps==="function"&&typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"){
+       health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure){
       const over=health.voice.overheadBytes??160,hold=outboundLevel>0||retainLow;
       const excess=Math.max(0,(health.voice.measuredWireBps??0)-ucrVoiceWireBps(Math.max(voiceCap,health.voice.encoderBps||0),over,packetMs));
-      const keep=retainLow?24000:Math.round((UCR_VIDEO_TIER_FLOOR_BPS[target]||0)*1.15);
+      const keep=retainLow?24000:Math.round((tierFloors[target]||0)*1.15);
       const base=audioTier;
       for(let a=audioTierBps.length-1;a>base;a--){
         if(hold&&a>(qualityAudioTier??0))continue;
@@ -5286,8 +5273,11 @@ function ucrStartNativeRtpHealth(pc){
     // The screen sender has its own parameter owner (applyScreenParams).
     const senders=pc.getSenders().filter(s=>!s.__ucrScreen&&(s.track?.kind==="audio"||s.track?.kind==="video"));
     const screenTrack=screenSender?.track??null,screenOn=!!screenTrack;
-    const availableVideo=screenOn&&validBwe?ucrNativeVideoBudget(bwe,audioCap,health.voice.overheadBytes,
-      packetMs,health.voice.measuredWireBps):null;
+    // Composition must reserve the already running encoder, measured wire
+    // and final proposed audio cap, as the camera ledger does. A pending
+    // audio reduction is not spendable until its observed rate agrees.
+    const availableVideo=screenOn&&validBwe?mediaArbiter.estimateVisualPayloadRoom(bwe,
+      cameraVoiceReserve(audioCap)):null;
     const previousScreen=appliedScreen?.track===screenTrack?appliedScreen.cap:0;
     const screenBps=screenOn?Math.min(screenCaps[target]?.maxBitrate??0,availableVideo??previousScreen):0;
     let cameraRoom=availableVideo===null?null:Math.max(0,availableVideo-screenBps);
@@ -5965,7 +5955,7 @@ function ucrStartNativeRtpHealth(pc){
     sampling=true;
     let stats,statsTimeout;
     const sampledGather=typeof ucrIceGather!=="undefined"?ucrIceGather:null;
-    const sampledSnapshot=window.__ucrIceSnapshot;
+    const sampledRoute=pc.__ucrIceObservation;
     const sampledActivation=typeof e2eeActivationGeneration!=="undefined"?e2eeActivationGeneration:null;
     const sampledParameterEpoch=parameterEpoch;
     // One active observation lease. A stalled early probe expires under
@@ -5977,7 +5967,7 @@ function ucrStartNativeRtpHealth(pc){
     finally{clearTimeout(statsTimeout);sampling=false;}
     if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed"||
        (sampledGather&&sampledGather!==ucrIceGather)||
-       (sampledSnapshot!==window.__ucrIceSnapshot&&window.__ucrIceSnapshot?.selectedAt>=sampleStartedAt)){
+       (sampledRoute!==pc.__ucrIceObservation&&pc.__ucrIceObservation?.at>=sampleStartedAt)){
       if(earlyOnly)startupAudioBaselines=[];return;
     }
     // Stats are asynchronous; DTLS receipt messages can arrive during the
@@ -9099,14 +9089,23 @@ async function restartIce(){
     const after=Date.now(),deadline=after+5000;
     let path=null,lastProof=null,probing=false,requiresPlayout=previousPlayoutKnown;
     if(native)pc.__ucrIceProof=null;
+    // One current transport-proof predicate serves both authenticated
+    // playout and the remote-silent keepalive path. An unidentified pair,
+    // a future timestamp or a retired route cannot prove recovery.
+    const routeUp=proof=>{
+      const now=Date.now();
+      return native&&pc.connectionState==="connected"&&e2eeAdapterReady&&
+        (pc.iceConnectionState==="connected"||pc.iceConnectionState==="completed")&&
+        typeof proof?.pairId==="string"&&proof.pairId.length>0&&Number.isFinite(proof.at)&&
+        proof.at>=after&&now-proof.at>=0&&now-proof.at<=1250&&
+        !(typeof webrtcNeedsPeerRebuild!=="undefined"&&webrtcNeedsPeerRebuild);
+    };
     while(Date.now()<deadline){
       ensureCurrent();
       if(typeof webrtcNeedsPeerRebuild!=="undefined"&&webrtcNeedsPeerRebuild)return false;
       const current=metrics();
       const proof=pc.__ucrIceProof;
-      const routeReady=proof&&proof.at>=after&&Date.now()-proof.at<=1250&&
-        (pc.iceConnectionState==="connected"||pc.iceConnectionState==="completed");
-      const connected=pc.connectionState==="connected"&&e2eeAdapterReady&&(!native||routeReady);
+      const connected=native?routeUp(proof):pc.connectionState==="connected"&&e2eeAdapterReady;
       const audioNow=Number(current.audioAuthenticatedFrames)||0;
       const videoNow=Number(current.videoAuthenticatedFrames)||0;
       if(native){
@@ -9174,10 +9173,6 @@ async function restartIce(){
     ensureCurrent();
     // The selected pair is proven and our audio leaves, but nothing arrives.
     const proofNow=pc.__ucrIceProof;
-    const routeUp=proof=>native&&pc.connectionState==="connected"&&e2eeAdapterReady&&
-      (pc.iceConnectionState==="connected"||pc.iceConnectionState==="completed")&&
-      proof&&proof.at>=after&&Date.now()-proof.at>=0&&Date.now()-proof.at<=1250&&
-      !(typeof webrtcNeedsPeerRebuild!=="undefined"&&webrtcNeedsPeerRebuild);
     if(rtp0&&routeUp(proofNow)){
       const rtp1=await Promise.race([rtpAudio(),new Promise(r=>setTimeout(()=>r(null),500))]);
       ensureCurrent();

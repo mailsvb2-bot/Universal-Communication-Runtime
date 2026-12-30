@@ -785,7 +785,9 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:{lastAuthenticatedOpenAt:openAt,lastOpenAt:openAt}},
  Date:{now:()=>now},setInterval:fn=>{tick=fn;return 1;},clearInterval(){}};
  const from=html.indexOf("function ucrStartNativeRtpHealth(pc){"),to=html.indexOf("function ucrShortHash(",from);
- const ownerHelper=html.slice(html.indexOf("function ucrComparableInboundAudio("),html.indexOf("// Per-window (health tick) receive playout evidence:"));
+ // Load the real shared tier and voice accounting entry points, not a
+ // test-only fallback with different allocation policy.
+ const ownerHelper=html.slice(html.indexOf("// Voice packetization (audio-quality)"),html.indexOf("// Per-window (health tick) receive playout evidence:"));
   c.mediaArbiter=mediaArbiter;
  vm.runInNewContext(ownerHelper+html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
  c.start(pc);

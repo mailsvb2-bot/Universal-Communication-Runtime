@@ -238,3 +238,22 @@ for(const attempt of [0,1,2]){
   assert.deepEqual(delays,attempt===0?[10000]:attempt===1?[30000]:[]);assert.equal(sender.track,capture.input);assert.equal(capture.noise(),true);
 }
 console.log("PASS native retries share the same bounded delay policy as WebCodecs");
+
+// A browser may temporarily exhaust audio contexts. This is a local DSP
+// failure, not a reason to interrupt the call or permanently lose NS.
+for (const attempt of [0,1,2]) {
+  const capture=constrainedInput(), delays=[];
+  const raw={track:capture.input,async replaceTrack(){assert.fail("raw voice must remain bound");}};
+  const binding={input:capture.input,sender:raw,current:()=>true,signal:new AbortController().signal,
+    retryAttempt:attempt,onBypass:delay=>delays.push(delay),noiseRequested:()=>true};
+  await setBrowserNoiseSuppression(capture.input,false);
+  globalThis.AudioContext=class {constructor(){throw Error("temporary context exhaustion");}};
+  await connectDenoise(binding);
+  await new Promise(r=>setImmediate(r));
+  assert.equal(binding.status,"bypass");
+  assert.equal(raw.track,capture.input);
+  assert.equal(capture.noise(),true);
+  assert.deepEqual(delays,attempt===0?[10000]:attempt===1?[30000]:[]);
+}
+globalThis.AudioContext=RunningAudioContext;
+console.log("PASS context allocation failure uses the existing bounded DSP recovery");
