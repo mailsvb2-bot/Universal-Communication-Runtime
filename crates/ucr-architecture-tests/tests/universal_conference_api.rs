@@ -545,3 +545,16 @@ fn universal_join_grants_are_durable_idempotent_and_restart_safe() {
 
 #[path = "support/browser.rs"]
 mod browser;
+
+#[test]
+fn attendance_reader_reuses_existing_realtime_authority() {
+    let runtime = read("crates/ucr-runtime/src/lib.rs");
+    let conference = read("crates/ucr-api-grpc/src/universal_conference_service.rs");
+    let realtime = read("crates/ucr-api-grpc/src/realtime_service.rs");
+    assert!(runtime.contains(".with_attendance_reader(Arc::new(realtime_service.clone()))"));
+    assert!(conference.contains("CONFERENCE_ATTENDANCE_READ_PERMISSION"));
+    assert!(conference.contains("reader.authenticated_last_seen("));
+    assert!(conference.contains("union_duration_ms(total)"));
+    assert!(realtime.contains("self.require_live_transport_claims(&before.claims)?"));
+    assert!(realtime.contains("before.join_generation != after.join_generation"));
+}

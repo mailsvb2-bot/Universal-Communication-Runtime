@@ -2511,6 +2511,66 @@ where
     }
 }
 
+impl<C, A, S> crate::universal_conference_service::ConferenceAttendanceLiveReader
+    for GrpcRealtimeService<C, A, S>
+where
+    C: ucr_core::ServiceQuotaClock,
+    A: AuthorizationEvaluator,
+    S: CallStore
+        + GroupMessageStore
+        + DeviceLifecycleStore
+        + PrincipalIdentityBindingStore
+        + IdentityDeviceLookupStore
+        + TrustedSigningKeyStore
+        + TrustedSigningKeyResolver
+        + EventJournalStore
+        + UniversalConferenceStore
+        + ConferenceJoinGrantStore
+        + ServiceQuotaStore,
+{
+    fn authenticated_last_seen(
+        &self,
+        session: &crate::universal_conference_service::AttendanceLiveSession<'_>,
+    ) -> Result<i64, CanonicalError> {
+        let observe = || {
+            self.registry
+                .observe_attendance_session(
+                    session.scope,
+                    session.call_id,
+                    session.participant,
+                    session.session_id,
+                    session.now_unix_ms,
+                )
+                .map_err(map_registry_error)?
+                .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::TemporarilyUnavailable))
+        };
+        let before = observe()?;
+        if before.joined_at_unix_ms != session.joined_at_unix_ms
+            || before.sequence != session.sequence
+        {
+            return Err(CanonicalError::new(
+                CanonicalErrorCode::TemporarilyUnavailable,
+            ));
+        }
+        // Verify current canonical grant, Device, participant and Conference
+        // through exactly the existing realtime transport authority. The
+        // integration permission has already been checked by the reader.
+        self.require_live_transport_claims(&before.claims)?;
+        let after = observe()?;
+        if before.claims != after.claims
+            || before.join_generation != after.join_generation
+            || before.joined_at_unix_ms != after.joined_at_unix_ms
+            || before.sequence != after.sequence
+            || after.last_seen_unix_ms < before.last_seen_unix_ms
+        {
+            return Err(CanonicalError::new(
+                CanonicalErrorCode::TemporarilyUnavailable,
+            ));
+        }
+        Ok(after.last_seen_unix_ms)
+    }
+}
+
 impl<C, A, S> GrpcRealtimeService<C, A, S>
 where
     C: ucr_core::ServiceQuotaClock,

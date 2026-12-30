@@ -713,6 +713,7 @@ struct SessionEntry {
     adaptive_stage: Option<AdaptiveMediaStage>,
     publisher_owner: Option<ScopedPrincipal>,
     last_seen_unix_ms: i64,
+    joined_at_unix_ms: i64,
 }
 
 impl fmt::Debug for SessionEntry {
@@ -750,6 +751,16 @@ pub struct RealtimeSessionRegistry {
 pub struct RealtimeJoinOutcome {
     pub claims: RealtimeSessionClaims,
     pub transition: AttendanceTransition,
+    pub join_generation: u64,
+}
+
+/// Internal, non-renewing liveness observation of an exact joined session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealtimeAttendanceObservation {
+    pub claims: RealtimeSessionClaims,
+    pub joined_at_unix_ms: i64,
+    pub last_seen_unix_ms: i64,
+    pub sequence: u64,
     pub join_generation: u64,
 }
 
@@ -1131,6 +1142,44 @@ impl RealtimeSessionRegistry {
         Ok(participants)
     }
 
+    /// Reads only the exact scoped session with a recent authenticated heartbeat.
+    /// No heartbeat, admission, or attendance event is created by this read.
+    ///
+    /// # Errors
+    /// Fails if the existing registry is unavailable.
+    pub fn observe_attendance_session(
+        &self,
+        scope: &TenantScope,
+        call_id: &CallId,
+        participant: &PrincipalRef,
+        session_id: &SessionId,
+        now_unix_ms: i64,
+    ) -> Result<Option<RealtimeAttendanceObservation>, RealtimeRegistryError> {
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| RealtimeRegistryError::SessionUnavailable)?;
+        Ok(entries
+            .iter()
+            .find(|entry| {
+                entry.claims.scope == *scope
+                    && entry.claims.call_id == *call_id
+                    && entry.claims.participant == *participant
+                    && entry.claims.session_id == *session_id
+                    && !Self::entry_is_expired(entry, now_unix_ms)
+                    && entry.last_seen_unix_ms <= now_unix_ms
+                    && now_unix_ms.saturating_sub(entry.last_seen_unix_ms)
+                        <= CONNECTED_HEARTBEAT_GRACE_MS
+            })
+            .map(|entry| RealtimeAttendanceObservation {
+                claims: entry.claims.clone(),
+                joined_at_unix_ms: entry.joined_at_unix_ms,
+                last_seen_unix_ms: entry.last_seen_unix_ms,
+                sequence: entry.sequence,
+                join_generation: entry.join_generation,
+            }))
+    }
+
     /// Returns whether the exact signed session is already active.
     ///
     /// This is used by admission policy to distinguish a first entry from a reconnect when a
@@ -1273,6 +1322,7 @@ impl RealtimeSessionRegistry {
             adaptive_stage: None,
             publisher_owner: None,
             last_seen_unix_ms: now_unix_ms,
+            joined_at_unix_ms: now_unix_ms,
         });
         Ok(RealtimeJoinOutcome {
             claims,
@@ -2304,6 +2354,68 @@ mod tests {
             ),
             Err(RealtimeRegistryError::SessionUnavailable)
         );
+    }
+
+    #[test]
+    fn attendance_observation_is_exact_nonrenewing_and_expires() {
+        let issuer = issuer();
+        let claims = issuer
+            .issue(
+                scope(),
+                CallId::from_opaque(id("attendance-call")),
+                participant(),
+                Some(DeviceId::from_opaque(id("attendance-device"))),
+                30,
+                10_000,
+            )
+            .expect("grant")
+            .claims;
+        let registry = RealtimeSessionRegistry::new(4, 2);
+        let join = registry.join(claims.clone(), 10_001).expect("join");
+        registry.heartbeat(&claims, 11_000).expect("heartbeat");
+        let read = |now| {
+            registry
+                .observe_attendance_session(
+                    &claims.scope,
+                    &claims.call_id,
+                    &claims.participant,
+                    &claims.session_id,
+                    now,
+                )
+                .expect("observation")
+        };
+        let initial = read(15_000).expect("live");
+        assert_eq!(initial.joined_at_unix_ms, 10_001);
+        assert_eq!(initial.last_seen_unix_ms, 11_000);
+        assert_eq!(initial.sequence, 1);
+        assert_eq!(initial.join_generation, join.join_generation);
+        let foreign = PrincipalRef {
+            principal_id: PrincipalId::from_opaque(id("other")),
+            kind: PrincipalKind::Person,
+        };
+        assert!(
+            registry
+                .observe_attendance_session(
+                    &claims.scope,
+                    &claims.call_id,
+                    &foreign,
+                    &claims.session_id,
+                    15_000
+                )
+                .expect("foreign")
+                .is_none()
+        );
+        let again = registry.join(claims.clone(), 16_000).expect("reconnect");
+        let current = read(17_000).expect("reconnected");
+        assert_eq!(current.joined_at_unix_ms, 10_001);
+        assert_eq!(current.sequence, 2);
+        assert_ne!(current.join_generation, initial.join_generation);
+        assert_eq!(current.join_generation, again.join_generation);
+        assert_eq!(
+            read(39_999).expect("before expiry").last_seen_unix_ms,
+            16_000
+        );
+        assert!(read(40_000).is_none());
     }
 
     #[test]
