@@ -27,7 +27,7 @@ function section(begin, end) {
   const from = html.indexOf(begin), to = html.indexOf(end, from + begin.length);
   return from >= 0 && to > from ? html.slice(from, to) : "";
 }
-const helpers = section("// Voice packetization (audio-quality)", "function ucrStartNativeRtpHealth(pc){");
+const helpers = section("// Voice packetization (audio-quality)", "// End of canonical media audio owner.")+section("// Native RTP path quality","function ucrStartNativeRtpHealth(pc){");
 const healthSrc = section("function ucrStartNativeRtpHealth(pc){", "function ucrShortHash(");
 const OFFER = [
   "v=0", "o=- 1 2 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE 0 1",
@@ -3664,6 +3664,101 @@ await check("one active baseline observation expires without starving ordinary s
   assert.equal(H(st).samples,1);
   assert.equal(H(st).audio.freshPlayout,false,"late startup result does not populate proof");
   assert.equal(H(st).audio.lossInterval,null);
+});
+
+
+// Actual isolated udp-3-100-1 trace: the third control sample was the first
+// video RR (28/256). It had 13 encoded AND sealed frames in 1004ms, but
+// the diagnostic called it no-encoded-progress and halved primed cadence
+// to 5 fps. This is existing motion, NOT a clean receiver report.
+async function tracePrimedCadence(mode){
+  const s=makeHarness(294459,mode==="activation");
+  const sender=s.pc.getSenders()[1],set=sender.setParameters;
+  let applied={active:true,...(mode==="cap-8"?{maxFramerate:8}:mode==="cap-6"?{maxFramerate:6}:{})};
+  sender.getParameters=()=>({encodings:[mode==="no-readback"&&s.now>102000?{active:true}:{...applied}]});
+  sender.setParameters=async p=>{await set(p);applied={...p.encodings[0]};};
+  const read=s.pc.getStats;
+  s.pc.getStats=async()=>{
+    const rows=await read();
+    if(s.now<=102000){if(mode!=="prior-paused"||s.now<102000)rows.delete("ra");
+      if(mode!=="prior-loss"&&(mode!=="prior-paused"||s.now<102000))rows.delete("rv");}
+    rows.get("ov").active=applied.active;
+    if(s.now>102000){
+      if(mode==="new-encoder")rows.get("ov").id="replacement-encoder";
+      if(mode==="ambiguous")rows.set("other-video",{...rows.get("ov"),id:"other-video",ssrc:99});
+      if(mode==="missing-encoded")delete rows.get("ov").framesEncoded;
+      if(mode==="cpu")rows.get("ov").qualityLimitationReason="cpu";
+      if(mode==="multi-rr")rows.set("other-video-rr",{...rows.get("rv"),id:"other-rr",ssrc:99});
+      if(mode==="rollback")rows.get("ov").framesEncoded=1;
+      if(mode==="stalled-encoded")rows.get("ov").framesEncoded=s.vFrames-13;
+    }
+    return rows;
+  };
+  s.c.ucrRtpReceipt=()=>({version:8,flowing:1,at:s.now,publisherGeneration:1n,publisherEpoch:1n,
+    fast:{windows:2,sent:25,received:24,since:s.now-675,at:s.now-175},
+    publisherMotion:mode==="missing-publisher"?null:{sent:38,received:mode==="deficit"?34:37,since:s.now-988,at:s.now-(mode==="stale-publisher"?600:238)},
+    motionSample:mode==="missing-partial"?null:{sent:13,received:mode==="partial-loss"?12:13,since:s.now-482,
+      at:s.now-(mode==="stale-partial"?600:mode==="early-partial"?300:232)}});
+  await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+  const prior=applied.maxFramerate;
+  assert.equal(prior,mode==="cap-8"?8:mode==="cap-6"?6:12);
+  await s.step(1,st=>{st.bwe=NaN;st.encodedFps=10;if(mode==="prior-loss")st.videoLoss=28/256;});
+  await s.step(1,st=>{st.bwe=294459;st.encodedFps=11;st.concealed+=1709;
+    if(mode==="prior-loss"){st.videoLoss=28/256;st.videoLost+=1;}
+    if(mode==="prior-paused"){st.remoteLoss=.3;st.remoteLost+=15;st.videoLoss=.3;st.videoLost+=5;}});
+  if(mode==="prior-paused")assert.equal(H(s).quality.target,0,"prior speech failure stopped camera");
+  if(mode==="off-on"){
+    s.camera.enabled=false;await s.c.window.__ucrApplyNativeCameraIntent();
+    s.camera.enabled=true;await s.c.window.__ucrApplyNativeCameraIntent();
+  }
+  if(mode==="foreign-track")sender.track={kind:"video",enabled:true,readyState:"live"};
+  if(mode==="activation")s.c.e2eeActivationGeneration++;
+  await s.step(1,st=>{
+    st.rtt=mode==="short-rtt"?.04:.101;
+    st.encodedFps=mode==="observed-8"?8:mode==="observed-6"?6:13;
+    st.remoteLoss=mode==="speech-loss"?13/256:5/256;st.remoteLost+=1;
+    st.videoLoss=mode==="severe-video"?52/256:28/256;st.videoLost+=1;st.aIn+=2;
+    st.concealed+=mode==="speech-concealed"?5000:840;
+    if(mode==="queue")st.jbMsPerTick=350;
+    if(mode==="local-loss")st.localLost=3;
+    if(mode==="discards")st.discarded=3;
+    if(mode==="wire")st.bwe=150000;
+    if(mode==="route")st.pairId="other-pair";
+    if(mode==="stalled-sealed")st.vSealed-=13;
+  });
+  return {s,q:H(s).quality,applied,prior};
+}
+await check("primed camera uses current encoder evidence without treating actual RR loss as clean",async()=>{
+  for(const mode of ["exact","cap-8","observed-8"]){
+    const {q,applied,prior}=await tracePrimedCadence(mode);
+    assert.equal(q.videoCapBps,24000,JSON.stringify(q.cameraArbiter));
+    assert.equal(q.cadenceProof.sourceProduction,"current",JSON.stringify(q.cadenceProof));
+    assert.equal(q.cadenceProof.deliveryQuality,"loss");
+    assert.equal(q.cadenceProof.primedRepairRetained,true,mode+JSON.stringify(q.cadenceProof));
+    assert.equal(q.videoFps,mode==="exact"?10:8,JSON.stringify(q.cadenceProof));
+    assert.ok(q.videoFps<=prior&&q.videoFps<=q.cadenceProof.sourceObservedFps);
+    assert.equal(q.cadenceProof.primedPriorAppliedFps,prior);
+    assert.equal(applied.maxFramerate,q.videoFps);
+    assert.equal(q.cadenceProof.wirePlan.fits,true);
+    const w=q.cadenceProof.wirePlan;
+    assert.equal(w.requiredBps,w.voiceBps+w.payloadBps+w.framingBps+w.repairReserveBps);
+    assert.equal(w.payloadBps,24000);assert.equal(w.share,.75);
+  }
+});
+await check("primed repair retention expires on absent, contradictory or stale source, route, speech, receipt and budget",async()=>{
+  for(const mode of ["cap-6","observed-6","no-readback","new-encoder","ambiguous","missing-encoded","rollback","stalled-encoded",
+    "stalled-sealed","prior-paused","off-on","foreign-track","activation","missing-publisher","deficit","stale-publisher","missing-partial",
+    "partial-loss","stale-partial","early-partial","prior-loss","multi-rr","severe-video","speech-loss","speech-concealed","queue",
+    "local-loss","discards","wire","route","short-rtt","cpu"]){
+    const {q}=await tracePrimedCadence(mode);
+    assert.notEqual(q.cadenceProof?.primedRepairRetained,true,mode+JSON.stringify(q.cadenceProof));
+    assert.equal(q.cadenceProof?.primedRetentionCeiling??null,null,mode);
+    if(mode==="missing-partial"){
+      assert.equal(q.cadenceProof.sourceProduction,"current");
+      assert.equal(q.cadenceProof.deliveryQuality,"loss");
+      assert.equal(q.cadenceProof.block,"video-report","adverse RR is not missing production");
+    }
+  }
 });
 
 assert.equal(failures.length, 0, failures.join("\n"));

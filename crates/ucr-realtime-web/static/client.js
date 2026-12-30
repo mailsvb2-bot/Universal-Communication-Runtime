@@ -98,6 +98,7 @@ async function activateAdmittedMedia(){
   const generation=sessionLifecycleGeneration;
   const captureGeneration=typeof mediaCaptureGeneration==="number"?mediaCaptureGeneration:null;
   requireCanonicalMediaHostReady();
+  requireCanonicalWebRtcOwners();
   if((ui.joinedPrivacyMode??ui.privacyMode.value)==="maximum")throw new Error("Independent privacy relay is not configured");
   if((ui.joinedPrivacyMode??ui.privacyMode.value)==="secure"){
     if(typeof earlyLocalCapture!=="undefined")earlyLocalCapture=true;
@@ -1921,23 +1922,8 @@ ui.soundUnlock.addEventListener("click",()=>{
     }).catch(e=>{if(sessionActive)ui.status.textContent="Audio playback failed: "+e.message;});
   }
 });
-ui.micToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getAudioTracks()[0];if(!track){await ensureLocalTrack("audio");ucrRememberRecoveryDevices();return;}track.enabled=!track.enabled;if(microphoneBinding?.output)microphoneBinding.output.enabled=track.enabled;void import("./audio_denoise.js").then(m=>m.syncDenoiseCaptureMute(track)).catch(()=>{});ucrRememberRecoveryDevices();applyToggleLabels();}catch(e){ui.status.textContent="Microphone failed: "+e.message;}});
-$("denoise").addEventListener("change",async()=>{
-  const input=ucrLocalTrackFor("audio");
-  if(!input)return;
-  try{
-    // Keep browser noise reduction until the neural processor actually owns
-    // the outgoing track. The shared ordered controller restores it on failure.
-    const {setBrowserNoiseSuppression,refreshDenoiseCapture}=await import("./audio_denoise.js");
-    if(input!==ucrLocalTrackFor("audio"))return;
-    await setBrowserNoiseSuppression(input,$("denoise").value==="auto");
-    if(input===ucrLocalTrackFor("audio"))void refreshDenoiseCapture(input);
-  }catch(_){}
-  if(input===ucrLocalTrackFor("audio")&&peer?.__ucrNativeRtpTransforms){
-    try{await ucrPublishLocalTracks("audio");}
-    catch(_){ucrRecordDiagnostic("Microphone processing switch failed","media");}
-  }
-});
+ui.micToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getAudioTracks()[0];if(!track){await ensureLocalTrack("audio");ucrRememberRecoveryDevices();return;}track.enabled=!track.enabled;ucrSyncLocalDenoiseMute(track);ucrRememberRecoveryDevices();applyToggleLabels();}catch(e){ui.status.textContent="Microphone failed: "+e.message;}});
+$("denoise").addEventListener("change",()=>{void ucrChangeDenoisePreference();});
 ui.cameraToggle.addEventListener("click",async()=>{try{let track=localStream&&localStream.getVideoTracks()[0];if(!track){await ensureLocalTrack("camera");ucrRememberRecoveryDevices();window.__ucrApplyNativeCameraIntent?.();return;}track.enabled=!track.enabled;ucrRememberRecoveryDevices();applyToggleLabels();window.__ucrApplyNativeCameraIntent?.();}catch(e){ui.status.textContent="Camera failed: "+e.message;}});
 ui.screenToggle.addEventListener("click",async()=>{try{if(screenStream){await stopScreenShare(true);ui.status.textContent="Screen sharing stopped.";}else{await startScreenShare();ui.status.textContent="Screen sharing active through the endpoint E2EE adapter.";}}catch(e){ui.status.textContent="Screen sharing failed: "+e.message;}});
 ui.mic.addEventListener("change",()=>{ucrMicExplicitId=ui.mic.value||"";if(sessionActive&&mediaActive)replaceLocalTrack("audio").catch(e=>{ui.status.textContent="Microphone switch failed: "+e.message;});});

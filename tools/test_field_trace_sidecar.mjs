@@ -9,7 +9,7 @@ import vm from 'node:vm';
 const root=resolve(import.meta.dirname,'..');
 const staticDir=join(root,'crates/ucr-realtime-web/static');
 const generator=join(root,'tools/field_trace/generate.mjs');
-const files=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js'];
+const files=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js'];
 const original=Object.fromEntries(files.map(f=>[f,readFileSync(join(staticDir,f),'utf8')]));
 function generate(t){const d=mkdtempSync(join(tmpdir(),'ucr-trace-contract-'));t.after(()=>rmSync(d,{recursive:true,force:true}));execFileSync(process.execPath,[generator,staticDir,d]);return d;}
 test('debug-only generated assets preserve original line numbering and match SRI',t=>{
@@ -49,7 +49,8 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   trace.point('speechPauseEvidence',{speechPauseReason:'SUPERSECRET'});
   trace.point('floorOwnerObserved',{ownerPhase:'active',floorOwnerStatus:'unobserved',speechOwnerContext:true,ownerAgeMs:1000,provedFps:10,ownerAnchor:true,publisherGeneration:'SUPERSECRET'});
   trace.point('floorOwnerCommitted',{ownerPhase:'speech',ownerAgeMs:0,provedFps:10,enteringAudioOnly:true,pausedSpeechCamera:true,cameraSettled:true,targetTier:0,ownerAnchor:true,veto:'local-speech'});
-  trace.point('cadenceEvidence',{visualMode:'constrained-return',cadenceBlock:'speech-report',priorAppliedFps:5,chosenFps:10,roomFps:15,receiptCurrent:true,returnCadence:10,wireFits:true,trackId:'SUPERSECRET'});
+  trace.point('cadenceEvidence',{visualMode:'constrained-return',cadenceBlock:'speech-report',priorAppliedFps:5,chosenFps:10,roomFps:15,receiptCurrent:true,returnCadence:10,wireFits:true,trackId:'SUPERSECRET',sourceProduction:'current',deliveryQuality:'loss',sourceObservedFps:13,primedPriorAppliedFps:12,primedRetentionCeiling:10,sourceEncodedAdvanced:true,sourceSealedAdvanced:true,deliveryReportFresh:true,primedRepairRetained:true});
+  trace.point('voiceReanswer',{ptime:40,continuousVoice:true,trackId:'SUPERSECRET'});
   trace.point('cadenceEvidence',{visualMode:'SUPERSECRET',cadenceBlock:'SUPERSECRET'});
   trace.diagnostic('Network suspension; secret: SUPERSECRET','lifecycle');
   trace.sample({samples:7,last:{bweKbps:265,rttMs:180,sourceVideoDelta:3,encodedVideoDelta:0,sealedVideoDelta:0,openedVideoDelta:2,openedAudioDelta:45,cameraIntent:true,videoEncodingActive:false,pair:'succeeded',audioReportFresh:true,sfuAudioStallMs:0},audio:{freshPlayout:true,sampledNetEq:true,gapMs:100},quality:{appliedCameraCapBps:16000,videoFps:2,cameraArbiter:{baseVeto:'remote-speech'},videoSendDelayMs:12},video:{decodedFps:5},voice:{measuredWireBps:102522},neteq:{last:{concealedPct:4.68}}});
@@ -70,6 +71,7 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   const out=trace.exportTrace(),event=out.rows.find(r=>r.event==='cameraDecision');
   const transport=out.rows.find(r=>r.event==='transportObservation');
   const recovery=out.rows.find(r=>r.event==='recoveryReplacement');assert.equal(recovery.source.file,'media_recovery.js');assert.equal(recovery.failedNegotiatedRoute,true);assert.equal(recovery.iceState,'disconnected');assert.ok(!('owner' in recovery));
+  const voice=out.rows.find(r=>r.event==='voiceReanswer');assert.equal(voice.source.file,'media_audio.js');assert.equal(voice.ptime,40);assert.ok(!('trackId' in voice));
   assert.equal(transport.source.file,'transport_route.js');assert.equal(transport.privacyBlocked,true);assert.equal(transport.pairId,undefined);
   assert.equal(event.source.file,'webrtc_session.js');assert.equal(event.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf('decisionContextHold:!!decisionContextHold};')).split('\n').length);
   assert.equal(event.reason,'motion-sample');assert.equal(event.remoteReportAgeMs,4000);assert.equal(event.heldMergePresent,false);assert.equal(event.downlinkPresent,false);assert.equal(event.heldMergeRaw,null);assert.equal(event.reportSerial,undefined);assert.equal(event.loss,.006);assert.ok(Math.abs(event.ms-1.234)<1e-6);assert.equal(event.bwe,472);
@@ -94,6 +96,7 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   assert.equal(observed.ownerPhase,'active');assert.equal(observed.floorOwnerStatus,'unobserved');assert.equal(observed.provedFps,10);
   assert.equal(observed.publisherGeneration,undefined);assert.equal(committed.ownerPhase,'speech');assert.equal(committed.pausedSpeechCamera,true);
   assert.equal(cadences[0].visualMode,'constrained-return');assert.equal(cadences[0].chosenFps,10);assert.equal(cadences[0].trackId,undefined);
+  assert.equal(cadences[0].sourceProduction,'current');assert.equal(cadences[0].deliveryQuality,'loss');assert.equal(cadences[0].sourceObservedFps,13);assert.equal(cadences[0].primedRetentionCeiling,10);assert.equal(cadences[0].primedRepairRetained,true);
   assert.equal(cadences[1].visualMode,undefined);assert.equal(cadences[1].cadenceBlock,undefined);
   for(const [row,anchor] of [[observed,'const speechPauseAnchor=floorLifecycle?.kind==="active"?floorLifecycle:null;'],
       [committed,'}else if(target!==0&&floorLifecycle?.kind!=="active")floorLifecycle=null;'],

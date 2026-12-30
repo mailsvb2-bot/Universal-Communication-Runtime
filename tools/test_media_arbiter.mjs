@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Mode, normalizeMetrics, activeCameraConsentProof, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
-  createCameraWireBudget, planVisualCadence, planConstrainedCamera, shouldRetainRepairCadence, readPublisherDelivery, readPublisherReport,
+  createCameraWireBudget, planVisualCadence, planConstrainedCamera, shouldRetainRepairCadence, readVisualCadenceObservation, readPublisherDelivery, readPublisherReport,
   publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
@@ -139,6 +139,27 @@ for (const appliedFps of [5,8,10])
     videoLoss:0.03, moderateReceive:true, appliedFps}),Math.min(8,appliedFps));
 
 // Already earned cadence may survive repair without promotion or a larger payload.
+// Local actual source counters never turn an adverse video RR into clean
+// delivery, and historical clean feedback never supplies a local frame.
+const sourceInput={now:3572,previousAt:2568,lastProducedAt:3572,lastCleanReportAt:0,
+  sameEncoder:true,encodedDelta:13,sealedDelta:13,videoLoss:28/256,videoReportFresh:true};
+const source=readVisualCadenceObservation(sourceInput);
+assert.equal(source.production,"current");assert.equal(source.currentFps,12);
+assert.equal(source.encodedAdvanced,true);assert.equal(source.sealedAdvanced,true);
+assert.equal(source.deliveryQuality,"loss");assert.equal(source.cleanProgress,false);
+assert.equal(readVisualCadenceObservation({...sourceInput,lastCleanReportAt:3500}).deliveryQuality,"loss");
+assert.equal(readVisualCadenceObservation({...sourceInput,videoLoss:null,videoReportFresh:false}).deliveryQuality,"unobserved");
+assert.equal(readVisualCadenceObservation({...sourceInput,encodedDelta:0}).production,"encoder-stalled");
+assert.equal(readVisualCadenceObservation({...sourceInput,sealedDelta:0}).production,"seal-stalled");
+assert.equal(readVisualCadenceObservation({...sourceInput,encodedDelta:0,sealedDelta:0}).production,"stalled");
+for(const patch of [{sameEncoder:false},{encodedDelta:-1},{sealedDelta:NaN},{previousAt:3000},{previousAt:1000}]){
+  const unknown=readVisualCadenceObservation({...sourceInput,...patch});
+  assert.equal(unknown.currentFps,null);assert.equal(unknown.encodedAdvanced,null);
+  assert.equal(unknown.production,"recent");assert.equal(unknown.deliveryQuality,"loss");
+}
+const impossibleClock=readVisualCadenceObservation({...sourceInput,now:1000,lastProducedAt:3572,lastCleanReportAt:3500});
+assert.equal(impossibleClock.cleanProgress,false);assert.equal(impossibleClock.production,"unobserved");
+
 const repairedCadence = {bwe:500000, voiceReserve:80000, overheadPerFrame:4000,
   repairing:true, videoLoss:.04, speechLoss:.02, appliedFps:15};
 assert.equal(provedBaseCadence(repairedCadence),10);

@@ -864,6 +864,33 @@ export function primedCadenceLimit({speechLoss, fast, publisher, primeAt, concea
   return 5;
 }
 
+// Local encoder production and downstream delivery are different facts.
+// A clean RR can authorize existing promotion policy; it cannot tell whether
+// the current encoder produced a frame. Conversely, encoded/sealed deltas do
+// not establish delivery. Only comparable counters from one exact sender in
+// an ordinary stats window establish a measured local cadence ceiling.
+export function readVisualCadenceObservation({now, previousAt, lastProducedAt, lastCleanReportAt,
+    sameEncoder, encodedDelta, sealedDelta, videoLoss, videoReportFresh}) {
+  const recent = (at, age) => Number.isFinite(now) && Number.isFinite(at) && at > 0 &&
+    now >= at && now - at < age;
+  const elapsed = now - previousAt;
+  const comparable = sameEncoder === true && Number.isFinite(previousAt) && elapsed >= 700 && elapsed <= 1500 &&
+    Number.isSafeInteger(encodedDelta) && encodedDelta >= 0 && Number.isSafeInteger(sealedDelta) && sealedDelta >= 0;
+  const encodedAdvanced = comparable ? encodedDelta > 0 : null;
+  const sealedAdvanced = comparable ? sealedDelta > 0 : null;
+  const currentFps = encodedAdvanced && sealedAdvanced ?
+    Math.floor(1000 * Math.min(encodedDelta, sealedDelta) / elapsed) : null;
+  const producedRecently = recent(lastProducedAt, 3000);
+  const cleanReportRecently = recent(lastCleanReportAt, 6000);
+  const production = currentFps !== null ? "current" : comparable ?
+    encodedAdvanced ? "seal-stalled" : sealedAdvanced ? "encoder-stalled" : "stalled" :
+    producedRecently ? "recent" : "unobserved";
+  const deliveryQuality = !Number.isFinite(videoLoss) || videoLoss < 0 || videoLoss > 1 ? "unobserved" :
+    videoLoss < 0.01 ? "clean" : "loss";
+  return Object.freeze({production, currentFps, encodedAdvanced, sealedAdvanced, producedRecently, cleanReportRecently, deliveryQuality,
+    videoReportFresh: videoReportFresh === true, cleanProgress: producedRecently && cleanReportRecently});
+}
+
 // Two frame opportunities plus one RTT is a conservative repair planning
 // estimate, not proof of actual presentation latency. Retain (never earn)
 // an 8–10 fps base when dropping to five would itself exceed the existing

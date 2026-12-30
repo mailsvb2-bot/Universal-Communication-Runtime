@@ -257,3 +257,47 @@ for (const attempt of [0,1,2]) {
 }
 globalThis.AudioContext=RunningAudioContext;
 console.log("PASS context allocation failure uses the existing bounded DSP recovery");
+
+// Exercise the actual classic audio owner, with only the module loader and
+// timers controlled. The second attempt runs the real worklet connection.
+function audioOwnerHarness(){
+  const capture=constrainedInput(), input=capture.input, owner={__ucrNativeRtpTransforms:true}, selector={value:"auto"};
+  input.addEventListener=()=>{};
+  const outputs=[],timers=new Map();let seq=0,publishes=0;
+  const raw={track:input,async replaceTrack(t){this.track=t;outputs.push(t);}};
+  const ctx={AbortController,AudioWorkletNode:globalThis.AudioWorkletNode,peer:owner,mediaCaptureGeneration:1,
+    ucrLocalTrackFor:()=>input,$:()=>selector,ucrPublishLocalTracks:async()=>{publishes++;},ucrRecordDiagnostic(){},
+    setTimeout(fn,delay){const id=++seq;timers.set(id,{fn,delay});return id;},clearTimeout:id=>timers.delete(id)};
+  vm.runInNewContext(asset("media_audio.js").toString(),ctx);
+  return {ctx,capture,input,owner,raw,selector,timers,outputs,get publishes(){return publishes;}};
+}
+{
+  const h=audioOwnerHarness();let loads=0;
+  h.ctx.ucrLoadDenoiseModule=async()=>{if(++loads===1)throw Error("temporary module load failure");return {connectDenoise};};
+  h.ctx.ucrBindDenoise(h.owner,h.raw,h.input);
+  await new Promise(r=>setImmediate(r));
+  assert.equal(h.raw.track,h.input,"optional module failure keeps raw voice");assert.equal(h.ctx.ucrNativeDenoiseStatus(),"bypass");
+  assert.equal(h.timers.size,1);const [id,t]=[...h.timers][0];assert.equal(t.delay,10000);h.timers.delete(id);t.fn();
+  await new Promise(r=>setImmediate(r));
+  assert.equal(loads,2);assert.equal(h.ctx.ucrNativeDenoiseStatus(),"rnnoise");assert.notEqual(h.raw.track,h.input);
+  h.input.enabled=false;h.ctx.ucrSyncLocalDenoiseMute(h.input);assert.equal(h.raw.track.enabled,false);
+  h.ctx.ucrStopDenoise();assert.equal(h.timers.size,0);
+}
+{
+  const h=audioOwnerHarness();let loads=0;
+  h.ctx.ucrLoadDenoiseModule=async()=>{loads++;throw Error("still unavailable");};
+  h.ctx.ucrBindDenoise(h.owner,h.raw,h.input);await new Promise(r=>setImmediate(r));
+  const [id,t]=[...h.timers][0];h.timers.delete(id);t.fn();await new Promise(r=>setImmediate(r));
+  assert.equal(loads,2);assert.equal(h.timers.size,0);assert.equal(h.raw.track,h.input,"bounded failed load never detaches raw voice");
+  h.ctx.ucrStopDenoise();
+}
+{
+  const h=audioOwnerHarness();let resolveOld,loads=0;
+  const module={setBrowserNoiseSuppression,refreshDenoiseCapture:()=>{},syncDenoiseCaptureMute:()=>{}};
+  h.ctx.ucrLoadDenoiseModule=()=>++loads===1?new Promise(r=>resolveOld=r):Promise.resolve(module);
+  const old=h.ctx.ucrChangeDenoisePreference();h.selector.value="off";
+  await h.ctx.ucrChangeDenoisePreference();resolveOld(module);await old;
+  assert.equal(h.capture.noise(),false);assert.equal(h.publishes,1,"stale preference must not republish microphone");
+  assert.ok(h.capture.calls.every(v=>v.noiseSuppression===false&&v.echoCancellation&&v.autoGainControl&&v.deviceId.exact==="physical"));
+}
+console.log("PASS audio owner module-load recovery, raw/mute continuity, and stale preference fencing");

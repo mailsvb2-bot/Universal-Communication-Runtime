@@ -76,6 +76,29 @@ class TraceReviewTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 browser_trace(path, "A")
 
+    def test_audio_owner_manifest_and_distinct_source_and_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            original = json.loads(path.read_text())
+            for name in ("transport_route.js", "media_recovery.js", "media_audio.js"):
+                original["originalSources"][name] = {"lines": 100, "sha256": "d"*64}
+            original["rows"].extend([{"n": 7, "ms": 750, "event": "voiceReanswer",
+                "source": {"file":"media_audio.js","line":2,"column":1}, "ptime":40,"trackId":"secret"},
+                {"n":8,"ms":751,"event":"cadenceEvidence","source":{"file":"webrtc_session.js","line":10,"column":1},
+                "sourceProduction":"current","deliveryQuality":"loss","sourceObservedFps":13,"primedRepairRetained":True,"primedRetentionCeiling":10}])
+            path.write_text(json.dumps(original))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertNotIn("trackId", rows[-2]["values"])
+            self.assertEqual(rows[-1]["values"]["sourceProduction"],"current")
+            self.assertEqual(rows[-1]["values"]["deliveryQuality"],"loss")
+            self.assertEqual(rows[-1]["values"]["primedRetentionCeiling"],10)
+            del original["originalSources"]["media_audio.js"]
+            path.write_text(json.dumps(original))
+            with self.assertRaises(ValueError):
+                browser_trace(path, "A")
+
     def test_failed_call_observation_marker_cannot_claim_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

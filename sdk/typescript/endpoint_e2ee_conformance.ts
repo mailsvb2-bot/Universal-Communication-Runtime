@@ -967,10 +967,7 @@ const earlyBlockedCtx: Record<string, any> = {
   ensureLocalMedia: async () => {unexpectedCapture++;},
   api: async () => {unexpectedSignalling++;},
 };
-const voiceSdpCode = browser.slice(
-  browser.indexOf("const UCR_VOICE_PTIMES="),
-  browser.indexOf("function ucrVoiceWireBps("),
-);
+const voiceSdpCode=readFileSync(new URL("../../crates/ucr-realtime-web/static/media_audio.js",import.meta.url),"utf8");
 assert.ok(voiceSdpCode.includes("function ucrOpusProtection("));
 assert.ok(voiceSdpCode.includes("function ucrVoicePtimeSdp("));
 const routeOwnerSource=readFileSync(new URL("../../crates/ucr-realtime-web/static/transport_route.js",import.meta.url),"utf8");
@@ -1704,6 +1701,7 @@ const admissionCode = browser.slice(
   browser.indexOf("async function activateAdmittedMedia(){"),
   browser.indexOf("function scheduleWaitingRoom(){"),
 );
+const ownerGuardCode=browser.slice(browser.indexOf("function requireCanonicalWebRtcOwners(){"),browser.indexOf("async function startWebRtcOnce("));
 assert.ok(captureStopCode.startsWith("function stopLocalCapture(){"));
 assert.ok(admissionCode.startsWith("async function activateAdmittedMedia(){"));
 // The heartbeat now classifies ordinary transport interruption before deciding
@@ -1754,7 +1752,7 @@ const admissionCtx: Record<string, any> = {
   api: async () => {throw new Error("unexpected network request");},
 };
 runInNewContext(
-  activationStageFixture + mlsSnippet + "\n" + switchOwnerCode + captureStopCode + "\n" + heartbeatClassifierCode + "\n" + admissionCode +
+  activationStageFixture + mlsSnippet + "\n" + switchOwnerCode + captureStopCode + "\n" + heartbeatClassifierCode + "\n" + routeOwnerSource + voiceSdpCode + recoveryOwnerSource + ownerGuardCode + admissionCode +
   "\nthis.admission = applyAdmissionState;" +
   "\nthis.heartbeat = heartbeat; this.joinConference = join;" +
   "\nthis.activateAdmitted = activateAdmittedMedia;",
