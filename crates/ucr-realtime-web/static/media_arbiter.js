@@ -757,11 +757,11 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
   const applied = Number.isFinite(appliedFps) && appliedFps > 0 ? appliedFps : 5;
   const baseEligible = target === 1 && baseAdmitted === true && payloadBps === 24000;
   const wideEligible = target === 1 && wideAdmitted === true && (payloadBps === null ||
-    Number.isFinite(payloadBps) && payloadBps >= 80000 && payloadBps <= 100000);
+    Number.isFinite(payloadBps) && payloadBps > 24000 && payloadBps <= 100000);
   const holdOnly = !!(receiveHold || mixedBase || sparseVideoRetained || startupVideoHold);
   // The wide path reserves at least the existing admitted 24k payload, then
   // allocates optional detail only after frame overhead has been charged.
-  const payload = target === 1 && Number.isFinite(payloadBps) && payloadBps < 80000 ? payloadBps : 24000;
+  const payload = !wideEligible && target === 1 && Number.isFinite(payloadBps) && payloadBps < 80000 ? payloadBps : 24000;
   const request = (mode, share, ceiling) => ({mode, share,
     fps: budget.maxFps(share, ceiling, payload)});
   const retain = (mode, share, ceiling) => ({...request(mode, share, ceiling),
@@ -815,8 +815,14 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
   if (wideEligible && !holdOnly) {
     const fps = budget.maxFps(0.8, earnedCadence);
     const room = budget.payloadRoom(0.8, fps);
-    if (fps > 8 && room >= 24000) {
+    if (room >= 24000) {
+      // Any residual cap can trade optional detail for a completely priced
+      // frame cadence. Do not lose that admission merely because the result
+      // is between the base and the former 80k detail boundary.
       wideFps = fps; finalPayload = Math.min(payloadBps ?? wideFallbackCap, room);
+    } else {
+      // No new high cadence can be justified without even the base floor.
+      selected = emergency;
     }
   }
   if (holdOnly && wideEligible) finalPayload = 24000;
