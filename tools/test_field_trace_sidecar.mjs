@@ -187,7 +187,7 @@ test('actual generated encoder, publisher and independent return predicates expl
   // Run the real generated collection invocation: MID relationship uses the
   // same live-camera selector as adaptNativeSender and never reaches output.
   const call=part('const {cur,seenReports,videoRtp,hasRelayCandidate,bestDelta}=observation.collect(', 'const transport=ucrSelectedIceTransport(stats);');
-  Object.assign(c,{sampledParameterEpoch:1,parameterEpoch:1,sampledActivation:1,e2eeActivationGeneration:1,traceSampledAudioScope:c.__ucrFieldTrace.audioScope(c.pc)});
+  Object.assign(c,{sampledParameterEpoch:1,parameterEpoch:1,sampledActivation:1,e2eeActivationGeneration:1,traceSampledAudioScope:c.__ucrFieldTrace.audioScope(c.pc),cameraStatsScope:null});
   c.traceCameraSample=c.__ucrFieldTrace.cameraSample(c.pc,c.__ucrFieldTrace.cameraScope(c.pc),1,1);
   vm.runInNewContext('{'+call+';this.result=cur;}',c);
   assert.equal(c.result.primeVideoSender,null);
@@ -225,7 +225,7 @@ test('actual generated encoder, publisher and independent return predicates expl
     receipt:publisherReceipt,cameraTrackOwned:true,routeContext:{physicalConnected:true,verifiedRoute:true},
     configuredTracks:new Map(),cameraDirty:false,qualityProbing:false,smallPicture:false,quality:1,qualityVideoCap:24000,startupCameraBps:24000,
     canonicalFlowing:true,canonicalSpeechHealthy:true,canonicalWireRawOk:true,deliveryEvidence:{source:'motion',publisherCurrent:false},
-    health:{audio:{queuePressure:false}},floorLifecycle:null,qualityVideoFps:10});
+    health:{audio:{queuePressure:false},quality:{videoCapBps:24000}},floorLifecycle:null,qualityVideoFps:10});
   const runFloor=()=>vm.runInNewContext('{'+floorGate+'}',c);
   runFloor();assert.equal(c.floorLifecycle,null);
   c.configuredTracks.set(camera,track);runFloor();assert.equal(c.floorLifecycle,null);
@@ -422,21 +422,22 @@ test('generated RTP observation keeps one per-peer watermark and traces actual R
   ]);
   const camera={track:{kind:'video',enabled:true,muted:false,readyState:'live'}};
   const pc={getSenders:()=>[camera],getTransceivers:()=>[{sender:camera,receiver:{track:{kind:'video'}},mid:'SUPERSECRET-camera-mid'}]};
-  const related=make().collect(relatedStats,10000,null,1,c.__ucrFieldTrace.cameraSample(pc,c.__ucrFieldTrace.cameraScope(pc),1,1));
-  assert.equal(related.cur.vFreshReports,3,"diagnostic relationships must not change observation policy");
+  const related=make().collect(relatedStats,10000,null,1,c.ucrReadCameraStatsScope(pc),c.__ucrFieldTrace.cameraSample(pc,c.__ucrFieldTrace.cameraScope(pc),1,1));
+  assert.equal(related.cur.vFreshReports,1,"scoped production observation accepts only the linked camera report");
 
   c.__ucrFieldTrace.stop();const out=c.__ucrFieldTrace.exportTrace();
   const rows=name=>Array.from(out.rows).filter(x=>x.event===name);
   assert.deepEqual(rows('rtcpCandidate').slice(-3).map(x=>[x.reportOutboundKnown,x.reportOutboundActiveKnown,x.reportOutboundInactive,x.reportOutboundMidKnown,x.cameraMidKnown,x.reportCameraMidMatches]),[
     [true,true,false,true,true,true],[true,true,true,true,true,false],[false,false,false,false,true,false]]);
 
+  assert.deepEqual(rows('rtcpCandidate').slice(-3).map(x=>x.reportSelected),[true,false,false]);
   assert.deepEqual(rows('rtcpCandidate').slice(0,6).map(x=>x.reportAdvanced),[true,false,true,false,false,true]);
   assert.deepEqual(rows('rtcpReportClassified').slice(0,3).map(x=>[x.remoteEcho,x.remoteFresh]),[[false,true],[true,false],[false,true]]);
   assert.equal(rows('rtcpPausedEcho').length,1);assert.equal(rows('rtcpPausedEcho')[0].held,true);
   assert.equal(rows('rtcpRouteInvalidate').length,2);assert.equal(rows('rtcpAbsent').length,1);
   const retired=rows('rtcpProjection').filter(x=>!x.ready);assert.ok(retired.length>=4);assert.ok(retired.every(x=>x.loss===null));
   assert.equal(rows('rtcpProjection').filter(x=>x.ready&&x.phase==='video').length,3);
-  const anchors={rtcpCandidate:'seenReports.add(id);',rtcpPausedEcho:'if(pausedVideoEcho){',
+  const anchors={rtcpCandidate:'const id=r.kind+":"+(r.kind==="video"&&cameraSelection.scoped?cameraSelection.mid+":":"")+(r.id??r.localId??r.ssrc??"default"),prior=remoteReports.get(id);',rtcpPausedEcho:'if(pausedVideoEcho){',
     rtcpReportClassified:'const echo=r.kind==="audio"&&!!prior&&raw>0&&raw===prior.raw&&lost!==null&&lost===prior.lost;',
     rtcpAbsent:'if(!seenReports.has(id)){',rtcpRouteInvalidate:'function invalidateBefore(now){',
     rtcpProjection:'const key=audio?"aRemoteLoss":"vRemoteLoss";'};

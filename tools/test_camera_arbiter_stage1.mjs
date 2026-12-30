@@ -3826,12 +3826,25 @@ async function tracePrimedCadence(mode){
   let applied={active:true,...(mode==="cap-8"?{maxFramerate:8}:mode==="cap-6"?{maxFramerate:6}:{})};
   sender.getParameters=()=>({encodings:[mode==="no-readback"&&s.now>102000?{active:true}:{...applied}]});
   sender.setParameters=async p=>{await set(p);applied={...p.encodings[0]};};
+  const scoped=mode.startsWith("scoped-");
+  let cameraMid="camera-mid";
+  if(scoped){const originalTransceivers=s.pc.getTransceivers;s.pc.getTransceivers=()=>[...originalTransceivers(),{sender,mid:cameraMid,receiver:{track:{kind:"video"}}}];}
   const read=s.pc.getStats;
   s.pc.getStats=async()=>{
     const rows=await read();
     if(s.now<=102000){if(mode!=="prior-paused"||s.now<102000)rows.delete("ra");
       if(mode!=="prior-loss"&&(mode!=="prior-paused"||s.now<102000))rows.delete("rv");}
     rows.get("ov").active=applied.active;
+    if(scoped){
+      rows.get("ov").mid="camera-mid";
+      if(rows.has("rv"))rows.get("rv").localId="camera";
+      rows.set("negotiated-screen",{...rows.get("ov"),id:"negotiated-screen",ssrc:99,mid:mode==="scoped-unknown-mid"?undefined:mode==="scoped-ambiguous"?"camera-mid":"screen-mid",framesEncoded:s.vFrames+1000,active:true});
+      if(s.now>102000){
+        rows.set("screen-rr",{...rows.get("rv"),id:"screen-rr",localId:"negotiated-screen",fractionLost:.30});
+        if(mode==="scoped-foreign-rr")rows.delete("rv");
+        if(mode==="scoped-retired")cameraMid="changed-mid";
+      }
+    }
     if(s.now>102000){
       if(mode==="new-encoder")rows.get("ov").id="replacement-encoder";
       if(mode==="ambiguous")rows.set("other-video",{...rows.get("ov"),id:"other-video",ssrc:99});
@@ -3878,13 +3891,13 @@ async function tracePrimedCadence(mode){
   return {s,q:H(s).quality,applied,prior};
 }
 await check("primed camera uses current encoder evidence without treating actual RR loss as clean",async()=>{
-  for(const mode of ["exact","cap-8","observed-8"]){
+  for(const mode of ["exact","cap-8","observed-8","scoped-other-mid"]){
     const {q,applied,prior}=await tracePrimedCadence(mode);
     assert.equal(q.videoCapBps,24000,JSON.stringify(q.cameraArbiter));
     assert.equal(q.cadenceProof.sourceProduction,"current",JSON.stringify(q.cadenceProof));
     assert.equal(q.cadenceProof.deliveryQuality,"loss");
     assert.equal(q.cadenceProof.primedRepairRetained,true,mode+JSON.stringify(q.cadenceProof));
-    assert.equal(q.videoFps,mode==="exact"?10:8,JSON.stringify(q.cadenceProof));
+    assert.equal(q.videoFps,["exact","scoped-other-mid"].includes(mode)?10:8,JSON.stringify(q.cadenceProof));
     assert.ok(q.videoFps<=prior&&q.videoFps<=q.cadenceProof.sourceObservedFps);
     assert.equal(q.cadenceProof.primedPriorAppliedFps,prior);
     assert.equal(applied.maxFramerate,q.videoFps);
@@ -3898,7 +3911,7 @@ await check("primed repair retention expires on absent, contradictory or stale s
   for(const mode of ["cap-6","observed-6","no-readback","new-encoder","ambiguous","missing-encoded","rollback","stalled-encoded",
     "stalled-sealed","prior-paused","off-on","foreign-track","activation","missing-publisher","deficit","stale-publisher","missing-partial",
     "partial-loss","stale-partial","early-partial","prior-loss","multi-rr","severe-video","speech-loss","speech-concealed","queue",
-    "local-loss","discards","wire","route","short-rtt","cpu"]){
+    "local-loss","discards","wire","route","short-rtt","cpu","scoped-unknown-mid","scoped-ambiguous","scoped-foreign-rr","scoped-retired"]){
     const {q}=await tracePrimedCadence(mode);
     assert.notEqual(q.cadenceProof?.primedRepairRetained,true,mode+JSON.stringify(q.cadenceProof));
     assert.equal(q.cadenceProof?.primedRetentionCeiling??null,null,mode);
@@ -3906,6 +3919,57 @@ await check("primed repair retention expires on absent, contradictory or stale s
       assert.equal(q.cadenceProof.sourceProduction,"current");
       assert.equal(q.cadenceProof.deliveryQuality,"loss");
       assert.equal(q.cadenceProof.block,"video-report","adverse RR is not missing production");
+    }
+  }
+});
+
+await check("R24 only a settled paid wider picture can renew the existing base-floor provenance",async()=>{
+  const proof={visualPlanMode:"wide-earned",wirePlanState:"accepted-parameters",boundedChosen:15,
+    wirePlan:{fits:true,payloadBps:56000},recoveryEstimate:{frameIntervalMs:1000/15}};
+  const input={tier:1,payloadBps:56000,appliedPayloadBps:56000,appliedFps:15,proof};
+  assert.equal(mediaArbiter.hasAppliedCameraFloor(input),true);
+  assert.equal(mediaArbiter.hasAppliedCameraFloor({...input,proof:{...proof,wirePlanState:"retained-parameters"}}),true);
+  for(const edit of [{tier:0},{payloadBps:16000},{appliedPayloadBps:24000},{appliedFps:8},
+    {proof:null},{proof:{...proof,visualPlanMode:"constrained-return"}},{proof:{...proof,wirePlanState:"deferred"}},
+    {proof:{...proof,wirePlanState:"unapplied"}},{proof:{...proof,wirePlanState:"retired"}},
+    {proof:{...proof,wirePlan:{...proof.wirePlan,fits:false}}},{proof:{...proof,wirePlan:{...proof.wirePlan,payloadBps:64000}}},
+    {proof:{...proof,boundedChosen:10}},{proof:{...proof,recoveryEstimate:{frameIntervalMs:100}}}])
+    assert.equal(mediaArbiter.hasAppliedCameraFloor({...input,...edit}),false,JSON.stringify(edit));
+  assert.equal(mediaArbiter.hasAppliedCameraFloor({tier:1,payloadBps:24000,appliedPayloadBps:24000}),true);
+});
+
+await check("R24 wide paid camera retains its already admitted recovery floor across a downgrade",async()=>{
+  for(const mode of ["verified","missing-subscriber","changed-receiver","changed-publisher","off-on","harmful-speech"]){
+    const s=makeHarness(283153);s.rtt=.001;s.responses=1;s.encodedFps=12;
+    let direction=false,generation=1n;
+    s.c.ucrRtpReceipt=()=>({...recoveryReceipt(s,{publisher:38,direction,generation}),fast:{windows:3,sent:38,received:38,since:s.now-750,at:s.now-40}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    const clean=st=>recoverySpeech(st,0,50,0,0);
+    await s.step(2,clean);const q=H(s).quality;
+    // Stay wider more than the active-floor expiration, while actual frames
+    // and exact same-route speech receipts continue. The wide frame plan is
+    // paid, not an intention or an unpaid enhancement.
+    await s.step(5,clean);
+    assert.ok(q.videoCapBps>24000&&q.videoCapBps<=100000,mode+" real paid wider picture");
+    assert.equal(q.cadenceProof.visualPlanMode,"wide-earned");
+    assert.equal(q.cadenceProof.wirePlan.fits,true);
+    await s.step(1,st=>recoverySpeech(st,1,43,10.99,0));
+    assert.equal(q.videoCapBps,24000,mode+" real initial speech harm forces the base");
+    await s.step(1,st=>recoverySpeech(st,6,44,11.87,8/256,.055));
+    assert.equal(q.target,0,mode+" real interruption must still stop video");
+    direction=mode!=="missing-subscriber";
+    if(mode==="changed-receiver")s.receiverId="new-incoming";
+    if(mode==="changed-publisher")generation=2n;
+    if(mode==="off-on"){let intent=false;s.c.ucrNativeCameraIntent=()=>intent;await s.c.window.__ucrApplyNativeCameraIntent();intent=true;await s.c.window.__ucrApplyNativeCameraIntent();}
+    await s.step(1,st=>mode==="harmful-speech"?recoverySpeech(st,6,44,11.87,8/256,.055):recoverySpeech(st,2,50,3.45,5/256));
+    if(mode==="verified"){
+      assert.equal(q.cameraArbiter.speechPauseReturn,true,"the current full post-pause duplex proof should restore the pre-existing floor");
+      assert.ok(q.videoCapBps>0&&q.videoCapBps<=24000);
+      assert.equal(q.cadenceProof.wirePlan.fits,true);assert.equal(q.cadenceProof.wirePlan.share,0.8);
+      assert.ok(H(s).audio.lossPressure,"the separate speech-loss hold remains active");
+    }else{
+      assert.equal(q.cameraArbiter.speechPauseReturn,false,mode+" cannot authorize return");
+      assert.equal(q.target,0,mode+" remains stopped");
     }
   }
 });
@@ -3924,6 +3988,7 @@ await check("camera encoder trace never changes actual sender parameters or norm
       const rows=await getStats();
       const camera=rows.get("ov");camera.active=s.cameraActive;camera.timestamp=s.now;
       if(withMid)camera.mid="private-camera-mid";
+      rows.get("rv").localId=camera.id;
       rows.set("screen",{id:"private-screen",ssrc:99,type:"outbound-rtp",kind:"video",mid:"private-screen-mid",
         active:true,framesEncoded:0,bytesSent:0,pliCount:0});
       return rows;
@@ -3940,8 +4005,9 @@ await check("camera encoder trace never changes actual sender parameters or norm
   }
   const exact=fixture(true,false),ambiguous=fixture(false,false);
   await exact.step(8);await ambiguous.step(8);
-  assert.deepEqual(exact.changes,ambiguous.changes);
-  assert.equal(H(exact).quality.cadenceProof.sourceObservedFps,null);
+  // Scope is a real production observation correction. Only enabling the
+  // sidecar must be inert; ambiguous versus exact source evidence is not.
+  assert.equal(H(exact).quality.cadenceProof.sourceObservedFps,5);
   assert.equal(H(ambiguous).quality.cadenceProof.sourceObservedFps,null);
   assert.equal(Object.hasOwn(H(exact).quality,'cameraEncoderReadback'),false);
   if(html.includes('// Generated test-only build.')){
@@ -3951,7 +4017,8 @@ await check("camera encoder trace never changes actual sender parameters or norm
     for(const key of ["target","videoCapBps","videoFps","audioCapBps","audioTier"])
       assert.equal(H(traced).quality[key],H(exact).quality[key],key);
     assert.equal(Object.hasOwn(H(traced).quality,'cameraEncoderReadback'),false);
-    assert.equal(H(traced).quality.cadenceProof.sourceObservedFps,null);
+    assert.equal(H(traced).quality.cadenceProof.sourceObservedFps,5);
+    assert.equal(H(unclear).quality.cadenceProof.sourceObservedFps,null);
     const rows=s=>s.c.__ucrFieldTrace.exportTrace().rows.filter(r=>r.event==='cameraEncoderInterval');
     assert.ok(rows(traced).some(r=>r.cameraEncoderComparable===true&&r.cameraEncoderFps===5));
     assert.ok(rows(unclear).some(r=>r.cameraEncoderStatus==='ambiguous'&&r.cameraEncoderComparable===false));
