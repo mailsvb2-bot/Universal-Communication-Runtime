@@ -122,9 +122,6 @@ jobs:
             timeout_minutes: 25
           - scenario: weak-device
             timeout_minutes: 20
-    if: >-
-      inputs.scenarios == 'all' ||
-      contains(format(',{0},', inputs.scenarios), format(',{1},', matrix.scenario))
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
       UCR_MEDIA_TRANSPORT: rtp
@@ -132,13 +129,29 @@ jobs:
       UCR_STRESS_SOAK_MINUTES: ${{ inputs.soak_minutes }}
       UCR_STRESS_CONFERENCE_PEERS: ${{ inputs.conference_peers }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
-      - name: Download exact revision browser media
+      - name: Select scenario
+        id: select
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.scenarios }}
+        run: |
+          set -euo pipefail
+          if [ "$REQUESTED" = "all" ] || [[ ",${REQUESTED// /}," == *",$UCR_STRESS_SCENARIO,"* ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Scenario $UCR_STRESS_SCENARIO not requested; skipping."
+          fi
+      - if: steps.select.outputs.run == 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - if: steps.select.outputs.run == 'true'
+        name: Download exact revision browser media
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: ucr-stress-browser-media-${{ github.sha }}
           path: crates/ucr-realtime-web/static
-      - name: Verify browser media, unit tests, and build SFU stress fixture
+      - if: steps.select.outputs.run == 'true'
+        name: Verify browser media, unit tests, and build SFU stress fixture
         shell: bash
         run: |
           set -euo pipefail
@@ -147,7 +160,8 @@ jobs:
           python3 -m unittest tools.test_rtp_stress_suite
           rustup show
           cargo test --locked -p ucr-webrtc --features experimental-native-rtp --test rtp_stress_suite --no-run
-      - name: Prepare local-only TURN and browser driver
+      - if: steps.select.outputs.run == 'true'
+        name: Prepare local-only TURN and browser driver
         shell: bash
         run: |
           set -euo pipefail
@@ -166,7 +180,8 @@ jobs:
             done
             echo "$RUNNER_TEMP/turn/usr/bin" >> "$GITHUB_PATH"
           fi
-      - name: Run stress scenario (${{ matrix.scenario }})
+      - if: steps.select.outputs.run == 'true'
+        name: Run stress scenario (${{ matrix.scenario }})
         shell: bash
         run: |
           set -euo pipefail
@@ -177,7 +192,7 @@ jobs:
           cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
             --test rtp_stress_suite -- --ignored --nocapture
       - name: Publish content-free stress summary
-        if: always()
+        if: steps.select.outputs.run == 'true' && (always())
         shell: bash
         run: |
           python3 - "$RUNNER_TEMP/stress-evidence/${{ matrix.scenario }}.json" <<'PY' >> "$GITHUB_STEP_SUMMARY"
@@ -195,7 +210,7 @@ jobs:
               print(f"- VIOLATION: {v}")
           PY
       - name: Upload content-free JSON summary artifact
-        if: always()
+        if: steps.select.outputs.run == 'true' && (always())
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ucr-stress-evidence-${{ matrix.scenario }}-${{ github.sha }}
