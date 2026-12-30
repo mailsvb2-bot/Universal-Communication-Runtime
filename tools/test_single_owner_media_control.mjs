@@ -360,4 +360,79 @@ function stripComments(source) {
   console.log("ok   recovery_controller: layered escalation order & authenticated-media protection");
 }
 
+// ---------------------------------------------------------------------------
+// 6. Defect 1 regression tests: steady-state hysteresis & deadband
+// ---------------------------------------------------------------------------
+{
+  const mkBudget = (maxBitrate, { tier = 1, active = true, maxFramerate = 15, scale = 5, audioBps = 24000 } = {}) =>
+    Object.freeze({
+      audio: Object.freeze({ tier: 0, maxBitrate: audioBps, priority: "high", networkPriority: "high" }),
+      camera: Object.freeze({ tier, active, baseMaxBitrate: maxBitrate, maxBitrate, maxFramerate, scaleResolutionDownBy: scale, priority: "low", networkPriority: "low" }),
+      screen: Object.freeze({ tier, active: false, maxBitrate: 0 }),
+      upApplied: false,
+      reasons: Object.freeze(["bounded-camera"]),
+    });
+
+  // Sub-threshold 48k <-> 40k bitrate chatter within 10s dwell must be damped.
+  const prev = mkBudget(48000);
+  const jitter = mkBudget(40000);
+  const damped = mediaArbiter.stabilizeMediaBudget(prev, jitter, { now: 5000, lastChangeAt: 1000, adverse: false });
+  assert.equal(damped.camera.maxBitrate, 48000, "sub-threshold steady-state jitter must be damped");
+  assert.ok(damped.reasons.includes("steady-bitrate-deadband"));
+
+  // After dwell expires (>= 10s), the same change applies.
+  const afterDwell = mediaArbiter.stabilizeMediaBudget(prev, jitter, { now: 12000, lastChangeAt: 1000, adverse: false });
+  assert.equal(afterDwell.camera.maxBitrate, 40000, "change after dwell must apply");
+
+  // Adverse downgrades, tier changes, startup 24k transitions, and detail drops bypass deadband immediately.
+  const adverseDrop = mediaArbiter.stabilizeMediaBudget(prev, jitter, { now: 2000, lastChangeAt: 1000, adverse: true });
+  assert.equal(adverseDrop.camera.maxBitrate, 40000, "adverse downgrade must never be delayed");
+  const detailDrop = mediaArbiter.stabilizeMediaBudget(prev, jitter, { now: 2000, lastChangeAt: 1000, adverse: false, detailActive: true });
+  assert.equal(detailDrop.camera.maxBitrate, 40000, "detail allocation drop must apply immediately");
+  const startupPromo = mediaArbiter.stabilizeMediaBudget(mkBudget(24000), mkBudget(32000), { now: 2000, lastChangeAt: 1000, adverse: false });
+  assert.equal(startupPromo.camera.maxBitrate, 32000, "promotion out of 24k startup floor must not be delayed");
+
+  // Premium voice 64k <-> 96k hysteresis around 1.5 Mbps BWE boundary.
+  const baseArgs = { basePlannedBps: 64000, smoothedSpeechLoss: 0, videoLoss: 0, localAudioHealthy: true, queuePressure: false, targetVideoTier: 3, videoCapBps: 700000 };
+  assert.equal(mediaArbiter.selectPremiumVoiceBps({ ...baseArgs, bwe: 1500000, currentAudioBps: 64000 }), 96000);
+  assert.equal(mediaArbiter.selectPremiumVoiceBps({ ...baseArgs, bwe: 1490000, currentAudioBps: 64000 }), 64000);
+  assert.equal(mediaArbiter.selectPremiumVoiceBps({ ...baseArgs, bwe: 1400000, currentAudioBps: 96000 }), 96000, "hysteresis retains 96k above 1.35 Mbps");
+  assert.equal(mediaArbiter.selectPremiumVoiceBps({ ...baseArgs, bwe: 1340000, currentAudioBps: 96000 }), 64000, "drops below 1.35 Mbps");
+  assert.equal(mediaArbiter.selectPremiumVoiceBps({ ...baseArgs, bwe: 1450000, currentAudioBps: 96000, smoothedSpeechLoss: 0.01 }), 64000, "loss immediately exits 96k");
+  // Non-adverse 1-tick geometry/FPS flip (15fps/scale5 <-> 8fps/scale4) must be held
+  const modeState = { pendingKey: null, pendingTicks: 0 };
+  const wide15 = { ...prev, camera: { ...prev.camera, maxBitrate: 40000, maxFramerate: 15, scaleResolutionDownBy: 5 } };
+  const bound8 = { ...prev, camera: { ...prev.camera, maxBitrate: 96000, maxFramerate: 8, scaleResolutionDownBy: 4 } };
+  const blip1 = mediaArbiter.stabilizeMediaBudget(wide15, bound8, { now: 20000, lastChangeAt: 5000, adverse: false, stabilityState: modeState });
+  assert.equal(blip1.camera.maxFramerate, 15, "1-tick non-adverse geometry flip must be held by confirmation");
+  assert.equal(blip1.camera.scaleResolutionDownBy, 5);
+  // Returning to wide15 on next tick clears pending state
+  const back = mediaArbiter.stabilizeMediaBudget(wide15, wide15, { now: 21000, lastChangeAt: 5000, adverse: false, stabilityState: modeState });
+  assert.equal(back.camera.maxFramerate, 15);
+  assert.equal(modeState.pendingTicks, 0);
+  // Persistent 2-tick non-adverse geometry change after dwell is admitted
+  mediaArbiter.stabilizeMediaBudget(wide15, bound8, { now: 22000, lastChangeAt: 5000, adverse: false, stabilityState: modeState });
+  const admitted2 = mediaArbiter.stabilizeMediaBudget(wide15, bound8, { now: 23000, lastChangeAt: 5000, adverse: false, stabilityState: modeState });
+  assert.equal(admitted2.camera.maxFramerate, 8, "2-tick persistent non-adverse geometry change after dwell must be admitted");
+  // Adverse geometry downgrade bypasses immediately on tick 1
+  const advGeo = mediaArbiter.stabilizeMediaBudget(wide15, bound8, { now: 6000, lastChangeAt: 5000, adverse: true, stabilityState: modeState });
+  assert.equal(advGeo.camera.maxFramerate, 8, "adverse downgrade must bypass hysteresis immediately");
+
+  // Audio-only recovery probe exits chicken-and-egg GCC stall on clean speech
+  const probeBase = {
+    quality: 0, target: 0, pathReady: true, localAudioHealthy: true, held: false,
+    cpuLimited: false, hidden: false, screenOn: false,
+    validBwe: true, bwe: 45000, probeFits: false, now: 10000, nextAt: 35000,
+    probeFailures: 0, lastAudioOnlyAt: 5000, hadVideoOnPair: true,
+  };
+  assert.equal(mediaArbiter.shouldStartAudioOnlyRecoveryProbe(probeBase), true, "clean audio-only stall must start bounded recovery probe after 3s dwell");
+  assert.equal(mediaArbiter.shouldStartAudioOnlyRecoveryProbe({ ...probeBase, held: true }), false, "must not probe while AUDIO_ONLY_HOLD is active");
+  assert.equal(mediaArbiter.shouldStartAudioOnlyRecoveryProbe({ ...probeBase, pathReady: false }), false, "must require pathReady");
+  assert.equal(mediaArbiter.shouldStartAudioOnlyRecoveryProbe({ ...probeBase, probeFailures: 1, now: 20000, nextAt: 35000 }), false, "must respect backoff after failed probe");
+  assert.equal(mediaArbiter.shouldStartAudioOnlyRecoveryProbe({ ...probeBase, hadVideoOnPair: false }), false, "never probes below voice budget without prior video on pair");
+  assert.equal(mediaArbiter.shouldStartAudioOnlyRecoveryProbe({ ...probeBase, probeFailures: 1, probeFits: true, now: 36000, nextAt: 35000 }), true, "retries after backoff expires when probeFits");
+
+  console.log("ok   arbiter: steady-state bitrate deadband and premium voice hysteresis");
+}
+
 console.log("ALL SINGLE-OWNER MEDIA CONTROL TESTS PASSED");
