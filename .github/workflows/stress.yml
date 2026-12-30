@@ -1,0 +1,204 @@
+name: Manual Stress Test Suite
+
+# Strictly manual-only: never runs on push, pull_request, or schedule.
+on:
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: Comma-separated scenarios (soak,metro-blackout,route-flapping,bursty-loss,vpn-like,conference,weak-device) or 'all'
+        type: string
+        default: all
+      soak_minutes:
+        description: Duration in minutes for the soak scenario
+        type: string
+        default: "30"
+      conference_peers:
+        description: Even number of participants (4, 6, or 8) for the conference scenario (default 4 for 4-vCPU runners)
+        type: string
+        default: "4"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-stress-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  browser-media-bundle:
+    name: build-browser-media-bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - name: Install browser WASM target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Install pinned wasm-bindgen CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if CARGO_NET_RETRY=5 cargo install wasm-bindgen-cli --version 0.2.128 --locked; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+      - name: Build endpoint WASM browser package
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/ucr-endpoint-wasm-target"
+          cargo build \
+            --manifest-path crates/ucr-endpoint-wasm/Cargo.toml \
+            --target wasm32-unknown-unknown \
+            --release
+          mkdir -p crates/ucr-realtime-web/static/endpoint-wasm
+          wasm-bindgen \
+            "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/ucr_endpoint_wasm.wasm" \
+            --target web \
+            --out-dir crates/ucr-realtime-web/static/endpoint-wasm \
+            --out-name ucr_endpoint_wasm
+          test -s crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm.js
+          test -s crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm_bg.wasm
+      - name: Bundle canonical browser endpoint media installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p crates/ucr-realtime-web/static/endpoint-media
+          npm exec --yes --package=esbuild@0.25.5 -- \
+            esbuild sdk/typescript/src/reference_browser_media_installer.ts \
+            --bundle --format=esm --platform=browser --target=es2022 \
+            --outfile=crates/ucr-realtime-web/static/endpoint-media/reference_browser_media_installer.js
+          test -s crates/ucr-realtime-web/static/endpoint-media/reference_browser_media_installer.js
+          grep -F 'createUcrFirstPartyHttpHost' sdk/typescript/src/reference_browser_media_installer.ts
+      - name: Prepare revision-matched public media bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd crates/ucr-realtime-web/static
+          sha256sum \
+            endpoint-wasm/ucr_endpoint_wasm.js \
+            endpoint-wasm/ucr_endpoint_wasm_bg.wasm \
+            endpoint-media/reference_browser_media_installer.js \
+            > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Upload revision-matched public media bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ucr-stress-browser-media-${{ github.sha }}
+          path: |
+            crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm.js
+            crates/ucr-realtime-web/static/endpoint-wasm/ucr_endpoint_wasm_bg.wasm
+            crates/ucr-realtime-web/static/endpoint-media/reference_browser_media_installer.js
+            crates/ucr-realtime-web/static/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  stress-matrix:
+    name: stress-${{ matrix.scenario }}
+    needs: browser-media-bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scenario: soak
+            timeout_minutes: 90
+          - scenario: metro-blackout
+            timeout_minutes: 25
+          - scenario: route-flapping
+            timeout_minutes: 25
+          - scenario: bursty-loss
+            timeout_minutes: 20
+          - scenario: vpn-like
+            timeout_minutes: 20
+          - scenario: conference
+            timeout_minutes: 25
+          - scenario: weak-device
+            timeout_minutes: 20
+    if: >-
+      inputs.scenarios == 'all' ||
+      contains(format(',{0},', inputs.scenarios), format(',{1},', matrix.scenario))
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      UCR_MEDIA_TRANSPORT: rtp
+      UCR_STRESS_SCENARIO: ${{ matrix.scenario }}
+      UCR_STRESS_SOAK_MINUTES: ${{ inputs.soak_minutes }}
+      UCR_STRESS_CONFERENCE_PEERS: ${{ inputs.conference_peers }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Download exact revision browser media
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ucr-stress-browser-media-${{ github.sha }}
+          path: crates/ucr-realtime-web/static
+      - name: Verify browser media, unit tests, and build SFU stress fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd crates/ucr-realtime-web/static && sha256sum -c SHA256SUMS)
+          node tools/test_control_churn_guard.mjs
+          python3 -m unittest tools.test_rtp_stress_suite
+          rustup show
+          cargo test --locked -p ucr-webrtc --features experimental-native-rtp --test rtp_stress_suite --no-run
+      - name: Prepare local-only TURN and browser driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          google-chrome --version
+          python3 -m pip install --only-binary=:all: --require-hashes --target "$RUNNER_TEMP/driver" \
+            -r tools/requirements-turn-probe.txt
+          packages=()
+          command -v turnserver || packages+=(coturn)
+          command -v certutil || packages+=(libnss3-tools)
+          if (( ${#packages[@]} )); then
+            mkdir -p "$RUNNER_TEMP/archives/partial"
+            bash tools/ci_install_apt_packages.sh --download-only \
+              -o "Dir::Cache::archives=$RUNNER_TEMP/archives" "${packages[@]}"
+            for package in "$RUNNER_TEMP"/archives/*.deb; do
+              dpkg-deb --extract "$package" "$RUNNER_TEMP/turn"
+            done
+            echo "$RUNNER_TEMP/turn/usr/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Run stress scenario (${{ matrix.scenario }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$RUNNER_TEMP/driver"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          mkdir -p "$RUNNER_TEMP/stress-evidence"
+          export UCR_STRESS_OUTPUT="$RUNNER_TEMP/stress-evidence/${{ matrix.scenario }}.json"
+          cargo test --locked -p ucr-webrtc --features experimental-native-rtp \
+            --test rtp_stress_suite -- --ignored --nocapture
+      - name: Publish content-free stress summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - "$RUNNER_TEMP/stress-evidence/${{ matrix.scenario }}.json" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          if not p.exists():
+              print(f"### Stress scenario `{p.stem}`: no evidence file produced")
+              sys.exit(0)
+          data = json.loads(p.read_text(encoding="utf-8"))
+          status = "PASS" if data.get("passed") else "FAIL"
+          print(f"### Stress scenario `{data.get('scenario')}`: **{status}** ({data.get('duration_s')}s, peers={data.get('peer_count')})")
+          for c in data.get("control_churn", []):
+              print(f"- Peer {c.get('peer')} churn: setParameters={c.get('set_parameters_per_min')}/min, keyframes={c.get('keyframe_requests_per_min')}/min (passed={c.get('passed')})")
+          for v in data.get("violations", []):
+              print(f"- VIOLATION: {v}")
+          PY
+      - name: Upload content-free JSON summary artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ucr-stress-evidence-${{ matrix.scenario }}-${{ github.sha }}
+          path: ${{ runner.temp }}/stress-evidence/${{ matrix.scenario }}.json
+          if-no-files-found: warn
+          retention-days: 14
