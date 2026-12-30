@@ -60,6 +60,7 @@ function section(begin,end){
   return source.slice(from,to);
 }
 const functions=[
+  section("// Canonical visual owner:","// End of canonical media visual owner."),
   section("const ucrDeviceSwitch=","function ucrLocalTrackFor("),
   section("// Canonical audio owner:","// End of canonical media audio owner."),
   "let ucrNativeRtpMode=false;",

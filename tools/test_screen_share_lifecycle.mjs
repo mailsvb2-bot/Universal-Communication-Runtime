@@ -4,7 +4,7 @@ import vm from "node:vm";
 
 const html=browserClientSource();
 const start=html.indexOf("let screenPolicyEpoch=");
-const end=html.indexOf("let referenceMediaInstallerPromise",start);
+const end=html.indexOf("// End of canonical media visual owner.",start);
 assert.ok(start>=0&&end>start);
 for(const change of ["session","capture","cancel","none"]){
   const picker=Promise.withResolvers();
@@ -29,3 +29,56 @@ for(const change of ["session","capture","cancel","none"]){
   assert.equal(c.screenShareBusy,false);
 }
 console.log("PASS: screen picker is scoped to the original session and capture");
+
+// The actual independent asset owns source intent, screen publication and
+// visible render observation; it is loaded before any call entry can run.
+{
+  const {readFileSync}=await import("node:fs");
+  const {createHash}=await import("node:crypto");
+  const path=new URL("../crates/ucr-realtime-web/static/media_visual.js",import.meta.url);
+  const owner=readFileSync(path,"utf8");
+  const page=readFileSync(new URL("client.html",path),"utf8");
+  const session=readFileSync(new URL("webrtc_session.js",path),"utf8");
+  const pin=createHash("sha256").update(owner).digest("base64");
+  assert.ok(page.includes(`src="./media_visual.js" defer integrity="sha256-${pin}"`));
+  assert.ok(page.indexOf('src="./webrtc_session.js"')<page.indexOf('src="./media_visual.js"'));
+  assert.ok(page.indexOf('src="./media_visual.js"')<page.indexOf('src="./client.js"'));
+  assert.doesNotMatch(session,/function (?:ucrNativeCameraIntent|ucrWatchNativeRtpVideo|startScreenShare|stopScreenShare)\(/);
+  let picks=0,stopped=0,screenTuning=0;
+  const camera={readyState:"live",enabled:true};
+  const display={readyState:"live",stop(){stopped++;this.readyState="ended";},addEventListener(){}};
+  const displayStream={getVideoTracks:()=>[display],getTracks:()=>[display]};
+  const cameraSender={track:camera};
+  const screenSender={track:null,async replaceTrack(t){this.track=t;}};
+  const ui={screenToggle:{},screenVideo:{},screenCard:{classList:{toggle(){}}},
+    mic:{},camera:{},micToggle:{},cameraToggle:{},status:{}};
+  const c={window:{async __ucrApplyNativeScreenParams(){screenTuning++;}},claims:{call_id:"fp-m-fixture"},
+    firstPartyAcceptedMediaKind:"video",mediaPolicy:null,sessionActive:true,mediaActive:true,
+    sessionLifecycleGeneration:1,mediaCaptureGeneration:1,screenShareBusy:false,screenStream:null,
+    ucrNativeRtpMode:true,peer:{__ucrScreenMid:"2",__ucrNativeRtpTransforms:true,
+      getTransceivers:()=>[{mid:"1",sender:cameraSender},{mid:"2",sender:screenSender}]},
+    e2eeChannel:{readyState:"open"},localStream:{getVideoTracks:()=>[camera],getAudioTracks:()=>[]},
+    navigator:{mediaDevices:{async getDisplayMedia(){picks++;return displayStream;}}},ui,
+    applyToggleLabels(){},retireDeviceSwitch(){throw Error("unrelated device retired");},
+    ucrPublishLocalTracks(){throw Error("unrelated source republished");}};
+  vm.runInNewContext(owner,c);
+  assert.equal(c.ucrNativeCameraIntent(),true);
+  await c.startScreenShare();
+  assert.equal(picks,1);
+  assert.equal(screenSender.track,display);
+  assert.equal(cameraSender.track,camera,"screen must never replace camera");
+  assert.equal(screenTuning,1);
+  assert.equal(ui.screenVideo.srcObject,displayStream);
+  await c.applyMediaPolicy({publish_audio_allowed:true,publish_camera_allowed:true,screen_share_allowed:false});
+  assert.equal(stopped,1);
+  assert.equal(screenSender.track,null);
+  assert.equal(cameraSender.track,camera);
+  assert.equal(c.screenStream,null);
+  assert.equal(ui.screenVideo.srcObject,null);
+  assert.equal(ui.screenToggle.disabled,true);
+  await assert.rejects(c.startScreenShare(),/not allowed/);
+  assert.equal(picks,1,"revoked policy must never reopen screen picker");
+  camera.enabled=false;
+  assert.equal(c.ucrNativeCameraIntent(),false);
+}
+console.log("PASS: pinned visual owner publishes a distinct screen and retires it immediately on policy withdrawal");

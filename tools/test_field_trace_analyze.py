@@ -37,6 +37,35 @@ def sfu_file(directory, dropped=0):
 
 
 class TraceReviewTests(unittest.TestCase):
+    def test_visual_owner_manifest_requires_exact_render_and_resume_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            original = json.loads(path.read_text())
+            for name in ("transport_route.js", "media_recovery.js", "media_audio.js", "media_devices.js", "media_visual.js"):
+                original["originalSources"][name] = {"lines": 100, "sha256": "d"*64}
+            location = {"file": "media_visual.js", "line": 12, "column": 2}
+            for row in original["rows"]:
+                if row["event"] == "framePresented":
+                    row["source"] = location
+            original["rows"].append({"n": 7, "ms": 750, "event": "visibleVideoResume", "source": location,
+                                     "wanted": True, "ready": True, "videoTrackId": "PRIVATE_TRACK"})
+            path.write_text(json.dumps(original))
+            _, rows, _, manifest = browser_trace(path, "A")
+            self.assertEqual(rows[3]["source"]["file"], "media_visual.js")
+            self.assertEqual(rows[-1]["source"]["file"], "media_visual.js")
+            self.assertTrue(rows[-1]["values"]["wanted"])
+            self.assertNotIn("videoTrackId", rows[-1]["values"])
+            self.assertIn("media_visual.js", manifest)
+            for index in (3, 6):
+                for invalid in (None, {"file": "webrtc_session.js", "line": 12, "column": 2}):
+                    wrong = json.loads(json.dumps(original))
+                    wrong["rows"][index]["source"] = invalid
+                    path.write_text(json.dumps(wrong))
+                    with self.assertRaisesRegex(ValueError, "outside visual owner provenance"):
+                        browser_trace(path, "A")
+
     def test_transport_owner_manifest_and_no_route_identity_export(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

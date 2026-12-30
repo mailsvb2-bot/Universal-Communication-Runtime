@@ -13,8 +13,9 @@ LEGACY_BROWSER_FILES = {"client.js", "webrtc_session.js", "media_diagnostics.js"
 ROUTE_BROWSER_FILES = LEGACY_BROWSER_FILES | {"transport_route.js"}
 RECOVERY_BROWSER_FILES = ROUTE_BROWSER_FILES | {"media_recovery.js"}
 AUDIO_BROWSER_FILES = RECOVERY_BROWSER_FILES | {"media_audio.js"}
-BROWSER_FILES = AUDIO_BROWSER_FILES | {"media_devices.js"}
-EVENTS = set("""trace-start scenario-marker cached-counters rtp-sample diagnostic-other join leave network-suspension authorization-probe authorization-retry authorization-unavailable local-media-restore-failed interface-change offline online loop-pause ice-verified remote-silent-own-leg-kept ice-verification-timeout ice-server-error selected-path uplink-stalled path-stalled path-degraded audio-receive-stalled audio-receive-resumed receive-stalled receive-resumed remote-silent video-tier voice-packetization remote-video-state offer-received answer-ready ice-connected e2ee-active first-frame mls-admitted call-state media-retired controlBegin controlResult suspendRequest suspendCommit restoreAttempt heartbeatBegin heartbeatAdmitted heartbeatFailure networkHint foregroundChange voiceReanswer rtpOwner playoutWindow playoutProof cameraDecision cameraWaitReport cameraWaitReadiness routeDecision framePresented speechQuorum cameraBudget cameraHold visualPlan boundaryEvidence speechPauseEvidence floorOwnerObserved floorOwnerCommitted cadenceEvidence transportObservation recoveryNegotiated recoveryRouteChecked recoveryTimeout recoveryReplacement audioBinding audioLoaderBypass audioPreference deviceCaptureRequest deviceCaptureRetired deviceCaptureCommit deviceSwitchBegin deviceSwitchCommit deviceStop encoderStatsCandidate visualSourceProof primedDeliveryProof returnStreakBefore returnStreakAfter returnGate""".split())
+DEVICE_BROWSER_FILES = AUDIO_BROWSER_FILES | {"media_devices.js"}
+BROWSER_FILES = DEVICE_BROWSER_FILES | {"media_visual.js"}
+EVENTS = set("""trace-start scenario-marker cached-counters rtp-sample diagnostic-other join leave network-suspension authorization-probe authorization-retry authorization-unavailable local-media-restore-failed interface-change offline online loop-pause ice-verified remote-silent-own-leg-kept ice-verification-timeout ice-server-error selected-path uplink-stalled path-stalled path-degraded audio-receive-stalled audio-receive-resumed receive-stalled receive-resumed remote-silent video-tier voice-packetization remote-video-state offer-received answer-ready ice-connected e2ee-active first-frame mls-admitted call-state media-retired controlBegin controlResult suspendRequest suspendCommit restoreAttempt heartbeatBegin heartbeatAdmitted heartbeatFailure networkHint foregroundChange voiceReanswer rtpOwner playoutWindow playoutProof cameraDecision cameraWaitReport cameraWaitReadiness routeDecision framePresented visibleVideoResume speechQuorum cameraBudget cameraHold visualPlan boundaryEvidence speechPauseEvidence floorOwnerObserved floorOwnerCommitted cadenceEvidence transportObservation recoveryNegotiated recoveryRouteChecked recoveryTimeout recoveryReplacement audioBinding audioLoaderBypass audioPreference deviceCaptureRequest deviceCaptureRetired deviceCaptureCommit deviceSwitchBegin deviceSwitchCommit deviceStop encoderStatsCandidate visualSourceProof primedDeliveryProof returnStreakBefore returnStreakAfter returnGate""".split())
 PREDICATE_EVENTS = {"encoderStatsCandidate", "visualSourceProof", "primedDeliveryProof", "returnStreakBefore", "returnStreakAfter", "returnGate"}
 DEVICE_EVENTS = {"deviceCaptureRequest", "deviceCaptureRetired", "deviceCaptureCommit", "deviceSwitchBegin", "deviceSwitchCommit", "deviceStop"}
 NUMBERS = set("""bwe rtt tier cap fps ptime loss videoLoss concealment buffer audioGap wire sent received openedAudio openedVideo sealedAudio sealedVideo rendered presented observed consentAge status deadline budget attempts since age duration sample delta audioRate videoRate ratio queueMs discarded visibleGap captureLevel bweKbps wireKbps measuredWireBps captureDelta encodedDelta sealedVideoDelta sfuAudioDelta sfuAudioStallMs decodedFps receivedKbps videoSendDelayMs routeBaselineRttMs turn configuredLossPct configuredRttMs localReceiveLoss receiveLost receiveReceived receiveElapsed localConcealedPct deliveryRatio deliveryAgeMs severeTicks cleanReports waitElapsedMs waitRemainingMs constrainedPayload constrainedFps wireShare voiceReserveBps repairEstimateMs remoteReportAgeMs heldMergeRaw heldMergeFraction heldMergeAgeMs downlinkAgeMs downlinkFraction sampleElapsedMs adapterOpenedDelta receivePacketDelta neteqSamplesDelta neteqEmittedDelta neteqConcealedDelta speechPauseAgeMs downlinkExpected downlinkLost downlinkReceivedAgeMs ownerAgeMs provedFps targetTier priorAppliedFps chosenFps roomFps returnCadence sourceObservedFps primedPriorAppliedFps primedRetentionCeiling publishedSenders publisherSent publisherReceived partialSent partialReceived fastSent fastReceived voiceFirstReports voiceFirstElapsedMs voiceFirstReportAgeMs lastOutboundSevereAgeMs remoteLoss""".split())
@@ -79,7 +80,7 @@ def browser_trace(path, label):
             or len(data["rows"]) > 100000):
         raise ValueError("invalid browser trace envelope")
     manifest = data.get("originalSources")
-    if not isinstance(manifest, dict) or set(manifest) not in (BROWSER_FILES, AUDIO_BROWSER_FILES, RECOVERY_BROWSER_FILES, ROUTE_BROWSER_FILES, LEGACY_BROWSER_FILES):
+    if not isinstance(manifest, dict) or set(manifest) not in (BROWSER_FILES, DEVICE_BROWSER_FILES, AUDIO_BROWSER_FILES, RECOVERY_BROWSER_FILES, ROUTE_BROWSER_FILES, LEGACY_BROWSER_FILES):
         raise ValueError("missing browser source manifest")
     fingerprints = {}
     for file, value in manifest.items():
@@ -107,6 +108,12 @@ def browser_trace(path, label):
             raise ValueError("device event outside physical owner provenance")
         if original["event"] in PREDICATE_EVENTS and (source is None or source["file"] != "webrtc_session.js"):
             raise ValueError("camera predicate outside session owner provenance")
+        if original["event"] == "framePresented":
+            expected = "media_visual.js" if "media_visual.js" in manifest else "webrtc_session.js"
+            if source is None or source["file"] != expected:
+                raise ValueError("render event outside visual owner provenance")
+        if original["event"] == "visibleVideoResume" and (source is None or source["file"] != "media_visual.js"):
+            raise ValueError("resume event outside visual owner provenance")
         if original["event"] == "scenario-marker":
             values = clean_values(original)
             scenario, stage, origin = (values.get(key) for key in ("scenario", "stage", "markerOrigin"))
@@ -285,7 +292,7 @@ def gap_windows(browser_rows, all_rows, same_host, links):
             elif row["stream"] in ("A","B") and row["stream"] != start["stream"] and row["event"] in (
                     "scenario-marker","rtp-sample","cameraDecision","cameraWaitReport","cameraWaitReadiness","video-tier","routeDecision","speechQuorum","boundaryEvidence","speechPauseEvidence",
                     "cameraBudget","cameraHold","visualPlan","transportObservation","recoveryNegotiated","recoveryRouteChecked","recoveryTimeout","recoveryReplacement","floorOwnerObserved","floorOwnerCommitted","cadenceEvidence","selected-path","networkHint","heartbeatFailure","network-suspension",
-                    "foregroundChange","ice-verified","ice-verification-timeout","rtpOwner","playoutWindow","playoutProof","media-retired"):
+                    "foregroundChange","visibleVideoResume","ice-verified","ice-verification-timeout","rtpOwner","playoutWindow","playoutProof","media-retired"):
                 # Sender-side evidence is critical when the receiving browser
                 # stops rendering. Clock order across physical devices is approximate.
                 peer_focus.append(detail)

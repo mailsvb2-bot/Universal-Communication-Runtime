@@ -9,7 +9,7 @@ import vm from 'node:vm';
 const root=resolve(import.meta.dirname,'..');
 const staticDir=join(root,'crates/ucr-realtime-web/static');
 const generator=join(root,'tools/field_trace/generate.mjs');
-const files=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js','media_devices.js'];
+const files=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js','media_devices.js','media_visual.js'];
 const original=Object.fromEntries(files.map(f=>[f,readFileSync(join(staticDir,f),'utf8')]));
 function generate(t){const d=mkdtempSync(join(tmpdir(),'ucr-trace-contract-'));t.after(()=>rmSync(d,{recursive:true,force:true}));execFileSync(process.execPath,[generator,staticDir,d]);return d;}
 test('debug-only generated assets preserve original line numbering and match SRI',t=>{
@@ -28,6 +28,8 @@ test('debug-only generated assets preserve original line numbering and match SRI
   const rust=readFileSync(join(root,'crates/ucr-realtime-web/src/main.rs'),'utf8');
   assert.match(rust,/#\[cfg\(not\(feature = "field-trace"\)\)\]\s*const CLIENT_JS/);
   assert.match(rust,/#\[cfg\(feature = "field-trace"\)\]\s*const CLIENT_JS/);
+  assert.match(rust,/#\[cfg\(not\(feature = "field-trace"\)\)\]\s*const MEDIA_VISUAL_JS/);
+  assert.match(rust,/#\[cfg\(feature = "field-trace"\)\]\s*const MEDIA_VISUAL_JS/);
   assert.match(rust,/UCR_ENABLE_FIELD_TRACE_TEST/);
 });
 test('manual start, exact original source point, allowlisted typed values, no trace when disabled',t=>{
@@ -200,4 +202,43 @@ test('actual generated encoder, publisher and independent return predicates expl
     returnGate:'(!calmRepairEcho||voiceFirstPicture||vfProvedEcho)&&(!repairProofNeeded||currentRepairProof);'};
   for(const [event,anchor] of Object.entries(anchors)){const row=rows(event)[0];assert.equal(row.source.file,'webrtc_session.js');assert.equal(row.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf(anchor)).split('\n').length);}
   assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET|987654321|123456789/);
+});
+
+test('generated visual owner traces actual presented frame and guarded visible resume at original source',async t=>{
+  const d=generate(t),diag=readFileSync(join(d,'media_diagnostics.js'),'utf8');
+  const mark=diag.indexOf('// Generated test-only build.');
+  const sidecar=diag.slice(diag.lastIndexOf(';(()=>{',mark));
+  const visual=readFileSync(join(d,'media_visual.js'),'utf8');
+  let tick=1000,authenticated=0,resumes=0;
+  const callbacks=[],remoteStream={id:'SUPERSECRET-stream'};
+  const video={srcObject:remoteStream,muted:true,paused:true,ended:false,
+    requestVideoFrameCallback(fn){callbacks.push(fn);},async play(){resumes++;}};
+  const c={performance:{now:()=>tick},Date:class extends Date{static now(){return tick+100000;}},
+    document:{hidden:false,getElementById:()=>null},window:{__ucrNativeRtpE2ee:{openedVideo:1},
+      ucrFirstAuthenticatedVideoRendered(){authenticated++;}},
+    ui:{remoteVideo:video},setInterval:()=>1,clearInterval(){},
+    ucrNativeRtpFrameLoop:0,ucrActivationStartedAt:1,ucrActivationFirstVideoMs:null,
+    e2eeAdapterReady:true,sessionActive:true,mediaActive:true,ucrNativeRtpMode:true,
+    restarting:false,peer:{connectionState:'connected'},remoteStream};
+  vm.runInNewContext(sidecar,c);vm.runInNewContext(visual,c);
+  c.__ucrFieldTrace.start();
+  c.ucrWatchNativeRtpVideo();assert.equal(callbacks.length,1);
+  callbacks.shift()(tick,{presentationTime:tick-5,width:320});assert.equal(authenticated,1);
+  tick+=1;
+  assert.equal(c.ucrResumeVisibleNativeVideo(false),true);assert.equal(resumes,1);
+  c.document.hidden=true;assert.equal(c.ucrResumeVisibleNativeVideo(false),false);
+  c.document.hidden=false;c.ucrNativeRtpFrameLoop++;
+  callbacks.shift()(tick,{presentationTime:tick});assert.equal(authenticated,1);
+  c.__ucrFieldTrace.stop();const out=c.__ucrFieldTrace.exportTrace();
+  const rows=out.rows.filter(r=>['framePresented','visibleVideoResume'].includes(r.event));
+  assert.deepEqual(Array.from(rows,r=>r.event),['framePresented','visibleVideoResume']);
+  assert.equal(rows[0].openedVideo,1);assert.equal(rows[0].ready,true);assert.equal(rows[1].wanted,true);
+  for(const [row,anchor] of [[rows[0],'events.push({seq:counters.rendered,presentedAt:presented,observedAt:observed});'],[rows[1],'if(resume)video.play().catch(()=>{});']]){
+    const source=original['media_visual.js'],pos=source.indexOf(anchor);
+    assert.ok(pos>=0);assert.equal(row.source.file,'media_visual.js');
+    assert.equal(row.source.line,source.slice(0,pos).split('\n').length);
+    assert.equal(row.source.column,pos-source.lastIndexOf('\n',pos-1));
+  }
+  assert.equal(out.originalSources['media_visual.js'].sha256,createHash('sha256').update(original['media_visual.js']).digest('hex'));
+  assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET/);
 });

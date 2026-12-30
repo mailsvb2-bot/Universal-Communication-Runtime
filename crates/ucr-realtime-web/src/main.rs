@@ -75,6 +75,11 @@ const WEBRTC_SESSION_JS: &str = include_str!("../static/webrtc_session.js");
 const WEBRTC_SESSION_JS: &str =
     include_str!(concat!(env!("OUT_DIR"), "/field-trace/webrtc_session.js"));
 #[cfg(not(feature = "field-trace"))]
+const MEDIA_VISUAL_JS: &str = include_str!("../static/media_visual.js");
+#[cfg(feature = "field-trace")]
+const MEDIA_VISUAL_JS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/field-trace/media_visual.js"));
+#[cfg(not(feature = "field-trace"))]
 const MEDIA_DEVICES_JS: &str = include_str!("../static/media_devices.js");
 #[cfg(feature = "field-trace")]
 const MEDIA_DEVICES_JS: &str =
@@ -826,6 +831,7 @@ fn first_party_static_response(path: &str) -> Option<HttpResponse> {
         "/transport_route.js" => client_script_response(TRANSPORT_ROUTE_JS),
         "/media_audio.js" => client_script_response(MEDIA_AUDIO_JS),
         "/webrtc_session.js" => client_script_response(WEBRTC_SESSION_JS),
+        "/media_visual.js" => client_script_response(MEDIA_VISUAL_JS),
         "/media_devices.js" => client_script_response(MEDIA_DEVICES_JS),
         "/media_recovery.js" => client_script_response(MEDIA_RECOVERY_JS),
         "/client.js" => client_script_response(CLIENT_JS),
@@ -3342,6 +3348,7 @@ fn asset_revision_head(revision: &AssetRevision) -> String {
         ("/transport_route.js", TRANSPORT_ROUTE_JS),
         ("/media_audio.js", MEDIA_AUDIO_JS),
         ("/webrtc_session.js", WEBRTC_SESSION_JS),
+        ("/media_visual.js", MEDIA_VISUAL_JS),
         ("/media_devices.js", MEDIA_DEVICES_JS),
         ("/media_recovery.js", MEDIA_RECOVERY_JS),
         ("/client.js", CLIENT_JS),
@@ -4334,6 +4341,7 @@ mod tests {
         include_str!("../static/webcodecs_pipeline.js"),
         include_str!("../static/media_audio.js"),
         include_str!("../static/webrtc_session.js"),
+        include_str!("../static/media_visual.js"),
         include_str!("../static/media_devices.js"),
         include_str!("../static/media_recovery.js"),
         include_str!("../static/client.js"),
@@ -4508,6 +4516,7 @@ mod tests {
             "/transport_route.js",
             "/media_audio.js",
             "/webrtc_session.js",
+            "/media_visual.js",
             "/media_devices.js",
             "/media_recovery.js",
             "/client.js",
@@ -4525,6 +4534,7 @@ mod tests {
                 | "/transport_route.js"
                 | "/media_audio.js"
                 | "/webrtc_session.js"
+                | "/media_visual.js"
                 | "/media_devices.js"
                 | "/media_recovery.js"
                 | "/webcodecs_pipeline.js" => "application/javascript; charset=utf-8",
@@ -4715,6 +4725,7 @@ mod tests {
             ("transport_route", super::TRANSPORT_ROUTE_JS),
             ("media_audio", super::MEDIA_AUDIO_JS),
             ("webrtc_session", super::WEBRTC_SESSION_JS),
+            ("media_visual", super::MEDIA_VISUAL_JS),
             ("media_devices", super::MEDIA_DEVICES_JS),
             ("media_recovery", super::MEDIA_RECOVERY_JS),
             ("client", super::CLIENT_JS),
