@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { Mode, normalizeMetrics, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
-  createCameraWireBudget, planVisualCadence, readPublisherDelivery, readPublisherReport,
-  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext } from
+import { Mode, normalizeMetrics, activeCameraConsentProof, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
+  createCameraWireBudget, planVisualCadence, planConstrainedCamera, shouldRetainRepairCadence, readPublisherDelivery, readPublisherReport,
+  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
 const raw = Object.freeze({
@@ -11,6 +11,66 @@ const raw = Object.freeze({
   publisherMotion: { sent: 50, received: 49, since: 9300, at: 9550 },
   bwe: 2e6, share: 0.8, voiceWireBps: 60000,
 });
+const activeConsent = {...raw,pair:"in-progress",cameraConsent:{
+  activeBase:true, previousAt:9000, responses:11, previousResponses:10, lastConsentAt:0,
+  freshPlayout:true, queuePressure:false, lossUncertain:false, authenticatedAudioProgress:true,
+  encryptedAudioProgress:true, encodedVideoProgress:true, remoteFresh:true, remoteEcho:false,
+  remoteLoss:15/256, concealedPct:3.29, jbMs:63,
+  receive:{exact:true,received:49,lost:2,elapsed:1000},
+}};
+const measuredConsent = {measured:true,primaryRatio:36/38,source:"publisher",sample:{sent:38,received:36,at:9857}};
+assert.equal(activeCameraConsentProof(activeConsent,measuredConsent,true),true);
+assert.equal(normalizeMetrics(activeConsent,observeSpeech(undefined,activeConsent),measuredConsent).routeAlive,true);
+for (const patch of [{activeBase:false},{remoteFresh:false},{remoteEcho:true},{remoteLoss:0.08},
+  {queuePressure:true},{lossUncertain:true},{concealedPct:10},{jbMs:300},{authenticatedAudioProgress:false},
+  {encodedVideoProgress:false},{encryptedAudioProgress:false},{responses:9},
+  {responses:10,lastConsentAt:3999},{receive:{exact:true,received:44,lost:4,elapsed:1000}}]) {
+  assert.equal(activeCameraConsentProof({...activeConsent,cameraConsent:{...activeConsent.cameraConsent,...patch}},measuredConsent,true),false);
+}
+for (const patch of [{pairChanged:true},{repair:{pairId:"old"}},{dtls:"closed"},{ice:"disconnected"},
+  {videoSender:"different"},{audioSender:"different"}]) {
+  assert.equal(activeCameraConsentProof({...activeConsent,...patch},measuredConsent,true),false);
+}
+for (const patch of [{primaryRatio:0.91},{source:"fallback"},{measured:false},
+  {sample:{sent:38,received:36,at:9000}},{sample:{sent:38,received:36,at:9500}},
+  {sample:{sent:38,received:39,at:9857}},{sample:{sent:38,received:36,at:10001}}]) {
+  assert.equal(activeCameraConsentProof(activeConsent,{...measuredConsent,...patch},true),false);
+}
+assert.equal(activeCameraConsentProof(activeConsent,measuredConsent,false),false);
+assert.equal(activeCameraConsentProof({...activeConsent,cameraConsent:{...activeConsent.cameraConsent,responses:10,lastConsentAt:4000}},measuredConsent,true),true);
+// Exact wire budget from the variable-network field fixture. A smaller
+// already-owned picture can fit five frames without changing speech cost;
+// the 24k admission/hold budget and 500 ms quality gate remain unchanged.
+const narrowBudget=createCameraWireBudget({bwe:153826,voiceReserveBps:103200,overheadPerFrameBps:2560});
+const narrow=planConstrainedCamera(narrowBudget);
+assert.equal(narrow.payloadBps,8000);assert.equal(narrow.fps,5);
+assert.equal(narrow.wire.fits,true);assert.equal(narrow.wire.requiredBps,128000);
+assert.equal(narrowBudget.ledger(0.85,16000,5).fits,false);
+assert.equal(planConstrainedCamera(narrowBudget,7000),null);
+const constrainedTight=createCameraWireBudget({bwe:120000,voiceReserveBps:103200,overheadPerFrameBps:2560});
+assert.equal(planConstrainedCamera(constrainedTight),null);
+const repriced=planVisualCadence({budget:constrainedTight,payloadBps:8000,target:1,baseAdmitted:false,constrainedHold:true});
+assert.equal(repriced.payloadBps,0);assert.equal(repriced.mode,"constrained-unfit");
+const finalNarrow=planVisualCadence({budget:narrowBudget,payloadBps:8000,target:1,baseAdmitted:false,constrainedHold:true,rttMs:181});
+assert.equal(finalNarrow.payloadBps,8000);assert.equal(finalNarrow.wire.fits,true);
+assert.equal(finalNarrow.recovery.framePlusRttEstimateMs,381);
+// Two real budget windows in udp-variable-b after the actual Opus wire
+// rate fell to ~53k: 8k/5fps fits at .80, but cold 24k motion does not.
+for (const [bwe,voiceReserveBps] of [[100449,55176],[103009,54267]]) {
+  const budget=createCameraWireBudget({bwe,voiceReserveBps,overheadPerFrameBps:2560});
+  const plan=planConstrainedCamera(budget,24000,true);
+  assert.equal(plan.payloadBps,8000);assert.equal(plan.wire.share,0.8);
+  assert.equal(plan.wire.fits,true);assert.equal(budget.ledger(0.8,24000,5).fits,false);
+  const final=planVisualCadence({budget,payloadBps:plan.payloadBps,target:1,baseAdmitted:false,constrainedHold:true,constrainedReturn:true,rttMs:101});
+  assert.equal(final.mode,"constrained-return");assert.equal(final.wire.share,.8);assert.equal(final.wire.fits,true);
+}
+assert.equal(planConstrainedCamera(createCameraWireBudget({bwe:59000,voiceReserveBps:53496,overheadPerFrameBps:2560}),24000,true),null);
+// Pure interval model from the other failing synthetic trace; no claim that
+// the actual browser's decoder/render latency satisfies the hard gate.
+assert.equal(shouldRetainRepairCadence(10,181,24/256),true);
+assert.equal(shouldRetainRepairCadence(8,181,25/256),true);
+for (const args of [[5,181,24/256],[15,181,24/256],[10,40,24/256],[10,400,24/256],[10,181,.20],[10,181,.04],[10,null,.09]])
+  assert.equal(shouldRetainRepairCadence(...args),false);
 const clean = normalizeMetrics(raw);
 assert.equal(clean.availableVideoBudgetBps, 1540000);
 const first = observeSpeech(null, {...raw, loss: 0.1});
@@ -40,6 +100,30 @@ for (const patch of [{bwe:60000},{bwe:110000},{smoothedSpeechLoss:0.09,uplinkDel
   const slide=step(null,patch);
   assert.deepEqual([slide.mode,slide.cap,slide.fps],[Mode.SLIDE,16000,2]);
 }
+// Field Windows/Android: a paused camera may release only after independently
+// verified speech recovery; a perfect publisher ratio alone cannot override
+// an adverse speech report. Null is absence, never zero-loss evidence.
+const fieldHold=step(null,{smoothedSpeechLoss:.12,uplinkDeliveryRatio:.85,
+  admission:{tier:1,paused:false,sustained:true,rawLoss:.12}});
+assert.equal(fieldHold.mode,Mode.HOLD);
+const fieldRecovered=step(fieldHold,{smoothedSpeechLoss:.0058,uplinkDeliveryRatio:1,
+  admission:{tier:1,paused:true,sustained:false,rawLoss:0}});
+assert.equal(fieldRecovered.mode,Mode.BASE);assert.equal(fieldRecovered.held,false);
+for(const ratio of [.88,1,null]){
+  const adverse=step(fieldHold,{smoothedSpeechLoss:.09,uplinkDeliveryRatio:ratio,
+    admission:{tier:1,paused:true,sustained:true,rawLoss:.09}});
+  assert.equal(adverse.tier,0);assert.equal(adverse.mode,Mode.HOLD);
+}
+assert.equal(step(null,{smoothedSpeechLoss:.09,uplinkDeliveryRatio:1,
+  admission:{tier:1,paused:true,sustained:true,rawLoss:.09}}).tier,0);
+let decay=observeSpeech(null,{...raw,loss:.114});
+for(let i=1;i<=15;i++)decay=observeSpeech(decay,{...raw,now:raw.now+i*1000,loss:0});
+assert.equal(decay.loss,0);
+const visiblePlan={targetTier:3,videoCapBps:700000,cpuLimited:false,avgEncodeTimeMs:10,prevThermalStep:0};
+const hiddenPlan=applyDeviceThermalAndVisibilityGuard({...visiblePlan,documentHidden:true});
+assert.equal(hiddenPlan.tier,0);assert.equal(hiddenPlan.videoCapBps,0);
+assert.equal(hiddenPlan.reason,"pocket-hidden-audio-only");
+assert.equal(applyDeviceThermalAndVisibilityGuard({...visiblePlan,documentHidden:false}).tier,3);
 const base=step(null,{});
 assert.equal(base.mode,Mode.BASE);
 assert.equal(step(base,{now:19999}).mode,Mode.BASE);
@@ -103,6 +187,22 @@ assert.ok(expanded.payloadBps>=24000&&expanded.payloadBps<=100000);assert.equal(
 assert.equal(expanded.wire.requiredBps,expanded.wire.voiceBps+expanded.wire.payloadBps+expanded.wire.framingBps+expanded.wire.repairReserveBps);
 const wideHold=planVisualCadence({...wide,receiveHold:true});
 assert.equal(wideHold.wideFps,null);assert.equal(wideHold.payloadBps,24000);assert.ok(wideHold.lowFps<=6);
+// Observed clean direct route had an applied 64k residual picture at 5fps
+// because the cadence owner accepted exactly24k or >=80k, despite full
+// wire headroom for 15fps. The residual interval must not be a dead zone.
+const residualBudget=createCameraWireBudget({bwe:281316,voiceReserveBps:114240,overheadPerFrameBps:2560});
+const residual=planVisualCadence({...wide,budget:residualBudget,payloadBps:64000,boundedPicture:true});
+assert.equal(residual.wideFps,15);assert.equal(residual.payloadBps,64000);assert.equal(residual.wire.fits,true);
+assert.equal(residual.wire.requiredBps,220640);
+// A measured clean residual can buy only the cadence it actually fits.
+// This includes a paid 5–8fps fallback, with no silent 24k assumptions.
+const lowerResidual=planVisualCadence({...wide,payloadBps:64000,boundedPicture:true,budget:createCameraWireBudget({bwe:180000,voiceReserveBps:100000,overheadPerFrameBps:2560})});
+assert.ok(lowerResidual.wideFps>=5&&lowerResidual.wideFps<=8);
+assert.ok(lowerResidual.payloadBps>=24000&&lowerResidual.payloadBps<64000);assert.equal(lowerResidual.wire.fits,true);
+const noResidualProof=planVisualCadence({...wide,budget:residualBudget,payloadBps:64000,boundedPicture:true,wideAdmitted:false});
+assert.equal(noResidualProof.wideFps,null);assert.equal(noResidualProof.lowFps,5);
+const residualHold=planVisualCadence({...wide,budget:residualBudget,payloadBps:64000,boundedPicture:true,receiveHold:true});
+assert.equal(residualHold.wideFps,null);assert.equal(residualHold.payloadBps,24000);assert.ok(residualHold.lowFps<=6);
 const paused=planVisualCadence({...wide,target:0,baseAdmitted:true,wideAdmitted:true});
 assert.equal(paused.wideFps,null);assert.equal(paused.lowFps,5);assert.equal(paused.wire,null);assert.equal(paused.recovery,null);
 const unknown=planVisualCadence({...planInput,budget:createCameraWireBudget({bwe:NaN,voiceReserveBps:115200,overheadPerFrameBps:2560}),startupAdjustment:true});

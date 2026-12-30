@@ -94,6 +94,19 @@ export function createCameraWireBudget({bwe, voiceReserveBps, overheadPerFrameBp
   return Object.freeze({maxFps, payloadRoom, ledger});
 }
 
+// Retain a smaller version of a currently owned base camera only when
+// the full framing/repair ledger pays for it. The caller supplies the
+// existing owner's eligibility; this is a budget plan, not admission.
+export function planConstrainedCamera(budget, upperPayload = 24000, returning = false) {
+  const fps = 5, share = returning ? WIRE_ADMIT_SHARE : WIRE_HOLD_SHARE;
+  if (!Number.isFinite(upperPayload) || upperPayload < 8000) return null;
+  const room = budget.payloadRoom(share, fps);
+  const payloadBps = Math.min(24000, Math.floor(upperPayload / 8000) * 8000, room);
+  if (!Number.isFinite(payloadBps) || payloadBps < 8000) return null;
+  const wire = budget.ledger(share, payloadBps, fps);
+  return wire.fits ? {payloadBps, fps, wire} : null;
+}
+
 // Single budget contract: admitting a stopped camera needs more headroom
 // than retaining an active one, with all wire costs accounted for.
 export function evaluateBaseCameraWire({
@@ -583,6 +596,46 @@ export function stableTier(current, candidate, readySince, now, fastReadyAt = []
   return candidate;
 }
 
+// A selected pair can expose prolonged ICE consent checks even though an
+// already sending camera has current, authenticated, bidirectional speech.
+// Renew the existing floor on actual observations, not the number of
+// "in-progress" labels. Never use this proof for startup, promotion, a new
+// sender or a changed/broken route. The own-leg consent horizon is the
+// existing six-second bound; each camera observation also needs new media
+// and a new exact publisher interval.
+export function activeCameraConsentProof(raw, evidence, localAudioHealthy) {
+  const c = raw.cameraConsent, receive = c?.receive;
+  if (!c?.activeBase || raw.pair !== "in-progress" || !raw.pairId || raw.pairChanged ||
+      raw.repair && raw.repair.pairId !== raw.pairId || raw.dtls !== "connected" ||
+      !["connected", "completed"].includes(raw.ice) || !raw.audioSender || !raw.videoSender ||
+      raw.audioSender !== raw.previousAudioSender || raw.videoSender !== raw.previousVideoSender ||
+      !localAudioHealthy || !c.freshPlayout || c.queuePressure || c.lossUncertain ||
+      !c.authenticatedAudioProgress || !c.encryptedAudioProgress || !c.encodedVideoProgress ||
+      !c.remoteFresh || c.remoteEcho || !Number.isFinite(c.remoteLoss) || c.remoteLoss < 0 ||
+      c.remoteLoss >= 0.08 || !Number.isFinite(c.concealedPct) || c.concealedPct >= 10 ||
+      !Number.isFinite(c.jbMs) || c.jbMs >= 300 || !receive?.exact ||
+      !Number.isInteger(receive.received) || receive.received < 10 ||
+      !Number.isInteger(receive.lost) || receive.lost < 0 ||
+      receive.lost / (receive.received + receive.lost) > 0.08 ||
+      !Number.isFinite(receive.elapsed) || receive.elapsed < 700 || receive.elapsed > 1500)
+    return false;
+  const since = c.previousAt;
+  if (!Number.isFinite(since) || !Number.isFinite(raw.now) || raw.now - since < 700 ||
+      raw.now - since > 1500 || !Number.isSafeInteger(c.responses) ||
+      !Number.isSafeInteger(c.previousResponses) || c.previousResponses < 0 || c.responses < c.previousResponses)
+    return false;
+  const consentAt = c.responses > c.previousResponses ? raw.now : c.lastConsentAt;
+  if (!Number.isFinite(consentAt) || consentAt <= 0 || raw.now < consentAt || raw.now - consentAt > 6000)
+    return false;
+  const sample = evidence?.sample;
+  return !!evidence?.measured && evidence.primaryRatio >= 0.92 &&
+    ["publisher", "motion", "fast"].includes(evidence.source) &&
+    Number.isInteger(sample?.sent) && sample.sent >= 12 &&
+    Number.isInteger(sample?.received) && sample.received <= sample.sent &&
+    sample.received / sample.sent >= 0.92 && Number.isFinite(sample.at) &&
+    sample.at > since && sample.at <= raw.now && raw.now - sample.at <= 450;
+}
+
 export function normalizeMetrics(raw, speech = observeSpeech(raw.previousSpeech, raw),
     evidence = readPublisherDelivery({now: raw.now, routeSince: raw.repair ? raw.repair.at : null,
       routeMatches: !raw.repair || raw.repair.pairId === raw.pairId,
@@ -591,19 +644,20 @@ export function normalizeMetrics(raw, speech = observeSpeech(raw.previousSpeech,
   const inProgress = raw.pair === "in-progress";
   const verified = inProgress && raw.repair?.kind === "handover" &&
     raw.repair.pairId === raw.pairId && uplinkDeliveryRatio >= 0.90;
-  const routeAlive = !!raw.pairId && !raw.pairChanged && raw.dtls === "connected" &&
-    ["connected", "completed"].includes(raw.ice) && (raw.pair === "succeeded" || verified) &&
-    !!raw.audioSender && raw.audioSender === raw.previousAudioSender &&
-    !!raw.videoSender && raw.videoSender === raw.previousVideoSender;
   const localAudioHealthy = (raw.playoutHealth ?? evaluateLocalAudioHealth({
     playout: raw.playout, queuePressure: raw.queuePressure, concealedPct: raw.concealed,
     jbMs: raw.jbMs, prevBadPlayoutTicks: raw.prevBadPlayoutTicks,
   })).healthy;
+  const activeConsentHold = activeCameraConsentProof(raw, evidence, localAudioHealthy);
+  const routeAlive = !!raw.pairId && !raw.pairChanged && raw.dtls === "connected" &&
+    ["connected", "completed"].includes(raw.ice) && (raw.pair === "succeeded" || verified || activeConsentHold) &&
+    !!raw.audioSender && raw.audioSender === raw.previousAudioSender &&
+    !!raw.videoSender && raw.videoSender === raw.previousVideoSender;
   const budget = evaluateMediaWireBudget({bwe: raw.bwe, share: raw.share ?? 0.8,
     voiceReserveBps: raw.voiceWireBps, videoPayloadBps: 0, framingBps: 0, repairReserveBps: 0});
   return { routeAlive, localAudioHealthy, uplinkDeliveryRatio, smoothedSpeechLoss: speech.loss,
     availableVideoBudgetBps: Number.isFinite(budget.headroomBps) ? Math.max(0, budget.headroomBps) : 0,
-    now: raw.now, bwe: raw.bwe, inProgress };
+    now: raw.now, bwe: raw.bwe, inProgress, activeConsentHold };
 }
 
 // The browser supplies its existing startup, probing and encoder limits as an
@@ -656,6 +710,19 @@ export function primedCadenceLimit({speechLoss, fast, publisher, primeAt, concea
   return 5;
 }
 
+// Two frame opportunities plus one RTT is a conservative repair planning
+// estimate, not proof of actual presentation latency. Retain (never earn)
+// an 8–10 fps base when dropping to five would itself exceed the existing
+// 500 ms continuity envelope. The caller must independently verify speech,
+// current sender/route, delivery and the complete framing/repair budget.
+export function shouldRetainRepairCadence(appliedFps, rttMs, videoLoss) {
+  const hardGapMs = 500;
+  return Number.isFinite(appliedFps) && appliedFps >= 8 && appliedFps <= 10 &&
+    Number.isFinite(rttMs) && rttMs >= 0 && Number.isFinite(videoLoss) &&
+    videoLoss >= 0.08 && videoLoss < 0.20 &&
+    2 * 1000 / 5 + rttMs > hardGapMs && 2 * 1000 / appliedFps + rttMs <= hardGapMs;
+}
+
 // Loss may preserve a cadence the encoder already achieved, never raise it.
 function baseCadenceRequest({repairing, appliedFps, videoLoss, speechLoss, moderateReceive, preserveProvenHigh = false}) {
   if (!Number.isFinite(videoLoss) || videoLoss < 0) return null;
@@ -676,15 +743,25 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
     motionCadence, motionCeiling = 5, motionRetainOnly, cadenceAdmission,
     moderateReceive, receiveOnly, directional, startupUnobserved,
     baseEvidence, primedLimit = 5, startupAdjustment, receiveHold, verifiedTcpReturn,
-    wideAdmitted, wideFallbackCap = 24000, rttMs = null}) {
+    wideAdmitted, wideFallbackCap = 24000, rttMs = null, constrainedHold = false, constrainedReturn = false}) {
+  if (constrainedHold && target === 1) {
+    // Reprice after the actual Opus plan. The provisional owner choice
+    // cannot spend a byte that the final framing ledger cannot cover.
+    const plan = planConstrainedCamera(budget, payloadBps, constrainedReturn);
+    const localRouteRttMs = Number.isFinite(rttMs) && rttMs >= 0 ? rttMs : null;
+    return {lowFps: plan?.fps ?? 0, wideFps: null, payloadBps: plan?.payloadBps ?? 0, baseFps: 0,
+      startupAdjustmentFps: 0, mode: plan ? constrainedReturn ? "constrained-return" : "constrained-continuity" : "constrained-unfit",
+      wire: plan?.wire ?? null, recovery: plan ? {frameIntervalMs: 200, localRouteRttMs,
+        framePlusRttEstimateMs: localRouteRttMs === null ? null : 200 + localRouteRttMs} : null};
+  }
   const applied = Number.isFinite(appliedFps) && appliedFps > 0 ? appliedFps : 5;
   const baseEligible = target === 1 && baseAdmitted === true && payloadBps === 24000;
   const wideEligible = target === 1 && wideAdmitted === true && (payloadBps === null ||
-    Number.isFinite(payloadBps) && payloadBps >= 80000 && payloadBps <= 100000);
+    Number.isFinite(payloadBps) && payloadBps > 24000 && payloadBps <= 100000);
   const holdOnly = !!(receiveHold || mixedBase || sparseVideoRetained || startupVideoHold);
   // The wide path reserves at least the existing admitted 24k payload, then
   // allocates optional detail only after frame overhead has been charged.
-  const payload = target === 1 && Number.isFinite(payloadBps) && payloadBps < 80000 ? payloadBps : 24000;
+  const payload = !wideEligible && target === 1 && Number.isFinite(payloadBps) && payloadBps < 80000 ? payloadBps : 24000;
   const request = (mode, share, ceiling) => ({mode, share,
     fps: budget.maxFps(share, ceiling, payload)});
   const retain = (mode, share, ceiling) => ({...request(mode, share, ceiling),
@@ -738,8 +815,14 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
   if (wideEligible && !holdOnly) {
     const fps = budget.maxFps(0.8, earnedCadence);
     const room = budget.payloadRoom(0.8, fps);
-    if (fps > 8 && room >= 24000) {
+    if (room >= 24000) {
+      // Any residual cap can trade optional detail for a completely priced
+      // frame cadence. Do not lose that admission merely because the result
+      // is between the base and the former 80k detail boundary.
       wideFps = fps; finalPayload = Math.min(payloadBps ?? wideFallbackCap, room);
+    } else {
+      // No new high cadence can be justified without even the base floor.
+      selected = emergency;
     }
   }
   if (holdOnly && wideEligible) finalPayload = 24000;

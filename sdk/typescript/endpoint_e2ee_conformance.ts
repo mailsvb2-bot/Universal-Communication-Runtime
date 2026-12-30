@@ -1704,6 +1704,13 @@ const admissionCode = browser.slice(
 );
 assert.ok(captureStopCode.startsWith("function stopLocalCapture(){"));
 assert.ok(admissionCode.startsWith("async function activateAdmittedMedia(){"));
+// The heartbeat now classifies ordinary transport interruption before deciding
+// whether to preserve a live peer. Load the real shared classifier, not a stub.
+const heartbeatClassifierCode = browser.slice(
+  browser.indexOf("function ucrTransientControlFailure("),
+  browser.indexOf("async function api("),
+);
+assert.ok(heartbeatClassifierCode.startsWith("function ucrTransientControlFailure("));
 const stoppedPhysical: string[] = [];
 const makePhysicalStream = () => ({
   getTracks: () => [
@@ -1745,7 +1752,7 @@ const admissionCtx: Record<string, any> = {
   api: async () => {throw new Error("unexpected network request");},
 };
 runInNewContext(
-  activationStageFixture + mlsSnippet + "\n" + switchOwnerCode + captureStopCode + "\n" + admissionCode +
+  activationStageFixture + mlsSnippet + "\n" + switchOwnerCode + captureStopCode + "\n" + heartbeatClassifierCode + "\n" + admissionCode +
   "\nthis.admission = applyAdmissionState;" +
   "\nthis.heartbeat = heartbeat; this.joinConference = join;" +
   "\nthis.activateAdmitted = activateAdmittedMedia;",

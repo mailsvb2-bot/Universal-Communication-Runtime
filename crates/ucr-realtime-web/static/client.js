@@ -200,6 +200,16 @@ function suspendDirectNetworkMedia(generation){
   ucrActiveHeartbeatProbe=null;
   clearTimeout(heartbeatWatchdog);heartbeatWatchdog=null;heartbeatInFlight=false;
   if(alreadySuspended&&!mediaActive)return true;
+  // Count actual replacement attempts without authenticated playout, not
+  // the number of failed heartbeat probes or elapsed wall-clock time. An
+  // SDP answer is NOT an observed return of speech. Keep admission probing
+  // independent of local offer/capture backoff while a mobile tab is hidden.
+  const now=Date.now(),old=suspendDirectNetworkMedia.restoreBudget;
+  const priorMedia=typeof peer!=="undefined"&&peer?.__ucrNativeHealth?.audio?.playout?.lastPlayoutAt;
+  const budget=old?.generation===generation&&!Number.isFinite(priorMedia)?old:{generation,starts:0,nextAt:0};
+  budget.nextAt=budget.starts>0&&typeof document!=="undefined"&&document.hidden?
+    now+[4000,8000,15000][Math.min(2,budget.starts-1)]:0;
+  suspendDirectNetworkMedia.restoreBudget=budget;
   ucrArchiveDiagnostics("network-suspension",true);
   if(typeof ucrRememberRecoveryDevices==="function")ucrRememberRecoveryDevices();
   mediaActive=false;
@@ -231,6 +241,12 @@ async function recoverSuspendedDirectMedia(generation,data,request){
     await applyAdmissionState(data.admission_state);
     return true;
   }
+  const budget=suspendDirectNetworkMedia.restoreBudget;
+  if(budget?.generation===generation&&typeof document!=="undefined"&&document.hidden&&Date.now()<budget.nextAt){
+    // This admitted heartbeat remains real. Do not start a new offer in a
+    // repeatedly frozen hidden tab until its bounded local restore window.
+    return true;
+  }
   // Close the exact old offer before allocating its replacement. A rejected
   // Close is not permission to start another offer with the same bearer.
   const result=await closeServerPeer();
@@ -243,6 +259,7 @@ async function recoverSuspendedDirectMedia(generation,data,request){
   // Release only this exact verified heartbeat. Capture/negotiation owners
   // have their own generation fences if the network drops again.
   const suspendedSince=suspendDirectNetworkMedia.since;
+  if(budget?.generation===generation)budget.starts++;
   suspendDirectNetworkMedia.generation=null;
   await applyAdmissionState(data.admission_state);
   if(!current()||!mediaActive||suspendDirectNetworkMedia.generation===generation)return true;
@@ -251,11 +268,32 @@ async function recoverSuspendedDirectMedia(generation,data,request){
   return true;
 }
 let ucrLastHeartbeatOkAt=0;
+let ucrLastHeartbeatOkGeneration=null;
+let ucrHeartbeatCadenceMs=15000;
 let ucrHeartbeatController=null;
 let ucrHeartbeatDeadlineAt=0;
 let ucrActiveHeartbeatProbe=null;
 let ucrHeartbeatBackoff={generation:-1,until:0};
 const UCR_ROUTE_PROBE_MS=2500;
+// A failed HTTPS heartbeat is not evidence that the encrypted RTP leg died.
+// Only the CURRENT native peer's actual authenticated playout can carry an
+// ordinary transient failure into the existing, absolute authorization budget.
+// Offline, a retired peer, stale stats and explicit denial never qualify.
+function ucrContinuationHeartbeatDeadline(generation,now,requestDeadline){
+  if(!joinedDirectMediaLifetime()||!mediaActive||!e2eeAdapterReady||
+     typeof navigator==="undefined"||navigator.onLine!==true||
+     ucrLastHeartbeatOkGeneration!==generation||!ucrLastHeartbeatOkAt||
+     now<ucrLastHeartbeatOkAt||typeof peer==="undefined"||!peer||
+     peer.connectionState!=="connected"||
+     !["connected","completed"].includes(peer.iceConnectionState))return null;
+  const h=peer.__ucrNativeHealth,a=h?.audio,at=a?.playout?.lastPlayoutAt,last=h?.last;
+  if(!h||!a?.freshPlayout||a.recvStalled||!Number.isFinite(at)||now<at||now-at>UCR_ROUTE_PROBE_MS||
+     !last||last.dtls!=="connected"||last.pair!=="succeeded"||
+     !Number.isFinite(last.consentAgeMs)||last.consentAgeMs<0||last.consentAgeMs+now-at>6000||
+     !(last.openedAudioDelta>0))return null;
+  const deadline=Math.min(requestDeadline,ucrLastHeartbeatOkAt+ucrHeartbeatCadenceMs+HEARTBEAT_AUTH_TIMEOUT_MS);
+  return now<deadline?deadline:null;
+}
 function ucrReprobeSuspendedNow(reason){
   const generation=sessionLifecycleGeneration;
   if(!sessionActive||(typeof navigator!=="undefined"&&!navigator.onLine))return false;
@@ -355,6 +393,7 @@ async function heartbeat(){
     ucrHeartbeatController=null;ucrHeartbeatDeadlineAt=0;
     if(routeProbe&&ucrActiveHeartbeatProbe===routeProbe)ucrActiveHeartbeatProbe=null;
     ucrLastHeartbeatOkAt=Date.now();
+    ucrLastHeartbeatOkGeneration=generation;
     // The response has arrived: a slow local device must not be reported as
     // a failed HTTP authorization. Bound restoration separately, using the
     // same request and lifecycle fence. Never extend a local-room grant.
@@ -411,7 +450,21 @@ async function heartbeat(){
       await renewLocalRoomGrant();
       if(!current()||(sessionActive&&Date.now()<claims.expires))return;
     }
-    if(current())throw error;
+    if(current()){
+      // Field: a hidden phone had fresh encrypted audio and consent, but one
+      // 107 ms HTTPS transport error immediately stopped its tracks. Reuse
+      // the same route-probe owner instead of destroying a live peer. The
+      // original request watchdog and last admitted heartbeat bound the retry.
+      if(!routeProbe&&!suspended&&ucrTransientControlFailure(error)){
+        const failedAt=Date.now();
+        const deadline=ucrContinuationHeartbeatDeadline(generation,failedAt,now+networkBudget);
+        if(deadline!==null&&!ucrActiveHeartbeatProbe){
+          ucrActiveHeartbeatProbe={generation,attempt:0,deadline,retryAt:failedAt};
+          ucrRecordDiagnostic("HTTPS heartbeat interrupted; retaining current encrypted RTP within authorization deadline","lifecycle");
+        }
+      }
+      throw error;
+    }
   }finally{
     if(ucrHeartbeatController===controller){ucrHeartbeatController=null;ucrHeartbeatDeadlineAt=0;}
     if(generation===sessionLifecycleGeneration&&request===heartbeatRequestGeneration){
@@ -743,6 +796,7 @@ async function join(){
     }
     if(data.expires_at_unix_ms)ui.expires.textContent=new Date(data.expires_at_unix_ms).toLocaleTimeString();
     const interval=Math.max(5000,Number(data.heartbeat_interval_ms||15000));
+    ucrHeartbeatCadenceMs=interval;
     heartbeatTimer=setInterval(ucrHeartbeatTick,interval);
     await applyAdmissionState(data.admission_state);
   }catch(e){
@@ -3198,7 +3252,9 @@ window.addEventListener("online",()=>{
 document.addEventListener("visibilitychange",()=>{
   if(!document.hidden&&sessionActive&&!mediaActive&&suspendDirectNetworkMedia.generation===sessionLifecycleGeneration){
     const generation=sessionLifecycleGeneration;
-    heartbeat().catch(e=>ucrHandleHeartbeatFailure(generation,e));
+    const budget=suspendDirectNetworkMedia.restoreBudget;
+    if(budget?.generation===generation)budget.nextAt=0;
+    if(!ucrReprobeSuspendedNow("page visible"))heartbeat().catch(e=>ucrHandleHeartbeatFailure(generation,e));
   }
   if(!document.hidden&&sessionActive&&mediaActive){
     resumeRoomAudio(window.ucrLocalRoomAudioContext);

@@ -284,6 +284,63 @@ await check("B02: bounded failed HTTPS attempts do not tear down still-authorize
   assert.equal(c.mediaActive,true);assert.equal(timers.size,0);
 });
 
+await check("Field 29 Dec: ordinary HTTPS interruption keeps the proven current RTP leg within its original budget",async()=>{
+  const c=heartbeatContext();let now=10000,writes=0,stops=0,timerId=0,applied=0;
+  const timers=new Map(),settle=async()=>{for(let n=0;n<16;n++)await Promise.resolve();};
+  c.Date={now:()=>now};c.Math={min:Math.min,max:Math.max,floor:Math.floor,random:()=>0};
+  c.mediaActive=true;c.ucrRecordDiagnostic=()=>{};c.syncReceiveSubscriptions=async()=>{};
+  c.setTimeout=(fn,ms)=>{timers.set(++timerId,{fn,at:now+ms});return timerId;};
+  c.clearTimeout=id=>timers.delete(id);
+  c.suspendDirectNetworkMedia=Object.assign(()=>{stops++;c.mediaActive=false;return true;},{generation:null});
+  c.applyMediaPolicy=async()=>{applied++;};
+  c.api=async()=>{
+    writes++;
+    if(writes===2)throw Object.assign(new Error("network error"),{name:"TimeoutError"});
+    return {json:async()=>({ok:true,code:"alive",admission_state:"admitted",media_policy:{}})};
+  };
+  vm.runInNewContext(section("function ucrHeartbeatTick(){","// Canonical Device registration"),c);
+  await c.hb();assert.equal(applied,1);
+  now=25022;c.e2eeAdapterReady=true;
+  c.peer={connectionState:"connected",iceConnectionState:"connected",__ucrNativeHealth:{
+    audio:{freshPlayout:true,recvStalled:false,playout:{lastPlayoutAt:now-127}},
+    last:{dtls:"connected",pair:"succeeded",consentAgeMs:2001,openedAudioDelta:45}}};
+  c.ucrHeartbeatTick();await settle();
+  assert.equal(stops,0,"a transport error alone must not destroy working encrypted audio");
+  assert.equal(c.mediaActive,true);assert.equal(timers.size,1);
+  const [[id,timer]]=[...timers];assert.equal(timer.at,now+1000);
+  now=timer.at;timers.delete(id);timer.fn();await settle();
+  assert.equal(writes,3);assert.equal(applied,2);assert.equal(stops,0);assert.equal(timers.size,0);
+});
+await check("Field: ordinary heartbeat retry cannot use stale/replaced media or outlive prior authorization",async()=>{
+  for(const caseName of ["stale","no-open","no-consent","offline","new-peer","expired","denied","budget"]){
+    const c=heartbeatContext();let now=10000,stops=0,ended=0,timerId=0,writes=0;
+    const timers=new Map(),settle=async()=>{for(let n=0;n<16;n++)await Promise.resolve();};
+    c.Date={now:()=>now};c.Math={min:Math.min,max:Math.max,floor:Math.floor,random:()=>0};
+    c.mediaActive=true;c.ucrRecordDiagnostic=()=>{};c.syncReceiveSubscriptions=async()=>{};
+    c.endUnverifiedMedia=()=>{ended++;};
+    c.setTimeout=(fn,ms)=>{timers.set(++timerId,{fn,at:now+ms});return timerId;};c.clearTimeout=id=>timers.delete(id);
+    c.suspendDirectNetworkMedia=Object.assign(()=>{stops++;c.mediaActive=false;return true;},{generation:null});
+    c.api=async()=>{if(++writes===1)return {json:async()=>({ok:true,code:"alive",admission_state:"admitted",media_policy:{}})};
+      if(caseName==="offline"){c.navigator.onLine=false;}
+      if(caseName==="denied")throw Object.assign(new Error("forbidden"),{status:403});
+      throw Object.assign(new Error("network"),{name:"TimeoutError"});};
+    vm.runInNewContext(section("function ucrHeartbeatTick(){","// Canonical Device registration"),c);
+    await c.hb();now=caseName==="expired"?38000:25022;c.e2eeAdapterReady=true;
+    c.peer={connectionState:"connected",iceConnectionState:"connected",__ucrNativeHealth:{
+      audio:{freshPlayout:true,recvStalled:false,playout:{lastPlayoutAt:now-(caseName==="stale"?3000:127)}},
+      last:{dtls:"connected",pair:"succeeded",consentAgeMs:caseName==="no-consent"?6001:2001,openedAudioDelta:caseName==="no-open"?0:45}}};
+    if(caseName==="new-peer")delete c.peer.__ucrNativeHealth;
+    c.ucrHeartbeatTick();await settle();
+    if(caseName==="budget"){
+      assert.equal(stops,0);assert.equal(timers.size,1);
+      // A hung tab can wake after the absolute deadline; no late retries.
+      const [[id,timer]]=[...timers];now=37000;timers.delete(id);timer.fn();await settle();
+      assert.equal(stops,1);assert.equal(writes,2);
+    }else if(caseName==="denied"){assert.equal(ended,1);assert.equal(stops,0);}
+    else{assert.equal(stops,1,caseName);assert.equal(timers.size,0);}
+  }
+});
+
 await check("diagnostics: resume duration",async()=>{
   const c={window:{__ucrRecoveryTotals:{}},Date};
   vm.runInNewContext(section("function ucrCountRecovery(kind,reason){","\n}\n")+"\n}\n"+section("function ucrRecordResume(since){","\n}\n")+"\n}\nthis.r=ucrRecordResume;",c);
