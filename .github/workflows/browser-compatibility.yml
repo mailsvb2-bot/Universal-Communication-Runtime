@@ -457,7 +457,7 @@ jobs:
           command -v turnserver
           command -v certutil
           python3 -m tools.field_trace.matrix --directory "$RUNNER_TEMP/field-trace" --sha "$GITHUB_SHA" --shard "$TRACE_SHARD" --native-sdk-dir "$RUNNER_TEMP/field-trace-native-sdk"
-      - name: Paired speech repair experiment on the same variable-network profile
+      - name: Paired speech repair experiments on variable and severe networks
         if: ${{ !cancelled() && matrix.shard == 'variable' && steps.native_sdk.outcome == 'success' }}
         timeout-minutes: 12
         shell: bash
@@ -465,7 +465,11 @@ jobs:
           set -euo pipefail
           export PYTHONPATH="$RUNNER_TEMP/driver"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          python3 -m tools.field_trace.repair_experiment --directory "$RUNNER_TEMP/field-trace/repair-experiment" --sha "$GITHUB_SHA" --native-sdk-dir "$RUNNER_TEMP/field-trace-native-sdk"
+          rc=0
+          for profile in udp-variable-both udp-5-180-2; do
+            python3 -m tools.field_trace.repair_experiment --directory "$RUNNER_TEMP/field-trace/repair-$profile" --sha "$GITHUB_SHA" --native-sdk-dir "$RUNNER_TEMP/field-trace-native-sdk" --profile "$profile" || rc=1
+          done
+          exit "$rc"
       - name: Upload synthetic diagnostic timelines (not production or physical acceptance)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

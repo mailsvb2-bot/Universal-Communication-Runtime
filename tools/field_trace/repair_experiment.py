@@ -12,6 +12,7 @@ import subprocess
 from tools.field_trace.matrix import profiles, run_case, expected_switches, bounded_number, REPAIR_COUNTERS
 
 PROFILE = "udp-variable-both"
+PROFILES = (PROFILE, "udp-5-180-2")
 # Fixed alternating order (ABBA) limits runner warm-up bias. The loss shaper is
 # deterministic by packet ordinal; a repair may change later packet ordinals,
 # so these are paired impairment settings, not identical packet losses.
@@ -75,7 +76,9 @@ def summarize_case(label, variant, directory, result, sha):
     return row
 
 
-def experiment(directory, sha, sdk_dir, run=run_case):
+def experiment(directory, sha, sdk_dir, run=run_case, profile=PROFILE):
+    if profile not in PROFILES:
+        raise ValueError("unapproved paired impairment profile")
     if (not directory.is_absolute() or directory.exists() or directory.is_symlink()
             or directory.parent.resolve() != directory.parent):
         raise ValueError("experiment requires a new absolute directory under a non-symlink parent")
@@ -84,10 +87,10 @@ def experiment(directory, sha, sdk_dir, run=run_case):
     for order, variant in enumerate(VARIANTS, 1):
         target = directory / f"{order:02d}-{'repair-on' if variant else 'repair-off'}"
         try:
-            result = run(PROFILE, target, profiles()[PROFILE], sha, sdk_dir=sdk_dir, repair_audio=variant)
-            row = summarize_case(PROFILE, variant, target, result, sha)
+            result = run(profile, target, profiles()[profile], sha, sdk_dir=sdk_dir, repair_audio=variant)
+            row = summarize_case(profile, variant, target, result, sha)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
-            row = {"profile": PROFILE, "repair_enabled": variant, "error_class": type(error).__name__,
+            row = {"profile": profile, "repair_enabled": variant, "error_class": type(error).__name__,
                    "actual_media": False, "complete_numeric": False, "counters": None}
         rows.append(row)
     treated = [row for row in rows if row["repair_enabled"]]
@@ -103,7 +106,7 @@ def experiment(directory, sha, sdk_dir, run=run_case):
     all_numeric = all(row["complete_numeric"] for row in rows)
     all_qoe_passed = all(row.get("fixture_result", {}).get("passed") is True for row in rows)
     result = {"schema": "ucr-speech-repair-paired-experiment-v1", "source_sha": sha,
-              "profile": PROFILE, "physical_acceptance": False, "trials": rows,
+              "profile": profile, "physical_acceptance": False, "trials": rows,
               "actual_media_complete": actual, "treatment_observed": treatment_observed,
               "baseline_repair_off_confirmed": baseline_clean, "complete_numeric": all_numeric,
               "all_qoe_passed": all_qoe_passed,
@@ -121,6 +124,7 @@ def main():
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--native-sdk-dir", type=Path, required=True)
+    parser.add_argument("--profile", choices=PROFILES, required=True)
     args = parser.parse_args()
     if (not re.fullmatch(r"[a-f0-9]{40}", args.sha)
             or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != args.sha):
@@ -129,7 +133,7 @@ def main():
             or args.native_sdk_dir.resolve(strict=True) != args.native_sdk_dir
             or not args.native_sdk_dir.is_dir()):
         parser.error("exact isolated SDK artifact directory required")
-    summary = experiment(args.directory, args.sha, args.native_sdk_dir)
+    summary = experiment(args.directory, args.sha, args.native_sdk_dir, profile=args.profile)
     print(json.dumps({key: value for key, value in summary.items() if key != "trials"}))
     return 0 if summary["passed"] else 1
 

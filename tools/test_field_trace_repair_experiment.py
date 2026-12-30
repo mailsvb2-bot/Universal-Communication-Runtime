@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from tools.field_trace.matrix import audio_repair_observation, environment, expected_switches
-from tools.field_trace.repair_experiment import PROFILE, VARIANTS, experiment
+from tools.field_trace.repair_experiment import PROFILE, PROFILES, VARIANTS, experiment
 
 
 class SpeechRepairExperimentTests(unittest.TestCase):
@@ -22,6 +22,15 @@ class SpeechRepairExperimentTests(unittest.TestCase):
         for invalid in ("", row + "\n" + row, row.replace("written: 2", "written: 4"),
                         row.replace("lost: 20", "lost: -20"), row.replace("received: 201", "received: 888888888888888888888")):
             self.assertIsNone(audio_repair_observation(invalid, True)["counters"])
+
+    def test_only_two_approved_profiles_and_each_has_its_own_expected_turns(self):
+        for profile in PROFILES:
+            self.assertTrue(expected_switches(profile))
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "experiment"
+            with self.assertRaises(ValueError):
+                experiment(directory, "a"*40, Path(tmp), profile="unapproved")
+            self.assertFalse(directory.exists())
 
     def test_paired_experiment_has_exact_order_and_fails_closed_without_actual_treatment(self):
         sha = "a"*40
