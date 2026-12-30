@@ -47,6 +47,10 @@ test('manual start, exact original source point, allowlisted typed values, no tr
     downlinkIntervalPresent:true,downlinkExpected:50,downlinkLost:2,downlinkIntervalMatches:false,subscriberPostPause:false,
     receiverId:'SUPERSECRET',serial:'SUPERSECRET'});
   trace.point('speechPauseEvidence',{speechPauseReason:'SUPERSECRET'});
+  trace.point('floorOwnerObserved',{ownerPhase:'active',floorOwnerStatus:'unobserved',speechOwnerContext:true,ownerAgeMs:1000,provedFps:10,ownerAnchor:true,publisherGeneration:'SUPERSECRET'});
+  trace.point('floorOwnerCommitted',{ownerPhase:'speech',ownerAgeMs:0,provedFps:10,enteringAudioOnly:true,pausedSpeechCamera:true,cameraSettled:true,targetTier:0,ownerAnchor:true,veto:'local-speech'});
+  trace.point('cadenceEvidence',{visualMode:'constrained-return',cadenceBlock:'speech-report',priorAppliedFps:5,chosenFps:10,roomFps:15,receiptCurrent:true,returnCadence:10,wireFits:true,trackId:'SUPERSECRET'});
+  trace.point('cadenceEvidence',{visualMode:'SUPERSECRET',cadenceBlock:'SUPERSECRET'});
   trace.diagnostic('Network suspension; secret: SUPERSECRET','lifecycle');
   trace.sample({samples:7,last:{bweKbps:265,rttMs:180,sourceVideoDelta:3,encodedVideoDelta:0,sealedVideoDelta:0,openedVideoDelta:2,openedAudioDelta:45,cameraIntent:true,videoEncodingActive:false,pair:'succeeded',audioReportFresh:true,sfuAudioStallMs:0},audio:{freshPlayout:true,sampledNetEq:true,gapMs:100},quality:{appliedCameraCapBps:16000,videoFps:2,cameraArbiter:{baseVeto:'remote-speech'},videoSendDelayMs:12},video:{decodedFps:5},voice:{measuredWireBps:102522},neteq:{last:{concealedPct:4.68}}});
   assert.equal(trace.mark('wifi-to-mobile','before'),true);
@@ -80,6 +84,15 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   assert.equal(pauses[0].downlinkLost,2);assert.equal(pauses[0].downlinkIntervalMatches,false);assert.equal(pauses[1].speechPauseReason,undefined);
   assert.equal(pauses[0].receiverId,undefined);assert.equal(pauses[0].serial,undefined);
   for(const [row,anchor] of [[boundary,'const boundaryLossHold=speechBoundaryState.hold;'],[pauses[0],'const speechPauseReady=speechPauseProof.ok;']])
+    assert.equal(row.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf(anchor)).split('\n').length);
+  const observed=out.rows.find(r=>r.event==='floorOwnerObserved'),committed=out.rows.find(r=>r.event==='floorOwnerCommitted'),cadences=out.rows.filter(r=>r.event==='cadenceEvidence');
+  assert.equal(observed.ownerPhase,'active');assert.equal(observed.floorOwnerStatus,'unobserved');assert.equal(observed.provedFps,10);
+  assert.equal(observed.publisherGeneration,undefined);assert.equal(committed.ownerPhase,'speech');assert.equal(committed.pausedSpeechCamera,true);
+  assert.equal(cadences[0].visualMode,'constrained-return');assert.equal(cadences[0].chosenFps,10);assert.equal(cadences[0].trackId,undefined);
+  assert.equal(cadences[1].visualMode,undefined);assert.equal(cadences[1].cadenceBlock,undefined);
+  for(const [row,anchor] of [[observed,'const speechPauseAnchor=floorLifecycle?.kind==="active"?floorLifecycle:null;'],
+      [committed,'}else if(target!==0&&floorLifecycle?.kind!=="active")floorLifecycle=null;'],
+      [cadences[0],'cur.vRemoteLoss===null||cur.vRemoteLoss>=0.04?"video-report":"unproven-picture"};']])
     assert.equal(row.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf(anchor)).split('\n').length);
   const marked=out.rows.filter(r=>r.event==='scenario-marker');
   assert.equal(marked.length,6);assert.ok(marked.every(r=>r.source===null));

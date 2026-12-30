@@ -97,12 +97,18 @@ export function createCameraWireBudget({bwe, voiceReserveBps, overheadPerFrameBp
 // Retain a smaller version of a currently owned base camera only when
 // the full framing/repair ledger pays for it. The caller supplies the
 // existing owner's eligibility; this is a budget plan, not admission.
-export function planConstrainedCamera(budget, upperPayload = 24000, returning = false) {
-  const fps = 5, share = returning ? WIRE_ADMIT_SHARE : WIRE_HOLD_SHARE;
+export function planConstrainedCamera(budget, upperPayload = 24000, returning = false, returnCadenceCeiling = 5) {
+  const minimumFps = 5, share = returning ? WIRE_ADMIT_SHARE : WIRE_HOLD_SHARE;
   if (!Number.isFinite(upperPayload) || upperPayload < 8000) return null;
-  const room = budget.payloadRoom(share, fps);
+  const room = budget.payloadRoom(share, minimumFps);
   const payloadBps = Math.min(24000, Math.floor(upperPayload / 8000) * 8000, room);
   if (!Number.isFinite(payloadBps) || payloadBps < 8000) return null;
+  // Only a proved return can reuse a previously achieved cadence. Preserve
+  // the admitted payload first; any extra frame overhead must independently
+  // fit the same strict ledger. Ordinary wire holds/returns stay at five.
+  const ceiling = returning && Number.isFinite(returnCadenceCeiling)
+    ? Math.max(minimumFps, Math.min(10, Math.floor(returnCadenceCeiling))) : minimumFps;
+  const fps = budget.maxFps(share, ceiling, payloadBps);
   const wire = budget.ledger(share, payloadBps, fps);
   return wire.fits ? {payloadBps, fps, wire} : null;
 }
@@ -456,18 +462,31 @@ export function rearmMeasuredSpeechBoundary({previous, current, priorPlayout, pl
 // stopped a previously admitted base on this exact owner. It cannot
 // resurrect a replaced/disabled source or become a cold-start shortcut.
 const speechPauseFields = ["track", "sender", "audio", "video", "receiver", "pair",
-  "repair", "parameterEpoch", "gather", "activation", "generation", "publisherEpoch"];
+  "repair", "parameterEpoch", "gather", "activation"];
+// Observation absence is not a new identity. Retaining metadata for an
+// already applied picture does NOT authorize any media; a return must
+// independently prove the exact publisher generation and epoch again.
+export function speechPauseScopeStatus(pause, scope, now) {
+  if (!pause) return "absent";
+  if (!scope || !Number.isFinite(pause.at) || !Number.isFinite(now) ||
+      now < pause.at || now - pause.at > 15000) return "expired";
+  if (!["track", "sender", "audio", "video", "receiver", "pair"].every(k => !!scope[k]) ||
+      !Number.isSafeInteger(scope.parameterEpoch) || scope.parameterEpoch < 0 ||
+      !speechPauseFields.every(k => pause[k] === scope[k])) return "changed";
+  for (const k of ["generation", "publisherEpoch"]) {
+    if (typeof pause[k] !== "bigint" ||
+        scope[k] != null && (typeof scope[k] !== "bigint" || pause[k] !== scope[k])) return "changed";
+  }
+  return typeof scope.generation === "bigint" && typeof scope.publisherEpoch === "bigint" ? "current" : "unobserved";
+}
 export function sameSpeechPauseScope(pause, scope, now) {
-  return !!(pause && scope && Number.isFinite(pause.at) && Number.isFinite(now) &&
-    now >= pause.at && now - pause.at <= 15000 &&
-    ["track", "sender", "audio", "video", "receiver", "pair"].every(k => !!scope[k]) &&
-    Number.isSafeInteger(scope.parameterEpoch) && scope.parameterEpoch >= 0 && typeof scope.generation === "bigint" &&
-    typeof scope.publisherEpoch === "bigint" &&
-    speechPauseFields.every(k => pause[k] === scope[k]));
+  return speechPauseScopeStatus(pause, scope, now) === "current";
 }
 
-// A new exact subscriber interval complements the current publisher and
-// authenticated local NetEq window. Transport receipts are NOT proof of
+// A newly received exact subscriber interval complements the current publisher and
+// authenticated local NetEq window. Its observation must end inside BOTH
+// post-pause windows; delivery freshness is measured from receipt arrival,
+// not by confusing SFU observation time with the browser polling phase. Transport receipts are NOT proof of
 // the far-end speaker's audio; missing, stale or inconsistent subscriber
 // evidence cannot accelerate return. Existing speech/visibility/route and
 // the stricter admission-share framing ledger still decide actual enable.
@@ -491,7 +510,9 @@ export function evaluateSpeechPauseReturn({pause, scope, now, localWindow, publi
   if (!direction || !interval || !Number.isInteger(direction.serial) || direction.serial <= 0 || direction.serial > 0xffffffff ||
       interval.serial !== direction.serial || !Number.isFinite(direction.observedAt) ||
       interval.observedAt !== direction.observedAt || direction.observedAt <= pause.at ||
-      direction.observedAt > now || now - direction.observedAt > 450 ||
+      direction.observedAt > now || direction.observedAt < Math.max(localWindow.from, publisher.since) ||
+      !Number.isFinite(direction.receivedAt) || direction.receivedAt < direction.observedAt ||
+      direction.receivedAt > now || now - direction.receivedAt > 450 ||
       !Number.isInteger(interval.expected) || interval.expected < 30 || interval.expected > 512 ||
       !Number.isInteger(interval.lost) || interval.lost < 0 ||
       interval.lost / interval.expected > 0.08 || !Number.isInteger(direction.fraction) ||
@@ -849,16 +870,16 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
     motionCadence, motionCeiling = 5, motionRetainOnly, cadenceAdmission,
     moderateReceive, receiveOnly, directional, startupUnobserved,
     baseEvidence, primedLimit = 5, startupAdjustment, receiveHold, verifiedTcpReturn,
-    wideAdmitted, wideFallbackCap = 24000, rttMs = null, constrainedHold = false, constrainedReturn = false}) {
+    wideAdmitted, wideFallbackCap = 24000, rttMs = null, constrainedHold = false, constrainedReturn = false, returnCadenceCeiling = 5}) {
   if (constrainedHold && target === 1) {
     // Reprice after the actual Opus plan. The provisional owner choice
     // cannot spend a byte that the final framing ledger cannot cover.
-    const plan = planConstrainedCamera(budget, payloadBps, constrainedReturn);
+    const plan = planConstrainedCamera(budget, payloadBps, constrainedReturn, returnCadenceCeiling);
     const localRouteRttMs = Number.isFinite(rttMs) && rttMs >= 0 ? rttMs : null;
     return {lowFps: plan?.fps ?? 0, wideFps: null, payloadBps: plan?.payloadBps ?? 0, baseFps: 0,
       startupAdjustmentFps: 0, mode: plan ? constrainedReturn ? "constrained-return" : "constrained-continuity" : "constrained-unfit",
-      wire: plan?.wire ?? null, recovery: plan ? {frameIntervalMs: 200, localRouteRttMs,
-        framePlusRttEstimateMs: localRouteRttMs === null ? null : 200 + localRouteRttMs} : null};
+      wire: plan?.wire ?? null, recovery: plan ? {frameIntervalMs: 1000 / plan.fps, localRouteRttMs,
+        framePlusRttEstimateMs: localRouteRttMs === null ? null : 1000 / plan.fps + localRouteRttMs} : null};
   }
   const applied = Number.isFinite(appliedFps) && appliedFps > 0 ? appliedFps : 5;
   const baseEligible = target === 1 && baseAdmitted === true && payloadBps === 24000;

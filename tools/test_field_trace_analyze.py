@@ -103,14 +103,28 @@ class TraceReviewTests(unittest.TestCase):
                  "speechPauseOwned": True, "speechPauseReady": False, "speechPauseReason": "subscriber-window",
                  "downlinkExpected": 50, "downlinkLost": 2, "downlinkIntervalMatches": False, "serial": "SECRET"},
                 {"n": 9, "ms": 770, "event": "speechPauseEvidence", "source": source, "speechPauseReason": "SECRET"},
+                {"n": 10, "ms": 780, "event": "floorOwnerObserved", "source": source, "ownerPhase": "active",
+                 "floorOwnerStatus": "unobserved", "provedFps": 10, "speechOwnerContext": True, "publisherGeneration": "SECRET"},
+                {"n": 11, "ms": 781, "event": "floorOwnerCommitted", "source": source, "ownerPhase": "speech",
+                 "pausedSpeechCamera": True, "cameraSettled": True, "targetTier": 0},
+                {"n": 12, "ms": 782, "event": "cadenceEvidence", "source": source, "visualMode": "constrained-return",
+                 "cadenceBlock": "SECRET", "chosenFps": 10, "returnCadence": 10, "wireFits": True},
+
             ])
             path.write_text(json.dumps(data))
             _, rows, _, _ = browser_trace(path, "A")
-            self.assertEqual(rows[-3]["values"]["boundaryLocalCredit"], True)
-            self.assertEqual(rows[-2]["values"]["speechPauseReason"], "subscriber-window")
-            self.assertEqual(rows[-2]["values"]["downlinkExpected"], 50)
-            self.assertNotIn("serial", rows[-2]["values"])
-            self.assertNotIn("speechPauseReason", rows[-1]["values"])
+            self.assertEqual(rows[-6]["values"]["boundaryLocalCredit"], True)
+            self.assertEqual(rows[-5]["values"]["speechPauseReason"], "subscriber-window")
+            self.assertEqual(rows[-5]["values"]["downlinkExpected"], 50)
+            self.assertNotIn("serial", rows[-5]["values"])
+            self.assertNotIn("speechPauseReason", rows[-4]["values"])
+            self.assertEqual(rows[-3]["values"]["floorOwnerStatus"], "unobserved")
+            self.assertEqual(rows[-3]["values"]["provedFps"], 10)
+            self.assertNotIn("publisherGeneration", rows[-3]["values"])
+            self.assertEqual(rows[-2]["values"]["ownerPhase"], "speech")
+            self.assertEqual(rows[-1]["values"]["visualMode"], "constrained-return")
+            self.assertEqual(rows[-1]["values"]["chosenFps"], 10)
+            self.assertNotIn("cadenceBlock", rows[-1]["values"])
             data["rows"][-1]["ms"] = 700
             path.write_text(json.dumps(data))
             with self.assertRaisesRegex(ValueError, "invalid browser event"):
