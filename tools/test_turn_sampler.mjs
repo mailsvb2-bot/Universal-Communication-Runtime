@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {createHandoverSampler} from "./rtp_turn_sampler.mjs";
 
-function fixture(){
+function fixture(defaultCadence=false){
   let time=0,serial=0;
   const timers=new Map(),requests=[];
   const setTimer=(fn,ms)=>{const id=++serial;timers.set(id,{fn,at:time+ms});return id;};
@@ -16,9 +16,13 @@ function fixture(){
     }
     time=to;await flush();
   }
-  const sampler=createHandoverSampler({now:()=>time,setTimer,clearTimer,
+  const sampler=createHandoverSampler({now:()=>time,setTimer,clearTimer,...(defaultCadence?{}:{cadenceMs:100}),
     collect:timing=>new Promise((resolve,reject)=>requests.push({timing,resolve,reject}))});
-  return {sampler,requests,advance,flush,now:()=>time};
+  async function fireNextLate(delay){
+    const due=Math.min(...[...timers.values()].map(v=>v.at));
+    time=due+delay;await advance(time);
+  }
+  return {sampler,requests,advance,flush,fireNextLate,now:()=>time};
 }
 
 test("parallel readers never produce extra stats, all completed samples are retained",async()=>{
@@ -68,4 +72,22 @@ test("a hung collection fails the reader and stops the producer",async()=>{
   await assert.rejects(sampler.read(()=>true),/stats deadline/);
   await f.advance(5000);assert.equal(requests.length,1);
   requests[0].resolve({cursor:1,t:5000,attempt:0});await f.flush();sampler.stop();
+});
+
+test("default fixture samples sooner to preserve actual 230ms proof under the observed 144ms scheduler delay",async()=>{
+  const f=fixture(true),{sampler,requests}=f;
+  sampler.start();await f.advance(0);
+  requests[0].resolve({cursor:1,t:0,attempt:0});await f.flush();
+  const next=sampler.read(r=>r.cursor>1);
+  await f.fireNextLate(144);
+  assert.equal(requests.length,2);
+  assert.equal(requests[1].timing.scheduledAt,80);
+  requests[1].resolve({cursor:2,t:f.now(),attempt:0});await f.flush();
+  assert.equal((await next).t,224,"record the real observation timestamp, not a fictional earlier result");
+  const third=sampler.read(r=>r.cursor>2);
+  await f.fireNextLate(180);
+  requests[2].resolve({cursor:3,t:f.now(),attempt:0});await f.flush();
+  assert.equal((await third).t-224,260,"a larger actual observation gap stays visible to the unchanged hard proof");
+  assert.equal(requests.length,3,"never catch up with synthetic or concurrent observations");
+  sampler.stop();
 });

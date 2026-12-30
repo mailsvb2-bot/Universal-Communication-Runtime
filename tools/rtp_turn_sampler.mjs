@@ -1,7 +1,10 @@
 // Test fixture only. One clock and at most one getStats producer per peer.
 // A reader never starts an extra collection or moves a sampling deadline.
+// The 80 ms observation target leaves headroom for the measured 144 ms
+// local scheduler lateness without changing the separate 230 ms proof
+// bound. Actual sample times, including longer gaps, are always preserved.
 export function createHandoverSampler({collect, now=()=>performance.now(),
-  setTimer=setTimeout, clearTimer=clearTimeout, cadenceMs=100, deadlineMs=2500}) {
+  setTimer=setTimeout, clearTimer=clearTimeout, cadenceMs=80, deadlineMs=2500}) {
   let latest=null, scheduled=null, started=false, stopped=false, failure=null;
   const readers=new Set();
   const rejectAll=error=>{

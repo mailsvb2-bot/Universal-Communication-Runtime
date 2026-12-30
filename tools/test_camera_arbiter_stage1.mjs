@@ -37,7 +37,7 @@ const OFFER = [
   "a=rtpmap:96 VP8/90000", ""
 ].join("\r\n");
 
-function makeHarness(bwe = 260000) {
+function makeHarness(bwe = 260000, startupEvidence = false) {
   const st = {
     now: 100000, tick: null, events: [], bwe,
     remoteLoss: 0, remoteLost: 0, videoLoss: 0, videoLost: 0,
@@ -81,12 +81,12 @@ function makeHarness(bwe = 260000) {
       ["ov", { id: "camera", type: "outbound-rtp", kind: "video", ssrc: 18, bytesSent: st.vOutBytes, framesEncoded: st.vFrames, pliCount: 0, qualityLimitationReason: "none" }],
       ["rv", { type: "remote-inbound-rtp", kind: "video", ssrc: 18, fractionLost: st.videoLoss, packetsLost: st.videoLost, timestamp: st.videoReportTimestamp ?? st.now }],
       ["ms", { type: "media-source", kind: "audio", totalAudioEnergy: st.energy, audioLevel: 0 }],
-      ["ia", { id: "incoming", type: "inbound-rtp", kind: "audio", ssrc: 19, bytesReceived: st.inBytes, packetsReceived: st.aIn, packetsLost: st.localLost || 0, packetsDiscarded: st.discarded,
-        totalSamplesReceived: st.samples, concealedSamples: st.concealed, silentConcealedSamples: 0,
+      ["ia", { id: st.receiverId ?? "incoming", type: "inbound-rtp", kind: "audio", ssrc: 19, bytesReceived: st.inBytes, packetsReceived: st.aIn, packetsLost: st.localLost || 0, packetsDiscarded: st.discarded,
+        totalSamplesReceived: st.samples, concealedSamples: st.concealed, silentConcealedSamples: 0, concealmentEvents: 0,
         removedSamplesForAcceleration: 0, insertedSamplesForDeceleration: 0,
-        jitterBufferDelay: st.jbDelay, jitterBufferEmittedCount: st.jbEmitted, timestamp: st.now }],
-      ["t", { type: "transport", selectedCandidatePairId: "p", dtlsState: st.dtls }],
-      ["p", { state: st.pair, responsesReceived: st.responses, availableOutgoingBitrate: st.bwe, currentRoundTripTime: st.rtt, localCandidateId: "lc", remoteCandidateId: "rc" }],
+        jitterBufferDelay: st.jbDelay, jitterBufferEmittedCount: st.jbEmitted, timestamp: st.receiveReportTimestamp ?? st.now }],
+      ["t", { id: "transport", type: "transport", selectedCandidatePairId: st.pairId ?? "p", dtlsState: st.dtls }],
+      [st.pairId ?? "p", { state: st.pair, responsesReceived: st.responses, availableOutgoingBitrate: st.bwe, currentRoundTripTime: st.rtt, localCandidateId: "lc", remoteCandidateId: "rc" }],
       ["lc", { type: "local-candidate", ...st.local }],
       ["rc", { type: "remote-candidate", ...st.remoteCand }],
     ]),
@@ -103,7 +103,7 @@ function makeHarness(bwe = 260000) {
     peer: pc, mediaCaptureGeneration: 1, sessionActive: true, mediaActive: true,
     restarting: false, webrtcNeedsPeerRebuild: false,
     navigator: { onLine: true },
-    document: { hidden: false, getElementById: () => null },
+    document: { hidden: false, getElementById: () => null, addEventListener:(name,fn)=>{if(name==="visibilitychange")st.visibility=fn;}, removeEventListener(){} },
     claims: { call_id: "fp-m-arbiter-test" },
     receiveSubscriptionFingerprint: null, ucrRemoteAbsentSince: 0, localStream: null,
     setTimeout, clearTimeout, ucrIceGather: { turnHasUrls: true },
@@ -126,10 +126,11 @@ function makeHarness(bwe = 260000) {
       ucrRequestRemoteVideoKeyframe() {},
     },
     Date: { now: () => st.now },
-    setInterval: fn => { st.tick = fn; return 1; },
+    setInterval: (fn, delay) => { st.tick = fn; st.timerDelay = delay; return 1; },
     clearInterval() {},
   };
   c.mediaArbiter=mediaArbiter;
+  if(startupEvidence){c.e2eeActivationGeneration=1;c.e2eeAdapterReady=true;}
   vm.runInNewContext(helpers + healthSrc + "\nthis.start=ucrStartNativeRtpHealth;", c);
   st.c = c; st.e2ee = e2ee; st.pc = pc;
   c.start(pc);
@@ -3284,6 +3285,108 @@ await check("R21 recovered decision gap retains exact mixed publisher anchor for
       assert.equal(q.target,0,"a second unproved low interval must not borrow again");
     }
   }
+});
+
+
+await check("early authenticated receive baselines do not run the control loop or dilute actual local loss",async()=>{
+  for(const mode of ["clean","loss","pair","receiver","activation","gather","cached","rollback","absent-output","missing-counter","ambiguous","adapter-not-ready","visibility"]){
+    const st=makeHarness(260000,true);
+    await st.c.window.__ucrApplyNativeCameraIntent(null,true);
+    assert.equal(st.timerDelay,250,"startup uses the bounded early observation cadence");
+    for(let i=1;i<=4;i++){
+      st.now+=250;st.aIn+=12;st.samples+=11520;st.jbEmitted+=11520;
+      st.jbDelay+=25*11.52;st.e2ee.openedAudio+=12;st.e2ee.lastAuthenticatedOpenAt=st.now;
+      st.aOut+=12;st.sealed+=12;st.sealedBytes+=12*218;st.plainBytes+=12*60;
+      st.outBytes+=12*200;st.vFrames+=3;st.vSealed+=3;st.vOutBytes+=1000;
+      if(i===4){
+        if(mode==="loss"){st.localLost=6;st.concealed=5000;}
+        if(mode==="pair")st.pairId="new-pair";
+        if(mode==="receiver")st.receiverId="new-receiver";
+        if(mode==="activation")st.c.e2eeActivationGeneration++;
+        if(mode==="gather")st.c.ucrIceGather={...st.c.ucrIceGather};
+        if(mode==="adapter-not-ready")st.c.e2eeAdapterReady=false;
+        if(mode==="missing-counter"||mode==="ambiguous"){
+          const read=st.pc.getStats;
+          st.pc.getStats=async()=>{const stats=await read();
+            if(mode==="missing-counter")delete stats.get("ia").concealmentEvents;
+            else stats.set("second-audio",{...stats.get("ia"),id:"other-audio",ssrc:99});
+            return stats;};
+        }
+        if(mode==="cached")st.receiveReportTimestamp=100250;
+        if(mode==="rollback")st.jbEmitted=0;
+        if(mode==="absent-output")st.jbEmitted=11520;
+      }
+      await st.tick();for(let n=0;n<8;n++)await Promise.resolve();
+      if(mode==="visibility"&&i===3){
+        st.c.document.hidden=true;st.visibility();
+        st.c.document.hidden=false;st.visibility();
+      }
+      if(i<4)assert.equal(H(st).samples,0,mode+" early reads cannot count as control epochs");
+    }
+    assert.equal(H(st).samples,1,mode);
+    if(mode==="clean"||mode==="loss"){
+      assert.equal(H(st).audio.freshPlayout,true,mode);
+      assert.equal(H(st).audio.lossInterval?.exact,true,mode);
+      assert.equal(H(st).audio.lossInterval?.elapsed,750,mode);
+      assert.equal(H(st).audio.lossInterval?.received,36,mode);
+      assert.equal(H(st).audio.lossInterval?.lost,mode==="loss"?6:0,mode);
+      assert.equal(H(st).audio.lossPressure,mode==="loss",mode);
+      if(mode==="loss"){
+        await st.step(1,s=>{s.localLost+=6;s.aIn-=6;s.concealed+=7000;});
+        assert.equal(H(st).quality.cameraArbiter.signals.localAudioHealthy,false,"real adverse evidence must not become healthy");
+        assert.ok(H(st).quality.videoCapBps<=24000,"no startup promotion on actual loss");
+        await st.step(1,s=>{s.localLost+=6;s.aIn-=6;s.concealed+=7000;});
+        assert.equal(H(st).quality.target,0,"sustained receive loss still sheds the managed camera");
+      }
+      assert.equal(st.timerDelay,1000,"the extra startup reads retire after real playout");
+    }else{
+      assert.equal(H(st).audio.freshPlayout,false,mode+" cannot establish fresh proof");
+      assert.equal(H(st).audio.lossInterval,null,mode+" cannot borrow startup history");
+    }
+  }
+});
+
+
+await check("a receiver appearing after the first control tick has an exact early baseline for the next one",async()=>{
+  const st=makeHarness(260000,true);
+  const read=st.pc.getStats;
+  st.pc.getStats=async()=>{const stats=await read();if(st.now<101250)stats.delete("ia");return stats;};
+  for(let i=1;i<=8;i++){
+    st.now+=250;
+    if(i>=5){st.aIn+=12;st.samples+=11520;st.jbEmitted+=11520;st.jbDelay+=25*11.52;
+      st.e2ee.openedAudio+=12;st.e2ee.lastAuthenticatedOpenAt=st.now;}
+    await st.tick();for(let n=0;n<8;n++)await Promise.resolve();
+    if(i===4){assert.equal(H(st).samples,1);assert.equal(H(st).audio.freshPlayout,false);assert.equal(H(st).audio.lossInterval,null);}
+  }
+  assert.equal(H(st).samples,2);
+  assert.equal(H(st).audio.freshPlayout,true,"actual receiver now has a distinct raw baseline");
+  assert.equal(H(st).audio.lossInterval?.elapsed,750);
+  assert.equal(H(st).audio.lossInterval?.exact,true);
+  assert.equal(H(st).neteq.windows,1,"early observations did not become independent playout windows");
+  assert.equal(st.timerDelay,1000);
+  await st.step(1);
+  assert.equal(H(st).neteq.windows,2);
+  assert.equal(H(st).audio.lossInterval.elapsed,1000);
+});
+
+await check("one active baseline observation expires without starving ordinary stats or reviving late evidence",async()=>{
+  const st=makeHarness(260000,true);
+  const read=st.pc.getStats;
+  let reads=0,settle,deadline;
+  st.c.setTimeout=(fn,_ms)=>{deadline=fn;return 1;};
+  st.c.clearTimeout=()=>{};
+  st.pc.getStats=()=>{reads++;return new Promise(resolve=>{settle=resolve;});};
+  st.now+=250;
+  const pending=st.tick();await Promise.resolve();await Promise.resolve();
+  st.now+=250;await st.tick();assert.equal(reads,1);
+  deadline();await pending;
+  assert.equal(st.timerDelay,1000,"deadline retires startup sampling");
+  st.pc.getStats=async()=>{reads++;return read();};
+  st.now+=1000;await st.tick();assert.equal(reads,2,"ordinary stats keeps the original retry cadence after deadline");
+  settle(await read());for(let n=0;n<8;n++)await Promise.resolve();
+  assert.equal(H(st).samples,1);
+  assert.equal(H(st).audio.freshPlayout,false,"late startup result does not populate proof");
+  assert.equal(H(st).audio.lossInterval,null);
 });
 
 assert.equal(failures.length, 0, failures.join("\n"));
