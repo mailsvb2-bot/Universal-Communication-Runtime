@@ -74,11 +74,40 @@ impl From<WebRtcProtocolError> for WebRtcProviderError {
     }
 }
 
+/// Transport chosen by the authenticated Call owner, not by an SDP request
+/// or a process-wide flag applied indiscriminately to conference sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebRtcMediaTransport {
+    /// Canonical E2EE envelope forwarding supports conference/meeting media.
+    DataChannel,
+    /// Opt-in, two-party first-party encrypted RTP path.
+    NativeRtp,
+}
+
+impl WebRtcMediaTransport {
+    /// The caller supplies the same authenticated direct-call classification
+    /// used by the native RTP route authority.
+    #[must_use]
+    pub const fn for_direct_call(direct: bool, native_opt_in: bool) -> Self {
+        if direct && native_opt_in {
+            Self::NativeRtp
+        } else {
+            Self::DataChannel
+        }
+    }
+
+    #[must_use]
+    pub const fn is_native_rtp(self) -> bool {
+        matches!(self, Self::NativeRtp)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct WebRtcSessionConfig {
     pub session_id: SessionId,
     pub ice_servers: Vec<IceServerConfig>,
     pub ice_transport_policy: IceTransportPolicy,
+    pub media_transport: WebRtcMediaTransport,
 }
 
 impl fmt::Debug for WebRtcSessionConfig {
@@ -88,6 +117,7 @@ impl fmt::Debug for WebRtcSessionConfig {
             .field("session_id", &self.session_id)
             .field("ice_server_count", &self.ice_servers.len())
             .field("ice_transport_policy", &self.ice_transport_policy)
+            .field("media_transport", &self.media_transport)
             .finish()
     }
 }
@@ -1087,6 +1117,9 @@ impl WebRtcProvider for LiveWebRtcProvider {
 }
 
 fn validate_live_config(config: &WebRtcSessionConfig) -> Result<(), WebRtcProviderError> {
+    if config.media_transport.is_native_rtp() && !cfg!(feature = "experimental-native-rtp") {
+        return Err(WebRtcProviderError::TemporarilyUnavailable);
+    }
     if config.ice_servers.len() > ucr_protocol::MAX_ICE_SERVERS {
         return Err(WebRtcProviderError::InvalidProtocol(
             WebRtcProtocolError::TooManyIceServers,
@@ -1104,6 +1137,7 @@ enum MediaSendLane {
 }
 
 struct LiveWebRtcSession {
+    media_transport: WebRtcMediaTransport,
     offer_id: String,
     // Only the last successful, exact offer-bound answer may be acknowledged again.
     acknowledged_answer: Option<WebRtcSessionDescription>,
@@ -1757,6 +1791,7 @@ async fn handle_live_restart(
     // before waiting for media, changing ICE or entering failed-peer retirement.
     if sessions.get(&key).is_some_and(|session| {
         !session.permits_signaling_and_media()
+            || session.media_transport != config.media_transport
             || offer_id.as_ref().is_some_and(|id| id != &session.offer_id)
     }) {
         let _ = reply.send(Err(WebRtcProviderError::SessionUnavailable));
@@ -2141,7 +2176,7 @@ fn live_webrtc_setting_engine(config: &WebRtcSessionConfig) -> SettingEngine {
     if let Some(relay) = waits.relay {
         engine.set_relay_acceptance_min_wait(Some(relay));
     }
-    if rtp_media_transport_enabled_from_env() {
+    if config.media_transport.is_native_rtp() {
         // SRTP anti-replay stays on, with the libwebrtc-sized window: the
         // webrtc-rs default (64 packets) rejects legitimate NACK
         // retransmissions as replays once ~64 newer packets (incl. Chrome's
@@ -2312,13 +2347,13 @@ async fn create_live_peer_engine(
     audio_feedback: rtp_forward::AudioDownlinkFeedback,
 ) -> Result<Arc<RTCPeerConnection>, LiveWebRtcCreateFailure> {
     let mut media_engine = MediaEngine::default();
-    if rtp_media_transport_enabled_from_env() {
+    if config.media_transport.is_native_rtp() {
         rtp_forward::register_rtp_codecs(&mut media_engine)
     } else {
         media_engine.register_default_codecs()
     }
     .map_err(|_| LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::Internal))?;
-    let registry = if rtp_media_transport_enabled_from_env() {
+    let registry = if config.media_transport.is_native_rtp() {
         rtp_forward::register_rtp_interceptors(Registry::new(), &mut media_engine, audio_feedback)
     } else {
         register_default_interceptors(Registry::new(), &mut media_engine)
@@ -2372,6 +2407,27 @@ async fn create_initial_live_offer(
     })
 }
 
+async fn prepare_live_peer_media(
+    peer: &Arc<RTCPeerConnection>,
+    config: &WebRtcSessionConfig,
+    audio_receipts: Option<crate::e2ee_bridge::AudioReceipts>,
+    audio_feedback: &rtp_forward::AudioDownlinkFeedback,
+) -> Result<(), WebRtcProviderError> {
+    if config.media_transport.is_native_rtp() {
+        rtp_forward::prepare_rtp_session(peer, &config.session_id, audio_receipts, audio_feedback)
+            .await
+            .map_err(|_| WebRtcProviderError::Internal)?;
+    } else {
+        peer.add_transceiver_from_kind(RTPCodecType::Audio, None)
+            .await
+            .map_err(|_| WebRtcProviderError::Internal)?;
+        peer.add_transceiver_from_kind(RTPCodecType::Video, None)
+            .await
+            .map_err(|_| WebRtcProviderError::Internal)?;
+    }
+    Ok(())
+}
+
 async fn create_live_peer_connection(
     config: &WebRtcSessionConfig,
     e2ee_ingress: Option<tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>>,
@@ -2394,6 +2450,7 @@ async fn create_live_peer_connection(
                     return Err(LiveWebRtcCreateFailure {
                         error,
                         retained_peer: Some(LiveWebRtcSession {
+                            media_transport: config.media_transport,
                             offer_id: String::new(),
                             acknowledged_answer: None,
                             peer_connection,
@@ -2408,26 +2465,7 @@ async fn create_live_peer_connection(
         None => None,
     };
     let result = async {
-        if rtp_media_transport_enabled_from_env() {
-            // PROTOTYPE: E2EE-transformed RTP media (default off).
-            rtp_forward::prepare_rtp_session(
-                &peer_connection,
-                &config.session_id,
-                audio_receipts,
-                &audio_feedback,
-            )
-            .await
-            .map_err(|_| WebRtcProviderError::Internal)?;
-        } else {
-            peer_connection
-                .add_transceiver_from_kind(RTPCodecType::Audio, None)
-                .await
-                .map_err(|_| WebRtcProviderError::Internal)?;
-            peer_connection
-                .add_transceiver_from_kind(RTPCodecType::Video, None)
-                .await
-                .map_err(|_| WebRtcProviderError::Internal)?;
-        }
+        prepare_live_peer_media(&peer_connection, config, audio_receipts, &audio_feedback).await?;
         create_initial_live_offer(&peer_connection, config).await
     }
     .await;
@@ -2435,6 +2473,7 @@ async fn create_live_peer_connection(
     match result {
         Ok(description) => Ok((
             LiveWebRtcSession {
+                media_transport: config.media_transport,
                 offer_id: String::new(),
                 acknowledged_answer: None,
                 peer_connection,
@@ -2447,6 +2486,7 @@ async fn create_live_peer_connection(
         Err(error) => Err(LiveWebRtcCreateFailure {
             error,
             retained_peer: Some(LiveWebRtcSession {
+                media_transport: config.media_transport,
                 offer_id: String::new(),
                 acknowledged_answer: None,
                 peer_connection,
@@ -2476,7 +2516,7 @@ async fn restart_live_peer_connection(
         }
         // The native RTP offer pins Opus to PT 111. ICE may copy the
         // already protected datagram only for this connected peer.
-        let overlap = rtp_media_transport_enabled_from_env()
+        let overlap = config.media_transport.is_native_rtp()
             && peer_connection.connection_state()
                 == webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Connected;
         let restart = peer_connection.restart_ice();
@@ -2487,7 +2527,9 @@ async fn restart_live_peer_connection(
         };
         match result {
             Ok(()) => {
-                rtp_forward::note_ice_restart(&config.session_id, peer_connection);
+                if config.media_transport.is_native_rtp() {
+                    rtp_forward::note_ice_restart(&config.session_id, peer_connection);
+                }
                 break;
             }
             Err(webrtc::Error::Ice(webrtc::ice::Error::ErrRestartWhenGathering)) => {
@@ -2736,6 +2778,7 @@ impl WebRtcSessionConfigFactory {
             session_id: session_id.clone(),
             ice_servers,
             ice_transport_policy: self.ice_transport_policy,
+            media_transport: WebRtcMediaTransport::DataChannel,
         })
     }
 }
@@ -2921,6 +2964,122 @@ mod tests {
         assert!(!remote_reset_after_close(""));
     }
 
+    #[test]
+    fn native_transport_requires_both_direct_call_and_deployment_opt_in() {
+        use WebRtcMediaTransport::{DataChannel, NativeRtp};
+        assert_eq!(
+            WebRtcMediaTransport::for_direct_call(false, false),
+            DataChannel
+        );
+        assert_eq!(
+            WebRtcMediaTransport::for_direct_call(false, true),
+            DataChannel
+        );
+        assert_eq!(
+            WebRtcMediaTransport::for_direct_call(true, false),
+            DataChannel
+        );
+        assert_eq!(WebRtcMediaTransport::for_direct_call(true, true), NativeRtp);
+    }
+
+    #[cfg(feature = "experimental-native-rtp")]
+    #[tokio::test]
+    async fn direct_and_conference_offers_keep_distinct_media_and_reject_transport_switch() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (ingress, _receiver) = tokio::sync::mpsc::channel(4);
+        let mut sessions = HashMap::new();
+        let mut configs = Vec::new();
+        for direct in [false, true] {
+            let config = WebRtcSessionConfig {
+                session_id: SessionId::from_opaque(
+                    OpaqueId::new(format!("mixed-transport-{direct}")).expect("id"),
+                ),
+                ice_servers: Vec::new(),
+                ice_transport_policy: IceTransportPolicy::All,
+                media_transport: WebRtcMediaTransport::for_direct_call(direct, true),
+            };
+            let feedback = rtp_forward::AudioDownlinkFeedback::default();
+            let peer = create_live_peer_engine(&config, feedback.clone())
+                .await
+                .expect("engine");
+            let channel = create_live_e2ee_data_channel(&peer, &config.session_id, ingress.clone())
+                .await
+                .expect("canonical encrypted channel");
+            let audio_channel = Arc::clone(&channel.audio);
+            prepare_live_peer_media(&peer, &config, channel.audio_receipts(), &feedback)
+                .await
+                .expect("canonical media preparation");
+            let offer = peer.create_offer(None).await.expect("SDP").sdp;
+            assert_eq!(
+                offer
+                    .lines()
+                    .any(|line| line.starts_with("a=msid:ucr-e2ee ")),
+                direct
+            );
+            assert!(offer.lines().any(|line| line.starts_with("m=application ")));
+            assert_eq!(
+                rtp_publisher_sessions().contains(&config.session_id),
+                direct,
+                "only direct media belongs to native RTP route ownership"
+            );
+
+            let key = session_key(&config.session_id);
+            let offer_id = webrtc_offer_id(&offer);
+            sessions.insert(
+                key,
+                LiveWebRtcSession {
+                    media_transport: config.media_transport,
+                    offer_id: offer_id.clone(),
+                    acknowledged_answer: None,
+                    peer_connection: Arc::clone(&peer),
+                    e2ee_channel: Some(Arc::new(tokio::sync::Mutex::new(channel))),
+                    audio_channel: Some(audio_channel),
+                    shutdown_pending: false,
+                },
+            );
+            configs.push((direct, config));
+        }
+
+        // Both actual peer engines remain alive simultaneously in the same
+        // provider registry. A restart is not a new offer owner.
+        assert_eq!(sessions.len(), 2);
+        for (direct, config) in configs {
+            let key = session_key(&config.session_id);
+            let offer_id = sessions[&key].offer_id.clone();
+            let peer = Arc::clone(&sessions[&key].peer_connection);
+            assert_eq!(
+                rtp_publisher_sessions().contains(&config.session_id),
+                direct
+            );
+            let mut wrong = config.clone();
+            wrong.media_transport = WebRtcMediaTransport::for_direct_call(!direct, true);
+            let (reply, result) = std_mpsc::channel();
+            handle_live_restart(
+                &mut sessions,
+                wrong,
+                Some(offer_id.clone()),
+                Instant::now() + Duration::from_secs(2),
+                reply,
+            )
+            .await;
+            assert_eq!(
+                result.try_recv(),
+                Ok(Err(WebRtcProviderError::SessionUnavailable))
+            );
+            assert_eq!(sessions[&key].offer_id, offer_id);
+            assert_eq!(sessions[&key].media_transport, config.media_transport);
+            assert!(Arc::ptr_eq(&sessions[&key].peer_connection, &peer));
+        }
+        for (key, session) in sessions {
+            rtp_forward::retire_rtp_peer(&key, &session.peer_connection);
+            session
+                .peer_connection
+                .close()
+                .await
+                .expect("close test peer");
+        }
+    }
+
     #[tokio::test]
     async fn in_flight_create_close_and_offer_lookup_keep_one_session_fence() {
         let mut sessions = HashMap::new();
@@ -2933,6 +3092,7 @@ mod tests {
             session_id: session_id.clone(),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: WebRtcMediaTransport::DataChannel,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         let (create_tx, create_rx) = std_mpsc::channel();
@@ -3297,6 +3457,7 @@ mod tests {
             session_id: session_id.clone(),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: WebRtcMediaTransport::DataChannel,
         };
         let expired = Instant::now()
             .checked_sub(Duration::from_millis(1))
@@ -3332,6 +3493,7 @@ mod tests {
             session_id: session_id.clone(),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: WebRtcMediaTransport::DataChannel,
         };
         let deadline = Instant::now()
             .checked_add(Duration::from_secs(LIVE_WEBRTC_REQUEST_TIMEOUT_SECONDS))
@@ -3367,6 +3529,7 @@ mod tests {
             session_id: session_id.clone(),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: WebRtcMediaTransport::DataChannel,
         };
         provider
             .create_session(&config)
@@ -3474,6 +3637,7 @@ mod tests {
             session_id: SessionId::from_opaque(OpaqueId::new("media-lane-a").expect("id")),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: WebRtcMediaTransport::DataChannel,
         };
         let config_b = WebRtcSessionConfig {
             session_id: SessionId::from_opaque(OpaqueId::new("media-lane-b").expect("id")),
@@ -3549,6 +3713,7 @@ mod tests {
                 session_id: session_id.clone(),
                 ice_servers: Vec::new(),
                 ice_transport_policy: IceTransportPolicy::All,
+                media_transport: WebRtcMediaTransport::DataChannel,
             };
             let (mut session, description) = create_live_peer_connection(&config, None)
                 .await
@@ -3588,6 +3753,7 @@ mod tests {
                 session_id: session_id.clone(),
                 ice_servers: Vec::new(),
                 ice_transport_policy: IceTransportPolicy::All,
+                media_transport: WebRtcMediaTransport::DataChannel,
             };
             let (session, _) = create_live_peer_connection(&config, None)
                 .await
@@ -3619,6 +3785,7 @@ mod tests {
                 session_id: session_id.clone(),
                 ice_servers: Vec::new(),
                 ice_transport_policy: IceTransportPolicy::All,
+                media_transport: WebRtcMediaTransport::DataChannel,
             };
             let (mut session, _) = create_live_peer_connection(&config, None)
                 .await
@@ -3725,6 +3892,7 @@ mod tests {
             session_id: session_id.clone(),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: WebRtcMediaTransport::DataChannel,
         };
         let offer = provider.create_session(&config).expect("live offer");
         let offer_id = webrtc_offer_id(&offer.sdp);
@@ -3811,6 +3979,7 @@ mod tests {
             session_id: session_id.clone(),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: WebRtcMediaTransport::DataChannel,
         };
         let offer = provider.create_session(&config).expect("live offer");
         assert_eq!(offer.session_id, session_id);
@@ -3879,6 +4048,7 @@ mod tests {
             session_id: session_id.clone(),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: WebRtcMediaTransport::DataChannel,
         };
         let offer = provider.create_session(&config).expect("live offer");
         let offer_id = webrtc_offer_id(&offer.sdp);
@@ -3937,6 +4107,7 @@ mod tests {
             session_id: session_id.clone(),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: WebRtcMediaTransport::DataChannel,
         };
         let initial = provider.create_session(&config).expect("initial offer");
         let offer_id = provider
@@ -4085,6 +4256,7 @@ mod tests {
                 credential_type: IceCredentialType::Password,
             }],
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: WebRtcMediaTransport::DataChannel,
         };
         assert_eq!(
             provider.create_session(&config),

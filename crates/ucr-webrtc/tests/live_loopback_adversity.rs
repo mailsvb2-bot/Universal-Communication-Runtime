@@ -153,6 +153,7 @@ fn live_loopback_connects_and_renegotiates_fresh_ice_generation_on_same_session(
             session_id: session_id.clone(),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: ucr_webrtc::WebRtcMediaTransport::DataChannel,
         };
         let remote = independent_remote_peer().await;
         // Exercise the REAL independent WebRTC peer rather than just parsing
