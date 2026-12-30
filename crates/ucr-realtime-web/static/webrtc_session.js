@@ -2717,7 +2717,7 @@ function ucrStartNativeRtpHealth(pc){
   let sparseVideoLossHold=null,sparseVideoLossUsed=false;
   let speechBoundaryState=null;
   let tcpPause=null;
-  let floorPause=null,constrainedFloorOwner=null,verifiedReceiptHoldRepair=null,canonicalReturnSince=0,canonicalWireLowSince=0,canonicalWireLowTicks=0,verificationBoundActive=false,canonicalOwnerSender=null,canonicalOwnerTrack=null,canonicalLastVeto=null;
+  let floorLifecycle=null,constrainedFloorOwner=null,verifiedReceiptHoldRepair=null,canonicalReturnSince=0,canonicalWireLowSince=0,canonicalWireLowTicks=0,verificationBoundActive=false,canonicalOwnerSender=null,canonicalOwnerTrack=null,canonicalLastVeto=null;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const startupCameraBps=24000,startupCameraFps=5;
@@ -4147,8 +4147,33 @@ function ucrStartNativeRtpHealth(pc){
       receiver:cur.audioReceiver,pair:selectedPairId,repair:repaired,parameterEpoch,gather:currentGather(),
       activation:typeof e2eeActivationGeneration==="undefined"?null:e2eeActivationGeneration,
       generation:receipt?.publisherGeneration,publisherEpoch:receipt?.publisherEpoch};
-    if(floorPause?.kind==="speech"&&(quality!==0||!routeContext.verifiedRoute||canonicalForeign||cameraDirty||pc.__ucrTunnelHold||
-        !canSendCamera()||!mediaArbiter.sameSpeechPauseScope(floorPause,speechPauseScope,now)))floorPause=null;
+    // The applied-camera lifecycle owns identity, while the observation
+    // context owns permission. Remember an ACTUALLY flowing verified 24k
+    // picture before a receipt goes missing or same-pair consent starts.
+    // Missing publisher evidence and consent in flight can preserve only
+    // that identity record; no camera is kept or enabled by this state.
+    const speechOwnerContext=cameraTrackOwned&&routeContext.physicalConnected&&
+      (cur.pair==="succeeded"||cur.pair==="in-progress")&&configuredTracks.get(canonicalLiveSender)===canonicalTrack&&
+      !cameraDirty&&!pc.__ucrTunnelHold&&!document.hidden&&!cur.videoCpuLimited&&!qualityProbing&&!smallPicture;
+    const floorOwnerStatus=mediaArbiter.speechPauseScopeStatus(floorLifecycle,speechPauseScope,now);
+    if((floorLifecycle?.kind==="active"||floorLifecycle?.kind==="speech")&&
+       (!speechOwnerContext||(floorOwnerStatus!=="current"&&floorOwnerStatus!=="unobserved")||
+        (floorLifecycle.kind==="active"?(quality===0||now-floorLifecycle.at>2500):quality!==0)))floorLifecycle=null;
+    if(speechOwnerContext&&canonicalFlowing&&quality===1&&qualityVideoCap===startupCameraBps&&
+       routeContext.verifiedRoute&&canonicalSpeechHealthy&&canonicalWireRawOk&&deliveryEvidence.publisherCurrent&&
+       !health.audio.queuePressure&&mediaArbiter.sameSpeechPauseScope({...speechPauseScope,at:now},speechPauseScope,now)){
+      const elapsed=now-prev?.at;
+      const encoded=cur.framesEncoded-prev?.framesEncoded,sealed=cur.sealedVideo-prev?.sealedVideo;
+      // Target FPS is not evidence that the actual encoder achieved it.
+      // Keep at most the smaller current encoded/sealed cadence, never a
+      // speculative high target or a future increase on a damaged path.
+      const provedFps=cur.hasEncodedCounter&&prev?.hasEncodedCounter&&cur.primeVideoSender&&cur.primeVideoSender===prev?.primeVideoSender&&
+        elapsed>=700&&elapsed<=1500&&
+        Number.isSafeInteger(encoded)&&encoded>0&&Number.isSafeInteger(sealed)&&sealed>0?
+        Math.max(5,Math.min(10,qualityVideoFps,Math.floor(1000*Math.min(encoded,sealed)/elapsed))):5;
+      floorLifecycle=Object.freeze({...speechPauseScope,kind:"active",at:now,provedFps});
+    }
+    const speechPauseAnchor=floorLifecycle?.kind==="active"?floorLifecycle:null;
     const decisionContextReasons=routeContext.reasons;
     const currentBaseVeto=routeContext.veto??(
       !canonicalLocalOk?"local-speech":
@@ -4163,12 +4188,12 @@ function ucrStartNativeRtpHealth(pc){
     // A picture stopped solely for bandwidth can reclaim its *existing*
     // floor on the same transport. A new camera still needs cold-start room.
     // Invalidate ownership even if the old track later reappears.
-    if(floorPause?.kind==="wire"&&(quality!==0||!canonicalTransportOk||canonicalForeign||
-        canonicalTrack!==floorPause.track||canonicalLiveSender!==floorPause.sender||
-        cur.audioSender!==floorPause.audio||selectedPairId!==floorPause.pair||
-        repaired!==floorPause.repair||parameterEpoch!==floorPause.parameterEpoch||!canSendCamera()))floorPause=null;
-    const wirePause=floorPause?.kind==="wire"?floorPause:null;
-    const speechPause=floorPause?.kind==="speech"?floorPause:null;
+    if(floorLifecycle?.kind==="wire"&&(quality!==0||!canonicalTransportOk||canonicalForeign||
+        canonicalTrack!==floorLifecycle.track||canonicalLiveSender!==floorLifecycle.sender||
+        cur.audioSender!==floorLifecycle.audio||selectedPairId!==floorLifecycle.pair||
+        repaired!==floorLifecycle.repair||parameterEpoch!==floorLifecycle.parameterEpoch||!canSendCamera()))floorLifecycle=null;
+    const wirePause=floorLifecycle?.kind==="wire"?floorLifecycle:null;
+    const speechPause=floorLifecycle?.kind==="speech"?floorLifecycle:null;
     const floorReady=!!wirePause&&canonicalSpeechHealthy&&cur.pair==="succeeded"&&
       health.voice.measuredWireBps>0&&mediaArbiter.evaluateBaseCameraWire({
         bwe,voiceReserveBps:baseVoiceReserve,cameraBps:startupCameraBps,active:true,
@@ -4530,7 +4555,8 @@ function ucrStartNativeRtpHealth(pc){
     // must not inherit that evidence. The exact already admitted owner can
     // recover sooner on a FULL, newer local + publisher window and an
     // independent current subscriber report. The speech loss hold remains
-    // live; only the strictly priced 5fps picture is eligible.
+    // live; only the strictly repriced base picture, never a new rate or
+    // enhancement, is eligible. A previously observed cadence is a ceiling.
     const speechPauseContext=!!speechPause&&quality===0&&cameraTrackOwned&&
       configuredTracks.get(canonicalLiveSender)===canonicalTrack&&!cur.rural&&!health.quality.transformPressure&&
       !cameraDirty&&!pc.__ucrTunnelHold&&(!cur.sendQueue||cur.sendQueue.state==="normal")&&
@@ -4544,7 +4570,7 @@ function ucrStartNativeRtpHealth(pc){
       {ok:false,reason:speechPause?"pause-context":null};
     const speechPauseReady=speechPauseProof.ok;
     const speechPausePlan=speechPauseReady&&canonicalWireRawOk?mediaArbiter.planConstrainedCamera(
-      cameraBudgetForVoice(Math.max(voiceCap,protectedVoice)),startupCameraBps,true):null;
+      cameraBudgetForVoice(Math.max(voiceCap,protectedVoice)),startupCameraBps,true,speechPause.provedFps):null;
     const constrainedReturn=speechPausePlan||
       (pausedWirePlan&&wirePause.narrowAt===prev?.at&&now-prev.at>=700&&now-prev.at<=1500?pausedWirePlan:null);
     if(wirePause)wirePause.narrowAt=pausedWirePlan?now:0;
@@ -5481,7 +5507,7 @@ function ucrStartNativeRtpHealth(pc){
       verifiedTcpReturn:cur.tcpFloorReturn===true,
       receiveHold:receiveInterruption||boundaryLossHold&&(shortProgress||pooledDelivery||newerDelivery),
       wideAdmitted:wideCadenceMode&&(higherCadenceProof||retainedHighCadence),wideFallbackCap:tierFloors[1],
-      rttMs:Number.isFinite(cur.rtt)?cur.rtt*1000:null,constrainedHold:!!constrainedHold&&target===1,constrainedReturn:!!constrainedReturn&&target===1});
+      rttMs:Number.isFinite(cur.rtt)?cur.rtt*1000:null,constrainedHold:!!constrainedHold&&target===1,constrainedReturn:!!constrainedReturn&&target===1,returnCadenceCeiling:speechPausePlan?.fps??5});
     if(constrainedHold&&target===1&&visualPlan.payloadBps===0){
       target=0;probing=thumbnail=false;
       if(managed)arbiterState={...arbiterState,mode:mediaArbiter.Mode.LOCKED,tier:0,cap:0,fps:0,reason:"wire-reserve"};
@@ -5523,10 +5549,12 @@ function ucrStartNativeRtpHealth(pc){
     // Do not chase noisy residual estimates upward every second.
     if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!cadenceChanged&&!smallPicture&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000&&!upChanged&&!startupProofCompleted&&!(routeCameraLimit&&videoCap===routeCap))return;
     const enteringAudioOnly=target===0&&quality!==0;
-    const pausedSpeechCamera=enteringAudioOnly&&quality===1&&qualityVideoCap===startupCameraBps&&canonicalFlowing&&
-      (canonicalVeto==="local-speech"||canonicalVeto==="motion-sample")&&!health.audio.queuePressure&&
-      routeContext.verifiedRoute&&configuredTracks.get(canonicalLiveSender)===canonicalTrack&&
-      !cameraDirty&&mediaArbiter.sameSpeechPauseScope({...speechPauseScope,at:now},speechPauseScope,now);
+    // Even a slide reduction may be the tail of the same actually applied
+    // base camera. Capture only that recent verified owner, not a new
+    // slide, probe, track, physical route or user intent.
+    const pausedSpeechCamera=enteringAudioOnly&&quality===1&&qualityVideoCap>0&&qualityVideoCap<=startupCameraBps&&
+      canonicalFlowing&&!!speechPauseAnchor&&speechOwnerContext&&!health.audio.queuePressure&&
+      (canonicalVeto==="local-speech"||canonicalVeto==="motion-sample"||canonicalVeto==="route-owner");
     const pausedTcpCamera=enteringAudioOnly&&quality>=1&&!qualityProbing&&!smallPicture&&!health.pairChanged&&
       directMedia&&!screenOn&&canonicalTrack&&canSendCamera()&&!canonicalForeign&&!document.hidden&&
       health.path.localType==="relay"&&health.path.relayProtocol==="tcp"&&selectedPairId&&
@@ -5664,14 +5692,14 @@ function ucrStartNativeRtpHealth(pc){
         // Neither the wire lease nor the speech proof can borrow the other.
         if(enteringAudioOnly){
           if(pausedSpeechCamera&&cameraSettled&&!cameraDirty&&canSendCamera()&&canonicalLiveSender.track===canonicalTrack)
-            floorPause=Object.freeze({...speechPauseScope,kind:"speech",at:now});
+            floorLifecycle=Object.freeze({...speechPauseAnchor,kind:"speech",at:now});
           else if(quality!==null&&quality>=1&&canonicalFlowing&&canonicalVeto==="wire-reserve"&&canonicalSpeechHealthy&&
              videoLossCap===4&&cameraSettled&&!cameraDirty&&canSendCamera()&&canonicalLiveSender.track===canonicalTrack)
-            floorPause={kind:"wire",sender:canonicalLiveSender,track:canonicalTrack,audio:cur.audioSender,video:cur.videoSender,
+            floorLifecycle={kind:"wire",sender:canonicalLiveSender,track:canonicalTrack,audio:cur.audioSender,video:cur.videoSender,
               pair:selectedPairId,repair:repaired,parameterEpoch,at:now,narrowAt:0,since:0,priorBase:quality===1&&qualityVideoCap===startupCameraBps,
               generation:receipt?.publisherGeneration,publisherEpoch:receipt?.publisherEpoch};
-          else floorPause=null;
-        }else if(target!==0)floorPause=null;
+          else floorLifecycle=null;
+        }else if(target!==0&&floorLifecycle?.kind!=="active")floorLifecycle=null;
         if(constrainedHold&&target===1&&videoCap>0&&cameraSettled&&canonicalTrack&&canSendCamera()){
           constrainedFloorOwner={track:canonicalTrack,pair:selectedPairId,repair:repaired,
             parameterEpoch,audio:cur.audioSender,video:cur.videoSender,cap:videoCap};
@@ -5706,7 +5734,7 @@ function ucrStartNativeRtpHealth(pc){
     // An explicit camera-off intent invalidates the previously retained
     // picture evidence even if it is switched on again between polls.
     if(!canSendCamera()){
-      floorPause=null;constrainedFloorOwner=null;
+      floorLifecycle=null;constrainedFloorOwner=null;
       if(prev)prev.deliveredFloor=null;
     }
     if(primeStartup&&(quality!==null||typeof claims==="undefined"||
@@ -6132,7 +6160,7 @@ function ucrStartNativeRtpHealth(pc){
           tierProbe.nextAt=quality===0?now+tierProbe.backoffMs:0;
           releasePlayout();
         }
-        floorPause=null;canonicalReturnSince=0;
+        floorLifecycle=null;canonicalReturnSince=0;
         selectedPairId=pairId;
       }
       const p=health.path;
