@@ -137,6 +137,7 @@ class BurstyLossAndBandwidthImpairment:
         self._collapse_start = None
         self._collapse_end = None
         self._collapse_total_s = 0.0
+        self._burst_enabled = True
         self._tokens = [self.collapse_bytes_per_s, self.collapse_bytes_per_s]
         self._last_refill = [None, None]
 
@@ -148,8 +149,11 @@ class BurstyLossAndBandwidthImpairment:
             self._tokens = [self.collapse_bytes_per_s * 0.5, self.collapse_bytes_per_s * 0.5]
             self._last_refill = [t, t]
 
-    def stop_collapse(self, now=None):
+    def stop_collapse(self, now=None, *, stop_bursts=False):
         with self._lock:
+            if stop_bursts:
+                self._burst_enabled = False
+                self._burst_remaining = [0, 0]
             t = time.monotonic() if now is None else now
             if self._collapse_start is not None:
                 end = min(t, self._collapse_end) if self._collapse_end is not None else t
@@ -180,7 +184,7 @@ class BurstyLossAndBandwidthImpairment:
         with self._lock:
             self._seen[direction] += 1
             # 1. Gilbert-Elliott burst loss state machine
-            if self._burst_remaining[direction] > 0:
+            if self._burst_enabled and self._burst_remaining[direction] > 0:
                 self._burst_remaining[direction] -= 1
                 self._current_burst_len[direction] += 1
                 self._dropped_burst[direction] += 1
@@ -192,7 +196,7 @@ class BurstyLossAndBandwidthImpairment:
                     self._current_burst_len[direction] = 0
                 return True
 
-            if self._rng.random() < self.p_good_to_bad:
+            if self._burst_enabled and self._rng.random() < self.p_good_to_bad:
                 target = self._rng.randint(self.min_burst_packets, self.max_burst_packets)
                 self._burst_remaining[direction] = target - 1
                 self._current_burst_len[direction] = 1

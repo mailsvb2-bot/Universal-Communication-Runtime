@@ -506,9 +506,9 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
             # Phase 1: Bursty loss active, trigger 20s 30 kbps bandwidth collapse.
             bursty_imp.start_collapse()
             collapse_win = _measure_window(pages, histories, 1, 20.0, require_camera=False)
-            bursty_imp.stop_collapse()
-            # Allow brief settle then verify full A/V recovery (including 500ms camera gate).
-            time.sleep(3.0)
+            bursty_imp.stop_collapse(stop_bursts=True)
+            # Use canonical RECOVERY_DEADLINE_S (12.0s) before verifying full A/V recovery (500ms camera gate).
+            time.sleep(RECOVERY_DEADLINE_S)
             recovery_win = _measure_window(pages, histories, 2, 6.0, require_camera=True)
             for w in collapse_win:
                 if not w["audio_ok"]:

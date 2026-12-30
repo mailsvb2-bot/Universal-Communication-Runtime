@@ -582,9 +582,11 @@ export function computeTierHoldMs({
 export function selectPremiumVoiceBps({
   basePlannedBps, bwe, smoothedSpeechLoss = 0, videoLoss = 0, localAudioHealthy = true,
   queuePressure = false, targetVideoTier = 0, videoCapBps = targetVideoTier >= 3 ? 700000 : 0,
+  currentAudioBps = 0,
 }) {
+  const bweThreshold = currentAudioBps >= 96000 ? 1350000 : 1500000;
   return localAudioHealthy && !queuePressure && smoothedSpeechLoss === 0 && videoLoss === 0 &&
-    targetVideoTier >= 3 && videoCapBps >= 700000 && Number.isFinite(bwe) && bwe >= 1500000
+    targetVideoTier >= 3 && videoCapBps >= 700000 && Number.isFinite(bwe) && bwe >= bweThreshold
     ? 96000 : Math.min(basePlannedBps, 64000);
 }
 
@@ -948,7 +950,7 @@ export function computeMediaBudget(snapshot) {
     if (videoCap !== null) {
       cam = { ...cam, ...BOUNDED_CAMERA_GEOMETRY, maxBitrate: videoCap };
     }
-    cam.maxBitrate = Math.min(probeRoom, cam.maxBitrate, Math.max(STARTUP_CAMERA_BPS, residual + 16000));
+    cam.maxBitrate = Math.min(Math.max(STARTUP_CAMERA_BPS, probeRoom), cam.maxBitrate, Math.max(STARTUP_CAMERA_BPS, residual + 16000));
     cam.maxFramerate = 5;
     cam.scaleResolutionDownBy = 4;
     reasons.push("bounded-probe");
@@ -1048,6 +1050,151 @@ export function computeMediaBudget(snapshot) {
  * Returns both the camera encoding spec and any synchronized arbiterStatePatch
  * so camera intent transitions can never desync arbiterState from applied caps.
  */
+/**
+ * Pure arbiter-owned steady-state hysteresis & dwell guard for MediaBudget
+ * verdicts. Prevents non-adverse 1-tick geometry/FPS oscillations (e.g.
+ * 15fps/scale5 <-> 8fps/scale4) and sub-threshold bitrate quantization chatter
+ * (e.g. 40k <-> 48k from +/-1-2 kbps measuredWireBps jitter) from resetting
+ * the encoder on every tick. Never delays adverse downgrades, tier changes,
+ * active/inactive transitions, or audio protection changes.
+ */
+export function stabilizeMediaBudget(previous, candidate, {
+  now = 0,
+  lastChangeAt = 0,
+  adverse = false,
+  detailActive = false,
+  bitrateDwellMs = 10000,
+  bitrateDeadbandBps = 16000,
+  modeDwellMs = 10000,
+  modeConfirmTicks = 2,
+  stabilityState = null,
+} = {}) {
+  const clearPending = () => {
+    if (stabilityState) {
+      stabilityState.pendingKey = null;
+      stabilityState.pendingTicks = 0;
+    }
+  };
+  if (!previous || !candidate || adverse || detailActive) {
+    clearPending();
+    return candidate;
+  }
+  const prevCam = previous.camera;
+  const nextCam = candidate.camera;
+  if (!prevCam || !nextCam) {
+    clearPending();
+    return candidate;
+  }
+  // Never delay active toggles, tier changes, screen toggles, audio changes,
+  // or startup 24k transitions.
+  if (
+    prevCam.active !== nextCam.active ||
+    !nextCam.active ||
+    prevCam.tier !== nextCam.tier ||
+    Boolean(previous.screen?.active) !== Boolean(candidate.screen?.active) ||
+    previous.audio?.maxBitrate !== candidate.audio?.maxBitrate ||
+    prevCam.maxBitrate === STARTUP_CAMERA_BPS ||
+    nextCam.maxBitrate === STARTUP_CAMERA_BPS
+  ) {
+    clearPending();
+    return candidate;
+  }
+  const elapsed = Number.isFinite(now) && Number.isFinite(lastChangeAt) ? now - lastChangeAt : Infinity;
+  const geometryChanged =
+    prevCam.maxFramerate !== nextCam.maxFramerate ||
+    prevCam.scaleResolutionDownBy !== nextCam.scaleResolutionDownBy;
+  if (geometryChanged) {
+    // Non-adverse same-tier geometry/FPS flips (e.g. 15fps/scale5 <-> 8fps/scale4
+    // from a 1-tick RTCP RR freshness cliff) force a VP8 encoder reset and keyframe.
+    // Require both consecutive-tick confirmation and minimum mode dwell before switching.
+    const key = `${nextCam.maxFramerate ?? "x"}:${nextCam.scaleResolutionDownBy ?? "x"}`;
+    let ticks = 1;
+    if (stabilityState) {
+      ticks = stabilityState.pendingKey === key ? (stabilityState.pendingTicks || 0) + 1 : 1;
+      stabilityState.pendingKey = key;
+      stabilityState.pendingTicks = ticks;
+    }
+    const dwellBlocked = elapsed >= 0 && elapsed < modeDwellMs;
+    const confirmBlocked = stabilityState ? ticks < modeConfirmTicks : false;
+    if (dwellBlocked || confirmBlocked) {
+      return Object.freeze({
+        ...candidate,
+        camera: prevCam,
+        upApplied: previous.upApplied,
+        reasons: Object.freeze([...(candidate.reasons || []), "steady-mode-hysteresis"]),
+      });
+    }
+    clearPending();
+    return candidate;
+  }
+  clearPending();
+  const bitrateDelta = Math.abs((nextCam.maxBitrate || 0) - (prevCam.maxBitrate || 0));
+  if (bitrateDelta > 0 && bitrateDelta < bitrateDeadbandBps && elapsed >= 0 && elapsed < bitrateDwellMs) {
+    return Object.freeze({
+      ...candidate,
+      camera: prevCam,
+      upApplied: previous.upApplied,
+      reasons: Object.freeze([...(candidate.reasons || []), "steady-bitrate-deadband"]),
+    });
+  }
+  return candidate;
+}
+
+/**
+ * Pure arbiter-owned exit path from AUDIO_ONLY_LOCKED / AUDIO_ONLY_HOLD after
+ * a bandwidth collapse. While camera is inactive, GCC only observes audio-only
+ * send rate (~28-40 kbps) and cannot discover recovered link capacity without
+ * a bounded video probe (chicken-and-egg deadlock). Admits a bounded 24k/5fps
+ * probe only when speech is demonstrably clean (>= 3 clean reports, 0 outbound
+ * loss, no queue/loss pressure, route alive, arbiter hold cleared). Respects
+ * exponential backoff after any failed probe so truly constrained links are
+ * never spammed.
+ */
+export function shouldStartAudioOnlyRecoveryProbe({
+  quality = null,
+  target = 0,
+  pathReady = false,
+  localAudioHealthy = false,
+  held = false,
+  cpuLimited = false,
+  hidden = false,
+  screenOn = false,
+  validBwe = false,
+  bwe = 0,
+  probeFits = false,
+  now = 0,
+  nextAt = 0,
+  probeFailures = 0,
+  lastAudioOnlyAt = 0,
+  hadVideoOnPair = false,
+  minAudioOnlyDwellMs = 3000,
+} = {}) {
+  if (quality !== 0 || target !== 0 || !pathReady || cpuLimited) return false;
+  // Standard canonical backoff probe when BWE already fits voice + 24k.
+  if (probeFits && nextAt > 0 && now >= nextAt) return true;
+  // GCC-unstall recovery probe: only when a previously proven >=150k video
+  // link collapsed to audio-only (<64k BWE), GCC is stalled at audio rate,
+  // speech playout is demonstrably clean and arbiter hold is cleared, and no
+  // probe has failed yet.
+  if (
+    !probeFits &&
+    probeFailures === 0 &&
+    hadVideoOnPair &&
+    localAudioHealthy &&
+    !held &&
+    !hidden &&
+    !screenOn &&
+    validBwe &&
+    bwe >= 30000 &&
+    bwe < 64000 &&
+    lastAudioOnlyAt > 0 &&
+    now - lastAudioOnlyAt >= minAudioOnlyDwellMs
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function computeCameraIntentBudget({
   paused = false,
   pauseFor = false,

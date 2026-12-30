@@ -334,6 +334,7 @@ pub(super) struct SentPacket {
     pub(super) packet: webrtc::rtp::packet::Packet,
     pub(super) sent_at: u64,
     resent_at: u64,
+    resent_count: u8,
     /// The logical feedback epoch in which these media bytes actually left
     /// the subscriber leg. Merely accepted/unbound writes prove no epoch.
     pub(super) transmitted_epoch: Option<(u64, u64)>,
@@ -544,6 +545,12 @@ const RTP_MISSING_TRACKED: usize = 256;
 pub(super) const RTP_UNRECOVERABLE_AFTER_MS: u64 = 350;
 /// Never resend the same packet more often than this (duplicate NACKs).
 pub(super) const RTP_RESEND_GAP_MS: u64 = 20;
+/// Audio packets older than this are past the receiver playout horizon;
+/// resending them cannot be played out and only starves live speech.
+pub(super) const RTP_AUDIO_REPAIR_MAX_AGE_MS: u64 = 350;
+/// Bound per-packet audio retransmissions to prevent NACK amplification storms
+/// during severe bandwidth collapse while still repairing single-RTT bursts.
+pub(super) const RTP_AUDIO_MAX_RESENDS: u8 = 1;
 
 impl PacketHistory {
     pub(super) fn new() -> Self {
@@ -894,6 +901,7 @@ impl PacketHistory {
             packet: packet.clone(),
             sent_at: now,
             resent_at: 0,
+            resent_count: 0,
             transmitted_epoch: transmitted_epoch.or(previous_epoch),
         });
         self.missing.remove(&seq);
@@ -1225,8 +1233,22 @@ impl PacketHistory {
     }
 
     /// Packets to resend now, and whether an unrecoverable gap needs a keyframe.
+    #[cfg(test)]
     pub(super) fn answer_nack(
         &mut self,
+        seqs: &[u16],
+        now: u64,
+        subscriber_restart: u64,
+    ) -> (Vec<webrtc::rtp::packet::Packet>, bool, RtpRepairCounters) {
+        self.answer_nack_for_kind(RtpRouteKind::Video, seqs, now, subscriber_restart)
+    }
+
+    /// Kind-aware NACK selection. Audio repair is bounded by playout horizon
+    /// and per-packet resend limit so severe bandwidth collapse cannot trigger
+    /// an unbounded audio NACK amplification storm that starves live speech.
+    pub(super) fn answer_nack_for_kind(
+        &mut self,
+        kind: RtpRouteKind,
         seqs: &[u16],
         now: u64,
         subscriber_restart: u64,
@@ -1250,8 +1272,14 @@ impl PacketHistory {
                             self.expired_repair_at = subscriber_restart;
                             refresh = true;
                         }
+                    } else if kind == RtpRouteKind::Audio
+                        && (now.saturating_sub(sent.sent_at) > RTP_AUDIO_REPAIR_MAX_AGE_MS
+                            || sent.resent_count >= RTP_AUDIO_MAX_RESENDS)
+                    {
+                        counts.deferred_budget += 1;
                     } else if now.saturating_sub(sent.resent_at) >= RTP_RESEND_GAP_MS {
                         sent.resent_at = now;
+                        sent.resent_count = sent.resent_count.saturating_add(1);
                         resend.push(sent.packet.clone());
                         counts.selected += 1;
                     } else {
@@ -1342,7 +1370,7 @@ pub(super) async fn serve_subscriber_nack(
                 if kind == RtpRouteKind::Video && endpoint.twcc.is_some() {
                     history.note_video_nack_timing(&seqs, stamp.epoch, rtcp_arrived_at);
                 }
-                let repair = history.answer_nack(&seqs, now_ms(), restart);
+                let repair = history.answer_nack_for_kind(kind, &seqs, now_ms(), restart);
                 // Subscriber video NACKs the SFU cannot answer because the
                 // packet never arrived from the publisher: translate the
                 // subscriber-leg sequence back into the current publisher
