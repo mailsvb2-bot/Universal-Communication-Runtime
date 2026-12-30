@@ -97,13 +97,13 @@ export function createCameraWireBudget({bwe, voiceReserveBps, overheadPerFrameBp
 // Retain a smaller version of a currently owned base camera only when
 // the full framing/repair ledger pays for it. The caller supplies the
 // existing owner's eligibility; this is a budget plan, not admission.
-export function planConstrainedCamera(budget, upperPayload = 24000) {
-  const fps = 5;
+export function planConstrainedCamera(budget, upperPayload = 24000, returning = false) {
+  const fps = 5, share = returning ? WIRE_ADMIT_SHARE : WIRE_HOLD_SHARE;
   if (!Number.isFinite(upperPayload) || upperPayload < 8000) return null;
-  const room = budget.payloadRoom(WIRE_HOLD_SHARE, fps);
+  const room = budget.payloadRoom(share, fps);
   const payloadBps = Math.min(24000, Math.floor(upperPayload / 8000) * 8000, room);
   if (!Number.isFinite(payloadBps) || payloadBps < 8000) return null;
-  const wire = budget.ledger(WIRE_HOLD_SHARE, payloadBps, fps);
+  const wire = budget.ledger(share, payloadBps, fps);
   return wire.fits ? {payloadBps, fps, wire} : null;
 }
 
@@ -710,6 +710,19 @@ export function primedCadenceLimit({speechLoss, fast, publisher, primeAt, concea
   return 5;
 }
 
+// Two frame opportunities plus one RTT is a conservative repair planning
+// estimate, not proof of actual presentation latency. Retain (never earn)
+// an 8–10 fps base when dropping to five would itself exceed the existing
+// 500 ms continuity envelope. The caller must independently verify speech,
+// current sender/route, delivery and the complete framing/repair budget.
+export function shouldRetainRepairCadence(appliedFps, rttMs, videoLoss) {
+  const hardGapMs = 500;
+  return Number.isFinite(appliedFps) && appliedFps >= 8 && appliedFps <= 10 &&
+    Number.isFinite(rttMs) && rttMs >= 0 && Number.isFinite(videoLoss) &&
+    videoLoss >= 0.08 && videoLoss < 0.20 &&
+    2 * 1000 / 5 + rttMs > hardGapMs && 2 * 1000 / appliedFps + rttMs <= hardGapMs;
+}
+
 // Loss may preserve a cadence the encoder already achieved, never raise it.
 function baseCadenceRequest({repairing, appliedFps, videoLoss, speechLoss, moderateReceive, preserveProvenHigh = false}) {
   if (!Number.isFinite(videoLoss) || videoLoss < 0) return null;
@@ -730,14 +743,14 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
     motionCadence, motionCeiling = 5, motionRetainOnly, cadenceAdmission,
     moderateReceive, receiveOnly, directional, startupUnobserved,
     baseEvidence, primedLimit = 5, startupAdjustment, receiveHold, verifiedTcpReturn,
-    wideAdmitted, wideFallbackCap = 24000, rttMs = null, constrainedHold = false}) {
+    wideAdmitted, wideFallbackCap = 24000, rttMs = null, constrainedHold = false, constrainedReturn = false}) {
   if (constrainedHold && target === 1) {
     // Reprice after the actual Opus plan. The provisional owner choice
     // cannot spend a byte that the final framing ledger cannot cover.
-    const plan = planConstrainedCamera(budget, payloadBps);
+    const plan = planConstrainedCamera(budget, payloadBps, constrainedReturn);
     const localRouteRttMs = Number.isFinite(rttMs) && rttMs >= 0 ? rttMs : null;
     return {lowFps: plan?.fps ?? 0, wideFps: null, payloadBps: plan?.payloadBps ?? 0, baseFps: 0,
-      startupAdjustmentFps: 0, mode: plan ? "constrained-continuity" : "constrained-unfit",
+      startupAdjustmentFps: 0, mode: plan ? constrainedReturn ? "constrained-return" : "constrained-continuity" : "constrained-unfit",
       wire: plan?.wire ?? null, recovery: plan ? {frameIntervalMs: 200, localRouteRttMs,
         framePlusRttEstimateMs: localRouteRttMs === null ? null : 200 + localRouteRttMs} : null};
   }

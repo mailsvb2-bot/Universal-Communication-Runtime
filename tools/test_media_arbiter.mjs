@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Mode, normalizeMetrics, activeCameraConsentProof, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
-  createCameraWireBudget, planVisualCadence, planConstrainedCamera, readPublisherDelivery, readPublisherReport,
+  createCameraWireBudget, planVisualCadence, planConstrainedCamera, shouldRetainRepairCadence, readPublisherDelivery, readPublisherReport,
   publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
@@ -54,6 +54,23 @@ assert.equal(repriced.payloadBps,0);assert.equal(repriced.mode,"constrained-unfi
 const finalNarrow=planVisualCadence({budget:narrowBudget,payloadBps:8000,target:1,baseAdmitted:false,constrainedHold:true,rttMs:181});
 assert.equal(finalNarrow.payloadBps,8000);assert.equal(finalNarrow.wire.fits,true);
 assert.equal(finalNarrow.recovery.framePlusRttEstimateMs,381);
+// Two real budget windows in udp-variable-b after the actual Opus wire
+// rate fell to ~53k: 8k/5fps fits at .80, but cold 24k motion does not.
+for (const [bwe,voiceReserveBps] of [[100449,55176],[103009,54267]]) {
+  const budget=createCameraWireBudget({bwe,voiceReserveBps,overheadPerFrameBps:2560});
+  const plan=planConstrainedCamera(budget,24000,true);
+  assert.equal(plan.payloadBps,8000);assert.equal(plan.wire.share,0.8);
+  assert.equal(plan.wire.fits,true);assert.equal(budget.ledger(0.8,24000,5).fits,false);
+  const final=planVisualCadence({budget,payloadBps:plan.payloadBps,target:1,baseAdmitted:false,constrainedHold:true,constrainedReturn:true,rttMs:101});
+  assert.equal(final.mode,"constrained-return");assert.equal(final.wire.share,.8);assert.equal(final.wire.fits,true);
+}
+assert.equal(planConstrainedCamera(createCameraWireBudget({bwe:59000,voiceReserveBps:53496,overheadPerFrameBps:2560}),24000,true),null);
+// Pure interval model from the other failing synthetic trace; no claim that
+// the actual browser's decoder/render latency satisfies the hard gate.
+assert.equal(shouldRetainRepairCadence(10,181,24/256),true);
+assert.equal(shouldRetainRepairCadence(8,181,25/256),true);
+for (const args of [[5,181,24/256],[15,181,24/256],[10,40,24/256],[10,400,24/256],[10,181,.20],[10,181,.04],[10,null,.09]])
+  assert.equal(shouldRetainRepairCadence(...args),false);
 const clean = normalizeMetrics(raw);
 assert.equal(clean.availableVideoBudgetBps, 1540000);
 const first = observeSpeech(null, {...raw, loss: 0.1});
