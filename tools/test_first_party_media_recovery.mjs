@@ -10,7 +10,7 @@ const lifetimeEnd=html.indexOf("async function heartbeat(){",lifetimeStart);
 assert.ok(lifetimeStart>=0&&lifetimeEnd>lifetimeStart);
 const lifetime=html.slice(lifetimeStart,lifetimeEnd);
 const start=html.indexOf("function ucrShowFreshFirstPartyAdmission(autoRecover=false){");
-const end=html.indexOf("const UCR_CANDIDATE_TYPES",start);
+const end=html.indexOf("function ucrShowRelayRoute(",start);
 assert.ok(start>=0&&end>start,"canonical fresh-grant action is missing");
 const action=html.slice(start,end);
 const status={children:[],replaceChildren(...items){this.children=items;}};
@@ -252,6 +252,7 @@ async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code=
     WEBRTC_RETRY_DELAYS_MS:[250,500,1000,2000],webrtcRecoveryAttempt:0,
     ucrNativeRtpFrameLoop:0,ucrNativeRtpAudio:null,resetReceiveRoster(){},detachE2eeChannel(){},
     requireCanonicalMediaHostReady(){},ucrSetMediaActivationStage(){},ucrRecordDiagnostic(){},
+    ucrObserveSelectedIceRoute(){return true;},ucrCaptureIceStats(){},
     setTimeout(_fn,ms){delays.push(ms);return delays.length;},clearTimeout(){},
     endUnverifiedMedia:async(generation,_message,auto)=>{admissions.push([generation,auto]);},
     async api(path,payload,_signal,_keepalive,bearer){

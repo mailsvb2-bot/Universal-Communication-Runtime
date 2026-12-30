@@ -9,7 +9,7 @@ import vm from 'node:vm';
 const root=resolve(import.meta.dirname,'..');
 const staticDir=join(root,'crates/ucr-realtime-web/static');
 const generator=join(root,'tools/field_trace/generate.mjs');
-const files=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js'];
+const files=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js'];
 const original=Object.fromEntries(files.map(f=>[f,readFileSync(join(staticDir,f),'utf8')]));
 function generate(t){const d=mkdtempSync(join(tmpdir(),'ucr-trace-contract-'));t.after(()=>rmSync(d,{recursive:true,force:true}));execFileSync(process.execPath,[generator,staticDir,d]);return d;}
 test('debug-only generated assets preserve original line numbering and match SRI',t=>{
@@ -63,9 +63,12 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   assert.equal(trace.mark('failure-observation','before',1,5,180,true),true);
   assert.equal(trace.mark('failure-observation','after',1,5,180,true),true);
   assert.equal(trace.mark('failure-observation','verified',1,5,180,true),false);
+  trace.point('transportObservation',{routeAlive:false,privacyBlocked:true,privateMode:true,trafficAdvancing:true,relay:'unverified',pairId:'SUPERSECRET'});
   now+=101;timer();trace.stop();trace.point('cameraDecision',{loss:0});
   assert.equal(trace.mark('vpn-disable','after'),false);
   const out=trace.exportTrace(),event=out.rows.find(r=>r.event==='cameraDecision');
+  const transport=out.rows.find(r=>r.event==='transportObservation');
+  assert.equal(transport.source.file,'transport_route.js');assert.equal(transport.privacyBlocked,true);assert.equal(transport.pairId,undefined);
   assert.equal(event.source.file,'webrtc_session.js');assert.equal(event.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf('decisionContextHold:!!decisionContextHold};')).split('\n').length);
   assert.equal(event.reason,'motion-sample');assert.equal(event.remoteReportAgeMs,4000);assert.equal(event.heldMergePresent,false);assert.equal(event.downlinkPresent,false);assert.equal(event.heldMergeRaw,null);assert.equal(event.reportSerial,undefined);assert.equal(event.loss,.006);assert.ok(Math.abs(event.ms-1.234)<1e-6);assert.equal(event.bwe,472);
   assert.equal(out.originalSources['webrtc_session.js'].sha256,createHash('sha256').update(original['webrtc_session.js']).digest('hex'));

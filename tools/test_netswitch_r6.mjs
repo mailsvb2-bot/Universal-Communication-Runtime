@@ -13,6 +13,7 @@ import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.j
 // Executes the ACTUAL client helpers and the ACTUAL native RTP health owner.
 import assert from "node:assert/strict";
 import vm from "node:vm";
+import {readFileSync} from "node:fs";
 
 const html=browserClientSource();
 const failures=[];
@@ -428,7 +429,8 @@ function privateEndpoint(initial){
   };
   vm.runInNewContext(section("function ucrIceServerKinds(servers){",'// "pending" means')+
     section("function ucrResolvedIceServerKinds(pc){","function ucrJoinFailureMessage(")+
-    section("const UCR_CANDIDATE_TYPES=","function ucrPersistMediaDiagnostics(")+
+    section("function ucrShowRelayRoute(","// The /start session report")+
+    readFileSync(new URL("../crates/ucr-realtime-web/static/transport_route.js",import.meta.url),"utf8")+
     section("const ucrNetworkConnection=",'window.addEventListener("offline"'),c);
   s.change=type=>{c.navigator.connection.type=type;s.notify();};
   return s;

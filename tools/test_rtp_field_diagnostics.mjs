@@ -25,7 +25,8 @@ vm.runInNewContext(part("const UCR_HISTORY_PREFIX=","function ucrFreezePreLeaveS
   part("function ucrIceServerKinds(servers){",'// "pending" means')+
   part("function ucrResolvedIceServerKinds(pc){","function ucrJoinFailureMessage(")+
   part("function ucrSelectedIceTransport(stats){","function ucrShortHash(")+
-  part("const UCR_CANDIDATE_TYPES=","function ucrPersistMediaDiagnostics(")+
+  part("function ucrShowRelayRoute(","// The /start session report")+
+  readFileSync(new URL("../crates/ucr-realtime-web/static/transport_route.js",import.meta.url),"utf8")+
   'this.bind=id=>{ucrHistoryIdentity="test";ucrHistoryAttempt=id;}',c);
 c.bind("first");
 for(let i=0;i<1204;i++){
@@ -283,7 +284,7 @@ for(const invalidation of ["sample","restart","replacement"]){
   pc.getStats=()=>new Promise(r=>resolve=r);
   const old=c.ucrCaptureIceStats(pc);
   Object.assign(stats.get("relay"),{candidateType:"relay",relayProtocol:"tls"});
-  if(invalidation==="sample")c.ucrUpdateIceSnapshot(pc,stats,stats.get("t"),Date.now());
+  if(invalidation==="sample")c.ucrObserveSelectedIceRoute(pc,stats,stats.get("t"),Date.now());
   if(invalidation==="restart")c.ucrIceGather={...c.ucrIceGather};
   if(invalidation==="replacement")c.peer={};
   const latest=snap();

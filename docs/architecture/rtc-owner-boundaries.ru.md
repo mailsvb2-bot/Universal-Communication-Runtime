@@ -5,7 +5,7 @@
 
 | Контур | Канонический владелец и исполнитель | Инвариант границы |
 | --- | --- | --- |
-| Транспорт | `webrtc_session.js`: `rtcNetworkConfiguration`, `startWebRtcOnce`, `restartIce`, `recoverWebRtc`, выбранная ICE-пара; серверный `ucr-webrtc` | Текущая пара, DTLS, поколение и свежая доставка проверяются независимо от намерения камеры. Private требует TURN, не допускает прямого fallback. |
+| Транспорт | `webrtc_session.js`: `rtcNetworkConfiguration`, `startWebRtcOnce`, `restartIce`, `recoverWebRtc`, выбранная ICE-пара и `transport_route.js` (владелец доказательства); серверный `ucr-webrtc` | Текущая пара, DTLS, поколение и свежая доставка проверяются независимо от намерения камеры. Private требует TURN, не допускает прямого fallback. |
 | Аудио | `media_arbiter.js`: `selectVoicePacketization`, `stepVoicePacketization`, `evaluateLocalAudioHealth`; браузерные Opus/NetEq, `audio_denoise.js`, `audio_denoise_worklet.js`, Rust `ucr-audio` для нативного пути | Ухудшение DSP не должно прерывать сырой защищённый микрофон, сбрасывать ICE либо менять выбранное устройство; шумоподавление локально. |
 | Видео | `adaptNativeSender` применяет план; `applyCameraIntent` и `applyScreenParams` владеют соответствующими отправителями; `webcodecs_pipeline.js` — энкодер с существующим SDK-каналом, нативный путь — браузерный RTP/VP8; SFU `rtp_forward/history.rs` управляет ограниченным ремонтом | Камера и экран используют один резерв речи; энкодер не имеет права удерживать битрейт выше текущего бюджета. Нативный VP8 и WebCodecs не взаимозаменяемы без согласованного формата. |
 | Арбитр | `media_arbiter.js`: `evaluateMediaWireBudget`, `estimateNativeTier`, `estimateVisualPayloadRoom`, `createCameraWireBudget`, `planVisualCadence`, `evaluateSpeechQuorum` | Номинальная оценка полезной нагрузки не выдаёт разрешение на передачу. Резерв Opus включает измеренную/текущую/планируемую скорость; допуск камеры отдельно учитывает framing и repair. |
@@ -49,6 +49,6 @@
 
 Дальнейшее перемещение функций между файлами допустимо только при
 сохранении этих владельцев, актуальных импортов/asset pins и исходных
-регрессионных сценариев. В частности, выделение физического файла
-транспортного наблюдателя из `media_diagnostics.js` — отдельная механическая
-граница, требующая проверки Rust embedded assets и test-only source maps.
+регрессионных сценариев. Транспортный наблюдатель выделен в
+`transport_route.js`, а `media_diagnostics.js` получает только обезличенную
+проекцию. Rust embedded assets, SRI и test-only source maps проверяются отдельно.
