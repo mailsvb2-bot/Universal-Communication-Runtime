@@ -99,7 +99,8 @@ def _wait_ready(pages, histories, deadline_s=20.0):
         if all(r["ready"] for r in last):
             return last
         time.sleep(0.1)
-    raise AssertionError(f"peers did not become ready within {deadline_s}s: {last}")
+    recs = [p.evaluate("() => window.stress.recoverySummary()") for p in pages]
+    raise AssertionError(f"peers did not become ready within {deadline_s}s: {last} recovery={recs}")
 
 
 def _wait_flowing(pages, histories, baseline, deadline_s=15.0):
@@ -301,7 +302,7 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
                 protocols = ["udp"] * n_relays
                 for n in range(n_relays):
                     alloc = stack.enter_context(contextlib.ExitStack())
-                    port, pwd = alloc.enter_context(relay(1 + (side * 2) + (n % 2)))
+                    port, pwd = alloc.enter_context(relay((1 + n) if side == 0 else (2 + flap_count)))
                     relay_allocs[side].append(alloc)
                     urls.append(dict(urls=browser_turn_url(port, "udp"), username="test", credential=pwd))
             elif scenario == "metro-blackout":
@@ -365,6 +366,8 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
                 "**/*",
                 lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort(),
             )
+            page.on("pageerror", lambda e: print(f"[page {side} pageerror] {e}", file=sys.stderr, flush=True))
+            page.on("console", lambda m: print(f"[page {side} console.{m.type}] {m.text}", file=sys.stderr, flush=True) if m.type in ("error", "warning") else None)
             page.goto(origin + "/client.html")
             page.expose_function("signalLocal", signal)
             pkg = page.evaluate(

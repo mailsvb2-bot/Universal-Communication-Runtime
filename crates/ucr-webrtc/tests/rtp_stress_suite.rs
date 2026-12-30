@@ -155,12 +155,19 @@ fn chromium_clients_survive_manual_stress_scenario() {
     routes.join().unwrap();
 
     let counts = rtp_forward_counters();
+    let mut close_errors = Vec::new();
     for side in 0..peer_count {
         let started = Instant::now();
-        provider.close_session(&session(side, peer_count)).unwrap();
-        let elapsed = started.elapsed();
-        eprintln!("retired stress endpoint {side} in {elapsed:?}");
-        assert!(elapsed < Duration::from_secs(5), "browser close deadline");
+        match provider.close_session(&session(side, peer_count)) {
+            Ok(()) => {
+                let elapsed = started.elapsed();
+                eprintln!("retired stress endpoint {side} in {elapsed:?}");
+                assert!(elapsed < Duration::from_secs(5), "browser close deadline");
+            }
+            Err(err) => {
+                close_errors.push((side, err));
+            }
+        }
         assert_eq!(
             provider.session_offer_id(&session(side, peer_count)),
             Err(WebRtcProviderError::SessionUnavailable)
@@ -168,6 +175,10 @@ fn chromium_clients_survive_manual_stress_scenario() {
     }
     eprintln!("{counts:?}");
     assert!(result.success(), "stress scenario {scenario} failed");
+    assert!(
+        close_errors.is_empty(),
+        "expected all stress sessions to retire cleanly: {close_errors:?}"
+    );
     assert!(counts.audio_packets > 0 && counts.video_frame_starts > 0);
     assert_eq!(counts.audio_packets, counts.audio_packets_sealed);
     assert_eq!(counts.video_frame_starts, counts.video_frame_starts_sealed);

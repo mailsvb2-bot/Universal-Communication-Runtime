@@ -1,6 +1,7 @@
 // Evaluated by the manual stress-test suite on a disposable loopback origin.
-// Reuses the production client.html modules (webrtc_session.js, media_arbiter.js,
-// media_applier.js, video_controller.js, recovery_controller.js) and OpenMLS WASM.
+// Mirrors tools/rtp_turn_handover.js call setup identically, using the real
+// client.html modules (webrtc_session.js, media_arbiter.js, media_applier.js,
+// video_controller.js, recovery_controller.js) and OpenMLS WASM.
 // Never weakens E2EE/MLS/anti-replay/auth; enables only the opt-in, content-free
 // control-churn guard hook for per-minute setParameters & keyframe auditing.
 async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callId = "fp-m-stress" }) => {
@@ -34,6 +35,7 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
   let peerRebuilds = 0;
   let lastTransport = null;
   let restartResult = null;
+  let recoveryReason = null;
   let simulatedHidden = false;
 
   // Support deterministic document visibility toggling for weak-device scenario.
@@ -102,7 +104,7 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
       );
       return Array.from(bridge.local_verifying_key());
     },
-    async connect(remoteKey) {
+    async connect(key) {
       ctx = new AudioContext();
       const tone = ctx.createOscillator();
       const dest = ctx.createMediaStreamDestination();
@@ -120,38 +122,93 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
       const draw = canvas.getContext("2d");
       let x = 0;
       timer = setInterval(() => {
-        draw.fillStyle = "#102030";
+        draw.fillStyle = side % 2 ? "#174775" : "#278765";
         draw.fillRect(0, 0, 640, 480);
-        draw.fillStyle = "#f0a020";
-        draw.fillRect((x = (x + 19) % 580), 90, 60, 300);
+        draw.fillStyle = "#f0dd71";
+        draw.fillRect((x += 5) % 550, 60, 40, 120);
       }, 66);
+      this.picture = canvas.captureStream(15);
+      localStream = new MediaStream([...dest.stream.getAudioTracks(), ...this.picture.getVideoTracks()]);
 
-      localStream = new MediaStream([
-        dest.stream.getAudioTracks()[0],
-        canvas.captureStream(15).getVideoTracks()[0],
-      ]);
-      remoteVideo.muted = false;
-      remoteVideo.volume = 0.01;
-      callActive = true;
-      sessionActive = true;
-      mediaActive = true;
-      activeTransport = "rtp";
-      iceTransportPolicy = "relay";
-      selectedTransport = "auto";
-      stateToken = "stress-token";
-      roomId = callId;
-      currentSession = {
-        call_id: callId,
-        participant_id: "user-" + side,
-        device_id: "device-" + side,
-        media_e2ee_required: true,
-        media_transport: "rtp",
+      // Mirror tools/rtp_turn_handover.js call setup identically: use the
+      // production installer, sequence reservation, replay checks, authenticated
+      // counters, transforms and sampler.
+      const remoteKey = Uint8Array.from(key);
+      const other = peerSide;
+      const binding = {
+        tenantId: "tenant",
+        namespaceId: "namespace",
+        callId,
+        groupId,
+        cryptoEpoch: state.crypto_epoch(),
+        negotiationRef: "offer",
+        negotiationGeneration: 1n,
       };
-      await window.ucrE2eeEndpoint.activate({
-        mode: "native_rtp",
+      claims = {
+        tenant_id: binding.tenantId,
+        namespace_id: binding.namespaceId,
+        session_id: "local-" + side,
+        call_id: binding.callId,
+        device_id: "device-" + side,
+        participant_id: "user-" + side,
+        participant_kind: 1,
+      };
+      token = "fixture";
+      sessionActive = mediaActive = true;
+      ui.joinedPrivacyMode = "private";
+      firstPartyAcceptedMediaKind = "video";
+
+      const allowed = (header) =>
+        sessionActive &&
+        mediaActive &&
+        header.sourceDeviceId === "device-" + other &&
+        header.source.principalId === "user-" + other;
+
+      window.ucrCanonicalAuthorizedMediaFactory = () => ({
         bridge,
-        peerKey: Uint8Array.from(remoteKey),
+        binding,
+        audioContext: ctx,
+        authorizeFrame: allowed,
+        authorizePublish: (f) =>
+          sessionActive &&
+          mediaActive &&
+          (f.mediaKind === "audio" || (f.mediaKind === "video" && f.videoSourceKind === "camera")),
+        trustedKeys: {
+          resolve(header, keyId) {
+            if (!allowed(header) || keyId !== "key-" + other) {
+              throw Error("unexpected signing identity");
+            }
+            return remoteKey;
+          },
+        },
       });
+
+      await media.installUcrReferenceBrowserMedia({
+        state,
+        groupId: binding.groupId,
+        loadWasm: async () => wasm,
+        claims: {
+          tenantId: binding.tenantId,
+          namespaceId: binding.namespaceId,
+          callId: binding.callId,
+          deviceId: claims.device_id,
+          participantId: claims.participant_id,
+          participantKind: 1,
+          sessionId: claims.session_id,
+        },
+      });
+
+      receiveSubscriptionFingerprint = '[{"media_kind":1},{"media_kind":2}]';
+      requireCanonicalMediaHostReady = () => {};
+      syncReceiveSubscriptions = async () => {};
+
+      const count = ucrCountRecovery;
+      ucrCountRecovery = (kind, reason) => {
+        if (kind === "transportRecoveryRequests" || kind === "peerRebuildRequests") {
+          recoveryReason = reason;
+        }
+        count(kind, reason);
+      };
 
       const restart = restartIce;
       restartIce = async () => {
@@ -175,8 +232,10 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
 
       api = async (path, payload) => {
         const op = path.split("/").pop();
-        if (op === "receive-roster") return { ok: true, json: async () => ({}) };
-        if (op === "remote-description") await new Promise((resolve) => setTimeout(resolve, 60));
+        if (!path.startsWith("/v1/realtime/webrtc/") || op === "receive-roster") {
+          return { ok: true, json: async () => ({ ok: true, messages: [], reactions: [] }) };
+        }
+        if (op === "remote-description") await new Promise((resolve) => setTimeout(resolve, 100));
         if (op === "ice" && (!accepted || !ucrRelayCandidate(payload.candidate))) {
           throw Error("ICE ownership violation");
         }
@@ -205,7 +264,7 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
       relay = Math.min(relay + 1, relays.length - 1);
     },
     notify() {
-      if (!restarting && fragment === ufrag()) {
+      if (!restarting && (fragment === null || fragment === ufrag())) {
         scheduleWebRtcRetry(true);
       }
     },
@@ -226,6 +285,9 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
       return {
         peerRebuilds,
         peerIdentityIntact: Boolean(peer && original && peer === original),
+        recoveryReason,
+        restartResult,
+        lastTransport,
         recoveryAttempts: rc ? { ...rc.attempts } : null,
         recoveryHistoryLen: rc ? rc.history.length : 0,
         peerRebuildHistoryCount: rc
