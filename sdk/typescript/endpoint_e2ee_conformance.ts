@@ -972,13 +972,14 @@ assert.ok(voiceSdpCode.includes("function ucrOpusProtection("));
 assert.ok(voiceSdpCode.includes("function ucrVoicePtimeSdp("));
 const routeOwnerSource=readFileSync(new URL("../../crates/ucr-realtime-web/static/transport_route.js",import.meta.url),"utf8");
 const recoveryOwnerSource=readFileSync(new URL("../../crates/ucr-realtime-web/static/media_recovery.js",import.meta.url),"utf8");
+const visualOwnerSource=readFileSync(new URL("../../crates/ucr-realtime-web/static/media_visual.js",import.meta.url),"utf8");
 const deviceOwnerState = browser.slice(browser.indexOf("const ucrDeviceSwitch="), browser.indexOf("function ucrLocalTrackFor("));
 const preflightStartCode = browser.slice(
   browser.indexOf("async function startWebRtc("),
   browser.indexOf("// One controller per peer."),
 );
 assert.ok(preflightStartCode.startsWith("async function startWebRtc("));
-runInNewContext(routeOwnerSource+recoveryOwnerSource+voiceSdpCode+deviceOwnerState + preflightStartCode + "\nthis.start = startWebRtc;", earlyBlockedCtx);
+runInNewContext(routeOwnerSource+recoveryOwnerSource+voiceSdpCode+visualOwnerSource+deviceOwnerState + preflightStartCode + "\nthis.start = startWebRtc;", earlyBlockedCtx);
 await assert.rejects(earlyBlockedCtx.start(),
   /Canonical Device signing\/trust integration is unavailable/);
 assert.equal(unexpectedGrantReads, 0, "no grant inspection before canonical trust preflight");
@@ -1478,7 +1479,7 @@ for (const getItem of [() => { throw new Error("storage denied"); }, () => "{bro
   assert.equal(blockedPermissionAttempts, 1, "unknown device choices must not open either device");
 }
 
-const startCode = routeOwnerSource+recoveryOwnerSource+voiceSdpCode+deviceOwnerState + browser.slice(
+const startCode = routeOwnerSource+recoveryOwnerSource+voiceSdpCode+visualOwnerSource+deviceOwnerState + browser.slice(
   browser.indexOf("async function startWebRtc("),
   browser.indexOf("// One controller per peer."),
 );
@@ -1756,12 +1757,16 @@ const admissionCtx: Record<string, any> = {
   api: async () => {throw new Error("unexpected network request");},
 };
 runInNewContext(
-  activationStageFixture + mlsSnippet + "\n" + switchOwnerCode + captureStopCode + "\n" + heartbeatClassifierCode + "\n" + routeOwnerSource + voiceSdpCode + recoveryOwnerSource + ownerGuardCode + admissionCode +
+  activationStageFixture + mlsSnippet + "\n" + switchOwnerCode + captureStopCode + "\n" + heartbeatClassifierCode + "\n" + routeOwnerSource + voiceSdpCode + recoveryOwnerSource + visualOwnerSource + ownerGuardCode + admissionCode +
   "\nthis.admission = applyAdmissionState;" +
   "\nthis.heartbeat = heartbeat; this.joinConference = join;" +
   "\nthis.activateAdmitted = activateAdmittedMedia;",
   admissionCtx,
 );
+// This admission harness observes calls to the media policy owner; the real
+// policy implementation is exercised separately in the screen lifecycle.
+admissionCtx.refreshLocalMediaControls = () => {};
+admissionCtx.applyMediaPolicy = async () => {policyApplications++;};
 await admissionCtx.admission("waiting_room");
 assert.deepEqual(stoppedPhysical, ["microphone", "camera"],
   "waiting room must stop the real microphone/camera tracks");
@@ -2448,7 +2453,7 @@ assert.equal(ctx.adaptiveMediaReportInFlight, false);
 // while the asynchronous E2EE encoder source update is still pending.
 const screenCode = browser.slice(
   browser.indexOf("function policyAllows(kind){"),
-  browser.indexOf("async function activateE2eeAdapter(){"),
+  browser.indexOf("// End of canonical media visual owner."),
 );
 assert.ok(screenCode.startsWith("function policyAllows(kind){"));
 let resolveScreenPicker: ((stream: any) => void) | undefined;
