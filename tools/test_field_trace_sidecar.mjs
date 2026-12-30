@@ -9,7 +9,7 @@ import vm from 'node:vm';
 const root=resolve(import.meta.dirname,'..');
 const staticDir=join(root,'crates/ucr-realtime-web/static');
 const generator=join(root,'tools/field_trace/generate.mjs');
-const files=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js'];
+const files=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js','media_devices.js'];
 const original=Object.fromEntries(files.map(f=>[f,readFileSync(join(staticDir,f),'utf8')]));
 function generate(t){const d=mkdtempSync(join(tmpdir(),'ucr-trace-contract-'));t.after(()=>rmSync(d,{recursive:true,force:true}));execFileSync(process.execPath,[generator,staticDir,d]);return d;}
 test('debug-only generated assets preserve original line numbering and match SRI',t=>{
@@ -52,6 +52,8 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   trace.point('cadenceEvidence',{visualMode:'constrained-return',cadenceBlock:'speech-report',priorAppliedFps:5,chosenFps:10,roomFps:15,receiptCurrent:true,returnCadence:10,wireFits:true,trackId:'SUPERSECRET',sourceProduction:'current',deliveryQuality:'loss',sourceObservedFps:13,primedPriorAppliedFps:12,primedRetentionCeiling:10,sourceEncodedAdvanced:true,sourceSealedAdvanced:true,deliveryReportFresh:true,primedRepairRetained:true});
   trace.point('voiceReanswer',{ptime:40,continuousVoice:true,trackId:'SUPERSECRET'});
   trace.point('cadenceEvidence',{visualMode:'SUPERSECRET',cadenceBlock:'SUPERSECRET'});
+  trace.point('cadenceEvidence',{visualMode:'tcp-capacity-probe',chosenFps:2,wireFits:true});
+  trace.point('cadenceEvidence',{visualMode:'tcp-capacity-unfit',chosenFps:0,wireFits:false});
   trace.diagnostic('Network suspension; secret: SUPERSECRET','lifecycle');
   trace.sample({samples:7,last:{bweKbps:265,rttMs:180,sourceVideoDelta:3,encodedVideoDelta:0,sealedVideoDelta:0,openedVideoDelta:2,openedAudioDelta:45,cameraIntent:true,videoEncodingActive:false,pair:'succeeded',audioReportFresh:true,sfuAudioStallMs:0},audio:{freshPlayout:true,sampledNetEq:true,gapMs:100},quality:{appliedCameraCapBps:16000,videoFps:2,cameraArbiter:{baseVeto:'remote-speech'},videoSendDelayMs:12},video:{decodedFps:5},voice:{measuredWireBps:102522},neteq:{last:{concealedPct:4.68}}});
   assert.equal(trace.mark('wifi-to-mobile','before'),true);
@@ -98,6 +100,8 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   assert.equal(cadences[0].visualMode,'constrained-return');assert.equal(cadences[0].chosenFps,10);assert.equal(cadences[0].trackId,undefined);
   assert.equal(cadences[0].sourceProduction,'current');assert.equal(cadences[0].deliveryQuality,'loss');assert.equal(cadences[0].sourceObservedFps,13);assert.equal(cadences[0].primedRetentionCeiling,10);assert.equal(cadences[0].primedRepairRetained,true);
   assert.equal(cadences[1].visualMode,undefined);assert.equal(cadences[1].cadenceBlock,undefined);
+  assert.equal(cadences[2].visualMode,'tcp-capacity-probe');assert.equal(cadences[2].chosenFps,2);assert.equal(cadences[2].wireFits,true);
+  assert.equal(cadences[3].visualMode,'tcp-capacity-unfit');assert.equal(cadences[3].wireFits,false);
   for(const [row,anchor] of [[observed,'const speechPauseAnchor=floorLifecycle?.kind==="active"?floorLifecycle:null;'],
       [committed,'}else if(target!==0&&floorLifecycle?.kind!=="active")floorLifecycle=null;'],
       [cadences[0],'cur.vRemoteLoss===null||cur.vRemoteLoss>=0.04?"video-report":"unproven-picture"};']])
@@ -109,4 +113,42 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   assert.equal(marked[2].affected,true);
   assert.equal(sets,1);assert.equal(clears,1);assert.equal(out.active,false);assert.equal(out.rows.filter(r=>r.event==='cameraDecision').length,1);
   assert.ok(out.rows.some(r=>r.event==='cached-counters'&&r.delta===102.234));
+});
+
+test('generated physical owner traces its real capture, switch and release without exporting identities',async t=>{
+  const d=generate(t),diagnostics=readFileSync(join(d,'media_diagnostics.js'),'utf8');
+  const mark=diagnostics.indexOf('// Generated test-only build.');
+  const sidecar=diagnostics.slice(diagnostics.lastIndexOf(';(()=>{',mark));
+  const owner=readFileSync(join(d,'media_devices.js'),'utf8');
+  let now=1000,calls=0;
+  const issued=[];
+  const track=kind=>{const t={kind,enabled:true,readyState:'live',label:'SUPERSECRET-label',
+    getSettings:()=>({deviceId:'SUPERSECRET-device',groupId:'SUPERSECRET-group'}),stop(){t.readyState='ended';}};issued.push(t);return t;};
+  const stream=initial=>{const tracks=[...initial];return {getTracks:()=>[...tracks],getAudioTracks:()=>tracks.filter(x=>x.kind==='audio'),
+    getVideoTracks:()=>tracks.filter(x=>x.kind==='video'),addTrack:x=>tracks.push(x),removeTrack:x=>tracks.splice(tracks.indexOf(x),1)};};
+  const sender={track:null,async replaceTrack(t){sender.track=t;}};
+  const transceiver={receiver:{track:{kind:'audio'}},sender,direction:'sendrecv'};
+  const c={performance:{now:()=>now},document:{hidden:false,getElementById:()=>null},window:{},setInterval:()=>1,clearInterval(){},
+    sessionActive:true,mediaActive:true,mediaCaptureGeneration:0,sessionLifecycleGeneration:1,localStream:null,localMediaPromise:null,earlyLocalCapture:false,
+    navigator:{mediaDevices:{async getUserMedia(constraints){calls++;now+=2;return stream([...(constraints.audio?[track('audio')]:[]),...(constraints.video?[track('video')]:[])]);}}},
+    localStorage:{getItem:()=>JSON.stringify({mic:true,video:true})},policyAllows:()=>true,
+    ui:{localVideo:{},mic:{value:''},camera:{value:''},status:{}},ucrNativeRtpMode:true,
+    peer:{__ucrNativeRtpTransforms:true,getTransceivers:()=>[transceiver]},e2eeChannel:null,
+    refreshLocalMediaControls(){},startActiveSpeakerMonitoring:async()=>{},ucrRecordDiagnostic(){},ucrShortHash:()=> 'SUPERSECRET-hash'};
+  vm.runInNewContext(sidecar,c);vm.runInNewContext(owner,c);
+  c.__ucrFieldTrace.start();
+  const captured=await c.ensureLocalMedia(false);sender.track=captured.getAudioTracks()[0];
+  vm.runInNewContext('ucrMicExplicitId="SUPERSECRET-explicit"',c);await c.replaceLocalTrack('audio');
+  c.sessionActive=false;c.stopLocalCapture();c.__ucrFieldTrace.stop();
+  assert.equal(calls,2);assert.ok(issued.every(t=>t.readyState==='ended'));assert.equal(c.localStream,null);
+  const out=c.__ucrFieldTrace.exportTrace(), rows=out.rows.filter(r=>r.event.startsWith('device'));
+  assert.deepEqual(Array.from(rows,r=>r.event),['deviceCaptureRequest','deviceCaptureCommit','deviceSwitchBegin','deviceSwitchCommit','deviceStop']);
+  const anchors=['const requestAudio=audioAllowed&&preferred.mic,requestCamera=cameraAllowed&&preferred.video;','localStream=captured;ui.localVideo.srcObject=captured;',
+    'const started=performance.now(),label=kind==="audio"?"Microphone":"Camera";',
+    'slot.count++;slot.lastResult="ok";slot.lastMs=Math.round(performance.now()-started);slot.lastAt=Date.now();','function stopLocalCapture(){'];
+  rows.forEach((row,i)=>{assert.equal(row.source.file,'media_devices.js');assert.equal(row.source.line,original['media_devices.js'].slice(0,original['media_devices.js'].indexOf(anchors[i])).split('\n').length);});
+  assert.equal(rows[0].captureAudio,true);assert.equal(rows[0].captureVideo,true);
+  assert.equal(rows[1].audioOnlyFallback,false);assert.equal(rows[3].publishedSenders,1);assert.equal(rows[3].phase,'audio');
+  assert.equal(out.originalSources['media_devices.js'].sha256,createHash('sha256').update(original['media_devices.js']).digest('hex'));
+  assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET/);
 });

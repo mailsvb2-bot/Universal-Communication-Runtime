@@ -99,6 +99,35 @@ class TraceReviewTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 browser_trace(path, "A")
 
+    def test_device_owner_manifest_and_privacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            original = json.loads(path.read_text())
+            for name in ("transport_route.js", "media_recovery.js", "media_audio.js", "media_devices.js"):
+                original["originalSources"][name] = {"lines": 100, "sha256": "d"*64}
+            original["rows"].append({"n": 7, "ms": 750, "event": "deviceSwitchCommit",
+                "source": {"file": "media_devices.js", "line": 12, "column": 2}, "phase": "audio",
+                "enabled": True, "publishedSenders": 1, "duration": 25, "deviceId": "secret", "label": "secret"})
+            path.write_text(json.dumps(original))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertEqual(rows[-1]["source"]["file"], "media_devices.js")
+            self.assertEqual(rows[-1]["values"]["publishedSenders"], 1)
+            self.assertNotIn("deviceId", rows[-1]["values"])
+            self.assertNotIn("label", rows[-1]["values"])
+            source = original["rows"][-1]["source"]
+            for invalid in (None, {"file": "webrtc_session.js", "line": 12, "column": 2}):
+                original["rows"][-1]["source"] = invalid
+                path.write_text(json.dumps(original))
+                with self.assertRaises(ValueError):
+                    browser_trace(path, "A")
+            original["rows"][-1]["source"] = source
+            del original["originalSources"]["media_devices.js"]
+            path.write_text(json.dumps(original))
+            with self.assertRaises(ValueError):
+                browser_trace(path, "A")
+
     def test_failed_call_observation_marker_cannot_claim_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

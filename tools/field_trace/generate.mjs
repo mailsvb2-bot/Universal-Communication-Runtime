@@ -12,9 +12,12 @@ mkdirSync(output,{recursive:true});
 if(realpathSync(output)===input||realpathSync(output).startsWith(input+'/'))throw Error('output must not mutate canonical static source');
 const sourceSha=execFileSync('git',['-C',input,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
 if(!/^[a-f0-9]{40}$/.test(sourceSha)||process.env.UCR_FIELD_TRACE_SOURCE_SHA&&process.env.UCR_FIELD_TRACE_SOURCE_SHA!==sourceSha)throw Error('exact source identity required');
-execFileSync('git',['-C',input,'diff','--quiet','HEAD','--','client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js']);
+const sourceNames=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js','media_devices.js'];
+// An untracked new asset must never be attributed to an older commit.
+execFileSync('git',['-C',input,'ls-files','--error-unmatch','--',...sourceNames],{stdio:'pipe'});
+execFileSync('git',['-C',input,'diff','--quiet','HEAD','--',...sourceNames]);
 const sha=s=>createHash('sha256').update(s).digest('hex');
-const base=Object.fromEntries(['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js'].map(f=>[f,readFileSync(join(input,f),'utf8')]));
+const base=Object.fromEntries(sourceNames.map(f=>[f,readFileSync(join(input,f),'utf8')]));
 const files=Object.fromEntries(Object.entries(base).filter(([f])=>f.endsWith('.js')).map(([f,s])=>[f,{sha256:sha(s),lines:s.split('\n').length}]));
 const sites={}, edits={};
 // Anchors are exact and mandatory. Do not silently instrument a different
@@ -50,6 +53,14 @@ p('media_audio.js','voiceReanswer','ucrApplyVoicePtime','async function ucrApply
 p('media_audio.js','audioBinding','ucrBindDenoise','function ucrBindDenoise(pc,sender,input,attempt=0){','{attempts:attempt,active:!!input}');
 p('media_audio.js','audioLoaderBypass','ucrBindDenoise','binding.status="bypass";','{attempts:attempt,active:binding.current()}');
 p('media_audio.js','audioPreference','ucrChangeDenoisePreference','const desired=$("denoise").value==="auto",generation=mediaCaptureGeneration;','{enabled:desired}');
+// Physical owner only: neither input IDs, track objects, constraints, labels,
+// permission errors nor raw device metadata may enter the diagnostic trace.
+p('media_devices.js','deviceCaptureRequest','captureLocalMedia','const requestAudio=audioAllowed&&preferred.mic,requestCamera=cameraAllowed&&preferred.video;','{captureAudio:!!requestAudio,captureVideo:!!requestCamera,active:mediaActive}');
+p('media_devices.js','deviceCaptureRetired','captureLocalMedia','if(!captureCurrent()){\n    captured.getTracks().forEach(track=>track.stop());','{captureAudio:!!requestAudio,captureVideo:!!requestCamera,active:false}');
+p('media_devices.js','deviceCaptureCommit','captureLocalMedia','localStream=captured;ui.localVideo.srcObject=captured;','{captureAudio:captured.getAudioTracks().length>0,captureVideo:captured.getVideoTracks().length>0,audioOnlyFallback:capture.audioOnlyFallback}');
+p('media_devices.js','deviceSwitchBegin','ucrSwitchLocalDevice','const started=performance.now(),label=kind==="audio"?"Microphone":"Camera";','{phase:kind==="audio"?"audio":"video",active:!!localStream}');
+p('media_devices.js','deviceSwitchCommit','ucrSwitchLocalDevice','slot.count++;slot.lastResult="ok";slot.lastMs=Math.round(performance.now()-started);slot.lastAt=Date.now();','{phase:kind==="audio"?"audio":"video",enabled:track.enabled,duration:slot.lastMs,publishedSenders:rtpSenders}');
+p('media_devices.js','deviceStop','stopLocalCapture','function stopLocalCapture(){','{active:!!localStream}');
 p('webrtc_session.js','rtpOwner','ucrStartNativeRtpHealth','pc.__ucrNativeHealth=health;','{active:true,continuousVoice:pc.__ucrContinuousVoice===true}');
 // The initial receiver can arrive after the prior one-second control tick.
 // Distinguish missing baseline, replaced/cached receiver, counter reset,
