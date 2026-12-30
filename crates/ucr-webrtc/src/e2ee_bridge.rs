@@ -2841,6 +2841,7 @@ pub(super) mod tests {
                 session_id: session_id.clone(),
                 ice_servers: Vec::new(),
                 ice_transport_policy: IceTransportPolicy::All,
+                media_transport: crate::WebRtcMediaTransport::DataChannel,
             };
             let (remote, mut channel_rx) = independent_e2ee_peer().await;
             let offer = provider.create_session(&config).expect("server offer");
@@ -2975,6 +2976,7 @@ pub(super) mod tests {
             session_id: session_id.clone(),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: crate::WebRtcMediaTransport::DataChannel,
         };
         provider.create_session(&config).expect("create live peer");
         assert_eq!(provider.close_session(&session_id), Ok(()));
@@ -3000,6 +3002,7 @@ pub(super) mod tests {
             session_id: session_id.clone(),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: crate::WebRtcMediaTransport::DataChannel,
         };
         let (remote, mut channel_rx) = independent_e2ee_peer().await;
         let offer = provider.create_session(&config).expect("server offer");

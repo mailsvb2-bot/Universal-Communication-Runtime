@@ -296,6 +296,10 @@ jobs:
           (cd crates/ucr-realtime-web/static && sha256sum -c SHA256SUMS)
           rustup show
           cargo test --locked -p ucr-webrtc --features experimental-native-rtp --test rtp_turn_handover --no-run
+      - name: Verify native RTP and conference transport coexist under the same runtime opt-in
+        run: |
+          cargo test --locked -p ucr-webrtc --features experimental-native-rtp --lib direct_and_conference_offers_keep_distinct_media_and_reject_transport_switch
+          cargo test --locked -p ucr-webrtc --features experimental-native-rtp --lib live_datachannel_ingress_preserves_ciphertext_and_session_binding
       - name: Prepare local-only TURN and browser driver
         shell: bash
         run: |

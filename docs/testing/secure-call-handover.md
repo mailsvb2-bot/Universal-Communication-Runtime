@@ -103,6 +103,16 @@ npm exec --yes --package=esbuild@0.25.5 -- \
   --outfile=crates/ucr-realtime-web/static/endpoint-media/reference_browser_media_installer.js
 ```
 
+The native RTP deployment opt-in is restricted to the authenticated first-party
+direct Call classification used by the native route authority. Conference and
+meeting grants keep the canonical E2EE DataChannel path and their bounded TURN
+lease, even on a server that also supports native RTP. ICE restart cannot
+change the transport of an existing peer. The mixed-transport regression in
+Browser Compatibility checks both actual offer engines and the existing
+encrypted DataChannel ingress path with native RTP opted in. This is a
+transport compatibility check, not a proof of endpoint playout, attendance,
+or consultation completion.
+
 Run one instance at a time. The fixture binds only to loopback, uses
 disposable TURN credentials, and reserves local relay ports from 46000.
 No application server, external credentials or call dumps are required.
