@@ -43,6 +43,47 @@ assert.equal(ambiguous.cur.aIn,130);
 const startup=observer.newInboundAudio(4000);observer.collectInboundAudio(startup,audio("speech",1,200,4000));
 assert.equal(startup.audioReceiver,"speech:1");assert.equal(startup.oA,12);
 
+// Real hosted trace: two active outbound video stats rows, only one is
+// attached to the physical camera MID; the other is negotiated screen.
+const camTrack={kind:"video",enabled:true,readyState:"live"},camSender={track:camTrack};
+const transceiver={sender:camSender,mid:"camera-mid"};
+const pc={getSenders:()=>[camSender],getTransceivers:()=>[transceiver]};
+const scope=c.ucrReadCameraStatsScope(pc);
+assert.equal(scope.mid,"camera-mid");assert.equal(c.ucrSameCameraStatsScope(scope,c.ucrReadCameraStatsScope(pc)),true);
+transceiver.mid="new-mid";assert.equal(c.ucrSameCameraStatsScope(scope,c.ucrReadCameraStatsScope(pc)),false);transceiver.mid="camera-mid";
+const scopedObserver=create();
+const vout=(id,mid,frames,active=true)=>({...out(id,2,active,frames),mid});
+const vrr=(id,localId,time,loss)=>({...rr("video",id,time,loss,1),localId});
+const cameraRows=(time,frames,extra=[])=>[
+  vout("reserved","screen-mid",900+frames),vout("cam","camera-mid",frames),
+  vrr("reserved-rr","reserved",time,.50),vrr("cam-rr","cam",time,0),...extra];
+const scoped=(rows,now,prev=null,owner=scope)=>{
+  const x=scopedObserver.collect(rows,now,prev,1,owner);scopedObserver.expireAbsent(x.seenReports,now);scopedObserver.applyReports(x.cur,now);return x;
+};
+const ca=scoped(cameraRows(1000,10),1000);
+assert.equal(ca.cur.framesEncoded,10);assert.equal(ca.cur.primeVideoSender,"camera-mid:cam:2");
+assert.equal(ca.cur.videoSender,"camera-mid:cam");assert.equal(ca.videoRtp.id,"cam");
+assert.equal(ca.cur.vRemoteLoss,0);assert.equal(ca.cur.vFreshReports,1);
+const cb=scoped(cameraRows(2000,23),2000,ca.cur);
+assert.equal(cb.cur.framesEncoded-ca.cur.framesEncoded,13);assert.equal(cb.cur.primeVideoSender,ca.cur.primeVideoSender);
+assert.equal(c.ucrComparableCameraCounters(ca.cur,cb.cur),true);
+assert.equal(c.ucrComparableCameraCounters(ca.cur,{...cb.cur,cameraStatsScoped:false}),false);
+assert.equal(c.ucrComparableCameraCounters(ca.cur,{...cb.cur,primeVideoSender:"another-camera"}),false);
+assert.equal(c.ucrComparableCameraCounters({...ca.cur,visualEpoch:1},{...cb.cur,visualEpoch:2}),false);
+assert.equal(c.ucrComparableCameraCounters({...ca.cur,visualActivation:1},{...cb.cur,visualActivation:2}),false);
+const foreign=scoped([vout("reserved","screen-mid",200),vrr("reserved-rr","reserved",3000,0)],3000,cb.cur);
+assert.equal(foreign.cur.vRemoteLoss,null,"foreign zero cannot establish camera recovery");assert.equal(foreign.cur.framesEncoded,0);
+const absentMid=scoped(cameraRows(4000,45,[vout("unknown",undefined,33)]),4000,cb.cur);
+assert.equal(absentMid.cur.primeVideoSender,undefined);assert.equal(absentMid.cur.vRemoteLoss,null);
+const sameMid=scoped(cameraRows(5000,50,[vout("second-layer","camera-mid",80)]),5000,cb.cur);
+assert.equal(sameMid.cur.primeVideoSender,null,"two camera encoders remain ambiguous");assert.equal(sameMid.videoRtp,null);
+const retiredScope=scoped(cameraRows(6000,60),6000,cb.cur,{retired:true});
+assert.equal(retiredScope.cur.framesEncoded,0);assert.equal(retiredScope.cur.vRemoteLoss,null);assert.equal(retiredScope.cur.videoSender,null);
+const legacyOne=scoped([vout("cam",undefined,70),vrr("cam-rr","cam",7000,0)],7000,cb.cur);
+assert.equal(legacyOne.cur.framesEncoded,70);assert.equal(legacyOne.cur.vRemoteLoss,0);
+const missingLink=scoped([vout("cam","camera-mid",80),vrr("cam-rr",undefined,8000,0)],8000,cb.cur);
+assert.equal(missingLink.cur.vRemoteLoss,null,"unknown report linkage cannot authorize scoped camera");
+
 observer=create();
 const first=sample([rr("audio","a",1,.10,3)],1000);
 assert.equal(first.cur.aRemoteFresh,true);assert.equal(first.cur.aRemoteLoss,.10);

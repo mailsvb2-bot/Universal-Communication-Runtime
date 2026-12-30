@@ -506,6 +506,21 @@ export function rearmMeasuredSpeechBoundary({previous, current, priorPlayout, pl
     videoFresh && Number.isFinite(videoLoss) && videoLoss >= 0 && videoLoss < 0.05);
 }
 
+// A confirmed wider picture contains the same physical base-floor owner.
+// This records ownership, never authorizes a wider return or inherits its
+// wire budget. Only the exact previously settled, fully priced parameters
+// can refresh the owner above the ordinary 24k floor.
+export function hasAppliedCameraFloor({tier, payloadBps, appliedPayloadBps, appliedFps, proof}) {
+  if (tier !== 1 || !Number.isFinite(payloadBps) || payloadBps < 24000 ||
+      appliedPayloadBps !== payloadBps) return false;
+  if (payloadBps === 24000) return true;
+  return proof?.visualPlanMode === "wide-earned" &&
+    ["accepted-parameters", "retained-parameters"].includes(proof.wirePlanState) &&
+    proof.wirePlan?.fits === true && proof.wirePlan.payloadBps === payloadBps &&
+    Number.isFinite(appliedFps) && appliedFps >= 5 && proof.boundedChosen === appliedFps &&
+    proof.recoveryEstimate?.frameIntervalMs === 1000 / appliedFps;
+}
+
 // The early return is only for a camera whose actual parameter commit
 // stopped a previously admitted base on this exact owner. It cannot
 // resurrect a replaced/disabled source or become a cold-start shortcut.

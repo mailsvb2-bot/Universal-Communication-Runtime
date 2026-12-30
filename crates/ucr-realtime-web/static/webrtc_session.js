@@ -3580,7 +3580,7 @@ function ucrStartNativeRtpHealth(pc){
         concealedPct:health.neteq?.last?.concealedPct,jbMs:health.neteq?.last?.jbMs,
         authenticatedAudioProgress:!!prev&&cur.oA>prev.oA,
         encryptedAudioProgress:!!prev&&cur.aOut>prev.aOut&&cur.sealedAudioBytes>prev.sealedAudioBytes,
-        encodedVideoProgress:!!prev&&cur.framesEncoded>prev.framesEncoded&&cur.sealedVideo>prev.sealedVideo,
+        encodedVideoProgress:ucrComparableCameraCounters(prev,cur)&&cur.framesEncoded>prev.framesEncoded&&cur.sealedVideo>prev.sealedVideo,
         remoteFresh:cur.aRemoteFresh,remoteEcho:cur.aRemoteEcho||cur.aRemoteRepeatedHeld===true,remoteLoss:cur.aRemoteLoss}:null,
       publisherMotion:receipt?.publisherMotion,motionIngress:receipt?.motionIngress,fastIngress:receipt?.fast
     },speechHistory,deliveryEvidence);
@@ -3970,18 +3970,21 @@ function ucrStartNativeRtpHealth(pc){
     }
     const speechCarriesBase=canonicalSpeechHealthy&&canonicalWireOk;
     // The applied-camera lifecycle owns identity, while the observation
-    // context owns permission. Remember an ACTUALLY flowing verified 24k
-    // picture before a receipt goes missing or same-pair consent starts.
+    // context owns permission. Remember an ACTUALLY flowing verified base
+    // floor even while the exact same camera has paid for wider detail.
+    // Promotion changes geometry, not the physical owner's floor provenance.
     // Missing publisher evidence and consent in flight can preserve only
     // that identity record; no camera is kept or enabled by this state.
     const speechOwnerContext=cameraTrackOwned&&routeContext.physicalConnected&&
       (cur.pair==="succeeded"||cur.pair==="in-progress")&&configuredTracks.get(canonicalLiveSender)===canonicalTrack&&
       !cameraDirty&&!pc.__ucrTunnelHold&&!document.hidden&&!cur.videoCpuLimited&&!qualityProbing&&!smallPicture;
+    const appliedSpeechFloor=mediaArbiter.hasAppliedCameraFloor({tier:quality,payloadBps:qualityVideoCap,
+      appliedPayloadBps:health.quality.videoCapBps,appliedFps:qualityVideoFps,proof:health.quality.cadenceProof});
     const floorOwnerStatus=mediaArbiter.speechPauseScopeStatus(floorLifecycle,speechPauseScope,now);
     if((floorLifecycle?.kind==="active"||floorLifecycle?.kind==="speech")&&
        (!speechOwnerContext||(floorOwnerStatus!=="current"&&floorOwnerStatus!=="unobserved")||
         (floorLifecycle.kind==="active"?(quality===0||now-floorLifecycle.at>2500):quality!==0)))floorLifecycle=null;
-    if(speechOwnerContext&&canonicalFlowing&&quality===1&&qualityVideoCap===startupCameraBps&&
+    if(speechOwnerContext&&canonicalFlowing&&appliedSpeechFloor&&
        routeContext.verifiedRoute&&canonicalSpeechHealthy&&canonicalWireRawOk&&deliveryEvidence.publisherCurrent&&
        !health.audio.queuePressure&&mediaArbiter.sameSpeechPauseScope({...speechPauseScope,at:now},speechPauseScope,now)){
       const elapsed=now-prev?.at;
@@ -5933,6 +5936,8 @@ function ucrStartNativeRtpHealth(pc){
     const sampledRoute=pc.__ucrIceObservation;
     const sampledActivation=typeof e2eeActivationGeneration!=="undefined"?e2eeActivationGeneration:null;
     const sampledParameterEpoch=parameterEpoch;
+    const directCameraStats=!earlyOnly&&typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-");
+    const sampledCameraStatsScope=directCameraStats?ucrReadCameraStatsScope(pc):null;
     // One active observation lease. A stalled early probe expires under
     // the same deadline as ordinary stats, retires acceleration, and its
     // late result is discarded. Do not pin regular health behind an
@@ -5961,7 +5966,11 @@ function ucrStartNativeRtpHealth(pc){
     const startupObservationRoute=startupSampling&&sampledParameterEpoch===parameterEpoch?
       startupRoute(stats,sampledGather,sampledActivation,sampledParameterEpoch):null;
     const snapshot=pc.__ucrSession?.collect(stats,pc.__ucrTunnelHold?.mode??arbiterState?.mode);
-    const {cur,seenReports,videoRtp,hasRelayCandidate,bestDelta}=observation.collect(stats,now,prev,quality);
+    const cameraStatsNow=directCameraStats?ucrReadCameraStatsScope(pc):null;
+    const cameraStatsScope=sampledCameraStatsScope||cameraStatsNow?
+      (sampledParameterEpoch===parameterEpoch&&sampledActivation===(typeof e2eeActivationGeneration==="undefined"?null:e2eeActivationGeneration)&&
+       ucrSameCameraStatsScope(sampledCameraStatsScope,cameraStatsNow)?sampledCameraStatsScope:{retired:true}):null;
+    const {cur,seenReports,videoRtp,hasRelayCandidate,bestDelta}=observation.collect(stats,now,prev,quality,cameraStatsScope);
     const transport=ucrSelectedIceTransport(stats);
     if(typeof ucrObserveSelectedIceRoute==="function"&&!ucrObserveSelectedIceRoute(pc,stats,transport,now))return;
     const pairId=transport?.selectedCandidatePairId,pair=pairId?stats.get(pairId):null;
@@ -6374,7 +6383,7 @@ function ucrStartNativeRtpHealth(pc){
     // a second admission mechanism. The normal receipt, speech and video
     // guards still decide whether the existing capped encoder can remain.
     if(primeProgress){startupPrimeObserved=true;lastSentVideoAt=now;health.quality.latePrimedMotion=!!latePrimeProgress;}
-    if(prev&&!health.pairChanged&&cur.sealedVideo>prev.sealedVideo&&cur.framesEncoded>prev.framesEncoded)lastSentVideoAt=now;
+    if(prev&&!health.pairChanged&&ucrComparableCameraCounters(prev,cur)&&cur.sealedVideo>prev.sealedVideo&&cur.framesEncoded>prev.framesEncoded)lastSentVideoAt=now;
     // Loss release is an event observed by the stats owner. A concurrent
     // setParameters/voice operation may make the camera owner skip that
     // sample. Keep the release for one subsequent independent, clean RR
@@ -6980,7 +6989,7 @@ function ucrStartNativeRtpHealth(pc){
       cameraIntent:typeof ucrNativeCameraIntent==="function"?ucrNativeCameraIntent():null,
       cameraSourceMuted:typeof camera?.muted==="boolean"?camera.muted:null,
       videoEncodingActive:cur.encodingActive??null,sourceVideoDelta:delta("sourceFrames"),
-      encodedVideoDelta:cur.hasEncodedCounter&&prev?.hasEncodedCounter?delta("framesEncoded"):null,
+      encodedVideoDelta:cur.hasEncodedCounter&&prev?.hasEncodedCounter&&ucrComparableCameraCounters(prev,cur)?delta("framesEncoded"):null,
       sealedVideoDelta:delta("sealedVideo"),openedAudioDelta:delta("oA"),openedVideoDelta:delta("oV"),
       pair:cur.pair,rttMs:cur.rtt==null?null:Math.round(cur.rtt*1000),bweKbps:cur.bwe==null?null:Math.round(cur.bwe/1000),ice:cur.ice,dtls:cur.dtls};
     prev=cur;
