@@ -219,6 +219,132 @@ impl webrtc::interceptor::RTCPWriter for RecordingRtcpWriter {
     }
 }
 
+// A real interceptor writer can be backpressured while its reader continues.
+struct GatedPublisherNackWriter {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    written: Arc<tokio::sync::Notify>,
+    armed: std::sync::atomic::AtomicBool,
+    sequences: Arc<Mutex<Vec<u16>>>,
+}
+
+impl webrtc::interceptor::RTCPWriter for GatedPublisherNackWriter {
+    fn write<'a, 'b, 'c, 'async_trait>(
+        &'a self,
+        pkts: &'b [Box<dyn rtcp::packet::Packet + Send + Sync>],
+        _attributes: &'c webrtc::interceptor::Attributes,
+    ) -> BoxedFuture<'async_trait, InterceptorResult<usize>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            for pkt in pkts {
+                if let Some(nack) = pkt.as_any().downcast_ref::<TransportLayerNack>() {
+                    if self.armed.swap(false, Ordering::AcqRel) {
+                        self.started.notify_one();
+                        self.release.notified().await;
+                    }
+                    let seqs = nack.nacks.iter().flat_map(
+                        webrtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair::packet_list,
+                    );
+                    self.sequences.lock().expect("lock").extend(seqs);
+                    self.written.notify_one();
+                }
+            }
+            Ok(0)
+        })
+    }
+}
+
+#[tokio::test]
+async fn queued_publisher_feedback_must_cancel_recovered_gap_without_losing_live_gap() {
+    check_queued_publisher_feedback(true, 0x7771).await;
+}
+
+#[tokio::test]
+async fn blocked_publisher_feedback_write_cannot_starve_live_gap() {
+    check_queued_publisher_feedback(false, 0x7772).await;
+}
+
+async fn check_queued_publisher_feedback(release_first: bool, ssrc: u32) {
+    let mut engine = MediaEngine::default();
+    register_rtp_codecs(&mut engine).expect("register codecs");
+    let registry = register_rtp_interceptors(
+        webrtc::interceptor::registry::Registry::new(),
+        &mut engine,
+        AudioDownlinkFeedback::default(),
+    )
+    .expect("register interceptors");
+    let chain = registry.build("queued-pub-nack").expect("build");
+    let writer = Arc::new(GatedPublisherNackWriter {
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        written: Arc::new(tokio::sync::Notify::new()),
+        armed: std::sync::atomic::AtomicBool::new(true),
+        sequences: Arc::new(Mutex::new(Vec::new())),
+    });
+    let _bound = chain.bind_rtcp_writer(writer.clone()).await;
+    let reader = Arc::new(SeqRtpReader {
+        seqs: Arc::new(Mutex::new(VecDeque::from([10u16, 12, 14, 13, 16, 11]))),
+    });
+    let mut info = StreamInfo {
+        ssrc,
+        ..Default::default()
+    };
+    info.rtcp_feedback
+        .push(webrtc::interceptor::stream_info::RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: String::new(),
+        });
+    let reader = chain.bind_remote_stream(&info, reader).await;
+    let mut buf = [0u8; 64];
+    let attrs = webrtc::interceptor::Attributes::new();
+    for _ in 0..2 {
+        reader.read(&mut buf, &attrs).await.expect("first gap");
+    }
+    tokio::time::timeout(Duration::from_secs(1), writer.started.notified())
+        .await
+        .expect("first write is blocked");
+    // Sequence 13 was queued while the writer was busy, but arrived before
+    // dispatch. Sequence 15 is independently still missing.
+    for _ in 0..4 {
+        reader
+            .read(&mut buf, &attrs)
+            .await
+            .expect("progress while writer is blocked");
+    }
+    if release_first {
+        writer.release.notify_one();
+    }
+    tokio::time::timeout(Duration::from_millis(350), async {
+        loop {
+            let notified = writer.written.notified();
+            if writer.sequences.lock().expect("lock").contains(&15) {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("still missing sequence must be requested");
+    let result = writer.sequences.lock().expect("lock").clone();
+    chain.unbind_remote_stream(&info).await;
+    let _ = chain.close().await;
+    assert!(
+        !result.contains(&13),
+        "recovered packet was already present when queued NACK was sent: {result:?}"
+    );
+    if !release_first {
+        assert!(
+            !result.contains(&11),
+            "timed-out write completed: {result:?}"
+        );
+    }
+}
+
 struct SeqRtpReader {
     seqs: Arc<Mutex<VecDeque<u16>>>,
 }
@@ -824,8 +950,11 @@ fn subscriber_video_history_miss_wakes_tracked_uplink_gap_within_budget() {
     assert!(rx.try_recv().is_err(), "untracked sequence is not retried");
     // Genuine tracked uplink gap past the cooldown: immediate retry.
     publisher.retry_uplink_video_nack(&[11]);
-    let (got_ssrc, got) = rx.try_recv().expect("immediate uplink NACK");
-    assert_eq!((got_ssrc, got), (ssrc, vec![11]));
+    let batch = rx.try_recv().expect("immediate uplink NACK");
+    assert_eq!(batch.ssrc, ssrc);
+    let state = stream.lock().unwrap();
+    assert_eq!(batch.entries, vec![(11, state.missing[&11])]);
+    drop(state);
     assert_eq!(stream.lock().unwrap().missing[&11].attempts, 2);
     // Exhausted budget.
     {
@@ -845,6 +974,7 @@ fn subscriber_video_history_miss_wakes_tracked_uplink_gap_within_budget() {
         s.missing.insert(
             11,
             PendingPublisherNack {
+                generation: 1,
                 first_seen: t0.saturating_sub(PUBLISHER_NACK_MAX_AGE_MS + 1),
                 last_nacked: t0.saturating_sub(PUBLISHER_NACK_RETRY_MS),
                 attempts: 1,
