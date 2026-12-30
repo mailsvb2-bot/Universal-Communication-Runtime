@@ -70,7 +70,7 @@ const functions=[
   section("async function restartIce(","async function recoverWebRtc(")
 ].join("\n");
 
-async function exercise({withdraw=false,replace=false,permissionDenied=false,peerConstructorDenied=false,missingRelay=false}={}){
+async function exercise({withdraw=false,replace=false,permissionDenied=false,peerConstructorDenied=false,missingRelay=false,missingRouteOwner=false}={}){
   const oldOffer="a".repeat(43),newOffer="b".repeat(43);
   const calls=[];
   let resolveStart,localMediaRequests=0,peerConstructors=0;
@@ -83,7 +83,7 @@ async function exercise({withdraw=false,replace=false,permissionDenied=false,pee
     navigator:{onLine:true},claims:{expires:Date.now()+60000},
     ui:{privacyMode:{value:"secure"},joinedPrivacyMode:missingRelay?"private":"secure"},
     token:"old-grant",startWebRtc:{offerId:replace?newOffer:null},peer:null,
-    ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{},
+    ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{}, ucrObserveSelectedIceRoute:()=>true,
     body:()=>context.token==="old-grant"?oldClaims:newClaims,
     requireCanonicalMediaHostReady:()=>{},
     ensureLocalMedia:async()=>{
@@ -104,6 +104,12 @@ async function exercise({withdraw=false,replace=false,permissionDenied=false,pee
     }
   };
   runInNewContext(functions+"\nglobalThis.runLateStart=startWebRtcOnce;",context);
+  if(missingRouteOwner){
+    delete context.ucrObserveSelectedIceRoute;
+    await assert.rejects(context.runLateStart(),/Canonical WebRTC route owner unavailable/);
+    assert.deepEqual(calls,[]);assert.equal(localMediaRequests,0);assert.equal(peerConstructors,0);
+    return;
+  }
   const started=context.runLateStart();
   await Promise.resolve();
   assert.equal(calls.length,1);
@@ -135,6 +141,7 @@ await exercise({withdraw:true});
 await exercise({replace:true});
 await exercise({permissionDenied:true});
 await exercise({missingRelay:true});
+await exercise({missingRouteOwner:true});
 await exercise({peerConstructorDenied:true});
 console.log("PASS: late WebRTC start response after Leave/replace and failed media/peer setup closes exact retired offer with original grant (MOCK HTTP, NOT live media)");
 
@@ -165,7 +172,7 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false,
     ui:{privacyMode:{value:"secure"},joinedPrivacyMode:privateMode?"private":"secure",remoteVideo:{srcObject:null},
       webrtcState:{textContent:""},state:{textContent:""},status:{textContent:""}},
     token:"original-grant",startWebRtc:{offerId:null},peer:null,
-    ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{},
+    ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{}, ucrObserveSelectedIceRoute:()=>true,
     body:()=>context.token==="original-grant"?oldClaims:newClaims,
     requireCanonicalMediaHostReady:()=>{},
     ensureLocalMedia:async()=>{},
@@ -378,7 +385,7 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMed
     Date:{now:()=>clock},setTimeout:(fn,ms)=>{clock+=ms;if(!missingMedia){metrics.audioAuthenticatedFrames++;metrics.videoAuthenticatedFrames++;}queueMicrotask(fn);},
     body:()=>context.token==="old-grant"?oldClaims:newClaims,
     ucrResetIceGather:()=>{},
-    ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{},
+    ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{}, ucrObserveSelectedIceRoute:()=>true,
     fetch:async(path,options)=>{
       calls.push({path,auth:options.headers.Authorization,payload:JSON.parse(options.body)});
       if(path==="/v1/realtime/webrtc/restart")return pendingRestart;

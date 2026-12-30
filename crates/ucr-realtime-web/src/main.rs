@@ -50,6 +50,7 @@ const RNNOISE_WASM: &[u8] = include_bytes!("../static/rnnoise.wasm");
 const MEDIA_ARBITER_JS: &str = include_str!("../static/media_arbiter.js");
 const WEBCODECS_PIPELINE_JS: &str = include_str!("../static/webcodecs_pipeline.js");
 const MEDIA_DIAGNOSTICS_JS: &str = include_str!("../static/media_diagnostics.js");
+const TRANSPORT_ROUTE_JS: &str = include_str!("../static/transport_route.js");
 const WEBRTC_SESSION_JS: &str = include_str!("../static/webrtc_session.js");
 const CLIENT_JS: &str = include_str!("../static/client.js");
 const CLIENT_HTML: &str = include_str!("../static/client.html");
@@ -776,6 +777,7 @@ fn first_party_static_response(path: &str) -> Option<HttpResponse> {
             .body(full_body(Bytes::from_static(RNNOISE_WASM)))
             .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR)),
         "/media_diagnostics.js" => client_script_response(MEDIA_DIAGNOSTICS_JS),
+        "/transport_route.js" => client_script_response(TRANSPORT_ROUTE_JS),
         "/webrtc_session.js" => client_script_response(WEBRTC_SESSION_JS),
         "/client.js" => client_script_response(CLIENT_JS),
         "/media_arbiter.js" => static_script_response(MEDIA_ARBITER_JS),
@@ -3288,6 +3290,7 @@ fn asset_revision_head(revision: &AssetRevision) -> String {
     // Shipped in the web binary alongside client.html.
     for (path, source) in [
         ("/media_diagnostics.js", MEDIA_DIAGNOSTICS_JS),
+        ("/transport_route.js", TRANSPORT_ROUTE_JS),
         ("/webrtc_session.js", WEBRTC_SESSION_JS),
         ("/client.js", CLIENT_JS),
         ("/media_arbiter.js", MEDIA_ARBITER_JS),
@@ -4275,6 +4278,7 @@ mod tests {
     const CLIENT_SOURCE: &str = concat!(
         include_str!("../static/client.html"),
         include_str!("../static/media_diagnostics.js"),
+        include_str!("../static/transport_route.js"),
         include_str!("../static/webcodecs_pipeline.js"),
         include_str!("../static/webrtc_session.js"),
         include_str!("../static/client.js"),
@@ -4446,6 +4450,7 @@ mod tests {
 
         for path in [
             "/media_diagnostics.js",
+            "/transport_route.js",
             "/webrtc_session.js",
             "/client.js",
             "/media_arbiter.js",
@@ -4459,6 +4464,7 @@ mod tests {
                 "/rnnoise.wasm" => "application/wasm",
                 "/client.js"
                 | "/media_diagnostics.js"
+                | "/transport_route.js"
                 | "/webrtc_session.js"
                 | "/webcodecs_pipeline.js" => "application/javascript; charset=utf-8",
                 _ => "text/javascript; charset=utf-8",
@@ -4645,6 +4651,7 @@ mod tests {
             ("media_arbiter", super::MEDIA_ARBITER_JS),
             ("webcodecs_pipeline", super::WEBCODECS_PIPELINE_JS),
             ("media_diagnostics", super::MEDIA_DIAGNOSTICS_JS),
+            ("transport_route", super::TRANSPORT_ROUTE_JS),
             ("webrtc_session", super::WEBRTC_SESSION_JS),
             ("client", super::CLIENT_JS),
             ("mobile-browser-probe", super::MOBILE_BROWSER_PROBE_JS),

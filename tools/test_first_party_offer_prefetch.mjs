@@ -108,7 +108,7 @@ async function negotiate(stage,status){
   const c={...ctx,AbortSignal,sessionLifecycleGeneration:9,mediaCaptureGeneration:7,sessionActive:true,mediaActive:false,
     claims:{call_id:"fp-m-test",expires:Date.now()+60_000},navigator:{onLine:true},peer:null,
     ui:{...ctx.ui,webrtcState:{},remoteVideo:{}},token:"current",
-    ensureEndpointMlsReady:()=>mls,ucrSetMediaActivationStage(){},ucrCaptureIceStats(){},
+    ensureEndpointMlsReady:()=>mls,ucrSetMediaActivationStage(){},ucrCaptureIceStats(){},ucrObserveSelectedIceRoute(){return true;},
     e2eeAdapterStarted:false,e2eeAdapterReady:false,closeE2eeTransport(){},
     ucrNativeRtpFrameLoop:0,ucrNativeRtpAudio:null,ucrOfferUsesNativeRtp:()=>false,remoteStream:null,
     webrtcRetryTimer:null,webrtcNeedsPeerRebuild:false,webrtcRecoveryAttempt:0,restarting:false,

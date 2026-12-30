@@ -6077,7 +6077,7 @@ function ucrStartNativeRtpHealth(pc){
       else if(r.type==="inbound-rtp"){cur.inBytes+=r.bytesReceived||0;cur.framesDecoded+=r.framesDecoded||0;}
     });
     const transport=ucrSelectedIceTransport(stats);
-    if(typeof ucrUpdateIceSnapshot==="function"&&!ucrUpdateIceSnapshot(pc,stats,transport,now))return;
+    if(typeof ucrObserveSelectedIceRoute==="function"&&!ucrObserveSelectedIceRoute(pc,stats,transport,now))return;
     const pairId=transport?.selectedCandidatePairId,pair=pairId?stats.get(pairId):null;
     const local=pair&&stats.get(pair.localCandidateId),remote=pair&&stats.get(pair.remoteCandidateId);
     const networkType=ucrNetworkType(local?.networkType);
@@ -8633,6 +8633,12 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
   if(!sessionActive||!mediaActive||!navigator.onLine){
     if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);
     return;
+  }
+  // A missing or SRI-rejected route owner cannot degrade to unverified
+  // media. Retire a server-only prefetched offer without borrowing authority.
+  if(typeof ucrObserveSelectedIceRoute!=="function"||typeof ucrCaptureIceStats!=="function"){
+    if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);
+    throw new Error("Canonical WebRTC route owner unavailable");
   }
   if(startWebRtc.retireEndpointMls){
     startWebRtc.retireEndpointMls=false;
