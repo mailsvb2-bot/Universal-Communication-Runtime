@@ -106,14 +106,14 @@ assert.match(html,/const mls=await ensureEndpointMlsReady\(\);/,
 console.log("PASS first-party ICE offer prefetch overlaps MLS, fences ownership and preserves E2EE activation");
 // The real accepted-media entry must stop before early capture or server-only
 // offer allocation if any required script has failed loading/SRI.
-for(const missing of ["ucrObserveSelectedIceRoute","recoverWebRtc","ucrApplyVoicePtime","device-owner","visual-owner"]){
+for(const missing of ["ucrObserveSelectedIceRoute","recoverWebRtc","ucrApplyVoicePtime","device-owner","visual-owner","peer-owner"]){
   let captures=0,offers=0;
   const blocked={...ctx,sessionActive:true,mediaActive:false,earlyLocalCapture:false,
     ensureLocalMedia:async()=>{captures++;},prefetchFirstPartyWebRtcOffer:()=>{offers++;},
     startWebRtc:async()=>{offers++;}};
-  runInNewContext(ownerAssets+(missing==="visual-owner"?"":visualAsset)+(missing==="device-owner"?"":deviceState)+guardCode+activateCode+"\nthis.activate=activateAdmittedMedia;",blocked);
+  runInNewContext(ownerAssets+(missing==="visual-owner"?"":visualAsset)+(missing==="device-owner"?"":deviceState)+(missing==="peer-owner"?"":guardCode)+activateCode+"\nthis.activate=activateAdmittedMedia;",blocked);
   blocked[missing]=undefined;
-  await assert.rejects(blocked.activate(),/Canonical WebRTC (route|recovery|audio|device|visual) owner unavailable/);
+  await assert.rejects(blocked.activate(),/Canonical WebRTC (route|recovery|audio|device|visual|peer) owner unavailable/);
   assert.equal(captures,0);assert.equal(offers,0);assert.equal(blocked.mediaActive,false);assert.equal(blocked.earlyLocalCapture,false);
 }
 console.log("PASS accepted-media startup checks the actual owners before early local capture or prefetch");

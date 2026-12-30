@@ -36,7 +36,7 @@ mls_gate = realtime_owner.split("fn mls_admission_context(", 1)[1].split(
 assert "self.require_live_universal_conference(claims)?;" in mls_gate
 
 client = "\n".join((root/"crates/ucr-realtime-web/static"/name).read_text(encoding="utf-8")
-                   for name in ("client.html", "media_diagnostics.js", "transport_route.js", "media_audio.js", "webrtc_session.js", "media_visual.js", "media_devices.js", "media_recovery.js", "client.js"))
+                   for name in ("client.html", "media_diagnostics.js", "transport_route.js", "media_audio.js", "webrtc_session.js", "media_visual.js", "media_devices.js", "media_peer.js", "media_recovery.js", "client.js"))
 sdk = (root/"sdk/typescript/src/reference_browser_media_installer.ts").read_text(encoding="utf-8")
 factory = (root/"sdk/typescript/src/canonical_browser_media_factory.ts").read_text(encoding="utf-8")
 assert 'Canonical Device signing/trust integration is unavailable; secure audio/video cannot start' in client

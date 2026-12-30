@@ -98,6 +98,8 @@ async function activateAdmittedMedia(){
   const generation=sessionLifecycleGeneration;
   const captureGeneration=typeof mediaCaptureGeneration==="number"?mediaCaptureGeneration:null;
   requireCanonicalMediaHostReady();
+  if(typeof requireCanonicalWebRtcOwners!=="function")
+    throw new Error("Canonical WebRTC peer owner unavailable");
   requireCanonicalWebRtcOwners();
   if((ui.joinedPrivacyMode??ui.privacyMode.value)==="maximum")throw new Error("Independent privacy relay is not configured");
   if((ui.joinedPrivacyMode??ui.privacyMode.value)==="secure"){
