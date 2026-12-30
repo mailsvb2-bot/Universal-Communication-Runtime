@@ -437,6 +437,10 @@ jobs:
             done
             echo "$RUNNER_TEMP/turn/usr/bin" >> "$GITHUB_PATH"
           fi
+          # Every downstream diagnostic step uses the same hash-pinned local driver.
+          # A shell export in a later step cannot satisfy earlier imported tests.
+          printf 'PYTHONPATH=%s\n' "$RUNNER_TEMP/driver" >> "$GITHUB_ENV"
+          printf 'LD_LIBRARY_PATH=%s\n' "$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: Build and verify native frame diagnostic SDK
         id: native_sdk
         shell: bash
@@ -452,8 +456,6 @@ jobs:
           TRACE_SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          export PYTHONPATH="$RUNNER_TEMP/driver"
-          export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           command -v turnserver
           command -v certutil
           python3 -m tools.field_trace.matrix --directory "$RUNNER_TEMP/field-trace" --sha "$GITHUB_SHA" --shard "$TRACE_SHARD" --native-sdk-dir "$RUNNER_TEMP/field-trace-native-sdk"
@@ -463,8 +465,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export PYTHONPATH="$RUNNER_TEMP/driver"
-          export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           rc=0
           for profile in udp-variable-both udp-5-180-2; do
             python3 -m tools.field_trace.repair_experiment --directory "$RUNNER_TEMP/field-trace/repair-$profile" --sha "$GITHUB_SHA" --native-sdk-dir "$RUNNER_TEMP/field-trace-native-sdk" --profile "$profile" || rc=1
