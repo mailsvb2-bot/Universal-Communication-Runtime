@@ -4,7 +4,7 @@ use std::{
     io::{BufWriter, Write},
     path::Path,
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
@@ -26,6 +26,7 @@ pub(crate) enum Event {
     Transport,
     ReceiverReport,
     ReceiptDispatch,
+    ReceiptEvidence,
     FixtureLink,
 }
 
@@ -41,6 +42,7 @@ struct Row {
     route: [u64; 2],
 }
 
+#[derive(Debug)]
 struct Trace {
     start: Instant,
     sender: SyncSender<Row>,
@@ -50,17 +52,18 @@ struct Trace {
     closed: AtomicBool,
 }
 
-static TRACE: OnceLock<Trace> = OnceLock::new();
+static TRACE: OnceLock<Arc<Trace>> = OnceLock::new();
 
 #[derive(Debug)]
-pub struct Guard(Option<JoinHandle<()>>);
+pub struct Guard {
+    trace: Arc<Trace>,
+    writer: Option<JoinHandle<()>>,
+}
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if let Some(trace) = TRACE.get() {
-            trace.closed.store(true, Ordering::Release);
-        }
-        if let Some(writer) = self.0.take() {
+        self.trace.closed.store(true, Ordering::Release);
+        if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
     }
@@ -96,25 +99,34 @@ pub fn start_from_env() -> Result<Guard, String> {
 }
 
 fn start(file: File) -> Result<Guard, String> {
+    let guard = start_writer(file)?;
+    TRACE
+        .set(Arc::clone(&guard.trace))
+        .map_err(|_| "field trace already started")?;
+    Ok(guard)
+}
+
+// The writer owns only its own state; the unit test never activates the
+// process-wide tracer while other WebRTC tests create peers.
+fn start_writer(file: File) -> Result<Guard, String> {
     let (sender, receiver) = mpsc::sync_channel::<Row>(QUEUE);
     let unix_us = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros();
-    TRACE
-        .set(Trace {
-            start: Instant::now(),
-            sender,
-            sequence: AtomicU64::new(0),
-            endpoint_sequence: AtomicU64::new(0),
-            dropped: AtomicU64::new(0),
-            closed: AtomicBool::new(false),
-        })
-        .map_err(|_| "field trace already started")?;
+    let trace = Arc::new(Trace {
+        start: Instant::now(),
+        sender,
+        sequence: AtomicU64::new(0),
+        endpoint_sequence: AtomicU64::new(0),
+        dropped: AtomicU64::new(0),
+        closed: AtomicBool::new(false),
+    });
+    let writer_trace = Arc::clone(&trace);
     let writer = thread::Builder::new()
         .name("ucr-field-trace".into())
         .spawn(move || {
-            let trace = TRACE.get().expect("trace initialized");
+            let trace = writer_trace;
             let mut output = BufWriter::new(file);
             // Fixed schema, event enums and source locations are compiled constants.
             if writeln!(
@@ -181,7 +193,10 @@ fn start(file: File) -> Result<Guard, String> {
             let _ = output.flush();
         })
         .map_err(|_| "cannot start field trace writer")?;
-    Ok(Guard(Some(writer)))
+    Ok(Guard {
+        trace,
+        writer: Some(writer),
+    })
 }
 
 /// Never waits for disk, allocates a message, or retains an identifier.
@@ -201,9 +216,11 @@ pub(crate) fn record(
 /// Process-local, test-only anonymous endpoint ordinal. It does not derive
 /// from an account, session identifier, IP address or cryptographic key.
 pub(crate) fn endpoint_ordinal() -> u64 {
-    TRACE.get().map_or(0, |trace| {
-        trace.endpoint_sequence.fetch_add(1, Ordering::Relaxed) + 1
-    })
+    TRACE.get().map_or(0, |trace| next_ordinal(trace))
+}
+
+fn next_ordinal(trace: &Trace) -> u64 {
+    trace.endpoint_sequence.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 pub(crate) fn record_route(
@@ -212,9 +229,18 @@ pub(crate) fn record_route(
     values: [u64; 3],
     route: [u64; 2],
 ) {
-    let Some(trace) = TRACE.get() else {
-        return;
-    };
+    if let Some(trace) = TRACE.get() {
+        record_route_to(trace, event, site, values, route);
+    }
+}
+
+fn record_route_to(
+    trace: &Trace,
+    event: Event,
+    site: (&'static str, u32, u32),
+    values: [u64; 3],
+    route: [u64; 2],
+) {
     if trace.closed.load(Ordering::Relaxed) {
         return;
     }
@@ -259,14 +285,27 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        let guard = start(file).unwrap();
+        let guard = start_writer(file).unwrap();
+        assert_eq!(
+            endpoint_ordinal(),
+            0,
+            "test must never activate the global tracer"
+        );
         let expected = line!() + 1;
-        record(Event::RouteDrop, file!(), line!(), column!(), 4, 0, 0);
-        record(Event::ReceiverReport, file!(), line!(), column!(), 13, 9, 1);
-        let source = endpoint_ordinal();
-        let receiver = endpoint_ordinal();
+        let site = (file!(), line!(), column!());
+        record_route_to(&guard.trace, Event::RouteDrop, site, [4, 0, 0], [0, 0]);
+        record_route_to(
+            &guard.trace,
+            Event::ReceiverReport,
+            (file!(), line!(), column!()),
+            [13, 9, 1],
+            [0, 0],
+        );
+        let source = next_ordinal(&guard.trace);
+        let receiver = next_ordinal(&guard.trace);
         assert_ne!(source, receiver);
-        record_route(
+        record_route_to(
+            &guard.trace,
             Event::Egress,
             (file!(), line!(), column!()),
             [1, 1, 0],

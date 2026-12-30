@@ -2143,24 +2143,12 @@ where
                                 .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))
                         }) {
                             Ok(now_unix_seconds) => {
-                                let expires_at_unix_seconds =
-                                    u64::try_from(claims.expires_at_unix_ms.div_euclid(1_000))
-                                        .map_err(|_| {
-                                            CanonicalError::new(CanonicalErrorCode::Internal)
-                                        });
-                                match expires_at_unix_seconds.and_then(|expires_at_unix_seconds| {
-                                    if claims.uses_joined_connection_lifetime() {
-                                        self.webrtc_config
-                                            .session_config(&claims.session_id, now_unix_seconds)
-                                    } else {
-                                        self.webrtc_config.session_config_until(
-                                            &claims.session_id,
-                                            now_unix_seconds,
-                                            expires_at_unix_seconds,
-                                        )
-                                    }
-                                    .map_err(map_webrtc_provider_error)
-                                }) {
+                                match webrtc_config_for_authenticated_claims(
+                                    &self.webrtc_config,
+                                    &claims,
+                                    now_unix_seconds,
+                                    ucr_webrtc::rtp_media_transport_enabled_from_env(),
+                                ) {
                                     Ok(config) => {
                                         let ice_servers = config.ice_servers.clone();
                                         let provider = Arc::clone(&self.webrtc_provider);
@@ -2399,24 +2387,12 @@ where
                                 .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))
                         }) {
                             Ok(now_unix_seconds) => {
-                                let expires_at_unix_seconds =
-                                    u64::try_from(claims.expires_at_unix_ms.div_euclid(1_000))
-                                        .map_err(|_| {
-                                            CanonicalError::new(CanonicalErrorCode::Internal)
-                                        });
-                                match expires_at_unix_seconds.and_then(|expires_at_unix_seconds| {
-                                    if claims.uses_joined_connection_lifetime() {
-                                        self.webrtc_config
-                                            .session_config(&claims.session_id, now_unix_seconds)
-                                    } else {
-                                        self.webrtc_config.session_config_until(
-                                            &claims.session_id,
-                                            now_unix_seconds,
-                                            expires_at_unix_seconds,
-                                        )
-                                    }
-                                    .map_err(map_webrtc_provider_error)
-                                }) {
+                                match webrtc_config_for_authenticated_claims(
+                                    &self.webrtc_config,
+                                    &claims,
+                                    now_unix_seconds,
+                                    ucr_webrtc::rtp_media_transport_enabled_from_env(),
+                                ) {
                                     Ok(config) => {
                                         let ice_servers = config.ice_servers.clone();
                                         let provider = Arc::clone(&self.webrtc_provider);
@@ -4872,7 +4848,7 @@ where
     })
 }
 
-fn attendance_event<S>(
+pub(crate) fn attendance_event<S>(
     store: &S,
     transition: &AttendanceTransition,
 ) -> Result<EventEnvelope, CanonicalError>
@@ -5358,6 +5334,33 @@ fn negotiation_token(prefix: &str, call_id: &CallId) -> Result<OpaqueId, Canonic
         .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))
 }
 
+/// Both initial offer and replacement use the same authenticated Call
+/// classification as the native RTP route authority. Conference grants
+/// retain their original bounded TURN lease and E2EE envelope transport.
+fn webrtc_config_for_authenticated_claims(
+    factory: &WebRtcSessionConfigFactory,
+    claims: &RealtimeSessionClaims,
+    now_unix_seconds: u64,
+    native_opt_in: bool,
+) -> Result<ucr_webrtc::WebRtcSessionConfig, CanonicalError> {
+    let expires_at_unix_seconds = u64::try_from(claims.expires_at_unix_ms.div_euclid(1_000))
+        .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))?;
+    let direct = claims.uses_joined_connection_lifetime();
+    let mut config = if direct {
+        factory.session_config(&claims.session_id, now_unix_seconds)
+    } else {
+        factory.session_config_until(
+            &claims.session_id,
+            now_unix_seconds,
+            expires_at_unix_seconds,
+        )
+    }
+    .map_err(map_webrtc_provider_error)?;
+    config.media_transport =
+        ucr_webrtc::WebRtcMediaTransport::for_direct_call(direct, native_opt_in);
+    Ok(config)
+}
+
 /// Canonical (send, receive) permissions of the experimental native RTP route.
 /// The route forwards camera video only; screen share stays on `DataChannel`.
 const fn encrypted_rtp_permissions(media_kind: MediaKind) -> (&'static str, &'static str) {
@@ -5812,6 +5815,31 @@ mod sfu_placement_lifecycle_tests {
             not_before_unix_ms: 1_000,
             expires_at_unix_ms: 60_000,
             use_policy: JoinGrantUsePolicy::Reusable,
+        }
+    }
+
+    #[test]
+    fn authenticated_conference_grants_do_not_inherit_direct_rtp_opt_in() {
+        use ucr_webrtc::WebRtcMediaTransport::{DataChannel, NativeRtp};
+        let factory = WebRtcSessionConfigFactory::default();
+        let mut conference = claims("apgic-grant", "apgic-device");
+        conference.call_id = CallId::from_opaque(id("call-apgic-r3"));
+        let mut direct = conference.clone();
+        direct.call_id = CallId::from_opaque(id("fp-m-petrellink"));
+        for (claim, expected) in [(&conference, DataChannel), (&direct, NativeRtp)] {
+            let start =
+                webrtc_config_for_authenticated_claims(&factory, claim, 1, true).expect("start");
+            let restart =
+                webrtc_config_for_authenticated_claims(&factory, claim, 2, true).expect("restart");
+            assert_eq!(start.media_transport, expected);
+            assert_eq!(restart.media_transport, expected);
+            assert_eq!(start.session_id, claim.session_id);
+            assert_eq!(
+                webrtc_config_for_authenticated_claims(&factory, claim, 1, false)
+                    .expect("opt-out")
+                    .media_transport,
+                DataChannel
+            );
         }
     }
 

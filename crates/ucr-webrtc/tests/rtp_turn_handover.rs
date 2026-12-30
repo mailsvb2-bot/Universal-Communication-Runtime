@@ -41,6 +41,7 @@ fn signal(provider: &LiveWebRtcProvider, request: &Value) -> Result<Value, WebRt
                     credential_type: IceCredentialType::Password,
                 }],
                 ice_transport_policy: IceTransportPolicy::RelayOnly,
+                media_transport: ucr_webrtc::WebRtcMediaTransport::NativeRtp,
             };
             let offer = if op == "start" {
                 provider.create_session(&config)?

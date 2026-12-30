@@ -2329,23 +2329,7 @@ pub(super) fn audio_receipt_provenance_with_twcc(
     let transmitted = (mode >= 4)
         .then(|| transmitted_audio_provenance(id, publisher, now))
         .flatten();
-    let mut downstream = direct_audio_observation_checked(id, publisher, now);
-    if mode >= 6
-        && allow_twcc
-        && matches!(
-            downstream,
-            Err(AudioDownlinkUnavailable::NoReport | AudioDownlinkUnavailable::Binding)
-        )
-        && transmitted.as_ref().is_some_and(|row| {
-            matches!(row.interval, PublisherReportInterval::Mixed { .. })
-                && row.report.held_serial == 0
-                && row.report.raw == row.report.merged
-        })
-        && let Some(proof) = direct_audio_twcc_observation(id, publisher, now)
-    {
-        RTP_TWCC_MIXED_PROOF.fetch_add(1, Ordering::Relaxed);
-        downstream = Ok(proof);
-    }
+    let downstream = receipt_downstream(id, publisher, now, mode, allow_twcc, transmitted.as_ref());
     let downlink = downstream.as_ref().ok();
     // Two individually valid reads can straddle a subscriber/transport
     // replacement. Never certify a mixed write with downstream counts
@@ -2405,7 +2389,7 @@ pub(super) fn audio_receipt_provenance_with_twcc(
                 .is_none_or(|row| scope.matches(&row.receiver, row.stamp))
             && downlink.is_none_or(|row| scope.matches(&row.receiver, row.stamp))
     });
-    crate::e2ee_bridge::AudioReceiptProvenance {
+    let provenance = crate::e2ee_bridge::AudioReceiptProvenance {
         generation,
         epoch,
         downlink: if coherent {
@@ -2424,7 +2408,84 @@ pub(super) fn audio_receipt_provenance_with_twcc(
         publisher_motion,
         downlink_recovery: if coherent { recovery } else { None },
         video: if coherent { video } else { None },
+    };
+    #[cfg(feature = "field-trace")]
+    trace_receipt_evidence(
+        publisher,
+        scope.as_ref(),
+        &downstream,
+        coherent,
+        &provenance,
+    );
+    provenance
+}
+
+fn receipt_downstream(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    now: u64,
+    mode: u8,
+    allow_twcc: bool,
+    transmitted: Option<&AudioReportObservation>,
+) -> Result<AudioDownlinkObservation, AudioDownlinkUnavailable> {
+    let mut downstream = direct_audio_observation_checked(id, publisher, now);
+    if mode >= 6
+        && allow_twcc
+        && matches!(
+            downstream,
+            Err(AudioDownlinkUnavailable::NoReport | AudioDownlinkUnavailable::Binding)
+        )
+        && transmitted.is_some_and(|row| {
+            matches!(row.interval, PublisherReportInterval::Mixed { .. })
+                && row.report.held_serial == 0
+                && row.report.raw == row.report.merged
+        })
+        && let Some(proof) = direct_audio_twcc_observation(id, publisher, now)
+    {
+        RTP_TWCC_MIXED_PROOF.fetch_add(1, Ordering::Relaxed);
+        downstream = Ok(proof);
     }
+    downstream
+}
+
+// The test sidecar records why this exact scoped receipt did or did not
+// contain downstream evidence. No RR, TWCC or admission state is changed;
+// no identifiers or packet contents enter the trace.
+#[cfg(feature = "field-trace")]
+fn trace_receipt_evidence(
+    publisher: &RtpEndpoint,
+    scope: Option<&AudioReceiptScope>,
+    downstream: &Result<AudioDownlinkObservation, AudioDownlinkUnavailable>,
+    coherent: bool,
+    provenance: &crate::e2ee_bridge::AudioReceiptProvenance,
+) {
+    crate::field_trace::record_route(
+        crate::field_trace::Event::ReceiptEvidence,
+        (file!(), line!(), column!()),
+        [
+            match downstream {
+                Ok(_) => 0,
+                Err(AudioDownlinkUnavailable::Route) => 1,
+                Err(AudioDownlinkUnavailable::NoReport) => 2,
+                Err(AudioDownlinkUnavailable::Binding) => 3,
+                Err(AudioDownlinkUnavailable::UnconfirmedZero) => 4,
+                Err(AudioDownlinkUnavailable::Expired) => 5,
+            },
+            downstream
+                .as_ref()
+                .map_or(u64::from(u16::MAX), |row| u64::from(row.age_ms)),
+            u64::from(coherent)
+                | (u64::from(provenance.merge.is_some()) << 1)
+                | (u64::from(provenance.mixed.is_some()) << 2)
+                | (u64::from(provenance.audio_interval.is_some()) << 3)
+                | (u64::from(provenance.downlink_recovery.is_some()) << 4)
+                | (u64::from(provenance.publisher_motion.is_some()) << 5),
+        ],
+        [
+            publisher.trace_ordinal,
+            scope.map_or(0, |row| row.receiver.trace_ordinal),
+        ],
+    );
 }
 
 pub(super) async fn relay_subscriber_loss(

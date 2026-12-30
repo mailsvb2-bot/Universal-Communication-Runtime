@@ -53,6 +53,31 @@ class TraceReviewTests(unittest.TestCase):
             self.assertNotIn("PRIVATE_TOKEN", json.dumps(timeline))
             self.assertEqual(timeline[0]["timeline_ms"], 0)
 
+    def test_receipt_evidence_is_scoped_and_rejects_noncanonical_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            browser_file(directory, 1)
+            sfu_file(directory)
+            path = directory / "sfu.tsv"
+            original = path.read_text()
+            event = "7\t1100\tReceiptEvidence\tsrc/rtp_forward/feedback.rs:78:1\t5\t65535\t33\t1\t2"
+            source = original.replace("# end attempted=6", event + "\n# end attempted=7")
+            path.write_text(source)
+            report, timeline = analyze(directory, same_host=True)
+            self.assertTrue(report["complete_recording"])
+            row = next(item for item in timeline if item["event"] == "ReceiptEvidence")
+            self.assertEqual(row["route"], [1, 2])
+            self.assertEqual(row["values"], {"a": 5, "b": 65535, "c": 33})
+            self.assertEqual(report["receipt_evidence_counts"], [
+                {"source": "A", "target": "B", "reason": "expired", "coherent": True, "count": 1}])
+            for bad in (event.replace("\t5\t65535", "\t6\t65535"),
+                        event.replace("\t65535\t33", "\t65536\t33"),
+                        event.replace("\t33\t1\t2", "\t64\t1\t2")):
+                path.write_text(source.replace(event, bad))
+                with self.assertRaisesRegex(ValueError, "invalid receipt evidence"):
+                    analyze(directory, same_host=True)
+
     def test_missing_evidence_and_clock_skew_not_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

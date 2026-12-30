@@ -315,6 +315,20 @@ assert.equal(measurement.losslessPublisher,false);assert.equal(measurement.publi
 const fallbackOnly=readPublisherDelivery({now,routeSince,fallback:pm});
 assert.equal(fallbackOnly.source,"fallback");assert.equal(fallbackOnly.primaryRatio,null);
 assert.equal(readPublisherDelivery({now,routeSince,routeMatches:false,publisherMotion:pm}).measured,false);
+// Verified repair can bisect an otherwise healthy aggregate. It remains
+// unmeasured on the new route, even with one clean post-repair subinterval.
+const splitRoute=9372, crossing={since:9058,at:9800,sent:38,received:36}, partial={since:9614,at:9814,sent:12,received:12};
+const transition=readPublisherDelivery({now,routeSince:splitRoute,publisherMotion:crossing,partial});
+assert.equal(transition.source,"missing");assert.equal(transition.measured,false);
+assert.equal(transition.publisherCurrent,false);assert.equal(transition.ratio,null);assert.equal(transition.transitionGap,true);
+for(const patch of [
+  {partial:null},{partial:{...partial,since:splitRoute-1}},{partial:{...partial,received:10}},
+  {partial:{...partial,received:13}},{partial:{...partial,at:now+1}},{partial:{...partial,at:now-451}},
+  {partial:{...partial,at:partial.since+1}},{publisherMotion:{...crossing,received:34}},
+  {publisherMotion:{...crossing,received:39}},{publisherMotion:{...crossing,at:now-451}},
+  {motionIngress:{...partial,since:partial.since-10,received:8}},
+  {routeMatches:false},{routeSince:null},
+])assert.equal(readPublisherDelivery({now,routeSince:splitRoute,publisherMotion:crossing,partial,...patch}).transitionGap,false,JSON.stringify(patch));
 const measuredBad=readPublisherDelivery({now,routeSince,publisherMotion:{...pm,received:34},
   motionIngress:{...pm,received:38}});
 assert.equal(measuredBad.source,"publisher");assert.equal(measuredBad.ratio,34/38);

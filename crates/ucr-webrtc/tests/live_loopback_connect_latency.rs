@@ -79,6 +79,7 @@ fn live_peer_connects_a_candidate_less_answer_without_a_fixed_prflx_wait() {
             session_id: session_id.clone(),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: ucr_webrtc::WebRtcMediaTransport::DataChannel,
         };
         let remote = browser_like_peer().await;
         let offer = provider.create_session(&config).expect("UCR offer");

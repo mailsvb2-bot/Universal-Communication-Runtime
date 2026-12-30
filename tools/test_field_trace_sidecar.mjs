@@ -38,7 +38,7 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   const c={performance:{now:()=>now},document:{hidden:false,getElementById:()=>null},window:{},setInterval:fn=>{timer=fn;sets++;return 1;},clearInterval:()=>{clears++;timer=null;}};
   vm.runInNewContext(sidecar,c);const trace=c.__ucrFieldTrace;
   trace.point('cameraDecision',{loss:0});assert.equal(trace.exportTrace().rows.length,0);assert.equal(sets,0);
-  trace.start();now+=1.234;trace.point('cameraDecision',{loss:0.0058,tier:0,reason:'motion-sample',token:'SUPERSECRET',ip:'185.100.10.1',network:'bad secret string',bwe:472});
+  trace.start();now+=1.234;trace.point('cameraDecision',{loss:0.0058,tier:0,reason:'motion-sample',remoteReportAgeMs:4000,heldMergePresent:false,downlinkPresent:false,heldMergeBorrowed:false,downlinkRecoveryPresent:false,heldMergeRaw:null,downlinkFraction:null,reportSerial:'SUPERSECRET',token:'SUPERSECRET',ip:'185.100.10.1',network:'bad secret string',bwe:472});
   trace.diagnostic('Network suspension; secret: SUPERSECRET','lifecycle');
   trace.sample({samples:7,last:{bweKbps:265,rttMs:180,sourceVideoDelta:3,encodedVideoDelta:0,sealedVideoDelta:0,openedVideoDelta:2,openedAudioDelta:45,cameraIntent:true,videoEncodingActive:false,pair:'succeeded',audioReportFresh:true,sfuAudioStallMs:0},audio:{freshPlayout:true,sampledNetEq:true,gapMs:100},quality:{appliedCameraCapBps:16000,videoFps:2,cameraArbiter:{baseVeto:'remote-speech'},videoSendDelayMs:12},video:{decodedFps:5},voice:{measuredWireBps:102522},neteq:{last:{concealedPct:4.68}}});
   assert.equal(trace.mark('wifi-to-mobile','before'),true);
@@ -52,7 +52,7 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   assert.equal(trace.mark('vpn-disable','after'),false);
   const out=trace.exportTrace(),event=out.rows.find(r=>r.event==='cameraDecision');
   assert.equal(event.source.file,'webrtc_session.js');assert.equal(event.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf('decisionContextHold:!!decisionContextHold};')).split('\n').length);
-  assert.equal(event.reason,'motion-sample');assert.equal(event.loss,.006);assert.ok(Math.abs(event.ms-1.234)<1e-6);assert.equal(event.bwe,472);
+  assert.equal(event.reason,'motion-sample');assert.equal(event.remoteReportAgeMs,4000);assert.equal(event.heldMergePresent,false);assert.equal(event.downlinkPresent,false);assert.equal(event.heldMergeRaw,null);assert.equal(event.reportSerial,undefined);assert.equal(event.loss,.006);assert.ok(Math.abs(event.ms-1.234)<1e-6);assert.equal(event.bwe,472);
   assert.equal(out.originalSources['webrtc_session.js'].sha256,createHash('sha256').update(original['webrtc_session.js']).digest('hex'));
   const json=JSON.stringify(out);for(const privateTerm of ['SUPERSECRET','185.100.10.1','bad secret string'])assert.ok(!json.includes(privateTerm));
   const sample=out.rows.find(r=>r.event==='rtp-sample');

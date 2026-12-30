@@ -102,6 +102,7 @@ fn packet_loss_recovery_restarts_ice_for_the_same_live_webrtc_session() {
         session_id: session_id.clone(),
         ice_servers: Vec::new(),
         ice_transport_policy: IceTransportPolicy::All,
+        media_transport: ucr_webrtc::WebRtcMediaTransport::DataChannel,
     };
     let initial = provider.create_session(&config).expect("initial offer");
 

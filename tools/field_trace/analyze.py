@@ -11,8 +11,8 @@ import re
 MAX_BYTES = 128 * 1024 * 1024
 BROWSER_FILES = {"client.js", "webrtc_session.js", "media_diagnostics.js", "media_arbiter.js"}
 EVENTS = set("""trace-start scenario-marker cached-counters rtp-sample diagnostic-other join leave network-suspension authorization-probe authorization-retry authorization-unavailable local-media-restore-failed interface-change offline online loop-pause ice-verified remote-silent-own-leg-kept ice-verification-timeout ice-server-error selected-path uplink-stalled path-stalled path-degraded audio-receive-stalled audio-receive-resumed receive-stalled receive-resumed remote-silent video-tier voice-packetization remote-video-state offer-received answer-ready ice-connected e2ee-active first-frame mls-admitted call-state media-retired controlBegin controlResult suspendRequest suspendCommit restoreAttempt heartbeatBegin heartbeatAdmitted heartbeatFailure networkHint foregroundChange voiceReanswer rtpOwner cameraDecision cameraWaitReport cameraWaitReadiness routeDecision framePresented speechQuorum cameraBudget cameraHold visualPlan""".split())
-NUMBERS = set("""bwe rtt tier cap fps ptime loss videoLoss concealment buffer audioGap wire sent received openedAudio openedVideo sealedAudio sealedVideo rendered presented observed consentAge status deadline budget attempts since age duration sample delta audioRate videoRate ratio queueMs discarded visibleGap captureLevel bweKbps wireKbps measuredWireBps captureDelta encodedDelta sealedVideoDelta sfuAudioDelta sfuAudioStallMs decodedFps receivedKbps videoSendDelayMs routeBaselineRttMs turn configuredLossPct configuredRttMs localReceiveLoss receiveLost receiveReceived receiveElapsed localConcealedPct deliveryRatio deliveryAgeMs severeTicks cleanReports waitElapsedMs waitRemainingMs constrainedPayload constrainedFps wireShare voiceReserveBps repairEstimateMs""".split())
-BOOLEANS = set("""hidden freshPlayout routeAlive pairChanged ownLegAlive unhealthy authenticatedMissing wanted fired cameraIntent localHealthy wireFits active enabled suspended transient ready inProgress measured continuousVoice held paused audioReportFresh videoReportFresh cameraMuted encodingActive sampledNetEq routeAdvanced affected remoteHealthy receiveExact queuePressure lossPressure lossUncertain remoteFresh remoteEcho activeConsentHold routeTransportOk physicalConnected pairOk repairMatches consentAdvanced constrainedHold constrainedReturn pausedWireReady retainedRepairInterval localRoundingWithMotion verifiedReceiptGap missingPublisher noCurrentPartialDeficit""".split())
+NUMBERS = set("""bwe rtt tier cap fps ptime loss videoLoss concealment buffer audioGap wire sent received openedAudio openedVideo sealedAudio sealedVideo rendered presented observed consentAge status deadline budget attempts since age duration sample delta audioRate videoRate ratio queueMs discarded visibleGap captureLevel bweKbps wireKbps measuredWireBps captureDelta encodedDelta sealedVideoDelta sfuAudioDelta sfuAudioStallMs decodedFps receivedKbps videoSendDelayMs routeBaselineRttMs turn configuredLossPct configuredRttMs localReceiveLoss receiveLost receiveReceived receiveElapsed localConcealedPct deliveryRatio deliveryAgeMs severeTicks cleanReports waitElapsedMs waitRemainingMs constrainedPayload constrainedFps wireShare voiceReserveBps repairEstimateMs remoteReportAgeMs heldMergeRaw heldMergeFraction heldMergeAgeMs downlinkAgeMs downlinkFraction""".split())
+BOOLEANS = set("""hidden freshPlayout routeAlive pairChanged ownLegAlive unhealthy authenticatedMissing wanted fired cameraIntent localHealthy wireFits active enabled suspended transient ready inProgress measured continuousVoice held paused audioReportFresh videoReportFresh cameraMuted encodingActive sampledNetEq routeAdvanced affected remoteHealthy receiveExact queuePressure lossPressure lossUncertain remoteFresh remoteEcho activeConsentHold routeTransportOk physicalConnected pairOk repairMatches consentAdvanced constrainedHold constrainedReturn pausedWireReady retainedRepairInterval localRoundingWithMotion verifiedReceiptGap missingPublisher noCurrentPartialDeficit heldMergePresent heldMergeBorrowed downlinkPresent downlinkRecoveryPresent""".split())
 FIXTURE_SCENARIOS = set("fixture-baseline relay-retire silent-uplink silent-downlink lost-sdp-reply https-isolation variable-network https-down https-up quiet-source relay-sequence-udp relay-sequence-tcp relay-sequence-tls".split())
 OPERATOR_SCENARIOS = set("wifi-to-mobile mobile-to-wifi wifi-change vpn-enable vpn-disable vpn-change bad-network network-recovery airplane-on airplane-off tunnel-enter tunnel-exit background foreground screen-lock screen-unlock headset-change camera-toggle microphone-toggle device-load audio-problem video-problem".split())
 ENUMS = {
@@ -31,9 +31,10 @@ ENUMS = {
     "state": set("flowing hidden absent not-subscribed render-stalled decode-stalled sender-starved remote-video-paused source-unconfirmed normal warning congested advancing flat unknown AUDIO_ONLY_LOCKED AUDIO_ONLY_HOLD BASE_24K ADAPTIVE_HD SLIDE_1FPS TUNNEL_HOLD RURAL_SLIDE_05FPS".split()),
 }
 ENUMS["veto"] = ENUMS["reason"]
-SFU_EVENTS = {"Ingress", "Egress", "EgressPadding", "RouteDrop", "RouteRefresh", "Pacing", "Transport", "ReceiverReport", "ReceiptDispatch", "FixtureLink"}
+SFU_EVENTS = {"Ingress", "Egress", "EgressPadding", "RouteDrop", "RouteRefresh", "Pacing", "Transport", "ReceiverReport", "ReceiptDispatch", "ReceiptEvidence", "FixtureLink"}
 SFU_PATH = re.compile(r"(?:crates/ucr-webrtc/)?src/(?:field_trace\.rs|e2ee_bridge\.rs|rtp_forward/(?:mod|history|feedback|twcc)\.rs)")
 SHA = re.compile(r"[0-9a-f]{40}")
+RECEIPT_REASON = ("observed", "no-route", "no-report", "binding", "unconfirmed-zero", "expired")
 
 
 def number(value):
@@ -149,6 +150,9 @@ def sfu_trace(path):
         if any(x < 0 or x > 2**64 - 1 for x in values):
             raise ValueError("invalid SFU numeric field")
         route = values[3:] if len(values) == 5 else [0, 0]
+        if cols[2] == "ReceiptEvidence" and (
+                len(values) != 5 or values[0] > 5 or values[1] > 65535 or values[2] > 63):
+            raise ValueError("invalid receipt evidence event")
         rows.append({"stream": "SFU", "sequence": seq, "local_ms": us / 1000,
                      "wall_ms": anchor + us / 1000, "event": cols[2],
                      "source": {"file": file, "line": int(line_no), "column": int(column)},
@@ -214,6 +218,7 @@ def gap_windows(browser_rows, all_rows, same_host, links):
         focus = []
         peer_focus = []
         counts = Counter()
+        evidence = []
         for row in events:
             detail = {"local_ms":row["local_ms"],"timeline_ms":row["timeline_ms"],"event":row["event"],
                       "source":row["source"],"values":row["values"]}
@@ -227,8 +232,17 @@ def gap_windows(browser_rows, all_rows, same_host, links):
                 # Sender-side evidence is critical when the receiving browser
                 # stops rendering. Clock order across physical devices is approximate.
                 peer_focus.append(detail)
-            elif same_host and row["stream"] == "SFU" and row["event"] in ("Ingress","Egress","EgressPadding","RouteDrop","ReceiverReport","ReceiptDispatch","Pacing","Transport","RouteRefresh"):
+            elif same_host and row["stream"] == "SFU" and row["event"] in ("Ingress","Egress","EgressPadding","RouteDrop","ReceiverReport","ReceiptDispatch","ReceiptEvidence","Pacing","Transport","RouteRefresh"):
                 route = row["route"]
+                if row["event"] == "ReceiptEvidence":
+                    values = row["values"]
+                    evidence.append({"time_ms": row["timeline_ms"], "source": detail["source"],
+                        "from": links.get(route[0], str(route[0])), "to": links.get(route[1], str(route[1])),
+                        "reason": RECEIPT_REASON[values["a"]],
+                        "age_ms": None if values["b"] == 65535 else values["b"],
+                        "coherent": bool(values["c"] & 1), "merge": bool(values["c"] & 2),
+                        "mixed": bool(values["c"] & 4), "interval": bool(values["c"] & 8),
+                        "recovery": bool(values["c"] & 16), "publisher_motion": bool(values["c"] & 32)})
                 if start["timeline_ms"] <= row["timeline_ms"] <= end["timeline_ms"]:
                     kind = row["values"]["a"] if row["event"] in ("Ingress","Egress","EgressPadding","Pacing","RouteRefresh") else -1
                     outcome = (("transmitted" if row["values"]["b"] == 1 else "not-transmitted")
@@ -243,6 +257,8 @@ def gap_windows(browser_rows, all_rows, same_host, links):
                         "nearby_events_truncated":len(focus)>150,
                         "nearby_peer_events":peer_focus[:150],"peer_events_truncated":len(peer_focus)>150,
                         "peer_clock_same_host":same_host,
+                        "nearby_receipt_evidence": evidence[:150] if same_host else None,
+                        "receipt_evidence_truncated": len(evidence) > 150,
                         "same_host_sfu_window_counts":[{"event":kind,"from":src,"to":dst,"media_kind":media,"outcome":outcome,"count":n}
                             for (kind,src,dst,media,outcome),n in sorted(counts.items())] if same_host else None})
     return {"total_gaps_over_500_ms": len(gaps), "open_tail_over_500_ms": tail is not None, "largest_windows": windows,
@@ -275,6 +291,11 @@ def analyze(directory, offsets=(0.0, 0.0, 0.0), same_host=False):
         if r["event"] == "Egress" and r["values"]["b"] == 1 and all(r["route"]):
             source, target = r["route"]
             directions[(links.get(source, f"endpoint-{source}"), links.get(target, f"endpoint-{target}"), r["values"]["a"])] += 1
+    evidence_counts = Counter(
+        (links.get(r["route"][0], f"endpoint-{r['route'][0]}"),
+         links.get(r["route"][1], f"endpoint-{r['route'][1]}"),
+         RECEIPT_REASON[r["values"]["a"]], bool(r["values"]["c"] & 1))
+        for r in s if r["event"] == "ReceiptEvidence")
     stats_a, stats_b = gap_stats(a), gap_stats(b)
     complete = all((a_complete, b_complete, s_complete))
     both_media = all(directions[(source, target, kind)] > 0 for source, target in (("A", "B"), ("B", "A")) for kind in (0, 1))
@@ -286,6 +307,9 @@ def analyze(directory, offsets=(0.0, 0.0, 0.0), same_host=False):
               "applied_offsets_ms": offset_map, "browser_A": stats_a, "browser_B": stats_b,
               "sfu_events": dict(Counter(r["event"] for r in s)), "synthetic_endpoint_links": links,
               "sfu_payload_distinguished": payload_distinguished,
+              "receipt_evidence_counts": [
+                  {"source": src, "target": dst, "reason": reason, "coherent": coherent, "count": n}
+                  for (src, dst, reason, coherent), n in sorted(evidence_counts.items())],
               "sfu_transmitted_direction_counts": [{"source": src, "target": dst, "kind": kind, "count": n} for (src, dst, kind), n in sorted(directions.items())],
               "browser_A_gap_windows": gap_windows(a,all_rows,same_host,links), "browser_B_gap_windows": gap_windows(b,all_rows,same_host,links),
               "isolated_fixture_trace_complete": proof,

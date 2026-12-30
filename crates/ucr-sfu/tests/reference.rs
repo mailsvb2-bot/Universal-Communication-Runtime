@@ -720,6 +720,7 @@ async fn rt0_independent_webrtc_peer(
             session_id: session_id.clone(),
             ice_servers: Vec::new(),
             ice_transport_policy: IceTransportPolicy::All,
+            media_transport: ucr_webrtc::WebRtcMediaTransport::DataChannel,
         })
         .expect("server offer");
     let offer_id = ucr_webrtc::webrtc_offer_id(&offer.sdp);

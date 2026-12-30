@@ -164,3 +164,17 @@ unknown unless independently measured; optional offset arguments may
 apply measured corrections, but never invent causal order. Only the
 same-host fixture passes `--same-host --require-complete`; actual device
 media measurements and separate physical acceptance are still required.
+
+### Receipt evidence during a restored route
+
+The test-only SFU `ReceiptEvidence` row carries anonymous publisher/subscriber
+ordinals and three numeric fields: `a` (0=observed, 1=no route, 2=no report,
+3=binding mismatch, 4=unconfirmed zero, 5=expired), `b` (observation age in
+milliseconds, 65535=unavailable), and `c` (bit mask: 1=coherent scope,
+2=actual merge, 4=mixed report, 8=exact audio interval, 16=downlink recovery,
+32=publisher motion). It does not mark absent or old reports as clean. The
+browser camera-decision rows also preserve bounded numeric report ages,
+held-merge raw/merged fractions, and explicit presence flags for downstream
+and recovery receipts. No report serials, endpoint identifiers or media
+contents are recorded. The normal runtime, report writer and arbiter are
+unchanged.
