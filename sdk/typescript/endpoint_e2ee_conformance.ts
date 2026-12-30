@@ -973,12 +973,14 @@ const voiceSdpCode = browser.slice(
 );
 assert.ok(voiceSdpCode.includes("function ucrOpusProtection("));
 assert.ok(voiceSdpCode.includes("function ucrVoicePtimeSdp("));
+const routeOwnerSource=readFileSync(new URL("../../crates/ucr-realtime-web/static/transport_route.js",import.meta.url),"utf8");
+const recoveryOwnerSource=readFileSync(new URL("../../crates/ucr-realtime-web/static/media_recovery.js",import.meta.url),"utf8");
 const preflightStartCode = browser.slice(
   browser.indexOf("async function startWebRtc("),
-  browser.indexOf("async function restartIce("),
+  browser.indexOf("// One controller per peer."),
 );
 assert.ok(preflightStartCode.startsWith("async function startWebRtc("));
-runInNewContext(voiceSdpCode + preflightStartCode + "\nthis.start = startWebRtc;", earlyBlockedCtx);
+runInNewContext(routeOwnerSource+recoveryOwnerSource+voiceSdpCode + preflightStartCode + "\nthis.start = startWebRtc;", earlyBlockedCtx);
 await assert.rejects(earlyBlockedCtx.start(),
   /Canonical Device signing\/trust integration is unavailable/);
 assert.equal(unexpectedGrantReads, 0, "no grant inspection before canonical trust preflight");
@@ -1475,9 +1477,9 @@ for (const getItem of [() => { throw new Error("storage denied"); }, () => "{bro
   assert.equal(blockedPermissionAttempts, 1, "unknown device choices must not open either device");
 }
 
-const startCode = voiceSdpCode + browser.slice(
+const startCode = routeOwnerSource+recoveryOwnerSource+voiceSdpCode + browser.slice(
   browser.indexOf("async function startWebRtc("),
-  browser.indexOf("async function restartIce("),
+  browser.indexOf("// One controller per peer."),
 );
 assert.ok(startCode.includes("async function startWebRtc("));
 let releaseStartCapture: () => void = () => {};
@@ -1634,7 +1636,7 @@ assert.equal(serializedCloses, 2, "each failed attempt cleans up only its own of
 // response cannot clear ownership of a newer transport attempt.
 const browserCloseCode = browser.slice(
   browser.indexOf("async function closeServerPeer("),
-  browser.indexOf("function scheduleWebRtcRetry("),
+  browser.indexOf("function rtcNetworkConfiguration("),
 );
 let releaseFencedClose: () => void = () => {};
 let enteredFencedClose: () => void = () => {};
@@ -1942,11 +1944,12 @@ const postRemoteAnswerCode = browser.slice(
 );
 assert.ok(postRemoteAnswerCode.startsWith("async function ucrPostRemoteAnswer("));
 const restartCode = browser.slice(
-  browser.indexOf("async function restartIce(){"),
+  browser.indexOf("async function restartIce(outcome=null){"),
   browser.indexOf("async function recoverWebRtc(){"),
 );
-assert.ok(restartCode.startsWith("async function restartIce(){"));
-const restartHarness = voiceSdpCode + postRemoteAnswerCode + restartCode + "\nthis.restart = restartIce;";
+assert.ok(restartCode.startsWith("async function restartIce(outcome=null){"));
+const recoveryState = recoveryOwnerSource.slice(recoveryOwnerSource.indexOf("const ucrTunnelReplacementTried="),recoveryOwnerSource.indexOf("function scheduleWebRtcRetry("));
+const restartHarness = recoveryState + voiceSdpCode + postRemoteAnswerCode + restartCode + "\nthis.restart = restartIce;";
 let releaseRestartOffer: ((value: any) => void) | undefined;
 const pendingRestartOffer = new Promise<any>(resolve => {
   releaseRestartOffer = resolve;

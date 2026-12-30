@@ -38,7 +38,8 @@ async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,
     receiveSubscriptionFingerprint:JSON.stringify(subscribe.map(k=>({media_kind:k}))),
     ui:{state:{},webrtcState:{},status:{}},ucrConnectedLabel:()=>"Connected",events:[],
     ensureCurrent(){},ucrRecordDiagnostic(msg){c.events.push(msg);}};
-  vm.runInNewContext("this.run=async()=>{\n"+loop+"\nreturn false;};",c);
+  const state=html.slice(html.indexOf("const ucrTunnelReplacementTried="),html.indexOf("function scheduleWebRtcRetry("));
+  vm.runInNewContext(state+"this.run=async()=>{\n"+loop+"\nreturn false;};",c);
   const ok=await c.run();
   if(ok)assert.match(c.ui.status.textContent,/Encrypted media transport connected/);
   return {ok,elapsed:clock-1_000_000,repaired:c.pc.__ucrRecoveredPath};

@@ -379,7 +379,7 @@ await check("R11: tier and residual budget use same headroom",async()=>{
   }
 });
 await check("ICE restart keeps the peer's construction-time config (no forced rebuild)",async()=>{
-  const ri=html.slice(html.indexOf("async function restartIce(){"),html.indexOf("async function recoverWebRtc(){"));
+  const ri=html.slice(html.indexOf("async function restartIce(outcome=null){"),html.indexOf("async function recoverWebRtc(){"));
   assert.match(ri,/pc\.setConfiguration\(typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode\?\{\.\.\.config,encodedInsertableStreams:true\}:config\)/,
     "omitting encodedInsertableStreams throws InvalidModificationError and every restart became a full rebuild");
   assert.match(html,/new RTCPeerConnection\(ucrNativeRtpMode\?\{\.\.\.rtcConfig,encodedInsertableStreams:true\}:rtcConfig\)/);

@@ -117,7 +117,7 @@ fn webrtc_provider_boundary_is_universal_ephemeral_and_truthful() {
     assert!(browser.contains("/v1/realtime/webrtc/remote-description"));
     assert!(browser.contains("/v1/realtime/webrtc/ice"));
     assert!(browser.contains("/v1/realtime/webrtc/restart"));
-    assert!(browser.contains("async function restartIce()"));
+    assert!(browser.contains("async function restartIce(outcome=null)"));
     assert!(browser.contains("async function recoverWebRtc()"));
     assert!(browser.contains("/v1/realtime/webrtc/close"));
     assert!(!browser.contains("UCR_WEBRTC_TURN_SECRET"));

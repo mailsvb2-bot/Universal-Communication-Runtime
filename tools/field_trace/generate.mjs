@@ -12,9 +12,9 @@ mkdirSync(output,{recursive:true});
 if(realpathSync(output)===input||realpathSync(output).startsWith(input+'/'))throw Error('output must not mutate canonical static source');
 const sourceSha=execFileSync('git',['-C',input,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
 if(!/^[a-f0-9]{40}$/.test(sourceSha)||process.env.UCR_FIELD_TRACE_SOURCE_SHA&&process.env.UCR_FIELD_TRACE_SOURCE_SHA!==sourceSha)throw Error('exact source identity required');
-execFileSync('git',['-C',input,'diff','--quiet','HEAD','--','client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js']);
+execFileSync('git',['-C',input,'diff','--quiet','HEAD','--','client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js']);
 const sha=s=>createHash('sha256').update(s).digest('hex');
-const base=Object.fromEntries(['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js'].map(f=>[f,readFileSync(join(input,f),'utf8')]));
+const base=Object.fromEntries(['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js'].map(f=>[f,readFileSync(join(input,f),'utf8')]));
 const files=Object.fromEntries(Object.entries(base).filter(([f])=>f.endsWith('.js')).map(([f,s])=>[f,{sha256:sha(s),lines:s.split('\n').length}]));
 const sites={}, edits={};
 // Anchors are exact and mandatory. Do not silently instrument a different
@@ -34,6 +34,10 @@ hook('media_diagnostics.js','rtpSample','ucrRecordRtpSample','function ucrRecord
 p('media_diagnostics.js','controlBegin','ucrBeginControlTrace','const row={n:++trace.next,operation,startedMs:Math.round(performance.now()),result:"pending"};','{op:operation}');
 p('media_diagnostics.js','controlResult','ucrFinishControlTrace','row.durationMs=Math.max(0,Math.round(performance.now())-row.startedMs);','{op:row.operation,duration:row.durationMs,status:typeof result==="number"?result:null,phase:typeof result==="number"?null:result?.name==="TimeoutError"?"timeout":result?.name==="AbortError"?"cancelled":"transport-error"}');
 p('transport_route.js','transportObservation','ucrObserveSelectedIceRoute','?{at,pairId:transport.selectedCandidatePairId,emitted,emittedKey}:null;','{routeAlive:!!pc.__ucrIceProof,privateMode:elevated,privacyBlocked:blocked,trafficAdvancing:traffic,pairState:pair?.state,dtlsState:transport?.dtlsState,iceState:pc.iceConnectionState,relay:route==="blocked"?"unverified":route}');
+p('media_recovery.js','recoveryNegotiated','restartIce','attempt.phase="verify";', '{phase:"verify",iceState:pc.iceConnectionState,gatherComplete:pc.iceGatheringState==="complete",active:!!pc.__ucrTunnelHold}');
+p('media_recovery.js','recoveryRouteChecked','restartIce','if(native&&connected)verifiedRouteSeen=true;', '{routeAlive:!!connected,verifiedRouteSeen,iceState:pc.iceConnectionState,phase:"verify"}');
+p('media_recovery.js','recoveryTimeout','restartIce','ucrRecordDiagnostic("ICE restart media verification timed out","webrtc");','{routeAlive:routeUp(pc.__ucrIceProof),verifiedRouteSeen,gatherComplete:pc.iceGatheringState==="complete",iceState:pc.iceConnectionState,active:!!pc.__ucrTunnelHold}');
+p('media_recovery.js','recoveryReplacement','recoverWebRtc','ucrTunnelReplacementTried.add(peer);','{failedNegotiatedRoute:true,iceState:peer.iceConnectionState,phase:"peer-rebuild"}');
 p('client.js','suspendRequest','suspendDirectNetworkMedia','function suspendDirectNetworkMedia(generation){','{active:mediaActive,hidden:document.hidden}');
 p('client.js','suspendCommit','suspendDirectNetworkMedia','suspendDirectNetworkMedia.restoreBudget=budget;','{attempts:budget.starts,budget:Math.max(0,budget.nextAt-now),hidden:document.hidden}');
 p('client.js','restoreAttempt','recoverSuspendedDirectMedia','async function recoverSuspendedDirectMedia(generation,data,request){','{phase:data?.admission_state,hidden:document.hidden}');
