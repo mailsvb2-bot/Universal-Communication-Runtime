@@ -5426,6 +5426,39 @@ function ucrStartNativeRtpHealth(pc){
     const boundedFps=slideMode?decision.fps:wideMotionFps??(videoCap===null||videoCap>=80000?boundedCamera.maxFramerate:lowCameraFps);
     const fasterLowCamera=lowCameraFps>5;
     health.quality.directionalCadence=fasterLowCamera&&!!directionalCadence;
+    const caps=[{active:false,maxBitrate:12000,maxFramerate:3,scaleResolutionDownBy:4},
+      {maxBitrate:100000,maxFramerate:8,scaleResolutionDownBy:3},
+      {maxBitrate:300000,maxFramerate:15,scaleResolutionDownBy:2},
+      {maxBitrate:700000,maxFramerate:24,scaleResolutionDownBy:1.5},
+      {maxBitrate:1500000,maxFramerate:30,scaleResolutionDownBy:1}];
+    if(improve){
+      // Detail frame rate/resolution only once the budget reaches the detail cap.
+      Object.assign(caps[target],extraBps>=extra.maxBitrate?extra:{},{maxBitrate:extraBps});
+      // Most of the way to the next tier: its frame rate and resolution.
+      if(nextFloor&&extraBps>=0.66*nextFloor)Object.assign(caps[target],{maxFramerate:caps[target+1].maxFramerate,scaleResolutionDownBy:caps[target+1].scaleResolutionDownBy});
+    }
+    if(videoCap!==null&&target>0)Object.assign(caps[target],boundedCamera,{maxBitrate:videoCap,
+      maxFramerate:boundedFps,
+      scaleResolutionDownBy:wideMotionFps!==null||videoCap<80000&&fasterLowCamera?5:boundedCamera.scaleResolutionDownBy});
+    const upApplies=upCap>0&&!routeCameraLimit&&target===1&&!improve&&(videoCap===null||upResidual);
+    if(upApplies)caps[1].maxBitrate=Math.max(caps[1].maxBitrate,upCap);
+    // Bound a probe by the estimate left after the minimum voice allocation.
+    if(thumbnail){caps[target].maxFramerate=2;caps[target].scaleResolutionDownBy=6;}
+    else if(probing){caps[target].maxBitrate=Math.min(probeRoom,caps[target].maxBitrate,Math.max(24000,residual+16000));caps[target].maxFramerate=5;caps[target].scaleResolutionDownBy=4;}
+    if(slideMode)Object.assign(caps[1],{maxBitrate:decision.cap,maxFramerate:decision.fps,scaleResolutionDownBy:4});
+    // Price the identical geometry that the existing sender commit uses.
+    // The existing R16 fallback remains deliberately degraded/unfit: a
+    // computed wire budget is never proof of delivered frames or QoE.
+    // Screen composition is independently owned and its pending reduction
+    // is not a camera-only budget proof.
+    const finalCameraShare=visualPlan.wire?.share??(quality===0||quality===null||probing?
+      mediaArbiter.WIRE_ADMIT_SHARE:mediaArbiter.WIRE_HOLD_SHARE);
+    const finalCameraActive=target>0&&canSendCamera()&&!document.hidden&&!pc.__ucrTunnelHold;
+    const finalCameraPricing=mediaArbiter.priceFinalCameraPlan({budget:cameraWireBudget,
+      payloadBps:caps[target].maxBitrate,fps:caps[target].maxFramerate,share:finalCameraShare,
+      active:finalCameraActive,
+      compositionKnown:!screenOn&&senders.filter(s=>s.track?.kind==="video"&&s.track.enabled&&s.track.readyState==="live").length===1,
+      voiceMeasured:health.voice.measuredWireBps>0,rttMs:Number.isFinite(cur.rtt)?cur.rtt*1000:null});
     // Record the actual controller decision, not a reconstruction from
     // later browser counters. The fixture can distinguish loss, a stale
     // report, a shrinking wire budget, and a real encoder limitation.
@@ -5438,7 +5471,8 @@ function ucrStartNativeRtpHealth(pc){
       deliveryQuality:visualObservation.deliveryQuality,deliveryReportFresh:visualObservation.videoReportFresh,
       primedRepairRetained:primedRepairFps!==null&&boundedBaseCadence>5,
       primedPriorAppliedFps:startupPrimeAppliedFps,primedRetentionCeiling:primedRepairFps,
-      visualPlanMode:visualPlan.mode,wirePlan:visualPlan.wire,recoveryEstimate:visualPlan.recovery,
+      visualPlanMode:visualPlan.mode,wirePlan:finalCameraPricing.wire,recoveryEstimate:finalCameraPricing.recovery,
+      wireClassification:finalCameraPricing.classification,wirePlanState:"requested",
       roomFps:validBwe&&Number.isFinite(voiceReserveForCadence)?budgetedCadence(0.8,15):null,block:cadenceAdmission||motionCadence||startupAdjustmentFps>5||primedRepairFps!==null&&boundedBaseCadence>5?null:
         !directMedia||screenOn||target!==1||(videoCap!==24000&&!wideCadenceMode)||probing||thumbnail||improve?"picture-mode":
         !validBwe?"unknown-budget":!visualObservation.producedRecently?
@@ -5454,15 +5488,25 @@ function ucrStartNativeRtpHealth(pc){
     const cadenceChanged=target>0&&!probing&&!thumbnail&&qualityVideoFps!==boundedFps&&
       (videoCap!==null&&videoCap<80000||wideMotionFps!==null||directMedia&&target===1&&existingBoundedCamera&&qualityVideoFps>8);
     if(rural&&qualityVideoCap===10000)requestRuralKey(now);
+    const markRetained=()=>{
+      const same=target===0?health.quality.videoCapBps===0:
+        caps[target].maxBitrate===health.quality.videoCapBps&&caps[target].maxFramerate===health.quality.videoFps;
+      health.quality.cadenceProof.wirePlanState=same?"retained-parameters":"deferred";
+    };
     const configured=senders.every(sender=>configuredTracks.get(sender)===sender.track);
     if(configured&&!compositionChanged&&!cameraDirty&&!cadenceChanged&&screenParamsDirty&&target===quality&&
        audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&videoCap===qualityVideoCap){
+      markRetained();
       await applyScreenParams(null,true);return;
     }
     if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!cadenceChanged&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&
-       videoCap===qualityVideoCap&&probing===qualityProbing&&improve===detailActive&&!detailStep&&!upChanged)return;
+       videoCap===qualityVideoCap&&probing===qualityProbing&&improve===detailActive&&!detailStep&&!upChanged){
+      markRetained();return;
+    }
     // Do not chase noisy residual estimates upward every second.
-    if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!cadenceChanged&&!smallPicture&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000&&!upChanged&&!startupProofCompleted&&!(routeCameraLimit&&videoCap===routeCap))return;
+    if(configured&&!compositionChanged&&!cameraDirty&&!screenParamsDirty&&!cadenceChanged&&!smallPicture&&target===quality&&audioTier===qualityAudioTier&&audioCap===health.quality.audioCapBps&&videoCap!==null&&qualityVideoCap!==null&&videoCap>qualityVideoCap&&now-lastRateChangeAt<10000&&!upChanged&&!startupProofCompleted&&!(routeCameraLimit&&videoCap===routeCap)){
+      health.quality.cadenceProof.wirePlanState="deferred";return;
+    }
     const enteringAudioOnly=target===0&&quality!==0;
     // Even a slide reduction may be the tail of the same actually applied
     // base camera. Capture only that recent verified owner, not a new
@@ -5501,31 +5545,12 @@ function ucrStartNativeRtpHealth(pc){
     };
     const retirePlan=()=>{
       if(!owned())return;
+      health.quality.cadenceProof.wirePlanState="retired";
       for(const sender of planned.keys())configuredTracks.delete(sender);
       screenCapPlan=null;
       health.quality.retiredPlans++;
     };
     qualityBusy=true;cameraDirty=false;
-    const caps=[{active:false,maxBitrate:12000,maxFramerate:3,scaleResolutionDownBy:4},
-      {maxBitrate:100000,maxFramerate:8,scaleResolutionDownBy:3},
-      {maxBitrate:300000,maxFramerate:15,scaleResolutionDownBy:2},
-      {maxBitrate:700000,maxFramerate:24,scaleResolutionDownBy:1.5},
-      {maxBitrate:1500000,maxFramerate:30,scaleResolutionDownBy:1}];
-    if(improve){
-      // Detail frame rate/resolution only once the budget reaches the detail cap.
-      Object.assign(caps[target],extraBps>=extra.maxBitrate?extra:{},{maxBitrate:extraBps});
-      // Most of the way to the next tier: its frame rate and resolution.
-      if(nextFloor&&extraBps>=0.66*nextFloor)Object.assign(caps[target],{maxFramerate:caps[target+1].maxFramerate,scaleResolutionDownBy:caps[target+1].scaleResolutionDownBy});
-    }
-    if(videoCap!==null&&target>0)Object.assign(caps[target],boundedCamera,{maxBitrate:videoCap,
-      maxFramerate:boundedFps,
-      scaleResolutionDownBy:wideMotionFps!==null||videoCap<80000&&fasterLowCamera?5:boundedCamera.scaleResolutionDownBy});
-    const upApplies=upCap>0&&!routeCameraLimit&&target===1&&!improve&&(videoCap===null||upResidual);
-    if(upApplies)caps[1].maxBitrate=Math.max(caps[1].maxBitrate,upCap);
-    // Bound a probe by the estimate left after the minimum voice allocation.
-    if(thumbnail){caps[target].maxFramerate=2;caps[target].scaleResolutionDownBy=6;}
-    else if(probing){caps[target].maxBitrate=Math.min(probeRoom,caps[target].maxBitrate,Math.max(24000,residual+16000));caps[target].maxFramerate=5;caps[target].scaleResolutionDownBy=4;}
-    if(slideMode)Object.assign(caps[1],{maxBitrate:decision.cap,maxFramerate:decision.fps,scaleResolutionDownBy:4});
     try{
       const priorPlan=screenCapPlan;
       screenCapPlan={sender:screenSender,track:screenTrack,cap:screenBps,tier:target,remainder:cameraRoom};
@@ -5630,6 +5655,8 @@ function ucrStartNativeRtpHealth(pc){
             parameterEpoch,audio:cur.audioSender,video:cur.videoSender,cap:videoCap};
         }else constrainedFloorOwner=null;
         if(rural)requestRuralKey(now);
+        health.quality.cadenceProof.wirePlanState=cameraDirty||finalCameraActive!==(target>0&&canSendCamera()&&!document.hidden&&!pc.__ucrTunnelHold)?
+          "retired":cameraSettled?"accepted-parameters":"unapplied";
         health.quality.slideMode=!!slideMode;
         quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;qualityVideoFps=caps[target].maxFramerate;qualityProbing=probing;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.videoFps=target===0?0:qualityVideoFps;health.quality.audioTier=audioTier;health.quality.audioCapBps=audioCap;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
         smallPicture=thumbnail;voiceFirstPicture=basePicture;retiredSmall=false;
@@ -5646,6 +5673,7 @@ function ucrStartNativeRtpHealth(pc){
       }else retirePlan();
     }catch(_){
       if(!planCurrent())return retirePlan();
+      health.quality.cadenceProof.wirePlanState="unapplied";
       health.quality.failures++;cameraDirty=true;
     }
     finally{qualityBusy=false;if(cameraDirty&&owned())void applyCameraIntent();}

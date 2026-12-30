@@ -121,6 +121,27 @@ export function createCameraWireBudget({bwe, voiceReserveBps, overheadPerFrameBp
   return Object.freeze({maxFps, payloadRoom, ledger});
 }
 
+// Price the final camera geometry, including legacy slide/degraded modes,
+// on the same ledger as the provisional visual plan. This is classification,
+// not a new admission/retention authority: the existing R16 fallback
+// may remain deliberately degraded, but cannot be reported as a paid
+// continuity candidate. A budget estimate never certifies actual delivery.
+export function priceFinalCameraPlan({budget, payloadBps, fps, share, active,
+    compositionKnown = true, voiceMeasured = true, rttMs = null}) {
+  if (active !== true) return {classification: "inactive", wire: null, recovery: null};
+  if (!compositionKnown) return {classification: "composition-unobserved", wire: null, recovery: null};
+  if (!Number.isFinite(payloadBps) || payloadBps <= 0 || !Number.isFinite(fps) || fps <= 0 ||
+      !Number.isFinite(share) || share <= 0 || share > 1)
+    return {classification: "unknown-budget", wire: null, recovery: null};
+  const wire = budget.ledger(share, payloadBps, fps);
+  const localRouteRttMs = Number.isFinite(rttMs) && rttMs >= 0 ? rttMs : null;
+  const recovery = fps < 5 ? null : {frameIntervalMs: 1000 / fps, localRouteRttMs,
+    framePlusRttEstimateMs: localRouteRttMs === null ? null : 1000 / fps + localRouteRttMs};
+  const classification = !voiceMeasured || !Number.isFinite(wire.headroomBps) ? "unknown-budget" :
+    (fps < 5 ? "degraded-" : "continuity-candidate-") + (wire.fits ? "budgeted" : "unfit");
+  return {classification, wire, recovery};
+}
+
 // Retain a smaller version of a currently owned base camera only when
 // the full framing/repair ledger pays for it. The caller supplies the
 // existing owner's eligibility; this is a budget plan, not admission.

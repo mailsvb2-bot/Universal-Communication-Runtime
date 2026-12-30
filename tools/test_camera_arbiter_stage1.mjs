@@ -2232,11 +2232,18 @@ await check("R16: a live base cannot trigger packet sharing, even on the first w
       assert.equal(h.quality.cameraArbiter.wireRawOk,false);
       assert.equal(h.quality.cameraArbiter.wireLowTicks,2);
       assert.equal(h.quality.videoCapBps,24000,"second healthy shortage window retains the existing floor");
+      assert.equal(h.quality.cadenceProof.wirePlan.payloadBps,24000);
+      assert.equal(h.quality.cadenceProof.wirePlan.fits,false);
       assert.equal(h.voice.budgetPtime,20);
       await s.step(1,st=>{st.bwe=142468;st.sealedBytes+=4000;st.plainBytes+=4000;});
       assert.equal(h.quality.cameraArbiter.wireLowTicks,3);
       assert.equal(h.quality.cameraArbiter.baseVeto,"wire-reserve");
       assert.equal(h.quality.videoCapBps,16000,"sustained shortage above 110k falls back to existing slides");
+      assert.equal(h.quality.cadenceProof.wirePlan.payloadBps,16000);
+      assert.equal(h.quality.videoFps,2);
+      assert.match(h.quality.cadenceProof.wireClassification,/^degraded-/);
+      assert.equal(h.quality.cadenceProof.recoveryEstimate,null);
+      assert.equal(h.quality.cadenceProof.wirePlanState,"accepted-parameters");
       assert.equal(h.voice.budgetPtime,20);
       assert.equal(h.voice.ptime,20);
       assert.equal(h.voice.switches,0);
