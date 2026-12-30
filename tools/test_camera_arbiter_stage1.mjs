@@ -3825,4 +3825,53 @@ await check("primed repair retention expires on absent, contradictory or stale s
   }
 });
 
+await check("camera encoder trace never changes actual sender parameters or normal health", async () => {
+  function fixture(withMid,withTrace) {
+    const s=makeHarness(260000,true),senders=s.pc.getSenders(),screen={__ucrScreen:true,track:null};
+    s.pc.__ucrScreenMid="private-screen-mid";
+    s.pc.getTransceivers=()=>[
+      {receiver:{track:{kind:"audio"}},sender:senders[0],mid:"private-audio-mid"},
+      {receiver:{track:{kind:"video"}},sender:senders[1],mid:"private-camera-mid"},
+      {receiver:{track:{kind:"video"}},sender:screen,mid:"private-screen-mid"}
+    ];
+    const getStats=s.pc.getStats;
+    s.pc.getStats=async()=>{
+      const rows=await getStats();
+      const camera=rows.get("ov");camera.active=s.cameraActive;camera.timestamp=s.now;
+      if(withMid)camera.mid="private-camera-mid";
+      rows.set("screen",{id:"private-screen",ssrc:99,type:"outbound-rtp",kind:"video",mid:"private-screen-mid",
+        active:true,framesEncoded:0,bytesSent:0,pliCount:0});
+      return rows;
+    };
+    if(withTrace){
+      const marker=html.indexOf('// Generated test-only build.');
+      assert.ok(marker>=0);
+      const sidecar=html.slice(html.lastIndexOf(';(()=>{',marker),html.indexOf('\n})();',marker)+6);
+      s.c.performance={now:()=>s.now};
+      const timer=s.c.setInterval;s.c.setInterval=()=>2;
+      vm.runInNewContext(sidecar,s.c);s.c.__ucrFieldTrace.start();s.c.setInterval=timer;
+    }
+    return s;
+  }
+  const exact=fixture(true,false),ambiguous=fixture(false,false);
+  await exact.step(8);await ambiguous.step(8);
+  assert.deepEqual(exact.changes,ambiguous.changes);
+  assert.equal(H(exact).quality.cadenceProof.sourceObservedFps,null);
+  assert.equal(H(ambiguous).quality.cadenceProof.sourceObservedFps,null);
+  assert.equal(Object.hasOwn(H(exact).quality,'cameraEncoderReadback'),false);
+  if(html.includes('// Generated test-only build.')){
+    const traced=fixture(true,true),unclear=fixture(false,true);
+    await traced.step(8);await unclear.step(8);
+    assert.deepEqual(traced.changes,exact.changes);assert.deepEqual(unclear.changes,ambiguous.changes);
+    for(const key of ["target","videoCapBps","videoFps","audioCapBps","audioTier"])
+      assert.equal(H(traced).quality[key],H(exact).quality[key],key);
+    assert.equal(Object.hasOwn(H(traced).quality,'cameraEncoderReadback'),false);
+    assert.equal(H(traced).quality.cadenceProof.sourceObservedFps,null);
+    const rows=s=>s.c.__ucrFieldTrace.exportTrace().rows.filter(r=>r.event==='cameraEncoderInterval');
+    assert.ok(rows(traced).some(r=>r.cameraEncoderComparable===true&&r.cameraEncoderFps===5));
+    assert.ok(rows(unclear).some(r=>r.cameraEncoderStatus==='ambiguous'&&r.cameraEncoderComparable===false));
+    assert.doesNotMatch(JSON.stringify(rows(traced)),/private-/);
+  }
+});
+
 assert.equal(failures.length, 0, failures.join("\n"));

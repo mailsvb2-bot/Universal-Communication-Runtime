@@ -24,6 +24,7 @@
     stage:/^(before|after|verified)$/,
     markerOrigin:/^(fixture|operator)$/,
     ownerPhase:/^(none|active|speech|wire)$/,
+    cameraEncoderStatus:/^(observed|unobserved|ambiguous|missing|inactive|unknown-active|invalid-counter|baseline-missing|source-changed|epoch-changed|route-unsettled|clock-gap|counter-rollback)$/,
     floorOwnerStatus:/^(absent|expired|changed|current|unobserved)$/,
     floorContextReject:/^(none|camera-owner|route-disconnected|pair-state|not-configured|camera-dirty|tunnel-hold|hidden|encoder-cpu|probe|small-picture)$/,
     floorAnchorReject:/^(none|owner-context|not-flowing|not-base|route-unverified|speech|wire|publisher|queue|scope)$/,
@@ -45,8 +46,8 @@
     state:/^(flowing|hidden|absent|not-subscribed|render-stalled|decode-stalled|sender-starved|remote-video-paused|source-unconfirmed|normal|warning|congested|advancing|flat|unknown|AUDIO_ONLY_LOCKED|AUDIO_ONLY_HOLD|BASE_24K|ADAPTIVE_HD|SLIDE_1FPS|TUNNEL_HOLD|RURAL_SLIDE_05FPS)$/,
   };
   enumKeys.veto=enumKeys.reason;
-  const numbers=new Set(["bwe","rtt","tier","cap","fps","ptime","loss","videoLoss","concealment","buffer","audioGap","wire","sent","received","openedAudio","openedVideo","sealedAudio","sealedVideo","rendered","presented","observed","consentAge","status","deadline","budget","attempts","since","age","duration","sample","delta","audioRate","videoRate","ratio","queueMs","discarded","visibleGap","captureLevel","bweKbps","wireKbps","measuredWireBps","captureDelta","encodedDelta","sealedVideoDelta","sfuAudioDelta","sfuAudioStallMs","decodedFps","receivedKbps","videoSendDelayMs","routeBaselineRttMs","turn","configuredLossPct","configuredRttMs","localReceiveLoss","receiveLost","receiveReceived","receiveElapsed","localConcealedPct","deliveryRatio","deliveryAgeMs","severeTicks","cleanReports","waitElapsedMs","waitRemainingMs","constrainedPayload","constrainedFps","wireShare","voiceReserveBps","repairEstimateMs","remoteReportAgeMs","heldMergeRaw","heldMergeFraction","heldMergeAgeMs","downlinkAgeMs","downlinkFraction","sampleElapsedMs","adapterOpenedDelta","receivePacketDelta","neteqSamplesDelta","neteqEmittedDelta","neteqConcealedDelta","speechPauseAgeMs","downlinkExpected","downlinkLost","downlinkReceivedAgeMs","ownerAgeMs","provedFps","targetTier","priorAppliedFps","chosenFps","roomFps","returnCadence","sourceObservedFps","primedRepairFps","primedLimit","primedPriorAppliedFps","primedRetentionCeiling","publishedSenders","publisherSent","publisherReceived","partialSent","partialReceived","fastSent","fastReceived","voiceFirstReports","voiceFirstElapsedMs","voiceFirstReportAgeMs","lastOutboundSevereAgeMs","remoteLoss"]);
-  const bools=new Set(["hidden","freshPlayout","routeAlive","pairChanged","ownLegAlive","unhealthy","authenticatedMissing","wanted","fired","cameraIntent","localHealthy","wireFits","active","enabled","suspended","transient","ready","inProgress","measured","continuousVoice","held","paused","audioReportFresh","videoReportFresh","cameraMuted","encodingActive","sampledNetEq","routeAdvanced","affected","remoteHealthy","receiveExact","queuePressure","lossPressure","lossUncertain","remoteFresh","remoteEcho","activeConsentHold","routeTransportOk","physicalConnected","pairOk","repairMatches","consentAdvanced","constrainedHold","constrainedReturn","pausedWireReady","retainedRepairInterval","localRoundingWithMotion","verifiedReceiptGap","missingPublisher","noCurrentPartialDeficit","heldMergePresent","heldMergeBorrowed","downlinkPresent","downlinkRecoveryPresent","baselinePresent","receiverKnown","priorReceiverKnown","sameReceiver","reportAdvanced","comparable","counterRollback","outputCounterAvailable","adapterReady","earlyBaseline","boundaryEligible","boundaryFreshClean","boundaryUsed","measuredBoundaryCredit","boundaryLocalCredit","measuredLocalSuccessor","speechPauseOwned","speechPauseReady","speechPauseReturn","recoveryPlayoutPresent","recoveryPlayoutPostPause","publisherPostPause","subscriberPostPause","downlinkIntervalPresent","downlinkIntervalMatches","downlinkWithinWindows","speechOwnerContext","ownerAnchor","enteringAudioOnly","pausedSpeechCamera","cameraSettled","receiptCurrent","independentHigh","retainedHigh","measuredMotion","privateMode","privacyBlocked","trafficAdvancing","gatherComplete","verifiedRouteSeen","failedNegotiatedRoute","sourceEncodedAdvanced","sourceSealedAdvanced","deliveryReportFresh","primedRepairRetained","captureAudio","captureVideo","audioOnlyFallback","candidateIdentityKnown","multipleEncoderCandidates","candidateActiveKnown","candidateInactive","candidateMidKnown","cameraMidKnown","candidateCameraMidMatches","reportOutboundKnown","reportOutboundActiveKnown","reportOutboundInactive","reportOutboundMidKnown","reportCameraMidMatches","singleEncoding","readbackCapMatches","readbackFpsKnown","primedRepair","startupAdjustmentCadence","primedOwnerGate","primedPathGate","primedSpeechGate","primedReceiveGate","primedReportGate","primedVideoGate","primedEncoderGate","primedPictureGate","primedDeliveryGate","primedRepairLossRange","primedLegacyFastLossless","primedLegacyPublisherLossless","startupAdjustmentHold","startupAdjustmentVideoGate","startupAdjustmentRouteGate","startupAdjustmentSpeechGate","startupAdjustmentPublisherGate","currentEncoderCounter","priorEncoderCounter","encoderIdentityKnown","priorEncoderIdentityKnown","encoderIdentityMatches","encoderEpochMatches","encoderEpochCurrent","encoderActivationMatches","encoderActivationCurrent","pairUnchanged","decisionGapFree","pairSettled","priorPairSettled","dtlsConnected","priorDtlsConnected","counterWindowValid","encodedDeltaValid","sealedDeltaValid","encoderComparable","primedCurrentDelivery","publisherSelected","publisherEligible","publisherSizeValid","publisherAlmostComplete","publisherPostPrime","fastPostPrime","fastCountsValid","partialPresent","partialFresh","partialLossless","partialSizeValid","partialAfterPublisherStart","partialAtAfterPublisher","partialSpanValid","voiceFirstCandidate","accumulateVoiceProof","cappedSpeechProof","overlapRetired","keepReturnProof","freshHeldClean","heldSubSevere","provedEcho","reportCountEligible","echoOnly","resumeBase","repairProofNeeded","currentRepairProof","historicSevere","boundedEchoReturn","calmRepairEcho","voiceFirstPicture"]);
+  const numbers=new Set(["bwe","rtt","tier","cap","fps","ptime","loss","videoLoss","concealment","buffer","audioGap","wire","sent","received","openedAudio","openedVideo","sealedAudio","sealedVideo","rendered","presented","observed","consentAge","status","deadline","budget","attempts","since","age","duration","sample","delta","audioRate","videoRate","ratio","queueMs","discarded","visibleGap","captureLevel","bweKbps","wireKbps","measuredWireBps","captureDelta","encodedDelta","sealedVideoDelta","sfuAudioDelta","sfuAudioStallMs","decodedFps","receivedKbps","videoSendDelayMs","routeBaselineRttMs","turn","configuredLossPct","configuredRttMs","localReceiveLoss","receiveLost","receiveReceived","receiveElapsed","localConcealedPct","deliveryRatio","deliveryAgeMs","severeTicks","cleanReports","waitElapsedMs","waitRemainingMs","constrainedPayload","constrainedFps","wireShare","voiceReserveBps","repairEstimateMs","remoteReportAgeMs","heldMergeRaw","heldMergeFraction","heldMergeAgeMs","downlinkAgeMs","downlinkFraction","sampleElapsedMs","adapterOpenedDelta","receivePacketDelta","neteqSamplesDelta","neteqEmittedDelta","neteqConcealedDelta","speechPauseAgeMs","downlinkExpected","downlinkLost","downlinkReceivedAgeMs","ownerAgeMs","provedFps","targetTier","priorAppliedFps","chosenFps","roomFps","returnCadence","sourceObservedFps","primedRepairFps","primedLimit","primedPriorAppliedFps","primedRetentionCeiling","publishedSenders","publisherSent","publisherReceived","partialSent","partialReceived","fastSent","fastReceived","voiceFirstReports","voiceFirstElapsedMs","voiceFirstReportAgeMs","lastOutboundSevereAgeMs","remoteLoss","cameraEncoderFps"]);
+  const bools=new Set(["hidden","freshPlayout","routeAlive","pairChanged","ownLegAlive","unhealthy","authenticatedMissing","wanted","fired","cameraIntent","localHealthy","wireFits","active","enabled","suspended","transient","ready","inProgress","measured","continuousVoice","held","paused","audioReportFresh","videoReportFresh","cameraMuted","encodingActive","sampledNetEq","routeAdvanced","affected","remoteHealthy","receiveExact","queuePressure","lossPressure","lossUncertain","remoteFresh","remoteEcho","activeConsentHold","routeTransportOk","physicalConnected","pairOk","repairMatches","consentAdvanced","constrainedHold","constrainedReturn","pausedWireReady","retainedRepairInterval","localRoundingWithMotion","verifiedReceiptGap","missingPublisher","noCurrentPartialDeficit","heldMergePresent","heldMergeBorrowed","downlinkPresent","downlinkRecoveryPresent","baselinePresent","receiverKnown","priorReceiverKnown","sameReceiver","reportAdvanced","comparable","counterRollback","outputCounterAvailable","adapterReady","earlyBaseline","boundaryEligible","boundaryFreshClean","boundaryUsed","measuredBoundaryCredit","boundaryLocalCredit","measuredLocalSuccessor","speechPauseOwned","speechPauseReady","speechPauseReturn","recoveryPlayoutPresent","recoveryPlayoutPostPause","publisherPostPause","subscriberPostPause","downlinkIntervalPresent","downlinkIntervalMatches","downlinkWithinWindows","speechOwnerContext","ownerAnchor","enteringAudioOnly","pausedSpeechCamera","cameraSettled","receiptCurrent","independentHigh","retainedHigh","measuredMotion","privateMode","privacyBlocked","trafficAdvancing","gatherComplete","verifiedRouteSeen","failedNegotiatedRoute","sourceEncodedAdvanced","sourceSealedAdvanced","deliveryReportFresh","primedRepairRetained","captureAudio","captureVideo","audioOnlyFallback","candidateIdentityKnown","multipleEncoderCandidates","candidateActiveKnown","candidateInactive","candidateMidKnown","cameraMidKnown","candidateCameraMidMatches","reportOutboundKnown","reportOutboundActiveKnown","reportOutboundInactive","reportOutboundMidKnown","reportCameraMidMatches","singleEncoding","readbackCapMatches","readbackFpsKnown","primedRepair","startupAdjustmentCadence","primedOwnerGate","primedPathGate","primedSpeechGate","primedReceiveGate","primedReportGate","primedVideoGate","primedEncoderGate","primedPictureGate","primedDeliveryGate","primedRepairLossRange","primedLegacyFastLossless","primedLegacyPublisherLossless","startupAdjustmentHold","startupAdjustmentVideoGate","startupAdjustmentRouteGate","startupAdjustmentSpeechGate","startupAdjustmentPublisherGate","currentEncoderCounter","priorEncoderCounter","encoderIdentityKnown","priorEncoderIdentityKnown","encoderIdentityMatches","encoderEpochMatches","encoderEpochCurrent","encoderActivationMatches","encoderActivationCurrent","pairUnchanged","decisionGapFree","pairSettled","priorPairSettled","dtlsConnected","priorDtlsConnected","counterWindowValid","encodedDeltaValid","sealedDeltaValid","encoderComparable","primedCurrentDelivery","publisherSelected","publisherEligible","publisherSizeValid","publisherAlmostComplete","publisherPostPrime","fastPostPrime","fastCountsValid","partialPresent","partialFresh","partialLossless","partialSizeValid","partialAfterPublisherStart","partialAtAfterPublisher","partialSpanValid","voiceFirstCandidate","accumulateVoiceProof","cappedSpeechProof","overlapRetired","keepReturnProof","freshHeldClean","heldSubSevere","provedEcho","reportCountEligible","echoOnly","resumeBase","repairProofNeeded","currentRepairProof","historicSevere","boundedEchoReturn","calmRepairEcho","voiceFirstPicture","cameraEncoderComparable","cameraEncoderAdvanced"]);
   const eventReasons=[[/^Join requested$/,"join"],[/^Leave requested$/,"leave"],[/^Network suspension/,"network-suspension"],[/^Re-probing admission/,"authorization-probe"],[/^HTTPS heartbeat interrupted/,"authorization-retry"],[/^Heartbeat still failing/,"authorization-unavailable"],[/^Local media restore failed/,"local-media-restore-failed"],[/^Network interface changed/,"interface-change"],[/^Browser network offline/,"offline"],[/^Browser network online/,"online"],[/^Event loop paused/,"loop-pause"],[/^ICE restart verified/,"ice-verified"],[/^ICE restart: own leg up/,"remote-silent-own-leg-kept"],[/^ICE restart media verification timed out/,"ice-verification-timeout"],[/^ICE server error/,"ice-server-error"],[/^Selected path/,"selected-path"],[/^RTP uplink stalled/,"uplink-stalled"],[/^RTP path stalled/,"path-stalled"],[/^RTP path degraded/,"path-degraded"],[/^RTP audio receive stalled/,"audio-receive-stalled"],[/^RTP audio receive resumed/,"audio-receive-resumed"],[/^RTP receive stalled/,"receive-stalled"],[/^RTP receive resumed/,"receive-resumed"],[/^Receive stall with live own path/,"remote-silent"],[/^Native RTP quality tier/,"video-tier"],[/^Voice packets/,"voice-packetization"],[/^Remote video state/,"remote-video-state"],[/^WebRTC server offer received/,"offer-received"],[/^WebRTC local answer ready/,"answer-ready"],[/^WebRTC ICE connected/,"ice-connected"],[/^Endpoint E2EE transport active/,"e2ee-active"],[/^First authenticated video rendered/,"first-frame"],[/^MLS admission ready/,"mls-admitted"],[/^Call state/,"call-state"],[/^Automatic media retirement/,"media-retired"]];
   let enabled=false,full=false,origin=0,wallStart=0,seq=0,timer=null,lastTick=0,uiStatus=null;
   const clock=()=>Math.round(performance.now()*1000)/1000;
@@ -68,7 +69,8 @@
       return {file:m[1],line:number,column};
     }return null;
   }
-  function stop(){enabled=false;if(timer!==null){clearInterval(timer);timer=null;}if(uiStatus)uiStatus.textContent=full?"Трасса заполнена. Сохраните JSON.":"Трассировка остановлена.";}
+  let cameraSnapshots=new WeakMap(),traceEpoch=0;
+  function stop(){enabled=false;cameraSnapshots=new WeakMap();if(timer!==null){clearInterval(timer);timer=null;}if(uiStatus)uiStatus.textContent=full?"Трасса заполнена. Сохраните JSON.":"Трассировка остановлена.";}
   function record(kind,site,values){
     if(!enabled)return;
     if(rows.length>=LIMIT){full=true;stop();return;}
@@ -86,6 +88,63 @@
     record("scenario-marker",null,{scenario,stage,markerOrigin:fixture?"fixture":"operator",turn,configuredLossPct,configuredRttMs,affected});
     return true;
   }
+  // Private diagnostic snapshot only: never attach an identity or counter to
+  // production health/cur, and never expose accepted-output/admission proof.
+  function cameraScope(pc){
+    if(!enabled)return null;
+    try{
+      const senders=pc.getSenders().filter(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
+        s.track.enabled&&!s.track.muted&&s.track.readyState==="live");
+      if(senders.length!==1)return null;
+      const sender=senders[0],track=sender.track,all=pc.getTransceivers();
+      const matches=all.filter(t=>t.sender===sender);
+      if(matches.length!==1)return null;
+      const t=matches[0],mid=t.mid;
+      if(t.stopped||t.receiver?.track?.kind!=="video"||typeof mid!=="string"||mid===""||
+         mid===pc.__ucrScreenMid||all.filter(x=>x.mid===mid).length!==1)return null;
+      return {sender,track,mid,traceEpoch};
+    }catch{return null;}
+  }
+  function sameCameraScope(a,b){
+    return !!a&&!!b&&a.sender===b.sender&&a.track===b.track&&a.mid===b.mid&&a.traceEpoch===b.traceEpoch;
+  }
+  function cameraSample(pc,scope,epoch,activation){
+    return sameCameraScope(scope,cameraScope(pc))&&Number.isSafeInteger(epoch)&&epoch>=0&&
+      Number.isSafeInteger(activation)&&activation>=0?{scope,epoch,activation}:null;
+  }
+  function observeCameraEncoder(stats,cur,camera){
+    if(!enabled||!camera||camera.scope.traceEpoch!==traceEpoch)return;
+    let count=0,row=null,unknownMid=false;
+    stats.forEach(r=>{
+      if(r.type!=="outbound-rtp"||r.kind!=="video")return;
+      if(typeof r.mid!=="string"||r.mid==="")unknownMid=true;
+      else if(r.mid===camera.scope.mid){count++;row=r;}
+    });
+    const status=unknownMid||count>1?"ambiguous":count!==1?"missing":row.active!==true?
+      row.active===false?"inactive":"unknown-active":
+      typeof row.id!=="string"||row.id===""||!Number.isInteger(row.ssrc)||row.ssrc<0||row.ssrc>0xffffffff||
+      !Number.isSafeInteger(row.framesEncoded)||row.framesEncoded<0||!Number.isFinite(row.timestamp)?"invalid-counter":"observed";
+    cameraSnapshots.set(cur,status==="observed"?{status,...camera,id:row.id,ssrc:row.ssrc,frames:row.framesEncoded,timestamp:row.timestamp}:{status});
+  }
+  function cameraEncoderInterval(prev,cur,pc,{epoch,activation,pairChanged,decisionGap}){
+    const unproved=cameraEncoderStatus=>({cameraEncoderStatus,cameraEncoderComparable:false,cameraEncoderAdvanced:null,cameraEncoderFps:null});
+    if(!enabled)return unproved("unobserved");
+    const current=cameraSnapshots.get(cur),prior=cameraSnapshots.get(prev);
+    if(current?.status!=="observed")return unproved(current?.status??"unobserved");
+    if(prior?.status!=="observed")return unproved("baseline-missing");
+    if(!sameCameraScope(current.scope,prior.scope)||!sameCameraScope(current.scope,cameraScope(pc))||
+       current.id!==prior.id||current.ssrc!==prior.ssrc)return unproved("source-changed");
+    if(current.epoch!==prior.epoch||current.epoch!==epoch||cur.visualEpoch!==epoch||prev.visualEpoch!==epoch||
+       current.activation!==prior.activation||current.activation!==activation||
+       cur.visualActivation!==activation||prev.visualActivation!==activation)return unproved("epoch-changed");
+    if(pairChanged||decisionGap||cur.pair!=="succeeded"||prev.pair!=="succeeded"||
+       cur.dtls!=="connected"||prev.dtls!=="connected")return unproved("route-unsettled");
+    const elapsed=cur.at-prev.at,counterElapsed=current.timestamp-prior.timestamp,delta=current.frames-prior.frames;
+    if(!Number.isFinite(elapsed)||elapsed<700||elapsed>1500||
+       !Number.isFinite(counterElapsed)||counterElapsed<700||counterElapsed>1500)return unproved("clock-gap");
+    if(!Number.isSafeInteger(delta)||delta<0)return unproved("counter-rollback");
+    return {cameraEncoderStatus:"observed",cameraEncoderComparable:true,cameraEncoderAdvanced:delta>0,cameraEncoderFps:Math.floor(1000*delta/counterElapsed)};
+  }
   function point(site,values){if(enabled&&Object.hasOwn(manifest.sites,site))record(site,site,values);}
   function diagnostic(event,category){if(!enabled)return;
     const reason=typeof event==="string"?(eventReasons.find(([p])=>p.test(event))?.[1]??"diagnostic-other"):"diagnostic-other";
@@ -101,10 +160,10 @@
     // timer delta exposes background freeze; never fabricate the missing ticks.
     record("cached-counters","rtpSample",{delta,openedAudio:m.openedAudio,openedVideo:m.openedVideo,sealedAudio:m.sealedAudio,sealedVideo:m.sealedVideo,rendered:v.rendered,hidden:document.hidden,sample:h?.samples});
   }
-  function start(){if(enabled)return;rows.length=0;seq=0;full=false;origin=lastTick=clock();wallStart=Date.now();enabled=true;record("trace-start",null,{});timer=setInterval(cached,100);if(uiStatus)uiStatus.textContent="Трасса включена только для этого теста.";}
+  function start(){if(enabled)return;traceEpoch++;cameraSnapshots=new WeakMap();rows.length=0;seq=0;full=false;origin=lastTick=clock();wallStart=Date.now();enabled=true;record("trace-start",null,{});timer=setInterval(cached,100);if(uiStatus)uiStatus.textContent="Трасса включена только для этого теста.";}
   function exportTrace(){return {schema:"ucr-test-sidecar-v1",clock:"monotonic-ms",wallStartUnixMs:wallStart,originalSources:manifest.files,sites:manifest.sites,sourceSha:manifest.sourceSha,limit:LIMIT,full,active:enabled,rows:rows.slice()};}
   function save(){const link=document.createElement("a"),url=URL.createObjectURL(new Blob([JSON.stringify(exportTrace())],{type:"application/json"}));link.href=url;link.download="ucr-field-trace.json";link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
-  globalThis.__ucrFieldTrace=Object.freeze({point,diagnostic,sample,mark,start,stop,exportTrace});
+  globalThis.__ucrFieldTrace=Object.freeze({point,diagnostic,sample,mark,start,stop,exportTrace,cameraScope,cameraSample,observeCameraEncoder,cameraEncoderInterval});
   const panel=document.getElementById("ucr-diagnostics");if(panel){const b=(title,fn)=>{const el=document.createElement("button");el.type="button";el.className="secondary";el.textContent=title;el.addEventListener("click",fn);panel.append(el);};uiStatus=document.createElement("p");uiStatus.textContent="ТЕСТОВАЯ СБОРКА: трасса выключена.";panel.append(uiStatus);b("Начать подробную трассу",start);b("Остановить трассу",stop);b("Сохранить подробную трассу",save);
     const select=document.createElement("select");select.setAttribute("aria-label","Тестовое событие");
     for(const [key,title] of Object.entries(fieldScenarios)){const option=document.createElement("option");option.value=key;option.textContent=title;select.append(option);}

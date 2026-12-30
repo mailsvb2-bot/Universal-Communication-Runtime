@@ -91,9 +91,15 @@ function insertOnly(file,anchor,code){
 const cameraSelector='s=>!s.__ucrScreen&&s.track?.kind==="video"&&\n      s.track.enabled&&!s.track.muted&&s.track.readyState==="live"';
 const selectorAnchor='const canonicalLiveSender=pc.getSenders().find('+cameraSelector+')??null;';
 if(!base['webrtc_session.js'].includes(selectorAnchor)||base['webrtc_session.js'].indexOf(selectorAnchor)!==base['webrtc_session.js'].lastIndexOf(selectorAnchor))throw Error('canonical camera selector changed or ambiguous');
-insertOnly('media_rtp_observation.js','function collect(stats,now,prev,quality',',traceCameraMid=null');
-insertOnly('webrtc_session.js','observation.collect(stats,now,prev,quality',
-  ',(()=>{try{const sender=pc.getSenders().find('+cameraSelector.replace(/\n/g,'')+');const transceivers=sender?(pc.getTransceivers?.()??[]).filter(t=>t.sender===sender):[];const mid=transceivers.length===1?transceivers[0].mid:null;return typeof mid==="string"&&mid!==""?mid:null;}catch{return null;}})()');
+insertOnly('webrtc_session.js','const sampledParameterEpoch=parameterEpoch;',
+  'const traceSampledCameraScope=earlyOnly?null:globalThis.__ucrFieldTrace?.cameraScope(pc);');
+insertOnly('webrtc_session.js','const snapshot=pc.__ucrSession?.collect(stats,pc.__ucrTunnelHold?.mode??arbiterState?.mode);',
+  'const traceCameraSample=sampledParameterEpoch===parameterEpoch&&sampledActivation===(typeof e2eeActivationGeneration==="undefined"?null:e2eeActivationGeneration)?globalThis.__ucrFieldTrace?.cameraSample(pc,traceSampledCameraScope,sampledParameterEpoch,sampledActivation):null;');
+insertOnly('media_rtp_observation.js','function collect(stats,now,prev,quality',',traceCameraSample=null');
+insertOnly('media_rtp_observation.js','const seenReports=new Set();','const traceCameraMid=traceCameraSample?.scope.mid??null;');
+insertOnly('webrtc_session.js','observation.collect(stats,now,prev,quality',',traceCameraSample');
+insertOnly('webrtc_session.js','const {cur,seenReports,videoRtp,hasRelayCandidate,bestDelta}=observation.collect(stats,now,prev,quality);',
+  'globalThis.__ucrFieldTrace?.observeCameraEncoder(stats,cur,traceCameraSample);');
 // Diagnose exactly which current encoder predicate prevents a local cadence
 // receipt, without recording an RTP ID, SSRC, device identity or stats text.
 p('media_rtp_observation.js','encoderStatsCandidate','collect',
@@ -118,6 +124,11 @@ p('media_rtp_observation.js','rtcpProjection','applyReports','const key=audio?"a
 p('webrtc_session.js','visualSourceProof','adaptNativeSender',
   'videoLoss:cur.vRemoteLoss,videoReportFresh:cur.vRemoteFresh});',
   '{currentEncoderCounter:!!cur.hasEncodedCounter,priorEncoderCounter:!!prev?.hasEncodedCounter,encoderIdentityKnown:!!cur.primeVideoSender,priorEncoderIdentityKnown:!!prev?.primeVideoSender,encoderIdentityMatches:!!cur.primeVideoSender&&cur.primeVideoSender===prev?.primeVideoSender,encoderEpochMatches:!!prev&&cur.visualEpoch===prev.visualEpoch,encoderEpochCurrent:cur.visualEpoch===parameterEpoch,encoderActivationMatches:!!prev&&cur.visualActivation===prev.visualActivation,encoderActivationCurrent:cur.visualActivation===(typeof e2eeActivationGeneration==="undefined"?null:e2eeActivationGeneration),pairUnchanged:!health.pairChanged,decisionGapFree:!decisionGap,pairSettled:cur.pair==="succeeded",priorPairSettled:prev?.pair==="succeeded",dtlsConnected:cur.dtls==="connected",priorDtlsConnected:prev?.dtls==="connected",counterWindowValid:!!prev&&Number.isFinite(prev.at)&&now-prev.at>=700&&now-prev.at<=1500,encodedDeltaValid:!!prev&&Number.isSafeInteger(cur.framesEncoded-prev.framesEncoded)&&cur.framesEncoded>=prev.framesEncoded,sealedDeltaValid:!!prev&&Number.isSafeInteger(cur.sealedVideo-prev.sealedVideo)&&cur.sealedVideo>=prev.sealedVideo,encoderComparable:visualObservation.encodedAdvanced!==null,sourceEncodedAdvanced:visualObservation.encodedAdvanced,sourceSealedAdvanced:visualObservation.sealedAdvanced,sourceProduction:visualObservation.production}');
+// The exact camera's encoder-only interval is separate from aggregate
+// counters and cannot establish accepted encrypted output or admission.
+p('webrtc_session.js','cameraEncoderInterval','adaptNativeSender',
+  'videoLoss:cur.vRemoteLoss,videoReportFresh:cur.vRemoteFresh});',
+  'globalThis.__ucrFieldTrace.cameraEncoderInterval(prev,cur,pc,{epoch:parameterEpoch,activation:typeof e2eeActivationGeneration==="undefined"?null:e2eeActivationGeneration,pairChanged:health.pairChanged,decisionGap})');
 // These are the exact existing receipt predicates, not a new verdict. Short
 // publisher counts are aggregate packet counts, never report or source IDs.
 p('webrtc_session.js','primedDeliveryProof','adaptNativeSender',

@@ -428,6 +428,30 @@ class TraceReviewTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "camera predicate outside"):
                     browser_trace(path, "A")
 
+    def test_exact_camera_encoder_summary_is_typed_and_session_bound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            data = json.loads(path.read_text())
+            source = {"file": "webrtc_session.js", "line": 12, "column": 2}
+            data["rows"].extend([
+                {"n": 7, "ms": 750, "event": "cameraEncoderInterval", "source": source,
+                 "cameraEncoderStatus": "observed", "cameraEncoderComparable": True, "cameraEncoderAdvanced": True,
+                 "cameraEncoderFps": 5, "mid": "SECRET", "ssrc": 987654321},
+                {"n": 8, "ms": 760, "event": "cameraEncoderInterval", "source": source,
+                 "cameraEncoderStatus": "SECRET", "cameraEncoderComparable": 7, "cameraEncoderFps": "SECRET"},
+            ])
+            path.write_text(json.dumps(data))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertEqual(rows[-2]["values"], {"cameraEncoderStatus": "observed", "cameraEncoderComparable": True,
+                                                   "cameraEncoderAdvanced": True, "cameraEncoderFps": 5})
+            self.assertEqual(rows[-1]["values"], {})
+            data["rows"][-1]["source"] = None
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "camera predicate outside"):
+                browser_trace(path, "A")
+
     def test_exact_sources_both_directions_gap_and_no_private_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

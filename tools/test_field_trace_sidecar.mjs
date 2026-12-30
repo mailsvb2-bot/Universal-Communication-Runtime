@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,readFileSync,rmSync,copyFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {execFileSync} from 'node:child_process';
@@ -178,7 +178,7 @@ test('actual generated encoder, publisher and independent return predicates expl
   const observer=c.ucrCreateRtpObservation({readE2ee:()=>({}),readIce:()=>"connected",isDirect:()=>true,hasLiveScreen:()=>false});
   const camera={track:{kind:'video',enabled:true,muted:false,readyState:'live'}};
   const screen={__ucrScreen:true,track:{kind:'video',enabled:true,muted:false,readyState:'live'}};
-  const transceivers=[{sender:screen,mid:'SUPERSECRET-screen-mid'},{sender:camera,mid:'SUPERSECRET-camera-mid'}];
+  const transceivers=[{sender:screen,receiver:{track:{kind:'video'}},mid:'SUPERSECRET-screen-mid'},{sender:camera,receiver:{track:{kind:'video'}},mid:'SUPERSECRET-camera-mid'}];
   Object.assign(c,{pc:{getSenders:()=>[screen,camera],getTransceivers:()=>transceivers},observation:observer,
     stats:[
       {type:'outbound-rtp',kind:'video',id:'SUPERSECRET-encoder',ssrc:987654321,framesEncoded:12,active:true,mid:'SUPERSECRET-camera-mid'},
@@ -187,10 +187,11 @@ test('actual generated encoder, publisher and independent return predicates expl
   // Run the real generated collection invocation: MID relationship uses the
   // same live-camera selector as adaptNativeSender and never reaches output.
   const call=part('const {cur,seenReports,videoRtp,hasRelayCandidate,bestDelta}=observation.collect(', 'const transport=ucrSelectedIceTransport(stats);');
+  c.traceCameraSample=c.__ucrFieldTrace.cameraSample(c.pc,c.__ucrFieldTrace.cameraScope(c.pc),1,1);
   vm.runInNewContext('{'+call+';this.result=cur;}',c);
   assert.equal(c.result.primeVideoSender,null);
   transceivers.push({sender:camera,mid:'SUPERSECRET-ambiguous-mid'});
-  c.stats=[c.stats[0]];vm.runInNewContext('{'+call+';this.result=cur;}',c);
+  c.stats=[c.stats[0]];c.traceCameraSample=c.__ucrFieldTrace.cameraSample(c.pc,c.__ucrFieldTrace.cameraScope(c.pc),1,1);vm.runInNewContext('{'+call+';this.result=cur;}',c);
   const sourceProof=part('const visualObservation=mediaArbiter.readVisualCadenceObservation(', '// Existing clean-delivery rewards');
   const row={hasEncodedCounter:true,primeVideoSender:'SUPERSECRET-source',visualEpoch:1,visualActivation:1,pair:'succeeded',dtls:'connected',framesEncoded:12,sealedVideo:12};
   Object.assign(c,{prev:{...row,at:1000},cur:{...row,framesEncoded:24,sealedVideo:25,vRemoteLoss:.109375,vRemoteFresh:true,primeVideoSender:null},
@@ -414,7 +415,9 @@ test('generated RTP observation keeps one per-peer watermark and traces actual R
     ['SUPERSECRET-retired-report',{...rr('video','SUPERSECRET-retired-report',1,0,0),localId:'SUPERSECRET-retired-out'}],
     ['SUPERSECRET-unlinked-report',rr('video','SUPERSECRET-unlinked-report',1,.1,3)]
   ]);
-  const related=make().collect(relatedStats,10000,null,1,'SUPERSECRET-camera-mid');
+  const camera={track:{kind:'video',enabled:true,muted:false,readyState:'live'}};
+  const pc={getSenders:()=>[camera],getTransceivers:()=>[{sender:camera,receiver:{track:{kind:'video'}},mid:'SUPERSECRET-camera-mid'}]};
+  const related=make().collect(relatedStats,10000,null,1,c.__ucrFieldTrace.cameraSample(pc,c.__ucrFieldTrace.cameraScope(pc),1,1));
   assert.equal(related.cur.vFreshReports,3,"diagnostic relationships must not change observation policy");
 
   c.__ucrFieldTrace.stop();const out=c.__ucrFieldTrace.exportTrace();
@@ -493,4 +496,81 @@ test('actual primed repair gate traces startup refusal without treating a negati
     assert.equal(row.source.file,'webrtc_session.js');assert.equal(row.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf(anchor)).split('\n').length);
   }
   assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET/);
+});
+
+test('test-only exact camera encoder readback refuses ambiguity, stale identity and route epochs',t=>{
+  const d=generate(t),diag=readFileSync(join(d,'media_diagnostics.js'),'utf8');
+  const sidecar=diag.slice(diag.lastIndexOf(';(()=>{',diag.indexOf('// Generated test-only build.')));
+  const c={performance:{now:()=>1000},document:{getElementById:()=>null},window:{},setInterval:()=>1,clearInterval(){}};
+  vm.runInNewContext(sidecar,c);const trace=c.__ucrFieldTrace;trace.start();
+  vm.runInNewContext(readFileSync(join(d,'media_rtp_observation.js'),'utf8'),c);
+  const owner=c.ucrCreateRtpObservation({readE2ee:()=>({}),readIce:()=>'connected',isDirect:()=>true,hasLiveScreen:()=>false});
+  const camera={track:{kind:'video',enabled:true,muted:false,readyState:'live'}};
+  const screen={__ucrScreen:true,track:{kind:'video',enabled:true,muted:false,readyState:'live'}};
+  const videoReceiver={track:{kind:'video'}}, cameraT={sender:camera,receiver:videoReceiver,mid:'SUPERSECRET-camera-mid'};
+  const screenT={sender:screen,receiver:videoReceiver,mid:'SUPERSECRET-screen-mid'};
+  const senders=[screen,camera],transceivers=[screenT,cameraT];
+  const pc={__ucrScreenMid:screenT.mid,getSenders:()=>senders,getTransceivers:()=>transceivers};
+  const cam=(frames,props={})=>({type:'outbound-rtp',kind:'video',id:'SUPERSECRET-id',ssrc:987654321,active:true,mid:cameraT.mid,framesEncoded:frames,...props});
+  const sc=(frames,props={})=>({type:'outbound-rtp',kind:'video',id:'SUPERSECRET-screen',ssrc:123456789,active:true,mid:screenT.mid,framesEncoded:frames,...props});
+  const make=(rows,now,epoch=1,activation=2,scope=trace.cameraScope(pc))=>{
+    const stats=rows.map(r=>Object.hasOwn(r,'timestamp')?r:{...r,timestamp:now});
+    const sample=trace.cameraSample(pc,scope,epoch,activation),cur=owner.collect(stats,now,null,1,sample).cur;
+    trace.observeCameraEncoder(stats,cur,sample);
+    Object.assign(cur,{visualEpoch:epoch,visualActivation:activation,pair:'succeeded',dtls:'connected'});
+    return cur;
+  };
+  const classify=(previous,current,ctx={})=>{
+    const result=trace.cameraEncoderInterval(previous,current,pc,{epoch:1,activation:2,pairChanged:false,decisionGap:false,...ctx});
+    trace.point('cameraEncoderInterval',result);return result;
+  };
+  const a=make([cam(10),sc(200)],1000),b=make([sc(400),cam(20)],2000);
+  assert.equal(a.primeVideoSender,null);assert.equal(b.primeVideoSender,null);
+  assert.equal(b.framesEncoded-a.framesEncoded,210);
+  assert.equal(classify(a,b).cameraEncoderFps,10);
+  assert.equal(classify(b,make([cam(20),sc(500)],3000)).cameraEncoderAdvanced,false);
+  for(const [rows,status] of [
+    [[cam(30),sc(500),cam(5,{id:'SUPERSECRET-duplicate',ssrc:99})],'ambiguous'],
+    [[cam(30),sc(500,{mid:undefined})],'ambiguous'],[[sc(500)],'missing'],
+    [[cam(30,{active:false}),sc(500)],'inactive'],[[cam(30,{active:undefined}),sc(500)],'unknown-active'],
+    [[cam(30,{id:undefined})],'invalid-counter'],[[cam(NaN)],'invalid-counter'],
+    [[cam(30,{timestamp:undefined})],'invalid-counter'],[[cam(30,{timestamp:2000})],'clock-gap'],
+    [[cam(30,{ssrc:-1})],'invalid-counter'],[[cam(30,{id:'SUPERSECRET-replaced'})],'source-changed'],
+    [[cam(19)],'counter-rollback'],
+  ]){
+    const r=classify(b,make(rows,3000));assert.equal(r.cameraEncoderStatus,status);
+    assert.equal(r.cameraEncoderComparable,false);assert.equal(r.cameraEncoderFps,null);
+  }
+  assert.equal(classify(b,make([cam(30)],3000,2,2),{epoch:2}).cameraEncoderStatus,'epoch-changed');
+  assert.equal(classify(b,make([cam(30)],3000,1,3),{activation:3}).cameraEncoderStatus,'epoch-changed');
+  assert.equal(classify(b,make([cam(30)],3000),{pairChanged:true}).cameraEncoderStatus,'route-unsettled');
+  assert.equal(classify(b,make([cam(30)],3000),{decisionGap:true}).cameraEncoderStatus,'route-unsettled');
+  assert.equal(classify(b,make([cam(30)],3501)).cameraEncoderStatus,'clock-gap');
+  const current=make([cam(30)],3000),priorScope=trace.cameraScope(pc);camera.track={...camera.track};
+  assert.equal(trace.cameraSample(pc,priorScope,1,2),null);
+  assert.equal(classify(b,current).cameraEncoderStatus,'source-changed');
+  camera.track.enabled=false;assert.equal(trace.cameraScope(pc),null);
+  camera.track.enabled=true;camera.track.muted=true;assert.equal(trace.cameraScope(pc),null);
+  camera.track.muted=false;transceivers.push({...cameraT});assert.equal(trace.cameraScope(pc),null);
+  transceivers.pop();transceivers.push({...screenT,mid:cameraT.mid});assert.equal(trace.cameraScope(pc),null);
+  transceivers.pop();
+  senders.push({track:{...camera.track}});assert.equal(trace.cameraScope(pc),null);senders.pop();
+  assert.equal(Object.keys(current).some(k=>k.toLowerCase().includes('cameraencoder')),false);
+  trace.point('cameraEncoderInterval',{cameraEncoderStatus:'SUPERSECRET',cameraEncoderFps:'SUPERSECRET',cameraEncoderComparable:'SUPERSECRET',mid:'SUPERSECRET',ssrc:987654321});
+  const out=trace.exportTrace(), rows=out.rows.filter(r=>r.event==='cameraEncoderInterval');
+  assert.equal(rows[0].source.file,'webrtc_session.js');assert.equal(rows[0].cameraEncoderFps,10);
+  assert.equal(Object.keys(rows.at(-1)).length,4);
+  assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET|987654321|123456789/);
+  trace.stop();trace.start();assert.equal(trace.cameraSample(pc,priorScope,1,2),null);
+  assert.equal(classify(b,current).cameraEncoderStatus,'unobserved');
+});
+
+test('generated trace is inert in full sender control journey and normal health',t=>{
+  const d=generate(t);
+  // These assets are served directly from the canonical static bundle in the
+  // feature build, not rewritten by the sidecar compiler.
+  for(const name of ['webcodecs_pipeline.js','mobile-browser-probe.js'])copyFileSync(join(staticDir,name),join(d,name));
+  const run=execFileSync(process.execPath,[join(root,'tools/test_camera_arbiter_stage1.mjs')],{
+    env:{...process.env,UCR_CLIENT_HTML:join(d,'client.html')},encoding:'utf8',timeout:120000});
+  assert.match(run,/ok +camera encoder trace never changes actual sender parameters or normal health/);
 });
