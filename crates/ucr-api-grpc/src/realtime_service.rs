@@ -380,6 +380,8 @@ fn sfu_placement_stripe(scope: &TenantScope, call_id: &CallId) -> usize {
     index % SFU_PLACEMENT_LOCK_STRIPES
 }
 
+use crate::attendance_handoff::{AttendanceHandoff, AttendanceTarget};
+
 pub struct GrpcRealtimeService<C, A, S> {
     clock: Arc<C>,
     authorization: Arc<A>,
@@ -396,6 +398,7 @@ pub struct GrpcRealtimeService<C, A, S> {
     mls_bootstrap_store: Option<Arc<dyn GroupMlsBootstrapStore + Send + Sync>>,
     mls_admission_store: Option<Arc<dyn RealtimeMlsAdmissionStore>>,
     sfu_placement_transition: Arc<[Arc<tokio::sync::Mutex<()>>]>,
+    attendance_handoff: Arc<AttendanceHandoff>,
 }
 
 impl<C, A, S> GrpcRealtimeService<C, A, S> {
@@ -447,6 +450,7 @@ impl<C, A, S> GrpcRealtimeService<C, A, S> {
             sfu_placement_transition: (0..SFU_PLACEMENT_LOCK_STRIPES)
                 .map(|_| Arc::new(tokio::sync::Mutex::new(())))
                 .collect(),
+            attendance_handoff: Arc::new(AttendanceHandoff::new()),
         }
     }
 
@@ -886,18 +890,29 @@ impl<C, A, S> GrpcRealtimeService<C, A, S> {
         claims: &RealtimeSessionClaims,
         expected_join_generation: u64,
         now_unix_ms: i64,
+        journal_submission_attempted: bool,
     ) -> Result<(), CanonicalError>
     where
         S: ConferenceJoinGrantStore,
     {
-        let (_, placement_cleanup) = self
+        let (transition, placement_cleanup) = self
             .leave_realtime_session_with_sfu_placement(
                 claims,
                 now_unix_ms,
                 expected_join_generation,
             )
             .await?;
-        placement_cleanup
+        // A Join whose final authority check failed was never submitted to
+        // the journal. Never invent that admission on cleanup. If the
+        // confirmed Join append failed ambiguously, keep its actual Left
+        // for the retry worker even if the earlier observation was persisted
+        // concurrently before this retirement completed.
+        let attendance_result = if journal_submission_attempted {
+            self.attendance_handoff.submit(&transition)
+        } else {
+            Ok(())
+        };
+        placement_cleanup.and(attendance_result)
     }
 
     /// Sanitizes expired participant/Device/Call associations but retains the
@@ -988,6 +1003,7 @@ impl<C, A, S> Clone for GrpcRealtimeService<C, A, S> {
             mls_bootstrap_store: self.mls_bootstrap_store.clone(),
             mls_admission_store: self.mls_admission_store.clone(),
             sfu_placement_transition: Arc::clone(&self.sfu_placement_transition),
+            attendance_handoff: Arc::clone(&self.attendance_handoff),
         }
     }
 }
@@ -1115,7 +1131,12 @@ where
                         .and_then(|()| self.require_accepted_conference_participant(&claims));
                     if let Err(error) = final_authority {
                         if self
-                            .retire_failed_realtime_join(&claims, outcome.join_generation, now)
+                            .retire_failed_realtime_join(
+                                &claims,
+                                outcome.join_generation,
+                                now,
+                                false,
+                            )
                             .await
                             .is_err()
                         {
@@ -1130,7 +1151,12 @@ where
                         // rolling back the registry leaves the signed Join grant
                         // reusable and can orphan a WebRTC provider/downlink.
                         if self
-                            .retire_failed_realtime_join(&claims, outcome.join_generation, now)
+                            .retire_failed_realtime_join(
+                                &claims,
+                                outcome.join_generation,
+                                now,
+                                true,
+                            )
                             .await
                             .is_err()
                         {
@@ -1281,7 +1307,7 @@ where
                         .await?;
                     // Always record departure and clear ephemeral UI state,
                     // even when the provider close remains pending for retry.
-                    self.append_attendance(&transition)?;
+                    let attendance_result = self.append_attendance(&transition);
                     conference_runtime(self)
                         .clear_raised_hand(&claims.scope, &claims.call_id, &claims.participant)
                         .map_err(|error| map_conference_error(&error))?;
@@ -1297,6 +1323,7 @@ where
                         )
                         .map_err(|error| map_conference_error(&error))?;
                     placement_cleanup?;
+                    attendance_result?;
                     Ok(pb_acknowledgement(acknowledgement_for(
                         claims.session_id.as_opaque().clone(),
                     )))
@@ -4014,7 +4041,7 @@ where
         )?;
         drop(placement_guard);
 
-        let mut first_error = attendance_error;
+        let mut first_error = None;
         // Include closes queued by an earlier failed Leave, not only sessions
         // retired by this request. Try every exact coordinate before returning.
         let pending = self
@@ -4049,7 +4076,7 @@ where
         self.conference_state
             .clear_call_ephemeral_state(scope, call_id)
             .map_err(|error| map_conference_error(&error))?;
-        Ok(sweep.sessions_reaped)
+        attendance_error.map_or(Ok(sweep.sessions_reaped), Err)
     }
 
     /// Runs one bounded cleanup sweep for durable closed Calls and local realtime providers.
@@ -4236,10 +4263,10 @@ where
                     first_cleanup_error.get_or_insert(error);
                 }
             }
-            // Preserve a failed attendance write, but do not let it mask the
-            // provider-close failure needed to drive retry and diagnostics.
+            // A failed evidence write stays in the attendance handoff. It
+            // must not delay actual transport/placement/ephemeral cleanup.
             if let Some(error) = attendance_error {
-                first_cleanup_error.get_or_insert(error);
+                first_error.get_or_insert(error);
             }
             // Serialize placement release with any concurrent fresh Join.
             let _placement_guard = self.sfu_placement_transition_guard(&scope, &call_id).await;
@@ -4292,7 +4319,8 @@ where
         {
             first_error.get_or_insert(error);
         }
-        first_error.map_or(Ok(sweep), Err)
+        let attendance_retry = self.retry_pending_attendance().map(|()| sweep);
+        first_error.map_or(attendance_retry, Err)
     }
 
     fn cleanup_decision(
@@ -4331,20 +4359,38 @@ where
     }
 
     fn append_attendance(&self, transition: &AttendanceTransition) -> Result<(), CanonicalError> {
-        let event = attendance_event(&*self.store, transition)?;
-        let Some(integration_event) =
-            integration_attendance_event(&*self.store, transition, &event)?
-        else {
-            return self
-                .store
-                .append_event(&event)
-                .map(|_| ())
-                .map_err(map_store_error);
-        };
-        self.store
-            .append_events_atomically(&[event, integration_event])
-            .map(|_| ())
-            .map_err(map_store_error)
+        self.attendance_handoff.submit(transition)?;
+        self.flush_attendance(&AttendanceTarget::for_transition(transition))
+    }
+
+    fn flush_attendance(&self, target: &AttendanceTarget) -> Result<(), CanonicalError> {
+        self.attendance_handoff.drain(
+            target,
+            |transition| prepare_attendance_events(&*self.store, transition),
+            |events| {
+                if let [event] = events {
+                    self.store
+                        .append_event(event)
+                        .map(|_| ())
+                        .map_err(map_store_error)
+                } else {
+                    self.store
+                        .append_events_atomically(events)
+                        .map(|_| ())
+                        .map_err(map_store_error)
+                }
+            },
+        )
+    }
+
+    fn retry_pending_attendance(&self) -> Result<(), CanonicalError> {
+        let mut first_error = None;
+        for target in self.attendance_handoff.targets()? {
+            if let Err(error) = self.flush_attendance(&target) {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -4908,6 +4954,167 @@ where
     })
 }
 
+fn attendance_event_id(
+    session_id: &SessionId,
+    kind: AttendanceTransitionKind,
+    sequence: u64,
+) -> Result<EventId, CanonicalError> {
+    OpaqueId::new(format!(
+        "attendance-{}-{}-{}",
+        session_id.as_opaque().as_str(),
+        attendance_kind_slug(kind),
+        sequence
+    ))
+    .map(EventId::from_opaque)
+    .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))
+}
+
+fn attendance_predecessor<S: EventJournalStore>(
+    store: &S,
+    transition: &AttendanceTransition,
+) -> Result<Option<(EventEnvelope, AttendanceTransitionKind)>, CanonicalError> {
+    let invalid = || CanonicalError::new(CanonicalErrorCode::IntegrityFailure);
+    if transition.kind == AttendanceTransitionKind::Joined {
+        return if transition.session_sequence == 1 {
+            Ok(None)
+        } else {
+            Err(invalid())
+        };
+    }
+    let previous = transition
+        .session_sequence
+        .checked_sub(1)
+        .filter(|n| *n > 0)
+        .ok_or_else(invalid)?;
+    let mut matched = None;
+    for kind in [
+        AttendanceTransitionKind::Joined,
+        AttendanceTransitionKind::Reconnected,
+        AttendanceTransitionKind::MediaReady,
+        AttendanceTransitionKind::Left,
+    ] {
+        let event_id = attendance_event_id(&transition.claims.session_id, kind, previous)?;
+        if let Some(event) = store
+            .event(&transition.claims.scope, &event_id)
+            .map_err(map_store_error)?
+        {
+            if matched.is_some() || kind == AttendanceTransitionKind::Left {
+                return Err(invalid());
+            }
+            let payload = pb::ConferenceAttendanceEvent::decode(event.payload.as_slice())
+                .map_err(|_| invalid())?;
+            if event.event_id != event_id
+                || event.scope != transition.claims.scope
+                || event.event_type != attendance_event_type(kind)
+                || event.actor != attendance_actor(&transition.claims)
+                || event.logical_order != previous
+                || event.wall_time_unix_ms > transition.occurred_at_unix_ms
+                || event.correlation.correlation_id != *transition.claims.session_id.as_opaque()
+                || payload.scope != Some(pb_scope(&transition.claims.scope))
+                || payload.call_id != Some(pb_opaque(transition.claims.call_id.as_opaque()))
+                || payload.session_id != Some(pb_opaque(transition.claims.session_id.as_opaque()))
+                || payload.participant != Some(pb_principal_ref(&transition.claims.participant))
+                || payload.device_id
+                    != transition
+                        .claims
+                        .device_id
+                        .as_ref()
+                        .map(|device| pb_opaque(device.as_opaque()))
+                || transition.claims.device_id.as_ref() != Some(&event.source_device.device_id)
+                || payload.kind != pb_attendance_kind(kind)
+                || payload.session_sequence != previous
+                || payload.occurred_at_unix_ms != event.wall_time_unix_ms
+                || (kind == AttendanceTransitionKind::Joined) != (previous == 1)
+            {
+                return Err(invalid());
+            }
+            matched = Some((event, kind));
+        }
+    }
+    matched
+        .map(Some)
+        .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::TemporarilyUnavailable))
+}
+
+pub(crate) fn prepare_attendance_events<S>(
+    store: &S,
+    transition: &AttendanceTransition,
+) -> Result<Vec<EventEnvelope>, CanonicalError>
+where
+    S: EventJournalStore
+        + DeviceLifecycleStore
+        + PrincipalIdentityBindingStore
+        + CallStore
+        + GroupMessageStore
+        + UniversalConferenceStore,
+{
+    let predecessor = attendance_predecessor(store, transition)?;
+    // A terminal retirement after Device revocation is still an observed
+    // local Leave. Attribute it only to the exact earlier durable session;
+    // never use that historical Device attribution for new media admission.
+    let event = if transition.kind == AttendanceTransitionKind::Left {
+        let (previous, _) = predecessor
+            .as_ref()
+            .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::IntegrityFailure))?;
+        attendance_event_with_device(transition, previous.source_device.clone())?
+    } else {
+        attendance_event(store, transition)?
+    };
+    if predecessor
+        .as_ref()
+        .is_some_and(|(previous, _)| previous.source_device != event.source_device)
+    {
+        return Err(CanonicalError::new(CanonicalErrorCode::IntegrityFailure));
+    }
+    let integration = integration_attendance_event(store, transition, &event)?;
+    if let Some((previous, kind)) = predecessor {
+        let id = EventId::from_opaque(opaque_from_attendance_projection(
+            "integration-attendance",
+            &transition.claims.session_id,
+            attendance_kind_slug(kind),
+            previous.logical_order,
+        )?);
+        let prior = store
+            .event(&transition.claims.scope, &id)
+            .map_err(map_store_error)?;
+        match (&integration, prior) {
+            (None, None) => {}
+            (Some(current), Some(old)) => {
+                let invalid = || CanonicalError::new(CanonicalErrorCode::IntegrityFailure);
+                let before = pb::UniversalConferenceAttendanceEvent::decode(old.payload.as_slice())
+                    .map_err(|_| invalid())?;
+                let after =
+                    pb::UniversalConferenceAttendanceEvent::decode(current.payload.as_slice())
+                        .map_err(|_| invalid())?;
+                if old.event_type != "ucr.conference.attendance.integration.v1"
+                    || old.event_id != id
+                    || old.scope != transition.claims.scope
+                    || old.logical_order != previous.logical_order
+                    || old.wall_time_unix_ms != previous.wall_time_unix_ms
+                    || old.correlation.causation_id != Some(previous.event_id.as_opaque().clone())
+                    || before.scope != after.scope
+                    || before.conference_id != after.conference_id
+                    || before.integration_id != after.integration_id
+                    || before.external_conference_id != after.external_conference_id
+                    || before.external_user_id != after.external_user_id
+                    || before.session_id != after.session_id
+                    || before.kind != pb_attendance_kind(kind)
+                    || before.session_sequence != previous.logical_order
+                    || before.occurred_at_unix_ms != previous.wall_time_unix_ms
+                {
+                    return Err(invalid());
+                }
+            }
+            _ => return Err(CanonicalError::new(CanonicalErrorCode::IntegrityFailure)),
+        }
+    }
+    let mut events = vec![event];
+    if let Some(integration) = integration {
+        events.push(integration);
+    }
+    Ok(events)
+}
+
 pub(crate) fn attendance_event<S>(
     store: &S,
     transition: &AttendanceTransition,
@@ -4916,6 +5123,13 @@ where
     S: DeviceLifecycleStore + PrincipalIdentityBindingStore,
 {
     let device = validate_device_claim(store, &transition.claims)?;
+    attendance_event_with_device(transition, device)
+}
+
+fn attendance_event_with_device(
+    transition: &AttendanceTransition,
+    device: DeviceRef,
+) -> Result<EventEnvelope, CanonicalError> {
     let event_type = attendance_event_type(transition.kind);
     let payload = pb::ConferenceAttendanceEvent {
         scope: Some(pb_scope(&transition.claims.scope)),
@@ -4932,15 +5146,11 @@ where
         session_sequence: transition.session_sequence,
     }
     .encode_to_vec();
-    let event_id_text = format!(
-        "attendance-{}-{}-{}",
-        transition.claims.session_id.as_opaque().as_str(),
-        attendance_kind_slug(transition.kind),
-        transition.session_sequence
-    );
-    let event_id = OpaqueId::new(event_id_text)
-        .map(EventId::from_opaque)
-        .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))?;
+    let event_id = attendance_event_id(
+        &transition.claims.session_id,
+        transition.kind,
+        transition.session_sequence,
+    )?;
     let event = EventEnvelope {
         event_id,
         scope: transition.claims.scope.clone(),
@@ -7611,12 +7821,14 @@ mod sfu_placement_lifecycle_tests {
             active_at_block, 0,
             "a hung prior provider close must not delay another terminated Call's SFU revocation"
         );
-        // This fixture intentionally has no registered canonical Device, so
-        // attendance validation denies its journal event. That error must not
-        // undo SFU retirement or prevent physical provider shutdown.
+        // This fixture intentionally has neither a canonical Device nor an
+        // admitted journal predecessor. Missing evidence must remain unknown
+        // without undoing SFU retirement or delaying physical provider shutdown.
         assert_eq!(
             cleanup.await.expect("cleanup task"),
-            Err(CanonicalError::new(CanonicalErrorCode::Unauthenticated))
+            Err(CanonicalError::new(
+                CanonicalErrorCode::TemporarilyUnavailable
+            ))
         );
         assert_eq!(registry.active_session_count(), 0);
         assert!(
@@ -7688,14 +7900,20 @@ mod sfu_placement_lifecycle_tests {
                 Arc::new(WebRtcSessionConfigFactory::default()),
             ),
         );
-        service
+        let joined = service
             .admit_realtime_session_with_sfu_placement(first_grant, 1_001)
             .await
             .expect("first active downlink");
         service
+            .append_attendance(&joined.transition)
+            .expect("canonical Joined fixture");
+        let joined = service
             .admit_realtime_session_with_sfu_placement(second_grant, 1_001)
             .await
             .expect("second active downlink");
+        service
+            .append_attendance(&joined.transition)
+            .expect("canonical Joined fixture");
         assert_eq!(registry.active_session_count(), 2);
         let entered = provider.entered.notified();
         let cleanup =
@@ -7734,6 +7952,7 @@ mod sfu_placement_lifecycle_tests {
         let store = Arc::new(ucr_storage_memory::MemoryLocalStore::default());
         let binding = claims("closed-call-session", "closed-call-device");
         persist_terminated_cleanup_call(&store, &binding);
+        persist_valid_attendance_device(&store, &binding);
         let active = issuer
             .issue(
                 binding.scope,
@@ -7759,10 +7978,13 @@ mod sfu_placement_lifecycle_tests {
                 Arc::new(WebRtcSessionConfigFactory::default()),
             ),
         );
-        service
+        let joined = service
             .admit_realtime_session_with_sfu_placement(active.clone(), 1_001)
             .await
             .expect("active downlink");
+        service
+            .append_attendance(&joined.transition)
+            .expect("canonical Joined fixture");
         let mut unrelated = claims("older-pending-close", "older-pending-device");
         unrelated.call_id = CallId::from_opaque(id("unrelated-pending-call"));
         registry
@@ -7814,6 +8036,16 @@ mod sfu_placement_lifecycle_tests {
         assert_eq!(registry.active_session_count(), 0);
     }
 
+    fn assert_pending_closes(registry: &RealtimeSessionRegistry, expected: usize) {
+        assert_eq!(
+            registry
+                .pending_webrtc_closes()
+                .expect("pending provider closes")
+                .len(),
+            expected
+        );
+    }
+
     #[tokio::test]
     async fn terminated_call_keeps_placement_until_all_prior_peer_closes_are_confirmed() {
         let registry = Arc::new(RealtimeSessionRegistry::with_expired_call_cleanup(8, 2));
@@ -7828,6 +8060,7 @@ mod sfu_placement_lifecycle_tests {
         let store = Arc::new(ucr_storage_memory::MemoryLocalStore::default());
         let binding = claims("active-terminated-session", "active-terminated-device");
         persist_terminated_cleanup_call(&store, &binding);
+        persist_valid_attendance_device(&store, &binding);
         let active = issuer
             .issue(
                 binding.scope,
@@ -7854,10 +8087,13 @@ mod sfu_placement_lifecycle_tests {
             ),
         )
         .with_sfu_placement_lifecycle(lifecycle.clone());
-        service
+        let joined = service
             .admit_realtime_session_with_sfu_placement(active.clone(), 1_001)
             .await
             .expect("active downlink");
+        service
+            .append_attendance(&joined.transition)
+            .expect("canonical Joined fixture");
 
         let mut older = claims("older-retired-session", "older-retired-device");
         older.scope = active.scope.clone();
@@ -7879,13 +8115,7 @@ mod sfu_placement_lifecycle_tests {
         );
         assert_eq!(provider.close_attempts.load(Ordering::SeqCst), 3);
         assert_eq!(registry.active_session_count(), 0);
-        assert_eq!(
-            registry
-                .pending_webrtc_closes()
-                .expect("unconfirmed shutdown")
-                .len(),
-            1
-        );
+        assert_pending_closes(&registry, 1);
         assert_eq!(
             lifecycle.releases.load(Ordering::Relaxed),
             0,
@@ -7908,12 +8138,7 @@ mod sfu_placement_lifecycle_tests {
             .sweep_expired_sfu_placements_at(1_007)
             .await
             .expect("release acknowledged placement");
-        assert!(
-            registry
-                .pending_webrtc_closes()
-                .expect("confirmed shutdowns")
-                .is_empty()
-        );
+        assert_pending_closes(&registry, 0);
         assert_eq!(
             lifecycle.releases.load(Ordering::Relaxed),
             1,
@@ -8159,7 +8384,7 @@ mod sfu_placement_lifecycle_tests {
             .expect("admitted session");
         assert_eq!(
             service
-                .retire_failed_realtime_join(&orphan, joined.join_generation, 1_002)
+                .retire_failed_realtime_join(&orphan, joined.join_generation, 1_002, false)
                 .await,
             Err(CanonicalError::new(CanonicalErrorCode::Unauthenticated)),
             "failed canonical revoke must be visible to the caller"
@@ -8213,7 +8438,7 @@ mod sfu_placement_lifecycle_tests {
 
         assert_eq!(
             service
-                .retire_failed_realtime_join(&active, first.join_generation, 1_003)
+                .retire_failed_realtime_join(&active, first.join_generation, 1_003, false)
                 .await,
             Err(CanonicalError::new(CanonicalErrorCode::Conflict)),
             "stale journal failure must not revoke a newer Join"
@@ -8228,7 +8453,7 @@ mod sfu_placement_lifecycle_tests {
         assert_eq!(lifecycle.releases.load(Ordering::Relaxed), 0);
 
         service
-            .retire_failed_realtime_join(&active, newer.join_generation, 1_004)
+            .retire_failed_realtime_join(&active, newer.join_generation, 1_004, false)
             .await
             .expect("failed Join must revoke grant and close provider");
         assert_eq!(registry.active_session_count(), 0);

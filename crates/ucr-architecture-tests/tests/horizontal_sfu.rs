@@ -343,9 +343,15 @@ fn horizontal_sfu_realtime_lifecycle_uses_the_canonical_session_registry_and_sta
     assert!(realtime.contains("release_sfu_call_placement_if_inactive"));
     // Rollback is now a generation-fenced operation. A stale async failure
     // must never evict a newer Join or release its shared SFU placement.
+    // Both an authority failure before journal submission and an ambiguous
+    // journal append after confirmed admission retire the same generation.
+    let compact_realtime: String = realtime.chars().filter(|ch| !ch.is_whitespace()).collect();
     assert!(
-        realtime.contains("retire_failed_realtime_join(&claims, outcome.join_generation, now)"),
-        "failed Join must retire the exact generation through canonical Leave"
+        compact_realtime
+            .contains("retire_failed_realtime_join(&claims,outcome.join_generation,now,false,)")
+            && compact_realtime
+                .contains("retire_failed_realtime_join(&claims,outcome.join_generation,now,true,)"),
+        "both failed Join paths must retire the exact generation through canonical Leave"
     );
     assert!(
         realtime.contains("leave_realtime_session_with_sfu_placement(\n                claims,"),

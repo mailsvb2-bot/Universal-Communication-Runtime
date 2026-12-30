@@ -78,6 +78,7 @@ pub use recovery_service::{GrpcRecoveryService, recovery_service_server};
 mod conference_service;
 pub use conference_service::{GrpcConferenceService, conference_service_server};
 
+mod attendance_handoff;
 mod realtime_service;
 pub use realtime_service::{
     GrpcRealtimeService, REALTIME_AUTHORIZATION_METADATA_KEY, RealtimeCleanupSweep,

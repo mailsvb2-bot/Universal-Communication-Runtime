@@ -6063,6 +6063,181 @@ mod universal_runtime_tests {
         );
     }
 
+    fn prove_ordered_attendance_handoff(commit_before_error: bool) {
+        use crate::attendance_handoff::{AttendanceHandoff, AttendanceTarget};
+        use crate::realtime_service::prepare_attendance_events;
+        use std::cell::{Cell, RefCell};
+        use ucr_protocol::CanonicalError;
+        use ucr_realtime::{AttendanceTransitionKind, RealtimeSessionRegistry};
+        let db = TestDb::new();
+        let store = SqliteLocalStore::open(&db.0).expect("sqlite");
+        let claims = seed_attendance_claims(&store);
+        let registry = RealtimeSessionRegistry::new(4, 2);
+        let join = registry
+            .join(claims.clone(), 1_001_000)
+            .expect("join")
+            .transition;
+        let media = registry
+            .mark_media_ready(&claims, 1_002_000)
+            .expect("media")
+            .expect("first");
+        let reconnect = registry
+            .join(claims.clone(), 1_003_000)
+            .expect("reattach")
+            .transition;
+        let handoff = AttendanceHandoff::new();
+        let target = AttendanceTarget::for_transition(&join);
+        let prepare = |transition: &ucr_realtime::AttendanceTransition| {
+            prepare_attendance_events(&store, transition)
+        };
+        let persist = |events: &[ucr_model::EventEnvelope]| {
+            store
+                .append_events_atomically(events)
+                .map(|_| ())
+                .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))
+        };
+        // A later actual observation cannot overtake the original durable
+        // Join even if its call to the writer arrived first.
+        handoff.submit(&media).expect("submit media first");
+        assert_eq!(
+            handoff
+                .drain(&target, prepare, persist)
+                .expect_err("missing predecessor")
+                .code,
+            CanonicalErrorCode::TemporarilyUnavailable
+        );
+        handoff.submit(&join).expect("submit earlier join");
+        let first = Cell::new(true);
+        let prepared = RefCell::new(None::<Vec<ucr_model::EventEnvelope>>);
+        let failed_persist = |events: &[ucr_model::EventEnvelope]| {
+            if events[0].logical_order == 2 && first.replace(false) {
+                prepared.replace(Some(events.to_vec()));
+                if commit_before_error {
+                    persist(events)?;
+                }
+                return Err(CanonicalError::new(
+                    CanonicalErrorCode::TemporarilyUnavailable,
+                ));
+            }
+            persist(events)
+        };
+        assert_eq!(
+            handoff
+                .drain(&target, prepare, failed_persist)
+                .expect_err("write fails before/after commit")
+                .code,
+            CanonicalErrorCode::TemporarilyUnavailable
+        );
+        assert!(handoff.has_pending(&target).expect("pending"));
+        handoff.submit(&reconnect).expect("newer transition queued");
+        let retry_prepare = |transition: &ucr_realtime::AttendanceTransition| {
+            assert_ne!(
+                transition.kind,
+                AttendanceTransitionKind::MediaReady,
+                "frozen event must not be reinterpreted"
+            );
+            prepare(transition)
+        };
+        let retry_persist = |events: &[ucr_model::EventEnvelope]| {
+            if events[0].logical_order == 2 {
+                assert_eq!(Some(events.to_vec()), *prepared.borrow());
+            }
+            persist(events)
+        };
+        handoff
+            .drain(&target, retry_prepare, retry_persist)
+            .expect("retry exact events in order");
+        assert!(!handoff.has_pending(&target).expect("empty"));
+        assert_ordered_attendance_journals(&store, &claims.participant);
+    }
+
+    fn assert_ordered_attendance_journals(store: &SqliteLocalStore, principal: &PrincipalRef) {
+        let events = store
+            .events_for_types_by_principal(&scope(), &super::ATTENDANCE_EVENT_TYPES, principal, 8)
+            .expect("journal");
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.logical_order)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let integration = store
+            .events_for_types(&scope(), &["ucr.conference.attendance.integration.v1"], 8)
+            .expect("integration journal");
+        assert_eq!(
+            integration
+                .iter()
+                .map(|event| event.logical_order)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn ordered_handoff_retries_real_sqlite_before_commit_and_after_lost_ack() {
+        prove_ordered_attendance_handoff(false);
+        prove_ordered_attendance_handoff(true);
+    }
+
+    #[test]
+    fn retired_device_can_record_only_exact_terminal_observation() {
+        use crate::realtime_service::prepare_attendance_events;
+        use ucr_realtime::{
+            AttendanceTransition, AttendanceTransitionKind, RealtimeSessionRegistry,
+        };
+        let db = TestDb::new();
+        let store = SqliteLocalStore::open(&db.0).expect("sqlite");
+        let claims = seed_attendance_claims(&store);
+        let registry = RealtimeSessionRegistry::new(4, 2);
+        let joined = registry.join(claims.clone(), 1_001_000).expect("join");
+        let events = prepare_attendance_events(&store, &joined.transition).expect("validated join");
+        store
+            .append_events_atomically(&events)
+            .expect("canonical journal pair");
+        let device = store
+            .device(&scope(), claims.device_id.as_ref().expect("device"))
+            .expect("device store")
+            .expect("device");
+        store
+            .revoke_device(&scope(), &device.device_id, &device.identity_id)
+            .expect("revoke exact device");
+        let not_media = AttendanceTransition {
+            kind: AttendanceTransitionKind::MediaReady,
+            claims: claims.clone(),
+            session_sequence: 2,
+            occurred_at_unix_ms: 1_002_000,
+        };
+        assert_eq!(
+            prepare_attendance_events(&store, &not_media)
+                .expect_err("revoked cannot record new media")
+                .code,
+            CanonicalErrorCode::Unauthenticated
+        );
+        let left = registry
+            .leave_if_sequence(&claims, joined.join_generation, 1_003_000)
+            .expect("actual local retirement");
+        let terminal = prepare_attendance_events(&store, &left)
+            .expect("historical exact source for terminal event");
+        assert_eq!(terminal[0].source_device, events[0].source_device);
+        store
+            .append_events_atomically(&terminal)
+            .expect("terminal pair");
+        let result = participant_attendance(
+            &store,
+            &scope(),
+            &conference().conference_id,
+            &conference().integration_id,
+            b"attendance-attendee",
+            1_020_000,
+            None,
+        )
+        .expect("closed evidence");
+        assert!(!result.connected);
+        assert_eq!(result.total_connected_seconds, 2);
+        assert_eq!(result.media_ready_count, 0);
+    }
+
     #[test]
     fn contiguous_attendance_projection_preserves_valid_transport_observations() {
         use super::{
