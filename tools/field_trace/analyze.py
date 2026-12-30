@@ -10,15 +10,16 @@ import re
 
 MAX_BYTES = 128 * 1024 * 1024
 BROWSER_FILES = {"client.js", "webrtc_session.js", "media_diagnostics.js", "media_arbiter.js"}
-EVENTS = set("""trace-start scenario-marker cached-counters rtp-sample diagnostic-other join leave network-suspension authorization-probe authorization-retry authorization-unavailable local-media-restore-failed interface-change offline online loop-pause ice-verified remote-silent-own-leg-kept ice-verification-timeout ice-server-error selected-path uplink-stalled path-stalled path-degraded audio-receive-stalled audio-receive-resumed receive-stalled receive-resumed remote-silent video-tier voice-packetization remote-video-state offer-received answer-ready ice-connected e2ee-active first-frame mls-admitted call-state media-retired controlBegin controlResult suspendRequest suspendCommit restoreAttempt heartbeatBegin heartbeatAdmitted heartbeatFailure networkHint foregroundChange voiceReanswer rtpOwner playoutWindow playoutProof cameraDecision cameraWaitReport cameraWaitReadiness routeDecision framePresented speechQuorum cameraBudget cameraHold visualPlan""".split())
-NUMBERS = set("""bwe rtt tier cap fps ptime loss videoLoss concealment buffer audioGap wire sent received openedAudio openedVideo sealedAudio sealedVideo rendered presented observed consentAge status deadline budget attempts since age duration sample delta audioRate videoRate ratio queueMs discarded visibleGap captureLevel bweKbps wireKbps measuredWireBps captureDelta encodedDelta sealedVideoDelta sfuAudioDelta sfuAudioStallMs decodedFps receivedKbps videoSendDelayMs routeBaselineRttMs turn configuredLossPct configuredRttMs localReceiveLoss receiveLost receiveReceived receiveElapsed localConcealedPct deliveryRatio deliveryAgeMs severeTicks cleanReports waitElapsedMs waitRemainingMs constrainedPayload constrainedFps wireShare voiceReserveBps repairEstimateMs remoteReportAgeMs heldMergeRaw heldMergeFraction heldMergeAgeMs downlinkAgeMs downlinkFraction sampleElapsedMs adapterOpenedDelta receivePacketDelta neteqSamplesDelta neteqEmittedDelta neteqConcealedDelta""".split())
-BOOLEANS = set("""hidden freshPlayout routeAlive pairChanged ownLegAlive unhealthy authenticatedMissing wanted fired cameraIntent localHealthy wireFits active enabled suspended transient ready inProgress measured continuousVoice held paused audioReportFresh videoReportFresh cameraMuted encodingActive sampledNetEq routeAdvanced affected remoteHealthy receiveExact queuePressure lossPressure lossUncertain remoteFresh remoteEcho activeConsentHold routeTransportOk physicalConnected pairOk repairMatches consentAdvanced constrainedHold constrainedReturn pausedWireReady retainedRepairInterval localRoundingWithMotion verifiedReceiptGap missingPublisher noCurrentPartialDeficit heldMergePresent heldMergeBorrowed downlinkPresent downlinkRecoveryPresent baselinePresent receiverKnown priorReceiverKnown sameReceiver reportAdvanced comparable counterRollback outputCounterAvailable adapterReady earlyBaseline""".split())
+EVENTS = set("""trace-start scenario-marker cached-counters rtp-sample diagnostic-other join leave network-suspension authorization-probe authorization-retry authorization-unavailable local-media-restore-failed interface-change offline online loop-pause ice-verified remote-silent-own-leg-kept ice-verification-timeout ice-server-error selected-path uplink-stalled path-stalled path-degraded audio-receive-stalled audio-receive-resumed receive-stalled receive-resumed remote-silent video-tier voice-packetization remote-video-state offer-received answer-ready ice-connected e2ee-active first-frame mls-admitted call-state media-retired controlBegin controlResult suspendRequest suspendCommit restoreAttempt heartbeatBegin heartbeatAdmitted heartbeatFailure networkHint foregroundChange voiceReanswer rtpOwner playoutWindow playoutProof cameraDecision cameraWaitReport cameraWaitReadiness routeDecision framePresented speechQuorum cameraBudget cameraHold visualPlan boundaryEvidence speechPauseEvidence""".split())
+NUMBERS = set("""bwe rtt tier cap fps ptime loss videoLoss concealment buffer audioGap wire sent received openedAudio openedVideo sealedAudio sealedVideo rendered presented observed consentAge status deadline budget attempts since age duration sample delta audioRate videoRate ratio queueMs discarded visibleGap captureLevel bweKbps wireKbps measuredWireBps captureDelta encodedDelta sealedVideoDelta sfuAudioDelta sfuAudioStallMs decodedFps receivedKbps videoSendDelayMs routeBaselineRttMs turn configuredLossPct configuredRttMs localReceiveLoss receiveLost receiveReceived receiveElapsed localConcealedPct deliveryRatio deliveryAgeMs severeTicks cleanReports waitElapsedMs waitRemainingMs constrainedPayload constrainedFps wireShare voiceReserveBps repairEstimateMs remoteReportAgeMs heldMergeRaw heldMergeFraction heldMergeAgeMs downlinkAgeMs downlinkFraction sampleElapsedMs adapterOpenedDelta receivePacketDelta neteqSamplesDelta neteqEmittedDelta neteqConcealedDelta speechPauseAgeMs downlinkExpected downlinkLost""".split())
+BOOLEANS = set("""hidden freshPlayout routeAlive pairChanged ownLegAlive unhealthy authenticatedMissing wanted fired cameraIntent localHealthy wireFits active enabled suspended transient ready inProgress measured continuousVoice held paused audioReportFresh videoReportFresh cameraMuted encodingActive sampledNetEq routeAdvanced affected remoteHealthy receiveExact queuePressure lossPressure lossUncertain remoteFresh remoteEcho activeConsentHold routeTransportOk physicalConnected pairOk repairMatches consentAdvanced constrainedHold constrainedReturn pausedWireReady retainedRepairInterval localRoundingWithMotion verifiedReceiptGap missingPublisher noCurrentPartialDeficit heldMergePresent heldMergeBorrowed downlinkPresent downlinkRecoveryPresent baselinePresent receiverKnown priorReceiverKnown sameReceiver reportAdvanced comparable counterRollback outputCounterAvailable adapterReady earlyBaseline boundaryEligible boundaryFreshClean boundaryUsed measuredBoundaryCredit boundaryLocalCredit measuredLocalSuccessor speechPauseOwned speechPauseReady speechPauseReturn recoveryPlayoutPresent recoveryPlayoutPostPause publisherPostPause subscriberPostPause downlinkIntervalPresent downlinkIntervalMatches""".split())
 FIXTURE_SCENARIOS = set("fixture-baseline relay-retire silent-uplink silent-downlink lost-sdp-reply https-isolation variable-network https-down https-up quiet-source relay-sequence-udp relay-sequence-tcp relay-sequence-tls failure-observation".split())
 OPERATOR_SCENARIOS = set("wifi-to-mobile mobile-to-wifi wifi-change vpn-enable vpn-disable vpn-change bad-network network-recovery airplane-on airplane-off tunnel-enter tunnel-exit background foreground screen-lock screen-unlock headset-change camera-toggle microphone-toggle device-load audio-problem video-problem".split())
 ENUMS = {
     "scenario": FIXTURE_SCENARIOS | OPERATOR_SCENARIOS,
     "stage": {"before", "after", "verified"},
     "markerOrigin": {"fixture", "operator"},
+    "speechPauseReason": {"pause-owner", "pause-context", "local-window", "speech-route", "publisher-window", "subscriber-window", "pause-wire"},
     "pairState": set("frozen waiting in-progress failed succeeded".split()),
     "iceState": set("new checking connected completed disconnected failed closed".split()),
     "dtlsState": set("new connecting connected closed failed".split()),
@@ -74,10 +75,12 @@ def browser_trace(path, label):
             raise ValueError("invalid browser source manifest")
         fingerprints[file] = value["sha256"]
     rows = []
+    previous_ms = -1
     for i, original in enumerate(data["rows"], 1):
         if (not isinstance(original, dict) or original.get("n") != i or not number(original.get("ms"))
-                or original["ms"] < 0 or original.get("event") not in EVENTS):
+                or original["ms"] < 0 or original["ms"] < previous_ms or original.get("event") not in EVENTS):
             raise ValueError("invalid browser event sequence or schema")
+        previous_ms = original["ms"]
         source = original.get("source")
         if source is not None:
             if not isinstance(source, dict) or source.get("file") not in BROWSER_FILES:
@@ -163,6 +166,43 @@ def sfu_trace(path):
     return header["git_head"], rows, complete, fingerprints, payload_distinguished
 
 
+def failed_observation_tails(rows):
+    """Report observed callback blackouts, including a lower bound if censored.
+
+    The fixture stops on its first failed assertion, so one before/after
+    pair per endpoint is the only valid observation. Never turn ambiguous
+    markers or a missing after marker into a complete measurement.
+    """
+    frames = [(r["local_ms"], r["sequence"]) for r in rows if r["event"] == "framePresented"]
+    timers = [r for r in rows if r["event"] == "cached-counters" and number(r["values"].get("delta"))]
+    markers = [r for r in rows if r["event"] == "scenario-marker" and
+               r["values"].get("scenario") == "failure-observation"]
+    if not markers:
+        return []
+    if len(markers) > 2 or markers[0]["values"].get("stage") != "before":
+        return [{"marker_status": "ambiguous"}]
+    before = markers[0]
+    values = before["values"]
+    start = before["local_ms"]
+    after = markers[1] if len(markers) == 2 else None
+    if after is not None and (after["values"].get("stage") != "after" or
+            after["sequence"] <= before["sequence"] or after["local_ms"] < start or
+            any(after["values"].get(k) != values.get(k) for k in
+                ("turn", "affected", "configuredLossPct", "configuredRttMs", "markerOrigin"))):
+        return [{"marker_status": "ambiguous"}]
+    end = after["local_ms"] if after is not None else None
+    index = bisect_left(frames, (start, before["sequence"]))
+    last = frames[index-1][0] if index else None
+    first = frames[index][0] if after is not None and index < len(frames) and frames[index] <= (end, after["sequence"]) else None
+    return [{"marker_status": "complete" if after is not None else "incomplete",
+             "turn": values.get("turn"), "before_ms": start, "after_ms": end,
+             "last_before_frame_ms": last, "first_after_frame_ms": first,
+             "observed_callback_gap_ms": first-last if last is not None and first is not None else None,
+             "censored_callback_gap_lower_bound_ms": end-last if last is not None and first is None and end is not None else None,
+             "max_observer_timer_delta_ms": max((r["values"]["delta"] for r in timers
+                 if last is not None and last <= r["local_ms"] <= (first if first is not None else end if end is not None else start)), default=None)}]
+
+
 def gap_stats(rows):
     frame_ms = [r["local_ms"] for r in rows if r["event"] == "framePresented"]
     # Across the entire recording, including handover, not a calibrated SLO.
@@ -191,6 +231,7 @@ def gap_stats(rows):
             "cached_timer_gaps_over_500_ms": [{"local_ms": r["local_ms"], "delta_ms": r["values"]["delta"], "hidden": r["values"].get("hidden")} for r in pauses],
             "planned_camera_changes": changes, "applied_camera_changes": applied,
             "scenario_markers": [{"local_ms":r["local_ms"], **r["values"]} for r in rows if r["event"] == "scenario-marker"],
+            "failed_observation_tails": failed_observation_tails(rows),
             "events": dict(Counter(r["event"] for r in rows))}
 
 
@@ -226,7 +267,7 @@ def gap_windows(browser_rows, all_rows, same_host, links):
                     (row["values"].get("delta") or 0)>500):
                 focus.append(detail)
             elif row["stream"] in ("A","B") and row["stream"] != start["stream"] and row["event"] in (
-                    "scenario-marker","rtp-sample","cameraDecision","cameraWaitReport","cameraWaitReadiness","video-tier","routeDecision","speechQuorum",
+                    "scenario-marker","rtp-sample","cameraDecision","cameraWaitReport","cameraWaitReadiness","video-tier","routeDecision","speechQuorum","boundaryEvidence","speechPauseEvidence",
                     "cameraBudget","cameraHold","visualPlan","selected-path","networkHint","heartbeatFailure","network-suspension",
                     "foregroundChange","ice-verified","ice-verification-timeout","rtpOwner","playoutWindow","playoutProof","media-retired"):
                 # Sender-side evidence is critical when the receiving browser

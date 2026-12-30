@@ -41,6 +41,12 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   trace.start();now+=1.234;trace.point('cameraDecision',{loss:0.0058,tier:0,reason:'motion-sample',remoteReportAgeMs:4000,heldMergePresent:false,downlinkPresent:false,heldMergeBorrowed:false,downlinkRecoveryPresent:false,heldMergeRaw:null,downlinkFraction:null,reportSerial:'SUPERSECRET',token:'SUPERSECRET',ip:'185.100.10.1',network:'bad secret string',bwe:472});
   trace.point('playoutWindow',{earlyBaseline:true,baselinePresent:false,receiverKnown:true,priorReceiverKnown:false,sameReceiver:false,reportAdvanced:false,comparable:false,counterRollback:false,outputCounterAvailable:true,sampledNetEq:false,adapterReady:true,adapterOpenedDelta:41,receivePacketDelta:42,neteqSamplesDelta:48000,neteqEmittedDelta:46000,neteqConcealedDelta:240,sampleElapsedMs:1000,receiverId:'SUPERSECRET',ssrc:'SUPERSECRET'});
   trace.point('playoutProof',{earlyBaseline:true,freshPlayout:true,sampledNetEq:true,adapterOpenedDelta:42,neteqEmittedDelta:46000,neteqSamplesDelta:48000,neteqConcealedDelta:240,concealment:.5,buffer:35});
+  trace.point('boundaryEvidence',{boundaryEligible:false,boundaryUsed:true,measuredBoundaryCredit:true,boundaryLocalCredit:true,measuredLocalSuccessor:false});
+  trace.point('speechPauseEvidence',{speechPauseOwned:true,speechPauseReady:false,speechPauseReason:'subscriber-window',
+    speechPauseAgeMs:1000,recoveryPlayoutPresent:true,recoveryPlayoutPostPause:true,publisherPostPause:true,
+    downlinkIntervalPresent:true,downlinkExpected:50,downlinkLost:2,downlinkIntervalMatches:false,subscriberPostPause:false,
+    receiverId:'SUPERSECRET',serial:'SUPERSECRET'});
+  trace.point('speechPauseEvidence',{speechPauseReason:'SUPERSECRET'});
   trace.diagnostic('Network suspension; secret: SUPERSECRET','lifecycle');
   trace.sample({samples:7,last:{bweKbps:265,rttMs:180,sourceVideoDelta:3,encodedVideoDelta:0,sealedVideoDelta:0,openedVideoDelta:2,openedAudioDelta:45,cameraIntent:true,videoEncodingActive:false,pair:'succeeded',audioReportFresh:true,sfuAudioStallMs:0},audio:{freshPlayout:true,sampledNetEq:true,gapMs:100},quality:{appliedCameraCapBps:16000,videoFps:2,cameraArbiter:{baseVeto:'remote-speech'},videoSendDelayMs:12},video:{decodedFps:5},voice:{measuredWireBps:102522},neteq:{last:{concealedPct:4.68}}});
   assert.equal(trace.mark('wifi-to-mobile','before'),true);
@@ -68,6 +74,13 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   assert.equal(window.earlyBaseline,true);assert.equal(window.baselinePresent,false);assert.equal(window.receiverKnown,true);assert.equal(window.comparable,false);assert.equal(window.sampleElapsedMs,1000);assert.equal(window.receiverId,undefined);assert.equal(window.ssrc,undefined);
   assert.equal(proof.earlyBaseline,true);assert.equal(proof.freshPlayout,true);assert.equal(proof.neteqEmittedDelta,46000);assert.equal(proof.concealment,.5);
   for(const [row,anchor] of [[window,'a.gapMs=null;'],[proof,'a.freshPlayout=a.sampledNetEq&&emitted>0&&opened>0&&samples>concealed;']])assert.equal(row.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf(anchor)).split('\n').length);
+  const boundary=out.rows.find(r=>r.event==='boundaryEvidence'),pauses=out.rows.filter(r=>r.event==='speechPauseEvidence');
+  assert.equal(boundary.boundaryLocalCredit,true);assert.equal(boundary.boundaryUsed,true);assert.equal(boundary.measuredLocalSuccessor,false);
+  assert.equal(pauses[0].speechPauseReason,'subscriber-window');assert.equal(pauses[0].downlinkExpected,50);
+  assert.equal(pauses[0].downlinkLost,2);assert.equal(pauses[0].downlinkIntervalMatches,false);assert.equal(pauses[1].speechPauseReason,undefined);
+  assert.equal(pauses[0].receiverId,undefined);assert.equal(pauses[0].serial,undefined);
+  for(const [row,anchor] of [[boundary,'const boundaryLossHold=speechBoundaryState.hold;'],[pauses[0],'const speechPauseReady=speechPauseProof.ok;']])
+    assert.equal(row.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf(anchor)).split('\n').length);
   const marked=out.rows.filter(r=>r.event==='scenario-marker');
   assert.equal(marked.length,6);assert.ok(marked.every(r=>r.source===null));
   assert.equal(marked[0].markerOrigin,'operator');assert.equal(marked[0].configuredRttMs,null);

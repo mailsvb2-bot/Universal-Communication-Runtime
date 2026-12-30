@@ -56,6 +56,66 @@ class TraceReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid scenario marker"):
                 browser_trace(path, "A")
 
+    def test_failed_tail_distinguishes_recovered_from_right_censored_and_missing(self):
+        for recovered in (False, True, None):
+            with self.subTest(recovered=recovered), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                browser_file(directory, 0)
+                browser_file(directory, 1)
+                sfu_file(directory)
+                path = directory / "browser-0.json"
+                data = json.loads(path.read_text())
+                marker = {"event": "scenario-marker", "source": None, "scenario": "failure-observation",
+                          "markerOrigin": "fixture", "turn": 1, "configuredLossPct": 3,
+                          "configuredRttMs": 100, "affected": True}
+                data["rows"].append({**marker, "n": 7, "ms": 750, "stage": "before"})
+                if recovered is True:
+                    data["rows"].append({"n": 8, "ms": 4750, "event": "framePresented",
+                                         "source": data["rows"][3]["source"], "rendered": 3})
+                if recovered is not None:
+                    data["rows"].append({**marker, "n": len(data["rows"])+1, "ms": 5750, "stage": "after"})
+                path.write_text(json.dumps(data))
+                report, _ = analyze(directory, same_host=True)
+                tail = report["browser_A"]["failed_observation_tails"][0]
+                self.assertEqual(tail["last_before_frame_ms"], 700)
+                if recovered is True:
+                    self.assertEqual(tail["observed_callback_gap_ms"], 4050)
+                    self.assertIsNone(tail["censored_callback_gap_lower_bound_ms"])
+                elif recovered is False:
+                    self.assertEqual(tail["censored_callback_gap_lower_bound_ms"], 5050)
+                    self.assertIsNone(tail["observed_callback_gap_ms"])
+                else:
+                    self.assertEqual(tail["marker_status"], "incomplete")
+                    self.assertIsNone(tail["censored_callback_gap_lower_bound_ms"])
+                self.assertEqual(report["browser_B"]["failed_observation_tails"], [])
+
+    def test_recovery_fields_are_bounded_and_clock_cannot_reverse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            data = json.loads(path.read_text())
+            source = data["rows"][1]["source"]
+            data["rows"].extend([
+                {"n": 7, "ms": 750, "event": "boundaryEvidence", "source": source, "boundaryUsed": True,
+                 "boundaryLocalCredit": True, "measuredBoundaryCredit": True},
+                {"n": 8, "ms": 760, "event": "speechPauseEvidence", "source": source,
+                 "speechPauseOwned": True, "speechPauseReady": False, "speechPauseReason": "subscriber-window",
+                 "downlinkExpected": 50, "downlinkLost": 2, "downlinkIntervalMatches": False, "serial": "SECRET"},
+                {"n": 9, "ms": 770, "event": "speechPauseEvidence", "source": source, "speechPauseReason": "SECRET"},
+            ])
+            path.write_text(json.dumps(data))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertEqual(rows[-3]["values"]["boundaryLocalCredit"], True)
+            self.assertEqual(rows[-2]["values"]["speechPauseReason"], "subscriber-window")
+            self.assertEqual(rows[-2]["values"]["downlinkExpected"], 50)
+            self.assertNotIn("serial", rows[-2]["values"])
+            self.assertNotIn("speechPauseReason", rows[-1]["values"])
+            data["rows"][-1]["ms"] = 700
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "invalid browser event"):
+                browser_trace(path, "A")
+
     def test_exact_sources_both_directions_gap_and_no_private_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

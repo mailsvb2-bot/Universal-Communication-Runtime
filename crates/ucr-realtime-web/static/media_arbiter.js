@@ -249,7 +249,7 @@ export function advancePublisherFloor({previous, previousAt, now, scope, receipt
   // Scope includes identities (not media, keys or content) and must be
   // complete. No reuse after track/route/repair/sender/publisher epoch change.
   const completeScope = !!scope?.track && !!scope.sender && !!scope.pair && !!scope.videoSender && !!scope.audioSender &&
-    Number.isSafeInteger(scope.parameterEpoch) && typeof scope.generation === "bigint" && typeof scope.epoch === "bigint";
+    Number.isSafeInteger(scope.parameterEpoch) && scope.parameterEpoch >= 0 && typeof scope.generation === "bigint" && typeof scope.epoch === "bigint";
   const scopeMatches = completeScope && !!previous?.scope && !!previous.window &&
     previous.scope.track === scope.track && previous.scope.sender === scope.sender &&
     previous.scope.pair === scope.pair && previous.scope.repair === scope.repair &&
@@ -274,7 +274,8 @@ export function advancePublisherFloor({previous, previousAt, now, scope, receipt
     wireOk && publisherSelected && delivery.publisherCurrent && concealmentOk
     ? Object.freeze({scope: Object.freeze({...scope}), at: now, serial: anchorWrite.reportSerial,
       observedAt: anchorWrite.observedAt, directWrite: directWrite && remoteLoss < 0.05,
-      window: Object.freeze({...pm}), mixedAnchor: !!mixedAnchor, heldSerial: anchorWrite.heldSerial,
+      window: Object.freeze({...pm}), fullMotionWindow: covers(600)&&pm.at-pm.since<=1500,
+      mixedAnchor: !!mixedAnchor, heldSerial: anchorWrite.heldSerial,
       raw: anchorWrite.raw, merged: anchorWrite.merged, sent: pm.sent + (extendFloor ? previous.window.sent : 0),
       received: pm.received + (extendFloor ? previous.window.received : 0)}) : null;
   // All borrowing paths share the same disjoint-window and one-packet
@@ -417,13 +418,103 @@ export function evaluateHeldDownlinkRecovery({
     Number.isFinite(publisher.at) && now >= publisher.at && now-publisher.at <= 450;
 }
 
+// A measured local speech window may earn bounded camera continuity
+// credit. It is not a clean-channel verdict: the independent loss hold
+// and actual NetEq values remain unchanged. No cached/overlapping window,
+// missing receiver, counter reset, queue or uncertain loss earns credit.
+export function observeBaseRecoveryPlayout({now, receive, freshPlayout, sampledNetEq,
+    queuePressure, lossUncertain, concealedPct, discarded, jbMs, authenticatedDelta}) {
+  if (!Number.isFinite(now) || !receive?.exact || !Number.isFinite(receive.elapsed) ||
+      receive.elapsed < 700 || receive.elapsed > 1500 ||
+      !Number.isSafeInteger(receive.received) || receive.received < 12 ||
+      !Number.isSafeInteger(receive.lost) || receive.lost < 0 || receive.received+receive.lost > 512 ||
+      receive.lost / (receive.received + receive.lost) > 0.08 ||
+      !freshPlayout || !sampledNetEq || queuePressure || lossUncertain ||
+      !Number.isFinite(concealedPct) || concealedPct < 0 || concealedPct >= 8 ||
+      discarded !== 0 || !Number.isFinite(jbMs) || jbMs < 0 || jbMs >= 300 ||
+      !Number.isSafeInteger(authenticatedDelta) || authenticatedDelta > 512 ||
+      authenticatedDelta < Math.max(12, Math.floor(receive.received * 0.90))) return null;
+  return Object.freeze({from: now - receive.elapsed, at: now});
+}
+
+// The active picture's existing credit can rearm after TWO distinct
+// bounded healthy windows of the same publisher + local receiver, even
+// while the longer loss-pressure timer remains set. This only re-arms the
+// existing one-shot retention, never clears loss or admits a stopped camera.
+export function rearmMeasuredSpeechBoundary({previous, current, priorPlayout, playout,
+    directWrite, advancingWrite, videoFresh, videoLoss}) {
+  return !!(previous?.directWrite && current?.directWrite && directWrite && advancingWrite &&
+    previous.window && current.window && previous.fullMotionWindow === true && current.fullMotionWindow === true &&
+    current.window.since >= previous.window.at &&
+    priorPlayout?.recovery && playout?.recovery && priorPlayout.receiver &&
+    priorPlayout.receiver === playout.receiver && previous.at === priorPlayout.recovery.at &&
+    current.at === playout.recovery.at && playout.recovery.from >= priorPlayout.recovery.at &&
+    videoFresh && Number.isFinite(videoLoss) && videoLoss >= 0 && videoLoss < 0.05);
+}
+
+// The early return is only for a camera whose actual parameter commit
+// stopped a previously admitted base on this exact owner. It cannot
+// resurrect a replaced/disabled source or become a cold-start shortcut.
+const speechPauseFields = ["track", "sender", "audio", "video", "receiver", "pair",
+  "repair", "parameterEpoch", "gather", "activation", "generation", "publisherEpoch"];
+export function sameSpeechPauseScope(pause, scope, now) {
+  return !!(pause && scope && Number.isFinite(pause.at) && Number.isFinite(now) &&
+    now >= pause.at && now - pause.at <= 15000 &&
+    ["track", "sender", "audio", "video", "receiver", "pair"].every(k => !!scope[k]) &&
+    Number.isSafeInteger(scope.parameterEpoch) && scope.parameterEpoch >= 0 && typeof scope.generation === "bigint" &&
+    typeof scope.publisherEpoch === "bigint" &&
+    speechPauseFields.every(k => pause[k] === scope[k]));
+}
+
+// A new exact subscriber interval complements the current publisher and
+// authenticated local NetEq window. Transport receipts are NOT proof of
+// the far-end speaker's audio; missing, stale or inconsistent subscriber
+// evidence cannot accelerate return. Existing speech/visibility/route and
+// the stricter admission-share framing ledger still decide actual enable.
+export function evaluateSpeechPauseReturn({pause, scope, now, localWindow, publisher,
+    publisherCurrent, packetMs, packetsPerSecond, direction, interval, remoteFresh,
+    remoteEcho, remoteLoss, videoFresh, videoLoss, speechHealthy, routeReady}) {
+  const veto = reason => ({ok: false, reason});
+  if (!sameSpeechPauseScope(pause, scope, now)) return veto("pause-owner");
+  if (!localWindow || localWindow.at !== now || !Number.isFinite(localWindow.from) ||
+      now-localWindow.from < 700 || now-localWindow.from > 1500 || localWindow.from < pause.at)
+    return veto("local-window");
+  if (!speechHealthy || !routeReady || !remoteFresh || remoteEcho ||
+      !Number.isFinite(remoteLoss) || remoteLoss < 0 || remoteLoss >= 0.08 ||
+      !videoFresh || !Number.isFinite(videoLoss) || videoLoss < 0 || videoLoss >= 0.05)
+    return veto("speech-route");
+  if (!publisherCurrent || !publisherIntervalCovers(publisher, 600, packetMs, packetsPerSecond) ||
+      publisher.since < pause.at || publisher.at-publisher.since > 1500 || publisher.at > now || now - publisher.at > 450 ||
+      !Number.isInteger(publisher.received) || publisher.received < 0 ||
+      publisher.received > publisher.sent || publisher.received / publisher.sent < 0.92)
+    return veto("publisher-window");
+  if (!direction || !interval || !Number.isInteger(direction.serial) || direction.serial <= 0 || direction.serial > 0xffffffff ||
+      interval.serial !== direction.serial || !Number.isFinite(direction.observedAt) ||
+      interval.observedAt !== direction.observedAt || direction.observedAt <= pause.at ||
+      direction.observedAt > now || now - direction.observedAt > 450 ||
+      !Number.isInteger(interval.expected) || interval.expected < 30 || interval.expected > 512 ||
+      !Number.isInteger(interval.lost) || interval.lost < 0 ||
+      interval.lost / interval.expected > 0.08 || !Number.isInteger(direction.fraction) ||
+      direction.fraction < 0 || direction.fraction > 255 ||
+      Math.abs(Math.floor(256 * interval.lost / interval.expected) - direction.fraction) > 1)
+    return veto("subscriber-window");
+  return {ok: true, reason: null};
+}
+
 // A transient recovery exception is a one-shot transition, not a clean
-// channel or a reusable timer. Only an independently fresh clean observation
-// rearms it; changing route, repeated feedback or waiting cannot do so.
-export function stepSpeechBoundary(previous, {freshClean, eligible}) {
+// channel or a reusable timer. An independently fresh clean observation
+// rearms the generic token; the distinct measured credit below is strictly
+// local-only. Changing route, repeated feedback or waiting cannot rearm it.
+export function stepSpeechBoundary(previous, {freshClean, eligible, recoveredCredit = false,
+    localEligible = false, creditSameOwner = false}) {
   const used = previous?.used === true && !freshClean;
-  const hold = eligible === true && !used;
-  return {hold, used: used || hold};
+  // Moderate-but-bounded recovery cannot re-arm a severe remote or
+  // publisher exception. The extra local credit expires on the very next
+  // decision unless another independent bounded recovery window renews it.
+  const localCredit = used && previous?.localCredit === true && localEligible && creditSameOwner;
+  const hold = eligible === true && (!used || localCredit);
+  const nextCredit = used && !hold && !eligible && recoveredCredit;
+  return {hold, used: used || hold, ...(nextCredit ? {localCredit: true} : {})};
 }
 
 // Choose the wire target before applying signalling hysteresis. Never infer a
