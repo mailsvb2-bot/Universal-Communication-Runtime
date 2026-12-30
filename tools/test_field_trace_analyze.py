@@ -37,6 +37,40 @@ def sfu_file(directory, dropped=0):
 
 
 class TraceReviewTests(unittest.TestCase):
+    def test_rtp_observation_provenance_and_legacy_encoder_compatibility(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            original = json.loads(path.read_text())
+            original["rows"].append({"n": 7, "ms": 750, "event": "encoderStatsCandidate",
+                "source": {"file": "webrtc_session.js", "line": 12, "column": 2}, "candidateIdentityKnown": True})
+            path.write_text(json.dumps(original))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertEqual(rows[-1]["source"]["file"], "webrtc_session.js")
+            for name in ("transport_route.js", "media_recovery.js", "media_audio.js", "media_devices.js", "media_visual.js", "media_peer.js", "media_rtp_observation.js"):
+                original["originalSources"][name] = {"lines": 100, "sha256": "d"*64}
+            for row in original["rows"]:
+                if row["event"] == "framePresented":
+                    row["source"] = {"file": "media_visual.js", "line": 12, "column": 2}
+            original["rows"][-1]["source"]["file"] = "media_rtp_observation.js"
+            for i, event in enumerate(("rtcpCandidate", "rtcpPausedEcho", "rtcpReportClassified", "rtcpAbsent", "rtcpRouteInvalidate", "rtcpProjection"), 8):
+                original["rows"].append({"n": i, "ms": 750+i, "event": event,
+                    "source": {"file": "media_rtp_observation.js", "line": i, "column": 1}, "ready": True,
+                    "ssrc": 123456789, "reportId": "PRIVATE_REPORT"})
+            path.write_text(json.dumps(original))
+            _, rows, _, manifest = browser_trace(path, "A")
+            self.assertIn("media_rtp_observation.js", manifest)
+            self.assertTrue(all(row["source"]["file"] == "media_rtp_observation.js" for row in rows[-7:]))
+            self.assertTrue(all("ssrc" not in row["values"] and "reportId" not in row["values"] for row in rows[-7:]))
+            for index in range(6, 13):
+                for invalid in (None, {"file": "webrtc_session.js", "line": 12, "column": 2}):
+                    wrong = json.loads(json.dumps(original))
+                    wrong["rows"][index]["source"] = invalid
+                    path.write_text(json.dumps(wrong))
+                    with self.assertRaisesRegex(ValueError, "outside observation owner provenance"):
+                        browser_trace(path, "A")
+
     def test_peer_owner_manifest_requires_exact_transaction_provenance(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

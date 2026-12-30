@@ -340,7 +340,7 @@ async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code=
       if(!providerOffer)providerStarts++;
       throw Object.assign(new Error("conflict"),{status:codes.shift(),code});
     }};
-  vm.runInNewContext(lifetime+html.slice(html.indexOf("// Canonical visual owner:"),html.indexOf("// End of canonical media visual owner."))+html.slice(html.indexOf("const ucrDeviceSwitch="),html.indexOf("function ucrLocalTrackFor("))+html.slice(html.indexOf("// Canonical audio owner:"),html.indexOf("// End of canonical media audio owner."))+html.slice(html.indexOf("function teardownPeer("),
+  vm.runInNewContext(lifetime+html.slice(html.indexOf("function ucrCreateRtpObservation("),html.indexOf("// End of canonical RTP observation owner."))+html.slice(html.indexOf("// Canonical visual owner:"),html.indexOf("// End of canonical media visual owner."))+html.slice(html.indexOf("const ucrDeviceSwitch="),html.indexOf("function ucrLocalTrackFor("))+html.slice(html.indexOf("// Canonical audio owner:"),html.indexOf("// End of canonical media audio owner."))+html.slice(html.indexOf("function teardownPeer("),
     html.indexOf("// One controller per peer."))+html.slice(html.indexOf("const ucrTunnelReplacementTried="),
     html.indexOf("// End of canonical media recovery owner.")),c);
   c.startWebRtc.offerId=old;
@@ -858,7 +858,7 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  // test-only fallback with different allocation policy.
  const ownerHelper=html.slice(html.indexOf("// Voice packetization (audio-quality)"),html.indexOf("// End of canonical media audio owner."))+html.slice(html.indexOf("// Native RTP path quality"),html.indexOf("// Subscriber RTCP and publisher RR writes"));
   c.mediaArbiter=mediaArbiter;
- vm.runInNewContext(ownerHelper+html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
+ vm.runInNewContext(html.slice(html.indexOf("function ucrCreateRtpObservation("),html.indexOf("// End of canonical RTP observation owner."))+ownerHelper+html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
  c.start(pc);
  for(let i=0;i<9;i++){now+=1000;bytes+=100;c.window.__ucrNativeRtpE2ee.lastOpenAt=now;await tick();await Promise.resolve();}
  assert.equal(requests,1,"authenticated receive stall must recover despite connected ICE");

@@ -218,6 +218,8 @@ function requireCanonicalWebRtcOwners(){
     throw new Error("Canonical WebRTC recovery owner unavailable");
   if(typeof ucrApplyVoicePtime!=="function"||typeof ucrOpusProtection!=="function"||typeof ucrRecordNetEqWindow!=="function")
     throw new Error("Canonical WebRTC audio owner unavailable");
+  if(typeof ucrCreateRtpObservation!=="function")
+    throw new Error("Canonical WebRTC RTP observation owner unavailable");
   if(typeof ucrDeviceSwitch!=="object")
     throw new Error("Canonical WebRTC device owner unavailable");
   if(typeof ucrNativeCameraIntent!=="function"||typeof ucrWatchNativeRtpVideo!=="function"||

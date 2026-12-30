@@ -9,7 +9,7 @@ import vm from 'node:vm';
 const root=resolve(import.meta.dirname,'..');
 const staticDir=join(root,'crates/ucr-realtime-web/static');
 const generator=join(root,'tools/field_trace/generate.mjs');
-const files=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js','media_devices.js','media_visual.js','media_peer.js'];
+const files=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js','media_devices.js','media_visual.js','media_peer.js','media_rtp_observation.js'];
 const original=Object.fromEntries(files.map(f=>[f,readFileSync(join(staticDir,f),'utf8')]));
 function generate(t){const d=mkdtempSync(join(tmpdir(),'ucr-trace-contract-'));t.after(()=>rmSync(d,{recursive:true,force:true}));execFileSync(process.execPath,[generator,staticDir,d]);return d;}
 test('debug-only generated assets preserve original line numbering and match SRI',t=>{
@@ -32,6 +32,8 @@ test('debug-only generated assets preserve original line numbering and match SRI
   assert.match(rust,/#\[cfg\(feature = "field-trace"\)\]\s*const MEDIA_VISUAL_JS/);
   assert.match(rust,/#\[cfg\(not\(feature = "field-trace"\)\)\]\s*const MEDIA_PEER_JS/);
   assert.match(rust,/#\[cfg\(feature = "field-trace"\)\]\s*const MEDIA_PEER_JS/);
+  assert.match(rust,/#\[cfg\(not\(feature = "field-trace"\)\)\]\s*const MEDIA_RTP_OBSERVATION_JS/);
+  assert.match(rust,/#\[cfg\(feature = "field-trace"\)\]\s*const MEDIA_RTP_OBSERVATION_JS/);
   assert.match(rust,/UCR_ENABLE_FIELD_TRACE_TEST/);
 });
 test('manual start, exact original source point, allowlisted typed values, no trace when disabled',t=>{
@@ -166,9 +168,13 @@ test('actual generated encoder, publisher and independent return predicates expl
   let tick=1000;
   const c={performance:{now:()=>tick},document:{hidden:false,getElementById:()=>null},window:{},setInterval:()=>1,clearInterval(){},mediaArbiter};
   vm.runInNewContext(sidecar,c);c.__ucrFieldTrace.start();
-  const candidate=part('const id=typeof r.id==="string"&&Number.isInteger(r.ssrc)?r.id+":"+r.ssrc:null;', '\n        }');
-  c.cur={};c.r={id:'SUPERSECRET-encoder',ssrc:987654321};vm.runInNewContext('{'+candidate+'}',c);
-  c.r={id:'SUPERSECRET-second',ssrc:123456789};vm.runInNewContext('{'+candidate+'}',c);assert.equal(c.cur.primeVideoSender,null);
+  const observation=readFileSync(join(d,'media_rtp_observation.js'),'utf8');
+  vm.runInNewContext(observation,c);
+  const observer=c.ucrCreateRtpObservation({readE2ee:()=>({}),readIce:()=>"connected",isDirect:()=>true,hasLiveScreen:()=>false});
+  const actual=observer.collect([
+    {type:'outbound-rtp',kind:'video',id:'SUPERSECRET-encoder',ssrc:987654321,framesEncoded:12},
+    {type:'outbound-rtp',kind:'video',id:'SUPERSECRET-second',ssrc:123456789,framesEncoded:10}],tick,null,1);
+  assert.equal(actual.cur.primeVideoSender,null);
   const sourceProof=part('const visualObservation=mediaArbiter.readVisualCadenceObservation(', '// Existing clean-delivery rewards');
   const row={hasEncodedCounter:true,primeVideoSender:'SUPERSECRET-source',visualEpoch:1,visualActivation:1,pair:'succeeded',dtls:'connected',framesEncoded:12,sealedVideo:12};
   Object.assign(c,{prev:{...row,at:1000},cur:{...row,framesEncoded:24,sealedVideo:25,vRemoteLoss:.109375,vRemoteFresh:true,primeVideoSender:null},
@@ -202,7 +208,7 @@ test('actual generated encoder, publisher and independent return predicates expl
     primedDeliveryProof:'primedPartial.at>=primedPublisher.at&&primedPartial.at-primedPartial.since>=150&&primedPartial.at-primedPartial.since<=450;',
     returnStreakBefore:'now>=baseReturnProof.reportAt&&now-baseReturnProof.reportAt<=2400;',returnStreakAfter:'}else if(accumulateVoiceProof&&vfProvedEcho&&voiceFirstSince>0){',
     returnGate:'(!calmRepairEcho||voiceFirstPicture||vfProvedEcho)&&(!repairProofNeeded||currentRepairProof);'};
-  for(const [event,anchor] of Object.entries(anchors)){const row=rows(event)[0];assert.equal(row.source.file,'webrtc_session.js');assert.equal(row.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf(anchor)).split('\n').length);}
+  for(const [event,anchor] of Object.entries(anchors)){const row=rows(event)[0],file=event==='encoderStatsCandidate'?'media_rtp_observation.js':'webrtc_session.js';assert.equal(row.source.file,file);assert.equal(row.source.line,original[file].slice(0,original[file].indexOf(anchor)).split('\n').length);}
   assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET|987654321|123456789/);
 });
 
@@ -284,6 +290,7 @@ test('generated peer owner traces real fenced offer, answer, close and retiremen
   // Use stack provenance from the real peer asset (wrapper is deliberately
   // not in the manifest and cannot leak its own source path or event text).
   vm.runInNewContext('function ucrRecordDiagnostic(event,category){globalThis.__ucrFieldTrace.diagnostic(event,category);}',c,{filename:'diagnostic-fixture.js'});
+  vm.runInNewContext(readFileSync(join(d,'media_rtp_observation.js'),'utf8'),c);
   vm.runInNewContext(peerSource,c,{filename:'media_peer.js'});
   c.__ucrFieldTrace.start();
   await c.startWebRtcOnce();
@@ -300,6 +307,9 @@ test('generated peer owner traces real fenced offer, answer, close and retiremen
   c.ucrWatchNativeRtpVideo=undefined;
   const count=calls.length;
   await assert.rejects(c.startWebRtcOnce(),/visual owner unavailable/);
+  assert.equal(calls.length,count);
+  c.ucrWatchNativeRtpVideo=()=>{};c.ucrCreateRtpObservation=undefined;
+  await assert.rejects(c.startWebRtcOnce(),/RTP observation owner unavailable/);
   assert.equal(calls.length,count);
   c.__ucrFieldTrace.stop();const out=c.__ucrFieldTrace.exportTrace();
   const events=Array.from(out.rows).filter(row=>row.event.startsWith('peer'));
@@ -321,4 +331,61 @@ test('generated peer owner traces real fenced offer, answer, close and retiremen
   }
   assert.equal(out.originalSources['media_peer.js'].sha256,createHash('sha256').update(original['media_peer.js']).digest('hex'));
   assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/);
+});
+
+test('generated RTP observation keeps one per-peer watermark and traces actual RTCP classifications without IDs',t=>{
+  const d=generate(t),diag=readFileSync(join(d,'media_diagnostics.js'),'utf8');
+  const mark=diag.indexOf('// Generated test-only build.');
+  const sidecar=diag.slice(diag.lastIndexOf(';(()=>{',mark));
+  const observation=readFileSync(join(d,'media_rtp_observation.js'),'utf8');
+  assert.equal((observation.match(/const remoteReports=new Map\(\)/g)||[]).length,1);
+  let tick=1000,screenReads=0,screen=false;
+  const c={performance:{now:()=>++tick},document:{hidden:false,getElementById:()=>null},window:{},setInterval:()=>1,clearInterval(){}};
+  vm.runInNewContext(sidecar,c);vm.runInNewContext(observation,c,{filename:'media_rtp_observation.js'});
+  const make=()=>c.ucrCreateRtpObservation({readE2ee:()=>({}),readIce:()=>"connected",isDirect:()=>true,hasLiveScreen:()=>{screenReads++;return screen;}});
+  const rr=(kind,id,timestamp,fractionLost,packetsLost)=>({type:'remote-inbound-rtp',kind,id,timestamp,fractionLost,packetsLost,ssrc:987654321});
+  const sample=(owner,rows,now,quality=1,invalidate=false)=>{
+    const result=owner.collect(rows,now,null,quality);
+    owner.expireAbsent(result.seenReports,now);
+    if(invalidate)owner.invalidateBefore(now);
+    owner.applyReports(result.cur,now);
+    return result.cur;
+  };
+  const audio=make(),video=make();
+  c.__ucrFieldTrace.start();
+  assert.equal(sample(audio,[rr('audio','SUPERSECRET-speech',1,.1,3)],1000).aRemoteLoss,.1);
+  assert.equal(sample(audio,[rr('audio','SUPERSECRET-speech',1,.99,99)],2000).aRemoteLoss,.1);
+  const echo=sample(audio,[rr('audio','SUPERSECRET-speech',2,.1,3)],3000);
+  assert.equal(echo.aRemoteEcho,true);assert.equal(echo.aRemoteFresh,false);
+  assert.equal(sample(audio,[rr('audio','SUPERSECRET-speech',2,.1,3)],4000,1,true).aRemoteLoss,null);
+  assert.equal(sample(audio,[rr('audio','SUPERSECRET-speech',2,.1,3)],5000).aRemoteLoss,null);
+  assert.equal(sample(audio,[rr('audio','SUPERSECRET-speech',3,.02,4)],6000,1,true).aRemoteLoss,.02);
+  assert.equal(sample(audio,[],7000).aRemoteLoss,null);
+  assert.equal(sample(audio,[rr('audio','SUPERSECRET-speech',3,.02,4)],8000).aRemoteLoss,null);
+  assert.equal(sample(make(),[rr('audio','SUPERSECRET-speech',1,.4,4)],8000).aRemoteLoss,.4,'separate peer starts independent watermark');
+  sample(video,[rr('video','SUPERSECRET-video',1,.125,2)],1000,0);
+  const paused=sample(video,[rr('video','SUPERSECRET-video',2,.125,2)],2000,0);
+  assert.equal(paused.vRemoteFresh,false);assert.equal(paused.vRemoteAgeMs,1000);assert.equal(screenReads,1);
+  screen=true;
+  assert.equal(sample(video,[rr('video','SUPERSECRET-video',3,.125,2)],3000,0).vRemoteFresh,true);
+  assert.equal(screenReads,2,'trace must not invoke physical screen probe a second time');
+  c.__ucrFieldTrace.stop();const out=c.__ucrFieldTrace.exportTrace();
+  const rows=name=>Array.from(out.rows).filter(x=>x.event===name);
+  assert.deepEqual(rows('rtcpCandidate').slice(0,6).map(x=>x.reportAdvanced),[true,false,true,false,false,true]);
+  assert.deepEqual(rows('rtcpReportClassified').slice(0,3).map(x=>[x.remoteEcho,x.remoteFresh]),[[false,true],[true,false],[false,true]]);
+  assert.equal(rows('rtcpPausedEcho').length,1);assert.equal(rows('rtcpPausedEcho')[0].held,true);
+  assert.equal(rows('rtcpRouteInvalidate').length,2);assert.equal(rows('rtcpAbsent').length,1);
+  const retired=rows('rtcpProjection').filter(x=>!x.ready);assert.ok(retired.length>=4);assert.ok(retired.every(x=>x.loss===null));
+  assert.equal(rows('rtcpProjection').filter(x=>x.ready&&x.phase==='video').length,3);
+  const anchors={rtcpCandidate:'seenReports.add(id);',rtcpPausedEcho:'if(pausedVideoEcho){',
+    rtcpReportClassified:'const echo=r.kind==="audio"&&!!prior&&raw>0&&raw===prior.raw&&lost!==null&&lost===prior.lost;',
+    rtcpAbsent:'if(!seenReports.has(id)){',rtcpRouteInvalidate:'function invalidateBefore(now){',
+    rtcpProjection:'const key=audio?"aRemoteLoss":"vRemoteLoss";'};
+  for(const [name,anchor] of Object.entries(anchors))for(const row of rows(name)){
+    const source=original['media_rtp_observation.js'],pos=source.indexOf(anchor);assert.ok(pos>=0,name);
+    assert.equal(row.source.file,'media_rtp_observation.js');assert.equal(row.source.line,source.slice(0,pos).split('\n').length);
+    assert.equal(row.source.column,pos-source.lastIndexOf('\n',pos-1));
+  }
+  assert.equal(out.originalSources['media_rtp_observation.js'].sha256,createHash('sha256').update(original['media_rtp_observation.js']).digest('hex'));
+  assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET|987654321/);
 });

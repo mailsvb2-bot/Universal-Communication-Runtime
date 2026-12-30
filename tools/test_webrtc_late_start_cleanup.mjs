@@ -71,6 +71,7 @@ assert.ok(peerPage.indexOf('src="./media_devices.js"')<peerPage.indexOf('src="./
 assert.ok(peerPage.indexOf('src="./media_peer.js"')<peerPage.indexOf('src="./media_recovery.js"'));
 assert.doesNotMatch(readFileSync(new URL("webrtc_session.js",peerAssetPath),"utf8"),/function (?:teardownPeer|closeServerPeer|startWebRtcOnce|startWebRtc)\(/);
 const peerSupport=[
+  section("function ucrCreateRtpObservation(","// End of canonical RTP observation owner."),
   section("// Canonical visual owner:","// End of canonical media visual owner."),
   section("const ucrDeviceSwitch=","function ucrLocalTrackFor("),
   section("// Canonical audio owner:","// End of canonical media audio owner."),
@@ -88,6 +89,7 @@ function loadCompletePeer(context,offerId=null,offerOwner=null){
   return context.startWebRtc;
 }
 const functions=[
+  section("function ucrCreateRtpObservation(","// End of canonical RTP observation owner."),
   section("// Canonical visual owner:","// End of canonical media visual owner."),
   section("const ucrDeviceSwitch=","function ucrLocalTrackFor("),
   section("// Canonical audio owner:","// End of canonical media audio owner."),
