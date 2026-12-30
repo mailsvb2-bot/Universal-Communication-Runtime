@@ -838,3 +838,288 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
   return {lowFps: selected.fps, wideFps, payloadBps: finalPayload, baseFps, startupAdjustmentFps,
     mode: wideFps !== null ? "wide-earned" : selected.mode, wire, recovery};
 }
+
+
+// ---------------------------------------------------------------------------
+// Block 4: Canonical MediaBudget verdict & cap tables (single decision owner)
+// ---------------------------------------------------------------------------
+
+export const AUDIO_TIER_BPS = Object.freeze([24000, 40000, 48000, 56000, 64000]);
+export const VIDEO_TIER_FLOOR_BPS = Object.freeze([0, 100000, 300000, 700000, 1500000]);
+export const BOUNDED_CAMERA_GEOMETRY = Object.freeze({ maxFramerate: 8, scaleResolutionDownBy: 4 });
+export const STARTUP_CAMERA_BPS = 24000;
+export const STARTUP_CAMERA_FPS = 5;
+export const STARTUP_MOTION_FPS = 12;
+
+export const CAMERA_TIER_CAPS = Object.freeze([
+  Object.freeze({ active: false, maxBitrate: 12000, maxFramerate: 3, scaleResolutionDownBy: 4 }),
+  Object.freeze({ maxBitrate: 100000, maxFramerate: 8, scaleResolutionDownBy: 3 }),
+  Object.freeze({ maxBitrate: 300000, maxFramerate: 15, scaleResolutionDownBy: 2 }),
+  Object.freeze({ maxBitrate: 700000, maxFramerate: 24, scaleResolutionDownBy: 1.5 }),
+  Object.freeze({ maxBitrate: 1500000, maxFramerate: 30, scaleResolutionDownBy: 1 }),
+]);
+
+export const CAMERA_DETAIL_CAPS = Object.freeze([
+  null,
+  Object.freeze({ maxBitrate: 144000, maxFramerate: 12, scaleResolutionDownBy: 2.5 }),
+  Object.freeze({ maxBitrate: 450000, maxFramerate: 20, scaleResolutionDownBy: 1.75 }),
+  Object.freeze({ maxBitrate: 1050000, maxFramerate: 30, scaleResolutionDownBy: 1.25 }),
+  Object.freeze({ maxBitrate: 2200000, maxFramerate: 30, scaleResolutionDownBy: 1 }),
+]);
+
+export const SCREEN_TIER_CAPS = Object.freeze([
+  null,
+  Object.freeze({ maxBitrate: 150000, maxFramerate: 2 }),
+  Object.freeze({ maxBitrate: 400000, maxFramerate: 3 }),
+  Object.freeze({ maxBitrate: 800000, maxFramerate: 5 }),
+  Object.freeze({ maxBitrate: 1200000, maxFramerate: 5 }),
+]);
+
+/**
+ * Pure single-owner MediaBudget verdict produced from an immutable snapshot.
+ * Preserves the exact numerical policy (cap tables, 24k base, speech priority,
+ * screen-share split) while resolving competing override contradictions with
+ * explicit, mutually exclusive precedence:
+ *   tier 0 (audio-only) > slideMode > thumbnail > probing > normal/bounded/detail.
+ */
+export function computeMediaBudget(snapshot) {
+  const {
+    target = 0,
+    audioTier = 0,
+    audioCap = AUDIO_TIER_BPS[0],
+    ptime = 20,
+    fec = true,
+    dtx = false,
+    improve = false,
+    extraBps = 0,
+    videoCap = null,
+    boundedFps = BOUNDED_CAMERA_GEOMETRY.maxFramerate,
+    wideMotionFps = null,
+    fasterLowCamera = false,
+    upCap = 0,
+    routeCameraLimit = false,
+    upResidual = false,
+    thumbnail = false,
+    probing = false,
+    probeRoom = 0,
+    residual = 0,
+    slideMode = false,
+    slideCap = STARTUP_CAMERA_BPS,
+    slideFps = 1,
+    screenOn = false,
+    screenBps = 0,
+    screenReduced = true,
+    previousScreen = 0,
+    availableVideo = null,
+    cameraRoom = 0,
+    priorScreenCameraCap = 0,
+    hidden = false,
+    tunnelHold = false,
+    cameraIntent = true,
+    trackLive = true,
+  } = snapshot || {};
+
+  const tier = Math.max(0, Math.min(CAMERA_TIER_CAPS.length - 1, Math.trunc(Number(target) || 0)));
+  const reasons = [];
+
+  let cam = { ...CAMERA_TIER_CAPS[tier] };
+  let upApplied = false;
+
+  if (tier === 0) {
+    cam = { active: false, maxBitrate: 12000, maxFramerate: 3, scaleResolutionDownBy: 4 };
+    reasons.push("tier-0-audio-only");
+  } else if (slideMode) {
+    // Explicit extreme rural/slide mode takes precedence over detail, probe,
+    // thumbnail and upward-probe overrides so competing paths cannot clobber it.
+    cam = {
+      maxBitrate: slideCap,
+      maxFramerate: slideFps,
+      scaleResolutionDownBy: BOUNDED_CAMERA_GEOMETRY.scaleResolutionDownBy,
+    };
+    reasons.push("slide-mode");
+  } else if (thumbnail) {
+    if (videoCap !== null) {
+      cam = { ...cam, ...BOUNDED_CAMERA_GEOMETRY, maxBitrate: videoCap };
+    }
+    cam.maxFramerate = 2;
+    cam.scaleResolutionDownBy = 6;
+    reasons.push("thumbnail-probe");
+  } else if (probing) {
+    if (videoCap !== null) {
+      cam = { ...cam, ...BOUNDED_CAMERA_GEOMETRY, maxBitrate: videoCap };
+    }
+    cam.maxBitrate = Math.min(probeRoom, cam.maxBitrate, Math.max(STARTUP_CAMERA_BPS, residual + 16000));
+    cam.maxFramerate = 5;
+    cam.scaleResolutionDownBy = 4;
+    reasons.push("bounded-probe");
+  } else {
+    const extra = CAMERA_DETAIL_CAPS[tier];
+    const nextFloor = VIDEO_TIER_FLOOR_BPS[tier + 1];
+    if (improve && extra) {
+      Object.assign(cam, extraBps >= extra.maxBitrate ? extra : {}, { maxBitrate: extraBps });
+      if (nextFloor && extraBps >= 0.66 * nextFloor && CAMERA_TIER_CAPS[tier + 1]) {
+        Object.assign(cam, {
+          maxFramerate: CAMERA_TIER_CAPS[tier + 1].maxFramerate,
+          scaleResolutionDownBy: CAMERA_TIER_CAPS[tier + 1].scaleResolutionDownBy,
+        });
+      }
+      reasons.push("detail-uplift");
+    }
+    if (videoCap !== null) {
+      Object.assign(cam, BOUNDED_CAMERA_GEOMETRY, {
+        maxBitrate: videoCap,
+        maxFramerate: boundedFps,
+        scaleResolutionDownBy:
+          wideMotionFps !== null || (videoCap < 80000 && fasterLowCamera)
+            ? 5
+            : BOUNDED_CAMERA_GEOMETRY.scaleResolutionDownBy,
+      });
+      reasons.push("bounded-camera");
+    }
+    upApplied = Boolean(
+      upCap > 0 && !routeCameraLimit && tier === 1 && !improve && (videoCap === null || upResidual)
+    );
+    if (upApplied) {
+      cam.maxBitrate = Math.max(cam.maxBitrate, upCap);
+      reasons.push("upward-probe");
+    }
+    if (reasons.length === 0) reasons.push(`tier-${tier}`);
+  }
+
+  const baseCameraBps = cam.maxBitrate;
+  const effectiveScreenBps = screenOn && tier > 0 ? Math.max(0, Math.floor(screenBps)) : 0;
+  const cameraCap = screenOn
+    ? Math.min(
+        Math.round(baseCameraBps / 2),
+        availableVideo === null
+          ? Math.max(0, priorScreenCameraCap)
+          : Math.max(0, Math.min(cameraRoom, availableVideo - (screenReduced ? effectiveScreenBps : previousScreen)))
+      )
+    : baseCameraBps;
+  if (screenOn) reasons.push(tier === 0 ? "screen-paused-audio-only" : "screen-share-split");
+
+  const cameraActive = Boolean(
+    !hidden && !tunnelHold && tier !== 0 && cameraCap > 0 && trackLive && cameraIntent
+  );
+  if (hidden) reasons.push("tab-hidden");
+  if (tunnelHold) reasons.push("tunnel-hold");
+
+  const screenTierCap = SCREEN_TIER_CAPS[tier];
+  const screenActive = Boolean(screenOn && tier > 0 && effectiveScreenBps > 0 && screenTierCap);
+
+  return Object.freeze({
+    audio: Object.freeze({
+      tier: audioTier,
+      maxBitrate: audioCap,
+      priority: "high",
+      networkPriority: "high",
+      ptime,
+      fec: Boolean(fec),
+      dtx: Boolean(dtx),
+    }),
+    camera: Object.freeze({
+      tier,
+      active: cameraActive,
+      baseMaxBitrate: baseCameraBps,
+      maxBitrate: cameraCap,
+      maxFramerate: cam.maxFramerate,
+      scaleResolutionDownBy: cam.scaleResolutionDownBy,
+      priority: "low",
+      networkPriority: "low",
+    }),
+    screen: Object.freeze({
+      tier,
+      active: screenActive,
+      maxBitrate: screenActive ? effectiveScreenBps : 0,
+      maxFramerate: screenActive ? screenTierCap.maxFramerate : null,
+      scaleResolutionDownBy: 1,
+      priority: "medium",
+      networkPriority: "medium",
+      degradationPreference: "maintain-resolution",
+    }),
+    upApplied,
+    reasons: Object.freeze(reasons),
+  });
+}
+
+/**
+ * Pure single-owner verdict for immediate camera intent changes (pause,
+ * visibility/tunnel restore, startup prime, verification bound).
+ * Returns both the camera encoding spec and any synchronized arbiterStatePatch
+ * so camera intent transitions can never desync arbiterState from applied caps.
+ */
+export function computeCameraIntentBudget({
+  paused = false,
+  pauseFor = false,
+  restore = false,
+  primeStartup = false,
+  boundForVerification = false,
+  currentQuality = null,
+  trackLive = true,
+  cameraIntent = true,
+} = {}) {
+  const on = Boolean(!paused && !pauseFor && trackLive && cameraIntent && (currentQuality !== 0 || restore));
+  const boundedGeometry = Boolean(primeStartup || boundForVerification || restore);
+  const primeFps = primeStartup && !boundForVerification ? STARTUP_MOTION_FPS : STARTUP_CAMERA_FPS;
+  const clampStrict = Boolean((primeStartup || boundForVerification) && !restore);
+  const reasons = [];
+  if (paused) reasons.push("paused-guard");
+  if (pauseFor) reasons.push("verification-pause");
+  if (restore) reasons.push("resume-base");
+  if (primeStartup) reasons.push("startup-prime");
+  if (boundForVerification) reasons.push("verification-bound");
+  if (!reasons.length) reasons.push(on ? "camera-intent-on" : "camera-intent-off");
+
+  const camera = {
+    active: on,
+    priority: "low",
+    networkPriority: "low",
+  };
+  if (boundedGeometry) {
+    camera.maxBitrate = STARTUP_CAMERA_BPS;
+    camera.maxFramerate = primeFps;
+    camera.scaleResolutionDownBy = BOUNDED_CAMERA_GEOMETRY.scaleResolutionDownBy;
+  }
+
+  let arbiterStatePatch = null;
+  if (paused) {
+    arbiterStatePatch = Object.freeze({ mode: Mode.HOLD, tier: 0, cap: 0, fps: 0, reason: "paused-guard" });
+  } else if (restore && on) {
+    arbiterStatePatch = Object.freeze({
+      mode: Mode.BASE,
+      tier: 1,
+      cap: STARTUP_CAMERA_BPS,
+      fps: STARTUP_CAMERA_FPS,
+      reason: "resume-base",
+    });
+  }
+
+  return Object.freeze({
+    on,
+    camera: Object.freeze(camera),
+    preserveActive: Boolean(boundForVerification),
+    clampStrict,
+    arbiterStatePatch,
+    reasons: Object.freeze(reasons),
+  });
+}
+
+export {
+  MediaApplier,
+  applySenderEncoding,
+  computeLayerDesired,
+  encodingsMatch,
+} from "./media_applier.js";
+export {
+  buildCameraEncodingSpec,
+  buildScreenEncodingSpec,
+  requestFrameRecovery,
+  syncHardwareEncoderBudget,
+  selectTemporalLayer,
+} from "./video_controller.js";
+export {
+  RecoveryController,
+  RecoveryLayer,
+  DEFAULT_LAYER_LIMITS,
+  ESCALATION_CHAIN,
+} from "./recovery_controller.js";
