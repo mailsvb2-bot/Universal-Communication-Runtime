@@ -53,6 +53,8 @@ test('manual start, exact original source point, allowlisted typed values, no tr
     downlinkIntervalPresent:true,downlinkExpected:50,downlinkLost:2,downlinkIntervalMatches:false,subscriberPostPause:false,
     receiverId:'SUPERSECRET',serial:'SUPERSECRET'});
   trace.point('speechPauseEvidence',{speechPauseReason:'SUPERSECRET'});
+  trace.point('floorOwnerEligibility',{floorContextReject:'SUPERSECRET',floorAnchorReject:'SUPERSECRET',floorRetireReason:'SUPERSECRET',mid:'SUPERSECRET'});
+  trace.point('encoderStatsCandidate',{candidateActiveKnown:'SUPERSECRET',candidateInactive:7,candidateCameraMidMatches:'SUPERSECRET',ssrc:'SUPERSECRET'});
   trace.point('floorOwnerObserved',{ownerPhase:'active',floorOwnerStatus:'unobserved',speechOwnerContext:true,ownerAgeMs:1000,provedFps:10,ownerAnchor:true,publisherGeneration:'SUPERSECRET'});
   trace.point('floorOwnerCommitted',{ownerPhase:'speech',ownerAgeMs:0,provedFps:10,enteringAudioOnly:true,pausedSpeechCamera:true,cameraSettled:true,targetTier:0,ownerAnchor:true,veto:'local-speech'});
   trace.point('cadenceEvidence',{visualMode:'constrained-return',cadenceBlock:'speech-report',priorAppliedFps:5,chosenFps:10,roomFps:15,receiptCurrent:true,returnCadence:10,wireFits:true,trackId:'SUPERSECRET',sourceProduction:'current',deliveryQuality:'loss',sourceObservedFps:13,primedPriorAppliedFps:12,primedRetentionCeiling:10,sourceEncodedAdvanced:true,sourceSealedAdvanced:true,deliveryReportFresh:true,primedRepairRetained:true});
@@ -100,6 +102,9 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   assert.equal(pauses[0].receiverId,undefined);assert.equal(pauses[0].serial,undefined);
   for(const [row,anchor] of [[boundary,'const boundaryLossHold=speechBoundaryState.hold;'],[pauses[0],'const speechPauseReady=speechPauseProof.ok;']])
     assert.equal(row.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf(anchor)).split('\n').length);
+  const malformedFloor=out.rows.find(r=>r.event==='floorOwnerEligibility'),malformedCandidate=out.rows.find(r=>r.event==='encoderStatsCandidate');
+  for(const key of ['floorContextReject','floorAnchorReject','floorRetireReason','mid'])assert.equal(malformedFloor[key],undefined);
+  for(const key of ['candidateActiveKnown','candidateInactive','candidateCameraMidMatches','ssrc'])assert.equal(malformedCandidate[key],undefined);
   const observed=out.rows.find(r=>r.event==='floorOwnerObserved'),committed=out.rows.find(r=>r.event==='floorOwnerCommitted'),cadences=out.rows.filter(r=>r.event==='cadenceEvidence');
   assert.equal(observed.ownerPhase,'active');assert.equal(observed.floorOwnerStatus,'unobserved');assert.equal(observed.provedFps,10);
   assert.equal(observed.publisherGeneration,undefined);assert.equal(committed.ownerPhase,'speech');assert.equal(committed.pausedSpeechCamera,true);
@@ -171,10 +176,21 @@ test('actual generated encoder, publisher and independent return predicates expl
   const observation=readFileSync(join(d,'media_rtp_observation.js'),'utf8');
   vm.runInNewContext(observation,c);
   const observer=c.ucrCreateRtpObservation({readE2ee:()=>({}),readIce:()=>"connected",isDirect:()=>true,hasLiveScreen:()=>false});
-  const actual=observer.collect([
-    {type:'outbound-rtp',kind:'video',id:'SUPERSECRET-encoder',ssrc:987654321,framesEncoded:12},
-    {type:'outbound-rtp',kind:'video',id:'SUPERSECRET-second',ssrc:123456789,framesEncoded:10}],tick,null,1);
-  assert.equal(actual.cur.primeVideoSender,null);
+  const camera={track:{kind:'video',enabled:true,muted:false,readyState:'live'}};
+  const screen={__ucrScreen:true,track:{kind:'video',enabled:true,muted:false,readyState:'live'}};
+  const transceivers=[{sender:screen,mid:'SUPERSECRET-screen-mid'},{sender:camera,mid:'SUPERSECRET-camera-mid'}];
+  Object.assign(c,{pc:{getSenders:()=>[screen,camera],getTransceivers:()=>transceivers},observation:observer,
+    stats:[
+      {type:'outbound-rtp',kind:'video',id:'SUPERSECRET-encoder',ssrc:987654321,framesEncoded:12,active:true,mid:'SUPERSECRET-camera-mid'},
+      {type:'outbound-rtp',kind:'video',id:'SUPERSECRET-second',ssrc:123456789,framesEncoded:10,active:false,mid:'SUPERSECRET-screen-mid'},
+      {type:'outbound-rtp',kind:'video',id:'SUPERSECRET-retired',ssrc:123456790,framesEncoded:3}],now:tick,prev:null,quality:1});
+  // Run the real generated collection invocation: MID relationship uses the
+  // same live-camera selector as adaptNativeSender and never reaches output.
+  const call=part('const {cur,seenReports,videoRtp,hasRelayCandidate,bestDelta}=observation.collect(', 'const transport=ucrSelectedIceTransport(stats);');
+  vm.runInNewContext('{'+call+';this.result=cur;}',c);
+  assert.equal(c.result.primeVideoSender,null);
+  transceivers.push({sender:camera,mid:'SUPERSECRET-ambiguous-mid'});
+  c.stats=[c.stats[0]];vm.runInNewContext('{'+call+';this.result=cur;}',c);
   const sourceProof=part('const visualObservation=mediaArbiter.readVisualCadenceObservation(', '// Existing clean-delivery rewards');
   const row={hasEncodedCounter:true,primeVideoSender:'SUPERSECRET-source',visualEpoch:1,visualActivation:1,pair:'succeeded',dtls:'connected',framesEncoded:12,sealedVideo:12};
   Object.assign(c,{prev:{...row,at:1000},cur:{...row,framesEncoded:24,sealedVideo:25,vRemoteLoss:.109375,vRemoteFresh:true,primeVideoSender:null},
@@ -194,8 +210,30 @@ test('actual generated encoder, publisher and independent return predicates expl
   c.now=5000;c.cur.aRemoteFresh=false;c.vfProvedEcho=true;tick++;vm.runInNewContext('{'+streak+gate+'}',c);
   c.now=6000;c.cur.aRemoteLoss=.10;c.accumulateVoiceProof=false;c.voiceFirstCandidate=false;c.baseReturnAt=5000;c.baseReturnProof={reports:4,since:1000,reportAt:5000};tick++;
   vm.runInNewContext('{'+streak+gate+'}',c);
+  // Actual floor owner gate, with authentic scope-status policy. A motion
+  // receipt may allow ordinary video but cannot mint a publisher-scoped anchor.
+  const floorGate=part('const speechPauseScope={', 'const decisionContextReasons=routeContext.reasons;');
+  const gather={},track=camera.track,publisherReceipt={publisherGeneration:7n,publisherEpoch:9n};
+  Object.assign(c,{canonicalTrack:track,canonicalLiveSender:camera,cur:{audioSender:'SUPERSECRET-audio',videoSender:'SUPERSECRET-video',audioReceiver:'SUPERSECRET-receiver',pair:'succeeded'},
+    prev:{at:5000},selectedPairId:'SUPERSECRET-pair',repaired:null,parameterEpoch:1,currentGather:()=>gather,
+    receipt:publisherReceipt,cameraTrackOwned:true,routeContext:{physicalConnected:true,verifiedRoute:true},
+    configuredTracks:new Map(),cameraDirty:false,qualityProbing:false,smallPicture:false,quality:1,qualityVideoCap:24000,startupCameraBps:24000,
+    canonicalFlowing:true,canonicalSpeechHealthy:true,canonicalWireRawOk:true,deliveryEvidence:{source:'motion',publisherCurrent:false},
+    health:{audio:{queuePressure:false}},floorLifecycle:null,qualityVideoFps:10});
+  const runFloor=()=>vm.runInNewContext('{'+floorGate+'}',c);
+  runFloor();assert.equal(c.floorLifecycle,null);
+  c.configuredTracks.set(camera,track);runFloor();assert.equal(c.floorLifecycle,null);
+  c.deliveryEvidence={source:'publisher',publisherCurrent:true};runFloor();assert.equal(c.floorLifecycle.kind,'active');
+  c.cameraTrackOwned=false;runFloor();assert.equal(c.floorLifecycle,null);
   c.__ucrFieldTrace.stop();const out=c.__ucrFieldTrace.exportTrace(), rows=event=>Array.from(out.rows).filter(r=>r.event===event);
-  const stats=rows('encoderStatsCandidate');assert.deepEqual(stats.map(x=>[x.candidateIdentityKnown,x.multipleEncoderCandidates]),[[true,false],[true,true]]);
+  const stats=rows('encoderStatsCandidate');assert.deepEqual(stats.map(x=>[x.candidateIdentityKnown,x.multipleEncoderCandidates]),[[true,false],[true,true],[true,true],[true,false]]);
+  assert.deepEqual(stats.map(x=>[x.candidateActiveKnown,x.candidateInactive,x.candidateMidKnown,x.cameraMidKnown,x.candidateCameraMidMatches]),[
+    [true,false,true,true,true],[true,true,true,true,false],[false,false,false,true,false],[true,false,true,false,false]]);
+  const floor=rows('floorOwnerEligibility');
+  assert.deepEqual(floor.map(x=>[x.floorContextReject,x.floorAnchorReject,x.floorRetireReason]),[
+    ['not-configured','owner-context','none'],['none','publisher','none'],['none','none','none'],['camera-owner','owner-context','owner-context']]);
+  assert.equal(floor[1].deliverySource,'motion');assert.equal(floor[3].ownerPhase,'active');
+  assert.deepEqual(rows('floorOwnerObserved').map(x=>x.ownerAnchor),[false,false,true,false]);
   const source=rows('visualSourceProof');assert.equal(source[0].encoderIdentityKnown,false);assert.equal(source[0].priorEncoderIdentityKnown,true);
   assert.equal(source[0].encodedDeltaValid,true);assert.equal(source[0].sealedDeltaValid,true);assert.equal(source[0].encoderComparable,false);assert.equal(source[0].sourceProduction,'recent');
   assert.equal(source[1].encoderComparable,true);assert.equal(source[1].sourceProduction,'current');assert.equal(source[1].sourceEncodedAdvanced,true);
@@ -204,7 +242,7 @@ test('actual generated encoder, publisher and independent return predicates expl
   assert.deepEqual(before.map(x=>x.voiceFirstReports),[0,1,2,3,4,4]);assert.deepEqual(after.map(x=>x.voiceFirstReports),[1,2,3,4,4,0]);
   assert.deepEqual(gates.slice(0,4).map(x=>x.resumeBase),[false,false,false,true]);assert.equal(gates[3].voiceFirstElapsedMs,3000);
   assert.equal(after[4].echoOnly,true);assert.equal(after[4].reportCountEligible,false);assert.equal(before[5].keepReturnProof,false);assert.equal(gates[5].resumeBase,false);
-  const anchors={encoderStatsCandidate:'const id=typeof r.id==="string"&&Number.isInteger(r.ssrc)?r.id+":"+r.ssrc:null;',visualSourceProof:'videoLoss:cur.vRemoteLoss,videoReportFresh:cur.vRemoteFresh});',
+  const anchors={floorOwnerEligibility:'const floorOwnerStatus=mediaArbiter.speechPauseScopeStatus(floorLifecycle,speechPauseScope,now);',encoderStatsCandidate:'const id=typeof r.id==="string"&&Number.isInteger(r.ssrc)?r.id+":"+r.ssrc:null;',visualSourceProof:'videoLoss:cur.vRemoteLoss,videoReportFresh:cur.vRemoteFresh});',
     primedDeliveryProof:'primedPartial.at>=primedPublisher.at&&primedPartial.at-primedPartial.since>=150&&primedPartial.at-primedPartial.since<=450;',
     returnStreakBefore:'now>=baseReturnProof.reportAt&&now-baseReturnProof.reportAt<=2400;',returnStreakAfter:'}else if(accumulateVoiceProof&&vfProvedEcho&&voiceFirstSince>0){',
     returnGate:'(!calmRepairEcho||voiceFirstPicture||vfProvedEcho)&&(!repairProofNeeded||currentRepairProof);'};

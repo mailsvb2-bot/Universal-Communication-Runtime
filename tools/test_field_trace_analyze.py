@@ -340,6 +340,49 @@ class TraceReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid browser event"):
                 browser_trace(path, "A")
 
+    def test_camera_mid_relationship_and_floor_rejection_are_content_free(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            data = json.loads(path.read_text())
+            for name in ("transport_route.js", "media_recovery.js", "media_audio.js", "media_devices.js", "media_visual.js", "media_peer.js", "media_rtp_observation.js"):
+                data["originalSources"][name] = {"lines": 100, "sha256": "d"*64}
+            for row in data["rows"]:
+                if row["event"] == "framePresented":
+                    row["source"] = {"file": "media_visual.js", "line": 12, "column": 2}
+            session_source = {"file": "webrtc_session.js", "line": 12, "column": 2}
+            observation_source = {"file": "media_rtp_observation.js", "line": 12, "column": 2}
+            data["rows"].extend([
+                {"n": 7, "ms": 750, "event": "encoderStatsCandidate", "source": observation_source,
+                 "candidateActiveKnown": True, "candidateInactive": False, "candidateMidKnown": True,
+                 "cameraMidKnown": True, "candidateCameraMidMatches": True, "mid": "SECRET", "ssrc": 987654321},
+                {"n": 8, "ms": 760, "event": "encoderStatsCandidate", "source": observation_source,
+                 "candidateActiveKnown": "SECRET", "candidateInactive": 7, "candidateCameraMidMatches": "SECRET"},
+                {"n": 9, "ms": 770, "event": "floorOwnerEligibility", "source": session_source,
+                 "floorContextReject": "not-configured", "floorAnchorReject": "owner-context", "floorRetireReason": "none",
+                 "deliverySource": "motion", "sender": "SECRET"},
+                {"n": 10, "ms": 780, "event": "floorOwnerEligibility", "source": session_source,
+                 "floorContextReject": "SECRET", "floorAnchorReject": "SECRET", "floorRetireReason": "SECRET"},
+            ])
+            path.write_text(json.dumps(data))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertEqual(rows[-4]["values"]["candidateCameraMidMatches"], True)
+            self.assertEqual(rows[-4]["values"]["candidateInactive"], False)
+            self.assertNotIn("mid", rows[-4]["values"])
+            self.assertNotIn("ssrc", rows[-4]["values"])
+            self.assertEqual(rows[-3]["values"], {})
+            self.assertEqual(rows[-2]["values"]["floorContextReject"], "not-configured")
+            self.assertEqual(rows[-2]["values"]["floorAnchorReject"], "owner-context")
+            self.assertEqual(rows[-2]["values"]["floorRetireReason"], "none")
+            self.assertNotIn("sender", rows[-2]["values"])
+            self.assertEqual(rows[-1]["values"], {})
+            for source in (None, observation_source):
+                data["rows"][-1]["source"] = source
+                path.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, "camera predicate outside"):
+                    browser_trace(path, "A")
+
     def test_exact_sources_both_directions_gap_and_no_private_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
