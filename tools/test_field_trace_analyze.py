@@ -128,6 +128,34 @@ class TraceReviewTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 browser_trace(path, "A")
 
+    def test_camera_predicate_provenance_and_typed_streak(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            original = json.loads(path.read_text())
+            original["rows"].extend([
+                {"n": 7, "ms": 750, "event": "visualSourceProof", "source": {"file": "webrtc_session.js", "line": 12, "column": 2},
+                 "encoderIdentityKnown": False, "encoderComparable": False, "sourceProduction": "recent", "primeVideoSender": "secret"},
+                {"n": 8, "ms": 751, "event": "primedDeliveryProof", "source": {"file": "webrtc_session.js", "line": 13, "column": 2},
+                 "partialReceived": 12, "partialSent": 13, "partialLossless": False, "publisherEpoch": "secret"},
+                {"n": 9, "ms": 752, "event": "returnGate", "source": {"file": "webrtc_session.js", "line": 14, "column": 2},
+                 "voiceFirstReports": 4, "voiceFirstElapsedMs": 3000, "resumeBase": True, "reportCountEligible": True, "reportSerial": "secret"}])
+            path.write_text(json.dumps(original))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertFalse(rows[-3]["values"]["encoderComparable"])
+            self.assertEqual(rows[-2]["values"]["partialReceived"], 12)
+            self.assertEqual(rows[-1]["values"]["voiceFirstReports"], 4)
+            self.assertTrue(rows[-1]["values"]["resumeBase"])
+            self.assertNotIn("primeVideoSender", rows[-3]["values"])
+            self.assertNotIn("publisherEpoch", rows[-2]["values"])
+            self.assertNotIn("reportSerial", rows[-1]["values"])
+            for invalid in (None, {"file": "media_arbiter.js", "line": 14, "column": 2}):
+                original["rows"][-1]["source"] = invalid
+                path.write_text(json.dumps(original))
+                with self.assertRaises(ValueError):
+                    browser_trace(path, "A")
+
     def test_failed_call_observation_marker_cannot_claim_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
