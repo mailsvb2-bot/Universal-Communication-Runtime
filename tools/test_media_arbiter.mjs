@@ -187,6 +187,22 @@ assert.ok(expanded.payloadBps>=24000&&expanded.payloadBps<=100000);assert.equal(
 assert.equal(expanded.wire.requiredBps,expanded.wire.voiceBps+expanded.wire.payloadBps+expanded.wire.framingBps+expanded.wire.repairReserveBps);
 const wideHold=planVisualCadence({...wide,receiveHold:true});
 assert.equal(wideHold.wideFps,null);assert.equal(wideHold.payloadBps,24000);assert.ok(wideHold.lowFps<=6);
+// Observed clean direct route had an applied 64k residual picture at 5fps
+// because the cadence owner accepted exactly24k or >=80k, despite full
+// wire headroom for 15fps. The residual interval must not be a dead zone.
+const residualBudget=createCameraWireBudget({bwe:281316,voiceReserveBps:114240,overheadPerFrameBps:2560});
+const residual=planVisualCadence({...wide,budget:residualBudget,payloadBps:64000,boundedPicture:true});
+assert.equal(residual.wideFps,15);assert.equal(residual.payloadBps,64000);assert.equal(residual.wire.fits,true);
+assert.equal(residual.wire.requiredBps,220640);
+// A measured clean residual can buy only the cadence it actually fits.
+// This includes a paid 5–8fps fallback, with no silent 24k assumptions.
+const lowerResidual=planVisualCadence({...wide,payloadBps:64000,boundedPicture:true,budget:createCameraWireBudget({bwe:180000,voiceReserveBps:100000,overheadPerFrameBps:2560})});
+assert.ok(lowerResidual.wideFps>=5&&lowerResidual.wideFps<=8);
+assert.ok(lowerResidual.payloadBps>=24000&&lowerResidual.payloadBps<64000);assert.equal(lowerResidual.wire.fits,true);
+const noResidualProof=planVisualCadence({...wide,budget:residualBudget,payloadBps:64000,boundedPicture:true,wideAdmitted:false});
+assert.equal(noResidualProof.wideFps,null);assert.equal(noResidualProof.lowFps,5);
+const residualHold=planVisualCadence({...wide,budget:residualBudget,payloadBps:64000,boundedPicture:true,receiveHold:true});
+assert.equal(residualHold.wideFps,null);assert.equal(residualHold.payloadBps,24000);assert.ok(residualHold.lowFps<=6);
 const paused=planVisualCadence({...wide,target:0,baseAdmitted:true,wideAdmitted:true});
 assert.equal(paused.wideFps,null);assert.equal(paused.lowFps,5);assert.equal(paused.wire,null);assert.equal(paused.recovery,null);
 const unknown=planVisualCadence({...planInput,budget:createCameraWireBudget({bwe:NaN,voiceReserveBps:115200,overheadPerFrameBps:2560}),startupAdjustment:true});

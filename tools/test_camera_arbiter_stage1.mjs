@@ -3035,6 +3035,63 @@ await check("R21 a current lossy video RR must not double an earned repair inter
   }
 });
 
+await check("R21 an admitted clean residual picture must not fall through the 24k–80k cadence gap",async()=>{
+  const s=makeHarness(240000);s.rtt=.001;s.responses=1;
+  s.c.ucrRtpReceipt=()=>({version:8,flowing:12,at:s.now,publisherGeneration:1n,publisherEpoch:1n,
+    fast:{windows:3,sent:38,received:38,since:s.now-750,at:s.now-40},
+    publisherMotion:{sent:38,received:38,since:s.now-800,at:s.now-40}});
+  await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+  await s.step(8,st=>{st.responses++;s.e2ee.openedVideo+=9;});
+  await s.step(3,st=>{st.bwe=210000;st.responses++;s.e2ee.openedVideo+=9;});
+  const q=H(s).quality;
+  assert.equal(q.target,1);assert.ok(q.videoCapBps>=24000&&q.videoCapBps<80000,"expected residual cap "+q.videoCapBps);
+  assert.ok(q.videoFps>=10,"clean residual camera fell to "+q.videoFps+"fps: "+JSON.stringify(q.cadenceProof));
+  assert.equal(q.cadenceProof.wirePlan.fits,true);
+});
+
+await check("R21 first verified route can retain a paid old picture through a missing publisher interval, not a deficit",async()=>{
+  for(const mode of ["missing","deficit","partial-deficit","malformed","no-consent","wrong-route","old-proof","local-harm","changed-sender","off","recovered-next","repeated"]){
+    const s=makeHarness(270000);s.rtt=.181;s.responses=1;
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{s.e2ee.openedVideo+=9;});
+    assert.equal(H(s).quality.videoCapBps,24000,mode+" initial camera");
+    s.c.restarting={ice:true,phase:"verify"};
+    await s.step(2,st=>{st.reportTimestamp=102000;s.e2ee.openedVideo+=7;});
+    s.c.restarting=false;
+    s.pc.__ucrRecoveredPath={at:s.now-400,pairId:mode==="wrong-route"?"old":"p",kind:"handover"};
+    if(mode==="old-proof")s.pc.__ucrRecoveredPath.at=s.now-2000;
+    s.c.ucrRtpReceipt=()=>({version:8,flowing:12,at:s.now,publisherGeneration:1n,publisherEpoch:1n,
+      ...(mode==="deficit"||mode==="malformed"?{publisherMotion:{sent:38,received:mode==="deficit"?30:40,since:s.now-500,at:s.now-100}}:{}),
+      ...(mode==="partial-deficit"?{motionSample:{sent:13,received:11,since:s.now-400,at:s.now-100}}:{})});
+    if(mode==="changed-sender"){
+      const stats=s.pc.getStats;s.pc.getStats=async()=>{const r=await stats();r.get("ov").id="different";return r;};
+    }
+    if(mode==="off"){
+      s.c.ucrNativeCameraIntent=()=>false;
+      await s.c.window.__ucrApplyNativeCameraIntent();
+    }
+    const current=st=>{st.bwe=242000;st.pair="succeeded";st.remoteLoss=10/256;st.reportTimestamp=st.now;
+      st.remoteLost+=2;st.videoLoss=12/256;st.videoLost+=1;st.localLost=(st.localLost||0)+3;st.aIn-=3;
+      st.concealed+=2400;s.e2ee.openedVideo+=8;if(mode!=="no-consent")st.responses++;
+      if(mode==="local-harm")st.jbMsPerTick=350;};
+    await s.step(1,current);
+    const q=H(s).quality;
+    if(mode==="missing"||mode==="repeated"||mode==="recovered-next"){
+      assert.equal(q.target,1,mode+" "+JSON.stringify(q.cameraArbiter));
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cadenceProof.wirePlan.fits,true);
+      if(mode==="recovered-next")s.c.ucrRtpReceipt=()=>({version:8,flowing:12,at:s.now,publisherGeneration:1n,publisherEpoch:1n,
+        publisherMotion:{sent:38,received:37,since:s.now-800,at:s.now-100}});
+      await s.step(1,current);
+      assert.notEqual(q.cameraArbiter.reason,"hold-verified-receipt-gap","one old-camera window cannot rearm");
+      assert.equal(q.target,mode==="recovered-next"?1:0,"return must follow independently recovered receipt, not prior grace");
+    }else{
+      assert.notEqual(q.cameraArbiter?.reason,"hold-verified-receipt-gap",mode);
+      assert.equal(q.target,0,mode+" must not preserve the camera");
+    }
+  }
+});
+
 await check("R20 directional quorum never treats reverse playout as proof of remote speech", async () => {
   const clean = {
     transportOk:true,localHealthy:true,receiveLossRatio:0,receivePressure:false,
