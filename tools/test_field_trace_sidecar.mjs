@@ -578,3 +578,39 @@ test('generated trace is inert in full sender control journey and normal health'
     env:{...process.env,UCR_CLIENT_HTML:join(d,'client.html')},encoding:'utf8',timeout:120000});
   assert.match(run,/ok +camera encoder trace never changes actual sender parameters or normal health/);
 });
+
+test("actual final ledger trace distinguishes degraded sender commit from delivery and excludes identities",t=>{
+  const d=generate(t),diag=readFileSync(join(d,'media_diagnostics.js'),'utf8'),session=readFileSync(join(d,'webrtc_session.js'),'utf8');
+  const sidecar=diag.slice(diag.lastIndexOf(';(()=>{',diag.indexOf('// Generated test-only build.')));
+  const ctx={performance:{now:()=>1000},document:{getElementById:()=>null},window:{},setInterval:()=>1,clearInterval(){}};
+  vm.runInNewContext(sidecar,ctx);
+  const trace=ctx.__ucrFieldTrace;trace.start();
+  Object.assign(ctx,{health:{quality:{cadenceProof:{wireClassification:"degraded-unfit",wirePlanState:"requested",
+    wirePlan:{fits:false,share:.85,voiceBps:135328,payloadBps:16000,framingBps:5120,repairReserveBps:4000,
+      availableBps:147351.75,requiredBps:160448,headroomBps:-13096.25,trackId:"SUPERSECRET"},recoveryEstimate:null}}},
+    caps:[{}, {maxFramerate:2}],target:1,cameraSettled:true,same:true,cameraDirty:false});
+  const run=(anchor,event,prefix="")=>{
+    const start=session.indexOf(anchor),hook=session.indexOf(';globalThis.__ucrFieldTrace?.point("'+event+'"',start);
+    assert.ok(start>=0&&hook===start+anchor.length);
+    const end=session.indexOf('});',hook)+3;
+    vm.runInNewContext(prefix+session.slice(start,end),ctx);
+  };
+  run('health.quality.cadenceProof.wirePlanState=same?"retained-parameters":"deferred";','cameraWireRetained');
+  run('health.quality.cadenceProof.wirePlanState="deferred";','cameraWireDeferred');
+  run('"retired":cameraSettled?"accepted-parameters":"unapplied";','cameraWireSettled','health.quality.cadenceProof.wirePlanState=cameraDirty?');
+  run('health.quality.cadenceProof.wirePlanState="retired";','cameraWireRetired');
+  run('health.quality.cadenceProof.wirePlanState="unapplied";','cameraWireFailed');
+  trace.point("cameraWireFailed",{wireClassification:"SUPERSECRET",wirePlanState:"SUPERSECRET",wirePayloadBps:"SUPERSECRET",trackId:"SUPERSECRET"});
+  trace.stop();const out=trace.exportTrace(),rows=out.rows.filter(r=>r.event.startsWith('cameraWire'));
+  assert.deepEqual(Array.from(rows,r=>r.wirePlanState),["retained-parameters","deferred","accepted-parameters","retired","unapplied",undefined]);
+  for(const row of rows.slice(0,5)){
+    assert.equal(row.wireClassification,"degraded-unfit");assert.equal(row.wireFits,false);
+    assert.equal(row.wirePayloadBps,16000);assert.equal(row.wireFps,2);assert.equal(row.wireFramingBps,5120);
+    assert.equal(row.wireRepairBps,4000);assert.equal(row.wireAvailableBps,147351.75);
+    assert.equal(row.wireHeadroomBps,-13096.25);assert.equal(row.voiceReserveBps,135328);
+    assert.equal(row.wire,160448);assert.equal(row.repairEstimateMs,undefined);
+    assert.equal(row.source.file,'webrtc_session.js');assert.equal(row.trackId,undefined);
+  }
+  assert.equal(rows[5].wireClassification,undefined);assert.equal(rows[5].wirePayloadBps,undefined);
+  assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET/);
+});

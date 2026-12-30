@@ -340,6 +340,37 @@ class TraceReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid browser event"):
                 browser_trace(path, "A")
 
+    def test_final_wire_ledger_is_typed_source_bound_and_not_delivery_proof(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            data = json.loads(path.read_text())
+            source = {"file": "webrtc_session.js", "line": 10, "column": 1}
+            data["rows"].extend([
+                {"n": 7, "ms": 750, "event": "cameraWireSettled", "source": source,
+                 "wireClassification": "degraded-unfit", "wirePlanState": "accepted-parameters",
+                 "wireFits": False, "wirePayloadBps": 16000, "wireFps": 2, "wireFramingBps": 5120,
+                 "wireRepairBps": 4000, "wireAvailableBps": 147351.75, "wireHeadroomBps": -13096.25,
+                 "voiceReserveBps": 135328, "wire": 160448, "trackId": "SECRET"},
+                {"n": 8, "ms": 751, "event": "cameraWireFailed", "source": source,
+                 "wireClassification": "SECRET", "wirePlanState": "SECRET", "wirePayloadBps": "SECRET"}
+            ])
+            path.write_text(json.dumps(data))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertEqual(rows[-2]["values"]["wireClassification"], "degraded-unfit")
+            self.assertEqual(rows[-2]["values"]["wirePlanState"], "accepted-parameters")
+            self.assertEqual(rows[-2]["values"]["wireFps"], 2)
+            self.assertEqual(rows[-2]["values"]["wireHeadroomBps"], -13096.25)
+            self.assertFalse(rows[-2]["values"]["wireFits"])
+            self.assertNotIn("trackId", rows[-2]["values"])
+            self.assertNotIn("repairEstimateMs", rows[-2]["values"])
+            self.assertEqual(rows[-1]["values"], {})
+            data["rows"][-1]["source"] = None
+            path.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                browser_trace(path, "A")
+
     def test_camera_mid_relationship_and_floor_rejection_are_content_free(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
