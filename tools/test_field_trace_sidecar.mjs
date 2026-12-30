@@ -39,6 +39,8 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   vm.runInNewContext(sidecar,c);const trace=c.__ucrFieldTrace;
   trace.point('cameraDecision',{loss:0});assert.equal(trace.exportTrace().rows.length,0);assert.equal(sets,0);
   trace.start();now+=1.234;trace.point('cameraDecision',{loss:0.0058,tier:0,reason:'motion-sample',remoteReportAgeMs:4000,heldMergePresent:false,downlinkPresent:false,heldMergeBorrowed:false,downlinkRecoveryPresent:false,heldMergeRaw:null,downlinkFraction:null,reportSerial:'SUPERSECRET',token:'SUPERSECRET',ip:'185.100.10.1',network:'bad secret string',bwe:472});
+  trace.point('playoutWindow',{baselinePresent:false,receiverKnown:true,priorReceiverKnown:false,sameReceiver:false,reportAdvanced:false,comparable:false,counterRollback:false,outputCounterAvailable:true,sampledNetEq:false,adapterReady:true,adapterOpenedDelta:41,receivePacketDelta:42,neteqSamplesDelta:48000,neteqEmittedDelta:46000,neteqConcealedDelta:240,sampleElapsedMs:1000,receiverId:'SUPERSECRET',ssrc:'SUPERSECRET'});
+  trace.point('playoutProof',{freshPlayout:true,sampledNetEq:true,adapterOpenedDelta:42,neteqEmittedDelta:46000,neteqSamplesDelta:48000,neteqConcealedDelta:240,concealment:.5,buffer:35});
   trace.diagnostic('Network suspension; secret: SUPERSECRET','lifecycle');
   trace.sample({samples:7,last:{bweKbps:265,rttMs:180,sourceVideoDelta:3,encodedVideoDelta:0,sealedVideoDelta:0,openedVideoDelta:2,openedAudioDelta:45,cameraIntent:true,videoEncodingActive:false,pair:'succeeded',audioReportFresh:true,sfuAudioStallMs:0},audio:{freshPlayout:true,sampledNetEq:true,gapMs:100},quality:{appliedCameraCapBps:16000,videoFps:2,cameraArbiter:{baseVeto:'remote-speech'},videoSendDelayMs:12},video:{decodedFps:5},voice:{measuredWireBps:102522},neteq:{last:{concealedPct:4.68}}});
   assert.equal(trace.mark('wifi-to-mobile','before'),true);
@@ -59,6 +61,10 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   assert.equal(sample.bweKbps,265);assert.equal(sample.rtt,180);assert.equal(sample.captureDelta,3);assert.equal(sample.encodedDelta,0);
   assert.equal(sample.sealedVideoDelta,0);assert.equal(sample.openedAudio,45);assert.equal(sample.cap,16000);assert.equal(sample.reason,'remote-speech');
   assert.equal(sample.measuredWireBps,102522);assert.equal(sample.audioReportFresh,true);assert.equal(sample.phase,'succeeded');
+  const window=out.rows.find(r=>r.event==='playoutWindow'),proof=out.rows.find(r=>r.event==='playoutProof');
+  assert.equal(window.baselinePresent,false);assert.equal(window.receiverKnown,true);assert.equal(window.comparable,false);assert.equal(window.sampleElapsedMs,1000);assert.equal(window.receiverId,undefined);assert.equal(window.ssrc,undefined);
+  assert.equal(proof.freshPlayout,true);assert.equal(proof.neteqEmittedDelta,46000);assert.equal(proof.concealment,.5);
+  for(const [row,anchor] of [[window,'a.gapMs=null;'],[proof,'a.freshPlayout=a.sampledNetEq&&emitted>0&&opened>0&&samples>concealed;']])assert.equal(row.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf(anchor)).split('\n').length);
   const marked=out.rows.filter(r=>r.event==='scenario-marker');
   assert.equal(marked.length,4);assert.ok(marked.every(r=>r.source===null));
   assert.equal(marked[0].markerOrigin,'operator');assert.equal(marked[0].configuredRttMs,null);

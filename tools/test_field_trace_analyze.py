@@ -53,6 +53,31 @@ class TraceReviewTests(unittest.TestCase):
             self.assertNotIn("PRIVATE_TOKEN", json.dumps(timeline))
             self.assertEqual(timeline[0]["timeline_ms"], 0)
 
+    def test_playout_baseline_and_proof_retained_without_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for side in (0, 1):
+                browser_file(directory, side)
+            path = directory / "browser-1.json"
+            original = json.loads(path.read_text())
+            source = original["rows"][1]["source"]
+            original["rows"].extend([
+                {"n": 7, "ms": 750, "event": "playoutWindow", "source": source, "baselinePresent": False,
+                 "receiverKnown": True, "comparable": False, "counterRollback": False,
+                 "sampleElapsedMs": 1000, "neteqEmittedDelta": 46000, "receiverId": "PRIVATE_TOKEN"},
+                {"n": 8, "ms": 900, "event": "playoutProof", "source": source, "freshPlayout": True,
+                 "sampledNetEq": True, "adapterOpenedDelta": 42, "neteqConcealedDelta": 240, "concealment": 0.5},
+            ])
+            path.write_text(json.dumps(original))
+            sfu_file(directory)
+            report, timeline = analyze(directory, same_host=True)
+            window, proof = [row for row in timeline if row["event"] in ("playoutWindow", "playoutProof")]
+            self.assertEqual(window["values"]["baselinePresent"], False)
+            self.assertEqual(window["values"]["neteqEmittedDelta"], 46000)
+            self.assertNotIn("receiverId", window["values"])
+            self.assertEqual(proof["values"]["neteqConcealedDelta"], 240)
+            self.assertEqual(report["browser_B"]["events"]["playoutProof"], 1)
+
     def test_receipt_evidence_is_scoped_and_rejects_noncanonical_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

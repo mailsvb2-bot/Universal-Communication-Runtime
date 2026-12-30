@@ -1146,6 +1146,7 @@ const PUBLISHER_NACK_MAX_TRACKED: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PendingPublisherNack {
+    pub(super) generation: u64,
     pub(super) first_seen: u64,
     pub(super) last_nacked: u64,
     pub(super) attempts: u8,
@@ -1156,6 +1157,7 @@ pub(super) struct PendingPublisherNack {
 /// bounded expiry.
 #[derive(Default)]
 pub(super) struct PublisherNackStream {
+    next_gap_generation: u64,
     pub(super) highest_seq: Option<u16>,
     pub(super) missing: HashMap<u16, PendingPublisherNack>,
 }
@@ -1185,9 +1187,11 @@ impl PublisherNackStream {
             let mut cur = high.wrapping_add(1);
             while cur != seq {
                 if self.missing.len() < PUBLISHER_NACK_MAX_TRACKED {
+                    self.next_gap_generation = self.next_gap_generation.wrapping_add(1);
                     self.missing.insert(
                         cur,
                         PendingPublisherNack {
+                            generation: self.next_gap_generation,
                             first_seen: now,
                             last_nacked: now,
                             attempts: 1,
@@ -1251,7 +1255,58 @@ fn stream_supports_nack(info: &StreamInfo) -> bool {
         .any(|fb| fb.typ.eq_ignore_ascii_case("nack") && fb.parameter.is_empty())
 }
 
-pub(super) type ImmediateNackBatch = (u32, Vec<u16>);
+/// A charged retry belongs to exactly one binding and gap generation.
+pub(super) struct ImmediateNackBatch {
+    pub(super) ssrc: u32,
+    stream: Weak<Mutex<PublisherNackStream>>,
+    pub(super) entries: Vec<(u16, PendingPublisherNack)>,
+}
+
+impl ImmediateNackBatch {
+    pub(super) fn from_selected(
+        ssrc: u32,
+        stream: &Arc<Mutex<PublisherNackStream>>,
+        state: &PublisherNackStream,
+        sequences: Vec<u16>,
+    ) -> Option<Self> {
+        let entries: Vec<_> = sequences
+            .into_iter()
+            .filter_map(|seq| Some((seq, *state.missing.get(&seq)?)))
+            .collect();
+        (!entries.is_empty()).then(|| Self {
+            ssrc,
+            stream: Arc::downgrade(stream),
+            entries,
+        })
+    }
+
+    fn live_sequences(&self, streams: &PublisherNackStreams, now: u64) -> Vec<u16> {
+        let Ok(bindings) = streams.lock() else {
+            return Vec::new();
+        };
+        let Some(stream) = bindings.get(&self.ssrc) else {
+            return Vec::new();
+        };
+        if !self.stream.ptr_eq(&Arc::downgrade(stream)) {
+            return Vec::new();
+        }
+        let Ok(state) = stream.lock() else {
+            return Vec::new();
+        };
+        self.entries
+            .iter()
+            .filter_map(|&(seq, stamp)| {
+                (state.missing.get(&seq) == Some(&stamp)
+                    && now >= stamp.last_nacked
+                    && now
+                        .checked_sub(stamp.first_seen)
+                        .is_some_and(|age| age <= PUBLISHER_NACK_MAX_AGE_MS)
+                    && (1..=PUBLISHER_NACK_MAX_ATTEMPTS).contains(&stamp.attempts))
+                .then_some(seq)
+            })
+            .collect()
+    }
+}
 type ImmediateNackRx = tokio::sync::mpsc::Receiver<ImmediateNackBatch>;
 type PublisherNackStreams = Arc<Mutex<HashMap<u32, Arc<Mutex<PublisherNackStream>>>>>;
 
@@ -1288,19 +1343,31 @@ impl PublisherNackInterceptor {
     async fn write_nack(
         rtcp_writer: &RtcpWriterArc,
         sender_ssrc: u32,
-        media_ssrc: u32,
-        seqs: &[u16],
+        batch: ImmediateNackBatch,
+        streams: &PublisherNackStreams,
     ) {
+        // Revalidate after queueing/backpressure; never hold a lock across I/O.
+        let seqs = batch.live_sequences(streams, now_ms());
+        super::RTP_PUBLISHER_NACK_STALE
+            .fetch_add((batch.entries.len() - seqs.len()) as u64, Ordering::Relaxed);
         if seqs.is_empty() {
             return;
         }
         let nack = TransportLayerNack {
             sender_ssrc,
-            media_ssrc,
-            nacks: webrtc::rtcp::transport_feedbacks::transport_layer_nack::nack_pairs_from_sequence_numbers(seqs),
+            media_ssrc: batch.ssrc,
+            nacks: webrtc::rtcp::transport_feedbacks::transport_layer_nack::nack_pairs_from_sequence_numbers(&seqs),
         };
         let attrs = webrtc::interceptor::Attributes::new();
-        let _ = rtcp_writer.write(&[Box::new(nack)], &attrs).await;
+        if tokio::time::timeout(
+            RTP_LOSS_RELAY_WRITE_TIMEOUT,
+            rtcp_writer.write(&[Box::new(nack)], &attrs),
+        )
+        .await
+        .is_err()
+        {
+            super::RTP_PUBLISHER_NACK_WRITE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     async fn run(
@@ -1324,28 +1391,29 @@ impl PublisherNackInterceptor {
                     return;
                 }
                 maybe = immediate_rx.recv() => {
-                    let Some((media_ssrc, seqs)) = maybe else {
+                    let Some(batch) = maybe else {
                         return;
                     };
-                    Self::write_nack(&rtcp_writer, sender_ssrc, media_ssrc, &seqs).await;
+                    Self::write_nack(&rtcp_writer, sender_ssrc, batch, &streams).await;
                 }
                 _ = ticker.tick() => {
                     let now = now_ms();
-                    let due: Vec<(u32, Vec<u16>)> = streams
+                    let due: Vec<ImmediateNackBatch> = streams
                         .lock()
                         .ok()
                         .map(|guard| {
                             guard
                                 .iter()
                                 .filter_map(|(&ssrc, stream)| {
-                                    let seqs = stream.lock().ok()?.poll_retries(now);
-                                    (!seqs.is_empty()).then_some((ssrc, seqs))
+                                    let mut state = stream.lock().ok()?;
+                                    let seqs = state.poll_retries(now);
+                                    ImmediateNackBatch::from_selected(ssrc, stream, &state, seqs)
                                 })
                                 .collect()
                         })
                         .unwrap_or_default();
-                    for (media_ssrc, seqs) in due {
-                        Self::write_nack(&rtcp_writer, sender_ssrc, media_ssrc, &seqs).await;
+                    for batch in due {
+                        Self::write_nack(&rtcp_writer, sender_ssrc, batch, &streams).await;
                     }
                 }
             }
@@ -1519,14 +1587,12 @@ impl webrtc::interceptor::RTPReader for PublisherNackReader {
     {
         Box::pin(async move {
             let (pkt, attrs) = self.inner.read(buf, attributes).await?;
-            let immediate = self
-                .stream
-                .lock()
-                .ok()
-                .map(|mut s| s.observe_rtp(pkt.header.sequence_number, now_ms()))
-                .unwrap_or_default();
-            if !immediate.is_empty() {
-                let _ = self.immediate_tx.try_send((self.ssrc, immediate));
+            let immediate = self.stream.lock().ok().and_then(|mut s| {
+                let seqs = s.observe_rtp(pkt.header.sequence_number, now_ms());
+                ImmediateNackBatch::from_selected(self.ssrc, &self.stream, &s, seqs)
+            });
+            if let Some(batch) = immediate {
+                let _ = self.immediate_tx.try_send(batch);
             }
             Ok((pkt, attrs))
         })
@@ -2583,5 +2649,56 @@ pub(super) async fn relay_subscriber_loss(
                 RTP_RELAYED_LOSS_REPORTS.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod publisher_dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn publisher_dispatch_has_exact_binding_gap_generation_attempt_and_deadline() {
+        let ssrc = 77;
+        let stream = Arc::new(Mutex::new(PublisherNackStream::default()));
+        let streams = Arc::new(Mutex::new(HashMap::from([(ssrc, Arc::clone(&stream))])));
+        let batch = {
+            let mut s = stream.lock().unwrap();
+            s.observe_rtp(10, 1000);
+            let seqs = s.observe_rtp(12, 1000);
+            ImmediateNackBatch::from_selected(ssrc, &stream, &s, seqs).unwrap()
+        };
+        assert_eq!(batch.live_sequences(&streams, 1000), vec![11]);
+        assert!(batch.live_sequences(&streams, 999).is_empty());
+        assert!(batch.live_sequences(&streams, 1451).is_empty());
+        // A newly charged attempt supersedes the queued earlier attempt.
+        let retry = {
+            let mut s = stream.lock().unwrap();
+            s.missing.get_mut(&11).unwrap().attempts = PUBLISHER_NACK_MAX_ATTEMPTS - 1;
+            assert!(s.retry_tracked_now(11, 1060));
+            ImmediateNackBatch::from_selected(ssrc, &stream, &s, vec![11]).unwrap()
+        };
+        assert!(batch.live_sequences(&streams, 1060).is_empty());
+        assert_eq!(retry.live_sequences(&streams, 1060), vec![11]);
+        // Even identical timing and sequence after reuse is a different gap.
+        stream
+            .lock()
+            .unwrap()
+            .missing
+            .get_mut(&11)
+            .unwrap()
+            .generation += 1;
+        assert!(retry.live_sequences(&streams, 1060).is_empty());
+        let current = {
+            let s = stream.lock().unwrap();
+            ImmediateNackBatch::from_selected(ssrc, &stream, &s, vec![11]).unwrap()
+        };
+        assert_eq!(current.live_sequences(&streams, 1060), vec![11]);
+        // Identical state on a new stream cannot inherit feedback.
+        let replacement = Arc::new(Mutex::new(PublisherNackStream::default()));
+        replacement.lock().unwrap().missing = stream.lock().unwrap().missing.clone();
+        streams.lock().unwrap().insert(ssrc, replacement);
+        assert!(current.live_sequences(&streams, 1060).is_empty());
+        streams.lock().unwrap().remove(&ssrc);
+        assert!(current.live_sequences(&streams, 1060).is_empty());
     }
 }
