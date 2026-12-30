@@ -202,18 +202,22 @@ test('actual generated encoder, publisher and independent return predicates expl
   Object.assign(c,{receipt:{publisherMotion:publisher,motionSample:partial},canonicalDeliverySample:publisher,arbiterPubMotion:true,currentCadenceReceipt:true,
     startupPrimeAt:1000,fast:{sent:25,received:24,since:1329},canonicalFresh:x=>x&&c.now-x.at<450});
   vm.runInNewContext('{'+delivery+'}',c);partial.received=13;vm.runInNewContext('{'+delivery+'}',c);
-  const streak=part('const keepReturnProof=!!baseReturnProof', '// Before the first bitrate decision');
+  const streak=part('const keepReturnProof=baseReturnOwnerCurrent&&!!baseReturnProof', '// Before the first bitrate decision');
   const gate=part('const historicSevere=outboundLevel>=4;', 'health.quality.floorCapRetained=');
-  Object.assign(c,{baseReturnProof:null,baseReturnAt:0,overlapRetired:false,accumulateVoiceProof:true,voiceFirstCandidate:true,cappedSpeechProof:false,
+  Object.assign(c,{baseReturnProof:null,baseReturnAt:0,baseReturnOwnerCurrent:true,overlapRetired:false,accumulateVoiceProof:true,voiceFirstCandidate:true,cappedSpeechProof:false,
     voiceFirstReportAt:0,voiceFirstSince:0,voiceFirstReports:0,cur:{aRemoteFresh:true,aRemoteLoss:.055},vfFreshHeldClean:false,vfHeldSubSevere:false,vfProvedEcho:false,
     outboundLevel:4,tierFor:1,repairedModerate:true,currentSubSevereSpeech:true,voiceFirstPicture:false,lastOutboundSevereAt:1,vfMeasuredUplink:true,calmRepairEcho:false});
   for(const time of [1000,2000,3000,4000]){c.now=time;tick++;vm.runInNewContext('{'+streak+gate+'}',c);}
   c.now=5000;c.cur.aRemoteFresh=false;c.vfProvedEcho=true;tick++;vm.runInNewContext('{'+streak+gate+'}',c);
   c.now=6000;c.cur.aRemoteLoss=.10;c.accumulateVoiceProof=false;c.voiceFirstCandidate=false;c.baseReturnAt=5000;c.baseReturnProof={reports:4,since:1000,reportAt:5000};tick++;
   vm.runInNewContext('{'+streak+gate+'}',c);
+  // Even a sub-severe report cannot revive the old saved streak when
+  // its source/route owner has been retired.
+  c.now=6200;c.cur.aRemoteLoss=.055;c.baseReturnOwnerCurrent=false;tick++;
+  vm.runInNewContext('{'+streak+gate+'}',c);
   // Actual floor owner gate, with authentic scope-status policy. A motion
   // receipt may allow ordinary video but cannot mint a publisher-scoped anchor.
-  const floorGate=part('const speechPauseScope={', 'const decisionContextReasons=routeContext.reasons;');
+  const floorGate=part('const speechPauseScope={','const baseReturnOwnerStatus=')+part('const speechOwnerContext=','const decisionContextReasons=routeContext.reasons;');
   const gather={},track=camera.track,publisherReceipt={publisherGeneration:7n,publisherEpoch:9n};
   Object.assign(c,{canonicalTrack:track,canonicalLiveSender:camera,cur:{audioSender:'SUPERSECRET-audio',videoSender:'SUPERSECRET-video',audioReceiver:'SUPERSECRET-receiver',pair:'succeeded'},
     prev:{at:5000},selectedPairId:'SUPERSECRET-pair',repaired:null,parameterEpoch:1,currentGather:()=>gather,
@@ -240,9 +244,9 @@ test('actual generated encoder, publisher and independent return predicates expl
   assert.equal(source[1].encoderComparable,true);assert.equal(source[1].sourceProduction,'current');assert.equal(source[1].sourceEncodedAdvanced,true);
   const proofs=rows('primedDeliveryProof');assert.equal(proofs[0].partialFresh,true);assert.equal(proofs[0].partialLossless,false);assert.equal(proofs[0].partialReceived,12);assert.equal(proofs[0].primedCurrentDelivery,false);assert.equal(proofs[1].primedCurrentDelivery,true);
   const before=rows('returnStreakBefore'),after=rows('returnStreakAfter'),gates=rows('returnGate');
-  assert.deepEqual(before.map(x=>x.voiceFirstReports),[0,1,2,3,4,4]);assert.deepEqual(after.map(x=>x.voiceFirstReports),[1,2,3,4,4,0]);
+  assert.deepEqual(before.map(x=>x.voiceFirstReports),[0,1,2,3,4,4,0]);assert.deepEqual(after.map(x=>x.voiceFirstReports),[1,2,3,4,4,0,0]);
   assert.deepEqual(gates.slice(0,4).map(x=>x.resumeBase),[false,false,false,true]);assert.equal(gates[3].voiceFirstElapsedMs,3000);
-  assert.equal(after[4].echoOnly,true);assert.equal(after[4].reportCountEligible,false);assert.equal(before[5].keepReturnProof,false);assert.equal(gates[5].resumeBase,false);
+  assert.equal(after[4].echoOnly,true);assert.equal(after[4].reportCountEligible,false);assert.equal(before[5].keepReturnProof,false);assert.equal(gates[5].resumeBase,false);assert.equal(before[6].keepReturnProof,false);assert.equal(gates[6].resumeBase,false);
   const anchors={floorOwnerEligibility:'const floorOwnerStatus=mediaArbiter.speechPauseScopeStatus(floorLifecycle,speechPauseScope,now);',encoderStatsCandidate:'const id=typeof r.id==="string"&&Number.isInteger(r.ssrc)?r.id+":"+r.ssrc:null;',visualSourceProof:'videoLoss:cur.vRemoteLoss,videoReportFresh:cur.vRemoteFresh});',
     primedDeliveryProof:'primedPartial.at>=primedPublisher.at&&primedPartial.at-primedPartial.since>=150&&primedPartial.at-primedPartial.since<=450;',
     returnStreakBefore:'now>=baseReturnProof.reportAt&&now-baseReturnProof.reportAt<=2400;',returnStreakAfter:'}else if(accumulateVoiceProof&&vfProvedEcho&&voiceFirstSince>0){',

@@ -1185,6 +1185,46 @@ await check("Stage 1d Fresh return ramp-up: tier=0 -> tier=1 is protected for on
     await s.step(1, st => { st.remoteLoss = 19 / 256; st.remoteLost += 3; st.videoLoss = 5 / 256; st.videoLost += 1; });
     assert.equal(H(s).quality.target, 0, "lost outgoing motion drops the fresh picture");
     assert.equal(H(s).last.cameraRecovery.voiceFirstReports, proof, "non-severe drop right after return preserves voiceFirstReports");
+    s.bad=false;
+    await s.step(1,st=>{st.remoteLoss=10/256;st.remoteLost+=1;st.videoLoss=5/256;st.videoLost+=1;});
+    assert.equal(H(s).quality.target,1,"same intact route retains its earned return");
+  }
+  // The exact same loss sequence may not restore a saved return streak
+  // after an owner change. It must earn new-route speech evidence.
+  for(const mode of ["pair-change","gather-change","audio-sender-change","activation-change","publisher-epoch-change","camera-off-on"]){
+    const s=await setup();
+    const previousReceipt=s.c.ucrRtpReceipt;
+    s.c.ucrRtpReceipt=(pc,now,reset)=>{
+      if(reset)return null;
+      const r=previousReceipt(pc,now,reset);
+      if(mode==="publisher-epoch-change")r.publisherEpoch=2n;
+      return r;
+    };
+    s.bad=true;
+    if(mode==="pair-change"){
+      s.pairId="new-pair";
+      s.pc.__ucrRecoveredPath={at:s.now+1000,pairId:"new-pair",previousPairId:"p",kind:"handover"};
+    }else if(mode==="gather-change"){
+      s.c.ucrIceGather={turnHasUrls:true};
+      s.pc.__ucrRecoveredPath={at:s.now+1000,pairId:"p",kind:"handover"};
+    }else if(mode==="audio-sender-change"){
+      const getStats=s.pc.getStats;
+      s.pc.getStats=async()=>{const r=await getStats();r.get("oa").id="new-speech";return r;};
+    }else if(mode==="activation-change")s.c.e2eeActivationGeneration=2;
+    else if(mode==="camera-off-on"){
+      let intent=false;s.c.ucrNativeCameraIntent=()=>intent;
+      await s.c.window.__ucrApplyNativeCameraIntent();
+      intent=true;await s.c.window.__ucrApplyNativeCameraIntent();
+    }
+    await s.step(1,st=>{st.remoteLoss=19/256;st.remoteLost+=3;st.videoLoss=5/256;st.videoLost+=1;});
+    assert.equal(H(s).quality.target,0,mode+" must stop the picture on lost delivery");
+    assert.equal(H(s).last.cameraRecovery.voiceFirstReports,0,mode+" must retire old speech proof");
+    s.bad=false;
+    await s.step(1,st=>{st.remoteLoss=10/256;st.remoteLost+=1;st.videoLoss=5/256;st.videoLost+=1;});
+    assert.equal(H(s).last.cameraRecovery.voiceFirstReports,1,mode+" only one current independent fresh report");
+    assert.equal(H(s).quality.target,0,mode+" cannot admit from one new report");
+    await s.step(3,st=>{st.remoteLoss=10/256;st.remoteLost+=1;st.videoLoss=5/256;st.videoLost+=1;});
+    assert.equal(H(s).quality.target,1,mode+" normal independently earned readiness still returns");
   }
   // Severe speech right after return still clears the proof.
   {
