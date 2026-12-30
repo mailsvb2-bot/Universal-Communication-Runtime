@@ -16,6 +16,7 @@ const failures=[];
 async function check(name,fn){try{await fn();console.log("ok   "+name);}catch(e){failures.push(name);console.log("FAIL "+name+": "+String(e.message||e).split("\n")[0]);}}
 function slice(begin,end){const a=html.indexOf(begin),b=html.indexOf(end,a);assert.ok(a>0&&b>a,"not found: "+begin.slice(0,50));return html.slice(a,b);}
 
+const routeProof=slice("    const routeUp=proof=>{","    while(Date.now()<deadline)");
 const silent=slice("    const proofNow=pc.__ucrIceProof;","    ucrRecordDiagnostic(\"ICE restart media verification timed out\",\"webrtc\");");
 async function afterTimeout({inGrows,outGrows,connected=true,native=true,proofFresh=true,rebuild=false,iceConnected=true,changePair=false,rebuildDuringStats=false}){
   const now=2_000_000,c={events:[],Date:{now:()=>now},Promise,setTimeout:(f)=>f(),
@@ -24,7 +25,8 @@ async function afterTimeout({inGrows,outGrows,connected=true,native=true,proofFr
     rtp0:{aIn:500,aOut:900},rtpAudio:async()=>{if(changePair)c.pc.__ucrIceProof={at:now,pairId:"different"};if(rebuildDuringStats)c.webrtcNeedsPeerRebuild=true;return {aIn:500+(inGrows?250:0),aOut:900+(outGrows?250:0)};},
     ui:{state:{},webrtcState:{},status:{}},ucrConnectedLabel:()=>"Connected",ucrCountRecovery(){},
     ensureCurrent(){},ucrRecordDiagnostic(m){c.events.push(m);}};
-  vm.runInNewContext("this.run=async()=>{\n"+silent+"\nreturn false;};",c);
+  vm.runInNewContext(slice("const ucrTunnelReplacementTried=","function scheduleWebRtcRetry(")+
+    "this.run=async()=>{\n"+routeProof+silent+"\nreturn false;};",c);
   return {ok:await c.run(),events:c.events};
 }
 await check("remote sender silent, own verified leg sending: transport kept",async()=>{

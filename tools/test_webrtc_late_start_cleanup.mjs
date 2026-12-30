@@ -4,6 +4,7 @@
 import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
+import {createHash} from "node:crypto";
 import {runInNewContext} from "node:vm";
 
 const source=browserClientSource();
@@ -59,18 +60,50 @@ function section(begin,end){
   assert.ok(from>=0&&to>from,`Missing actual browser function: ${begin}`);
   return source.slice(from,to);
 }
+// Whole pinned peer asset, with the same lexical session context. Existing
+// tests below can still use deliberately isolated source slices where they
+// model a transport method, but actual offer/ICE cleanup runs the full owner.
+const peerAssetPath=new URL("../crates/ucr-realtime-web/static/media_peer.js",import.meta.url);
+const peerAsset=readFileSync(peerAssetPath,"utf8"),peerPage=readFileSync(new URL("client.html",peerAssetPath),"utf8");
+const peerPin=createHash("sha256").update(peerAsset).digest("base64");
+assert.ok(peerPage.includes(`src="./media_peer.js" defer integrity="sha256-${peerPin}"`));
+assert.ok(peerPage.indexOf('src="./media_devices.js"')<peerPage.indexOf('src="./media_peer.js"'));
+assert.ok(peerPage.indexOf('src="./media_peer.js"')<peerPage.indexOf('src="./media_recovery.js"'));
+assert.doesNotMatch(readFileSync(new URL("webrtc_session.js",peerAssetPath),"utf8"),/function (?:teardownPeer|closeServerPeer|startWebRtcOnce|startWebRtc)\(/);
+const peerSupport=[
+  section("function ucrCreateRtpObservation(","// End of canonical RTP observation owner."),
+  section("// Canonical visual owner:","// End of canonical media visual owner."),
+  section("const ucrDeviceSwitch=","function ucrLocalTrackFor("),
+  section("// Canonical audio owner:","// End of canonical media audio owner."),
+  "let ucrNativeRtpMode=false;",
+  section("function ucrOfferUsesNativeRtp(","function ucrNativeRtpEndpoint("),
+  section("async function api(","function endpointStateKey(")
+].join("\n");
+const recoveryAsset=readFileSync(new URL("media_recovery.js",peerAssetPath),"utf8");
+function loadCompletePeer(context,offerId=null,offerOwner=null){
+  runInNewContext(peerSupport,context);
+  runInNewContext(peerAsset,context,{filename:"media_peer.js"});
+  runInNewContext(recoveryAsset,context,{filename:"media_recovery.js"});
+  assert.equal(typeof context.startWebRtc,"function");
+  context.startWebRtc.offerId=offerId;context.startWebRtc.offerOwner=offerOwner;
+  return context.startWebRtc;
+}
 const functions=[
-  section("function ucrVoiceAudioSection(","function ucrVoicePtimeSdp("),
+  section("function ucrCreateRtpObservation(","// End of canonical RTP observation owner."),
+  section("// Canonical visual owner:","// End of canonical media visual owner."),
+  section("const ucrDeviceSwitch=","function ucrLocalTrackFor("),
+  section("// Canonical audio owner:","// End of canonical media audio owner."),
   "let ucrNativeRtpMode=false;",
   section("function ucrOfferUsesNativeRtp(","function ucrNativeRtpEndpoint("),
   section("async function api(","function endpointStateKey("),
-  section("async function closeServerPeer(","function scheduleWebRtcRetry("),
+  section("async function closeServerPeer(","function rtcNetworkConfiguration("),
   section("function rtcNetworkConfiguration(","// First-party accepted Direct Call may overlap"),
-  section("async function ucrPostRemoteAnswer(","async function restartIce("),
-  section("async function restartIce(","async function recoverWebRtc(")
+  section("async function retirePrefetchedWebRtcOffer(","// Serialize complete offer ownership"),
+  section("async function ucrPostRemoteAnswer(","// One controller per peer."),
+  section("const ucrTunnelReplacementTried=","// End of canonical media recovery owner.")
 ].join("\n");
 
-async function exercise({withdraw=false,replace=false,permissionDenied=false,peerConstructorDenied=false,missingRelay=false}={}){
+async function exercise({withdraw=false,replace=false,permissionDenied=false,peerConstructorDenied=false,missingRelay=false,missingRouteOwner=false,missingRecoveryOwner=false,missingAudioOwner=false}={}){
   const oldOffer="a".repeat(43),newOffer="b".repeat(43);
   const calls=[];
   let resolveStart,localMediaRequests=0,peerConstructors=0;
@@ -83,7 +116,7 @@ async function exercise({withdraw=false,replace=false,permissionDenied=false,pee
     navigator:{onLine:true},claims:{expires:Date.now()+60000},
     ui:{privacyMode:{value:"secure"},joinedPrivacyMode:missingRelay?"private":"secure"},
     token:"old-grant",startWebRtc:{offerId:replace?newOffer:null},peer:null,
-    ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{},
+    ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{}, ucrObserveSelectedIceRoute:()=>true,
     body:()=>context.token==="old-grant"?oldClaims:newClaims,
     requireCanonicalMediaHostReady:()=>{},
     ensureLocalMedia:async()=>{
@@ -103,9 +136,34 @@ async function exercise({withdraw=false,replace=false,permissionDenied=false,pee
       throw Error("Unexpected HTTP route: "+path);
     }
   };
-  runInNewContext(functions+"\nglobalThis.runLateStart=startWebRtcOnce;",context);
-  const started=context.runLateStart();
+  const peerFunction=loadCompletePeer(context,replace?newOffer:null);
+  context.runLateStart=context.startWebRtcOnce;
+  if(missingRouteOwner){
+    delete context.ucrObserveSelectedIceRoute;
+    await assert.rejects(context.runLateStart(),/Canonical WebRTC route owner unavailable/);
+    assert.deepEqual(calls,[]);assert.equal(localMediaRequests,0);assert.equal(peerConstructors,0);
+    return;
+  }
+  if(missingRecoveryOwner){
+    context.recoverWebRtc=undefined;
+    await assert.rejects(context.runLateStart(),/Canonical WebRTC recovery owner unavailable/);
+    assert.deepEqual(calls,[]);assert.equal(localMediaRequests,0);assert.equal(peerConstructors,0);
+    return;
+  }
+  if(missingAudioOwner){
+    context.ucrApplyVoicePtime=undefined;
+    await assert.rejects(context.runLateStart(),/Canonical WebRTC audio owner unavailable/);
+    assert.deepEqual(calls,[]);assert.equal(localMediaRequests,0);assert.equal(peerConstructors,0);
+    const prefetched={promise:Promise.resolve({ok:true,offer:{offer_id:oldOffer}}),owner:{claims:oldClaims,token:"original-prefetch"}};
+    await assert.rejects(context.runLateStart(false,prefetched),/Canonical WebRTC audio owner unavailable/);
+    assert.equal(calls.length,1);assert.equal(calls[0].path,"/v1/realtime/webrtc/close");
+    assert.equal(calls[0].auth,"Bearer original-prefetch");assert.deepEqual(calls[0].payload,{...oldClaims,offer_id:oldOffer});
+    assert.equal(localMediaRequests,0);assert.equal(peerConstructors,0);
+    return;
+  }
+  const started=peerFunction();
   await Promise.resolve();
+  assert.equal(context.startWebRtc,peerFunction);assert.ok(peerFunction.negotiation,"serialized owner is in flight");
   assert.equal(calls.length,1);
   assert.equal(calls[0].auth,"Bearer old-grant");
   if(withdraw){context.sessionActive=false;context.mediaActive=false;}
@@ -117,6 +175,7 @@ async function exercise({withdraw=false,replace=false,permissionDenied=false,pee
   await assert.rejects(started,withdraw||replace
     ?/WebRTC start cancelled/
     :missingRelay?/requires configured TURN/:permissionDenied?/media permission denied/:/peer creation denied/);
+  assert.equal(context.startWebRtc,peerFunction);assert.equal(peerFunction.negotiation,null,"failed offer releases the same serialized owner");
   const closes=calls.filter(x=>x.path==="/v1/realtime/webrtc/close");
   assert.equal(closes.length,1,"Every allocated offer must receive an offer-scoped close");
   assert.equal(closes[0].payload.offer_id,oldOffer);
@@ -135,6 +194,9 @@ await exercise({withdraw:true});
 await exercise({replace:true});
 await exercise({permissionDenied:true});
 await exercise({missingRelay:true});
+await exercise({missingRouteOwner:true});
+await exercise({missingRecoveryOwner:true});
+await exercise({missingAudioOwner:true});
 await exercise({peerConstructorDenied:true});
 console.log("PASS: late WebRTC start response after Leave/replace and failed media/peer setup closes exact retired offer with original grant (MOCK HTTP, NOT live media)");
 
@@ -165,7 +227,7 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false,
     ui:{privacyMode:{value:"secure"},joinedPrivacyMode:privateMode?"private":"secure",remoteVideo:{srcObject:null},
       webrtcState:{textContent:""},state:{textContent:""},status:{textContent:""}},
     token:"original-grant",startWebRtc:{offerId:null},peer:null,
-    ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{},
+    ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{}, ucrObserveSelectedIceRoute:()=>true,
     body:()=>context.token==="original-grant"?oldClaims:newClaims,
     requireCanonicalMediaHostReady:()=>{},
     ensureLocalMedia:async()=>{},
@@ -378,7 +440,7 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMed
     Date:{now:()=>clock},setTimeout:(fn,ms)=>{clock+=ms;if(!missingMedia){metrics.audioAuthenticatedFrames++;metrics.videoAuthenticatedFrames++;}queueMicrotask(fn);},
     body:()=>context.token==="old-grant"?oldClaims:newClaims,
     ucrResetIceGather:()=>{},
-    ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{},
+    ucrDiagnosticAllowedPaths:new Set(),ucrRecordDiagnostic:()=>{}, ucrSetMediaActivationStage:()=>{}, ucrCaptureIceStats:async()=>{}, ucrObserveSelectedIceRoute:()=>true,
     fetch:async(path,options)=>{
       calls.push({path,auth:options.headers.Authorization,payload:JSON.parse(options.body)});
       if(path==="/v1/realtime/webrtc/restart")return pendingRestart;
@@ -387,8 +449,8 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMed
       throw Error("Unexpected HTTP route: "+path);
     }
   };
-  runInNewContext(functions+
-    "\nglobalThis.runIce=restartIce;globalThis.runClose=closeServerPeer;",context);
+  const peerFunction=loadCompletePeer(context,oldOffer,oldOwner);
+  context.runIce=context.restartIce;context.runClose=context.closeServerPeer;
   const restarted=context.runIce();
   await Promise.resolve();
   assert.equal(calls.length,1);
@@ -421,6 +483,7 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMed
     assert.equal(context.startWebRtc.offerOwner.offerId,rotatedOffer?restartOffer:oldOffer);
     assert.equal(context.startWebRtc.offerOwner.token,"old-grant");
   }
+  assert.equal(context.startWebRtc,peerFunction,"restart never replaces or clones the peer owner function");
   const signals=calls.filter(item=>item.path.endsWith("/restart")||
     item.path.endsWith("/remote-description"));
   for(const item of signals){

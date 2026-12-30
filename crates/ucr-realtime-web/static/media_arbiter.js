@@ -64,6 +64,33 @@ export function evaluateMediaWireBudget({bwe, share, voiceReserveBps, videoPaylo
     requiredWireBps, availableWireBps, headroomBps: estimateValid && costsValid ? availableWireBps - requiredWireBps : null};
 }
 
+// Nominal tier and composition planning use the same accounting owner.
+// These are payload estimates, not permission to send: camera admission,
+// framing and repair remain subject to the stricter downstream ledger.
+export const AUDIO_TIER_BPS = Object.freeze([24000, 40000, 48000, 56000, 64000]);
+export const VIDEO_TIER_FLOOR_BPS = Object.freeze([0, 100000, 300000, 700000, 1500000]);
+
+export function estimateVisualPayloadRoom(bwe, voiceReserveBps) {
+  const budget = evaluateMediaWireBudget({bwe, share: WIRE_HOLD_SHARE, voiceReserveBps,
+    videoPayloadBps: 0, framingBps: 0, repairReserveBps: 0});
+  return Number.isFinite(budget.headroomBps) ? Math.max(0, Math.floor(budget.headroomBps / 1000) * 1000) : 0;
+}
+
+export function estimateNominalVideoRoom(bwe, audioBps, overheadBytes, ptimeMs, measured = 0) {
+  const overhead = Number.isFinite(overheadBytes) ? overheadBytes : 160;
+  const ptime = PTIMES_MS.includes(ptimeMs) ? ptimeMs : 20;
+  const reserve = Math.max(computeVoiceWireBps(audioBps, overhead, ptime), Number.isFinite(measured) ? measured : 0);
+  return estimateVisualPayloadRoom(bwe, reserve);
+}
+
+export function estimateNativeTier(bwe, overheadBytes, ptimeMs, measured = 0) {
+  if (!Number.isFinite(bwe) || bwe < 0) return null;
+  for (let tier = VIDEO_TIER_FLOOR_BPS.length - 1; tier > 0; tier--) {
+    if (estimateNominalVideoRoom(bwe, AUDIO_TIER_BPS[tier], overheadBytes, ptimeMs, measured) >= VIDEO_TIER_FLOOR_BPS[tier]) return tier;
+  }
+  return 0;
+}
+
 // The cadence planner spends the existing fixed 4k allowance plus the
 // estimated per-frame packet overhead. Its 5 fps fallback is an already
 // admitted base-camera policy, NOT proof that the stricter cadence share
@@ -94,15 +121,42 @@ export function createCameraWireBudget({bwe, voiceReserveBps, overheadPerFrameBp
   return Object.freeze({maxFps, payloadRoom, ledger});
 }
 
+// Price the final camera geometry, including legacy slide/degraded modes,
+// on the same ledger as the provisional visual plan. This is classification,
+// not a new admission/retention authority: the existing R16 fallback
+// may remain deliberately degraded, but cannot be reported as a paid
+// continuity candidate. A budget estimate never certifies actual delivery.
+export function priceFinalCameraPlan({budget, payloadBps, fps, share, active,
+    compositionKnown = true, voiceMeasured = true, rttMs = null}) {
+  if (active !== true) return {classification: "inactive", wire: null, recovery: null};
+  if (!compositionKnown) return {classification: "composition-unobserved", wire: null, recovery: null};
+  if (!Number.isFinite(payloadBps) || payloadBps <= 0 || !Number.isFinite(fps) || fps <= 0 ||
+      !Number.isFinite(share) || share <= 0 || share > 1)
+    return {classification: "unknown-budget", wire: null, recovery: null};
+  const wire = budget.ledger(share, payloadBps, fps);
+  const localRouteRttMs = Number.isFinite(rttMs) && rttMs >= 0 ? rttMs : null;
+  const recovery = fps < 5 ? null : {frameIntervalMs: 1000 / fps, localRouteRttMs,
+    framePlusRttEstimateMs: localRouteRttMs === null ? null : 1000 / fps + localRouteRttMs};
+  const classification = !voiceMeasured || !Number.isFinite(wire.headroomBps) ? "unknown-budget" :
+    (fps < 5 ? "degraded-" : "continuity-candidate-") + (wire.fits ? "budgeted" : "unfit");
+  return {classification, wire, recovery};
+}
+
 // Retain a smaller version of a currently owned base camera only when
 // the full framing/repair ledger pays for it. The caller supplies the
 // existing owner's eligibility; this is a budget plan, not admission.
-export function planConstrainedCamera(budget, upperPayload = 24000, returning = false) {
-  const fps = 5, share = returning ? WIRE_ADMIT_SHARE : WIRE_HOLD_SHARE;
+export function planConstrainedCamera(budget, upperPayload = 24000, returning = false, returnCadenceCeiling = 5) {
+  const minimumFps = 5, share = returning ? WIRE_ADMIT_SHARE : WIRE_HOLD_SHARE;
   if (!Number.isFinite(upperPayload) || upperPayload < 8000) return null;
-  const room = budget.payloadRoom(share, fps);
+  const room = budget.payloadRoom(share, minimumFps);
   const payloadBps = Math.min(24000, Math.floor(upperPayload / 8000) * 8000, room);
   if (!Number.isFinite(payloadBps) || payloadBps < 8000) return null;
+  // Only a proved return can reuse a previously achieved cadence. Preserve
+  // the admitted payload first; any extra frame overhead must independently
+  // fit the same strict ledger. Ordinary wire holds/returns stay at five.
+  const ceiling = returning && Number.isFinite(returnCadenceCeiling)
+    ? Math.max(minimumFps, Math.min(10, Math.floor(returnCadenceCeiling))) : minimumFps;
+  const fps = budget.maxFps(share, ceiling, payloadBps);
   const wire = budget.ledger(share, payloadBps, fps);
   return wire.fits ? {payloadBps, fps, wire} : null;
 }
@@ -158,7 +212,7 @@ export function evaluateCameraObservationContext({pair, dtls, ice, pairChanged, 
 // missing data from a measured deficit; never infer subscriber playout from
 // publisher ingress. All consumers use the same validated packet interval.
 export function readPublisherDelivery({now, routeSince = null, publisherMotion,
-    motionIngress, fastIngress, fallback, routeMatches = true}) {
+    motionIngress, fastIngress, fallback, partial, routeMatches = true}) {
   const valid = sample => routeMatches && !!sample && Number.isFinite(now) &&
     Number.isFinite(sample.at) && sample.at <= now && now - sample.at <= 450 &&
     (routeSince === null || Number.isFinite(routeSince) && Number.isFinite(sample.since) &&
@@ -171,7 +225,22 @@ export function readPublisherDelivery({now, routeSince = null, publisherMotion,
   const [source, sample] = primary ?? (valid(fallback) ? ["fallback", fallback] : ["missing", null]);
   const publisherCurrent = valid(publisherMotion) && publisherMotion.sent >= 12 &&
     publisherMotion.received <= publisherMotion.sent && publisherMotion.received / publisherMotion.sent >= 0.92;
-  return Object.freeze({source, sample, measured: !!sample,
+  // A fresh aggregate can straddle the verified route boundary without
+  // measuring current-route delivery. Never promote it to a valid sample.
+  // Only a bounded, clean post-boundary partial can classify that gap as
+  // continuous; callers may spend existing one-shot retention, not admission.
+  const observations = [publisherMotion, motionIngress, fastIngress, fallback].filter(Boolean);
+  const bounded = value => Number.isFinite(value?.since) && Number.isFinite(value.at) &&
+    value.since < value.at && value.at <= now && now - value.at <= 450 &&
+    Number.isInteger(value.sent) && value.sent >= 8 &&
+    Number.isInteger(value.received) && value.received <= value.sent && value.received / value.sent >= 0.92;
+  const overlaps = value => bounded(value) && value.since < routeSince && value.at >= routeSince &&
+    value.at - value.since >= 400 && value.at - value.since <= 1500;
+  const transitionGap = routeMatches && Number.isFinite(routeSince) && !sample &&
+    observations.some(overlaps) && observations.every(value => Number.isFinite(value.at) &&
+      (value.at < routeSince || overlaps(value))) && bounded(partial) && partial.since >= routeSince &&
+    partial.at - partial.since >= 150 && partial.at - partial.since <= 450;
+  return Object.freeze({source, sample, measured: !!sample, transitionGap: !!transitionGap,
     ratio: sample ? sample.received / sample.sent : null,
     primaryRatio: primary ? Math.min(1, primary[1].received / primary[1].sent) : null,
     publisherCurrent, losslessPublisher: publisherCurrent && publisherMotion.received === publisherMotion.sent,
@@ -234,7 +303,7 @@ export function advancePublisherFloor({previous, previousAt, now, scope, receipt
   // Scope includes identities (not media, keys or content) and must be
   // complete. No reuse after track/route/repair/sender/publisher epoch change.
   const completeScope = !!scope?.track && !!scope.sender && !!scope.pair && !!scope.videoSender && !!scope.audioSender &&
-    Number.isSafeInteger(scope.parameterEpoch) && typeof scope.generation === "bigint" && typeof scope.epoch === "bigint";
+    Number.isSafeInteger(scope.parameterEpoch) && scope.parameterEpoch >= 0 && typeof scope.generation === "bigint" && typeof scope.epoch === "bigint";
   const scopeMatches = completeScope && !!previous?.scope && !!previous.window &&
     previous.scope.track === scope.track && previous.scope.sender === scope.sender &&
     previous.scope.pair === scope.pair && previous.scope.repair === scope.repair &&
@@ -259,7 +328,8 @@ export function advancePublisherFloor({previous, previousAt, now, scope, receipt
     wireOk && publisherSelected && delivery.publisherCurrent && concealmentOk
     ? Object.freeze({scope: Object.freeze({...scope}), at: now, serial: anchorWrite.reportSerial,
       observedAt: anchorWrite.observedAt, directWrite: directWrite && remoteLoss < 0.05,
-      window: Object.freeze({...pm}), mixedAnchor: !!mixedAnchor, heldSerial: anchorWrite.heldSerial,
+      window: Object.freeze({...pm}), fullMotionWindow: covers(600)&&pm.at-pm.since<=1500,
+      mixedAnchor: !!mixedAnchor, heldSerial: anchorWrite.heldSerial,
       raw: anchorWrite.raw, merged: anchorWrite.merged, sent: pm.sent + (extendFloor ? previous.window.sent : 0),
       received: pm.received + (extendFloor ? previous.window.received : 0)}) : null;
   // All borrowing paths share the same disjoint-window and one-packet
@@ -402,13 +472,133 @@ export function evaluateHeldDownlinkRecovery({
     Number.isFinite(publisher.at) && now >= publisher.at && now-publisher.at <= 450;
 }
 
+// A measured local speech window may earn bounded camera continuity
+// credit. It is not a clean-channel verdict: the independent loss hold
+// and actual NetEq values remain unchanged. No cached/overlapping window,
+// missing receiver, counter reset, queue or uncertain loss earns credit.
+export function observeBaseRecoveryPlayout({now, receive, freshPlayout, sampledNetEq,
+    queuePressure, lossUncertain, concealedPct, discarded, jbMs, authenticatedDelta}) {
+  if (!Number.isFinite(now) || !receive?.exact || !Number.isFinite(receive.elapsed) ||
+      receive.elapsed < 700 || receive.elapsed > 1500 ||
+      !Number.isSafeInteger(receive.received) || receive.received < 12 ||
+      !Number.isSafeInteger(receive.lost) || receive.lost < 0 || receive.received+receive.lost > 512 ||
+      receive.lost / (receive.received + receive.lost) > 0.08 ||
+      !freshPlayout || !sampledNetEq || queuePressure || lossUncertain ||
+      !Number.isFinite(concealedPct) || concealedPct < 0 || concealedPct >= 8 ||
+      discarded !== 0 || !Number.isFinite(jbMs) || jbMs < 0 || jbMs >= 300 ||
+      !Number.isSafeInteger(authenticatedDelta) || authenticatedDelta > 512 ||
+      authenticatedDelta < Math.max(12, Math.floor(receive.received * 0.90))) return null;
+  return Object.freeze({from: now - receive.elapsed, at: now});
+}
+
+// The active picture's existing credit can rearm after TWO distinct
+// bounded healthy windows of the same publisher + local receiver, even
+// while the longer loss-pressure timer remains set. This only re-arms the
+// existing one-shot retention, never clears loss or admits a stopped camera.
+export function rearmMeasuredSpeechBoundary({previous, current, priorPlayout, playout,
+    directWrite, advancingWrite, videoFresh, videoLoss}) {
+  return !!(previous?.directWrite && current?.directWrite && directWrite && advancingWrite &&
+    previous.window && current.window && previous.fullMotionWindow === true && current.fullMotionWindow === true &&
+    current.window.since >= previous.window.at &&
+    priorPlayout?.recovery && playout?.recovery && priorPlayout.receiver &&
+    priorPlayout.receiver === playout.receiver && previous.at === priorPlayout.recovery.at &&
+    current.at === playout.recovery.at && playout.recovery.from >= priorPlayout.recovery.at &&
+    videoFresh && Number.isFinite(videoLoss) && videoLoss >= 0 && videoLoss < 0.05);
+}
+
+// A confirmed wider picture contains the same physical base-floor owner.
+// This records ownership, never authorizes a wider return or inherits its
+// wire budget. Only the exact previously settled, fully priced parameters
+// can refresh the owner above the ordinary 24k floor.
+export function hasAppliedCameraFloor({tier, payloadBps, appliedPayloadBps, appliedFps, proof}) {
+  if (tier !== 1 || !Number.isFinite(payloadBps) || payloadBps < 24000 ||
+      appliedPayloadBps !== payloadBps) return false;
+  if (payloadBps === 24000) return true;
+  return proof?.visualPlanMode === "wide-earned" &&
+    ["accepted-parameters", "retained-parameters"].includes(proof.wirePlanState) &&
+    proof.wirePlan?.fits === true && proof.wirePlan.payloadBps === payloadBps &&
+    Number.isFinite(appliedFps) && appliedFps >= 5 && proof.boundedChosen === appliedFps &&
+    proof.recoveryEstimate?.frameIntervalMs === 1000 / appliedFps;
+}
+
+// The early return is only for a camera whose actual parameter commit
+// stopped a previously admitted base on this exact owner. It cannot
+// resurrect a replaced/disabled source or become a cold-start shortcut.
+const speechPauseFields = ["track", "sender", "audio", "video", "receiver", "pair",
+  "repair", "parameterEpoch", "gather", "activation"];
+// Observation absence is not a new identity. Retaining metadata for an
+// already applied picture does NOT authorize any media; a return must
+// independently prove the exact publisher generation and epoch again.
+export function speechPauseScopeStatus(pause, scope, now) {
+  if (!pause) return "absent";
+  if (!scope || !Number.isFinite(pause.at) || !Number.isFinite(now) ||
+      now < pause.at || now - pause.at > 15000) return "expired";
+  if (!["track", "sender", "audio", "video", "receiver", "pair"].every(k => !!scope[k]) ||
+      !Number.isSafeInteger(scope.parameterEpoch) || scope.parameterEpoch < 0 ||
+      !speechPauseFields.every(k => pause[k] === scope[k])) return "changed";
+  for (const k of ["generation", "publisherEpoch"]) {
+    if (typeof pause[k] !== "bigint" ||
+        scope[k] != null && (typeof scope[k] !== "bigint" || pause[k] !== scope[k])) return "changed";
+  }
+  return typeof scope.generation === "bigint" && typeof scope.publisherEpoch === "bigint" ? "current" : "unobserved";
+}
+export function sameSpeechPauseScope(pause, scope, now) {
+  return speechPauseScopeStatus(pause, scope, now) === "current";
+}
+
+// A newly received exact subscriber interval complements the current publisher and
+// authenticated local NetEq window. Its observation must end inside BOTH
+// post-pause windows; delivery freshness is measured from receipt arrival,
+// not by confusing SFU observation time with the browser polling phase. Transport receipts are NOT proof of
+// the far-end speaker's audio; missing, stale or inconsistent subscriber
+// evidence cannot accelerate return. Existing speech/visibility/route and
+// the stricter admission-share framing ledger still decide actual enable.
+export function evaluateSpeechPauseReturn({pause, scope, now, localWindow, publisher,
+    publisherCurrent, packetMs, packetsPerSecond, direction, interval, remoteFresh,
+    remoteEcho, remoteLoss, videoFresh, videoLoss, speechHealthy, routeReady}) {
+  const veto = reason => ({ok: false, reason});
+  if (!sameSpeechPauseScope(pause, scope, now)) return veto("pause-owner");
+  if (!localWindow || localWindow.at !== now || !Number.isFinite(localWindow.from) ||
+      now-localWindow.from < 700 || now-localWindow.from > 1500 || localWindow.from < pause.at)
+    return veto("local-window");
+  if (!speechHealthy || !routeReady || !remoteFresh || remoteEcho ||
+      !Number.isFinite(remoteLoss) || remoteLoss < 0 || remoteLoss >= 0.08 ||
+      !videoFresh || !Number.isFinite(videoLoss) || videoLoss < 0 || videoLoss >= 0.05)
+    return veto("speech-route");
+  if (!publisherCurrent || !publisherIntervalCovers(publisher, 600, packetMs, packetsPerSecond) ||
+      publisher.since < pause.at || publisher.at-publisher.since > 1500 || publisher.at > now || now - publisher.at > 450 ||
+      !Number.isInteger(publisher.received) || publisher.received < 0 ||
+      publisher.received > publisher.sent || publisher.received / publisher.sent < 0.92)
+    return veto("publisher-window");
+  if (!direction || !interval || !Number.isInteger(direction.serial) || direction.serial <= 0 || direction.serial > 0xffffffff ||
+      interval.serial !== direction.serial || !Number.isFinite(direction.observedAt) ||
+      interval.observedAt !== direction.observedAt || direction.observedAt <= pause.at ||
+      direction.observedAt > now || direction.observedAt < Math.max(localWindow.from, publisher.since) ||
+      !Number.isFinite(direction.receivedAt) || direction.receivedAt < direction.observedAt ||
+      direction.receivedAt > now || now - direction.receivedAt > 450 ||
+      !Number.isInteger(interval.expected) || interval.expected < 30 || interval.expected > 512 ||
+      !Number.isInteger(interval.lost) || interval.lost < 0 ||
+      interval.lost / interval.expected > 0.08 || !Number.isInteger(direction.fraction) ||
+      direction.fraction < 0 || direction.fraction > 255 ||
+      Math.abs(Math.floor(256 * interval.lost / interval.expected) - direction.fraction) > 1)
+    return veto("subscriber-window");
+  return {ok: true, reason: null};
+}
+
 // A transient recovery exception is a one-shot transition, not a clean
-// channel or a reusable timer. Only an independently fresh clean observation
-// rearms it; changing route, repeated feedback or waiting cannot do so.
-export function stepSpeechBoundary(previous, {freshClean, eligible}) {
+// channel or a reusable timer. An independently fresh clean observation
+// rearms the generic token; the distinct measured credit below is strictly
+// local-only. Changing route, repeated feedback or waiting cannot rearm it.
+export function stepSpeechBoundary(previous, {freshClean, eligible, recoveredCredit = false,
+    localEligible = false, creditSameOwner = false}) {
   const used = previous?.used === true && !freshClean;
-  const hold = eligible === true && !used;
-  return {hold, used: used || hold};
+  // Moderate-but-bounded recovery cannot re-arm a severe remote or
+  // publisher exception. The extra local credit expires on the very next
+  // decision unless another independent bounded recovery window renews it.
+  const localCredit = used && previous?.localCredit === true && localEligible && creditSameOwner;
+  const hold = eligible === true && (!used || localCredit);
+  const nextCredit = used && !hold && !eligible && recoveredCredit;
+  return {hold, used: used || hold, ...(nextCredit ? {localCredit: true} : {})};
 }
 
 // Choose the wire target before applying signalling hysteresis. Never infer a
@@ -710,6 +900,33 @@ export function primedCadenceLimit({speechLoss, fast, publisher, primeAt, concea
   return 5;
 }
 
+// Local encoder production and downstream delivery are different facts.
+// A clean RR can authorize existing promotion policy; it cannot tell whether
+// the current encoder produced a frame. Conversely, encoded/sealed deltas do
+// not establish delivery. Only comparable counters from one exact sender in
+// an ordinary stats window establish a measured local cadence ceiling.
+export function readVisualCadenceObservation({now, previousAt, lastProducedAt, lastCleanReportAt,
+    sameEncoder, encodedDelta, sealedDelta, videoLoss, videoReportFresh}) {
+  const recent = (at, age) => Number.isFinite(now) && Number.isFinite(at) && at > 0 &&
+    now >= at && now - at < age;
+  const elapsed = now - previousAt;
+  const comparable = sameEncoder === true && Number.isFinite(previousAt) && elapsed >= 700 && elapsed <= 1500 &&
+    Number.isSafeInteger(encodedDelta) && encodedDelta >= 0 && Number.isSafeInteger(sealedDelta) && sealedDelta >= 0;
+  const encodedAdvanced = comparable ? encodedDelta > 0 : null;
+  const sealedAdvanced = comparable ? sealedDelta > 0 : null;
+  const currentFps = encodedAdvanced && sealedAdvanced ?
+    Math.floor(1000 * Math.min(encodedDelta, sealedDelta) / elapsed) : null;
+  const producedRecently = recent(lastProducedAt, 3000);
+  const cleanReportRecently = recent(lastCleanReportAt, 6000);
+  const production = currentFps !== null ? "current" : comparable ?
+    encodedAdvanced ? "seal-stalled" : sealedAdvanced ? "encoder-stalled" : "stalled" :
+    producedRecently ? "recent" : "unobserved";
+  const deliveryQuality = !Number.isFinite(videoLoss) || videoLoss < 0 || videoLoss > 1 ? "unobserved" :
+    videoLoss < 0.01 ? "clean" : "loss";
+  return Object.freeze({production, currentFps, encodedAdvanced, sealedAdvanced, producedRecently, cleanReportRecently, deliveryQuality,
+    videoReportFresh: videoReportFresh === true, cleanProgress: producedRecently && cleanReportRecently});
+}
+
 // Two frame opportunities plus one RTT is a conservative repair planning
 // estimate, not proof of actual presentation latency. Retain (never earn)
 // an 8–10 fps base when dropping to five would itself exceed the existing
@@ -743,16 +960,16 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
     motionCadence, motionCeiling = 5, motionRetainOnly, cadenceAdmission,
     moderateReceive, receiveOnly, directional, startupUnobserved,
     baseEvidence, primedLimit = 5, startupAdjustment, receiveHold, verifiedTcpReturn,
-    wideAdmitted, wideFallbackCap = 24000, rttMs = null, constrainedHold = false, constrainedReturn = false}) {
+    wideAdmitted, wideFallbackCap = 24000, rttMs = null, constrainedHold = false, constrainedReturn = false, returnCadenceCeiling = 5}) {
   if (constrainedHold && target === 1) {
     // Reprice after the actual Opus plan. The provisional owner choice
     // cannot spend a byte that the final framing ledger cannot cover.
-    const plan = planConstrainedCamera(budget, payloadBps, constrainedReturn);
+    const plan = planConstrainedCamera(budget, payloadBps, constrainedReturn, returnCadenceCeiling);
     const localRouteRttMs = Number.isFinite(rttMs) && rttMs >= 0 ? rttMs : null;
     return {lowFps: plan?.fps ?? 0, wideFps: null, payloadBps: plan?.payloadBps ?? 0, baseFps: 0,
       startupAdjustmentFps: 0, mode: plan ? constrainedReturn ? "constrained-return" : "constrained-continuity" : "constrained-unfit",
-      wire: plan?.wire ?? null, recovery: plan ? {frameIntervalMs: 200, localRouteRttMs,
-        framePlusRttEstimateMs: localRouteRttMs === null ? null : 200 + localRouteRttMs} : null};
+      wire: plan?.wire ?? null, recovery: plan ? {frameIntervalMs: 1000 / plan.fps, localRouteRttMs,
+        framePlusRttEstimateMs: localRouteRttMs === null ? null : 1000 / plan.fps + localRouteRttMs} : null};
   }
   const applied = Number.isFinite(appliedFps) && appliedFps > 0 ? appliedFps : 5;
   const baseEligible = target === 1 && baseAdmitted === true && payloadBps === 24000;

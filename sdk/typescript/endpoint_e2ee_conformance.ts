@@ -967,18 +967,20 @@ const earlyBlockedCtx: Record<string, any> = {
   ensureLocalMedia: async () => {unexpectedCapture++;},
   api: async () => {unexpectedSignalling++;},
 };
-const voiceSdpCode = browser.slice(
-  browser.indexOf("const UCR_VOICE_PTIMES="),
-  browser.indexOf("function ucrVoiceWireBps("),
-);
+const voiceSdpCode=readFileSync(new URL("../../crates/ucr-realtime-web/static/media_audio.js",import.meta.url),"utf8");
 assert.ok(voiceSdpCode.includes("function ucrOpusProtection("));
 assert.ok(voiceSdpCode.includes("function ucrVoicePtimeSdp("));
+const routeOwnerSource=readFileSync(new URL("../../crates/ucr-realtime-web/static/transport_route.js",import.meta.url),"utf8");
+const recoveryOwnerSource=readFileSync(new URL("../../crates/ucr-realtime-web/static/media_recovery.js",import.meta.url),"utf8");
+const observationOwnerSource=readFileSync(new URL("../../crates/ucr-realtime-web/static/media_rtp_observation.js",import.meta.url),"utf8");
+const visualOwnerSource=readFileSync(new URL("../../crates/ucr-realtime-web/static/media_visual.js",import.meta.url),"utf8");
+const deviceOwnerState = browser.slice(browser.indexOf("const ucrDeviceSwitch="), browser.indexOf("function ucrLocalTrackFor("));
 const preflightStartCode = browser.slice(
   browser.indexOf("async function startWebRtc("),
-  browser.indexOf("async function restartIce("),
+  browser.indexOf("// One controller per peer."),
 );
 assert.ok(preflightStartCode.startsWith("async function startWebRtc("));
-runInNewContext(voiceSdpCode + preflightStartCode + "\nthis.start = startWebRtc;", earlyBlockedCtx);
+runInNewContext(routeOwnerSource+recoveryOwnerSource+voiceSdpCode+visualOwnerSource+observationOwnerSource+deviceOwnerState + preflightStartCode + "\nthis.start = startWebRtc;", earlyBlockedCtx);
 await assert.rejects(earlyBlockedCtx.start(),
   /Canonical Device signing\/trust integration is unavailable/);
 assert.equal(unexpectedGrantReads, 0, "no grant inspection before canonical trust preflight");
@@ -1321,6 +1323,9 @@ assert.equal(persistedFrameCount, 0,
 // Execute the actual browser functions rather than asserting only code strings.
 const captureCode = browser.slice(
   browser.indexOf("function ucrSoftNetworkRecoveryEnabled("),
+  browser.indexOf("// End of canonical WebRTC session owner."),
+) + browser.slice(
+  browser.indexOf("// Coarse mobile heuristic for capture caps."),
   // Includes the canonical device-switch owner that ensureLocalTrack uses.
   browser.indexOf("async function refreshDevices("),
 );
@@ -1475,9 +1480,9 @@ for (const getItem of [() => { throw new Error("storage denied"); }, () => "{bro
   assert.equal(blockedPermissionAttempts, 1, "unknown device choices must not open either device");
 }
 
-const startCode = voiceSdpCode + browser.slice(
+const startCode = routeOwnerSource+recoveryOwnerSource+voiceSdpCode+visualOwnerSource+observationOwnerSource+deviceOwnerState + browser.slice(
   browser.indexOf("async function startWebRtc("),
-  browser.indexOf("async function restartIce("),
+  browser.indexOf("// One controller per peer."),
 );
 assert.ok(startCode.includes("async function startWebRtc("));
 let releaseStartCapture: () => void = () => {};
@@ -1634,7 +1639,7 @@ assert.equal(serializedCloses, 2, "each failed attempt cleans up only its own of
 // response cannot clear ownership of a newer transport attempt.
 const browserCloseCode = browser.slice(
   browser.indexOf("async function closeServerPeer("),
-  browser.indexOf("function scheduleWebRtcRetry("),
+  browser.indexOf("function rtcNetworkConfiguration("),
 );
 let releaseFencedClose: () => void = () => {};
 let enteredFencedClose: () => void = () => {};
@@ -1696,12 +1701,13 @@ const switchOwnerCode = browser.slice(
 );
 const captureStopCode = browser.slice(
   browser.indexOf("function stopLocalCapture(){"),
-  browser.indexOf("function teardownPeer("),
+  browser.indexOf("// End of canonical media device owner."),
 );
 const admissionCode = browser.slice(
   browser.indexOf("async function activateAdmittedMedia(){"),
   browser.indexOf("function scheduleWaitingRoom(){"),
 );
+const ownerGuardCode=browser.slice(browser.indexOf("function requireCanonicalWebRtcOwners(){"),browser.indexOf("async function startWebRtcOnce("));
 assert.ok(captureStopCode.startsWith("function stopLocalCapture(){"));
 assert.ok(admissionCode.startsWith("async function activateAdmittedMedia(){"));
 // The heartbeat now classifies ordinary transport interruption before deciding
@@ -1752,12 +1758,16 @@ const admissionCtx: Record<string, any> = {
   api: async () => {throw new Error("unexpected network request");},
 };
 runInNewContext(
-  activationStageFixture + mlsSnippet + "\n" + switchOwnerCode + captureStopCode + "\n" + heartbeatClassifierCode + "\n" + admissionCode +
+  activationStageFixture + mlsSnippet + "\n" + switchOwnerCode + captureStopCode + "\n" + heartbeatClassifierCode + "\n" + routeOwnerSource + voiceSdpCode + recoveryOwnerSource + visualOwnerSource + observationOwnerSource + ownerGuardCode + admissionCode +
   "\nthis.admission = applyAdmissionState;" +
   "\nthis.heartbeat = heartbeat; this.joinConference = join;" +
   "\nthis.activateAdmitted = activateAdmittedMedia;",
   admissionCtx,
 );
+// This admission harness observes calls to the media policy owner; the real
+// policy implementation is exercised separately in the screen lifecycle.
+admissionCtx.refreshLocalMediaControls = () => {};
+admissionCtx.applyMediaPolicy = async () => {policyApplications++;};
 await admissionCtx.admission("waiting_room");
 assert.deepEqual(stoppedPhysical, ["microphone", "camera"],
   "waiting room must stop the real microphone/camera tracks");
@@ -1942,11 +1952,12 @@ const postRemoteAnswerCode = browser.slice(
 );
 assert.ok(postRemoteAnswerCode.startsWith("async function ucrPostRemoteAnswer("));
 const restartCode = browser.slice(
-  browser.indexOf("async function restartIce(){"),
+  browser.indexOf("async function restartIce(outcome=null){"),
   browser.indexOf("async function recoverWebRtc(){"),
 );
-assert.ok(restartCode.startsWith("async function restartIce(){"));
-const restartHarness = voiceSdpCode + postRemoteAnswerCode + restartCode + "\nthis.restart = restartIce;";
+assert.ok(restartCode.startsWith("async function restartIce(outcome=null){"));
+const recoveryState = recoveryOwnerSource.slice(recoveryOwnerSource.indexOf("const ucrTunnelReplacementTried="),recoveryOwnerSource.indexOf("function scheduleWebRtcRetry("));
+const restartHarness = recoveryState + voiceSdpCode + postRemoteAnswerCode + restartCode + "\nthis.restart = restartIce;";
 let releaseRestartOffer: ((value: any) => void) | undefined;
 const pendingRestartOffer = new Promise<any>(resolve => {
   releaseRestartOffer = resolve;
@@ -2443,7 +2454,7 @@ assert.equal(ctx.adaptiveMediaReportInFlight, false);
 // while the asynchronous E2EE encoder source update is still pending.
 const screenCode = browser.slice(
   browser.indexOf("function policyAllows(kind){"),
-  browser.indexOf("async function activateE2eeAdapter(){"),
+  browser.indexOf("// End of canonical media visual owner."),
 );
 assert.ok(screenCode.startsWith("function policyAllows(kind){"));
 let resolveScreenPicker: ((stream: any) => void) | undefined;

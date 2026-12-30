@@ -13,6 +13,7 @@ import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.j
 // Executes the ACTUAL client helpers and the ACTUAL native RTP health owner.
 import assert from "node:assert/strict";
 import vm from "node:vm";
+import {readFileSync} from "node:fs";
 
 const html=browserClientSource();
 const failures=[];
@@ -24,8 +25,8 @@ function section(begin,end){
   const from=html.indexOf(begin),to=html.indexOf(end,from+begin.length);
   return from>=0&&to>from?html.slice(from,to):"";
 }
-const helpers=section("// Voice packetization (audio-quality)","function ucrStartNativeRtpHealth(pc){");
-const healthSrc=section("function ucrStartNativeRtpHealth(pc){","function ucrShortHash(");
+const helpers=section("// Voice packetization (audio-quality)","// End of canonical media audio owner.")+section("// Native RTP path quality","function ucrStartNativeRtpHealth(pc){");
+const healthSrc=section("function ucrCreateRtpObservation(","// End of canonical RTP observation owner.")+section("function ucrStartNativeRtpHealth(pc){","function ucrShortHash(");
 const OFFER=["v=0","o=- 1 2 IN IP4 127.0.0.1","s=-","t=0 0","a=group:BUNDLE 0 1",
   "m=audio 9 UDP/TLS/RTP/SAVPF 111","c=IN IP4 0.0.0.0","a=mid:0","a=rtpmap:111 opus/48000/2","a=fmtp:111 minptime=10;useinbandfec=1",
   "m=video 9 UDP/TLS/RTP/SAVPF 96","c=IN IP4 0.0.0.0","a=mid:1","a=rtpmap:96 VP8/90000",""].join("\r\n");
@@ -428,7 +429,8 @@ function privateEndpoint(initial){
   };
   vm.runInNewContext(section("function ucrIceServerKinds(servers){",'// "pending" means')+
     section("function ucrResolvedIceServerKinds(pc){","function ucrJoinFailureMessage(")+
-    section("const UCR_CANDIDATE_TYPES=","function ucrPersistMediaDiagnostics(")+
+    section("function ucrShowRelayRoute(","// The /start session report")+
+    readFileSync(new URL("../crates/ucr-realtime-web/static/transport_route.js",import.meta.url),"utf8")+
     section("const ucrNetworkConnection=",'window.addEventListener("offline"'),c);
   s.change=type=>{c.navigator.connection.type=type;s.notify();};
   return s;
@@ -554,10 +556,12 @@ await check("R15 fast receipt proof needs contiguous actual ingress and cannot r
     if(mode==="expired")s.now+=500;
     const result=c.ucrRtpReceipt(c.peer,s.now,false);
     if(mode==="healthy"){
+      assert.equal(result.version,2,"normalized strict receipt must identify its accepted wire schema");
       assert.equal(result.fast.sent,8);assert.equal(result.fast.received,8);
       assert.equal(result.fast.windows,2);
       inject(4,108,60,1);
       assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).fast.windows,2,"legacy fallback cannot downgrade negotiated V2");
+      assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).version,2,"delayed legacy frame cannot relabel evidence");
     }else assert.equal(result?.fast,undefined,mode);
   }
 });
@@ -636,11 +640,13 @@ await check("R15 canonical publisher ingress is distinct from browser receipt-bo
   // the latest interval is 13 sealed vs 15 arrived. No exact timing or
   // path proof can be derived from this pair of arrival-clock deltas.
   const legacy=c.ucrRtpReceipt(c.peer,s.now,false);
+  assert.equal(legacy.version,6,"current V6 wire receipt must expose its actual accepted schema");
   assert.equal(legacy.motionSample.sent,13);assert.equal(legacy.motionSample.received,15);
   assert.equal(legacy.motionIngress??null,null);assert.equal(legacy.fast,undefined);
   s.now+=250;s.sealed+=13;
   assert.equal(inject(7,5,152),true,"V7 negotiated packet must be recognized");
   const modern=c.ucrRtpReceipt(c.peer,s.now,false);
+  assert.equal(modern.version,7,"V7 publisher owner must remain visible after normalization");
   assert.equal(modern.publisherMotion.sent,38);assert.equal(modern.publisherMotion.received,38);
   assert.equal(modern.publisherMotion.at,s.now-20);assert.equal(modern.publisherMotion.at-modern.publisherMotion.since,700);
   assert.equal(modern.motionIngress??null,null,"not the legacy admission owner");
@@ -667,6 +673,7 @@ await check("R15 canonical ingress V7 is opt-in and never proof-only or reusable
       media:mode==="bad-count"?39:mode==="loss"?37:38,age:mode==="bad-age"?121:20,span:mode==="bad-duration"?399:700,
       flag:mode==="missing"?0:1});
     let row=c.ucrRtpReceipt(c.peer,s.now,false),pm=row?.publisherMotion;
+    if(row)assert.equal(row.version,c.peer.__ucrReceipts.version,mode+" normalized schema must be actual accepted wire version");
     if(["unsolicited","wrong-channel","wrong-call","bad-count","bad-age","bad-duration","missing"].includes(mode)){
       assert.equal(pm??null,null,mode);continue;
     }
@@ -685,6 +692,7 @@ await check("R15 canonical ingress V7 is opt-in and never proof-only or reusable
     else if(mode==="stale")s.now+=201;
     else continue;
     row=c.ucrRtpReceipt(c.peer,s.now,false);
+    if(row)assert.equal(row.version,c.peer.__ucrReceipts.version,mode+" no relabeling on replay, downgrade or reset");
     if(["event","duplicate","downgrade"].includes(mode))assert.equal(row.publisherMotion.at,previous,"no renewal: "+mode);
     else assert.equal(row?.publisherMotion??null,null,mode);
   }
@@ -1502,6 +1510,7 @@ await check("R20 V8 exact downstream recovery is opt-in and cannot overwrite the
       span:mode==="overlap"?1100:580,noMerge:mode==="no-merge",fraction:mode==="wrong-fraction"?34:35,missing:mode==="missing"});
     const row=c.ucrRtpReceipt(c.peer,s.now,false);
     const valid=["live","replay","epoch"].includes(mode);
+    if(row)assert.equal(row.version,c.peer.__ucrReceipts.version,mode+" exact V8 accepted schema");
     assert.equal(Boolean(row?.downlinkRecovery),valid,mode);
     if(!valid){
       if(mode!=="unsolicited"){

@@ -53,8 +53,11 @@ const denoiseRetryDelay=attempt=>[10000,30000][attempt]??null;
 export async function connectDenoise(binding) {
   const {input, sender, current, signal} = binding;
   if (!current() || signal.aborted || sender.track !== input) return;
-  const context = new AudioContext({sampleRate:48000, latencyHint:"interactive"});
-  let source, node, destination, closed = false;
+  // Context allocation can fail before any graph exists (browser/device
+  // limits). Let the same local bypass owner restore browser NS and schedule
+  // its bounded retry; raw RTP stays attached throughout.
+  let context, source, node, destination, closed = false;
+  let fallbackRequested = false, fallbackExhausted = false, fallbackTimer = null, fallbackAttempts = 0;
   // The user's choice is read at the time of return, not captured when the
   // worklet was created. Keep AEC/AGC and the selected device unchanged.
   function restore() {
@@ -64,32 +67,60 @@ export async function connectDenoise(binding) {
   function close() {
     if (closed) return;
     closed = true;
+    clearTimeout(fallbackTimer);
+    fallbackTimer = null;
     void restore();
-    context.onstatechange = null;
+    if(context) context.onstatechange = null;
     source?.disconnect();
     node?.disconnect();
     node?.port.close();
     destination?.stream.getTracks().forEach(track => track.stop());
-    context.close().catch(() => {});
+    context?.close().catch(() => {});
     signal.removeEventListener("abort", close);
   }
   signal.addEventListener("abort", close, {once:true});
-  async function bypass() {
-    if (closed || binding.status === "bypass") return;
+  // Raw attachment and neural reactivation have separate retry budgets.
+  // A suspended graph cannot preserve speech merely by entering pass-through.
+  // Do not announce successful fallback or schedule another neural graph
+  // until the original physical track is actually attached.
+  function finishFallback() {
     binding.status = "bypass";
-    // Restore even if the raw replacement fails and the graph must stay in
-    // pass-through mode. Do not wait on browser constraints before resuming.
-    void restore();
-    node?.port.postMessage("bypass");
-    if (current() && binding.output && sender.track === binding.output) {
-      // If replacement fails, keep the pass-through graph connected.
-      try { await sender.replaceTrack(input); } catch { return; }
-    }
     close();
     const delay=denoiseRetryDelay(binding.retryAttempt??0);
-    if(delay!==null&&current()&&!signal.aborted&&binding.noiseRequested?.()!==false)binding.onBypass?.(delay);
+    if(delay!==null&&current()&&!signal.aborted&&sender.track===input&&binding.noiseRequested?.()!==false)binding.onBypass?.(delay);
+  }
+  async function attachRaw() {
+    fallbackTimer = null;
+    if (closed || signal.aborted || !current()) { close(); return; }
+    if (sender.track === input) { finishFallback(); return; }
+    if (!binding.output || sender.track !== binding.output || input.readyState === "ended") { close(); return; }
+    const delay = [80,200,500][fallbackAttempts++];
+    try { await sender.replaceTrack(input); } catch {}
+    if (closed || signal.aborted || !current()) { close(); return; }
+    if (sender.track === input) { finishFallback(); return; }
+    if (sender.track !== binding.output) { close(); return; }
+    if (delay !== undefined) {
+      fallbackTimer = setTimeout(() => { void attachRaw(); }, delay);
+      return;
+    }
+    // Never detach a surviving pass-through graph merely because the sender
+    // rejected replacement. Surface exhaustion instead of reporting success.
+    fallbackExhausted = true;
+    binding.status = context?.state === "running" ? "bypass" : "unavailable";
+    binding.onFallbackUnavailable?.();
+  }
+  async function bypass() {
+    if (closed || fallbackRequested) return;
+    fallbackRequested = true;
+    binding.status = "recovering";
+    // Browser NS is restored independently; the existing physical input
+    // retains its mute state and AEC/AGC constraints.
+    void restore();
+    node?.port.postMessage("bypass");
+    await attachRaw();
   }
   try {
+    context = new AudioContext({sampleRate:48000, latencyHint:"interactive"});
     const [module] = await Promise.all([loadModel(),
       context.audioWorklet.addModule("/audio_denoise_worklet.js")]);
     if (closed || !current() || signal.aborted || sender.track !== input)
@@ -116,7 +147,11 @@ export async function connectDenoise(binding) {
     const fallback = () => { if (pending) failed = true; else void bypass(); };
     node.onprocessorerror = fallback;
     node.port.onmessage = fallback;
-    context.onstatechange = () => { if (context.state !== "running") fallback(); };
+    context.onstatechange = () => {
+      if (fallbackExhausted && current() && !signal.aborted && sender.track===output) {
+        binding.status=context.state==="running"?"bypass":"unavailable";
+      } else if (context.state !== "running") fallback();
+    };
     await sender.replaceTrack(output);
     pending = false;
     if (failed || !current() || closed) return bypass();

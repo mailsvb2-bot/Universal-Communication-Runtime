@@ -187,6 +187,31 @@ impl UniversalConferenceRuntimeCapabilities {
     }
 }
 
+/// Exact journal session identity passed to the existing realtime authority.
+#[derive(Debug)]
+pub struct AttendanceLiveSession<'a> {
+    pub scope: &'a TenantScope,
+    pub participant: &'a PrincipalRef,
+    pub call_id: &'a CallId,
+    pub session_id: &'a SessionId,
+    pub joined_at_unix_ms: i64,
+    pub sequence: u64,
+    pub now_unix_ms: i64,
+}
+
+/// Internal read-only bridge to the canonical realtime owner, not an RPC or
+/// a replacement attendance store. An unknown session must remain unknown.
+pub trait ConferenceAttendanceLiveReader: Send + Sync {
+    /// Returns the last authenticated observation for this exact live session.
+    ///
+    /// # Errors
+    /// Fails for missing, stale, revoked, mismatched or unavailable authority.
+    fn authenticated_last_seen(
+        &self,
+        session: &AttendanceLiveSession<'_>,
+    ) -> Result<i64, CanonicalError>;
+}
+
 pub struct GrpcUniversalConferenceService<C, A, S> {
     clock: Arc<C>,
     authorization: Arc<A>,
@@ -195,6 +220,7 @@ pub struct GrpcUniversalConferenceService<C, A, S> {
     join_issuer: Option<Arc<JoinTokenIssuer>>,
     machine_bearer: Option<Arc<UniversalConferenceMachineBearer>>,
     runtime_capabilities: UniversalConferenceRuntimeCapabilities,
+    attendance_reader: Option<Arc<dyn ConferenceAttendanceLiveReader>>,
 }
 
 impl<C, A, S> GrpcUniversalConferenceService<C, A, S> {
@@ -208,6 +234,7 @@ impl<C, A, S> GrpcUniversalConferenceService<C, A, S> {
             join_issuer: None,
             machine_bearer: None,
             runtime_capabilities: UniversalConferenceRuntimeCapabilities::none(),
+            attendance_reader: None,
         }
     }
 
@@ -226,6 +253,7 @@ impl<C, A, S> GrpcUniversalConferenceService<C, A, S> {
             join_issuer: Some(join_issuer),
             machine_bearer: None,
             runtime_capabilities: UniversalConferenceRuntimeCapabilities::none(),
+            attendance_reader: None,
         }
     }
 
@@ -244,6 +272,7 @@ impl<C, A, S> GrpcUniversalConferenceService<C, A, S> {
             join_issuer: None,
             machine_bearer: None,
             runtime_capabilities: UniversalConferenceRuntimeCapabilities::none(),
+            attendance_reader: None,
         }
     }
 
@@ -263,6 +292,7 @@ impl<C, A, S> GrpcUniversalConferenceService<C, A, S> {
             join_issuer: Some(join_issuer),
             machine_bearer: None,
             runtime_capabilities: UniversalConferenceRuntimeCapabilities::none(),
+            attendance_reader: None,
         }
     }
 
@@ -283,7 +313,19 @@ impl<C, A, S> GrpcUniversalConferenceService<C, A, S> {
             join_issuer: Some(join_issuer),
             machine_bearer: None,
             runtime_capabilities,
+            attendance_reader: None,
         }
+    }
+
+    /// Installs the same realtime authority that serves the runtime. Never
+    /// substitute a journal-only approximation for open attendance.
+    #[must_use]
+    pub fn with_attendance_reader(
+        mut self,
+        reader: Arc<dyn ConferenceAttendanceLiveReader>,
+    ) -> Self {
+        self.attendance_reader = Some(reader);
+        self
     }
 
     /// Enables machine Bearer admission for the Universal Conference gRPC ingress.
@@ -324,6 +366,7 @@ impl<C, A, S> Clone for GrpcUniversalConferenceService<C, A, S> {
             join_issuer: self.join_issuer.as_ref().map(Arc::clone),
             machine_bearer: self.machine_bearer.as_ref().map(Arc::clone),
             runtime_capabilities: self.runtime_capabilities,
+            attendance_reader: self.attendance_reader.as_ref().map(Arc::clone),
         }
     }
 }
@@ -1094,6 +1137,7 @@ where
                         &integration_id,
                         &external_user_id,
                         now_unix_ms,
+                        self.attendance_reader.as_deref(),
                     )
                 })
             }
@@ -3818,15 +3862,19 @@ fn realtime_join_use_policy(value: ConferenceJoinGrantUsePolicy) -> RealtimeJoin
 }
 
 /// An accepted issuance command cannot mint or return a signed credential
-/// once the original grant has expired. This authorization fact is independent
-/// of opaque ID values (which may legally equal the redaction sentinel).
+/// after expiry, revocation or consumption of a single-use admission.
+/// An idempotency receipt is not a new authorization, and may never reveal
+/// the bearer of an already-admitted private session.
 fn require_replayable_join_grant_context(
     record: &ConferenceJoinGrantRecord,
     conference_id: &GroupId,
     integration_id: &IntegrationId,
     now_unix_ms: i64,
 ) -> Result<(), CanonicalError> {
-    if record.expires_at_unix_ms <= now_unix_ms {
+    if record.expires_at_unix_ms <= now_unix_ms
+        || record.revoked
+        || (record.use_policy == ConferenceJoinGrantUsePolicy::SingleUse && record.redeemed)
+    {
         Err(CanonicalError::new(CanonicalErrorCode::Conflict))
     } else {
         require_join_grant_context(record, conference_id, integration_id)
@@ -3991,9 +4039,12 @@ const MAX_ATTENDANCE_PROJECTION_EVENTS: usize = 16_384;
 
 #[derive(Debug)]
 struct AttendanceSessionProjection {
+    call_id: CallId,
     session_id: SessionId,
     joined_at_unix_ms: i64,
     left_at_unix_ms: Option<i64>,
+    last_sequence: u64,
+    last_observed_at_unix_ms: i64,
 }
 
 #[derive(Debug, Default)]
@@ -4013,6 +4064,7 @@ struct AttendanceObservation {
     session_id: SessionId,
     kind: pb::ConferenceAttendanceKind,
     occurred_at_unix_ms: i64,
+    session_sequence: u64,
 }
 
 fn participant_attendance<S>(
@@ -4022,6 +4074,7 @@ fn participant_attendance<S>(
     integration_id: &IntegrationId,
     external_user_id: &[u8],
     now_unix_ms: i64,
+    live_reader: Option<&dyn ConferenceAttendanceLiveReader>,
 ) -> Result<pb::UniversalParticipantAttendance, CanonicalError>
 where
     S: UniversalConferenceStore + GroupCallLookupStore + EventJournalStore,
@@ -4051,7 +4104,7 @@ where
         return Err(CanonicalError::new(CanonicalErrorCode::ResourceExhausted));
     }
 
-    let mut state = AttendanceProjectionState::default();
+    let mut observations = Vec::with_capacity(events.len());
     let mut group_call_cache: Vec<(CallId, bool)> = Vec::new();
     for event in &events {
         if let Some(observation) =
@@ -4070,11 +4123,37 @@ where
                 belongs
             };
             if belongs_to_conference {
-                apply_attendance_observation(&mut state, observation)?;
+                observations.push(observation);
             }
         }
     }
-    finalize_attendance(external_user_id, state, now_unix_ms)
+    // A journal append may arrive late. Project only the exact contiguous
+    // causal sequence within each session, never journal insertion order or
+    // invented missing observations. Incomplete/conflicting histories fail.
+    observations.sort_by(|left, right| {
+        left.session_id
+            .as_opaque()
+            .as_str()
+            .cmp(right.session_id.as_opaque().as_str())
+            .then(left.session_sequence.cmp(&right.session_sequence))
+    });
+    let mut state = AttendanceProjectionState::default();
+    for observation in observations {
+        apply_attendance_observation(&mut state, observation)?;
+    }
+    finalize_attendance(external_user_id, state, now_unix_ms, |session| {
+        let reader = live_reader
+            .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::TemporarilyUnavailable))?;
+        reader.authenticated_last_seen(&AttendanceLiveSession {
+            scope,
+            participant: &participant.participant,
+            call_id: &session.call_id,
+            session_id: &session.session_id,
+            joined_at_unix_ms: session.joined_at_unix_ms,
+            sequence: session.last_sequence,
+            now_unix_ms,
+        })
+    })
 }
 
 fn decode_attendance_observation(
@@ -4106,6 +4185,8 @@ fn decode_attendance_observation(
     }
     if attendance.occurred_at_unix_ms < 0
         || attendance.occurred_at_unix_ms != event.wall_time_unix_ms
+        || attendance.session_sequence == 0
+        || attendance.session_sequence != event.logical_order
     {
         return Err(CanonicalError::new(CanonicalErrorCode::Internal));
     }
@@ -4113,6 +4194,9 @@ fn decode_attendance_observation(
         decode_opaque(attendance.session_id)
             .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))?,
     );
+    if event.correlation.correlation_id != *session_id.as_opaque() {
+        return Err(CanonicalError::new(CanonicalErrorCode::Internal));
+    }
     let kind = pb::ConferenceAttendanceKind::try_from(attendance.kind)
         .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))?;
     if kind != expected_attendance_kind(&event.event_type)? {
@@ -4123,6 +4207,7 @@ fn decode_attendance_observation(
         session_id,
         kind,
         occurred_at_unix_ms: attendance.occurred_at_unix_ms,
+        session_sequence: attendance.session_sequence,
     }))
 }
 
@@ -4144,17 +4229,21 @@ fn apply_attendance_observation(
 ) -> Result<(), CanonicalError> {
     match observation.kind {
         pb::ConferenceAttendanceKind::Joined => {
-            if state
-                .sessions
-                .iter()
-                .any(|session| session.session_id == observation.session_id)
+            if observation.session_sequence != 1
+                || state
+                    .sessions
+                    .iter()
+                    .any(|session| session.session_id == observation.session_id)
             {
                 return Err(CanonicalError::new(CanonicalErrorCode::Internal));
             }
             state.sessions.push(AttendanceSessionProjection {
+                call_id: observation.call_id,
                 session_id: observation.session_id,
                 joined_at_unix_ms: observation.occurred_at_unix_ms,
                 left_at_unix_ms: None,
+                last_sequence: observation.session_sequence,
+                last_observed_at_unix_ms: observation.occurred_at_unix_ms,
             });
             state.join_count = checked_increment(state.join_count)?;
             state.first_join_at_unix_ms = Some(
@@ -4166,16 +4255,7 @@ fn apply_attendance_observation(
             );
         }
         pb::ConferenceAttendanceKind::Left => {
-            let session = state
-                .sessions
-                .iter_mut()
-                .find(|session| session.session_id == observation.session_id)
-                .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::Internal))?;
-            if session.left_at_unix_ms.is_some()
-                || observation.occurred_at_unix_ms < session.joined_at_unix_ms
-            {
-                return Err(CanonicalError::new(CanonicalErrorCode::Internal));
-            }
+            let session = advance_attendance_session(state, &observation)?;
             session.left_at_unix_ms = Some(observation.occurred_at_unix_ms);
             state.last_leave_at_unix_ms = Some(
                 state
@@ -4186,11 +4266,11 @@ fn apply_attendance_observation(
             );
         }
         pb::ConferenceAttendanceKind::Reconnected => {
-            require_active_attendance_session(state, &observation)?;
+            advance_attendance_session(state, &observation)?;
             state.reconnect_count = checked_increment(state.reconnect_count)?;
         }
         pb::ConferenceAttendanceKind::MediaReady => {
-            require_active_attendance_session(state, &observation)?;
+            advance_attendance_session(state, &observation)?;
             state.media_ready_count = checked_increment(state.media_ready_count)?;
             state.first_media_ready_at_unix_ms = Some(
                 state
@@ -4207,21 +4287,28 @@ fn apply_attendance_observation(
     Ok(())
 }
 
-fn require_active_attendance_session(
-    state: &AttendanceProjectionState,
+// A gap, duplicate or contradictory transition cannot be interpreted as
+// verified attendance. The read model must fail closed until the existing
+// canonical journal can supply a contiguous, monotonically timed lifecycle.
+fn advance_attendance_session<'a>(
+    state: &'a mut AttendanceProjectionState,
     observation: &AttendanceObservation,
-) -> Result<(), CanonicalError> {
+) -> Result<&'a mut AttendanceSessionProjection, CanonicalError> {
     let session = state
         .sessions
-        .iter()
+        .iter_mut()
         .find(|session| session.session_id == observation.session_id)
         .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::Internal))?;
     if session.left_at_unix_ms.is_some()
-        || observation.occurred_at_unix_ms < session.joined_at_unix_ms
+        || session.call_id != observation.call_id
+        || observation.occurred_at_unix_ms < session.last_observed_at_unix_ms
+        || session.last_sequence.checked_add(1) != Some(observation.session_sequence)
     {
         return Err(CanonicalError::new(CanonicalErrorCode::Internal));
     }
-    Ok(())
+    session.last_sequence = observation.session_sequence;
+    session.last_observed_at_unix_ms = observation.occurred_at_unix_ms;
+    Ok(session)
 }
 
 fn checked_increment(value: u32) -> Result<u32, CanonicalError> {
@@ -4230,31 +4317,69 @@ fn checked_increment(value: u32) -> Result<u32, CanonicalError> {
         .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::Internal))
 }
 
+// Attendance is elapsed participant time, not the sum of overlapping devices.
+// An open journal without exact live confirmation is unknown, never a zero
+// duration, a fictitious Leave, or a connected interval extending to now.
+fn union_duration_ms(mut intervals: Vec<(i64, i64)>) -> Result<u64, CanonicalError> {
+    intervals.sort_unstable();
+    let mut total = 0_u64;
+    let mut merged: Option<(i64, i64)> = None;
+    for (start, end) in intervals {
+        if let Some((lower, upper)) = merged {
+            if start <= upper {
+                merged = Some((lower, upper.max(end)));
+                continue;
+            }
+            total = total
+                .checked_add(
+                    u64::try_from(upper - lower)
+                        .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))?,
+                )
+                .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::Internal))?;
+        }
+        merged = Some((start, end));
+    }
+    if let Some((lower, upper)) = merged {
+        total = total
+            .checked_add(
+                u64::try_from(upper - lower)
+                    .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))?,
+            )
+            .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::Internal))?;
+    }
+    Ok(total)
+}
+
 fn finalize_attendance(
     external_user_id: &[u8],
     state: AttendanceProjectionState,
     now_unix_ms: i64,
+    live_last_seen: impl Fn(&AttendanceSessionProjection) -> Result<i64, CanonicalError>,
 ) -> Result<pb::UniversalParticipantAttendance, CanonicalError> {
-    let mut total_connected_ms = 0_u64;
-    let mut current_connected_ms = 0_u64;
-    let mut connected = false;
+    let mut total = Vec::new();
+    let mut current = Vec::new();
     for session in state.sessions {
-        let end = session.left_at_unix_ms.unwrap_or(now_unix_ms);
-        if end < session.joined_at_unix_ms {
+        let end = if let Some(left) = session.left_at_unix_ms {
+            left
+        } else {
+            let seen = live_last_seen(&session)?;
+            if seen < session.joined_at_unix_ms || seen > now_unix_ms {
+                return Err(CanonicalError::new(
+                    CanonicalErrorCode::TemporarilyUnavailable,
+                ));
+            }
+            let latest = seen.max(session.last_observed_at_unix_ms);
+            current.push((session.joined_at_unix_ms, latest));
+            latest
+        };
+        if session.joined_at_unix_ms < 0 || end < session.joined_at_unix_ms || end > now_unix_ms {
             return Err(CanonicalError::new(CanonicalErrorCode::Internal));
         }
-        let duration = u64::try_from(end - session.joined_at_unix_ms)
-            .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))?;
-        total_connected_ms = total_connected_ms
-            .checked_add(duration)
-            .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::Internal))?;
-        if session.left_at_unix_ms.is_none() {
-            connected = true;
-            current_connected_ms = current_connected_ms
-                .checked_add(duration)
-                .ok_or_else(|| CanonicalError::new(CanonicalErrorCode::Internal))?;
-        }
+        total.push((session.joined_at_unix_ms, end));
     }
+    let connected = !current.is_empty();
+    let total_connected_ms = union_duration_ms(total)?;
+    let current_connected_ms = union_duration_ms(current)?;
     Ok(pb::UniversalParticipantAttendance {
         external_user_id: external_user_id.to_vec(),
         first_join_at_unix_ms: state.first_join_at_unix_ms,
@@ -4822,9 +4947,9 @@ mod universal_runtime_tests {
     };
 
     use ucr_core::{
-        CallStore, CommandAcceptanceStore, DeviceLifecycleStore, EventJournalStore,
-        GroupCallLookupStore, GroupStore, IdentityDeviceLookupStore, IdentityStore,
-        PrincipalIdentityBindingStore, UniversalConferenceStore,
+        CallStore, CommandAcceptanceStore, ConferenceJoinGrantStore, DeviceLifecycleStore,
+        EventJournalStore, GroupCallLookupStore, GroupStore, IdentityDeviceLookupStore,
+        IdentityStore, PrincipalIdentityBindingStore, UniversalConferenceStore,
     };
     use ucr_group_mls::GroupMlsBootstrapStore;
     use ucr_model::{
@@ -5364,6 +5489,7 @@ mod universal_runtime_tests {
             &foreign,
             b"foreign-user",
             1_000_000,
+            None,
         )
         .expect_err("foreign integration cannot read attendance");
         assert_eq!(attendance.code, CanonicalErrorCode::NotFound);
@@ -5450,6 +5576,81 @@ mod universal_runtime_tests {
         assert_eq!(replay.code, CanonicalErrorCode::Conflict);
     }
 
+    fn assert_single_use_grant_lifecycle(
+        store: &SqliteLocalStore,
+        issuer: &JoinTokenIssuer,
+    ) -> ucr_realtime::RealtimeSessionClaims {
+        let now_unix_ms = 1_000_000;
+        let issue = |key: &str, now: i64| {
+            issue_join_grant(
+                store,
+                issuer,
+                IssueJoinGrantInput {
+                    scope: scope(),
+                    conference_id: conference().conference_id,
+                    integration_id: conference().integration_id,
+                    external_user_id: b"flow-attendee".to_vec(),
+                    ttl_seconds: 300,
+                    use_policy: JoinGrantUsePolicy::SingleUse,
+                    not_before_unix_ms: None,
+                    not_after_unix_ms: None,
+                    idempotency_key: key.to_owned(),
+                },
+                format!("{key}-payload").into_bytes(),
+                now,
+            )
+        };
+        let grant = issue("flow-join", now_unix_ms).expect("join grant");
+        let replay = issue("flow-join", now_unix_ms + 1).expect("lost acknowledgement");
+        assert_eq!(replay, grant, "unconsumed admission retry is byte-exact");
+        let revoked = issue("flow-join-revoked", now_unix_ms + 10_000).expect("second grant");
+        let revoked_id = issuer
+            .verify_signed_claims(
+                revoked
+                    .join_url
+                    .strip_prefix("https://join.example.test/join#ucr_join=")
+                    .expect("token"),
+                now_unix_ms + 10_000,
+            )
+            .expect("second signed admission")
+            .session_id;
+        store
+            .revoke_conference_join_grant(&scope(), &revoked_id)
+            .expect("revoke unused admission");
+        assert_eq!(
+            issue("flow-join-revoked", now_unix_ms + 10_001)
+                .expect_err("revoked credential must not be reissued")
+                .code,
+            CanonicalErrorCode::Conflict
+        );
+
+        let token = grant
+            .join_url
+            .strip_prefix("https://join.example.test/join#ucr_join=")
+            .expect("public join url token");
+        let claims = issuer
+            .verify_signed_claims(token, now_unix_ms)
+            .expect("verify durable join token");
+        assert_eq!(grant.expires_at_unix_ms, 1_300_000);
+
+        let consumed = store
+            .redeem_conference_join_grant(&scope(), &claims.session_id)
+            .expect("durable admission consumption");
+        assert!(consumed.redeemed);
+        assert_eq!(
+            issue("flow-join", now_unix_ms + 10_002)
+                .expect_err("consumed credential must not be reissued")
+                .code,
+            CanonicalErrorCode::Conflict
+        );
+        assert_eq!(
+            store.conference_join_grant(&scope(), &claims.session_id),
+            Ok(Some(consumed))
+        );
+        assert_expired_join_grant_is_not_reissued(store, issuer, &claims.session_id);
+        claims
+    }
+
     #[test]
     fn universal_flow_issues_join_grant_after_device_and_runtime_preparation() {
         let db = TestDb::new();
@@ -5519,39 +5720,599 @@ mod universal_runtime_tests {
             "https://join.example.test/join",
         )
         .expect("join issuer");
-        let now_unix_ms = 1_000_000;
-        let grant = issue_join_grant(
-            &store,
-            &issuer,
-            IssueJoinGrantInput {
+        let claims = assert_single_use_grant_lifecycle(&store, &issuer);
+        assert_eq!(claims.participant, attendee.participant);
+        assert!(claims.device_id.is_some());
+        assert_eq!(owner.role, ConferenceParticipantRole::Owner);
+    }
+
+    fn seed_attendance_claims(store: &SqliteLocalStore) -> ucr_realtime::RealtimeSessionClaims {
+        store
+            .persist_universal_conference_profile(&conference())
+            .expect("conference");
+        let owner = principal("owner-attendance");
+        let attendee = principal("attendee-attendance");
+        seed_participant(
+            store,
+            owner,
+            "id-owner-attendance",
+            "device-owner-attendance",
+            b"attendance-owner",
+            ConferenceParticipantRole::Owner,
+        );
+        seed_participant(
+            store,
+            attendee.clone(),
+            "id-attendee-attendance",
+            "device-attendee-attendance",
+            b"attendance-attendee",
+            ConferenceParticipantRole::Attendee,
+        );
+        prepare_conference_runtime(
+            store,
+            &PrepareConferenceRuntimeInput {
                 scope: scope(),
                 conference_id: conference().conference_id,
                 integration_id: conference().integration_id,
-                external_user_id: b"flow-attendee".to_vec(),
-                ttl_seconds: 300,
-                use_policy: JoinGrantUsePolicy::SingleUse,
-                not_before_unix_ms: None,
-                not_after_unix_ms: None,
-                idempotency_key: "flow-join".to_owned(),
+                idempotency_key: "attendance-prepare".to_owned(),
             },
-            b"flow-join-payload".to_vec(),
-            now_unix_ms,
+            b"attendance-prepare-payload".to_vec(),
         )
-        .expect("join grant");
+        .expect("runtime");
+        let call_id = store
+            .calls_for_group(&scope(), &conference().conference_id, 8)
+            .expect("calls")
+            .into_iter()
+            .next()
+            .expect("call")
+            .call_id;
+        ucr_realtime::RealtimeSessionClaims {
+            scope: scope(),
+            call_id,
+            participant: attendee,
+            device_id: Some(ucr_model::DeviceId::from_opaque(oid(
+                "device-attendee-attendance",
+            ))),
+            session_id: ucr_model::SessionId::from_opaque(oid("attendance-session")),
+            issued_at_unix_ms: 1_000_000,
+            not_before_unix_ms: 1_000_000,
+            expires_at_unix_ms: 1_030_000,
+            use_policy: JoinGrantUsePolicy::SingleUse,
+        }
+    }
 
-        let token = grant
-            .join_url
-            .strip_prefix("https://join.example.test/join#ucr_join=")
-            .expect("public join url token");
-        let claims = issuer
-            .verify_signed_claims(token, now_unix_ms)
-            .expect("verify durable join token");
-        assert_eq!(claims.participant, attendee.participant);
-        assert!(claims.device_id.is_some());
-        assert_eq!(grant.expires_at_unix_ms, 1_300_000);
-        assert_eq!(owner.role, ConferenceParticipantRole::Owner);
+    #[test]
+    fn attendance_projection_waits_for_missing_sequence_and_recovers_exact_late_event() {
+        use ucr_realtime::{AttendanceTransition, AttendanceTransitionKind};
+        let db = TestDb::new();
+        let store = SqliteLocalStore::open(&db.0).expect("open sqlite store");
+        let claims = seed_attendance_claims(&store);
+        let event = |kind, sequence, at| {
+            crate::realtime_service::attendance_event(
+                &store,
+                &AttendanceTransition {
+                    kind,
+                    claims: claims.clone(),
+                    session_sequence: sequence,
+                    occurred_at_unix_ms: at,
+                },
+            )
+            .expect("canonical event")
+        };
+        let read = || {
+            participant_attendance(
+                &store,
+                &scope(),
+                &conference().conference_id,
+                &conference().integration_id,
+                b"attendance-attendee",
+                1_020_000,
+                None,
+            )
+        };
+        let joined = event(AttendanceTransitionKind::Joined, 1, 1_001_000);
+        let media = event(AttendanceTransitionKind::MediaReady, 2, 1_002_000);
+        let left = event(AttendanceTransitionKind::Left, 3, 1_003_000);
+        store.append_event(&joined).expect("joined");
+        // A missing transition must never produce a complete attendance interval.
+        store
+            .append_event(&left)
+            .expect("out of order persisted left");
+        assert_eq!(
+            read().expect_err("missing sequence").code,
+            CanonicalErrorCode::Internal
+        );
+        store.append_event(&media).expect("late persisted media");
+        let complete = read().expect("complete causal history despite late append");
+        assert_eq!(complete.total_connected_seconds, 2);
+        assert_eq!(complete.media_ready_count, 1);
+        assert!(!complete.connected);
+        // Replay remains exact; it cannot change the causal projection.
+        assert_eq!(
+            store.append_event(&media),
+            Ok(ucr_core::EventAppendStatus::Duplicate)
+        );
+        assert_eq!(read().expect("duplicate readback"), complete);
+        let bad = super::decode_attendance_observation(
+            &ucr_model::EventEnvelope {
+                logical_order: 7,
+                ..media.clone()
+            },
+            &scope(),
+            &claims.participant,
+        );
+        assert_eq!(
+            bad.expect_err("payload sequence differs from journal sequence")
+                .code,
+            CanonicalErrorCode::Internal
+        );
+    }
 
-        assert_expired_join_grant_is_not_reissued(&store, &issuer, &claims.session_id);
+    fn activate_attendance_fixture(
+        store: &SqliteLocalStore,
+    ) -> ucr_realtime::RealtimeSessionClaims {
+        use ucr_model::{ConferenceJoinGrantRecord, ConferenceJoinGrantUsePolicy};
+        let claims = seed_attendance_claims(store);
+        let profile = store
+            .universal_conference_participant(
+                &scope(),
+                &conference().conference_id,
+                &claims.participant,
+            )
+            .expect("participant")
+            .expect("profile");
+        super::sync_participant_permissions(store, &profile, conference().mode)
+            .expect("canonical participant permissions");
+        store
+            .transition_universal_conference(
+                &scope(),
+                &conference().conference_id,
+                conference().revision,
+                UniversalConferenceLifecycle::Live,
+                true,
+            )
+            .expect("live");
+        let call = store
+            .call(&claims.scope, &claims.call_id)
+            .expect("call")
+            .expect("present");
+        if call.participants.iter().any(|participant| {
+            participant.principal == claims.participant
+                && participant.state != CallParticipantState::Accepted
+        }) {
+            store
+                .apply_call_signal(
+                    &ScopedPrincipal {
+                        scope: claims.scope.clone(),
+                        principal: claims.participant.clone(),
+                    },
+                    &CallSignal {
+                        event_id: EventId::from_opaque(oid("attendance-accept")),
+                        scope: claims.scope.clone(),
+                        call_id: claims.call_id.clone(),
+                        expected_revision: call.revision,
+                        kind: CallSignalKind::Accept,
+                    },
+                )
+                .expect("canonical participant acceptance");
+        }
+        let grant = ConferenceJoinGrantRecord {
+            scope: claims.scope.clone(),
+            conference_id: conference().conference_id,
+            integration_id: conference().integration_id,
+            call_id: claims.call_id.clone(),
+            participant: claims.participant.clone(),
+            device_id: claims.device_id.clone().expect("device"),
+            session_id: claims.session_id.clone(),
+            issued_at_unix_ms: claims.issued_at_unix_ms,
+            not_before_unix_ms: claims.not_before_unix_ms,
+            expires_at_unix_ms: claims.expires_at_unix_ms,
+            use_policy: ConferenceJoinGrantUsePolicy::SingleUse,
+            revoked: false,
+            redeemed: false,
+        };
+        store.persist_conference_join_grant(&grant).expect("grant");
+        store
+            .redeem_conference_join_grant(&scope(), &claims.session_id)
+            .expect("redeem");
+        claims
+    }
+
+    #[test]
+    fn open_attendance_requires_actual_current_authority_and_uses_last_heartbeat() {
+        use std::sync::Arc;
+        use ucr_core::{ServiceQuotaClock, ServiceQuotaClockError};
+        use ucr_realtime::RealtimeSessionRegistry;
+        #[derive(Debug)]
+        struct AttendanceClock;
+        impl ServiceQuotaClock for AttendanceClock {
+            fn now_unix_ms(&self) -> Result<i64, ServiceQuotaClockError> {
+                Ok(1_020_000)
+            }
+        }
+        let db = TestDb::new();
+        let store = Arc::new(SqliteLocalStore::open(&db.0).expect("sqlite"));
+        let claims = activate_attendance_fixture(&store);
+        let registry = Arc::new(RealtimeSessionRegistry::new(4, 2));
+        let join = registry.join(claims.clone(), 1_001_000).expect("join");
+        let joined =
+            crate::realtime_service::attendance_event(&*store, &join.transition).expect("event");
+        store.append_event(&joined).expect("persist join");
+        registry.heartbeat(&claims, 1_003_000).expect("heartbeat");
+        let service = crate::GrpcRealtimeService::new(
+            Arc::new(AttendanceClock),
+            Arc::clone(&store),
+            Arc::clone(&store),
+            Arc::new(
+                JoinTokenIssuer::new(
+                    JoinTokenKey::from_bytes([7; 32]),
+                    "https://join.example.test/join",
+                )
+                .expect("issuer"),
+            ),
+            Arc::clone(&registry),
+            Arc::new(ucr_conference::ConferenceRuntimeState::new()),
+        );
+        let read = |reader: Option<&dyn super::ConferenceAttendanceLiveReader>| {
+            participant_attendance(
+                &*store,
+                &scope(),
+                &conference().conference_id,
+                &conference().integration_id,
+                b"attendance-attendee",
+                1_020_000,
+                reader,
+            )
+        };
+        assert_eq!(
+            read(None).expect_err("no live reader").code,
+            CanonicalErrorCode::TemporarilyUnavailable
+        );
+        let live = read(Some(&service)).expect("exact live grant and registry");
+        assert!(live.connected);
+        assert_eq!(live.current_connected_seconds, 2);
+        assert_eq!(live.total_connected_seconds, 2);
+        // Read cannot renew the heartbeat; the current snapshot remains exact.
+        assert_eq!(
+            registry
+                .observe_attendance_session(
+                    &claims.scope,
+                    &claims.call_id,
+                    &claims.participant,
+                    &claims.session_id,
+                    1_020_000
+                )
+                .expect("registry")
+                .expect("observation")
+                .last_seen_unix_ms,
+            1_003_000
+        );
+        let reconnect = registry.join(claims.clone(), 1_004_000).expect("reconnect");
+        assert_eq!(
+            read(Some(&service))
+                .expect_err("missing durable transition")
+                .code,
+            CanonicalErrorCode::TemporarilyUnavailable
+        );
+        let event = crate::realtime_service::attendance_event(&*store, &reconnect.transition)
+            .expect("reconnect event");
+        store.append_event(&event).expect("persist exact reconnect");
+        let recovered = read(Some(&service)).expect("causal readback recovered");
+        assert_eq!(recovered.reconnect_count, 1);
+        assert_eq!(recovered.current_connected_seconds, 3);
+        store
+            .revoke_conference_join_grant(&scope(), &claims.session_id)
+            .expect("revoke");
+        assert!(
+            read(Some(&service)).is_err(),
+            "stale registry must not override durable revoke"
+        );
+    }
+
+    #[test]
+    fn overlapping_attendance_is_counted_once_and_unknown_open_is_not_a_leave() {
+        use super::{
+            AttendanceObservation, AttendanceProjectionState, apply_attendance_observation,
+            finalize_attendance, pb,
+        };
+        let build = |open| {
+            let mut state = AttendanceProjectionState::default();
+            for (name, start, end) in [
+                ("session-a", 1_000, Some(4_000)),
+                ("session-b", 2_000, if open { None } else { Some(5_000) }),
+            ] {
+                let event = |kind, sequence, at| AttendanceObservation {
+                    call_id: CallId::from_opaque(oid("one-call")),
+                    session_id: ucr_model::SessionId::from_opaque(oid(name)),
+                    kind,
+                    occurred_at_unix_ms: at,
+                    session_sequence: sequence,
+                };
+                apply_attendance_observation(
+                    &mut state,
+                    event(pb::ConferenceAttendanceKind::Joined, 1, start),
+                )
+                .expect("join");
+                if let Some(end) = end {
+                    apply_attendance_observation(
+                        &mut state,
+                        event(pb::ConferenceAttendanceKind::Left, 2, end),
+                    )
+                    .expect("left");
+                }
+            }
+            state
+        };
+        let closed = finalize_attendance(b"attendee", build(false), 10_000, |_| panic!("closed"))
+            .expect("closed union");
+        assert_eq!(closed.total_connected_seconds, 4);
+        assert_eq!(closed.join_count, 2);
+        assert!(!closed.connected);
+        let live = finalize_attendance(b"attendee", build(true), 10_000, |_| Ok(5_000))
+            .expect("live union");
+        assert_eq!(live.total_connected_seconds, 4);
+        assert_eq!(live.current_connected_seconds, 3);
+        assert!(live.connected);
+        assert_eq!(
+            finalize_attendance(b"attendee", build(true), 10_000, |_| Err(
+                ucr_protocol::CanonicalError::new(CanonicalErrorCode::TemporarilyUnavailable)
+            ))
+            .expect_err("unknown must not imply connected or left")
+            .code,
+            CanonicalErrorCode::TemporarilyUnavailable
+        );
+    }
+
+    fn prove_ordered_attendance_handoff(commit_before_error: bool) {
+        use crate::attendance_handoff::{AttendanceHandoff, AttendanceTarget};
+        use crate::realtime_service::prepare_attendance_events;
+        use std::cell::{Cell, RefCell};
+        use ucr_protocol::CanonicalError;
+        use ucr_realtime::{AttendanceTransitionKind, RealtimeSessionRegistry};
+        let db = TestDb::new();
+        let store = SqliteLocalStore::open(&db.0).expect("sqlite");
+        let claims = seed_attendance_claims(&store);
+        let registry = RealtimeSessionRegistry::new(4, 2);
+        let join = registry
+            .join(claims.clone(), 1_001_000)
+            .expect("join")
+            .transition;
+        let media = registry
+            .mark_media_ready(&claims, 1_002_000)
+            .expect("media")
+            .expect("first");
+        let reconnect = registry
+            .join(claims.clone(), 1_003_000)
+            .expect("reattach")
+            .transition;
+        let handoff = AttendanceHandoff::new();
+        let target = AttendanceTarget::for_transition(&join);
+        let prepare = |transition: &ucr_realtime::AttendanceTransition| {
+            prepare_attendance_events(&store, transition)
+        };
+        let persist = |events: &[ucr_model::EventEnvelope]| {
+            store
+                .append_events_atomically(events)
+                .map(|_| ())
+                .map_err(|_| CanonicalError::new(CanonicalErrorCode::Internal))
+        };
+        // A later actual observation cannot overtake the original durable
+        // Join even if its call to the writer arrived first.
+        handoff.submit(&media).expect("submit media first");
+        assert_eq!(
+            handoff
+                .drain(&target, prepare, persist)
+                .expect_err("missing predecessor")
+                .code,
+            CanonicalErrorCode::TemporarilyUnavailable
+        );
+        handoff.submit(&join).expect("submit earlier join");
+        let first = Cell::new(true);
+        let prepared = RefCell::new(None::<Vec<ucr_model::EventEnvelope>>);
+        let failed_persist = |events: &[ucr_model::EventEnvelope]| {
+            if events[0].logical_order == 2 && first.replace(false) {
+                prepared.replace(Some(events.to_vec()));
+                if commit_before_error {
+                    persist(events)?;
+                }
+                return Err(CanonicalError::new(
+                    CanonicalErrorCode::TemporarilyUnavailable,
+                ));
+            }
+            persist(events)
+        };
+        assert_eq!(
+            handoff
+                .drain(&target, prepare, failed_persist)
+                .expect_err("write fails before/after commit")
+                .code,
+            CanonicalErrorCode::TemporarilyUnavailable
+        );
+        assert!(handoff.has_pending(&target).expect("pending"));
+        handoff.submit(&reconnect).expect("newer transition queued");
+        let retry_prepare = |transition: &ucr_realtime::AttendanceTransition| {
+            assert_ne!(
+                transition.kind,
+                AttendanceTransitionKind::MediaReady,
+                "frozen event must not be reinterpreted"
+            );
+            prepare(transition)
+        };
+        let retry_persist = |events: &[ucr_model::EventEnvelope]| {
+            if events[0].logical_order == 2 {
+                assert_eq!(Some(events.to_vec()), *prepared.borrow());
+            }
+            persist(events)
+        };
+        handoff
+            .drain(&target, retry_prepare, retry_persist)
+            .expect("retry exact events in order");
+        assert!(!handoff.has_pending(&target).expect("empty"));
+        assert_ordered_attendance_journals(&store, &claims.participant);
+    }
+
+    fn assert_ordered_attendance_journals(store: &SqliteLocalStore, principal: &PrincipalRef) {
+        let events = store
+            .events_for_types_by_principal(&scope(), &super::ATTENDANCE_EVENT_TYPES, principal, 8)
+            .expect("journal");
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.logical_order)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let integration = store
+            .events_for_types(&scope(), &["ucr.conference.attendance.integration.v1"], 8)
+            .expect("integration journal");
+        assert_eq!(
+            integration
+                .iter()
+                .map(|event| event.logical_order)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn ordered_handoff_retries_real_sqlite_before_commit_and_after_lost_ack() {
+        prove_ordered_attendance_handoff(false);
+        prove_ordered_attendance_handoff(true);
+    }
+
+    #[test]
+    fn retired_device_can_record_only_exact_terminal_observation() {
+        use crate::realtime_service::prepare_attendance_events;
+        use ucr_realtime::{
+            AttendanceTransition, AttendanceTransitionKind, RealtimeSessionRegistry,
+        };
+        let db = TestDb::new();
+        let store = SqliteLocalStore::open(&db.0).expect("sqlite");
+        let claims = seed_attendance_claims(&store);
+        let registry = RealtimeSessionRegistry::new(4, 2);
+        let joined = registry.join(claims.clone(), 1_001_000).expect("join");
+        let events = prepare_attendance_events(&store, &joined.transition).expect("validated join");
+        store
+            .append_events_atomically(&events)
+            .expect("canonical journal pair");
+        let device = store
+            .device(&scope(), claims.device_id.as_ref().expect("device"))
+            .expect("device store")
+            .expect("device");
+        store
+            .revoke_device(&scope(), &device.device_id, &device.identity_id)
+            .expect("revoke exact device");
+        let not_media = AttendanceTransition {
+            kind: AttendanceTransitionKind::MediaReady,
+            claims: claims.clone(),
+            session_sequence: 2,
+            occurred_at_unix_ms: 1_002_000,
+        };
+        assert_eq!(
+            prepare_attendance_events(&store, &not_media)
+                .expect_err("revoked cannot record new media")
+                .code,
+            CanonicalErrorCode::Unauthenticated
+        );
+        let left = registry
+            .leave_if_sequence(&claims, joined.join_generation, 1_003_000)
+            .expect("actual local retirement");
+        let terminal = prepare_attendance_events(&store, &left)
+            .expect("historical exact source for terminal event");
+        assert_eq!(terminal[0].source_device, events[0].source_device);
+        store
+            .append_events_atomically(&terminal)
+            .expect("terminal pair");
+        let result = participant_attendance(
+            &store,
+            &scope(),
+            &conference().conference_id,
+            &conference().integration_id,
+            b"attendance-attendee",
+            1_020_000,
+            None,
+        )
+        .expect("closed evidence");
+        assert!(!result.connected);
+        assert_eq!(result.total_connected_seconds, 2);
+        assert_eq!(result.media_ready_count, 0);
+    }
+
+    #[test]
+    fn contiguous_attendance_projection_preserves_valid_transport_observations() {
+        use super::{
+            AttendanceObservation, AttendanceProjectionState, apply_attendance_observation,
+            finalize_attendance, pb,
+        };
+        let mut state = AttendanceProjectionState::default();
+        let event = |kind, sequence, at| AttendanceObservation {
+            call_id: CallId::from_opaque(oid("attendance-valid-call")),
+            session_id: ucr_model::SessionId::from_opaque(oid("attendance-valid-session")),
+            kind,
+            occurred_at_unix_ms: at,
+            session_sequence: sequence,
+        };
+        apply_attendance_observation(
+            &mut state,
+            event(pb::ConferenceAttendanceKind::Joined, 1, 1_000),
+        )
+        .expect("join");
+        apply_attendance_observation(
+            &mut state,
+            event(pb::ConferenceAttendanceKind::Reconnected, 2, 2_000),
+        )
+        .expect("reconnect");
+        assert!(
+            apply_attendance_observation(
+                &mut state,
+                event(pb::ConferenceAttendanceKind::MediaReady, 3, 1_999)
+            )
+            .is_err()
+        );
+        assert!(
+            apply_attendance_observation(
+                &mut state,
+                event(pb::ConferenceAttendanceKind::MediaReady, 4, 3_000)
+            )
+            .is_err()
+        );
+        let foreign_call = AttendanceObservation {
+            call_id: CallId::from_opaque(oid("other-call")),
+            ..event(pb::ConferenceAttendanceKind::MediaReady, 3, 3_000)
+        };
+        assert!(apply_attendance_observation(&mut state, foreign_call).is_err());
+        apply_attendance_observation(
+            &mut state,
+            event(pb::ConferenceAttendanceKind::MediaReady, 3, 3_000),
+        )
+        .expect("ready");
+        assert!(
+            apply_attendance_observation(
+                &mut state,
+                event(pb::ConferenceAttendanceKind::MediaReady, 3, 3_000)
+            )
+            .is_err()
+        );
+        apply_attendance_observation(
+            &mut state,
+            event(pb::ConferenceAttendanceKind::Left, 4, 4_000),
+        )
+        .expect("left");
+        assert!(
+            apply_attendance_observation(
+                &mut state,
+                event(pb::ConferenceAttendanceKind::MediaReady, 5, 5_000)
+            )
+            .is_err()
+        );
+        let result = finalize_attendance(b"attendance-attendee", state, 10_000, |_| {
+            panic!("closed session must not require live evidence")
+        })
+        .expect("projection");
+        assert_eq!(result.total_connected_seconds, 3);
+        assert_eq!(result.media_ready_count, 1);
+        assert_eq!(result.reconnect_count, 1);
+        assert!(!result.connected);
     }
 
     #[test]

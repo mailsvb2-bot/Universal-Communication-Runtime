@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Mode, normalizeMetrics, activeCameraConsentProof, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
-  createCameraWireBudget, planVisualCadence, planConstrainedCamera, shouldRetainRepairCadence, readPublisherDelivery, readPublisherReport,
+  createCameraWireBudget, planVisualCadence, planConstrainedCamera, shouldRetainRepairCadence, readVisualCadenceObservation, readPublisherDelivery, readPublisherReport,
   publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
@@ -139,6 +139,27 @@ for (const appliedFps of [5,8,10])
     videoLoss:0.03, moderateReceive:true, appliedFps}),Math.min(8,appliedFps));
 
 // Already earned cadence may survive repair without promotion or a larger payload.
+// Local actual source counters never turn an adverse video RR into clean
+// delivery, and historical clean feedback never supplies a local frame.
+const sourceInput={now:3572,previousAt:2568,lastProducedAt:3572,lastCleanReportAt:0,
+  sameEncoder:true,encodedDelta:13,sealedDelta:13,videoLoss:28/256,videoReportFresh:true};
+const source=readVisualCadenceObservation(sourceInput);
+assert.equal(source.production,"current");assert.equal(source.currentFps,12);
+assert.equal(source.encodedAdvanced,true);assert.equal(source.sealedAdvanced,true);
+assert.equal(source.deliveryQuality,"loss");assert.equal(source.cleanProgress,false);
+assert.equal(readVisualCadenceObservation({...sourceInput,lastCleanReportAt:3500}).deliveryQuality,"loss");
+assert.equal(readVisualCadenceObservation({...sourceInput,videoLoss:null,videoReportFresh:false}).deliveryQuality,"unobserved");
+assert.equal(readVisualCadenceObservation({...sourceInput,encodedDelta:0}).production,"encoder-stalled");
+assert.equal(readVisualCadenceObservation({...sourceInput,sealedDelta:0}).production,"seal-stalled");
+assert.equal(readVisualCadenceObservation({...sourceInput,encodedDelta:0,sealedDelta:0}).production,"stalled");
+for(const patch of [{sameEncoder:false},{encodedDelta:-1},{sealedDelta:NaN},{previousAt:3000},{previousAt:1000}]){
+  const unknown=readVisualCadenceObservation({...sourceInput,...patch});
+  assert.equal(unknown.currentFps,null);assert.equal(unknown.encodedAdvanced,null);
+  assert.equal(unknown.production,"recent");assert.equal(unknown.deliveryQuality,"loss");
+}
+const impossibleClock=readVisualCadenceObservation({...sourceInput,now:1000,lastProducedAt:3572,lastCleanReportAt:3500});
+assert.equal(impossibleClock.cleanProgress,false);assert.equal(impossibleClock.production,"unobserved");
+
 const repairedCadence = {bwe:500000, voiceReserve:80000, overheadPerFrame:4000,
   repairing:true, videoLoss:.04, speechLoss:.02, appliedFps:15};
 assert.equal(provedBaseCadence(repairedCadence),10);
@@ -315,6 +336,20 @@ assert.equal(measurement.losslessPublisher,false);assert.equal(measurement.publi
 const fallbackOnly=readPublisherDelivery({now,routeSince,fallback:pm});
 assert.equal(fallbackOnly.source,"fallback");assert.equal(fallbackOnly.primaryRatio,null);
 assert.equal(readPublisherDelivery({now,routeSince,routeMatches:false,publisherMotion:pm}).measured,false);
+// Verified repair can bisect an otherwise healthy aggregate. It remains
+// unmeasured on the new route, even with one clean post-repair subinterval.
+const splitRoute=9372, crossing={since:9058,at:9800,sent:38,received:36}, partial={since:9614,at:9814,sent:12,received:12};
+const transition=readPublisherDelivery({now,routeSince:splitRoute,publisherMotion:crossing,partial});
+assert.equal(transition.source,"missing");assert.equal(transition.measured,false);
+assert.equal(transition.publisherCurrent,false);assert.equal(transition.ratio,null);assert.equal(transition.transitionGap,true);
+for(const patch of [
+  {partial:null},{partial:{...partial,since:splitRoute-1}},{partial:{...partial,received:10}},
+  {partial:{...partial,received:13}},{partial:{...partial,at:now+1}},{partial:{...partial,at:now-451}},
+  {partial:{...partial,at:partial.since+1}},{publisherMotion:{...crossing,received:34}},
+  {publisherMotion:{...crossing,received:39}},{publisherMotion:{...crossing,at:now-451}},
+  {motionIngress:{...partial,since:partial.since-10,received:8}},
+  {routeMatches:false},{routeSince:null},
+])assert.equal(readPublisherDelivery({now,routeSince:splitRoute,publisherMotion:crossing,partial,...patch}).transitionGap,false,JSON.stringify(patch));
 const measuredBad=readPublisherDelivery({now,routeSince,publisherMotion:{...pm,received:34},
   motionIngress:{...pm,received:38}});
 assert.equal(measuredBad.source,"publisher");assert.equal(measuredBad.ratio,34/38);

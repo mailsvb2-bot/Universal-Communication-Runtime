@@ -10,7 +10,7 @@ const lifetimeEnd=html.indexOf("async function heartbeat(){",lifetimeStart);
 assert.ok(lifetimeStart>=0&&lifetimeEnd>lifetimeStart);
 const lifetime=html.slice(lifetimeStart,lifetimeEnd);
 const start=html.indexOf("function ucrShowFreshFirstPartyAdmission(autoRecover=false){");
-const end=html.indexOf("const UCR_CANDIDATE_TYPES",start);
+const end=html.indexOf("function ucrShowRelayRoute(",start);
 assert.ok(start>=0&&end>start,"canonical fresh-grant action is missing");
 const action=html.slice(start,end);
 const status={children:[],replaceChildren(...items){this.children=items;}};
@@ -168,7 +168,8 @@ console.log("PASS: denied Close stops replacement offer and cannot retire a newe
 const iceRecoverStart=html.indexOf("async function recoverWebRtc(){");
 const iceRecoverEnd=html.indexOf("async function restartWebRtc(forceMedia){",iceRecoverStart);
 assert.ok(iceRecoverStart>=0&&iceRecoverEnd>iceRecoverStart);
-const iceRecover=html.slice(iceRecoverStart,iceRecoverEnd);
+const recoveryState=html.slice(html.indexOf("const ucrTunnelReplacementTried="),html.indexOf("function scheduleWebRtcRetry("));
+const iceRecover=recoveryState+html.slice(iceRecoverStart,iceRecoverEnd);
 async function exerciseIceRestart(status,firstParty){
   const events=[];
   const ctx={restarting:false,sessionActive:true,mediaActive:true,
@@ -188,11 +189,77 @@ assert.deepEqual(await exerciseIceRestart(403,false),["end"]);
 assert.deepEqual(await exerciseIceRestart(503,true),["rebuild"]);
 console.log("PASS: rejected ICE restart never rebuilds a revoked grant; transient retry stays canonical");
 
+// Execute the actual extracted recovery owner end-to-end through its
+// authenticated restart, candidate ACK, verification deadline and Close
+// entry point. The network/clock are deterministic synthetic observations.
+// This is not a two-endpoint quality result.
+async function tunnelRecoveryHarness({failureStage=null,ice="disconnected",transientProof=false,denied=false}={}){
+  let now=10000,offers=0,probes=0,closes=0,retired=0,c;
+  const events=[],identity={session_id:"current-session"},token="current-grant";
+  const pc={connectionState:"disconnected",iceConnectionState:ice,iceGatheringState:"complete",
+    signalingState:"stable",__ucrEverConnected:true,__ucrNativeRtpTransforms:true,__ucrTunnelHold:{},
+    remoteDescription:{sdp:"old"},localDescription:{sdp:"answer",type:"answer"},
+    async getStats(){return new Map();},setConfiguration(){},__ucrBeginIceGather(){},
+    async setRemoteDescription(offer){this.remoteDescription=offer;},async createAnswer(){return {sdp:"answer",type:"answer"};},
+    async setLocalDescription(answer){this.localDescription=answer;},
+    async __ucrAcceptIceGather(){if(failureStage==="gather")throw new TypeError("gather failed");}};
+  const startWebRtc=async()=>events.push("start");
+  startWebRtc.offerId="a".repeat(43);startWebRtc.offerOwner={offerId:startWebRtc.offerId,claims:identity,token};
+  c={peer:pc,sessionActive:true,mediaActive:true,navigator:{onLine:true},restarting:false,
+    sessionLifecycleGeneration:1,mediaCaptureGeneration:1,claims:{call_id:"fp-m-tunnel"},
+    joinedDirectMediaLifetime:()=>true,startWebRtc,webrtcRetryTimer:null,webrtcNeedsPeerRebuild:false,
+    ucrNativeRtpMode:true,e2eeAdapterReady:true,receiveSubscriptionFingerprint:'[{"media_kind":1}]',
+    window:{__ucrMediaStageMetrics:{audioAuthenticatedFrames:20,videoAuthenticatedFrames:10}},document:{hidden:false},
+    ui:{state:{},webrtcState:{},status:{},joinedPrivacyMode:"private"},
+    Date:{now:()=>now},setTimeout(fn,ms){now+=ms;queueMicrotask(fn);return 1;},clearTimeout(){},
+    async api(path,payload,_signal,_keepalive,bearer){
+      assert.equal(path,"/v1/realtime/webrtc/restart");assert.equal(bearer,token);
+      assert.equal(payload.offer_id,startWebRtc.offerId);assert.equal(payload.session_id,identity.session_id);
+      if(denied)throw Object.assign(new Error("denied"),{status:403});
+      if(failureStage==="signal")throw new TypeError("lost restart reply");
+      const offer_id=String.fromCharCode(98+offers++).repeat(43);
+      return {json:async()=>({offer_id,sdp_type:"offer",sdp:"new",ice_servers:[{}]})};
+    },rtcNetworkConfiguration(_servers,mode){assert.equal(mode,"private");return {iceTransportPolicy:"relay"};},
+    ucrResetIceGather(){},ucrRequireRelay(){events.push("relay");},
+    async ucrPostRemoteAnswer(payload,bearer){assert.equal(bearer,token);assert.equal(payload.offer_id,startWebRtc.offerId);
+      if(failureStage==="answer")throw new TypeError("lost answer reply");},
+    ucrRecordDiagnostic(message){events.push(message);},
+    async ucrCaptureIceStats(p){
+      probes++;
+      if(transientProof&&probes===2){p.connectionState="connected";p.iceConnectionState="connected";p.__ucrIceProof={at:now,pairId:"current",emitted:0};}
+      else if(transientProof&&probes===4){p.connectionState="disconnected";p.iceConnectionState="disconnected";p.__ucrIceProof=null;}
+    },
+    async closeServerPeer(){closes++;events.push("close");return "retry";}, // exact close unresolved: same peer remains
+    async retireRejectedFirstPartyMedia(){retired++;},async endUnverifiedMedia(){throw new Error("unexpected retirement");},
+    teardownPeer(){throw new Error("Close not acknowledged; never tear down");}};
+  const recoveryOwner=html.slice(html.indexOf("const ucrTunnelReplacementTried="),html.indexOf("// End of canonical media recovery owner."));
+  vm.runInNewContext(recoveryOwner,c);
+  return {c,pc,events,get closes(){return closes;},get retired(){return retired;},get offers(){return offers;}};
+}
+{
+  const h=await tunnelRecoveryHarness();
+  await h.c.recoverWebRtc();
+  assert.equal(h.offers,1);assert.equal(h.closes,1,"acknowledged negotiation with no selected route must admit one exact replacement");
+  assert.equal(h.c.peer,h.pc);assert.equal(h.c.restarting,false);
+  await h.c.recoverWebRtc();
+  assert.equal(h.offers,2);assert.equal(h.closes,1,"unresolved Close must not repeatedly replace the same peer during a tunnel");
+  h.c.ucrRecoveryRouteResumed(h.pc);
+  await h.c.recoverWebRtc();assert.equal(h.closes,2,"only positive current route evidence can reset the bounded recovery episode");
+  for(const options of [{failureStage:"signal"},{failureStage:"answer"},{failureStage:"gather"},
+    {ice:"checking"},{transientProof:true}]){
+    const guarded=await tunnelRecoveryHarness(options);await guarded.c.recoverWebRtc();
+    assert.equal(guarded.closes,0,JSON.stringify(options));
+  }
+  const revoked=await tunnelRecoveryHarness({denied:true});await revoked.c.recoverWebRtc();
+  assert.equal(revoked.closes,0);assert.equal(revoked.retired,1,"authorization rejection must never become transport replacement");
+  console.log("PASS: negotiated dead ICE route admits one fenced replacement, never ambiguous signal/briefly verified route/revoked grant");
+}
+
 // A Direct Call keeps the same Join and bearer across network suspension.
 // Retire one peer with the actual teardown code, install its replacement, then
 // deliver the old HTTP reply while ANOTHER ICE recovery owns the new peer.
 const transportCode=html.slice(html.indexOf("function teardownPeer("),html.indexOf("async function closeServerPeer("))+
-  html.slice(html.indexOf("async function restartIce("),html.indexOf("class WebRtcSessionController"));
+  recoveryState+html.slice(html.indexOf("async function restartIce("),html.indexOf("// End of canonical media recovery owner."));
 async function lateTransportReply(operation,outcome){
   const events=[],requests=[];
   const startWebRtc=async()=>events.push("start");
@@ -252,6 +319,7 @@ async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code=
     WEBRTC_RETRY_DELAYS_MS:[250,500,1000,2000],webrtcRecoveryAttempt:0,
     ucrNativeRtpFrameLoop:0,ucrNativeRtpAudio:null,resetReceiveRoster(){},detachE2eeChannel(){},
     requireCanonicalMediaHostReady(){},ucrSetMediaActivationStage(){},ucrRecordDiagnostic(){},
+    ucrObserveSelectedIceRoute(){return true;},ucrCaptureIceStats(){},
     setTimeout(_fn,ms){delays.push(ms);return delays.length;},clearTimeout(){},
     endUnverifiedMedia:async(generation,_message,auto)=>{admissions.push([generation,auto]);},
     async api(path,payload,_signal,_keepalive,bearer){
@@ -272,8 +340,9 @@ async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code=
       if(!providerOffer)providerStarts++;
       throw Object.assign(new Error("conflict"),{status:codes.shift(),code});
     }};
-  vm.runInNewContext(lifetime+html.slice(html.indexOf("function teardownPeer("),
-    html.indexOf("class WebRtcSessionController")),c);
+  vm.runInNewContext(lifetime+html.slice(html.indexOf("function ucrCreateRtpObservation("),html.indexOf("// End of canonical RTP observation owner."))+html.slice(html.indexOf("// Canonical visual owner:"),html.indexOf("// End of canonical media visual owner."))+html.slice(html.indexOf("const ucrDeviceSwitch="),html.indexOf("function ucrLocalTrackFor("))+html.slice(html.indexOf("// Canonical audio owner:"),html.indexOf("// End of canonical media audio owner."))+html.slice(html.indexOf("function teardownPeer("),
+    html.indexOf("// One controller per peer."))+html.slice(html.indexOf("const ucrTunnelReplacementTried="),
+    html.indexOf("// End of canonical media recovery owner.")),c);
   c.startWebRtc.offerId=old;
   c.startWebRtc.offerOwner={offerId:old,claims:identity,token:grant};
   for(let i=0;codes.length;i++){
@@ -481,7 +550,7 @@ console.log("PASS: sound control reflects real running/suspended AudioContext wi
 // The observed /webrtc/close 401 is not proof that the server peer closed.
 // Do not present revoked media as cleaned up or reuse the old offer fence.
 const closeStart=html.indexOf("async function closeServerPeer(");
-const closeEnd=html.indexOf("function scheduleWebRtcRetry(",closeStart);
+const closeEnd=html.indexOf("function rtcNetworkConfiguration(",closeStart);
 assert.ok(closeStart>=0&&closeEnd>closeStart);
 const oldOwner={offerId:"old-offer",claims:{session:"previous"},token:"old-grant"};
 const closeEvents=[];
@@ -785,9 +854,11 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  window:{__ucrLoopPauses:{count:0,lastMs:0},__ucrNativeRtpE2ee:{lastAuthenticatedOpenAt:openAt,lastOpenAt:openAt}},
  Date:{now:()=>now},setInterval:fn=>{tick=fn;return 1;},clearInterval(){}};
  const from=html.indexOf("function ucrStartNativeRtpHealth(pc){"),to=html.indexOf("function ucrShortHash(",from);
- const ownerHelper=html.slice(html.indexOf("function ucrComparableInboundAudio("),html.indexOf("// Per-window (health tick) receive playout evidence:"));
+ // Load the real shared tier and voice accounting entry points, not a
+ // test-only fallback with different allocation policy.
+ const ownerHelper=html.slice(html.indexOf("// Voice packetization (audio-quality)"),html.indexOf("// End of canonical media audio owner."))+html.slice(html.indexOf("// Native RTP path quality"),html.indexOf("// Subscriber RTCP and publisher RR writes"));
   c.mediaArbiter=mediaArbiter;
- vm.runInNewContext(ownerHelper+html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
+ vm.runInNewContext(html.slice(html.indexOf("function ucrCreateRtpObservation("),html.indexOf("// End of canonical RTP observation owner."))+ownerHelper+html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
  c.start(pc);
  for(let i=0;i<9;i++){now+=1000;bytes+=100;c.window.__ucrNativeRtpE2ee.lastOpenAt=now;await tick();await Promise.resolve();}
  assert.equal(requests,1,"authenticated receive stall must recover despite connected ICE");

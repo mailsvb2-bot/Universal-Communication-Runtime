@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {readFileSync} from "node:fs";
 // Execute the real canonical browser prefetch & activation owners: early ICE
 // offer allocation is allowed after signed Join, but E2EE media never starts
 // without finished MLS, and cancelled/stale offers must close by their own ID.
@@ -14,6 +15,9 @@ const extract=(start,end)=>{
 };
 const prefetchCode=extract("function prefetchFirstPartyWebRtcOffer()","// Serialize complete offer ownership");
 const activateCode=extract("async function activateAdmittedMedia()","async function applyAdmissionState(");
+const deviceState=extract("const ucrDeviceSwitch=","function ucrLocalTrackFor(");
+const guardCode=extract("function requireCanonicalWebRtcOwners()","async function startWebRtcOnce(");
+
 const offerId="a".repeat(43);
 const controls={disabled:true,textContent:""};
 let apiCalls=[],closed=[],events=[];
@@ -79,7 +83,11 @@ const accepted={...ctx,claims:{call_id:"fp-m-call-7",expires:Date.now()+60_000},
   ui:{...ctx.ui,privacyMode:{value:"secure"},status:{textContent:""},state:{textContent:""},
       handToggle:{disabled:true},reactionSend:{disabled:true},chatInput:{disabled:true},chatSend:{disabled:true}},
 };
-runInNewContext(activateCode+"\nthis.activate=activateAdmittedMedia;",accepted);
+const visualAsset=readFileSync(new URL("../crates/ucr-realtime-web/static/media_visual.js",import.meta.url),"utf8");
+const ownerAssets=["transport_route.js","media_audio.js","media_recovery.js","media_rtp_observation.js"].map(name=>readFileSync(new URL("../crates/ucr-realtime-web/static/"+name,import.meta.url),"utf8")).join("\n");
+runInNewContext(ownerAssets+visualAsset+deviceState+guardCode+activateCode+"\nthis.activate=activateAdmittedMedia;",accepted);
+// The fixture models UI, not media source policy; keep existing mocked controls.
+accepted.policyAllows=ctx.policyAllows;accepted.refreshLocalMediaControls=ctx.refreshLocalMediaControls;
 const activation=accepted.activate();
 await Promise.resolve();
 assert.ok(activationEvents.includes("offer-prefetch"));
@@ -96,6 +104,19 @@ assert.equal(accepted.mediaActive,true);
 assert.match(html,/const mls=await ensureEndpointMlsReady\(\);/,
   "E2EE adapter activation must still wait for finished MLS before sending media");
 console.log("PASS first-party ICE offer prefetch overlaps MLS, fences ownership and preserves E2EE activation");
+// The real accepted-media entry must stop before early capture or server-only
+// offer allocation if any required script has failed loading/SRI.
+for(const missing of ["ucrObserveSelectedIceRoute","recoverWebRtc","ucrApplyVoicePtime","device-owner","visual-owner","peer-owner","ucrCreateRtpObservation"]){
+  let captures=0,offers=0;
+  const blocked={...ctx,sessionActive:true,mediaActive:false,earlyLocalCapture:false,
+    ensureLocalMedia:async()=>{captures++;},prefetchFirstPartyWebRtcOffer:()=>{offers++;},
+    startWebRtc:async()=>{offers++;}};
+  runInNewContext(ownerAssets+(missing==="visual-owner"?"":visualAsset)+(missing==="device-owner"?"":deviceState)+(missing==="peer-owner"?"":guardCode)+activateCode+"\nthis.activate=activateAdmittedMedia;",blocked);
+  blocked[missing]=undefined;
+  await assert.rejects(blocked.activate(),/Canonical WebRTC (route|recovery|audio|device|visual|peer|RTP observation) owner unavailable/);
+  assert.equal(captures,0);assert.equal(offers,0);assert.equal(blocked.mediaActive,false);assert.equal(blocked.earlyLocalCapture,false);
+}
+console.log("PASS accepted-media startup checks the actual owners before early local capture or prefetch");
 
 // Exercise the real activation, negotiation, cleanup and retry owners together.
 // In particular, a failed peer's teardown must not invalidate the very owner
@@ -108,7 +129,7 @@ async function negotiate(stage,status){
   const c={...ctx,AbortSignal,sessionLifecycleGeneration:9,mediaCaptureGeneration:7,sessionActive:true,mediaActive:false,
     claims:{call_id:"fp-m-test",expires:Date.now()+60_000},navigator:{onLine:true},peer:null,
     ui:{...ctx.ui,webrtcState:{},remoteVideo:{}},token:"current",
-    ensureEndpointMlsReady:()=>mls,ucrSetMediaActivationStage(){},ucrCaptureIceStats(){},
+    ensureEndpointMlsReady:()=>mls,ucrSetMediaActivationStage(){},ucrCaptureIceStats(){},ucrObserveSelectedIceRoute(){return true;},
     e2eeAdapterStarted:false,e2eeAdapterReady:false,closeE2eeTransport(){},
     ucrNativeRtpFrameLoop:0,ucrNativeRtpAudio:null,ucrOfferUsesNativeRtp:()=>false,remoteStream:null,
     webrtcRetryTimer:null,webrtcNeedsPeerRebuild:false,webrtcRecoveryAttempt:0,restarting:false,
@@ -134,7 +155,8 @@ async function negotiate(stage,status){
       }
       return {json:async()=>({offer_id:offerId,sdp_type:"offer",sdp:"test"})};
     }};
-  runInNewContext(extract("function ucrVoiceAudioSection(","function ucrVoicePtimeSdp(")+extract("function teardownPeer(","async function restartIce(")+activateCode,c);
+  runInNewContext(extract("function ucrCreateRtpObservation(","// End of canonical RTP observation owner.")+deviceState+visualAsset+extract("// Canonical audio owner:","// End of canonical media audio owner.")+extract("function teardownPeer(","// One controller per peer.")+extract("const ucrTunnelReplacementTried=","// End of canonical media recovery owner.")+activateCode,c);
+  c.policyAllows=ctx.policyAllows;c.refreshLocalMediaControls=ctx.refreshLocalMediaControls;
   const activation=c.activateAdmittedMedia();
   await signal;
   await c.startWebRtc.pending;
@@ -163,7 +185,7 @@ console.log("PASS delayed MLS preserves SDP failure handling and coalesces netwo
 const retired=[];
 const offline={...ctx,navigator:{onLine:false},mediaActive:true,
   closeServerPeer:async(_keep,id,identity,bearer)=>retired.push([id,identity,bearer])};
-runInNewContext(extract("function prefetchFirstPartyWebRtcOffer()","async function restartIce("),offline);
+runInNewContext(extract("function prefetchFirstPartyWebRtcOffer()","// One controller per peer."),offline);
 await offline.startWebRtc(false,prefetch);
 assert.deepEqual(retired,[[offerId,prefetch.owner.claims,prefetch.owner.token]]);
 console.log("PASS: an offline negotiation retires only the prefetched offer using its original authority");

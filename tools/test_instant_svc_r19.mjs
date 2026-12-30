@@ -94,3 +94,16 @@ for (const cancel of ["stop", "pressure"]) {
   await sender.stop();
 }
 console.log("PASS instant reference admission, SVC metadata, promotion, cancellation and ownership");
+
+// An encoder may defer a small upward change to avoid a new reference
+// frame, but a downward bound is owned by the arbiter, not the codec.
+assert.equal(await sender.startSender(track,{...target,bitrate:120000}),true);
+await sender.applyTargetBudget(120000,15);
+const requested=await sender.applyTargetBudget(100000,15);
+assert.equal(requested.bitrate,100000,"small reduction must be applied, never retained above the arbiter cap");
+assert.equal(config.at(-1).bitrate,100000);
+const configurations=config.length;
+assert.equal((await sender.applyTargetBudget(110000,15)).bitrate,100000,"upward hysteresis remains conservative");
+assert.equal(config.length,configurations);
+await sender.stop();
+console.log("PASS encoder obeys downward budget without promoting on small upward noise");

@@ -897,6 +897,24 @@ assert.equal(expiredAuthority.thrown,null);
 assert.equal(expiredAuthority.retries,1);
 assert.equal(expiredAuthority.inspections,1);
 assert.equal(expiredAuthority.confirmations,1,"inspected trust is confirmed by a server session fence");
+// A provider-issued room invitation is never independent Device trust.
+// An external host must authorize the actual endpoint before media can start;
+// an ordinary room URL must not silently borrow first-party login or the dev room.
+const externalAuthorityEnd=mediaPage.indexOf("function ucrMarkConferenceMediaActive(",authorityFinish);
+assert.ok(externalAuthorityEnd>authorityFinish);
+const externalHost={
+  claims:{call_id:"call-external-consultation",tenant_id:"conference-tenant",namespace_id:null,
+    participant_id:"booked-participant",device_id:"booked-device"},
+  sessionStorage:{getItem:()=>null},window:{},e2eeAdapter:()=>null,
+  installerStub:{createUcrBrowserProtectedDeviceVault:()=>{throw new Error("external invitation used first-party authority");}},
+};
+runInNewContext("let firstPartyDeviceAuthorityPromise=null,firstPartyCanonicalHttpHost=null;\n"+
+  authorityImpl+mediaPage.slice(authorityFinish,externalAuthorityEnd)+
+  "\nthis.install=installFirstPartyDeviceAuthority;this.requireHost=requireCanonicalMediaHostReady;",externalHost);
+await externalHost.install();
+assert.equal(externalHost.window.ucrCanonicalDeviceAuthority,undefined);
+assert.throws(()=>externalHost.requireHost(),/Canonical Device signing\/trust integration is unavailable/);
+console.log("PASS: external room invitation cannot borrow first-party or local media authority");
 console.log("PASS: canonical Call resume, pre-auto-Join binding and 401-only media reauthentication");
 
 // Revision-addressed E2EE assets: /start and /client.html take the WASM

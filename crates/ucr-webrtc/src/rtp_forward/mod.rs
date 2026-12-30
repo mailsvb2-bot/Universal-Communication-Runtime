@@ -56,8 +56,8 @@ use webrtc::{
 
 pub(crate) use feedback::AudioDownlinkFeedback;
 use feedback::{
-    DownlinkLossMergeBuilder, PublisherNackBuilder, PublisherVideoNackHandle, StreamFeedback,
-    record_subscriber_loss_with_total, relay_subscriber_loss, stream_loss_report,
+    DownlinkLossMergeBuilder, ImmediateNackBatch, PublisherNackBuilder, PublisherVideoNackHandle,
+    StreamFeedback, record_subscriber_loss_with_total, relay_subscriber_loss, stream_loss_report,
     subscriber_loss_at_least, unique_publisher_video_nack,
 };
 use history::{
@@ -316,6 +316,8 @@ static RTP_TWCC_VIDEO_NACK_LEAD_GE50_MS: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_STALE: AtomicU64 = AtomicU64::new(0);
 static RTP_TWCC_MIXED_PROOF: AtomicU64 = AtomicU64::new(0);
 static RTP_RELAYED_LOSS_REPORTS: AtomicU64 = AtomicU64::new(0);
+static RTP_PUBLISHER_NACK_STALE: AtomicU64 = AtomicU64::new(0);
+static RTP_PUBLISHER_NACK_WRITE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 static RTP_LOSS_RELAY_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 // Dispatch counts are not peer-delivery counts. No identities or payloads.
 static RTP_RECEIPT_ACCEPTED: AtomicU64 = AtomicU64::new(0);
@@ -618,6 +620,8 @@ pub struct RtpForwardCounters {
     pub twcc_mixed_proof: u64,
     pub relayed_loss_reports: u64,
     pub loss_relay_timeouts: u64,
+    pub publisher_nack_stale_suppressed: u64,
+    pub publisher_nack_write_timeouts: u64,
     pub receipt_accepted: u64,
     pub receipt_backlog: u64,
     pub receipt_failed: u64,
@@ -684,6 +688,8 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
         twcc_mixed_proof: RTP_TWCC_MIXED_PROOF.load(Ordering::Relaxed),
         relayed_loss_reports: RTP_RELAYED_LOSS_REPORTS.load(Ordering::Relaxed),
         loss_relay_timeouts: RTP_LOSS_RELAY_TIMEOUTS.load(Ordering::Relaxed),
+        publisher_nack_stale_suppressed: RTP_PUBLISHER_NACK_STALE.load(Ordering::Relaxed),
+        publisher_nack_write_timeouts: RTP_PUBLISHER_NACK_WRITE_TIMEOUTS.load(Ordering::Relaxed),
         receipt_accepted: RTP_RECEIPT_ACCEPTED.load(Ordering::Relaxed),
         receipt_backlog: RTP_RECEIPT_BACKLOG.load(Ordering::Relaxed),
         receipt_failed: RTP_RECEIPT_FAILED.load(Ordering::Relaxed),
@@ -1856,21 +1862,22 @@ impl RtpEndpoint {
             return;
         }
         let now = now_ms();
-        let retry: Vec<u16> = {
+        let batch = {
             let Ok(mut stream) = handle.stream.lock() else {
                 return;
             };
             if stream.highest_seq.is_none() {
                 return;
             }
-            uplink_seqs
+            let retry = uplink_seqs
                 .iter()
                 .copied()
                 .filter(|&seq| stream.retry_tracked_now(seq, now))
-                .collect()
+                .collect();
+            ImmediateNackBatch::from_selected(handle.ssrc, &handle.stream, &stream, retry)
         };
-        if !retry.is_empty() {
-            let _ = handle.immediate_tx.try_send((handle.ssrc, retry));
+        if let Some(batch) = batch {
+            let _ = handle.immediate_tx.try_send(batch);
         }
     }
 

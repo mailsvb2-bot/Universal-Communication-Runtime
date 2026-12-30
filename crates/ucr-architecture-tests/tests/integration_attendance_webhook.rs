@@ -28,7 +28,26 @@ fn integration_attendance_webhook_is_an_atomic_projection_not_an_owner_bypass() 
         fs::read_to_string(workspace.join("crates/ucr-api-grpc/src/realtime_service.rs"))
             .expect("read realtime service");
     assert!(realtime.contains("ucr.conference.attendance.integration.v1"));
-    assert!(realtime.contains("append_events_atomically(&[event, integration_event])"));
+    let prepare = realtime
+        .split("fn prepare_attendance_events")
+        .nth(1)
+        .and_then(|value| value.split("fn attendance_event").next())
+        .expect("canonical attendance batch builder");
+    assert!(prepare.contains("let mut events = vec![event]"));
+    assert!(prepare.contains("events.push(integration)"));
+    let flush = realtime
+        .split("fn flush_attendance")
+        .nth(1)
+        .and_then(|value| value.split("fn retry_pending_attendance").next())
+        .expect("canonical attendance writer");
+    assert!(flush.contains("prepare_attendance_events"));
+    assert!(flush.contains("if let [event] = events"));
+    assert!(flush.contains("append_events_atomically(events)"));
+    let handoff =
+        fs::read_to_string(workspace.join("crates/ucr-api-grpc/src/attendance_handoff.rs"))
+            .expect("read ordered attendance handoff");
+    assert!(handoff.contains("record.events = Some(events.clone())"));
+    assert!(handoff.contains("persist(item.events.as_deref()"));
     assert!(realtime.contains("on_behalf_of: Some(PrincipalId::from_opaque("));
     for participant_type in [
         "ucr.conference.attendance.joined.v1",

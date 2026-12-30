@@ -238,3 +238,142 @@ for(const attempt of [0,1,2]){
   assert.deepEqual(delays,attempt===0?[10000]:attempt===1?[30000]:[]);assert.equal(sender.track,capture.input);assert.equal(capture.noise(),true);
 }
 console.log("PASS native retries share the same bounded delay policy as WebCodecs");
+
+// A browser may temporarily exhaust audio contexts. This is a local DSP
+// failure, not a reason to interrupt the call or permanently lose NS.
+for (const attempt of [0,1,2]) {
+  const capture=constrainedInput(), delays=[];
+  const raw={track:capture.input,async replaceTrack(){assert.fail("raw voice must remain bound");}};
+  const binding={input:capture.input,sender:raw,current:()=>true,signal:new AbortController().signal,
+    retryAttempt:attempt,onBypass:delay=>delays.push(delay),noiseRequested:()=>true};
+  await setBrowserNoiseSuppression(capture.input,false);
+  globalThis.AudioContext=class {constructor(){throw Error("temporary context exhaustion");}};
+  await connectDenoise(binding);
+  await new Promise(r=>setImmediate(r));
+  assert.equal(binding.status,"bypass");
+  assert.equal(raw.track,capture.input);
+  assert.equal(capture.noise(),true);
+  assert.deepEqual(delays,attempt===0?[10000]:attempt===1?[30000]:[]);
+}
+globalThis.AudioContext=RunningAudioContext;
+console.log("PASS context allocation failure uses the existing bounded DSP recovery");
+
+// Exercise the actual classic audio owner, with only the module loader and
+// timers controlled. The second attempt runs the real worklet connection.
+function audioOwnerHarness(){
+  const capture=constrainedInput(), input=capture.input, owner={__ucrNativeRtpTransforms:true}, selector={value:"auto"};
+  input.addEventListener=()=>{};
+  const outputs=[],timers=new Map();let seq=0,publishes=0;
+  const raw={track:input,async replaceTrack(t){this.track=t;outputs.push(t);}};
+  const ctx={AbortController,AudioWorkletNode:globalThis.AudioWorkletNode,peer:owner,mediaCaptureGeneration:1,
+    ucrLocalTrackFor:()=>input,$:()=>selector,ucrPublishLocalTracks:async()=>{publishes++;},ucrRecordDiagnostic(){},
+    setTimeout(fn,delay){const id=++seq;timers.set(id,{fn,delay});return id;},clearTimeout:id=>timers.delete(id)};
+  vm.runInNewContext(asset("media_audio.js").toString(),ctx);
+  return {ctx,capture,input,owner,raw,selector,timers,outputs,get publishes(){return publishes;}};
+}
+{
+  const h=audioOwnerHarness();let loads=0;
+  h.ctx.ucrLoadDenoiseModule=async()=>{if(++loads===1)throw Error("temporary module load failure");return {connectDenoise};};
+  h.ctx.ucrBindDenoise(h.owner,h.raw,h.input);
+  await new Promise(r=>setImmediate(r));
+  assert.equal(h.raw.track,h.input,"optional module failure keeps raw voice");assert.equal(h.ctx.ucrNativeDenoiseStatus(),"bypass");
+  assert.equal(h.timers.size,1);const [id,t]=[...h.timers][0];assert.equal(t.delay,10000);h.timers.delete(id);t.fn();
+  await new Promise(r=>setImmediate(r));
+  assert.equal(loads,2);assert.equal(h.ctx.ucrNativeDenoiseStatus(),"rnnoise");assert.notEqual(h.raw.track,h.input);
+  h.input.enabled=false;h.ctx.ucrSyncLocalDenoiseMute(h.input);assert.equal(h.raw.track.enabled,false);
+  h.ctx.ucrStopDenoise();assert.equal(h.timers.size,0);
+}
+{
+  const h=audioOwnerHarness();let loads=0;
+  h.ctx.ucrLoadDenoiseModule=async()=>{loads++;throw Error("still unavailable");};
+  h.ctx.ucrBindDenoise(h.owner,h.raw,h.input);await new Promise(r=>setImmediate(r));
+  const [id,t]=[...h.timers][0];h.timers.delete(id);t.fn();await new Promise(r=>setImmediate(r));
+  assert.equal(loads,2);assert.equal(h.timers.size,0);assert.equal(h.raw.track,h.input,"bounded failed load never detaches raw voice");
+  h.ctx.ucrStopDenoise();
+}
+{
+  const h=audioOwnerHarness();let resolveOld,loads=0;
+  const module={setBrowserNoiseSuppression,refreshDenoiseCapture:()=>{},syncDenoiseCaptureMute:()=>{}};
+  h.ctx.ucrLoadDenoiseModule=()=>++loads===1?new Promise(r=>resolveOld=r):Promise.resolve(module);
+  const old=h.ctx.ucrChangeDenoisePreference();h.selector.value="off";
+  await h.ctx.ucrChangeDenoisePreference();resolveOld(module);await old;
+  assert.equal(h.capture.noise(),false);assert.equal(h.publishes,1,"stale preference must not republish microphone");
+  assert.ok(h.capture.calls.every(v=>v.noiseSuppression===false&&v.echoCancellation&&v.autoGainControl&&v.deviceId.exact==="physical"));
+}
+console.log("PASS audio owner module-load recovery, raw/mute continuity, and stale preference fencing");
+
+// A transient replaceTrack error after a DSP failure must not strand the
+// sender on a suspended graph. Exercise the real native module with
+// deterministic bounded timers; never detach or replace another owner.
+{
+  let activeContext;
+  globalThis.AudioContext=class extends RunningAudioContext {constructor(){super();activeContext=this;}};
+  const realSet=globalThis.setTimeout,realClear=globalThis.clearTimeout;
+  const settle=()=>new Promise(r=>setImmediate(r));
+  async function fallbackCase({failures, suspended=true, retire=false, abort=false}){
+    const capture=constrainedInput(),ack=[],exhausted=[],timers=new Map();
+    const ctrl=new AbortController();let attempts=0,owned=true,seq=0;
+    const sender={track:capture.input,async replaceTrack(t){
+      if(t===capture.input&&++attempts<=failures)throw Error("transient sender replacement");
+      this.track=t;
+    }};
+    const binding={input:capture.input,sender,current:()=>owned,signal:ctrl.signal,
+      onBypass:delay=>ack.push(delay),onFallbackUnavailable:()=>exhausted.push(true)};
+    globalThis.setTimeout=realSet;globalThis.clearTimeout=realClear;
+    await connectDenoise(binding);
+    assert.equal(binding.status,"rnnoise");
+    const graph=binding.output, processor=worklet, ctx=activeContext;
+    globalThis.setTimeout=(fn,delay)=>{const id=++seq;timers.set(id,{fn,delay});return id;};
+    globalThis.clearTimeout=id=>timers.delete(id);
+    if(suspended){ctx.state="suspended";ctx.onstatechange();}
+    else processor.onprocessorerror();
+    await settle();
+    assert.equal(capture.noise(),true);
+    assert.equal(attempts,1);
+    assert.equal(binding.status,"recovering");
+    assert.equal(sender.track,graph);
+    assert.deepEqual(ack,[]);
+    processor.onprocessorerror();
+    ctx.onstatechange();
+    assert.equal(timers.size,1,"duplicate callbacks do not create retry loops");
+    capture.input.enabled=false;
+    graph.enabled=false;
+    const other={enabled:false};
+    if(retire){owned=false;sender.track=other;}
+    if(abort)ctrl.abort();
+    const delays=[];
+    while(timers.size){
+      const [id,t]=[...timers][0];timers.delete(id);delays.push(t.delay);t.fn();await settle();
+    }
+    if(retire||abort){
+      assert.equal(attempts,1);
+      assert.deepEqual(ack,[]);assert.deepEqual(exhausted,[]);
+      if(retire)assert.equal(sender.track,other);
+    }else if(failures<4){
+      assert.equal(sender.track,capture.input);assert.equal(sender.track.enabled,false);
+      assert.equal(binding.status,"bypass");assert.ok(graph.ended);
+      assert.deepEqual(ack,[10000]);assert.deepEqual(exhausted,[]);
+      assert.deepEqual(delays,[80,200,500].slice(0,failures));
+    }else{
+      assert.equal(attempts,4);
+      assert.equal(sender.track,graph);assert.ok(!graph.ended);
+      assert.equal(binding.status,suspended?"unavailable":"bypass");
+      assert.deepEqual(ack,[]);assert.deepEqual(exhausted,[true]);
+      assert.deepEqual(delays,[80,200,500]);
+      ctx.state="suspended";ctx.onstatechange();assert.equal(binding.status,"unavailable");
+      ctx.state="running";ctx.onstatechange();assert.equal(binding.status,"bypass");
+      assert.deepEqual(exhausted,[true]);assert.equal(timers.size,0);
+    }
+    ctrl.abort();
+    globalThis.setTimeout=realSet;globalThis.clearTimeout=realClear;
+  }
+  try{
+    await fallbackCase({failures:1});
+    await fallbackCase({failures:3,suspended:false});
+    await fallbackCase({failures:Infinity});
+    await fallbackCase({failures:Infinity,suspended:false});
+    await fallbackCase({failures:1,retire:true});
+    await fallbackCase({failures:1,abort:true});
+  }finally{globalThis.AudioContext=RunningAudioContext;globalThis.setTimeout=realSet;globalThis.clearTimeout=realClear;}
+}
+console.log("PASS native raw attachment retries, bounded exhaustion, mute, duplicate callbacks, abort and superseded ownership");
