@@ -2432,7 +2432,100 @@ function ucrStartNativeRtpHealth(pc){
   // its jitter buffer starts over. A pair change alone keeps the same RTP streams.
   let lastConfirmedPlayoutAt=null;
   let startupPlayoutSeen=false,startupPlayoutWindows=0;
-  function observeInboundPacketInterval(cur){
+  function newInboundAudio(now){
+    return {at:now,aIn:0,aInEnergy:0,aInDuration:0,aInLevel:null,aConcealed:0,aLost:0,
+      oA:Number(window.__ucrNativeRtpE2ee?.openedAudio)||0,
+      neteq:{samples:0,silentConcealed:0,events:0,inserted:0,removed:0,jbDelay:0,jbTarget:null,jbMinimum:null,
+        jbEmitted:0,outputAvailable:false,discarded:0,fec:null,fecDiscarded:null,jitterMs:0}};
+  }
+  function collectInboundAudio(cur,r){
+    // A single, known receive stream and its own distinct getStats
+    // observation anchor any early release of incoming speech pressure.
+    cur.audioReceiver=cur.audioReceiver===undefined&&r.id&&Number.isInteger(r.ssrc)&&
+      Number.isFinite(r.packetsReceived)&&Number.isFinite(r.packetsLost)&&Number.isFinite(r.timestamp)?r.id+":"+r.ssrc:null;
+    cur.audioReceiveReportAt=r.timestamp;
+    cur.startupAudioCountersKnown=!!cur.audioReceiver&&[
+      r.packetsReceived,r.packetsLost,r.concealedSamples,r.silentConcealedSamples,
+      r.totalSamplesReceived,r.jitterBufferEmittedCount,r.packetsDiscarded,r.concealmentEvents,
+      r.insertedSamplesForDeceleration,r.removedSamplesForAcceleration
+    ].every(v=>Number.isSafeInteger(v)&&v>=0)&&Number.isFinite(r.jitterBufferDelay)&&r.jitterBufferDelay>=0;
+    cur.aIn+=r.packetsReceived||0;cur.aInEnergy+=r.totalAudioEnergy||0;cur.aInDuration+=r.totalSamplesDuration||0;
+    cur.aInLevel=Math.max(cur.aInLevel??0,r.audioLevel??0);cur.aConcealed+=r.concealedSamples||0;cur.aLost+=r.packetsLost||0;
+    const q=cur.neteq;q.samples+=r.totalSamplesReceived||0;q.silentConcealed+=r.silentConcealedSamples||0;q.events+=r.concealmentEvents||0;
+    q.inserted+=r.insertedSamplesForDeceleration||0;q.removed+=r.removedSamplesForAcceleration||0;q.jbDelay+=r.jitterBufferDelay||0;
+    q.jbEmitted+=r.jitterBufferEmittedCount||0;q.discarded+=r.packetsDiscarded||0;
+    q.floorCounters=!!cur.audioReceiver&&[r.jitter,r.jitterBufferDelay,r.jitterBufferEmittedCount,
+      r.packetsDiscarded,r.concealedSamples].every(v=>Number.isFinite(v)&&v>=0);
+    q.jbTarget=cur.audioReceiver?r.jitterBufferTargetDelay??null:null;
+    q.jbMinimum=cur.audioReceiver?r.jitterBufferMinimumDelay??null:null;
+    if(Number.isFinite(r.jitterBufferEmittedCount))q.outputAvailable=true;
+    q.fec=cur.audioReceiver&&Number.isSafeInteger(r.fecPacketsReceived)?r.fecPacketsReceived:null;
+    q.fecDiscarded=cur.audioReceiver&&Number.isSafeInteger(r.fecPacketsDiscarded)?r.fecPacketsDiscarded:null;
+    q.jitterMs=Math.max(q.jitterMs,Math.round((r.jitter||0)*1000));
+  }
+  // Baseline-only observations belong to the same sampler and peer. They
+  // never update controller streaks, receiver reports, route or health.
+  // Keep the original one-second control cadence and require a comparable
+  // actual 700–1500ms interval; an absent counter is not synthetic zero.
+  let startupAudioBaselines=[];
+  function startupRoute(stats,gather,activation,epoch){
+    if(!owned()||restarting||document.hidden||pc.__ucrTunnelHold||pc.__ucrRecoveredPath||
+       typeof e2eeAdapterReady==="undefined"||!e2eeAdapterReady||
+       !Number.isSafeInteger(activation)||activation!==e2eeActivationGeneration||
+       !["connected","completed"].includes(pc.iceConnectionState))return null;
+    const t=ucrSelectedIceTransport(stats),pairId=t?.selectedCandidatePairId;
+    const pair=pairId?stats.get(pairId):null;
+    const local=pair&&stats.get(pair.localCandidateId),remote=pair&&stats.get(pair.remoteCandidateId);
+    if(t?.dtlsState!=="connected"||pair?.state!=="succeeded"||!gather||
+       local?.type!=="local-candidate"||remote?.type!=="remote-candidate"||
+       ![t.id,pairId,pair.localCandidateId,pair.remoteCandidateId].every(v=>typeof v==="string"&&v))return null;
+    return [t.id,pairId,pair.localCandidateId,pair.remoteCandidateId,local.candidateType,remote.candidateType,
+      local.protocol,local.networkType??null,local.relayProtocol??null,gather,activation,epoch];
+  }
+  const sameStartupRoute=(a,b)=>!!a&&!!b&&a.length===b.length&&a.every((v,i)=>v===b[i]);
+  function startupCountersKnown(cur){
+    return !!cur.audioReceiver&&Number.isSafeInteger(cur.oA)&&cur.oA>=0&&cur.neteq.outputAvailable&&cur.startupAudioCountersKnown===true;
+  }
+  function rememberStartupAudio(stats,now,gather,activation,epoch){
+    const route=startupRoute(stats,gather,activation,epoch);
+    const opened=window.__ucrNativeRtpE2ee?.openedAudio;
+    if(!route||!Number.isSafeInteger(opened)||opened<0){startupAudioBaselines=[];return;}
+    const cur=newInboundAudio(now);
+    stats.forEach(r=>{if(r.type==="inbound-rtp"&&r.kind==="audio")collectInboundAudio(cur,r);});
+    if(!startupCountersKnown(cur)){startupAudioBaselines=[];return;}
+    const last=startupAudioBaselines.at(-1);
+    if(last&&(!sameStartupRoute(last.route,route)||last.cur.audioReceiver!==cur.audioReceiver||
+       !startupMonotonic(last.cur,cur)))startupAudioBaselines=[];
+    else if(last&&!ucrComparableInboundAudio(last.cur,cur))return;
+    startupAudioBaselines=startupAudioBaselines.filter(x=>now>=x.cur.at&&now-x.cur.at<=1500);
+    startupAudioBaselines.push({route,cur});
+    if(startupAudioBaselines.length>8)startupAudioBaselines.shift();
+  }
+  function startupMonotonic(a,b){
+    return ["oA","aIn","aLost","aConcealed"].every(k=>b[k]>=a[k])&&
+      ["samples","jbEmitted","jbDelay","silentConcealed","discarded","removed","inserted","events"]
+        .every(k=>b.neteq[k]>=a.neteq[k]);
+  }
+  function takeStartupAudio(cur,route){
+    // A real regular receiver baseline is authoritative, even if cached.
+    // Never use an early sample to replay or manufacture independent windows.
+    if(startupPlayoutSeen||health.pairChanged||!route||!startupCountersKnown(cur)||
+       prev?.audioReceiver===cur.audioReceiver){startupAudioBaselines=[];return null;}
+    const selected=startupAudioBaselines.find(({route:r,cur:a})=>{
+      const elapsed=cur.at-a.at,reportElapsed=cur.audioReceiveReportAt-a.audioReceiveReportAt;
+      return sameStartupRoute(r,route)&&(!prev||a.at>=prev.at)&&elapsed>=700&&elapsed<=1500&&
+        Number.isFinite(reportElapsed)&&reportElapsed>=700&&reportElapsed<=1500&&
+        ucrComparableInboundAudio(a,cur)&&startupMonotonic(a,cur)&&cur.oA>a.oA&&
+        cur.neteq.jbEmitted>a.neteq.jbEmitted&&cur.neteq.samples>a.neteq.samples;
+    });
+    startupAudioBaselines=[]; // each observation can feed only one control epoch
+    return selected?.cur??null;
+  }
+  function observeInboundPacketInterval(cur,early=null){
+    if(early){
+      inboundLossBaseline=cur;
+      return {received:cur.aIn-early.aIn,lost:cur.aLost-early.aLost,exact:true,elapsed:cur.at-early.at};
+    }
     const known=!!cur.audioReceiver;
     // A changed pair or changed receiver starts a baseline; neither a
     // reset to zero nor a larger historical counter earns another hold.
@@ -2453,29 +2546,32 @@ function ucrStartNativeRtpHealth(pc){
     // can still report actual adverse loss conservatively.
     return {received,lost,exact:known&&baseline===prev,elapsed:cur.at-baseline.at};
   }
-  function recordAudioPlayout(cur){
-    const a=health.audio,w=a.playout;
+  function recordAudioPlayout(cur,early=null){
+    const baseline=early||prev,a=health.audio;
+    if(early)a.playout={startedAt:early.at,endedAt:early.at,authenticatedFrames:0,authenticatedMs:0,
+      emittedSamples:0,concealedSamples:0,lastPlayoutAt:null};
+    const w=a.playout;
     const before=health.neteq?.last;
-    if(prev&&typeof ucrRecordNetEqWindow==="function")ucrRecordNetEqWindow(health,prev,cur);
+    if(baseline&&typeof ucrRecordNetEqWindow==="function")ucrRecordNetEqWindow(health,baseline,cur);
     a.sampledNetEq=before!==health.neteq?.last;
     a.freshPlayout=false;
     a.jitterOutput=null;
     a.gapMs=null;
     if(lastConfirmedPlayoutAt!==null&&cur.at<lastConfirmedPlayoutAt)lastConfirmedPlayoutAt=null;
-    if(!prev||!w||!ucrComparableInboundAudio(prev,cur)||cur.oA<prev.oA||cur.aIn<prev.aIn||
-       cur.neteq.samples<prev.neteq.samples||cur.neteq.jbEmitted<prev.neteq.jbEmitted||
-       cur.aConcealed<prev.aConcealed||(typeof e2eeAdapterReady!=="undefined"&&!e2eeAdapterReady)){
+    if(!baseline||!w||!ucrComparableInboundAudio(baseline,cur)||cur.oA<baseline.oA||cur.aIn<baseline.aIn||
+       cur.neteq.samples<baseline.neteq.samples||cur.neteq.jbEmitted<baseline.neteq.jbEmitted||
+       cur.aConcealed<baseline.aConcealed||(typeof e2eeAdapterReady!=="undefined"&&!e2eeAdapterReady)){
       a.playout={startedAt:cur.at,endedAt:cur.at,authenticatedFrames:0,authenticatedMs:0,
         emittedSamples:0,concealedSamples:0,lastPlayoutAt:null};
       return null;
     }
-    const packets=cur.aIn-prev.aIn,samples=cur.neteq.samples-prev.neteq.samples;
-    const opened=cur.oA-prev.oA,emitted=cur.neteq.jbEmitted-prev.neteq.jbEmitted;
-    if(prev.neteq.outputAvailable&&cur.neteq.outputAvailable)
+    const packets=cur.aIn-baseline.aIn,samples=cur.neteq.samples-baseline.neteq.samples;
+    const opened=cur.oA-baseline.oA,emitted=cur.neteq.jbEmitted-baseline.neteq.jbEmitted;
+    if(baseline.neteq.outputAvailable&&cur.neteq.outputAvailable)
       a.jitterOutput=emitted>0?"advancing":"flat";
     // Estimate the remote packet duration per interval, including a change
     // between 20/40/60 ms. Unknown intervals only earn the minimum duration.
-    const concealed=cur.aConcealed-prev.aConcealed;
+    const concealed=cur.aConcealed-baseline.aConcealed;
     const ms=packets>=5&&samples>concealed?(samples-concealed)/48/packets:null;
     const ptime=ms===null?null:ms>=50?60:ms>=30?40:20;
     w.endedAt=cur.at;w.authenticatedFrames+=opened;w.authenticatedMs+=opened*(ptime??20);
@@ -2498,7 +2594,7 @@ function ucrStartNativeRtpHealth(pc){
     const totals=window.__ucrRecoveryTotals;
     if(totals){
       if(Number.isFinite(totals.lastAudioPlayoutAt)){
-        const until=a.freshPlayout?prev.at:cur.at;
+        const until=a.freshPlayout?baseline.at:cur.at;
         totals.maxAudioPlayoutGapMs=Math.max(totals.maxAudioPlayoutGapMs||0,until-totals.lastAudioPlayoutAt);
       }
       if(a.freshPlayout){
@@ -5758,37 +5854,74 @@ function ucrStartNativeRtpHealth(pc){
   onVisibility();
   const pauseBase=window.__ucrLoopPauses.count;
   let lastPauseCount=pauseBase;
-  const timer=setInterval(async()=>{
-    if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed"){stopDeviceGuards();releasePlayout();clearInterval(timer);return;}
+  let startupSampling=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true&&
+    typeof e2eeActivationGeneration!=="undefined"&&!pc.__ucrRecoveredPath;
+  let controlDue=Date.now()+1000,timer;
+  function retireStartupSampling(){
+    if(!startupSampling)return;
+    startupSampling=false;startupAudioBaselines=[];
+    clearInterval(timer);timer=setInterval(sampleHealth,1000);
+  }
+  async function sampleHealth(){
+    if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed"){stopDeviceGuards();releasePlayout();startupAudioBaselines=[];clearInterval(timer);return;}
     if(sampling)return;
+    const sampleStartedAt=Date.now();
+    // A wall-clock reset cannot postpone the ordinary controller until an
+    // old startup deadline; the existing clock-gap protections still apply.
+    if(startupSampling&&(sampleStartedAt<startedAt||sampleStartedAt-startedAt>=8000))retireStartupSampling();
+    const earlyOnly=startupSampling&&sampleStartedAt<controlDue;
+    if(earlyOnly&&(restarting||document.hidden||typeof e2eeAdapterReady==="undefined"||!e2eeAdapterReady||
+        !["connected","completed"].includes(pc.iceConnectionState))){
+      startupAudioBaselines=[];return;
+    }
+    if(!earlyOnly){
+      controlDue+=Math.max(1,Math.floor((sampleStartedAt-controlDue)/1000)+1)*1000;
+      const lp=window.__ucrLoopPauses;
+      health.loopPauses=lp.count-pauseBase;
+      if(lp.count!==lastPauseCount){health.maxLoopPauseMs=Math.max(health.maxLoopPauseMs,lp.lastMs);lastPauseCount=lp.count;}
+    }
     sampling=true;
-    const sampleStartedAt=Date.now(),lp=window.__ucrLoopPauses;
-    health.loopPauses=lp.count-pauseBase;
-    if(lp.count!==lastPauseCount){health.maxLoopPauseMs=Math.max(health.maxLoopPauseMs,lp.lastMs);lastPauseCount=lp.count;}
     let stats,statsTimeout;
     const sampledGather=typeof ucrIceGather!=="undefined"?ucrIceGather:null;
     const sampledSnapshot=window.__ucrIceSnapshot;
+    const sampledActivation=typeof e2eeActivationGeneration!=="undefined"?e2eeActivationGeneration:null;
+    const sampledParameterEpoch=parameterEpoch;
+    // One active observation lease. A stalled early probe expires under
+    // the same deadline as ordinary stats, retires acceleration, and its
+    // late result is discarded. Do not pin regular health behind an
+    // unabortable browser getStats promise.
     try{stats=await Promise.race([pc.getStats(),new Promise((_,reject)=>{statsTimeout=setTimeout(()=>reject(new Error("RTP stats deadline")),2500);})]);}
-    catch{return;}finally{clearTimeout(statsTimeout);sampling=false;}
+    catch{if(earlyOnly)retireStartupSampling();return;}
+    finally{clearTimeout(statsTimeout);sampling=false;}
     if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed"||
        (sampledGather&&sampledGather!==ucrIceGather)||
-       (sampledSnapshot!==window.__ucrIceSnapshot&&window.__ucrIceSnapshot?.selectedAt>=sampleStartedAt))return;
+       (sampledSnapshot!==window.__ucrIceSnapshot&&window.__ucrIceSnapshot?.selectedAt>=sampleStartedAt)){
+      if(earlyOnly)startupAudioBaselines=[];return;
+    }
     // Stats are asynchronous; DTLS receipt messages can arrive during the
     // pending read. Evaluate all evidence against one observation timestamp,
     // while still rejecting an ICE change since the read started.
     const now=Date.now();
-    if(now<sampleStartedAt)return;
+    if(now<sampleStartedAt){startupAudioBaselines=[];return;}
+    if(earlyOnly){
+      if(sampledParameterEpoch===parameterEpoch)rememberStartupAudio(stats,now,sampledGather,sampledActivation,sampledParameterEpoch);
+      else startupAudioBaselines=[];
+      return;
+    }
+    // Capture the existing parameter/lifecycle fence before the ordinary
+    // route owner increments it for its first selected pair. A hidden/
+    // foreground, tunnel or other intervening epoch cannot borrow history.
+    const startupObservationRoute=startupSampling&&sampledParameterEpoch===parameterEpoch?
+      startupRoute(stats,sampledGather,sampledActivation,sampledParameterEpoch):null;
     const snapshot=pc.__ucrSession?.collect(stats,pc.__ucrTunnelHold?.mode??arbiterState?.mode);
-    const cur={at:now,outBytes:0,framesEncoded:0,inBytes:0,framesDecoded:0,pair:null,rtt:null,bwe:null,ice:pc.iceConnectionState,dtls:null,
-      aOut:0,aSrcEnergy:null,aSrcLevel:null,aIn:0,aInEnergy:0,aInDuration:0,aInLevel:null,aConcealed:0,aLost:0,vIn:0,vPayload:0,
-      oA:Number(window.__ucrNativeRtpE2ee?.openedAudio)||0,oV:Number(window.__ucrNativeRtpE2ee?.openedVideo)||0,
+    const cur={...newInboundAudio(now),outBytes:0,framesEncoded:0,inBytes:0,framesDecoded:0,pair:null,rtt:null,bwe:null,ice:pc.iceConnectionState,dtls:null,
+      aOut:0,aSrcEnergy:null,aSrcLevel:null,vIn:0,vPayload:0,
+      oV:Number(window.__ucrNativeRtpE2ee?.openedVideo)||0,
       oScreen:Number(window.__ucrNativeRtpE2ee?.openedScreen)||0,
       sealedAudio:Number(window.__ucrNativeRtpE2ee?.sealedAudio)||0,
       sealedAudioBytes:Number(window.__ucrNativeRtpE2ee?.sealedAudioBytes)||0,
       sealedVideo:Number(window.__ucrNativeRtpE2ee?.sealedVideo)||0,
-      video:null,videoBytes:new Map(),aTarget:null,aRemoteLoss:null,aRemoteFresh:false,aRemoteEcho:false,
-      neteq:{samples:0,silentConcealed:0,events:0,inserted:0,removed:0,jbDelay:0,jbTarget:null,jbMinimum:null,
-        jbEmitted:0,outputAvailable:false,discarded:0,fec:null,fecDiscarded:null,jitterMs:0}};
+      video:null,videoBytes:new Map(),aTarget:null,aRemoteLoss:null,aRemoteFresh:false,aRemoteEcho:false};
     cur.vRemoteLoss=null;cur.vRemoteFresh=false;cur.vFreshReports=0;cur.vSinglePacketLoss=false;cur.pli=null;cur.videoSender=null;
     const seenReports=new Set();
     let bestDelta=-1,hasRelayCandidate=false,videoRtp;
@@ -5837,24 +5970,7 @@ function ucrStartNativeRtpHealth(pc){
         }
         else if(r.type==="media-source"){cur.aSrcEnergy=r.totalAudioEnergy??null;cur.aSrcLevel=r.audioLevel??null;}
         else if(r.type==="inbound-rtp"){
-          // A single, known receive stream and its own distinct getStats
-          // observation anchor any early release of incoming speech pressure.
-          cur.audioReceiver=cur.audioReceiver===undefined&&r.id&&Number.isInteger(r.ssrc)&&
-            Number.isFinite(r.packetsReceived)&&Number.isFinite(r.packetsLost)&&Number.isFinite(r.timestamp)?r.id+":"+r.ssrc:null;
-          cur.audioReceiveReportAt=r.timestamp;
-          cur.aIn+=r.packetsReceived||0;cur.aInEnergy+=r.totalAudioEnergy||0;cur.aInDuration+=r.totalSamplesDuration||0;
-          cur.aInLevel=Math.max(cur.aInLevel??0,r.audioLevel??0);cur.aConcealed+=r.concealedSamples||0;cur.aLost+=r.packetsLost||0;
-          const q=cur.neteq;q.samples+=r.totalSamplesReceived||0;q.silentConcealed+=r.silentConcealedSamples||0;q.events+=r.concealmentEvents||0;
-          q.inserted+=r.insertedSamplesForDeceleration||0;q.removed+=r.removedSamplesForAcceleration||0;q.jbDelay+=r.jitterBufferDelay||0;
-          q.jbEmitted+=r.jitterBufferEmittedCount||0;q.discarded+=r.packetsDiscarded||0;
-          q.floorCounters=!!cur.audioReceiver&&[r.jitter,r.jitterBufferDelay,r.jitterBufferEmittedCount,
-            r.packetsDiscarded,r.concealedSamples].every(v=>Number.isFinite(v)&&v>=0);
-          q.jbTarget=cur.audioReceiver?r.jitterBufferTargetDelay??null:null;
-          q.jbMinimum=cur.audioReceiver?r.jitterBufferMinimumDelay??null:null;
-          if(Number.isFinite(r.jitterBufferEmittedCount))q.outputAvailable=true;
-          q.fec=cur.audioReceiver&&Number.isSafeInteger(r.fecPacketsReceived)?r.fecPacketsReceived:null;
-          q.fecDiscarded=cur.audioReceiver&&Number.isSafeInteger(r.fecPacketsDiscarded)?r.fecPacketsDiscarded:null;
-          q.jitterMs=Math.max(q.jitterMs,Math.round((r.jitter||0)*1000));}
+          collectInboundAudio(cur,r);}
       }
       if(r.type==="media-source"&&r.kind==="video"&&Number.isFinite(r.frames))
         cur.sourceFrames=(cur.sourceFrames??0)+r.frames;
@@ -6025,7 +6141,8 @@ function ucrStartNativeRtpHealth(pc){
         ucrRecordDiagnostic("TURN configured but no relay candidate gathered","webrtc");
     }
     // Audio loss takes precedence over optimistic outgoing bandwidth estimates.
-    cur.inboundPacketInterval=observeInboundPacketInterval(cur);
+    const earlyAudioBaseline=startupSampling?takeStartupAudio(cur,startupObservationRoute):null;
+    cur.inboundPacketInterval=observeInboundPacketInterval(cur,earlyAudioBaseline);
     const adverseReceive=interval=>{
       if(!interval)return false;
       const {received,lost:delta}=interval,lost=Math.max(0,delta);
@@ -6237,7 +6354,8 @@ function ucrStartNativeRtpHealth(pc){
     health.audio.outboundLossLevel=outboundLevel;
     health.audio.packetsLost=cur.aLost;
     health.audio.playoutCounterAvailable=cur.neteq.outputAvailable;
-    const observedAudioPtime=recordAudioPlayout(cur);
+    const observedAudioPtime=recordAudioPlayout(cur,earlyAudioBaseline);
+    if(startupSampling&&(startupPlayoutSeen||now-startedAt>=8000))retireStartupSampling();
     const bufferMs=health.audio.freshPlayout?health.neteq.last.jbMs:null;
     if(health.pairChanged||!prev||now<=prev.at||now-prev.at>3000)queuedAudioWindows=0;
     queuedAudioWindows=bufferMs>=300?queuedAudioWindows+1:0;
@@ -6941,7 +7059,8 @@ function ucrStartNativeRtpHealth(pc){
       health.quality.appliedScreenCapBps=readCap(true);
       ucrRecordRtpSample(now,health);
     }
-  },1000);
+  }
+  timer=setInterval(sampleHealth,startupSampling?250:1000);
 }
 function ucrNetworkType(value){
   return ["bluetooth","cellular","ethernet","wifi","wimax","vpn","none","other","unknown"].includes(value)?value:null;

@@ -62,7 +62,7 @@ class TraceReviewTests(unittest.TestCase):
             original = json.loads(path.read_text())
             source = original["rows"][1]["source"]
             original["rows"].extend([
-                {"n": 7, "ms": 750, "event": "playoutWindow", "source": source, "baselinePresent": False,
+                {"n": 7, "ms": 750, "event": "playoutWindow", "source": source, "baselinePresent": False, "earlyBaseline": True,
                  "receiverKnown": True, "comparable": False, "counterRollback": False,
                  "sampleElapsedMs": 1000, "neteqEmittedDelta": 46000, "receiverId": "PRIVATE_TOKEN"},
                 {"n": 8, "ms": 900, "event": "playoutProof", "source": source, "freshPlayout": True,
@@ -73,6 +73,7 @@ class TraceReviewTests(unittest.TestCase):
             report, timeline = analyze(directory, same_host=True)
             window, proof = [row for row in timeline if row["event"] in ("playoutWindow", "playoutProof")]
             self.assertEqual(window["values"]["baselinePresent"], False)
+            self.assertEqual(window["values"]["earlyBaseline"], True)
             self.assertEqual(window["values"]["neteqEmittedDelta"], 46000)
             self.assertNotIn("receiverId", window["values"])
             self.assertEqual(proof["values"]["neteqConcealedDelta"], 240)
