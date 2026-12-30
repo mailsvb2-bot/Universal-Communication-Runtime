@@ -270,6 +270,70 @@ await check("A hidden and visible camera between stats windows must not reuse a 
   assert.equal(s.cameraActive,true,"ordinary readiness remains available");
 });
 
+async function tcpCapacityFixture(){
+  const s=await pausedTcpCamera();
+  s.bwe=106108;s.sendPackets=25;s.plainPacket=112;s.remotePtime=40;s.gap=80;
+  s.remote={type:"offer",sdp:s.c.ucrVoicePtimeSdp(OFFER,40)};
+  return s;
+}
+await check("TCP recovery at the measured 40ms audio-only estimate uses one paid capacity probe, not continuity",async()=>{
+  const s=await tcpCapacityFixture(),h=H(s),voice=h.quality.audioCapBps;
+  await s.step(15);
+  assert.equal(h.voice.budgetPtime,40);
+  assert.equal(h.voice.measuredWireBps,63600);
+  assert.equal(h.quality.target,1);
+  assert.equal(h.quality.videoCapBps,8000);
+  assert.equal(h.quality.videoFps,2);
+  assert.equal(h.quality.videoProbe,true);
+  assert.equal(h.quality.cameraArbiter.action,"probe");
+  assert.equal(h.quality.cameraArbiter.reason,"tcp-capacity-probe");
+  assert.equal(h.quality.audioCapBps,voice);
+  assert.equal(h.quality.probes,1);
+  const proof=h.quality.cadenceProof;
+  assert.equal(proof.visualPlanMode,"tcp-capacity-probe");
+  assert.equal(proof.wirePlan.fits,true);
+  assert.equal(proof.wirePlan.requiredBps,proof.wirePlan.voiceBps+proof.wirePlan.payloadBps+proof.wirePlan.framingBps+proof.wirePlan.repairReserveBps);
+  assert.ok(proof.wirePlan.requiredBps<=Math.floor(s.bwe*.8));
+  assert.equal(proof.recoveryEstimate,null,"two fps does not prove continuity");
+  assert.equal(h.last.cameraRecovery.tcpFloorReturn,false);
+  await s.step(30);
+  assert.equal(h.quality.target,0,"no normal picture without budget");
+  assert.equal(h.quality.probes,1,"bounded attempt and backoff");
+});
+await check("TCP capacity probe cannot borrow stale evidence, a new owner or unhealthy speech",async()=>{
+  for(const mode of ["wire","loss","stale","queue","new-source","wrong-route","publisher","cpu"]){
+    const s=await tcpCapacityFixture(),h=H(s);
+    if(mode==="wire")s.bwe=100000;
+    if(mode==="loss")s.remoteLoss=.01;
+    if(mode==="stale")s.reportTimestamp=s.now;
+    if(mode==="queue")s.jbMsPerTick=350;
+    if(mode==="new-source")s.pc.getSenders()[1].track={...s.camera};
+    if(mode==="wrong-route")s.route="foreign";
+    if(mode==="publisher")s.editReceipt=r=>r.publisherMotion.at-=1000;
+    if(mode==="cpu")s.cpu=true;
+    await s.step(15);
+    assert.equal(h.quality.probes,0,mode);
+    assert.equal(h.quality.videoCapBps,0,mode);
+  }
+});
+await check("TCP bounded probe stops immediately for loss, queue or changed owner",async()=>{
+  for(const mode of ["loss","queue","source","route","budget","rtt"]){
+    const s=await tcpCapacityFixture(),h=H(s);
+    await s.step(15);
+    assert.equal(h.quality.videoProbe,true,mode);
+    if(mode==="loss")s.remoteLoss=.05;
+    if(mode==="queue")s.jbMsPerTick=350;
+    if(mode==="source")s.pc.getSenders()[1].track={...s.camera};
+    if(mode==="route")s.route="foreign";
+    if(mode==="budget")s.bwe=100000;
+    if(mode==="rtt")s.rtt=.25;
+    await s.step(1);
+    assert.equal(h.quality.videoCapBps,0,mode);
+    assert.equal(h.quality.videoProbe,false,mode);
+    await s.step(5);
+    assert.equal(h.quality.probes,1,mode);
+  }
+});
 await check("TCP restart must pay the actual frame and repair ledger, not the former fixed 32k estimate",async()=>{
   // 106.4k speech + 24k picture + 12.8k frame envelopes + 4k
   // repair reserve = 147.2k at the existing 80% admission share.

@@ -972,12 +972,13 @@ assert.ok(voiceSdpCode.includes("function ucrOpusProtection("));
 assert.ok(voiceSdpCode.includes("function ucrVoicePtimeSdp("));
 const routeOwnerSource=readFileSync(new URL("../../crates/ucr-realtime-web/static/transport_route.js",import.meta.url),"utf8");
 const recoveryOwnerSource=readFileSync(new URL("../../crates/ucr-realtime-web/static/media_recovery.js",import.meta.url),"utf8");
+const deviceOwnerState = browser.slice(browser.indexOf("const ucrDeviceSwitch="), browser.indexOf("function ucrLocalTrackFor("));
 const preflightStartCode = browser.slice(
   browser.indexOf("async function startWebRtc("),
   browser.indexOf("// One controller per peer."),
 );
 assert.ok(preflightStartCode.startsWith("async function startWebRtc("));
-runInNewContext(routeOwnerSource+recoveryOwnerSource+voiceSdpCode + preflightStartCode + "\nthis.start = startWebRtc;", earlyBlockedCtx);
+runInNewContext(routeOwnerSource+recoveryOwnerSource+voiceSdpCode+deviceOwnerState + preflightStartCode + "\nthis.start = startWebRtc;", earlyBlockedCtx);
 await assert.rejects(earlyBlockedCtx.start(),
   /Canonical Device signing\/trust integration is unavailable/);
 assert.equal(unexpectedGrantReads, 0, "no grant inspection before canonical trust preflight");
@@ -1320,6 +1321,9 @@ assert.equal(persistedFrameCount, 0,
 // Execute the actual browser functions rather than asserting only code strings.
 const captureCode = browser.slice(
   browser.indexOf("function ucrSoftNetworkRecoveryEnabled("),
+  browser.indexOf("function teardownPeer("),
+) + browser.slice(
+  browser.indexOf("// Coarse mobile heuristic for capture caps."),
   // Includes the canonical device-switch owner that ensureLocalTrack uses.
   browser.indexOf("async function refreshDevices("),
 );
@@ -1474,7 +1478,7 @@ for (const getItem of [() => { throw new Error("storage denied"); }, () => "{bro
   assert.equal(blockedPermissionAttempts, 1, "unknown device choices must not open either device");
 }
 
-const startCode = routeOwnerSource+recoveryOwnerSource+voiceSdpCode + browser.slice(
+const startCode = routeOwnerSource+recoveryOwnerSource+voiceSdpCode+deviceOwnerState + browser.slice(
   browser.indexOf("async function startWebRtc("),
   browser.indexOf("// One controller per peer."),
 );
@@ -1695,7 +1699,7 @@ const switchOwnerCode = browser.slice(
 );
 const captureStopCode = browser.slice(
   browser.indexOf("function stopLocalCapture(){"),
-  browser.indexOf("function teardownPeer("),
+  browser.indexOf("// End of canonical media device owner."),
 );
 const admissionCode = browser.slice(
   browser.indexOf("async function activateAdmittedMedia(){"),

@@ -7,6 +7,8 @@
 import {browserClientSource} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
 import {runInNewContext} from "node:vm";
+import {readFileSync} from "node:fs";
+import {createHash} from "node:crypto";
 
 const source=browserClientSource();
 function section(begin,end){
@@ -17,7 +19,7 @@ function section(begin,end){
 const code=[
   section("function ucrShortHash(","const ucrInputLevelState="),
   section("async function ensureLocalTrack(kind){","const ucrDeviceSwitch="),
-  section("function stopLocalCapture(){","function teardownPeer("),
+  section("function stopLocalCapture(){","// End of canonical media device owner."),
   section("async function applyMediaPolicy(","function setScreenUi("),
   section("const ucrDeviceSwitch=","async function refreshDevices(")
 ].join("\n")+"\n;globalThis.__api={replaceLocalTrack,ucrPublishLocalTracks,ucrDeviceSwitch};";
@@ -255,4 +257,42 @@ await regression("queued switch crosses session",async()=>{
   assert.equal(opens,0,"old request opened device in replacement call");
 });
 assert.deepEqual(checks,[]);
+
+// Execute the complete pinned physical-owner asset (not a synthetic copy) on
+// the shared session state. The browser media/peer objects are mocked here.
+{
+  const asset=new URL("../crates/ucr-realtime-web/static/media_devices.js",import.meta.url);
+  const owner=readFileSync(asset,"utf8"), page=readFileSync(new URL("client.html",asset),"utf8");
+  const pin=createHash("sha256").update(owner).digest("base64");
+  assert.ok(page.includes(`src="./media_devices.js" defer integrity="sha256-${pin}"`));
+  assert.ok(page.indexOf('src="./webrtc_session.js"')<page.indexOf('src="./media_devices.js"'));
+  assert.ok(page.indexOf('src="./media_devices.js"')<page.indexOf('src="./client.js"'));
+  const session=readFileSync(new URL("webrtc_session.js",asset),"utf8");
+  assert.doesNotMatch(session,/function (?:captureLocalMedia|ucrSwitchLocalDevice|stopLocalCapture)\(/);
+  const issued=[];let calls=0;
+  const audioT=transceiver("audio",null),videoT=transceiver("video",null);
+  const context={window:{},sessionActive:true,mediaActive:false,mediaCaptureGeneration:0,sessionLifecycleGeneration:1,
+    localStream:null,localMediaPromise:null,earlyLocalCapture:false,Date,Promise,performance:{now:()=>0},
+    navigator:{mediaDevices:{async getUserMedia(c){calls++;const ts=[];if(c.audio)ts.push(track("audio",`mic-${calls}`));if(c.video)ts.push(track("video",`cam-${calls}`));issued.push(...ts);return stream(ts);}}},
+    localStorage:{getItem:()=>JSON.stringify({mic:true,video:true})},policyAllows:()=>true,
+    ui:{localVideo:{},mic:{value:""},camera:{value:""},status:{}},
+    ucrNativeRtpMode:true,peer:{__ucrNativeRtpTransforms:true,getTransceivers:()=>[audioT,videoT]},
+    e2eeChannel:{readyState:"open"},e2eeAdapter:()=>({updateSources(){}}),syncEndpointMediaSources:async()=>{},
+    refreshLocalMediaControls(){},startActiveSpeakerMonitoring:async()=>{},ucrRecordDiagnostic(){},ucrShortHash:()=>"fixture"};
+  runInNewContext(owner,context);
+  await assert.rejects(context.ensureLocalMedia(false),/not admitted/);
+  assert.equal(calls,0,"not admitted means no physical capture");
+  context.mediaActive=true;
+  const captured=await context.ensureLocalMedia(false);
+  assert.equal(calls,1);assert.equal(context.localStream,captured);
+  audioT.sender.track=captured.getAudioTracks()[0];videoT.sender.track=captured.getVideoTracks()[0];
+  runInNewContext('ucrMicExplicitId="selected-input"',context);
+  await context.replaceLocalTrack("audio");
+  assert.equal(calls,2);assert.equal(audioT.sender.track,captured.getAudioTracks()[0]);
+  assert.equal(issued[0].readyState,"ended");assert.equal(videoT.sender.track,issued[1]);
+  context.sessionActive=false;context.stopLocalCapture();
+  assert.equal(context.localStream,null);assert.equal(context.ui.localVideo.srcObject,null);
+  assert.ok(issued.every(t=>t.readyState==="ended"));
+}
+
 console.log("PASS media device switch: RTP+DC publication, make-before-break, last-wins, rollback, diagnostics");
