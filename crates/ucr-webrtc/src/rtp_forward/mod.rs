@@ -1611,6 +1611,30 @@ macro_rules! trace_audio_ingress {
     };
 }
 
+#[cfg(feature = "field-trace")]
+fn trace_primary_video_ingress(
+    own: &RtpEndpoint,
+    kind: RtpRouteKind,
+    current_ingress: bool,
+    payload: &[u8],
+) {
+    if current_ingress && let Some((frame_type, marker)) = trace_video_frame_shape(kind, payload) {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::VideoIngressFrameType,
+            (file!(), line!(), column!()),
+            [frame_type, marker, 0],
+            [own.trace_ordinal, 0],
+        );
+    }
+}
+
+macro_rules! trace_video_ingress {
+    ($owner:expr, $kind:expr, $current:expr, $packet:expr) => {
+        #[cfg(feature = "field-trace")]
+        trace_primary_video_ingress(&$owner, $kind, $current.is_some(), &$packet.payload);
+    };
+}
+
 async fn forward_track(
     track: Arc<TrackRemote>,
     kind: RtpRouteKind,
@@ -1655,18 +1679,7 @@ async fn forward_track(
             break;
         }
         trace_audio_ingress!(own, kind, current_ingress, packet, stream_revision);
-        #[cfg(feature = "field-trace")]
-        if current_ingress.is_some()
-            && let Some((frame_type, marker)) = trace_video_frame_shape(kind, &packet.payload)
-        {
-            crate::field_trace::record_route(
-                crate::field_trace::Event::VideoIngressFrameType,
-                (file!(), line!(), column!()),
-                [frame_type, marker, 0],
-                [own.trace_ordinal, 0],
-            );
-        }
-
+        trace_video_ingress!(own, kind, current_ingress, packet);
         let padding_gap = sequence.observe_forwarded_packet(&own, kind, &packet);
         if kind == RtpRouteKind::Video {
             own.attach_publisher_video_nack(track.ssrc());
@@ -2242,7 +2255,7 @@ async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) -> bool {
             (file!(), line!(), column!()),
             [kind.index() as u64, outcome, 0],
             [publisher.trace_ordinal, 0],
-        )
+        );
     };
     let Some(peer) = publisher.peer.upgrade() else {
         #[cfg(feature = "field-trace")]

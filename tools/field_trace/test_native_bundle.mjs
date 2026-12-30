@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import vm from 'node:vm';
-const root=dirname(dirname(fileURLToPath(import.meta.url))), staticDir=join(root,'crates/ucr-realtime-web/static');
+const root=dirname(dirname(dirname(fileURLToPath(import.meta.url)))), staticDir=join(root,'crates/ucr-realtime-web/static');
 const artifact=resolve(process.argv[2]??'');
 if(!process.argv[2])throw Error('pass verified native SDK diagnostic output');
 const temp=mkdtempSync(join(tmpdir(),'ucr-native-bundle-contract-'));

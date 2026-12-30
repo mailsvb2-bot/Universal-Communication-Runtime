@@ -2123,8 +2123,13 @@ function ucrRtpReceipt(pc,now,reset){
   const hint=desired.filter(v=>state.version<v&&state.requests[v]<3&&now>=state.nextHintAt[v])
     .reduce((best,v)=>!best||state.requests[v]<state.requests[best]?v:best,0);
   ucrRequestReceiptVersion(state,legacy,hint,now);
-  const row=state.last;
-  if(!row||now<row.at||now-row.at>1500)return null;
+  const last=state.last;
+  if(!last||now<last.at||now-last.at>1500)return null;
+  // This is the schema actually accepted by the canonical DTLS receipt
+  // parser, not a requested version or a newly invented proof. Compatible
+  // same-epoch upgrades may retain numeric history; all projected evidence
+  // must still carry the current accepted schema, including the bare row.
+  const row={...last,version:state.version};
   const event=state.eventProof;
   const eventFresh=event&&now>=event.merge.at&&now-event.merge.at<=450&&event.merge.ageMs+now-event.merge.at<=1500;
   const d=state.directional;
@@ -7086,7 +7091,7 @@ function ucrAudioDiagnostics(){
       lastNonSilentAgoMs:st.lastNonSilentAt?Date.now()-st.lastNonSilentAt:null,rebinds:st.rebinds,
       analyserBound:!!(audioLevelSource&&audioLevelSource.mediaStream&&audioLevelSource.mediaStream.getAudioTracks()[0]===track&&track),
       contextState:audioLevelContext?audioLevelContext.state:"none",contextSampleRate:audioLevelContext?audioLevelContext.sampleRate:null},
-    denoise:["loading","rnnoise","bypass","browser","off"].includes(effectiveDenoise)?effectiveDenoise:"off",
+    denoise:["loading","rnnoise","recovering","unavailable","bypass","browser","off"].includes(effectiveDenoise)?effectiveDenoise:"off",
     rtpAudioSenders:ucrNativeRtpMode&&peer?peer.getTransceivers().filter(t=>t.receiver.track?.kind==="audio").map(t=>({
       direction:t.currentDirection||t.direction,trackState:t.sender.track?t.sender.track.readyState:"none",
       publishesCurrentTrack:!!track&&(t.sender.track===track||!!t.sender.track&&peer.__ucrMicBinding?.input===track&&peer.__ucrMicBinding.output===t.sender.track)})):null,

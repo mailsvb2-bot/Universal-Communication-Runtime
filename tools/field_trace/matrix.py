@@ -59,12 +59,15 @@ def group(label):
     return "udp-high" if label.startswith("udp-5-") else "udp-low"
 
 
-def environment(parent, directory, values, sdk_dir=None):
+def environment(parent, directory, values, sdk_dir=None, repair_audio=False):
+    if type(repair_audio) is not bool:
+        raise ValueError("explicit boolean speech repair variant required")
     env = {key: value for key, value in parent.items()
-           if key != "UCR_FIXTURE_NATIVE_SDK_DIR" and not key.startswith(("UCR_TEST_", "UCR_FIXTURE_FIELD_TRACE_", "UCR_FIELD_TRACE_", "UCR_ENABLE_FIELD_TRACE_"))}
+           if key not in ("UCR_FIXTURE_NATIVE_SDK_DIR", "UCR_NATIVE_TWCC_AUDIO_REPAIR") and not key.startswith(("UCR_TEST_", "UCR_FIXTURE_FIELD_TRACE_", "UCR_FIELD_TRACE_", "UCR_ENABLE_FIELD_TRACE_"))}
     env.update(values, UCR_ENABLE_FIELD_TRACE_TEST="1", UCR_NATIVE_TWCC_DIAGNOSTICS="1",
                UCR_NATIVE_TWCC_CURRENT_PROOF="1", UCR_FIXTURE_FIELD_TRACE_DIR=str(directory),
-               UCR_FIELD_TRACE_FILE=str(directory / "sfu.tsv"))
+               UCR_FIELD_TRACE_FILE=str(directory / "sfu.tsv"),
+               UCR_NATIVE_TWCC_AUDIO_REPAIR="1" if repair_audio else "0")
     if sdk_dir is not None:
         env["UCR_FIXTURE_NATIVE_SDK_DIR"] = str(sdk_dir)
     return env
@@ -308,9 +311,31 @@ def fixture_failure_detail(log, qoe):
     return detail
 
 
-def run_case(label, directory, values, sha, sdk_dir=None):
+# Capture only the canonical final counter record, not RTP identities,
+# credentials, exception text or the full unredacted call log.
+REPAIR_COUNTERS = ("twcc_audio_received", "twcc_audio_lost", "twcc_audio_repair_selected", "twcc_audio_repair_written")
+
+
+def audio_repair_observation(log, enabled):
+    records = [line for line in log.splitlines() if line.startswith("RtpForwardCounters {")]
+    result = {"enabled": enabled, "counters": None}
+    if len(records) != 1:
+        return result
+    counters = {}
+    for key in REPAIR_COUNTERS:
+        matches = re.findall(r"\b" + key + r": (\d+)", records[0])
+        if len(matches) != 1 or len(matches[0]) > 15:
+            return result
+        counters[key] = int(matches[0])
+    if counters["twcc_audio_repair_written"] > counters["twcc_audio_repair_selected"]:
+        return result
+    result["counters"] = counters
+    return result
+
+
+def run_case(label, directory, values, sha, sdk_dir=None, repair_audio=False):
     directory.mkdir(mode=0o700)
-    env = environment(os.environ, directory, values, sdk_dir)
+    env = environment(os.environ, directory, values, sdk_dir, repair_audio)
     print(f"trace_trial={label} started", flush=True)
     # Temporary unredacted fixture log is never part of the uploaded artifact.
     with tempfile.TemporaryFile(mode="w+b") as log:
@@ -318,6 +343,7 @@ def run_case(label, directory, values, sha, sdk_dir=None):
         log.seek(0)
         captured = log.read().decode("utf-8", errors="replace")
         qoe = fixture_trial(label, captured, rc, sha)
+        qoe["audio_repair_observation"] = audio_repair_observation(captured, repair_audio)
         if rc != 0:
             qoe["numeric_failure"] = numeric_failure(captured)
             qoe["fixture_failure_detail"] = fixture_failure_detail(captured, qoe)
