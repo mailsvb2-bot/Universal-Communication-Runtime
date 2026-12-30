@@ -123,6 +123,99 @@ def markers_complete(report, label):
     return True
 
 
+# Preserve bounded, anonymous causal observations alongside measured gaps.
+# These are observations only, not inferred network causes or media success.
+CAMERA_DECISIONS = {"allow", "drop", "hold", "return"}
+CAMERA_VETOES = {"route-owner", "camera-owner", "decision-context", "local-speech",
+                 "remote-speech", "motion-sample", "wire-reserve", "return-window"}
+CAMERA_REASONS = CAMERA_VETOES | {"base-picture", "tier", "base-veto", "speech-recovery",
+                                "speech-starved", "hold-loss-boundary", "hold-receive-interruption",
+                                "hold-constrained-continuity", "hold-verified-gap", "hold-verified-receipt-gap",
+                                "hold-wire-dip", "resume-floor", "return-constrained-floor"}
+
+
+def bounded_number(value, upper=3600000):
+    return value if type(value) in (int, float) and 0 <= value <= upper and math.isfinite(value) else None
+
+
+def bounded_counts(value, received, sent):
+    if not isinstance(value, dict):
+        return None
+    r, n = value.get(received), value.get(sent)
+    if type(r) is int and type(n) is int and 0 <= r <= n <= 100000:
+        return {"received": r, "sent": n}
+    return None
+
+
+def camera_failure_observations(item):
+    # The fixture already bounds history; enforce independent export limits.
+    admissions, packets = [], []
+    raw_admission, raw_camera = item.get("admission"), item.get("camera")
+    for row in raw_admission[-40:] if isinstance(raw_admission, list) else ():
+        if not isinstance(row, dict):
+            continue
+        age = bounded_number(row.get("end_ms_ago"), 30000)
+        cap = bounded_number(row.get("cap"), 100000000)
+        recovery = row.get("recovery")
+        if age is None:
+            continue
+        recovery = recovery if isinstance(recovery, dict) else {}
+        arbiter = recovery.get("arbiter")
+        arbiter = arbiter if isinstance(arbiter, dict) else {}
+        action, reason, veto = (arbiter.get(k) for k in ("action", "reason", "baseVeto"))
+        safe = {"end_ms_ago": age}
+        if cap is not None:
+            safe["cap_bps"] = cap
+        for key, value, allowed in (("action", action, CAMERA_DECISIONS),
+                                    ("reason", reason, CAMERA_REASONS),
+                                    ("veto", veto, CAMERA_VETOES)):
+            if isinstance(value, str) and value in allowed:
+                safe[key] = value
+        for key, name, upper in (("audioLoss", "remote_audio_loss", 1),
+                                 ("videoLoss", "remote_video_loss", 1),
+                                 ("concealed", "concealed_pct", 100),
+                                 ("bwe", "bwe_bps", 100000000)):
+            value = bounded_number(row.get(key), upper)
+            if value is not None:
+                safe[name] = value
+        for key in ("queue", "playout"):
+            if type(row.get(key)) is bool:
+                safe[key] = row[key]
+        for key, name in (("publisherMotion", "publisher"), ("motionSample", "short_publisher")):
+            sample = bounded_counts(recovery.get(key), "received", "sent")
+            if sample and sample["sent"] > 0:
+                sample_age = bounded_number(recovery[key].get("ageMs"), 30000)
+                if sample_age is not None:
+                    sample["age_ms"] = sample_age
+                safe[name] = sample
+        admissions.append(safe)
+    for row in raw_camera[-40:] if isinstance(raw_camera, list) else ():
+        if not isinstance(row, dict):
+            continue
+        age = bounded_number(row.get("end_ms_ago"), 30000)
+        if age is None:
+            continue
+        safe = {"end_ms_ago": age}
+        for key in ("cap", "captured", "encoded", "sent", "received", "decoded", "retransmitted"):
+            value = bounded_number(row.get(key), 100000000 if key == "cap" else 100000)
+            if value is not None:
+                safe[key] = value
+        sampling = row.get("sampling")
+        if isinstance(sampling, dict):
+            for key, name in (("statsMs", "stats_ms"), ("collectMs", "collect_ms"),
+                              ("schedulerLateMs", "scheduler_late_ms")):
+                value = bounded_number(sampling.get(key), 30000)
+                if value is not None:
+                    safe[name] = value
+        frames = row.get("frame_clock")
+        if isinstance(frames, list):
+            safe["presented_ms_ago"] = [value for frame in frames[-20:] if isinstance(frame, dict)
+                                        and (value := bounded_number(frame.get("presented_ms_ago"), 30000)) is not None]
+        if len(safe) > 1:
+            packets.append(safe)
+    return {"admission": admissions, "camera": packets} if admissions or packets else None
+
+
 def numeric_failure(log):
     """Retain the exact failing measured gaps; never retain raw peer/log data."""
     prefixes = ("udp_camera_failure=", "media_continuity_failure=", "media_recovery_timeout=")
@@ -136,15 +229,28 @@ def numeric_failure(log):
                 if type(turn) is not int or not 0 <= turn <= 1000:
                     continue
                 directions = []
-                for item in row.get("directions", []):
-                    endpoint, proof = item.get("endpoint"), item.get("continuity")
-                    if type(endpoint) is not int or endpoint not in (0, 1) or not isinstance(proof, dict):
+                raw_directions = row.get("directions")
+                if not isinstance(raw_directions, list) or len(raw_directions) > 2:
+                    continue
+                seen = set()
+                for item in raw_directions:
+                    if not isinstance(item, dict):
                         continue
+                    endpoint, proof = item.get("endpoint"), item.get("continuity")
+                    if type(endpoint) is not int or endpoint not in (0, 1) or endpoint in seen:
+                        continue
+                    seen.add(endpoint)
                     safe = {"endpoint": endpoint}
+                    if not isinstance(proof, dict):
+                        safe["continuity_present"] = False
+                        proof = {}
                     for key in ("audio_gap_ms", "camera_gap_ms", "audio_playout_ratio"):
                         value = proof.get(key)
-                        if type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 3600000:
+                        if bounded_number(value, 1 if key == "audio_playout_ratio" else 3600000) is not None:
                             safe[key] = value
+                    observations = camera_failure_observations(item)
+                    if observations:
+                        safe["observations"] = observations
                     if len(safe) > 1:
                         directions.append(safe)
                 return {"turn": turn, "kind": prefix.removesuffix("="), "directions": directions}

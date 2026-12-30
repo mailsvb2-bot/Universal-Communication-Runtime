@@ -4076,7 +4076,8 @@ async fn serve_realtime_services(
             Arc::clone(&conference_state),
             Arc::clone(&join_issuer),
             runtime_capabilities,
-        );
+        )
+        .with_attendance_reader(Arc::new(realtime_service.clone()));
     let mut recording_service = GrpcRecordingService::new(
         Arc::clone(&clock),
         Arc::clone(&authorization),

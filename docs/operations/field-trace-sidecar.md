@@ -178,3 +178,17 @@ held-merge raw/merged fractions, and explicit presence flags for downstream
 and recovery receipts. No report serials, endpoint identifiers or media
 contents are recorded. The normal runtime, report writer and arbiter are
 unchanged.
+
+### Failed continuity observations
+
+A failed isolated fixture keeps the measured gap for each anonymous direction,
+plus a bounded window of the existing camera-admission and media counters.
+The window includes only allowlisted decision and veto labels, audio loss,
+concealment, queue/playout booleans, publisher sent/received counts, applied
+camera cap and encode/send/receive/decode/presentation observations. It preserves
+the distinction between a sender explicitly pausing its camera to protect speech
+and a receiver failing to present a frame while the sender is still encoding.
+The evidence does not establish that a loss spike was congestion, that the
+peer heard media, or that a metric threshold should be relaxed. The original
+fixture logs and arbitrary strings are not exported. The normal hard media
+acceptance thresholds are unchanged.

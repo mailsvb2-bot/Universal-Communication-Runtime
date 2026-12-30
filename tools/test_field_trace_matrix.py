@@ -59,6 +59,70 @@ class TraceMatrixTests(unittest.TestCase):
         self.assertIsNone(numeric_failure("media_recovery_timeout={invalid"))
         self.assertIsNone(numeric_failure('udp_camera_failure={"turn":"PRIVATE"}'))
 
+    def test_failure_retains_both_directions_and_exact_voice_protection_observations(self):
+        # Actual observed 5%/180ms profile values, synthetic identifiers only.
+        import json
+        before = {"end_ms_ago": 800, "cap": 24000, "audioLoss": 12/256,
+                  "recovery": {"arbiter": {"action": "allow", "reason": "base-picture"},
+                               "publisherMotion": {"received": 36, "sent": 38, "ageMs": 186}}}
+        drop = {"end_ms_ago": 600, "cap": 0, "audioLoss": 20/256, "videoLoss": 0,
+                "concealed": 5.39, "bwe": 309728, "queue": False, "playout": True,
+                "recovery": {"arbiter": {"action": "drop", "reason": "motion-sample",
+                                         "baseVeto": "motion-sample", "private": "PRIVATE"},
+                             "publisherMotion": {"received": 32, "sent": 38, "ageMs": 182},
+                             "motionSample": {"received": 11, "sent": 13, "ageMs": 180}}}
+        invalid = {"end_ms_ago": 0, "cap": 0, "audioLoss": 2, "queue": "PRIVATE",
+                   "recovery": {"arbiter": {"action": "PRIVATE", "baseVeto": ["PRIVATE"]},
+                                "publisherMotion": {"received": 39, "sent": 38}}}
+        row = {"turn": 1, "directions": [
+            {"endpoint": 0, "continuity": {"camera_gap_ms": 200, "audio_gap_ms": 101.4},
+             "admission": [before, drop, invalid], "camera": [
+                 {"end_ms_ago": 600, "cap": 0, "encoded": 1, "sent": 2},
+                 {"end_ms_ago": 399, "cap": 0, "encoded": 0, "sent": 0, "token": "PRIVATE"}]},
+            {"endpoint": 1, "continuity": {"camera_gap_ms": 591.4, "audio_gap_ms": 100.1,
+                                           "audio_playout_ratio": 0.947},
+             "camera": [{"end_ms_ago": 500, "received": 0, "decoded": 0,
+                         "frame_clock": [{"presented_ms_ago": 591.4, "private": "PRIVATE"}]},
+                        {"end_ms_ago": 0, "received": 0, "decoded": 0}]}]}
+        result = numeric_failure("udp_camera_failure=" + json.dumps(row))
+        sender, receiver = result["directions"]
+        observations = sender["observations"]["admission"]
+        self.assertEqual(observations[0]["publisher"], {"received":36,"sent":38,"age_ms":186})
+        self.assertEqual(observations[1]["publisher"], {"received":32,"sent":38,"age_ms":182})
+        self.assertEqual(observations[1]["short_publisher"], {"received":11,"sent":13,"age_ms":180})
+        self.assertEqual(observations[1]["action"], "drop")
+        self.assertEqual(observations[1]["veto"], "motion-sample")
+        self.assertEqual(observations[1]["remote_audio_loss"], 20/256)
+        self.assertEqual(observations[2], {"end_ms_ago":0,"cap_bps":0})
+        self.assertEqual(sender["observations"]["camera"][1]["sent"], 0)
+        self.assertEqual(receiver["camera_gap_ms"], 591.4)
+        self.assertEqual(receiver["observations"]["camera"][0]["presented_ms_ago"], [591.4])
+        self.assertNotIn("PRIVATE", json.dumps(result))
+        row["directions"][0]["admission"] = [drop] * 100
+        bounded = numeric_failure("udp_camera_failure=" + json.dumps(row))
+        self.assertEqual(len(bounded["directions"][0]["observations"]["admission"]), 40)
+
+    def test_missing_continuity_keeps_startup_and_scheduler_evidence_without_inventing_gap(self):
+        import json
+        row = {"turn": 0, "directions": [
+            {"endpoint": 0, "continuity": None, "admission": [
+                {"end_ms_ago": 325, "cap": None, "audioLoss": 0, "playout": False},
+                {"end_ms_ago": 0, "cap": None, "audioLoss": 0, "playout": True,
+                 "recovery": {"arbiter": {"reason": "tier"}}}],
+             "camera": [{"end_ms_ago": 0, "cap": None, "encoded": None,
+                         "sampling": {"statsMs": 1.1, "collectMs": 1.8, "schedulerLateMs": 223.6},
+                         "frame_clock": [{"presented_ms_ago": 283, "private": "PRIVATE"}]}]},
+            {"endpoint": 1, "continuity": {"camera_gap_ms": 240.6, "audio_gap_ms": 100}}]}
+        result = numeric_failure("media_continuity_failure=" + json.dumps(row))
+        missing, measured = result["directions"]
+        self.assertFalse(missing["continuity_present"])
+        self.assertNotIn("camera_gap_ms", missing)
+        self.assertEqual(missing["observations"]["camera"][0]["scheduler_late_ms"], 223.6)
+        self.assertEqual(missing["observations"]["camera"][0]["presented_ms_ago"], [283])
+        self.assertEqual(missing["observations"]["admission"][1]["reason"], "tier")
+        self.assertEqual(measured["camera_gap_ms"], 240.6)
+        self.assertNotIn("PRIVATE", json.dumps(result))
+
     def test_fixture_start_failure_exports_only_class_and_repository_line(self):
         raw = '  File "/private/runner/tools/rtp_turn_handover.py", line 986, in run\nplaywright._impl._errors.TargetClosedError: PRIVATE browser path or token\nthread panicked at crates/ucr-webrtc/tests/rtp_turn_handover.rs:163:5:'
         proof = fixture_failure_detail(raw, {"completed_turns":[]})

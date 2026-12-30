@@ -78,6 +78,7 @@ pub use recovery_service::{GrpcRecoveryService, recovery_service_server};
 mod conference_service;
 pub use conference_service::{GrpcConferenceService, conference_service_server};
 
+mod attendance_handoff;
 mod realtime_service;
 pub use realtime_service::{
     GrpcRealtimeService, REALTIME_AUTHORIZATION_METADATA_KEY, RealtimeCleanupSweep,
@@ -94,10 +95,10 @@ pub use recording_service::{
 
 mod universal_conference_service;
 pub use universal_conference_service::{
-    FirstPartyRoomJoinAttempt, GrpcUniversalConferenceService,
-    UniversalConferenceRuntimeCapabilities, canonical_universal_conference_lifecycle_event,
-    issue_authenticated_first_party_room_join, prepare_authenticated_first_party_room_call,
-    universal_conference_service_server,
+    AttendanceLiveSession, ConferenceAttendanceLiveReader, FirstPartyRoomJoinAttempt,
+    GrpcUniversalConferenceService, UniversalConferenceRuntimeCapabilities,
+    canonical_universal_conference_lifecycle_event, issue_authenticated_first_party_room_join,
+    prepare_authenticated_first_party_room_call, universal_conference_service_server,
 };
 
 mod operator_runtime_service;
