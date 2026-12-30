@@ -41,8 +41,32 @@ fn assert_browser_workflow(workflow: &str) {
     let (linux, safari_jobs) = consumers
         .split_once("  ios-safari-attempts:\n")
         .expect("actual simulator and desktop worker");
-    assert_eq!(linux.matches("needs: browser-media-bundle").count(), 3);
-    assert_eq!(linux.matches("sha256sum -c SHA256SUMS").count(), 3);
+    let (ordinary_linux, diagnostic) = linux
+        .split_once("  field-trace-matrix:\n")
+        .expect("separate, conditional field trace matrix");
+    assert_eq!(
+        ordinary_linux
+            .matches("needs: browser-media-bundle")
+            .count(),
+        3
+    );
+    assert_eq!(ordinary_linux.matches("sha256sum -c SHA256SUMS").count(), 3);
+    assert!(!ordinary_linux.contains("experimental-native-rtp,field-trace"));
+    assert_eq!(diagnostic.matches("needs: browser-media-bundle").count(), 1);
+    assert_eq!(diagnostic.matches("sha256sum -c SHA256SUMS").count(), 1);
+    for invariant in [
+        "if: ${{ startsWith(github.head_ref, 'diagnostics/') }}",
+        "shard: [tcp, relay, udp-low, udp-high, variable]",
+        "fail-fast: false",
+        "experimental-native-rtp,field-trace",
+        "python3 -m tools.field_trace.matrix",
+        "isolated-field-trace-${{ matrix.shard }}-${{ github.sha }}",
+    ] {
+        assert!(
+            diagnostic.contains(invariant),
+            "missing isolated diagnostic consumer invariant {invariant}"
+        );
+    }
     assert_safari_worker_and_evidence_gates(safari_jobs);
     for invariant in [
         "ubuntu-24.04",

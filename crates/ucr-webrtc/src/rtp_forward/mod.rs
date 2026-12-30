@@ -346,6 +346,33 @@ fn looks_sealed(body: &[u8]) -> bool {
                 .is_some_and(|b| b & 0xfe == UCR_COMPACT_FRAME_MARKER))
 }
 
+// Diagnostic shape only; this deliberately does not claim endpoint authentication.
+#[cfg(feature = "field-trace")]
+fn audio_envelope_shape(payload: &[u8]) -> u64 {
+    if payload.starts_with(UCR_SEALED_FRAME_MAGIC) {
+        1
+    } else if looks_sealed(payload) {
+        2
+    } else {
+        3
+    }
+}
+
+#[cfg(all(test, feature = "field-trace"))]
+#[test]
+fn diagnostic_audio_envelope_shape_does_not_confuse_size_with_format() {
+    let mut compact = [0; 285];
+    compact[0] = UCR_COMPACT_FRAME_MARKER;
+    let mut full = [0; 495];
+    full[..8].copy_from_slice(UCR_SEALED_FRAME_MAGIC);
+    assert_eq!(audio_envelope_shape(&compact), 2);
+    assert_eq!(audio_envelope_shape(&full), 1);
+    // Exact fixture's packet-size family is NOT proof of a marker type.
+    assert_eq!(audio_envelope_shape(&[0; 285]), 3);
+    assert_eq!(audio_envelope_shape(&[0; 495]), 3);
+    assert_eq!(audio_envelope_shape(&[UCR_COMPACT_FRAME_MARKER]), 3);
+}
+
 /// Content-free observation of what the SFU relays: does the RTP payload
 /// carry a UCR sealed frame where plaintext codec data would otherwise be?
 /// Audio: payload starts with the magic. VP8: first packet of a frame, after
@@ -383,6 +410,48 @@ fn observe_sealed_payload(kind: RtpRouteKind, payload: &[u8]) {
             }
         }
     }
+}
+
+// Only visible VP8 frame-start classification, not authentication or a
+// complete frame. Never emit a header, SSRC, timestamp, payload, or sequence.
+#[cfg(feature = "field-trace")]
+fn trace_video_frame_shape(kind: RtpRouteKind, payload: &[u8]) -> Option<(u64, u64)> {
+    if kind != RtpRouteKind::Video {
+        return None;
+    }
+    let body = payload.get(vp8_frame_start_payload_offset(payload)?..)?;
+    let key = body.first()? & 1 == 0;
+    let clear = if key { 10 } else { 3 };
+    let sealed = looks_sealed(body.get(clear..)?);
+    Some((if key { 1 } else { 2 }, u64::from(sealed)))
+}
+
+#[cfg(all(test, feature = "field-trace"))]
+#[test]
+fn field_trace_requires_a_visible_camera_frame_start() {
+    // VP8 descriptor: start of partition zero. The first clear header byte
+    // distinguishes key/delta. A non-start fragment is never a new frame.
+    let mut key = vec![0x10];
+    key.extend_from_slice(&[0; 10]);
+    let mut delta = vec![0x10, 1, 0, 0];
+    delta.extend_from_slice(&[UCR_COMPACT_FRAME_MARKER, 0]);
+    assert_eq!(
+        trace_video_frame_shape(RtpRouteKind::Video, &key),
+        Some((1, 0))
+    );
+    assert_eq!(
+        trace_video_frame_shape(RtpRouteKind::Video, &delta).map(|p| p.0),
+        Some(2)
+    );
+    assert_eq!(
+        trace_video_frame_shape(RtpRouteKind::Video, &[0x00, 0]),
+        None
+    );
+    assert_eq!(
+        trace_video_frame_shape(RtpRouteKind::Video, &[0x10, 0]),
+        None
+    );
+    assert_eq!(trace_video_frame_shape(RtpRouteKind::Screen, &key), None);
 }
 
 /// Negotiated independently on each hop. Only the two-bit temporal ID is
@@ -507,6 +576,22 @@ struct StreamFlow {
 
 impl StreamFlow {
     fn record_drop(&self, reason: RouteDrop) {
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record(
+            crate::field_trace::Event::RouteDrop,
+            file!(),
+            line!(),
+            column!(),
+            match reason {
+                RouteDrop::Stale => 1,
+                RouteDrop::NoRecipient => 2,
+                RouteDrop::PeerReplaced => 3,
+                RouteDrop::Denied => 4,
+                RouteDrop::Quota => 5,
+            },
+            0,
+            0,
+        );
         let count = match reason {
             RouteDrop::Stale => &self.stale,
             RouteDrop::NoRecipient => &self.missing,
@@ -700,6 +785,8 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
 }
 
 struct RtpEndpoint {
+    #[cfg(feature = "field-trace")]
+    trace_ordinal: u64,
     peer: Weak<RTCPeerConnection>,
     send_transceivers: OnceLock<[Weak<RTCRtpTransceiver>; 3]>,
     dtls_ready: AtomicBool,
@@ -1002,6 +1089,25 @@ fn update_endpoint_transport(id: &str, endpoint: &Arc<RtpEndpoint>, state: RTCPe
     {
         return;
     }
+    #[cfg(feature = "field-trace")]
+    crate::field_trace::record_route(
+        crate::field_trace::Event::Transport,
+        (file!(), line!(), column!()),
+        [
+            match state {
+                RTCPeerConnectionState::New => 1,
+                RTCPeerConnectionState::Connecting => 2,
+                RTCPeerConnectionState::Connected => 3,
+                RTCPeerConnectionState::Disconnected => 4,
+                RTCPeerConnectionState::Failed => 5,
+                RTCPeerConnectionState::Closed => 6,
+                RTCPeerConnectionState::Unspecified => 0,
+            },
+            0,
+            0,
+        ],
+        [endpoint.trace_ordinal, 0],
+    );
     match state {
         RTCPeerConnectionState::Closed => {
             hub.remove(id);
@@ -1403,6 +1509,24 @@ fn refresh_track_routes(
     next
 }
 
+/// Associate the two synthetic fixture side numbers with ephemeral ordinals.
+#[cfg(feature = "field-trace")]
+pub fn trace_fixture_link(session: &SessionId, side: u64) {
+    if side > 1 {
+        return;
+    }
+    if let Ok(hub) = HUB.lock()
+        && let Some(endpoint) = hub.get(&key(session))
+    {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::FixtureLink,
+            (file!(), line!(), column!()),
+            [side, 0, 0],
+            [endpoint.trace_ordinal, 0],
+        );
+    }
+}
+
 fn negotiated_temporal_extension(track: &TrackRemote) -> Option<u8> {
     track
         .params()
@@ -1411,6 +1535,104 @@ fn negotiated_temporal_extension(track: &TrackRemote) -> Option<u8> {
         .find(|ext| ext.uri == TEMPORAL_LAYER_URI)
         .and_then(|ext| u8::try_from(ext.id).ok())
         .filter(|id| *id != 0)
+}
+
+// Keep source attribution at the call site while compiling out the
+// observation and all its arguments from normal builds.
+macro_rules! trace_track {
+    (Pacing, $owner:expr, $kind:expr, $deadline:expr) => {
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record_route(
+            crate::field_trace::Event::Pacing,
+            (file!(), line!(), column!()),
+            [
+                $kind.index() as u64,
+                u64::try_from(
+                    $deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_micros(),
+                )
+                .unwrap_or(u64::MAX),
+                0,
+            ],
+            [$owner.trace_ordinal, 0],
+        )
+    };
+    ($event:ident, $owner:expr, $kind:expr, $value:expr) => {
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record_route(
+            crate::field_trace::Event::$event,
+            (file!(), line!(), column!()),
+            [
+                $kind.index() as u64,
+                u64::try_from($value).unwrap_or(u64::MAX),
+                0,
+            ],
+            [$owner.trace_ordinal, 0],
+        )
+    };
+}
+
+// A primary publisher observation must already pass the current binding
+// and advancing-sequence owner. Never expose packet contents, SSRC or RTP
+// sequence: shape, payload size, monotonic binding revision.
+#[cfg(feature = "field-trace")]
+fn trace_primary_audio_ingress(
+    own: &RtpEndpoint,
+    kind: RtpRouteKind,
+    current_ingress: bool,
+    payload: &[u8],
+    stream_revision: u64,
+) {
+    if kind == RtpRouteKind::Audio && current_ingress && !payload.is_empty() {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::AudioIngressEnvelope,
+            (file!(), line!(), column!()),
+            [
+                audio_envelope_shape(payload),
+                u64::try_from(payload.len()).unwrap_or(u64::MAX),
+                stream_revision,
+            ],
+            [own.trace_ordinal, 0],
+        );
+    }
+}
+
+macro_rules! trace_audio_ingress {
+    ($owner:expr, $kind:expr, $current:expr, $packet:expr, $revision:expr) => {
+        #[cfg(feature = "field-trace")]
+        trace_primary_audio_ingress(
+            &$owner,
+            $kind,
+            $current.is_some(),
+            &$packet.payload,
+            $revision,
+        );
+    };
+}
+
+#[cfg(feature = "field-trace")]
+fn trace_primary_video_ingress(
+    own: &RtpEndpoint,
+    kind: RtpRouteKind,
+    current_ingress: bool,
+    payload: &[u8],
+) {
+    if current_ingress && let Some((frame_type, marker)) = trace_video_frame_shape(kind, payload) {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::VideoIngressFrameType,
+            (file!(), line!(), column!()),
+            [frame_type, marker, 0],
+            [own.trace_ordinal, 0],
+        );
+    }
+}
+
+macro_rules! trace_video_ingress {
+    ($owner:expr, $kind:expr, $current:expr, $packet:expr) => {
+        #[cfg(feature = "field-trace")]
+        trace_primary_video_ingress(&$owner, $kind, $current.is_some(), &$packet.payload);
+    };
 }
 
 async fn forward_track(
@@ -1434,6 +1656,7 @@ async fn forward_track(
         let Ok((mut packet, _)) = track.read_rtp().await else {
             break;
         };
+        trace_track!(Ingress, own, kind, packet.payload.len());
         observe_sealed_payload(kind, &packet.payload);
         if feedback.ssrc.load(Ordering::Relaxed) != track.ssrc()
             || feedback.binding_revision.load(Ordering::Acquire) != stream_revision
@@ -1455,6 +1678,8 @@ async fn forward_track(
         ) {
             break;
         }
+        trace_audio_ingress!(own, kind, current_ingress, packet, stream_revision);
+        trace_video_ingress!(own, kind, current_ingress, packet);
         let padding_gap = sequence.observe_forwarded_packet(&own, kind, &packet);
         if kind == RtpRouteKind::Video {
             own.attach_publisher_video_nack(track.ssrc());
@@ -1462,6 +1687,7 @@ async fn forward_track(
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
             let next = refresh_track_routes(&source, &source_id, &own, kind, &routes);
             routes = next;
+            trace_track!(RouteRefresh, own, kind, routes.len());
             if routes.is_empty() {
                 empty_reason = empty_route_reason(&source_id, &own, kind);
             }
@@ -1478,6 +1704,7 @@ async fn forward_track(
             .then(|| temporal_layer(&packet, layer_id))
             .flatten();
         if let Some(deadline) = pacer.deadline(kind, &packet, Instant::now()) {
+            trace_track!(Pacing, own, kind, deadline);
             tokio::time::sleep_until(deadline.into()).await;
             if feedback.binding_revision.load(Ordering::Acquire) != stream_revision
                 || !endpoint_is_current(&source_id, &own)
@@ -1594,6 +1821,30 @@ async fn forward_subscriber_write(
         stamp,
     )
     .await;
+    #[cfg(feature = "field-trace")]
+    crate::field_trace::record_route(
+        if packet.payload.is_empty() {
+            crate::field_trace::Event::EgressPadding
+        } else {
+            crate::field_trace::Event::Egress
+        },
+        (file!(), line!(), column!()),
+        [
+            kind.index() as u64,
+            u64::from(write.transmitted),
+            u64::from(write.timed_out),
+        ],
+        [source.1.trace_ordinal, recipient.1.trace_ordinal],
+    );
+    #[cfg(feature = "field-trace")]
+    if let Some((frame_type, marker)) = trace_video_frame_shape(kind, &packet.payload) {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::VideoEgressFrameType,
+            (file!(), line!(), column!()),
+            [frame_type, marker, u64::from(write.transmitted)],
+            [source.1.trace_ordinal, recipient.1.trace_ordinal],
+        );
+    }
     count_rtp_write(&write, flow);
     record_subscriber_egress((source.0, source.1), recipient, kind, stamp, packet, &write).await;
     let publisher = (source.0, source.1);
@@ -1795,6 +2046,8 @@ impl RtpEndpoint {
             ))
         };
         Self {
+            #[cfg(feature = "field-trace")]
+            trace_ordinal: crate::field_trace::endpoint_ordinal(),
             peer,
             send_transceivers: OnceLock::new(),
             dtls_ready: AtomicBool::new(false),
@@ -1995,11 +2248,24 @@ async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) -> bool {
             &publisher.next_pli_ms,
         ),
     };
+    #[cfg(feature = "field-trace")]
+    let trace_outcome = |outcome| {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::PliOutcome,
+            (file!(), line!(), column!()),
+            [kind.index() as u64, outcome, 0],
+            [publisher.trace_ordinal, 0],
+        );
+    };
     let Some(peer) = publisher.peer.upgrade() else {
+        #[cfg(feature = "field-trace")]
+        trace_outcome(0);
         return false;
     };
     let now = now_ms();
     if ssrc == 0 || !reserve_keyframe(next, now) {
+        #[cfg(feature = "field-trace")]
+        trace_outcome(if ssrc == 0 { 1 } else { 2 });
         return false;
     }
     let pli: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(PictureLossIndication {
@@ -2008,8 +2274,12 @@ async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) -> bool {
     });
     if write_keyframe_request(next, now, peer.write_rtcp(&[pli])).await {
         RTP_RELAYED_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "field-trace")]
+        trace_outcome(3);
         true
     } else {
+        #[cfg(feature = "field-trace")]
+        trace_outcome(4);
         false
     }
 }

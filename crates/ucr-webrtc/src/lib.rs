@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod e2ee_bridge;
+#[cfg(feature = "field-trace")]
+pub mod field_trace;
 mod rtp_forward;
 pub use e2ee_bridge::{
     LIVE_WEBRTC_E2EE_INGRESS_CAPACITY, MAX_WEBRTC_E2EE_DATA_MESSAGE_BYTES,
@@ -10,6 +12,8 @@ pub use e2ee_bridge::{
     egress_congestion_counters, encode_webrtc_e2ee_chunks, encode_webrtc_e2ee_envelope,
     ingress_drop_counters, keyframe_feedback_counters, media_retransmit_deadline_from_env,
 };
+#[cfg(feature = "field-trace")]
+pub use rtp_forward::trace_fixture_link;
 pub use rtp_forward::{
     RTP_ROUTE_MAX_AGE, RTP_ROUTE_REFRESH, RTP_ROUTE_WARN_AGE, RtpBandwidthCharge,
     RtpForwardCounters, RtpRepairCounters, RtpRouteKind, RtpStreamFlowCounters,

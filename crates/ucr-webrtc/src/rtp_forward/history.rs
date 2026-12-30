@@ -1506,6 +1506,20 @@ pub(super) async fn write_subscriber_repair(
         flow.write_timeouts.fetch_add(1, Ordering::Relaxed);
     }
     flow.record_write(write.transmitted, bytes);
+    #[cfg(feature = "field-trace")]
+    if kind == RtpRouteKind::Audio {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::AudioRepairWrite,
+            (file!(), line!(), column!()),
+            [
+                u64::from(write.transmitted),
+                u64::try_from(bytes).unwrap_or(u64::MAX),
+                u64::from(write.timed_out),
+            ],
+            [source.1.trace_ordinal, recipient.1.trace_ordinal],
+        );
+    }
+
     if write.transmitted {
         RTP_RESENT_PACKETS.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut history) = history.lock()
@@ -1777,6 +1791,15 @@ async fn request_pending_reference(
             && history.media_egress_epoch == Some(stamp.epoch)
             && valid_history_leg(&history, source, recipient, kind, stamp)
     });
+    #[cfg(feature = "field-trace")]
+    if pending {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::PliReferencePending,
+            (file!(), line!(), column!()),
+            [kind.index() as u64, 1, 0],
+            [source.1.trace_ordinal, recipient.1.trace_ordinal],
+        );
+    }
     if pending
         && request_keyframe(source.1, kind).await
         && let Ok(mut history) = history.lock()
@@ -1784,6 +1807,13 @@ async fn request_pending_reference(
         && valid_history_leg(&history, source, recipient, kind, stamp)
     {
         history.reference_pending = false;
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record_route(
+            crate::field_trace::Event::PliReferencePending,
+            (file!(), line!(), column!()),
+            [kind.index() as u64, 0, 0],
+            [source.1.trace_ordinal, recipient.1.trace_ordinal],
+        );
     }
 }
 

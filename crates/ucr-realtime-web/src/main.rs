@@ -47,19 +47,67 @@ const MAX_SIGNALING_ICE_MID_BYTES: usize = 256;
 const DENOISE_JS: &str = include_str!("../static/audio_denoise.js");
 const DENOISE_WORKLET_JS: &str = include_str!("../static/audio_denoise_worklet.js");
 const RNNOISE_WASM: &[u8] = include_bytes!("../static/rnnoise.wasm");
+#[cfg(not(feature = "field-trace"))]
 const MEDIA_ARBITER_JS: &str = include_str!("../static/media_arbiter.js");
+#[cfg(feature = "field-trace")]
+const MEDIA_ARBITER_JS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/field-trace/media_arbiter.js"));
 const WEBCODECS_PIPELINE_JS: &str = include_str!("../static/webcodecs_pipeline.js");
+#[cfg(not(feature = "field-trace"))]
 const MEDIA_DIAGNOSTICS_JS: &str = include_str!("../static/media_diagnostics.js");
+#[cfg(feature = "field-trace")]
+const MEDIA_DIAGNOSTICS_JS: &str = include_str!(concat!(
+    env!("OUT_DIR"),
+    "/field-trace/media_diagnostics.js"
+));
+#[cfg(not(feature = "field-trace"))]
 const TRANSPORT_ROUTE_JS: &str = include_str!("../static/transport_route.js");
+#[cfg(feature = "field-trace")]
+const TRANSPORT_ROUTE_JS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/field-trace/transport_route.js"));
+#[cfg(not(feature = "field-trace"))]
 const MEDIA_AUDIO_JS: &str = include_str!("../static/media_audio.js");
+#[cfg(feature = "field-trace")]
+const MEDIA_AUDIO_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/field-trace/media_audio.js"));
+#[cfg(not(feature = "field-trace"))]
 const MEDIA_RTP_OBSERVATION_JS: &str = include_str!("../static/media_rtp_observation.js");
+#[cfg(feature = "field-trace")]
+const MEDIA_RTP_OBSERVATION_JS: &str = include_str!(concat!(
+    env!("OUT_DIR"),
+    "/field-trace/media_rtp_observation.js"
+));
+#[cfg(not(feature = "field-trace"))]
 const WEBRTC_SESSION_JS: &str = include_str!("../static/webrtc_session.js");
+#[cfg(feature = "field-trace")]
+const WEBRTC_SESSION_JS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/field-trace/webrtc_session.js"));
+#[cfg(not(feature = "field-trace"))]
 const MEDIA_VISUAL_JS: &str = include_str!("../static/media_visual.js");
+#[cfg(feature = "field-trace")]
+const MEDIA_VISUAL_JS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/field-trace/media_visual.js"));
+#[cfg(not(feature = "field-trace"))]
 const MEDIA_DEVICES_JS: &str = include_str!("../static/media_devices.js");
+#[cfg(feature = "field-trace")]
+const MEDIA_DEVICES_JS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/field-trace/media_devices.js"));
+#[cfg(not(feature = "field-trace"))]
 const MEDIA_PEER_JS: &str = include_str!("../static/media_peer.js");
+#[cfg(feature = "field-trace")]
+const MEDIA_PEER_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/field-trace/media_peer.js"));
+#[cfg(not(feature = "field-trace"))]
 const MEDIA_RECOVERY_JS: &str = include_str!("../static/media_recovery.js");
+#[cfg(feature = "field-trace")]
+const MEDIA_RECOVERY_JS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/field-trace/media_recovery.js"));
+#[cfg(not(feature = "field-trace"))]
 const CLIENT_JS: &str = include_str!("../static/client.js");
+#[cfg(feature = "field-trace")]
+const CLIENT_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/field-trace/client.js"));
+#[cfg(not(feature = "field-trace"))]
 const CLIENT_HTML: &str = include_str!("../static/client.html");
+#[cfg(feature = "field-trace")]
+const CLIENT_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/field-trace/client.html"));
 const FIRST_PARTY_START_HTML: &str = include_str!("../static/start.html");
 const FIRST_PARTY_START_JS: &str = include_str!("../static/start.js");
 const FIRST_PARTY_PHONEBOOK_JS: &str = include_str!("../static/phonebook.js");
@@ -481,6 +529,14 @@ async fn main() {
 }
 
 async fn run() -> Result<(), String> {
+    // A trace artifact can never silently replace a normal gateway. Require
+    // explicit operator opt-in even when it was intentionally compiled.
+    #[cfg(feature = "field-trace")]
+    if std::env::var("UCR_ENABLE_FIELD_TRACE_TEST").as_deref() != Ok("1") {
+        return Err(
+            "test-only field-trace build requires UCR_ENABLE_FIELD_TRACE_TEST=1".to_owned(),
+        );
+    }
     let bind: SocketAddr = std::env::var("UCR_REALTIME_WEB_BIND")
         .unwrap_or_else(|_| DEFAULT_BIND.to_owned())
         .parse()

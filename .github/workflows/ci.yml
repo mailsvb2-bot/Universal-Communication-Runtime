@@ -94,6 +94,8 @@ jobs:
         run: cargo clippy --manifest-path crates/ucr-endpoint-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test-only field trace Clippy (separate feature build)
+        run: cargo clippy --locked -p ucr-webrtc -p ucr-realtime-web -p ucr-runtime --lib --bins --features field-trace -- -D warnings
       - name: Docs
         env:
           RUSTDOCFLAGS: -D warnings
