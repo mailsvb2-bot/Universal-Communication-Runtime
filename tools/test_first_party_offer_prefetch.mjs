@@ -134,7 +134,7 @@ async function negotiate(stage,status){
       }
       return {json:async()=>({offer_id:offerId,sdp_type:"offer",sdp:"test"})};
     }};
-  runInNewContext(extract("function ucrVoiceAudioSection(","function ucrVoicePtimeSdp(")+extract("function teardownPeer(","async function restartIce(")+activateCode,c);
+  runInNewContext(extract("function ucrVoiceAudioSection(","function ucrVoicePtimeSdp(")+extract("function teardownPeer(","// One controller per peer.")+extract("const ucrTunnelReplacementTried=","// End of canonical media recovery owner.")+activateCode,c);
   const activation=c.activateAdmittedMedia();
   await signal;
   await c.startWebRtc.pending;
@@ -163,7 +163,7 @@ console.log("PASS delayed MLS preserves SDP failure handling and coalesces netwo
 const retired=[];
 const offline={...ctx,navigator:{onLine:false},mediaActive:true,
   closeServerPeer:async(_keep,id,identity,bearer)=>retired.push([id,identity,bearer])};
-runInNewContext(extract("function prefetchFirstPartyWebRtcOffer()","async function restartIce("),offline);
+runInNewContext(extract("function prefetchFirstPartyWebRtcOffer()","// One controller per peer."),offline);
 await offline.startWebRtc(false,prefetch);
 assert.deepEqual(retired,[[offerId,prefetch.owner.claims,prefetch.owner.token]]);
 console.log("PASS: an offline negotiation retires only the prefetched offer using its original authority");

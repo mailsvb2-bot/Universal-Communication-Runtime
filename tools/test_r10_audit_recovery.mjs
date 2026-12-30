@@ -25,7 +25,8 @@ async function afterTimeout({inGrows,outGrows,connected=true,native=true,proofFr
     rtp0:{aIn:500,aOut:900},rtpAudio:async()=>{if(changePair)c.pc.__ucrIceProof={at:now,pairId:"different"};if(rebuildDuringStats)c.webrtcNeedsPeerRebuild=true;return {aIn:500+(inGrows?250:0),aOut:900+(outGrows?250:0)};},
     ui:{state:{},webrtcState:{},status:{}},ucrConnectedLabel:()=>"Connected",ucrCountRecovery(){},
     ensureCurrent(){},ucrRecordDiagnostic(m){c.events.push(m);}};
-  vm.runInNewContext("this.run=async()=>{\n"+routeProof+silent+"\nreturn false;};",c);
+  vm.runInNewContext(slice("const ucrTunnelReplacementTried=","function scheduleWebRtcRetry(")+
+    "this.run=async()=>{\n"+routeProof+silent+"\nreturn false;};",c);
   return {ok:await c.run(),events:c.events};
 }
 await check("remote sender silent, own verified leg sending: transport kept",async()=>{

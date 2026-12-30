@@ -64,13 +64,13 @@ const functions=[
   "let ucrNativeRtpMode=false;",
   section("function ucrOfferUsesNativeRtp(","function ucrNativeRtpEndpoint("),
   section("async function api(","function endpointStateKey("),
-  section("async function closeServerPeer(","function scheduleWebRtcRetry("),
+  section("async function closeServerPeer(","function rtcNetworkConfiguration("),
   section("function rtcNetworkConfiguration(","// First-party accepted Direct Call may overlap"),
-  section("async function ucrPostRemoteAnswer(","async function restartIce("),
-  section("async function restartIce(","async function recoverWebRtc(")
+  section("async function ucrPostRemoteAnswer(","// One controller per peer."),
+  section("const ucrTunnelReplacementTried=","// End of canonical media recovery owner.")
 ].join("\n");
 
-async function exercise({withdraw=false,replace=false,permissionDenied=false,peerConstructorDenied=false,missingRelay=false,missingRouteOwner=false}={}){
+async function exercise({withdraw=false,replace=false,permissionDenied=false,peerConstructorDenied=false,missingRelay=false,missingRouteOwner=false,missingRecoveryOwner=false}={}){
   const oldOffer="a".repeat(43),newOffer="b".repeat(43);
   const calls=[];
   let resolveStart,localMediaRequests=0,peerConstructors=0;
@@ -110,6 +110,12 @@ async function exercise({withdraw=false,replace=false,permissionDenied=false,pee
     assert.deepEqual(calls,[]);assert.equal(localMediaRequests,0);assert.equal(peerConstructors,0);
     return;
   }
+  if(missingRecoveryOwner){
+    context.recoverWebRtc=undefined;
+    await assert.rejects(context.runLateStart(),/Canonical WebRTC recovery owner unavailable/);
+    assert.deepEqual(calls,[]);assert.equal(localMediaRequests,0);assert.equal(peerConstructors,0);
+    return;
+  }
   const started=context.runLateStart();
   await Promise.resolve();
   assert.equal(calls.length,1);
@@ -142,6 +148,7 @@ await exercise({replace:true});
 await exercise({permissionDenied:true});
 await exercise({missingRelay:true});
 await exercise({missingRouteOwner:true});
+await exercise({missingRecoveryOwner:true});
 await exercise({peerConstructorDenied:true});
 console.log("PASS: late WebRTC start response after Leave/replace and failed media/peer setup closes exact retired offer with original grant (MOCK HTTP, NOT live media)");
 
