@@ -1105,10 +1105,14 @@ export function computeCameraIntentBudget({
 }
 
 export {
+  CONTROL_CHURN_BOUNDS,
   MediaApplier,
   applySenderEncoding,
   computeLayerDesired,
+  enableControlChurnGuard,
   encodingsMatch,
+  getControlChurnCounters,
+  resetControlChurnCounters,
 } from "./media_applier.js";
 export {
   buildCameraEncodingSpec,

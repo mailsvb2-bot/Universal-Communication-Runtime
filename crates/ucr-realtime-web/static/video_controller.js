@@ -73,6 +73,10 @@ export function requestFrameRecovery({
   reason = "frame-recovery",
 } = {}) {
   if (state && Number.isFinite(state.lastAt) && now - state.lastAt < minIntervalMs) {
+    if (globalThis.__ucrControlChurnGuardEnabled === true && globalThis.__ucrControlChurnCounters) {
+      globalThis.__ucrControlChurnCounters.keyframeRequestsThrottled++;
+      globalThis.__ucrControlChurnCounters.lastEventAt = Date.now();
+    }
     return { requested: false, reason: "throttled", sendersNotified: 0 };
   }
   let sendersNotified = 0;
@@ -93,6 +97,24 @@ export function requestFrameRecovery({
     state.lastAt = now;
     state.count = (state.count || 0) + 1;
     state.lastReason = reason;
+  }
+  if (sendersNotified > 0 && globalThis.__ucrControlChurnGuardEnabled === true) {
+    if (!globalThis.__ucrControlChurnCounters) {
+      globalThis.__ucrControlChurnCounters = {
+        startedAt: Date.now(),
+        lastEventAt: null,
+        setParametersCalls: 0,
+        setParametersFallbacks: 0,
+        setParametersFailures: 0,
+        setParametersByKind: { audio: 0, video: 0, unknown: 0 },
+        keyframeRequests: 0,
+        keyframeRequestsThrottled: 0,
+        keyframeSendersNotified: 0,
+      };
+    }
+    globalThis.__ucrControlChurnCounters.keyframeRequests++;
+    globalThis.__ucrControlChurnCounters.keyframeSendersNotified += sendersNotified;
+    globalThis.__ucrControlChurnCounters.lastEventAt = Date.now();
   }
   return { requested: sendersNotified > 0, reason, sendersNotified };
 }
