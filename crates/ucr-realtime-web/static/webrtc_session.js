@@ -2527,7 +2527,16 @@ function ucrStartNativeRtpHealth(pc){
   let smallPicture=false,retiredSmall=false,lastCleanVideoAt=0,lastSentVideoAt=0;
   // Stage 1d: when the applied camera last came back from tier 0 (audio-only)
   // to a picture, and the independent return proof it had earned by then.
-  let baseReturnAt=0,baseReturnProof=null;
+  let baseReturnAt=0,baseReturnProof=null,baseReturnOwner=null;
+  function retireBaseReturn(clearRetainedSpeech=false){
+    // Retire the applied-picture receipt with its original owner. If that
+    // receipt restored the speech streak, it must not outlive the owner.
+    if(clearRetainedSpeech&&baseReturnOwner){
+      voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;
+      voiceFirstOverlapOwner=null;
+    }
+    baseReturnAt=0;baseReturnProof=null;baseReturnOwner=null;
+  }
   let detailSince=0,detailActive=false,detailBps=0,detailLastProofAt=0,detailProvenAt=0,severeLossTicks=0;
   // r14: a detail phase that held >=10 s on the selected pair and tier.
   const detailMemory={pairId:null,target:0,at:0};
@@ -2623,7 +2632,7 @@ function ucrStartNativeRtpHealth(pc){
     if(condition?.mode!==mediaArbiter.Mode.TUNNEL_HOLD){
       if(pc.__ucrTunnelHold){
         stopTunnel();
-        resumeCamera=canResume;cameraDirty=true;parameterEpoch++;
+        resumeCamera=canResume;cameraDirty=true;parameterEpoch++;retireBaseReturn(true);
         // A failed bounded resume must not reuse the pre-tunnel high tier.
         // Keep the already-paused sender inactive until the normal owner
         // commits a new admissible camera budget from current path evidence.
@@ -2636,7 +2645,7 @@ function ucrStartNativeRtpHealth(pc){
     if(!hold){
       releasePlayout();
       pc.__ucrTunnelHold=condition;
-      parameterEpoch++;cameraDirty=true;
+      parameterEpoch++;cameraDirty=true;retireBaseReturn(true);
       const note=document.getElementById("ucr-tunnel-note");
       if(note)note.hidden=false;
       comfortNoise(true);
@@ -2654,7 +2663,7 @@ function ucrStartNativeRtpHealth(pc){
   function onVisibility(){
     if(!owned()||hidden===document.hidden)return;
     hidden=document.hidden;
-    parameterEpoch++;cameraDirty=true;
+    parameterEpoch++;cameraDirty=true;retireBaseReturn(true);
     tierReadySince.fill(0);fastTierSince.fill(0);
     if(!hidden)resumeCamera=quality!==0;
     else health.quality.deviceGuard="pocket-hidden-audio-only";
@@ -2679,6 +2688,7 @@ function ucrStartNativeRtpHealth(pc){
     let bwe=cur.bwe;
     if(!owned()||qualityBusy||voice.busy||mediaMutation)return;
     if(restarting){
+      retireBaseReturn();
       fastTierSince.fill(0);
       videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
       handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;motionFloorProof=null;mixedFloorUsed=null;health.quality.historicHandoverReceipt=false;
@@ -2722,6 +2732,7 @@ function ucrStartNativeRtpHealth(pc){
     // capacity evidence. Require consecutive observations again.
     const decisionGap=lastDecisionAt&&(now-lastDecisionAt>3000||now<lastDecisionAt);
     if(decisionGap){
+      retireBaseReturn();
       previousDecision=null;tierReadySince.fill(0);fastTierSince.fill(0);videoReadySince=videoReadyReportAt=startupBaseUntil=startupVideoGraceAt=0;
       handoverLossReceiptHold=null;startupBorderlineHold=null;borrowedVisualHold=null;motionFloorProof=null;
       voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;canonicalWireLowSince=canonicalWireLowTicks=0;
@@ -3141,6 +3152,25 @@ function ucrStartNativeRtpHealth(pc){
       voiceFirstOverlapOwner.pairId!==selectedPairId);
     if(cappedSpeechProof)voiceFirstOverlapOwner={sender:cur.audioSender,repair:repaired,pairId:selectedPairId};
     else voiceFirstOverlapOwner=null;
+    // One exact physical source/speech/route/publisher scope is shared by
+    // the return ramp and the canonical applied pause owner below. An
+    // independently earned streak is not transferable on a new scope.
+    const canonicalLiveSender=pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
+      s.track.enabled&&!s.track.muted&&s.track.readyState==="live")??null;
+    const canonicalTrack=canonicalLiveSender?.track??null;
+    const speechPauseScope={track:canonicalTrack,sender:canonicalLiveSender,audio:cur.audioSender,video:cur.videoSender,
+      receiver:cur.audioReceiver,pair:selectedPairId,repair:repaired,parameterEpoch,gather:currentGather(),
+      activation:typeof e2eeActivationGeneration==="undefined"?null:e2eeActivationGeneration,
+      generation:receipt?.publisherGeneration,publisherEpoch:receipt?.publisherEpoch};
+    const baseReturnOwnerStatus=mediaArbiter.speechPauseScopeStatus(baseReturnOwner,speechPauseScope,now);
+    const baseReturnRouteCurrent=!health.pairChanged&&!decisionGap&&
+      (cur.pair==="succeeded"||singleConsentCheck)&&cur.dtls==="connected"&&
+      (cur.ice==="connected"||cur.ice==="completed")&&(!repaired||repaired.pairId===selectedPairId)&&
+      !document.hidden&&!pc.__ucrTunnelHold&&canSendCamera();
+    if(baseReturnOwner&&(baseReturnOwnerStatus==="changed"||!baseReturnRouteCurrent||
+       (cur.aRemoteLoss!==null&&cur.aRemoteLoss>=0.08)))retireBaseReturn(true);
+    else if(baseReturnOwnerStatus==="expired")retireBaseReturn();
+    const baseReturnOwnerCurrent=!!baseReturnOwner&&baseReturnOwnerStatus==="current"&&baseReturnRouteCurrent;
     const priorVoiceFirstSince=!outboundLevel&&voiceFirstReports>=3&&voiceFirstSince>0&&
       now>=voiceFirstReportAt&&now-voiceFirstReportAt<=2400?voiceFirstSince:0;
     const accumulateVoiceProof=voiceFirstCandidate||cappedSpeechProof;
@@ -3151,7 +3181,7 @@ function ucrStartNativeRtpHealth(pc){
     // next return does not have to re-earn three reports from zero. Current
     // severe speech (>=8%), a retired overlap owner, or an expired proof window
     // still clears it.
-    const keepReturnProof=!!baseReturnProof&&baseReturnAt>0&&now>=baseReturnAt&&now-baseReturnAt<=1500&&
+    const keepReturnProof=baseReturnOwnerCurrent&&!!baseReturnProof&&baseReturnAt>0&&now>=baseReturnAt&&now-baseReturnAt<=1500&&
       !overlapRetired&&!(cur.aRemoteLoss!==null&&cur.aRemoteLoss>=0.08)&&
       now>=baseReturnProof.reportAt&&now-baseReturnProof.reportAt<=2400;
     if(overlapRetired||!accumulateVoiceProof||now<voiceFirstReportAt||now-voiceFirstReportAt>2400){
@@ -3413,7 +3443,7 @@ function ucrStartNativeRtpHealth(pc){
     // encoded progress of the returned 24k picture stands in for the clean
     // video clock. Every speech, route, delivery and wire guard still applies,
     // and after that interval the ordinary clean-progress rule decides again.
-    const returnedBaseRamp=baseReturnAt>0&&now>=baseReturnAt&&now-baseReturnAt<=1500&&
+    const returnedBaseRamp=baseReturnOwnerCurrent&&baseReturnAt>0&&now>=baseReturnAt&&now-baseReturnAt<=1500&&
       existingMotion&&quality===1&&qualityVideoCap===24000&&
       cur.videoSender&&cur.videoSender===prev?.videoSender&&
       lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500&&lastSentVideoAt>=baseReturnAt;
@@ -3858,9 +3888,6 @@ function ucrStartNativeRtpHealth(pc){
     // playout, queue, jitter buffer and concealment, plus current remote speech
     // and freshly measured SFU delivery. NetEq discarded is not speech harm.
     // Video RR and videoLossCap do not decide whether the 24k base survives.
-    const canonicalLiveSender=pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
-      s.track.enabled&&!s.track.muted&&s.track.readyState==="live")??null;
-    const canonicalTrack=canonicalLiveSender?.track??null;
     if(!canonicalOwnerTrack&&canonicalLiveSender&&lastSentVideoAt===now){canonicalOwnerSender=canonicalLiveSender;canonicalOwnerTrack=canonicalTrack;}
     const canonicalOwnerChanged=!!canonicalOwnerTrack&&!!canonicalTrack&&
       (canonicalTrack!==canonicalOwnerTrack||canonicalLiveSender!==canonicalOwnerSender)&&
@@ -3937,10 +3964,6 @@ function ucrStartNativeRtpHealth(pc){
       canonicalWireOk=false;
     }
     const speechCarriesBase=canonicalSpeechHealthy&&canonicalWireOk;
-    const speechPauseScope={track:canonicalTrack,sender:canonicalLiveSender,audio:cur.audioSender,video:cur.videoSender,
-      receiver:cur.audioReceiver,pair:selectedPairId,repair:repaired,parameterEpoch,gather:currentGather(),
-      activation:typeof e2eeActivationGeneration==="undefined"?null:e2eeActivationGeneration,
-      generation:receipt?.publisherGeneration,publisherEpoch:receipt?.publisherEpoch};
     // The applied-camera lifecycle owns identity, while the observation
     // context owns permission. Remember an ACTUALLY flowing verified 24k
     // picture before a receipt goes missing or same-pair consent starts.
@@ -5576,9 +5599,19 @@ function ucrStartNativeRtpHealth(pc){
           stationaryPause={track:pausedSender.track,sender:cur.audioSender,pairId:selectedPairId,at:now,queued:health.audio.queuePressure};
         else if(enteringAudioOnly||target>0)stationaryPause=null;
         if(quality===0&&target>=1&&!probing&&!thumbnail){
-          baseReturnAt=now;
-          baseReturnProof=voiceFirstReports>0&&voiceFirstSince>0?
-            {reports:voiceFirstReports,since:voiceFirstSince,reportAt:voiceFirstReportAt}:null;
+          // A receipt for an applied return is useful only on this actual
+          // sender and verified observation. Do not mint it after an
+          // asynchronous camera intent, peer or crypto activation change.
+          const returnOwner={...speechPauseScope,at:now};
+          const currentActivation=typeof e2eeActivationGeneration==="undefined"?null:e2eeActivationGeneration;
+          if(cameraSettled&&!cameraDirty&&canSendCamera()&&canonicalLiveSender?.track===canonicalTrack&&
+             currentActivation===speechPauseScope.activation&&
+             mediaArbiter.sameSpeechPauseScope(returnOwner,speechPauseScope,now)){
+            baseReturnOwner=Object.freeze(returnOwner);
+            baseReturnAt=now;
+            baseReturnProof=voiceFirstReports>0&&voiceFirstSince>0?
+              {reports:voiceFirstReports,since:voiceFirstSince,reportAt:voiceFirstReportAt}:null;
+          }else retireBaseReturn();
         }
         // The same canonical paused-floor owner records either cause.
         // Neither the wire lease nor the speech proof can borrow the other.
@@ -5629,6 +5662,7 @@ function ucrStartNativeRtpHealth(pc){
     // An explicit camera-off intent invalidates the previously retained
     // picture evidence even if it is switched on again between polls.
     if(!canSendCamera()){
+      retireBaseReturn(true);
       floorLifecycle=null;constrainedFloorOwner=null;
       if(prev)prev.deliveredFloor=null;
     }
@@ -5966,7 +6000,7 @@ function ucrStartNativeRtpHealth(pc){
           tierProbe.nextAt=quality===0?now+tierProbe.backoffMs:0;
           releasePlayout();
         }
-        floorLifecycle=null;canonicalReturnSince=0;
+        floorLifecycle=null;canonicalReturnSince=0;retireBaseReturn();
         selectedPairId=pairId;
       }
       const p=health.path;
@@ -6065,7 +6099,7 @@ function ucrStartNativeRtpHealth(pc){
     if(prev&&(cur.audioSender!==prev.audioSender||
        prev.verifiedRepair&&cur.verifiedRepair!==prev.verifiedRepair)){
       cleanReports=0;videoReadySince=videoReadyReportAt=0;videoReadyFloorOwner=null;
-      voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;
+      voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;retireBaseReturn();
       deferredSpeechRelease=null;borrowedVisualHold=null;heldSpeechObservation=null;
     }
     // Chrome's cumulative loss can change while the SFU writes a new RR
