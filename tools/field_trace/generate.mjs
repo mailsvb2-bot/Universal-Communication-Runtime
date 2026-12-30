@@ -92,14 +92,14 @@ const cameraSelector='s=>!s.__ucrScreen&&s.track?.kind==="video"&&\n      s.trac
 const selectorAnchor='const canonicalLiveSender=pc.getSenders().find('+cameraSelector+')??null;';
 if(!base['webrtc_session.js'].includes(selectorAnchor)||base['webrtc_session.js'].indexOf(selectorAnchor)!==base['webrtc_session.js'].lastIndexOf(selectorAnchor))throw Error('canonical camera selector changed or ambiguous');
 insertOnly('webrtc_session.js','const sampledParameterEpoch=parameterEpoch;',
-  'const traceSampledCameraScope=earlyOnly?null:globalThis.__ucrFieldTrace?.cameraScope(pc);');
+  'const traceSampledCameraScope=earlyOnly?null:globalThis.__ucrFieldTrace?.cameraScope(pc);const traceSampledAudioScope=earlyOnly?null:globalThis.__ucrFieldTrace?.audioScope(pc);');
 insertOnly('webrtc_session.js','const snapshot=pc.__ucrSession?.collect(stats,pc.__ucrTunnelHold?.mode??arbiterState?.mode);',
   'const traceCameraSample=sampledParameterEpoch===parameterEpoch&&sampledActivation===(typeof e2eeActivationGeneration==="undefined"?null:e2eeActivationGeneration)?globalThis.__ucrFieldTrace?.cameraSample(pc,traceSampledCameraScope,sampledParameterEpoch,sampledActivation):null;');
 insertOnly('media_rtp_observation.js','function collect(stats,now,prev,quality',',traceCameraSample=null');
 insertOnly('media_rtp_observation.js','const seenReports=new Set();','const traceCameraMid=traceCameraSample?.scope.mid??null;');
 insertOnly('webrtc_session.js','observation.collect(stats,now,prev,quality',',traceCameraSample');
 insertOnly('webrtc_session.js','const {cur,seenReports,videoRtp,hasRelayCandidate,bestDelta}=observation.collect(stats,now,prev,quality);',
-  'globalThis.__ucrFieldTrace?.observeCameraEncoder(stats,cur,traceCameraSample);');
+  'globalThis.__ucrFieldTrace?.observeCameraEncoder(stats,cur,traceCameraSample);if(sampledParameterEpoch===parameterEpoch&&sampledActivation===(typeof e2eeActivationGeneration==="undefined"?null:e2eeActivationGeneration))globalThis.__ucrFieldTrace?.observeAudio(stats,cur,pc,traceSampledAudioScope,sampledParameterEpoch,sampledActivation);');
 // Diagnose exactly which current encoder predicate prevents a local cadence
 // receipt, without recording an RTP ID, SSRC, device identity or stats text.
 p('media_rtp_observation.js','encoderStatsCandidate','collect',
@@ -121,6 +121,8 @@ p('media_rtp_observation.js','rtcpRouteInvalidate','invalidateBefore','function 
   '{}');
 p('media_rtp_observation.js','rtcpProjection','applyReports','const key=audio?"aRemoteLoss":"vRemoteLoss";',
   '{phase:report.kind,ready:now-report.at<6000,age:Number.isFinite(report.at)?now-report.at:null,loss:now-report.at<6000?report.loss:null}');
+p('webrtc_session.js','audioWireInterval','native RTP sampler','health.voice.encoderBps=cur.aTarget;',
+  'globalThis.__ucrFieldTrace.audioWireInterval(prev,cur,pc,{epoch:parameterEpoch,activation:sampledActivation,pairChanged:health.pairChanged,configured:health.quality.audioCapBps,tier:health.quality.audioTier,ptime:requested,budgetPtime:health.voice.budgetPtime})');
 p('webrtc_session.js','visualSourceProof','adaptNativeSender',
   'videoLoss:cur.vRemoteLoss,videoReportFresh:cur.vRemoteFresh});',
   '{currentEncoderCounter:!!cur.hasEncodedCounter,priorEncoderCounter:!!prev?.hasEncodedCounter,encoderIdentityKnown:!!cur.primeVideoSender,priorEncoderIdentityKnown:!!prev?.primeVideoSender,encoderIdentityMatches:!!cur.primeVideoSender&&cur.primeVideoSender===prev?.primeVideoSender,encoderEpochMatches:!!prev&&cur.visualEpoch===prev.visualEpoch,encoderEpochCurrent:cur.visualEpoch===parameterEpoch,encoderActivationMatches:!!prev&&cur.visualActivation===prev.visualActivation,encoderActivationCurrent:cur.visualActivation===(typeof e2eeActivationGeneration==="undefined"?null:e2eeActivationGeneration),pairUnchanged:!health.pairChanged,decisionGapFree:!decisionGap,pairSettled:cur.pair==="succeeded",priorPairSettled:prev?.pair==="succeeded",dtlsConnected:cur.dtls==="connected",priorDtlsConnected:prev?.dtls==="connected",counterWindowValid:!!prev&&Number.isFinite(prev.at)&&now-prev.at>=700&&now-prev.at<=1500,encodedDeltaValid:!!prev&&Number.isSafeInteger(cur.framesEncoded-prev.framesEncoded)&&cur.framesEncoded>=prev.framesEncoded,sealedDeltaValid:!!prev&&Number.isSafeInteger(cur.sealedVideo-prev.sealedVideo)&&cur.sealedVideo>=prev.sealedVideo,encoderComparable:visualObservation.encodedAdvanced!==null,sourceEncodedAdvanced:visualObservation.encodedAdvanced,sourceSealedAdvanced:visualObservation.sealedAdvanced,sourceProduction:visualObservation.production}');

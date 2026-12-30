@@ -346,6 +346,33 @@ fn looks_sealed(body: &[u8]) -> bool {
                 .is_some_and(|b| b & 0xfe == UCR_COMPACT_FRAME_MARKER))
 }
 
+// Diagnostic shape only; this deliberately does not claim endpoint authentication.
+#[cfg(feature = "field-trace")]
+fn audio_envelope_shape(payload: &[u8]) -> u64 {
+    if payload.starts_with(UCR_SEALED_FRAME_MAGIC) {
+        1
+    } else if looks_sealed(payload) {
+        2
+    } else {
+        3
+    }
+}
+
+#[cfg(all(test, feature = "field-trace"))]
+#[test]
+fn diagnostic_audio_envelope_shape_does_not_confuse_size_with_format() {
+    let mut compact = [0; 285];
+    compact[0] = UCR_COMPACT_FRAME_MARKER;
+    let mut full = [0; 495];
+    full[..8].copy_from_slice(UCR_SEALED_FRAME_MAGIC);
+    assert_eq!(audio_envelope_shape(&compact), 2);
+    assert_eq!(audio_envelope_shape(&full), 1);
+    // Exact fixture's packet-size family is NOT proof of a marker type.
+    assert_eq!(audio_envelope_shape(&[0; 285]), 3);
+    assert_eq!(audio_envelope_shape(&[0; 495]), 3);
+    assert_eq!(audio_envelope_shape(&[UCR_COMPACT_FRAME_MARKER]), 3);
+}
+
 /// Content-free observation of what the SFU relays: does the RTP payload
 /// carry a UCR sealed frame where plaintext codec data would otherwise be?
 /// Audio: payload starts with the magic. VP8: first packet of a frame, after
@@ -1504,6 +1531,44 @@ macro_rules! trace_track {
     };
 }
 
+// A primary publisher observation must already pass the current binding
+// and advancing-sequence owner. Never expose packet contents, SSRC or RTP
+// sequence: shape, payload size, monotonic binding revision.
+#[cfg(feature = "field-trace")]
+fn trace_primary_audio_ingress(
+    own: &RtpEndpoint,
+    kind: RtpRouteKind,
+    current_ingress: bool,
+    payload: &[u8],
+    stream_revision: u64,
+) {
+    if kind == RtpRouteKind::Audio && current_ingress && !payload.is_empty() {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::AudioIngressEnvelope,
+            (file!(), line!(), column!()),
+            [
+                audio_envelope_shape(payload),
+                u64::try_from(payload.len()).unwrap_or(u64::MAX),
+                stream_revision,
+            ],
+            [own.trace_ordinal, 0],
+        );
+    }
+}
+
+macro_rules! trace_audio_ingress {
+    ($owner:expr, $kind:expr, $current:expr, $packet:expr, $revision:expr) => {
+        #[cfg(feature = "field-trace")]
+        trace_primary_audio_ingress(
+            &$owner,
+            $kind,
+            $current.is_some(),
+            &$packet.payload,
+            $revision,
+        );
+    };
+}
+
 async fn forward_track(
     track: Arc<TrackRemote>,
     kind: RtpRouteKind,
@@ -1547,6 +1612,7 @@ async fn forward_track(
         ) {
             break;
         }
+        trace_audio_ingress!(own, kind, current_ingress, packet, stream_revision);
         let padding_gap = sequence.observe_forwarded_packet(&own, kind, &packet);
         if kind == RtpRouteKind::Video {
             own.attach_publisher_video_nack(track.ssrc());

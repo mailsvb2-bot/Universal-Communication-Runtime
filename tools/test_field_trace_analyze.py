@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tools.field_trace.analyze import analyze, browser_trace
+from tools.field_trace.analyze import analyze, browser_trace, sfu_trace
 
 SHA = "a" * 40
 
@@ -37,6 +37,53 @@ def sfu_file(directory, dropped=0):
 
 
 class TraceReviewTests(unittest.TestCase):
+    def test_audio_wire_and_sfu_marker_observations_are_separate_and_typed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            data = json.loads(path.read_text())
+            source = {"file": "webrtc_session.js", "line": 10, "column": 1}
+            data["rows"].append({"n": 7, "ms": 750, "event": "audioWireInterval", "source": source,
+                "audioScopeStatus": "observed", "opusCapBps": 64000, "opusTier": 4,
+                "opusCapStable": True, "audioPacketDelta": 50, "audioRetransmitDelta": 0,
+                "aggregateSealedAudioBytes": 14250, "aggregatePlainAudioBytes": 8250, "trackId": "SECRET"})
+            path.write_text(json.dumps(data))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertEqual(rows[-1]["values"]["audioPacketDelta"], 50)
+            self.assertEqual(rows[-1]["values"]["aggregatePlainAudioBytes"], 8250)
+            self.assertEqual(rows[-1]["values"]["opusCapStable"], True)
+            self.assertNotIn("trackId", rows[-1]["values"])
+            data["rows"][-1]["audioScopeStatus"] = "SECRET"
+            path.write_text(json.dumps(data))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertNotIn("audioScopeStatus", rows[-1]["values"])
+            data["rows"][-1]["source"] = None
+            path.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                browser_trace(path, "A")
+            sfu_file(directory)
+            path = directory / "sfu.tsv"
+            original = path.read_text()
+            stem = original.split("# end")[0]
+            extra = [
+                "7\t1100\tAudioIngressEnvelope\tsrc/rtp_forward/mod.rs:78:1\t2\t285\t1\t1\t0",
+                "8\t1200\tAudioIngressEnvelope\tsrc/rtp_forward/mod.rs:78:1\t1\t495\t1\t1\t0",
+                "9\t1300\tAudioRepairWrite\tsrc/rtp_forward/history.rs:78:1\t1\t333\t0\t1\t2"]
+            valid = stem + "\n".join(extra) + "\n# end attempted=9 dropped=0 limit=250000\n"
+            path.write_text(valid)
+            _, rows, complete, _, _ = sfu_trace(path)
+            self.assertTrue(complete)
+            self.assertEqual(rows[-3]["values"], {"a": 2, "b": 285, "c": 1})
+            self.assertEqual(rows[-2]["values"], {"a": 1, "b": 495, "c": 1})
+            self.assertEqual(rows[-1]["values"], {"a": 1, "b": 333, "c": 0})
+            for bad in (valid.replace("\t2\t285\t1\t1\t0", "\t4\t285\t1\t1\t0"),
+                        valid.replace("\t1\t333\t0\t1\t2", "\t2\t333\t0\t1\t2")):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    sfu_trace(path)
+
+
     def test_rtp_observation_provenance_and_legacy_encoder_compatibility(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

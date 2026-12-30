@@ -18,6 +18,8 @@ const QUEUE: usize = 4096;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Event {
     Ingress,
+    AudioIngressEnvelope,
+    AudioRepairWrite,
     Egress,
     EgressPadding,
     RouteDrop,

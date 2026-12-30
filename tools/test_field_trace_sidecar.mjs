@@ -187,6 +187,7 @@ test('actual generated encoder, publisher and independent return predicates expl
   // Run the real generated collection invocation: MID relationship uses the
   // same live-camera selector as adaptNativeSender and never reaches output.
   const call=part('const {cur,seenReports,videoRtp,hasRelayCandidate,bestDelta}=observation.collect(', 'const transport=ucrSelectedIceTransport(stats);');
+  Object.assign(c,{sampledParameterEpoch:1,parameterEpoch:1,sampledActivation:1,e2eeActivationGeneration:1,traceSampledAudioScope:c.__ucrFieldTrace.audioScope(c.pc)});
   c.traceCameraSample=c.__ucrFieldTrace.cameraSample(c.pc,c.__ucrFieldTrace.cameraScope(c.pc),1,1);
   vm.runInNewContext('{'+call+';this.result=cur;}',c);
   assert.equal(c.result.primeVideoSender,null);
@@ -613,4 +614,54 @@ test("actual final ledger trace distinguishes degraded sender commit from delive
   }
   assert.equal(rows[5].wireClassification,undefined);assert.equal(rows[5].wirePayloadBps,undefined);
   assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET/);
+});
+
+test("exact audio sender counters and pre-enqueue aggregate bytes remain distinct",t=>{
+  const d=generate(t),diag=readFileSync(join(d,'media_diagnostics.js'),'utf8');
+  const sidecar=diag.slice(diag.lastIndexOf(';(()=>{',diag.indexOf('// Generated test-only build.')));
+  const sdk={sealedAudio:100,sealedAudioBytes:28500,plainAudioBytes:16500};
+  const ctx={performance:{now:()=>1000},document:{getElementById:()=>null},window:{__ucrNativeRtpE2ee:sdk},setInterval:()=>1,clearInterval(){}};
+  vm.runInNewContext(sidecar,ctx);
+  const trace=ctx.__ucrFieldTrace;trace.start();
+  let cap=64000;
+  const sender={track:{kind:'audio',enabled:true,readyState:'live'},getParameters:()=>({encodings:[{active:true,maxBitrate:cap}]})};
+  const transceiver={sender,receiver:{track:{kind:'audio'}},mid:'SUPERSECRET-mid'},senders=[sender],transceivers=[transceiver];
+  const pc={getSenders:()=>senders,getTransceivers:()=>transceivers};
+  const row=(n,ts,extra={})=>({type:'outbound-rtp',kind:'audio',mid:transceiver.mid,id:'SUPERSECRET-row',ssrc:99,
+    active:true,packetsSent:100+n,bytesSent:28500+n*285,retransmittedPacketsSent:0,retransmittedBytesSent:0,targetBitrate:64000,timestamp:ts,...extra});
+  const make=(rows,now,epoch=1,activation=2,scope=trace.audioScope(pc))=>{
+    const cur={at:now,visualEpoch:epoch,visualActivation:activation,pair:'succeeded',dtls:'connected'};
+    trace.observeAudio(rows,cur,pc,scope,epoch,activation);return cur;
+  };
+  const measure=(a,b,extra={})=>{
+    const out=trace.audioWireInterval(a,b,pc,{epoch:1,activation:2,pairChanged:false,configured:64000,tier:4,ptime:20,budgetPtime:20,...extra});
+    trace.point('audioWireInterval',out);return out;
+  };
+  const a=make([row(0,1000)],1000);
+  Object.assign(sdk,{sealedAudio:150,sealedAudioBytes:42750,plainAudioBytes:24750});
+  const b=make([row(50,2000)],2000);
+  let r=measure(a,b);
+  assert.equal(r.audioScopeStatus,'observed');assert.equal(r.opusCapStable,true);assert.equal(r.opusCapBps,64000);
+  assert.equal(r.audioPacketDelta,50);assert.equal(r.audioRtpPayloadBytes,14250);assert.equal(r.audioRetransmitDelta,0);
+  assert.equal(r.aggregateSealedAudioBytes,14250);assert.equal(r.aggregatePlainAudioBytes,8250);assert.equal(r.aggregateSealedAudioFrames,50);
+  cap=28000;Object.assign(sdk,{sealedAudio:200,sealedAudioBytes:52500,plainAudioBytes:28500});
+  r=measure(b,make([row(100,3000,{bytesSent:52500,retransmittedPacketsSent:2,retransmittedBytesSent:390,targetBitrate:28000})],3000),{configured:28000,tier:0});
+  assert.equal(r.opusCapStable,false);assert.equal(r.opusEncoderBps,28000);
+  assert.equal(r.audioPacketDelta,50);assert.equal(r.audioRetransmitDelta,2);assert.equal(r.audioRtpRetransmitBytes,390);
+  assert.equal(r.aggregateSealedAudioBytes,9750);
+  for(const [rows,status] of [
+    [[row(100,3000),row(100,3000,{id:'SUPERSECRET-duplicate'})],'ambiguous'],
+    [[row(100,3000,{mid:undefined})],'ambiguous'],[[],'missing'],
+    [[row(100,3000,{active:false})],'inactive'],[[row(100,3000,{id:undefined})],'invalid-counter'],
+    [[row(100,3000,{id:'SUPERSECRET-new'})],'source-changed'],[[row(49,3000)],'counter-rollback'],
+    [[row(100,2000)],'clock-gap']
+  ]){
+    r=measure(b,make(rows,3000));assert.equal(r.audioScopeStatus,status);assert.equal(r.audioPacketDelta,undefined);
+  }
+  assert.equal(measure(b,make([row(100,3000)],3000,2,2),{epoch:2}).audioScopeStatus,'epoch-changed');
+  assert.equal(measure(b,make([row(100,3000)],3000),{pairChanged:true}).audioScopeStatus,'route-unsettled');
+  trace.point('audioWireInterval',{audioScopeStatus:'SUPERSECRET',opusCapBps:'SUPERSECRET',ssrc:99,trackId:'SUPERSECRET'});
+  trace.stop();const out=trace.exportTrace(),rows=out.rows.filter(r=>r.event==='audioWireInterval');
+  assert.equal(rows[0].source.file,'webrtc_session.js');assert.equal(rows[0].source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf('health.voice.encoderBps=cur.aTarget;')).split('\n').length);
+  assert.equal(rows.at(-1).opusCapBps,undefined);assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET/);
 });
