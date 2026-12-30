@@ -84,7 +84,7 @@ const accepted={...ctx,claims:{call_id:"fp-m-call-7",expires:Date.now()+60_000},
       handToggle:{disabled:true},reactionSend:{disabled:true},chatInput:{disabled:true},chatSend:{disabled:true}},
 };
 const visualAsset=readFileSync(new URL("../crates/ucr-realtime-web/static/media_visual.js",import.meta.url),"utf8");
-const ownerAssets=["transport_route.js","media_audio.js","media_recovery.js"].map(name=>readFileSync(new URL("../crates/ucr-realtime-web/static/"+name,import.meta.url),"utf8")).join("\n");
+const ownerAssets=["transport_route.js","media_audio.js","media_recovery.js","media_rtp_observation.js"].map(name=>readFileSync(new URL("../crates/ucr-realtime-web/static/"+name,import.meta.url),"utf8")).join("\n");
 runInNewContext(ownerAssets+visualAsset+deviceState+guardCode+activateCode+"\nthis.activate=activateAdmittedMedia;",accepted);
 // The fixture models UI, not media source policy; keep existing mocked controls.
 accepted.policyAllows=ctx.policyAllows;accepted.refreshLocalMediaControls=ctx.refreshLocalMediaControls;
@@ -106,14 +106,14 @@ assert.match(html,/const mls=await ensureEndpointMlsReady\(\);/,
 console.log("PASS first-party ICE offer prefetch overlaps MLS, fences ownership and preserves E2EE activation");
 // The real accepted-media entry must stop before early capture or server-only
 // offer allocation if any required script has failed loading/SRI.
-for(const missing of ["ucrObserveSelectedIceRoute","recoverWebRtc","ucrApplyVoicePtime","device-owner","visual-owner","peer-owner"]){
+for(const missing of ["ucrObserveSelectedIceRoute","recoverWebRtc","ucrApplyVoicePtime","device-owner","visual-owner","peer-owner","ucrCreateRtpObservation"]){
   let captures=0,offers=0;
   const blocked={...ctx,sessionActive:true,mediaActive:false,earlyLocalCapture:false,
     ensureLocalMedia:async()=>{captures++;},prefetchFirstPartyWebRtcOffer:()=>{offers++;},
     startWebRtc:async()=>{offers++;}};
   runInNewContext(ownerAssets+(missing==="visual-owner"?"":visualAsset)+(missing==="device-owner"?"":deviceState)+(missing==="peer-owner"?"":guardCode)+activateCode+"\nthis.activate=activateAdmittedMedia;",blocked);
   blocked[missing]=undefined;
-  await assert.rejects(blocked.activate(),/Canonical WebRTC (route|recovery|audio|device|visual|peer) owner unavailable/);
+  await assert.rejects(blocked.activate(),/Canonical WebRTC (route|recovery|audio|device|visual|peer|RTP observation) owner unavailable/);
   assert.equal(captures,0);assert.equal(offers,0);assert.equal(blocked.mediaActive,false);assert.equal(blocked.earlyLocalCapture,false);
 }
 console.log("PASS accepted-media startup checks the actual owners before early local capture or prefetch");
@@ -155,7 +155,7 @@ async function negotiate(stage,status){
       }
       return {json:async()=>({offer_id:offerId,sdp_type:"offer",sdp:"test"})};
     }};
-  runInNewContext(deviceState+visualAsset+extract("// Canonical audio owner:","// End of canonical media audio owner.")+extract("function teardownPeer(","// One controller per peer.")+extract("const ucrTunnelReplacementTried=","// End of canonical media recovery owner.")+activateCode,c);
+  runInNewContext(extract("function ucrCreateRtpObservation(","// End of canonical RTP observation owner.")+deviceState+visualAsset+extract("// Canonical audio owner:","// End of canonical media audio owner.")+extract("function teardownPeer(","// One controller per peer.")+extract("const ucrTunnelReplacementTried=","// End of canonical media recovery owner.")+activateCode,c);
   c.policyAllows=ctx.policyAllows;c.refreshLocalMediaControls=ctx.refreshLocalMediaControls;
   const activation=c.activateAdmittedMedia();
   await signal;

@@ -52,6 +52,7 @@ const WEBCODECS_PIPELINE_JS: &str = include_str!("../static/webcodecs_pipeline.j
 const MEDIA_DIAGNOSTICS_JS: &str = include_str!("../static/media_diagnostics.js");
 const TRANSPORT_ROUTE_JS: &str = include_str!("../static/transport_route.js");
 const MEDIA_AUDIO_JS: &str = include_str!("../static/media_audio.js");
+const MEDIA_RTP_OBSERVATION_JS: &str = include_str!("../static/media_rtp_observation.js");
 const WEBRTC_SESSION_JS: &str = include_str!("../static/webrtc_session.js");
 const MEDIA_VISUAL_JS: &str = include_str!("../static/media_visual.js");
 const MEDIA_DEVICES_JS: &str = include_str!("../static/media_devices.js");
@@ -784,6 +785,7 @@ fn first_party_static_response(path: &str) -> Option<HttpResponse> {
         "/media_diagnostics.js" => client_script_response(MEDIA_DIAGNOSTICS_JS),
         "/transport_route.js" => client_script_response(TRANSPORT_ROUTE_JS),
         "/media_audio.js" => client_script_response(MEDIA_AUDIO_JS),
+        "/media_rtp_observation.js" => client_script_response(MEDIA_RTP_OBSERVATION_JS),
         "/webrtc_session.js" => client_script_response(WEBRTC_SESSION_JS),
         "/media_visual.js" => client_script_response(MEDIA_VISUAL_JS),
         "/media_devices.js" => client_script_response(MEDIA_DEVICES_JS),
@@ -3302,6 +3304,7 @@ fn asset_revision_head(revision: &AssetRevision) -> String {
         ("/media_diagnostics.js", MEDIA_DIAGNOSTICS_JS),
         ("/transport_route.js", TRANSPORT_ROUTE_JS),
         ("/media_audio.js", MEDIA_AUDIO_JS),
+        ("/media_rtp_observation.js", MEDIA_RTP_OBSERVATION_JS),
         ("/webrtc_session.js", WEBRTC_SESSION_JS),
         ("/media_visual.js", MEDIA_VISUAL_JS),
         ("/media_devices.js", MEDIA_DEVICES_JS),
@@ -4296,6 +4299,7 @@ mod tests {
         include_str!("../static/transport_route.js"),
         include_str!("../static/webcodecs_pipeline.js"),
         include_str!("../static/media_audio.js"),
+        include_str!("../static/media_rtp_observation.js"),
         include_str!("../static/webrtc_session.js"),
         include_str!("../static/media_visual.js"),
         include_str!("../static/media_devices.js"),
@@ -4472,6 +4476,7 @@ mod tests {
             "/media_diagnostics.js",
             "/transport_route.js",
             "/media_audio.js",
+            "/media_rtp_observation.js",
             "/webrtc_session.js",
             "/media_visual.js",
             "/media_devices.js",
@@ -4491,6 +4496,7 @@ mod tests {
                 | "/media_diagnostics.js"
                 | "/transport_route.js"
                 | "/media_audio.js"
+                | "/media_rtp_observation.js"
                 | "/webrtc_session.js"
                 | "/media_visual.js"
                 | "/media_devices.js"
@@ -4683,6 +4689,7 @@ mod tests {
             ("media_diagnostics", super::MEDIA_DIAGNOSTICS_JS),
             ("transport_route", super::TRANSPORT_ROUTE_JS),
             ("media_audio", super::MEDIA_AUDIO_JS),
+            ("media_rtp_observation", super::MEDIA_RTP_OBSERVATION_JS),
             ("webrtc_session", super::WEBRTC_SESSION_JS),
             ("media_visual", super::MEDIA_VISUAL_JS),
             ("media_devices", super::MEDIA_DEVICES_JS),

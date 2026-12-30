@@ -22,7 +22,7 @@ function section(begin,end){
   return html.slice(from,to);
 }
 const voiceSrc=html.includes("// Voice packetization (audio-quality)")?section("// Voice packetization (audio-quality)","// End of canonical media audio owner.")+section("// Native RTP path quality","function ucrStartNativeRtpHealth(pc){"):"";
-const healthSrc=voiceSrc+section("function ucrStartNativeRtpHealth(pc){","function ucrShortHash(");
+const healthSrc=voiceSrc+section("function ucrCreateRtpObservation(","// End of canonical RTP observation owner.")+section("function ucrStartNativeRtpHealth(pc){","function ucrShortHash(");
 // Optional on older builds (absent helper = previous behaviour) so this file
 // can be run against the base client to show which findings it reproduces.
 const cameraIntentSrc=html.includes("function ucrNativeCameraIntent(){")?section("function ucrNativeCameraIntent(){","function ucrWatchNativeRtpVideo(){"):"";

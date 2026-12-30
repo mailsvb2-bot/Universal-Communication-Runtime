@@ -26,7 +26,7 @@ function section(begin,end){
   return from>=0&&to>from?html.slice(from,to):"";
 }
 const helpers=section("// Voice packetization (audio-quality)","// End of canonical media audio owner.")+section("// Native RTP path quality","function ucrStartNativeRtpHealth(pc){");
-const healthSrc=section("function ucrStartNativeRtpHealth(pc){","function ucrShortHash(");
+const healthSrc=section("function ucrCreateRtpObservation(","// End of canonical RTP observation owner.")+section("function ucrStartNativeRtpHealth(pc){","function ucrShortHash(");
 const OFFER=["v=0","o=- 1 2 IN IP4 127.0.0.1","s=-","t=0 0","a=group:BUNDLE 0 1",
   "m=audio 9 UDP/TLS/RTP/SAVPF 111","c=IN IP4 0.0.0.0","a=mid:0","a=rtpmap:111 opus/48000/2","a=fmtp:111 minptime=10;useinbandfec=1",
   "m=video 9 UDP/TLS/RTP/SAVPF 96","c=IN IP4 0.0.0.0","a=mid:1","a=rtpmap:96 VP8/90000",""].join("\r\n");
