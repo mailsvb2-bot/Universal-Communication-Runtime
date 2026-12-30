@@ -87,6 +87,14 @@ await check("native restart requires a current pair, new authenticated audio and
     "engines without NetEq counters still require consecutive authenticated audio");
 });
 
+await check("transport proof cannot come from the future or an unidentified route",async()=>{
+  for (const proof of [
+    (at,step)=>({at:at+10000,pairId:"selected",emitted:step*960}),
+    (at)=>({at,emitted:null}),
+    (at,step)=>({at,pairId:"",emitted:step*960}),
+  ]) assert.equal((await verify({audioSteps:50,proof})).ok,false);
+});
+
 await check("same selected ICE pair rebaselines a replaced or rolled-back playout counter without reusing old audio",async()=>{
   const restarted=(at,step)=>({at,pairId:"selected",emittedKey:step<=3?"old":"new",emitted:step<=3?900000:(step-4)*960});
   const rolled=(at,step)=>({...restarted(at,step),emittedKey:"same"});

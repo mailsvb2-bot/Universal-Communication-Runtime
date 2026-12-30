@@ -194,10 +194,6 @@ function ucrRecordDiagnostic(event,category="runtime"){
     ucrHistoryIdentity=ucrHistoryAttempt=ucrTimeline=null;ucrHistoryLastWrite=0;
     ucrArchiveDiagnostics.cache=null;
     window.__ucrIceSnapshot=null;
-    if(typeof ucrResetIceGather==="function"){
-      ucrOfferedIceKinds="pending";
-      ucrResetIceGather(null,ui.privacyMode.value);
-    }
     window.__ucrRecoveryTotals={transportRecoveryRequests:0,peerRebuildRequests:0,lastReason:null,lastAt:null};
     if(typeof ucrShortHash==="function")ucrShortHash.aliases=null;
   }
@@ -703,30 +699,40 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
   const blocked=elevated&&(policy==="all"||(live&&(localType==="host"||localType==="srflx"))||directPrflxTraffic);
   const route=blocked?"blocked":!live||!current||policy!=="relay"?"unverified":
     localType==="relay"?"relay":localType==="prflx"&&relayProtocol?"turn-reported":"unverified";
+  // Canonical route observation is peer-scoped and private. The public
+  // diagnostic projection is not a freshness fence or recovery authority.
+  pc.__ucrIceObservation={at,gather:ucrIceGather};
   pc.__ucrIceProof=live&&current&&(!elevated||route==="relay"||route==="turn-reported")
     ?{at,pairId:transport.selectedCandidatePairId,emitted,emittedKey}:null;
-  window.__ucrIceSnapshot={
-    connectionState:pc.connectionState||null,iceConnectionState:pc.iceConnectionState||null,
-    iceGatheringState:pc.iceGatheringState||null,sdpComplete:!!(pc.localDescription&&pc.remoteDescription),
-    iceServerKinds:kinds,offeredIceServerKinds:ucrOfferedIceKinds||"pending",
-    localCandidateType:localType,remoteCandidateType:ucrSanitizeCandidateType(remote?.candidateType),
-    gatheredLocalTypes:gathered,relayProtocol,observedPolicy:policy,selectedAt:at,
-    relayEvidence:elevated?route:null,routeTrafficAdvancing:traffic,...ucrPrivacyRouteSnapshot()
-  };
-  const totals=window.__ucrRecoveryTotals;
-  if(elevated&&totals&&(pc.connectionState==="connected"||blocked)){
-    totals.relaySamples=(totals.relaySamples||0)+1;
-    // Keep the release check conservative for old and new dashboards: all
-    // non-verified samples still count against relay-only certification.
-    totals.unverifiedRelaySamples=(totals.unverifiedRelaySamples||0)+(route==="relay"?0:1);
-    const key={relay:"confirmedRelaySamples","turn-reported":"turnReportedSamples",
-      unverified:"unknownRelaySamples",blocked:"blockedRelaySamples"}[route];
-    totals[key]=(totals[key]||0)+1;
-    if(route!=="relay"&&traffic===true)totals.unverifiedRelayTrafficSamples=(totals.unverifiedRelayTrafficSamples||0)+1;
+  // A diagnostic/UI failure must not change the route verdict or suppress
+  // enforced retirement. The actual route proof above is already committed.
+  try{
+    window.__ucrIceSnapshot={
+      connectionState:pc.connectionState||null,iceConnectionState:pc.iceConnectionState||null,
+      iceGatheringState:pc.iceGatheringState||null,sdpComplete:!!(pc.localDescription&&pc.remoteDescription),
+      iceServerKinds:kinds,offeredIceServerKinds:ucrOfferedIceKinds||"pending",
+      localCandidateType:localType,remoteCandidateType:ucrSanitizeCandidateType(remote?.candidateType),
+      gatheredLocalTypes:gathered,relayProtocol,observedPolicy:policy,selectedAt:at,
+      relayEvidence:elevated?route:null,routeTrafficAdvancing:traffic,...ucrPrivacyRouteSnapshot()
+    };
+    const totals=window.__ucrRecoveryTotals;
+    if(elevated&&totals&&(pc.connectionState==="connected"||blocked)){
+      totals.relaySamples=(totals.relaySamples||0)+1;
+      // Keep the release check conservative for old and new dashboards: all
+      // non-verified samples still count against relay-only certification.
+      totals.unverifiedRelaySamples=(totals.unverifiedRelaySamples||0)+(route==="relay"?0:1);
+      const key={relay:"confirmedRelaySamples","turn-reported":"turnReportedSamples",
+        unverified:"unknownRelaySamples",blocked:"blockedRelaySamples"}[route];
+      totals[key]=(totals[key]||0)+1;
+      if(route!=="relay"&&traffic===true)totals.unverifiedRelayTrafficSamples=(totals.unverifiedRelayTrafficSamples||0)+1;
+    }
+    ucrShowRelayRoute(elevated?route:null,relayProtocol);
+  }catch(_){
+    // Do not display or export an older healthy verdict as a fresh one.
+    window.__ucrIceSnapshot=null;
   }
-  ucrShowRelayRoute(elevated?route:null,relayProtocol);
   if(blocked&&typeof peer!=="undefined"&&peer===pc&&sessionActive&&mediaActive){
-    ucrRecordDiagnostic("Private route violation: retiring media","webrtc");
+    try{ucrRecordDiagnostic("Private route violation: retiring media","webrtc");}catch(_){}
     void endUnverifiedMedia(sessionLifecycleGeneration,"TURN relay required.").catch(()=>{});
     return false;
   }
@@ -734,10 +740,10 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
 }
 async function ucrCaptureIceStats(pc,verifyOnly=false){
   if(!pc||typeof pc.getStats!=="function")return;
-  const gather=ucrIceGather,prior=window.__ucrIceSnapshot,at=Date.now();
+  const gather=ucrIceGather,prior=pc.__ucrIceObservation,at=Date.now();
   try{
     const stats=await pc.getStats();
-    if((typeof peer!=="undefined"&&peer!==pc)||gather!==ucrIceGather||prior!==window.__ucrIceSnapshot)return;
+    if((typeof peer!=="undefined"&&peer!==pc)||gather!==ucrIceGather||prior!==pc.__ucrIceObservation)return;
     if(!ucrUpdateIceSnapshot(pc,stats,ucrSelectedIceTransport(stats),at)||verifyOnly)return;
     ucrPersistMediaDiagnostics();
     ucrArchiveDiagnostics("ice-snapshot");

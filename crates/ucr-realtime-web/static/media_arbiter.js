@@ -64,6 +64,33 @@ export function evaluateMediaWireBudget({bwe, share, voiceReserveBps, videoPaylo
     requiredWireBps, availableWireBps, headroomBps: estimateValid && costsValid ? availableWireBps - requiredWireBps : null};
 }
 
+// Nominal tier and composition planning use the same accounting owner.
+// These are payload estimates, not permission to send: camera admission,
+// framing and repair remain subject to the stricter downstream ledger.
+export const AUDIO_TIER_BPS = Object.freeze([24000, 40000, 48000, 56000, 64000]);
+export const VIDEO_TIER_FLOOR_BPS = Object.freeze([0, 100000, 300000, 700000, 1500000]);
+
+export function estimateVisualPayloadRoom(bwe, voiceReserveBps) {
+  const budget = evaluateMediaWireBudget({bwe, share: WIRE_HOLD_SHARE, voiceReserveBps,
+    videoPayloadBps: 0, framingBps: 0, repairReserveBps: 0});
+  return Number.isFinite(budget.headroomBps) ? Math.max(0, Math.floor(budget.headroomBps / 1000) * 1000) : 0;
+}
+
+export function estimateNominalVideoRoom(bwe, audioBps, overheadBytes, ptimeMs, measured = 0) {
+  const overhead = Number.isFinite(overheadBytes) ? overheadBytes : 160;
+  const ptime = PTIMES_MS.includes(ptimeMs) ? ptimeMs : 20;
+  const reserve = Math.max(computeVoiceWireBps(audioBps, overhead, ptime), Number.isFinite(measured) ? measured : 0);
+  return estimateVisualPayloadRoom(bwe, reserve);
+}
+
+export function estimateNativeTier(bwe, overheadBytes, ptimeMs, measured = 0) {
+  if (!Number.isFinite(bwe) || bwe < 0) return null;
+  for (let tier = VIDEO_TIER_FLOOR_BPS.length - 1; tier > 0; tier--) {
+    if (estimateNominalVideoRoom(bwe, AUDIO_TIER_BPS[tier], overheadBytes, ptimeMs, measured) >= VIDEO_TIER_FLOOR_BPS[tier]) return tier;
+  }
+  return 0;
+}
+
 // The cadence planner spends the existing fixed 4k allowance plus the
 // estimated per-frame packet overhead. Its 5 fps fallback is an already
 // admitted base-camera policy, NOT proof that the stricter cadence share

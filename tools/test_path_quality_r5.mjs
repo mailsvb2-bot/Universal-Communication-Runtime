@@ -46,7 +46,7 @@ function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
     async createAnswer(){return {type:"answer",sdp:"a"};},async setLocalDescription(){st.signaling="stable";},
     getSenders:()=>senders,getTransceivers:()=>[{receiver:{track:{kind:"audio"}},sender:senders[0]}],
     getStats:async()=>new Map([
-      ["oa",{type:"outbound-rtp",kind:"audio",bytesSent:st.outBytes,packetsSent:st.aOut,targetBitrate:24000}],
+      ["oa",{type:"outbound-rtp",kind:"audio",bytesSent:st.outBytes,packetsSent:st.aOut,targetBitrate:st.encoderTarget??24000}],
       ["ra",{type:"remote-inbound-rtp",kind:"audio",fractionLost:st.remoteLoss,packetsLost:st.remoteLost,timestamp:st.reportTimestamp??st.now}],
       ["ms",{type:"media-source",kind:"audio",totalAudioEnergy:st.energy,audioLevel:0}],
       ["ia",{type:"inbound-rtp",kind:"audio",bytesReceived:st.inBytes,packetsReceived:st.aIn,totalSamplesReceived:st.samples,concealedSamples:st.concealed,
@@ -2001,6 +2001,21 @@ await check("camera and screen share one budget across track changes and paramet
   }
 });
 
+await check("screen composition must reserve the already running Opus encoder, not just its requested cap",async()=>{
+  const s=harness({bwe:2000000}),read=s.c.peer.getSenders;
+  let screenParams={encodings:[{}]};
+  await s.step(12);
+  s.encoderTarget=160000;
+  const screen={__ucrScreen:true,track:{kind:"video",enabled:true,readyState:"live"},
+    getParameters:()=>structuredClone(screenParams),
+    setParameters:async p=>{screenParams=structuredClone(p);}};
+  s.c.peer.getSenders=()=>[...read(),screen];
+  await s.step(3);
+  const h=H(s),camera=videoChanges(s).at(-1).maxBitrate,share=screenParams.encodings[0].maxBitrate;
+  const voice=Math.max(h.voice.measuredWireBps||0,s.c.ucrVoiceWireBps(Math.max(s.encoderTarget,h.quality.audioCapBps),h.voice.overheadBytes,h.voice.budgetPtime));
+  assert.ok(camera+share+voice<=0.85*s.bwe,`camera=${camera} screen=${share} reservedVoice=${voice}`);
+});
+
 await check("screen preferences survive empty encodings and bounded transient failures",async()=>{
   for(const mode of ["missing","transient","permanent"]){
     const s=harness({bwe:4000000}),read=s.c.peer.getSenders;
@@ -3100,20 +3115,24 @@ await check("R15 exact SFU merge provenance retains only the original bounded lo
 });
 
 await check("R15 rejects a mixed route or reversed clock while the stats read is pending",async()=>{
-  for(const mode of ["route-change","snapshot-change","clock-backward"]){
+  for(const mode of ["route-change","route-observation-change","clock-backward","projection-only"]){
     const s=audioQueue(senderWithFeedback(248209)), raw=s.c.peer.getStats;
     await s.step(2);
     const before=H(s).samples, changes=s.changes.length;
     s.c.peer.getStats=async()=>{
       const rows=await raw();
       if(mode==="route-change")s.c.ucrIceGather={turnHasUrls:true};
-      if(mode==="snapshot-change")s.c.window.__ucrIceSnapshot={selectedAt:s.now+20};
+      if(mode==="route-observation-change")s.c.peer.__ucrIceObservation={at:s.now+20};
+      if(mode==="projection-only")s.c.window.__ucrIceSnapshot={selectedAt:s.now+20};
       s.now+=mode==="clock-backward"?-30:30;
       return rows;
     };
     await s.step(1,st=>{st.remoteLoss=.07;st.remoteLost=4;});
-    assert.equal(H(s).samples,before,mode+" must discard the whole observation");
-    assert.equal(s.changes.length,changes,mode+" must not adapt encoder on mixed evidence");
+    if(mode==="projection-only")assert.equal(H(s).samples,before+1,"diagnostic projection cannot discard real RTP evidence");
+    else{
+      assert.equal(H(s).samples,before,mode+" must discard the whole observation");
+      assert.equal(s.changes.length,changes,mode+" must not adapt encoder on mixed evidence");
+    }
   }
 });
 await check("R15 budgeted low picture cadence improves motion without spending the speech reserve",async()=>{
