@@ -37,6 +37,34 @@ def sfu_file(directory, dropped=0):
 
 
 class TraceReviewTests(unittest.TestCase):
+    def test_peer_owner_manifest_requires_exact_transaction_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            original = json.loads(path.read_text())
+            for name in ("transport_route.js", "media_recovery.js", "media_audio.js", "media_devices.js", "media_visual.js", "media_peer.js"):
+                original["originalSources"][name] = {"lines": 100, "sha256": "d"*64}
+            for row in original["rows"]:
+                if row["event"] == "framePresented":
+                    row["source"] = {"file": "media_visual.js", "line": 12, "column": 2}
+            for i, event in enumerate(("peerNegotiationBegin", "peerOfferOwned", "peerAnswerAcknowledged", "peerPrefetchClose", "peerCloseAcknowledged", "peerLocalTeardown"), 7):
+                original["rows"].append({"n": i, "ms": 750+i, "event": event,
+                    "source": {"file": "media_peer.js", "line": i, "column": 1}, "ready": True,
+                    "offerId": "PRIVATE_OFFER", "bearer": "PRIVATE_TOKEN"})
+            path.write_text(json.dumps(original))
+            _, rows, _, manifest = browser_trace(path, "A")
+            self.assertIn("media_peer.js", manifest)
+            self.assertTrue(all(row["source"]["file"] == "media_peer.js" for row in rows[-6:]))
+            self.assertTrue(all("offerId" not in row["values"] and "bearer" not in row["values"] for row in rows[-6:]))
+            for index in range(6, 12):
+                for invalid in (None, {"file": "webrtc_session.js", "line": 12, "column": 2}):
+                    wrong = json.loads(json.dumps(original))
+                    wrong["rows"][index]["source"] = invalid
+                    path.write_text(json.dumps(wrong))
+                    with self.assertRaisesRegex(ValueError, "outside peer owner provenance"):
+                        browser_trace(path, "A")
+
     def test_visual_owner_manifest_requires_exact_render_and_resume_provenance(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

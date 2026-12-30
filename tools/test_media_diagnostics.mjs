@@ -9,7 +9,7 @@ const context = {
   setInterval:cb => (tick = cb), clearInterval:id => { if (tick === id) tick = null; },
 };
 context.window = context;
-for (const name of ["media_diagnostics", "transport_route", "media_audio", "webrtc_session", "media_visual", "media_devices", "media_recovery"]) {
+for (const name of ["media_diagnostics", "transport_route", "media_audio", "webrtc_session", "media_visual", "media_devices", "media_peer", "media_recovery"]) {
   const script = readFileSync(new URL("../crates/ucr-realtime-web/static/" + name + ".js", import.meta.url), "utf8");
   runInNewContext(script, context, {filename:name});
 }

@@ -30,6 +30,7 @@ EMBEDDED = {
     "/webrtc_session.js": "webrtc_session.js",
     "/media_visual.js": "media_visual.js",
     "/media_devices.js": "media_devices.js",
+    "/media_peer.js": "media_peer.js",
     "/media_recovery.js": "media_recovery.js",
     "/client.js": "client.js",
     "/start.html": "start.html",
@@ -69,7 +70,7 @@ def source_sha(root: Path) -> str:
 def source_contract(root: Path) -> None:
     gateway = (root / "crates/ucr-realtime-web/src/main.rs").read_text()
     page = "\n".join((root / STATIC / name).read_text() for name in
-                     ("client.html", "media_diagnostics.js", "transport_route.js", "media_audio.js", "webrtc_session.js", "media_visual.js", "media_devices.js", "media_recovery.js", "client.js"))
+                     ("client.html", "media_diagnostics.js", "transport_route.js", "media_audio.js", "webrtc_session.js", "media_visual.js", "media_devices.js", "media_peer.js", "media_recovery.js", "client.js"))
     start = (root / STATIC / "start.js").read_text()
     codec = (root / "sdk/typescript/src/browser_webcodecs_media.ts").read_text()
     transport = (root / "sdk/typescript/src/portable_endpoint_media.ts").read_text()

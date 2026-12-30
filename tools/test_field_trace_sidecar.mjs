@@ -9,7 +9,7 @@ import vm from 'node:vm';
 const root=resolve(import.meta.dirname,'..');
 const staticDir=join(root,'crates/ucr-realtime-web/static');
 const generator=join(root,'tools/field_trace/generate.mjs');
-const files=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js','media_devices.js','media_visual.js'];
+const files=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js','media_devices.js','media_visual.js','media_peer.js'];
 const original=Object.fromEntries(files.map(f=>[f,readFileSync(join(staticDir,f),'utf8')]));
 function generate(t){const d=mkdtempSync(join(tmpdir(),'ucr-trace-contract-'));t.after(()=>rmSync(d,{recursive:true,force:true}));execFileSync(process.execPath,[generator,staticDir,d]);return d;}
 test('debug-only generated assets preserve original line numbering and match SRI',t=>{
@@ -30,6 +30,8 @@ test('debug-only generated assets preserve original line numbering and match SRI
   assert.match(rust,/#\[cfg\(feature = "field-trace"\)\]\s*const CLIENT_JS/);
   assert.match(rust,/#\[cfg\(not\(feature = "field-trace"\)\)\]\s*const MEDIA_VISUAL_JS/);
   assert.match(rust,/#\[cfg\(feature = "field-trace"\)\]\s*const MEDIA_VISUAL_JS/);
+  assert.match(rust,/#\[cfg\(not\(feature = "field-trace"\)\)\]\s*const MEDIA_PEER_JS/);
+  assert.match(rust,/#\[cfg\(feature = "field-trace"\)\]\s*const MEDIA_PEER_JS/);
   assert.match(rust,/UCR_ENABLE_FIELD_TRACE_TEST/);
 });
 test('manual start, exact original source point, allowlisted typed values, no trace when disabled',t=>{
@@ -241,4 +243,82 @@ test('generated visual owner traces actual presented frame and guarded visible r
   }
   assert.equal(out.originalSources['media_visual.js'].sha256,createHash('sha256').update(original['media_visual.js']).digest('hex'));
   assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET/);
+});
+
+test('generated peer owner traces real fenced offer, answer, close and retirement without credentials',async t=>{
+  const d=generate(t),diag=readFileSync(join(d,'media_diagnostics.js'),'utf8');
+  const mark=diag.indexOf('// Generated test-only build.');
+  const sidecar=diag.slice(diag.lastIndexOf(';(()=>{',mark));
+  const peerSource=readFileSync(join(d,'media_peer.js'),'utf8');
+  let tick=1000,closed=0,denyClose=false;
+  const calls=[],offer='a'.repeat(43),lateOffer='b'.repeat(43);
+  const claims={session:'SUPERSECRET-session',call:'SUPERSECRET-call'};
+  const c={performance:{now:()=>++tick},document:{hidden:false,getElementById:()=>null},window:{},
+    setInterval:()=>1,clearInterval(){},AbortSignal,Date,
+    sessionActive:true,mediaActive:true,navigator:{onLine:true},
+    sessionLifecycleGeneration:1,mediaCaptureGeneration:1,peer:null,remoteStream:null,
+    ui:{privacyMode:{value:'secure'},remoteVideo:{},webrtcState:{},status:{}},
+    token:'SUPERSECRET-current-bearer',body:()=>claims,
+    requireCanonicalMediaHostReady(){},ucrCaptureIceStats(){},ucrObserveSelectedIceRoute(){},
+    restartIce(){},recoverWebRtc(){},scheduleWebRtcRetry(){},ucrApplyVoicePtime(){},ucrOpusProtection:sdp=>sdp,
+    ucrVoiceAudioSection(){},ucrVoicePtimeSdp:sdp=>sdp,
+    ucrRecordNetEqWindow(){},ucrDeviceSwitch:{},ucrNativeCameraIntent(){return false;},
+    ucrWatchNativeRtpVideo(){},startScreenShare(){},applyMediaPolicy(){},
+    ucrSetMediaActivationStage(){},ensureLocalMedia:async()=>{},ucrNativeRtpMode:false,
+    ucrOfferUsesNativeRtp:()=>false,MediaStream:class{},ucrNativeRtpFrameLoop:0,ucrNativeRtpAudio:null,
+    restarting:false,closeE2eeTransport(){},
+    RTCPeerConnection:class {
+      constructor(){this.connectionState='connecting';}
+      async setRemoteDescription(){}
+      async createAnswer(){return {sdp:'SUPERSECRET-answer',type:'answer'};}
+      async setLocalDescription(answer){this.localDescription=answer;}
+      close(){closed++;this.connectionState='closed';}
+    },
+    async api(path,payload,_signal,_keepalive,bearer){
+      calls.push({path,payload,bearer});
+      if(path.endsWith('/start'))return {json:async()=>({offer_id:offer,sdp_type:'offer',sdp:'SUPERSECRET-offer',ice_servers:[]})};
+      if(path.endsWith('/close')&&denyClose)throw Object.assign(new Error('SUPERSECRET denial'),{status:401});
+      return {};
+    }};
+  vm.runInNewContext(sidecar,c);
+  // Use stack provenance from the real peer asset (wrapper is deliberately
+  // not in the manifest and cannot leak its own source path or event text).
+  vm.runInNewContext('function ucrRecordDiagnostic(event,category){globalThis.__ucrFieldTrace.diagnostic(event,category);}',c,{filename:'diagnostic-fixture.js'});
+  vm.runInNewContext(peerSource,c,{filename:'media_peer.js'});
+  c.__ucrFieldTrace.start();
+  await c.startWebRtcOnce();
+  assert.equal(c.startWebRtc.offerId,offer);
+  assert.deepEqual(calls.map(x=>x.path.split('/').pop()),['start','remote-description']);
+  c.teardownPeer();assert.equal(closed,1);assert.equal(c.peer,null);
+  await c.closeServerPeer();assert.equal(c.startWebRtc.offerId,null);
+  const prefetched={promise:Promise.resolve({ok:true,offer:{offer_id:lateOffer}}),owner:{claims:{call:'SUPERSECRET-old'},token:'SUPERSECRET-old-bearer'}};
+  await c.retirePrefetchedWebRtcOffer(prefetched);
+  assert.equal(calls.at(-1).bearer,'SUPERSECRET-old-bearer');
+  assert.equal(calls.at(-1).payload.offer_id,lateOffer);
+  denyClose=true;await c.retirePrefetchedWebRtcOffer(prefetched);
+  // Missing visual owner must fail before allocating offer or emitting begin.
+  c.ucrWatchNativeRtpVideo=undefined;
+  const count=calls.length;
+  await assert.rejects(c.startWebRtcOnce(),/visual owner unavailable/);
+  assert.equal(calls.length,count);
+  c.__ucrFieldTrace.stop();const out=c.__ucrFieldTrace.exportTrace();
+  const events=Array.from(out.rows).filter(row=>row.event.startsWith('peer'));
+  assert.deepEqual(events.map(x=>x.event),['peerNegotiationBegin','peerOfferOwned','peerAnswerAcknowledged','peerLocalTeardown','peerCloseAcknowledged','peerPrefetchClose','peerCloseAcknowledged','peerPrefetchClose']);
+  const anchors={
+    peerNegotiationBegin:'const startingClaims=body(),startingToken=token;',peerOfferOwned:'startingOwner=startWebRtc.offerOwner;',
+    peerAnswerAcknowledged:'await ucrPostRemoteAnswer(\n      {...startingClaims,offer_id:offer.offer_id,\n       sdp_type:pc.localDescription.type,sdp:pc.localDescription.sdp},\n      startingToken,ensureOwnedPeer);',
+    peerPrefetchClose:'if(result.ok&&typeof result.offer?.offer_id==="string"&&\n     /^[A-Za-z0-9_-]{43}$/.test(result.offer.offer_id)){',
+    peerCloseAcknowledged:'await api("/v1/realtime/webrtc/close",{...closeClaims,offer_id:offerId},undefined,keepalive,closeToken);',
+    peerLocalTeardown:'remoteStream=null;ui.remoteVideo.srcObject=null;ui.webrtcState.textContent="Idle";'
+  };
+  for(const row of events){
+    const source=original['media_peer.js'],pos=source.indexOf(anchors[row.event]);assert.ok(pos>=0,row.event);
+    assert.equal(row.source.file,'media_peer.js');assert.equal(row.source.line,source.slice(0,pos).split('\n').length);
+    assert.equal(row.source.column,pos-source.lastIndexOf('\n',pos-1));
+  }
+  for(const name of ['offer-received','answer-ready']){
+    const row=out.rows.find(r=>r.event===name);assert.equal(row?.source?.file,'media_peer.js',name);
+  }
+  assert.equal(out.originalSources['media_peer.js'].sha256,createHash('sha256').update(original['media_peer.js']).digest('hex'));
+  assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/);
 });

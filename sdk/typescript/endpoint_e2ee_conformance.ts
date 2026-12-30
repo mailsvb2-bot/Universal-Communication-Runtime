@@ -1322,7 +1322,7 @@ assert.equal(persistedFrameCount, 0,
 // Execute the actual browser functions rather than asserting only code strings.
 const captureCode = browser.slice(
   browser.indexOf("function ucrSoftNetworkRecoveryEnabled("),
-  browser.indexOf("function teardownPeer("),
+  browser.indexOf("// End of canonical WebRTC session owner."),
 ) + browser.slice(
   browser.indexOf("// Coarse mobile heuristic for capture caps."),
   // Includes the canonical device-switch owner that ensureLocalTrack uses.

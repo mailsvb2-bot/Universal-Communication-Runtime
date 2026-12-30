@@ -12,7 +12,7 @@ mkdirSync(output,{recursive:true});
 if(realpathSync(output)===input||realpathSync(output).startsWith(input+'/'))throw Error('output must not mutate canonical static source');
 const sourceSha=execFileSync('git',['-C',input,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
 if(!/^[a-f0-9]{40}$/.test(sourceSha)||process.env.UCR_FIELD_TRACE_SOURCE_SHA&&process.env.UCR_FIELD_TRACE_SOURCE_SHA!==sourceSha)throw Error('exact source identity required');
-const sourceNames=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js','media_devices.js','media_visual.js'];
+const sourceNames=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','transport_route.js','media_recovery.js','media_audio.js','media_devices.js','media_visual.js','media_peer.js'];
 // An untracked new asset must never be attributed to an older commit.
 execFileSync('git',['-C',input,'ls-files','--error-unmatch','--',...sourceNames],{stdio:'pipe'});
 execFileSync('git',['-C',input,'diff','--quiet','HEAD','--',...sourceNames]);
@@ -61,6 +61,14 @@ p('media_devices.js','deviceCaptureCommit','captureLocalMedia','localStream=capt
 p('media_devices.js','deviceSwitchBegin','ucrSwitchLocalDevice','const started=performance.now(),label=kind==="audio"?"Microphone":"Camera";','{phase:kind==="audio"?"audio":"video",active:!!localStream}');
 p('media_devices.js','deviceSwitchCommit','ucrSwitchLocalDevice','slot.count++;slot.lastResult="ok";slot.lastMs=Math.round(performance.now()-started);slot.lastAt=Date.now();','{phase:kind==="audio"?"audio":"video",enabled:track.enabled,duration:slot.lastMs,publishedSenders:rtpSenders}');
 p('media_devices.js','deviceStop','stopLocalCapture','function stopLocalCapture(){','{active:!!localStream}');
+// Offer-scoped transitions are observed only after the actual canonical gate,
+// ownership assignment or acknowledgement; never export the offer or bearer.
+p('media_peer.js','peerNegotiationBegin','startWebRtcOnce','const startingClaims=body(),startingToken=token;', '{active:mediaActive,ready:sessionActive,wanted:!!prefetchedOffer}');
+p('media_peer.js','peerOfferOwned','startWebRtcOnce','startingOwner=startWebRtc.offerOwner;', '{active:mediaActive,ready:true}');
+p('media_peer.js','peerAnswerAcknowledged','startWebRtcOnce','await ucrPostRemoteAnswer(\n      {...startingClaims,offer_id:offer.offer_id,\n       sdp_type:pc.localDescription.type,sdp:pc.localDescription.sdp},\n      startingToken,ensureOwnedPeer);','{active:mediaActive,ready:true}');
+p('media_peer.js','peerPrefetchClose','retirePrefetchedWebRtcOffer','if(result.ok&&typeof result.offer?.offer_id==="string"&&\n     /^[A-Za-z0-9_-]{43}$/.test(result.offer.offer_id)){','{wanted:true}');
+p('media_peer.js','peerCloseAcknowledged','closeServerPeer','await api("/v1/realtime/webrtc/close",{...closeClaims,offer_id:offerId},undefined,keepalive,closeToken);','{active:sessionActive,ready:true}');
+p('media_peer.js','peerLocalTeardown','teardownPeer','remoteStream=null;ui.remoteVideo.srcObject=null;ui.webrtcState.textContent="Idle";','{active:!!peer,phase:"idle"}');
 p('webrtc_session.js','rtpOwner','ucrStartNativeRtpHealth','pc.__ucrNativeHealth=health;','{active:true,continuousVoice:pc.__ucrContinuousVoice===true}');
 // The initial receiver can arrive after the prior one-second control tick.
 // Distinguish missing baseline, replaced/cached receiver, counter reset,
