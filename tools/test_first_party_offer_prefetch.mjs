@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {readFileSync} from "node:fs";
 // Execute the real canonical browser prefetch & activation owners: early ICE
 // offer allocation is allowed after signed Join, but E2EE media never starts
 // without finished MLS, and cancelled/stale offers must close by their own ID.
@@ -14,6 +15,8 @@ const extract=(start,end)=>{
 };
 const prefetchCode=extract("function prefetchFirstPartyWebRtcOffer()","// Serialize complete offer ownership");
 const activateCode=extract("async function activateAdmittedMedia()","async function applyAdmissionState(");
+const guardCode=extract("function requireCanonicalWebRtcOwners()","async function startWebRtcOnce(");
+
 const offerId="a".repeat(43);
 const controls={disabled:true,textContent:""};
 let apiCalls=[],closed=[],events=[];
@@ -79,7 +82,8 @@ const accepted={...ctx,claims:{call_id:"fp-m-call-7",expires:Date.now()+60_000},
   ui:{...ctx.ui,privacyMode:{value:"secure"},status:{textContent:""},state:{textContent:""},
       handToggle:{disabled:true},reactionSend:{disabled:true},chatInput:{disabled:true},chatSend:{disabled:true}},
 };
-runInNewContext(activateCode+"\nthis.activate=activateAdmittedMedia;",accepted);
+const ownerAssets=["transport_route.js","media_audio.js","media_recovery.js"].map(name=>readFileSync(new URL("../crates/ucr-realtime-web/static/"+name,import.meta.url),"utf8")).join("\n");
+runInNewContext(ownerAssets+guardCode+activateCode+"\nthis.activate=activateAdmittedMedia;",accepted);
 const activation=accepted.activate();
 await Promise.resolve();
 assert.ok(activationEvents.includes("offer-prefetch"));
@@ -96,6 +100,19 @@ assert.equal(accepted.mediaActive,true);
 assert.match(html,/const mls=await ensureEndpointMlsReady\(\);/,
   "E2EE adapter activation must still wait for finished MLS before sending media");
 console.log("PASS first-party ICE offer prefetch overlaps MLS, fences ownership and preserves E2EE activation");
+// The real accepted-media entry must stop before early capture or server-only
+// offer allocation if any required script has failed loading/SRI.
+for(const missing of ["ucrObserveSelectedIceRoute","recoverWebRtc","ucrApplyVoicePtime"]){
+  let captures=0,offers=0;
+  const blocked={...ctx,sessionActive:true,mediaActive:false,earlyLocalCapture:false,
+    ensureLocalMedia:async()=>{captures++;},prefetchFirstPartyWebRtcOffer:()=>{offers++;},
+    startWebRtc:async()=>{offers++;}};
+  runInNewContext(ownerAssets+guardCode+activateCode+"\nthis.activate=activateAdmittedMedia;",blocked);
+  blocked[missing]=undefined;
+  await assert.rejects(blocked.activate(),/Canonical WebRTC (route|recovery|audio) owner unavailable/);
+  assert.equal(captures,0);assert.equal(offers,0);assert.equal(blocked.mediaActive,false);assert.equal(blocked.earlyLocalCapture,false);
+}
+console.log("PASS accepted-media startup checks the actual owners before early local capture or prefetch");
 
 // Exercise the real activation, negotiation, cleanup and retry owners together.
 // In particular, a failed peer's teardown must not invalidate the very owner
@@ -134,7 +151,7 @@ async function negotiate(stage,status){
       }
       return {json:async()=>({offer_id:offerId,sdp_type:"offer",sdp:"test"})};
     }};
-  runInNewContext(extract("function ucrVoiceAudioSection(","function ucrVoicePtimeSdp(")+extract("function teardownPeer(","// One controller per peer.")+extract("const ucrTunnelReplacementTried=","// End of canonical media recovery owner.")+activateCode,c);
+  runInNewContext(extract("// Canonical audio owner:","// End of canonical media audio owner.")+extract("function teardownPeer(","// One controller per peer.")+extract("const ucrTunnelReplacementTried=","// End of canonical media recovery owner.")+activateCode,c);
   const activation=c.activateAdmittedMedia();
   await signal;
   await c.startWebRtc.pending;

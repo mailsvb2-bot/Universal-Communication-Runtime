@@ -25,7 +25,7 @@ function section(begin,end){
   const from=html.indexOf(begin),to=html.indexOf(end,from+begin.length);
   return from>=0&&to>from?html.slice(from,to):"";
 }
-const helpers=section("// Voice packetization (audio-quality)","function ucrStartNativeRtpHealth(pc){");
+const helpers=section("// Voice packetization (audio-quality)","// End of canonical media audio owner.")+section("// Native RTP path quality","function ucrStartNativeRtpHealth(pc){");
 const healthSrc=section("function ucrStartNativeRtpHealth(pc){","function ucrShortHash(");
 const OFFER=["v=0","o=- 1 2 IN IP4 127.0.0.1","s=-","t=0 0","a=group:BUNDLE 0 1",
   "m=audio 9 UDP/TLS/RTP/SAVPF 111","c=IN IP4 0.0.0.0","a=mid:0","a=rtpmap:111 opus/48000/2","a=fmtp:111 minptime=10;useinbandfec=1",

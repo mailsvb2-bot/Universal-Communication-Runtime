@@ -1,31 +1,5 @@
 "use strict";
 let mediaArbiter;
-let microphoneBinding=null;
-function ucrStopDenoise(){
-  if(microphoneBinding){microphoneBinding.pc.__ucrMicBinding=null;clearTimeout(microphoneBinding.retryTimer);}
-  microphoneBinding?.controller.abort();
-  microphoneBinding=null;
-}
-function ucrBindDenoise(pc,sender,input,attempt=0){
-  ucrStopDenoise();
-  if(!input||$("denoise").value==="off"||typeof AudioWorkletNode==="undefined")return;
-  const controller=new AbortController();
-  const binding=pc.__ucrMicBinding=microphoneBinding={pc,controller,signal:controller.signal,input,sender,status:"loading",
-    current:()=>microphoneBinding===binding&&pc===peer&&input.readyState==="live"&&
-      ucrLocalTrackFor("audio")===input,
-    shouldRestore:()=>input.readyState==="live"&&ucrLocalTrackFor("audio")===input,
-    noiseRequested:()=>$("denoise").value!=="off",
-    retryTimer:null,retryAttempt:attempt,
-    onBypass:delay=>{
-      if(!binding.current()||!binding.noiseRequested()||sender.track!==input)return;
-      binding.retryTimer=setTimeout(()=>{
-        if(binding.current()&&binding.noiseRequested()&&sender.track===input)ucrBindDenoise(pc,sender,input,attempt+1);
-      },delay);
-    }};
-  input.addEventListener("ended",()=>{if(microphoneBinding===binding)ucrStopDenoise();},
-    {once:true,signal:controller.signal});
-  import("./audio_denoise.js").then(m=>m.connectDenoise(binding)).catch(()=>{binding.status="bypass";});
-}
 let token="",claims=null,heartbeatTimer=null,waitTimer=null,entryRetryTimer=null,streamAbort=null,streamRetryTimer=null,reactionTimer=null,reactionPollInFlight=false,chatTimer=null,chatPollInFlight=false,audioLevelTimer=null,activeSpeakerTimer=null,audioLevelReportInFlight=false,activeSpeakerPollInFlight=false,adaptiveMediaTimer=null,adaptiveMediaReportInFlight=false,adaptiveMediaGeneration=0;
 let packetCount=0,sessionActive=false,mediaActive=false,peer=null,localStream=null,screenStream=null,remoteStream=null,webrtcRetryTimer=null,restarting=false,screenShareBusy=false,mediaPolicy=null;
 // The signed media grant alone has no audio/video kind. The authoritative
@@ -1620,76 +1594,6 @@ function ucrNativeRtpEndpoint(){
 // "encoder/transform stopped" apart from "network/ICE/TURN lost" and from
 // "this device/tab was suspended" (event loop did not run). No payloads,
 // addresses or identifiers are recorded; only states, counts and durations.
-// Voice packetization (audio-quality). Every sealed Opus frame carries a
-// fixed E2EE cost (Ed25519 signature 64 B, XChaCha nonce 24 B, AEAD tag 16 B,
-// compact header; canonical envelope periodically) plus IP/UDP/RTP/SRTP
-// headers, ~200 B measured per packet. At 20 ms that is ~80 kbit/s on top of
-// the codec, so a 24 kbit/s voice tier costs ~105 kbit/s on the wire and
-// saturates a 56-100 kbit/s mobile uplink (queueing, lost consent checks,
-// "pair in-progress" receive stalls, concealment: the quacking voice).
-// The sender therefore chooses the SHORTEST Opus packet duration whose wire
-// rate fits the voice budget. The packet duration is a receive preference of
-// the SFU offer (a=ptime); only our own sender reads it, so the current
-// remote offer is re-applied locally with a different a=ptime and answered
-// again: no server round-trip, ICE/DTLS/E2EE transforms are untouched and
-// the crypto format is unchanged. The SDP owner stays the SFU offer.
-const UCR_VOICE_PTIMES=[20,40,60];
-
-function ucrVoiceAudioSection(sdp){
-  const text=String(sdp||""),start=text.search(/(^|\r\n)m=audio /);
-  if(start<0)return null;
-  const from=start===0?0:start+2,next=text.indexOf("\r\nm=",from+1);
-  return {from,to:next<0?text.length:next+2};
-}
-function ucrVoicePtimeOf(sdp){
-  const section=ucrVoiceAudioSection(sdp);
-  if(!section)return 20;
-  const match=/(^|\r\n)a=ptime:(\d+)/.exec(String(sdp).slice(section.from,section.to));
-  return match?Number(match[2]):20;
-}
-function ucrOpusProtection(sdp,continuousVoice=false){
-  if(!sdp)return sdp;
-  const section=ucrVoiceAudioSection(sdp);
-  if(!section)return sdp;
-  const lines=sdp.slice(section.from,section.to).split("\r\n");
-  for(let i=0;i<lines.length;i++){
-    const opus=/^a=rtpmap:(\d+) opus\/48000\/2$/i.exec(lines[i]);
-    if(!opus)continue;
-    const prefix="a=fmtp:"+opus[1]+" ";
-    const index=lines.findIndex(line=>line.startsWith(prefix));
-    const params=index<0?[]:lines[index].slice(prefix.length).split(";")
-      .map(value=>value.trim()).filter(value=>value&&!/^(useinbandfec|usedtx)\s*=/i.test(value));
-    // The native direct-call recovery and base-camera arbiter require actual
-    // intervals of RTP delivery. DTX makes a silent but healthy microphone
-    // emit only a few packets per second, starving this evidence and locking
-    // video. Retain the fully budgeted voice cadence on this transport; other
-    // call types keep the existing DTX policy. FEC is always unchanged.
-    params.push("useinbandfec=1",continuousVoice?"usedtx=0":"usedtx=1");
-    if(index<0)lines.splice(i+1,0,prefix+params.join(";"));
-    else lines[index]=prefix+params.join(";");
-  }
-  return sdp.slice(0,section.from)+lines.join("\r\n")+sdp.slice(section.to);
-}
-function ucrVoicePtimeSdp(sdp,ptime){
-  const text=String(sdp||""),section=ucrVoiceAudioSection(text);
-  if(!section||!UCR_VOICE_PTIMES.includes(ptime))return text;
-  let body=text.slice(section.from,section.to).replace(/a=ptime:\d+\r\n/g,"");
-  if(ptime!==20){
-    const rtpmap=/a=rtpmap:\d+ opus\/48000\/2\r\n/i.exec(body);
-    if(!rtpmap)return text;
-    const at=rtpmap.index+rtpmap[0].length;
-    body=body.slice(0,at)+"a=ptime:"+ptime+"\r\n"+body.slice(at);
-  }
-  return text.slice(0,section.from)+body+text.slice(section.to);
-}
-function ucrVoiceWireBps(opusBps,overheadBytes,ptime){
-  return mediaArbiter.computeVoiceWireBps(opusBps,overheadBytes,ptime);
-}
-// Last chosen duration of THIS joined session: a rebuilt peer starts with it.
-let ucrVoicePtimeCarry=null;
-function ucrVoiceCarriedPtime(){
-  return ucrVoicePtimeCarry&&typeof claims!=="undefined"&&ucrVoicePtimeCarry.session===claims?ucrVoicePtimeCarry.ptime:20;
-}
 // Native RTP path quality (r5, field dumps 2026-12-09, PC + Android).
 // Quality tiers. The video cap of a tier must fit what the estimate leaves
 // AFTER the measured E2EE voice wire rate: field dump r5 tier 1 = 100k video
@@ -1700,11 +1604,6 @@ function ucrNativeVideoBudget(bwe,audioBps,overhead,ptime,measured=0){
 }
 function ucrNativeTierFor(bwe,overheadBytes,ptime,measured=0){
   return mediaArbiter.estimateNativeTier(bwe,overheadBytes,ptime,measured);
-}
-// A receive gap is "slow" relative to the sender's packet duration (40/60 ms
-// packets arrive 40/60 ms apart by design).
-function ucrSlowRecvGapMs(remotePtime){
-  return Math.max(120,2*(UCR_VOICE_PTIMES.includes(remotePtime)?remotePtime:20)+60);
 }
 // Degraded-path evidence over the last 10 one-second ticks of the health
 // owner. Field dump r5: the phone sat ~75 s on a pair that was in-progress
@@ -1772,76 +1671,6 @@ function ucrPathRecoveryState(){
   if(!ucrPathRecoveryCarry||ucrPathRecoveryCarry.session!==session)
     ucrPathRecoveryCarry={session,lastAt:0,backoffMs:45000,healthySince:0,requests:0,earlyAt:0};
   return ucrPathRecoveryCarry;
-}
-// Local re-answer of the CURRENT remote offer with another a=ptime. Single
-// in-flight operation per peer; an ICE restart awaits it before applying a
-// server offer. Failure rolls back and keeps the previous duration.
-async function ucrApplyVoicePtime(pc,ptime){
-  if(pc.signalingState!=="stable"||pc.remoteDescription?.type!=="offer"||!pc.localDescription||pc.__ucrVoiceReneg)return false;
-  const current=pc.remoteDescription.sdp,sdp=ucrVoicePtimeSdp(current,ptime);
-  if(sdp===current)return ucrVoicePtimeOf(current)===ptime;
-  const run=(async()=>{
-    await pc.setRemoteDescription({type:"offer",sdp});
-    try{
-      const answer=await pc.createAnswer();
-      await pc.setLocalDescription({type:answer.type,sdp:ucrOpusProtection(answer.sdp,pc.__ucrContinuousVoice===true)});
-    }catch(error){
-      if(pc.signalingState==="have-remote-offer"){try{await pc.setRemoteDescription({type:"rollback"});}catch(_){}}
-      throw error;
-    }
-  })();
-  pc.__ucrVoiceReneg=run;
-  try{await run;}
-  finally{if(pc.__ucrVoiceReneg===run)pc.__ucrVoiceReneg=null;}
-  return ucrVoicePtimeOf(pc.remoteDescription?.sdp)===ptime;
-}
-// A cumulative inbound RTP counter is meaningful only across the same
-// explicitly identified stats generation. Old engines that do not identify
-// either sample retain the conservative legacy aggregate (never exact proof).
-function ucrComparableInboundAudio(prev,cur){
-  if(!prev||cur.at<=prev.at||cur.at-prev.at>3000)return false;
-  if(!prev.audioReceiver&&!cur.audioReceiver)return true;
-  return !!cur.audioReceiver&&cur.audioReceiver===prev.audioReceiver&&
-    Number.isFinite(cur.audioReceiveReportAt)&&Number.isFinite(prev.audioReceiveReportAt)&&
-    cur.audioReceiveReportAt>prev.audioReceiveReportAt;
-}
-// Per-window (health tick) receive playout evidence: what NetEq actually did
-// to the remote voice. Rates in percent of received samples; keeps the worst
-// of the last 30 windows plus totals. Counts only, no audio content.
-function ucrRecordNetEqWindow(health,prev,cur){
-  if(!ucrComparableInboundAudio(prev,cur))return;
-  const a=prev.neteq,b=cur.neteq,samples=b.samples-a.samples,elapsed=cur.at-prev.at;
-  if(!(elapsed>0&&elapsed<=3000&&samples>0)||b.jbEmitted<a.jbEmitted||b.jbDelay<a.jbDelay||
-     b.discarded<a.discarded||b.removed<a.removed||b.inserted<a.inserted||
-     b.events<a.events||cur.aConcealed<prev.aConcealed||b.silentConcealed<a.silentConcealed)return;
-  const pct=x=>Math.round(10000*Math.max(0,x)/samples)/100;
-  const emitted=b.jbEmitted-a.jbEmitted;
-  // These optional accumulators share the emitted-sample denominator. A
-  // missing/reset counter is unknown and cannot invalidate real playout.
-  const meanDelay=key=>emitted>0&&Number.isFinite(a[key])&&a[key]>=0&&
-    Number.isFinite(b[key])&&b[key]>=a[key]?Math.round(1000*(b[key]-a[key])/emitted):null;
-  // NetEq may discard redundant audio in a later window than it arrived.
-  // Neither received nor received minus discarded is a recovery count.
-  const fecDelta=key=>Number.isSafeInteger(a[key])&&a[key]>=0&&
-    Number.isSafeInteger(b[key])&&b[key]>=a[key]?b[key]-a[key]:null;
-  const concealed=cur.aConcealed-prev.aConcealed,silent=b.silentConcealed-a.silentConcealed;
-  // Different reporting generations can otherwise manufacture clean speech.
-  if(silent>concealed||concealed>samples)return;
-  // NetEq may keep accounting for synthetic silence with no audio leaving
-  // the jitter buffer. Preserve speech distortion and total outage separately.
-  const w={concealedPct:pct(concealed-silent),concealedTotalPct:pct(concealed),silentConcealedPct:pct(silent),
-    accelPct:pct(b.removed-a.removed),decelPct:pct(b.inserted-a.inserted),events:b.events-a.events,
-    jbMs:emitted>0?Math.round(1000*(b.jbDelay-a.jbDelay)/emitted):null,
-    jbTargetMs:meanDelay("jbTarget"),jbMinimumMs:meanDelay("jbMinimum"),
-    discarded:b.discarded-a.discarded,fec:fecDelta("fec"),fecDiscarded:fecDelta("fecDiscarded"),jitterMs:b.jitterMs};
-  const q=health.neteq||(health.neteq={windows:0,stretchedWindows:0,last:null,worst:null,recent:[],totals:null});
-  q.windows++;q.last=w;
-  if(w.concealedPct>=2||w.accelPct+w.decelPct>=2)q.stretchedWindows++;
-  q.recent.push(w.concealedPct+w.accelPct+w.decelPct);if(q.recent.length>30)q.recent.shift();
-  const score=x=>x?x.concealedPct+x.accelPct+x.decelPct:-1;
-  if(score(w)>score(q.worst))q.worst=w;
-  q.totals={samples:b.samples,silentConcealed:b.silentConcealed,events:b.events,inserted:b.inserted,removed:b.removed,
-    discarded:b.discarded,fec:b.fec,fecDiscarded:b.fecDiscarded};
 }
 // Subscriber RTCP and publisher RR writes have independent serial spaces.
 // A new downstream observation may arrive before the next write (or while
@@ -2708,7 +2537,7 @@ function ucrStartNativeRtpHealth(pc){
   let speechBoundaryState=null;
   let tcpPause=null;
   let floorLifecycle=null,constrainedFloorOwner=null,verifiedReceiptHoldRepair=null,canonicalReturnSince=0,canonicalWireLowSince=0,canonicalWireLowTicks=0,verificationBoundActive=false,canonicalOwnerSender=null,canonicalOwnerTrack=null,canonicalLastVeto=null;
-  let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
+  let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false,startupPrimeAppliedFps=null;
   const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
   const startupCameraBps=24000,startupCameraFps=5;
   // A 5 fps picture spaces frames 200 ms apart, so one frame held back for a
@@ -2962,7 +2791,17 @@ function ucrStartNativeRtpHealth(pc){
     const residual=ucrNativeVideoBudget(
       bwe,audioTierBps[0],health.voice.overheadBytes,packetMs,health.voice.measuredWireBps);
     let target=tierFor,probing=false,abortProbe=false,thumbnail=false,completedHoldPicture=false,completedHoldFloor=false;
-    const videoProgress=lastSentVideoAt>0&&lastCleanVideoAt>0&&now-lastSentVideoAt<3000&&now-lastCleanVideoAt<6000;
+    const visualObservation=mediaArbiter.readVisualCadenceObservation({now,previousAt:prev?.at,
+      lastProducedAt:lastSentVideoAt,lastCleanReportAt:lastCleanVideoAt,
+      sameEncoder:cur.hasEncodedCounter&&prev?.hasEncodedCounter&&!!cur.primeVideoSender&&cur.primeVideoSender===prev?.primeVideoSender&&
+        cur.visualEpoch===prev?.visualEpoch&&cur.visualEpoch===parameterEpoch&&
+        cur.visualActivation===prev?.visualActivation&&cur.visualActivation===(typeof e2eeActivationGeneration==="undefined"?null:e2eeActivationGeneration)&&
+        !health.pairChanged&&!decisionGap&&cur.pair==="succeeded"&&prev?.pair==="succeeded"&&cur.dtls==="connected"&&prev?.dtls==="connected",
+      encodedDelta:cur.framesEncoded-prev?.framesEncoded,sealedDelta:cur.sealedVideo-prev?.sealedVideo,
+      videoLoss:cur.vRemoteLoss,videoReportFresh:cur.vRemoteFresh});
+    // Existing clean-delivery rewards retain their original two proofs. The
+    // encoder-only observation is not a substitute for a clean video RR.
+    const videoProgress=visualObservation.cleanProgress;
     // Retaining a flowing picture at 24k needs less than starting one.
     // Permit a direct step down from HD as well as an existing low cap.
     const healthyPicture=quality>=1&&videoProgress&&canSendCamera()&&!cur.videoCpuLimited&&
@@ -5436,10 +5275,45 @@ function ucrStartNativeRtpHealth(pc){
       (priorCadenceProof.independentHigh||priorCadenceProof.retainedHigh||priorCadenceProof.retainedRepairHigh)&&
       cur.videoSender===prev?.videoSender&&videoProgress&&cur.vRemoteLoss<0.08&&
       !cur.videoCpuLimited&&!thermalStep&&!sendPressure&&!document.hidden;
+    // Priming applies a capped encoder before the ordinary camera verdict.
+    // A real first lossy RR must remain adverse, but it does not erase
+    // the already produced local frames. Retain at most the smaller of
+    // actual committed/read-back cadence, current encoded+sealed FPS, and
+    // the existing 8–10 fps repair ceiling. No new camera admission, no
+    // payload increase, no promotion under loss. The one final plan still
+    // pays the complete speech/framing/repair ledger below.
+    const primedPublisher=receipt?.publisherMotion,primedPartial=receipt?.motionSample;
+    const primedCurrentDelivery=canonicalDeliverySample===primedPublisher&&arbiterPubMotion&&currentCadenceReceipt&&
+      primedPublisher?.sent>=30&&primedPublisher.received>=primedPublisher.sent-1&&
+      Number.isFinite(primedPublisher.since)&&primedPublisher.since>=startupPrimeAt&&
+      Number.isFinite(fast.since)&&fast.since>=startupPrimeAt&&fast.received<=fast.sent&&
+      canonicalFresh(primedPartial)&&primedPartial.received===primedPartial.sent&&
+      primedPartial.sent<=60&&Number.isFinite(primedPartial.since)&&primedPartial.since>=primedPublisher.since&&
+      primedPartial.at>=primedPublisher.at&&primedPartial.at-primedPartial.since>=150&&primedPartial.at-primedPartial.since<=450;
+    let primedRepairFps=null;
+    if(quality===null&&primedCamera&&!repaired&&lastHandoverAt===null&&now-startedAt<=8000&&
+       canonicalLiveSender===startupPrimedSender&&canonicalTrack===startupPrimedTrack&&startupPrimeAppliedFps!==null&&
+       pc.getSenders().filter(s=>!s.__ucrScreen&&s.track?.kind==="video"&&s.track.readyState==="live").length===1&&
+       !decisionGap&&!document.hidden&&!pc.__ucrTunnelHold&&canonicalFlowing&&canonicalTransportOk&&boundedBaseRouteLive&&
+       canonicalSpeechHealthy&&speechCarriesBase&&canonicalWireRawOk&&boundedBaseSpeechOk&&concealment<5&&
+       canonicalRecv?.exact&&canonicalRecv.elapsed>=700&&canonicalRecv.elapsed<=1500&&canonicalRecv.received>=10&&canonicalRecv.lost===0&&
+       !health.audio.lossPressure&&!health.audio.lossUncertain&&!health.audio.queuePressure&&
+       cur.aRemoteFresh&&!canonicalEcho&&canonicalLoss!==null&&canonicalLoss>=0&&canonicalLoss<0.05&&
+       cur.vRemoteFresh&&cur.vFreshReports===1&&arbiterStartupVideoOk&&(prev?.vRemoteLoss===null||prev?.vRemoteLoss<0.08)&&
+       !health.quality.transformPressure&&!thermalStep&&!sendPressure&&visualObservation.currentFps!==null&&
+       target===1&&videoCap===startupCameraBps&&!probing&&!thumbnail&&!improve&&primedCurrentDelivery){
+      try{
+        const encodings=canonicalLiveSender.getParameters().encodings,encoding=encodings?.length===1?encodings[0]:null;
+        if(encoding?.active===true&&encoding.maxBitrate===startupCameraBps&&Number.isFinite(encoding.maxFramerate)){
+          const ceiling=Math.floor(Math.min(10,startupPrimeAppliedFps,encoding.maxFramerate,visualObservation.currentFps));
+          if(mediaArbiter.shouldRetainRepairCadence(ceiling,Number.isFinite(cur.rtt)?cur.rtt*1000:null,cur.vRemoteLoss))primedRepairFps=ceiling;
+        }
+      }catch{ /* no read-back evidence means no retained cadence */ }
+    }
     const boundedBaseEvidence=(boundedBaseRouteLive||retainConsent&&repairCadence&&!screenOn)&&
       target===1&&videoCap===24000&&!probing&&!thumbnail&&!improve&&
       boundedBaseSpeechOk&&canonicalWireRawOk&&cur.vRemoteFresh&&cur.vRemoteLoss!==null
-      ?{repairing:repairCadence,appliedFps:qualityVideoFps,videoLoss:cur.vRemoteLoss,
+      ?{repairing:repairCadence||primedRepairFps!==null,appliedFps:primedRepairFps??qualityVideoFps,videoLoss:cur.vRemoteLoss,
         speechLoss:cur.aRemoteLoss,moderateReceive:canonicalFlowing&&moderateReceiveBase,preserveProvenHigh:retainRepairHigh}
       :null;
     // The primed sender already runs at up to 12 fps. A first sparse
@@ -5453,10 +5327,10 @@ function ucrStartNativeRtpHealth(pc){
       currentCadenceReceipt&&fast.since>=startupPrimeAt&&
       canonicalConcealmentOk&&!health.audio.lossPressure&&canonicalRecv?.exact&&canonicalRecv.lost<=0&&
       health.neteq.last.discarded<=canonicalRecv.received*0.08;
-    const primedLimit=primedRepair?mediaArbiter.primedCadenceLimit({
+    const primedLimit=primedRepair?Math.min(startupPrimeAppliedFps??5,mediaArbiter.primedCadenceLimit({
       speechLoss:canonicalLoss,fast,primeAt:startupPrimeAt,concealed:concealment,
       publisher:arbiterPubMotion&&canonicalDeliverySample===receipt?.publisherMotion?canonicalDeliverySample:null
-    }):5;
+    })):5;
     // The camera owner already admits the primed 24k picture during one
     // first NetEq adjustment. Do not independently halve its cadence while
     // the same fresh, almost-complete outgoing publisher interval and the
@@ -5493,7 +5367,7 @@ function ucrStartNativeRtpHealth(pc){
       mixedBase,startupVideoHold,sparseVideoRetained,startupReceiptPicture:startupReceiptPicture&&currentCadenceReceipt,
       motionCadence,motionCeiling,motionRetainOnly,cadenceAdmission,moderateReceive:moderateReceiveBase,
       receiveOnly:receiveOnlyCadence,directional:directionalCadence,startupUnobserved:startupCadenceUnobserved,
-      baseEvidence:boundedBaseEvidence,primedLimit,startupAdjustment:startupAdjustmentCadence,
+      baseEvidence:boundedBaseEvidence,primedLimit:primedRepairFps===null?primedLimit:Math.min(primedRepairFps,primedLimit),startupAdjustment:startupAdjustmentCadence,
       verifiedTcpReturn:cur.tcpFloorReturn===true,
       receiveHold:receiveInterruption||boundaryLossHold&&(shortProgress||pooledDelivery||newerDelivery),
       wideAdmitted:wideCadenceMode&&(higherCadenceProof||retainedHighCadence),wideFallbackCap:tierFloors[1],
@@ -5515,10 +5389,17 @@ function ucrStartNativeRtpHealth(pc){
       receiptCurrent:!!currentCadenceReceipt,independentHigh:!!higherCadenceProof,
       retainedHigh:!!retainedHighCadence,retainedRepairHigh:!!retainRepairHigh&&boundedBaseCadence>10,measuredMotion:!!motionCadence,
       startupAdjustment:startupAdjustmentFps>5,
+      sourceProduction:visualObservation.production,sourceObservedFps:visualObservation.currentFps,
+      sourceEncodedAdvanced:visualObservation.encodedAdvanced,sourceSealedAdvanced:visualObservation.sealedAdvanced,
+      deliveryQuality:visualObservation.deliveryQuality,deliveryReportFresh:visualObservation.videoReportFresh,
+      primedRepairRetained:primedRepairFps!==null&&boundedBaseCadence>5,
+      primedPriorAppliedFps:startupPrimeAppliedFps,primedRetentionCeiling:primedRepairFps,
       visualPlanMode:visualPlan.mode,wirePlan:visualPlan.wire,recoveryEstimate:visualPlan.recovery,
-      roomFps:validBwe&&Number.isFinite(voiceReserveForCadence)?budgetedCadence(0.8,15):null,block:cadenceAdmission||motionCadence||startupAdjustmentFps>5?null:
+      roomFps:validBwe&&Number.isFinite(voiceReserveForCadence)?budgetedCadence(0.8,15):null,block:cadenceAdmission||motionCadence||startupAdjustmentFps>5||primedRepairFps!==null&&boundedBaseCadence>5?null:
         !directMedia||screenOn||target!==1||(videoCap!==24000&&!wideCadenceMode)||probing||thumbnail||improve?"picture-mode":
-        !validBwe?"unknown-budget":!videoProgress?"no-encoded-progress":
+        !validBwe?"unknown-budget":!visualObservation.producedRecently?
+          visualObservation.encodedAdvanced===false?"no-encoded-progress":"encoder-or-intent":
+        !visualObservation.cleanReportRecently?"video-report":
         health.pairChanged||decisionGap||document.hidden||cur.pair!=="succeeded"||cur.dtls!=="connected"||
         !(cur.ice==="connected"||cur.ice==="completed")?"route":
         !canSendCamera()||cur.videoCpuLimited?"encoder-or-intent":
@@ -5720,6 +5601,9 @@ function ucrStartNativeRtpHealth(pc){
   // video packets) from lost video. Re-enabling restarts it with a keyframe.
   async function applyCameraIntent(pauseFor=null,primeStartup=false,boundForVerification=false){
     if(!owned()||(boundForVerification&&(!pauseFor||primeStartup)))return;
+    // Any later intent or sender mutation retires the one-time applied
+    // startup cadence evidence even when a track is toggled off and back on.
+    startupPrimeAppliedFps=null;
     if(tcpPause&&!ownsPausedTcpCamera(tcpPause))tcpPause=null;
     // An explicit camera-off intent invalidates the previously retained
     // picture evidence even if it is switched on again between polls.
@@ -5791,6 +5675,9 @@ function ucrStartNativeRtpHealth(pc){
           if(primeStartup&&on&&owned()&&sender.track===track){
             startupPrimedTrack=track;startupPrimedSender=sender;startupPrimeAt=Date.now();
             startupPrimeSealed=Number(window.__ucrNativeRtpE2ee?.sealedVideo)||0;
+            const encoding=params.encodings.length===1?params.encodings[0]:null;
+            if(encoding?.active===true&&encoding.maxBitrate===startupCameraBps&&Number.isFinite(encoding.maxFramerate))
+              startupPrimeAppliedFps=Math.min(startupMotionFps,encoding.maxFramerate);
           }
         }catch(_){if(owned())health.quality.failures++;}
       }
@@ -6092,6 +5979,10 @@ function ucrStartNativeRtpHealth(pc){
     health.pairChanged=switched||reconfigured;
     cur.routeTransition=health.pairChanged||!!restarting;
     if(health.pairChanged||!pair||restarting||selectedPairId===null)parameterEpoch++;
+    // Bind local encoder deltas to the current sampler scope. A replaced
+    // crypto activation or route/intent epoch is never a comparable frame
+    // interval even if the browser reuses the same stats identifier.
+    cur.visualEpoch=parameterEpoch;cur.visualActivation=sampledActivation;
     if(pair)priorGather=sampledGather;
     if(health.pairChanged||restarting){
       // A new route can earn one fast retry only after recovery had settled
@@ -7206,7 +7097,7 @@ function ucrAudioDiagnostics(){
   const element=typeof ucrNativeRtpAudio!=="undefined"?ucrNativeRtpAudio:null;
   const elementTrack=element&&element.srcObject&&element.srcObject.getAudioTracks?element.srcObject.getAudioTracks()[0]:null;
   const graphStatus=track&&typeof window.ucrDenoiseCaptureStatus==="function"?window.ucrDenoiseCaptureStatus(track):"off";
-  const effectiveDenoise=microphoneBinding?.status??(graphStatus!=="off"?graphStatus:settings.noiseSuppression?"browser":"off");
+  const effectiveDenoise=(typeof ucrNativeDenoiseStatus==="function"?ucrNativeDenoiseStatus():null)??(graphStatus!=="off"?graphStatus:settings.noiseSuppression?"browser":"off");
   return {
     transport:ucrNativeRtpMode?"native-e2ee-rtp":"e2ee-datachannel",
     input:track?{state:track.readyState,enabled:track.enabled,muted:track.muted,
@@ -8602,21 +8493,25 @@ async function ucrPostRemoteAnswer(payload,bearer,ensureCurrent){
   }
   ensureCurrent();
 }
+// Both the accepted-media activation and the serialized transport start
+// must gate local capture and fresh signalling on the same loaded owners.
+function requireCanonicalWebRtcOwners(){
+  if(typeof ucrObserveSelectedIceRoute!=="function"||typeof ucrCaptureIceStats!=="function")
+    throw new Error("Canonical WebRTC route owner unavailable");
+  if(typeof restartIce!=="function"||typeof recoverWebRtc!=="function"||typeof scheduleWebRtcRetry!=="function")
+    throw new Error("Canonical WebRTC recovery owner unavailable");
+  if(typeof ucrApplyVoicePtime!=="function"||typeof ucrOpusProtection!=="function"||typeof ucrRecordNetEqWindow!=="function")
+    throw new Error("Canonical WebRTC audio owner unavailable");
+}
 async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
   if(!sessionActive||!mediaActive||!navigator.onLine){
     if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);
     return;
   }
-  // A missing or SRI-rejected route owner cannot degrade to unverified
-  // media. Retire a server-only prefetched offer without borrowing authority.
-  if(typeof ucrObserveSelectedIceRoute!=="function"||typeof ucrCaptureIceStats!=="function"){
-    if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);
-    throw new Error("Canonical WebRTC route owner unavailable");
-  }
-  if(typeof restartIce!=="function"||typeof recoverWebRtc!=="function"||typeof scheduleWebRtcRetry!=="function"){
-    if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);
-    throw new Error("Canonical WebRTC recovery owner unavailable");
-  }
+  // An offer may have been prefetched only while every canonical owner was
+  // present. Recheck at start and retire only that exact original offer.
+  try{requireCanonicalWebRtcOwners();}
+  catch(error){if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);throw error;}
   if(startWebRtc.retireEndpointMls){
     startWebRtc.retireEndpointMls=false;
     retireEndpointMlsState();

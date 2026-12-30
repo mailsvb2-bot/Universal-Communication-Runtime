@@ -340,7 +340,7 @@ async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code=
       if(!providerOffer)providerStarts++;
       throw Object.assign(new Error("conflict"),{status:codes.shift(),code});
     }};
-  vm.runInNewContext(lifetime+html.slice(html.indexOf("function teardownPeer("),
+  vm.runInNewContext(lifetime+html.slice(html.indexOf("// Canonical audio owner:"),html.indexOf("// End of canonical media audio owner."))+html.slice(html.indexOf("function teardownPeer("),
     html.indexOf("// One controller per peer."))+html.slice(html.indexOf("const ucrTunnelReplacementTried="),
     html.indexOf("// End of canonical media recovery owner.")),c);
   c.startWebRtc.offerId=old;
@@ -856,7 +856,7 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  const from=html.indexOf("function ucrStartNativeRtpHealth(pc){"),to=html.indexOf("function ucrShortHash(",from);
  // Load the real shared tier and voice accounting entry points, not a
  // test-only fallback with different allocation policy.
- const ownerHelper=html.slice(html.indexOf("// Voice packetization (audio-quality)"),html.indexOf("// Per-window (health tick) receive playout evidence:"));
+ const ownerHelper=html.slice(html.indexOf("// Voice packetization (audio-quality)"),html.indexOf("// End of canonical media audio owner."))+html.slice(html.indexOf("// Native RTP path quality"),html.indexOf("// Subscriber RTCP and publisher RR writes"));
   c.mediaArbiter=mediaArbiter;
  vm.runInNewContext(ownerHelper+html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
  c.start(pc);

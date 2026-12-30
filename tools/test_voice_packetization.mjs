@@ -30,7 +30,7 @@ async function check(name,fn){
   catch(e){failures.push(name);console.log("FAIL "+name+": "+(e.message||e).split("\n")[0]);}
 }
 const has=html.includes("// Voice packetization (audio-quality)");
-const voiceSrc=has?section("// Voice packetization (audio-quality)","function ucrStartNativeRtpHealth(pc){"):"";
+const voiceSrc=has?section("// Voice packetization (audio-quality)","// End of canonical media audio owner.")+section("// Native RTP path quality","function ucrStartNativeRtpHealth(pc){"):"";
 const healthSrc=section("function ucrStartNativeRtpHealth(pc){","function ucrShortHash(");
 const OFFER=["v=0","o=- 1 2 IN IP4 127.0.0.1","s=-","t=0 0","a=group:BUNDLE 0 1",
   "m=audio 9 UDP/TLS/RTP/SAVPF 111","c=IN IP4 0.0.0.0","a=mid:0","a=rtpmap:111 opus/48000/2","a=fmtp:111 minptime=10;useinbandfec=1",
@@ -62,6 +62,17 @@ await check("Field: direct native RTP negotiates continuous Opus cadence without
   for(const ms of [60,40,20]){assert.equal(await c.apply(pc,ms),true);assert.match(answers.at(-1),/useinbandfec=1;usedtx=0/);assert.match(pc.remoteDescription.sdp,/usedtx=0/);}
   assert.match(html,/pc.__ucrContinuousVoice=ucrNativeRtpMode&&startingClaims\?\.call_id\?\.startsWith\("fp-m-"\)===true/);
   assert.equal((html.match(/sdp=>ucrOpusProtection\(sdp,pc.__ucrContinuousVoice===true\)/g)||[]).length,2,"initial/restart fallback use peer-scoped policy");
+});
+
+await check("a rejected first local SDP step rolls back any partial offer and releases the audio owner",async()=>{
+  const c={mediaArbiter};vm.runInNewContext(voiceSrc+"\nthis.apply=ucrApplyVoicePtime;",c);
+  let rejectFirst=true,rollbacks=0;
+  const pc={signalingState:"stable",remoteDescription:{type:"offer",sdp:OFFER},localDescription:{type:"answer",sdp:OFFER},
+    async setRemoteDescription(d){if(d.type==="rollback"){rollbacks++;this.signalingState="stable";this.remoteDescription={type:"offer",sdp:OFFER};return;}this.remoteDescription=d;this.signalingState="have-remote-offer";if(rejectFirst)throw Error("partial offer rejected");},
+    async createAnswer(){return {type:"answer",sdp:OFFER};},async setLocalDescription(){this.signalingState="stable";}};
+  await assert.rejects(c.apply(pc,40),/partial offer rejected/);
+  assert.equal(rollbacks,1);assert.equal(pc.signalingState,"stable");assert.equal(pc.__ucrVoiceReneg,null);
+  rejectFirst=false;assert.equal(await c.apply(pc,40),true);assert.equal(pc.signalingState,"stable");
 });
 
 await check("helpers",async()=>{

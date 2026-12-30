@@ -60,17 +60,18 @@ function section(begin,end){
   return source.slice(from,to);
 }
 const functions=[
-  section("function ucrVoiceAudioSection(","function ucrVoicePtimeSdp("),
+  section("// Canonical audio owner:","// End of canonical media audio owner."),
   "let ucrNativeRtpMode=false;",
   section("function ucrOfferUsesNativeRtp(","function ucrNativeRtpEndpoint("),
   section("async function api(","function endpointStateKey("),
   section("async function closeServerPeer(","function rtcNetworkConfiguration("),
   section("function rtcNetworkConfiguration(","// First-party accepted Direct Call may overlap"),
+  section("async function retirePrefetchedWebRtcOffer(","// Serialize complete offer ownership"),
   section("async function ucrPostRemoteAnswer(","// One controller per peer."),
   section("const ucrTunnelReplacementTried=","// End of canonical media recovery owner.")
 ].join("\n");
 
-async function exercise({withdraw=false,replace=false,permissionDenied=false,peerConstructorDenied=false,missingRelay=false,missingRouteOwner=false,missingRecoveryOwner=false}={}){
+async function exercise({withdraw=false,replace=false,permissionDenied=false,peerConstructorDenied=false,missingRelay=false,missingRouteOwner=false,missingRecoveryOwner=false,missingAudioOwner=false}={}){
   const oldOffer="a".repeat(43),newOffer="b".repeat(43);
   const calls=[];
   let resolveStart,localMediaRequests=0,peerConstructors=0;
@@ -116,6 +117,17 @@ async function exercise({withdraw=false,replace=false,permissionDenied=false,pee
     assert.deepEqual(calls,[]);assert.equal(localMediaRequests,0);assert.equal(peerConstructors,0);
     return;
   }
+  if(missingAudioOwner){
+    context.ucrApplyVoicePtime=undefined;
+    await assert.rejects(context.runLateStart(),/Canonical WebRTC audio owner unavailable/);
+    assert.deepEqual(calls,[]);assert.equal(localMediaRequests,0);assert.equal(peerConstructors,0);
+    const prefetched={promise:Promise.resolve({ok:true,offer:{offer_id:oldOffer}}),owner:{claims:oldClaims,token:"original-prefetch"}};
+    await assert.rejects(context.runLateStart(false,prefetched),/Canonical WebRTC audio owner unavailable/);
+    assert.equal(calls.length,1);assert.equal(calls[0].path,"/v1/realtime/webrtc/close");
+    assert.equal(calls[0].auth,"Bearer original-prefetch");assert.deepEqual(calls[0].payload,{...oldClaims,offer_id:oldOffer});
+    assert.equal(localMediaRequests,0);assert.equal(peerConstructors,0);
+    return;
+  }
   const started=context.runLateStart();
   await Promise.resolve();
   assert.equal(calls.length,1);
@@ -149,6 +161,7 @@ await exercise({permissionDenied:true});
 await exercise({missingRelay:true});
 await exercise({missingRouteOwner:true});
 await exercise({missingRecoveryOwner:true});
+await exercise({missingAudioOwner:true});
 await exercise({peerConstructorDenied:true});
 console.log("PASS: late WebRTC start response after Leave/replace and failed media/peer setup closes exact retired offer with original grant (MOCK HTTP, NOT live media)");
 
