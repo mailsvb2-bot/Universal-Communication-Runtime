@@ -50,6 +50,9 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   assert.equal(trace.mark('variable-network','before',1,5,180,true),true);
   assert.equal(trace.mark('variable-network','verified',1,5,180,true),true);
   assert.equal(trace.mark('variable-network','after',1,5,180,'SUPERSECRET'),false);
+  assert.equal(trace.mark('failure-observation','before',1,5,180,true),true);
+  assert.equal(trace.mark('failure-observation','after',1,5,180,true),true);
+  assert.equal(trace.mark('failure-observation','verified',1,5,180,true),false);
   now+=101;timer();trace.stop();trace.point('cameraDecision',{loss:0});
   assert.equal(trace.mark('vpn-disable','after'),false);
   const out=trace.exportTrace(),event=out.rows.find(r=>r.event==='cameraDecision');
@@ -66,7 +69,7 @@ test('manual start, exact original source point, allowlisted typed values, no tr
   assert.equal(proof.earlyBaseline,true);assert.equal(proof.freshPlayout,true);assert.equal(proof.neteqEmittedDelta,46000);assert.equal(proof.concealment,.5);
   for(const [row,anchor] of [[window,'a.gapMs=null;'],[proof,'a.freshPlayout=a.sampledNetEq&&emitted>0&&opened>0&&samples>concealed;']])assert.equal(row.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf(anchor)).split('\n').length);
   const marked=out.rows.filter(r=>r.event==='scenario-marker');
-  assert.equal(marked.length,4);assert.ok(marked.every(r=>r.source===null));
+  assert.equal(marked.length,6);assert.ok(marked.every(r=>r.source===null));
   assert.equal(marked[0].markerOrigin,'operator');assert.equal(marked[0].configuredRttMs,null);
   assert.equal(marked[2].markerOrigin,'fixture');assert.equal(marked[2].configuredRttMs,180);
   assert.equal(marked[2].affected,true);

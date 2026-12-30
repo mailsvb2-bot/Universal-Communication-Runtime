@@ -48,6 +48,65 @@ class PhysicalEvidence(unittest.TestCase):
         self.assertEqual(one["percentiles"]["audio_pause_ms"], {"median": 500, "p95": 500, "p99": 500})
         self.assertEqual(one["within_target_fraction"], 1)
 
+    def test_absolute_pass_is_not_a_paired_improvement(self):
+        plan, rows = evidence()
+        for row in rows:
+            if row["profile"] == "overlap":
+                row["directions"]["a_to_b"]["audio_pause_ms"] = 200 if row["sha"] == BASE else 800
+                row["directions"]["b_to_a"]["audio_pause_ms"] = 800 if row["sha"] == BASE else 200
+        result = compare_physical(plan, rows)
+        self.assertTrue(result["quantitative_pass"])
+        self.assertEqual(result["quantitative_pass_meaning"], "absolute_candidate_targets_not_relative_improvement")
+        paired = result["profiles"]["overlap"]["strata"][0]["paired_comparison"]
+        self.assertEqual(paired["a_to_b"]["metrics"]["audio_pause_ms"], {
+            "complete_pairs": 100, "better_pairs": 0, "equal_pairs": 0, "worse_pairs": 100,
+            "r14_p95": 200, "candidate_p95": 800, "r14_max": 200, "candidate_max": 800,
+        })
+        self.assertEqual(paired["b_to_a"]["metrics"]["audio_pause_ms"]["better_pairs"], 100)
+        self.assertEqual(paired["b_to_a"]["metrics"]["video_pause_ms"]["equal_pairs"], 100)
+
+    def test_paired_comparison_keeps_failures_and_missing_separate(self):
+        plan, rows = evidence()
+        for row in rows:
+            if row["profile"] == "overlap":
+                if row["pair_id"] == "overlap-0" and row["sha"] == BASE:
+                    row.update(outcome="failed", reason_code="timeout")
+                if row["pair_id"] == "overlap-1" and row["sha"] == CANDIDATE:
+                    row.update(outcome="failed", reason_code="timeout")
+                if row["pair_id"] == "overlap-2" and row["sha"] == CANDIDATE:
+                    row["directions"].pop("a_to_b")
+        rows = [r for r in rows if (r["pair_id"], r["sha"]) != ("overlap-3", BASE)]
+        result = compare_physical(plan, rows)
+        paired = result["profiles"]["overlap"]["strata"][0]["paired_comparison"]
+        outcome = paired["a_to_b"]["outcome_transitions_r14_to_candidate"]
+        self.assertEqual(paired["a_to_b"]["planned_pairs"], 100)
+        self.assertEqual(paired["a_to_b"]["complete_pairs"], 96)
+        self.assertEqual(outcome["failed"]["observed"], 1)
+        self.assertEqual(outcome["observed"]["failed"], 1)
+        self.assertEqual(outcome["observed"]["incomplete"], 1)
+        self.assertEqual(outcome["incomplete"]["observed"], 1)
+        self.assertEqual(sum(sum(row.values()) for row in outcome.values()), 100)
+        metric = paired["a_to_b"]["metrics"]["audio_pause_ms"]
+        self.assertEqual(metric["equal_pairs"], 96)
+        self.assertEqual(metric["better_pairs"], 0)
+        self.assertEqual(metric["worse_pairs"], 0)
+        self.assertEqual(paired["b_to_a"]["complete_pairs"], 97)
+        self.assertFalse(result["quantitative_pass"])
+
+    def test_paired_empty_measurements_are_not_zero_and_concealment_is_compared(self):
+        plan, rows = evidence(1)
+        for row in rows:
+            if row["profile"] == "overlap" and row["sha"] == CANDIDATE:
+                row.update(outcome="incomplete", reason_code="missing_test")
+        result = compare_physical(plan, rows)
+        metric = result["profiles"]["overlap"]["strata"][0]["paired_comparison"]["a_to_b"]["metrics"]["audio_pause_ms"]
+        self.assertEqual(metric["complete_pairs"], 0)
+        self.assertIsNone(metric["candidate_p95"])
+        self.assertIsNone(metric["r14_max"])
+        concealment = result["profiles"]["constrained"]["strata"][0]["paired_comparison"]["a_to_b"]["metrics"]["active_concealment_pct"]
+        self.assertEqual(concealment["equal_pairs"], 1)
+        self.assertAlmostEqual(concealment["candidate_p95"], .1)
+
     def test_100_independent_runs_are_required_and_missing_attempts_remain(self):
         plan, observations = evidence(99)
         self.assertFalse(compare_physical(plan, observations)["quantitative_pass"])

@@ -87,6 +87,26 @@ def browser_turn_url(port, protocol):
     raise ValueError("unexpected TURN protocol")
 
 
+def relay_startup_failure(proc, log_path, error, index):
+    """Report only fixed startup symptoms, never TURN logs or credentials."""
+    exit_code = proc.poll()
+    symptom = "unknown"
+    try:
+        with log_path.open("rb") as handle:
+            # coturn may have printed addresses/passwords: retain no text.
+            raw = handle.read(65536).lower()
+        if b"address already in use" in raw:
+            symptom = "address-in-use"
+        elif b"cannot bind" in raw or b"could not bind" in raw:
+            symptom = "bind-failed"
+        elif b"permission denied" in raw:
+            symptom = "permission-denied"
+    except OSError:
+        pass
+    return {"relay_index": index, "stage": "process-exited" if exit_code is not None else "readiness-timeout",
+            "process_exit": exit_code, "probe_errno": error.errno, "symptom": symptom}
+
+
 @contextlib.contextmanager
 def relay(index, tls=None):
     """Each allocation lives only on loopback with a single-use test password."""
@@ -125,8 +145,9 @@ def relay(index, tls=None):
                         break
                 except ssl.SSLCertVerificationError:
                     raise
-                except OSError:
+                except OSError as error:
                     if proc.poll() is not None or time.monotonic() > limit:
+                        write_failure_evidence("relay_startup_failure=", relay_startup_failure(proc, Path(tmp) / "turn.log", error, index))
                         raise RuntimeError("local coturn did not start") from None
                     time.sleep(.05)
             yield client_port, secret
@@ -892,6 +913,22 @@ def mark_fixture(page, scenario, stage, turn, loss=0, rtt=0, affected=False):
         raise AssertionError("diagnostic scenario marker rejected")
 
 
+def observe_failed_call_tail(pages, trace_directory, turn, loss, rtt, changed):
+    """Keep a failed diagnostic call alive briefly without changing its verdict."""
+    if trace_directory is None:
+        return
+    try:
+        for side, page in enumerate(pages):
+            mark_fixture(page, "failure-observation", "before", turn, loss, rtt, side in changed)
+        pages[0].wait_for_timeout(5000)
+        for side, page in enumerate(pages):
+            mark_fixture(page, "failure-observation", "after", turn, loss, rtt, side in changed)
+    except Exception as exc:
+        # The original failure and numeric evidence always win. Do not retain
+        # exception text, URLs, credentials or other call identifiers.
+        print("diagnostic_failure_tail_unavailable=" + type(exc).__name__, file=sys.stderr)
+
+
 class SampleHistory:
     """Transfer each retained sample once. Keep the same rolling evidence per endpoint."""
 
@@ -1131,6 +1168,7 @@ def run():
                         evidence.update(loss_pct=loss_pct, udp_at_failure=impairment.snapshot(),
                                         udp_rtp_by_payload_since_start=impairment.effective_loss_by_payload())
                     write_failure_evidence("media_recovery_timeout=", evidence)
+                    observe_failed_call_tail(pages, trace_directory, turn, loss_pct, rtt_ms, changed)
                     summary = [{key: value for key, value in row.items() if key != "samples"}
                                for row in stats]
                     raise TimeoutError(
@@ -1209,6 +1247,7 @@ def run():
                     evidence["sfu_before"] = sfu_before
                     evidence["sfu_at_failure"] = signal(0, "fixture-counters", {})
                     write_failure_evidence("udp_camera_failure=" if impairment is not None else "media_continuity_failure=", evidence)
+                    observe_failed_call_tail(pages, trace_directory, turn, loss_pct, rtt_ms, changed)
                     raise AssertionError(f"media stalled during continuity observation: {measured}")
                 for maximum, result in zip(maxima, measured):
                     for stream in maximum:

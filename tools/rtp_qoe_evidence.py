@@ -118,6 +118,38 @@ def _concealment_counts(windows):
     return active, total
 
 
+def _physical_direction(observation, direction, profile):
+    """One validated direction; a missing measurement is never a successful zero."""
+    if observation is None or observation["outcome"] == "incomplete":
+        return "incomplete", None
+    if observation["outcome"] == "failed":
+        return "failed", None
+    row = observation.get("directions", {}).get(direction)
+    if not isinstance(row, dict):
+        return "incomplete", None
+    try:
+        for name in METRICS[profile]:
+            _number(row[name])
+        if profile in ("broadband", "constrained"):
+            active, total = _concealment_counts(row["audio_windows"])
+            row = {**row, "active_concealed_samples": active, "total_samples": total}
+            concealed = _ratio([row], "active_concealed_samples", "total_samples")
+            if concealed is None:
+                raise ValueError("incomplete concealment counters")
+            row["active_concealment_pct"] = concealed
+        if profile == "broadband":
+            frozen = _ratio([row], "frozen_visible_ms", "visible_ms")
+            if frozen is None or type(row.get("capable_720p")) is not bool:
+                raise ValueError("incomplete visible picture evidence")
+            if row["capable_720p"]:
+                _number(row["height_px"])
+                _number(row["rendered_fps"])
+            row = {**row, "visible_freeze_pct": frozen}
+    except (KeyError, ValueError):
+        return "incomplete", None
+    return "observed", row
+
+
 def _physical_statistics(planned, observed, profile):
     result = {}
     for direction in DIRECTIONS:
@@ -127,47 +159,18 @@ def _physical_statistics(planned, observed, profile):
         within = 0
         values = {key: [] for key in METRICS[profile]}
         for key in planned:
-            observation = observed.get(key)
-            if observation is None or observation["outcome"] == "incomplete":
-                incomplete += 1
-                row = None
-            elif observation["outcome"] == "failed":
-                failed += 1
-                row = None
-            else:
-                row = observation.get("directions", {}).get(direction)
-                if not isinstance(row, dict):
-                    incomplete += 1
-                    row = None
-                else:
-                    try:
-                        for name in METRICS[profile]:
-                            _number(row[name])
-                        if profile in ("broadband", "constrained"):
-                            active, total = _concealment_counts(row["audio_windows"])
-                            row = {**row, "active_concealed_samples": active, "total_samples": total}
-                            concealed = _ratio([row], "active_concealed_samples", "total_samples")
-                            if concealed is None:
-                                raise ValueError("incomplete concealment counters")
-                        if profile == "broadband":
-                            frozen = _ratio([row], "frozen_visible_ms", "visible_ms")
-                            if frozen is None or type(row.get("capable_720p")) is not bool:
-                                raise ValueError("incomplete visible picture evidence")
-                            if row["capable_720p"]:
-                                _number(row["height_px"])
-                                _number(row["rendered_fps"])
-                    except (KeyError, ValueError):
-                        incomplete += 1
-                        row = None
+            status, row = _physical_direction(observed.get(key), direction, profile)
+            failed += status == "failed"
+            incomplete += status == "incomplete"
             for name in values:
                 values[name].append(row[name] if row is not None else math.inf)
             if row is not None:
                 rows.append(row)
                 trial_ok = all(row[name] <= limit for name, limit in METRICS[profile].items())
                 if profile in ("broadband", "constrained"):
-                    trial_ok &= concealed < (1 if profile == "broadband" else 5)
+                    trial_ok &= row["active_concealment_pct"] < (1 if profile == "broadband" else 5)
                 if profile == "broadband":
-                    trial_ok &= frozen < 1 and (not row["capable_720p"] or
+                    trial_ok &= row["visible_freeze_pct"] < 1 and (not row["capable_720p"] or
                                                 row["height_px"] >= 720 and 24 <= row["rendered_fps"] <= 30)
                 within += bool(trial_ok)
 
@@ -201,6 +204,53 @@ def _physical_statistics(planned, observed, profile):
             "reliability_995_proven": enough and not incomplete and _lower_95(len(rows), len(planned)) >= .995,
             "within_target_fraction": within / len(planned) if planned else 0,
             "quantitative_pass": bool(passed), **extra,
+        }
+    return result
+
+
+def _paired_comparison(planned_ids, observed, profile, base, candidate):
+    """Descriptive paired comparison, separate from the absolute acceptance gate.
+
+    Metric distributions use exactly the same complete pairs. Failed/missing
+    calls remain visible as outcome counts, not fabricated numeric measurements.
+    All listed metrics are lower-is-better; no overall improvement is inferred.
+    """
+    names = list(METRICS[profile])
+    if profile in ("broadband", "constrained"):
+        names.append("active_concealment_pct")
+    if profile == "broadband":
+        names.append("visible_freeze_pct")
+    result = {}
+    for direction in DIRECTIONS:
+        statuses = {"observed": 0, "failed": 0, "incomplete": 0}
+        transitions = {old: dict(statuses) for old in statuses}
+        values = {name: ([], []) for name in names}
+        for identity in planned_ids:
+            old_status, old = _physical_direction(observed.get((identity, base)), direction, profile)
+            new_status, new = _physical_direction(observed.get((identity, candidate)), direction, profile)
+            transitions[old_status][new_status] += 1
+            if old_status == new_status == "observed":
+                for name, (old_values, new_values) in values.items():
+                    old_values.append(old[name])
+                    new_values.append(new[name])
+        metrics = {}
+        for name, (old_values, new_values) in values.items():
+            paired = list(zip(old_values, new_values))
+            metrics[name] = {
+                "complete_pairs": len(paired),
+                "better_pairs": sum(new < old for old, new in paired),
+                "equal_pairs": sum(new == old for old, new in paired),
+                "worse_pairs": sum(new > old for old, new in paired),
+                "r14_p95": _nearest(old_values, .95),
+                "candidate_p95": _nearest(new_values, .95),
+                "r14_max": max(old_values, default=None),
+                "candidate_max": max(new_values, default=None),
+            }
+        result[direction] = {
+            "planned_pairs": len(planned_ids),
+            "complete_pairs": transitions["observed"]["observed"],
+            "outcome_transitions_r14_to_candidate": transitions,
+            "metrics": metrics,
         }
     return result
 
@@ -271,12 +321,15 @@ def compare_physical(plan, observations):
                 for direction in DIRECTIONS
             )
             strata.append({"device_and_trace": dict(metadata), "transport": transport,
-                           "quantitative_pass": accepted, **revisions})
+                           "quantitative_pass": accepted,
+                           "paired_comparison": _paired_comparison(planned_ids, observed, profile, base, candidate),
+                           **revisions})
         profile_pass = bool(strata) and all(item["quantitative_pass"] for item in strata)
         profiles[profile] = {"quantitative_pass": profile_pass, "strata": strata}
         passed &= profile_pass
     return {"schema": "r15-physical-summary-v1", "baseline_sha": base, "candidate_sha": candidate,
             "quantitative_pass": passed, "profiles": profiles,
+            "quantitative_pass_meaning": "absolute_candidate_targets_not_relative_improvement",
             "release_ready": False, "requires_separate_acceptance": [
                 "blinded_R14_intelligibility_echo_and_headset_comparison",
                 "60_minute_and_30_switch_session", "privacy_and_teardown_zero_violations",

@@ -37,6 +37,25 @@ def sfu_file(directory, dropped=0):
 
 
 class TraceReviewTests(unittest.TestCase):
+    def test_failed_call_observation_marker_cannot_claim_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            original = json.loads(path.read_text())
+            marker = {"n": 7, "ms": 750, "event": "scenario-marker", "source": None,
+                      "scenario": "failure-observation", "markerOrigin": "fixture",
+                      "stage": "before", "turn": 1, "configuredLossPct": 3,
+                      "configuredRttMs": 100, "affected": True}
+            original["rows"].append(marker)
+            path.write_text(json.dumps(original))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertEqual(rows[-1]["values"]["scenario"], "failure-observation")
+            marker["stage"] = "verified"
+            path.write_text(json.dumps(original))
+            with self.assertRaisesRegex(ValueError, "invalid scenario marker"):
+                browser_trace(path, "A")
+
     def test_exact_sources_both_directions_gap_and_no_private_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

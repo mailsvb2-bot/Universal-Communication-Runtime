@@ -269,7 +269,25 @@ def fixture_failure_detail(log, qoe):
     exception = None
     source = None
     rust_source = None
+    relay_startup = None
     for line in log.splitlines():
+        if line.startswith("relay_startup_failure="):
+            try:
+                candidate = json.loads(line.removeprefix("relay_startup_failure="))
+                index = candidate.get("relay_index")
+                stage = candidate.get("stage")
+                code = candidate.get("process_exit")
+                errno = candidate.get("probe_errno")
+                symptom = candidate.get("symptom")
+                if (type(index) is int and 0 <= index <= 100 and
+                        stage in ("process-exited", "readiness-timeout") and
+                        (type(code) is int and -255 <= code <= 255 if stage == "process-exited" else code is None) and
+                        (errno is None or type(errno) is int and 0 <= errno <= 4096) and
+                        symptom in ("unknown", "address-in-use", "bind-failed", "permission-denied")):
+                    relay_startup = {"relay_index": index, "stage": stage, "process_exit": code,
+                                     "probe_errno": errno, "symptom": symptom}
+            except (ValueError, TypeError, AttributeError):
+                pass
         # Python traceback exception names may carry a module prefix.
         match = re.search(r"^\s*(?:[a-zA-Z_][a-zA-Z0-9_]*\.)*(" + allowed + r"):", line)
         if match:
@@ -280,8 +298,11 @@ def fixture_failure_detail(log, qoe):
         match = re.search(r"panicked at (crates/ucr-webrtc/tests/rtp_turn_handover\.rs):(\d+):(\d+):", line)
         if match and 1 <= int(match[2]) <= 100000 and 1 <= int(match[3]) <= 100000:
             rust_source = {"file": match[1], "line": int(match[2]), "column": int(match[3])}
-    return {"phase": "before-first-completed-turn" if not qoe.get("completed_turns") else "after-media-start",
-            "exception_class": exception, "python_source": source, "rust_source": rust_source}
+    detail = {"phase": "before-first-completed-turn" if not qoe.get("completed_turns") else "after-media-start",
+              "exception_class": exception, "python_source": source, "rust_source": rust_source}
+    if relay_startup is not None:
+        detail["relay_startup"] = relay_startup
+    return detail
 
 
 def run_case(label, directory, values, sha):

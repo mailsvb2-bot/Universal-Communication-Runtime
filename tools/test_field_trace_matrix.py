@@ -5,10 +5,59 @@ import unittest
 from tools.field_trace.matrix import (SHARDS, VARIABLE, RELAY_VARIABLE, environment, expected_switches,
                                       group, marker_plan, markers_complete, numeric_failure, fixture_failure_detail, profiles, run_shard)
 from tools.summarize_handover_slo import expected_profiles
-from tools.rtp_turn_handover import trace_network_sequence_plan
+from tools.rtp_turn_handover import trace_network_sequence_plan, observe_failed_call_tail, relay_startup_failure
+from unittest.mock import Mock, patch
+
+
+class FailureTailTests(unittest.TestCase):
+    def test_normal_calls_are_not_delayed(self):
+        pages = [Mock(), Mock()]
+        with patch("tools.rtp_turn_handover.mark_fixture") as mark:
+            observe_failed_call_tail(pages, None, 2, 3, 100, [1])
+            mark.assert_not_called()
+        pages[0].wait_for_timeout.assert_not_called()
+
+    def test_diagnostic_wait_and_exact_marks_keep_original_failure(self):
+        pages = [Mock(), Mock()]
+        with patch("tools.rtp_turn_handover.mark_fixture") as mark:
+            observe_failed_call_tail(pages, Path("/unused"), 2, 3, 100, [1])
+        pages[0].wait_for_timeout.assert_called_once_with(5000)
+        self.assertEqual([x.args for x in mark.call_args_list], [
+            (pages[0], "failure-observation", "before", 2, 3, 100, False),
+            (pages[1], "failure-observation", "before", 2, 3, 100, True),
+            (pages[0], "failure-observation", "after", 2, 3, 100, False),
+            (pages[1], "failure-observation", "after", 2, 3, 100, True),
+        ])
+
+    def test_unavailable_diagnostic_does_not_replace_failure(self):
+        pages = [Mock(), Mock()]
+        with patch("tools.rtp_turn_handover.mark_fixture", side_effect=RuntimeError("PRIVATE")):
+            with patch("tools.rtp_turn_handover.print", create=True) as output:
+                observe_failed_call_tail(pages, Path("/unused"), 2, 3, 100, [1])
+                self.assertIn("RuntimeError", str(output.call_args))
+                self.assertNotIn("PRIVATE", str(output.call_args))
+        pages[0].wait_for_timeout.assert_not_called()
 
 
 class TraceMatrixTests(unittest.TestCase):
+    def test_relay_startup_detail_is_bounded_and_never_retains_raw_log(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "turn.log"
+            log.write_text("address already in use: PRIVATE test secret")
+            proc = Mock()
+            proc.poll.return_value = 1
+            symptom = relay_startup_failure(proc, log, OSError(98, "PRIVATE"), 2)
+            self.assertEqual(symptom, {"relay_index": 2, "stage": "process-exited",
+                                       "process_exit": 1, "probe_errno": 98, "symptom": "address-in-use"})
+            result = fixture_failure_detail("relay_startup_failure=" + json.dumps({**symptom, "private": "PRIVATE"}), {})
+            self.assertEqual(result["relay_startup"], symptom)
+            self.assertNotIn("PRIVATE", str(result))
+            invalid = fixture_failure_detail("relay_startup_failure=" + json.dumps({**symptom, "symptom": "PRIVATE"}), {})
+            self.assertNotIn("relay_startup", invalid)
+            proc.poll.return_value = None
+            self.assertEqual(relay_startup_failure(proc, log, OSError(111, "x"), 0)["stage"], "readiness-timeout")
+
     def test_complete_known_matrix_and_three_network_sequences(self):
         cases = profiles()
         self.assertEqual(list(cases), list(expected_profiles(full=True)) + list(VARIABLE) + list(RELAY_VARIABLE))

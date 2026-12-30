@@ -7,7 +7,7 @@
   const files=new Set(Object.keys(manifest.files));
   // User marks are observations, not claims about the actual OS/network state.
   // Choose only an approved fixed label; never accept arbitrary text.
-  const fixtureScenarios=new Set(["fixture-baseline","relay-retire","silent-uplink","silent-downlink","lost-sdp-reply","https-isolation","variable-network","https-down","https-up","quiet-source","relay-sequence-udp","relay-sequence-tcp","relay-sequence-tls"]);
+  const fixtureScenarios=new Set(["fixture-baseline","relay-retire","silent-uplink","silent-downlink","lost-sdp-reply","https-isolation","variable-network","https-down","https-up","quiet-source","relay-sequence-udp","relay-sequence-tcp","relay-sequence-tls","failure-observation"]);
   const fieldScenarios=Object.freeze({
     "wifi-to-mobile":"Wi-Fi → мобильная сеть","mobile-to-wifi":"Мобильная сеть → Wi-Fi",
     "wifi-change":"Смена Wi-Fi","vpn-enable":"ВКЛ VPN","vpn-disable":"ВЫКЛ VPN",
@@ -20,7 +20,7 @@
     "audio-problem":"Проблема звука","video-problem":"Проблема видео"
   });
   const enumKeys={
-    scenario:/^(fixture-baseline|relay-retire|silent-uplink|silent-downlink|lost-sdp-reply|https-isolation|variable-network|https-down|https-up|quiet-source|relay-sequence-udp|relay-sequence-tcp|relay-sequence-tls|wifi-to-mobile|mobile-to-wifi|wifi-change|vpn-enable|vpn-disable|vpn-change|bad-network|network-recovery|airplane-on|airplane-off|tunnel-enter|tunnel-exit|background|foreground|screen-lock|screen-unlock|headset-change|camera-toggle|microphone-toggle|device-load|audio-problem|video-problem)$/,
+    scenario:/^(fixture-baseline|relay-retire|silent-uplink|silent-downlink|lost-sdp-reply|https-isolation|variable-network|https-down|https-up|quiet-source|relay-sequence-udp|relay-sequence-tcp|relay-sequence-tls|failure-observation|wifi-to-mobile|mobile-to-wifi|wifi-change|vpn-enable|vpn-disable|vpn-change|bad-network|network-recovery|airplane-on|airplane-off|tunnel-enter|tunnel-exit|background|foreground|screen-lock|screen-unlock|headset-change|camera-toggle|microphone-toggle|device-load|audio-problem|video-problem)$/,
     stage:/^(before|after|verified)$/,
     markerOrigin:/^(fixture|operator)$/,
     pairState:/^(frozen|waiting|in-progress|failed|succeeded)$/,
@@ -68,7 +68,7 @@
   function mark(scenario,stage,turn=null,configuredLossPct=null,configuredRttMs=null,affected=null){
     if(!enabled)return false;
     const fixture=fixtureScenarios.has(scenario), operator=Object.hasOwn(fieldScenarios,scenario);
-    if(!(fixture||operator)||!["before","after","verified"].includes(stage))return false;
+    if(!(fixture||operator)||!["before","after","verified"].includes(stage)||scenario==="failure-observation"&&stage==="verified")return false;
     if(operator){
       if(stage==="verified"||turn!==null||configuredLossPct!==null||configuredRttMs!==null||affected!==null)return false;
     }else if(!Number.isInteger(turn)||turn<0||turn>1000||![0,1,3,5].includes(configuredLossPct)||
