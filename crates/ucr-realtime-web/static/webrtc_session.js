@@ -2623,19 +2623,15 @@ function ucrStartNativeRtpHealth(pc){
   let tcpPause=null;
   let floorPause=null,constrainedFloorOwner=null,verifiedReceiptHoldRepair=null,canonicalReturnSince=0,canonicalWireLowSince=0,canonicalWireLowTicks=0,verificationBoundActive=false,canonicalOwnerSender=null,canonicalOwnerTrack=null,canonicalLastVeto=null;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
-  const boundedCamera={maxFramerate:8,scaleResolutionDownBy:4};
-  const startupCameraBps=24000,startupCameraFps=5;
-  // A 5 fps picture spaces frames 200 ms apart, so one frame held back for a
-  // NACK repair on a long-RTT path stretches the visible gap past the 500 ms
-  // interactive continuity bound. The primed startup picture therefore uses a
-  // loss-resilient cadence (about 83 ms spacing) under the same 24 kbit/s payload
-  // cap; verification bounds and loss holds keep the conservative 5 fps.
-  const startupMotionFps=12;
+  const mediaApplier=new mediaArbiter.MediaApplier();
+  const frameRecoveryState={lastAt:0,count:0,lastReason:null};
+  const boundedCamera=mediaArbiter.BOUNDED_CAMERA_GEOMETRY;
+  const startupCameraBps=mediaArbiter.STARTUP_CAMERA_BPS,startupCameraFps=mediaArbiter.STARTUP_CAMERA_FPS;
+  const startupMotionFps=mediaArbiter.STARTUP_MOTION_FPS;
   const routeCamera={at:null,tier:1,baseCap:100000,healthySince:0};
   let restartVideoPressure=null,restartCameraGuard=null,handoverLossReceiptHold=null,screenParamsBusy=false,screenParamsDirty=false;
   let lastScreenTrack=null,screenCapPlan=null,appliedScreen=null,screenRetry=null;
-  const screenCaps=[null,{maxBitrate:150000,maxFramerate:2},{maxBitrate:400000,maxFramerate:3},
-    {maxBitrate:800000,maxFramerate:5},{maxBitrate:1200000,maxFramerate:5}];
+  const screenCaps=mediaArbiter.SCREEN_TIER_CAPS;
   const configuredTracks=new WeakMap();
   const tierProbe={nextAt:0,until:0,backoffMs:30000,smallSince:0,small:false,retrySmall:false};
   // A 74 kbit/s estimate can be self-limiting when the only traffic is
@@ -2655,11 +2651,7 @@ function ucrStartNativeRtpHealth(pc){
   const upProbe={until:0,nextAt:0,backoffMs:30000,cap:0,startBwe:0,startVoiceReserve:0,startRtt:null,startConceal:null,applied:0,hist:[]};
   // Intermediate caps use spare bandwidth between the existing tiers.
   // Never raise capture constraints or create another sender.
-  const detailCaps=[null,
-    {maxBitrate:144000,maxFramerate:12,scaleResolutionDownBy:2.5},
-    {maxBitrate:450000,maxFramerate:20,scaleResolutionDownBy:1.75},
-    {maxBitrate:1050000,maxFramerate:30,scaleResolutionDownBy:1.25},
-    {maxBitrate:2200000,maxFramerate:30,scaleResolutionDownBy:1}];
+  const detailCaps=mediaArbiter.CAMERA_DETAIL_CAPS;
   const thumbnailBps=16000,thumbnailWireBps=20000;
   function canSendCamera(){
     return (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&
@@ -2785,13 +2777,14 @@ function ucrStartNativeRtpHealth(pc){
     stopTunnel();
   }
   function requestRuralKey(now){
-    if(now-lastRuralKeyAt<2000||hidden||pc.__ucrTunnelHold)return;
+    if(hidden||pc.__ucrTunnelHold)return;
     const sender=pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video"&&s.track.enabled);
     if(!sender)return;
-    lastRuralKeyAt=now;
     const pipeline=window.UcrWebCodecs?.HardwareVideoPipeline?.forCamera?.(sender.track);
-    if(pipeline?.isActive())pipeline.requestKeyFrame();
-    try{Promise.resolve(sender.transform?.generateKeyFrame?.()).catch(()=>{});}catch{}
+    const res=mediaArbiter.requestFrameRecovery({
+      senders:[sender],hwPipeline:pipeline,now,state:frameRecoveryState,minIntervalMs:2000,reason:"rural-keyframe"
+    });
+    if(res.requested)lastRuralKeyAt=now;
   }
   async function adaptNativeSender(cur,now,outboundLevel,receipt,speechHoldReleased,heldReport){
     let bwe=cur.bwe;
@@ -5417,35 +5410,25 @@ function ucrStartNativeRtpHealth(pc){
       health.quality.retiredPlans++;
     };
     qualityBusy=true;cameraDirty=false;
-    const caps=[{active:false,maxBitrate:12000,maxFramerate:3,scaleResolutionDownBy:4},
-      {maxBitrate:100000,maxFramerate:8,scaleResolutionDownBy:3},
-      {maxBitrate:300000,maxFramerate:15,scaleResolutionDownBy:2},
-      {maxBitrate:700000,maxFramerate:24,scaleResolutionDownBy:1.5},
-      {maxBitrate:1500000,maxFramerate:30,scaleResolutionDownBy:1}];
-    if(improve){
-      // Detail frame rate/resolution only once the budget reaches the detail cap.
-      Object.assign(caps[target],extraBps>=extra.maxBitrate?extra:{},{maxBitrate:extraBps});
-      // Most of the way to the next tier: its frame rate and resolution.
-      if(nextFloor&&extraBps>=0.66*nextFloor)Object.assign(caps[target],{maxFramerate:caps[target+1].maxFramerate,scaleResolutionDownBy:caps[target+1].scaleResolutionDownBy});
-    }
-    if(videoCap!==null&&target>0)Object.assign(caps[target],boundedCamera,{maxBitrate:videoCap,
-      maxFramerate:boundedFps,
-      scaleResolutionDownBy:wideMotionFps!==null||videoCap<80000&&fasterLowCamera?5:boundedCamera.scaleResolutionDownBy});
-    const upApplies=upCap>0&&!routeCameraLimit&&target===1&&!improve&&(videoCap===null||upResidual);
-    if(upApplies)caps[1].maxBitrate=Math.max(caps[1].maxBitrate,upCap);
-    // Bound a probe by the estimate left after the minimum voice allocation.
-    if(thumbnail){caps[target].maxFramerate=2;caps[target].scaleResolutionDownBy=6;}
-    else if(probing){caps[target].maxBitrate=Math.min(probeRoom,caps[target].maxBitrate,Math.max(24000,residual+16000));caps[target].maxFramerate=5;caps[target].scaleResolutionDownBy=4;}
-    if(slideMode)Object.assign(caps[1],{maxBitrate:decision.cap,maxFramerate:decision.fps,scaleResolutionDownBy:4});
     try{
       const priorPlan=screenCapPlan;
       screenCapPlan={sender:screenSender,track:screenTrack,cap:screenBps,tier:target,remainder:cameraRoom};
       const reducingScreen=screenOn&&previousScreen>screenBps;
       const screenReduced=!reducingScreen||await applyScreenParams(null,true);
       if(!planCurrent())return retirePlan();
-      const cameraCap=screenOn?Math.min(Math.round(caps[target].maxBitrate/2),
-        availableVideo===null?(priorPlan?.track===screenTrack?priorPlan.cameraCap:0):
-          Math.max(0,Math.min(cameraRoom,availableVideo-(screenReduced?screenBps:previousScreen)))):caps[target].maxBitrate;
+      const budget=mediaArbiter.computeMediaBudget({
+        target,audioTier,audioCap,
+        improve,extraBps,videoCap,boundedFps,wideMotionFps,fasterLowCamera,
+        upCap,routeCameraLimit,upResidual,thumbnail,probing,probeRoom,residual,
+        slideMode,slideCap:decision?.cap??startupCameraBps,slideFps:decision?.fps??1,
+        screenOn,screenBps,screenReduced,previousScreen,availableVideo,cameraRoom,
+        priorScreenCameraCap:priorPlan?.track===screenTrack?priorPlan.cameraCap:0,
+        hidden:document.hidden,tunnelHold:!!pc.__ucrTunnelHold,
+        cameraIntent:typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent(),
+        trackLive:true,
+      });
+      const upApplies=budget.upApplied;
+      const cameraCap=budget.camera.maxBitrate;
       screenCapPlan.cameraCap=cameraCap;
       let cameraSettled=true;
       for(const sender of senders.sort((a,b)=>Number(b.track?.kind==="audio")-Number(a.track?.kind==="audio"))){
@@ -5453,37 +5436,21 @@ function ucrStartNativeRtpHealth(pc){
         const track=sender.track,kind=track?.kind;
         if(kind!=="audio"&&kind!=="video")continue;
         configuredTracks.delete(sender);
-        const params=sender.getParameters();
-        if(!params.encodings?.length){if(kind==="video"&&track.enabled)cameraSettled=false;continue;}
-        const videoParams=encodings=>({...caps[target],maxBitrate:Math.max(1,Math.floor(cameraCap/encodings)),
-          active:!document.hidden&&!pc.__ucrTunnelHold&&target!==0&&cameraCap>0&&track.enabled&&track.readyState==="live"&&
-            (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())});
-        // Compare actual browser readback for every layer. A camera-only
-        // change need not rewrite Opus and vice versa.
-        const desired=kind==="video"?{...videoParams(params.encodings.length),priority:"low",networkPriority:"low"}:
-          {maxBitrate:audioCap,priority:"high",networkPriority:"high"};
-        const keys=Object.keys(desired);
-        if(params.encodings.every(enc=>keys.every(key=>enc[key]===desired[key]))){
+        const result=kind==="video"
+          ? await mediaApplier.applyCamera(sender,
+              mediaArbiter.buildCameraEncodingSpec(budget.camera,{
+                track,hidden:document.hidden,tunnelHold:!!pc.__ucrTunnelHold,
+                cameraIntent:typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent(),
+              }),
+              {isCurrent:planCurrent})
+          : await mediaApplier.applyAudio(sender,budget.audio,{isCurrent:planCurrent});
+        if(!planCurrent())return retirePlan();
+        if(result.status==="no-encodings"){if(kind==="video"&&track.enabled)cameraSettled=false;continue;}
+        if(result.status==="unchanged"){
           configuredTracks.set(sender,track);
           health.quality.unchangedSenders++;
           continue;
         }
-        for(const enc of params.encodings)Object.assign(enc,desired);
-        try{await sender.setParameters(params);}
-        catch(error){
-          if(!planCurrent())return retirePlan();
-          // Some implementations reject networkPriority. Retain the bitrate
-          // cap and encoder priority without disabling E2EE or renegotiating.
-          const fallback=sender.getParameters();
-          if(!fallback.encodings?.length){if(kind==="video"&&track.enabled)cameraSettled=false;continue;}
-          for(const enc of fallback.encodings){
-            delete enc.networkPriority;
-            if(kind==="video")Object.assign(enc,videoParams(fallback.encodings.length));
-            else enc.maxBitrate=audioCap;
-          }
-          await sender.setParameters(fallback);
-        }
-        if(!planCurrent())return retirePlan();
         configuredTracks.set(sender,track);
       }
       if(planCurrent()){
@@ -5494,10 +5461,8 @@ function ucrStartNativeRtpHealth(pc){
         if(cameraSettled)lastScreenTrack=screenTrack;
         // Only configure the encoder already bound to this track. Native
         // encoded transforms own VP8 and cannot accept arbitrary AVC chunks.
-        if(cameraSettled&&target>=1&&cameraCap>0&&canonicalTrack&&planned.get(canonicalLiveSender)===canonicalTrack&&
-           canonicalTrack.enabled&&canonicalTrack.readyState==="live"&&hwPipeline?.isActive()){
-          const {width,height}=canonicalTrack.getSettings();
-          await hwPipeline.applyTargetBudget(Math.floor(cameraCap),caps[target].maxFramerate,{width,height});
+        if(cameraSettled&&target>=1&&cameraCap>0&&canonicalTrack&&planned.get(canonicalLiveSender)===canonicalTrack){
+          await mediaArbiter.syncHardwareEncoderBudget({hwPipeline,track:canonicalTrack,cameraVerdict:budget.camera});
           if(!planCurrent())return retirePlan();
         }
         // OFF/ON or source selection may arrive during an asynchronous
@@ -5526,7 +5491,7 @@ function ucrStartNativeRtpHealth(pc){
         }else constrainedFloorOwner=null;
         if(rural)requestRuralKey(now);
         health.quality.slideMode=!!slideMode;
-        quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;qualityVideoFps=caps[target].maxFramerate;qualityProbing=probing;health.quality.videoCapBps=target===0?0:caps[target].maxBitrate;health.quality.videoFps=target===0?0:qualityVideoFps;health.quality.audioTier=audioTier;health.quality.audioCapBps=audioCap;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
+        quality=target;qualityAudioTier=audioTier;qualityVideoCap=videoCap;qualityVideoFps=budget.camera.maxFramerate;qualityProbing=probing;health.quality.videoCapBps=target===0?0:budget.camera.baseMaxBitrate;health.quality.videoFps=target===0?0:qualityVideoFps;health.quality.audioTier=audioTier;health.quality.audioCapBps=audioCap;health.quality.target=target;health.quality.changes++;lastRateChangeAt=now;
         smallPicture=thumbnail;voiceFirstPicture=basePicture;retiredSmall=false;
         health.quality.voiceFirstBasePicture=basePicture;health.quality.videoProbe=probing;health.quality.thumbnail=thumbnail;
         if(improve&&!detailActive)detailProvenAt=now;else if(!improve)detailProvenAt=0;
@@ -5573,36 +5538,34 @@ function ucrStartNativeRtpHealth(pc){
       for(const sender of pc.getSenders()){
         if(!owned()||(pauseFor&&!verify()))return;
         if(sender.track?.kind!=="video"||sender.__ucrScreen)continue;
-        const params=sender.getParameters();
-        if(!params.encodings?.length)continue;
         const track=sender.track;
+        const currentEncodings=sender.getParameters()?.encodings;
+        if(!currentEncodings?.length)continue;
         if(stationaryPause&&(stationaryPause.track!==track||!track.enabled||track.readyState!=="live"||
            (typeof ucrNativeCameraIntent==="function"&&!ucrNativeCameraIntent())))stationaryPause=null;
-        const on=!paused&&!pauseFor&&track.enabled&&track.readyState==="live"&&
-          (typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent())&&(quality!==0||restore);
-        if(boundForVerification&&(!track.enabled||track.readyState!=="live"||
-           (typeof ucrNativeCameraIntent==="function"&&!ucrNativeCameraIntent())||
-           params.encodings.every(e=>e.active===false)))continue;
-        const startupRate=Math.max(1,Math.floor(startupCameraBps/params.encodings.length));
-        for(const enc of params.encodings){
-          if(!boundForVerification)enc.active=on;
-          if(primeStartup||boundForVerification||restore){
-            // A bitrate cap alone still permits a large first reference frame.
-            // Use the ordinary bounded-picture geometry before the first
-            // adaptation; preserve stricter sender settings in every layer.
-            enc.maxBitrate=restore?startupRate:Math.min(enc.maxBitrate??startupRate,startupRate);
-            const primeFps=primeStartup&&!boundForVerification?startupMotionFps:startupCameraFps;
-            enc.maxFramerate=Math.min(enc.maxFramerate??primeFps,primeFps);
-            enc.scaleResolutionDownBy=Math.max(enc.scaleResolutionDownBy??1,boundedCamera.scaleResolutionDownBy);
-          }
-        }
+        const trackLive=track.enabled&&track.readyState==="live";
+        const cameraIntent=typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent();
+        if(boundForVerification&&(!trackLive||!cameraIntent||currentEncodings.every(e=>e.active===false)))continue;
+        const intentBudget=mediaArbiter.computeCameraIntentBudget({
+          paused,pauseFor:!!pauseFor,restore,primeStartup,boundForVerification,
+          currentQuality:quality,trackLive,cameraIntent,
+        });
+        const on=intentBudget.on;
         try{
-          await sender.setParameters(params);
+          const result=await mediaApplier.applyCamera(sender,intentBudget.camera,{
+            isCurrent:()=>owned()&&(!pauseFor||verify()),
+            preserveActive:intentBudget.preserveActive,
+            clampStrict:intentBudget.clampStrict,
+          });
+          if(result.status==="no-encodings"||result.status==="stale")continue;
           if(owned()&&sender.track===track&&(paused||restore)){
             configuredTracks.delete(sender);
             health.quality.target=on?1:0;
             health.quality.videoCapBps=on?startupCameraBps:0;
             health.quality.videoFps=on?startupCameraFps:0;
+            if(intentBudget.arbiterStatePatch){
+              arbiterState={...arbiterState,...intentBudget.arbiterStatePatch};
+            }
             if(restore&&on){
               quality=1;qualityVideoCap=startupCameraBps;qualityVideoFps=startupCameraFps;
               health.quality.cameraArbiter={mode:mediaArbiter.Mode.BASE,reason:"resume-base"};
@@ -5613,7 +5576,7 @@ function ucrStartNativeRtpHealth(pc){
             // Preserve truthful applied caps and camera ownership; promotion
             // above 24k remains gated by pathReady and fresh route evidence.
             configuredTracks.set(sender,track);
-            const applied=params.encodings.reduce((sum,e)=>sum+(e.active===false?0:e.maxBitrate),0);
+            const applied=result.appliedBitrate;
             health.quality.videoCapBps=applied;
             qualityVideoCap=applied;qualityVideoFps=startupCameraFps;
             bounded=true;
@@ -5650,7 +5613,13 @@ function ucrStartNativeRtpHealth(pc){
     // Uncommitted camera reductions cannot fund a screen increase.
     const committed=appliedScreen?.track===track?appliedScreen.cap:0;
     const bps=pauseFor||document.hidden||pc.__ucrTunnelHold?0:fromQuality?(plan?.cap??0):Math.min(plan?.cap??0,committed);
-    const cap=bps>0?{...screenCaps[plan.tier],maxBitrate:bps}:null;
+    const screenVerdict=plan&&bps>0?{
+      active:true,maxBitrate:bps,
+      maxFramerate:screenCaps[plan.tier]?.maxFramerate??null,
+      priority:"medium",networkPriority:"medium",
+      degradationPreference:"maintain-resolution",
+    }:{active:false,maxBitrate:0,priority:"medium",networkPriority:"medium",degradationPreference:"maintain-resolution"};
+    const screenSpec=mediaArbiter.buildScreenEncodingSpec(screenVerdict,{pauseFor:!!pauseFor});
     if(screenRetry?.track!==track||screenRetry?.bps!==bps)screenRetry={track,bps,failures:0,nextAt:0};
     const retry=screenRetry;
     if(retry.failures>=4)return false;
@@ -5659,21 +5628,12 @@ function ucrStartNativeRtpHealth(pc){
     const epoch=parameterEpoch,gather=currentGather();
     const current=()=>owned()&&sender.track===track&&gather===currentGather()&&
       (pauseFor?verify():!restarting&&epoch===parameterEpoch);
-    const build=full=>{
-      const params=sender.getParameters();
-      if(!params.encodings?.length)return null;
-      for(const enc of params.encodings){
-        if(pauseFor){enc.active=false;continue;}
-        Object.assign(enc,{active:!!cap,scaleResolutionDownBy:1,priority:"medium"},cap?{...cap,maxBitrate:Math.max(1,Math.floor(bps/params.encodings.length))}:{});
-        if(full)enc.networkPriority="medium";
-      }
-      if(!pauseFor&&full)params.degradationPreference="maintain-resolution";
-      return params;
-    };
     try{
-      let written=false;
-      try{const params=build(true);if(params&&current()){await sender.setParameters(params);written=true;}}
-      catch(_){const params=build(false);if(params&&current()){await sender.setParameters(params);written=true;}}
+      const result=await mediaApplier.applyScreen(sender,screenSpec,{
+        isCurrent:current,
+        preserveWhenInactive:!!pauseFor,
+      });
+      const written=result.status==="applied"||result.status==="unchanged";
       if(!current()){
         // An in-flight increase can still have reached the encoder. Reserve
         // it until the next sample confirms a reduction on that track.
@@ -9030,6 +8990,20 @@ async function recoverWebRtc(){
     }
   }
   if(!current()||!navigator.onLine||peer?.__ucrTunnelHold)return;
+  if(typeof mediaArbiter!=="undefined"&&mediaArbiter?.RecoveryController){
+    const rc=peer.__ucrRecoveryController||(peer.__ucrRecoveryController=new mediaArbiter.RecoveryController({transport:0,peer_rebuild:1}));
+    const mediaFlowing=Boolean(peer.__ucrHealth?.ownLegAlive&&!webrtcNeedsPeerRebuild);
+    const step=rc.planNextStep({
+      component:mediaArbiter.RecoveryLayer.TRANSPORT,
+      authenticatedMediaFlowing:mediaFlowing,
+      explicitPeerRebuildRequired:Boolean(webrtcNeedsPeerRebuild),
+      peerRebuildReason:"ice-restart-exhausted",
+    });
+    if(step.blocked){
+      ucrRecordDiagnostic("Peer rebuild deferred: authenticated media flowing","webrtc");
+      return;
+    }
+  }
   await restartWebRtc(false);
 }
 async function restartWebRtc(forceMedia){
