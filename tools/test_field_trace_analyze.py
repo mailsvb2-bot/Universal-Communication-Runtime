@@ -383,6 +383,51 @@ class TraceReviewTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "camera predicate outside"):
                     browser_trace(path, "A")
 
+    def test_primed_gate_and_exact_rr_relationship_remain_typed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            browser_file(directory, 0)
+            path = directory / "browser-0.json"
+            data = json.loads(path.read_text())
+            for name in ("transport_route.js", "media_recovery.js", "media_audio.js", "media_devices.js", "media_visual.js", "media_peer.js", "media_rtp_observation.js"):
+                data["originalSources"][name] = {"lines": 100, "sha256": "d"*64}
+            for row in data["rows"]:
+                if row["event"] == "framePresented":
+                    row["source"] = {"file": "media_visual.js", "line": 12, "column": 2}
+            session_source = {"file": "webrtc_session.js", "line": 12, "column": 2}
+            observation_source = {"file": "media_rtp_observation.js", "line": 12, "column": 2}
+            data["rows"].extend([
+                {"n": 7, "ms": 750, "event": "rtcpCandidate", "source": observation_source,
+                 "reportOutboundKnown": True, "reportOutboundActiveKnown": True, "reportOutboundInactive": False,
+                 "reportOutboundMidKnown": True, "cameraMidKnown": True, "reportCameraMidMatches": True,
+                 "localId": "SECRET", "mid": "SECRET"},
+                {"n": 8, "ms": 760, "event": "primedCadenceEligibility", "source": session_source,
+                 "primedRepairFps": None, "primedRepair": True, "primedLimit": 5, "receiveLost": -1,
+                 "primedReceiveGate": False, "primedSpeechGate": False, "startupAdjustmentCadence": False,
+                 "localConcealedPct": 5.32, "primedRepairLossRange": False, "ssrc": 987654321},
+                {"n": 9, "ms": 770, "event": "primedRepairReadback", "source": session_source,
+                 "singleEncoding": True, "encodingActive": True, "readbackCapMatches": True, "readbackFpsKnown": True},
+                {"n": 10, "ms": 780, "event": "primedCadenceEligibility", "source": session_source,
+                 "primedReceiveGate": "SECRET", "primedRepairFps": "SECRET", "primedLimit": "SECRET"},
+            ])
+            path.write_text(json.dumps(data))
+            _, rows, _, _ = browser_trace(path, "A")
+            self.assertTrue(rows[-4]["values"]["reportCameraMidMatches"])
+            self.assertNotIn("localId", rows[-4]["values"])
+            self.assertNotIn("mid", rows[-4]["values"])
+            self.assertEqual(rows[-3]["values"]["primedLimit"], 5)
+            self.assertEqual(rows[-3]["values"]["receiveLost"], -1)
+            self.assertFalse(rows[-3]["values"]["primedReceiveGate"])
+            self.assertEqual(rows[-3]["values"]["localConcealedPct"], 5.32)
+            self.assertNotIn("ssrc", rows[-3]["values"])
+            self.assertTrue(rows[-2]["values"]["readbackFpsKnown"])
+            self.assertEqual(rows[-1]["values"], {})
+            for source in (None, observation_source):
+                data["rows"][-1]["source"] = source
+                path.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, "camera predicate outside"):
+                    browser_trace(path, "A")
+
     def test_exact_sources_both_directions_gap_and_no_private_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

@@ -407,8 +407,21 @@ test('generated RTP observation keeps one per-peer watermark and traces actual R
   screen=true;
   assert.equal(sample(video,[rr('video','SUPERSECRET-video',3,.125,2)],3000,0).vRemoteFresh,true);
   assert.equal(screenReads,2,'trace must not invoke physical screen probe a second time');
+  const relatedStats=new Map([
+    ['SUPERSECRET-active-out',{type:'outbound-rtp',kind:'video',id:'SUPERSECRET-active-out',ssrc:987654321,active:true,mid:'SUPERSECRET-camera-mid',framesEncoded:13}],
+    ['SUPERSECRET-retired-out',{type:'outbound-rtp',kind:'video',id:'SUPERSECRET-retired-out',ssrc:123456789,active:false,mid:'SUPERSECRET-retired-mid',framesEncoded:7}],
+    ['SUPERSECRET-active-report',{...rr('video','SUPERSECRET-active-report',1,.05,2),localId:'SUPERSECRET-active-out'}],
+    ['SUPERSECRET-retired-report',{...rr('video','SUPERSECRET-retired-report',1,0,0),localId:'SUPERSECRET-retired-out'}],
+    ['SUPERSECRET-unlinked-report',rr('video','SUPERSECRET-unlinked-report',1,.1,3)]
+  ]);
+  const related=make().collect(relatedStats,10000,null,1,'SUPERSECRET-camera-mid');
+  assert.equal(related.cur.vFreshReports,3,"diagnostic relationships must not change observation policy");
+
   c.__ucrFieldTrace.stop();const out=c.__ucrFieldTrace.exportTrace();
   const rows=name=>Array.from(out.rows).filter(x=>x.event===name);
+  assert.deepEqual(rows('rtcpCandidate').slice(-3).map(x=>[x.reportOutboundKnown,x.reportOutboundActiveKnown,x.reportOutboundInactive,x.reportOutboundMidKnown,x.cameraMidKnown,x.reportCameraMidMatches]),[
+    [true,true,false,true,true,true],[true,true,true,true,true,false],[false,false,false,false,true,false]]);
+
   assert.deepEqual(rows('rtcpCandidate').slice(0,6).map(x=>x.reportAdvanced),[true,false,true,false,false,true]);
   assert.deepEqual(rows('rtcpReportClassified').slice(0,3).map(x=>[x.remoteEcho,x.remoteFresh]),[[false,true],[true,false],[false,true]]);
   assert.equal(rows('rtcpPausedEcho').length,1);assert.equal(rows('rtcpPausedEcho')[0].held,true);
@@ -426,4 +439,58 @@ test('generated RTP observation keeps one per-peer watermark and traces actual R
   }
   assert.equal(out.originalSources['media_rtp_observation.js'].sha256,createHash('sha256').update(original['media_rtp_observation.js']).digest('hex'));
   assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET|987654321/);
+});
+
+test('actual primed repair gate traces startup refusal without treating a negative loss delta as clean',async t=>{
+  const d=generate(t),diag=readFileSync(join(d,'media_diagnostics.js'),'utf8'),session=readFileSync(join(d,'webrtc_session.js'),'utf8');
+  const mark=diag.indexOf('// Generated test-only build.');const sidecar=diag.slice(diag.lastIndexOf(';(()=>{',mark));
+  const mediaArbiter=await import(new URL('../crates/ucr-realtime-web/static/media_arbiter.js',import.meta.url));
+  let tick=1000;const c={performance:{now:()=>++tick},document:{hidden:false,getElementById:()=>null},window:{},setInterval:()=>1,clearInterval(){},mediaArbiter};
+  vm.runInNewContext(sidecar,c);c.__ucrFieldTrace.start();
+  const camera={track:{kind:'video',readyState:'live'},getParameters:()=>({encodings:[{active:true,maxBitrate:24000,maxFramerate:12}]})};
+  const publisher={sent:38,received:37,since:2675,at:3435},partial={sent:12,received:12,since:3243,at:3447};
+  Object.assign(c,{quality:null,primedCamera:true,repaired:null,lastHandoverAt:null,now:3630,startedAt:1000,startupPrimeAt:1000,
+    canonicalLiveSender:camera,canonicalTrack:camera.track,startupPrimedSender:camera,startupPrimedTrack:camera.track,startupPrimeAppliedFps:12,
+    pc:{getSenders:()=>[camera]},decisionGap:false,canonicalFlowing:true,canonicalTransportOk:true,boundedBaseRouteLive:true,
+    canonicalSpeechHealthy:true,speechCarriesBase:true,canonicalWireRawOk:true,boundedBaseSpeechOk:true,concealment:5.32,
+    canonicalRecv:{exact:true,elapsed:1000,received:52,lost:-1},canonicalLoss:0,canonicalEcho:false,canonicalSevereReceive:false,
+    cur:{aRemoteFresh:true,vRemoteFresh:true,vFreshReports:2,vRemoteLoss:13/256,rtt:.181,aRemoteLoss:0,videoSender:'SUPERSECRET-video'},
+    prev:{vRemoteLoss:0,videoSender:'SUPERSECRET-video'},arbiterStartupVideoOk:true,thermalStep:false,sendPressure:false,visualObservation:{currentFps:null},
+    target:1,videoCap:24000,startupCameraBps:24000,probing:false,thumbnail:false,improve:false,
+    receipt:{publisherMotion:publisher,motionSample:partial},canonicalDeliverySample:publisher,canonicalDeliveryMeasured:true,
+    arbiterPubMotion:true,currentCadenceReceipt:true,fast:{sent:25,received:24,since:2920},canonicalFresh:x=>x&&c.now-x.at<450,
+    health:{audio:{lossPressure:false,lossUncertain:false,queuePressure:false,sampledNetEq:true,freshPlayout:true},quality:{transformPressure:false},neteq:{last:{jbMs:28,discarded:0}}},
+    retainConsent:false,repairCadence:false,screenOn:false,qualityVideoFps:null,moderateReceiveBase:false,retainRepairHigh:false,
+    canonicalConcealmentOk:true,startupConcealmentHold:false,videoProgress:true});
+  const begin=session.indexOf('const primedPublisher=receipt?.publisherMotion,primedPartial=receipt?.motionSample;'),end=session.indexOf('// One final visual wire plan',begin);
+  assert.ok(begin>=0&&end>begin);
+  const gate=session.slice(begin,end),run=()=>vm.runInNewContext('{'+gate+';this.result=[primedRepairFps,primedRepair,primedLimit,startupAdjustmentCadence];}',c);
+  run();
+  assert.deepEqual(Array.from(c.result),[null,true,5,false]);
+  // One independently exact and healthy 8%-20% sample with comparable
+  // encoder may retain a measured ten fps; no new camera or payload is needed.
+  c.concealment=4;c.canonicalRecv.lost=0;c.cur.vFreshReports=1;c.cur.vRemoteLoss=.09;c.visualObservation.currentFps=12;
+  run();assert.deepEqual(Array.from(c.result),[10,true,5,false]);
+  // Lower video loss at this same strict gate is intentionally outside the
+  // current repair-retention class, even with exact local production.
+  c.cur.vRemoteLoss=13/256;run();assert.deepEqual(Array.from(c.result),[null,true,5,false]);
+  // The separate one-shot NetEq adjustment uses its original, stricter
+  // video-report gate, not the measured repair predicate.
+  c.cur.vRemoteLoss=.005;c.concealment=11;c.canonicalConcealmentOk=false;c.startupConcealmentHold=true;
+  run();assert.deepEqual(Array.from(c.result),[null,false,5,true]);
+  c.__ucrFieldTrace.stop();const out=c.__ucrFieldTrace.exportTrace(),rows=event=>Array.from(out.rows).filter(r=>r.event===event);
+  const r=rows('primedCadenceEligibility');
+  assert.equal(r[0].primedRepairFps,null);assert.equal(r[0].primedRepair,true);assert.equal(r[0].primedLimit,5);
+  assert.equal(r[0].primedSpeechGate,false);assert.equal(r[0].primedReceiveGate,false);assert.equal(r[0].primedVideoGate,false);
+  assert.equal(r[0].primedEncoderGate,false);assert.equal(r[0].primedRepairLossRange,false);assert.equal(r[0].receiveLost,-1);
+  assert.equal(r[0].primedDeliveryGate,true);assert.equal(r[0].primedLegacyFastLossless,false);assert.equal(r[0].primedLegacyPublisherLossless,false);
+  assert.equal(r[1].primedRepairFps,10);assert.equal(r[1].primedSpeechGate,true);assert.equal(r[1].primedReceiveGate,true);
+  assert.equal(r[2].primedRepairFps,null);assert.equal(r[2].primedEncoderGate,true);assert.equal(r[2].primedRepairLossRange,false);
+  assert.equal(r[3].startupAdjustmentCadence,true);assert.equal(r[3].startupAdjustmentVideoGate,true);assert.equal(r[3].startupAdjustmentHold,true);
+  const readback=rows('primedRepairReadback');assert.equal(readback.length,2);
+  assert.ok(readback.every(x=>x.singleEncoding&&x.encodingActive&&x.readbackCapMatches&&x.readbackFpsKnown));
+  for(const [row,anchor] of [[r[0],'Number.isFinite(canonicalDeliverySample.since)&&canonicalDeliverySample.since>=startupPrimeAt&&canonicalDeliverySample.since<=fast.since;'],[readback[0],'const encodings=canonicalLiveSender.getParameters().encodings,encoding=encodings?.length===1?encodings[0]:null;']]){
+    assert.equal(row.source.file,'webrtc_session.js');assert.equal(row.source.line,original['webrtc_session.js'].slice(0,original['webrtc_session.js'].indexOf(anchor)).split('\n').length);
+  }
+  assert.doesNotMatch(JSON.stringify(out),/SUPERSECRET/);
 });
