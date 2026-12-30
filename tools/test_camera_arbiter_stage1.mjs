@@ -3162,7 +3162,7 @@ await check("R21 an admitted clean residual picture must not fall through the 24
 });
 
 await check("R21 first verified route can retain a paid old picture through a missing publisher interval, not a deficit",async()=>{
-  for(const mode of ["missing","deficit","partial-deficit","malformed","no-consent","wrong-route","old-proof","local-harm","changed-sender","off","recovered-next","repeated","mixed","mixed-repeat","mixed-no-partial","mixed-deficit","mixed-stale","mixed-partial-deficit","mixed-partial-crossing"]){
+  for(const mode of ["missing","deficit","partial-deficit","malformed","no-consent","wrong-route","old-proof","local-harm","changed-sender","off","recovered-next","repeated","mixed","mixed-repeat","mixed-real-wire","mixed-no-partial","mixed-deficit","mixed-stale","mixed-partial-deficit","mixed-partial-crossing"]){
     const s=makeHarness(270000);s.rtt=.181;s.responses=1;
     await s.c.window.__ucrApplyNativeCameraIntent(null,true);
     await s.step(2,st=>{s.e2ee.openedVideo+=9;});
@@ -3178,6 +3178,44 @@ await check("R21 first verified route can retain a paid old picture through a mi
       ...(mode==="partial-deficit"?{motionSample:{sent:13,received:11,since:s.now-400,at:s.now-100}}:{}),
       ...(mode.startsWith("mixed")?{publisherMotion:{sent:38,received:mode==="mixed-deficit"?30:36,since:s.now-942,at:s.now-(mode==="mixed-stale"?451:200)},
         ...(mode==="mixed-no-partial"?{}:{motionSample:{sent:12,received:mode==="mixed-partial-deficit"?10:12,since:s.now-(mode==="mixed-partial-crossing"?700:386),at:s.now-186}})}:{})});
+    if(mode==="mixed-real-wire"){
+      // Real V6→V7→V8 bytes cross the actual receipt parser and its
+      // normalized projection before reaching the actual sender arbiter.
+      // No synthetic version property is injected into the received proof.
+      const channel={readyState:"open",bufferedAmount:0,send(){}};
+      Object.assign(s.c,{TextEncoder,e2eeChannelV2:channel,e2eeAdapterReady:true,ucrNativeRtpMode:true});
+      vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),s.c);
+      const project=vm.runInNewContext("("+section("function ucrRtpReceipt(","function ucrStartNativeRtpHealth(").trim()+")",s.c);
+      let injected=false;
+      s.c.ucrRtpReceipt=(pc,now,reset)=>{
+        if(!injected&&!reset){
+          injected=true;
+          const savedNow=s.now,savedSealed=s.sealed;
+          try{
+            const inject=(version,seq,count,at,sealed)=>{
+              s.now=at;s.sealed=sealed;
+              project(pc,at,false); // actual bounded version negotiation owner
+              const wire=new Uint8Array(version===6?89:version===7?98:109);
+              wire.set(new TextEncoder().encode("UCRRTP0"+version));
+              const d=new DataView(wire.buffer);
+              d.setUint32(8,seq);d.setUint32(12,count);d.setUint16(16,60);d.setBigUint64(18,1n);d.setBigUint64(26,1n);
+              if(version>=7){d.setUint8(89,1);d.setUint16(90,38);d.setUint16(92,37);d.setUint16(94,742);d.setUint16(96,10);}
+              assert.equal(s.c.ucrReceiveRtpReceipt(channel,wire.buffer),true);
+            };
+            inject(6,1,100,savedNow-690,savedSealed-26);
+            inject(7,2,113,savedNow-440,savedSealed-13);
+            inject(8,3,125,savedNow-190,savedSealed);
+          }finally{s.now=savedNow;s.sealed=savedSealed;}
+          const actual=project(pc,now,false);
+          assert.equal(actual?.version,8,"accepted V8 must survive real receipt projection");
+          assert.equal(actual.publisherMotion.received,37);
+          assert.equal(actual.motionSample.received,12);
+          assert.equal(actual.motionSample.sent,13);
+          return actual;
+        }
+        return project(pc,now,reset);
+      };
+    }
     if(mode==="changed-sender"){
       const stats=s.pc.getStats;s.pc.getStats=async()=>{const r=await stats();r.get("ov").id="different";return r;};
     }
@@ -3191,7 +3229,7 @@ await check("R21 first verified route can retain a paid old picture through a mi
       if(mode==="local-harm")st.jbMsPerTick=350;};
     await s.step(1,current);
     const q=H(s).quality;
-    if(mode==="missing"||mode==="repeated"||mode==="recovered-next"||mode==="mixed"||mode==="mixed-repeat"){
+    if(mode==="missing"||mode==="repeated"||mode==="recovered-next"||mode==="mixed"||mode==="mixed-repeat"||mode==="mixed-real-wire"){
       assert.equal(q.target,1,mode+" "+JSON.stringify(q.cameraArbiter));
       assert.equal(q.videoCapBps,24000);
       assert.equal(q.cadenceProof.wirePlan.fits,true);

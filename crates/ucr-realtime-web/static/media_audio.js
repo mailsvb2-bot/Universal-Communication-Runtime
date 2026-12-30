@@ -17,6 +17,9 @@ function ucrBindDenoise(pc,sender,input,attempt=0){
     shouldRestore:()=>input.readyState==="live"&&ucrLocalTrackFor("audio")===input,
     noiseRequested:()=>$("denoise").value!=="off",
     retryTimer:null,retryAttempt:attempt,
+    onFallbackUnavailable:()=>{
+      if(binding.current()&&!binding.signal.aborted)ucrRecordDiagnostic("Microphone raw fallback not confirmed after bounded retries","media");
+    },
     onBypass:delay=>{
       if(!binding.current()||!binding.noiseRequested()||sender.track!==input)return;
       binding.retryTimer=setTimeout(()=>{
