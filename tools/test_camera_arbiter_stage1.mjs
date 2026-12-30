@@ -3195,6 +3195,189 @@ await check("R20 boundary decision never rearms on time, stale receipt or a rout
   assert.deepEqual(mediaArbiter.stepSpeechBoundary(decision,{freshClean:false,eligible:true}),{hold:true,used:true});
 });
 
+await check("R22 bounded recovery credit is next-window local-only, never a generic rearm",async()=>{
+  const spent=mediaArbiter.stepSpeechBoundary(null,{freshClean:false,eligible:true});
+  const arm=()=>mediaArbiter.stepSpeechBoundary(spent,{freshClean:false,eligible:false,recoveredCredit:true});
+  assert.deepEqual(arm(),{hold:false,used:true,localCredit:true});
+  assert.deepEqual(mediaArbiter.stepSpeechBoundary(arm(),{freshClean:false,eligible:true,creditSameOwner:true}),
+    {hold:false,used:true},"moderate recovery cannot rearm a historical remote or publisher exception");
+  assert.deepEqual(mediaArbiter.stepSpeechBoundary(arm(),{freshClean:false,eligible:true,localEligible:true,creditSameOwner:false}),
+    {hold:false,used:true},"foreign or repeated evidence cannot borrow credit");
+  assert.deepEqual(mediaArbiter.stepSpeechBoundary(arm(),{freshClean:false,eligible:false}),{hold:false,used:true},"missing evidence expires credit");
+  const once=mediaArbiter.stepSpeechBoundary(arm(),{freshClean:false,eligible:true,localEligible:true,creditSameOwner:true});
+  assert.deepEqual(once,{hold:true,used:true});
+  assert.deepEqual(mediaArbiter.stepSpeechBoundary(once,{freshClean:false,eligible:true,localEligible:true,creditSameOwner:true}),{hold:false,used:true});
+});
+
+await check("R22 complete playout and pause-return evidence is exact, current and owner-bound",async()=>{
+  const receive={exact:true,received:50,lost:2,elapsed:1000};
+  const local={now:2000,receive,freshPlayout:true,sampledNetEq:true,queuePressure:false,
+    lossUncertain:false,concealedPct:3.45,discarded:0,jbMs:80,authenticatedDelta:48};
+  const window=mediaArbiter.observeBaseRecoveryPlayout(local);
+  assert.deepEqual(window,{from:1000,at:2000});
+  for(const edit of [
+    {receive:{...receive,exact:false}},{receive:{...receive,elapsed:699}},{receive:{...receive,elapsed:1501}},
+    {receive:{...receive,received:44,lost:4}},{receive:{...receive,lost:-1}},{receive:{...receive,received:10000}},
+    {freshPlayout:false},{sampledNetEq:false},{queuePressure:true},{lossUncertain:true},{concealedPct:8},
+    {concealedPct:null},{discarded:1},{jbMs:300},{jbMs:null},{authenticatedDelta:1},{authenticatedDelta:44},
+  ])assert.equal(mediaArbiter.observeBaseRecoveryPlayout({...local,...edit}),null,JSON.stringify(edit));
+  const scope={track:{},sender:{},audio:"a",video:"v",receiver:"r",pair:"p",repair:null,
+    parameterEpoch:1,gather:{},activation:1,generation:1n,publisherEpoch:1n};
+  const pause={...scope,at:1000};
+  const publisher={sent:38,received:36,since:1050,at:1800};
+  const direction={serial:3,fraction:10,observedAt:1700};
+  const interval={serial:3,expected:50,lost:2,observedAt:1700};
+  const proof={pause,scope,now:2000,localWindow:window,publisher,publisherCurrent:true,packetMs:20,
+    packetsPerSecond:50,direction,interval,remoteFresh:true,remoteEcho:false,remoteLoss:10/256,
+    videoFresh:true,videoLoss:0,speechHealthy:true,routeReady:true};
+  assert.equal(mediaArbiter.evaluateSpeechPauseReturn(proof).ok,true);
+  for(const edit of [
+    {pause:null},{scope:{...scope,track:{}}},{scope:{...scope,receiver:"foreign"}},
+    {scope:{...scope,pair:"foreign"}},{scope:{...scope,repair:{}}},{scope:{...scope,gather:{}}},
+    {scope:{...scope,generation:2n}},{scope:{...scope,publisherEpoch:2n}},{scope:{...scope,activation:2}},
+    {scope:{...scope,parameterEpoch:2}},{now:17000},{localWindow:{...window,from:999}},
+    {localWindow:{...window,from:1301}},{localWindow:{...window,from:NaN}},{publisherCurrent:false},
+    {publisher:{...publisher,received:34}},{publisher:{...publisher,since:999}},{publisher:{...publisher,at:2010}},
+    {publisher:{...publisher,at:1500}},{direction:null},{interval:null},{interval:{...interval,serial:4}},
+    {direction:{...direction,observedAt:1000}},{interval:{...interval,observedAt:1699}},
+    {interval:{...interval,lost:5}},{interval:{...interval,expected:20}},{interval:{...interval,expected:513}},
+    {direction:{...direction,fraction:11+4}},{remoteFresh:false},{remoteEcho:true},{remoteLoss:0.08},
+    {videoFresh:false},{videoLoss:0.05},{routeReady:false},{speechHealthy:false},
+  ])assert.equal(mediaArbiter.evaluateSpeechPauseReturn({...proof,...edit}).ok,false,
+    JSON.stringify(edit,(_,v)=>typeof v==="bigint"?String(v):v));
+  assert.equal(mediaArbiter.evaluateSpeechPauseReturn({...proof,interval:null}).reason,"subscriber-window");
+  assert.equal(mediaArbiter.evaluateSpeechPauseReturn({...proof,publisher:{...publisher,received:34}}).reason,"publisher-window");
+  assert.equal(mediaArbiter.evaluateSpeechPauseReturn({...proof,localWindow:null}).reason,"local-window");
+  assert.equal(mediaArbiter.evaluateSpeechPauseReturn({...proof,scope:{...scope,receiver:"foreign"}}).reason,"pause-owner");
+});
+
+// Replay the measured 5–8% receiver windows, not a forged clean report.
+// Current publisher receipts are distinct and independently timestamped.
+function recoveryReceipt(s, config = {}) {
+  const serial = Math.floor(s.now / 1000), raw = Math.round(s.remoteLoss * 256);
+  const at=s.now-100;
+  const direction = {serial, fraction:10, observedAt:at, receivedAt:s.now-10};
+  const interval={serial, expected:50, lost:2, observedAt:at};
+  return {version:8,flowing:12,at:s.now-20,publisherGeneration:config.generation??1n,publisherEpoch:1n,
+    publisherMotion:{sent:38,received:config.publisher??37,since:s.now-850,at:s.now-100},
+    merge:{publisherGeneration:config.generation??1n,publisherEpoch:1n,reportSerial:config.serial??serial,
+      raw,merged:raw,heldSerial:0,observedAt:s.now-110},
+    ...(config.direction===false?{}:{directional:direction,audioInterval:interval})};
+}
+function recoverySpeech(s, lost, received, concealed, remote=5/256, videoLoss=0) {
+  s.remoteLoss=remote;s.remoteLost+=Math.max(0,Math.round(remote*50));
+  s.videoLoss=videoLoss;s.videoLost+=Math.max(0,Math.round(videoLoss*50));
+  s.localLost=(s.localLost||0)+lost;s.aIn+=received-50;s.concealed+=Math.round(concealed*480);
+  s.responses=(s.responses||0)+1;s.e2ee.openedVideo+=9;
+}
+
+await check("R22 previously short or overlapping publisher evidence cannot rearm against a new packetization rate",async()=>{
+  const scope={track:{},sender:{},pair:"p",repair:null,audioSender:"a",videoSender:"v",parameterEpoch:1,generation:1n,epoch:1n};
+  function floor(now, sent, previous=null, packetMs=20, packetsPerSecond=50){
+    const pm={sent,received:sent,since:now-850,at:now-100};
+    const receipt={version:8,publisherMotion:pm,publisherGeneration:1n,publisherEpoch:1n,
+      merge:{reportSerial:now/1000,heldSerial:0,raw:5,merged:5,publisherGeneration:1n,publisherEpoch:1n,observedAt:now-110}};
+    return mediaArbiter.advancePublisherFloor({previous,previousAt:now-1000,now,scope,receipt,
+      report:mediaArbiter.readPublisherReport({receipt,now,routeSince:0,remoteLoss:5/256,fresh:true,echo:false}),
+      delivery:mediaArbiter.readPublisherDelivery({now,routeSince:0,publisherMotion:pm}),rtt:.1,packetMs,packetsPerSecond,
+      cameraActive:true,speechHealthy:true,wireOk:true,concealmentOk:true,routeConnected:true,
+      receive:{exact:true,elapsed:1000,ratio:.04},localOk:true,remoteOk:true,freshPlayout:true,
+      queuePressure:false,lossUncertain:false,concealedPct:4,discarded:0,remoteFresh:true,remoteEcho:false,
+      remoteLoss:5/256,videoFresh:true,videoLoss:0,severeLossTicks:0,veto:null});
+  }
+  const short=floor(1000,17),full=floor(1000,38);
+  assert.equal(short.next.fullMotionWindow,false);assert.equal(full.next.fullMotionWindow,true);
+  const local=(at)=>({receiver:"r",recovery:{from:at-1000,at}});
+  const inputs=(prior,next)=>({previous:prior.next,current:next.next,priorPlayout:local(1000),playout:local(2000),
+    directWrite:true,advancingWrite:next.advancingWrite,videoFresh:true,videoLoss:0});
+  assert.equal(mediaArbiter.rearmMeasuredSpeechBoundary(inputs(short,floor(2000,17,short.next,60,17))),false);
+  assert.equal(mediaArbiter.rearmMeasuredSpeechBoundary(inputs(full,floor(2000,17,full.next,60,17))),true);
+  const overlap=inputs(full,floor(2000,17,full.next,60,17));overlap.current={...overlap.current,window:{...overlap.current.window,since:800}};
+  assert.equal(mediaArbiter.rearmMeasuredSpeechBoundary(overlap),false);
+});
+
+await check("R22 existing camera can rearm its one-shot local boundary only after independent current speech windows",async()=>{
+  for(const mode of ["two-windows","one-window","cached-report","receiver-change","publisher-epoch","real-adverse","queue"]){
+    const s=makeHarness(285000);s.rtt=.101;s.responses=1;
+    let config={direction:false};
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.responses++;s.e2ee.openedVideo+=9;});
+    s.c.ucrRtpReceipt=()=>recoveryReceipt(s,config);
+    await s.step(2,st=>recoverySpeech(st,1,49,3));
+    const q=H(s).quality;
+    assert.equal(q.videoCapBps,24000,mode+" initial cap "+JSON.stringify({cap:q.videoCapBps,arb:q.cameraArbiter}));
+    const boundary=st=>recoverySpeech(st,4,44,7.4);
+    await s.step(1,boundary);
+    assert.equal(q.cameraArbiter.reason,"hold-loss-boundary",mode+" first one-shot "+JSON.stringify(q.cameraArbiter));
+    assert.equal(q.videoCapBps,24000);
+    await s.step(1,st=>recoverySpeech(st,3,48,3.8));
+    assert.equal(q.videoCapBps,24000);
+    if(mode!=="one-window"){
+      if(mode==="cached-report")config.serial=Math.floor(s.now/1000);
+      if(mode==="receiver-change")s.receiverId="new-speech-receiver";
+      if(mode==="publisher-epoch")config.generation=2n;
+      await s.step(1,st=>{recoverySpeech(st,3,45,6.1);if(mode==="queue")st.jbMsPerTick=350;});
+      // Restore fixture switches only for the subsequent boundary verdict.
+      if(mode==="cached-report")delete config.serial;
+      if(mode==="queue")s.jbMsPerTick=25;
+    }
+    await s.step(1,mode==="real-adverse"?st=>recoverySpeech(st,6,44,11.9):boundary);
+    if(mode==="two-windows"){
+      assert.equal(q.cameraArbiter.reason,"hold-loss-boundary",mode+" independently rearmed "+JSON.stringify(q.cameraArbiter));
+      assert.equal(q.videoCapBps,24000);
+      assert.ok(H(s).audio.lossPressure,"measured tolerance must not clear speech pressure");
+      await s.step(1,boundary);assert.equal(q.target,0,"same loss episode cannot keep renewing its credit");
+    }else{
+      assert.notEqual(q.cameraArbiter.reason,"hold-loss-boundary",mode+" cannot rearm");
+      if(mode==="real-adverse")assert.equal(q.target,0,"actual speech harm remains hard stop");
+    }
+  }
+});
+
+await check("R22 a proven previously admitted speech-paused camera can return on a new full duplex observation",async()=>{
+  for(const mode of ["verified","observed-high","missing-subscriber","stale-subscriber","wrong-subscriber","publisher-deficit","publisher-epoch","receiver-change","off-on","queue","true-adverse","no-wire"]){
+    const s=makeHarness(285000);s.rtt=.181;s.responses=1;
+    let config={direction:false};
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.responses++;s.e2ee.openedVideo+=9;});
+    s.c.ucrRtpReceipt=()=>{
+      const r=recoveryReceipt(s,config);
+      if(mode==="stale-subscriber"&&r.directional){r.directional.observedAt=s.now-1300;r.audioInterval.observedAt=s.now-1300;}
+      if(mode==="wrong-subscriber"&&r.audioInterval){r.audioInterval.serial++;}
+      return r;
+    };
+    await s.step(2,st=>recoverySpeech(st,1,49,3));
+    const q=H(s).quality;assert.equal(q.videoCapBps,24000,mode+" initial cap "+JSON.stringify({cap:q.videoCapBps,arb:q.cameraArbiter}));
+    // Real local loss/NetEq damage is not a rounding allowance. A camera
+    // must pause even on a generously budgeted healthy publisher.
+    if(mode==="observed-high")config.publisher=35;
+    await s.step(1,st=>mode==="observed-high"?recoverySpeech(st,4,44,8.43,8/256,14/256):recoverySpeech(st,6,44,11.87,8/256,.055));
+    assert.equal(q.target,0,mode+" must protect speech before any recovery");
+    if(mode==="observed-high")config.publisher=36;
+    config.direction=mode!=="missing-subscriber";
+    if(mode==="publisher-deficit")config.publisher=32;
+    if(mode==="publisher-epoch")config.generation=2n;
+    if(mode==="receiver-change")s.receiverId="new-speech-receiver";
+    if(mode==="off-on"){let intent=false;s.c.ucrNativeCameraIntent=()=>intent;await s.c.window.__ucrApplyNativeCameraIntent();intent=true;await s.c.window.__ucrApplyNativeCameraIntent();}
+    await s.step(1,st=>{
+      recoverySpeech(st,mode==="true-adverse"?6:2,mode==="true-adverse"?44:50,mode==="true-adverse"?11.87:3.45,mode==="observed-high"?15/256:5/256);
+      if(mode==="queue")st.jbMsPerTick=350;
+      if(mode==="no-wire")st.bwe=35000;
+    });
+    if(mode==="verified"||mode==="observed-high"){
+      assert.equal(q.target,1,"verified full post-pause local and publisher window + new receiver report must restore the owned picture "+JSON.stringify(q.cameraArbiter));
+      assert.ok(q.videoCapBps>0&&q.videoCapBps<=24000);
+      assert.equal(q.cadenceProof?.wirePlan?.share,0.8);
+      assert.equal(q.cadenceProof?.wirePlan?.fits,true);
+      assert.ok(H(s).audio.lossPressure,"return must not clear the original speech hold");
+      assert.equal(q.cameraArbiter.speechPauseReturn,true);
+      await s.step(1,st=>recoverySpeech(st,6,44,11.87));
+      assert.equal(q.target,0,"a real subsequent harmful window must still stop the camera");
+      assert.equal(q.cameraArbiter.speechPauseReturn,false,"the spent proof is not an admission latch");
+    }else assert.equal(q.target,0,mode+" cannot accelerate return "+JSON.stringify(q.cameraArbiter));
+  }
+});
+
 await check("R20 V8 newer downstream transport recovery authorizes one camera hold without treating speech as clean",async()=>{
   for(const mode of ["live","missing","wrong-serial","foreign-epoch","stale","partial","local-harm","real-uplink-loss","repeat"]){
     const s=makeHarness(348489);
