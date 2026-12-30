@@ -3418,7 +3418,7 @@ function ucrStartNativeRtpHealth(pc){
     const deliveryEvidence=mediaArbiter.readPublisherDelivery({
       now,routeSince:repaired?repaired.at:null,routeMatches:!repaired||repaired.pairId===selectedPairId,
       publisherMotion:receipt?.publisherMotion,motionIngress:receipt?.motionIngress,
-      fastIngress:receipt?.fast,fallback:motion,
+      fastIngress:receipt?.fast,fallback:motion,partial:receipt?.motionSample,
     });
     const motionOverhead=2*8*Math.max(160,health.voice.overheadBytes??160);
     const boundedMotionTrack=pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
@@ -4424,7 +4424,9 @@ function ucrStartNativeRtpHealth(pc){
       Number.isInteger(partialPublisher.sent)&&partialPublisher.sent>0&&Number.isInteger(partialPublisher.received)&&
       partialPublisher.received<=partialPublisher.sent&&partialPublisher.received/partialPublisher.sent>=0.92;
     const verifiedReceiptGap=canonicalFlowing&&quality===1&&qualityVideoCap===startupCameraBps&&canonicalVeto==="motion-sample"&&
-      missingPublisher&&noCurrentPartialDeficit&&canonicalTransportOk&&cur.pair==="succeeded"&&
+      (missingPublisher&&noCurrentPartialDeficit||deliveryEvidence.transitionGap&&receipt?.version>=7&&
+         typeof receipt.publisherGeneration==="bigint"&&typeof receipt.publisherEpoch==="bigint")&&
+       canonicalTransportOk&&cur.pair==="succeeded"&&
       repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&repaired!==verifiedReceiptHoldRepair&&
       prev?.routeTransition&&now>=repaired.at&&now-repaired.at<=1500&&now-prev.at>=700&&now-prev.at<=1500&&
       cur.audioSender===prev?.audioSender&&cur.videoSender&&cur.videoSender===prev?.videoSender&&

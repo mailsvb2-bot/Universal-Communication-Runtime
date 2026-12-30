@@ -158,7 +158,7 @@ export function evaluateCameraObservationContext({pair, dtls, ice, pairChanged, 
 // missing data from a measured deficit; never infer subscriber playout from
 // publisher ingress. All consumers use the same validated packet interval.
 export function readPublisherDelivery({now, routeSince = null, publisherMotion,
-    motionIngress, fastIngress, fallback, routeMatches = true}) {
+    motionIngress, fastIngress, fallback, partial, routeMatches = true}) {
   const valid = sample => routeMatches && !!sample && Number.isFinite(now) &&
     Number.isFinite(sample.at) && sample.at <= now && now - sample.at <= 450 &&
     (routeSince === null || Number.isFinite(routeSince) && Number.isFinite(sample.since) &&
@@ -171,7 +171,22 @@ export function readPublisherDelivery({now, routeSince = null, publisherMotion,
   const [source, sample] = primary ?? (valid(fallback) ? ["fallback", fallback] : ["missing", null]);
   const publisherCurrent = valid(publisherMotion) && publisherMotion.sent >= 12 &&
     publisherMotion.received <= publisherMotion.sent && publisherMotion.received / publisherMotion.sent >= 0.92;
-  return Object.freeze({source, sample, measured: !!sample,
+  // A fresh aggregate can straddle the verified route boundary without
+  // measuring current-route delivery. Never promote it to a valid sample.
+  // Only a bounded, clean post-boundary partial can classify that gap as
+  // continuous; callers may spend existing one-shot retention, not admission.
+  const observations = [publisherMotion, motionIngress, fastIngress, fallback].filter(Boolean);
+  const bounded = value => Number.isFinite(value?.since) && Number.isFinite(value.at) &&
+    value.since < value.at && value.at <= now && now - value.at <= 450 &&
+    Number.isInteger(value.sent) && value.sent >= 8 &&
+    Number.isInteger(value.received) && value.received <= value.sent && value.received / value.sent >= 0.92;
+  const overlaps = value => bounded(value) && value.since < routeSince && value.at >= routeSince &&
+    value.at - value.since >= 400 && value.at - value.since <= 1500;
+  const transitionGap = routeMatches && Number.isFinite(routeSince) && !sample &&
+    observations.some(overlaps) && observations.every(value => Number.isFinite(value.at) &&
+      (value.at < routeSince || overlaps(value))) && bounded(partial) && partial.since >= routeSince &&
+    partial.at - partial.since >= 150 && partial.at - partial.since <= 450;
+  return Object.freeze({source, sample, measured: !!sample, transitionGap: !!transitionGap,
     ratio: sample ? sample.received / sample.sent : null,
     primaryRatio: primary ? Math.min(1, primary[1].received / primary[1].sent) : null,
     publisherCurrent, losslessPublisher: publisherCurrent && publisherMotion.received === publisherMotion.sent,

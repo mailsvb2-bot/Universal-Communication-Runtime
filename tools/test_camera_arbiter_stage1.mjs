@@ -3050,7 +3050,7 @@ await check("R21 an admitted clean residual picture must not fall through the 24
 });
 
 await check("R21 first verified route can retain a paid old picture through a missing publisher interval, not a deficit",async()=>{
-  for(const mode of ["missing","deficit","partial-deficit","malformed","no-consent","wrong-route","old-proof","local-harm","changed-sender","off","recovered-next","repeated"]){
+  for(const mode of ["missing","deficit","partial-deficit","malformed","no-consent","wrong-route","old-proof","local-harm","changed-sender","off","recovered-next","repeated","mixed","mixed-repeat","mixed-no-partial","mixed-deficit","mixed-stale","mixed-partial-deficit","mixed-partial-crossing"]){
     const s=makeHarness(270000);s.rtt=.181;s.responses=1;
     await s.c.window.__ucrApplyNativeCameraIntent(null,true);
     await s.step(2,st=>{s.e2ee.openedVideo+=9;});
@@ -3060,9 +3060,12 @@ await check("R21 first verified route can retain a paid old picture through a mi
     s.c.restarting=false;
     s.pc.__ucrRecoveredPath={at:s.now-400,pairId:mode==="wrong-route"?"old":"p",kind:"handover"};
     if(mode==="old-proof")s.pc.__ucrRecoveredPath.at=s.now-2000;
+    if(mode.startsWith("mixed"))s.pc.__ucrRecoveredPath.at=s.now+372;
     s.c.ucrRtpReceipt=()=>({version:8,flowing:12,at:s.now,publisherGeneration:1n,publisherEpoch:1n,
       ...(mode==="deficit"||mode==="malformed"?{publisherMotion:{sent:38,received:mode==="deficit"?30:40,since:s.now-500,at:s.now-100}}:{}),
-      ...(mode==="partial-deficit"?{motionSample:{sent:13,received:11,since:s.now-400,at:s.now-100}}:{})});
+      ...(mode==="partial-deficit"?{motionSample:{sent:13,received:11,since:s.now-400,at:s.now-100}}:{}),
+      ...(mode.startsWith("mixed")?{publisherMotion:{sent:38,received:mode==="mixed-deficit"?30:36,since:s.now-942,at:s.now-(mode==="mixed-stale"?451:200)},
+        ...(mode==="mixed-no-partial"?{}:{motionSample:{sent:12,received:mode==="mixed-partial-deficit"?10:12,since:s.now-(mode==="mixed-partial-crossing"?700:386),at:s.now-186}})}:{})});
     if(mode==="changed-sender"){
       const stats=s.pc.getStats;s.pc.getStats=async()=>{const r=await stats();r.get("ov").id="different";return r;};
     }
@@ -3076,15 +3079,16 @@ await check("R21 first verified route can retain a paid old picture through a mi
       if(mode==="local-harm")st.jbMsPerTick=350;};
     await s.step(1,current);
     const q=H(s).quality;
-    if(mode==="missing"||mode==="repeated"||mode==="recovered-next"){
+    if(mode==="missing"||mode==="repeated"||mode==="recovered-next"||mode==="mixed"||mode==="mixed-repeat"){
       assert.equal(q.target,1,mode+" "+JSON.stringify(q.cameraArbiter));
       assert.equal(q.videoCapBps,24000);
       assert.equal(q.cadenceProof.wirePlan.fits,true);
       if(mode==="recovered-next")s.c.ucrRtpReceipt=()=>({version:8,flowing:12,at:s.now,publisherGeneration:1n,publisherEpoch:1n,
         publisherMotion:{sent:38,received:37,since:s.now-800,at:s.now-100}});
+      if(mode==="mixed-repeat"){const held=s.c.ucrRtpReceipt();s.c.ucrRtpReceipt=()=>held;}
       await s.step(1,current);
       assert.notEqual(q.cameraArbiter.reason,"hold-verified-receipt-gap","one old-camera window cannot rearm");
-      assert.equal(q.target,mode==="recovered-next"?1:0,"return must follow independently recovered receipt, not prior grace");
+      assert.equal(q.target,mode==="recovered-next"||mode==="mixed"?1:0,mode+" return must follow independently recovered receipt, not prior grace");
     }else{
       assert.notEqual(q.cameraArbiter?.reason,"hold-verified-receipt-gap",mode);
       assert.equal(q.target,0,mode+" must not preserve the camera");
