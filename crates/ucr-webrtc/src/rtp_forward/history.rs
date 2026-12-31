@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Weak, atomic::Ordering},
+    sync::{Arc, Mutex, Weak, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -1489,6 +1489,108 @@ fn audio_downlink_congested(
         )
 }
 
+type AudioNackLeg = (String, Arc<RtpEndpoint>, LegStamp);
+
+enum AudioNackSnapshot {
+    Poisoned,
+    Leg(Option<AudioNackLeg>),
+}
+
+/// Snapshot the audio publisher and stamp, then drop the history lock before
+/// reading publisher loss. `Poisoned` means the history mutex was poisoned.
+fn snapshot_audio_nack_leg(
+    kind: RtpRouteKind,
+    history: &Mutex<PacketHistory>,
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+) -> AudioNackSnapshot {
+    if kind != RtpRouteKind::Audio {
+        return AudioNackSnapshot::Leg(None);
+    }
+    let Ok(history) = history.lock() else {
+        return AudioNackSnapshot::Poisoned;
+    };
+    AudioNackSnapshot::Leg(history.publisher(endpoint).and_then(|(id, owner)| {
+        route_allowed(&id, &owner, subscriber, endpoint, kind).then(|| {
+            let stamp = history.stamp(&owner, endpoint);
+            (id, owner, stamp)
+        })
+    }))
+}
+
+fn collect_uplink_video_nack_misses(history: &PacketHistory, seqs: &[u16]) -> Vec<u16> {
+    let mut uplink_misses = Vec::new();
+    for &seq in seqs {
+        let slot = usize::from(seq) % RTP_HISTORY_SLOTS;
+        let stored =
+            matches!(&history.slots[slot], Some(sent) if sent.packet.header.sequence_number == seq);
+        let padding = history.padding_gaps[slot] == Some(seq);
+        if !stored
+            && !padding
+            && let Some(publisher_seq) = history.numbering.unmap_seq(seq)
+        {
+            uplink_misses.push(publisher_seq);
+        }
+    }
+    uplink_misses
+}
+
+async fn write_selected_nack_repairs(
+    kind: RtpRouteKind,
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    source: Option<&(String, Arc<RtpEndpoint>)>,
+    stamp: LegStamp,
+    resend: Vec<webrtc::rtp::packet::Packet>,
+    flow: &super::RepairFlow,
+) {
+    let deadline = kind
+        .is_video()
+        .then(|| tokio::time::Instant::now() + RTP_VISUAL_REPAIR_BATCH_TIMEOUT);
+    let mut resend = resend.into_iter();
+    while let Some(packet) = resend.next() {
+        // Deferred packets were selected from bounded history but never
+        // submitted to the writer or quota meter, so they are not write failures.
+        // Their existing short cooldown has elapsed by the next batch.
+        if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            flow.deferred_budget
+                .fetch_add(1 + resend.len() as u64, Ordering::Relaxed);
+            break;
+        }
+        let Some((id, owner)) = source else {
+            break;
+        };
+        if write_subscriber_repair(
+            (id, owner),
+            (subscriber, endpoint),
+            kind,
+            stamp,
+            &packet,
+            deadline,
+            None,
+        )
+        .await
+        .is_none()
+        {
+            break;
+        }
+    }
+}
+
+fn audio_nack_repair_congested(
+    kind: RtpRouteKind,
+    snapshot: Option<&AudioNackLeg>,
+    congested_snapshot: bool,
+    id: &str,
+    owner: &Arc<RtpEndpoint>,
+    stamp: LegStamp,
+) -> bool {
+    kind == RtpRouteKind::Audio
+        && snapshot.is_none_or(|(pid, powner, pstamp)| {
+            pid != id || !Arc::ptr_eq(powner, owner) || *pstamp != stamp || congested_snapshot
+        })
+}
+
 /// NACK selection, charging and repair stay within one continuous feedback epoch.
 pub(super) async fn serve_subscriber_nack(
     kind: RtpRouteKind,
@@ -1508,18 +1610,10 @@ pub(super) async fn serve_subscriber_nack(
     // `transmitted_audio_provenance`, in loss-then-history order. Snapshot the
     // audio leg, drop the history lock, then read congestion so NACK handling
     // cannot invert that order.
-    let audio_congestion = if kind == RtpRouteKind::Audio {
-        match history.lock() {
-            Ok(history) => history.publisher(endpoint).and_then(|(id, owner)| {
-                route_allowed(&id, &owner, subscriber, endpoint, kind).then(|| {
-                    let stamp = history.stamp(&owner, endpoint);
-                    (id, owner, stamp)
-                })
-            }),
-            Err(_) => return,
-        }
-    } else {
-        None
+    let AudioNackSnapshot::Leg(audio_congestion) =
+        snapshot_audio_nack_leg(kind, history, subscriber, endpoint)
+    else {
+        return;
     };
     let congested_snapshot = audio_congestion.as_ref().is_some_and(|(id, owner, stamp)| {
         audio_downlink_congested(kind, (id, owner), (subscriber, endpoint), *stamp, now_ms())
@@ -1543,15 +1637,14 @@ pub(super) async fn serve_subscriber_nack(
                 // A stamp or publisher change between the snapshot and this
                 // lock means the congestion read is stale. Fail closed so
                 // audio repair cannot outrun a congested subscriber.
-                let congested = kind == RtpRouteKind::Audio
-                    && audio_congestion
-                        .as_ref()
-                        .map_or(true, |(pid, powner, pstamp)| {
-                            pid != id
-                                || !Arc::ptr_eq(powner, owner)
-                                || *pstamp != stamp
-                                || congested_snapshot
-                        });
+                let congested = audio_nack_repair_congested(
+                    kind,
+                    audio_congestion.as_ref(),
+                    congested_snapshot,
+                    id,
+                    owner,
+                    stamp,
+                );
                 let repair = history
                     .answer_nack_for_kind_with_congestion(kind, &seqs, now, restart, congested);
                 // Subscriber video NACKs the SFU cannot answer because the
@@ -1559,17 +1652,7 @@ pub(super) async fn serve_subscriber_nack(
                 // subscriber-leg sequence back into the current publisher
                 // stream numbering. Padding gaps are excluded.
                 if kind == RtpRouteKind::Video && repair.2.history_miss > 0 {
-                    for &seq in &seqs {
-                        let slot = usize::from(seq) % RTP_HISTORY_SLOTS;
-                        let stored = matches!(&history.slots[slot], Some(sent) if sent.packet.header.sequence_number == seq);
-                        let padding = history.padding_gaps[slot] == Some(seq);
-                        if !stored
-                            && !padding
-                            && let Some(publisher_seq) = history.numbering.unmap_seq(seq)
-                        {
-                            uplink_misses.push(publisher_seq);
-                        }
-                    }
+                    uplink_misses = collect_uplink_video_nack_misses(&history, &seqs);
                 }
                 if repair.1 && kind.is_video() {
                     // Keep this evidence pending if the PLI is
@@ -1586,37 +1669,16 @@ pub(super) async fn serve_subscriber_nack(
     };
     let flow = &endpoint.flow[kind.index()].repair;
     flow.record_selection(counts);
-    let deadline = kind
-        .is_video()
-        .then(|| tokio::time::Instant::now() + RTP_VISUAL_REPAIR_BATCH_TIMEOUT);
-    let mut resend = resend.into_iter();
-    while let Some(packet) = resend.next() {
-        // Deferred packets were selected from bounded history but never
-        // submitted to the writer or quota meter, so they are not write failures.
-        // Their existing short cooldown has elapsed by the next batch.
-        if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
-            flow.deferred_budget
-                .fetch_add(1 + resend.len() as u64, Ordering::Relaxed);
-            break;
-        }
-        let Some((id, owner)) = source.as_ref() else {
-            break;
-        };
-        if write_subscriber_repair(
-            (id, owner),
-            (subscriber, endpoint),
-            kind,
-            stamp,
-            &packet,
-            deadline,
-            None,
-        )
-        .await
-        .is_none()
-        {
-            break;
-        }
-    }
+    write_selected_nack_repairs(
+        kind,
+        subscriber,
+        endpoint,
+        source.as_ref(),
+        stamp,
+        resend,
+        flow,
+    )
+    .await;
     if !uplink_misses.is_empty()
         && let Some((_, owner)) = source.as_ref()
         && endpoint_is_current(subscriber, endpoint)
