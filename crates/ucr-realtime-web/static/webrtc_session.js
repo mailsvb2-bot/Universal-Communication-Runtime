@@ -6845,16 +6845,25 @@ function ucrStartNativeRtpHealth(pc){
       // Require a previously responsive pair, three continuous windows of
       // unanswered checks and independent evidence of a failing send path.
       const tick=pathTicks.at(-1);
-      tick.uplinkSuspect=cur.pair==="in-progress"&&!health.pairChanged&&!restarting&&
+      const uplinkBase=!health.pairChanged&&!restarting&&
         cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
         lastConsentAt>0&&cur.resp===prev.resp&&elapsed>=500&&elapsed<=2000&&
         health.audio.freshPlayout&&cur.aOut>prev.aOut&&cur.sealedAudioBytes>prev.sealedAudioBytes;
+      tick.uplinkSuspect=cur.pair==="in-progress"&&uplinkBase;
+      // Chrome 161+ keeps candidate-pair state "succeeded" while RFC 7675
+      // consent checks go unanswered. Track unanswered checks separately and
+      // require no flowing SFU audio receipt so a saturated-but-flowing queue
+      // cannot trigger a false ICE restart.
+      tick.uplinkSucceededQuiet=cur.pair==="succeeded"&&uplinkBase&&!(receipt?.flowing>0);
       tick.bwe=cur.bwe;
       tick.unanswered=Number.isFinite(cur.checks)&&Number.isFinite(prev.checks)?Math.max(0,cur.checks-prev.checks):0;
       const checks=pathTicks.slice(-3);
-      const consentStalled=checks.length===3&&checks.every(t=>t.uplinkSuspect)&&now-lastConsentAt>=2500&&
-        (checks.reduce((n,t)=>n+t.unanswered,0)>=2||
-          (checks[0].bwe>0&&Number.isFinite(cur.bwe)&&cur.bwe<=checks[0].bwe*0.8));
+      const unansweredChecks=checks.reduce((n,t)=>n+t.unanswered,0);
+      const consentStalled=checks.length===3&&now-lastConsentAt>=2500&&(
+        (checks.every(t=>t.uplinkSuspect)&&
+          (unansweredChecks>=2||
+            (checks[0].bwe>0&&Number.isFinite(cur.bwe)&&cur.bwe<=checks[0].bwe*0.8)))||
+        (checks.every(t=>t.uplinkSuspect||t.uplinkSucceededQuiet)&&unansweredChecks>=2));
       const receiptStalled=receipt?.windows>=1&&receipt.quietMs>=1700&&
         cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
         cur.aOut-prev.aOut>=8&&health.audio.freshPlayout&&cur.oA>prev.oA&&
