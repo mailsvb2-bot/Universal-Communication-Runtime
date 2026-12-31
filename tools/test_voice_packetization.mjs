@@ -236,13 +236,13 @@ check("wire overflow and standing-queue drain switch immediately without resetti
     smoothedSpeechLoss:0.05,remoteLoss:0.05,audioOnly:true,transportHeaderBytes:56
   });
   assert.equal(t2.apply,40,"streak survives budget-fit -> constrained-budget transition");
-  // Standing queue drain switches immediately to 60 ms even when BWE is still high
+  // Wire overflow at 20 ms switches immediately to 60 ms when audioOnly is true
   const drain=mediaArbiter.stepVoicePacketization(null,{
-    now:3000,bwe:200000,overheadBytes:130,currentPtime:20,opusBps:24000,baseAudioBps:24000,
-    smoothedSpeechLoss:0,remoteLoss:0,standingQueueDrain:true,transportHeaderBytes:56
+    now:3000,bwe:64000,overheadBytes:124,currentPtime:20,opusBps:24000,baseAudioBps:24000,
+    smoothedSpeechLoss:0,remoteLoss:0,audioOnly:true,transportHeaderBytes:50
   });
-  assert.equal(drain.apply,60,"standingQueueDrain switches immediately to 60 ms");
-  assert.equal(drain.reason,"standing-queue-drain");
+  assert.equal(drain.apply,60,"wire overflow switches immediately to 60 ms");
+  assert.equal(drain.reason,"wire-budget");
   // Residual NetEq queuePressure while draining at 60 ms does not snap back to 20 ms
   const hold=mediaArbiter.stepVoicePacketization(null,{
     now:4000,bwe:200000,overheadBytes:130,currentPtime:60,opusBps:16000,baseAudioBps:24000,

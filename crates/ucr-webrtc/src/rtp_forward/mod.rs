@@ -67,7 +67,8 @@ use history::{
 };
 use twcc::{
     CompoundNackEvidence, TwccEntry, TwccLedger, observe_subscriber_twcc, serve_twcc_audio_repair,
-    serve_twcc_video_repair, twcc_audio_repair_enabled, twcc_enabled, write_subscriber_rtp,
+    serve_twcc_video_repair, twcc_audio_repair_enabled, twcc_enabled, twcc_video_repair_enabled,
+    write_subscriber_rtp,
 };
 
 /// Re-check canonical routing authority this often per publisher track.
@@ -740,6 +741,10 @@ fn now_ms() -> u64 {
     u64::try_from(EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+fn now_us() -> u64 {
+    u64::try_from(EPOCH.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
 fn key(session_id: &SessionId) -> String {
     session_id.as_opaque().as_str().to_owned()
 }
@@ -1132,7 +1137,10 @@ async fn serve_subscriber_rtcp(
         if wants_keyframe && endpoint_is_current(&subscriber, &endpoint) {
             relay_keyframe_request_to_publishers_of(&subscriber, &endpoint, kind).await;
         }
-        if !twcc_video_repairs.is_empty() && endpoint_is_current(&subscriber, &endpoint) {
+        if twcc_video_repair_enabled()
+            && !twcc_video_repairs.is_empty()
+            && endpoint_is_current(&subscriber, &endpoint)
+        {
             serve_twcc_video_repair(&subscriber, &endpoint, &twcc_video_repairs).await;
         }
         if twcc_audio_repair_enabled()

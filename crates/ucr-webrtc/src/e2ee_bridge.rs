@@ -655,6 +655,16 @@ pub(crate) struct DownlinkRecoveryInterval {
     pub(crate) age_ms: u16,
 }
 
+/// Subscriber-leg TWCC congestion estimate (V9). Carries bottleneck drain
+/// capacity, queuing delay, and TWCC loss fraction so an unimpaired publisher
+/// adapts to downstream congestion within ~250 ms instead of waiting 5 s for RR.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DownlinkCongestionEstimate {
+    pub(crate) cap_bps: u32,
+    pub(crate) queue_delay_ms: u16,
+    pub(crate) loss_fraction: u8,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AudioReceiptProvenance {
     pub(crate) generation: u64,
@@ -670,6 +680,7 @@ pub(crate) struct AudioReceiptProvenance {
     pub(crate) audio_interval: Option<(u16, u16)>,
     pub(crate) publisher_motion: Option<PublisherMotionInterval>,
     pub(crate) downlink_recovery: Option<DownlinkRecoveryInterval>,
+    pub(crate) downlink_congestion: Option<DownlinkCongestionEstimate>,
 }
 
 pub(crate) struct AudioReceipts {
@@ -858,7 +869,7 @@ fn audio_receipt_payload(
         return None;
     }
     match mode {
-        6..=8 => {
+        6..=9 => {
             let provenance = provenance?;
             let base =
                 audio_receipt_epoch_wire(sample, received, quiet_ms, provenance, proof_only)?;
@@ -869,9 +880,13 @@ fn audio_receipt_payload(
             if mode == 7 {
                 return Some(Bytes::copy_from_slice(&motion));
             }
-            Some(Bytes::copy_from_slice(&audio_receipt_wire_v8(
-                motion,
-                provenance.downlink_recovery,
+            let v8 = audio_receipt_wire_v8(motion, provenance.downlink_recovery, proof_only);
+            if mode == 8 {
+                return Some(Bytes::copy_from_slice(&v8));
+            }
+            Some(Bytes::copy_from_slice(&audio_receipt_wire_v9(
+                v8,
+                provenance.downlink_congestion,
                 proof_only,
             )))
         }
@@ -915,6 +930,7 @@ fn audio_receipt_hint(data: &[u8]) -> Option<u8> {
         b"UCRMON06" => Some(6),
         b"UCRMON07" => Some(7),
         b"UCRMON08" => Some(8),
+        b"UCRMON09" => Some(9),
         _ => None,
     }
 }
@@ -1077,6 +1093,26 @@ fn audio_receipt_wire_v8(
         wire[103..105].copy_from_slice(&row.expected.to_be_bytes());
         wire[105..107].copy_from_slice(&row.duration_ms.to_be_bytes());
         wire[107..109].copy_from_slice(&row.age_ms.to_be_bytes());
+    }
+    wire
+}
+
+/// V9 preserves V8 and appends subscriber-leg TWCC downlink congestion
+/// evidence (capacity cap, queuing delay, loss) on periodic samples.
+fn audio_receipt_wire_v9(
+    base: [u8; 109],
+    congestion: Option<DownlinkCongestionEstimate>,
+    proof_only: bool,
+) -> [u8; 117] {
+    let mut wire = [0; 117];
+    wire[..109].copy_from_slice(&base);
+    wire[..8].copy_from_slice(b"UCRRTP09");
+    let _ = proof_only;
+    if let Some(row) = congestion {
+        wire[109] = 1;
+        wire[110..114].copy_from_slice(&row.cap_bps.to_be_bytes());
+        wire[114..116].copy_from_slice(&row.queue_delay_ms.to_be_bytes());
+        wire[116] = row.loss_fraction;
     }
     wire
 }
@@ -3143,6 +3179,7 @@ mod audio_receipt_version_tests {
             audio_interval: None,
             publisher_motion: None,
             downlink_recovery: None,
+            downlink_congestion: None,
         };
         let absent = audio_receipt_wire_v3(5, 80, 31, proof);
         let clean = audio_receipt_wire_v3(
@@ -3225,6 +3262,34 @@ mod audio_receipt_version_tests {
     }
 
     #[test]
+    fn v9_downlink_congestion_preserves_v8_bytes_and_encodes_cap() {
+        assert_eq!(audio_receipt_hint(b"UCRMON09"), Some(9));
+        let mut base = [0; 109];
+        base[..8].copy_from_slice(b"UCRRTP08");
+        base[100] = 42;
+        let est = DownlinkCongestionEstimate {
+            cap_bps: 54_000,
+            queue_delay_ms: 140,
+            loss_fraction: 13,
+        };
+        let wire = audio_receipt_wire_v9(base, Some(est), false);
+        assert_eq!(&wire[..8], b"UCRRTP09");
+        assert_eq!(&wire[8..109], &base[8..]);
+        assert_eq!(wire[109], 1);
+        assert_eq!(
+            u32::from_be_bytes(wire[110..114].try_into().unwrap()),
+            54_000
+        );
+        assert_eq!(u16::from_be_bytes(wire[114..116].try_into().unwrap()), 140);
+        assert_eq!(wire[116], 13);
+        assert_eq!(
+            &audio_receipt_wire_v9(base, Some(est), true)[109..],
+            &wire[109..]
+        );
+        assert_eq!(&audio_receipt_wire_v9(base, None, false)[109..], &[0; 8]);
+    }
+
+    #[test]
     fn v5_video_interval_uses_opaque_counts_and_preserves_every_v4_field() {
         assert_eq!(audio_receipt_hint(b"UCRMON05"), Some(5));
         assert_eq!(audio_receipt_hint(b"UCRMON05extra"), None);
@@ -3246,6 +3311,7 @@ mod audio_receipt_version_tests {
             audio_interval: None,
             publisher_motion: None,
             downlink_recovery: None,
+            downlink_congestion: None,
         };
         let base = audio_receipt_wire_v4(5, 80, 31, provenance);
         let modern = audio_receipt_wire_v5(base, provenance.video);
@@ -3281,6 +3347,7 @@ mod audio_receipt_version_tests {
             audio_interval: Some((20, 0)),
             publisher_motion: None,
             downlink_recovery: None,
+            downlink_congestion: None,
         };
         let base = audio_receipt_wire_v5(audio_receipt_wire_v4(5, 80, 31, provenance), None);
         assert_eq!(
@@ -3327,6 +3394,7 @@ mod audio_receipt_version_tests {
             audio_interval: None,
             publisher_motion: None,
             downlink_recovery: None,
+            downlink_congestion: None,
         };
         let modern = audio_receipt_wire_v4(5, 80, 31, proof);
         let legacy = audio_receipt_wire_v3(5, 80, 31, proof);

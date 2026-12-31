@@ -25,7 +25,7 @@ use super::{
     SubscriberWritePolicy,
     feedback::{AudioDownlinkFeedback, BoxedFuture, InterceptorResult, RtpWriterArc},
     history::{valid_history_leg, write_subscriber_repair},
-    now_ms, subscriber_media_write,
+    now_ms, now_us, subscriber_media_write,
 };
 
 // Trial-only diagnostics: no new receiver-loss authority. Transport-wide
@@ -35,11 +35,17 @@ pub(super) const TWCC_URI: &str =
 pub(super) const TWCC_TICKET: usize = usize::MAX - 73;
 pub(super) const TWCC_SLOTS: usize = 1024;
 pub(super) const TWCC_TTL_MS: u64 = 1500;
+// Canonical subscriber-leg TWCC transport feedback (matching publisher-leg
+// configure_twcc_receiver_only). Trial repairs remain opt-in below.
 pub(super) fn twcc_enabled() -> bool {
+    true
+}
+pub(super) fn twcc_video_repair_enabled() -> bool {
     std::env::var("UCR_NATIVE_TWCC_DIAGNOSTICS").as_deref() == Ok("1")
 }
 pub(super) fn twcc_audio_repair_enabled() -> bool {
-    twcc_enabled() && std::env::var("UCR_NATIVE_TWCC_AUDIO_REPAIR").as_deref() == Ok("1")
+    twcc_video_repair_enabled()
+        && std::env::var("UCR_NATIVE_TWCC_AUDIO_REPAIR").as_deref() == Ok("1")
 }
 
 #[derive(Default)]
@@ -48,11 +54,337 @@ pub(super) struct TwccLedger {
     pub(super) entries: HashMap<u16, TwccEntry>,
     pub(super) feedback_watermark: Option<(u8, u32)>,
     pub(super) clean_audio: Option<TwccCleanRun>,
+    pub(super) congestion: DownlinkCongestionEstimator,
+}
+
+#[derive(Clone, Copy)]
+struct TwccAckSample {
+    rx_us: i64,
+    wire_bytes: u16,
+    received: bool,
+    queue_delay_ms: u16,
+    at_ms: u64,
+}
+
+/// Physics-based subscriber-leg congestion estimator driven by TWCC arrival
+/// timestamps and loss. When a bottleneck queue builds (`queue_delay_ms >= 60`)
+/// or TWCC loss appears (`>= 5%`), the measured receive rate (`acked_bps`)
+/// directly equals the bottleneck drain capacity.
+pub(super) type TransportLegKey = ((u64, u64), (u64, u64));
+
+#[derive(Default)]
+pub(super) struct DownlinkCongestionEstimator {
+    leg: Option<TransportLegKey>,
+    last_ref_us: Option<i64>,
+    unwrapped_ref_us: i64,
+    min_owd_rel_us: Option<i64>,
+    min_owd_at_ms: u64,
+    samples: VecDeque<TwccAckSample>,
+    cap_bps: Option<u32>,
+    queue_delay_ms: u16,
+    loss_fraction: u8,
+    last_congested_ms: u64,
+    last_observed_ms: u64,
+    last_ramp_ms: u64,
+}
+
+const TWCC_REF_WRAP_US: i64 = (1_i64 << 24) * 64_000;
+const TWCC_CONGESTION_WINDOW_MS: u64 = 600;
+const TWCC_MIN_ACK_SPAN_US: i64 = 120_000;
+const TWCC_MIN_CAP_BPS: u32 = 16_000;
+const TWCC_CLEAR_CAP_BPS: u32 = 500_000;
+/// Below this per-subscriber downlink capacity estimate, voice (Opus + E2EE +
+/// transport overhead) plus minimum camera cannot coexist without queueing;
+/// Loop 2 pauses forwarding video to that congested subscriber while keeping
+/// audio flowing uninterrupted (other subscribers are unaffected).
+const TWCC_VIDEO_PAUSE_CAP_BPS: u32 = 80_000;
+
+impl DownlinkCongestionEstimator {
+    fn reset_for(&mut self, leg: TransportLegKey) {
+        *self = Self {
+            leg: Some(leg),
+            ..Self::default()
+        };
+    }
+
+    fn unwrap_ref_us(&mut self, reference_time: u32) -> i64 {
+        let ref_us = i64::from(reference_time) * 64_000;
+        match self.last_ref_us {
+            None => {
+                self.last_ref_us = Some(ref_us);
+                self.unwrapped_ref_us = ref_us;
+                ref_us
+            }
+            Some(prev) => {
+                let mut diff = ref_us - prev;
+                if diff < -(TWCC_REF_WRAP_US / 2) {
+                    diff += TWCC_REF_WRAP_US;
+                } else if diff > TWCC_REF_WRAP_US / 2 {
+                    diff -= TWCC_REF_WRAP_US;
+                }
+                self.last_ref_us = Some(ref_us);
+                self.unwrapped_ref_us = self.unwrapped_ref_us.saturating_add(diff);
+                self.unwrapped_ref_us
+            }
+        }
+    }
+
+    fn record_sample(
+        &mut self,
+        unwrapped_ref: i64,
+        tx_us: u64,
+        wire_bytes: u16,
+        event: Option<i64>,
+        now: u64,
+    ) {
+        let Some(delta_us) = event else {
+            self.samples.push_back(TwccAckSample {
+                rx_us: 0,
+                wire_bytes,
+                received: false,
+                queue_delay_ms: 0,
+                at_ms: now,
+            });
+            return;
+        };
+        let rx_us = unwrapped_ref.saturating_add(delta_us);
+        let owd_rel = rx_us.saturating_sub(i64::try_from(tx_us).unwrap_or(i64::MAX));
+        let min_owd = match self.min_owd_rel_us {
+            None => {
+                self.min_owd_rel_us = Some(owd_rel);
+                self.min_owd_at_ms = now;
+                owd_rel
+            }
+            Some(prev_min) if owd_rel <= prev_min => {
+                self.min_owd_rel_us = Some(owd_rel);
+                self.min_owd_at_ms = now;
+                owd_rel
+            }
+            Some(prev_min) => {
+                let drift_ms = now.saturating_sub(self.min_owd_at_ms);
+                if drift_ms > 15_000 {
+                    let step = i64::try_from((drift_ms - 15_000).min(1_000)).unwrap_or(0) * 1_000;
+                    let adjusted = prev_min.saturating_add(step).min(owd_rel);
+                    self.min_owd_rel_us = Some(adjusted);
+                    self.min_owd_at_ms = now.saturating_sub(15_000);
+                    adjusted
+                } else {
+                    prev_min
+                }
+            }
+        };
+        let q_ms = u16::try_from(
+            owd_rel
+                .saturating_sub(min_owd)
+                .max(0)
+                .saturating_div(1_000)
+                .min(60_000),
+        )
+        .unwrap_or(u16::MAX);
+        self.samples.push_back(TwccAckSample {
+            rx_us,
+            wire_bytes,
+            received: true,
+            queue_delay_ms: q_ms,
+            at_ms: now,
+        });
+    }
+
+    fn update_congestion(&mut self, now: u64) {
+        let total = self.samples.len();
+        let lost = self.samples.iter().filter(|s| !s.received).count();
+        let loss_u8 = if total >= 8 {
+            u8::try_from((lost.saturating_mul(256) / total).min(255)).unwrap_or(255)
+        } else {
+            0
+        };
+        let mut recent_q: Vec<u16> = self
+            .samples
+            .iter()
+            .rev()
+            .filter(|s| s.received)
+            .take(5)
+            .map(|s| s.queue_delay_ms)
+            .collect();
+        let median_q = if recent_q.is_empty() {
+            0
+        } else {
+            recent_q.sort_unstable();
+            recent_q[recent_q.len() / 2]
+        };
+        self.queue_delay_ms = median_q;
+        self.loss_fraction = loss_u8;
+
+        let acked_bps = self.acked_wire_bps();
+        if median_q >= 45 || loss_u8 >= 13 {
+            self.last_congested_ms = now;
+            // Only when the queue is non-empty (median_q >= 40 ms) does acked_bps
+            // equal the physical bottleneck drain rate; when the queue is empty,
+            // acked_bps is merely the sender's current rate (never ratchet cap down
+            // to a low speech rate).
+            let base = if median_q >= 40 {
+                acked_bps
+            } else {
+                self.cap_bps.or(acked_bps)
+            };
+            if let Some(rate) = base {
+                let factor: u64 = if median_q >= 120 || loss_u8 >= 26 {
+                    85
+                } else {
+                    92
+                };
+                let target = u32::try_from((u64::from(rate) * factor) / 100)
+                    .unwrap_or(u32::MAX)
+                    .max(TWCC_MIN_CAP_BPS);
+                match self.cap_bps {
+                    None => {
+                        self.cap_bps = Some(target);
+                        self.last_ramp_ms = now;
+                    }
+                    Some(prev) if now.saturating_sub(self.last_ramp_ms) >= 500 => {
+                        self.cap_bps = Some(prev.midpoint(target).max(TWCC_MIN_CAP_BPS));
+                        self.last_ramp_ms = now;
+                    }
+                    Some(_) => {}
+                }
+            }
+        } else if let Some(prev) = self.cap_bps
+            && median_q < 30
+            && loss_u8 == 0
+        {
+            // True AIMD recovery: never abruptly clear cap_bps to unlimited while
+            // a bottleneck may still be active. Ramp +20%/s (or jump to clean
+            // acked_bps if the link is already carrying more cleanly) until
+            // reaching TWCC_CLEAR_CAP_BPS.
+            let clean_ms = now.saturating_sub(self.last_congested_ms);
+            if prev >= TWCC_CLEAR_CAP_BPS {
+                self.cap_bps = None;
+            } else if clean_ms >= 1_500 && now.saturating_sub(self.last_ramp_ms) >= 1_000 {
+                let ramped = u32::try_from((u64::from(prev) * 120) / 100).unwrap_or(u32::MAX);
+                let next = acked_bps.map_or(ramped, |a| ramped.max(a));
+                self.cap_bps = (next < TWCC_CLEAR_CAP_BPS).then_some(next);
+                self.last_ramp_ms = now;
+            }
+        }
+    }
+
+    pub(super) fn observe_report(
+        &mut self,
+        leg: TransportLegKey,
+        reference_time: u32,
+        events: &[(u64, u16, Option<i64>)],
+        now: u64,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        if self.leg != Some(leg) {
+            self.reset_for(leg);
+        }
+        let unwrapped_ref = self.unwrap_ref_us(reference_time);
+        for &(tx_us, wire_bytes, event) in events {
+            self.record_sample(unwrapped_ref, tx_us, wire_bytes, event, now);
+        }
+        while self.samples.len() > 128
+            || self
+                .samples
+                .front()
+                .is_some_and(|s| now.saturating_sub(s.at_ms) > TWCC_CONGESTION_WINDOW_MS)
+        {
+            self.samples.pop_front();
+        }
+        self.last_observed_ms = now;
+        self.update_congestion(now);
+    }
+
+    fn acked_wire_bps(&self) -> Option<u32> {
+        // Measure the active receive burst from the newest packet backwards
+        // (up to 350 ms), breaking on >150 ms silence/DTX gaps so idle time
+        // never underestimates physical bottleneck drain capacity.
+        let mut newest_rx: Option<i64> = None;
+        let mut prev_rx: i64 = 0;
+        let mut oldest_rx: i64 = 0;
+        let mut count: usize = 0;
+        let mut bytes: u64 = 0;
+        for s in self.samples.iter().rev() {
+            if !s.received {
+                continue;
+            }
+            match newest_rx {
+                None => {
+                    newest_rx = Some(s.rx_us);
+                    prev_rx = s.rx_us;
+                    oldest_rx = s.rx_us;
+                    bytes = bytes.saturating_add(u64::from(s.wire_bytes));
+                    count = 1;
+                }
+                Some(newest) => {
+                    if prev_rx.saturating_sub(s.rx_us) > 150_000
+                        || newest.saturating_sub(s.rx_us) > 350_000
+                    {
+                        break;
+                    }
+                    // Exclude the oldest boundary packet's bytes (N-1 intervals).
+                    prev_rx = s.rx_us;
+                    oldest_rx = s.rx_us;
+                    if count > 0 {
+                        bytes = bytes.saturating_add(u64::from(s.wire_bytes));
+                    }
+                    count += 1;
+                }
+            }
+        }
+        // Subtract the oldest packet's bytes so bytes matches the span between
+        // oldest_rx and newest_rx.
+        if let Some(oldest_sample) = self
+            .samples
+            .iter()
+            .rev()
+            .filter(|s| s.received)
+            .nth(count.saturating_sub(1))
+        {
+            bytes = bytes.saturating_sub(u64::from(oldest_sample.wire_bytes));
+        }
+        let span_us = newest_rx?.saturating_sub(oldest_rx);
+        if count < 4 || span_us < TWCC_MIN_ACK_SPAN_US {
+            return None;
+        }
+        let bps = u128::from(bytes)
+            .saturating_mul(8_000_000)
+            .checked_div(u128::try_from(span_us).ok()?)?;
+        Some(u32::try_from(bps.min(u128::from(u32::MAX))).unwrap_or(u32::MAX))
+    }
+
+    pub(super) fn should_pause_video(&self, leg: TransportLegKey, now: u64) -> bool {
+        if self.leg != Some(leg) || now.saturating_sub(self.last_congested_ms) > 1_500 {
+            return false;
+        }
+        self.cap_bps
+            .is_some_and(|cap| cap < TWCC_VIDEO_PAUSE_CAP_BPS)
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        leg: TransportLegKey,
+        now: u64,
+    ) -> Option<crate::e2ee_bridge::DownlinkCongestionEstimate> {
+        if self.leg != Some(leg) || now.saturating_sub(self.last_observed_ms) > 8_000 {
+            return None;
+        }
+        let cap_bps = self.cap_bps?;
+        Some(crate::e2ee_bridge::DownlinkCongestionEstimate {
+            cap_bps,
+            queue_delay_ms: self.queue_delay_ms,
+            loss_fraction: self.loss_fraction,
+        })
+    }
 }
 
 pub(super) struct TwccEntry {
     pub(super) ticket: usize,
     pub(super) at: u64,
+    pub(super) tx_us: u64,
+    pub(super) wire_bytes: u16,
     pub(super) kind: RtpRouteKind,
     source: Weak<RtpEndpoint>,
     pub(super) stamp: LegStamp,
@@ -169,11 +501,14 @@ impl TwccLedger {
         // Bounded one-peer ring. Remove old slots with deterministic replacement.
         self.entries
             .remove(&twcc_seq(ticket.wrapping_sub(TWCC_SLOTS)));
+        let wire_bytes = u16::try_from(packet.payload.len().saturating_add(40)).unwrap_or(u16::MAX);
         self.entries.insert(
             seq,
             TwccEntry {
                 ticket,
                 at,
+                tx_us: now_us(),
+                wire_bytes,
                 kind,
                 source: Arc::downgrade(source),
                 stamp,
@@ -242,12 +577,24 @@ impl TwccLedger {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn mark_wire(&mut self, ticket: usize, seq: u16) {
         if let Some(row) = self.entries.get_mut(&twcc_seq(ticket))
             && row.ticket == ticket
             && row.rtp_seq == seq
         {
             row.wire = true;
+        }
+    }
+
+    pub(super) fn mark_wire_timed(&mut self, ticket: usize, seq: u16, tx_us: u64, wire_bytes: u16) {
+        if let Some(row) = self.entries.get_mut(&twcc_seq(ticket))
+            && row.ticket == ticket
+            && row.rtp_seq == seq
+        {
+            row.wire = true;
+            row.tx_us = tx_us;
+            row.wire_bytes = wire_bytes;
         }
     }
 
@@ -306,18 +653,19 @@ pub(super) fn twcc_seq(ticket: usize) -> u16 {
     u16::try_from(ticket & usize::from(u16::MAX)).unwrap_or_default()
 }
 
-pub(super) fn twcc_statuses(report: &TransportLayerCc) -> Option<Vec<bool>> {
+pub(super) fn twcc_packet_events(report: &TransportLayerCc) -> Option<Vec<Option<i64>>> {
     let count = usize::from(report.packet_status_count);
     if count == 0 || count > TWCC_SLOTS {
         return None;
     }
-    let mut statuses = Vec::with_capacity(count);
+    let mut events = Vec::with_capacity(count);
     let mut deltas = report.recv_deltas.iter();
+    let mut cum_delta_us: i64 = 0;
     for chunk in &report.packet_chunks {
         let symbols = match chunk {
             PacketStatusChunk::RunLengthChunk(row) => {
                 let size = usize::from(row.run_length);
-                if size == 0 || size > count - statuses.len() {
+                if size == 0 || size > count - events.len() {
                     return None;
                 }
                 vec![row.packet_status_symbol; size]
@@ -332,7 +680,7 @@ pub(super) fn twcc_statuses(report: &TransportLayerCc) -> Option<Vec<bool>> {
                 if row.symbol_list.len() != maximum {
                     return None;
                 }
-                let size = (count - statuses.len()).min(row.symbol_list.len());
+                let size = (count - events.len()).min(row.symbol_list.len());
                 if size == 0 {
                     return None;
                 }
@@ -340,22 +688,28 @@ pub(super) fn twcc_statuses(report: &TransportLayerCc) -> Option<Vec<bool>> {
             }
         };
         for symbol in symbols {
-            let received = match symbol {
-                SymbolTypeTcc::PacketNotReceived => false,
+            let event = match symbol {
+                SymbolTypeTcc::PacketNotReceived => None,
                 SymbolTypeTcc::PacketReceivedSmallDelta
                 | SymbolTypeTcc::PacketReceivedLargeDelta => {
-                    if deltas.next()?.type_tcc_packet != symbol {
+                    let delta = deltas.next()?;
+                    if delta.type_tcc_packet != symbol {
                         return None;
                     }
-                    true
+                    cum_delta_us = cum_delta_us.saturating_add(delta.delta);
+                    Some(cum_delta_us)
                 }
-                // No timestamp is not sufficient for this diagnostic.
                 SymbolTypeTcc::PacketReceivedWithoutDelta => return None,
             };
-            statuses.push(received);
+            events.push(event);
         }
     }
-    (statuses.len() == count && deltas.next().is_none()).then_some(statuses)
+    (events.len() == count && deltas.next().is_none()).then_some(events)
+}
+
+#[cfg(test)]
+pub(super) fn twcc_statuses(report: &TransportLayerCc) -> Option<Vec<bool>> {
+    twcc_packet_events(report).map(|ev| ev.into_iter().map(|e| e.is_some()).collect())
 }
 
 #[derive(Default)]
@@ -468,6 +822,51 @@ fn record_current_camera_twcc_timing(
     current
 }
 
+fn take_report_entries(
+    ledger: &mut TwccLedger,
+    report: &TransportLayerCc,
+    events: Vec<Option<i64>>,
+    now: u64,
+) -> Vec<(TwccEntry, bool)> {
+    if !ledger.accept_report(report, now) {
+        return Vec::new();
+    }
+    let mut congestion_events: Vec<(u64, u16, Option<i64>)> = Vec::new();
+    let mut congestion_leg: Option<TransportLegKey> = None;
+    let taken: Vec<_> = events
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, event)| {
+            let offset = u16::try_from(i).ok()?;
+            let Some(entry) = ledger.take(report.base_sequence_number.wrapping_add(offset), now)
+            else {
+                ledger.clean_audio = None;
+                return None;
+            };
+            let received = event.is_some();
+            ledger.observe_clean_audio(&entry, received);
+            if entry.nonempty {
+                let entry_leg = (entry.stamp.generations, entry.stamp.epoch);
+                if congestion_leg.is_none() {
+                    congestion_leg = Some(entry_leg);
+                }
+                if congestion_leg == Some(entry_leg) {
+                    congestion_events.push((entry.tx_us, entry.wire_bytes, event));
+                }
+            }
+            Some((entry, received))
+        })
+        .collect();
+    if let Some(leg) = congestion_leg
+        && !congestion_events.is_empty()
+    {
+        ledger
+            .congestion
+            .observe_report(leg, report.reference_time, &congestion_events, now);
+    }
+    taken
+}
+
 pub(super) fn observe_subscriber_twcc_with_context(
     subscriber: &str,
     endpoint: &Arc<RtpEndpoint>,
@@ -479,7 +878,7 @@ pub(super) fn observe_subscriber_twcc_with_context(
     let Some(ledger) = endpoint.twcc.as_ref() else {
         return TwccObservation::default();
     };
-    let Some(statuses) = twcc_statuses(report) else {
+    let Some(events) = twcc_packet_events(report) else {
         if let Ok(mut ledger) = ledger.lock() {
             ledger.clean_audio = None;
         }
@@ -489,26 +888,7 @@ pub(super) fn observe_subscriber_twcc_with_context(
     let entries = ledger
         .lock()
         .ok()
-        .map(|mut ledger| {
-            if !ledger.accept_report(report, now) {
-                return Vec::new();
-            }
-            statuses
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, received)| {
-                    let offset = u16::try_from(i).ok()?;
-                    let Some(entry) =
-                        ledger.take(report.base_sequence_number.wrapping_add(offset), now)
-                    else {
-                        ledger.clean_audio = None;
-                        return None;
-                    };
-                    ledger.observe_clean_audio(&entry, received);
-                    Some((entry, received))
-                })
-                .collect::<Vec<_>>()
-        })
+        .map(|mut ledger| take_report_entries(&mut ledger, report, events, now))
         .unwrap_or_default();
     let mut candidate: Option<TwccEntry> = None;
     let mut video_repairs: Vec<TwccEntry> = Vec::new();
@@ -586,11 +966,26 @@ pub(super) async fn write_subscriber_rtp(
     endpoint: &Arc<RtpEndpoint>,
     stamp: LegStamp,
 ) -> RtpWriteOutcome {
+    let now = now_ms();
+    if kind == RtpRouteKind::Video
+        && let Some(ledger) = endpoint.twcc.as_ref()
+        && ledger.lock().ok().is_some_and(|l| {
+            l.congestion
+                .should_pause_video((stamp.generations, stamp.epoch), now)
+        })
+    {
+        return RtpWriteOutcome {
+            accepted: true,
+            transmitted: false,
+            timed_out: false,
+            twcc_ticket: None,
+        };
+    }
     let ticket = source
         .zip(endpoint.twcc.as_ref())
         .and_then(|((source, revision), ledger)| {
             ledger.lock().ok().map(|mut ledger| {
-                let ticket = ledger.reserve(kind, source, stamp, packet, now_ms());
+                let ticket = ledger.reserve(kind, source, stamp, packet, now);
                 ledger.mark_primary(ticket, revision);
                 ticket
             })
@@ -640,18 +1035,20 @@ impl webrtc::interceptor::RTPWriter for TwccWireWriter {
     {
         Box::pin(async move {
             let result = self.inner.write(packet, attributes).await;
-            if result.as_ref().is_ok_and(|bytes| *bytes > 0)
+            if let Ok(bytes) = &result
+                && *bytes > 0
                 && let Some(ticket) = attributes.get(&TWCC_TICKET).copied()
                 && packet
                     .header
                     .get_extension(self.ext)
-                    .is_some_and(|bytes| bytes.as_ref() == twcc_seq(ticket).to_be_bytes())
+                    .is_some_and(|ext_bytes| ext_bytes.as_ref() == twcc_seq(ticket).to_be_bytes())
                 && let Some((_, weak)) = self.feedback.0.get()
                 && let Some(endpoint) = weak.upgrade()
                 && let Some(ledger) = &endpoint.twcc
                 && let Ok(mut ledger) = ledger.lock()
             {
-                ledger.mark_wire(ticket, packet.header.sequence_number);
+                let wire_bytes = u16::try_from(bytes.saturating_add(28)).unwrap_or(u16::MAX);
+                ledger.mark_wire_timed(ticket, packet.header.sequence_number, now_us(), wire_bytes);
                 RTP_TWCC_WRITTEN.fetch_add(1, Ordering::Relaxed);
             }
             result
@@ -804,5 +1201,70 @@ pub(super) async fn serve_twcc_video_repair(
         {
             RTP_TWCC_VIDEO_REPAIR_WRITTEN.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod congestion_tests {
+    use super::*;
+
+    fn stamp(generation: u64) -> TransportLegKey {
+        ((generation, 1), (1, 1))
+    }
+
+    #[test]
+    fn downlink_congestion_estimates_bottleneck_capacity_and_recovers() {
+        let mut est = DownlinkCongestionEstimator::default();
+        let leg = stamp(1);
+        // Baseline: 5 packets at 20 ms spacing, 200 B each, 0 ms queuing delay.
+        let base_events: Vec<_> = (0..5_u64)
+            .map(|i| {
+                (
+                    1_000_000 + i * 20_000,
+                    200_u16,
+                    Some((i * 20_000).cast_signed()),
+                )
+            })
+            .collect();
+        est.observe_report(leg, 16, &base_events, 1_000);
+        assert!(est.snapshot(leg, 1_000).is_none());
+
+        // Bottleneck at 64 kbps (8 B/ms): packets sent at 20 ms spacing (200 B),
+        // received at 25 ms spacing (200 B / 25 ms = 64 kbps), queue builds +100 ms.
+        let mut q_events = Vec::new();
+        for i in 0..10_u64 {
+            let tx_us = 1_200_000 + i * 20_000;
+            let rx_delta = (200_000 + 80_000 + i * 25_000).cast_signed();
+            q_events.push((tx_us, 200_u16, Some(rx_delta)));
+        }
+        est.observe_report(leg, 16, &q_events, 1_450);
+        let snap = est.snapshot(leg, 1_450).expect("congestion cap expected");
+        assert!(snap.queue_delay_ms >= 80, "queue={}", snap.queue_delay_ms);
+        assert!(
+            (45_000..=66_000).contains(&snap.cap_bps),
+            "cap_bps={} should track ~64k drain rate",
+            snap.cap_bps
+        );
+
+        // Route change resets estimator immediately.
+        let new_leg = stamp(2);
+        assert!(est.snapshot(new_leg, 1_450).is_none());
+
+        // Sustained clean drained delivery ramps cap via AIMD and clears once wide.
+        for step in 1..=14_u64 {
+            let t = 1_450 + step * 1_000;
+            let clean: Vec<_> = (0..5)
+                .map(|i| {
+                    let tx_us = t * 1_000 + i * 20_000;
+                    let rx_delta = ((t - 1_000) * 1_000 + i * 20_000).cast_signed();
+                    (tx_us, 200_u16, Some(rx_delta))
+                })
+                .collect();
+            est.observe_report(leg, 16, &clean, t);
+        }
+        assert!(
+            est.snapshot(leg, 6_450).is_none(),
+            "cap should clear after clean recovery"
+        );
     }
 }

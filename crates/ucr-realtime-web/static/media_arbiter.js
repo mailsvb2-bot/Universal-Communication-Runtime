@@ -549,7 +549,6 @@ export function selectVoicePacketization({
   smoothedSpeechLoss = null, remoteLoss = smoothedSpeechLoss, localLossPressure = false,
   queuePressure = false, sinceRepairMs = Infinity, arbiterMode = Mode.BASE,
   hasActiveCamera = false, wasRemoteCollapse = false, allowSharing = true, remoteDownlinkCollapsed = false,
-  standingQueueDrain = false,
   transportHeaderBytes = VOICE_HEADER_BYTES,
 }) {
   if (!Number.isFinite(bwe) || bwe <= 0 || !Number.isFinite(overheadBytes) || overheadBytes < 0 ||
@@ -558,7 +557,6 @@ export function selectVoicePacketization({
   }
   if (arbiterMode === Mode.RURAL_SLIDE_05FPS) return {targetPtime: 60, reason: "rural-slides"};
   if (remoteDownlinkCollapsed) return {targetPtime: 60, reason: "remote-downlink-collapse"};
-  if (standingQueueDrain) return {targetPtime: 60, reason: "standing-queue-drain"};
   const wire = pt => computeVoiceWireBps(opusBps, overheadBytes, pt, transportHeaderBytes);
   const budgetPtime = PTIMES_MS.find(pt => wire(pt) <= 0.8 * bwe) ?? 60;
   const wire20 = computeVoiceWireBps(baseAudioBps, overheadBytes, 20, transportHeaderBytes);
@@ -609,7 +607,7 @@ export function stepVoicePacketization(previous, inputs) {
     Number.isFinite(overheadBytes) && overheadBytes >= 0 &&
     Number.isFinite(opusBps) && opusBps > 0 &&
     computeVoiceWireBps(opusBps, overheadBytes, currentPtime, transportHeaderBytes) > bwe - overheadMarginBps;
-  const urgentDrain = reason === "remote-downlink-collapse" || reason === "standing-queue-drain";
+  const urgentDrain = reason === "remote-downlink-collapse";
   const neededTicks = (urgentDrain || wireOverflow) ? 1 : (shared ? 4 : 2);
   if (targetPtime > currentPtime && state.ticks >= neededTicks)
     return { state, apply: targetPtime, reason: urgentDrain ? reason : (shared ? "shared-video-budget" : "wire-budget") };
