@@ -2885,9 +2885,15 @@ function ucrStartNativeRtpHealth(pc){
     const packetMs=health.voice.budgetPtime??health.voice.ptime;
     if(!validBwe)bwe=0;
     const voiceCap=health.quality.audioCapBps??audioTierBps[0];
+    // Before the first setParameters call applies an Opus maxBitrate, Chromium
+    // reports an unconstrained default targetBitrate (~100 kbps) even though
+    // actual audio on the wire is ~24 kbps. Do not add phantom unconfigured
+    // encoder target above the planned cap before audioCapBps is applied;
+    // measuredWireBps still reserves every actual wire byte.
+    const appliedEncoderBps=Number.isFinite(health.quality.audioCapBps)?(health.voice.encoderBps||0):0;
     const reserve=cap=>typeof ucrVoiceWireBps==="function"?
       Math.max(health.voice.measuredWireBps??0,ucrVoiceWireBps(
-        Math.max(cap,health.voice.encoderBps||0),health.voice.overheadBytes??160,packetMs)):Infinity;
+        Math.max(cap,appliedEncoderBps),health.voice.overheadBytes??160,packetMs)):Infinity;
     const tierFor=!validBwe&&(detailActive||premiumActive)&&!lossWithoutBwe?quality:typeof ucrNativeTierFor==="function"?
       ucrNativeTierFor(bwe,health.voice?.overheadBytes,packetMs,Number.isFinite(health.voice.measuredWireBps)?
         Math.max(0,health.voice.measuredWireBps-(health.quality.audioUpliftWireBps||0)):health.voice.measuredWireBps)
@@ -3930,14 +3936,19 @@ function ucrStartNativeRtpHealth(pc){
     // encoding floor for this first decision. This sample never authorizes
     // return, promotion, new speech proof or a second window of grace.
     const boundary=receipt?.motionSample;
+    const primedRecvOk=!health.audio.lossPressure||
+      (!health.audio.lossUncertain&&cur.inboundPacketInterval?.exact&&
+       Number.isInteger(cur.inboundPacketInterval.received)&&Number.isInteger(cur.inboundPacketInterval.lost)&&
+       cur.inboundPacketInterval.received+cur.inboundPacketInterval.lost>0&&
+       cur.inboundPacketInterval.lost/(cur.inboundPacketInterval.received+cur.inboundPacketInterval.lost)<=0.08);
     const primedSample=!motion&&!receipt?.motionIngress&&!receipt?.publisherMotion&&!receipt?.fast&&
       !!boundary&&Number.isInteger(boundary.sent)&&boundary.sent>=8&&boundary.sent<=60&&
       boundary.since>=startupPrimeAt&&boundary.at-boundary.since>=150&&boundary.at-boundary.since<=450&&
       now>=boundary.at&&now-boundary.at<=450&&lastSentVideoAt===now&&cur.sealedVideo>prev?.sealedVideo&&
-      cur.pair==="succeeded"&&arbiterDirectWireOk&&!health.audio.lossPressure;
+      cur.pair==="succeeded"&&arbiterDirectWireOk&&primedRecvOk;
     const primedBoundary=primedSample&&(boundary.received===boundary.sent||boundary.received===boundary.sent+1)&&
       health.neteq.last?.concealedPct<5&&health.neteq.last?.discarded===0&&
-      cur.aRemoteFresh&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.03&&
+      cur.aRemoteFresh&&cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.08&&
       cur.vRemoteFresh&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.05;
     // Before the two-window aggregate exists, allow one packet of
     // sampling skew only with a separate current subscriber report and
@@ -4023,16 +4034,23 @@ function ucrStartNativeRtpHealth(pc){
     // authorize a paused camera or override an independent severe receive loss.
     const startupConcealmentHold=!canonicalConcealmentOk&&startupPlayoutWindows===1&&
       existingCamera&&quality!==0&&signals.localAudioHealthy&&!health.audio.lossPressure;
+    // Before the first local NetEq/playout window completes at startup on a
+    // high-RTT link, absence of a playout sample is not proof of local speech
+    // harm. Preserve an already-flowing startup camera (quality===null) while
+    // there is zero receive/queue/outbound pressure; never admit a paused camera.
+    const startupUnmeasuredPlayout=quality===null&&canonicalFlowing&&startupPlayoutWindows===0&&
+      !cur.inboundPacketInterval&&!health.audio.sampledNetEq&&!health.audio.freshPlayout&&
+      !health.audio.lossPressure&&!health.audio.queuePressure;
     const {valid:canonicalFresh,sample:canonicalDeliverySample,
       measured:canonicalDeliveryMeasured,ratio:canonicalDeliveryRatio}=deliveryEvidence;
     const canonicalDeliveryOk=canonicalDeliveryMeasured&&(canonicalDeliveryRatio>=0.92||handoverInProgress&&handoverDelivery);
     const canonicalLoss=cur.aRemoteLoss;
     const canonicalEcho=!!cur.aRemoteEcho||cur.aRemoteRepeatedHeld===true;
     const speechQuorum=mediaArbiter.evaluateSpeechQuorum({
-      transportOk:canonicalTransportOk,localHealthy:signals.localAudioHealthy,
+      transportOk:canonicalTransportOk,localHealthy:signals.localAudioHealthy||startupUnmeasuredPlayout,
       receiveLossRatio:canonicalRecvRatio,receivePressure:health.audio.lossPressure,
       receiveUncertain:health.audio.lossUncertain,concealmentOk:canonicalConcealmentOk,
-      startupConcealmentHold,remoteLoss:canonicalLoss,remoteEcho:canonicalEcho,severeLossTicks,
+      startupConcealmentHold:startupConcealmentHold||startupUnmeasuredPlayout,remoteLoss:canonicalLoss,remoteEcho:canonicalEcho,severeLossTicks,
       deliveryMeasured:canonicalDeliveryMeasured,deliveryRatio:canonicalDeliveryRatio,
       deliveryOk:canonicalDeliveryOk,quality,provedSpeechSpike,
     });
@@ -4048,7 +4066,7 @@ function ucrStartNativeRtpHealth(pc){
       voiceReserveBps:cameraVoiceReserve(cap),overheadPerFrameBps:2*8*Math.max(160,health.voice.overheadBytes??160)});
     const baseWireEval=mediaArbiter.evaluateBaseCameraWire({
       bwe:validBwe?bwe:0,voiceReserveBps:baseVoiceReserve,cameraBps:startupCameraBps,
-      active:existingCamera&&quality>=1,speechHealthy:canonicalSpeechHealthy,
+      active:canonicalFlowing,speechHealthy:canonicalSpeechHealthy,
     });
     const baseWireCost=baseWireEval.requiredWireBps;
     const canonicalWireRawOk=health.voice.measuredWireBps>0&&validBwe&&baseWireEval.ok;
@@ -4110,7 +4128,7 @@ function ucrStartNativeRtpHealth(pc){
     // Startup concealment hold must keep the already-encoding camera even when
     // outboundLevel is 0, and even if another speech proof is missing, but only
     // for that first unconfirmed window. It does not admit a paused camera.
-    const startupConcealmentBase=startupConcealmentHold&&canonicalFlowing;
+    const startupConcealmentBase=(startupConcealmentHold||startupUnmeasuredPlayout&&canonicalTransportOk&&canonicalRemoteOk&&canonicalWireOk)&&canonicalFlowing;
     // decision-context (stats gap, hidden document, probing, small picture,
     // audio sender identity) is absence of confirmation, not proof of harm.
     // An already-encoding base camera on a live route with healthy local and
@@ -5372,7 +5390,7 @@ function ucrStartNativeRtpHealth(pc){
       verifiedTcpReturn:cur.tcpFloorReturn===true,
       receiveHold:receiveInterruption||boundaryLossHold&&(shortProgress||pooledDelivery||newerDelivery),
       wideAdmitted:wideCadenceMode&&(higherCadenceProof||retainedHighCadence),wideFallbackCap:tierFloors[1],
-      rttMs:Number.isFinite(cur.rtt)?cur.rtt*1000:null,constrainedHold:!!constrainedHold&&target===1,constrainedReturn:!!constrainedReturn&&target===1});
+      rttMs:Number.isFinite(cur.rtt)?cur.rtt*1000:null,rttRepairAllowed:canonicalSpeechHealthy&&!canonicalSevereReceive,rttLoss:{videoLoss:cur.vRemoteLoss,speechLoss:cur.aRemoteLoss},constrainedHold:!!constrainedHold&&target===1,constrainedReturn:!!constrainedReturn&&target===1});
     if(constrainedHold&&target===1&&visualPlan.payloadBps===0){
       target=0;probing=thumbnail=false;
       if(managed)arbiterState={...arbiterState,mode:mediaArbiter.Mode.LOCKED,tier:0,cap:0,fps:0,reason:"wire-reserve"};
@@ -6309,6 +6327,19 @@ function ucrStartNativeRtpHealth(pc){
     health.voice.budgetPtime=pps===null||pps>30?20:Math.min(requested,pps>20?40:60);
     health.voice.measuredWireBps=pps!==null&&wireBytes>0&&typeof mediaArbiter.VOICE_HEADER_BYTES==="number"?
       Math.ceil((wireBytes+packets*mediaArbiter.VOICE_HEADER_BYTES)*8000/elapsed):null;
+    // Sample per-frame E2EE overhead from the same stats window BEFORE
+    // adaptNativeSender computes baseVoiceReserve, so a startup canonical-header
+    // burst (~350 B) cannot stay stale into the first steady-state compact window.
+    {
+      const n=window.__ucrNativeRtpE2ee;
+      if(n){
+        const sealed=Number(n.sealedAudio)||0,sb=Number(n.sealedAudioBytes)||0,pb=Number(n.plainAudioBytes)||0;
+        if(sealed-voice.sealed>=10&&sb>voice.sealedBytes){
+          health.voice.overheadBytes=Math.round((sb-voice.sealedBytes-(pb-voice.plainBytes))/(sealed-voice.sealed));
+          voice.sealed=sealed;voice.sealedBytes=sb;voice.plainBytes=pb;
+        }
+      }
+    }
     health.voice.encoderBps=cur.aTarget;
     if(cur.vRemoteFresh&&cur.vRemoteLoss<0.01)lastCleanVideoAt=now;
     // Applying a sender cap precedes actual DTLS/MLS media readiness. If

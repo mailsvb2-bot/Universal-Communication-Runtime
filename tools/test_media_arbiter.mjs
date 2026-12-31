@@ -377,5 +377,121 @@ for(const patch of [{publisherEpoch:4n},{reportSerial:15},{reportSerial:14},{rep
   assert.equal(advancePublisherFloor({...secondArgs,receipt,report}).pooledDelivery,false,Object.keys(patch)+":"+Object.values(patch));
 }
 assert.equal(readPublisherReport({receipt:second,now:later,routeSince,remoteLoss:15/256,fresh:true,echo:false,routeMatches:false}).currentWrite,false);
+// High-RTT 24k base camera must not fall into a 5 fps cadence where a single
+// lost video packet mathematically exceeds the 500 ms continuity envelope
+// (2 * 200 + 180 = 580 ms > 500 ms), whenever the full 75% wire ledger pays
+// for 8 fps and video loss is not severe (< 20%).
+{
+  const hiRttBudget = createCameraWireBudget({ bwe: 250000, voiceReserveBps: 105000, overheadPerFrameBps: 2560 });
+  const hiRttBase = {
+    budget: hiRttBudget, target: 1, payloadBps: 24000, baseAdmitted: true, boundedPicture: true,
+    appliedFps: 5, primedLimit: 5, rttMs: 180,
+    baseEvidence: { repairing: true, appliedFps: 5, videoLoss: 0.05, speechLoss: 0.04, moderateReceive: false },
+  };
+  const rescued = planVisualCadence(hiRttBase);
+  assert.equal(rescued.lowFps, 8, "180 ms RTT + paid 8 fps wire budget selects 8 fps rtt-repair-floor");
+  assert.equal(rescued.mode, "rtt-repair-floor");
+  assert.equal(rescued.wire.fits, true);
+
+  // 100 ms RTT at 5 fps (2 * 200 + 100 = 500 ms) has zero jitter margin and
+  // also triggers rtt-repair-floor when the 8 fps wire ledger fits.
+  const midRtt = planVisualCadence({ ...hiRttBase, rttMs: 100 });
+  assert.equal(midRtt.lowFps, 8, "100 ms RTT + paid 8 fps wire budget selects 8 fps rtt-repair-floor");
+  assert.equal(midRtt.mode, "rtt-repair-floor");
+
+  // Low RTT (40 ms) stays at 5 fps because 2 * 200 + 40 = 440 ms < 480 ms.
+  const lowRtt = planVisualCadence({ ...hiRttBase, rttMs: 40 });
+  assert.equal(lowRtt.lowFps, 5, "40 ms RTT does not trigger rtt-repair-floor");
+
+  // rttRepairAllowed=false (speech unhealthy / severe receive) must NOT retain 8 fps.
+  const speechBlocked = planVisualCadence({ ...hiRttBase, rttRepairAllowed: false });
+  assert.equal(speechBlocked.lowFps, 5, "rttRepairAllowed=false does not trigger rtt-repair-floor");
+
+  // Startup on a lossy high-RTT link before the first clean (<1%) video RR
+  // arrives (baseEvidence=null, no-encoded-progress) must still engage
+  // rtt-repair-floor via rttLoss when the 8 fps ledger fits and speech is healthy.
+  const startupNoCleanRr = planVisualCadence({
+    ...hiRttBase,
+    baseEvidence: null,
+    rttMs: 181,
+    rttLoss: { videoLoss: 51 / 256, speechLoss: 13 / 256 },
+  });
+  assert.equal(startupNoCleanRr.lowFps, 8, "startup with baseEvidence=null + rttLoss engages 8 fps rtt-repair-floor");
+  assert.equal(startupNoCleanRr.mode, "rtt-repair-floor");
+
+  // Severe video loss (>= 20%) must NOT retain 8 fps.
+  const severeVid = planVisualCadence({
+    ...hiRttBase,
+    baseEvidence: { repairing: true, appliedFps: 5, videoLoss: 0.22, speechLoss: 0.04, moderateReceive: false },
+  });
+  assert.equal(severeVid.lowFps, 5, "severe video loss >= 20% does not trigger rtt-repair-floor");
+
+  // Tight wire budget that cannot pay for 8 fps stays at 5 fps.
+  const tightHiRtt = planVisualCadence({
+    ...hiRttBase,
+    budget: createCameraWireBudget({ bwe: 170000, voiceReserveBps: 105000, overheadPerFrameBps: 2560 }),
+  });
+  assert.equal(tightHiRtt.lowFps, 5, "unpaid 8 fps wire budget stays at 5 fps");
+
+  // Hold-only ceilings (receiveHold) are never bypassed by rtt-repair-floor.
+  const heldHiRtt = planVisualCadence({ ...hiRttBase, receiveHold: true });
+  assert.equal(heldHiRtt.lowFps, 5, "receiveHold is not bypassed by rtt-repair-floor");
+}
+
+// Independent single-window publisher pooling: a single disjoint prior anchor
+// (38/36) without a new merged RR pools with a 34/38 window (70/76 >= 0.92)
+// under healthy remote speech (< 8%) and fresh video, while still rejecting
+// insufficient pooled ratio (< 92%) or severe remote loss (>= 8%).
+{
+  const singlePrev = {
+    scope: Object.freeze({ ...scope }),
+    at: now,
+    serial: 15,
+    observedAt: now - 300,
+    directWrite: false,
+    window: Object.freeze({ since: now - 900, at: now - 150, sent: 38, received: 36 }),
+    mixedAnchor: false,
+    heldSerial: 0,
+    raw: 14,
+    merged: 14,
+    sent: 38,
+    received: 36,
+  };
+  const noMergeReceipt = {
+    version: 8,
+    publisherGeneration: 1n,
+    publisherEpoch: 2n,
+    publisherMotion: { since: now + 100, at: later - 100, sent: 38, received: 34 },
+  };
+  const noMergeReport = readPublisherReport({ receipt: noMergeReceipt, now: later, routeSince, remoteLoss: 14 / 256, fresh: true, echo: false });
+  const noMergeDelivery = readPublisherDelivery({ now: later, routeSince, publisherMotion: noMergeReceipt.publisherMotion });
+  const indArgs = {
+    ...secondArgs,
+    previous: singlePrev,
+    receipt: noMergeReceipt,
+    report: noMergeReport,
+    delivery: noMergeDelivery,
+    remoteLoss: 14 / 256,
+    videoLoss: 0,
+    veto: "motion-sample",
+  };
+  assert.equal(advancePublisherFloor(indArgs).pooledDelivery, true, "single disjoint prior anchor (36/38) pools with 34/38 -> 70/76 >= 0.92");
+  assert.equal(advancePublisherFloor({ ...indArgs, remoteLoss: 21 / 256 }).pooledDelivery, false, "remoteLoss >= 8% blocks independentWindow pooling");
+  const badRatioReceipt = { ...noMergeReceipt, publisherMotion: { since: now + 100, at: later - 100, sent: 38, received: 33 } };
+  const badRatioDelivery = readPublisherDelivery({ now: later, routeSince, publisherMotion: badRatioReceipt.publisherMotion });
+  assert.equal(advancePublisherFloor({ ...indArgs, receipt: badRatioReceipt, delivery: badRatioDelivery }).pooledDelivery, false, "pooled ratio < 92% blocks independentWindow pooling");
+}
+
+// Physically flowing startup camera (active=true) uses WIRE_HEALTHY_HOLD_SHARE (0.88)
+// while a paused camera (active=false) still requires WIRE_ADMIT_SHARE (0.80).
+{
+  const flowingAt166k = evaluateBaseCameraWire({ bwe: 165824, voiceReserveBps: 111600, cameraBps: 24000, active: true, speechHealthy: true });
+  const pausedAt166k = evaluateBaseCameraWire({ bwe: 165824, voiceReserveBps: 111600, cameraBps: 24000, active: false, speechHealthy: true });
+  const lowAt150k = evaluateBaseCameraWire({ bwe: 150000, voiceReserveBps: 111600, cameraBps: 24000, active: true, speechHealthy: true });
+  assert.equal(flowingAt166k.ok, true, "flowing startup camera fits 88% share at 166 kbps");
+  assert.equal(pausedAt166k.ok, false, "paused camera still requires 80% admission share at 166 kbps");
+  assert.equal(lowAt150k.ok, false, "genuinely narrow 150 kbps link still fails 88% share");
+}
+
 console.log("PASS route-scoped publisher evidence lifecycle, immutable observations, provenance and one-shot continuity");
 }
