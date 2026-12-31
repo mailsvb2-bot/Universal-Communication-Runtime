@@ -1150,9 +1150,44 @@ pub(super) fn select_current_twcc_audio_repair(
 ) -> Option<(String, Arc<RtpEndpoint>, webrtc::rtp::packet::Packet)> {
     let source = row.source.upgrade()?;
     let kind = RtpRouteKind::Audio;
+    let (id, owner) = {
+        let history = endpoint.audio_history.lock().ok()?;
+        let (id, owner) = history.publisher(endpoint)?;
+        if !Arc::ptr_eq(&source, &owner)
+            || row.primary_revision
+                != Some(
+                    source
+                        .audio_feedback
+                        .binding_revision
+                        .load(Ordering::Acquire),
+                )
+            || !valid_history_leg(
+                &history,
+                (&id, &owner),
+                (subscriber, endpoint),
+                kind,
+                row.stamp,
+            )
+        {
+            return None;
+        }
+        (id, owner)
+    };
+    // Read publisher loss only after the subscriber history lock is released.
+    // `transmitted_audio_provenance` takes those mutexes in the opposite order.
+    let downlink_congested = super::feedback::subscriber_loss_at_least_for_stamp(
+        (&id, &owner),
+        (subscriber, endpoint),
+        kind,
+        row.stamp,
+        super::history::RTP_AUDIO_REPAIR_CONGESTED_LOSS_FRACTION,
+        now,
+    );
     let mut history = endpoint.audio_history.lock().ok()?;
-    let (id, owner) = history.publisher(endpoint)?;
-    if !Arc::ptr_eq(&source, &owner)
+    let (current_id, current_owner) = history.publisher(endpoint)?;
+    if current_id != id
+        || !Arc::ptr_eq(&current_owner, &owner)
+        || !Arc::ptr_eq(&source, &current_owner)
         || row.primary_revision
             != Some(
                 source
@@ -1162,7 +1197,7 @@ pub(super) fn select_current_twcc_audio_repair(
             )
         || !valid_history_leg(
             &history,
-            (&id, &owner),
+            (&current_id, &current_owner),
             (subscriber, endpoint),
             kind,
             row.stamp,
@@ -1170,14 +1205,6 @@ pub(super) fn select_current_twcc_audio_repair(
     {
         return None;
     }
-    let downlink_congested = super::feedback::subscriber_loss_at_least_for_stamp(
-        (&id, &owner),
-        (subscriber, endpoint),
-        kind,
-        row.stamp,
-        super::history::RTP_AUDIO_REPAIR_CONGESTED_LOSS_FRACTION,
-        now,
-    );
     let packet = history.select_twcc_audio_repair(row, now, downlink_congested)?;
     Some((id, source, packet))
 }

@@ -1504,6 +1504,26 @@ pub(super) async fn serve_subscriber_nack(
         .collect();
     RTP_SUBSCRIBER_NACKED.fetch_add(seqs.len() as u64, Ordering::Relaxed);
     let (history, _) = endpoint.outbound(kind);
+    // Publisher loss and subscriber history are also taken by
+    // `transmitted_audio_provenance`, in loss-then-history order. Snapshot the
+    // audio leg, drop the history lock, then read congestion so NACK handling
+    // cannot invert that order.
+    let audio_congestion = if kind == RtpRouteKind::Audio {
+        match history.lock() {
+            Ok(history) => history.publisher(endpoint).and_then(|(id, owner)| {
+                route_allowed(&id, &owner, subscriber, endpoint, kind).then(|| {
+                    let stamp = history.stamp(&owner, endpoint);
+                    (id, owner, stamp)
+                })
+            }),
+            Err(_) => return,
+        }
+    } else {
+        None
+    };
+    let congested_snapshot = audio_congestion.as_ref().is_some_and(|(id, owner, stamp)| {
+        audio_downlink_congested(kind, (id, owner), (subscriber, endpoint), *stamp, now_ms())
+    });
     let mut uplink_misses: Vec<u16> = Vec::new();
     let ((resend, unrecoverable, counts), source, stamp) = match history.lock() {
         Ok(mut history) => {
@@ -1520,8 +1540,18 @@ pub(super) async fn serve_subscriber_nack(
                     history.note_video_nack_timing(&seqs, stamp.epoch, rtcp_arrived_at);
                 }
                 let now = now_ms();
-                let congested =
-                    audio_downlink_congested(kind, (id, owner), (subscriber, endpoint), stamp, now);
+                // A stamp or publisher change between the snapshot and this
+                // lock means the congestion read is stale. Fail closed so
+                // audio repair cannot outrun a congested subscriber.
+                let congested = kind == RtpRouteKind::Audio
+                    && audio_congestion
+                        .as_ref()
+                        .map_or(true, |(pid, powner, pstamp)| {
+                            pid != id
+                                || !Arc::ptr_eq(powner, owner)
+                                || *pstamp != stamp
+                                || congested_snapshot
+                        });
                 let repair = history
                     .answer_nack_for_kind_with_congestion(kind, &seqs, now, restart, congested);
                 // Subscriber video NACKs the SFU cannot answer because the
