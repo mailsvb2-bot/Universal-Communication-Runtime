@@ -1514,7 +1514,7 @@ export function stepTierProbeSchedule(state, event) {
     next.failBwe = null;
     next.failRttMs = null;
     next.clearTicks = 0;
-    next.nextAt = now + baseBackoff;
+    next.nextAt = event?.graduated === false ? now : now + baseBackoff;
     return next;
   }
   if (reason === "probe-failed") {

@@ -715,4 +715,16 @@ console.log("PASS route-scoped publisher evidence lifecycle, immutable observati
   sm = stepTierProbeSchedule(sm, { reason: "visibility-resume", now: 12000 });
   assert.equal(sm.nextAt, 0);
   assert.equal(sm.lastAudioOnlyAt, 0);
+
+  // 7. Succeeded recovery probe that lifted BWE into probeFits without yet crossing
+  // regular tier-1 admission (graduated: false) must not arm a 30s lockout.
+  let rec = createTierProbeState();
+  rec = stepTierProbeSchedule(rec, { reason: "probe-started", now: 21000, durationMs: 8000, recovery: true });
+  rec = stepTierProbeSchedule(rec, { reason: "probe-succeeded", now: 30000, graduated: false });
+  assert.equal(rec.nextAt, 30000, "non-graduated succeeded recovery probe must not arm 30s lockout");
+  assert.equal(rec.failures, 0);
+  assert.equal(rec.backoffMs, 30000);
+  assert.equal(rec.recovery, false);
+  const recGrad = stepTierProbeSchedule(rec, { reason: "probe-succeeded", now: 30000, graduated: true });
+  assert.equal(recGrad.nextAt, 60000);
 }

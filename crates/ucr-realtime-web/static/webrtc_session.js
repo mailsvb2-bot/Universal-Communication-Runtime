@@ -4570,7 +4570,9 @@ function ucrStartNativeRtpHealth(pc){
       const ok=!sendPressure&&videoLossCap===4&&outboundLevel===0&&(target>=1||(tierProbe.recovery&&validBwe&&bwe>=80000));
       const peakRtt=Math.max(curRttMs??0,tierProbe.maxRttMs)||null;
       if(ok){
-        Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"probe-succeeded",now}));
+        const continueProbe=target===0&&tierProbe.recovery&&probeFits&&pathReady;
+        Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"probe-succeeded",now,graduated:target>=1}));
+        if(continueProbe){target=1;probing=true;}
       }else{
         health.quality.probeFailures++;abortProbe=true;target=0;
         Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"probe-failed",now,bwe:validBwe?bwe:null,peakRttMs:peakRtt}));
