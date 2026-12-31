@@ -772,7 +772,7 @@ export function stepArbiter(state, signals) {
   if (admission?.paused && loss >= 0.08) return stop("speech-recovery");
   // The extended slide fallback is for a proved budget stop, not for
   // downgrading an admitted 24k camera using the cold-start budget.
-  const narrow = bwe >= 60000 && (bwe <= 110000 ||
+  const narrow = bwe >= 60000 && ((bwe <= 110000 && (!admission || !admission.tier || budget < 24000)) ||
     (routeAlive && localAudioHealthy && admission?.canSlide &&
       admission.tier === 0 && admission.baseWireShortage));
   const moderate = loss >= 0.08 && loss <= 0.14 &&
@@ -1425,3 +1425,26 @@ export {
   DEFAULT_LAYER_LIMITS,
   ESCALATION_CHAIN,
 } from "./recovery_controller.js";
+
+/**
+ * Pure arbiter check: has the congestion condition that caused a prior video
+ * probe failure provably cleared (queuing RTT dropped or BWE materially rose
+ * under clean speech)? Allows clearing stale probe backoff without spamming
+ * genuinely constrained links.
+ */
+export function hasCongestionClearedSinceProbeFailure({
+  failBwe = null,
+  failRttMs = null,
+  bwe = null,
+  rttMs = null,
+  localAudioHealthy = false,
+  cleanReports = 0,
+  outboundLossLevel = 0,
+} = {}) {
+  if (!localAudioHealthy || cleanReports < 3 || outboundLossLevel !== 0) return false;
+  const rttCleared = Number.isFinite(failRttMs) && failRttMs >= 120 &&
+    Number.isFinite(rttMs) && rttMs > 0 && rttMs <= failRttMs * 0.55 && failRttMs - rttMs >= 60;
+  const bweCleared = Number.isFinite(failBwe) && failBwe > 0 &&
+    Number.isFinite(bwe) && bwe >= failBwe * 1.25 && bwe - failBwe >= 15000;
+  return rttCleared || bweCleared;
+}

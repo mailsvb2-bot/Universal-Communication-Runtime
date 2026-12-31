@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { Mode, normalizeMetrics, activeCameraConsentProof, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
   createCameraWireBudget, planVisualCadence, planConstrainedCamera, shouldRetainRepairCadence, readPublisherDelivery, readPublisherReport,
-  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard, selectVoicePacketization, computeTransportOverheadBytes, computeVoiceWireBps, UNKNOWN_TRANSPORT_HEADER_BYTES, evaluateLocalAudioHealth, shouldStartAudioOnlyRecoveryProbe } from
+  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard, selectVoicePacketization, computeTransportOverheadBytes, computeVoiceWireBps, UNKNOWN_TRANSPORT_HEADER_BYTES, evaluateLocalAudioHealth, shouldStartAudioOnlyRecoveryProbe, hasCongestionClearedSinceProbeFailure } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
 const raw = Object.freeze({
@@ -536,7 +536,8 @@ console.log("PASS route-scoped publisher evidence lifecycle, immutable observati
 {
   const base = {pairId: "p", audioSender: "a", now: 1000};
   let s = observeSpeech(null, {...base, fresh: true, echo: false, loss: 51/256, directionalSerial: 10, directionalLoss: 51/256});
-  assert.equal(s.remoteCollapse, false);
+  assert.equal(s.remoteCollapse, false, "single advancing directionalSerial must not trigger collapse");
+  assert.equal(s.directionalCollapse, false);
   // Same directionalSerial repeated (held echo) must NOT trigger collapse.
   s = observeSpeech(s, {...base, now: 2000, fresh: false, echo: true, loss: 51/256, directionalSerial: 10, directionalLoss: 51/256});
   assert.equal(s.remoteCollapse, false, "repeated held directionalSerial must not trigger collapse");
@@ -578,4 +579,17 @@ console.log("PASS route-scoped publisher evidence lifecycle, immutable observati
   assert.equal(shouldStartAudioOnlyRecoveryProbe(base), true, "64k..80k speech-only stall starts bounded recovery probe");
   assert.equal(shouldStartAudioOnlyRecoveryProbe({ ...base, bwe: 80000 }), false, "80k non-fitting path does not bypass wire check");
   assert.equal(shouldStartAudioOnlyRecoveryProbe({ ...base, probeFailures: 1, now: 36000, nextAt: 35000 }), true, "retries after backoff expires even while still below probeFits");
+}
+
+// Admitted BASE_24K camera with real wire budget >=24k must not be downgraded to SLIDE_1FPS at <=110k BWE,
+// and congestion-cleared probe backoff must release only on physical RTT drop or BWE rise under clean speech.
+{
+  const admitted108 = step(null, { bwe: 108000, availableVideoBudgetBps: 35000, admission: { tier: 1, canSlide: true } });
+  assert.equal(admitted108.mode, Mode.BASE, "admitted 24k camera fitting 108k wire budget stays in BASE_24K");
+  const starved108 = step(null, { bwe: 108000, availableVideoBudgetBps: 18000, admission: { tier: 1, canSlide: true } });
+  assert.equal(starved108.mode, Mode.SLIDE, "admitted camera without 24k wire headroom still falls back to SLIDE_1FPS");
+  assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 60000, failRttMs: 240, bwe: 62000, rttMs: 41, localAudioHealthy: true, cleanReports: 3, outboundLossLevel: 0 }), true, "RTT drop from 240ms to 41ms clears stale congestion backoff");
+  assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 50000, failRttMs: 45, bwe: 70000, rttMs: 42, localAudioHealthy: true, cleanReports: 3, outboundLossLevel: 0 }), true, "BWE rise from 50k to 70k clears stale congestion backoff");
+  assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 60000, failRttMs: 45, bwe: 62000, rttMs: 42, localAudioHealthy: true, cleanReports: 3, outboundLossLevel: 0 }), false, "unchanged constrained link respects probe backoff");
+  assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 60000, failRttMs: 240, bwe: 90000, rttMs: 41, localAudioHealthy: false, cleanReports: 3, outboundLossLevel: 0 }), false, "unhealthy speech never clears probe backoff");
 }
