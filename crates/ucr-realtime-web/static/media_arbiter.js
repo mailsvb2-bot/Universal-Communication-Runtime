@@ -266,7 +266,7 @@ export function advancePublisherFloor({previous, previousAt, now, scope, receipt
   // boundary. A held report is not new speech evidence; no conflicting
   // or replayed write can create further credit.
   const independentWindow = disjoint && !rrWrite && !mixed && receipt?.version >= 7 &&
-    previous.sent > previous.window.sent && remoteFresh && !remoteEcho &&
+    previous.sent >= 30 && remoteFresh && !remoteEcho &&
     remoteLoss !== null && remoteLoss < 0.08 && videoFresh;
   const stableHeldPool = sameFloor && receipt?.version === 8 && rrWrite.heldSerial > 0 &&
     rrWrite.heldSerial === previous.heldSerial && rrWrite.raw === previous.raw &&
@@ -745,7 +745,7 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
     motionCadence, motionCeiling = 5, motionRetainOnly, cadenceAdmission,
     moderateReceive, receiveOnly, directional, startupUnobserved,
     baseEvidence, primedLimit = 5, startupAdjustment, receiveHold, verifiedTcpReturn,
-    wideAdmitted, wideFallbackCap = 24000, rttMs = null, constrainedHold = false, constrainedReturn = false}) {
+    wideAdmitted, wideFallbackCap = 24000, rttMs = null, rttRepairAllowed = true, rttLoss = null, constrainedHold = false, constrainedReturn = false}) {
   if (constrainedHold && target === 1) {
     // Reprice after the actual Opus plan. The provisional owner choice
     // cannot spend a byte that the final framing ledger cannot cover.
@@ -808,6 +808,20 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
     if (!holdOnly && startupAdjustment) {
       const candidate = request("startup-adjustment", 0.75, 8);
       startupAdjustmentFps = candidate.fps; selected = higher(selected, candidate);
+    }
+    // On routes where 5 fps leaves no margin to recover a single lost packet
+    // within the 500 ms continuity envelope (2 * 1000 / fps + rttMs >= 480,
+    // allowing one ~20 ms decode/vsync frame of jitter), keep an admitted 24k
+    // base camera at 8 fps whenever the full wire ledger pays for it.
+    const lossObs = rttLoss ?? baseEvidence;
+    const rttLossPresent = !!lossObs &&
+      ((Number.isFinite(lossObs.videoLoss) && lossObs.videoLoss >= 0.01 && lossObs.videoLoss < 0.20) ||
+       (Number.isFinite(lossObs.speechLoss) && lossObs.speechLoss >= 0.01 && lossObs.speechLoss < 0.08 &&
+         (!Number.isFinite(lossObs.videoLoss) || lossObs.videoLoss < 0.20)));
+    if (!holdOnly && baseEligible && rttRepairAllowed && rttLossPresent && Number.isFinite(rttMs) && rttMs >= 0 &&
+        selected.fps < 8 && 2 * 1000 / selected.fps + rttMs >= 480 &&
+        budget.ledger(0.75, payload, 8).fits) {
+      selected = higher(selected, request("rtt-repair-floor", 0.75, 8));
     }
     // A receive interruption is a final ceiling, not a vote that any
     // independent promotion may override. The wide path is not a bypass.
