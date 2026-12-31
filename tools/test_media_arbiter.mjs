@@ -593,3 +593,138 @@ console.log("PASS route-scoped publisher evidence lifecycle, immutable observati
   assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 60000, failRttMs: 45, bwe: 62000, rttMs: 42, localAudioHealthy: true, cleanReports: 3, outboundLossLevel: 0 }), false, "unchanged constrained link respects probe backoff");
   assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 60000, failRttMs: 240, bwe: 90000, rttMs: 41, localAudioHealthy: false, cleanReports: 3, outboundLossLevel: 0 }), false, "unhealthy speech never clears probe backoff");
 }
+
+// Steady soak oscillation around the 24k base camera (24000/8fps <-> 24000/9fps <-> 56000/5fps).
+{
+  const { stabilizeMediaBudget } = await import("../crates/ucr-realtime-web/static/media_arbiter.js");
+  const budget = (maxBitrate, maxFramerate, scaleResolutionDownBy, active = true) => Object.freeze({
+    audio: Object.freeze({ tier: 0, maxBitrate: 24000 }),
+    camera: Object.freeze({ tier: active ? 1 : 0, active, baseMaxBitrate: maxBitrate, maxBitrate, maxFramerate, scaleResolutionDownBy }),
+    screen: Object.freeze({ tier: 1, active: false, maxBitrate: 0 }),
+    upApplied: false,
+    reasons: Object.freeze(["bounded-camera"]),
+  });
+  const shape = b => [b.camera.maxBitrate, b.camera.maxFramerate, b.camera.scaleResolutionDownBy];
+  const fps8 = budget(24000, 8, 5);
+  const fps9 = budget(24000, 9, 5);
+  const fallback = budget(56000, 5, 4);
+  const stabilityState = { pendingKey: null, pendingTicks: 0 };
+  let applied = fps9;
+  let lastChangeAt = 10000;
+  let changes = 0;
+  const cycle = [fps8, fps9, fallback, fps9];
+  for (let i = 0; i < 40; i++) {
+    const now = 11000 + i * 1000;
+    const candidate = cycle[i % cycle.length];
+    const next = stabilizeMediaBudget(applied, candidate, { now, lastChangeAt, adverse: false, stabilityState });
+    if (JSON.stringify(shape(next)) !== JSON.stringify(shape(applied))) {
+      changes++;
+      lastChangeAt = now;
+    }
+    applied = next;
+  }
+  // 12 setParameters/min is the steady limit; 40 seconds allows at most 8 changes.
+  assert.ok(changes <= 8, "steady oscillation around the 24k base camera must respect the 12/min limit, got " + changes);
+
+  const state = { pendingKey: null, pendingTicks: 0 };
+  const drop = stabilizeMediaBudget(fps9, fps8, { now: 11000, lastChangeAt: 10000, adverse: false, stabilityState: state });
+  assert.deepEqual(shape(drop), shape(fps8), "cadence reduction at the 24k base applies immediately");
+  const rise1 = stabilizeMediaBudget(fps8, fps9, { now: 12000, lastChangeAt: 11000, adverse: false, stabilityState: state });
+  assert.deepEqual(shape(rise1), shape(fps8), "first non-adverse cadence increase at 24k is held");
+  const rise2 = stabilizeMediaBudget(fps8, fps9, { now: 13000, lastChangeAt: 11000, adverse: false, stabilityState: state });
+  assert.deepEqual(shape(rise2), shape(fps8), "cadence increase at 24k waits for the 10s mode dwell");
+  const rise3 = stabilizeMediaBudget(fps8, fps9, { now: 21000, lastChangeAt: 11000, adverse: false, stabilityState: state });
+  assert.deepEqual(shape(rise3), shape(fps9), "persistent cadence increase applies after confirmation and dwell");
+
+  const wider = budget(32000, 9, 5);
+  assert.deepEqual(shape(stabilizeMediaBudget(fps9, wider, { now: 11000, lastChangeAt: 10000, adverse: false })), shape(wider),
+    "bitrate-only promotion out of 24k stays immediate");
+  assert.deepEqual(shape(stabilizeMediaBudget(wider, fps9, { now: 11000, lastChangeAt: 10000, adverse: false })), shape(fps9),
+    "bitrate-only return to 24k stays immediate");
+  assert.deepEqual(shape(stabilizeMediaBudget(fps8, fps9, { now: 11000, lastChangeAt: 10000, adverse: true })), shape(fps9),
+    "adverse state bypasses hysteresis");
+  const off = budget(12000, 3, 4, false);
+  assert.equal(stabilizeMediaBudget(fps9, off, { now: 11000, lastChangeAt: 10000, adverse: false }).camera.active, false,
+    "turning the camera off on collapse stays immediate");
+}
+
+// Canonical tierProbe scheduler: single owner for nextAt / backoffMs / failures / hadVideoPairId.
+{
+  const { createTierProbeState, stepTierProbeSchedule, TIER_PROBE_BASE_BACKOFF_MS } =
+    await import("../crates/ucr-realtime-web/static/media_arbiter.js");
+
+  // 1. Video proven + enter audio-only + probe failure doubles backoff and stores snapshot.
+  let s = createTierProbeState();
+  s = stepTierProbeSchedule(s, { reason: "video-proven", pairId: "pair-A" });
+  assert.equal(s.hadVideoPairId, "pair-A");
+  s = stepTierProbeSchedule(s, { reason: "enter-audio-only", now: 10000 });
+  assert.equal(s.lastAudioOnlyAt, 10000);
+  assert.equal(s.nextAt, 10000 + TIER_PROBE_BASE_BACKOFF_MS);
+  s = stepTierProbeSchedule(s, { reason: "probe-started", now: 20000, durationMs: 8000, recovery: true, rttMs: 180 });
+  assert.equal(s.until, 28000);
+  assert.equal(s.maxRttMs, 180);
+  s = stepTierProbeSchedule(s, { reason: "probe-failed", now: 24000, bwe: 42000, peakRttMs: 240 });
+  assert.equal(s.failures, 1);
+  assert.equal(s.backoffMs, 60000);
+  assert.equal(s.nextAt, 84000);
+  assert.equal(s.failBwe, 42000);
+  assert.equal(s.failRttMs, 240);
+
+  // 2. Congestion-cleared resets nextAt, backoffMs, and failures so a later non-failure stop cannot rearm 60 s lockout.
+  s = stepTierProbeSchedule(s, { reason: "congestion-cleared", now: 26000 });
+  assert.equal(s.nextAt, 26000);
+  assert.equal(s.backoffMs, 30000);
+  assert.equal(s.failures, 0);
+  assert.equal(s.failBwe, null);
+  assert.equal(s.failRttMs, null);
+  s = stepTierProbeSchedule(s, { reason: "enter-audio-only", now: 27000, nonFailureStop: true });
+  assert.equal(s.nextAt, 27000, "non-failure stop after cleared congestion must not rearm a 30/60 s lockout");
+
+  // 3. Pair change after proven video carries hadVideoPairId, clears stale failures, and allows immediate probe.
+  let p = createTierProbeState();
+  p = stepTierProbeSchedule(p, { reason: "video-proven", pairId: "pair-1" });
+  p = stepTierProbeSchedule(p, { reason: "probe-failed", now: 15000, bwe: 45000, peakRttMs: 300 });
+  assert.equal(p.failures, 1);
+  p = stepTierProbeSchedule(p, { reason: "pair-changed", now: 25000, oldPairId: "pair-1", newPairId: "pair-2", quality: 0 });
+  assert.equal(p.hadVideoPairId, "pair-2");
+  assert.equal(p.failures, 0, "stale probe failures from old pair must not leak onto new pair");
+  assert.equal(p.backoffMs, 30000);
+  assert.equal(p.nextAt, 25000, "no 30 s lockout on pair change when video was proven");
+
+  // 4. Pair change without prior proven video still enforces canonical 30 s initial wait when quality===0.
+  let p2 = createTierProbeState();
+  p2 = stepTierProbeSchedule(p2, { reason: "pair-changed", now: 25000, oldPairId: "pair-1", newPairId: "pair-2", quality: 0 });
+  assert.equal(p2.hadVideoPairId, null);
+  assert.equal(p2.nextAt, 55000);
+
+  // 5. Probe succeeded resets failures and backoff.
+  let ok = createTierProbeState();
+  ok = stepTierProbeSchedule(ok, { reason: "probe-failed", now: 10000, bwe: 50000, peakRttMs: 200 });
+  assert.equal(ok.failures, 1);
+  ok = stepTierProbeSchedule(ok, { reason: "probe-succeeded", now: 75000 });
+  assert.equal(ok.failures, 0);
+  assert.equal(ok.backoffMs, 30000);
+  assert.equal(ok.nextAt, 105000);
+
+  // 6. Small probe failure increments failures and doubles backoff; visibility resume clears lockout.
+  let sm = createTierProbeState();
+  sm = stepTierProbeSchedule(sm, { reason: "small-probe-failed", now: 10000, retrySmall: true });
+  assert.equal(sm.failures, 1);
+  assert.equal(sm.backoffMs, 60000);
+  assert.equal(sm.retrySmall, true);
+  sm = stepTierProbeSchedule(sm, { reason: "visibility-resume", now: 12000 });
+  assert.equal(sm.nextAt, 0);
+  assert.equal(sm.lastAudioOnlyAt, 0);
+
+  // 7. Succeeded recovery probe that lifted BWE into probeFits without yet crossing
+  // regular tier-1 admission (graduated: false) must not arm a 30s lockout.
+  let rec = createTierProbeState();
+  rec = stepTierProbeSchedule(rec, { reason: "probe-started", now: 21000, durationMs: 8000, recovery: true });
+  rec = stepTierProbeSchedule(rec, { reason: "probe-succeeded", now: 30000, graduated: false });
+  assert.equal(rec.nextAt, 30000, "non-graduated succeeded recovery probe must not arm 30s lockout");
+  assert.equal(rec.failures, 0);
+  assert.equal(rec.backoffMs, 30000);
+  assert.equal(rec.recovery, false);
+  const recGrad = stepTierProbeSchedule(rec, { reason: "probe-succeeded", now: 30000, graduated: true });
+  assert.equal(recGrad.nextAt, 60000);
+}

@@ -119,6 +119,7 @@ await check("degraded-path evidence (pure)",async()=>{
   assert.equal(c.f(Array(10).fill(0).map((_,i)=>t({inProgress:i===3}))),null,"a single in-progress tick is not degradation");
   assert.equal(c.f(Array(10).fill(t({inProgress:true,settled:false}))),null,"checks delayed by our own rate change are not path evidence");
   assert.equal(c.f(Array(10).fill(t({loss:0.15}))),"relayed-loss-15%");
+  assert.equal(c.f(Array(10).fill(0).map((_,i)=>t({loss:i<9?0.20:0}))),null,"historical relayed loss must not restart a path whose latest report is clean");
   assert.equal(c.f(Array(10).fill(t({loss:0.05}))),null);
   assert.equal(c.f(Array(10).fill(t({concealedPct:30}))),null,"concealment alone may be the REMOTE sender's uplink");
   assert.ok(c.f(Array(10).fill(0).map((_,i)=>t({concealedPct:30,inProgress:i<2}))),"concealment + own pair degrading");
@@ -736,6 +737,19 @@ await check("route switch in audio-only mode re-arms a bounded video probe",asyn
   })(st.c.peer.getStats);
   await st.step(25);assert.equal(H(st).quality.probes,0);
   await st.step(8);assert.equal(H(st).quality.probes,1);
+});
+await check("route switch in audio-only mode after proven video recovers without 30s lockout",async()=>{
+  const st=audioQueue(harness({bwe:300000}));await st.step(6);
+  assert.ok(H(st).quality.target>=1,"initial video proven on original pair");
+  await st.step(6,s=>{s.bwe=40000;s.remoteLoss=0.20;});
+  assert.equal(H(st).quality.target,0,"collapsed to audio-only");
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();m.get("t").selectedCandidatePairId="restarted";
+    m.set("restarted",m.get("p"));return m;
+  })(st.c.peer.getStats);
+  // New pair starts with GCC stalled below 80k while speech is clean.
+  await st.step(6,s=>{s.bwe=55000;s.remoteLoss=0;});
+  assert.ok(H(st).quality.probes>=1,"previously proven video call probes promptly after pair switch instead of 30s/permanent lockout");
 });
 await check("playout leaves an existing application target unchanged",async()=>{
   const st=harness(),receiver={track:{kind:"audio"},jitterBufferTarget:35};
@@ -3329,7 +3343,7 @@ await check("R15 retains only a measured live camera through modest speech loss 
 });
 
 await check("R15 current repaired route retains the already moving 24k picture under moderate independent video loss",async()=>{
-  for(const mode of ["moderate","echo-retain","missing-motion","old-motion","wrong-pair","video-severe","speech-severe","queue","sender-changed","no-frames","camera-off"]){
+  for(const mode of ["moderate","moderate-011","echo-retain","missing-motion","old-motion","wrong-pair","video-severe","speech-severe","queue","sender-changed","no-frames","camera-off"]){
     const s=audioQueue(senderWithFeedback(340570)),pc=s.c.peer;s.cameraInitiallyFlowing=true;
     const raw=pc.getStats;let sender="audio";
     pc.getStats=async()=>{const rows=await raw();Object.assign(rows.get("oa"),{id:sender,ssrc:17});
@@ -3354,15 +3368,31 @@ await check("R15 current repaired route retains the already moving 24k picture u
       if(mode!=="echo-retain"||i===0)st.remoteLost+=2;
       st.videoLoss=mode==="video-severe"?.09:8/256;st.concealed+=2400;
     });
-    if(mode==="moderate"||mode==="echo-retain"){
+    if(mode==="moderate"||mode==="moderate-011"||mode==="echo-retain"){
       assert.equal(h.quality.target,1,"moderate current path stays visible");
       assert.equal(h.quality.videoCapBps,24000);
       assert.equal(h.video.lossCap,3,"keep actual video loss ceiling");
       assert.equal(h.quality.audioCapBps,voice);
       assert.equal(h.quality.videoProbe,false);
       assert.ok(h.quality.videoFps<=5,"never raise cadence during video loss");
-      await s.step(1,st=>{st.remoteLoss=.11;st.remoteLost+=8;});
-      assert.equal(h.quality.target,0);
+      if(mode==="moderate-011"){
+        // 0.11 is below the N=50 2-sigma bound around 5% random loss:
+        // p_upper = 0.05 + 2*sqrt(0.05*0.95/50) = 0.11164. A single 0.11 RR
+        // is therefore not statistically significant and must hold the base camera.
+        await s.step(1,st=>{st.remoteLoss=.11;st.remoteLost+=8;});
+        assert.equal(h.quality.target,1,"0.11 is within the N=50 2-sigma bound 0.11164 and holds the base camera");
+        assert.equal(h.quality.videoCapBps,24000,"0.11 keeps the 24k base cap");
+        assert.equal(h.quality.cameraArbiter.reason,"hold-non-congestive-loss","0.11 is held as non-congestive loss");
+        assert.equal(h.quality.cameraArbiter.action,"hold","0.11 hold is reported as hold");
+      }else{
+        // The follow-up RR is 0.12, not the previous 0.11. packetMs=20 gives
+        // remoteSampleCount=50, and one elevated report keeps the bound at
+        // 0.05 + 2*sqrt(0.05*0.95/50) = 0.11164. 0.11 is at or below that
+        // bound, so retainBase stays true and this drop assertion would fail.
+        // 0.12 is above the bound (P(X>=6 of 50) ~= 0.0378) and drops.
+        await s.step(1,st=>{st.remoteLoss=.12;st.remoteLost+=8;});
+        assert.equal(h.quality.target,0);
+      }
     }else{
       assert.equal(h.quality.measuredMotionRetained,false,mode);
     }

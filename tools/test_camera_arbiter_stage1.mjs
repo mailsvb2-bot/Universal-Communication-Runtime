@@ -2056,7 +2056,19 @@ await check("R21 mixed publisher suffix may anchor one later direct rounding win
     await s.step(1,tick);
     const q=H(s).quality,keep=mode==="live";
     assert.equal(q.cameraArbiter.pooledDelivery,keep,mode+JSON.stringify(q.cameraArbiter));
-    if(mode==="bad-suffix")assert.equal(q.cameraArbiter.reason,"motion-sample","healthy local playout is not a local speech veto");
+    if(mode==="bad-suffix"){
+      assert.equal(q.cameraArbiter.baseVeto,"motion-sample","healthy local playout is not a local speech veto");
+      assert.equal(q.target,1,"34/38 is within the N=38 2-sigma bound and keeps the flowing base camera");
+      assert.equal(q.videoCapBps,24000,"34/38 keeps the 24k base cap");
+      assert.equal(q.cameraArbiter.reason,"hold-non-congestive-loss","34/38 is held as non-congestive loss");
+      assert.equal(q.cameraArbiter.action,"hold","34/38 hold is reported as hold");
+    }
+    if(mode==="deficit"){
+      assert.equal(q.cameraArbiter.reason,"motion-sample","statistically significant 33/38 deficit drops with motion-sample");
+      assert.equal(q.target,0,"statistically significant 33/38 deficit drops the camera");
+      assert.equal(q.videoCapBps,0,"statistically significant 33/38 deficit clears the camera cap");
+      assert.equal(q.cameraArbiter.action,"drop","statistically significant 33/38 deficit is reported as drop");
+    }
     if(keep){
       assert.equal(q.videoCapBps,24000);
       assert.equal(q.cameraArbiter.speechCarriesBase,false);
