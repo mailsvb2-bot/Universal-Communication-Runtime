@@ -593,3 +593,57 @@ console.log("PASS route-scoped publisher evidence lifecycle, immutable observati
   assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 60000, failRttMs: 45, bwe: 62000, rttMs: 42, localAudioHealthy: true, cleanReports: 3, outboundLossLevel: 0 }), false, "unchanged constrained link respects probe backoff");
   assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 60000, failRttMs: 240, bwe: 90000, rttMs: 41, localAudioHealthy: false, cleanReports: 3, outboundLossLevel: 0 }), false, "unhealthy speech never clears probe backoff");
 }
+
+// Steady soak oscillation around the 24k base camera (24000/8fps <-> 24000/9fps <-> 56000/5fps).
+{
+  const { stabilizeMediaBudget } = await import("../crates/ucr-realtime-web/static/media_arbiter.js");
+  const budget = (maxBitrate, maxFramerate, scaleResolutionDownBy, active = true) => Object.freeze({
+    audio: Object.freeze({ tier: 0, maxBitrate: 24000 }),
+    camera: Object.freeze({ tier: active ? 1 : 0, active, baseMaxBitrate: maxBitrate, maxBitrate, maxFramerate, scaleResolutionDownBy }),
+    screen: Object.freeze({ tier: 1, active: false, maxBitrate: 0 }),
+    upApplied: false,
+    reasons: Object.freeze(["bounded-camera"]),
+  });
+  const shape = b => [b.camera.maxBitrate, b.camera.maxFramerate, b.camera.scaleResolutionDownBy];
+  const fps8 = budget(24000, 8, 5);
+  const fps9 = budget(24000, 9, 5);
+  const fallback = budget(56000, 5, 4);
+  const stabilityState = { pendingKey: null, pendingTicks: 0 };
+  let applied = fps9;
+  let lastChangeAt = 10000;
+  let changes = 0;
+  const cycle = [fps8, fps9, fallback, fps9];
+  for (let i = 0; i < 40; i++) {
+    const now = 11000 + i * 1000;
+    const candidate = cycle[i % cycle.length];
+    const next = stabilizeMediaBudget(applied, candidate, { now, lastChangeAt, adverse: false, stabilityState });
+    if (JSON.stringify(shape(next)) !== JSON.stringify(shape(applied))) {
+      changes++;
+      lastChangeAt = now;
+    }
+    applied = next;
+  }
+  // 12 setParameters/min is the steady limit; 40 seconds allows at most 8 changes.
+  assert.ok(changes <= 8, "steady oscillation around the 24k base camera must respect the 12/min limit, got " + changes);
+
+  const state = { pendingKey: null, pendingTicks: 0 };
+  const drop = stabilizeMediaBudget(fps9, fps8, { now: 11000, lastChangeAt: 10000, adverse: false, stabilityState: state });
+  assert.deepEqual(shape(drop), shape(fps8), "cadence reduction at the 24k base applies immediately");
+  const rise1 = stabilizeMediaBudget(fps8, fps9, { now: 12000, lastChangeAt: 11000, adverse: false, stabilityState: state });
+  assert.deepEqual(shape(rise1), shape(fps8), "first non-adverse cadence increase at 24k is held");
+  const rise2 = stabilizeMediaBudget(fps8, fps9, { now: 13000, lastChangeAt: 11000, adverse: false, stabilityState: state });
+  assert.deepEqual(shape(rise2), shape(fps8), "cadence increase at 24k waits for the 10s mode dwell");
+  const rise3 = stabilizeMediaBudget(fps8, fps9, { now: 21000, lastChangeAt: 11000, adverse: false, stabilityState: state });
+  assert.deepEqual(shape(rise3), shape(fps9), "persistent cadence increase applies after confirmation and dwell");
+
+  const wider = budget(32000, 9, 5);
+  assert.deepEqual(shape(stabilizeMediaBudget(fps9, wider, { now: 11000, lastChangeAt: 10000, adverse: false })), shape(wider),
+    "bitrate-only promotion out of 24k stays immediate");
+  assert.deepEqual(shape(stabilizeMediaBudget(wider, fps9, { now: 11000, lastChangeAt: 10000, adverse: false })), shape(fps9),
+    "bitrate-only return to 24k stays immediate");
+  assert.deepEqual(shape(stabilizeMediaBudget(fps8, fps9, { now: 11000, lastChangeAt: 10000, adverse: true })), shape(fps9),
+    "adverse state bypasses hysteresis");
+  const off = budget(12000, 3, 4, false);
+  assert.equal(stabilizeMediaBudget(fps9, off, { now: 11000, lastChangeAt: 10000, adverse: false }).camera.active, false,
+    "turning the camera off on collapse stays immediate");
+}

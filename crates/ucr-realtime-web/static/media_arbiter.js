@@ -1198,8 +1198,10 @@ export function stabilizeMediaBudget(previous, candidate, {
     prevCam.tier !== nextCam.tier ||
     Boolean(previous.screen?.active) !== Boolean(candidate.screen?.active) ||
     previous.audio?.maxBitrate !== candidate.audio?.maxBitrate ||
-    prevCam.maxBitrate === STARTUP_CAMERA_BPS ||
-    nextCam.maxBitrate === STARTUP_CAMERA_BPS
+    // Startup-floor bitrate transitions (into or out of 24k) stay immediate.
+    (prevCam.maxBitrate === STARTUP_CAMERA_BPS) !== (nextCam.maxBitrate === STARTUP_CAMERA_BPS)
+      && prevCam.maxFramerate === nextCam.maxFramerate
+      && prevCam.scaleResolutionDownBy === nextCam.scaleResolutionDownBy
   ) {
     clearPending();
     return candidate;
@@ -1218,6 +1220,14 @@ export function stabilizeMediaBudget(previous, candidate, {
       ticks = stabilityState.pendingKey === key ? (stabilityState.pendingTicks || 0) + 1 : 1;
       stabilityState.pendingKey = key;
       stabilityState.pendingTicks = ticks;
+    }
+    const startupFloorFpsDrop =
+      (prevCam.maxBitrate === STARTUP_CAMERA_BPS || nextCam.maxBitrate === STARTUP_CAMERA_BPS) &&
+      Number.isFinite(nextCam.maxFramerate) && Number.isFinite(prevCam.maxFramerate) &&
+      nextCam.maxFramerate < prevCam.maxFramerate;
+    if (startupFloorFpsDrop) {
+      clearPending();
+      return candidate;
     }
     const dwellBlocked = elapsed >= 0 && elapsed < modeDwellMs;
     const confirmBlocked = stabilityState ? ticks < modeConfirmTicks : false;
