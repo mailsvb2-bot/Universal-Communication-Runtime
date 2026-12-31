@@ -1682,8 +1682,8 @@ function ucrVoicePtimeSdp(sdp,ptime){
   }
   return text.slice(0,section.from)+body+text.slice(section.to);
 }
-function ucrVoiceWireBps(opusBps,overheadBytes,ptime){
-  return mediaArbiter.computeVoiceWireBps(opusBps,overheadBytes,ptime);
+function ucrVoiceWireBps(opusBps,overheadBytes,ptime,transportHeaderBytes){
+  return mediaArbiter.computeVoiceWireBps(opusBps,overheadBytes,ptime,transportHeaderBytes);
 }
 // Last chosen duration of THIS joined session: a rebuilt peer starts with it.
 let ucrVoicePtimeCarry=null;
@@ -1697,18 +1697,18 @@ function ucrVoiceCarriedPtime(){
 const UCR_AUDIO_TIER_BPS=[24000,40000,48000,56000,64000];
 const UCR_VIDEO_TIER_FLOOR_BPS=[0,100000,300000,700000,1500000];
 // A small video cap fits residual bandwidth without forcing a full 100k tier.
-function ucrNativeVideoBudget(bwe,audioBps,overhead,ptime,measured=0){
+function ucrNativeVideoBudget(bwe,audioBps,overhead,ptime,measured=0,transportHeaderBytes){
   if(!Number.isFinite(bwe)||bwe<0)return 0;
   const over=Number.isFinite(overhead)?overhead:160;
   const p=UCR_VOICE_PTIMES.includes(ptime)?ptime:20;
-  const voice=Math.max(ucrVoiceWireBps(audioBps,over,p),Number.isFinite(measured)?measured:0);
+  const voice=Math.max(ucrVoiceWireBps(audioBps,over,p,transportHeaderBytes),Number.isFinite(measured)?measured:0);
   return Math.max(0,Math.floor((0.85*bwe-voice)/1000)*1000);
 }
-function ucrNativeTierFor(bwe,overheadBytes,ptime,measured=0){
+function ucrNativeTierFor(bwe,overheadBytes,ptime,measured=0,transportHeaderBytes){
   if(!Number.isFinite(bwe)||bwe<0)return null;
   const over=Number.isFinite(overheadBytes)?overheadBytes:160,p=UCR_VOICE_PTIMES.includes(ptime)?ptime:20;
   for(let tier=UCR_VIDEO_TIER_FLOOR_BPS.length-1;tier>0;tier--)
-    if(ucrNativeVideoBudget(bwe,UCR_AUDIO_TIER_BPS[tier],over,p,measured)>=UCR_VIDEO_TIER_FLOOR_BPS[tier])return tier;
+    if(ucrNativeVideoBudget(bwe,UCR_AUDIO_TIER_BPS[tier],over,p,measured,transportHeaderBytes)>=UCR_VIDEO_TIER_FLOOR_BPS[tier])return tier;
   return 0;
 }
 // A receive gap is "slow" relative to the sender's packet duration (40/60 ms
@@ -2547,7 +2547,7 @@ function ucrStartNativeRtpHealth(pc){
   // (fresh TURN credentials, fresh gather); 12 s, 24 s, then every 30 s.
   let notConnectedSince=0,connectWatchMs=12000;
   // The arbiter owns packet duration. This session serializes SDP writes.
-  health.voice={ptime:20,switches:0,failures:0,reason:null,overheadBytes:null,wireKbps:null,remoteLoss:null};
+  health.voice={ptime:20,switches:0,failures:0,reason:null,overheadBytes:null,wireKbps:null,remoteLoss:null,transportHeaderBytes:mediaArbiter.UNKNOWN_TRANSPORT_HEADER_BYTES};
   const voice={busy:false,retryAt:0,plan:null,shareUnsupported:false,
     sealed:0,sealedBytes:0,plainBytes:0};
   // Respect browser/application defaults. A small, reversible floor only
@@ -2841,7 +2841,8 @@ function ucrStartNativeRtpHealth(pc){
       }
       if(!Number.isFinite(bwe)||bwe<=0||
          ucrNativeVideoBudget(bwe,voiceCap,health.voice.overheadBytes,
-           health.voice.budgetPtime??health.voice.ptime,health.voice.measuredWireBps)>0){
+           health.voice.budgetPtime??health.voice.ptime,health.voice.measuredWireBps,
+           health.voice.transportHeaderBytes??mediaArbiter.computeTransportOverheadBytes(health.path))>0){
         restartVideoPressure=null;return;
       }
       const last=restartVideoPressure;
@@ -2891,18 +2892,19 @@ function ucrStartNativeRtpHealth(pc){
     // encoder target above the planned cap before audioCapBps is applied;
     // measuredWireBps still reserves every actual wire byte.
     const appliedEncoderBps=Number.isFinite(health.quality.audioCapBps)?(health.voice.encoderBps||0):0;
+    const transportHeaderBytes=health.voice.transportHeaderBytes??mediaArbiter.computeTransportOverheadBytes(health.path);
     const reserve=cap=>typeof ucrVoiceWireBps==="function"?
       Math.max(health.voice.measuredWireBps??0,ucrVoiceWireBps(
-        Math.max(cap,appliedEncoderBps),health.voice.overheadBytes??160,packetMs)):Infinity;
+        Math.max(cap,appliedEncoderBps),health.voice.overheadBytes??160,packetMs,transportHeaderBytes)):Infinity;
     const tierFor=!validBwe&&(detailActive||premiumActive)&&!lossWithoutBwe?quality:typeof ucrNativeTierFor==="function"?
       ucrNativeTierFor(bwe,health.voice?.overheadBytes,packetMs,Number.isFinite(health.voice.measuredWireBps)?
-        Math.max(0,health.voice.measuredWireBps-(health.quality.audioUpliftWireBps||0)):health.voice.measuredWireBps)
+        Math.max(0,health.voice.measuredWireBps-(health.quality.audioUpliftWireBps||0)):health.voice.measuredWireBps,transportHeaderBytes)
       :bwe<160000?0:bwe<400000?1:bwe<900000?2:bwe<1800000?3:4;
     // Severe outbound audio loss caps video at tier 1 but never takes
     // voice below the tier the link fits: random loss is not cured by a lower
     // Opus rate, and tier 0 (24 kbit/s Opus) measurably hurt speech under loss.
     const residual=typeof ucrNativeVideoBudget==="function"?ucrNativeVideoBudget(
-      bwe,audioTierBps[0],health.voice.overheadBytes,packetMs,health.voice.measuredWireBps):0;
+      bwe,audioTierBps[0],health.voice.overheadBytes,packetMs,health.voice.measuredWireBps,transportHeaderBytes):0;
     let target=tierFor,probing=false,abortProbe=false,thumbnail=false,completedHoldPicture=false,completedHoldFloor=false;
     const videoProgress=lastSentVideoAt>0&&lastCleanVideoAt>0&&now-lastSentVideoAt<3000&&now-lastCleanVideoAt<6000;
     // Retaining a flowing picture at 24k needs less than starting one.
@@ -2923,7 +2925,7 @@ function ucrStartNativeRtpHealth(pc){
       // r14: an optional speech uplift is revoked on this same tick; the
       // measured traffic must still fit.
       reserve(voiceCap)-upliftNow+28000<=bwe&&health.voice.measuredWireBps+28000<=0.95*bwe&&
-      ucrVoiceWireBps(audioTierBps[0],health.voice.overheadBytes??160,packetMs)+28000<=0.85*bwe;
+      ucrVoiceWireBps(audioTierBps[0],health.voice.overheadBytes??160,packetMs,transportHeaderBytes)+28000<=0.85*bwe;
     const flowingPicture=healthyPicture&&(lowerBothCaps||bwe*0.85>=reserve(audioTierBps[0])+24000);
     const established=!qualityProbing&&!smallPicture&&
       ((quality===1&&qualityVideoCap!==null)||flowingPicture);
@@ -3896,10 +3898,11 @@ function ucrStartNativeRtpHealth(pc){
       bwe,overheadBytes:health.voice.overheadBytes??160,currentPtime:packetMs,opusBps:audioTierBps[0],
       baseAudioBps:audioTierBps[0],hasActiveCamera:true,smoothedSpeechLoss:ewmaRemoteSpeechLoss,
       remoteLoss:cur.aRemoteLoss,localLossPressure:health.audio.lossPressure,
-      queuePressure:health.audio.queuePressure,sinceRepairMs:repaired?now-repaired.at:Infinity
+      queuePressure:health.audio.queuePressure,sinceRepairMs:repaired?now-repaired.at:Infinity,
+      transportHeaderBytes
     });
     const arbiterBaseVoiceWire=mediaArbiter.computeVoiceWireBps(audioTierBps[0],
-      health.voice.overheadBytes??160,Math.max(packetMs,basePlan.targetPtime));
+      health.voice.overheadBytes??160,Math.max(packetMs,basePlan.targetPtime),transportHeaderBytes);
     const arbiterPubMotion=deliveryEvidence.publisherCurrent;
     const arbiterLosslessUplink=deliveryEvidence.losslessPublisher;
     const arbiterFastLossless=deliveryEvidence.valid(fast)&&fast.windows>=2&&fast.sent>=12&&fast.received>=fast.sent;
@@ -4926,13 +4929,13 @@ function ucrStartNativeRtpHealth(pc){
        health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
        typeof ucrVoiceWireBps==="function"&&typeof UCR_VIDEO_TIER_FLOOR_BPS!=="undefined"){
       const over=health.voice.overheadBytes??160,hold=outboundLevel>0||retainLow;
-      const excess=Math.max(0,(health.voice.measuredWireBps??0)-ucrVoiceWireBps(Math.max(voiceCap,health.voice.encoderBps||0),over,packetMs));
+      const excess=Math.max(0,(health.voice.measuredWireBps??0)-ucrVoiceWireBps(Math.max(voiceCap,health.voice.encoderBps||0),over,packetMs,transportHeaderBytes));
       const keep=retainLow?24000:Math.round((UCR_VIDEO_TIER_FLOOR_BPS[target]||0)*1.15);
       const base=audioTier;
       for(let a=audioTierBps.length-1;a>base;a--){
         if(hold&&a>(qualityAudioTier??0))continue;
-        if(0.85*bwe-(ucrVoiceWireBps(audioTierBps[a],over,packetMs)+excess)>=keep+(a>(qualityAudioTier??0)?16000:0)){
-          audioTier=a;upliftWire=Math.max(0,ucrVoiceWireBps(audioTierBps[a],over,packetMs)-ucrVoiceWireBps(audioTierBps[base],over,packetMs));break;
+        if(0.85*bwe-(ucrVoiceWireBps(audioTierBps[a],over,packetMs,transportHeaderBytes)+excess)>=keep+(a>(qualityAudioTier??0)?16000:0)){
+          audioTier=a;upliftWire=Math.max(0,ucrVoiceWireBps(audioTierBps[a],over,packetMs,transportHeaderBytes)-ucrVoiceWireBps(audioTierBps[base],over,packetMs,transportHeaderBytes));break;
         }
       }
     }
@@ -5756,7 +5759,8 @@ function ucrStartNativeRtpHealth(pc){
     const opus=Math.max(health.quality.audioCapBps??audioTierBps[qualityAudioTier??0],Number.isFinite(cur.aTarget)&&cur.aTarget>0?cur.aTarget:0);
     const current=ucrVoicePtimeOf(pc.remoteDescription?.sdp);
     health.voice.ptime=current;health.voice.remoteLoss=cur.aRemoteLoss;
-    if(overhead!==null)health.voice.wireKbps=Math.round(ucrVoiceWireBps(opus,overhead,health.voice.budgetPtime??current)/1000);
+    const transportHeaderBytes=health.voice.transportHeaderBytes??mediaArbiter.computeTransportOverheadBytes(health.path);
+    if(overhead!==null)health.voice.wireKbps=Math.round(ucrVoiceWireBps(opus,overhead,health.voice.budgetPtime??current,transportHeaderBytes)/1000);
     const repaired=pc.__ucrRecoveredPath;
     const plan=mediaArbiter.stepVoicePacketization(voice.plan,{
       now,bwe:cur.bwe,overheadBytes:overhead,currentPtime:current,opusBps:opus,baseAudioBps:audioTierBps[0],
@@ -5766,7 +5770,8 @@ function ucrStartNativeRtpHealth(pc){
       arbiterMode:cur.rural?.mode??health.quality.cameraArbiter?.mode??mediaArbiter.Mode.BASE,
       hasActiveCamera:canSendCamera(),
       allowSharing:!voice.shareUnsupported&&!health.audio.outboundLossPressure&&quality>=2,
-      remoteDownlinkCollapsed:!!health.voice.remoteCollapse
+      remoteDownlinkCollapsed:!!health.voice.remoteCollapse,
+      transportHeaderBytes
     });
     voice.plan=plan.state;
     health.voice.targetPtime=plan.state.targetPtime;
@@ -5874,7 +5879,7 @@ function ucrStartNativeRtpHealth(pc){
         if(r.type==="outbound-rtp"){
           // A second sender makes the aggregate cadence ambiguous.
           cur.audioSender=cur.audioSender===undefined&&r.id&&Number.isInteger(r.ssrc)?r.id+":"+r.ssrc:null;
-          cur.aOut+=r.packetsSent||0;
+          cur.aOut+=r.packetsSent||0;cur.aHeaderBytes=(cur.aHeaderBytes||0)+(r.headerBytesSent||0);
           if(Number.isFinite(r.targetBitrate))cur.aTarget=r.targetBitrate;
         }
         else if(r.type==="media-source"){cur.aSrcEnergy=r.totalAudioEnergy??null;cur.aSrcLevel=r.audioLevel??null;}
@@ -6013,6 +6018,7 @@ function ucrStartNativeRtpHealth(pc){
       Object.assign(p,{localType:kind(local),remoteType:kind(remote),
         protocol:["udp","tcp"].includes(local?.protocol)?local.protocol:null,
         relayProtocol,networkType,family:family(local)??family(remote)});
+      health.voice.transportHeaderBytes=mediaArbiter.computeTransportOverheadBytes(p,health.voice.rtpHeaderBytes);
       if(changed){
         p.changes++;
         ucrRecordDiagnostic("Selected path "+(p.localType||"?")+"/"+(p.protocol||"?")+(p.relayProtocol?"(relay "+p.relayProtocol+")":"")+
@@ -6020,6 +6026,7 @@ function ucrStartNativeRtpHealth(pc){
       }
     }else{
       Object.assign(health.path,{localType:null,remoteType:null,protocol:null,relayProtocol:null,networkType:null,family:null});
+      health.voice.transportHeaderBytes=mediaArbiter.UNKNOWN_TRANSPORT_HEADER_BYTES;
     }
     for(const report of remoteReports.values()){
       // A fresh report for one SSRC must not refresh another SSRC's loss.
@@ -6332,8 +6339,14 @@ function ucrStartNativeRtpHealth(pc){
     const pps=(!health.pairChanged||sameCadence)&&elapsed>=500&&elapsed<=3000&&packets>0?packets*1000/elapsed:null;
     health.voice.packetsPerSecond=pps===null?null:Math.round(pps);
     health.voice.budgetPtime=pps===null||pps>30?20:Math.min(requested,pps>20?40:60);
-    health.voice.measuredWireBps=pps!==null&&wireBytes>0&&typeof mediaArbiter.VOICE_HEADER_BYTES==="number"?
-      Math.ceil((wireBytes+packets*mediaArbiter.VOICE_HEADER_BYTES)*8000/elapsed):null;
+    const hdrDelta=prev&&cur.aHeaderBytes>0&&prev.aHeaderBytes>=0?cur.aHeaderBytes-prev.aHeaderBytes:0;
+    if(packets>=5&&hdrDelta>=packets*12&&hdrDelta<=packets*96){
+      health.voice.rtpHeaderBytes=Math.round(hdrDelta/packets);
+      health.voice.transportHeaderBytes=mediaArbiter.computeTransportOverheadBytes(health.path,health.voice.rtpHeaderBytes);
+    }
+    const voiceTransportBytes=health.voice.transportHeaderBytes??mediaArbiter.computeTransportOverheadBytes(health.path,health.voice.rtpHeaderBytes);
+    health.voice.measuredWireBps=pps!==null&&wireBytes>0&&Number.isFinite(voiceTransportBytes)?
+      Math.ceil((wireBytes+packets*voiceTransportBytes)*8000/elapsed):null;
     // Sample per-frame E2EE overhead from the same stats window BEFORE
     // adaptNativeSender computes baseVoiceReserve, so a startup canonical-header
     // burst (~350 B) cannot stay stale into the first steady-state compact window.

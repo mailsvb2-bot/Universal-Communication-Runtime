@@ -39,10 +39,42 @@ export function applyDeviceThermalAndVisibilityGuard({
 }
 
 const PTIMES_MS = [20, 40, 60];
+// Conservative upper bound (TURN/TLS IPv4 or TURN/TCP IPv6) when selected ICE
+// pair metadata is missing/unmeasured. Never assume an optimistic header size.
+export const UNKNOWN_TRANSPORT_HEADER_BYTES = 120;
 export const VOICE_HEADER_BYTES = 48;
 
-export function computeVoiceWireBps(opusBps, overheadBytes, ptimeMs) {
-  return opusBps + ((overheadBytes + VOICE_HEADER_BYTES) * 8000) / ptimeMs;
+// One canonical owner for per-packet wire transport overhead (bytes), matching
+// Chromium GCC's wire-level availableOutgoingBitrate units (RTP + extensions +
+// DTLS-SRTP tag + TURN/TLS framing + L4 UDP/TCP + L3 IPv4/IPv6).
+export function computeTransportOverheadBytes(path, measuredRtpHeaderBytes = null) {
+  if (!path || typeof path !== "object" || (!path.localType && !path.protocol && !path.relayProtocol)) {
+    return UNKNOWN_TRANSPORT_HEADER_BYTES;
+  }
+  // RTP fixed (12 B) + header extensions (measured from outbound-rtp.headerBytesSent when available, else 12 B)
+  // + DTLS-SRTP AEAD tag (16 B; RFC 7714 AES-GCM default in Chromium, conservative vs 10 B HMAC-SHA1-80).
+  const rtpHeaderBytes = Number.isFinite(measuredRtpHeaderBytes) && measuredRtpHeaderBytes >= 12 && measuredRtpHeaderBytes <= 96
+    ? Math.round(measuredRtpHeaderBytes)
+    : 24;
+  const rtpSrtpBytes = rtpHeaderBytes + 16;
+  // L3 IP header: 20 B IPv4, 40 B IPv6 (unknown family fails closed to 40 B).
+  const ipBytes = path.family === "ipv4" ? 20 : 40;
+  if (path.localType === "relay") {
+    // Unknown relayProtocol fails closed: UDP local candidate cannot be TLS; TCP/unknown fails closed to TURN/TLS.
+    const rp = path.relayProtocol || (path.protocol === "udp" ? "udp" : "tls");
+    if (rp === "udp") return rtpSrtpBytes + ipBytes + 8 + 4; // UDP 8 + TURN ChannelData 4
+    if (rp === "tcp") return rtpSrtpBytes + ipBytes + 32 + 6; // TCP+TS 32 + TURN ChannelData/pad 6
+    return rtpSrtpBytes + ipBytes + 32 + 28; // TURN/TLS (or unknown relay): TCP+TS 32 + TURN 6 + TLS record/AEAD 22
+  }
+  const l4Bytes = path.protocol === "udp" ? 8 : 32; // Direct UDP 8 B or TCP+TS 32 B (unknown fails closed to TCP)
+  return rtpSrtpBytes + ipBytes + l4Bytes;
+}
+
+export function computeVoiceWireBps(opusBps, overheadBytes, ptimeMs, transportHeaderBytes = VOICE_HEADER_BYTES) {
+  const headerBytes = Number.isFinite(transportHeaderBytes) && transportHeaderBytes >= 0
+    ? transportHeaderBytes
+    : UNKNOWN_TRANSPORT_HEADER_BYTES;
+  return opusBps + ((overheadBytes + headerBytes) * 8000) / ptimeMs;
 }
 
 export const BASE_CAMERA_FRAMING_BPS = 4000;
@@ -418,6 +450,7 @@ export function selectVoicePacketization({
   smoothedSpeechLoss = null, remoteLoss = smoothedSpeechLoss, localLossPressure = false,
   queuePressure = false, sinceRepairMs = Infinity, arbiterMode = Mode.BASE,
   hasActiveCamera = false, allowSharing = true, remoteDownlinkCollapsed = false,
+  transportHeaderBytes = VOICE_HEADER_BYTES,
 }) {
   if (!Number.isFinite(bwe) || bwe <= 0 || !Number.isFinite(overheadBytes) || overheadBytes < 0 ||
       !Number.isFinite(opusBps) || opusBps <= 0) {
@@ -425,9 +458,9 @@ export function selectVoicePacketization({
   }
   if (arbiterMode === Mode.RURAL_SLIDE_05FPS) return {targetPtime: 60, reason: "rural-slides"};
   if (remoteDownlinkCollapsed) return {targetPtime: 60, reason: "remote-downlink-collapse"};
-  const wire = pt => computeVoiceWireBps(opusBps, overheadBytes, pt);
+  const wire = pt => computeVoiceWireBps(opusBps, overheadBytes, pt, transportHeaderBytes);
   const budgetPtime = PTIMES_MS.find(pt => wire(pt) <= 0.8 * bwe) ?? 60;
-  const wire20 = computeVoiceWireBps(baseAudioBps, overheadBytes, 20);
+  const wire20 = computeVoiceWireBps(baseAudioBps, overheadBytes, 20, transportHeaderBytes);
   if (smoothedSpeechLoss >= 0.03 || remoteLoss >= 0.03 || localLossPressure ||
       queuePressure || sinceRepairMs <= 5000) {
     const cameraFits = hasActiveCamera
@@ -449,7 +482,7 @@ export function selectVoicePacketization({
 // Only a protective return to short packets can skip the normal 20 s
 // shortening interval. Optional HD never counts as a wire emergency.
 export function stepVoicePacketization(previous, inputs) {
-  const { currentPtime = 20, now, bwe, opusBps = 24000, overheadBytes } = inputs;
+  const { currentPtime = 20, now, bwe, opusBps = 24000, overheadBytes, transportHeaderBytes = VOICE_HEADER_BYTES } = inputs;
   const { targetPtime, reason } = selectVoicePacketization(inputs);
   const same = previous && previous.targetPtime === targetPtime && previous.reason === reason &&
     previous.currentPtime === currentPtime && now > previous.at && now - previous.at <= 3000;
@@ -462,7 +495,7 @@ export function stepVoicePacketization(previous, inputs) {
   if (targetPtime < currentPtime) {
     if (reason === "loss-protects-short-packets") return { state, apply: 20, reason };
     const next = PTIMES_MS[PTIMES_MS.indexOf(currentPtime) - 1];
-    if (computeVoiceWireBps(opusBps, overheadBytes, next) > bwe * 0.7) state.since = now;
+    if (computeVoiceWireBps(opusBps, overheadBytes, next, transportHeaderBytes) > bwe * 0.7) state.since = now;
     else if (now - state.since >= 20000) return { state, apply: next, reason: "healthy" };
   }
   return { state, apply: null };

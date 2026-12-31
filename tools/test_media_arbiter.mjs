@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { Mode, normalizeMetrics, activeCameraConsentProof, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
   createCameraWireBudget, planVisualCadence, planConstrainedCamera, shouldRetainRepairCadence, readPublisherDelivery, readPublisherReport,
-  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard, selectVoicePacketization } from
+  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard, selectVoicePacketization, computeTransportOverheadBytes, computeVoiceWireBps, UNKNOWN_TRANSPORT_HEADER_BYTES } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
 const raw = Object.freeze({
@@ -545,4 +545,22 @@ console.log("PASS route-scoped publisher evidence lifecycle, immutable observati
   assert.equal(s.remoteCollapse, false);
   s = observeSpeech(s, {...base, now: 4000, fresh: false, echo: true, loss: 51/256, directionalSerial: 12, directionalLoss: 51/256});
   assert.equal(s.remoteCollapse, true, "advancing directionalSerial triggers remoteCollapse on unimpaired sender");
+}
+
+// Real-physics transport overhead accounting by selected ICE candidate pair.
+{
+  assert.equal(computeTransportOverheadBytes(null), UNKNOWN_TRANSPORT_HEADER_BYTES);
+  assert.equal(computeTransportOverheadBytes({}), UNKNOWN_TRANSPORT_HEADER_BYTES);
+  assert.equal(computeTransportOverheadBytes({localType: "host", protocol: "udp", family: "ipv4"}), 68);
+  assert.equal(computeTransportOverheadBytes({localType: "host", protocol: "udp", family: "ipv6"}), 88);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "udp", relayProtocol: "udp", family: "ipv4"}), 72);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "udp", relayProtocol: "udp", family: "ipv6"}), 92);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "tcp", relayProtocol: "tcp", family: "ipv4"}), 98);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "tcp", relayProtocol: "tcp", family: "ipv6"}), 118);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "tcp", relayProtocol: "tls", family: "ipv4"}), 120);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "tcp", relayProtocol: "tls", family: "ipv6"}), 140);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", relayProtocol: null, family: null}), 140);
+  const udpWire = computeVoiceWireBps(24000, 121, 20, 72);
+  const tlsWire = computeVoiceWireBps(24000, 121, 20, 120);
+  assert.equal(tlsWire - udpWire, (120 - 72) * 8000 / 20);
 }
