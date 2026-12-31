@@ -2185,7 +2185,16 @@ export function decideCamera(state = {}, evidence, context = {}) {
             (target >= 1 || (nextTierProbe.recovery && capacity.validBwe && capacity.bwe >= 80000));
           const peakRtt = Math.max(queue.rttMs ?? 0, nextTierProbe.maxRttMs || 0) || null;
           if (ok) {
-            nextTierProbe = stepTierProbeSchedule(nextTierProbe, { reason: "probe-succeeded", now });
+            const continueProbe = target === 0 && nextTierProbe.recovery && capacity.probeFits && path.pathReady;
+            nextTierProbe = stepTierProbeSchedule(nextTierProbe, {
+              reason: "probe-succeeded",
+              now,
+              graduated: target >= 1,
+            });
+            if (continueProbe) {
+              target = 1;
+              probing = true;
+            }
           } else {
             probeFailedDelta++;
             abortProbe = true;

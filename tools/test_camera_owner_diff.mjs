@@ -447,6 +447,89 @@ console.log(`ok   Unit fixture differential matrix: ${fixtures.length}/${fixture
   assert.equal(res.nextState.tierProbe.backoffMs, 60000);
   assert.equal(res.nextState.tierProbe.failRttMs, 420);
   console.log("ok   decideCamera probe-failed delegates cleanly to stepTierProbeSchedule");
+
+  // Recovery probe succeeds before tier-1 graduation (target===0, probeFits, pathReady):
+  // must stay at target=1 with probing=true and avoid 30s lockout (graduated: false -> nextAt === now).
+  const recState = {
+    previousDecision: 0,
+    tierProbe: {
+      ...createTierProbeState(),
+      until: 29000, // expired at now=30000
+      recovery: true,
+    },
+  };
+  const recEv = buildCameraEvidence(baseRaw({
+    quality: 0,
+    existingCamera: false,
+    canonicalFlowing: false,
+    bwe: 95000,
+    tierFor: 0,
+    probeFits: true,
+    pathReady: true,
+    outboundLevel: 0,
+    videoLossCap: 4,
+    rttMs: 80,
+  }));
+  const recRes = decideCamera(recState, recEv, {
+    now: 30000,
+    signals: {
+      routeAlive: true,
+      inProgress: false,
+      localAudioHealthy: true,
+      smoothedSpeechLoss: 0,
+      uplinkDeliveryRatio: 1,
+      bwe: 95000,
+    },
+    probe: {
+      probeTransportAlive: true,
+      currentVideoCapBps: 24000,
+      probeLocalAudioOk: true,
+      cleanReports: 3,
+      selectedPairId: "p1",
+    },
+  });
+  assert.equal(recRes.target, 1, "succeeded recovery probe in probeFits must stay on tier 1");
+  assert.equal(recRes.probing, true, "succeeded recovery probe before tier-1 graduation continues probing");
+  assert.equal(recRes.abortProbe, false);
+  assert.equal(recRes.nextState.tierProbe.nextAt, 30000, "non-graduated recovery probe must not arm 30s lockout");
+  assert.equal(recRes.nextState.tierProbe.recovery, false);
+  assert.equal(recRes.nextState.tierProbe.failures, 0);
+
+  // Regular graduated probe-succeeded (target>=1) arms normal 30s backoff.
+  const gradEv = buildCameraEvidence(baseRaw({
+    quality: 0,
+    existingCamera: false,
+    canonicalFlowing: false,
+    bwe: 180000,
+    tierFor: 1,
+    probeFits: true,
+    pathReady: true,
+    outboundLevel: 0,
+    videoLossCap: 4,
+    rttMs: 50,
+  }));
+  const gradRes = decideCamera(recState, gradEv, {
+    now: 30000,
+    signals: {
+      routeAlive: true,
+      inProgress: false,
+      localAudioHealthy: true,
+      smoothedSpeechLoss: 0,
+      uplinkDeliveryRatio: 1,
+      bwe: 180000,
+    },
+    probe: {
+      probeTransportAlive: true,
+      currentVideoCapBps: 24000,
+      probeLocalAudioOk: true,
+      cleanReports: 3,
+      selectedPairId: "p1",
+    },
+  });
+  assert.equal(gradRes.target, 1);
+  assert.equal(gradRes.probing, false);
+  assert.equal(gradRes.nextState.tierProbe.nextAt, 60000, "graduated probe-succeeded arms 30s backoff");
+  console.log("ok   decideCamera P3 recovery probe-succeeded before tier-1 graduation (dab2cea2 semantics)");
 }
 
 // ---------------------------------------------------------------------------
