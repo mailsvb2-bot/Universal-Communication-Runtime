@@ -743,13 +743,13 @@ def confirmed(rows, attempt):
     return [continuity(row.get("samples", []), attempt, row.get("path")) for row in rows]
 
 
-def assert_current_receipt_dispatch(proof, *, expected_version=8):
-    """Same-build V8 requires fresh actual audio-lane delivery on both endpoints.
+def assert_current_receipt_dispatch(proof, *, expected_version=9):
+    """Same-build V9 requires fresh actual audio-lane delivery on both endpoints.
 
-    Explicitly pinned older V6/V7 oracles keep their original compatibility
+    Explicitly pinned older V6/V7/V8 oracles keep their original compatibility
     condition; it cannot be selected as fallback by the modern fixture.
     """
-    if expected_version not in (6, 7, 8) or len(proof) != 2 or not all(
+    if expected_version not in (6, 7, 8, 9) or len(proof) != 2 or not all(
             row.get("version") == expected_version
             and (expected_version == 6 or row.get("lane") == "audio")
             and isinstance(row.get("age_ms"), (int, float))
@@ -1141,7 +1141,7 @@ def run():
         proof = [dict(version=row.get("receiptVersion"), lane=row.get("receiptLane"), age_ms=row.get("receiptAgeMs"),
                       negotiation=row.get("receiptNegotiation")) for row in after]
         print(f"receipt_dispatch_proof={json.dumps(proof)}", file=sys.stderr)
-        assert_current_receipt_dispatch(proof, expected_version=8)
+        assert_current_receipt_dispatch(proof, expected_version=9)
         if passive and hold >= 30_000 and any(row["lane"] != "audio" for row in proof):
             raise AssertionError(f"unordered receipt lane not proved after long path outage: {proof}")
         # A real, clean UDP call with one quiet (but still live) microphone

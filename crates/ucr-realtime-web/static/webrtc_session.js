@@ -2198,7 +2198,7 @@ function ucrReceiveRtpReceipt(channel,data){
     const directionBase=state.directional;
     const recoveryAt=downlinkRecovery&&direction&&directionBase?.serial===direction.serial?
       directionBase.at-directionBase.ageMs+direction.ageMs-downlinkRecovery.ageMs:null;
-    state.downlinkRecovery=version===8&&downlinkRecovery&&contiguous&&delta>0&&delta<=512&&quietMs<=120&&
+    state.downlinkRecovery=version>=8&&downlinkRecovery&&contiguous&&delta>0&&delta<=512&&quietMs<=120&&
       recoveryAt!==null&&now>=recoveryAt&&now-recoveryAt<=250&&
       (!previousRecovery||recoveryAt>previousRecovery.observedAt)?
       {...downlinkRecovery,observedAt:recoveryAt}:null;

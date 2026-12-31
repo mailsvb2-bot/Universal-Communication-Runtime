@@ -227,7 +227,7 @@ export function readPublisherReport({receipt, now, routeSince = 0, remoteLoss, f
     sameEpoch(rrWrite) && currentClock(rrWrite) && rrWrite.merged / 256 === remoteLoss;
   const matchedWrite = currentWrite && remoteLoss < 0.08;
   const directWrite = matchedWrite && rrWrite.heldSerial === 0 && rrWrite.raw === rrWrite.merged;
-  const mixedAnchor = receipt?.version === 8 && !rrWrite && !!mixed && exact && remoteLoss < 0.05 &&
+  const mixedAnchor = receipt?.version >= 8 && !rrWrite && !!mixed && exact && remoteLoss < 0.05 &&
     mixed.raw === mixed.merged && mixed.raw / 256 === remoteLoss && mixed.heldSerial === 0 &&
     serial(mixed.reportSerial) && mixed.reportSerial > 0 && fraction(mixed.raw) &&
     typeof receipt.publisherGeneration === "bigint" && typeof receipt.publisherEpoch === "bigint" &&
@@ -300,7 +300,7 @@ export function advancePublisherFloor({previous, previousAt, now, scope, receipt
   const independentWindow = disjoint && !rrWrite && !mixed && receipt?.version >= 7 &&
     previous.sent >= 30 && remoteFresh && !remoteEcho &&
     remoteLoss !== null && remoteLoss < 0.08 && videoFresh;
-  const stableHeldPool = sameFloor && receipt?.version === 8 && rrWrite.heldSerial > 0 &&
+  const stableHeldPool = sameFloor && receipt?.version >= 8 && rrWrite.heldSerial > 0 &&
     rrWrite.heldSerial === previous.heldSerial && rrWrite.raw === previous.raw &&
     rrWrite.merged === previous.merged && Number.isInteger(rrWrite.raw) &&
     rrWrite.raw >= 0 && rrWrite.raw < rrWrite.merged && rrWrite.merged < 0.08 * 256 &&
@@ -511,7 +511,7 @@ export function evaluateHeldDownlinkRecovery({
   receipt, now, remoteLoss, remoteFresh, remoteEcho, firstAdverse, severeLossTicks,
   localReceiveRatio, localHealthy, publisherCurrent, routeCurrent, videoLoss,
 }) {
-  if (receipt?.version !== 8 || !routeCurrent || !remoteFresh || remoteEcho ||
+  if (!(receipt?.version >= 8) || !routeCurrent || !remoteFresh || remoteEcho ||
       !firstAdverse || severeLossTicks !== 1 || !localHealthy || localReceiveRatio !== 0 ||
       !publisherCurrent || videoLoss !== 0 || !Number.isFinite(remoteLoss) ||
       remoteLoss < 0.08 || remoteLoss >= 0.25) return false;
