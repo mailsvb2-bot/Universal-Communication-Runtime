@@ -1693,3 +1693,766 @@ export function stepTierProbeSchedule(state, event) {
   }
   return next;
 }
+
+// ---------------------------------------------------------------------------
+// Single Canonical Camera Decision Owner (buildCameraEvidence + decideCamera)
+// ---------------------------------------------------------------------------
+
+/**
+ * Normalize all per-tick camera decision inputs ONCE into a single canonical
+ * evidence object. Downstream rules (decideCamera, cadence, diagnostics) read
+ * from this object instead of independently recomputing audio-loss, delivery,
+ * wire-reserve, or queue-pressure guards.
+ */
+export function buildCameraEvidence(raw = {}) {
+  const scope = {
+    directMedia: Boolean(raw.directMedia),
+    screenSender: Boolean(raw.screenSender),
+    screenOn: Boolean(raw.screenOn),
+    canSendCamera: Boolean(raw.canSendCamera),
+  };
+
+  const camera = {
+    quality: raw.quality ?? null,
+    qualityVideoCap: raw.qualityVideoCap ?? null,
+    qualityVideoFps: raw.qualityVideoFps ?? null,
+    existingCamera: Boolean(raw.existingCamera),
+    canonicalFlowing: Boolean(raw.canonicalFlowing),
+    cameraTrackOwned: Boolean(raw.cameraTrackOwned),
+    videoLossCap: Number.isFinite(raw.videoLossCap) ? raw.videoLossCap : 4,
+    vRemoteLoss: Number.isFinite(raw.vRemoteLoss) ? raw.vRemoteLoss : null,
+    lowVideo: Boolean(raw.lowVideo),
+    flowingPicture: Boolean(raw.flowingPicture),
+    rural: raw.rural || null,
+  };
+
+  const routeContext = raw.routeContext || evaluateCameraObservationContext({
+    pair: raw.pair,
+    dtls: raw.dtls,
+    ice: raw.ice,
+    pairChanged: Boolean(raw.pairChanged),
+    repairMatches: raw.repairMatches !== false,
+    consentProved: Boolean(raw.consentProved),
+    direct: scope.directMedia,
+    screen: scope.screenSender,
+    estimateValid: Boolean(raw.validBwe),
+    hidden: Boolean(raw.hidden),
+    intent: scope.canSendCamera,
+    cpuLimited: Boolean(raw.cpuLimited),
+    qualityProbing: Boolean(raw.qualityProbing),
+    smallPicture: Boolean(raw.smallPicture),
+    audioSenderMatches: raw.audioSenderMatches !== false,
+    decisionGap: Boolean(raw.decisionGap),
+  });
+
+  const receiveInterval = raw.inboundPacketInterval || null;
+  const receiveExact = Boolean(
+    receiveInterval?.exact &&
+    Number.isInteger(receiveInterval.received) &&
+    Number.isInteger(receiveInterval.lost) &&
+    receiveInterval.received + receiveInterval.lost > 0
+  );
+  const receiveSampleCount = receiveExact
+    ? (receiveInterval.received + receiveInterval.lost)
+    : (Number.isInteger(raw.receiveSampleCount) ? raw.receiveSampleCount : 0);
+  const receiveLossRatio = Number.isFinite(raw.receiveLossRatio)
+    ? raw.receiveLossRatio
+    : (receiveExact ? receiveInterval.lost / receiveSampleCount : null);
+
+  const jbMs = Number.isFinite(raw.jbMs) ? raw.jbMs : null;
+  const concealedPct = Number.isFinite(raw.concealedPct) ? raw.concealedPct : null;
+  const concealedTotalPct = Number.isFinite(raw.concealedTotalPct) ? raw.concealedTotalPct : null;
+  const discarded = Number.isFinite(raw.discarded) ? raw.discarded : 0;
+
+  const localHealthy = Boolean(raw.localHealthy);
+  const concealmentOk = raw.concealmentOk !== undefined
+    ? Boolean(raw.concealmentOk)
+    : (concealedPct !== null && concealedPct < 10);
+  const startupConcealmentHold = Boolean(raw.startupConcealmentHold);
+  const startupUnmeasuredPlayout = Boolean(raw.startupUnmeasuredPlayout);
+
+  // Single canonical check for moderate one-way receive loss (<= 8%) with
+  // healthy local playout and bounded jitter buffer (< 300 ms). Replaces the
+  // duplicated packet-interval checks in receiveSpeechFloor / moderateReceiveBase.
+  const receiveModerateOk = Boolean(
+    raw.receivePressure &&
+    receiveExact &&
+    receiveInterval.elapsed >= 700 &&
+    receiveInterval.elapsed <= 1500 &&
+    receiveInterval.received >= 10 &&
+    receiveInterval.lost >= 0 &&
+    receiveLossRatio !== null &&
+    receiveLossRatio <= 0.08 &&
+    raw.freshPlayout &&
+    !raw.queuePressure &&
+    jbMs !== null && jbMs < 300 &&
+    concealedPct !== null && concealedPct < 10 &&
+    concealedTotalPct !== null && concealedTotalPct < 10
+  );
+
+  const quorum = raw.speechQuorum || evaluateSpeechQuorum({
+    transportOk: routeContext.transportOk,
+    localHealthy: localHealthy || startupUnmeasuredPlayout,
+    receiveLossRatio,
+    receivePressure: Boolean(raw.receivePressure),
+    receiveUncertain: Boolean(raw.receiveUncertain),
+    concealmentOk,
+    startupConcealmentHold: startupConcealmentHold || startupUnmeasuredPlayout,
+    remoteLoss: raw.remoteLoss ?? null,
+    remoteEcho: Boolean(raw.remoteEcho),
+    severeLossTicks: raw.severeLossTicks || 0,
+    deliveryMeasured: Boolean(raw.deliveryMeasured),
+    deliveryRatio: raw.deliveryRatio ?? null,
+    deliveryOk: Boolean(raw.deliveryOk),
+    quality: camera.quality,
+    provedSpeechSpike: Boolean(raw.provedSpeechSpike),
+  });
+
+  const validBwe = Boolean(raw.validBwe);
+  const bwe = Number.isFinite(raw.bwe) ? raw.bwe : 0;
+  const baseVoiceReserve = Number.isFinite(raw.baseVoiceReserve) ? raw.baseVoiceReserve : 0;
+  const cameraBps = Number.isFinite(raw.cameraBps) ? raw.cameraBps : STARTUP_CAMERA_BPS;
+  const baseWireEval = raw.baseWireEval || evaluateBaseCameraWire({
+    bwe: validBwe ? bwe : 0,
+    voiceReserveBps: baseVoiceReserve,
+    cameraBps,
+    active: camera.canonicalFlowing,
+    speechHealthy: quorum.healthy,
+  });
+  const strictBaseWireOk = Boolean(raw.measuredWireBps > 0 && validBwe && evaluateBaseCameraWire({
+    bwe,
+    voiceReserveBps: baseVoiceReserve,
+    cameraBps,
+    active: false,
+    speechHealthy: false,
+  }).ok);
+  const wireRawOk = raw.wireRawOk !== undefined
+    ? Boolean(raw.wireRawOk)
+    : Boolean(raw.measuredWireBps > 0 && validBwe && baseWireEval.ok);
+  const wireOk = raw.wireOk !== undefined ? Boolean(raw.wireOk) : wireRawOk;
+
+  const sendQueueState = raw.sendQueue?.state ?? raw.sendQueueState ?? "normal";
+  const sendQueueCeiling = raw.sendQueue?.ceiling ?? raw.sendQueueCeiling ?? null;
+  const sendQueuePressure = Boolean(
+    raw.sendQueuePressure !== undefined
+      ? raw.sendQueuePressure
+      : (raw.sendQueue && raw.sendQueue.state !== "normal")
+  );
+  const queuePressure = Boolean(raw.queuePressure);
+  const admittingIntoQueue = Boolean(
+    raw.admittingIntoQueue !== undefined
+      ? raw.admittingIntoQueue
+      : (scope.directMedia && camera.quality === 0 && jbMs !== null && jbMs >= 300 && !raw.drainingJitterBuffer)
+  );
+
+  const promotionBlock = raw.promotionBlock !== undefined
+    ? raw.promotionBlock
+    : (raw.hidden ? "background"
+      : raw.cpuLimited ? "encoder-cpu"
+      : (queuePressure || admittingIntoQueue) ? "speech-buffer"
+      : sendQueuePressure ? "send-queue"
+      : null);
+
+  const speechCarriesBase = quorum.healthy && wireOk;
+  const currentBaseVeto = routeContext.veto ?? (
+    !quorum.localOk ? "local-speech"
+    : !quorum.remoteOk ? "remote-speech"
+    : !raw.deliveryOk ? "motion-sample"
+    : !wireOk ? "wire-reserve"
+    : null
+  );
+  const canonicalVeto = !camera.existingCamera ? "camera-owner" : currentBaseVeto;
+  const diagnosticVeto = camera.quality === 0 && camera.cameraTrackOwned
+    ? (currentBaseVeto ?? "return-window")
+    : canonicalVeto;
+
+  const lossEvidenceTransportOk = routeContext.transportOk || (
+    canonicalVeto === "decision-context" &&
+    routeContext.absenceOnly &&
+    routeContext.contextConnected &&
+    routeContext.pairOk
+  );
+
+  const lossVeto = raw.lossEvidenceVeto || evaluateAudioLossCameraVeto({
+    activeFlowing: camera.canonicalFlowing,
+    transportOk: lossEvidenceTransportOk,
+    localHealthy: localHealthy || startupUnmeasuredPlayout,
+    concealmentOk: concealmentOk || startupConcealmentHold || startupUnmeasuredPlayout,
+    wireOk: strictBaseWireOk,
+    sendQueuePressure,
+    queuePressure,
+    receiveLossRatio,
+    receiveSampleCount,
+    receivePressure: Boolean(raw.receivePressure),
+    receiveUncertain: Boolean(raw.receiveUncertain),
+    highReceiveLossTicks: raw.highReceiveLossTicks || 0,
+    remoteLoss: raw.remoteLoss ?? null,
+    remoteSampleCount: Number.isFinite(raw.remoteSampleCount) ? raw.remoteSampleCount : 50,
+    elevatedRemoteReports: raw.elevatedRemoteReports || 0,
+    videoLoss: camera.vRemoteLoss,
+    deliveryMeasured: Boolean(raw.deliveryMeasured),
+    deliveryRatio: raw.deliveryRatio ?? null,
+    deliverySampleCount: raw.deliverySampleCount || 0,
+    lowDeliveryTicks: raw.lowDeliveryTicks || 0,
+    handoverWindow: Boolean(raw.handoverWindow),
+    handoverDeliveryRatio: raw.handoverDeliveryRatio ?? null,
+    handoverDeliveryCount: raw.handoverDeliveryCount || 0,
+  });
+
+  const initialTarget = camera.lowVideo ? 1 : (Number.isFinite(raw.tierFor) ? raw.tierFor : 0);
+  const outboundLevel = Number.isFinite(raw.outboundLevel) ? raw.outboundLevel : 0;
+  const existingBasePicture = Boolean(raw.existingBasePicture);
+  const nonCongestiveLossHold = !existingBasePicture &&
+    (outboundLevel > 0 || initialTarget === 0) &&
+    lossVeto.retainBase;
+  const basePicture = existingBasePicture || nonCongestiveLossHold;
+
+  return {
+    scope,
+    camera,
+    path: {
+      routeContext,
+      transportOk: routeContext.transportOk,
+      lossEvidenceTransportOk,
+      pairChanged: Boolean(raw.pairChanged),
+      restarting: Boolean(raw.restarting),
+      decisionGap: Boolean(raw.decisionGap),
+      handoverWindow: Boolean(raw.handoverWindow),
+      activeConsentHold: Boolean(raw.activeConsentHold),
+      settledPath: Boolean(raw.settledPath),
+      pathReady: Boolean(raw.pathReady),
+    },
+    speech: {
+      localHealthy,
+      concealmentOk,
+      startupConcealmentHold,
+      startupUnmeasuredPlayout,
+      receiveLossRatio,
+      receiveSampleCount,
+      receivePressure: Boolean(raw.receivePressure),
+      receiveUncertain: Boolean(raw.receiveUncertain),
+      receiveModerateOk,
+      highReceiveLossTicks: raw.highReceiveLossTicks || 0,
+      remoteLoss: raw.remoteLoss ?? null,
+      remoteSampleCount: Number.isFinite(raw.remoteSampleCount) ? raw.remoteSampleCount : 50,
+      remoteEcho: Boolean(raw.remoteEcho),
+      elevatedRemoteReports: raw.elevatedRemoteReports || 0,
+      severeLossTicks: raw.severeLossTicks || 0,
+      outboundLevel,
+      deliveryMeasured: Boolean(raw.deliveryMeasured),
+      deliveryRatio: raw.deliveryRatio ?? null,
+      deliverySampleCount: raw.deliverySampleCount || 0,
+      deliveryOk: Boolean(raw.deliveryOk),
+      lowDeliveryTicks: raw.lowDeliveryTicks || 0,
+      voiceStarved: Boolean(raw.voiceStarved),
+      directionalRemoteCollapse: Boolean(raw.directionalRemoteCollapse),
+      remoteCollapse: Boolean(raw.remoteCollapse),
+      quorum,
+      lossVeto,
+      speechHealthy: quorum.healthy,
+      speechCarriesBase,
+      jbMs,
+      concealedPct,
+      discarded,
+    },
+    capacity: {
+      validBwe,
+      bwe,
+      tierFor: Number.isFinite(raw.tierFor) ? raw.tierFor : 0,
+      initialTarget,
+      baseVoiceReserve,
+      baseWireEval,
+      baseWireCost: baseWireEval.requiredWireBps,
+      strictBaseWireOk,
+      wireRawOk,
+      wireOk,
+      wireLowTicks: raw.wireLowTicks || 0,
+      residual: Number.isFinite(raw.residual) ? raw.residual : 0,
+      probeRoom: Number.isFinite(raw.probeRoom) ? raw.probeRoom : 0,
+      probeFits: Boolean(raw.probeFits),
+      constrainedHold: raw.constrainedHold || null,
+    },
+    queue: {
+      sendQueueState,
+      sendQueueCeiling,
+      sendQueuePressure,
+      queuePressure,
+      admittingIntoQueue,
+      rttMs: Number.isFinite(raw.rttMs) ? raw.rttMs : null,
+    },
+    device: {
+      hidden: Boolean(raw.hidden),
+      tunnelHold: Boolean(raw.tunnelHold),
+      cameraIntent: raw.cameraIntent !== false,
+      cpuLimited: Boolean(raw.cpuLimited),
+      hasEncodeTiming: Boolean(raw.hasEncodeTiming),
+      avgEncodeTimeMs: Number.isFinite(raw.avgEncodeTimeMs) ? raw.avgEncodeTimeMs : 0,
+      thermalStep: Number.isFinite(raw.thermalStep) ? raw.thermalStep : 0,
+      promotionBlock,
+    },
+    holds: {
+      existingBasePicture,
+      canonicalReturn: Boolean(raw.canonicalReturn),
+      voiceFirstPicture: Boolean(raw.voiceFirstPicture),
+      retainLow: Boolean(raw.retainLow),
+      nonCongestiveLossHold,
+      basePicture,
+      canonicalBaseHold: Boolean(raw.canonicalBaseHold),
+      resumeFloor: Boolean(raw.resumeFloor),
+      constrainedReturn: Boolean(raw.constrainedReturn),
+      arbiterHoldBase: Boolean(raw.arbiterHoldBase),
+      arbiterHoldReason: raw.arbiterHoldReason ?? null,
+      boundaryLossHold: Boolean(raw.boundaryLossHold),
+      receiveInterruption: Boolean(raw.receiveInterruption),
+      verifiedGap: Boolean(raw.verifiedGap),
+      verifiedReceiptGap: Boolean(raw.verifiedReceiptGap),
+      matchedReportGap: Boolean(raw.matchedReportGap),
+      startupConcealmentBase: Boolean(raw.startupConcealmentBase),
+      decisionContextHold: Boolean(raw.decisionContextHold),
+      canonicalVeto,
+      diagnosticVeto,
+      motionFloorBlock: raw.motionFloorBlock ?? null,
+    },
+  };
+}
+
+/**
+ * Single canonical owner for the per-tick camera target decision.
+ *
+ * Priority order (explicit, unbypassable):
+ *   P0: Initial capacity tier (lowVideo ? 1 : tierFor)
+ *   P1: Voice-first vs base-picture hold (basePicture / canonicalReturn /
+ *       voiceFirstPicture / outboundLevel)
+ *   P2: Hard physical ceilings (videoLossCap, thermal guard, sendQueue.ceiling)
+ *   P3: Probe lifecycle & rural extreme mode (uses stepTierProbeSchedule)
+ *   P4: Temporal stability (promotionBlock, single-sample dipHold, paused-camera
+ *       readiness return, stableTier promotion hold)
+ *   P5: Canonical arbiter (activeConsentHold, stepArbiter) + hard voice-first
+ *       overrides (voiceStarved, speechRecoveryBlocked, directionalRemoteCollapse)
+ *       + hard visibility override (hidden)
+ *   P6: Single canonical action & reason synthesis (always consistent with target)
+ *
+ * Pure function: returns nextState transitions instead of mutating caller state.
+ */
+export function decideCamera(state = {}, evidence, context = {}) {
+  const { scope, camera, path, speech, capacity, queue, device, holds } = evidence;
+  const now = Number.isFinite(context.now) ? context.now : 0;
+  const tierFloors = context.tierFloors || VIDEO_TIER_FLOOR_BPS;
+
+  let target = capacity.initialTarget;
+  let probing = false;
+  let abortProbe = false;
+  let thumbnail = false;
+  let completedHoldPicture = Boolean(context.completedHoldPicture);
+  let completedHoldFloor = Boolean(context.completedHoldFloor);
+  let earlyReturn = null;
+  let probeFailedDelta = 0;
+
+  // --- P1: Voice-first vs Base-Picture Hold ---
+  if (holds.basePicture) {
+    target = 1;
+  } else if (holds.canonicalReturn && target < 1) {
+    target = 1;
+  } else if (holds.voiceFirstPicture && speech.outboundLevel > 0) {
+    target = 0;
+  } else if (speech.outboundLevel >= 2) {
+    target = holds.retainLow ? 1 : Math.min(target, Math.max(0, capacity.tierFor - 1));
+  }
+  if (speech.outboundLevel >= 4) target = Math.min(target, 1);
+  if (speech.outboundLevel >= 1 && camera.quality !== null && !holds.basePicture) {
+    target = Math.min(target, camera.quality);
+  }
+  if (speech.outboundLevel >= 1 && camera.quality === null && !holds.basePicture) {
+    target = 0;
+  }
+
+  // --- P2: Hard Physical Ceilings ---
+  const beforeVideoLoss = target;
+  target = Math.min(target, camera.videoLossCap);
+
+  const prevThermalStep = (!device.hasEncodeTiming && !device.cpuLimited)
+    ? 0
+    : (Number.isFinite(state.thermalStep) ? state.thermalStep : device.thermalStep);
+  const thermalGuard = applyDeviceThermalAndVisibilityGuard({
+    targetTier: target,
+    videoCapBps: tierFloors[target] ?? 0,
+    documentHidden: device.hidden,
+    cpuLimited: device.cpuLimited,
+    avgEncodeTimeMs: device.avgEncodeTimeMs,
+    prevThermalStep,
+  });
+  if (thermalGuard.reason === "thermal-throttling-guard") {
+    target = thermalGuard.tier;
+  }
+
+  const sendLimited = queue.sendQueuePressure &&
+    queue.sendQueueCeiling !== null &&
+    target > queue.sendQueueCeiling;
+  if (sendLimited) {
+    target = queue.sendQueueCeiling;
+  }
+
+  // --- P3: Probe Lifecycle & Rural Extreme Mode ---
+  let nextTierProbe = state.tierProbe ? { ...state.tierProbe } : createTierProbeState();
+  const probeCtx = context.probe || null;
+  if (probeCtx) {
+    if (probeCtx.clearRetrySmall) nextTierProbe.retrySmall = false;
+    if (probeCtx.smallReady !== undefined) {
+      nextTierProbe.smallSince = probeCtx.smallReady ? (nextTierProbe.smallSince || now) : 0;
+    }
+    if (nextTierProbe.small || probeCtx.smallPicture) {
+      if (nextTierProbe.small && probeCtx.smallReady && now < nextTierProbe.until) {
+        earlyReturn = "small-probe-active";
+      } else {
+        nextTierProbe.until = 0;
+        nextTierProbe.small = false;
+        if (probeCtx.retiredSmall && (target === 0 || speech.outboundLevel)) {
+          abortProbe = true;
+          target = 0;
+        } else if (probeCtx.smallReady && probeCtx.videoProgress) {
+          target = 1;
+          thumbnail = true;
+        } else if (target === 0 || speech.outboundLevel) {
+          probeFailedDelta++;
+          abortProbe = true;
+          target = 0;
+          nextTierProbe = stepTierProbeSchedule(nextTierProbe, {
+            reason: "small-probe-failed",
+            now,
+            retrySmall: Boolean(probeCtx.canRetrySmall),
+          });
+        }
+      }
+    }
+    if (!earlyReturn) {
+      if (camera.rural) nextTierProbe.until = 0;
+      if (nextTierProbe.until) {
+        if (queue.rttMs !== null) {
+          nextTierProbe.maxRttMs = Math.max(nextTierProbe.maxRttMs || 0, queue.rttMs);
+        }
+        const recoveryProbeRunning = Boolean(
+          nextTierProbe.recovery && !queue.sendQueuePressure && !speech.receivePressure &&
+          !queue.queuePressure && speech.outboundLevel === 0 && now < nextTierProbe.until &&
+          probeCtx.probeTransportAlive
+        );
+        const regularProbeRunning = Boolean(
+          !queue.sendQueuePressure && now < nextTierProbe.until && capacity.probeFits &&
+          capacity.probeRoom >= (probeCtx.currentVideoCapBps || 0) && speech.outboundLevel < 3 &&
+          probeCtx.probeTransportAlive
+        );
+        if (recoveryProbeRunning) {
+          earlyReturn = "recovery-probe-active";
+        } else if (regularProbeRunning) {
+          earlyReturn = "probe-active";
+        } else {
+          const ok = !queue.sendQueuePressure && camera.videoLossCap === 4 && speech.outboundLevel === 0 &&
+            (target >= 1 || (nextTierProbe.recovery && capacity.validBwe && capacity.bwe >= 80000));
+          const peakRtt = Math.max(queue.rttMs ?? 0, nextTierProbe.maxRttMs || 0) || null;
+          if (ok) {
+            nextTierProbe = stepTierProbeSchedule(nextTierProbe, { reason: "probe-succeeded", now });
+          } else {
+            probeFailedDelta++;
+            abortProbe = true;
+            target = 0;
+            nextTierProbe = stepTierProbeSchedule(nextTierProbe, {
+              reason: "probe-failed",
+              now,
+              bwe: capacity.validBwe ? capacity.bwe : null,
+              peakRttMs: peakRtt,
+            });
+          }
+        }
+      }
+    }
+    if (!earlyReturn) {
+      if (camera.quality === 0 && target === 0 && (nextTierProbe.failures || 0) > 0 && nextTierProbe.nextAt > now &&
+          hasCongestionClearedSinceProbeFailure({
+            failBwe: nextTierProbe.failBwe,
+            failRttMs: nextTierProbe.failRttMs,
+            bwe: capacity.validBwe ? capacity.bwe : null,
+            rttMs: queue.rttMs,
+            localAudioHealthy: Boolean(probeCtx.probeLocalAudioOk),
+            cleanReports: probeCtx.cleanReports || 0,
+            outboundLossLevel: speech.outboundLevel,
+          })) {
+        nextTierProbe.clearTicks = (nextTierProbe.clearTicks || 0) + 1;
+        if (nextTierProbe.clearTicks >= 2) {
+          nextTierProbe = stepTierProbeSchedule(nextTierProbe, { reason: "congestion-cleared", now });
+        }
+      } else if (camera.quality === 0 && target === 0) {
+        nextTierProbe.clearTicks = 0;
+      }
+      if (camera.quality === 0 && target === 0 && nextTierProbe.smallSince && now - nextTierProbe.smallSince >= 8000 &&
+          (nextTierProbe.backoffMs === TIER_PROBE_BASE_BACKOFF_MS || now >= nextTierProbe.nextAt || probeCtx.earlySmall)) {
+        nextTierProbe.retrySmall = false;
+        target = 1;
+        probing = true;
+        thumbnail = true;
+      } else if (shouldStartAudioOnlyRecoveryProbe({
+        quality: camera.quality,
+        target,
+        pathReady: path.pathReady,
+        localAudioHealthy: Boolean(probeCtx.probeLocalAudioOk),
+        held: Boolean(state.arbiterState?.held),
+        cpuLimited: device.cpuLimited,
+        hidden: device.hidden,
+        screenOn: scope.screenOn,
+        validBwe: capacity.validBwe,
+        bwe: capacity.bwe,
+        probeFits: capacity.probeFits,
+        now,
+        nextAt: nextTierProbe.nextAt,
+        probeFailures: nextTierProbe.failures || 0,
+        lastAudioOnlyAt: nextTierProbe.lastAudioOnlyAt,
+        hadVideoOnPair: Boolean(probeCtx.selectedPairId && nextTierProbe.hadVideoPairId === probeCtx.selectedPairId),
+      })) {
+        target = 1;
+        probing = true;
+        nextTierProbe.recovery = !capacity.probeFits;
+      }
+    }
+  }
+
+  let nextPreviousDecision = state.previousDecision ?? null;
+
+  if (!earlyReturn) {
+    // --- P4: Temporal Stability (Rural / Promotion Block / Dip Hold / Readiness / stableTier) ---
+    if (camera.rural) {
+      target = 1;
+      probing = false;
+      thumbnail = false;
+    } else if (!probing && !abortProbe) {
+      const prior = nextPreviousDecision;
+      nextPreviousDecision = target;
+
+      if (device.promotionBlock && camera.quality !== null && target > camera.quality) {
+        target = camera.quality;
+      }
+
+      const dipHold = Boolean(context.dipHold);
+      if (camera.quality === null || target < camera.quality) {
+        if (!sendLimited && thermalGuard.reason !== "thermal-throttling-guard" &&
+            (target !== 0 || dipHold) && !holds.basePicture && !holds.retainLow &&
+            !(camera.lowVideo && camera.flowingPicture) &&
+            (prior === null || (camera.quality !== null && prior >= camera.quality))) {
+          if (!context.releaseHeadroomOnDip) {
+            earlyReturn = "dip-hold";
+          } else {
+            target = camera.quality;
+          }
+        }
+        if (!earlyReturn && prior !== null) {
+          target = Math.min(target, prior);
+        }
+      }
+
+      if (!earlyReturn) {
+        const readiness = context.readiness || null;
+        if (!holds.basePicture && camera.quality === 0 && target > 0 &&
+            !speech.outboundLevel && !device.promotionBlock && readiness) {
+          if (readiness.wait) {
+            earlyReturn = readiness.wait === "report" ? "readiness-report-wait" : "readiness-wait";
+          } else {
+            completedHoldPicture = Boolean(readiness.completedHoldPicture);
+            completedHoldFloor = Boolean(readiness.completedHoldFloor);
+            target = 1;
+          }
+        } else if (camera.quality !== null && target > camera.quality && context.tierReadySince) {
+          target = context.tierRecovery
+            ? camera.quality
+            : stableTier(camera.quality, target, context.tierReadySince, now, context.fastReadyAt || []);
+        }
+      }
+    }
+  }
+
+  if (earlyReturn) {
+    return {
+      target,
+      tier: target,
+      mode: state.arbiterState?.mode ?? null,
+      action: earlyReturn.includes("probe") ? "probe" : "wait",
+      reason: earlyReturn,
+      hold: holds.basePicture,
+      probing,
+      abortProbe,
+      thumbnail,
+      slideMode: false,
+      slideCap: null,
+      slideFps: null,
+      earlyReturn,
+      beforeVideoLoss,
+      sendLimited,
+      thermalGuard,
+      speechRecoveryBlocked: false,
+      directionalRemoteCollapse: false,
+      completedHoldPicture,
+      completedHoldFloor,
+      probeFailedDelta,
+      nextState: {
+        arbiterState: state.arbiterState ?? null,
+        previousDecision: nextPreviousDecision,
+        thermalStep: thermalGuard.thermalStep,
+        canonicalLastVeto: state.canonicalLastVeto ?? null,
+        tierProbe: nextTierProbe,
+      },
+      arbiterDecision: null,
+      arbiterDiag: null,
+    };
+  }
+
+  // --- P5: Canonical Arbiter & Unbypassable Hard Overrides ---
+  if (path.activeConsentHold && target > 0) {
+    target = 1;
+    probing = false;
+    thumbnail = false;
+  }
+
+  const admission = {
+    ...(context.admissionExtra || {}),
+    tier: target,
+    paused: camera.quality === 0,
+    voiceStarved: speech.voiceStarved,
+    rawLoss: speech.remoteLoss,
+    handoverWindow: path.handoverWindow,
+    sustained: speech.severeLossTicks > 1,
+  };
+
+  const signals = context.signals || {};
+  const arbiterDecision = camera.rural
+    ? {
+        mode: camera.rural.mode,
+        tier: 1,
+        cap: camera.rural.videoCapBps,
+        fps: camera.rural.videoFps,
+        reason: "rural-slides",
+      }
+    : stepArbiter(state.arbiterState || null, { ...signals, admission });
+
+  const managed = scope.directMedia && !scope.screenSender && camera.quality !== null;
+  const nextArbiterState = managed ? arbiterDecision : (state.arbiterState ?? null);
+  const speechRecoveryBlocked = managed && arbiterDecision.reason === "speech-recovery";
+  const slideMode = Boolean(camera.rural) || (managed && arbiterDecision.mode === "SLIDE_1FPS");
+
+  if (managed) target = arbiterDecision.tier;
+
+  // Hard voice-first override: voice starvation, speech recovery, or arbiter zero-tier
+  if (speech.voiceStarved || speechRecoveryBlocked || (managed && arbiterDecision.tier === 0 && admission.tier > 0)) {
+    target = 0;
+    probing = false;
+    thumbnail = false;
+  }
+
+  // Hard voice-first override: directional remote downlink collapse
+  const directionalCollapseCut = speech.directionalRemoteCollapse && target > 0;
+  if (directionalCollapseCut) {
+    target = 0;
+    probing = false;
+    thumbnail = false;
+    completedHoldPicture = false;
+    completedHoldFloor = false;
+  }
+
+  // Hard visibility override: hidden tab never sends camera
+  if (device.hidden) {
+    target = 0;
+    probing = false;
+    thumbnail = false;
+  }
+
+  // --- P6: Single Canonical Action & Reason Synthesis ---
+  let nextCanonicalLastVeto = state.canonicalLastVeto ?? null;
+  if (target === 0 && holds.canonicalVeto && holds.canonicalVeto !== "camera-owner") {
+    nextCanonicalLastVeto = holds.canonicalVeto;
+  } else if (target >= 1) {
+    nextCanonicalLastVeto = null;
+  }
+
+  const legacyArbiterReason = holds.arbiterHoldReason ?? (
+    camera.quality === 0 && target >= 1 && !holds.basePicture ? "clean-return"
+    : holds.basePicture ? "base-picture"
+    : target > 0 ? "tier"
+    : (device.promotionBlock ?? holds.motionFloorBlock ?? holds.canonicalVeto ?? "pressure")
+  );
+  const deliveryVeto = target === 0 && camera.existingCamera && speech.quorum.localOk &&
+    holds.canonicalVeto === "motion-sample" && legacyArbiterReason === "local-speech";
+  const honestArbiterReason = deliveryVeto
+    ? holds.canonicalVeto
+    : (target === 0 && legacyArbiterReason === "camera-owner" && (camera.existingCamera || camera.cameraTrackOwned))
+      ? (holds.diagnosticVeto && holds.diagnosticVeto !== "camera-owner"
+          ? holds.diagnosticVeto
+          : speech.speechCarriesBase ? "return-window" : (nextCanonicalLastVeto ?? "base-veto"))
+      : legacyArbiterReason;
+
+  const floorHeld = holds.canonicalBaseHold && target === 1 && !capacity.wireRawOk;
+  const action = (holds.resumeFloor || holds.constrainedReturn) && target === 1
+    ? "return"
+    : (target > 0 && (holds.arbiterHoldBase || floorHeld || holds.boundaryLossHold ||
+        holds.nonCongestiveLossHold || holds.receiveInterruption || holds.verifiedGap))
+      ? "hold"
+      : (camera.quality === 0 && target >= 1 && !holds.basePicture)
+        ? "return"
+        : target > 0 ? "allow" : "drop";
+
+  const reason = speech.voiceStarved ? "speech-starved"
+    : directionalCollapseCut ? "directional-remote-collapse"
+    : slideMode ? "slide-mode"
+    : speechRecoveryBlocked ? "speech-recovery"
+    : holds.constrainedReturn && target === 1 ? "return-constrained-floor"
+    : holds.verifiedReceiptGap && capacity.constrainedHold && target === 1 ? "hold-verified-receipt-gap"
+    : capacity.constrainedHold && target === 1 ? "hold-constrained-continuity"
+    : holds.verifiedGap && target > 0 ? "hold-verified-gap"
+    : holds.receiveInterruption && target > 0 ? "hold-receive-interruption"
+    : holds.boundaryLossHold && target > 0 ? (holds.matchedReportGap ? "hold-report-gap" : "hold-loss-boundary")
+    : holds.nonCongestiveLossHold && target > 0 ? "hold-non-congestive-loss"
+    : holds.resumeFloor && target === 1 ? "resume-floor"
+    : floorHeld && !holds.arbiterHoldBase ? "hold-wire-dip"
+    : honestArbiterReason;
+
+  return {
+    target,
+    tier: target,
+    mode: managed ? arbiterDecision.mode : (camera.rural ? camera.rural.mode : null),
+    action,
+    reason,
+    hold: action === "hold",
+    probing,
+    abortProbe,
+    thumbnail,
+    slideMode,
+    slideCap: arbiterDecision?.cap ?? STARTUP_CAMERA_BPS,
+    slideFps: arbiterDecision?.fps ?? 1,
+    earlyReturn: null,
+    beforeVideoLoss,
+    sendLimited,
+    thermalGuard,
+    speechRecoveryBlocked,
+    directionalRemoteCollapse: speech.directionalRemoteCollapse,
+    completedHoldPicture,
+    completedHoldFloor,
+    probeFailedDelta,
+    nextState: {
+      arbiterState: nextArbiterState,
+      previousDecision: nextPreviousDecision,
+      thermalStep: thermalGuard.thermalStep,
+      canonicalLastVeto: nextCanonicalLastVeto,
+      tierProbe: nextTierProbe,
+    },
+    arbiterDecision,
+    arbiterDiag: {
+      mode: managed ? arbiterDecision.mode : null,
+      action,
+      reason,
+      target,
+      baseVoiceReserve: capacity.baseVoiceReserve,
+      baseWireCost: capacity.baseWireCost,
+      wireLowTicks: capacity.wireLowTicks,
+      wireRawOk: capacity.wireRawOk,
+      speechCarriesBase: speech.speechCarriesBase,
+      existingCamera: camera.existingCamera,
+      baseVeto: holds.diagnosticVeto,
+      decisionContextReason: holds.canonicalVeto === "decision-context" ? path.routeContext.reasons : [],
+      decisionContextHold: holds.decisionContextHold,
+    },
+  };
+}
