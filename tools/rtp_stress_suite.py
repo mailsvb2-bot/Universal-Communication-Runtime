@@ -26,7 +26,9 @@ import time
 try:
     from tools.rtp_stress_impairment import (
         BurstyLossAndBandwidthImpairment,
+        IPV4_UDP_HEADER_BYTES,
         LOCAL,
+        QueueBottleneckImpairment,
         VpnLikeImpairment,
         analyze_memory_trend,
         evaluate_control_churn,
@@ -36,7 +38,9 @@ try:
 except ImportError:
     from rtp_stress_impairment import (
         BurstyLossAndBandwidthImpairment,
+        IPV4_UDP_HEADER_BYTES,
         LOCAL,
+        QueueBottleneckImpairment,
         VpnLikeImpairment,
         analyze_memory_trend,
         evaluate_control_churn,
@@ -59,6 +63,7 @@ SCENARIOS = (
     "metro-blackout",
     "route-flapping",
     "bursty-loss",
+    "queue-bottleneck",
     "vpn-like",
     "conference",
     "weak-device",
@@ -91,6 +96,26 @@ class StressSampleHistory:
         return row
 
 
+
+def _pump_pages(pages, duration_s, slice_ms=150):
+    """Wait duration_s while dispatching Playwright sync callbacks.
+
+    A bare time.sleep() does not run the sync Playwright event loop, so a
+    page.expose_function callback such as signalLocal stays queued until the
+    next Playwright call. While that callback is pending, browser restart
+    signaling cannot complete and adaptNativeSender stays frozen behind
+    restarting. Pumping with page.wait_for_timeout keeps the same wall-clock
+    duration and lets those callbacks run.
+    """
+    deadline = time.monotonic() + float(duration_s)
+    page = pages[0]
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        page.wait_for_timeout(max(1, min(int(slice_ms), int(remaining * 1000) or 1)))
+
+
 def _wait_ready(pages, histories, deadline_s=20.0):
     end = time.monotonic() + deadline_s
     last = None
@@ -98,7 +123,7 @@ def _wait_ready(pages, histories, deadline_s=20.0):
         last = [h.poll(p) for p, h in zip(pages, histories)]
         if all(r["ready"] for r in last):
             return last
-        time.sleep(0.1)
+        _pump_pages(pages, 0.1)
     recs = [p.evaluate("() => window.stress.recoverySummary()") for p in pages]
     raise AssertionError(f"peers did not become ready within {deadline_s}s: {last} recovery={recs}")
 
@@ -106,12 +131,42 @@ def _wait_ready(pages, histories, deadline_s=20.0):
 def _wait_flowing(pages, histories, baseline, deadline_s=15.0):
     end = time.monotonic() + deadline_s
     last = baseline
+    mod = _handover_mod()
     while time.monotonic() < end:
         last = [h.poll(p) for p, h in zip(pages, histories)]
-        if all(_handover_mod().flowing(b, a) for b, a in zip(baseline, last)):
+        if all(mod.flowing(b, a) for b, a in zip(baseline, last)):
             return last
-        time.sleep(0.15)
-    raise AssertionError(f"encrypted media did not flow within {deadline_s}s")
+        _pump_pages(pages, 0.15)
+    diag = []
+    for idx, (p, b, a) in enumerate(zip(pages, baseline, last)):
+        checks = {
+            "sealedAudio_gt": (a.get("sealedAudio") or 0) > (b.get("sealedAudio") or 0),
+            "openedAudio_gt": (a.get("openedAudio") or 0) > (b.get("openedAudio") or 0),
+            "sealedVideo_gt": (a.get("sealedVideo") or 0) > (b.get("sealedVideo") or 0),
+            "openedVideo_gt": (a.get("openedVideo") or 0) > (b.get("openedVideo") or 0),
+            "audioSamples_gt": (a.get("audioSamples") or 0) > (b.get("audioSamples") or 0),
+            "framesDecoded_gt": (a.get("framesDecoded") or 0) > (b.get("framesDecoded") or 0),
+            "flowing": bool(mod.flowing(b, a)),
+        }
+        try:
+            arb = p.evaluate("""() => {
+              const h = window.__ucrNativeRtpHealth;
+              return {
+                path: h?.path ?? null,
+                quality: h?.quality ? {target: h.quality.target, bwe: h.quality.bwe, audioCapBps: h.quality.audioCapBps, videoCapBps: h.quality.videoCapBps, arbiter: h.quality.cameraArbiter?.reason ?? null} : null,
+                voice: h?.voice ? {ptime: h.voice.ptime, targetPtime: h.voice.targetPtime, targetReason: h.voice.targetReason, remoteLoss: h.voice.remoteLoss} : null,
+              };
+            }""")
+        except Exception as exc:
+            arb = {"error": str(exc)}
+        diag.append({
+            "peer": idx,
+            "failed_checks": [k for k, v in checks.items() if not v],
+            "baseline": {k: b.get(k) for k in ("ice", "dtls", "sealedAudio", "openedAudio", "sealedVideo", "openedVideo", "audioSamples", "framesDecoded")},
+            "last": {k: a.get(k) for k in ("ice", "dtls", "sealedAudio", "openedAudio", "sealedVideo", "openedVideo", "audioSamples", "framesDecoded")},
+            "arbiter": arb,
+        })
+    raise AssertionError(f"encrypted media did not flow within {deadline_s}s: diag={json.dumps(diag)}")
 
 
 def _measure_window(pages, histories, attempt, duration_s, *, require_camera=True):
@@ -125,13 +180,19 @@ def _measure_window(pages, histories, attempt, duration_s, *, require_camera=Tru
     while time.monotonic() - start < duration_s:
         for p, h in zip(pages, histories):
             h.poll(p)
-        time.sleep(0.12)
+        _pump_pages(pages, 0.12)
     results = []
     for idx, h in enumerate(histories):
         path = h.rows[-1]["path"] if h.rows else 0
         c = _handover_mod().continuity(h.rows, attempt, path, window_ms=min(int(duration_s * 800), 3000))
         if c is None:
-            results.append({"peer": idx, "passed": False, "error": "no-valid-continuity-window"})
+            results.append({
+                "peer": idx,
+                "passed": False,
+                "audio_ok": False,
+                "camera_ok": False,
+                "error": "no-valid-continuity-window",
+            })
         else:
             audio_ok = c["audio_gap_ms"] <= AUDIO_GAP_MAX_MS and c["audio_playout_ratio"] >= PLAYOUT_RATIO_MIN
             camera_ok = c["camera_gap_ms"] <= CAMERA_GAP_MAX_MS
@@ -286,6 +347,7 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
         # Configure per-scenario relays & impairment proxies.
         blackout = threading.Event()
         bursty_imp = None
+        queue_imp = None
         vpn_imp = None
         relay_allocs = [[] for _ in range(peer_count)]
         packages = []
@@ -319,14 +381,28 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
                 port, pwd = alloc.enter_context(relay(1 + side))
                 if side == 0:
                     bursty_imp = BurstyLossAndBandwidthImpairment(
-                        p_good_to_bad=0.015,
-                        min_burst_packets=10,
-                        max_burst_packets=20,
+                        burst_rate_per_s=0.85,
+                        min_burst_ms=100.0,
+                        max_burst_ms=250.0,
                         rtt_ms=60,
                         collapse_bps=30_000,
                         collapse_duration_s=20.0,
                     )
                     port = alloc.enter_context(udp_stress_link(port, impairment=bursty_imp))
+                relay_allocs[side].append(alloc)
+                urls.append(dict(urls=browser_turn_url(port, "udp"), username="test", credential=pwd))
+            elif scenario == "queue-bottleneck":
+                protocols = ["udp"]
+                alloc = stack.enter_context(contextlib.ExitStack())
+                port, pwd = alloc.enter_context(relay(1 + side))
+                if side == 0:
+                    queue_imp = QueueBottleneckImpairment(
+                        rate_bps=None,
+                        max_queue_ms=600.0,
+                        base_rtt_ms=40.0,
+                        transport_overhead_bytes=IPV4_UDP_HEADER_BYTES,
+                    )
+                    port = alloc.enter_context(udp_stress_link(port, impairment=queue_imp))
                 relay_allocs[side].append(alloc)
                 urls.append(dict(urls=browser_turn_url(port, "udp"), username="test", credential=pwd))
             elif scenario == "vpn-like":
@@ -344,9 +420,9 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
                 port, pwd = alloc.enter_context(relay(1 + side))
                 if side == 0:
                     bursty_imp = BurstyLossAndBandwidthImpairment(
-                        p_good_to_bad=0.02,
-                        min_burst_packets=10,
-                        max_burst_packets=20,
+                        burst_rate_per_s=1.0,
+                        min_burst_ms=100.0,
+                        max_burst_ms=250.0,
                         rtt_ms=180,
                         collapse_bps=30_000,
                         collapse_duration_s=15.0,
@@ -445,7 +521,7 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
             attempt = 1
             for dur_s in METRO_BLACKOUT_DURATIONS_S:
                 blackout.set()
-                time.sleep(dur_s)
+                _pump_pages(pages, dur_s)
                 blackout.clear()
                 restore_t = time.monotonic()
                 # Trigger network-change hint and wait for audio recovery within deadline.
@@ -458,7 +534,7 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
                            for b, a in zip(pre_rows, cur)):
                         recovered_at = round(time.monotonic() - restore_t, 3)
                         break
-                    time.sleep(0.15)
+                    _pump_pages(pages, 0.15)
                 if recovered_at is None:
                     summary["violations"].append(
                         f"metro-blackout {dur_s}s: audio did not resume within {RECOVERY_DEADLINE_S}s"
@@ -486,7 +562,7 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
                 # Retire previous relay allocation to force real ICE path switch.
                 relay_allocs[0][idx_sw].close()
                 pages[0].evaluate("() => window.stress.notify()")
-                time.sleep(hold_s)
+                _pump_pages(pages, hold_s)
                 row0 = histories[0].poll(pages[0])
                 row1 = histories[1].poll(pages[1])
                 switches.append({
@@ -508,7 +584,7 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
             collapse_win = _measure_window(pages, histories, 1, 20.0, require_camera=False)
             bursty_imp.stop_collapse(stop_bursts=True)
             # Use canonical RECOVERY_DEADLINE_S (12.0s) before verifying full A/V recovery (500ms camera gate).
-            time.sleep(RECOVERY_DEADLINE_S)
+            _pump_pages(pages, RECOVERY_DEADLINE_S)
             recovery_win = _measure_window(pages, histories, 2, 6.0, require_camera=True)
             for w in collapse_win:
                 if not w["audio_ok"]:
@@ -519,6 +595,39 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
             summary["details"] = {
                 "impairment": bursty_imp.evidence(),
                 "collapse_window": collapse_win,
+                "recovery_window": recovery_win,
+            }
+
+        elif scenario == "queue-bottleneck":
+            # Phase 1: 64 kbps all-packet bottleneck with 1000 ms drop-tail buffer (bufferbloat).
+            # Full IPv4+UDP (+28 B) wire metering across RTP, RTCP, and STUN.
+            p1_start = time.monotonic()
+            queue_imp.set_rate_bps(64_000, max_queue_ms=1000.0, now=p1_start)
+            phase1_win = _measure_window(pages, histories, 1, 20.0, require_camera=False)
+            p1_end = time.monotonic()
+            p1_queue = queue_imp.phase_queue_stats(p1_start, p1_end)
+
+            # Phase 2: Uncap and verify full A/V recovery within RECOVERY_DEADLINE_S.
+            queue_imp.set_rate_bps(None)
+            _pump_pages(pages, RECOVERY_DEADLINE_S)
+            recovery_win = _measure_window(pages, histories, 2, 6.0, require_camera=True)
+
+            for w in phase1_win:
+                if not w.get("audio_ok"):
+                    summary["violations"].append(f"queue-bottleneck 64k peer={w['peer']} audio failed: {w}")
+            for w in recovery_win:
+                if not w["passed"]:
+                    summary["violations"].append(f"queue-bottleneck recovery peer={w['peer']} A/V failed: {w}")
+            # Verify the canonical controller drains the 1000 ms queue rather than staying pegged.
+            for d, qs in enumerate(p1_queue):
+                if qs["samples"] >= 10 and qs["tail_mean_ms"] > 600.0:
+                    summary["violations"].append(
+                        f"queue-bottleneck 64k dir={d} queue did not drain: tail_mean_ms={qs['tail_mean_ms']}"
+                    )
+            summary["details"] = {
+                "impairment": queue_imp.evidence(),
+                "phase1_64k_queue": p1_queue,
+                "phase1_64k_window": phase1_win,
                 "recovery_window": recovery_win,
             }
 
@@ -556,7 +665,7 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
             hidden_win = _measure_window(pages, histories, 1, 15.0, require_camera=False)
             visible_state = pages[0].evaluate("() => window.stress.setDocumentHidden(false)")
             cdp_sessions[0].send("Emulation.setCPUThrottlingRate", {"rate": 1})
-            time.sleep(2.0)
+            _pump_pages(pages, 2.0)
             recovery_win = _measure_window(pages, histories, 2, 6.0, require_camera=True)
             for w in recovery_win:
                 if not w["passed"]:

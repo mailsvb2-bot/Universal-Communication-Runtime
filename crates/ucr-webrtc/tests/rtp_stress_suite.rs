@@ -137,12 +137,24 @@ fn chromium_clients_survive_manual_stress_scenario() {
         }
     });
 
-    let mut child = Command::new("python3")
-        .arg("../../tools/rtp_stress_suite.py")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut child_guard = ChildGuard(Some(
+        Command::new("python3")
+            .arg("../../tools/rtp_stress_suite.py")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let child = child_guard.0.as_mut().unwrap();
     let mut replies = child.stdin.take().unwrap();
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -150,7 +162,7 @@ fn chromium_clients_survive_manual_stress_scenario() {
             signal(&provider, &request, peer_count).unwrap_or_else(|_| json!({"error": true}));
         writeln!(replies, "{response}").unwrap();
     }
-    let result = child.wait().unwrap();
+    let result = child_guard.0.take().unwrap().wait().unwrap();
     drop(stop);
     routes.join().unwrap();
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { Mode, normalizeMetrics, activeCameraConsentProof, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
   createCameraWireBudget, planVisualCadence, planConstrainedCamera, shouldRetainRepairCadence, readPublisherDelivery, readPublisherReport,
-  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard } from
+  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard, selectVoicePacketization, computeTransportOverheadBytes, computeVoiceWireBps, UNKNOWN_TRANSPORT_HEADER_BYTES, evaluateLocalAudioHealth, shouldStartAudioOnlyRecoveryProbe, hasCongestionClearedSinceProbeFailure } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
 const raw = Object.freeze({
@@ -494,4 +494,102 @@ assert.equal(readPublisherReport({receipt:second,now:later,routeSince,remoteLoss
 }
 
 console.log("PASS route-scoped publisher evidence lifecycle, immutable observations, provenance and one-shot continuity");
+}
+
+// Proven remote downlink collapse adapts unimpaired sender to 60 ms ptime
+// without oscillating on moderate loss and recovers after 3 clean reports.
+{
+  const base = {pairId: "p", audioSender: "a", fresh: true, echo: false, now: 1000};
+  let s = observeSpeech(null, {...base, loss: 0.40});
+  assert.equal(s.remoteCollapse, false, "single severe spike does not trigger remoteCollapse");
+  s = observeSpeech(s, {...base, now: 2000, loss: 0.05});
+  assert.equal(s.remoteCollapse, false, "5% random loss does not trigger remoteCollapse");
+  s = observeSpeech(s, {...base, now: 3000, loss: 0.35});
+  s = observeSpeech(s, {...base, now: 4000, loss: 0.45});
+  assert.equal(s.remoteCollapse, false, "two reports (brief handover outage) do not trigger remoteCollapse");
+  s = observeSpeech(s, {...base, now: 4500, loss: 0.45});
+  assert.equal(s.remoteCollapse, true, "three >15% fresh reports trigger remoteCollapse");
+  assert.deepEqual(
+    selectVoicePacketization({bwe: 235000, overheadBytes: 121, opusBps: 28000, remoteLoss: 0.45, remoteDownlinkCollapsed: true}),
+    {targetPtime: 60, reason: "remote-downlink-collapse"}
+  );
+  // Moderate loss after stepping down must NOT clear remoteCollapse (prevents oscillation).
+  s = observeSpeech(s, {...base, now: 5000, loss: 0.08});
+  assert.equal(s.remoteCollapse, true, "moderate burst loss holds remoteCollapse");
+  // Three independent zero-loss reports prove recovery.
+  s = observeSpeech(s, {...base, now: 6000, loss: 0});
+  s = observeSpeech(s, {...base, now: 7000, loss: 0});
+  assert.equal(s.remoteCollapse, true, "two zero reports not yet enough");
+  s = observeSpeech(s, {...base, now: 8000, loss: 0});
+  assert.equal(s.remoteCollapse, false, "three independent zero reports clear remoteCollapse");
+  // Pair change resets remoteCollapse.
+  s = observeSpeech(s, {...base, now: 9000, loss: 0.4});
+  s = observeSpeech(s, {...base, now: 9500, loss: 0.4});
+  s = observeSpeech(s, {...base, now: 10000, loss: 0.4});
+  assert.equal(s.remoteCollapse, true);
+  s = observeSpeech(s, {...base, now: 11000, pairId: "q", fresh: false, loss: null});
+  assert.equal(s.remoteCollapse, false, "pair change resets remoteCollapse");
+}
+
+// Unimpaired sender on lossless uplink: advancing directionalSerial proves
+// distinct remote downlink reports even when raw fraction repeats (echo=true).
+{
+  const base = {pairId: "p", audioSender: "a", now: 1000};
+  let s = observeSpeech(null, {...base, fresh: true, echo: false, loss: 51/256, directionalSerial: 10, directionalLoss: 51/256});
+  assert.equal(s.remoteCollapse, false, "single advancing directionalSerial must not trigger collapse");
+  assert.equal(s.directionalCollapse, false);
+  // Same directionalSerial repeated (held echo) must NOT trigger collapse.
+  s = observeSpeech(s, {...base, now: 2000, fresh: false, echo: true, loss: 51/256, directionalSerial: 10, directionalLoss: 51/256});
+  assert.equal(s.remoteCollapse, false, "repeated held directionalSerial must not trigger collapse");
+  // Two advancing directionalSerials with >15% loss trigger remoteCollapse + directionalCollapse on unimpaired sender.
+  s = observeSpeech(s, {...base, now: 3000, fresh: false, echo: true, loss: 51/256, directionalSerial: 11, directionalLoss: 51/256});
+  assert.equal(s.remoteCollapse, true, "two advancing directionalSerials trigger remoteCollapse on unimpaired sender");
+  assert.equal(s.directionalCollapse, true);
+}
+
+// Real-physics transport overhead accounting by selected ICE candidate pair.
+{
+  assert.equal(computeTransportOverheadBytes(null), UNKNOWN_TRANSPORT_HEADER_BYTES);
+  assert.equal(computeTransportOverheadBytes({}), UNKNOWN_TRANSPORT_HEADER_BYTES);
+  assert.equal(computeTransportOverheadBytes({localType: "host", protocol: "udp", family: "ipv4"}), 68);
+  assert.equal(computeTransportOverheadBytes({localType: "host", protocol: "udp", family: "ipv6"}), 88);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "udp", relayProtocol: "udp", family: "ipv4"}), 72);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "udp", relayProtocol: "udp", family: "ipv6"}), 92);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "tcp", relayProtocol: "tcp", family: "ipv4"}), 98);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "tcp", relayProtocol: "tcp", family: "ipv6"}), 118);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "tcp", relayProtocol: "tls", family: "ipv4"}), 120);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "tcp", relayProtocol: "tls", family: "ipv6"}), 140);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", relayProtocol: null, family: null}), 140);
+  const udpWire = computeVoiceWireBps(24000, 121, 20, 72);
+  const tlsWire = computeVoiceWireBps(24000, 121, 20, 120);
+  assert.equal(tlsWire - udpWire, (120 - 72) * 8000 / 20);
+}
+
+// Post-bufferbloat monotonic NetEq drain and 64k..80k audio-only recovery probe.
+{
+  assert.equal(evaluateLocalAudioHealth({ playout: true, queuePressure: false, concealedPct: 0, jbMs: 650, drainingJitterBuffer: false }).healthy, false);
+  assert.equal(evaluateLocalAudioHealth({ playout: true, queuePressure: false, concealedPct: 0, jbMs: 650, drainingJitterBuffer: true }).healthy, true);
+  assert.equal(evaluateLocalAudioHealth({ playout: true, queuePressure: true, concealedPct: 0, jbMs: 650, drainingJitterBuffer: true }).healthy, false);
+  const base = {
+    quality: 0, target: 0, pathReady: true, localAudioHealthy: true, held: false,
+    cpuLimited: false, hidden: false, screenOn: false,
+    validBwe: true, bwe: 72000, probeFits: false, now: 10000, nextAt: 35000,
+    probeFailures: 0, lastAudioOnlyAt: 5000, hadVideoOnPair: true,
+  };
+  assert.equal(shouldStartAudioOnlyRecoveryProbe(base), true, "64k..80k speech-only stall starts bounded recovery probe");
+  assert.equal(shouldStartAudioOnlyRecoveryProbe({ ...base, bwe: 80000 }), false, "80k non-fitting path does not bypass wire check");
+  assert.equal(shouldStartAudioOnlyRecoveryProbe({ ...base, probeFailures: 1, now: 36000, nextAt: 35000 }), true, "retries after backoff expires even while still below probeFits");
+}
+
+// Admitted BASE_24K camera with real wire budget >=24k must not be downgraded to SLIDE_1FPS at <=110k BWE,
+// and congestion-cleared probe backoff must release only on physical RTT drop or BWE rise under clean speech.
+{
+  const admitted108 = step(null, { bwe: 108000, availableVideoBudgetBps: 35000, admission: { tier: 1, canSlide: true } });
+  assert.equal(admitted108.mode, Mode.BASE, "admitted 24k camera fitting 108k wire budget stays in BASE_24K");
+  const starved108 = step(null, { bwe: 108000, availableVideoBudgetBps: 18000, admission: { tier: 1, canSlide: true } });
+  assert.equal(starved108.mode, Mode.SLIDE, "admitted camera without 24k wire headroom still falls back to SLIDE_1FPS");
+  assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 60000, failRttMs: 240, bwe: 62000, rttMs: 41, localAudioHealthy: true, cleanReports: 3, outboundLossLevel: 0 }), true, "RTT drop from 240ms to 41ms clears stale congestion backoff");
+  assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 50000, failRttMs: 45, bwe: 70000, rttMs: 42, localAudioHealthy: true, cleanReports: 3, outboundLossLevel: 0 }), true, "BWE rise from 50k to 70k clears stale congestion backoff");
+  assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 60000, failRttMs: 45, bwe: 62000, rttMs: 42, localAudioHealthy: true, cleanReports: 3, outboundLossLevel: 0 }), false, "unchanged constrained link respects probe backoff");
+  assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 60000, failRttMs: 240, bwe: 90000, rttMs: 41, localAudioHealthy: false, cleanReports: 3, outboundLossLevel: 0 }), false, "unhealthy speech never clears probe backoff");
 }

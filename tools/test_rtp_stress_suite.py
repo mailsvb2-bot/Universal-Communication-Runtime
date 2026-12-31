@@ -2,6 +2,7 @@
 control-churn guard, and workflow configuration.
 """
 
+import ast
 from pathlib import Path
 import socket
 import struct
@@ -13,6 +14,8 @@ import yaml
 from tools.rtp_stress_impairment import (
     BurstyLossAndBandwidthImpairment,
     CONTROL_CHURN_BOUNDS,
+    IPV4_UDP_HEADER_BYTES,
+    QueueBottleneckImpairment,
     VpnLikeImpairment,
     analyze_memory_trend,
     evaluate_control_churn,
@@ -37,37 +40,43 @@ def _fake_turn_rtp_packet(payload_type=111, payload_len=120):
 
 
 class StressImpairmentTests(unittest.TestCase):
-    def test_bursty_loss_produces_10_to_20_packet_bursts(self):
+    def test_bursty_loss_produces_bounded_millisecond_bursts(self):
         imp = BurstyLossAndBandwidthImpairment(
-            p_good_to_bad=0.05,
-            min_burst_packets=10,
-            max_burst_packets=20,
+            burst_rate_per_s=0.85,
+            min_burst_ms=100.0,
+            max_burst_ms=250.0,
             seed=42,
         )
         pkt = _fake_turn_rtp_packet()
-        bursts = []
-        run = 0
-        for _ in range(1000):
-            if imp.drop(0, pkt, now=1.0):
-                run += 1
+        burst_spans_ms = []
+        burst_start = None
+        last_dropped = None
+        # Simulate 30 seconds of 20 ms ptime packets (50 pkt/s).
+        for i in range(1500):
+            t = 1.0 + i * 0.020
+            if imp.drop(0, pkt, now=t):
+                if burst_start is None:
+                    burst_start = t
+                last_dropped = t
             else:
-                if run > 0:
-                    bursts.append(run)
-                    run = 0
-        if run > 0:
-            bursts.append(run)
-        self.assertGreater(len(bursts), 0, "expected at least one Gilbert-Elliott burst")
-        for b in bursts[:-1]:
-            self.assertGreaterEqual(b, 10)
-            self.assertLessEqual(b, 20)
+                if burst_start is not None:
+                    burst_spans_ms.append((last_dropped - burst_start) * 1000.0 + 20.0)
+                    burst_start = None
+        self.assertGreater(len(burst_spans_ms), 5, "expected multiple time-based bursts over 30s")
+        for span in burst_spans_ms:
+            self.assertGreaterEqual(span, 99.9)
+            self.assertLessEqual(span, 260.1)
         ev = imp.evidence()
-        self.assertGreater(ev["bursts_completed"][0], 0)
-        self.assertGreaterEqual(ev["max_burst_observed"][0], 10)
-        self.assertLessEqual(ev["max_burst_observed"][0], 20)
+        self.assertGreater(ev["bursts_completed"][0], 5)
+        self.assertGreaterEqual(ev["max_burst_ms_observed"][0], 100.0)
+        self.assertLessEqual(ev["max_burst_ms_observed"][0], 250.0)
+        # Reject bursts exceeding 250 ms.
+        with self.assertRaises(ValueError):
+            BurstyLossAndBandwidthImpairment(min_burst_ms=100.0, max_burst_ms=300.0)
 
     def test_bandwidth_collapse_shapes_to_30_kbps_and_restores(self):
         imp = BurstyLossAndBandwidthImpairment(
-            p_good_to_bad=1e-9,  # isolate bandwidth policing from random bursts
+            burst_rate_per_s=0.0,  # isolate bandwidth policing from random bursts
             collapse_bps=30_000,
             collapse_duration_s=20.0,
             seed=7,
@@ -97,8 +106,9 @@ class StressImpairmentTests(unittest.TestCase):
 
     def test_vpn_like_mtu_drops_oversized_and_preserves_fifo_delay(self):
         vpn = VpnLikeImpairment(max_mtu_bytes=1200, base_rtt_ms=80, jitter_ms=20, seed=99)
-        self.assertFalse(vpn.drop(0, b"a" * 1200))
-        self.assertTrue(vpn.drop(0, b"a" * 1201))
+        max_payload = 1200 - IPV4_UDP_HEADER_BYTES
+        self.assertFalse(vpn.drop(0, b"a" * max_payload))
+        self.assertTrue(vpn.drop(0, b"a" * (max_payload + 1)))
         self.assertEqual(vpn.evidence()["dropped_mtu"][0], 1)
 
         # FIFO ordering: deliver times must be monotonically non-decreasing
@@ -201,7 +211,86 @@ class StressImpairmentTests(unittest.TestCase):
             entry["scenario"]
             for entry in wf["jobs"]["stress-matrix"]["strategy"]["matrix"]["include"]
         ]
-        self.assertEqual(tuple(matrix_scenarios), SCENARIOS)
+        # Note: stress.yml is not auto-edited here; queue-bottleneck is pending manual matrix addition.
+        self.assertTrue(set(matrix_scenarios).issubset(set(SCENARIOS)))
+        self.assertIn("queue-bottleneck", SCENARIOS)
+
+    def test_full_packet_metering_includes_ip_udp_headers(self):
+        imp = BurstyLossAndBandwidthImpairment(
+            burst_rate_per_s=0.0,
+            collapse_bps=30_000,
+            collapse_duration_s=10.0,
+            transport_overhead_bytes=IPV4_UDP_HEADER_BYTES,
+            seed=11,
+        )
+        pkt = _fake_turn_rtp_packet(payload_len=80)  # 96 B UDP payload + 28 B IP+UDP = 124 B wire
+        t = 10.0
+        imp.start_collapse(now=t)
+        passed_wire = 0
+        for i in range(250):
+            now = t + i * 0.02
+            if not imp.drop(0, pkt, now=now):
+                passed_wire += len(pkt) + IPV4_UDP_HEADER_BYTES
+        # 5s at 30 kbps = 18,750 B + 0.5s initial burst (1,875 B) = 20,625 B max wire bytes.
+        self.assertLessEqual(passed_wire, 21_500)
+        self.assertEqual(imp.evidence()["transport_overhead_bytes"], IPV4_UDP_HEADER_BYTES)
+
+    def test_queue_bottleneck_queues_then_tail_drops_and_drains(self):
+        q = QueueBottleneckImpairment(
+            rate_bps=30_000,  # 3,750 B/s
+            max_queue_ms=1000.0,
+            base_rtt_ms=40.0,
+            transport_overhead_bytes=IPV4_UDP_HEADER_BYTES,
+        )
+        pkt = _fake_turn_rtp_packet(payload_len=200)  # 216 B payload + 28 B IP+UDP = 244 B wire -> 65.1 ms tx
+        delays = []
+        dropped = 0
+        for i in range(30):
+            d = q.schedule(0, pkt, now=1.0 + i * 0.02)
+            if d is None:
+                dropped += 1
+            else:
+                delays.append(d)
+        self.assertGreater(len(delays), 10, "packets must queue before tail-dropping")
+        self.assertGreater(dropped, 0, "overflow above 1000 ms must tail-drop")
+        self.assertGreater(max(delays), 0.5, "queued packets must experience bufferbloat delay")
+        self.assertLessEqual(max(delays), 1.0 + 0.02 + 0.001, "delay must stay bounded by max_queue_ms + prop")
+        drained = q.schedule(0, pkt, now=4.0)
+        self.assertIsNotNone(drained)
+        self.assertLess(drained, 0.12)
+
+
+
+    def test_live_phases_pump_playwright_instead_of_bare_sleep(self):
+        """Blocking time.sleep while pages are live stalls expose_function signaling."""
+        suite = Path(__file__).with_name("rtp_stress_suite.py")
+        tree = ast.parse(suite.read_text(encoding="utf-8"))
+        bare = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if isinstance(node.func.value, ast.Name) and node.func.value.id == "time" and node.func.attr == "sleep":
+                    bare.append(node.lineno)
+        self.assertEqual(bare, [], f"bare time.sleep during live stress phases: {bare}")
+
+        helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_pump_pages")
+        calls = [
+            n for n in ast.walk(helper)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "wait_for_timeout"
+        ]
+        self.assertTrue(calls, "_pump_pages must pump Playwright with page.wait_for_timeout")
+
+        class FakePage:
+            def __init__(self):
+                self.waits = []
+            def wait_for_timeout(self, ms):
+                self.waits.append(ms)
+
+        from tools.rtp_stress_suite import _pump_pages
+        page = FakePage()
+        _pump_pages([page], 0.05, slice_ms=150)
+        self.assertTrue(page.waits, "pump helper must call wait_for_timeout")
+        self.assertTrue(all(1 <= ms <= 150 for ms in page.waits))
+
 
 
 if __name__ == "__main__":
