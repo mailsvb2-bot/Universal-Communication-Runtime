@@ -4936,13 +4936,17 @@ function ucrStartNativeRtpHealth(pc){
         }
       }
     }
-    const speechOnly=rural||target===0&&validBwe&&bwe>0&&bwe<(health.quality.audioCapBps<=16000?80000:64000);
-    const plannedVoice=thumbnail||preserveBaseVoice||preserveUnmeasuredVoice?voiceCap:speechOnly?16000:audioTierBps[audioTier];
+    const remoteDownlinkCollapsed=target===0&&directMedia&&!screenSender&&!!speechHistory?.remoteCollapse;
+    health.voice.remoteCollapse=remoteDownlinkCollapsed;
+    const speechOnly=rural||remoteDownlinkCollapsed||target===0&&validBwe&&bwe>0&&bwe<(health.quality.audioCapBps<=16000?80000:64000);
+    const collapseAudioCap=(remoteDownlinkCollapsed||(validBwe&&bwe>0&&bwe<(health.quality.audioCapBps<=10000?55000:45000)))?10000:16000;
+    const plannedVoice=thumbnail||preserveBaseVoice||preserveUnmeasuredVoice?voiceCap:speechOnly?collapseAudioCap:audioTierBps[audioTier];
     // Never carry the optional 96k rate into a preserved baseline plan.
-    // On proven low-BWE audio-only collapse (speechOnly), do not let protectedVoice
-    // (28k) clobber the emergency 16k cap; below 45k BWE use 10k so 10k + 60ms
-    // E2EE framing fits inside a 30 kbps channel.
-    let audioCap=(rural||speechOnly)?16000:Math.min(64000,Math.max(protectedVoice,quality===0&&target>0?voiceCap:0,slideMode?audioTierBps[0]:plannedVoice));
+    // On proven low-BWE audio-only collapse (speechOnly) or proven remote
+    // downlink collapse, do not let protectedVoice (28k) clobber the emergency
+    // cap; below 45k BWE (or remote collapse) use 10k so 10k + 60ms E2EE
+    // framing fits inside a 30 kbps channel.
+    let audioCap=(rural||speechOnly)?collapseAudioCap:Math.min(64000,Math.max(protectedVoice,quality===0&&target>0?voiceCap:0,slideMode?audioTierBps[0]:plannedVoice));
     // A wide estimate alone is not evidence that the first HD burst is
     // safe. On a direct call, keep the already admitted picture small
     // until playout and independent speech reports corroborate it.
@@ -5761,7 +5765,8 @@ function ucrStartNativeRtpHealth(pc){
       sinceRepairMs:repaired?now-repaired.at:Infinity,
       arbiterMode:cur.rural?.mode??health.quality.cameraArbiter?.mode??mediaArbiter.Mode.BASE,
       hasActiveCamera:canSendCamera(),
-      allowSharing:!voice.shareUnsupported&&!health.audio.outboundLossPressure&&quality>=2
+      allowSharing:!voice.shareUnsupported&&!health.audio.outboundLossPressure&&quality>=2,
+      remoteDownlinkCollapsed:!!health.voice.remoteCollapse
     });
     voice.plan=plan.state;
     health.voice.targetPtime=plan.state.targetPtime;
@@ -6175,7 +6180,9 @@ function ucrStartNativeRtpHealth(pc){
     }
     speechHistory=mediaArbiter.observeSpeech(speechHistory,{
       now,pairId:selectedPairId,pairChanged:health.pairChanged,audioSender:cur.audioSender,
-      repair:cur.verifiedRepair,loss:cur.aRemoteLoss,fresh:cur.aRemoteFresh,echo:cur.aRemoteEcho
+      repair:cur.verifiedRepair,loss:cur.aRemoteLoss,fresh:cur.aRemoteFresh,echo:cur.aRemoteEcho,
+      directionalSerial:receipt?.directional?.serial??null,
+      directionalLoss:Number.isFinite(receipt?.directional?.fraction)?receipt.directional.fraction/256:null
     });
     // Observe loss even when a pending sender write skips adaptation.
     // Every positive sample resets every tier. The conservative window

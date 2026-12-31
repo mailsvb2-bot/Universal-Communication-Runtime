@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { Mode, normalizeMetrics, activeCameraConsentProof, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
   createCameraWireBudget, planVisualCadence, planConstrainedCamera, shouldRetainRepairCadence, readPublisherDelivery, readPublisherReport,
-  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard } from
+  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard, selectVoicePacketization } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
 const raw = Object.freeze({
@@ -494,4 +494,55 @@ assert.equal(readPublisherReport({receipt:second,now:later,routeSince,remoteLoss
 }
 
 console.log("PASS route-scoped publisher evidence lifecycle, immutable observations, provenance and one-shot continuity");
+}
+
+// Proven remote downlink collapse adapts unimpaired sender to 60 ms ptime
+// without oscillating on moderate loss and recovers after 3 clean reports.
+{
+  const base = {pairId: "p", audioSender: "a", fresh: true, echo: false, now: 1000};
+  let s = observeSpeech(null, {...base, loss: 0.40});
+  assert.equal(s.remoteCollapse, false, "single severe spike does not trigger remoteCollapse");
+  s = observeSpeech(s, {...base, now: 2000, loss: 0.05});
+  assert.equal(s.remoteCollapse, false, "5% random loss does not trigger remoteCollapse");
+  s = observeSpeech(s, {...base, now: 3000, loss: 0.35});
+  s = observeSpeech(s, {...base, now: 4000, loss: 0.45});
+  assert.equal(s.remoteCollapse, false, "two reports (brief handover outage) do not trigger remoteCollapse");
+  s = observeSpeech(s, {...base, now: 4500, loss: 0.45});
+  assert.equal(s.remoteCollapse, true, "three >15% fresh reports trigger remoteCollapse");
+  assert.deepEqual(
+    selectVoicePacketization({bwe: 235000, overheadBytes: 121, opusBps: 28000, remoteLoss: 0.45, remoteDownlinkCollapsed: true}),
+    {targetPtime: 60, reason: "remote-downlink-collapse"}
+  );
+  // Moderate loss after stepping down must NOT clear remoteCollapse (prevents oscillation).
+  s = observeSpeech(s, {...base, now: 5000, loss: 0.08});
+  assert.equal(s.remoteCollapse, true, "moderate burst loss holds remoteCollapse");
+  // Three independent zero-loss reports prove recovery.
+  s = observeSpeech(s, {...base, now: 6000, loss: 0});
+  s = observeSpeech(s, {...base, now: 7000, loss: 0});
+  assert.equal(s.remoteCollapse, true, "two zero reports not yet enough");
+  s = observeSpeech(s, {...base, now: 8000, loss: 0});
+  assert.equal(s.remoteCollapse, false, "three independent zero reports clear remoteCollapse");
+  // Pair change resets remoteCollapse.
+  s = observeSpeech(s, {...base, now: 9000, loss: 0.4});
+  s = observeSpeech(s, {...base, now: 9500, loss: 0.4});
+  s = observeSpeech(s, {...base, now: 10000, loss: 0.4});
+  assert.equal(s.remoteCollapse, true);
+  s = observeSpeech(s, {...base, now: 11000, pairId: "q", fresh: false, loss: null});
+  assert.equal(s.remoteCollapse, false, "pair change resets remoteCollapse");
+}
+
+// Unimpaired sender on lossless uplink: advancing directionalSerial proves
+// distinct remote downlink reports even when raw fraction repeats (echo=true).
+{
+  const base = {pairId: "p", audioSender: "a", now: 1000};
+  let s = observeSpeech(null, {...base, fresh: true, echo: false, loss: 51/256, directionalSerial: 10, directionalLoss: 51/256});
+  assert.equal(s.remoteCollapse, false);
+  // Same directionalSerial repeated (held echo) must NOT trigger collapse.
+  s = observeSpeech(s, {...base, now: 2000, fresh: false, echo: true, loss: 51/256, directionalSerial: 10, directionalLoss: 51/256});
+  assert.equal(s.remoteCollapse, false, "repeated held directionalSerial must not trigger collapse");
+  // Advancing directionalSerials with >15% loss trigger remoteCollapse on unimpaired sender.
+  s = observeSpeech(s, {...base, now: 3000, fresh: false, echo: true, loss: 51/256, directionalSerial: 11, directionalLoss: 51/256});
+  assert.equal(s.remoteCollapse, false);
+  s = observeSpeech(s, {...base, now: 4000, fresh: false, echo: true, loss: 51/256, directionalSerial: 12, directionalLoss: 51/256});
+  assert.equal(s.remoteCollapse, true, "advancing directionalSerial triggers remoteCollapse on unimpaired sender");
 }

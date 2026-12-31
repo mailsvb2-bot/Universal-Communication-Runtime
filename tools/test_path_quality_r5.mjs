@@ -1191,7 +1191,7 @@ await check("R17 high RTT retains ten-second promotion and missing BWE releases 
 });
 await check("R14 recover a measured low-rate picture, protect speech and graduate to HD",async()=>{
   const st=senderWithFeedback();await st.step(12);
-  assert.equal(H(st).quality.audioCapBps,16000);
+  assert.equal(H(st).quality.audioCapBps,10000);
   st.bwe=74000;await st.step(7);
   assert.equal(H(st).quality.probes,0);
   await st.step(3);

@@ -690,7 +690,15 @@ pub(super) fn select_current_twcc_audio_repair(
     {
         return None;
     }
-    let packet = history.select_twcc_audio_repair(row, now)?;
+    let downlink_congested = super::feedback::subscriber_loss_at_least_for_stamp(
+        (&id, &owner),
+        (subscriber, endpoint),
+        kind,
+        row.stamp,
+        super::history::RTP_AUDIO_REPAIR_CONGESTED_LOSS_FRACTION,
+        now,
+    );
+    let packet = history.select_twcc_audio_repair(row, now, downlink_congested)?;
     Some((id, source, packet))
 }
 
