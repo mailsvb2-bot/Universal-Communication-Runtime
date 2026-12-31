@@ -4587,7 +4587,16 @@ function ucrStartNativeRtpHealth(pc){
          localAudioHealthy:probeLocalAudioOk,cleanReports,outboundLossLevel:outboundLevel,
        })){
       tierProbe.clearTicks++;
-      if(tierProbe.clearTicks>=2){tierProbe.nextAt=now;tierProbe.failBwe=tierProbe.failRttMs=null;tierProbe.clearTicks=0;}
+      if(tierProbe.clearTicks>=2){
+        // Releasing only nextAt leaves the doubled backoff and the failure
+        // count. The next audio-only entry (webrtc_session enteringAudioOnly)
+        // then rearms nextAt=now+backoffMs, restoring the lockout that this
+        // congestion-clear already proved stale. Reset the failure state with
+        // the released deadline so a later non-failure camera stop cannot
+        // reinstate it.
+        tierProbe.nextAt=now;tierProbe.backoffMs=30000;health.quality.probeFailures=0;
+        tierProbe.failBwe=tierProbe.failRttMs=null;tierProbe.clearTicks=0;
+      }
     }else if(quality===0&&target===0){tierProbe.clearTicks=0;}
     if(quality===0&&target===0&&tierProbe.smallSince&&now-tierProbe.smallSince>=8000&&
        (tierProbe.backoffMs===30000||now>=tierProbe.nextAt||earlySmall)){
