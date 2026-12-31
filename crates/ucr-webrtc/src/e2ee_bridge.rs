@@ -750,27 +750,6 @@ impl ReceiptRecoveryBudget {
         }
         None
     }
-
-    fn permit_with_stall(
-        &mut self,
-        buffered: usize,
-        size: usize,
-        current_ingress: bool,
-        silent_stall: bool,
-    ) -> Option<bool> {
-        if let Some(recovery) = self.permit(buffered, size, current_ingress) {
-            return Some(recovery);
-        }
-        // During a silent one-way uplink outage, browser SCTP SACKs cannot
-        // return, so buffered_amount grows by 1 receipt per 250 ms tick.
-        // Permit a bounded window (<= 11 * size, ~3 s of tiny numeric reports)
-        // so contiguous quiet_ms >= 1700 stall evidence reaches the browser
-        // instead of stalling at the 1 s ordinary soft cap.
-        if silent_stall && buffered <= 11 * size {
-            return Some(false);
-        }
-        None
-    }
 }
 
 fn receipt_transport(legacy_mode: u8, audio_opted_in: bool, audio_open: bool) -> (u8, bool) {
@@ -848,13 +827,10 @@ impl AudioReceipts {
             {
                 return ReceiptDispatch::Retired;
             }
-            let silent_stall =
-                mode >= 2 && !proof_only && received > 0 && quiet_ms >= 250 && !moving;
-            let Some(recovery) = self.recovery.permit_with_stall(
+            let Some(recovery) = self.recovery.permit(
                 buffered,
                 wire.len(),
                 audio_lane && mode >= 4 && !proof_only && quiet_ms <= 120 && moving,
-                silent_stall,
             ) else {
                 return ReceiptDispatch::Backlog;
             };
@@ -2416,28 +2392,6 @@ pub(super) mod tests {
             budget.permit(275, 55, true),
             None,
             "recovery allowance expires"
-        );
-    }
-
-    #[test]
-    fn silent_stall_receipt_budget_delivers_contiguous_quiet_evidence_with_hard_cap() {
-        let mut budget = ReceiptRecoveryBudget::default();
-        // Normal flowing traffic stays on the 3 * size ordinary soft cap.
-        assert_eq!(budget.permit_with_stall(220, 55, false, false), None);
-        // During a silent one-way uplink outage (no SCTP SACKs), allow up to
-        // 11 * size (~12 tiny 250 ms numeric reports) without consuming
-        // recovery probes, then hard-stop.
-        for buffered in [220, 385, 440, 605] {
-            assert_eq!(
-                budget.permit_with_stall(buffered, 55, false, true),
-                Some(false),
-                "silent stall receipt at buffered={buffered} must pass"
-            );
-        }
-        assert_eq!(
-            budget.permit_with_stall(660, 55, false, true),
-            None,
-            "silent stall allowance must hard-stop above 11 * size"
         );
     }
 
