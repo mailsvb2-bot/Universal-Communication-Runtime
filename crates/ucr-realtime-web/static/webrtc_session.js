@@ -2912,7 +2912,6 @@ function ucrStartNativeRtpHealth(pc){
     // Opus rate, and tier 0 (24 kbit/s Opus) measurably hurt speech under loss.
     const residual=typeof ucrNativeVideoBudget==="function"?ucrNativeVideoBudget(
       bwe,audioTierBps[0],health.voice.overheadBytes,packetMs,health.voice.measuredWireBps,transportHeaderBytes):0;
-    let target=tierFor,probing=false,abortProbe=false,thumbnail=false,completedHoldPicture=false,completedHoldFloor=false;
     const videoProgress=lastSentVideoAt>0&&lastCleanVideoAt>0&&now-lastSentVideoAt<3000&&now-lastCleanVideoAt<6000;
     // Retaining a flowing picture at 24k needs less than starting one.
     // Permit a direct step down from HD as well as an existing low cap.
@@ -2937,7 +2936,7 @@ function ucrStartNativeRtpHealth(pc){
     const established=!qualityProbing&&!smallPicture&&
       ((quality===1&&qualityVideoCap!==null)||flowingPicture);
     const lowVideo=lowerBothCaps||(tierFor===0&&residual>=(established?24000:32000));
-    if(lowVideo)target=1;
+    const initialTarget=lowVideo?1:tierFor;
     // Outbound loss constrains video first; keep the voice rate supported by
     // the bandwidth estimate. A fixed cap relative to tierFor avoids a
     // staircase down on repeated samples of the same loss.
@@ -3638,28 +3637,20 @@ function ucrStartNativeRtpHealth(pc){
     // receiver supplies a fresh moderate (<=8%) observed packet interval,
     // intact authenticated output, and independent current outgoing motion.
     const receivedSpeech=cur.inboundPacketInterval?.received,missingSpeech=cur.inboundPacketInterval?.lost;
-    const receiveSpeechFloor=!!existingMotion&&independentMotion&&health.audio.lossPressure&&
-      cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.elapsed>=700&&cur.inboundPacketInterval.elapsed<=1500&&
-      Number.isInteger(receivedSpeech)&&receivedSpeech>=10&&Number.isInteger(missingSpeech)&&missingSpeech>=0&&
-      missingSpeech/(receivedSpeech+missingSpeech)<=0.08&&cur.oA>prev.oA&&
-      health.audio.freshPlayout&&!health.audio.queuePressure&&
-      Number.isFinite(health.neteq?.last?.jbMs)&&health.neteq?.last.jbMs<300&&
-      health.neteq?.last?.concealedPct<10&&health.neteq?.last?.concealedTotalPct<10&&health.neteq?.last?.discarded===0;
-    // Keep a single ordered proof decision. Diagnostics expose only the
-    // failed guard and bounded counts/booleans from THIS stats sample, not
-    // sender identities, timestamps or a cached prior camera decision.
-    // Stage 1g: moderate one-way receive loss (<=8%) with healthy playout is not
-    // local speech harm for the flowing 24k base picture when the SFU proves
-    // current outgoing delivery, regardless of the remote speech fraction.
+    const moderateRecvEval=mediaArbiter.evaluateModerateReceiveLoss({
+      receivePressure:health.audio.lossPressure,
+      inboundPacketInterval:cur.inboundPacketInterval,
+      freshPlayout:health.audio.freshPlayout,
+      queuePressure:health.audio.queuePressure,
+      jbMs:health.neteq?.last?.jbMs,
+      concealedPct:health.neteq?.last?.concealedPct,
+      concealedTotalPct:health.neteq?.last?.concealedTotalPct,
+    });
+    const receiveSpeechFloor=!!existingMotion&&independentMotion&&moderateRecvEval.moderateOk&&
+      cur.oA>prev.oA&&health.neteq?.last?.discarded===0;
     const publisherDelivered=deliveryEvidence.publisherCurrent;
-    const moderateReceiveBase=!!existingMotion&&quality===1&&qualityVideoCap===24000&&health.audio.lossPressure&&
-      (independentMotion||publisherDelivered)&&
-      cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.elapsed>=700&&cur.inboundPacketInterval.elapsed<=1500&&
-      Number.isInteger(receivedSpeech)&&receivedSpeech>=10&&Number.isInteger(missingSpeech)&&missingSpeech>=0&&
-      missingSpeech/(receivedSpeech+missingSpeech)<=0.08&&
-      health.audio.freshPlayout&&!health.audio.queuePressure&&
-      Number.isFinite(health.neteq?.last?.jbMs)&&health.neteq?.last.jbMs<300&&
-      health.neteq?.last?.concealedPct<10&&health.neteq?.last?.concealedTotalPct<10;
+    const moderateReceiveBase=!!existingMotion&&quality===1&&qualityVideoCap===24000&&
+      (independentMotion||publisherDelivered)&&moderateRecvEval.moderateOk;
     const ewmaRemoteSpeechLoss=speechHistory?.loss??null;
     const sending24kCamera=quality===1&&qualityVideoCap===24000&&!!boundedMotionTrack&&
       lastSentVideoAt>0&&now>=lastSentVideoAt&&now-lastSentVideoAt<=1500;
@@ -4124,7 +4115,7 @@ function ucrStartNativeRtpHealth(pc){
       if(!floorReady)floorPause.since=0;
       else if(!floorPause.since)floorPause.since=now;
     }
-    const resumeFloor=floorReady&&now-floorPause.since>=3000&&target===0;
+    const resumeFloor=floorReady&&now-floorPause.since>=3000&&initialTarget===0;
     if(quality===0&&speechCarriesBase&&canonicalTrack){
       if(!canonicalReturnSince)canonicalReturnSince=now;
     }else canonicalReturnSince=0;
@@ -4134,7 +4125,7 @@ function ucrStartNativeRtpHealth(pc){
     // clean speech evidence for a promotion, a return or another hold.
     const playoutHold=canonicalFlowing&&!canonicalConcealmentOk&&signals.localAudioHealthy&&
       !canonicalSevereReceive&&canonicalTransportOk&&canonicalRemoteOk&&canonicalDeliveryOk&&canonicalWireRawOk;
-    const canonicalBaseHold=playoutHold||canonicalFlowing&&speechCarriesBase&&(outboundLevel>0||target===0);
+    const canonicalBaseHold=playoutHold||canonicalFlowing&&speechCarriesBase&&(outboundLevel>0||initialTarget===0);
     // Startup concealment hold must keep the already-encoding camera even when
     // outboundLevel is 0, and even if another speech proof is missing, but only
     // for that first unconfirmed window. It does not admit a paused camera.
@@ -4487,72 +4478,17 @@ function ucrStartNativeRtpHealth(pc){
     const canonicalBase=verifiedGap||receiveInterruption||boundaryLossHold||canonicalBaseHold||resumeFloor||!!constrainedHold||(canonicalReturn&&outboundLevel>0);
     const existingBasePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBase||startupConcealmentBase||decisionContextHold;
     const sendQueuePressure=!!cur.sendQueue&&cur.sendQueue.state!=="normal";
+    const sendPressure=sendQueuePressure;
     const canonicalHandoverWindow=!!repaired&&repaired.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=1000;
     const rawPubMotion=receipt?.publisherMotion;
     const handoverPubValid=canonicalHandoverWindow&&!!rawPubMotion&&Number.isFinite(rawPubMotion.at)&&
       rawPubMotion.at<=now&&now-rawPubMotion.at<=450&&
       Number.isInteger(rawPubMotion.sent)&&rawPubMotion.sent>=12&&
       Number.isInteger(rawPubMotion.received)&&rawPubMotion.received>=0&&rawPubMotion.received<=rawPubMotion.sent;
-    const lossEvidenceTransportOk=canonicalTransportOk||(canonicalVeto==="decision-context"&&routeContext.absenceOnly&&canonicalConnected&&routeContext.pairOk);
     if(health.pairChanged||!cur.audioSender||cur.audioSender!==prev?.audioSender){lowDeliveryTicks=0;highReceiveLossTicks=0;}
     if(canonicalDeliveryMeasured){lowDeliveryTicks=canonicalDeliveryRatio<0.92?Math.min(10,lowDeliveryTicks+1):0;}
     if(canonicalRecvRatio!==null){highReceiveLossTicks=health.audio.lossPressure&&canonicalRecvRatio>0.08?Math.min(10,highReceiveLossTicks+1):0;}
-    const lossEvidenceVeto=mediaArbiter.evaluateAudioLossCameraVeto({
-      activeFlowing:canonicalFlowing,
-      transportOk:lossEvidenceTransportOk,
-      localHealthy:signals.localAudioHealthy||startupUnmeasuredPlayout,
-      concealmentOk:canonicalConcealmentOk||startupConcealmentHold||startupUnmeasuredPlayout,
-      wireOk:health.voice.measuredWireBps>0&&validBwe&&mediaArbiter.evaluateBaseCameraWire({
-        bwe,voiceReserveBps:baseVoiceReserve,cameraBps:startupCameraBps,active:false,speechHealthy:false,
-      }).ok,
-      sendQueuePressure,
-      queuePressure:health.audio.queuePressure,
-      receiveLossRatio:canonicalRecvRatio,
-      receiveSampleCount:canonicalRecv?.exact?(canonicalRecv.received+canonicalRecv.lost):0,
-      receivePressure:health.audio.lossPressure,
-      receiveUncertain:health.audio.lossUncertain,
-      highReceiveLossTicks,
-      remoteLoss:canonicalLoss,
-      remoteSampleCount:Math.max(10,Math.round(1000/Math.max(10,packetMs||20))),
-      elevatedRemoteReports:speechHistory?.elevatedReports??0,
-      videoLoss:cur.vRemoteLoss,
-      deliveryMeasured:canonicalDeliveryMeasured,
-      deliveryRatio:canonicalDeliveryRatio,
-      deliverySampleCount:canonicalDeliverySample?.sent??0,
-      lowDeliveryTicks,
-      handoverWindow:canonicalHandoverWindow,
-      handoverDeliveryRatio:handoverPubValid?rawPubMotion.received/rawPubMotion.sent:null,
-      handoverDeliveryCount:handoverPubValid?rawPubMotion.sent:0,
-    });
-    const nonCongestiveLossHold=!existingBasePicture&&(outboundLevel>0||target===0)&&lossEvidenceVeto.retainBase;
-    const basePicture=existingBasePicture||nonCongestiveLossHold;
-    if(basePicture)target=1;
-    else if(canonicalReturn&&target<1)target=1;
-    else if(voiceFirstPicture&&outboundLevel>0)target=0;
-    else if(outboundLevel>=2)target=retainLow?1:Math.min(target,Math.max(0,tierFor-1));
-    if(outboundLevel>=4)target=Math.min(target,1);
-    if(outboundLevel>=1&&quality!==null&&!basePicture)target=Math.min(target,quality);
-    if(outboundLevel>=1&&quality===null&&!basePicture)target=0;
-    const beforeVideoLoss=target;
-    target=Math.min(target,videoLossCap);
-    // On browsers without encode timing, the CPU flag is the only signal.
-    if(!cur.hasEncodeTiming&&!cur.videoCpuLimited)thermalStep=0;
-    const guard=mediaArbiter.applyDeviceThermalAndVisibilityGuard({
-      targetTier:target,videoCapBps:tierFloors[target],documentHidden:document.hidden,
-      cpuLimited:cur.videoCpuLimited,avgEncodeTimeMs:cur.avgEncodeTimeMs,prevThermalStep:thermalStep
-    });
-    thermalStep=health.quality.thermalStep=guard.thermalStep;
-    health.quality.deviceGuard=guard.reason;
-    if(guard.reason==="thermal-throttling-guard")target=guard.tier;
-    // Keep outgoing delay distinct from speech loss and receive-side playout.
-    // A lower video ceiling does not authorize changing the route or Opus.
-    const sendPressure=!!cur.sendQueue&&cur.sendQueue.state!=="normal";
-    const sendLimited=sendPressure&&cur.sendQueue.ceiling!==null&&target>cur.sendQueue.ceiling;
-    if(sendLimited)target=cur.sendQueue.ceiling;
-    // No speculative video if even the minimum probe would crowd out speech.
-    // A paused direct camera cannot use a completed readiness window on
-    // the first high speech-buffer sample; keep the two-window rule for
-    // an already running encoding, where a single dip need not cut video.
+
     const admittingIntoQueue=directMedia&&quality===0&&health.neteq?.last?.jbMs>=300&&!health.audio.drainingJitterBuffer;
     const promotionBlock=document.hidden?"background":cur.videoCpuLimited?"encoder-cpu":
       health.audio.queuePressure||admittingIntoQueue?"speech-buffer":sendPressure?"send-queue":null;
@@ -4564,406 +4500,332 @@ function ucrStartNativeRtpHealth(pc){
       (cur.ice==="connected"||cur.ice==="completed")&&canSendCamera();
     const roomForSmall=pathReady&&packetMs===60&&bwe>=72000&&bwe*0.98>=reserve(voiceCap)+thumbnailWireBps&&
       (cur.vRemoteLoss===null||cur.vRemoteLoss<0.02);
-    // A single lost 60ms Opus packet can report >6% loss. Always stop
-    // the picture immediately. Only one early retry is available, on the
-    // same route, after fresh clean reports and a larger speech reserve.
-    if(tierProbe.retrySmall&&(!validBwe||packetMs!==60||!canSendCamera()||cur.videoCpuLimited||target>0||
-       (cur.aRemoteFresh&&cur.aRemoteLoss>=0.01)))tierProbe.retrySmall=false;
-    const earlySmall=tierProbe.retrySmall&&bwe>=80000&&
-      bwe*0.90>=reserve(audioTierBps[0])+thumbnailWireBps;
-    // Admission of regular video needs 32k. Cover the entire range below
-    // that threshold, including the 24..31k gap on a recovering 60 ms call.
-    const smallReady=roomForSmall&&!cur.videoCpuLimited&&target===0&&
-      (residual<32000||earlySmall)&&(!tierProbe.retrySmall||earlySmall||now>=tierProbe.nextAt);
-    tierProbe.smallSince=smallReady?(tierProbe.smallSince||now):0;
-    if(tierProbe.small||smallPicture){
-      // A clean capacity increase can graduate directly to normal adaptation.
-      if(tierProbe.small&&smallReady&&now<tierProbe.until)return;
-      tierProbe.until=0;tierProbe.small=false;
-      if(retiredSmall&&(target===0||outboundLevel)){
-        // An interrupted trial says nothing about the next network. Stop
-        // now and require a new clean window, without doubling its backoff.
-        abortProbe=true;target=0;
-      }else if(smallReady&&videoProgress){target=1;thumbnail=true;}
-      else if(target===0||outboundLevel){
-        const canRetrySmall=tierProbe.backoffMs===30000&&videoProgress&&cur.aRemoteFresh&&
-          cur.aRemoteLoss>=0.01&&cur.aRemoteLoss<0.10&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
-          validBwe&&packetMs===60&&canSendCamera()&&!cur.videoCpuLimited;
-        health.quality.probeFailures++;abortProbe=true;target=0;
-        Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"small-probe-failed",now,retrySmall:canRetrySmall}));
-      }
-    }
+    const earlySmallFits=bwe>=80000&&bwe*0.90>=reserve(audioTierBps[0])+thumbnailWireBps;
     const rural=cur.rural&&packetMs===60&&validBwe&&canSendCamera()&&!screenSender&&!promotionBlock&&
       !health.audio.lossPressure&&!cur.videoCpuLimited&&cur.pair==="succeeded"&&!restarting&&
       health.voice.measuredWireBps>0&&reserve(16000)+cur.rural.videoCapBps<=bwe;
-    if(rural)tierProbe.until=0;
     const curRttMs=Number.isFinite(cur.rtt)&&cur.rtt>0?cur.rtt*1000:null;
-    if(tierProbe.until){
-      if(curRttMs!==null)tierProbe.maxRttMs=Math.max(tierProbe.maxRttMs,curRttMs);
-      // Recheck the running encoder cap, not just the minimum needed
-      // to start a new probe, on every estimate in the eight-second window.
-      const recoveryProbeRunning=tierProbe.recovery&&!sendPressure&&!health.audio.lossPressure&&!health.audio.queuePressure&&
-        outboundLevel===0&&now<tierProbe.until&&cur.pair==="succeeded"&&cur.dtls==="connected"&&canSendCamera()&&!cur.videoCpuLimited;
-      if(recoveryProbeRunning)return;
-      if(!sendPressure&&now<tierProbe.until&&probeFits&&probeRoom>=health.quality.videoCapBps&&outboundLevel<3&&
-         cur.pair==="succeeded"&&cur.dtls==="connected"&&canSendCamera()&&!cur.videoCpuLimited)return;
-      const ok=!sendPressure&&videoLossCap===4&&outboundLevel===0&&(target>=1||(tierProbe.recovery&&validBwe&&bwe>=80000));
-      const peakRtt=Math.max(curRttMs??0,tierProbe.maxRttMs)||null;
-      if(ok){
-        const continueProbe=target===0&&tierProbe.recovery&&probeFits&&pathReady;
-        Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"probe-succeeded",now,graduated:target>=1}));
-        if(continueProbe){target=1;probing=true;}
-      }else{
-        health.quality.probeFailures++;abortProbe=true;target=0;
-        Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"probe-failed",now,bwe:validBwe?bwe:null,peakRttMs:peakRtt}));
-      }
-    }
     const probeLocalAudioOk=health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&!health.audio.outboundLossPressure;
-    if(quality===0&&target===0&&(tierProbe.failures||0)>0&&tierProbe.nextAt>now&&
-       mediaArbiter.hasCongestionClearedSinceProbeFailure({
-         failBwe:tierProbe.failBwe,failRttMs:tierProbe.failRttMs,bwe:validBwe?bwe:null,rttMs:curRttMs,
-         localAudioHealthy:probeLocalAudioOk,cleanReports,outboundLossLevel:outboundLevel,
-       })){
-      tierProbe.clearTicks++;
-      if(tierProbe.clearTicks>=2){
-        Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"congestion-cleared",now}));
-      }
-    }else if(quality===0&&target===0){tierProbe.clearTicks=0;}
-    if(quality===0&&target===0&&tierProbe.smallSince&&now-tierProbe.smallSince>=8000&&
-       (tierProbe.backoffMs===30000||now>=tierProbe.nextAt||earlySmall)){
-      tierProbe.retrySmall=false;
-      target=1;probing=true;thumbnail=true;lastCleanVideoAt=lastSentVideoAt=0;
-    }else if(mediaArbiter.shouldStartAudioOnlyRecoveryProbe({
-      quality,target,pathReady,
-      localAudioHealthy:health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&!health.audio.outboundLossPressure,
-      held:Boolean(arbiterState?.held),cpuLimited:Boolean(cur.videoCpuLimited),hidden:document.hidden,
-      screenOn:pc.getSenders().some(s=>s.__ucrScreen&&s.track?.readyState==="live"),
-      validBwe,bwe,probeFits,now,nextAt:tierProbe.nextAt,probeFailures:tierProbe.failures||0,
-      lastAudioOnlyAt:tierProbe.lastAudioOnlyAt,hadVideoOnPair:Boolean(selectedPairId&&tierProbe.hadVideoPairId===selectedPairId),
-    })){
-      target=1;probing=true;tierProbe.recovery=!probeFits;
-    }
+    const voiceStarved=directMedia&&!screenSender&&validBwe&&speechHistory.severeSince!==null&&
+      now-speechHistory.severeSince>3000&&bwe<voiceWireBps;
+    const directionalRemoteCollapse=directMedia&&!screenSender&&!!speechHistory?.directionalCollapse;
+    const screenOnNow=pc.getSenders().some(s=>s.__ucrScreen&&s.track?.readyState==="live");
+
+    // Stage 2: Single canonical evidence normalization (computed ONCE per tick).
+    const cameraEvidence=mediaArbiter.buildCameraEvidence({
+      directMedia,screenSender,screenOn:screenOnNow,canSendCamera:canSendCamera(),
+      quality,qualityVideoCap,qualityVideoFps,existingCamera,canonicalFlowing,cameraTrackOwned,
+      videoLossCap,vRemoteLoss:cur.vRemoteLoss,lowVideo,flowingPicture,
+      rural:rural?cur.rural:null,
+      routeContext,pairChanged:health.pairChanged,restarting,decisionGap,
+      handoverWindow:canonicalHandoverWindow,activeConsentHold:signals.activeConsentHold,
+      settledPath,pathReady,
+      localHealthy:signals.localAudioHealthy,freshPlayout:health.audio.freshPlayout,
+      concealmentOk:canonicalConcealmentOk,startupConcealmentHold,startupUnmeasuredPlayout,
+      inboundPacketInterval:cur.inboundPacketInterval,receiveLossRatio:canonicalRecvRatio,
+      receivePressure:health.audio.lossPressure,receiveUncertain:health.audio.lossUncertain,
+      highReceiveLossTicks,
+      jbMs:health.neteq?.last?.jbMs,concealedPct:health.neteq?.last?.concealedPct,
+      concealedTotalPct:health.neteq?.last?.concealedTotalPct,discarded:health.neteq?.last?.discarded,
+      remoteLoss:canonicalLoss,remoteSampleCount:Math.max(10,Math.round(1000/Math.max(10,packetMs||20))),
+      remoteEcho:canonicalEcho,elevatedRemoteReports:speechHistory?.elevatedReports??0,
+      severeLossTicks,outboundLevel,
+      deliveryMeasured:canonicalDeliveryMeasured,deliveryRatio:canonicalDeliveryRatio,
+      deliverySampleCount:canonicalDeliverySample?.sent??0,deliveryOk:canonicalDeliveryOk,
+      lowDeliveryTicks,
+      handoverDeliveryRatio:handoverPubValid?rawPubMotion.received/rawPubMotion.sent:null,
+      handoverDeliveryCount:handoverPubValid?rawPubMotion.sent:0,
+      voiceStarved,directionalRemoteCollapse,remoteCollapse:!!speechHistory?.remoteCollapse,
+      speechQuorum,
+      validBwe,bwe,tierFor,baseVoiceReserve,cameraBps:startupCameraBps,baseWireEval,
+      measuredWireBps:health.voice.measuredWireBps,wireRawOk:canonicalWireRawOk,wireOk:canonicalWireOk,
+      wireLowTicks:canonicalWireLowTicks,residual,probeRoom,probeFits,constrainedHold,
+      sendQueue:cur.sendQueue,sendQueuePressure,queuePressure:health.audio.queuePressure,
+      admittingIntoQueue,rttMs:curRttMs,
+      hidden:document.hidden,tunnelHold:!!pc.__ucrTunnelHold,
+      cameraIntent:typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent(),
+      cpuLimited:Boolean(cur.videoCpuLimited),hasEncodeTiming:Boolean(cur.hasEncodeTiming),
+      avgEncodeTimeMs:cur.avgEncodeTimeMs,thermalStep,promotionBlock,
+      existingBasePicture,canonicalReturn,voiceFirstPicture,retainLow,
+      canonicalBaseHold,resumeFloor,constrainedReturn,arbiterHoldBase,arbiterHoldReason,
+      boundaryLossHold,receiveInterruption,verifiedGap,verifiedReceiptGap,matchedReportGap,
+      startupConcealmentBase,decisionContextHold,motionFloorBlock,
+    });
+    const lossEvidenceVeto=cameraEvidence.speech.lossVeto;
+    const nonCongestiveLossHold=cameraEvidence.holds.nonCongestiveLossHold;
+    const basePicture=cameraEvidence.holds.basePicture;
+
     const hwPipeline=window.UcrWebCodecs?.HardwareVideoPipeline?.forCamera?.(canonicalTrack);
-    // RTCP and the stats sampler can run on adjacent ticks. Never grant a
-    // faster promotion or extra voice bandwidth on missing or stale reports.
-    const cleanCamera=!!canonicalTrack&&!canonicalForeign&&!screenSender&&canSendCamera()&&videoProgress&&
+    const cleanCameraBase=!!canonicalTrack&&!canonicalForeign&&!screenSender&&canSendCamera()&&videoProgress&&
       signals.routeAlive&&!signals.inProgress&&signals.localAudioHealthy&&!promotionBlock&&
       !health.audio.lossPressure&&!health.audio.outboundLossPressure&&!health.quality.transformPressure&&
       outboundLevel===0&&videoLossCap===4&&!cur.aRemoteEcho&&cur.aRemoteLoss===0&&
-      cur.aRemoteAgeMs<=1500&&cur.vRemoteAgeMs<=1500&&!probing&&!abortProbe;
+      cur.aRemoteAgeMs<=1500&&cur.vRemoteAgeMs<=1500;
     const link={bwe,smoothedSpeechLoss:ewmaRemoteSpeechLoss,videoLoss:cur.vRemoteLoss,
       localAudioHealthy:signals.localAudioHealthy};
-    if(!cleanCamera)fastTierSince.fill(0);
-    if(rural){
-      target=1;probing=thumbnail=false;
-      tierReadySince.fill(0);fastTierSince.fill(0);
-    }else if(!probing&&!abortProbe){
-      // Two successive estimates below the current tier are sufficient.
-      // Requiring the SAME tier starves both startup and downshifts at a boundary.
-      const prior=previousDecision;
-      previousDecision=target;
-      // Track both windows per tier. A 3/4 oscillation can still earn 3,
-      // and the first clean report cannot inherit a fast window from a dip.
-      const fastReadyAt=[];
-      const hwVideoActive=!!hwPipeline?.isActive();
-      for(let i=1;i<tierReadySince.length;i++){
-        // The sampler resets all clocks to now during loss and on the
-        // first normalized report. Do not earn time before normalization.
-        if(tierRecovery&&tierRecovery.since===null)continue;
-        tierReadySince[i]=!promotionBlock&&i<=target?(tierReadySince[i]||now):0;
-        const hold=!tierRecovery&&cleanCamera&&i<=target?mediaArbiter.computeTierHoldMs({
-          ...link,requiredWireBps:reserve(Math.max(voiceCap,audioTierBps[i]))+tierFloors[i],
-          rttMs:cur.rtt==null?null:cur.rtt*1000,hwVideoActive,cpuLimited:!!cur.videoCpuLimited,
-          sinceRepairMs:repaired?now-repaired.at:Infinity,
-        }):10000;
-        fastTierSince[i]=hold<10000?(fastTierSince[i]||now):0;
-        if(fastTierSince[i])fastReadyAt[i]=fastTierSince[i]+hold;
-      }
-      // Do not bank invisible frames or extra speech latency as upgrading
-      // evidence. Leave the existing audio allocation and downshifts live.
-      if(promotionBlock&&quality!==null&&target>quality)target=quality;
-      // r14 (field dump r13b 23:05:06: one 132k estimate between 1687k
-      // samples switched the PC camera off for 8 s): with healthy speech
-      // a single low estimate is no proof either; the second successive
-      // one, any loss, queue or transport change still turns video off.
-      const dipHold=target===0&&validBwe&&settledPath&&quality!==null&&quality>=1&&!qualityProbing&&!smallPicture&&
-        outboundLevel===0&&videoLossCap===4&&videoProgress&&!cur.videoCpuLimited&&health.audio.freshPlayout&&
-        !health.audio.queuePressure&&!health.audio.lossPressure&&!health.pairChanged&&cur.pair==="succeeded"&&
-        cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&health.voice.measuredWireBps>0&&health.voice.measuredWireBps<=0.85*bwe&&canSendCamera();
-      if(quality===null||target<quality){
-        if(!sendLimited&&guard.reason!=="thermal-throttling-guard"&&(target!==0||dipHold)&&!basePicture&&!retainLow&&!(lowVideo&&flowingPicture)&&(prior===null||(quality!==null&&prior>=quality))){
-          if(!detailActive&&!upProbe.applied&&!upliftNow)return;
-          target=quality; // release optional headroom (including speech uplift) while confirming the downshift
-        }
-        if(prior!==null)target=Math.min(target,prior);
-      }
-      // Recover a small picture first. Do not reset its timer when the
-      // estimate moves between several higher tiers. HD still waits 10 s.
-      // The loss hold and the low-picture readiness window may overlap
-      // after a handover. Never count the loss report itself, a cached RR
-      // or a gap as proof. Do not spend these seconds on HD promotion.
-      // A 140k path can already carry a reduced picture with 40 ms Opus,
-      // even though it cannot afford the regular 100k video allocation.
-      const pictureFits=tierFor>=1||(lowVideo&&health.voice.measuredWireBps>0&&
-        bwe*0.8>=reserve(audioTierBps[0])+32000);
-      // If the new path kept losing speech beyond the initial handover
-      // window, measure the clean recovery while the loss hold winds down.
-      // This only starts the existing low-picture timer. The active hold
-      // still blocks admission, and this exception never earns an HD tier.
-      const lateHandoverWindow=lastHandoverAt!==null&&now-lastHandoverAt<=15000&&
-        lastOutboundLossPressureAt>=lastHandoverAt&&outboundLevel>0&&
-        !health.audio.lossPressure&&health.neteq?.last?.concealedPct<5;
-      const recoverySpeech=quality===0&&pictureFits&&lastHandoverAt!==null&&
-        !health.pairChanged&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
-        (cur.ice==="connected"||cur.ice==="completed")&&health.audio.freshPlayout&&
-        !health.audio.queuePressure&&!health.audio.lossPressure&&health.neteq?.last?.concealedPct<5&&
-        cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&!cur.aRemoteEcho&&
-        !cur.videoCpuLimited&&canSendCamera();
-      const cleanHandover=recoverySpeech&&(now-lastHandoverAt<=10000||lateHandoverWindow);
-      // The other endpoint may switch while this endpoint stays on the
-      // same selected pair. Genuine severe loss still stops its camera and
-      // still needs the ordinary three-report/three-second quiet hold.
-      // Its already configured picture must not then pay a second timer
-      // simply because the LOCAL endpoint did not perform an ICE restart.
-      // Only the exact previously flowing camera/speech sender may overlap
-      // the same readiness window, using fresh actual SFU ingress and the
-      // full speech reserve. This never grants a wider camera or a probe.
-      const stationarySender=pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video");
-      if(stationaryPause&&(!stationarySender||stationaryPause.track!==stationarySender.track||
-         stationaryPause.sender!==cur.audioSender||stationaryPause.pairId!==selectedPairId||
-         lastHandoverAt!==null||health.pairChanged||repaired||!canSendCamera()||document.hidden||
-         now<stationaryPause.at||now-stationaryPause.at>15000))stationaryPause=null;
-      if(stationaryPause&&health.audio.queuePressure)stationaryPause.queued=true;
-      // A stationary receiver can be draining a large TCP backlog long
-      // after both directions have recovered. Count authenticated delivery
-      // separately from playout latency. Only the first actual low queue
-      // sample can release the floor, and only on the same paused camera.
-      // RTCP and the stats sampler are not synchronized. Count only new
-      // packet intervals. Missing RTCP updates cannot create a receipt,
-      // and the release below still requires fresh browser feedback.
-      const priorQueue=prev?.queueDelivery;
-      const cleanQueueSample=stationaryPause?.queued&&canonicalTransportOk&&
-        canonicalDeliverySample===pm&&arbiterLosslessUplink&&publisherCovers(600)&&
-        pm.since>=stationaryPause.at&&pm.since>=prev.at&&canonicalLoss===0&&!canonicalEcho&&
-        cur.vRemoteLoss===0&&canonicalRecvRatio===0&&canonicalRecv.received>=30&&
-        canonicalRecv.elapsed>=700&&canonicalRecv.elapsed<=1500&&
-        health.audio.freshPlayout&&playout?.discarded===0&&playout.concealedPct===0&&
-        !health.audio.lossUncertain&&!health.quality.transformPressure&&canonicalWireRawOk&&
-        typeof receipt.publisherGeneration==="bigint"&&typeof receipt.publisherEpoch==="bigint"&&
-        (!rrWrite||rrWrite.raw===0&&rrWrite.merged===0&&rrWrite.heldSerial===0&&
-          rrWrite.publisherGeneration===receipt.publisherGeneration&&rrWrite.publisherEpoch===receipt.publisherEpoch);
-      if(cleanQueueSample){
-        const serial=directWrite&&rrWrite.observedAt>prev.at?rrWrite.reportSerial:0;
-        const advance=priorQueue&&serial?(serial-priorQueue.serial)>>>0:0;
-        const same=priorQueue&&priorQueue.pause===stationaryPause&&priorQueue.generation===receipt.publisherGeneration&&
-          priorQueue.epoch===receipt.publisherEpoch&&(!serial||!priorQueue.serial||advance>0&&advance<0x80000000)&&
-          cur.audioReceiver===prev.audioReceiver&&now>prev.at&&now-prev.at<=1500;
-        cur.queueDelivery={pause:stationaryPause,generation:receipt.publisherGeneration,
-          epoch:receipt.publisherEpoch,serial:serial||(same?priorQueue.serial:0),
-          confirmedAt:serial?now:same?priorQueue.confirmedAt:null,
-          from:same?priorQueue.from:now-canonicalRecv.elapsed,windows:same?Math.min(3,priorQueue.windows+1):1};
-      }
-      const queueRecovered=cur.queueDelivery?.windows===3&&now-cur.queueDelivery.from>=2800&&
-        cur.queueDelivery.confirmedAt!==null&&now-cur.queueDelivery.confirmedAt<=1500&&cur.aRemoteFresh&&
-        fast&&fast.windows>=2&&fast.sent>=20&&fast.received>=fast.sent&&fast.received<=fast.sent+1&&
-        fast.since>=stationaryPause.at&&now>=fast.at&&now-fast.at<=450;
-      const stationarySpeech=directMedia&&!screenSender&&quality===0&&!!stationaryPause&&
-        configuredTracks.get(stationarySender)===stationaryPause.track&&pictureFits&&
-        cur.audioSender&&cur.audioSender===prev?.audioSender&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
-        (cur.ice==="connected"||cur.ice==="completed")&&!decisionGap&&!cur.videoCpuLimited&&
-        health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
-        health.neteq?.last?.concealedPct<5&&Number.isFinite(health.neteq?.last?.jbMs)&&health.neteq?.last.jbMs<300&&
-        cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&!cur.aRemoteEcho&&
-        (cur.vRemoteLoss===null||cur.vRemoteLoss<0.01)&&videoLossCap===4&&
-        !(receipt?.directional?.fraction>0)&&(queueRecovered||fast&&fast.windows>=2&&fast.sent>=8&&fast.received===fast.sent&&
-        fast.since>=stationaryPause.at&&now>=fast.at&&now-fast.at<=450)&&
-        health.voice.measuredWireBps>0&&validBwe&&bwe*.8>=reserve(voiceCap)+32000;
-      if(stationaryPause?.queued){
-        const drained=stationarySpeech&&!outboundLevel&&cur.aRemoteFresh&&
-          cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.lost===0&&
-          cur.inboundPacketInterval.received>=30&&health.neteq?.last.discarded===0;
-        stationaryPause.drained=drained?Math.min(3,(stationaryPause.drained||0)+1):0;
-      }
-      const cleanReadiness=cleanHandover||stationarySpeech;
-      const currentReadiness=recoverySpeech||stationarySpeech;
-      // A low-bandwidth verified handover can afford the 24k camera, but
-      // not the full 100k base tier. Use the existing overlapping clean
-      // speech readiness only when all three independent reports belong
-      // to the same sender and verified repair, with current actual SFU
-      // ingress and both speech reserve and 8k framing margin. The normal
-      // speech hold still owns release. A new loss, changed path/sender,
-      // missing receipt or queue pressure retires this proof.
-      const narrowFloorProof=stationarySpeech||directMedia&&!screenSender&&recoverySpeech&&
-        (cleanHandover||speechHoldReleased)&&repaired?.pairId===selectedPairId&&
-        repaired.at>=lastHandoverAt-1500&&now>=repaired.at&&now-repaired.at<=15000&&
-        cur.audioSender&&cur.audioSender===prev?.audioSender&&fast&&fast.windows>=2&&fast.sent>=8&&
-        fast.received===fast.sent&&fast.since>=repaired.at&&now>=fast.at&&now-fast.at<=450&&
-        Number.isFinite(health.neteq?.last?.jbMs)&&health.neteq?.last.jbMs<300&&
-        videoLossCap===4&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
-        !decisionGap&&!document.hidden&&health.voice.measuredWireBps>0&&
-        bwe*0.8>=reserve(voiceCap)+32000;
-      const priorFloor=videoReadyFloorOwner;
-      const floorScope=stationarySpeech?stationaryPause:repaired;
-      const sameFloor=priorFloor&&priorFloor.sender===cur.audioSender&&
-        priorFloor.repair===floorScope&&priorFloor.pairId===selectedPairId&&
-        now>=priorFloor.reportAt&&now-priorFloor.reportAt<=2400;
-      if(!narrowFloorProof)videoReadyFloorOwner=null;
-      else if(cur.aRemoteFresh)videoReadyFloorOwner={sender:cur.audioSender,repair:floorScope,pairId:selectedPairId,
-        reportAt:now,reports:Math.min(3,sameFloor?priorFloor.reports+1:1)};
-      else if(!sameFloor)videoReadyFloorOwner=null;
+    const dipHoldEligible=validBwe&&settledPath&&quality!==null&&quality>=1&&!qualityProbing&&!smallPicture&&
+      outboundLevel===0&&videoLossCap===4&&videoProgress&&!cur.videoCpuLimited&&health.audio.freshPlayout&&
+      !health.audio.queuePressure&&!health.audio.lossPressure&&!health.pairChanged&&cur.pair==="succeeded"&&
+      cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&health.voice.measuredWireBps>0&&
+      health.voice.measuredWireBps<=0.85*bwe&&canSendCamera();
 
-      // Independent reports need not arrive on every stats tick. Preserve
-      // an already started readiness window across short cached intervals,
-      // but never start it or admit video on cached/echoed feedback. The
-      // independent speech loss hold remains the authority for release.
-      if(basePicture){
-        videoReadySince=videoReadyReportAt=0;videoReadyFloorOwner=null;
-      }else if(quality===0&&target>0&&!outboundLevel&&!promotionBlock){
-        const cleanReturnAudioOk=cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
-          health.audio.freshPlayout&&!health.audio.queuePressure&&(!health.audio.lossPressure||vfModerateReceive)&&
-          (health.neteq?.last?.concealedPct<5||vfReceiveConcealmentOk)&&canSendCamera();
-        const cleanReturnSample=cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&!cur.aRemoteEcho&&cleanReturnAudioOk;
-        const cleanReturnEcho=cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&cur.aRemoteEcho&&vfMeasuredUplink&&cleanReturnAudioOk;
-        if(videoReadyReportAt){
-          if((!currentReadiness&&!cleanReturnSample&&!cleanReturnEcho)||now-videoReadyReportAt>2400)
-            videoReadySince=videoReadyReportAt=0;
-          else if(!cur.aRemoteFresh&&!cleanReturnEcho){cur.cameraWait="report";return;}
-          else videoReadyReportAt=now;
-        }
-        if(!videoReadySince)videoReadySince=(priorVoiceFirstSince&&(cleanReturnSample||cleanReturnEcho))?priorVoiceFirstSince:now;
-        // The current verified repair already earned three independent clean
-        // speech reports and a three-second quiet loss hold. Do not demand a
-        // second independent three-second wait to admit exactly tier one.
-        // Require the existing overlapping readiness evidence, current
-        // playout (including the first high queue sample), and room for the
-        // full base camera without reducing the applied voice allocation.
-        // Three complete clean NetEq windows after a queue pause already
-        // cover the quiet interval. Only release the old 24k floor.
-        const queueDrained=stationaryPause?.drained===3&&now-videoReadySince>=2000;
-        const stationaryCompleted=stationarySpeech&&cur.aRemoteFresh&&cleanReports>=3&&
-          (queueRecovered||(speechHoldReleased&&videoReadyReportAt>0||queueDrained)&&videoReadyFloorOwner?.reports>=3);
-        const completedSpeechHold=stationaryCompleted||directMedia&&!screenSender&&speechHoldReleased&&
-          recoverySpeech&&videoReadyReportAt>0&&cur.aRemoteFresh&&cleanReports>=3&&
-          repaired?.pairId===selectedPairId&&repaired.at>=lastHandoverAt-1500&&now>=repaired.at&&now-repaired.at<=15000&&
-          health.neteq?.last?.jbMs!==null&&health.neteq?.last?.jbMs<300&&
-          videoLossCap===4&&health.voice.measuredWireBps>0;
-        const fullBaseFits=completedSpeechHold&&!stationaryCompleted&&bwe*0.85>=reserve(voiceCap)+100000;
-        completedHoldFloor=!!(completedSpeechHold&&!fullBaseFits&&narrowFloorProof&&(queueRecovered||videoReadyFloorOwner?.reports>=3));
-        completedHoldPicture=!!(fullBaseFits||completedHoldFloor);
-        if(now-videoReadySince<3000&&!completedHoldPicture){
-          // A TCP stall can retire ICE proof before the restart snapshots
-          // the old pair. Bind the pause to the last sending track and pair.
-          // Only a full new interval on the verified route earns the floor.
-          const tcpRoute=tcpPause&&directMedia&&!screenSender&&repaired?.kind==="stall"&&repaired===prev?.verifiedRepair&&
-            repaired.pairId===selectedPairId&&selectedPairId!==tcpPause.pair&&
-            (!repaired.previousPairId||repaired.previousPairId===tcpPause.pair)&&
-            repaired.at>=tcpPause.at&&repaired.at>=lastHandoverAt-1500&&
-            prev.at>=repaired.at&&now-repaired.at<=4000&&prev.queueEpoch===cur.queueEpoch&&
-            prev.pair==="succeeded"&&prev.dtls==="connected"&&
-            health.path.localType==="relay"&&health.path.relayProtocol==="tcp"&&
-            configuredTracks.get(canonicalLiveSender)===canonicalTrack&&signals.routeAlive&&
-            !cameraDirty&&!pc.__ucrTunnelHold&&!health.quality.transformPressure;
-          // Local playout alone says nothing about the previous one-way
-          // outage. Match a new independent zero RR to its SFU write and
-          // require lossless publisher ingress entirely after verification.
-          const delivered=tcpRoute&&directWrite&&canonicalLoss===0&&rrWrite.observedAt>prev.at&&
-            typeof receipt.publisherGeneration==="bigint"&&typeof receipt.publisherEpoch==="bigint"&&
-            !(receipt.directional?.fraction>0)&&canonicalDeliverySample===pm&&
-            arbiterLosslessUplink&&publisherCovers(600)&&pm.since>=prev.at;
-          const tcpWireFits=delivered&&cameraBudgetForVoice(Math.max(voiceCap,protectedVoice))
-            .ledger(mediaArbiter.WIRE_ADMIT_SHARE,startupCameraBps,5).fits;
-          const tcpReady=delivered&&recoverySpeech&&speechCarriesBase&&canonicalWireRawOk&&
-            tcpWireFits&&!mixedBase&&!startupVideoHold&&!sparseVideoRetained&&!receiveInterruption&&!boundaryLossHold&&
-            videoLossCap===4&&(cur.vRemoteLoss===null||cur.vRemoteLoss===0)&&
-            canonicalRecv?.exact&&canonicalRecv.elapsed>=700&&canonicalRecv.elapsed<=1500&&
-            canonicalRecv.lost===0&&canonicalRecv.received>=12&&cur.oA>prev.oA&&
-            !health.audio.lossUncertain&&health.audio.sampledNetEq&&playout?.discarded===0&&
-            Number.isFinite(playout.jbMs)&&playout.jbMs<300;
-          if(!tcpReady){
-            cur.cameraWait="readiness";
-            if(tcpPause)cur.tcpWait=!tcpRoute?"route":!delivered?"delivery":!tcpWireFits?"wire-budget":"speech-or-budget";
-            return;
+    // Stage 2: Single canonical camera decision owner (mediaArbiter.decideCamera).
+    const cameraDecision=mediaArbiter.decideCamera(
+      {arbiterState,previousDecision,thermalStep,canonicalLastVeto,tierProbe},
+      cameraEvidence,
+      {
+        now,
+        tierFloors,
+        signals,
+        dipHoldEligible,
+        releaseHeadroomOnDip:Boolean(detailActive||upProbe.applied||upliftNow),
+        tierReadySince,
+        tierRecovery,
+        probe:{
+          clearRetrySmall:!validBwe||packetMs!==60||!canSendCamera()||cur.videoCpuLimited||(cur.aRemoteFresh&&cur.aRemoteLoss>=0.01),
+          roomForSmall,
+          earlySmallFits,
+          smallPicture,
+          retiredSmall,
+          videoProgress,
+          canRetrySmall:tierProbe.backoffMs===30000&&videoProgress&&cur.aRemoteFresh&&
+            cur.aRemoteLoss>=0.01&&cur.aRemoteLoss<0.10&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
+            validBwe&&packetMs===60&&canSendCamera()&&!cur.videoCpuLimited,
+          probeTransportAlive:cur.pair==="succeeded"&&cur.dtls==="connected"&&canSendCamera()&&!cur.videoCpuLimited,
+          currentVideoCapBps:health.quality.videoCapBps,
+          probeLocalAudioOk,
+          cleanReports,
+          selectedPairId,
+        },
+        onPostProbeTarget:(postProbeTarget)=>{
+          const cleanCamera=cleanCameraBase;
+          if(!cleanCamera)fastTierSince.fill(0);
+          const fastReadyAt=[];
+          const hwVideoActive=!!hwPipeline?.isActive();
+          for(let i=1;i<tierReadySince.length;i++){
+            if(tierRecovery&&tierRecovery.since===null)continue;
+            tierReadySince[i]=!promotionBlock&&i<=postProbeTarget?(tierReadySince[i]||now):0;
+            const hold=!tierRecovery&&cleanCamera&&i<=postProbeTarget?mediaArbiter.computeTierHoldMs({
+              ...link,requiredWireBps:reserve(Math.max(voiceCap,audioTierBps[i]))+tierFloors[i],
+              rttMs:cur.rtt==null?null:cur.rtt*1000,hwVideoActive,cpuLimited:!!cur.videoCpuLimited,
+              sinceRepairMs:repaired?now-repaired.at:Infinity,
+            }):10000;
+            fastTierSince[i]=hold<10000?(fastTierSince[i]||now):0;
+            if(fastTierSince[i])fastReadyAt[i]=fastTierSince[i]+hold;
           }
-          cur.tcpFloorReturn=completedHoldFloor=completedHoldPicture=true;
-        }
-        videoReadyReportAt=0;videoReadyFloorOwner=null;
-        if(completedHoldPicture)deferredSpeechRelease=null;
-        target=1;
-      }else{
-        if(!promotionBlock&&cleanReadiness&&cur.aRemoteFresh){
-          if(!videoReadyReportAt||now-videoReadyReportAt>2400)videoReadySince=now;
-          videoReadyReportAt=now;
-        }else if(promotionBlock||!cleanReadiness||!videoReadyReportAt||now-videoReadyReportAt>2400){
-          videoReadySince=videoReadyReportAt=0;
-        }
-        if(quality!==null&&target>quality){
-          target=tierRecovery?quality:mediaArbiter.stableTier(quality,target,tierReadySince,now,fastReadyAt);
-        }
-      }
-    }
-    const voiceStarved=directMedia&&!screenSender&&validBwe&&speechHistory.severeSince!==null&&
-      now-speechHistory.severeSince>3000&&bwe<voiceWireBps;
-    // Current consent evidence only retains the existing base. Other
-    // budget, speech and intent vetoes remain authoritative.
-    if(signals.activeConsentHold&&target>0){target=1;probing=thumbnail=false;}
-    const admission={
-      tier:target,paused:quality===0,voiceStarved,rawLoss:cur.aRemoteLoss,
-      // Preserve separately proven startup, consent and one-window repair allowances.
-      protectedInterval:boundaryLossHold||receiveInterruption||verifiedGap||!!constrainedHold||startupConcealmentBase||singleConsentCheck||
-        (cur.routeTransition&&cur.pair==="in-progress"&&cur.dtls==="connected"&&quality===1),
-      handoverWindow:!!repaired&&now>=repaired.at&&now-repaired.at<=1000,
+          return fastReadyAt;
+        },
+        evaluateReadiness:(postDipTarget)=>{
+          const pictureFits=tierFor>=1||(lowVideo&&health.voice.measuredWireBps>0&&
+            bwe*0.8>=reserve(audioTierBps[0])+32000);
+          const lateHandoverWindow=lastHandoverAt!==null&&now-lastHandoverAt<=15000&&
+            lastOutboundLossPressureAt>=lastHandoverAt&&outboundLevel>0&&
+            !health.audio.lossPressure&&health.neteq?.last?.concealedPct<5;
+          const recoverySpeech=quality===0&&pictureFits&&lastHandoverAt!==null&&
+            !health.pairChanged&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
+            (cur.ice==="connected"||cur.ice==="completed")&&health.audio.freshPlayout&&
+            !health.audio.queuePressure&&!health.audio.lossPressure&&health.neteq?.last?.concealedPct<5&&
+            cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&!cur.aRemoteEcho&&
+            !cur.videoCpuLimited&&canSendCamera();
+          const cleanHandover=recoverySpeech&&(now-lastHandoverAt<=10000||lateHandoverWindow);
+          const stationarySender=pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video");
+          if(stationaryPause&&(!stationarySender||stationaryPause.track!==stationarySender.track||
+             stationaryPause.sender!==cur.audioSender||stationaryPause.pairId!==selectedPairId||
+             lastHandoverAt!==null||health.pairChanged||repaired||!canSendCamera()||document.hidden||
+             now<stationaryPause.at||now-stationaryPause.at>15000))stationaryPause=null;
+          if(stationaryPause&&health.audio.queuePressure)stationaryPause.queued=true;
+          const priorQueue=prev?.queueDelivery;
+          const cleanQueueSample=stationaryPause?.queued&&canonicalTransportOk&&
+            canonicalDeliverySample===pm&&arbiterLosslessUplink&&publisherCovers(600)&&
+            pm.since>=stationaryPause.at&&pm.since>=prev.at&&canonicalLoss===0&&!canonicalEcho&&
+            cur.vRemoteLoss===0&&canonicalRecvRatio===0&&canonicalRecv.received>=30&&
+            canonicalRecv.elapsed>=700&&canonicalRecv.elapsed<=1500&&
+            health.audio.freshPlayout&&playout?.discarded===0&&playout.concealedPct===0&&
+            !health.audio.lossUncertain&&!health.quality.transformPressure&&canonicalWireRawOk&&
+            typeof receipt.publisherGeneration==="bigint"&&typeof receipt.publisherEpoch==="bigint"&&
+            (!rrWrite||rrWrite.raw===0&&rrWrite.merged===0&&rrWrite.heldSerial===0&&
+              rrWrite.publisherGeneration===receipt.publisherGeneration&&rrWrite.publisherEpoch===receipt.publisherEpoch);
+          if(cleanQueueSample){
+            const serial=directWrite&&rrWrite.observedAt>prev.at?rrWrite.reportSerial:0;
+            const advance=priorQueue&&serial?(serial-priorQueue.serial)>>>0:0;
+            const same=priorQueue&&priorQueue.pause===stationaryPause&&priorQueue.generation===receipt.publisherGeneration&&
+              priorQueue.epoch===receipt.publisherEpoch&&(!serial||!priorQueue.serial||advance>0&&advance<0x80000000)&&
+              cur.audioReceiver===prev.audioReceiver&&now>prev.at&&now-prev.at<=1500;
+            cur.queueDelivery={pause:stationaryPause,generation:receipt.publisherGeneration,
+              epoch:receipt.publisherEpoch,serial:serial||(same?priorQueue.serial:0),
+              confirmedAt:serial?now:same?priorQueue.confirmedAt:null,
+              from:same?priorQueue.from:now-canonicalRecv.elapsed,windows:same?Math.min(3,priorQueue.windows+1):1};
+          }
+          const queueRecovered=cur.queueDelivery?.windows===3&&now-cur.queueDelivery.from>=2800&&
+            cur.queueDelivery.confirmedAt!==null&&now-cur.queueDelivery.confirmedAt<=1500&&cur.aRemoteFresh&&
+            fast&&fast.windows>=2&&fast.sent>=20&&fast.received>=fast.sent&&fast.received<=fast.sent+1&&
+            fast.since>=stationaryPause.at&&now>=fast.at&&now-fast.at<=450;
+          const stationarySpeech=directMedia&&!screenSender&&quality===0&&!!stationaryPause&&
+            configuredTracks.get(stationarySender)===stationaryPause.track&&pictureFits&&
+            cur.audioSender&&cur.audioSender===prev?.audioSender&&cur.pair==="succeeded"&&cur.dtls==="connected"&&
+            (cur.ice==="connected"||cur.ice==="completed")&&!decisionGap&&!cur.videoCpuLimited&&
+            health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&
+            health.neteq?.last?.concealedPct<5&&Number.isFinite(health.neteq?.last?.jbMs)&&health.neteq?.last.jbMs<300&&
+            cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&!cur.aRemoteEcho&&
+            (cur.vRemoteLoss===null||cur.vRemoteLoss<0.01)&&videoLossCap===4&&
+            !(receipt?.directional?.fraction>0)&&(queueRecovered||fast&&fast.windows>=2&&fast.sent>=8&&fast.received===fast.sent&&
+            fast.since>=stationaryPause.at&&now>=fast.at&&now-fast.at<=450)&&
+            health.voice.measuredWireBps>0&&validBwe&&bwe*.8>=reserve(voiceCap)+32000;
+          if(stationaryPause?.queued){
+            const drained=stationarySpeech&&!outboundLevel&&cur.aRemoteFresh&&
+              cur.inboundPacketInterval?.exact&&cur.inboundPacketInterval.lost===0&&
+              cur.inboundPacketInterval.received>=30&&health.neteq?.last.discarded===0;
+            stationaryPause.drained=drained?Math.min(3,(stationaryPause.drained||0)+1):0;
+          }
+          const cleanReadiness=cleanHandover||stationarySpeech;
+          const currentReadiness=recoverySpeech||stationarySpeech;
+          const narrowFloorProof=stationarySpeech||directMedia&&!screenSender&&recoverySpeech&&
+            (cleanHandover||speechHoldReleased)&&repaired?.pairId===selectedPairId&&
+            repaired.at>=lastHandoverAt-1500&&now>=repaired.at&&now-repaired.at<=15000&&
+            cur.audioSender&&cur.audioSender===prev?.audioSender&&fast&&fast.windows>=2&&fast.sent>=8&&
+            fast.received===fast.sent&&fast.since>=repaired.at&&now>=fast.at&&now-fast.at<=450&&
+            Number.isFinite(health.neteq?.last?.jbMs)&&health.neteq?.last.jbMs<300&&
+            videoLossCap===4&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
+            !decisionGap&&!document.hidden&&health.voice.measuredWireBps>0&&
+            bwe*0.8>=reserve(voiceCap)+32000;
+          const priorFloor=videoReadyFloorOwner;
+          const floorScope=stationarySpeech?stationaryPause:repaired;
+          const sameFloor=priorFloor&&priorFloor.sender===cur.audioSender&&
+            priorFloor.repair===floorScope&&priorFloor.pairId===selectedPairId&&
+            now>=priorFloor.reportAt&&now-priorFloor.reportAt<=2400;
+          if(!narrowFloorProof)videoReadyFloorOwner=null;
+          else if(cur.aRemoteFresh)videoReadyFloorOwner={sender:cur.audioSender,repair:floorScope,pairId:selectedPairId,
+            reportAt:now,reports:Math.min(3,sameFloor?priorFloor.reports+1:1)};
+          else if(!sameFloor)videoReadyFloorOwner=null;
 
-      partial:!cur.audioSender||!cur.videoSender||!prev?.audioSender||!prev?.videoSender||
-        !health.neteq?.last||!cur.dtls||!cur.ice||!cur.pair,
-      sustained:severeLossTicks>1,
-      baseWireShortage:canonicalSpeechHealthy&&!canonicalWireOk&&health.voice.measuredWireBps>0&&
-        validBwe&&bwe>=health.voice.measuredWireBps*0.75,
-      // A paid constrained-motion plan supersedes the older emergency slide
-      // budget; otherwise the applied 16k/2fps could contradict its ledger.
-      canSlide:!constrainedHold&&quality===1&&canonicalFlowing&&canonicalTransportOk&&!!boundedMotionTrack&&
-        validBwe&&bwe>=60000&&!probing&&!thumbnail,
-      isolatedSpike:cur.aRemoteFresh&&!cur.aRemoteEcho&&cur.aRemoteLoss>=0.09&&
-        cur.aRemoteLoss<=0.10&&ewmaRemoteSpeechLoss!==null&&ewmaRemoteSpeechLoss<0.08
-    };
-    const decision=rural?{mode:cur.rural.mode,tier:1,cap:cur.rural.videoCapBps,fps:cur.rural.videoFps,
-      reason:"rural-slides"}:mediaArbiter.stepArbiter(arbiterState,{...signals,admission});
-    const managed=directMedia&&!screenSender&&quality!==null;
-    if(managed)arbiterState=decision;
-    const speechRecoveryBlocked=managed&&decision.reason==="speech-recovery";
-    const slideMode=!!rural||managed&&decision.mode==="SLIDE_1FPS";
-    if(managed)target=decision.tier;
-    if(voiceStarved||speechRecoveryBlocked||managed&&decision.tier===0&&admission.tier>0){
-      target=0;
-      probing=false;
-      thumbnail=false;
-    }
-    if(document.hidden){target=0;probing=thumbnail=false;}
+          if(basePicture){
+            videoReadySince=videoReadyReportAt=0;videoReadyFloorOwner=null;
+            return null;
+          }
+          if(quality===0&&postDipTarget>0&&!outboundLevel&&!promotionBlock){
+            const cleanReturnAudioOk=cur.pair==="succeeded"&&cur.dtls==="connected"&&(cur.ice==="connected"||cur.ice==="completed")&&
+              health.audio.freshPlayout&&!health.audio.queuePressure&&(!health.audio.lossPressure||vfModerateReceive)&&
+              (health.neteq?.last?.concealedPct<5||vfReceiveConcealmentOk)&&canSendCamera();
+            const cleanReturnSample=cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&!cur.aRemoteEcho&&cleanReturnAudioOk;
+            const cleanReturnEcho=cur.aRemoteLoss!==null&&cur.aRemoteLoss<0.01&&cur.aRemoteEcho&&vfMeasuredUplink&&cleanReturnAudioOk;
+            if(videoReadyReportAt){
+              if((!currentReadiness&&!cleanReturnSample&&!cleanReturnEcho)||now-videoReadyReportAt>2400)
+                videoReadySince=videoReadyReportAt=0;
+              else if(!cur.aRemoteFresh&&!cleanReturnEcho){cur.cameraWait="report";return {wait:"report"};}
+              else videoReadyReportAt=now;
+            }
+            if(!videoReadySince)videoReadySince=(priorVoiceFirstSince&&(cleanReturnSample||cleanReturnEcho))?priorVoiceFirstSince:now;
+            const queueDrained=stationaryPause?.drained===3&&now-videoReadySince>=2000;
+            const stationaryCompleted=stationarySpeech&&cur.aRemoteFresh&&cleanReports>=3&&
+              (queueRecovered||(speechHoldReleased&&videoReadyReportAt>0||queueDrained)&&videoReadyFloorOwner?.reports>=3);
+            const completedSpeechHold=stationaryCompleted||directMedia&&!screenSender&&speechHoldReleased&&
+              recoverySpeech&&videoReadyReportAt>0&&cur.aRemoteFresh&&cleanReports>=3&&
+              repaired?.pairId===selectedPairId&&repaired.at>=lastHandoverAt-1500&&now>=repaired.at&&now-repaired.at<=15000&&
+              health.neteq?.last?.jbMs!==null&&health.neteq?.last?.jbMs<300&&
+              videoLossCap===4&&health.voice.measuredWireBps>0;
+            const fullBaseFits=completedSpeechHold&&!stationaryCompleted&&bwe*0.85>=reserve(voiceCap)+100000;
+            const chFloor=!!(completedSpeechHold&&!fullBaseFits&&narrowFloorProof&&(queueRecovered||videoReadyFloorOwner?.reports>=3));
+            const chPicture=!!(fullBaseFits||chFloor);
+            if(now-videoReadySince<3000&&!chPicture){
+              const tcpRoute=tcpPause&&directMedia&&!screenSender&&repaired?.kind==="stall"&&repaired===prev?.verifiedRepair&&
+                repaired.pairId===selectedPairId&&selectedPairId!==tcpPause.pair&&
+                (!repaired.previousPairId||repaired.previousPairId===tcpPause.pair)&&
+                repaired.at>=tcpPause.at&&repaired.at>=lastHandoverAt-1500&&
+                prev.at>=repaired.at&&now-repaired.at<=4000&&prev.queueEpoch===cur.queueEpoch&&
+                prev.pair==="succeeded"&&prev.dtls==="connected"&&
+                health.path.localType==="relay"&&health.path.relayProtocol==="tcp"&&
+                configuredTracks.get(canonicalLiveSender)===canonicalTrack&&signals.routeAlive&&
+                !cameraDirty&&!pc.__ucrTunnelHold&&!health.quality.transformPressure;
+              const delivered=tcpRoute&&directWrite&&canonicalLoss===0&&rrWrite.observedAt>prev.at&&
+                typeof receipt.publisherGeneration==="bigint"&&typeof receipt.publisherEpoch==="bigint"&&
+                !(receipt.directional?.fraction>0)&&canonicalDeliverySample===pm&&
+                arbiterLosslessUplink&&publisherCovers(600)&&pm.since>=prev.at;
+              const tcpWireFits=delivered&&cameraBudgetForVoice(Math.max(voiceCap,protectedVoice))
+                .ledger(mediaArbiter.WIRE_ADMIT_SHARE,startupCameraBps,5).fits;
+              const tcpReady=delivered&&recoverySpeech&&speechCarriesBase&&canonicalWireRawOk&&
+                tcpWireFits&&!mixedBase&&!startupVideoHold&&!sparseVideoRetained&&!receiveInterruption&&!boundaryLossHold&&
+                videoLossCap===4&&(cur.vRemoteLoss===null||cur.vRemoteLoss===0)&&
+                canonicalRecv?.exact&&canonicalRecv.elapsed>=700&&canonicalRecv.elapsed<=1500&&
+                canonicalRecv.lost===0&&canonicalRecv.received>=12&&cur.oA>prev.oA&&
+                !health.audio.lossUncertain&&health.audio.sampledNetEq&&playout?.discarded===0&&
+                Number.isFinite(playout.jbMs)&&playout.jbMs<300;
+              if(!tcpReady){
+                cur.cameraWait="readiness";
+                if(tcpPause)cur.tcpWait=!tcpRoute?"route":!delivered?"delivery":!tcpWireFits?"wire-budget":"speech-or-budget";
+                return {wait:"readiness"};
+              }
+              cur.tcpFloorReturn=true;
+              videoReadyReportAt=0;videoReadyFloorOwner=null;deferredSpeechRelease=null;
+              return {wait:null,completedHoldPicture:true,completedHoldFloor:true};
+            }
+            videoReadyReportAt=0;videoReadyFloorOwner=null;
+            if(chPicture)deferredSpeechRelease=null;
+            return {wait:null,completedHoldPicture:chPicture,completedHoldFloor:chFloor};
+          }
+          if(!promotionBlock&&cleanReadiness&&cur.aRemoteFresh){
+            if(!videoReadyReportAt||now-videoReadyReportAt>2400)videoReadySince=now;
+            videoReadyReportAt=now;
+          }else if(promotionBlock||!cleanReadiness||!videoReadyReportAt||now-videoReadyReportAt>2400){
+            videoReadySince=videoReadyReportAt=0;
+          }
+          return null;
+        },
+        admissionExtra:{
+          protectedInterval:boundaryLossHold||receiveInterruption||verifiedGap||!!constrainedHold||startupConcealmentBase||singleConsentCheck||
+            (cur.routeTransition&&cur.pair==="in-progress"&&cur.dtls==="connected"&&quality===1),
+          partial:!cur.audioSender||!cur.videoSender||!prev?.audioSender||!prev?.videoSender||
+            !health.neteq?.last||!cur.dtls||!cur.ice||!cur.pair,
+          baseWireShortage:canonicalSpeechHealthy&&!canonicalWireOk&&health.voice.measuredWireBps>0&&
+            validBwe&&bwe>=health.voice.measuredWireBps*0.75,
+          canSlide:!constrainedHold&&quality===1&&canonicalFlowing&&canonicalTransportOk&&!!boundedMotionTrack&&
+            validBwe&&bwe>=60000,
+          isolatedSpike:cur.aRemoteFresh&&!cur.aRemoteEcho&&cur.aRemoteLoss>=0.09&&
+            cur.aRemoteLoss<=0.10&&ewmaRemoteSpeechLoss!==null&&ewmaRemoteSpeechLoss<0.08,
+        },
+      }
+    );
+
+    // Apply pure state transitions returned by decideCamera.
+    thermalStep=health.quality.thermalStep=cameraDecision.nextState.thermalStep;
+    const guard=cameraDecision.thermalGuard;
+    health.quality.deviceGuard=guard.reason;
+    if(cameraDecision.probeFailedDelta>0)health.quality.probeFailures+=cameraDecision.probeFailedDelta;
+    Object.assign(tierProbe,cameraDecision.nextState.tierProbe);
+    if(cameraDecision.resetVideoTimestamps){lastCleanVideoAt=lastSentVideoAt=0;}
+    if(rural){tierReadySince.fill(0);fastTierSince.fill(0);}
+    previousDecision=cameraDecision.nextState.previousDecision;
+    arbiterState=cameraDecision.nextState.arbiterState;
+    canonicalLastVeto=cameraDecision.nextState.canonicalLastVeto;
+    if(cameraDecision.earlyReturn)return;
+
+    // Single immutable camera decision outputs (no downstream target mutations).
+    const {
+      target,
+      probing,
+      abortProbe,
+      thumbnail,
+      slideMode,
+      beforeVideoLoss,
+      sendLimited,
+      completedHoldPicture,
+      completedHoldFloor,
+      arbiterDecision:decision,
+    }=cameraDecision;
+    const cleanCamera=cleanCameraBase&&!probing&&!abortProbe;
+    if(!cleanCamera)fastTierSince.fill(0);
     if(cur.tcpFloorReturn&&target!==1)cur.tcpFloorReturn=false;
     health.quality.extremeMode=rural?cur.rural.mode:null;
-    const legacyArbiterReason=arbiterHoldReason??(quality===0&&target>=1&&!basePicture?"clean-return":basePicture?"base-picture":target>0?"tier":(promotionBlock??motionFloorBlock??"pressure"));
-    // Stage 1h: camera-owner is only a foreign, stopped or disabled camera.
-    // A live existing camera that stops reports the verdict that actually failed.
-    if(target===0&&canonicalVeto&&canonicalVeto!=="camera-owner")canonicalLastVeto=canonicalVeto;
-    else if(target>=1)canonicalLastVeto=null;
-    // When the local playout proof is healthy, a legacy motion classifier
-    // must not label a measured outgoing delivery veto as local speech harm.
-    const deliveryVeto=target===0&&existingCamera&&canonicalLocalOk&&canonicalVeto==="motion-sample"&&legacyArbiterReason==="local-speech";
-    const honestArbiterReason=deliveryVeto?canonicalVeto:
-      target===0&&legacyArbiterReason==="camera-owner"&&(existingCamera||cameraTrackOwned)?
-      (diagnosticVeto&&diagnosticVeto!=="camera-owner"?diagnosticVeto:
-        speechCarriesBase?"return-window":(canonicalLastVeto??"base-veto")):legacyArbiterReason;
-    const floorHeld=canonicalBaseHold&&target===1&&!canonicalWireRawOk;
-    health.quality.cameraArbiter={mode:managed?decision.mode:null,signals,action:(resumeFloor||constrainedReturn)&&target===1?"return":arbiterHoldBase||floorHeld||boundaryLossHold||nonCongestiveLossHold||receiveInterruption||verifiedGap?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
-      reason:voiceStarved?"speech-starved":slideMode?"slide-mode":speechRecoveryBlocked?"speech-recovery":constrainedReturn&&target===1?"return-constrained-floor":verifiedReceiptGap&&constrainedHold&&target===1?"hold-verified-receipt-gap":constrainedHold&&target===1?"hold-constrained-continuity":verifiedGap?"hold-verified-gap":receiveInterruption?"hold-receive-interruption":boundaryLossHold?(matchedReportGap?"hold-report-gap":"hold-loss-boundary"):nonCongestiveLossHold?"hold-non-congestive-loss":resumeFloor&&target===1?"resume-floor":floorHeld&&!arbiterHoldBase?"hold-wire-dip":honestArbiterReason,
+    health.quality.cameraArbiter={
+      ...cameraDecision.arbiterDiag,
+      signals,
       completeInterval:!!(boundaryLossHold&&matchedReportGap&&completeInterval),
       postRepairCheck:!!(boundaryLossHold&&postRepairCheck),receiveEdge:!!(boundaryLossHold&&receiveEdge),
       duplexAnchor:!!priorDuplex,duplexCurrent:!!sameDuplex,openGap:!!openGap,sendConfirmed:!!sendingWell,
       consentDelivery:!!(boundaryLossHold&&consentDelivery),repairDelivery:!!(boundaryLossHold&&repairDelivery),newerDelivery:!!(boundaryLossHold&&newerDelivery),
       priorFloor:!!priorFloor,reportAdvanced:reportAdvance>0&&reportAdvance<0x80000000,heldDownlinkRecovery:!!(boundaryLossHold&&heldDownlinkRecovery),
       shortDownshift:!!(boundaryLossHold&&shortProgress),pooledDelivery:!!(boundaryLossHold&&pooledDelivery),
-      target,baseVoiceReserve,baseWireCost,wireLowTicks:canonicalWireLowTicks,wireRawOk:canonicalWireRawOk,
-      floorReadyMs:floorReady?now-floorPause.since:0,speechCarriesBase:!!speechCarriesBase,existingCamera:!!existingCamera,baseVeto:diagnosticVeto,
-      decisionContextReason:canonicalVeto==="decision-context"?decisionContextReasons:[],decisionContextHold:!!decisionContextHold};
+      floorReadyMs:floorReady?now-floorPause.since:0,
+    };
     const arbiterStepDownAudio=arbiterHoldBase&&arbiterStepDownVoice;
     let audioTier=lowVideo||probing||thumbnail||arbiterStepDownAudio?0:outboundLevel>0?Math.max(target,tierFor):
       videoLossCap<beforeVideoLoss||sendLimited?Math.max(target,Math.min(qualityAudioTier??tierFor,tierFor)):target;
@@ -5003,8 +4865,6 @@ function ucrStartNativeRtpHealth(pc){
         }
       }
     }
-    const directionalRemoteCollapse=directMedia&&!screenSender&&!!speechHistory?.directionalCollapse;
-    if(directionalRemoteCollapse&&target>0){target=0;probing=false;thumbnail=false;completedHoldPicture=false;completedHoldFloor=false;}
     const remoteDownlinkCollapsed=target===0&&directMedia&&!screenSender&&!!speechHistory?.remoteCollapse;
     health.voice.remoteCollapse=remoteDownlinkCollapsed;
     const speechOnly=rural||remoteDownlinkCollapsed||target===0&&validBwe&&bwe>0&&bwe<(health.quality.audioCapBps<=16000?80000:64000);
@@ -5464,11 +5324,16 @@ function ucrStartNativeRtpHealth(pc){
       receiveHold:receiveInterruption||boundaryLossHold&&(shortProgress||pooledDelivery||newerDelivery),
       wideAdmitted:wideCadenceMode&&(higherCadenceProof||retainedHighCadence),wideFallbackCap:tierFloors[1],
       rttMs:Number.isFinite(cur.rtt)?cur.rtt*1000:null,rttRepairAllowed:canonicalSpeechHealthy&&!canonicalSevereReceive,rttLoss:{videoLoss:cur.vRemoteLoss,speechLoss:cur.aRemoteLoss},constrainedHold:!!constrainedHold&&target===1,constrainedReturn:!!constrainedReturn&&target===1});
-    if(constrainedHold&&target===1&&visualPlan.payloadBps===0){
-      target=0;probing=thumbnail=false;
-      if(managed)arbiterState={...arbiterState,mode:mediaArbiter.Mode.LOCKED,tier:0,cap:0,fps:0,reason:"wire-reserve"};
-      Object.assign(health.quality.cameraArbiter,{mode:mediaArbiter.Mode.LOCKED,target:0,action:"drop",reason:"wire-reserve"});
+    const finalDecision=mediaArbiter.finalizeCameraDecisionWithCadence(cameraDecision,visualPlan,{
+      constrainedHold:!!constrainedHold,
+      managed:directMedia&&!screenSender&&quality!==null,
+    });
+    if(finalDecision!==cameraDecision){
+      arbiterState=finalDecision.nextState.arbiterState;
+      Object.assign(health.quality.cameraArbiter,finalDecision.arbiterDiag);
     }
+    {
+    const {target,probing,thumbnail}=finalDecision;
     const {lowFps:lowCameraFps,wideFps:wideMotionFps,baseFps:boundedBaseCadence,startupAdjustmentFps}=visualPlan;
     videoCap=visualPlan.payloadBps;
     const boundedFps=slideMode?decision.fps:wideMotionFps??(videoCap===null||videoCap>=80000?boundedCamera.maxFramerate:lowCameraFps);
@@ -5662,6 +5527,7 @@ function ucrStartNativeRtpHealth(pc){
       health.quality.failures++;cameraDirty=true;
     }
     finally{qualityBusy=false;if(cameraDirty&&owned())void applyCameraIntent();}
+    }
   }
   // A user-disabled camera stops the video encoding instead of sending
   // black frames, so receivers can tell "camera off" (audio continues, no

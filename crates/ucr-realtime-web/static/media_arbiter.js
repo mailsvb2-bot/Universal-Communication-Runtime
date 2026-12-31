@@ -1699,6 +1699,48 @@ export function stepTierProbeSchedule(state, event) {
 // ---------------------------------------------------------------------------
 
 /**
+ * Single canonical check for moderate one-way receive loss (<= 8%) with
+ * healthy local playout and bounded jitter buffer (< 300 ms). Replaces the
+ * duplicated packet-interval checks in receiveSpeechFloor, moderateReceiveBase,
+ * arbiterPlayoutOk, and cadenceSpeechOk.
+ */
+export function evaluateModerateReceiveLoss({
+  receivePressure = false,
+  inboundPacketInterval = null,
+  freshPlayout = false,
+  queuePressure = false,
+  jbMs = null,
+  concealedPct = null,
+  concealedTotalPct = null,
+} = {}) {
+  const iv = inboundPacketInterval;
+  const exact = Boolean(
+    iv?.exact &&
+    Number.isInteger(iv.received) &&
+    Number.isInteger(iv.lost) &&
+    iv.received + iv.lost > 0
+  );
+  const sampleCount = exact ? (iv.received + iv.lost) : 0;
+  const lossRatio = exact ? (iv.lost / sampleCount) : null;
+  const moderateOk = Boolean(
+    receivePressure &&
+    exact &&
+    iv.elapsed >= 700 &&
+    iv.elapsed <= 1500 &&
+    iv.received >= 10 &&
+    iv.lost >= 0 &&
+    lossRatio !== null &&
+    lossRatio <= 0.08 &&
+    freshPlayout &&
+    !queuePressure &&
+    Number.isFinite(jbMs) && jbMs < 300 &&
+    Number.isFinite(concealedPct) && concealedPct < 10 &&
+    Number.isFinite(concealedTotalPct) && concealedTotalPct < 10
+  );
+  return { exact, sampleCount, lossRatio, moderateOk };
+}
+
+/**
  * Normalize all per-tick camera decision inputs ONCE into a single canonical
  * evidence object. Downstream rules (decideCamera, cadence, diagnostics) read
  * from this object instead of independently recomputing audio-loss, delivery,
@@ -1745,24 +1787,27 @@ export function buildCameraEvidence(raw = {}) {
     decisionGap: Boolean(raw.decisionGap),
   });
 
-  const receiveInterval = raw.inboundPacketInterval || null;
-  const receiveExact = Boolean(
-    receiveInterval?.exact &&
-    Number.isInteger(receiveInterval.received) &&
-    Number.isInteger(receiveInterval.lost) &&
-    receiveInterval.received + receiveInterval.lost > 0
-  );
-  const receiveSampleCount = receiveExact
-    ? (receiveInterval.received + receiveInterval.lost)
-    : (Number.isInteger(raw.receiveSampleCount) ? raw.receiveSampleCount : 0);
-  const receiveLossRatio = Number.isFinite(raw.receiveLossRatio)
-    ? raw.receiveLossRatio
-    : (receiveExact ? receiveInterval.lost / receiveSampleCount : null);
-
   const jbMs = Number.isFinite(raw.jbMs) ? raw.jbMs : null;
   const concealedPct = Number.isFinite(raw.concealedPct) ? raw.concealedPct : null;
   const concealedTotalPct = Number.isFinite(raw.concealedTotalPct) ? raw.concealedTotalPct : null;
   const discarded = Number.isFinite(raw.discarded) ? raw.discarded : 0;
+
+  const recvEval = evaluateModerateReceiveLoss({
+    receivePressure: Boolean(raw.receivePressure),
+    inboundPacketInterval: raw.inboundPacketInterval || null,
+    freshPlayout: Boolean(raw.freshPlayout),
+    queuePressure: Boolean(raw.queuePressure),
+    jbMs,
+    concealedPct,
+    concealedTotalPct,
+  });
+  const receiveSampleCount = recvEval.exact
+    ? recvEval.sampleCount
+    : (Number.isInteger(raw.receiveSampleCount) ? raw.receiveSampleCount : 0);
+  const receiveLossRatio = Number.isFinite(raw.receiveLossRatio)
+    ? raw.receiveLossRatio
+    : recvEval.lossRatio;
+  const receiveModerateOk = recvEval.moderateOk;
 
   const localHealthy = Boolean(raw.localHealthy);
   const concealmentOk = raw.concealmentOk !== undefined
@@ -1770,25 +1815,6 @@ export function buildCameraEvidence(raw = {}) {
     : (concealedPct !== null && concealedPct < 10);
   const startupConcealmentHold = Boolean(raw.startupConcealmentHold);
   const startupUnmeasuredPlayout = Boolean(raw.startupUnmeasuredPlayout);
-
-  // Single canonical check for moderate one-way receive loss (<= 8%) with
-  // healthy local playout and bounded jitter buffer (< 300 ms). Replaces the
-  // duplicated packet-interval checks in receiveSpeechFloor / moderateReceiveBase.
-  const receiveModerateOk = Boolean(
-    raw.receivePressure &&
-    receiveExact &&
-    receiveInterval.elapsed >= 700 &&
-    receiveInterval.elapsed <= 1500 &&
-    receiveInterval.received >= 10 &&
-    receiveInterval.lost >= 0 &&
-    receiveLossRatio !== null &&
-    receiveLossRatio <= 0.08 &&
-    raw.freshPlayout &&
-    !raw.queuePressure &&
-    jbMs !== null && jbMs < 300 &&
-    concealedPct !== null && concealedPct < 10 &&
-    concealedTotalPct !== null && concealedTotalPct < 10
-  );
 
   const quorum = raw.speechQuorum || evaluateSpeechQuorum({
     transportOk: routeContext.transportOk,
@@ -2043,6 +2069,7 @@ export function decideCamera(state = {}, evidence, context = {}) {
   let probing = false;
   let abortProbe = false;
   let thumbnail = false;
+  let resetVideoTimestamps = false;
   let completedHoldPicture = Boolean(context.completedHoldPicture);
   let completedHoldFloor = Boolean(context.completedHoldFloor);
   let earlyReturn = null;
@@ -2096,12 +2123,21 @@ export function decideCamera(state = {}, evidence, context = {}) {
   let nextTierProbe = state.tierProbe ? { ...state.tierProbe } : createTierProbeState();
   const probeCtx = context.probe || null;
   if (probeCtx) {
-    if (probeCtx.clearRetrySmall) nextTierProbe.retrySmall = false;
-    if (probeCtx.smallReady !== undefined) {
-      nextTierProbe.smallSince = probeCtx.smallReady ? (nextTierProbe.smallSince || now) : 0;
+    if (nextTierProbe.retrySmall && (probeCtx.clearRetrySmall || target > 0)) {
+      nextTierProbe.retrySmall = false;
     }
+    const earlySmall = Boolean(nextTierProbe.retrySmall && probeCtx.earlySmallFits);
+    const smallReady = probeCtx.smallReady !== undefined
+      ? Boolean(probeCtx.smallReady)
+      : Boolean(
+          probeCtx.roomForSmall && !device.cpuLimited && target === 0 &&
+          (capacity.residual < 32000 || earlySmall) &&
+          (!nextTierProbe.retrySmall || earlySmall || now >= nextTierProbe.nextAt)
+        );
+    nextTierProbe.smallSince = smallReady ? (nextTierProbe.smallSince || now) : 0;
+
     if (nextTierProbe.small || probeCtx.smallPicture) {
-      if (nextTierProbe.small && probeCtx.smallReady && now < nextTierProbe.until) {
+      if (nextTierProbe.small && smallReady && now < nextTierProbe.until) {
         earlyReturn = "small-probe-active";
       } else {
         nextTierProbe.until = 0;
@@ -2109,7 +2145,7 @@ export function decideCamera(state = {}, evidence, context = {}) {
         if (probeCtx.retiredSmall && (target === 0 || speech.outboundLevel)) {
           abortProbe = true;
           target = 0;
-        } else if (probeCtx.smallReady && probeCtx.videoProgress) {
+        } else if (smallReady && probeCtx.videoProgress) {
           target = 1;
           thumbnail = true;
         } else if (target === 0 || speech.outboundLevel) {
@@ -2183,11 +2219,12 @@ export function decideCamera(state = {}, evidence, context = {}) {
         nextTierProbe.clearTicks = 0;
       }
       if (camera.quality === 0 && target === 0 && nextTierProbe.smallSince && now - nextTierProbe.smallSince >= 8000 &&
-          (nextTierProbe.backoffMs === TIER_PROBE_BASE_BACKOFF_MS || now >= nextTierProbe.nextAt || probeCtx.earlySmall)) {
+          (nextTierProbe.backoffMs === TIER_PROBE_BASE_BACKOFF_MS || now >= nextTierProbe.nextAt || earlySmall)) {
         nextTierProbe.retrySmall = false;
         target = 1;
         probing = true;
         thumbnail = true;
+        resetVideoTimestamps = true;
       } else if (shouldStartAudioOnlyRecoveryProbe({
         quality: camera.quality,
         target,
@@ -2225,11 +2262,17 @@ export function decideCamera(state = {}, evidence, context = {}) {
       const prior = nextPreviousDecision;
       nextPreviousDecision = target;
 
+      const fastReadyAt = typeof context.onPostProbeTarget === "function"
+        ? (context.onPostProbeTarget(target) || [])
+        : (context.fastReadyAt || []);
+
       if (device.promotionBlock && camera.quality !== null && target > camera.quality) {
         target = camera.quality;
       }
 
-      const dipHold = Boolean(context.dipHold);
+      const dipHold = context.dipHold !== undefined
+        ? Boolean(context.dipHold)
+        : Boolean(target === 0 && context.dipHoldEligible);
       if (camera.quality === null || target < camera.quality) {
         if (!sendLimited && thermalGuard.reason !== "thermal-throttling-guard" &&
             (target !== 0 || dipHold) && !holds.basePicture && !holds.retainLow &&
@@ -2247,8 +2290,12 @@ export function decideCamera(state = {}, evidence, context = {}) {
       }
 
       if (!earlyReturn) {
-        const readiness = context.readiness || null;
-        if (!holds.basePicture && camera.quality === 0 && target > 0 &&
+        const readiness = typeof context.evaluateReadiness === "function"
+          ? context.evaluateReadiness(target)
+          : (context.readiness || null);
+        if (holds.basePicture) {
+          // Base-picture hold/return bypasses the 10 s stableTier promotion timer.
+        } else if (camera.quality === 0 && target > 0 &&
             !speech.outboundLevel && !device.promotionBlock && readiness) {
           if (readiness.wait) {
             earlyReturn = readiness.wait === "report" ? "readiness-report-wait" : "readiness-wait";
@@ -2260,7 +2307,7 @@ export function decideCamera(state = {}, evidence, context = {}) {
         } else if (camera.quality !== null && target > camera.quality && context.tierReadySince) {
           target = context.tierRecovery
             ? camera.quality
-            : stableTier(camera.quality, target, context.tierReadySince, now, context.fastReadyAt || []);
+            : stableTier(camera.quality, target, context.tierReadySince, now, fastReadyAt);
         }
       }
     }
@@ -2277,6 +2324,7 @@ export function decideCamera(state = {}, evidence, context = {}) {
       probing,
       abortProbe,
       thumbnail,
+      resetVideoTimestamps,
       slideMode: false,
       slideCap: null,
       slideFps: null,
@@ -2310,6 +2358,7 @@ export function decideCamera(state = {}, evidence, context = {}) {
 
   const admission = {
     ...(context.admissionExtra || {}),
+    canSlide: Boolean(context.admissionExtra?.canSlide) && !probing && !thumbnail,
     tier: target,
     paused: camera.quality === 0,
     voiceStarved: speech.voiceStarved,
@@ -2419,6 +2468,7 @@ export function decideCamera(state = {}, evidence, context = {}) {
     probing,
     abortProbe,
     thumbnail,
+    resetVideoTimestamps,
     slideMode,
     slideCap: arbiterDecision?.cap ?? STARTUP_CAMERA_BPS,
     slideFps: arbiterDecision?.fps ?? 1,
@@ -2454,5 +2504,38 @@ export function decideCamera(state = {}, evidence, context = {}) {
       decisionContextReason: holds.canonicalVeto === "decision-context" ? path.routeContext.reasons : [],
       decisionContextHold: holds.decisionContextHold,
     },
+  };
+}
+
+/**
+ * Finalize a camera decision after visual cadence wire-pricing.
+ * If a constrainedHold was admitted at tier 1 but the cadence wire ledger
+ * returns payloadBps === 0, cut cleanly to AUDIO_ONLY_LOCKED with consistent
+ * target, arbiterState, and cameraArbiter diagnostics.
+ */
+export function finalizeCameraDecisionWithCadence(decision, visualPlan, { constrainedHold = false, managed = false } = {}) {
+  if (!constrainedHold || decision.target !== 1 || visualPlan?.payloadBps !== 0) {
+    return decision;
+  }
+  const nextArbiterState = managed
+    ? { ...(decision.nextState?.arbiterState || {}), mode: Mode.LOCKED, tier: 0, cap: 0, fps: 0, reason: "wire-reserve" }
+    : (decision.nextState?.arbiterState ?? null);
+  return {
+    ...decision,
+    target: 0,
+    tier: 0,
+    mode: Mode.LOCKED,
+    action: "drop",
+    reason: "wire-reserve",
+    hold: false,
+    probing: false,
+    thumbnail: false,
+    nextState: {
+      ...(decision.nextState || {}),
+      arbiterState: nextArbiterState,
+    },
+    arbiterDiag: decision.arbiterDiag
+      ? { ...decision.arbiterDiag, mode: Mode.LOCKED, target: 0, action: "drop", reason: "wire-reserve" }
+      : null,
   };
 }

@@ -86,7 +86,26 @@ function stripComments(source) {
       `${pureModule} must not depend on media_diagnostics.js`
     );
   }
-  console.log("ok   architecture: single setParameters owner, no inline cap tables, zero diagnostic coupling");
+  // Single camera decision owner: webrtc_session.js must delegate camera
+  // decisions to mediaArbiter.buildCameraEvidence + mediaArbiter.decideCamera
+  // and must never declare mutable `let target` or directly mutate `target =`.
+  assert.ok(
+    sessionCode.includes("mediaArbiter.buildCameraEvidence(") &&
+      sessionCode.includes("mediaArbiter.decideCamera("),
+    "webrtc_session.js must compute camera decisions through mediaArbiter.buildCameraEvidence + decideCamera"
+  );
+  assert.equal(
+    /\blet\s+target\b/.test(sessionCode),
+    false,
+    "webrtc_session.js must not declare mutable `let target`; decideCamera is the sole owner of target"
+  );
+  assert.equal(
+    /(?<![.\w$])target\s*=(?!=)/.test(sessionCode.replace(/const\s+target\s*=/g, "")),
+    false,
+    "webrtc_session.js must not directly assign `target =`; decideCamera is the sole owner of target"
+  );
+
+  console.log("ok   architecture: single setParameters owner, single decideCamera owner, no inline cap tables, zero diagnostic coupling");
 }
 
 // ---------------------------------------------------------------------------
