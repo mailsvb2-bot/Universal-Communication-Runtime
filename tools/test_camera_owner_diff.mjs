@@ -531,4 +531,64 @@ if (existsSync(tmpDir)) {
 
 assert.equal(logDivergences, 0, "Zero unjustified divergences on captured live logs");
 console.log(`ok   Captured live log replay: ${logTicks} decision ticks across ${logFiles} GB70 diag logs, 0 divergences`);
+
+// ---------------------------------------------------------------------------
+// 4. Canonical helper invariants (Stage 3 consolidation)
+// ---------------------------------------------------------------------------
+{
+  const okRecv = mediaArbiter.evaluateModerateReceiveLoss({
+    receivePressure: true,
+    inboundPacketInterval: { exact: true, received: 46, lost: 4, elapsed: 1000 },
+    freshPlayout: true,
+    queuePressure: false,
+    jbMs: 80,
+    concealedPct: 1,
+    concealedTotalPct: 1,
+  });
+  assert.equal(okRecv.exact, true);
+  assert.equal(okRecv.sampleCount, 50);
+  assert.equal(okRecv.lossRatio, 0.08);
+  assert.equal(okRecv.moderateOk, true);
+
+  const highRecv = mediaArbiter.evaluateModerateReceiveLoss({
+    receivePressure: true,
+    inboundPacketInterval: { exact: true, received: 45, lost: 5, elapsed: 1000 },
+    freshPlayout: true,
+    queuePressure: false,
+    jbMs: 80,
+    concealedPct: 1,
+    concealedTotalPct: 1,
+  });
+  assert.equal(highRecv.moderateOk, false);
+
+  const spike = mediaArbiter.evaluateRemoteSpeechSpike({
+    sending24kCamera: true,
+    arbiterActive24k: true,
+    audioSenderMatches: true,
+    outboundLevel: 4,
+    remoteFresh: true,
+    remoteEcho: false,
+    remoteLoss: 0.09,
+    ewmaRemoteSpeechLoss: 0.05,
+    severeLossTicks: 1,
+    videoLoss: 0,
+    deliverySource: "publisher",
+    deliveryRatio: 0.97,
+    publisherDelivered: true,
+    publisherCoversRoute: true,
+    hasPublisherMotion: true,
+  });
+  assert.equal(spike.proved, true);
+  assert.equal(spike.arbiterSingle, true);
+
+  const ev = buildCameraEvidence(baseRaw({ quality: 1, bwe: 120000, tierFor: 1 }));
+  const dec = decideCamera({ previousDecision: 1 }, ev, { now: 10000 });
+  const fin = mediaArbiter.finalizeCameraDecisionWithCadence(dec, { payloadBps: 0 }, { constrainedHold: true, managed: true });
+  assert.equal(fin.target, 0);
+  assert.equal(fin.action, "drop");
+  assert.equal(fin.reason, "wire-reserve");
+  assert.equal(fin.arbiterDiag.target, 0);
+  console.log("ok   Stage 3 helpers: evaluateModerateReceiveLoss, evaluateRemoteSpeechSpike, finalizeCameraDecisionWithCadence");
+}
+
 console.log("ALL CAMERA OWNER DIFFERENTIAL TESTS PASSED");

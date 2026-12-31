@@ -2539,3 +2539,43 @@ export function finalizeCameraDecisionWithCadence(decision, visualPlan, { constr
       : null,
   };
 }
+
+/**
+ * Canonical single-report remote speech spike evaluator.
+ * Replaces the overlapping provedSpeechSpike / arbiterSingleSpeechSpike
+ * inline guards in webrtc_session.js with one documented function.
+ */
+export function evaluateRemoteSpeechSpike({
+  sending24kCamera = false,
+  arbiterActive24k = false,
+  audioSenderMatches = false,
+  outboundLevel = 0,
+  remoteFresh = false,
+  remoteEcho = false,
+  remoteLoss = null,
+  ewmaRemoteSpeechLoss = null,
+  severeLossTicks = 0,
+  videoLoss = null,
+  deliverySource = null,
+  deliveryRatio = null,
+  publisherDelivered = false,
+  publisherCoversRoute = true,
+  hasPublisherMotion = false,
+  independentMotion = false,
+} = {}) {
+  const validLoss = Number.isFinite(remoteLoss);
+  const proved = Boolean(
+    sending24kCamera && audioSenderMatches && remoteFresh && !remoteEcho &&
+    validLoss && remoteLoss >= 0.08 && remoteLoss < 0.10 &&
+    ewmaRemoteSpeechLoss !== null && ewmaRemoteSpeechLoss < 0.09 &&
+    (hasPublisherMotion ? (publisherDelivered && publisherCoversRoute) : independentMotion)
+  );
+  const arbiterSingle = Boolean(
+    arbiterActive24k && outboundLevel > 0 && !remoteEcho && remoteFresh &&
+    severeLossTicks === 1 && validLoss && remoteLoss >= 0.08 && remoteLoss < 0.12 &&
+    videoLoss !== null && videoLoss < 0.01 &&
+    publisherDelivered && deliverySource === "publisher" &&
+    Number.isFinite(deliveryRatio) && deliveryRatio >= 0.95
+  );
+  return { proved, arbiterSingle };
+}
