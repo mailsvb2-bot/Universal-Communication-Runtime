@@ -1107,9 +1107,8 @@ fn audio_receipt_wire_v9(
     let mut wire = [0; 117];
     wire[..109].copy_from_slice(&base);
     wire[..8].copy_from_slice(b"UCRRTP09");
-    let _ = proof_only;
     if let Some(row) = congestion {
-        wire[109] = 1;
+        wire[109] = if proof_only { 2 } else { 1 };
         wire[110..114].copy_from_slice(&row.cap_bps.to_be_bytes());
         wire[114..116].copy_from_slice(&row.queue_delay_ms.to_be_bytes());
         wire[116] = row.loss_fraction;
@@ -1126,16 +1125,17 @@ fn audio_receipt_epoch_wire(
 ) -> Option<[u8; 89]> {
     // A mixed write has its own V6-only event flag. Never put mixed
     // provenance in the legacy independent merge field.
-    let base = if proof_only && provenance.mixed.is_none() {
-        audio_receipt_proof_wire_v4(provenance)?
-    } else {
-        audio_receipt_wire_v4(
-            if proof_only { 0 } else { sample },
-            if proof_only { 0 } else { received },
-            if proof_only { 0 } else { quiet_ms },
-            provenance,
-        )
-    };
+    let base =
+        if proof_only && provenance.mixed.is_none() && provenance.downlink_congestion.is_none() {
+            audio_receipt_proof_wire_v4(provenance)?
+        } else {
+            audio_receipt_wire_v4(
+                if proof_only { 0 } else { sample },
+                if proof_only { 0 } else { received },
+                if proof_only { 0 } else { quiet_ms },
+                provenance,
+            )
+        };
     Some(audio_receipt_wire_v6(
         audio_receipt_wire_v5(base, provenance.video),
         provenance,
@@ -3282,10 +3282,9 @@ mod audio_receipt_version_tests {
         );
         assert_eq!(u16::from_be_bytes(wire[114..116].try_into().unwrap()), 140);
         assert_eq!(wire[116], 13);
-        assert_eq!(
-            &audio_receipt_wire_v9(base, Some(est), true)[109..],
-            &wire[109..]
-        );
+        let proof = audio_receipt_wire_v9(base, Some(est), true);
+        assert_eq!(proof[109], 2);
+        assert_eq!(&proof[110..], &wire[110..]);
         assert_eq!(&audio_receipt_wire_v9(base, None, false)[109..], &[0; 8]);
     }
 

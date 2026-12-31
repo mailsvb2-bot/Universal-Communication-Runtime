@@ -1991,8 +1991,8 @@ function ucrReceiveRtpReceipt(channel,data){
   }
   if(version>=9){
     const flag=wire.getUint8(109),capBps=wire.getUint32(110),queueDelayMs=wire.getUint16(114),lossFraction=wire.getUint8(116);
-    if(flag>1||(!flag&&(capBps||queueDelayMs||lossFraction))||(flag&&capBps===0))return true;
-    if(flag)downlinkCongestion={capBps,queueDelayMs,lossFraction};
+    if(flag>2||(!flag&&(capBps||queueDelayMs||lossFraction))||(flag&&capBps===0))return true;
+    if(flag){downlinkCongestion={capBps,queueDelayMs,lossFraction};if(flag===2)proofOnly=true;}
   }
   if(adoptingAudio){
     if(proofOnly)return true;

@@ -835,7 +835,27 @@ pub(crate) fn register_rtp_interceptors(
     // Must precede the report interceptor: it writes through this writer.
     registry.add(Box::new(DownlinkLossMergeBuilder(audio_feedback)));
     registry = webrtc::api::interceptor_registry::configure_rtcp_reports(registry);
-    webrtc::api::interceptor_registry::configure_twcc_receiver_only(registry, engine)
+    // Loop 1 (publisher -> SFU): register transport-wide-cc SDP feedback and
+    // header extension for Audio & Video with a 50 ms TWCC report interval
+    // (tightened from webrtc-rs's 100 ms default; libwebrtc uses 50–100 ms).
+    for codec in [RTPCodecType::Video, RTPCodecType::Audio] {
+        engine.register_feedback(
+            feedback(webrtc::rtp_transceiver::TYPE_RTCP_FB_TRANSPORT_CC, ""),
+            codec,
+        );
+        engine.register_header_extension(
+            webrtc::rtp_transceiver::rtp_codec::RTCRtpHeaderExtensionCapability {
+                uri: twcc::TWCC_URI.to_owned(),
+            },
+            codec,
+            None,
+        )?;
+    }
+    registry.add(Box::new(
+        webrtc::interceptor::twcc::receiver::Receiver::builder()
+            .with_interval(Duration::from_millis(50)),
+    ));
+    Ok(registry)
 }
 
 /// Adds sendrecv audio/video transceivers backed by forwarding tracks and

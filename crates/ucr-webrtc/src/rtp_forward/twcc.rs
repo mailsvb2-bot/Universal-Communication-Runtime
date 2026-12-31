@@ -61,6 +61,7 @@ pub(super) struct TwccLedger {
 struct TwccAckSample {
     rx_us: i64,
     wire_bytes: u16,
+    is_audio: bool,
     received: bool,
     queue_delay_ms: u16,
     at_ms: u64,
@@ -86,6 +87,7 @@ pub(super) struct DownlinkCongestionEstimator {
     last_congested_ms: u64,
     last_observed_ms: u64,
     last_ramp_ms: u64,
+    last_notify_ms: u64,
 }
 
 const TWCC_REF_WRAP_US: i64 = (1_i64 << 24) * 64_000;
@@ -93,11 +95,17 @@ const TWCC_CONGESTION_WINDOW_MS: u64 = 600;
 const TWCC_MIN_ACK_SPAN_US: i64 = 120_000;
 const TWCC_MIN_CAP_BPS: u32 = 16_000;
 const TWCC_CLEAR_CAP_BPS: u32 = 500_000;
-/// Below this per-subscriber downlink capacity estimate, voice (Opus + E2EE +
-/// transport overhead) plus minimum camera cannot coexist without queueing;
-/// Loop 2 pauses forwarding video to that congested subscriber while keeping
-/// audio flowing uninterrupted (other subscribers are unaffected).
-const TWCC_VIDEO_PAUSE_CAP_BPS: u32 = 80_000;
+/// Minimum viable base camera layer wire cost: 12 kbps VP8 payload + 5 fps
+/// framing/E2EE/RTP/UDP overhead (~200 B/frame = 8 kbps) = 20 kbps. Combined
+/// with the leg's measured audio wire rate, this derives the SFU downlink
+/// video-pause threshold directly from live wire cost instead of a constant.
+const MIN_VIDEO_LAYER_WIRE_BPS: u32 = 20_000;
+/// Fallback audio wire rate if no 120 ms audio span has been observed yet:
+/// 24 kbps Opus at 60 ms + (160 B E2EE + 40 B transport) * 16.67 pkt/s.
+const FALLBACK_AUDIO_WIRE_60MS_BPS: u32 = 50_667;
+/// Rate limit for event-driven UCRRTP09 notifications on congestion onset or
+/// cap decreases (matches Chrome's ~45 ms TWCC report cadence).
+const TWCC_NOTIFY_MIN_INTERVAL_MS: u64 = 50;
 
 impl DownlinkCongestionEstimator {
     fn reset_for(&mut self, leg: TransportLegKey) {
@@ -134,6 +142,7 @@ impl DownlinkCongestionEstimator {
         unwrapped_ref: i64,
         tx_us: u64,
         wire_bytes: u16,
+        is_audio: bool,
         event: Option<i64>,
         now: u64,
     ) {
@@ -141,6 +150,7 @@ impl DownlinkCongestionEstimator {
             self.samples.push_back(TwccAckSample {
                 rx_us: 0,
                 wire_bytes,
+                is_audio,
                 received: false,
                 queue_delay_ms: 0,
                 at_ms: now,
@@ -184,6 +194,7 @@ impl DownlinkCongestionEstimator {
         self.samples.push_back(TwccAckSample {
             rx_us,
             wire_bytes,
+            is_audio,
             received: true,
             queue_delay_ms: q_ms,
             at_ms: now,
@@ -260,18 +271,22 @@ impl DownlinkCongestionEstimator {
             if prev >= TWCC_CLEAR_CAP_BPS {
                 self.cap_bps = None;
             } else if clean_ms >= 1_500 && now.saturating_sub(self.last_ramp_ms) >= 1_000 {
-                // GoogCC AimdRateControl invariant: never ramp the estimate more
-                // than 1.5x + 10 kbps above measured clean acknowledged throughput,
-                // so an audio-only sender below a bottleneck cannot trigger false
-                // video probes before the link actually proves higher throughput.
+                // Mirrors libwebrtc AimdRateControl (modules/congestion_controller/
+                // goog_cc/aimd_rate_control.cc): clamp to 1.5 * acked + 10 kbps
+                // when the sender is NOT application-limited. When the leg is in
+                // ALR (acked < 85% of current cap, e.g. audio-only sender
+                // throttled by the cap itself), do not let the app-limited acked
+                // rate freeze recovery — let AIMD ramp so the client's existing
+                // probe lifecycle can test the recovered path.
                 let ramped = u32::try_from((u64::from(prev) * 120) / 100).unwrap_or(u32::MAX);
                 let next = match acked_bps {
-                    Some(a) => {
+                    Some(a) if u64::from(a) * 100 >= u64::from(prev) * 85 => {
                         let ceiling = u32::try_from((u64::from(a) * 150) / 100 + 10_000)
                             .unwrap_or(u32::MAX)
                             .max(prev);
                         ramped.max(a).min(ceiling)
                     }
+                    Some(a) => ramped.max(a),
                     None => ramped,
                 };
                 self.cap_bps = (next < TWCC_CLEAR_CAP_BPS).then_some(next);
@@ -280,22 +295,25 @@ impl DownlinkCongestionEstimator {
         }
     }
 
+    /// Returns true when an immediate event-driven UCRRTP09 should be sent
+    /// (congestion onset or cap decrease), rate-limited to once per 50 ms.
     pub(super) fn observe_report(
         &mut self,
         leg: TransportLegKey,
         reference_time: u32,
-        events: &[(u64, u16, Option<i64>)],
+        events: &[(u64, u16, bool, Option<i64>)],
         now: u64,
-    ) {
+    ) -> bool {
         if events.is_empty() {
-            return;
+            return false;
         }
         if self.leg != Some(leg) {
             self.reset_for(leg);
         }
+        let prev_cap = self.cap_bps;
         let unwrapped_ref = self.unwrap_ref_us(reference_time);
-        for &(tx_us, wire_bytes, event) in events {
-            self.record_sample(unwrapped_ref, tx_us, wire_bytes, event, now);
+        for &(tx_us, wire_bytes, is_audio, event) in events {
+            self.record_sample(unwrapped_ref, tx_us, wire_bytes, is_audio, event, now);
         }
         while self.samples.len() > 128
             || self
@@ -307,6 +325,17 @@ impl DownlinkCongestionEstimator {
         }
         self.last_observed_ms = now;
         self.update_congestion(now);
+        let urgent = match (prev_cap, self.cap_bps) {
+            (None, Some(_)) => true,
+            (Some(old), Some(new)) if new < old => true,
+            _ => false,
+        };
+        if urgent && now.saturating_sub(self.last_notify_ms) >= TWCC_NOTIFY_MIN_INTERVAL_MS {
+            self.last_notify_ms = now;
+            true
+        } else {
+            false
+        }
     }
 
     fn acked_wire_bps(&self) -> Option<u32> {
@@ -367,12 +396,43 @@ impl DownlinkCongestionEstimator {
         Some(u32::try_from(bps.min(u128::from(u32::MAX))).unwrap_or(u32::MAX))
     }
 
+    fn measured_audio_wire_bps(&self) -> Option<u32> {
+        let mut first_rx: Option<i64> = None;
+        let mut last_rx: Option<i64> = None;
+        let mut bytes: u64 = 0;
+        let mut count: usize = 0;
+        for s in self.samples.iter().filter(|s| s.received && s.is_audio) {
+            if first_rx.is_none() {
+                first_rx = Some(s.rx_us);
+            } else {
+                bytes = bytes.saturating_add(u64::from(s.wire_bytes));
+            }
+            last_rx = Some(s.rx_us);
+            count += 1;
+        }
+        if count < 3 {
+            return None;
+        }
+        let span_us = last_rx?.saturating_sub(first_rx?);
+        if span_us < TWCC_MIN_ACK_SPAN_US {
+            return None;
+        }
+        let bps = bytes.saturating_mul(8_000_000) / u64::try_from(span_us).ok()?;
+        u32::try_from(bps.min(u64::from(u32::MAX))).ok()
+    }
+
+    /// Pause forwarding video to this subscriber leg while actively congested
+    /// and the estimated capacity cannot fit the leg's live audio wire rate
+    /// plus the minimum base camera layer wire cost.
     pub(super) fn should_pause_video(&self, leg: TransportLegKey, now: u64) -> bool {
         if self.leg != Some(leg) || now.saturating_sub(self.last_congested_ms) > 1_500 {
             return false;
         }
-        self.cap_bps
-            .is_some_and(|cap| cap < TWCC_VIDEO_PAUSE_CAP_BPS)
+        let required_bps = self
+            .measured_audio_wire_bps()
+            .unwrap_or(FALLBACK_AUDIO_WIRE_60MS_BPS)
+            .saturating_add(MIN_VIDEO_LAYER_WIRE_BPS);
+        self.cap_bps.is_some_and(|cap| cap < required_bps)
     }
 
     pub(super) fn snapshot(
@@ -843,8 +903,9 @@ fn take_report_entries(
     if !ledger.accept_report(report, now) {
         return Vec::new();
     }
-    let mut congestion_events: Vec<(u64, u16, Option<i64>)> = Vec::new();
+    let mut congestion_events: Vec<(u64, u16, bool, Option<i64>)> = Vec::new();
     let mut congestion_leg: Option<TransportLegKey> = None;
+    let mut congestion_source: Option<Weak<RtpEndpoint>> = None;
     let taken: Vec<_> = events
         .into_iter()
         .enumerate()
@@ -863,7 +924,15 @@ fn take_report_entries(
                     congestion_leg = Some(entry_leg);
                 }
                 if congestion_leg == Some(entry_leg) {
-                    congestion_events.push((entry.tx_us, entry.wire_bytes, event));
+                    if congestion_source.is_none() {
+                        congestion_source = Some(entry.source.clone());
+                    }
+                    congestion_events.push((
+                        entry.tx_us,
+                        entry.wire_bytes,
+                        entry.kind == RtpRouteKind::Audio,
+                        event,
+                    ));
                 }
             }
             Some((entry, received))
@@ -871,10 +940,12 @@ fn take_report_entries(
         .collect();
     if let Some(leg) = congestion_leg
         && !congestion_events.is_empty()
-    {
-        ledger
+        && ledger
             .congestion
-            .observe_report(leg, report.reference_time, &congestion_events, now);
+            .observe_report(leg, report.reference_time, &congestion_events, now)
+        && let Some(publisher) = congestion_source.and_then(|w| w.upgrade())
+    {
+        publisher.audio_report_ready.notify_one();
     }
     taken
 }
@@ -1228,28 +1299,26 @@ mod congestion_tests {
     fn downlink_congestion_estimates_bottleneck_capacity_and_recovers() {
         let mut est = DownlinkCongestionEstimator::default();
         let leg = stamp(1);
-        // Baseline: 5 packets at 20 ms spacing, 200 B each, 0 ms queuing delay.
         let base_events: Vec<_> = (0..5_u64)
             .map(|i| {
                 (
                     1_000_000 + i * 20_000,
                     200_u16,
+                    true,
                     Some((i * 20_000).cast_signed()),
                 )
             })
             .collect();
-        est.observe_report(leg, 16, &base_events, 1_000);
+        assert!(!est.observe_report(leg, 16, &base_events, 1_000));
         assert!(est.snapshot(leg, 1_000).is_none());
 
-        // Bottleneck at 64 kbps (8 B/ms): packets sent at 20 ms spacing (200 B),
-        // received at 25 ms spacing (200 B / 25 ms = 64 kbps), queue builds +100 ms.
         let mut q_events = Vec::new();
         for i in 0..10_u64 {
             let tx_us = 1_200_000 + i * 20_000;
             let rx_delta = (200_000 + 80_000 + i * 25_000).cast_signed();
-            q_events.push((tx_us, 200_u16, Some(rx_delta)));
+            q_events.push((tx_us, 200_u16, true, Some(rx_delta)));
         }
-        est.observe_report(leg, 16, &q_events, 1_450);
+        assert!(est.observe_report(leg, 16, &q_events, 1_450));
         let snap = est.snapshot(leg, 1_450).expect("congestion cap expected");
         assert!(snap.queue_delay_ms >= 80, "queue={}", snap.queue_delay_ms);
         assert!(
@@ -1258,25 +1327,66 @@ mod congestion_tests {
             snap.cap_bps
         );
 
-        // Route change resets estimator immediately.
         let new_leg = stamp(2);
         assert!(est.snapshot(new_leg, 1_450).is_none());
 
-        // Sustained clean drained delivery ramps cap via AIMD and clears once wide.
         for step in 1..=14_u64 {
             let t = 1_450 + step * 1_000;
-            let clean: Vec<_> = (0..5)
+            let clean: Vec<_> = (0..5_u64)
                 .map(|i| {
                     let tx_us = t * 1_000 + i * 20_000;
                     let rx_delta = ((t - 1_000) * 1_000 + i * 20_000).cast_signed();
-                    (tx_us, 200_u16, Some(rx_delta))
+                    (tx_us, 200_u16, true, Some(rx_delta))
                 })
                 .collect();
             est.observe_report(leg, 16, &clean, t);
         }
         assert!(
-            est.snapshot(leg, 6_450).is_none(),
+            est.snapshot(leg, 15_450).is_none(),
             "cap should clear after clean recovery"
+        );
+    }
+
+    #[test]
+    fn alr_leg_recovers_without_deadlock_and_pauses_video_from_audio_wire() {
+        let mut est = DownlinkCongestionEstimator::default();
+        let leg = ((1, 2), (3, 4));
+        let base: Vec<_> = (0..6_u64)
+            .map(|i| (i * 20_000, 220_u16, true, Some((i * 20_000).cast_signed())))
+            .collect();
+        assert!(!est.observe_report(leg, 10, &base, 1_000));
+
+        let cong: Vec<_> = (0..8_u64)
+            .map(|i| {
+                (
+                    200_000 + i * 20_000,
+                    200_u16,
+                    true,
+                    Some((300_000 + i * 25_000).cast_signed()),
+                )
+            })
+            .collect();
+        assert!(est.observe_report(leg, 10, &cong, 1_400));
+        let snap = est.snapshot(leg, 1_450).expect("cap expected");
+        assert!(snap.cap_bps < 64_000);
+        // Live audio wire (~64 kbps) + MIN_VIDEO_LAYER_WIRE_BPS (20k) = 84k > cap -> video paused
+        assert!(est.should_pause_video(leg, 1_450));
+
+        // App-limited clean 60 ms audio (~32 kbps = 240 B / 60 ms) for 8 s -> must NOT deadlock
+        for step in 0..8_u64 {
+            let t = 2_000 + step * 1_000;
+            let clean: Vec<_> = (0..5_u64)
+                .map(|i| {
+                    let tx = 1_000_000 + step * 1_000_000 + i * 60_000;
+                    (tx, 240_u16, true, Some(tx.cast_signed()))
+                })
+                .collect();
+            est.observe_report(leg, 10, &clean, t);
+        }
+        let recovered = est.snapshot(leg, 9_100).map(|r| r.cap_bps);
+        assert!(
+            recovered.is_none() || recovered.unwrap() > 80_000,
+            "ALR leg must recover past 80k: {recovered:?}"
         );
     }
 }
