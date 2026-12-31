@@ -435,4 +435,83 @@ function stripComments(source) {
   console.log("ok   arbiter: steady-state bitrate deadband and premium voice hysteresis");
 }
 
+// ---------------------------------------------------------------------------
+// 7. Visibility return camera resume: returning from document.hidden=true must
+//    immediately resume BASE_24K and request a keyframe even after the 1 s
+//    stats loop set quality=0 while hidden, without forcing video onto a
+//    speech-starved or broken link.
+// ---------------------------------------------------------------------------
+{
+  const healthyVis = {
+    hadCameraBeforeHidden: true,
+    canSendCamera: true,
+    hidden: false,
+    tunnelHold: false,
+    restarting: false,
+    held: false,
+    audioQueuePressure: false,
+    audioLossPressure: false,
+    audioOutboundLossPressure: false,
+    aRemoteLoss: 0,
+    bwe: 300000,
+    voiceWireBps: 32000,
+    routeAlive: true,
+    cpuLimited: false,
+  };
+  assert.equal(
+    mediaArbiter.shouldResumeCameraOnVisibility(healthyVis),
+    true,
+    "visibility return with prior active camera and healthy link must resume immediately"
+  );
+  // Startup unmeasured BWE (null / NaN) must still allow immediate resume.
+  assert.equal(
+    mediaArbiter.shouldResumeCameraOnVisibility({ ...healthyVis, bwe: null }),
+    true,
+    "unmeasured BWE on startup must not block visibility resume"
+  );
+  // Must NOT resume if camera was already audio-only (quality=0) before hiding.
+  assert.equal(
+    mediaArbiter.shouldResumeCameraOnVisibility({ ...healthyVis, hadCameraBeforeHidden: false }),
+    false,
+    "must not resume camera that was already inactive before hiding"
+  );
+  // Must NOT force video onto speech-starved, held, lossy, CPU-limited, or dead links.
+  assert.equal(mediaArbiter.shouldResumeCameraOnVisibility({ ...healthyVis, held: true }), false);
+  assert.equal(mediaArbiter.shouldResumeCameraOnVisibility({ ...healthyVis, audioLossPressure: true }), false);
+  assert.equal(mediaArbiter.shouldResumeCameraOnVisibility({ ...healthyVis, audioQueuePressure: true }), false);
+  assert.equal(mediaArbiter.shouldResumeCameraOnVisibility({ ...healthyVis, aRemoteLoss: 0.08 }), false);
+  assert.equal(mediaArbiter.shouldResumeCameraOnVisibility({ ...healthyVis, bwe: 40000, voiceWireBps: 32000 }), false);
+  assert.equal(mediaArbiter.shouldResumeCameraOnVisibility({ ...healthyVis, routeAlive: false }), false);
+  assert.equal(mediaArbiter.shouldResumeCameraOnVisibility({ ...healthyVis, cpuLimited: true }), false);
+  assert.equal(mediaArbiter.shouldResumeCameraOnVisibility({ ...healthyVis, canSendCamera: false }), false);
+
+  // Verify computeCameraIntentBudget restores active=true at BASE_24K even when
+  // currentQuality was overwritten to 0 while hidden.
+  const resumed = mediaArbiter.computeCameraIntentBudget({
+    paused: false,
+    pauseFor: false,
+    restore: true,
+    currentQuality: 0,
+    trackLive: true,
+    cameraIntent: true,
+  });
+  assert.equal(resumed.on, true, "restore=true must re-enable camera even when currentQuality===0");
+  assert.equal(resumed.camera.active, true);
+  assert.equal(resumed.camera.maxBitrate, mediaArbiter.STARTUP_CAMERA_BPS);
+  assert.equal(resumed.arbiterStatePatch?.mode, mediaArbiter.Mode.BASE);
+  assert.equal(resumed.arbiterStatePatch?.reason, "resume-base");
+
+  // Verify webrtc_session.js wires hiddenCameraResume, visibility resume decision,
+  // and keyframe request on restore&&on.
+  const wsSource = readFileSync(join(staticDir, "webrtc_session.js"), "utf8");
+  assert.ok(wsSource.includes("shouldResumeCameraOnVisibility"), "webrtc_session must delegate visibility resume to mediaArbiter");
+  assert.ok(wsSource.includes("hiddenCameraResume=quality!==0&&canSendCamera()"), "webrtc_session must record pre-hidden camera state");
+  assert.ok(
+    wsSource.includes('reason:"camera-resume"') && wsSource.includes("if(restore&&on){"),
+    "webrtc_session must request a keyframe when restoring camera on visibility return"
+  );
+
+  console.log("ok   arbiter: visibility-return camera resume & keyframe recovery");
+}
+
 console.log("ALL SINGLE-OWNER MEDIA CONTROL TESTS PASSED");

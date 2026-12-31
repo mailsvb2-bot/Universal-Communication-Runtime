@@ -1195,6 +1195,55 @@ export function shouldStartAudioOnlyRecoveryProbe({
   return false;
 }
 
+/**
+ * Pure arbiter decision for immediate base-tier camera resume when a tab
+ * transitions from document.hidden=true back to visible. While hidden, the 1 s
+ * stats loop forces target=0 / quality=0, overwriting the pre-hidden tier.
+ * Resumes immediately to BASE_24K only when the camera was active (or starting
+ * up) before hiding and current speech/route/budget health still permits base
+ * video. Never forces video onto a speech-starved or broken link.
+ */
+export function shouldResumeCameraOnVisibility({
+  hadCameraBeforeHidden = false,
+  canSendCamera = false,
+  hidden = false,
+  tunnelHold = false,
+  restarting = false,
+  held = false,
+  audioQueuePressure = false,
+  audioLossPressure = false,
+  audioOutboundLossPressure = false,
+  aRemoteLoss = null,
+  bwe = null,
+  voiceWireBps = 0,
+  routeAlive = true,
+  cpuLimited = false,
+} = {}) {
+  if (
+    !hadCameraBeforeHidden ||
+    !canSendCamera ||
+    hidden ||
+    tunnelHold ||
+    restarting ||
+    held ||
+    audioQueuePressure ||
+    audioLossPressure ||
+    audioOutboundLossPressure ||
+    cpuLimited ||
+    !routeAlive
+  ) {
+    return false;
+  }
+  if (aRemoteLoss !== null && Number.isFinite(aRemoteLoss) && aRemoteLoss >= 0.08) {
+    return false;
+  }
+  const reserveVoice = Number.isFinite(voiceWireBps) && voiceWireBps > 0 ? voiceWireBps : 0;
+  if (bwe !== null && Number.isFinite(bwe) && bwe < reserveVoice + STARTUP_CAMERA_BPS) {
+    return false;
+  }
+  return true;
+}
+
 export function computeCameraIntentBudget({
   paused = false,
   pauseFor = false,

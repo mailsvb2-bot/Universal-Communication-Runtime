@@ -2667,7 +2667,7 @@ function ucrStartNativeRtpHealth(pc){
   health.quality.probes=0;health.quality.probeFailures=0;
   // Only an established transport can enter a tunnel. Startup, authorization
   // failures and an absent peer retain their existing owners and deadlines.
-  let lastResponseAt=0,tunnelTimer=null,noise=null,resumeCamera=false,hidden=false;
+  let lastResponseAt=0,tunnelTimer=null,noise=null,resumeCamera=false,hiddenCameraResume=false,hidden=false;
   let lastRuralKeyAt=0,thermalStep=0;
   function comfortNoise(on){
     if(!on){
@@ -2766,8 +2766,35 @@ function ucrStartNativeRtpHealth(pc){
     hidden=document.hidden;
     parameterEpoch++;cameraDirty=true;
     tierReadySince.fill(0);fastTierSince.fill(0);
-    if(!hidden)resumeCamera=quality!==0;
-    else health.quality.deviceGuard="pocket-hidden-audio-only";
+    if(!hidden){
+      const routeAlive=!prev||(prev.dtls==="connected"&&(prev.ice==="connected"||prev.ice==="completed")&&prev.pair==="succeeded");
+      const canResume=quality!==0||mediaArbiter.shouldResumeCameraOnVisibility({
+        hadCameraBeforeHidden:hiddenCameraResume,
+        canSendCamera:canSendCamera(),
+        hidden,
+        tunnelHold:!!pc.__ucrTunnelHold,
+        restarting:!!restarting,
+        held:Boolean(arbiterState?.held),
+        audioQueuePressure:Boolean(health.audio.queuePressure),
+        audioLossPressure:Boolean(health.audio.lossPressure),
+        audioOutboundLossPressure:Boolean(health.audio.outboundLossPressure),
+        aRemoteLoss:prev?.aRemoteLoss??null,
+        bwe:prev?.bwe??null,
+        voiceWireBps:health.voice.measuredWireBps||0,
+        routeAlive,
+        cpuLimited:Boolean(prev?.videoCpuLimited),
+      });
+      hiddenCameraResume=false;
+      resumeCamera=canResume;
+      if(canResume){
+        health.quality.deviceGuard=null;
+        tierProbe.nextAt=0;
+        tierProbe.lastAudioOnlyAt=0;
+      }
+    }else{
+      hiddenCameraResume=quality!==0&&canSendCamera();
+      health.quality.deviceGuard="pocket-hidden-audio-only";
+    }
     void applyCameraIntent();
     void applyScreenParams();
   }
@@ -5529,7 +5556,7 @@ function ucrStartNativeRtpHealth(pc){
         if(probing){tierProbe.until=now+8000;tierProbe.small=thumbnail;health.quality.probes++;}
         // Changes to the Opus cap or track while already audio-only must
         // not perpetually postpone a scheduled picture probe.
-        else if(enteringAudioOnly){tierProbe.lastAudioOnlyAt=now;tierProbe.nextAt=Math.max(tierProbe.nextAt,now+tierProbe.backoffMs);}
+        else if(enteringAudioOnly&&!document.hidden){tierProbe.lastAudioOnlyAt=now;tierProbe.nextAt=Math.max(tierProbe.nextAt,now+tierProbe.backoffMs);}
         ucrRecordDiagnostic("Native RTP quality tier "+target+(probing?" (probe)":abortProbe?" (probe ended)":""),"media");
       }else retirePlan();
     }catch(_){
@@ -5597,7 +5624,12 @@ function ucrStartNativeRtpHealth(pc){
             if(paused){lastAppliedBudget=null;budgetStability.pendingKey=null;budgetStability.pendingTicks=0;}
             if(restore&&on){
               lastAppliedBudget=null;budgetStability.pendingKey=null;budgetStability.pendingTicks=0;quality=1;qualityVideoCap=startupCameraBps;qualityVideoFps=startupCameraFps;
+              health.quality.deviceGuard=null;
               health.quality.cameraArbiter={mode:mediaArbiter.Mode.BASE,reason:"resume-base"};
+              const hwPipeline=window.UcrWebCodecs?.HardwareVideoPipeline?.forCamera?.(track);
+              mediaArbiter.requestFrameRecovery({
+                senders:[sender],hwPipeline,now:Date.now(),state:frameRecoveryState,minIntervalMs:2500,reason:"camera-resume"
+              });
             }
           }
           if(boundForVerification&&owned()&&sender.track===track){
