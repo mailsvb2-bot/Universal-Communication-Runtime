@@ -1458,3 +1458,137 @@ export function hasCongestionClearedSinceProbeFailure({
     Number.isFinite(bwe) && bwe >= failBwe * 1.25 && bwe - failBwe >= 15000;
   return rttCleared || bweCleared;
 }
+
+export const TIER_PROBE_BASE_BACKOFF_MS = 30000;
+export const TIER_PROBE_MAX_BACKOFF_MS = 300000;
+
+export function createTierProbeState() {
+  return {
+    nextAt: 0,
+    until: 0,
+    backoffMs: TIER_PROBE_BASE_BACKOFF_MS,
+    failures: 0,
+    smallSince: 0,
+    small: false,
+    retrySmall: false,
+    recovery: false,
+    lastAudioOnlyAt: 0,
+    hadVideoPairId: null,
+    failBwe: null,
+    failRttMs: null,
+    maxRttMs: 0,
+    clearTicks: 0,
+  };
+}
+
+/**
+ * Single canonical owner for tierProbe scheduling transitions (nextAt,
+ * backoffMs, active failure count, congestion-failure snapshot, and proven
+ * video pair record). Every transition carries an explicit reason so non-failure
+ * stops, verified pair switches, and cleared congestion cannot inherit or rearm
+ * a stale backoff lockout from an earlier congested state.
+ */
+export function stepTierProbeSchedule(state, event) {
+  const prev = state || createTierProbeState();
+  const next = { ...prev };
+  const now = Number.isFinite(event?.now) ? event.now : 0;
+  const reason = event?.reason;
+  const baseBackoff = TIER_PROBE_BASE_BACKOFF_MS;
+  const currentBackoff = Number.isFinite(prev.backoffMs) && prev.backoffMs >= baseBackoff
+    ? prev.backoffMs : baseBackoff;
+
+  if (reason === "probe-started") {
+    next.until = now + (Number.isFinite(event?.durationMs) ? event.durationMs : 8000);
+    next.small = Boolean(event?.small);
+    next.recovery = Boolean(event?.recovery);
+    next.maxRttMs = Number.isFinite(event?.rttMs) && event.rttMs > 0 ? event.rttMs : 0;
+    return next;
+  }
+  if (reason === "probe-succeeded") {
+    next.until = 0;
+    next.small = false;
+    next.recovery = false;
+    next.maxRttMs = 0;
+    next.backoffMs = baseBackoff;
+    next.failures = 0;
+    next.failBwe = null;
+    next.failRttMs = null;
+    next.clearTicks = 0;
+    next.nextAt = now + baseBackoff;
+    return next;
+  }
+  if (reason === "probe-failed") {
+    const doubled = Math.min(TIER_PROBE_MAX_BACKOFF_MS, currentBackoff * 2);
+    next.until = 0;
+    next.small = false;
+    next.recovery = false;
+    next.maxRttMs = 0;
+    next.failures = (prev.failures || 0) + 1;
+    next.backoffMs = doubled;
+    next.failBwe = Number.isFinite(event?.bwe) ? event.bwe : null;
+    next.failRttMs = Number.isFinite(event?.peakRttMs) && event.peakRttMs > 0 ? event.peakRttMs : null;
+    next.clearTicks = 0;
+    next.nextAt = now + doubled;
+    return next;
+  }
+  if (reason === "small-probe-failed") {
+    const doubled = Math.min(TIER_PROBE_MAX_BACKOFF_MS, currentBackoff * 2);
+    next.until = 0;
+    next.small = false;
+    next.recovery = false;
+    next.maxRttMs = 0;
+    next.retrySmall = Boolean(event?.retrySmall);
+    next.failures = (prev.failures || 0) + 1;
+    next.backoffMs = doubled;
+    next.clearTicks = 0;
+    next.nextAt = now + doubled;
+    return next;
+  }
+  if (reason === "congestion-cleared") {
+    next.nextAt = now;
+    next.backoffMs = baseBackoff;
+    next.failures = 0;
+    next.failBwe = null;
+    next.failRttMs = null;
+    next.clearTicks = 0;
+    return next;
+  }
+  if (reason === "enter-audio-only") {
+    next.lastAudioOnlyAt = now;
+    if ((prev.failures || 0) === 0 && event?.nonFailureStop === true) {
+      next.nextAt = now;
+    } else {
+      next.nextAt = Math.max(prev.nextAt || 0, now + currentBackoff);
+    }
+    return next;
+  }
+  if (reason === "pair-changed") {
+    const oldPairId = event?.oldPairId ?? null;
+    const newPairId = event?.newPairId ?? null;
+    const hadVideoBeforeSwitch = Boolean(oldPairId && prev.hadVideoPairId === oldPairId);
+    next.until = 0;
+    next.backoffMs = baseBackoff;
+    next.failures = 0;
+    next.smallSince = 0;
+    next.small = false;
+    next.retrySmall = false;
+    next.recovery = false;
+    next.failBwe = null;
+    next.failRttMs = null;
+    next.maxRttMs = 0;
+    next.clearTicks = 0;
+    if (hadVideoBeforeSwitch && newPairId) next.hadVideoPairId = newPairId;
+    next.nextAt = event?.quality === 0 ? (hadVideoBeforeSwitch ? now : now + baseBackoff) : 0;
+    return next;
+  }
+  if (reason === "visibility-resume") {
+    next.nextAt = 0;
+    next.lastAudioOnlyAt = 0;
+    return next;
+  }
+  if (reason === "video-proven") {
+    if (event?.pairId) next.hadVideoPairId = event.pairId;
+    return next;
+  }
+  return next;
+}

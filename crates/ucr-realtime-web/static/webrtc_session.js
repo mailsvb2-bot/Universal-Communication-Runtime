@@ -2641,7 +2641,7 @@ function ucrStartNativeRtpHealth(pc){
   let lastScreenTrack=null,screenCapPlan=null,appliedScreen=null,screenRetry=null;
   const screenCaps=mediaArbiter.SCREEN_TIER_CAPS;
   const configuredTracks=new WeakMap();
-  const tierProbe={nextAt:0,until:0,backoffMs:30000,smallSince:0,small:false,retrySmall:false,recovery:false,lastAudioOnlyAt:0,hadVideoPairId:null,failBwe:null,failRttMs:null,maxRttMs:0,clearTicks:0};
+  const tierProbe=mediaArbiter.createTierProbeState();
   // A 74 kbit/s estimate can be self-limiting when the only traffic is
   // encrypted Opus. A 2 fps thumbnail costs 16k plus ~4k of framing.
   // Reserve the larger of measured and configured speech, including headers.
@@ -2796,8 +2796,7 @@ function ucrStartNativeRtpHealth(pc){
       resumeCamera=canResume;
       if(canResume){
         health.quality.deviceGuard=null;
-        tierProbe.nextAt=0;
-        tierProbe.lastAudioOnlyAt=0;
+        Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"visibility-resume"}));
       }
     }else{
       hiddenCameraResume=quality!==0&&canSendCamera();
@@ -4547,12 +4546,11 @@ function ucrStartNativeRtpHealth(pc){
         abortProbe=true;target=0;
       }else if(smallReady&&videoProgress){target=1;thumbnail=true;}
       else if(target===0||outboundLevel){
-        tierProbe.retrySmall=tierProbe.backoffMs===30000&&videoProgress&&cur.aRemoteFresh&&
+        const canRetrySmall=tierProbe.backoffMs===30000&&videoProgress&&cur.aRemoteFresh&&
           cur.aRemoteLoss>=0.01&&cur.aRemoteLoss<0.10&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.01&&
           validBwe&&packetMs===60&&canSendCamera()&&!cur.videoCpuLimited;
         health.quality.probeFailures++;abortProbe=true;target=0;
-        tierProbe.backoffMs=Math.min(300000,tierProbe.backoffMs*2);
-        tierProbe.nextAt=now+tierProbe.backoffMs;
+        Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"small-probe-failed",now,retrySmall:canRetrySmall}));
       }
     }
     const rural=cur.rural&&packetMs===60&&validBwe&&canSendCamera()&&!screenSender&&!promotionBlock&&
@@ -4571,31 +4569,22 @@ function ucrStartNativeRtpHealth(pc){
          cur.pair==="succeeded"&&cur.dtls==="connected"&&canSendCamera()&&!cur.videoCpuLimited)return;
       const ok=!sendPressure&&videoLossCap===4&&outboundLevel===0&&(target>=1||(tierProbe.recovery&&validBwe&&bwe>=80000));
       const peakRtt=Math.max(curRttMs??0,tierProbe.maxRttMs)||null;
-      tierProbe.until=0;tierProbe.recovery=false;tierProbe.maxRttMs=0;
-      if(ok){tierProbe.backoffMs=30000;tierProbe.failBwe=tierProbe.failRttMs=null;tierProbe.clearTicks=0;}
-      else{
-        health.quality.probeFailures++;tierProbe.backoffMs=Math.min(300000,tierProbe.backoffMs*2);
-        tierProbe.failBwe=validBwe?bwe:null;tierProbe.failRttMs=peakRtt;tierProbe.clearTicks=0;
-        abortProbe=true;target=0;
+      if(ok){
+        Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"probe-succeeded",now}));
+      }else{
+        health.quality.probeFailures++;abortProbe=true;target=0;
+        Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"probe-failed",now,bwe:validBwe?bwe:null,peakRttMs:peakRtt}));
       }
-      tierProbe.nextAt=now+tierProbe.backoffMs;
     }
     const probeLocalAudioOk=health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&!health.audio.outboundLossPressure;
-    if(quality===0&&target===0&&(health.quality.probeFailures||0)>0&&tierProbe.nextAt>now&&
+    if(quality===0&&target===0&&(tierProbe.failures||0)>0&&tierProbe.nextAt>now&&
        mediaArbiter.hasCongestionClearedSinceProbeFailure({
          failBwe:tierProbe.failBwe,failRttMs:tierProbe.failRttMs,bwe:validBwe?bwe:null,rttMs:curRttMs,
          localAudioHealthy:probeLocalAudioOk,cleanReports,outboundLossLevel:outboundLevel,
        })){
       tierProbe.clearTicks++;
       if(tierProbe.clearTicks>=2){
-        // Releasing only nextAt leaves the doubled backoff and the failure
-        // count. The next audio-only entry (webrtc_session enteringAudioOnly)
-        // then rearms nextAt=now+backoffMs, restoring the lockout that this
-        // congestion-clear already proved stale. Reset the failure state with
-        // the released deadline so a later non-failure camera stop cannot
-        // reinstate it.
-        tierProbe.nextAt=now;tierProbe.backoffMs=30000;health.quality.probeFailures=0;
-        tierProbe.failBwe=tierProbe.failRttMs=null;tierProbe.clearTicks=0;
+        Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"congestion-cleared",now}));
       }
     }else if(quality===0&&target===0){tierProbe.clearTicks=0;}
     if(quality===0&&target===0&&tierProbe.smallSince&&now-tierProbe.smallSince>=8000&&
@@ -4607,7 +4596,7 @@ function ucrStartNativeRtpHealth(pc){
       localAudioHealthy:health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossPressure&&!health.audio.outboundLossPressure,
       held:Boolean(arbiterState?.held),cpuLimited:Boolean(cur.videoCpuLimited),hidden:document.hidden,
       screenOn:pc.getSenders().some(s=>s.__ucrScreen&&s.track?.readyState==="live"),
-      validBwe,bwe,probeFits,now,nextAt:tierProbe.nextAt,probeFailures:health.quality.probeFailures||0,
+      validBwe,bwe,probeFits,now,nextAt:tierProbe.nextAt,probeFailures:tierProbe.failures||0,
       lastAudioOnlyAt:tierProbe.lastAudioOnlyAt,hadVideoOnPair:Boolean(selectedPairId&&tierProbe.hadVideoPairId===selectedPairId),
     })){
       target=1;probing=true;tierProbe.recovery=!probeFits;
@@ -5604,6 +5593,7 @@ function ucrStartNativeRtpHealth(pc){
             senders:[canonicalLiveSender],hwPipeline,now,state:frameRecoveryState,minIntervalMs:2500,reason:"camera-resume"
           });
         }
+        const prevSlideMode=Boolean(health.quality.slideMode);
         health.quality.slideMode=!!slideMode;
         lastAppliedBudget=budget;quality=target;qualityAudioTier=audioTier;qualityVideoCap=budget!==rawBudget?budget.camera.maxBitrate:videoCap;qualityVideoFps=budget.camera.maxFramerate;qualityProbing=probing;health.quality.videoCapBps=target===0?0:budget.camera.baseMaxBitrate;health.quality.videoFps=target===0?0:qualityVideoFps;health.quality.audioTier=audioTier;health.quality.audioCapBps=audioCap;health.quality.target=target;if(budget===rawBudget){health.quality.changes++;lastRateChangeAt=now;}
         smallPicture=thumbnail;voiceFirstPicture=basePicture;retiredSmall=false;
@@ -5612,11 +5602,17 @@ function ucrStartNativeRtpHealth(pc){
         detailActive=health.quality.extraDetail=improve;detailBps=improve?extraBps:0;health.quality.detailBps=detailBps;
         health.quality.audioUpliftWireBps=upliftWire;
         upProbe.applied=upApplies?upCap:0;health.quality.upProbeCapBps=upProbe.applied;
-        if(target>=1&&validBwe&&bwe>=150000&&selectedPairId)tierProbe.hadVideoPairId=selectedPairId;
-        if(probing){tierProbe.until=now+8000;tierProbe.small=thumbnail;tierProbe.maxRttMs=Number.isFinite(cur.rtt)&&cur.rtt>0?cur.rtt*1000:0;health.quality.probes++;}
+        if(target>=1&&validBwe&&bwe>=150000&&selectedPairId)Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"video-proven",pairId:selectedPairId}));
+        if(probing){
+          Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"probe-started",now,durationMs:8000,small:thumbnail,recovery:tierProbe.recovery,rttMs:Number.isFinite(cur.rtt)&&cur.rtt>0?cur.rtt*1000:null}));
+          health.quality.probes++;
+        }
         // Changes to the Opus cap or track while already audio-only must
         // not perpetually postpone a scheduled picture probe.
-        else if(enteringAudioOnly&&!document.hidden){tierProbe.lastAudioOnlyAt=now;tierProbe.nextAt=Math.max(tierProbe.nextAt,now+tierProbe.backoffMs);}
+        else if(enteringAudioOnly&&!document.hidden){
+          const exitingSlideOnRise=prevSlideMode&&!rural&&validBwe&&bwe>=60000&&outboundLevel===0&&!health.audio.lossPressure&&!health.audio.queuePressure;
+          Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"enter-audio-only",now,nonFailureStop:exitingSlideOnRise}));
+        }
         ucrRecordDiagnostic("Native RTP quality tier "+target+(probing?" (probe)":abortProbe?" (probe ended)":""),"media");
       }else retirePlan();
     }catch(_){
@@ -6038,12 +6034,9 @@ function ucrStartNativeRtpHealth(pc){
           for(const report of remoteReports.values())if(report.at!==now)report.at=-Infinity;
           previousDecision=null;tierReadySince.fill(0);fastTierSince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=voiceFirstReports=startupBaseUntil=startupVideoGraceAt=0;startupBorderlineHold=null;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
           retiredSmall=smallPicture;
-          const hadVideoBeforeSwitch=Boolean(selectedPairId&&tierProbe.hadVideoPairId===selectedPairId);
-          tierProbe.until=0;tierProbe.backoffMs=30000;tierProbe.smallSince=0;tierProbe.small=false;tierProbe.retrySmall=false;tierProbe.failBwe=tierProbe.failRttMs=null;tierProbe.maxRttMs=0;tierProbe.clearTicks=0;
-          if(hadVideoBeforeSwitch)tierProbe.hadVideoPairId=pairId;
+          Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"pair-changed",now,oldPairId:selectedPairId,newPairId:pairId,quality}));
           lastSentVideoAt=lastCleanVideoAt=detailSince=detailLastProofAt=0;motionFloorProof=null;mixedFloorUsed=null;
           upProbe.hist.length=0;
-          tierProbe.nextAt=quality===0?(hadVideoBeforeSwitch?now:now+tierProbe.backoffMs):0;
           releasePlayout();
         }
         floorPause=null;canonicalReturnSince=0;

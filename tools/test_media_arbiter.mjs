@@ -647,3 +647,72 @@ console.log("PASS route-scoped publisher evidence lifecycle, immutable observati
   assert.equal(stabilizeMediaBudget(fps9, off, { now: 11000, lastChangeAt: 10000, adverse: false }).camera.active, false,
     "turning the camera off on collapse stays immediate");
 }
+
+// Canonical tierProbe scheduler: single owner for nextAt / backoffMs / failures / hadVideoPairId.
+{
+  const { createTierProbeState, stepTierProbeSchedule, TIER_PROBE_BASE_BACKOFF_MS } =
+    await import("../crates/ucr-realtime-web/static/media_arbiter.js");
+
+  // 1. Video proven + enter audio-only + probe failure doubles backoff and stores snapshot.
+  let s = createTierProbeState();
+  s = stepTierProbeSchedule(s, { reason: "video-proven", pairId: "pair-A" });
+  assert.equal(s.hadVideoPairId, "pair-A");
+  s = stepTierProbeSchedule(s, { reason: "enter-audio-only", now: 10000 });
+  assert.equal(s.lastAudioOnlyAt, 10000);
+  assert.equal(s.nextAt, 10000 + TIER_PROBE_BASE_BACKOFF_MS);
+  s = stepTierProbeSchedule(s, { reason: "probe-started", now: 20000, durationMs: 8000, recovery: true, rttMs: 180 });
+  assert.equal(s.until, 28000);
+  assert.equal(s.maxRttMs, 180);
+  s = stepTierProbeSchedule(s, { reason: "probe-failed", now: 24000, bwe: 42000, peakRttMs: 240 });
+  assert.equal(s.failures, 1);
+  assert.equal(s.backoffMs, 60000);
+  assert.equal(s.nextAt, 84000);
+  assert.equal(s.failBwe, 42000);
+  assert.equal(s.failRttMs, 240);
+
+  // 2. Congestion-cleared resets nextAt, backoffMs, and failures so a later non-failure stop cannot rearm 60 s lockout.
+  s = stepTierProbeSchedule(s, { reason: "congestion-cleared", now: 26000 });
+  assert.equal(s.nextAt, 26000);
+  assert.equal(s.backoffMs, 30000);
+  assert.equal(s.failures, 0);
+  assert.equal(s.failBwe, null);
+  assert.equal(s.failRttMs, null);
+  s = stepTierProbeSchedule(s, { reason: "enter-audio-only", now: 27000, nonFailureStop: true });
+  assert.equal(s.nextAt, 27000, "non-failure stop after cleared congestion must not rearm a 30/60 s lockout");
+
+  // 3. Pair change after proven video carries hadVideoPairId, clears stale failures, and allows immediate probe.
+  let p = createTierProbeState();
+  p = stepTierProbeSchedule(p, { reason: "video-proven", pairId: "pair-1" });
+  p = stepTierProbeSchedule(p, { reason: "probe-failed", now: 15000, bwe: 45000, peakRttMs: 300 });
+  assert.equal(p.failures, 1);
+  p = stepTierProbeSchedule(p, { reason: "pair-changed", now: 25000, oldPairId: "pair-1", newPairId: "pair-2", quality: 0 });
+  assert.equal(p.hadVideoPairId, "pair-2");
+  assert.equal(p.failures, 0, "stale probe failures from old pair must not leak onto new pair");
+  assert.equal(p.backoffMs, 30000);
+  assert.equal(p.nextAt, 25000, "no 30 s lockout on pair change when video was proven");
+
+  // 4. Pair change without prior proven video still enforces canonical 30 s initial wait when quality===0.
+  let p2 = createTierProbeState();
+  p2 = stepTierProbeSchedule(p2, { reason: "pair-changed", now: 25000, oldPairId: "pair-1", newPairId: "pair-2", quality: 0 });
+  assert.equal(p2.hadVideoPairId, null);
+  assert.equal(p2.nextAt, 55000);
+
+  // 5. Probe succeeded resets failures and backoff.
+  let ok = createTierProbeState();
+  ok = stepTierProbeSchedule(ok, { reason: "probe-failed", now: 10000, bwe: 50000, peakRttMs: 200 });
+  assert.equal(ok.failures, 1);
+  ok = stepTierProbeSchedule(ok, { reason: "probe-succeeded", now: 75000 });
+  assert.equal(ok.failures, 0);
+  assert.equal(ok.backoffMs, 30000);
+  assert.equal(ok.nextAt, 105000);
+
+  // 6. Small probe failure increments failures and doubles backoff; visibility resume clears lockout.
+  let sm = createTierProbeState();
+  sm = stepTierProbeSchedule(sm, { reason: "small-probe-failed", now: 10000, retrySmall: true });
+  assert.equal(sm.failures, 1);
+  assert.equal(sm.backoffMs, 60000);
+  assert.equal(sm.retrySmall, true);
+  sm = stepTierProbeSchedule(sm, { reason: "visibility-resume", now: 12000 });
+  assert.equal(sm.nextAt, 0);
+  assert.equal(sm.lastAudioOnlyAt, 0);
+}
