@@ -216,5 +216,40 @@ await check("ICE restart and peer rebuild keep the chosen duration",async()=>{
   assert.match(start,/ucrVoiceCarriedPtime\(\)/,"a rebuilt peer of the same session starts with the carried duration");
   assert.equal((html.match(/"a=ptime:"\+/g)||[]).length,1,"one place writes a=ptime");
 });
+check("wire overflow and standing-queue drain switch immediately without resetting streaks",()=>{
+  // 20 ms with 24k Opus + 130B E2EE + 56B transport = 98.4 kbps wire > 64k BWE -> immediate 60 ms on 1 tick
+  const overflow=mediaArbiter.stepVoicePacketization(null,{
+    now:1000,bwe:60000,overheadBytes:130,currentPtime:20,opusBps:24000,baseAudioBps:24000,
+    smoothedSpeechLoss:0,remoteLoss:0,audioOnly:true,transportHeaderBytes:56
+  });
+  assert.equal(overflow.apply,60,"wire overflow applies 60 ms on first tick");
+  assert.equal(overflow.reason,"wire-budget");
+  // Non-overflowing upward transition preserves streak across budget-fit -> constrained-budget / 40 -> 60
+  const t1=mediaArbiter.stepVoicePacketization(null,{
+    now:1000,bwe:110000,overheadBytes:130,currentPtime:20,opusBps:24000,baseAudioBps:24000,
+    smoothedSpeechLoss:0,remoteLoss:0,transportHeaderBytes:56
+  });
+  assert.equal(t1.apply,null,"non-overflow waits for second tick");
+  assert.equal(t1.state.targetPtime,40);
+  const t2=mediaArbiter.stepVoicePacketization(t1.state,{
+    now:2000,bwe:100000,overheadBytes:130,currentPtime:20,opusBps:24000,baseAudioBps:24000,
+    smoothedSpeechLoss:0.05,remoteLoss:0.05,audioOnly:true,transportHeaderBytes:56
+  });
+  assert.equal(t2.apply,40,"streak survives budget-fit -> constrained-budget transition");
+  // Standing queue drain switches immediately to 60 ms even when BWE is still high
+  const drain=mediaArbiter.stepVoicePacketization(null,{
+    now:3000,bwe:200000,overheadBytes:130,currentPtime:20,opusBps:24000,baseAudioBps:24000,
+    smoothedSpeechLoss:0,remoteLoss:0,standingQueueDrain:true,transportHeaderBytes:56
+  });
+  assert.equal(drain.apply,60,"standingQueueDrain switches immediately to 60 ms");
+  assert.equal(drain.reason,"standing-queue-drain");
+  // Residual NetEq queuePressure while draining at 60 ms does not snap back to 20 ms
+  const hold=mediaArbiter.stepVoicePacketization(null,{
+    now:4000,bwe:200000,overheadBytes:130,currentPtime:60,opusBps:16000,baseAudioBps:24000,
+    smoothedSpeechLoss:0,remoteLoss:0,queuePressure:true,wasRemoteCollapse:true,transportHeaderBytes:56
+  });
+  assert.equal(hold.apply,null,"residual queuePressure holds 60 ms during drain");
+  assert.equal(hold.state.targetPtime,60);
+});
 if(failures.length){console.error("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("voice packetization: all checks passed");

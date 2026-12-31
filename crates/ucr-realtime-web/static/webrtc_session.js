@@ -2536,7 +2536,7 @@ function ucrStartNativeRtpHealth(pc){
   health.path={localType:null,remoteType:null,protocol:null,relayProtocol:null,networkType:null,family:null,changes:0,
     degraded:null,degradedRequests:0};
   let speechHistory=null,arbiterState=null;
-  const pathTicks=[];let selectedPairId=null,lastRateChangeAt=0;
+  const pathTicks=[];let selectedPairId=null,lastRateChangeAt=0,pairMinRttMs=null,prevTickQuality=null;
   let lastHandoverAt=null,priorGather;
   // A pair ID can return after a gap, or survive a restart. Invalidate
   // pending writes independently of the longer-lived handover evidence.
@@ -4865,8 +4865,9 @@ function ucrStartNativeRtpHealth(pc){
     }
     const remoteDownlinkCollapsed=target===0&&directMedia&&!screenSender&&!!speechHistory?.remoteCollapse;
     health.voice.remoteCollapse=remoteDownlinkCollapsed;
-    const speechOnly=rural||remoteDownlinkCollapsed||target===0&&validBwe&&bwe>0&&bwe<(health.quality.audioCapBps<=16000?80000:64000);
-    const collapseAudioCap=(remoteDownlinkCollapsed||(validBwe&&bwe>0&&bwe<(health.quality.audioCapBps<=6000?42000:36000)))?6000:(validBwe&&bwe>0&&bwe<(health.quality.audioCapBps<=10000?55000:45000))?10000:16000;
+    const standingQueueDrain=target===0&&!!cur.standingQueueRtt;
+    const speechOnly=rural||remoteDownlinkCollapsed||standingQueueDrain||target===0&&validBwe&&bwe>0&&bwe<(health.quality.audioCapBps<=16000?80000:64000);
+    const collapseAudioCap=(remoteDownlinkCollapsed||standingQueueDrain||(validBwe&&bwe>0&&bwe<(health.quality.audioCapBps<=6000?42000:36000)))?6000:(validBwe&&bwe>0&&bwe<(health.quality.audioCapBps<=10000?55000:45000))?10000:16000;
     const plannedVoice=thumbnail||preserveBaseVoice||preserveUnmeasuredVoice?voiceCap:speechOnly?collapseAudioCap:audioTierBps[audioTier];
     // Never carry the optional 96k rate into a preserved baseline plan.
     // On proven low-BWE audio-only collapse (speechOnly) or proven remote
@@ -5524,7 +5525,7 @@ function ucrStartNativeRtpHealth(pc){
       if(!planCurrent())return retirePlan();
       health.quality.failures++;cameraDirty=true;
     }
-    finally{qualityBusy=false;if(cameraDirty&&owned())void applyCameraIntent();}
+    finally{qualityBusy=false;if(cameraDirty&&owned())void applyCameraIntent();if(voice.pending&&owned()){const p=voice.pending;voice.pending=null;applyVoicePtimeChange(p.target,p.reason,p.current,p.now);}}
     }
   }
   // A user-disabled camera stops the video encoding instead of sending
@@ -5705,16 +5706,24 @@ function ucrStartNativeRtpHealth(pc){
       localLossPressure:health.audio.lossPressure,queuePressure:health.audio.queuePressure,
       sinceRepairMs:repaired?now-repaired.at:Infinity,
       arbiterMode:cur.rural?.mode??health.quality.cameraArbiter?.mode??mediaArbiter.Mode.BASE,
-      hasActiveCamera:canSendCamera(),wasRemoteCollapse:health.voice.reason==="remote-downlink-collapse",
+      hasActiveCamera:canSendCamera(),wasRemoteCollapse:health.voice.reason==="remote-downlink-collapse"||health.voice.reason==="standing-queue-drain",
       allowSharing:!voice.shareUnsupported&&!health.audio.outboundLossPressure&&quality>=2,
       remoteDownlinkCollapsed:!!health.voice.remoteCollapse,
+      audioOnly:quality===0&&prevTickQuality===0,
+      standingQueueDrain:quality===0&&!!cur.standingQueueRtt,
       transportHeaderBytes
     });
     voice.plan=plan.state;
     health.voice.targetPtime=plan.state.targetPtime;
     health.voice.targetReason=plan.state.reason;
     const {apply:target,reason}=plan;
-    if(target===null||qualityBusy||mediaMutation||restarting||now<voice.retryAt)return;
+    if(target===null||mediaMutation||restarting||now<voice.retryAt)return;
+    if(qualityBusy){if(quality===0&&(reason==="remote-downlink-collapse"||reason==="standing-queue-drain"||reason==="wire-budget"))voice.pending={target,reason,current,now};return;}
+    voice.pending=null;
+    applyVoicePtimeChange(target,reason,current,now);
+  }
+  function applyVoicePtimeChange(target,reason,current,now){
+    if(!owned()||voice.busy||qualityBusy||mediaMutation||restarting||now<voice.retryAt)return;
     voice.busy=true;voice.plan=null;
     ucrApplyVoicePtime(pc,target).then(applied=>{
       if(!applied||!owned()){
@@ -6315,6 +6324,10 @@ function ucrStartNativeRtpHealth(pc){
       }
     }
     health.voice.encoderBps=cur.aTarget;
+    if(health.pairChanged)pairMinRttMs=null;
+    const rttMsNow=Number.isFinite(cur.rtt)&&cur.rtt>0?cur.rtt*1000:null;
+    if(rttMsNow!==null&&(pairMinRttMs===null||rttMsNow<pairMinRttMs))pairMinRttMs=rttMsNow;
+    cur.standingQueueRtt=rttMsNow!==null&&pairMinRttMs!==null&&rttMsNow>=400&&(rttMsNow-pairMinRttMs)>=250&&mediaArbiter.rttAboveBaseline(rttMsNow,pairMinRttMs);
     if(cur.vRemoteFresh&&cur.vRemoteLoss<0.01)lastCleanVideoAt=now;
     // Applying a sender cap precedes actual DTLS/MLS media readiness. If
     // the first frame arrives after the original 1500ms priming window,
@@ -6422,6 +6435,7 @@ function ucrStartNativeRtpHealth(pc){
       return;
     }
     health.audio.concealmentStreak=cur.playoutHealth.badTicks;
+    prevTickQuality=quality;
     void adaptNativeSender(cur,now,outboundLevel,receipt,currentSpeechRelease,heldReport);
     onVisibility();
     // A user toggle may have arrived mid-restart. Even when the estimate

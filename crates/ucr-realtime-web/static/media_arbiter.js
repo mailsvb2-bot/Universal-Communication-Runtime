@@ -549,6 +549,7 @@ export function selectVoicePacketization({
   smoothedSpeechLoss = null, remoteLoss = smoothedSpeechLoss, localLossPressure = false,
   queuePressure = false, sinceRepairMs = Infinity, arbiterMode = Mode.BASE,
   hasActiveCamera = false, wasRemoteCollapse = false, allowSharing = true, remoteDownlinkCollapsed = false,
+  standingQueueDrain = false,
   transportHeaderBytes = VOICE_HEADER_BYTES,
 }) {
   if (!Number.isFinite(bwe) || bwe <= 0 || !Number.isFinite(overheadBytes) || overheadBytes < 0 ||
@@ -557,6 +558,7 @@ export function selectVoicePacketization({
   }
   if (arbiterMode === Mode.RURAL_SLIDE_05FPS) return {targetPtime: 60, reason: "rural-slides"};
   if (remoteDownlinkCollapsed) return {targetPtime: 60, reason: "remote-downlink-collapse"};
+  if (standingQueueDrain) return {targetPtime: 60, reason: "standing-queue-drain"};
   const wire = pt => computeVoiceWireBps(opusBps, overheadBytes, pt, transportHeaderBytes);
   const budgetPtime = PTIMES_MS.find(pt => wire(pt) <= 0.8 * bwe) ?? 60;
   const wire20 = computeVoiceWireBps(baseAudioBps, overheadBytes, 20, transportHeaderBytes);
@@ -593,14 +595,24 @@ export function selectVoicePacketization({
 export function stepVoicePacketization(previous, inputs) {
   const { currentPtime = 20, now, bwe, opusBps = 24000, overheadBytes, transportHeaderBytes = VOICE_HEADER_BYTES } = inputs;
   const { targetPtime, reason } = selectVoicePacketization(inputs);
-  const same = previous && previous.targetPtime === targetPtime && previous.reason === reason &&
-    previous.currentPtime === currentPtime && now > previous.at && now - previous.at <= 3000;
+  const shared = reason === "clean-hd-amortization";
+  const prevWireUp = !!inputs.audioOnly && previous && previous.targetPtime > previous.currentPtime &&
+    previous.reason !== "clean-hd-amortization" && targetPtime > currentPtime && !shared;
+  const same = previous && previous.currentPtime === currentPtime &&
+    now > previous.at && now - previous.at <= 3000 &&
+    ((previous.targetPtime === targetPtime && previous.reason === reason) || prevWireUp);
   const state = { at: now, currentPtime, targetPtime, reason,
     since: same ? previous.since : now, ticks: same ? previous.ticks + 1 : 1 };
-  const shared = reason === "clean-hd-amortization";
-  const neededTicks = reason === "remote-downlink-collapse" ? 1 : (shared ? 4 : 2);
+  const overheadMarginBps = Number.isFinite(overheadBytes) && overheadBytes >= 0
+    ? Math.round(computeVoiceWireBps(0, overheadBytes, currentPtime, transportHeaderBytes) * 0.1) : 0;
+  const wireOverflow = !!inputs.audioOnly && !shared && Number.isFinite(bwe) && bwe > 0 &&
+    Number.isFinite(overheadBytes) && overheadBytes >= 0 &&
+    Number.isFinite(opusBps) && opusBps > 0 &&
+    computeVoiceWireBps(opusBps, overheadBytes, currentPtime, transportHeaderBytes) > bwe - overheadMarginBps;
+  const urgentDrain = reason === "remote-downlink-collapse" || reason === "standing-queue-drain";
+  const neededTicks = (urgentDrain || wireOverflow) ? 1 : (shared ? 4 : 2);
   if (targetPtime > currentPtime && state.ticks >= neededTicks)
-    return { state, apply: targetPtime, reason: reason === "remote-downlink-collapse" ? reason : (shared ? "shared-video-budget" : "wire-budget") };
+    return { state, apply: targetPtime, reason: urgentDrain ? reason : (shared ? "shared-video-budget" : "wire-budget") };
   if (targetPtime < currentPtime) {
     // Audio-only 60 ms is collapse protection: never snap 60->20 ms in one tick
     // on residual EWMA loss/queue pressure (triples wire overhead and re-floods
