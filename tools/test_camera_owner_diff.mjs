@@ -530,6 +530,63 @@ console.log(`ok   Unit fixture differential matrix: ${fixtures.length}/${fixture
   assert.equal(gradRes.probing, false);
   assert.equal(gradRes.nextState.tierProbe.nextAt, 60000, "graduated probe-succeeded arms 30s backoff");
   console.log("ok   decideCamera P3 recovery probe-succeeded before tier-1 graduation (dab2cea2 semantics)");
+
+  // Recovery probe climbing cleanly from 50k -> 72k (below 80k & probeFits=false, 0 loss/queue)
+  // continues probing smoothly instead of false-failing into a 30s lockout.
+  const rampState = {
+    previousDecision: 0,
+    tierProbe: {
+      ...createTierProbeState(),
+      until: 29000,
+      recovery: true,
+      startBwe: 50000,
+    },
+  };
+  const rampEv = buildCameraEvidence(baseRaw({
+    quality: 0,
+    existingCamera: false,
+    canonicalFlowing: false,
+    bwe: 72000,
+    tierFor: 0,
+    probeFits: false,
+    pathReady: true,
+    outboundLevel: 0,
+    videoLossCap: 4,
+    rttMs: 45,
+  }));
+  const rampRes = decideCamera(rampState, rampEv, {
+    now: 30000,
+    signals: { routeAlive: true, inProgress: false, localAudioHealthy: true, smoothedSpeechLoss: 0, uplinkDeliveryRatio: 1, bwe: 72000 },
+    probe: { probeTransportAlive: true, currentVideoCapBps: 24000, probeLocalAudioOk: true, cleanReports: 3, selectedPairId: "p1" },
+  });
+  assert.equal(rampRes.target, 1, "cleanly ramping recovery probe must not drop camera");
+  assert.equal(rampRes.probing, true);
+  assert.equal(rampRes.abortProbe, false);
+  assert.equal(rampRes.nextState.tierProbe.recovery, true);
+  assert.equal(rampRes.nextState.tierProbe.nextAt, 30000);
+
+  // Stalled recovery probe (50k -> 54k) still fails closed to protect voice.
+  const stallEv = buildCameraEvidence(baseRaw({
+    quality: 0,
+    existingCamera: false,
+    canonicalFlowing: false,
+    bwe: 54000,
+    tierFor: 0,
+    probeFits: false,
+    pathReady: true,
+    outboundLevel: 0,
+    videoLossCap: 4,
+    rttMs: 120,
+  }));
+  const stallRes = decideCamera(rampState, stallEv, {
+    now: 30000,
+    signals: { routeAlive: true, inProgress: false, localAudioHealthy: true, smoothedSpeechLoss: 0, uplinkDeliveryRatio: 1, bwe: 54000 },
+    probe: { probeTransportAlive: true, currentVideoCapBps: 24000, probeLocalAudioOk: true, cleanReports: 3, selectedPairId: "p1" },
+  });
+  assert.equal(stallRes.target, 0, "stalled recovery probe must fail closed");
+  assert.equal(stallRes.abortProbe, true);
+  assert.equal(stallRes.probeFailedDelta, 1);
+  console.log("ok   decideCamera P3 recovery probe physical GCC progress vs stall fail-closed");
 }
 
 // ---------------------------------------------------------------------------

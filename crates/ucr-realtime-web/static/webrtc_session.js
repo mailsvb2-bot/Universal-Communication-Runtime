@@ -5509,7 +5509,7 @@ function ucrStartNativeRtpHealth(pc){
         upProbe.applied=upApplies?upCap:0;health.quality.upProbeCapBps=upProbe.applied;
         if(target>=1&&validBwe&&bwe>=150000&&selectedPairId)Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"video-proven",pairId:selectedPairId}));
         if(probing){
-          Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"probe-started",now,durationMs:8000,small:thumbnail,recovery:tierProbe.recovery,rttMs:Number.isFinite(cur.rtt)&&cur.rtt>0?cur.rtt*1000:null}));
+          Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"probe-started",now,durationMs:8000,small:thumbnail,recovery:tierProbe.recovery,rttMs:Number.isFinite(cur.rtt)&&cur.rtt>0?cur.rtt*1000:null,bwe:validBwe?bwe:null}));
           health.quality.probes++;
         }
         // Changes to the Opus cap or track while already audio-only must

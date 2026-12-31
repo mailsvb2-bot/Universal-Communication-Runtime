@@ -1373,6 +1373,7 @@ export function shouldStartAudioOnlyRecoveryProbe({
   localAudioHealthy = false,
   held = false,
   cpuLimited = false,
+  sendQueuePressure = false,
   hidden = false,
   screenOn = false,
   validBwe = false,
@@ -1385,7 +1386,7 @@ export function shouldStartAudioOnlyRecoveryProbe({
   hadVideoOnPair = false,
   minAudioOnlyDwellMs = 3000,
 } = {}) {
-  if (quality !== 0 || target !== 0 || !pathReady || cpuLimited) return false;
+  if (quality !== 0 || target !== 0 || !pathReady || cpuLimited || sendQueuePressure) return false;
   // Standard canonical backoff probe when BWE already fits voice + 24k.
   if (probeFits && nextAt > 0 && now >= nextAt) return true;
   // GCC-unstall recovery probe: when a previously proven video link collapsed
@@ -1575,6 +1576,7 @@ export function createTierProbeState() {
     recovery: false,
     lastAudioOnlyAt: 0,
     hadVideoPairId: null,
+    startBwe: null,
     failBwe: null,
     failRttMs: null,
     maxRttMs: 0,
@@ -1603,6 +1605,7 @@ export function stepTierProbeSchedule(state, event) {
     next.small = Boolean(event?.small);
     next.recovery = Boolean(event?.recovery);
     next.maxRttMs = Number.isFinite(event?.rttMs) && event.rttMs > 0 ? event.rttMs : 0;
+    next.startBwe = Number.isFinite(event?.bwe) && event.bwe > 0 ? event.bwe : null;
     return next;
   }
   if (reason === "probe-succeeded") {
@@ -1610,6 +1613,7 @@ export function stepTierProbeSchedule(state, event) {
     next.small = false;
     next.recovery = false;
     next.maxRttMs = 0;
+    next.startBwe = null;
     next.backoffMs = baseBackoff;
     next.failures = 0;
     next.failBwe = null;
@@ -1624,6 +1628,7 @@ export function stepTierProbeSchedule(state, event) {
     next.small = false;
     next.recovery = false;
     next.maxRttMs = 0;
+    next.startBwe = null;
     next.failures = (prev.failures || 0) + 1;
     next.backoffMs = doubled;
     next.failBwe = Number.isFinite(event?.bwe) ? event.bwe : null;
@@ -2181,11 +2186,21 @@ export function decideCamera(state = {}, evidence, context = {}) {
         } else if (regularProbeRunning) {
           earlyReturn = "probe-active";
         } else {
+          const recoveryProgress = Boolean(
+            nextTierProbe.recovery && !speech.receivePressure && !queue.queuePressure &&
+            capacity.validBwe && (
+              capacity.probeFits ||
+              capacity.bwe >= 80000 ||
+              (Number.isFinite(nextTierProbe.startBwe) && capacity.bwe >= nextTierProbe.startBwe + 10000 && capacity.bwe >= 60000)
+            )
+          );
           const ok = !queue.sendQueuePressure && camera.videoLossCap === 4 && speech.outboundLevel === 0 &&
-            (target >= 1 || (nextTierProbe.recovery && capacity.validBwe && capacity.bwe >= 80000));
+            (target >= 1 || recoveryProgress);
           const peakRtt = Math.max(queue.rttMs ?? 0, nextTierProbe.maxRttMs || 0) || null;
           if (ok) {
-            const continueProbe = target === 0 && nextTierProbe.recovery && capacity.probeFits && path.pathReady;
+            const wasRecovery = Boolean(nextTierProbe.recovery);
+            const continueProbe = target === 0 && wasRecovery && path.pathReady &&
+              (capacity.probeFits || (capacity.validBwe && capacity.bwe >= 60000));
             nextTierProbe = stepTierProbeSchedule(nextTierProbe, {
               reason: "probe-succeeded",
               now,
@@ -2194,6 +2209,7 @@ export function decideCamera(state = {}, evidence, context = {}) {
             if (continueProbe) {
               target = 1;
               probing = true;
+              nextTierProbe.recovery = !capacity.probeFits;
             }
           } else {
             probeFailedDelta++;
@@ -2241,6 +2257,7 @@ export function decideCamera(state = {}, evidence, context = {}) {
         localAudioHealthy: Boolean(probeCtx.probeLocalAudioOk),
         held: Boolean(state.arbiterState?.held),
         cpuLimited: device.cpuLimited,
+        sendQueuePressure: queue.sendQueuePressure,
         hidden: device.hidden,
         screenOn: scope.screenOn,
         validBwe: capacity.validBwe,
