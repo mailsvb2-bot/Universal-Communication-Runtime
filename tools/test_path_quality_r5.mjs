@@ -119,6 +119,7 @@ await check("degraded-path evidence (pure)",async()=>{
   assert.equal(c.f(Array(10).fill(0).map((_,i)=>t({inProgress:i===3}))),null,"a single in-progress tick is not degradation");
   assert.equal(c.f(Array(10).fill(t({inProgress:true,settled:false}))),null,"checks delayed by our own rate change are not path evidence");
   assert.equal(c.f(Array(10).fill(t({loss:0.15}))),"relayed-loss-15%");
+  assert.equal(c.f(Array(10).fill(0).map((_,i)=>t({loss:i<9?0.20:0}))),null,"historical relayed loss must not restart a path whose latest report is clean");
   assert.equal(c.f(Array(10).fill(t({loss:0.05}))),null);
   assert.equal(c.f(Array(10).fill(t({concealedPct:30}))),null,"concealment alone may be the REMOTE sender's uplink");
   assert.ok(c.f(Array(10).fill(0).map((_,i)=>t({concealedPct:30,inProgress:i<2}))),"concealment + own pair degrading");
@@ -736,6 +737,19 @@ await check("route switch in audio-only mode re-arms a bounded video probe",asyn
   })(st.c.peer.getStats);
   await st.step(25);assert.equal(H(st).quality.probes,0);
   await st.step(8);assert.equal(H(st).quality.probes,1);
+});
+await check("route switch in audio-only mode after proven video recovers without 30s lockout",async()=>{
+  const st=audioQueue(harness({bwe:300000}));await st.step(6);
+  assert.ok(H(st).quality.target>=1,"initial video proven on original pair");
+  await st.step(6,s=>{s.bwe=40000;s.remoteLoss=0.20;});
+  assert.equal(H(st).quality.target,0,"collapsed to audio-only");
+  st.c.peer.getStats=(original=>async()=>{
+    const m=await original();m.get("t").selectedCandidatePairId="restarted";
+    m.set("restarted",m.get("p"));return m;
+  })(st.c.peer.getStats);
+  // New pair starts with GCC stalled below 80k while speech is clean.
+  await st.step(6,s=>{s.bwe=55000;s.remoteLoss=0;});
+  assert.ok(H(st).quality.probes>=1,"previously proven video call probes promptly after pair switch instead of 30s/permanent lockout");
 });
 await check("playout leaves an existing application target unchanged",async()=>{
   const st=harness(),receiver={track:{kind:"audio"},jitterBufferTarget:35};

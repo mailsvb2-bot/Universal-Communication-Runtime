@@ -1763,7 +1763,7 @@ function ucrPathDegradedReason(ticks){
      last.at(-1).speechLoss>=0.05)return "sustained-speech-damage";
   // Historical checks must not restart an already healthy new path.
   if(inProgress>=3&&!last.slice(-3).every(t=>t.verifiedFlow))return "pair-in-progress-"+inProgress+"/10";
-  if(meanLoss>=0.10)return "relayed-loss-"+Math.round(meanLoss*100)+"%";
+  if(meanLoss>=0.10&&losses.at(-1)>=0.05)return "relayed-loss-"+Math.round(meanLoss*100)+"%";
   if(concealing&&(inProgress>=2||last.filter(t=>t.rttMs>=1000&&t.settled!==false&&t.voiceFits!==false).length>=2))return "concealment-own-path";
   return null;
 }
@@ -6029,10 +6029,12 @@ function ucrStartNativeRtpHealth(pc){
           for(const report of remoteReports.values())if(report.at!==now)report.at=-Infinity;
           previousDecision=null;tierReadySince.fill(0);fastTierSince.fill(0);videoReadySince=videoReadyReportAt=0;voiceFirstPicture=false;voiceFirstSince=voiceFirstReportAt=voiceFirstReports=startupBaseUntil=startupVideoGraceAt=0;startupBorderlineHold=null;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
           retiredSmall=smallPicture;
+          const hadVideoBeforeSwitch=Boolean(selectedPairId&&tierProbe.hadVideoPairId===selectedPairId);
           tierProbe.until=0;tierProbe.backoffMs=30000;tierProbe.smallSince=0;tierProbe.small=false;tierProbe.retrySmall=false;tierProbe.failBwe=tierProbe.failRttMs=null;tierProbe.maxRttMs=0;tierProbe.clearTicks=0;
+          if(hadVideoBeforeSwitch)tierProbe.hadVideoPairId=pairId;
           lastSentVideoAt=lastCleanVideoAt=detailSince=detailLastProofAt=0;motionFloorProof=null;mixedFloorUsed=null;
           upProbe.hist.length=0;
-          tierProbe.nextAt=quality===0?now+tierProbe.backoffMs:0;
+          tierProbe.nextAt=quality===0?(hadVideoBeforeSwitch?now:now+tierProbe.backoffMs):0;
           releasePlayout();
         }
         floorPause=null;canonicalReturnSince=0;
