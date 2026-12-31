@@ -260,8 +260,20 @@ impl DownlinkCongestionEstimator {
             if prev >= TWCC_CLEAR_CAP_BPS {
                 self.cap_bps = None;
             } else if clean_ms >= 1_500 && now.saturating_sub(self.last_ramp_ms) >= 1_000 {
+                // GoogCC AimdRateControl invariant: never ramp the estimate more
+                // than 1.5x + 10 kbps above measured clean acknowledged throughput,
+                // so an audio-only sender below a bottleneck cannot trigger false
+                // video probes before the link actually proves higher throughput.
                 let ramped = u32::try_from((u64::from(prev) * 120) / 100).unwrap_or(u32::MAX);
-                let next = acked_bps.map_or(ramped, |a| ramped.max(a));
+                let next = match acked_bps {
+                    Some(a) => {
+                        let ceiling = u32::try_from((u64::from(a) * 150) / 100 + 10_000)
+                            .unwrap_or(u32::MAX)
+                            .max(prev);
+                        ramped.max(a).min(ceiling)
+                    }
+                    None => ramped,
+                };
                 self.cap_bps = (next < TWCC_CLEAR_CAP_BPS).then_some(next);
                 self.last_ramp_ms = now;
             }
