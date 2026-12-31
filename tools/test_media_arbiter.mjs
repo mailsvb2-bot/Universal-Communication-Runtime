@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { Mode, normalizeMetrics, activeCameraConsentProof, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
   createCameraWireBudget, planVisualCadence, planConstrainedCamera, shouldRetainRepairCadence, readPublisherDelivery, readPublisherReport,
-  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard, selectVoicePacketization, computeTransportOverheadBytes, computeVoiceWireBps, UNKNOWN_TRANSPORT_HEADER_BYTES } from
+  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard, selectVoicePacketization, computeTransportOverheadBytes, computeVoiceWireBps, UNKNOWN_TRANSPORT_HEADER_BYTES, evaluateLocalAudioHealth, shouldStartAudioOnlyRecoveryProbe } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
 const raw = Object.freeze({
@@ -540,11 +540,10 @@ console.log("PASS route-scoped publisher evidence lifecycle, immutable observati
   // Same directionalSerial repeated (held echo) must NOT trigger collapse.
   s = observeSpeech(s, {...base, now: 2000, fresh: false, echo: true, loss: 51/256, directionalSerial: 10, directionalLoss: 51/256});
   assert.equal(s.remoteCollapse, false, "repeated held directionalSerial must not trigger collapse");
-  // Advancing directionalSerials with >15% loss trigger remoteCollapse on unimpaired sender.
+  // Two advancing directionalSerials with >15% loss trigger remoteCollapse + directionalCollapse on unimpaired sender.
   s = observeSpeech(s, {...base, now: 3000, fresh: false, echo: true, loss: 51/256, directionalSerial: 11, directionalLoss: 51/256});
-  assert.equal(s.remoteCollapse, false);
-  s = observeSpeech(s, {...base, now: 4000, fresh: false, echo: true, loss: 51/256, directionalSerial: 12, directionalLoss: 51/256});
-  assert.equal(s.remoteCollapse, true, "advancing directionalSerial triggers remoteCollapse on unimpaired sender");
+  assert.equal(s.remoteCollapse, true, "two advancing directionalSerials trigger remoteCollapse on unimpaired sender");
+  assert.equal(s.directionalCollapse, true);
 }
 
 // Real-physics transport overhead accounting by selected ICE candidate pair.
@@ -563,4 +562,20 @@ console.log("PASS route-scoped publisher evidence lifecycle, immutable observati
   const udpWire = computeVoiceWireBps(24000, 121, 20, 72);
   const tlsWire = computeVoiceWireBps(24000, 121, 20, 120);
   assert.equal(tlsWire - udpWire, (120 - 72) * 8000 / 20);
+}
+
+// Post-bufferbloat monotonic NetEq drain and 64k..80k audio-only recovery probe.
+{
+  assert.equal(evaluateLocalAudioHealth({ playout: true, queuePressure: false, concealedPct: 0, jbMs: 650, drainingJitterBuffer: false }).healthy, false);
+  assert.equal(evaluateLocalAudioHealth({ playout: true, queuePressure: false, concealedPct: 0, jbMs: 650, drainingJitterBuffer: true }).healthy, true);
+  assert.equal(evaluateLocalAudioHealth({ playout: true, queuePressure: true, concealedPct: 0, jbMs: 650, drainingJitterBuffer: true }).healthy, false);
+  const base = {
+    quality: 0, target: 0, pathReady: true, localAudioHealthy: true, held: false,
+    cpuLimited: false, hidden: false, screenOn: false,
+    validBwe: true, bwe: 72000, probeFits: false, now: 10000, nextAt: 35000,
+    probeFailures: 0, lastAudioOnlyAt: 5000, hadVideoOnPair: true,
+  };
+  assert.equal(shouldStartAudioOnlyRecoveryProbe(base), true, "64k..80k speech-only stall starts bounded recovery probe");
+  assert.equal(shouldStartAudioOnlyRecoveryProbe({ ...base, bwe: 80000 }), false, "80k non-fitting path does not bypass wire check");
+  assert.equal(shouldStartAudioOnlyRecoveryProbe({ ...base, probeFailures: 1, now: 36000, nextAt: 35000 }), true, "retries after backoff expires even while still below probeFits");
 }

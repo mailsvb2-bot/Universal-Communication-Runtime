@@ -449,7 +449,7 @@ export function selectVoicePacketization({
   bwe, overheadBytes, currentPtime = 20, opusBps = 24000, baseAudioBps = 24000,
   smoothedSpeechLoss = null, remoteLoss = smoothedSpeechLoss, localLossPressure = false,
   queuePressure = false, sinceRepairMs = Infinity, arbiterMode = Mode.BASE,
-  hasActiveCamera = false, allowSharing = true, remoteDownlinkCollapsed = false,
+  hasActiveCamera = false, wasRemoteCollapse = false, allowSharing = true, remoteDownlinkCollapsed = false,
   transportHeaderBytes = VOICE_HEADER_BYTES,
 }) {
   if (!Number.isFinite(bwe) || bwe <= 0 || !Number.isFinite(overheadBytes) || overheadBytes < 0 ||
@@ -461,8 +461,18 @@ export function selectVoicePacketization({
   const wire = pt => computeVoiceWireBps(opusBps, overheadBytes, pt, transportHeaderBytes);
   const budgetPtime = PTIMES_MS.find(pt => wire(pt) <= 0.8 * bwe) ?? 60;
   const wire20 = computeVoiceWireBps(baseAudioBps, overheadBytes, 20, transportHeaderBytes);
+  // Residual NetEq queuePressure while already at 60 ms audio-only is a
+  // draining bottleneck queue, not random packet loss; snapping 60->20 ms
+  // triples E2EE+transport overhead and immediately re-floods the queue.
+  const audioOnlyCollapsePtime = currentPtime === 60 && wasRemoteCollapse;
+  const queueShorten = queuePressure && !audioOnlyCollapsePtime;
+  if (audioOnlyCollapsePtime &&
+      ((queuePressure && !(smoothedSpeechLoss >= 0.03) && !(remoteLoss >= 0.03) && !localLossPressure && !(sinceRepairMs <= 5000)) ||
+       remoteLoss > 0.15 || smoothedSpeechLoss > 0.15)) {
+    return { targetPtime: 60, reason: "queue-drain-hold" };
+  }
   if (smoothedSpeechLoss >= 0.03 || remoteLoss >= 0.03 || localLossPressure ||
-      queuePressure || sinceRepairMs <= 5000) {
+      queueShorten || sinceRepairMs <= 5000) {
     const cameraFits = hasActiveCamera
       ? evaluateBaseCameraWire({bwe, voiceReserveBps: wire20, active: true}).ok
       : wire20 <= WIRE_HOLD_SHARE * bwe;
@@ -493,7 +503,11 @@ export function stepVoicePacketization(previous, inputs) {
   if (targetPtime > currentPtime && state.ticks >= neededTicks)
     return { state, apply: targetPtime, reason: reason === "remote-downlink-collapse" ? reason : (shared ? "shared-video-budget" : "wire-budget") };
   if (targetPtime < currentPtime) {
-    if (reason === "loss-protects-short-packets") return { state, apply: 20, reason };
+    // Audio-only 60 ms is collapse protection: never snap 60->20 ms in one tick
+    // on residual EWMA loss/queue pressure (triples wire overhead and re-floods
+    // a congested downlink); step down through the normal 20 s healthy dwell.
+    if (reason === "loss-protects-short-packets" && !(currentPtime === 60 && inputs.wasRemoteCollapse === true))
+      return { state, apply: 20, reason };
     const next = PTIMES_MS[PTIMES_MS.indexOf(currentPtime) - 1];
     if (computeVoiceWireBps(opusBps, overheadBytes, next, transportHeaderBytes) > bwe * 0.7) state.since = now;
     else if (now - state.since >= 20000) return { state, apply: next, reason: "healthy" };
@@ -503,9 +517,10 @@ export function stepVoicePacketization(previous, inputs) {
 
 export function evaluateLocalAudioHealth({
   playout, queuePressure, concealedPct, jbMs, prevBadPlayoutTicks = 0,
+  drainingJitterBuffer = false,
 }) {
   // Missing samples cannot establish a healthy window.
-  if (!playout || queuePressure || !Number.isFinite(jbMs) || jbMs < 0 || jbMs >= 300 ||
+  if (!playout || queuePressure || !Number.isFinite(jbMs) || jbMs < 0 || (jbMs >= 300 && !drainingJitterBuffer) ||
       !Number.isFinite(concealedPct) || concealedPct < 0 || concealedPct >= 20)
     return { healthy: false, badTicks: prevBadPlayoutTicks + 1 };
   if (concealedPct < 10) return { healthy: true, badTicks: 0 };
@@ -590,6 +605,10 @@ export function observeSpeech(previous, raw) {
   let severeReports = reset ? 0 : previous.severeReports ?? 0;
   let remoteCollapse = reset ? false : previous.remoteCollapse === true;
   let directionalSerial = reset ? null : previous.directionalSerial ?? null;
+  let directionalSevere = reset ? 0 : previous.directionalSevere ?? 0;
+  let directionalZero = reset ? 0 : previous.directionalZero ?? 0;
+  let directionalCollapse = reset ? false : previous.directionalCollapse === true;
+  let echoSevereTicks = reset ? 0 : previous.echoSevereTicks ?? 0;
   let collapseSample = null;
   if (raw.pairId && raw.audioSender && raw.fresh && !raw.echo &&
       Number.isFinite(raw.loss) && raw.loss >= 0 && raw.loss <= 1) {
@@ -611,19 +630,30 @@ export function observeSpeech(previous, raw) {
       raw.directionalSerial !== directionalSerial &&
       Number.isFinite(raw.directionalLoss) && raw.directionalLoss >= 0 && raw.directionalLoss <= 1) {
     directionalSerial = raw.directionalSerial;
+    directionalSevere = raw.directionalLoss > 0.15 ? Math.min(10, directionalSevere + 1) : (raw.directionalLoss < 0.08 ? 0 : directionalSevere);
+    directionalZero = raw.directionalLoss === 0 ? Math.min(3, directionalZero + 1) : 0;
+    if (directionalSevere >= 2 || (raw.directionalLoss > 0.15 && raw.queuePressure === true)) { directionalCollapse = true; remoteCollapse = true; }
+
+    else if (directionalZero >= 2) { directionalCollapse = false; if (zeroReports >= 2) remoteCollapse = false; }
     collapseSample = collapseSample === null ? raw.directionalLoss : Math.max(collapseSample, raw.directionalLoss);
+  }
+  if (raw.pairId && raw.audioSender && raw.echo && Number.isFinite(raw.loss) && raw.loss >= 50 / 256 && severeReports >= 1) {
+    echoSevereTicks = Math.min(10, echoSevereTicks + 1);
+    if (echoSevereTicks >= 2) remoteCollapse = true;
+  } else if (raw.fresh && !raw.echo && Number.isFinite(raw.loss) && raw.loss < 0.08) {
+    echoSevereTicks = 0;
   }
   if (collapseSample !== null) {
     severeReports = collapseSample > 0.15 ? Math.min(10, severeReports + 1) : (collapseSample < 0.08 ? 0 : severeReports);
-    // Proven remote downlink collapse: two consecutive fresh audio receiver
+    // Proven remote downlink collapse: three consecutive fresh audio receiver
     // reports above 15% loss prove the remote downlink cannot carry the
     // current voice wire rate. Hold collapse protection until three
     // independent zero-loss reports prove the remote downlink recovered,
     // preventing oscillation once lower voice wire rate reduces packet loss.
-    if (severeReports >= 3) remoteCollapse = true;
-    else if (zeroReports >= 3) remoteCollapse = false;
+    if (severeReports >= 3 || (collapseSample > 0.15 && raw.queuePressure === true)) remoteCollapse = true;
+    else if (zeroReports >= 3 || directionalZero >= 3) { remoteCollapse = false; directionalCollapse = false; }
   }
-  return { pairId: raw.pairId, sender: raw.audioSender, repair: raw.repair, loss, severeSince, zeroReports, severeReports, remoteCollapse, directionalSerial };
+  return { pairId: raw.pairId, sender: raw.audioSender, repair: raw.repair, loss, severeSince, zeroReports, severeReports, remoteCollapse, directionalSerial, directionalSevere, directionalZero, directionalCollapse, echoSevereTicks };
 }
 
 // Promotion needs headroom for the complete wire cost of the candidate tier.
@@ -1247,13 +1277,14 @@ export function shouldStartAudioOnlyRecoveryProbe({
   if (quality !== 0 || target !== 0 || !pathReady || cpuLimited) return false;
   // Standard canonical backoff probe when BWE already fits voice + 24k.
   if (probeFits && nextAt > 0 && now >= nextAt) return true;
-  // GCC-unstall recovery probe: only when a previously proven >=150k video
-  // link collapsed to audio-only (<64k BWE), GCC is stalled at audio rate,
-  // speech playout is demonstrably clean and arbiter hold is cleared, and no
-  // probe has failed yet.
+  // GCC-unstall recovery probe: when a previously proven video link collapsed
+  // to audio-only and GCC is stalled below probeFits (e.g. 30-115 kbps with
+  // real L3+L4 transport overhead), admit a bounded 24k/5fps probe once speech
+  // is demonstrably clean, arbiter hold is cleared, and any prior failure
+  // backoff has expired.
   if (
     !probeFits &&
-    probeFailures === 0 &&
+    (probeFailures === 0 || (nextAt > 0 && now >= nextAt)) &&
     hadVideoOnPair &&
     localAudioHealthy &&
     !held &&
@@ -1261,7 +1292,7 @@ export function shouldStartAudioOnlyRecoveryProbe({
     !screenOn &&
     validBwe &&
     bwe >= 30000 &&
-    bwe < 64000 &&
+    bwe < 80000 &&
     lastAudioOnlyAt > 0 &&
     now - lastAudioOnlyAt >= minAudioOnlyDwellMs
   ) {

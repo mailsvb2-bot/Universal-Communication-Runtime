@@ -122,6 +122,8 @@ await check("degraded-path evidence (pure)",async()=>{
   assert.equal(c.f(Array(10).fill(t({loss:0.05}))),null);
   assert.equal(c.f(Array(10).fill(t({concealedPct:30}))),null,"concealment alone may be the REMOTE sender's uplink");
   assert.ok(c.f(Array(10).fill(0).map((_,i)=>t({concealedPct:30,inProgress:i<2}))),"concealment + own pair degrading");
+  assert.equal(c.f(Array(10).fill(t({concealedPct:30,rttMs:1200,voiceFits:false}))),null,"bandwidth-saturated queue delay is not a broken ICE path");
+  assert.equal(c.f(Array(10).fill(t({inProgress:true,voiceFits:false}))),null,"in-progress checks under bandwidth saturation are not a broken ICE path");
   assert.equal(c.g(20),120);assert.equal(c.g(40),140);assert.equal(c.g(60),180);
   assert.equal(c.t(164000,163,40),0,"r5 phone: 164k leaves no room for 100k video after the voice");
   assert.equal(c.t(110000,163,40),0,"r5 PC");
