@@ -322,6 +322,105 @@ export function advancePublisherFloor({previous, previousAt, now, scope, receipt
 // subscriber hears speech. Preserve the existing narrow soft-loss allowances;
 // a severe remote RR remains adverse until proven newer same-direction
 // recovery. Neither a hold nor a missing measurement is clean admission.
+export const RANDOM_LOSS_BASELINE = 0.05;
+export const RANDOM_LOSS_SIGMA = 2.0;
+
+// Upper binomial confidence bound (2-sigma around 5% random loss) for an
+// observed packet sample. A loss fraction at or below this bound is
+// statistically indistinguishable from benign random loss.
+export function randomLossUpperBound(sampleCount, baseRate = RANDOM_LOSS_BASELINE, z = RANDOM_LOSS_SIGMA) {
+  if (!Number.isFinite(sampleCount) || sampleCount < 10) return baseRate;
+  return Math.min(1, baseRate + z * Math.sqrt((baseRate * (1 - baseRate)) / sampleCount));
+}
+
+// Single canonical evidence rule for audio-loss camera vetoes.
+// Physics: when wire headroom fits the base camera and no queue/playout
+// congestion is present, cutting a 24k camera does not cure random packet
+// loss. Veto an already-flowing base camera only when loss is statistically
+// significant for its sample size (or consecutive intervals) OR when a
+// capacity/queue signal shows video actually competes with voice.
+export function evaluateAudioLossCameraVeto({
+  activeFlowing = false,
+  transportOk = false,
+  localHealthy = false,
+  concealmentOk = false,
+  wireOk = false,
+  sendQueuePressure = false,
+  queuePressure = false,
+  receiveLossRatio = null,
+  receiveSampleCount = 0,
+  receivePressure = false,
+  receiveUncertain = false,
+  highReceiveLossTicks = 0,
+  remoteLoss = null,
+  remoteSampleCount = 50,
+  elevatedRemoteReports = 0,
+  videoLoss = null,
+  deliveryMeasured = false,
+  deliveryRatio = null,
+  deliverySampleCount = 0,
+  lowDeliveryTicks = 0,
+  handoverWindow = false,
+  handoverDeliveryRatio = null,
+  handoverDeliveryCount = 0,
+}) {
+  const capacityCompeting = !wireOk || !!sendQueuePressure || !!queuePressure;
+  const eligible = !!activeFlowing && !!transportOk && !!localHealthy && !!concealmentOk && !capacityCompeting;
+
+  // Moderate <=8% one-way receive loss with healthy playout does not veto
+  // the flowing base picture; >8% receive loss remains significant.
+  const receiveBound = 0.08;
+  const receiveSignificant = !!receivePressure && (
+    receiveUncertain ||
+    receiveLossRatio === null ||
+    receiveLossRatio > receiveBound
+  );
+
+  const validRemote = Number.isFinite(remoteLoss) && remoteLoss >= 0 && remoteLoss <= 1;
+  const effectiveRemoteTicks = Math.max(1, Number.isInteger(elevatedRemoteReports) ? elevatedRemoteReports : 1);
+  const remoteBound = randomLossUpperBound(Math.max(10, remoteSampleCount) * effectiveRemoteTicks);
+  const remoteSignificant = !validRemote || (remoteLoss >= 0.08 && remoteLoss > remoteBound);
+
+  const deliveryBound = lowDeliveryTicks >= 2
+    ? 0.08
+    : randomLossUpperBound(Math.max(10, deliverySampleCount || 38));
+  const primaryDeliveryOk = deliveryMeasured && Number.isFinite(deliveryRatio) &&
+    (1 - deliveryRatio) <= deliveryBound;
+  const handoverDeliveryOk = handoverWindow && !deliveryMeasured &&
+    Number.isFinite(handoverDeliveryRatio) && handoverDeliveryCount >= 12 &&
+    (1 - handoverDeliveryRatio) <= randomLossUpperBound(handoverDeliveryCount);
+  const deliveryOk = primaryDeliveryOk || handoverDeliveryOk;
+
+  // Multi-axis corroboration: two independent loss axes exceeding their
+  // baseline simultaneously (e.g. receive >8% + uplink <92%, remote >=8% +
+  // uplink <92%, or remote >=8% + video >=15%) have joint p < 0.02 under
+  // benign 5% random loss and indicate real path degradation.
+  const receiveElevated = !!receivePressure && receiveLossRatio !== null && receiveLossRatio > 0.08;
+  const remoteElevated = validRemote && remoteLoss >= 0.08;
+  const deliveryElevated = deliveryMeasured && Number.isFinite(deliveryRatio) && deliveryRatio < 0.92;
+  const videoElevated = Number.isFinite(videoLoss) && videoLoss >= 0.15;
+  const corroborated =
+    (receiveElevated && deliveryElevated) ||
+    (receiveElevated && remoteElevated) ||
+    (remoteElevated && deliveryElevated) ||
+    (remoteElevated && videoElevated);
+
+  const shouldVeto = !eligible || receiveSignificant || remoteSignificant || !deliveryOk || corroborated;
+  return {
+    eligible,
+    capacityCompeting,
+    receiveBound,
+    remoteBound,
+    deliveryBound,
+    receiveSignificant,
+    remoteSignificant,
+    deliveryOk,
+    corroborated,
+    shouldVeto,
+    retainBase: !shouldVeto,
+  };
+}
+
 export function evaluateSpeechQuorum({
   transportOk, localHealthy, receiveLossRatio, receivePressure, receiveUncertain,
   concealmentOk, startupConcealmentHold, remoteLoss, remoteEcho, severeLossTicks,
@@ -603,6 +702,7 @@ export function observeSpeech(previous, raw) {
   let severeSince = reset ? null : previous.severeSince;
   let zeroReports = reset ? 0 : previous.zeroReports ?? 0;
   let severeReports = reset ? 0 : previous.severeReports ?? 0;
+  let elevatedReports = reset ? 0 : previous.elevatedReports ?? 0;
   let remoteCollapse = reset ? false : previous.remoteCollapse === true;
   let directionalSerial = reset ? null : previous.directionalSerial ?? null;
   let directionalSevere = reset ? 0 : previous.directionalSevere ?? 0;
@@ -618,6 +718,7 @@ export function observeSpeech(previous, raw) {
     // unit after three independent zero reports. Never round a loss away.
     zeroReports = raw.loss === 0 ? Math.min(3, zeroReports + 1) : 0;
     if (zeroReports === 3 && loss < 0.5 / 256) loss = 0;
+    elevatedReports = raw.loss >= 0.08 ? Math.min(10, elevatedReports + 1) : 0;
     severeSince = raw.loss > 0.15 ? (severeSince ?? raw.now) : null;
     collapseSample = raw.loss;
   }
@@ -653,7 +754,7 @@ export function observeSpeech(previous, raw) {
     if (severeReports >= 3 || (collapseSample > 0.15 && raw.queuePressure === true)) remoteCollapse = true;
     else if (zeroReports >= 3 || directionalZero >= 3) { remoteCollapse = false; directionalCollapse = false; }
   }
-  return { pairId: raw.pairId, sender: raw.audioSender, repair: raw.repair, loss, severeSince, zeroReports, severeReports, remoteCollapse, directionalSerial, directionalSevere, directionalZero, directionalCollapse, echoSevereTicks };
+  return { pairId: raw.pairId, sender: raw.audioSender, repair: raw.repair, loss, severeSince, zeroReports, severeReports, elevatedReports, remoteCollapse, directionalSerial, directionalSevere, directionalZero, directionalCollapse, echoSevereTicks };
 }
 
 // Promotion needs headroom for the complete wire cost of the candidate tier.

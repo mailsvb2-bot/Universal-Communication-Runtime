@@ -2629,7 +2629,7 @@ function ucrStartNativeRtpHealth(pc){
   let sparseVideoLossHold=null,sparseVideoLossUsed=false;
   let speechBoundaryState=null;
   let tcpPause=null;
-  let floorPause=null,constrainedFloorOwner=null,verifiedReceiptHoldRepair=null,canonicalReturnSince=0,canonicalWireLowSince=0,canonicalWireLowTicks=0,verificationBoundActive=false,canonicalOwnerSender=null,canonicalOwnerTrack=null,canonicalLastVeto=null;
+  let floorPause=null,constrainedFloorOwner=null,verifiedReceiptHoldRepair=null,canonicalReturnSince=0,canonicalWireLowSince=0,canonicalWireLowTicks=0,verificationBoundActive=false,canonicalOwnerSender=null,canonicalOwnerTrack=null,canonicalLastVeto=null,lowDeliveryTicks=0,highReceiveLossTicks=0;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
   const mediaApplier=new mediaArbiter.MediaApplier();
   const frameRecoveryState={lastAt:0,count:0,lastReason:null};
@@ -4485,7 +4485,47 @@ function ucrStartNativeRtpHealth(pc){
     if(verifiedReceiptGap&&constrainedKeep)verifiedReceiptHoldRepair=repaired;
     const constrainedHold=constrainedReturn||constrainedKeep;
     const canonicalBase=verifiedGap||receiveInterruption||boundaryLossHold||canonicalBaseHold||resumeFloor||!!constrainedHold||(canonicalReturn&&outboundLevel>0);
-    const basePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBase||startupConcealmentBase||decisionContextHold;
+    const existingBasePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBase||startupConcealmentBase||decisionContextHold;
+    const sendQueuePressure=!!cur.sendQueue&&cur.sendQueue.state!=="normal";
+    const canonicalHandoverWindow=!!repaired&&repaired.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=1000;
+    const rawPubMotion=receipt?.publisherMotion;
+    const handoverPubValid=canonicalHandoverWindow&&!!rawPubMotion&&Number.isFinite(rawPubMotion.at)&&
+      rawPubMotion.at<=now&&now-rawPubMotion.at<=450&&
+      Number.isInteger(rawPubMotion.sent)&&rawPubMotion.sent>=12&&
+      Number.isInteger(rawPubMotion.received)&&rawPubMotion.received>=0&&rawPubMotion.received<=rawPubMotion.sent;
+    const lossEvidenceTransportOk=canonicalTransportOk||(canonicalVeto==="decision-context"&&routeContext.absenceOnly&&canonicalConnected&&routeContext.pairOk);
+    if(health.pairChanged||!cur.audioSender||cur.audioSender!==prev?.audioSender){lowDeliveryTicks=0;highReceiveLossTicks=0;}
+    if(canonicalDeliveryMeasured){lowDeliveryTicks=canonicalDeliveryRatio<0.92?Math.min(10,lowDeliveryTicks+1):0;}
+    if(canonicalRecvRatio!==null){highReceiveLossTicks=health.audio.lossPressure&&canonicalRecvRatio>0.08?Math.min(10,highReceiveLossTicks+1):0;}
+    const lossEvidenceVeto=mediaArbiter.evaluateAudioLossCameraVeto({
+      activeFlowing:canonicalFlowing,
+      transportOk:lossEvidenceTransportOk,
+      localHealthy:signals.localAudioHealthy||startupUnmeasuredPlayout,
+      concealmentOk:canonicalConcealmentOk||startupConcealmentHold||startupUnmeasuredPlayout,
+      wireOk:health.voice.measuredWireBps>0&&validBwe&&mediaArbiter.evaluateBaseCameraWire({
+        bwe,voiceReserveBps:baseVoiceReserve,cameraBps:startupCameraBps,active:false,speechHealthy:false,
+      }).ok,
+      sendQueuePressure,
+      queuePressure:health.audio.queuePressure,
+      receiveLossRatio:canonicalRecvRatio,
+      receiveSampleCount:canonicalRecv?.exact?(canonicalRecv.received+canonicalRecv.lost):0,
+      receivePressure:health.audio.lossPressure,
+      receiveUncertain:health.audio.lossUncertain,
+      highReceiveLossTicks,
+      remoteLoss:canonicalLoss,
+      remoteSampleCount:Math.max(10,Math.round(1000/Math.max(10,packetMs||20))),
+      elevatedRemoteReports:speechHistory?.elevatedReports??0,
+      videoLoss:cur.vRemoteLoss,
+      deliveryMeasured:canonicalDeliveryMeasured,
+      deliveryRatio:canonicalDeliveryRatio,
+      deliverySampleCount:canonicalDeliverySample?.sent??0,
+      lowDeliveryTicks,
+      handoverWindow:canonicalHandoverWindow,
+      handoverDeliveryRatio:handoverPubValid?rawPubMotion.received/rawPubMotion.sent:null,
+      handoverDeliveryCount:handoverPubValid?rawPubMotion.sent:0,
+    });
+    const nonCongestiveLossHold=!existingBasePicture&&(outboundLevel>0||target===0)&&lossEvidenceVeto.retainBase;
+    const basePicture=existingBasePicture||nonCongestiveLossHold;
     if(basePicture)target=1;
     else if(canonicalReturn&&target<1)target=1;
     else if(voiceFirstPicture&&outboundLevel>0)target=0;
@@ -4913,8 +4953,8 @@ function ucrStartNativeRtpHealth(pc){
       (diagnosticVeto&&diagnosticVeto!=="camera-owner"?diagnosticVeto:
         speechCarriesBase?"return-window":(canonicalLastVeto??"base-veto")):legacyArbiterReason;
     const floorHeld=canonicalBaseHold&&target===1&&!canonicalWireRawOk;
-    health.quality.cameraArbiter={mode:managed?decision.mode:null,signals,action:(resumeFloor||constrainedReturn)&&target===1?"return":arbiterHoldBase||floorHeld||boundaryLossHold||receiveInterruption||verifiedGap?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
-      reason:voiceStarved?"speech-starved":slideMode?"slide-mode":speechRecoveryBlocked?"speech-recovery":constrainedReturn&&target===1?"return-constrained-floor":verifiedReceiptGap&&constrainedHold&&target===1?"hold-verified-receipt-gap":constrainedHold&&target===1?"hold-constrained-continuity":verifiedGap?"hold-verified-gap":receiveInterruption?"hold-receive-interruption":boundaryLossHold?(matchedReportGap?"hold-report-gap":"hold-loss-boundary"):resumeFloor&&target===1?"resume-floor":floorHeld&&!arbiterHoldBase?"hold-wire-dip":honestArbiterReason,
+    health.quality.cameraArbiter={mode:managed?decision.mode:null,signals,action:(resumeFloor||constrainedReturn)&&target===1?"return":arbiterHoldBase||floorHeld||boundaryLossHold||nonCongestiveLossHold||receiveInterruption||verifiedGap?"hold":(quality===0&&target>=1&&!basePicture)?"return":target>0?"allow":"drop",
+      reason:voiceStarved?"speech-starved":slideMode?"slide-mode":speechRecoveryBlocked?"speech-recovery":constrainedReturn&&target===1?"return-constrained-floor":verifiedReceiptGap&&constrainedHold&&target===1?"hold-verified-receipt-gap":constrainedHold&&target===1?"hold-constrained-continuity":verifiedGap?"hold-verified-gap":receiveInterruption?"hold-receive-interruption":boundaryLossHold?(matchedReportGap?"hold-report-gap":"hold-loss-boundary"):nonCongestiveLossHold?"hold-non-congestive-loss":resumeFloor&&target===1?"resume-floor":floorHeld&&!arbiterHoldBase?"hold-wire-dip":honestArbiterReason,
       completeInterval:!!(boundaryLossHold&&matchedReportGap&&completeInterval),
       postRepairCheck:!!(boundaryLossHold&&postRepairCheck),receiveEdge:!!(boundaryLossHold&&receiveEdge),
       duplexAnchor:!!priorDuplex,duplexCurrent:!!sameDuplex,openGap:!!openGap,sendConfirmed:!!sendingWell,
