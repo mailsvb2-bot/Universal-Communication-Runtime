@@ -5,6 +5,17 @@ export const Mode = Object.freeze({
   SLIDE: "SLIDE_1FPS", BASE: "BASE_24K", HD: "ADAPTIVE_HD",
 });
 
+// Local GCC and the fresh SFU downstream ceiling describe different legs.
+// A positive remote ceiling never overrides an explicitly zero local estimate.
+// Unknown is distinct from zero; receipt freshness is enforced at ingestion.
+export function effectivePathBwe(localBwe, receipt) {
+  const local = Number.isFinite(localBwe) && localBwe >= 0 ? localBwe : null;
+  const cap = receipt?.downlinkCongestion?.capBps;
+  const remote = Number.isFinite(cap) && cap > 0 ? cap : null;
+  if (local !== null && remote !== null) return Math.min(local, remote);
+  return local ?? remote;
+}
+
 export function evaluateExtremeCondition({
   callActive = true, routeAlive = true, silenceDurationMs = 0, bwe = null,
   localAudioHealthy = true, smoothedSpeechLoss = 0,
@@ -227,7 +238,7 @@ export function readPublisherReport({receipt, now, routeSince = 0, remoteLoss, f
     sameEpoch(rrWrite) && currentClock(rrWrite) && rrWrite.merged / 256 === remoteLoss;
   const matchedWrite = currentWrite && remoteLoss < 0.08;
   const directWrite = matchedWrite && rrWrite.heldSerial === 0 && rrWrite.raw === rrWrite.merged;
-  const mixedAnchor = receipt?.version === 8 && !rrWrite && !!mixed && exact && remoteLoss < 0.05 &&
+  const mixedAnchor = receipt?.version >= 8 && !rrWrite && !!mixed && exact && remoteLoss < 0.05 &&
     mixed.raw === mixed.merged && mixed.raw / 256 === remoteLoss && mixed.heldSerial === 0 &&
     serial(mixed.reportSerial) && mixed.reportSerial > 0 && fraction(mixed.raw) &&
     typeof receipt.publisherGeneration === "bigint" && typeof receipt.publisherEpoch === "bigint" &&
@@ -300,7 +311,7 @@ export function advancePublisherFloor({previous, previousAt, now, scope, receipt
   const independentWindow = disjoint && !rrWrite && !mixed && receipt?.version >= 7 &&
     previous.sent >= 30 && remoteFresh && !remoteEcho &&
     remoteLoss !== null && remoteLoss < 0.08 && videoFresh;
-  const stableHeldPool = sameFloor && receipt?.version === 8 && rrWrite.heldSerial > 0 &&
+  const stableHeldPool = sameFloor && receipt?.version >= 8 && rrWrite.heldSerial > 0 &&
     rrWrite.heldSerial === previous.heldSerial && rrWrite.raw === previous.raw &&
     rrWrite.merged === previous.merged && Number.isInteger(rrWrite.raw) &&
     rrWrite.raw >= 0 && rrWrite.raw < rrWrite.merged && rrWrite.merged < 0.08 * 256 &&
@@ -511,7 +522,7 @@ export function evaluateHeldDownlinkRecovery({
   receipt, now, remoteLoss, remoteFresh, remoteEcho, firstAdverse, severeLossTicks,
   localReceiveRatio, localHealthy, publisherCurrent, routeCurrent, videoLoss,
 }) {
-  if (receipt?.version !== 8 || !routeCurrent || !remoteFresh || remoteEcho ||
+  if (!(receipt?.version >= 8) || !routeCurrent || !remoteFresh || remoteEcho ||
       !firstAdverse || severeLossTicks !== 1 || !localHealthy || localReceiveRatio !== 0 ||
       !publisherCurrent || videoLoss !== 0 || !Number.isFinite(remoteLoss) ||
       remoteLoss < 0.08 || remoteLoss >= 0.25) return false;
@@ -593,14 +604,24 @@ export function selectVoicePacketization({
 export function stepVoicePacketization(previous, inputs) {
   const { currentPtime = 20, now, bwe, opusBps = 24000, overheadBytes, transportHeaderBytes = VOICE_HEADER_BYTES } = inputs;
   const { targetPtime, reason } = selectVoicePacketization(inputs);
-  const same = previous && previous.targetPtime === targetPtime && previous.reason === reason &&
-    previous.currentPtime === currentPtime && now > previous.at && now - previous.at <= 3000;
+  const shared = reason === "clean-hd-amortization";
+  const prevWireUp = !!inputs.audioOnly && previous && previous.targetPtime > previous.currentPtime &&
+    previous.reason !== "clean-hd-amortization" && targetPtime > currentPtime && !shared;
+  const same = previous && previous.currentPtime === currentPtime &&
+    now > previous.at && now - previous.at <= 3000 &&
+    ((previous.targetPtime === targetPtime && previous.reason === reason) || prevWireUp);
   const state = { at: now, currentPtime, targetPtime, reason,
     since: same ? previous.since : now, ticks: same ? previous.ticks + 1 : 1 };
-  const shared = reason === "clean-hd-amortization";
-  const neededTicks = reason === "remote-downlink-collapse" ? 1 : (shared ? 4 : 2);
+  const overheadMarginBps = Number.isFinite(overheadBytes) && overheadBytes >= 0
+    ? Math.round(computeVoiceWireBps(0, overheadBytes, currentPtime, transportHeaderBytes) * 0.1) : 0;
+  const wireOverflow = !!inputs.audioOnly && !shared && Number.isFinite(bwe) && bwe > 0 &&
+    Number.isFinite(overheadBytes) && overheadBytes >= 0 &&
+    Number.isFinite(opusBps) && opusBps > 0 &&
+    computeVoiceWireBps(opusBps, overheadBytes, currentPtime, transportHeaderBytes) > bwe - overheadMarginBps;
+  const urgentDrain = reason === "remote-downlink-collapse";
+  const neededTicks = (urgentDrain || wireOverflow) ? 1 : (shared ? 4 : 2);
   if (targetPtime > currentPtime && state.ticks >= neededTicks)
-    return { state, apply: targetPtime, reason: reason === "remote-downlink-collapse" ? reason : (shared ? "shared-video-budget" : "wire-budget") };
+    return { state, apply: targetPtime, reason: urgentDrain ? reason : (shared ? "shared-video-budget" : "wire-budget") };
   if (targetPtime < currentPtime) {
     // Audio-only 60 ms is collapse protection: never snap 60->20 ms in one tick
     // on residual EWMA loss/queue pressure (triples wire overhead and re-floods
@@ -1533,6 +1554,7 @@ export {
 } from "./video_controller.js";
 export {
   RecoveryController,
+  hasFreshAuthenticatedMedia,
   RecoveryLayer,
   DEFAULT_LAYER_LIMITS,
   ESCALATION_CHAIN,
@@ -1658,6 +1680,18 @@ export function stepTierProbeSchedule(state, event) {
     next.failRttMs = null;
     next.clearTicks = 0;
     return next;
+  }
+  if (reason === "wire-protective-stop") {
+    // A confirmed emergency audio-only transition must use the same probe
+    // lifecycle as the sampled camera owner. Non-probe protection isn't a
+    // failed probe; the next attempt remains subject to fresh speech/path/
+    // capacity checks. If an actual active probe overflowed, retain backoff.
+    const stopped = event?.wasProbing === true
+      ? stepTierProbeSchedule(prev, { reason: "probe-failed", now,
+        bwe: event.bwe, peakRttMs: event.peakRttMs })
+      : prev;
+    return stepTierProbeSchedule(stopped, { reason: "enter-audio-only", now,
+      nonFailureStop: event?.wasProbing !== true });
   }
   if (reason === "enter-audio-only") {
     next.lastAudioOnlyAt = now;

@@ -22,6 +22,16 @@ use ucr_webrtc::{
     set_rtp_routes, webrtc_offer_id,
 };
 
+struct ChildGuard(Option<std::process::Child>);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 fn session(side: u64, peer_count: u64) -> SessionId {
     assert!(side < peer_count);
     SessionId::from_opaque(OpaqueId::new(format!("stress-test-{side}")).unwrap())
@@ -137,15 +147,6 @@ fn chromium_clients_survive_manual_stress_scenario() {
         }
     });
 
-    struct ChildGuard(Option<std::process::Child>);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            if let Some(mut child) = self.0.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-    }
     let mut child_guard = ChildGuard(Some(
         Command::new("python3")
             .arg("../../tools/rtp_stress_suite.py")

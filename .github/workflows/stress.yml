@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       scenarios:
-        description: Comma-separated scenarios (soak,metro-blackout,route-flapping,bursty-loss,vpn-like,conference,weak-device) or 'all'
+        description: Comma-separated scenarios (soak,metro-blackout,route-flapping,bursty-loss,queue-bottleneck,vpn-like,conference,weak-device) or 'all'
         type: string
         default: all
       soak_minutes:
@@ -116,6 +116,8 @@ jobs:
             timeout_minutes: 25
           - scenario: bursty-loss
             timeout_minutes: 20
+          - scenario: queue-bottleneck
+            timeout_minutes: 20
           - scenario: vpn-like
             timeout_minutes: 20
           - scenario: conference
@@ -187,6 +189,7 @@ jobs:
           set -euo pipefail
           export PYTHONPATH="$RUNNER_TEMP/driver"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          python3 tools/check_stress_trace_browser.py
           mkdir -p "$RUNNER_TEMP/stress-evidence"
           export UCR_STRESS_OUTPUT="$RUNNER_TEMP/stress-evidence/${{ matrix.scenario }}.json"
           cargo test --locked -p ucr-webrtc --features experimental-native-rtp \

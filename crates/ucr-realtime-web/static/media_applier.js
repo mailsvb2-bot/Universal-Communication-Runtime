@@ -232,7 +232,6 @@ export async function applySenderEncoding(sender, spec, opts = {}) {
   try {
     await sender.setParameters(params);
     recordSetParametersChurn(sender, { usedFallback: false, failed: false });
-    try { console.warn("GB68SP " + JSON.stringify({ t: Math.round(performance.now()), kind: sender?.track?.kind, desired: desiredPerLayer, deg: degradationPreference })); } catch {}
     if (stats) stats.applied++;
     return {
       status: "applied",

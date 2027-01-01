@@ -3,6 +3,11 @@ control-churn guard, and workflow configuration.
 """
 
 import ast
+import contextlib
+import io
+import json
+import tempfile
+import time
 from pathlib import Path
 import socket
 import struct
@@ -28,6 +33,7 @@ from tools.rtp_stress_suite import (
     METRO_BLACKOUT_DURATIONS_S,
     PLAYOUT_RATIO_MIN,
     SCENARIOS,
+    _preserve_failure_evidence,
 )
 
 
@@ -211,9 +217,31 @@ class StressImpairmentTests(unittest.TestCase):
             entry["scenario"]
             for entry in wf["jobs"]["stress-matrix"]["strategy"]["matrix"]["include"]
         ]
-        # Note: stress.yml is not auto-edited here; queue-bottleneck is pending manual matrix addition.
-        self.assertTrue(set(matrix_scenarios).issubset(set(SCENARIOS)))
-        self.assertIn("queue-bottleneck", SCENARIOS)
+        # 'all' must cover each supported scenario exactly once, including
+        # the queue-congestion test that exercises end-to-end voice protection.
+        self.assertCountEqual(matrix_scenarios, SCENARIOS)
+        self.assertEqual(len(matrix_scenarios), len(SCENARIOS))
+        self.assertIn("queue-bottleneck", inputs["scenarios"]["description"])
+
+    def test_sampler_failure_preserves_evidence_and_still_fails(self):
+        class Page:
+            def evaluate(self, _):
+                return {"recovery": {"peerRebuilds": 1}, "controls": None, "trace": {"events": [], "dropped": 0}}
+        class Missing:
+            def evaluate(self, _):
+                raise RuntimeError("private-error")
+        summary = {"passed": False, "violations": []}
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "summary.json"
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "stress peer retired"):
+                with _preserve_failure_evidence([Page(), Missing()], summary, time.monotonic(), target):
+                    raise RuntimeError("stress peer retired during sampling")
+            data = json.loads(target.read_text())
+        self.assertFalse(data["passed"])
+        self.assertEqual(data["violations"], ["peer-retired-during-sampling"])
+        self.assertEqual(data["early_failure_evidence"][0]["recovery"]["peerRebuilds"], 1)
+        self.assertEqual(data["early_failure_evidence"][1], {"peer": 1, "available": False})
+        self.assertNotIn("private-error", json.dumps(data))
 
     def test_full_packet_metering_includes_ip_udp_headers(self):
         imp = BurstyLossAndBandwidthImpairment(

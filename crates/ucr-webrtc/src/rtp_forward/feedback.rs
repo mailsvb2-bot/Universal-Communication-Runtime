@@ -2311,6 +2311,111 @@ fn record_mixed_downlink_diagnostics(
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
+fn min_downlink_congestion(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    now: u64,
+) -> Option<crate::e2ee_bridge::DownlinkCongestionEstimate> {
+    let subscribers: Vec<(String, Arc<RtpEndpoint>)> = {
+        let routes = ROUTES.lock().ok()?;
+        let snapshot = routes.get(id)?;
+        if !snapshot
+            .publisher
+            .upgrade()
+            .is_some_and(|p| Arc::ptr_eq(&p, publisher))
+        {
+            return None;
+        }
+        snapshot
+            .audio
+            .iter()
+            .filter_map(|(sub, weak)| Some((sub.clone(), weak.upgrade()?)))
+            .collect()
+    };
+    let mut worst: Option<crate::e2ee_bridge::DownlinkCongestionEstimate> = None;
+    for (subscriber, receiver) in subscribers {
+        if !route_allowed(id, publisher, &subscriber, &receiver, RtpRouteKind::Audio) {
+            continue;
+        }
+        let Some(stamp) = receiver.audio_history.lock().ok().and_then(|history| {
+            let s = history.stamp(publisher, &receiver);
+            valid_history_leg(
+                &history,
+                (id, publisher),
+                (&subscriber, &receiver),
+                RtpRouteKind::Audio,
+                s,
+            )
+            .then_some(s)
+        }) else {
+            continue;
+        };
+        let Some(est) = receiver
+            .twcc
+            .as_ref()
+            .and_then(|l| l.lock().ok())
+            .and_then(|l| l.congestion.snapshot((stamp.generations, stamp.epoch), now))
+        else {
+            continue;
+        };
+        worst = Some(match worst {
+            None => est,
+            Some(prev) => crate::e2ee_bridge::DownlinkCongestionEstimate {
+                cap_bps: prev.cap_bps.min(est.cap_bps),
+                queue_delay_ms: prev.queue_delay_ms.max(est.queue_delay_ms),
+                loss_fraction: prev.loss_fraction.max(est.loss_fraction),
+            },
+        });
+    }
+    worst
+}
+
+fn scope_coherent(
+    scope: Option<&AudioReceiptScope>,
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    motion_revision: u64,
+    id_epoch: (u64, u64),
+    transmitted_ok: bool,
+    downlink: Option<&AudioDownlinkObservation>,
+) -> bool {
+    scope.is_some_and(|scope| {
+        scope.stream_revision == motion_revision
+            && scope.stamp.generations.0 == id_epoch.0
+            && scope.stamp.epoch.0 == id_epoch.1
+            && scope.current(id, publisher)
+            && transmitted_ok
+            && downlink.is_none_or(|row| scope.matches(&row.receiver, row.stamp))
+    })
+}
+
+fn maybe_upgrade_mixed_twcc(
+    id: &str,
+    publisher: &Arc<RtpEndpoint>,
+    mode: u8,
+    allow_twcc: bool,
+    transmitted: Option<&AudioReportObservation>,
+    now: u64,
+    downstream: &mut Result<AudioDownlinkObservation, AudioDownlinkUnavailable>,
+) {
+    if mode >= 6
+        && allow_twcc
+        && matches!(
+            *downstream,
+            Err(AudioDownlinkUnavailable::NoReport | AudioDownlinkUnavailable::Binding)
+        )
+        && transmitted.as_ref().is_some_and(|row| {
+            matches!(row.interval, PublisherReportInterval::Mixed { .. })
+                && row.report.held_serial == 0
+                && row.report.raw == row.report.merged
+        })
+        && let Some(proof) = direct_audio_twcc_observation(id, publisher, now)
+    {
+        RTP_TWCC_MIXED_PROOF.fetch_add(1, Ordering::Relaxed);
+        *downstream = Ok(proof);
+    }
+}
+
 pub(super) fn audio_receipt_provenance_with_twcc(
     id: &str,
     publisher: &Arc<RtpEndpoint>,
@@ -2327,22 +2432,15 @@ pub(super) fn audio_receipt_provenance_with_twcc(
         .then(|| transmitted_audio_provenance(id, publisher, now))
         .flatten();
     let mut downstream = direct_audio_observation_checked(id, publisher, now);
-    if mode >= 6
-        && allow_twcc
-        && matches!(
-            downstream,
-            Err(AudioDownlinkUnavailable::NoReport | AudioDownlinkUnavailable::Binding)
-        )
-        && transmitted.as_ref().is_some_and(|row| {
-            matches!(row.interval, PublisherReportInterval::Mixed { .. })
-                && row.report.held_serial == 0
-                && row.report.raw == row.report.merged
-        })
-        && let Some(proof) = direct_audio_twcc_observation(id, publisher, now)
-    {
-        RTP_TWCC_MIXED_PROOF.fetch_add(1, Ordering::Relaxed);
-        downstream = Ok(proof);
-    }
+    maybe_upgrade_mixed_twcc(
+        id,
+        publisher,
+        mode,
+        allow_twcc,
+        transmitted.as_ref(),
+        now,
+        &mut downstream,
+    );
     let downlink = downstream.as_ref().ok();
     // Two individually valid reads can straddle a subscriber/transport
     // replacement. Never certify a mixed write with downstream counts
@@ -2374,6 +2472,9 @@ pub(super) fn audio_receipt_provenance_with_twcc(
     } else {
         None
     };
+    let downlink_congestion = (mode >= 9)
+        .then(|| min_downlink_congestion(id, publisher, now))
+        .flatten();
     let recovery = (mode >= 8 && allow_twcc)
         .then(|| {
             direct_audio_recovery_observation(
@@ -2392,35 +2493,37 @@ pub(super) fn audio_receipt_provenance_with_twcc(
     let publisher_motion = (mode >= 7)
         .then(|| current_publisher_motion(publisher, motion_revision, (generation, epoch), now))
         .flatten();
-    let coherent = scope.as_ref().is_some_and(|scope| {
-        scope.stream_revision == motion_revision
-            && scope.stamp.generations.0 == generation
-            && scope.stamp.epoch.0 == epoch
-            && scope.current(id, publisher)
-            && transmitted
+    let coherent = scope_coherent(
+        scope.as_ref(),
+        id,
+        publisher,
+        motion_revision,
+        (generation, epoch),
+        scope.as_ref().is_some_and(|sc| {
+            transmitted
                 .as_ref()
-                .is_none_or(|row| scope.matches(&row.receiver, row.stamp))
-            && downlink.is_none_or(|row| scope.matches(&row.receiver, row.stamp))
-    });
+                .is_none_or(|row| sc.matches(&row.receiver, row.stamp))
+        }),
+        downlink,
+    );
     crate::e2ee_bridge::AudioReceiptProvenance {
         generation,
         epoch,
-        downlink: if coherent {
-            downlink.map(|row| (row.fraction, row.age_ms))
-        } else {
-            None
-        },
+        downlink: coherent
+            .then(|| downlink.map(|row| (row.fraction, row.age_ms)))
+            .flatten(),
         downlink_serial: if coherent {
             downlink.map_or(0, |row| row.serial)
         } else {
             0
         },
-        merge: if coherent { merge } else { None },
-        mixed: if coherent { mixed } else { None },
-        audio_interval: if coherent { exact_audio_interval } else { None },
+        merge: coherent.then_some(merge).flatten(),
+        mixed: coherent.then_some(mixed).flatten(),
+        audio_interval: coherent.then_some(exact_audio_interval).flatten(),
         publisher_motion,
-        downlink_recovery: if coherent { recovery } else { None },
-        video: if coherent { video } else { None },
+        downlink_recovery: coherent.then_some(recovery).flatten(),
+        downlink_congestion: coherent.then_some(downlink_congestion).flatten(),
+        video: coherent.then_some(video).flatten(),
     }
 }
 
@@ -2455,7 +2558,7 @@ pub(super) async fn relay_subscriber_loss(
         if let Some(ref mut receipts) = receipts {
             let mode = receipts.mode();
             let proof_only = !periodic && mode >= 4;
-            if proof_only || (periodic && ((2..=8).contains(&mode) || (mode == 1 && ticks == 0))) {
+            if proof_only || (periodic && ((2..=9).contains(&mode) || (mode == 1 && ticks == 0))) {
                 if periodic {
                     sample = sample.wrapping_add(1);
                 }

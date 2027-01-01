@@ -1,5 +1,7 @@
 // Unit tests for the opt-in, content-free control-churn guard hook (Scenario 8).
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
 import {
   CONTROL_CHURN_BOUNDS,
   MediaApplier,
@@ -33,7 +35,13 @@ delete globalThis.__ucrControlChurnCounters;
 {
   const applier = new MediaApplier();
   const sender = makeSender("video", [{ active: true, maxBitrate: 50000, maxFramerate: 10 }]);
-  await applier.applyCamera(sender, { active: true, maxBitrate: 80000, maxFramerate: 15, priority: "low" });
+  const warnings = [];
+  const warn = console.warn;
+  try {
+    console.warn = (...args) => warnings.push(args);
+    await applier.applyCamera(sender, { active: true, maxBitrate: 80000, maxFramerate: 15, priority: "low" });
+  } finally { console.warn = warn; }
+  assert.deepEqual(warnings, [], "production encoder updates must not emit debug trace");
   requestFrameRecovery({ senders: [sender], state: {}, now: 1000 });
   assert.equal(getControlChurnCounters(), null, "guard must be OFF by default");
   assert.equal(globalThis.__ucrControlChurnCounters, undefined, "no counters allocated when OFF");
@@ -111,5 +119,59 @@ assert.ok(CONTROL_CHURN_BOUNDS.steadySetParametersPerMin > 0);
 assert.ok(CONTROL_CHURN_BOUNDS.adversitySetParametersPerMin >= CONTROL_CHURN_BOUNDS.steadySetParametersPerMin);
 assert.ok(CONTROL_CHURN_BOUNDS.steadyKeyframesPerMin > 0);
 assert.ok(CONTROL_CHURN_BOUNDS.adversityKeyframesPerMin < 24, "must stay below 24/min 2.5s throttle ceiling");
+
+// 4. Actual disposable-browser stress trace: only bounded encoding controls,
+// no private IDs or payloads; the native result/rejection is unchanged.
+{
+  const source = fs.readFileSync(new URL("./rtp_stress_harness.js", import.meta.url), "utf8");
+  const start = source.indexOf("  const churnTraceLimit");
+  const end = source.indexOf("  const wasm =", start);
+  assert.ok(start >= 0 && end > start);
+  const marker = "never-serialize-this";
+  let calls = 0, reads = 0;
+  let nativePromise;
+  class MockSender {
+    track = { kind: "audio", id: marker };
+    getParameters() {
+      // Chromium binds setParameters to the latest *actual* get transaction.
+      return {transactionId: ++reads, encodings: [{ maxBitrate: 24000, ssrc: marker }]};
+    }
+    setParameters(params) {
+      calls++;
+      nativePromise = params.transactionId !== reads || params.reject
+        ? Promise.reject(new Error(params.reject ? "native error" : "stale transaction"))
+        : Promise.resolve(params);
+      return nativePromise;
+    }
+  }
+  const context = {
+    RTCRtpSender: MockSender,
+    performance: { now: () => 2000 },
+    window: { __ucrNativeRtpHealth: { quality: { audioCapBps: 24000 }, voice: { ptime: 20 }, audio: { queuePressure: true } } },
+  };
+  vm.runInNewContext(source.slice(start, end) + "\nthis.read=()=>({churnTrace,churnTraceDropped});", context);
+  const sender = new MockSender();
+  const params = sender.getParameters();
+  params.encodings[0].maxBitrate = 16000;
+  params.marker = marker;
+  const actual = sender.setParameters(params);
+  assert.equal(actual, nativePromise);
+  assert.equal(await actual, params);
+  assert.equal(reads, 1, "observation does not allocate/revoke a WebRTC transactionId");
+  assert.equal(context.read().churnTrace[0].before[0].maxBitrate, 24000);
+  assert.equal(context.read().churnTrace[0].after[0].maxBitrate, 16000);
+  assert.equal(context.read().churnTrace[0].prior_budget.queue, true);
+  assert.ok(!JSON.stringify(context.read()).includes(marker));
+  const rejected = sender.getParameters();
+  await assert.rejects(sender.setParameters({...rejected,reject:true}), /native error/);
+  const broken = sender.getParameters();
+  Object.defineProperty(broken,"encodings",{get(){throw Error("observer error");}});
+  assert.equal(await sender.setParameters(broken), broken);
+  for (let i=0;i<256;i++) await sender.setParameters(sender.getParameters());
+  assert.equal(context.read().churnTrace.length, 256);
+  assert.equal(context.read().churnTraceDropped, 3);
+  assert.equal(calls, 259);
+  assert.equal(reads, 259, "only caller-owned getParameters calls reached the browser");
+}
 
 console.log("ALL CONTROL-CHURN GUARD TESTS PASSED");

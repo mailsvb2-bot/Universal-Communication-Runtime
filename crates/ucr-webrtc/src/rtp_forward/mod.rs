@@ -67,7 +67,8 @@ use history::{
 };
 use twcc::{
     CompoundNackEvidence, TwccEntry, TwccLedger, observe_subscriber_twcc, serve_twcc_audio_repair,
-    serve_twcc_video_repair, twcc_audio_repair_enabled, twcc_enabled, write_subscriber_rtp,
+    serve_twcc_video_repair, twcc_audio_repair_enabled, twcc_enabled, twcc_video_repair_enabled,
+    write_subscriber_rtp,
 };
 
 /// Re-check canonical routing authority this often per publisher track.
@@ -740,6 +741,10 @@ fn now_ms() -> u64 {
     u64::try_from(EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+fn now_us() -> u64 {
+    u64::try_from(EPOCH.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
 fn key(session_id: &SessionId) -> String {
     session_id.as_opaque().as_str().to_owned()
 }
@@ -830,7 +835,27 @@ pub(crate) fn register_rtp_interceptors(
     // Must precede the report interceptor: it writes through this writer.
     registry.add(Box::new(DownlinkLossMergeBuilder(audio_feedback)));
     registry = webrtc::api::interceptor_registry::configure_rtcp_reports(registry);
-    webrtc::api::interceptor_registry::configure_twcc_receiver_only(registry, engine)
+    // Loop 1 (publisher -> SFU): register transport-wide-cc SDP feedback and
+    // header extension for Audio & Video with a 50 ms TWCC report interval
+    // (tightened from webrtc-rs's 100 ms default; libwebrtc uses 50–100 ms).
+    for codec in [RTPCodecType::Video, RTPCodecType::Audio] {
+        engine.register_feedback(
+            feedback(webrtc::rtp_transceiver::TYPE_RTCP_FB_TRANSPORT_CC, ""),
+            codec,
+        );
+        engine.register_header_extension(
+            webrtc::rtp_transceiver::rtp_codec::RTCRtpHeaderExtensionCapability {
+                uri: twcc::TWCC_URI.to_owned(),
+            },
+            codec,
+            None,
+        )?;
+    }
+    registry.add(Box::new(
+        webrtc::interceptor::twcc::receiver::Receiver::builder()
+            .with_interval(Duration::from_millis(50)),
+    ));
+    Ok(registry)
 }
 
 /// Adds sendrecv audio/video transceivers backed by forwarding tracks and
@@ -1132,7 +1157,10 @@ async fn serve_subscriber_rtcp(
         if wants_keyframe && endpoint_is_current(&subscriber, &endpoint) {
             relay_keyframe_request_to_publishers_of(&subscriber, &endpoint, kind).await;
         }
-        if !twcc_video_repairs.is_empty() && endpoint_is_current(&subscriber, &endpoint) {
+        if twcc_video_repair_enabled()
+            && !twcc_video_repairs.is_empty()
+            && endpoint_is_current(&subscriber, &endpoint)
+        {
             serve_twcc_video_repair(&subscriber, &endpoint, &twcc_video_repairs).await;
         }
         if twcc_audio_repair_enabled()

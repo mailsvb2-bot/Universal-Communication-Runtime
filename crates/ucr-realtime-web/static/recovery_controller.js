@@ -49,6 +49,25 @@ export const ESCALATION_CHAIN = Object.freeze({
   ]),
 });
 
+// Read the existing peer-scoped canonical sampler, not a second health
+// tracker or a global snapshot. Recent authenticated audio *and actual
+// playout* on a connected/consented transport protect a live call from an
+// opportunistic full rebuild. An explicit rebuild/authorization failure
+// remains governed by its existing owner, and absent/stale evidence is false.
+export function hasFreshAuthenticatedMedia(pc, now = Date.now()) {
+  if (!pc || pc.connectionState !== "connected" ||
+      !["connected", "completed"].includes(pc.iceConnectionState)) return false;
+  const h = pc.__ucrNativeHealth, a = h?.audio, last = h?.last;
+  const at = a?.playout?.lastPlayoutAt;
+  if (!a?.freshPlayout || a.recvStalled || !Number.isFinite(at) ||
+      !Number.isFinite(now) || now < at || now - at > 2500 ||
+      last?.dtls !== "connected" || last.pair !== "succeeded" ||
+      !Number.isFinite(last.consentAgeMs) || last.consentAgeMs < 0 ||
+      last.consentAgeMs + now - at > 6000 ||
+      !(last.openedAudioDelta > 0)) return false;
+  return true;
+}
+
 export class RecoveryController {
   constructor(limits = DEFAULT_LAYER_LIMITS) {
     this.limits = { ...DEFAULT_LAYER_LIMITS, ...limits };
