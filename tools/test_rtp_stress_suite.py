@@ -211,9 +211,11 @@ class StressImpairmentTests(unittest.TestCase):
             entry["scenario"]
             for entry in wf["jobs"]["stress-matrix"]["strategy"]["matrix"]["include"]
         ]
-        # Note: stress.yml is not auto-edited here; queue-bottleneck is pending manual matrix addition.
-        self.assertTrue(set(matrix_scenarios).issubset(set(SCENARIOS)))
-        self.assertIn("queue-bottleneck", SCENARIOS)
+        # 'all' must cover each supported scenario exactly once, including
+        # the queue-congestion test that exercises end-to-end voice protection.
+        self.assertCountEqual(matrix_scenarios, SCENARIOS)
+        self.assertEqual(len(matrix_scenarios), len(SCENARIOS))
+        self.assertIn("queue-bottleneck", inputs["scenarios"]["description"])
 
     def test_full_packet_metering_includes_ip_udp_headers(self):
         imp = BurstyLossAndBandwidthImpairment(
