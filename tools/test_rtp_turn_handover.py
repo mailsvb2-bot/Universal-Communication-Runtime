@@ -804,5 +804,73 @@ class IndependentHttpsAndRtpTests(unittest.TestCase):
         assert_https_code(pages, 204)
 
 
+class RecoveryPhaseBoundsTests(unittest.TestCase):
+    def setUp(self):
+        self.markers = dict(fault_begin=[1000,2000],fault_end=[1010,2010],
+                            access_begin=[1000,2000],access_end=[1010,2010],
+                            notify_begin=[1170,2170],notify_end=[1180,2180])
+        self.state = dict(baseline=[dict(t=1300,attempt=1,path=2,audioCounterGeneration=1),
+                                    dict(t=2300,attempt=1,path=2,audioCounterGeneration=1)],
+                          audio_ms=[100,100],video_ms=[200,200])
+        self.rows=[]
+        for base in (1000,2000):
+            samples=[dict(t=base+x,attempt=1,path=2,audioGeneration=1,receiverKey="private",
+                          ready=True,played=j,energy=j,openedAudio=j,camera=j,decoded=j,openedVideo=j)
+                     for j,x in enumerate((300,400,500))]
+            self.rows.append(dict(t=base+500,samples=samples))
+
+    def result(self):
+        from tools.rtp_turn_handover import recovery_phase_bounds
+        return recovery_phase_bounds(self.markers,self.state,self.rows,1,[0],[1,2])
+
+    def test_bounds_are_per_browser_not_cross_clock_and_privacy_safe(self):
+        result=self.result()
+        for row in result["directions"]:
+            self.assertEqual(row["authenticated_playout_observation_ms"],[390,400])
+            self.assertEqual(row["authenticated_render_observation_ms"],[490,500])
+            self.assertEqual(row["notification_ms"],[160,180])
+            self.assertEqual(row["continuity_confirmation_ms"],[490,500])
+        self.assertNotIn("private",json.dumps(result))
+        self.assertEqual(result["route_frame_provenance"],"not_established")
+
+    def test_no_proof_for_changed_receiver_generation_or_poll_gap(self):
+        for key,value in (("receiverKey","other"),("audioGeneration",2),("ready",False),
+                          ("t",1300),("attempt",2),("path",3)):
+            original=self.rows[0]["samples"][1][key]
+            self.rows[0]["samples"][1][key]=value
+            self.assertIsNone(self.result(),key)
+            self.rows[0]["samples"][1][key]=original
+
+    def test_unchanged_route_and_pre_access_progress_do_not_count(self):
+        from tools.rtp_turn_handover import recovery_phase_bounds
+        self.assertIsNone(recovery_phase_bounds(self.markers,self.state,self.rows,1,[0],[2,2]))
+        self.markers["access_end"]=[1350,2350]
+        self.assertIsNone(self.result())
+
+    def test_explicit_release_has_its_own_clock_but_configured_alternate_does_not(self):
+        for row in self.result()["directions"]:
+            self.assertIsNone(row["playout_since_fixture_release_ms"])
+            self.assertIsNone(row["render_since_fixture_release_ms"])
+        self.markers.update(explicit_release=True,access_begin=[1200,2200],access_end=[1210,2210])
+        for row in self.result()["directions"]:
+            self.assertEqual(row["playout_since_fixture_release_ms"],[190,200])
+            self.assertEqual(row["render_since_fixture_release_ms"],[290,300])
+
+    def test_parser_rejects_relabelled_provenance_and_reversed_bounds(self):
+        from tools.rtp_qoe_evidence import RECOVERY_PHASES, _recovery_phase_metrics
+        result=self.result()
+        def parse():
+            line="recovery_phase_bounds="+json.dumps(result)
+            return _recovery_phase_metrics(line,RECOVERY_PHASES.search(line))
+        self.assertEqual(parse(),result)
+        result["route_frame_provenance"]="proven"
+        with self.assertRaises(ValueError):
+            parse()
+        result["route_frame_provenance"]="not_established"
+        result["directions"][0]["verified_route_ms"]=[400,200]
+        with self.assertRaises(ValueError):
+            parse()
+
+
 if __name__ == "__main__":
     unittest.main()

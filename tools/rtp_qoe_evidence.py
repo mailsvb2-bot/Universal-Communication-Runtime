@@ -326,6 +326,57 @@ FRAME_GOALS_MS = {"udp-default":100, "tcp-default":100,
                   "udp-5-180-1":350, "udp-5-180-2":350}
 RENDER_INTERVALS = re.compile(r"stable_render_intervals=")
 VERIFIED_RECOVERY = re.compile(r"verified_route_recovery=")
+RECOVERY_PHASES = re.compile(r"recovery_phase_bounds=")
+
+
+def _recovery_phase_metrics(line, match):
+    row, _ = json.JSONDecoder().raw_decode(line[match.end():])
+    if row is None:
+        return None
+    if (not isinstance(row,dict) or row.get("clock") != "per_endpoint_monotonic_bracket_ms" or
+            row.get("measurement") != "post_verified_route_progress_observation" or
+            row.get("route_frame_provenance") != "not_established" or
+            row.get("availability") not in {"fixture_release","alternate_configured"}):
+        raise ValueError("invalid recovery phase type")
+    directions = row.get("directions")
+    if not isinstance(directions,list) or len(directions)!=2:
+        raise ValueError("two directions required")
+    result = []
+    for direction in directions:
+        if not isinstance(direction,dict):
+            raise ValueError("invalid phase direction")
+        item={"fault_bracket_width_ms":_number(direction["fault_bracket_width_ms"])}
+        for key in ("accessibility_fixture_ms","notification_ms","verified_route_ms",
+                    "authenticated_playout_observation_ms","authenticated_render_observation_ms",
+                    "playout_since_fixture_release_ms","render_since_fixture_release_ms",
+                    "continuity_confirmation_ms"):
+            pair = direction.get(key)
+            if pair is None and key in {"notification_ms","authenticated_playout_observation_ms",
+                                       "authenticated_render_observation_ms","playout_since_fixture_release_ms","render_since_fixture_release_ms"}:
+                item[key] = None
+                continue
+            if not isinstance(pair,list) or len(pair)!=2:
+                raise ValueError("invalid phase bracket")
+            lo,hi=map(_number,pair)
+            if lo>hi:
+                raise ValueError("reversed phase bracket")
+            item[key]=[lo,hi]
+        earlier=item["verified_route_ms"]
+        later=item["continuity_confirmation_ms"]
+        for key in ("authenticated_playout_observation_ms","authenticated_render_observation_ms"):
+            observed=item[key]
+            if observed is not None and not (earlier[0]<=observed[0]<=later[0] and
+                                              earlier[1]<=observed[1]<=later[1]):
+                raise ValueError("media observation outside verified window")
+        # A configured alternate is not evidence that a physical path became available.
+        if row["availability"] != "fixture_release" and any(item[k] is not None for k in
+                ("playout_since_fixture_release_ms","render_since_fixture_release_ms")):
+            raise ValueError("unproved fixture release")
+        result.append(item)
+    return {**{k:row[k] for k in ("clock","measurement","route_frame_provenance","availability")},
+            "directions":result}
+
+
 AUDIO_PROGRESS_INTERVALS = re.compile(r"stable_audio_progress_intervals=")
 
 
@@ -427,6 +478,20 @@ def fixture_trial(label, log, exit_code, sha):
                 if pending is None or not pending["switched"] or "verified_route_recovery" in pending:
                     raise ValueError("orphaned or duplicate verified recovery")
                 pending["verified_route_recovery"]=_verified_recovery_metrics(line,match)
+            elif match := RECOVERY_PHASES.search(line):
+                if pending is None or not pending["switched"] or "recovery_phase_bounds" in pending:
+                    raise ValueError("orphaned or duplicate recovery phase bounds")
+                pending["recovery_phase_bounds"]=_recovery_phase_metrics(line,match)
+                phase=pending["recovery_phase_bounds"]
+                # New product objective is separate from the existing hard
+                # continuity gate and from first-frame route attribution.
+                gaps=pending["transition_observed"]
+                pending["sampled_transition_gap_goal"]={
+                    "target_ms_exclusive":500,
+                    "met":None if phase is None or phase["availability"]!="alternate_configured"
+                        else all(value<500 for direction in gaps for value in direction.values()),
+                    "scope":"observed_media_gaps_not_route_provenance",
+                }
             elif match := STABLE.search(line):
                 if pending is None:
                     raise ValueError("orphaned continuity window")

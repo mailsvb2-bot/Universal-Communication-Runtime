@@ -679,6 +679,80 @@ def verified_route_recovery_result(state):
             "audio_observed_ms":state["audio_ms"],"video_observed_ms":state["video_ms"]}
 
 
+def browser_clock_marks(pages):
+    """Bracket fixture events in each browser clock; no clock cross-subtraction."""
+    return [page.evaluate("performance.now()") for page in pages]
+
+
+def recovery_phase_bounds(markers, state, rows, attempt, changed, previous_paths):
+    """Conservative sampled progress bounds, NOT frame-to-route attribution.
+
+    Both peers must verify the current route; progress must follow the verified
+    baseline without a counter/path/attempt discontinuity. Browser decoder
+    counters alone do not identify which ICE pair delivered a particular frame.
+    """
+    if state is None or len(rows) != 2 or len(previous_paths) != 2:
+        return None
+    directions = []
+    for i, (baseline, row) in enumerate(zip(state["baseline"], rows, strict=True)):
+        if (baseline["attempt"] != attempt or (i in changed and
+                baseline["path"] == previous_paths[i])):
+            return None
+        start = baseline["t"]
+        end = row["t"]
+        fault = [markers["fault_begin"][i], markers["fault_end"][i]]
+        access = [markers["access_begin"][i], markers["access_end"][i]]
+        if not (fault[0] <= fault[1] <= access[1] <= start <= end and
+                fault[0] <= access[0] <= access[1]):
+            return None
+        samples = [s for s in row.get("samples", []) if start <= s["t"] <= end]
+        if not samples or samples[0]["t"] != start or samples[-1]["t"] != end:
+            return None
+        first = samples[0]
+        if any(s.get("attempt") != attempt or s.get("path") != baseline["path"] or
+                s.get("audioGeneration") != baseline["audioCounterGeneration"] or
+                s.get("receiverKey") != first.get("receiverKey") or
+                not s.get("ready") for s in samples):
+            return None
+        if not first.get("receiverKey") or any(
+                not 0 < b["t"]-a["t"] <= 230 or
+                any(type(a.get(k)) not in (int,float) or type(b.get(k)) not in (int,float) or
+                    not math.isfinite(a[k]) or not math.isfinite(b[k]) or b[k]<a[k]
+                    for k in ("played","energy","openedAudio","camera","decoded","openedVideo"))
+                for a,b in zip(samples,samples[1:])):
+            return None
+        def interval(event):
+            # Lower/upper bounds on sampled event time relative to fixture fault.
+            return [max(0, event-fault[1]), event-fault[0]]
+        def observation_elapsed(key):
+            value = state[key][i]
+            return None if value is None else interval(start+value)
+        notify = None
+        if "notify_begin" in markers:
+            notify = [max(0,markers["notify_begin"][i]-fault[1]),
+                      markers["notify_end"][i]-fault[0]]
+        def from_release(key):
+            value=state[key][i]
+            if not markers.get("explicit_release") or value is None:
+                return None
+            event=start+value
+            return [max(0,event-access[1]),event-access[0]]
+        directions.append({"fault_bracket_width_ms":fault[1]-fault[0],
+                           "accessibility_fixture_ms": [max(0,access[0]-fault[1]),access[1]-fault[0]],
+                           "notification_ms":notify,
+                           "verified_route_ms":interval(start),
+                           "authenticated_playout_observation_ms":observation_elapsed("audio_ms"),
+                           "authenticated_render_observation_ms":observation_elapsed("video_ms"),
+                           "playout_since_fixture_release_ms":from_release("audio_ms"),
+                           "render_since_fixture_release_ms":from_release("video_ms"),
+                           "continuity_confirmation_ms":interval(end)})
+    return {"clock":"per_endpoint_monotonic_bracket_ms",
+            "measurement":"post_verified_route_progress_observation",
+            "route_frame_provenance":"not_established",
+            "availability":"fixture_release" if markers.get("explicit_release") else "alternate_configured",
+            "directions":directions}
+
+
 def observed_transition_gaps(row, attempt):
     rows = [r for r in row.get("samples", []) if r.get("attempt") == attempt]
     if len(rows) < 2 or any(not 0 < b["t"] - a["t"] <= 230 for a, b in zip(rows, rows[1:])):
@@ -1186,13 +1260,23 @@ def run():
                     mark_fixture(page, scenario, "before", turn, loss_pct, rtt_ms, side in changed)
                 page.evaluate("async turn=>{handover.beginMeasurement(turn);await handover.stats();}", turn)
             start = time.monotonic()
+            # Extra browser clock reads are opt-in and diagnostic only.
+            phase_markers = {} if trace_directory is not None and changed else None
+            previous_paths = ([histories[page].samples[-1]["path"] if histories[page].samples else None for page in pages]
+                              if phase_markers is not None else [])
             if changed:
+                if phase_markers is not None:
+                    phase_markers["fault_begin"] = browser_clock_marks(pages)
                 for side in changed:
                     pages[side].evaluate("handover.switchRelay()")
                     if silent:
                         drops[turn - 1].set()
                     else:
                         allocations[side].pop(0).close()
+                if phase_markers is not None:
+                    phase_markers["fault_end"] = browser_clock_marks(pages)
+                    phase_markers["access_begin"] = phase_markers["fault_begin"]
+                    phase_markers["access_end"] = phase_markers["fault_end"]
                 if isolate_https:
                     assert_https_code(pages, 204)
                     pages[0].wait_for_timeout(450)  # let already queued frames finish
@@ -1201,13 +1285,22 @@ def run():
                     after_gap = [histories[page].poll(page) for page in pages]
                     assert_https_code(pages, 204)
                     assert_media_blocked_while_https_live(before_gap, after_gap)
+                    if phase_markers is not None:
+                        phase_markers["explicit_release"] = True
+                        phase_markers["access_begin"] = browser_clock_marks(pages)
                     for side in changed:
                         pages[side].evaluate("handover.allowRtpRecovery()")
+                    if phase_markers is not None:
+                        phase_markers["access_end"] = browser_clock_marks(pages)
                     print("rtp_blocked_both_directions=true https_during_rtp_fault=204", file=sys.stderr)
                 if not passive:
                     pages[0].wait_for_timeout(160)
+                    if phase_markers is not None:
+                        phase_markers["notify_begin"] = browser_clock_marks(pages)
                     for side in changed:
                         pages[side].evaluate("handover.notify()")
+                    if phase_markers is not None:
+                        phase_markers["notify_end"] = browser_clock_marks(pages)
                 if trace_directory is not None:
                     for side in changed:
                         mark_fixture(pages[side], scenario, "after", turn, loss_pct, rtt_ms, True)
@@ -1281,6 +1374,11 @@ def run():
                     if changed:
                         print("verified_route_recovery="+json.dumps(verified_route_recovery_result(verified_route_recovery)),
                               file=sys.stderr)
+                        if phase_markers is not None:
+                            # Silent/held paths have no observed alternative-availability boundary.
+                            phase = None if silent or hold else recovery_phase_bounds(
+                                phase_markers, verified_route_recovery, stats, turn, changed, previous_paths)
+                            print("recovery_phase_bounds="+json.dumps(phase, allow_nan=False), file=sys.stderr)
                     if trace_directory is not None:
                         for side, page in enumerate(pages):
                             mark_fixture(page, scenario, "verified", turn, loss_pct, rtt_ms, side in changed)
