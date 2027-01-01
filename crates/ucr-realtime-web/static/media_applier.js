@@ -13,6 +13,96 @@
 // - On networkPriority rejection, falls back cleanly while preserving
 //   encoding.priority (audio high > screen medium > camera low).
 
+// Documented steady-state and adversity control-churn bounds (Scenario 8).
+// Justified from architecture invariants, NOT tuned to pass tests:
+// - MediaApplier is diff-based and skips unchanged verdicts. After initial call
+//   ramp-up, steady-state setParameters() calls should be near 0/min; 12/min
+//   allows occasional tier probes while catching duplicate control loops
+//   (which oscillate at 60-120+/min on 500ms-1s ticks).
+// - Under continuous adversity (route switches every 3-10s, bursts, blackouts),
+//   30/min bounds average encoding reconfigurations to <= 1 per 2s.
+// - requestFrameRecovery() throttles to minIntervalMs=2500 (24/min ceiling);
+//   4/min steady and 15/min adversity catch stuck PLI/keyframe storms.
+export const CONTROL_CHURN_BOUNDS = Object.freeze({
+  steadySetParametersPerMin: 12,
+  adversitySetParametersPerMin: 30,
+  steadyKeyframesPerMin: 4,
+  adversityKeyframesPerMin: 15,
+});
+
+function ensureChurnCounters() {
+  if (!globalThis.__ucrControlChurnCounters) {
+    globalThis.__ucrControlChurnCounters = {
+      startedAt: Date.now(),
+      lastEventAt: null,
+      setParametersCalls: 0,
+      setParametersFallbacks: 0,
+      setParametersFailures: 0,
+      setParametersByKind: { audio: 0, video: 0, unknown: 0 },
+      keyframeRequests: 0,
+      keyframeRequestsThrottled: 0,
+      keyframeSendersNotified: 0,
+    };
+  }
+  return globalThis.__ucrControlChurnCounters;
+}
+
+export function enableControlChurnGuard(enabled = false) {
+  globalThis.__ucrControlChurnGuardEnabled = Boolean(enabled);
+  if (enabled) {
+    return resetControlChurnCounters();
+  }
+  return null;
+}
+
+export function resetControlChurnCounters() {
+  globalThis.__ucrControlChurnCounters = {
+    startedAt: Date.now(),
+    lastEventAt: null,
+    setParametersCalls: 0,
+    setParametersFallbacks: 0,
+    setParametersFailures: 0,
+    setParametersByKind: { audio: 0, video: 0, unknown: 0 },
+    keyframeRequests: 0,
+    keyframeRequestsThrottled: 0,
+    keyframeSendersNotified: 0,
+  };
+  return globalThis.__ucrControlChurnCounters;
+}
+
+export function getControlChurnCounters() {
+  if (globalThis.__ucrControlChurnGuardEnabled !== true || !globalThis.__ucrControlChurnCounters) {
+    return null;
+  }
+  const c = globalThis.__ucrControlChurnCounters;
+  return {
+    startedAt: c.startedAt,
+    lastEventAt: c.lastEventAt,
+    setParametersCalls: c.setParametersCalls,
+    setParametersFallbacks: c.setParametersFallbacks,
+    setParametersFailures: c.setParametersFailures,
+    setParametersByKind: { ...c.setParametersByKind },
+    keyframeRequests: c.keyframeRequests,
+    keyframeRequestsThrottled: c.keyframeRequestsThrottled,
+    keyframeSendersNotified: c.keyframeSendersNotified,
+  };
+}
+
+function recordSetParametersChurn(sender, { usedFallback = false, failed = false } = {}) {
+  if (globalThis.__ucrControlChurnGuardEnabled !== true) return;
+  const c = ensureChurnCounters();
+  const kind = sender?.track?.kind === "audio"
+    ? "audio"
+    : sender?.track?.kind === "video"
+      ? "video"
+      : "unknown";
+  c.setParametersCalls++;
+  c.setParametersByKind[kind]++;
+  if (usedFallback) c.setParametersFallbacks++;
+  if (failed) c.setParametersFailures++;
+  c.lastEventAt = Date.now();
+}
+
 function sumActiveBitrate(encodings) {
   if (!Array.isArray(encodings)) return 0;
   let total = 0;
@@ -141,6 +231,8 @@ export async function applySenderEncoding(sender, spec, opts = {}) {
 
   try {
     await sender.setParameters(params);
+    recordSetParametersChurn(sender, { usedFallback: false, failed: false });
+    try { console.warn("GB68SP " + JSON.stringify({ t: Math.round(performance.now()), kind: sender?.track?.kind, desired: desiredPerLayer, deg: degradationPreference })); } catch {}
     if (stats) stats.applied++;
     return {
       status: "applied",
@@ -184,7 +276,9 @@ export async function applySenderEncoding(sender, spec, opts = {}) {
     }
     try {
       await sender.setParameters(fallback);
+      recordSetParametersChurn(sender, { usedFallback: true, failed: false });
     } catch (fallbackError) {
+      recordSetParametersChurn(sender, { usedFallback: true, failed: true });
       if (stats) stats.failures++;
       throw fallbackError;
     }
