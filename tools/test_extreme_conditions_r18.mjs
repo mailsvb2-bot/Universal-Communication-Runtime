@@ -2,8 +2,17 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {runInNewContext} from "node:vm";
 import {evaluateExtremeCondition as decide, applyDeviceThermalAndVisibilityGuard as guard,
-  selectVoicePacketization, Mode} from "../crates/ucr-realtime-web/static/media_arbiter.js";
+  selectVoicePacketization, effectivePathBwe, Mode} from "../crates/ucr-realtime-web/static/media_arbiter.js";
 
+const capped = {downlinkCongestion: {capBps: 48000}};
+assert.equal(effectivePathBwe(200000,capped),48000);
+assert.equal(effectivePathBwe(30000,capped),30000);
+assert.equal(effectivePathBwe(0,capped),0,"zero local GCC is not replaced by a remote ceiling");
+assert.equal(effectivePathBwe(null,capped),48000);
+assert.equal(effectivePathBwe(80000,{downlinkCongestion:{capBps:Infinity}}),80000);
+assert.equal(effectivePathBwe(null,null),null);
+assert.equal(decide({bwe:effectivePathBwe(200000,capped)}).mode,Mode.RURAL_SLIDE_05FPS);
+assert.equal(decide({bwe:effectivePathBwe(0,capped)}),null);
 assert.equal(decide({callActive:false,routeAlive:false}).mode,"IDLE");
 assert.equal(decide({silenceDurationMs:2499}),null);
 for (const patch of [{routeAlive:false},{silenceDurationMs:2500},{silenceDurationMs:20000}]) {

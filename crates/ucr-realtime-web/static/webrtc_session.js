@@ -2831,13 +2831,8 @@ function ucrStartNativeRtpHealth(pc){
     });
     if(res.requested)lastRuralKeyAt=now;
   }
-  function effectivePathBwe(localBwe,receipt){
-    const remoteCap=receipt?.downlinkCongestion?.capBps>0?receipt.downlinkCongestion.capBps:null;
-    if(Number.isFinite(localBwe)&&localBwe>0&&remoteCap!==null)return Math.min(localBwe,remoteCap);
-    return remoteCap??localBwe;
-  }
   async function adaptNativeSender(cur,now,outboundLevel,receipt,speechHoldReleased,heldReport){
-    let bwe=effectivePathBwe(cur.bwe,receipt);
+    let bwe=mediaArbiter.effectivePathBwe(cur.bwe,receipt);
     if(!owned()||qualityBusy||voice.busy||mediaMutation)return;
     if(restarting){
       fastTierSince.fill(0);
@@ -5716,7 +5711,7 @@ function ucrStartNativeRtpHealth(pc){
     const transportHeaderBytes=health.voice.transportHeaderBytes??mediaArbiter.computeTransportOverheadBytes(health.path);
     if(overhead!==null)health.voice.wireKbps=Math.round(ucrVoiceWireBps(opus,overhead,health.voice.budgetPtime??current,transportHeaderBytes)/1000);
     const repaired=pc.__ucrRecoveredPath;
-    const effBwe=effectivePathBwe(cur.bwe,receipt);
+    const effBwe=mediaArbiter.effectivePathBwe(cur.bwe,receipt);
     const plan=mediaArbiter.stepVoicePacketization(voice.plan,{
       now,bwe:effBwe,overheadBytes:overhead,currentPtime:current,opusBps:opus,baseAudioBps:audioTierBps[0],
       smoothedSpeechLoss:speechHistory?.loss??cur.aRemoteLoss,remoteLoss:cur.aRemoteLoss,
@@ -6489,14 +6484,15 @@ function ucrStartNativeRtpHealth(pc){
     const alive=!establishedCall||!!pair&&cur.dtls==="connected"&&cur.pair!=="failed"&&
       !["disconnected","failed","closed"].includes(cur.ice);
     if(!lastResponseAt||alive&&reply||!establishedCall)lastResponseAt=now;
+    const mediaBwe=mediaArbiter.effectivePathBwe(cur.bwe,receipt);
     const condition=mediaArbiter.evaluateExtremeCondition({
-      callActive:owned(),routeAlive:alive,silenceDurationMs:now-lastResponseAt,bwe:cur.bwe,
+      callActive:owned(),routeAlive:alive,silenceDurationMs:now-lastResponseAt,bwe:mediaBwe,
       localAudioHealthy:cur.playoutHealth.healthy&&!health.audio.queuePressure&&cur.aRemoteAgeMs<=1500,
       smoothedSpeechLoss:speechHistory?.loss??cur.aRemoteLoss
     });
     const resumeFits=canSendCamera()&&!document.hidden&&!health.audio.queuePressure&&
-      (cur.aRemoteLoss===null||cur.aRemoteLoss<0.08)&&(!Number.isFinite(cur.bwe)||
-      cur.bwe>=(health.voice.measuredWireBps||0)+startupCameraBps);
+      (cur.aRemoteLoss===null||cur.aRemoteLoss<0.08)&&(!Number.isFinite(mediaBwe)||
+      mediaBwe>=(health.voice.measuredWireBps||0)+startupCameraBps);
     if(updateTunnel(condition,resumeFits)){
       prev=cur;
       return;

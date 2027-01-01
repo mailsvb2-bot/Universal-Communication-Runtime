@@ -5,6 +5,17 @@ export const Mode = Object.freeze({
   SLIDE: "SLIDE_1FPS", BASE: "BASE_24K", HD: "ADAPTIVE_HD",
 });
 
+// Local GCC and the fresh SFU downstream ceiling describe different legs.
+// A positive remote ceiling never overrides an explicitly zero local estimate.
+// Unknown is distinct from zero; receipt freshness is enforced at ingestion.
+export function effectivePathBwe(localBwe, receipt) {
+  const local = Number.isFinite(localBwe) && localBwe >= 0 ? localBwe : null;
+  const cap = receipt?.downlinkCongestion?.capBps;
+  const remote = Number.isFinite(cap) && cap > 0 ? cap : null;
+  if (local !== null && remote !== null) return Math.min(local, remote);
+  return local ?? remote;
+}
+
 export function evaluateExtremeCondition({
   callActive = true, routeAlive = true, silenceDurationMs = 0, bwe = null,
   localAudioHealthy = true, smoothedSpeechLoss = 0,
