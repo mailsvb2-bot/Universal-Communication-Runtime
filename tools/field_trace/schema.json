@@ -87,7 +87,14 @@
     "usedFallback",
     "affected",
     "uniqueVideoSender",
-    "sameVideoOwner"
+    "sameVideoOwner",
+    "restartRouteReady",
+    "restartConnected",
+    "restartPlayout",
+    "restartAudioProgress",
+    "restartVideoProgress",
+    "restartExpectAudio",
+    "restartExpectVideo"
   ],
   "enums": {
     "op": [

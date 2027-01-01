@@ -23,6 +23,9 @@ RESTART_STAGES = ("restartRequest", "restartOfferReceived", "restartConfiguratio
                   "restartRemoteDescription", "restartLocalDescription", "restartAnswerAcknowledged", "recoveryNegotiated")
 RESTART_TERMINALS = {"restartVerified": "verified", "restartRemoteSilent": "remote-silent", "recoveryTimeout": "timeout"}
 RESTART_REPORT_LIMIT = 64
+RESTART_TICK_KEYS = {"restartRouteReady", "restartConnected", "restartPlayout", "restartAudioProgress",
+                     "restartVideoProgress", "restartExpectAudio", "restartExpectVideo"}
+RESTART_PROGRESS_KEYS = RESTART_TICK_KEYS - {"restartExpectAudio", "restartExpectVideo"}
 
 
 def summarize_restart_phases(rows, manifest):
@@ -46,7 +49,9 @@ def summarize_restart_phases(rows, manifest):
                 previous = elapsed
             attempts.append({"outcome": outcome, "lastStage": times[-1][0],
                              "observedElapsedMs": round(previous - times[0][1], 3),
-                             "stageDurationsMs": phases})
+                             "stageDurationsMs": phases, "proofTickCount": current["tickCount"],
+                             "firstProofProgressMsAfterNegotiated": current["firstProof"],
+                             "proofRouteLosses": current["routeLosses"]})
         current = None
 
     for row in rows:
@@ -54,7 +59,21 @@ def summarize_restart_phases(rows, manifest):
         if event == RESTART_STAGES[0]:
             if current is not None:
                 finish("incomplete")
-            current = {"times": [(event, elapsed)]}
+            current = {"times": [(event, elapsed)], "tickCount": 0, "firstProof": {},
+                       "routeLosses": 0, "priorRoute": None}
+        elif event == "restartProofTick":
+            if current is None or current["times"][-1][0] != "recoveryNegotiated":
+                orphan += 1
+                continue
+            values = row["values"]
+            now = round(elapsed - current["times"][-1][1], 3)
+            current["tickCount"] += 1
+            for key in sorted(RESTART_PROGRESS_KEYS):
+                if values[key]:
+                    current["firstProof"].setdefault(key, now)
+            if current["priorRoute"] is True and not values["restartRouteReady"]:
+                current["routeLosses"] += 1
+            current["priorRoute"] = values["restartRouteReady"]
         elif event in RESTART_STAGES[1:] or event in RESTART_TERMINALS:
             if current is None:
                 orphan += 1  # trace recording may begin partway through an attempt
@@ -75,6 +94,65 @@ def summarize_restart_phases(rows, manifest):
         finish("incomplete")
     return {"scope": "serialized_existing_restart_owner_test_overlay", "attempts": attempts,
             "omittedAttempts": omitted, "orphanObservations": orphan, "mediaGapProven": False}
+
+
+def summarize_camera_transition(rows):
+    """Existing typed events only, per fixture marker and endpoint clock.
+
+    This is not a frame-to-route proof, nor a substitute for the gap oracle.
+    """
+    result = []
+    active = None
+    media_events = ("framePresented", "nativeFrameSealed", "nativeFrameOpened", "nativeFrameEnqueued")
+    scenarios = {"relay-retire", "silent-uplink", "silent-downlink", "lost-sdp-reply", "https-isolation", "variable-network",
+                 "relay-sequence-udp", "relay-sequence-tcp", "relay-sequence-tls"}
+
+    def finish(end, complete):
+        nonlocal active
+        if len(result) < 4:
+            active["observedWindowMs"] = round(end - active.pop("start"), 3)
+            active["verifiedMarkerObserved"] = complete
+            active.pop("lastMedia")
+            result.append(active)
+        active = None
+
+    for row in rows:
+        event, values, elapsed = row["event"], row["values"], row["elapsedMs"]
+        if event == "fixture-mark" and values["turn"] > 0 and values["scenario"] in scenarios:
+            if values["stage"] == "before":
+                if active is not None:
+                    finish(elapsed, False)
+                active = {"turn": values["turn"], "affectedEndpoint": values["affected"], "start": elapsed,
+                          "cameraDecisions": [], "omittedDecisions": 0, "frameRequests": [], "omittedFrameRequests": 0,
+                          "mediaObservations": {}, "lastMedia": {}, "routeFrameProvenance": False}
+            elif values["stage"] == "verified" and active is not None and active["turn"] == values["turn"]:
+                finish(elapsed, True)
+            continue
+        if active is None:
+            continue
+        relative = round(elapsed - active["start"], 3)
+        if event == "cameraDecision":
+            if len(active["cameraDecisions"]) < 48:
+                active["cameraDecisions"].append({"atMs": relative, **{k: values.get(k) for k in ("tier", "reason", "action", "mode")}})
+            else:
+                active["omittedDecisions"] += 1
+        elif event == "frameRequest":
+            if len(active["frameRequests"]) < 32:
+                active["frameRequests"].append({"atMs": relative, "notified": values.get("notified")})
+            else:
+                active["omittedFrameRequests"] += 1
+        elif event in media_events and (event == "framePresented" or values.get("route") == "video"):
+            kind = event + ("Key" if values.get("frameType") == "key" else "")
+            data = active["mediaObservations"].setdefault(kind, {"count": 0, "firstMs": relative, "lastMs": relative, "maxObservedIntervalMs": None})
+            prior = active["lastMedia"].get(kind)
+            if prior is not None:
+                data["maxObservedIntervalMs"] = max(data["maxObservedIntervalMs"] or 0, round(relative - prior, 3))
+            active["lastMedia"][kind] = relative
+            data["count"] += 1
+            data["lastMs"] = relative
+    if active is not None:
+        finish(rows[-1]["elapsedMs"], False)
+    return result
 
 
 def analyze(trace, manifest):
@@ -158,6 +236,11 @@ def analyze(trace, manifest):
                    isinstance(value, str) and value in SCHEMA["enums"][key])
             if not (numeric or boolean or enum):
                 raise ValueError("unknown or invalid observation field")
+        if event == "restartProofTick":
+            if set(values) != RESTART_TICK_KEYS or any(type(v) is not bool for v in values.values()):
+                raise ValueError("invalid restart proof observation")
+        elif RESTART_TICK_KEYS.intersection(values):
+            raise ValueError("restart proof fields not at restart owner")
         if event == "operator-mark" and (set(values) != {"scenario", "stage"} or
                                          None in values.values() or values["stage"] not in {"before", "after"}):
             raise ValueError("invalid scenario mark")
@@ -263,6 +346,7 @@ def analyze(trace, manifest):
             "rejectedFields": trace["rejected"], "rejectionCounts": rejection_counts, "hookErrors": trace["hookErrors"],
             "observedTransformOverhead":dict(overhead),"uniqueOutboundVideoHeaderWindows":video_windows, "videoWireAvailability":wire_availability, "videoWireStates":dict(wire_states), "videoWireReportSamples":wire_census, "videoWireDeltaTotals":dict(wire_delta_totals),
             "restartPhases": summarize_restart_phases(rows, manifest),
+            "cameraTransition": summarize_camera_transition(rows),
             "qoeProven": False}
 
 
