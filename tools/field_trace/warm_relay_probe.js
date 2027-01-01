@@ -1,10 +1,10 @@
 // Isolated browser capability probe. This is not a UCR call, device test or
 // production transport. The only configured paths are two owned loopback TURNs.
-async (servers)=>{
+async (servers,observe=null)=>{
  const peers=[0,1].map(()=>new RTCPeerConnection({iceServers:servers,iceTransportPolicy:'relay',bundlePolicy:'max-bundle'}));
  const counts=[0,0], receivedAt=[null,null], maxima=[0,0], bound=[null,null], channels=[null,null];
  const candidates=[0,0], errors=[0,0]; let timer=null;
- function bind(channel,side){channels[side]=channel;channel.onmessage=()=>{const now=performance.now();if(bound[side]!==null&&receivedAt[side]!==null)maxima[side]=Math.max(maxima[side],now-receivedAt[side]);receivedAt[side]=now;counts[side]++}}
+ function bind(channel,side){channels[side]=channel;channel.onmessage=()=>{const now=performance.now();if(bound[side]!==null&&receivedAt[side]!==null)maxima[side]=Math.max(maxima[side],now-receivedAt[side]);receivedAt[side]=now;counts[side]++;observe?.(side,now)}}
  peers.forEach((p,i)=>{p.onicecandidate=e=>{if(e.candidate?.type==='relay')candidates[i]++};p.onicecandidateerror=()=>errors[i]++});
  bind(peers[0].createDataChannel('loopback-probe',{ordered:false,maxRetransmits:0}),0);peers[1].ondatachannel=e=>bind(e.channel,1);
  const wait=async(test,ms)=>{const end=performance.now()+ms;while(performance.now()<end){if(test())return true;await new Promise(r=>setTimeout(r,25))}return test()};

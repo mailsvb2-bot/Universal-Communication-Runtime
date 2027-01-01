@@ -1,5 +1,5 @@
 import unittest
-from tools.field_trace.warm_relay_probe import classify_warm, validate
+from tools.field_trace.warm_relay_probe import classify_warm, validate, classify_dual, dual_cut_report
 
 
 def endpoint(**overrides):
@@ -30,3 +30,27 @@ class WarmRelayProbeTests(unittest.TestCase):
             validate([endpoint(alternateSucceededWithResponse=2),endpoint()])
         with self.assertRaises(ValueError):
             validate([endpoint(activeRelayOwner=True),endpoint()])
+
+    def test_dual_requires_both_relay_pairs_and_concurrent_progress(self):
+        def rows(n): return [endpoint(knownLocalRelayServers=1,received=n) for _ in range(2)]
+        base={"primary":self.baseline(rows(20)),"standby":self.baseline(rows(20))}
+        self.assertTrue(classify_dual(base))
+        base["standby"]["endpoints"][0]["received"]=0
+        self.assertFalse(classify_dual(base))
+        observations=[[rows(20),rows(20)],[rows(30),rows(30)],[rows(32),rows(35)],
+                      [rows(32),rows(40)],[rows(32),rows(70)]]
+        report={"cutToSelectionMs":40,"selectionToFirstMs":[20,25],"logicalGapMs":[80,90],"selectedCount":[25,25]}
+        self.assertTrue(dual_cut_report(observations,report)["under500MsObserved"])
+        observations[1][0]=rows(20)
+        self.assertFalse(dual_cut_report(observations,report)["explicitSelectorObserved"])
+
+    def test_dual_rejects_bad_claims_and_retired_path_progress(self):
+        def rows(n): return [endpoint(knownLocalRelayServers=1,received=n) for _ in range(2)]
+        observations=[[rows(20),rows(20)],[rows(30),rows(30)],[rows(32),rows(35)],
+                      [rows(32),rows(40)],[rows(33),rows(70)]]
+        report={"cutToSelectionMs":40,"selectionToFirstMs":[20,25],"logicalGapMs":[80,90],"selectedCount":[25,25]}
+        self.assertFalse(dual_cut_report(observations,report)["under500MsObserved"])
+        with self.assertRaises(ValueError):
+            dual_cut_report(observations,dict(report,logicalGapMs=[0,0]))
+        with self.assertRaises(ValueError):
+            dual_cut_report(observations,dict(report,raw="private"))

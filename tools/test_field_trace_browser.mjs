@@ -193,3 +193,28 @@ test('unique video wire owner uses existing stats without exporting its identity
    assert.equal(summary.videoWireStates['static-cached'],1);
  }finally{delete globalThis.__ucrFieldTrace;}
 });
+
+test('dual warm test selector ignores old route and measures fresh standby only',async()=>{
+  let now=0;
+  const callbacks=[],handles=[];
+  const context=vm.createContext({performance:{now:()=>now}});
+  const factory=vm.runInContext(readFileSync(join(root,'tools/field_trace/dual_warm_relay_probe.js'),'utf8'),context);
+  const probe=async(_servers,observe)=>{
+    callbacks.push(observe);
+    const handle={sample:async()=>[],stop:()=>{}};
+    handles.push(handle);context.ucrWarmProbe=handle;
+    return {};
+  };
+  const dual=factory(probe);
+  await dual.setup([{},{}]);
+  callbacks[0](0,100);callbacks[0](1,100);
+  callbacks[1](0,105);callbacks[1](1,105);
+  now=110;dual.beginCut();
+  callbacks[0](0,120);callbacks[1](0,125);
+  now=130;dual.selectStandby();
+  callbacks[0](0,140);callbacks[1](0,150);callbacks[1](1,160);
+  now=170;
+  const result=JSON.parse(JSON.stringify(dual.finish()));
+  assert.deepEqual(result,{cutToSelectionMs:20,selectionToFirstMs:[20,30],logicalGapMs:[50,60],selectedCount:[1,1]});
+  dual.stop();
+});

@@ -91,6 +91,85 @@ def attempt(browser, origin):
         return output
 
 
+def classify_dual(baselines):
+    if set(baselines) != {"primary", "standby"}:
+        raise ValueError("two independent baselines required")
+    live = []
+    for baseline in baselines.values():
+        if set(baseline) != {"state", "endpoints"} or baseline["state"] not in STATES:
+            raise ValueError("unknown dual baseline")
+        rows = validate(baseline["endpoints"])
+        live.append(baseline["state"] == "baseline-connected" and all(
+            row["relaySelected"] and row["activeRelayOwner"] == 0
+            and row["knownLocalRelayServers"] == 1 and row["received"] >= 10 for row in rows))
+    return all(live)
+
+
+def dual_cut_report(samples, summary):
+    if len(samples) != 5 or any(not isinstance(sample, list) or len(sample) != 2 for sample in samples):
+        raise ValueError("five two-route observations required")
+    initial, before, closed, drained, after = [[validate(rows) for rows in sample] for sample in samples]
+    if set(summary) != {"cutToSelectionMs", "selectionToFirstMs", "logicalGapMs", "selectedCount"}:
+        raise ValueError("invalid dual cut summary")
+    scalar = summary["cutToSelectionMs"]
+    first, gaps, count = (summary[k] for k in ("selectionToFirstMs", "logicalGapMs", "selectedCount"))
+    if (type(scalar) is not int or not 0 <= scalar <= 60000 or
+            any(not isinstance(v, list) or len(v) != 2 for v in (first, gaps, count)) or
+            any(v is not None and (type(v) is not int or not 0 <= v <= 60000) for v in first) or
+            any(type(v) is not int or not 0 <= v <= 60000 for v in gaps) or
+            any(type(v) is not int or not 0 <= v <= 100000 for v in count)):
+        raise ValueError("invalid dual cut measurements")
+    if any(g < scalar + f - 2 for g, f in zip(gaps, first, strict=True) if f is not None):
+        raise ValueError("logical gap contradicts explicit cut/selection times")
+    def progressed(current, previous):
+        return all(a["received"] > b["received"] for a,b in zip(current,previous,strict=True))
+    def live(rows):
+        return all(r["relaySelected"] and r["activeRelayOwner"] == 0 and
+                   r["knownLocalRelayServers"] == 1 for r in rows)
+    both_preflight = all(live(before[i]) and progressed(before[i],initial[i]) for i in range(2))
+    primary_stopped = all(a["received"] == b["received"] for a,b in zip(after[0],drained[0],strict=True))
+    secondary_live = live(before[1]) and live(after[1]) and progressed(after[1],closed[1])
+    observed = both_preflight and primary_stopped and secondary_live and all(v is not None for v in first) and all(v > 0 for v in count)
+    return {**summary,"simultaneousPreflight":both_preflight,"primaryStoppedAfterDrain":primary_stopped,"standbyProgress":secondary_live,
+            "explicitSelectorObserved":observed,"under500MsObserved":observed and max(gaps)<500}
+
+
+def dual_attempt(browser, origin):
+    from tools.rtp_turn_handover import relay, browser_turn_url
+    with contextlib.ExitStack() as stack:
+        allocations = [stack.enter_context(contextlib.ExitStack()) for _ in range(2)]
+        servers = []
+        for i, alloc in enumerate(allocations):
+            port, secret = alloc.enter_context(relay(24+i))
+            servers.append({"urls":browser_turn_url(port,"udp"),"username":"test","credential":secret})
+        page = browser.new_page()
+        stack.callback(page.close)
+        page.route("**/*",lambda route:route.continue_() if route.request.url.startswith(origin+"/") else route.abort())
+        page.goto(origin+"/")
+        probe=HERE.joinpath("warm_relay_probe.js").read_text(encoding="utf-8")
+        factory=HERE.joinpath("dual_warm_relay_probe.js").read_text(encoding="utf-8")
+        page.evaluate("()=>{globalThis.ucrDualProbe=("+factory+")("+probe+")}")
+        baselines=page.evaluate("servers=>ucrDualProbe.setup(servers)",servers)
+        both_live=classify_dual(baselines)
+        output={"baseline":baselines,"bothLive":both_live,"cut":None}
+        if both_live:
+            initial=page.evaluate("()=>ucrDualProbe.sample()")
+            page.wait_for_timeout(300)
+            before=page.evaluate("()=>ucrDualProbe.sample()")
+            page.evaluate("()=>ucrDualProbe.beginCut()")
+            allocations[0].close()
+            page.evaluate("()=>ucrDualProbe.selectStandby()")
+            closed=page.evaluate("()=>ucrDualProbe.sample()")
+            page.wait_for_timeout(500)
+            drained=page.evaluate("()=>ucrDualProbe.sample()")
+            page.wait_for_timeout(1500)
+            after=page.evaluate("()=>ucrDualProbe.sample()")
+            summary=page.evaluate("()=>ucrDualProbe.finish()")
+            output["cut"]=dual_cut_report([initial,before,closed,drained,after],summary)
+        page.evaluate("()=>ucrDualProbe.stop()")
+        return output
+
+
 def main():
     from playwright.sync_api import sync_playwright
     from tools.rtp_turn_handover import LOCAL
@@ -110,10 +189,11 @@ def main():
         stack.callback(browser.close)
         origin = f"http://{LOCAL}:{server.server_port}"
         results = [attempt(browser,origin) for _ in range(3)]
-    evidence = {"schema":"ucr-stock-browser-warm-relay-capability-v1","scope":"synthetic_local_data_channel_only",
-                "physical_acceptance":False,"ucr_media_acceptance":False,"attempts":results}
+        dual_results = [dual_attempt(browser,origin) for _ in range(3)]
+    evidence = {"schema":"ucr-stock-browser-warm-relay-capability-v2","scope":"synthetic_local_data_channel_only",
+                "physical_acceptance":False,"ucr_media_acceptance":False,"attempts":results,"dualAttempts":dual_results,"dualScope":"explicit_selector_two_loopback_peer_pairs_no_fault_detection"}
     args.output.write_text(json.dumps(evidence,sort_keys=True),encoding="utf-8")
-    print(json.dumps({"capabilities":[r["capability"] for r in results],"physical_acceptance":False}))
+    print(json.dumps({"capabilities":[r["capability"] for r in results],"dualUnder500":[r["cut"]["under500MsObserved"] if r["cut"] else None for r in dual_results],"physical_acceptance":False}))
 
 
 if __name__ == "__main__":
