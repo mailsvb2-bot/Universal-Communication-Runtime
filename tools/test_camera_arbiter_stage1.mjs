@@ -3294,4 +3294,8 @@ await check("R21 recovered decision gap retains exact mixed publisher anchor for
   }
 });
 
+await check("Camera wire samples charge only current exact owner", async()=>{
+const s=makeHarness(300000);s.camera.id="camera-track";const orig=s.pc.getStats; s.pc.getStats=async()=>{const r=await orig();Object.assign(r.get("ov"),{mid:"1",mediaSourceId:"camSource",codecId:"vp",transportId:"t",timestamp:s.now,packetsSent:s.vFrames*4,headerBytesSent:s.vFrames*600,retransmittedPacketsSent:s.vFrames});r.set("camSource",{type:"media-source",kind:"video",trackIdentifier:"camera-track"});r.set("vp",{type:"codec",mimeType:"video/VP8"});r.set("otherSource",{type:"media-source",kind:"video",trackIdentifier:"other"});r.set("other",{...r.get("ov"),id:"other",ssrc:99,mid:"2",mediaSourceId:"otherSource",packetsSent:s.vFrames*50,headerBytesSent:s.vFrames*10000});return r}; const tx=s.pc.getTransceivers; s.pc.getTransceivers=()=>[...tx(),{sender:s.pc.getSenders()[1],mid:"1"}];await s.c.window.__ucrApplyNativeCameraIntent(null,true);await s.step(8);const q=H(s).quality;console.log(JSON.stringify({base:q.cameraArbiter?.baseWireCost,reserve:q.cameraArbiter?.baseVoiceReserve,wire:q.cadenceProof?.wirePlan,target:q.target,cap:q.videoCapBps,frame:q.videoFps}));assert.equal(q.cameraArbiter.baseWireCost-q.cameraArbiter.baseVoiceReserve,24000+4000+5*6336);assert.ok(q.target>=1,"camera remains admitted when budget pays");
+});
+
 assert.equal(failures.length, 0, failures.join("\n"));

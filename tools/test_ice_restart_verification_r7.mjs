@@ -121,5 +121,62 @@ await check("verified native pair switch without a stall alarm records the exact
   assert.equal(stalled.repaired?.kind,"stall");
 });
 
+// Deterministic independent clock: event wake must run sooner than the former
+// 200ms timer without permitting an event or old receiver to certify media.
+async function eventVerify({progress=true,notify=true,cancel=false,auth=true,hang=false}={}){
+  let clock=1000000,sequence=0;
+  const timers=new Map(),probeTimes=[],listeners=new Map(),transportListeners=new Set();
+  const schedule=(fn,ms)=>{const id=++sequence;timers.set(id,{fn,at:clock+ms});return id;};
+  const media={audioAuthenticatedFrames:100,videoAuthenticatedFrames:0};
+  const ice={addEventListener(type,fn){assert.equal(type,"selectedcandidatepairchange");transportListeners.add(fn);},
+    removeEventListener(type,fn){transportListeners.delete(fn);}};
+  const pc={connectionState:"connected",iceConnectionState:"connected",__ucrNativeRtpTransforms:true,
+    addEventListener(type,fn){listeners.set(type,fn);},removeEventListener(type,fn){assert.equal(listeners.get(type),fn);listeners.delete(type);},
+    getSenders:()=>[{transport:{iceTransport:ice}}],getReceivers:()=>[{transport:{iceTransport:ice}}]};
+  let retired=false,complete=false,result,error;
+  const c={window:{__ucrMediaStageMetrics:media,__ucrNativeRtpHealth:{}},
+    Date:{now:()=>clock},setTimeout:schedule,clearTimeout:id=>timers.delete(id),
+    document:{hidden:false},pc,e2eeAdapterReady:true,previousPairId:"old",previousPlayoutKnown:true,
+    async ucrCaptureIceStats(peer,verifyOnly){if(verifyOnly)probeTimes.push(clock);if(hang)return new Promise(()=>{});},
+    receiveSubscriptionFingerprint:JSON.stringify([{media_kind:1}]),ui:{state:{},webrtcState:{},status:{}},
+    ensureCurrent(){if(retired)throw new Error("cancel");},ucrRecordDiagnostic(){}};
+  // Native audio uses getStats for its initial silent-path sample; do not make
+  // a fake timeout drive the actual verification clock before negotiation.
+  pc.getStats=async()=>new Map();
+  vm.runInNewContext("this.run=async()=>{\n"+loop+"\nreturn false;};",c);
+  if(progress)for(const [ms,emitted,frames] of [[10,0,0],[30,960,1],[55,1920,2]])schedule(()=>{
+    pc.__ucrIceProof={at:clock,pairId:"new",emittedKey:"new",emitted};
+    media.audioAuthenticatedFrames=100+(auth?frames:0);
+    if(notify){if(ms===10)for(const fn of transportListeners)fn();else pc.__ucrIceVerifyWake?.();}
+  },ms);
+  // Burst of real route events cannot multiply in-flight or periodic stats.
+  for(let ms=60;ms<190;ms+=10)schedule(()=>listeners.get("iceconnectionstatechange")?.(),ms);
+  if(cancel)schedule(()=>{retired=true;pc.__ucrIceVerifyWake?.();},70);
+  c.run().then(v=>{result=v;complete=true;},e=>{error=e;complete=true;});
+  for(let i=0;i<2000&&!complete;i++){
+    for(let n=0;n<16;n++)await Promise.resolve();
+    if(complete)break;
+    const next=[...timers].sort((a,b)=>a[1].at-b[1].at||a[0]-b[0])[0];
+    assert.ok(next,"verification stalled without fallback timer");
+    timers.delete(next[0]);clock=next[1].at;next[1].fn();
+  }
+  assert.ok(complete);assert.equal(pc.__ucrIceVerifyWake,undefined);
+  assert.equal(listeners.size,0);assert.equal(transportListeners.size,0);
+  assert.ok(probeTimes.every((at,i)=>!i||at-probeTimes[i-1]>=200),"no accelerated stats loop");
+  return {result,error,elapsed:clock-1000000,probeTimes};
+}
+await check("event-owned wake verifies current authenticated progress before 200ms, with rate-limited stats",async()=>{
+  const fast=await eventVerify();assert.equal(fast.result,true);assert.equal(fast.elapsed,55);
+  assert.equal(fast.probeTimes.length,1);
+  const onlyRoute=await eventVerify({auth:false});assert.equal(onlyRoute.result,false);
+  assert.ok(onlyRoute.elapsed>=5000);
+});
+await check("verification wakes on teardown and retires listeners; hung stats still honor the deadline",async()=>{
+  const cancelled=await eventVerify({progress:false,cancel:true});
+  assert.match(cancelled.error?.message,/cancel/);assert.equal(cancelled.elapsed,70);
+  const hung=await eventVerify({progress:false,hang:true});
+  assert.equal(hung.result,false);assert.equal(hung.elapsed,5000);assert.equal(hung.probeTimes.length,1);
+});
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("ICE restart verification r7: all checks passed");

@@ -703,6 +703,7 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
   const blocked=elevated&&(policy==="all"||(live&&(localType==="host"||localType==="srflx"))||directPrflxTraffic);
   const route=blocked?"blocked":!live||!current||policy!=="relay"?"unverified":
     localType==="relay"?"relay":localType==="prflx"&&relayProtocol?"turn-reported":"unverified";
+  const priorProof=pc.__ucrIceProof;
   pc.__ucrIceProof=live&&current&&(!elevated||route==="relay"||route==="turn-reported")
     ?{at,pairId:transport.selectedCandidatePairId,emitted,emittedKey}:null;
   window.__ucrIceSnapshot={
@@ -730,6 +731,12 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
     void endUnverifiedMedia(sessionLifecycleGeneration,"TURN relay required.").catch(()=>{});
     return false;
   }
+  // Notification only: the restart owner still verifies authenticated frames,
+  // receiver identity and new playout. A fresh timestamp alone is not progress.
+  const proof=pc.__ucrIceProof;
+  if((!!proof!==!!priorProof)||proof&&(proof.pairId!==priorProof?.pairId||
+      proof.emittedKey!==priorProof?.emittedKey||proof.emitted!==priorProof?.emitted))
+    pc.__ucrIceVerifyWake?.();
   return true;
 }
 async function ucrCaptureIceStats(pc,verifyOnly=false){
