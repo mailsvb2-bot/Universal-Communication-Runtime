@@ -324,8 +324,9 @@ impl ControllingSelector for AgentInternal {
             let selected_pair_is_none = self.agent_conn.get_selected_pair().is_none();
 
             if let Some(p) = self.find_pair(local, remote).await {
-                p.state
-                    .store(CandidatePairState::Succeeded as u8, Ordering::SeqCst);
+                let prior_state = p
+                    .state
+                    .swap(CandidatePairState::Succeeded as u8, Ordering::SeqCst);
                 log::trace!(
                     "Found valid candidate pair: {}, p.state: {}, isUseCandidate: {}, {}",
                     p,
@@ -335,6 +336,32 @@ impl ControllingSelector for AgentInternal {
                 );
                 if pending_request.is_use_candidate && selected_pair_is_none {
                     self.set_selected_pair(Some(Arc::clone(&p))).await;
+                } else if selected_pair_is_none
+                    && prior_state != CandidatePairState::Succeeded as u8
+                    && self.connection_state.load(Ordering::SeqCst)
+                        == crate::state::ConnectionState::Checking as u8
+                    && self.is_nominatable(&p.local)
+                    && self.is_nominatable(&p.remote)
+                {
+                    // Do not retain the nomination lock while awaiting the checklist.
+                    let nomination_idle = { self.nominated_pair.lock().await.is_none() };
+                    if nomination_idle
+                        && self
+                            .agent_conn
+                            .get_best_valid_candidate_pair()
+                            .await
+                            .is_some_and(|best| Arc::ptr_eq(&best, &p))
+                        && self.agent_conn.get_selected_pair().is_none()
+                    {
+                        // A first authenticated, transaction-matched success for the
+                        // best currently eligible pair is a connectivity-owner wake,
+                        // not permission to select or nominate a pair here. Existing
+                        // policy/priority checks and USE-CANDIDATE confirmation stay
+                        // authoritative. The capacity-one channel coalesces wakes;
+                        // duplicate successes and active nominations never accelerate
+                        // the retransmission loop. No consent/pacing timer changes.
+                        self.request_connectivity_check();
+                    }
                 }
             } else {
                 // This shouldn't happen

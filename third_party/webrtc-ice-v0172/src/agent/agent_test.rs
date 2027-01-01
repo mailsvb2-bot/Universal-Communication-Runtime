@@ -384,6 +384,129 @@ async fn test_handle_peer_reflexive_unknown_remote() -> Result<()> {
 
 //use std::io::Write;
 
+// A real inbound STUN response still passes the existing integrity, transaction,
+// candidate and policy checks. A successful response may wake the serialized
+// nomination owner, but does not itself select a pair.
+#[tokio::test]
+async fn test_authenticated_first_valid_pair_wakes_nomination_owner() -> Result<()> {
+    for (wait, expected_wake) in [(Duration::ZERO, true), (Duration::from_secs(60), false)] {
+        let a = Agent::new(AgentConfig {
+            is_controlling: true,
+            host_acceptance_min_wait: Some(wait),
+            ..Default::default()
+        })
+        .await?;
+        let password = "test-remote-password-0123456789".to_owned();
+        a.set_remote_credentials("test-remote-ufrag".to_owned(), password.clone())
+            .await?;
+        a.internal
+            .connection_state
+            .store(ConnectionState::Checking as u8, Ordering::SeqCst);
+        let candidate = |address: &str, port| -> Result<Arc<dyn Candidate + Send + Sync>> {
+            let config = CandidateHostConfig {
+                base_config: CandidateBaseConfig {
+                    network: "udp".to_owned(),
+                    address: address.to_owned(),
+                    port,
+                    component: 1,
+                    conn: Some(Arc::new(MockConn {})),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            Ok(Arc::new(config.new_candidate_host()?))
+        };
+        let local = candidate("192.0.2.1", 7777)?;
+        let remote = candidate("192.0.2.2", 8888)?;
+        let remote_addr = remote.addr();
+        a.internal
+            .remote_candidates
+            .lock()
+            .await
+            .insert(remote.network_type(), vec![Arc::clone(&remote)]);
+        a.internal
+            .add_pair(Arc::clone(&local), Arc::clone(&remote))
+            .await;
+        let pair = a
+            .internal
+            .find_pair(&local, &remote)
+            .await
+            .expect("test pair");
+        pair.state
+            .store(CandidatePairState::InProgress as u8, Ordering::SeqCst);
+        let mut channel = a.internal.done_and_force_candidate_contact_rx.lock().await;
+        let (_, wake) = channel.as_mut().expect("unstarted owner queue");
+        assert!(wake.try_recv().is_err());
+        let make_response = |tid, key: String| -> Result<Message> {
+            let mut msg = Message::new();
+            msg.build(&[
+                Box::new(BINDING_SUCCESS),
+                Box::new(tid),
+                Box::new(MessageIntegrity::new_short_term_integrity(key)),
+                Box::new(FINGERPRINT),
+            ])?;
+            Ok(msg)
+        };
+        let first = TransactionId::new();
+        a.internal
+            .pending_binding_requests
+            .lock()
+            .await
+            .push(BindingRequest {
+                timestamp: Instant::now(),
+                transaction_id: first,
+                destination: remote_addr,
+                is_use_candidate: false,
+            });
+        a.internal
+            .handle_inbound(
+                &mut make_response(first, "wrong-test-credential".to_owned())?,
+                &local,
+                remote_addr,
+            )
+            .await;
+        assert_eq!(
+            pair.state.load(Ordering::SeqCst),
+            CandidatePairState::InProgress as u8
+        );
+        assert!(wake.try_recv().is_err());
+        a.internal
+            .handle_inbound(
+                &mut make_response(first, password.clone())?,
+                &local,
+                remote_addr,
+            )
+            .await;
+        assert_eq!(
+            pair.state.load(Ordering::SeqCst),
+            CandidatePairState::Succeeded as u8
+        );
+        assert_eq!(wake.try_recv().is_ok(), expected_wake);
+        assert!(a.internal.agent_conn.get_selected_pair().is_none());
+        assert!(a.internal.nominated_pair.lock().await.is_none());
+        // A second authenticated response for this already-succeeded pair is
+        // not another transition and cannot accelerate the task loop again.
+        let second = TransactionId::new();
+        a.internal
+            .pending_binding_requests
+            .lock()
+            .await
+            .push(BindingRequest {
+                timestamp: Instant::now(),
+                transaction_id: second,
+                destination: remote_addr,
+                is_use_candidate: false,
+            });
+        a.internal
+            .handle_inbound(&mut make_response(second, password)?, &local, remote_addr)
+            .await;
+        assert!(wake.try_recv().is_err());
+        drop(channel);
+        a.close().await?;
+    }
+    Ok(())
+}
+
 // Assert that Agent on startup sends message, and doesn't wait for connectivityTicker to fire
 #[tokio::test]
 async fn test_connectivity_on_startup() -> Result<()> {
