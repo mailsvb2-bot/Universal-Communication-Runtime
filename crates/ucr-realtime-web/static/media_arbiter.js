@@ -195,6 +195,18 @@ export function evaluateCameraObservationContext({pair, dtls, ice, pairChanged, 
     absenceOnly, decisionGapOnly: veto === "decision-context" && reasons.length === 1 && reasons[0] === "decisionGap"});
 }
 
+// A verified repair can outlive the first transient consent/stat sample.
+// This grants identity retention only: no camera packet or budget is admitted.
+// Terminal transport failure, changed pair, or expired repair retires the owner.
+export function canRememberVerifiedRepairCameraOwner({repair, selectedPairId, now,
+    previousRouteTransition, pair, dtls, ice}) {
+  return previousRouteTransition === true && repair?.kind === "handover" &&
+    typeof selectedPairId === "string" && selectedPairId.length > 0 &&
+    repair.pairId === selectedPairId && Number.isFinite(repair.at) &&
+    Number.isFinite(now) && now >= repair.at && now - repair.at <= 1500 &&
+    ![pair, dtls, ice].some(state => state === "failed" || state === "closed");
+}
+
 // The SFU delivery observation is independent of route readiness and the
 // camera decision clock. A route change makes old measurements ineligible;
 // a mere decision-clock gap does not. Keep source identity and distinguish

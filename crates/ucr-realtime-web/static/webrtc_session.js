@@ -4492,8 +4492,8 @@ function ucrStartNativeRtpHealth(pc){
       !!lastAppliedBudget?.camera?.active&&configuredTracks.get(canonicalLiveSender)===canonicalTrack&&
       completedCameraGuard?.applied===true&&completedCameraGuard.track===canonicalTrack&&!completedCameraGuard.intentInvalidated&&
       !qualityProbing&&!smallPicture&&!document.hidden&&!screenSender&&!cur.videoCpuLimited&&!health.quality.transformPressure&&
-      repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=1500&&
-      prev?.routeTransition&&canonicalTransportOk&&cur.pair==="succeeded"&&
+      mediaArbiter.canRememberVerifiedRepairCameraOwner({repair:repaired,selectedPairId,now,
+        previousRouteTransition:prev?.routeTransition===true,pair:cur.pair,dtls:cur.dtls,ice:cur.ice})&&
       !!cur.audioSender&&cur.audioSender===prev?.audioSender&&!!cur.videoSender&&cur.videoSender===prev?.videoSender&&
       canonicalLocalOk&&canonicalRemoteOk&&cur.aRemoteFresh&&!canonicalEcho&&canonicalConcealmentOk&&health.audio.freshPlayout&&
       !health.audio.queuePressure&&!health.audio.lossUncertain&&!health.audio.lossPressure&&
