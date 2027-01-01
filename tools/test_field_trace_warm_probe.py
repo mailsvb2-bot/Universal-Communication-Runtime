@@ -1,5 +1,5 @@
 import unittest
-from tools.field_trace.warm_relay_probe import classify_warm, validate, classify_dual, dual_cut_report
+from tools.field_trace.warm_relay_probe import classify_warm, validate, classify_dual, dual_cut_report, classify_media, media_cut_report
 
 
 def endpoint(**overrides):
@@ -54,3 +54,28 @@ class WarmRelayProbeTests(unittest.TestCase):
             dual_cut_report(observations,dict(report,logicalGapMs=[0,0]))
         with self.assertRaises(ValueError):
             dual_cut_report(observations,dict(report,raw="private"))
+
+    def test_real_media_evidence_requires_both_relay_paths_audio_and_video_progress(self):
+        def row(n, **overrides):
+            return dict({"audioSamples":n*480,"audioPackets":n,"videoPackets":n,"decoded":n,
+                         "painted":n,"sealed":n*2,"opened":n*2,"audioEnergy":True,
+                         "audioPlaying":True,"opus":True,"vp8":True,"relaySelected":True},**overrides)
+        baseline={"primary":{"state":"baseline-connected","sample":row(20)},
+                  "standby":{"state":"baseline-connected","sample":row(20)}}
+        self.assertTrue(classify_media(baseline))
+        baseline["standby"]["sample"]=row(20,vp8=False)
+        self.assertFalse(classify_media(baseline))
+        states=[[row(20),row(20)],[row(30),row(30)],[row(32),row(35)],
+                [row(32),row(40)],[row(32),row(70)]]
+        report={"cutToSelectionMs":5,"selectionToFirstMs":[20,30],"logicalGapMs":[80,90],"selectedCount":[25,15]}
+        proof=media_cut_report(states,report)
+        self.assertTrue(proof["under500MsObserved"])
+        self.assertEqual(proof["channels"],["sampled_authenticated_audio_progress","rendered_video_callback"])
+        # Absent new rendering must not be treated as recovered video.
+        states[4][1]=row(70,painted=35)
+        self.assertFalse(media_cut_report(states,report)["under500MsObserved"])
+        states[4][1]=row(70,opened=0)
+        self.assertFalse(media_cut_report(states,report)["under500MsObserved"])
+        states[4][1]=row(70,raw="private")
+        with self.assertRaises(ValueError):
+            media_cut_report(states,report)

@@ -1,5 +1,5 @@
-// Isolated capability fixture: two independent stock-browser peer pairs, each
-// confined to its own loopback TURN. No UCR media, keys, or device acceptance.
+// Shared test-only explicit selector for two independently observed routes.
+// The observer supplies channel progress; this grants no UCR call authority.
 (probe)=>{
   let selected=0, phase="baseline", cutAt=null, selectedAt=null;
   const last=[null,null], maxima=[0,0], first=[null,null], selectedCount=[0,0];
