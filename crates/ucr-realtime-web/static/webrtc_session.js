@@ -5777,21 +5777,44 @@ function ucrStartNativeRtpHealth(pc){
     if(current<60&&!qualityBusy&&!fastVideoPausing&&canSendCamera()&&quality>=1){
       const videoSender=pc.getSenders().find(s=>s.track?.kind==="video"&&s.track.enabled&&!isScreenTrack(s.track));
       if(videoSender){
-        fastVideoPausing=true;
+        // This fast protection is a camera transition too. Use the same
+        // parameter owner/fence and the same canonical recovery scheduler;
+        // never leave quality=0 without a committed audio-only entry.
+        const track=videoSender.track,epoch=parameterEpoch,gather=currentGather();
+        const wasProbing=qualityProbing,peakRttMs=tierProbe.maxRttMs;
+        const pauseCurrent=()=>owned()&&!restarting&&!mediaMutation&&epoch===parameterEpoch&&
+          gather===currentGather()&&videoSender.track===track&&pc.getSenders().includes(videoSender)&&canSendCamera();
+        fastVideoPausing=true;qualityBusy=true;
         const pauseBudget=mediaArbiter.buildCameraEncodingSpec(
           {active:false,maxBitrate:12000,maxFramerate:3,scaleResolutionDownBy:4},
-          {track:videoSender.track,hidden:document.hidden,tunnelHold:!!pc.__ucrTunnelHold,
+          {track,hidden:document.hidden,tunnelHold:!!pc.__ucrTunnelHold,
             cameraIntent:typeof ucrNativeCameraIntent!=="function"||ucrNativeCameraIntent()}
         );
-        void mediaApplier.applyCamera(videoSender,pauseBudget,{isCurrent:()=>owned()&&!restarting})
+        void mediaApplier.applyCamera(videoSender,pauseBudget,{isCurrent:pauseCurrent})
           .then(res=>{
-            if(!owned()||res.status==="stale"||res.status==="no-encodings")return;
+            if(!pauseCurrent()||!["applied","unchanged"].includes(res.status)){
+              if(owned()){configuredTracks.delete(videoSender);cameraDirty=true;}
+              return;
+            }
+            const committedAt=Date.now();
+            Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{
+              reason:"wire-protective-stop",now:committedAt,wasProbing,bwe:capBps,peakRttMs
+            }));
             quality=0;qualityVideoCap=0;qualityVideoFps=0;qualityProbing=false;lastAppliedBudget=null;
+            budgetStability.pendingKey=null;budgetStability.pendingTicks=0;
+            smallPicture=false;voiceFirstPicture=false;retiredSmall=false;
+            detailActive=false;detailBps=0;detailProvenAt=0;
             health.quality.videoCapBps=0;health.quality.videoFps=0;health.quality.target=0;
-            if(res.status==="applied"){health.quality.changes++;lastRateChangeAt=Date.now();}
+            health.quality.videoProbe=false;health.quality.thumbnail=false;health.quality.voiceFirstBasePicture=false;
+            health.quality.extraDetail=false;health.quality.detailBps=0;health.quality.slideMode=false;
+            if(res.status==="applied"){health.quality.changes++;lastRateChangeAt=committedAt;}
           })
-          .catch(()=>{})
-          .finally(()=>{fastVideoPausing=false;});
+          .catch(()=>{if(owned()){health.quality.failures++;cameraDirty=true;}})
+          .finally(()=>{
+            fastVideoPausing=false;qualityBusy=false;
+            if(voice.pending&&owned()){const p=voice.pending;voice.pending=null;applyVoicePtimeChange(p.target,p.reason,p.current,p.now);}
+            if(cameraDirty&&owned())void applyCameraIntent();
+          });
       }
     }
     if(voice.busy||now<voice.retryAt||current>=60)return;

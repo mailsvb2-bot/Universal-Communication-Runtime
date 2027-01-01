@@ -1680,6 +1680,18 @@ export function stepTierProbeSchedule(state, event) {
     next.clearTicks = 0;
     return next;
   }
+  if (reason === "wire-protective-stop") {
+    // A confirmed emergency audio-only transition must use the same probe
+    // lifecycle as the sampled camera owner. Non-probe protection isn't a
+    // failed probe; the next attempt remains subject to fresh speech/path/
+    // capacity checks. If an actual active probe overflowed, retain backoff.
+    const stopped = event?.wasProbing === true
+      ? stepTierProbeSchedule(prev, { reason: "probe-failed", now,
+        bwe: event.bwe, peakRttMs: event.peakRttMs })
+      : prev;
+    return stepTierProbeSchedule(stopped, { reason: "enter-audio-only", now,
+      nonFailureStop: event?.wasProbing !== true });
+  }
   if (reason === "enter-audio-only") {
     next.lastAudioOnlyAt = now;
     if ((prev.failures || 0) === 0 && event?.nonFailureStop === true) {

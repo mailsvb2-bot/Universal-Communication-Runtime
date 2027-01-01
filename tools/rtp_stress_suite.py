@@ -702,6 +702,13 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
         summary["duration_s"] = round(time.monotonic() - started_wall, 2)
         summary["recovery_summaries"] = rec_summaries
         summary["control_churn"] = churn_reports
+        # The test-only timeline is attached to failed cases, never to the
+        # production client. The official churn limits remain unchanged.
+        if not churn_ok or (scenario in ("queue-bottleneck", "route-flapping") and summary["violations"]):
+            summary["control_churn_trace"] = [
+                {"peer": idx, **page.evaluate("() => window.stress.churnTrace()")}
+                for idx, page in enumerate(pages)
+            ]
         summary["passed"] = len(summary["violations"]) == 0
 
         for p in pages:

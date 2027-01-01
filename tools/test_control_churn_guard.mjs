@@ -1,5 +1,7 @@
 // Unit tests for the opt-in, content-free control-churn guard hook (Scenario 8).
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
 import {
   CONTROL_CHURN_BOUNDS,
   MediaApplier,
@@ -117,5 +119,49 @@ assert.ok(CONTROL_CHURN_BOUNDS.steadySetParametersPerMin > 0);
 assert.ok(CONTROL_CHURN_BOUNDS.adversitySetParametersPerMin >= CONTROL_CHURN_BOUNDS.steadySetParametersPerMin);
 assert.ok(CONTROL_CHURN_BOUNDS.steadyKeyframesPerMin > 0);
 assert.ok(CONTROL_CHURN_BOUNDS.adversityKeyframesPerMin < 24, "must stay below 24/min 2.5s throttle ceiling");
+
+// 4. Actual disposable-browser stress trace: only bounded encoding controls,
+// no private IDs or payloads; the native result/rejection is unchanged.
+{
+  const source = fs.readFileSync(new URL("./rtp_stress_harness.js", import.meta.url), "utf8");
+  const start = source.indexOf("  const churnTraceLimit");
+  const end = source.indexOf("  const wasm =", start);
+  assert.ok(start >= 0 && end > start);
+  const marker = "never-serialize-this";
+  let calls = 0;
+  let nativePromise;
+  class MockSender {
+    track = { kind: "audio", id: marker };
+    getParameters() { return { encodings: [{ maxBitrate: 24000, ssrc: marker }] }; }
+    setParameters(params) {
+      calls++;
+      nativePromise = params.reject ? Promise.reject(new Error("native error")) : Promise.resolve(params);
+      return nativePromise;
+    }
+  }
+  const context = {
+    RTCRtpSender: MockSender,
+    performance: { now: () => 2000 },
+    window: { __ucrNativeRtpHealth: { quality: { audioCapBps: 24000 }, voice: { ptime: 20 }, audio: { queuePressure: true } } },
+  };
+  vm.runInNewContext(source.slice(start, end) + "\nthis.read=()=>({churnTrace,churnTraceDropped});", context);
+  const sender = new MockSender();
+  const params = { encodings: [{ maxBitrate: 16000, active: true, rid: marker }], marker };
+  const actual = sender.setParameters(params);
+  assert.equal(actual, nativePromise);
+  assert.equal(await actual, params);
+  assert.equal(context.read().churnTrace[0].before[0].maxBitrate, 24000);
+  assert.equal(context.read().churnTrace[0].after[0].maxBitrate, 16000);
+  assert.equal(context.read().churnTrace[0].prior_budget.queue, true);
+  assert.ok(!JSON.stringify(context.read()).includes(marker));
+  await assert.rejects(sender.setParameters({ ...params, reject: true }), /native error/);
+  sender.getParameters = () => { throw Error("observer error"); };
+  assert.equal(await sender.setParameters(params), params);
+  sender.getParameters = () => ({ encodings: [] });
+  for (let i = 0; i < 256; i++) await sender.setParameters(params);
+  assert.equal(context.read().churnTrace.length, 256);
+  assert.equal(context.read().churnTraceDropped, 3);
+  assert.equal(calls, 259);
+}
 
 console.log("ALL CONTROL-CHURN GUARD TESTS PASSED");

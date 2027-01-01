@@ -251,5 +251,71 @@ check("wire overflow and standing-queue drain switch immediately without resetti
   assert.equal(hold.apply,null,"residual queuePressure holds 60 ms during drain");
   assert.equal(hold.state.targetPtime,60);
 });
+
+await check("wire protective camera stop commits canonical recovery and fences stale writes",async()=>{
+  const make=({probing=false}={})=>{
+    const track={kind:"video",enabled:true},sender={track};
+    const pc={connectionState:"connected",getSenders:()=>[sender],remoteDescription:{sdp:OFFER}};
+    const tierProbe=mediaArbiter.createTierProbeState();
+    tierProbe.hadVideoPairId="live-pair";
+    if(probing)Object.assign(tierProbe,mediaArbiter.stepTierProbeSchedule(tierProbe,{reason:"probe-started",now:1000,rttMs:180}));
+    const health={voice:{overheadBytes:158,encoderBps:24000},quality:{audioCapBps:24000,changes:0,failures:0}};
+    let complete,writeFence,voiceCalls=0,dirtyCalls=0;
+    const c={pc,health,tierProbe,mediaArbiter,document:{hidden:false},Date:{now:()=>2000},
+      owned:()=>true,mediaMutation:null,restarting:false,quality:1,qualityBusy:false,
+      qualityAudioTier:0,audioTierBps:[24000],qualityProbing:probing,fastVideoPausing:false,
+      qualityVideoCap:24000,qualityVideoFps:5,lastAppliedBudget:{},parameterEpoch:1,
+      currentGather:()=>1,canSendCamera:()=>true,isScreenTrack:()=>false,
+      configuredTracks:new WeakMap([[sender,track]]),cameraDirty:false,
+      budgetStability:{pendingKey:"previous",pendingTicks:1},
+      smallPicture:true,voiceFirstPicture:true,retiredSmall:false,detailActive:false,detailBps:0,detailProvenAt:0,
+      lastRateChangeAt:0,voice:{busy:false,retryAt:0,pending:null},
+      ucrVoicePtimeOf:()=>20,applyVoicePtimeChange:()=>{voiceCalls++;},
+      applyCameraIntent:async()=>{dirtyCalls++;},
+      mediaApplier:{applyCamera:(s,spec,{isCurrent})=>{
+        assert.equal(s,sender);assert.equal(spec.active,false);writeFence=isCurrent;
+        return new Promise(resolve=>{complete=resolve;});
+      }}
+    };
+    vm.runInNewContext(section("function fastWireOverflowGuard(","pc.__ucrOnDownlinkCongestion="),c);
+    return {c,tierProbe,health,track,sender,finish:(status)=>complete({status}),
+      isCurrent:()=>writeFence(),voiceCalls:()=>voiceCalls,dirtyCalls:()=>dirtyCalls};
+  };
+  const settled=()=>new Promise(resolve=>setImmediate(resolve));
+  const live=make();
+  live.c.fastWireOverflowGuard(64000,2000);
+  assert.equal(live.c.quality,1,"camera remains logically active until the write commits");
+  assert.equal(live.tierProbe.lastAudioOnlyAt,0);
+  assert.equal(live.c.qualityBusy,true,"fast stop shares normal parameter ownership");
+  assert.ok(live.isCurrent());
+  live.finish("applied");await settled();
+  assert.equal(live.c.quality,0);
+  assert.equal(live.c.qualityBusy,false);
+  assert.equal(live.tierProbe.nextAt,2000);
+  assert.equal(live.tierProbe.lastAudioOnlyAt,2000);
+  assert.equal(live.tierProbe.hadVideoPairId,"live-pair");
+  assert.equal(live.tierProbe.failures,0);
+  assert.equal(live.voiceCalls(),1,"voice ptime change is not lost");
+  const recovery={quality:0,target:0,pathReady:true,localAudioHealthy:true,validBwe:true,bwe:45000,
+    probeFits:false,nextAt:live.tierProbe.nextAt,probeFailures:live.tierProbe.failures,
+    lastAudioOnlyAt:live.tierProbe.lastAudioOnlyAt,hadVideoOnPair:true};
+  assert.equal(mediaArbiter.shouldStartAudioOnlyRecoveryProbe({...recovery,now:4999}),false);
+  assert.equal(mediaArbiter.shouldStartAudioOnlyRecoveryProbe({...recovery,now:5000,sendQueuePressure:true}),false);
+  assert.equal(mediaArbiter.shouldStartAudioOnlyRecoveryProbe({...recovery,now:5000,localAudioHealthy:false}),false);
+  assert.equal(mediaArbiter.shouldStartAudioOnlyRecoveryProbe({...recovery,now:5000}),true);
+  const stale=make();
+  stale.c.fastWireOverflowGuard(64000,2000);stale.c.parameterEpoch++;
+  assert.equal(stale.isCurrent(),false);
+  stale.finish("applied");await settled();
+  assert.equal(stale.c.quality,1);assert.equal(stale.tierProbe.lastAudioOnlyAt,0);
+  assert.equal(stale.dirtyCalls(),1,"invalidated configuration is reconciled");
+  const failed=make({probing:true});
+  failed.c.fastWireOverflowGuard(64000,2000);failed.finish("applied");await settled();
+  assert.equal(failed.tierProbe.failures,1);
+  assert.equal(failed.tierProbe.lastAudioOnlyAt,2000);
+  assert.equal(failed.tierProbe.nextAt,62000,"actual failed active probe retains canonical backoff");
+  assert.equal(failed.tierProbe.failRttMs,180);
+});
+
 if(failures.length){console.error("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("voice packetization: all checks passed");

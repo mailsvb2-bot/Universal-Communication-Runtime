@@ -12,6 +12,46 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
   const { enableControlChurnGuard, getControlChurnCounters, resetControlChurnCounters } = await import("/media_applier.js");
   enableControlChurnGuard(true);
 
+  // The aggregate guard detects excessive writes but cannot identify which
+  // budget moved. Trace only numeric encoding controls on this disposable
+  // browser page. Do not retain track IDs, SDP, RTP, network addresses,
+  // stack strings, media content, or any production telemetry.
+  const churnTraceLimit = 256;
+  let churnTrace = [], churnTraceDropped = 0, churnTraceStartedAt = performance.now();
+  const finite = value => Number.isFinite(value) ? value : null;
+  const encodingSnapshot = params => (params?.encodings ?? []).slice(0, 3).map(enc => ({
+    active: typeof enc.active === "boolean" ? enc.active : null,
+    maxBitrate: finite(enc.maxBitrate),
+    maxFramerate: finite(enc.maxFramerate),
+    scale: finite(enc.scaleResolutionDownBy),
+  }));
+  const originalSetParameters = RTCRtpSender.prototype.setParameters;
+  RTCRtpSender.prototype.setParameters = function(params) {
+    if (churnTrace.length >= churnTraceLimit) churnTraceDropped++;
+    else try {
+      const health = window.__ucrNativeRtpHealth;
+      const event = {
+        t_ms: Math.round(performance.now() - churnTraceStartedAt),
+        kind: ["audio", "video"].includes(this.track?.kind) ? this.track.kind : "unknown",
+        before: encodingSnapshot(this.getParameters()),
+        after: encodingSnapshot(params),
+        prior_budget: {
+          tier: finite(health?.quality?.target),
+          audio_bps: finite(health?.quality?.audioCapBps),
+          video_bps: finite(health?.quality?.videoCapBps),
+          ptime: finite(health?.voice?.ptime),
+          queue: health?.audio?.queuePressure === true,
+        },
+      };
+      churnTrace.push(event);
+    } catch (_) {
+      // Test observation must not change native control behavior.
+      churnTraceDropped++;
+    }
+    // Exactly the same native method and promise, no retries or sequencing.
+    return originalSetParameters.call(this, params);
+  };
+
   const wasm = await window.ucrEndpointWasm.load();
   const media = await import("/endpoint-media/reference_browser_media_installer.js");
   const counters = media.ucrNativeRtpE2eeCounters;
@@ -278,7 +318,13 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
       return getControlChurnCounters();
     },
     resetChurnCounters() {
+      churnTrace = [];
+      churnTraceDropped = 0;
+      churnTraceStartedAt = performance.now();
       return resetControlChurnCounters();
+    },
+    churnTrace() {
+      return {events: churnTrace, dropped: churnTraceDropped};
     },
     recoverySummary() {
       const rc = peer?.__ucrRecoveryController;
