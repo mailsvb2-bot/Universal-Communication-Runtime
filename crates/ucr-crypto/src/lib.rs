@@ -6,6 +6,8 @@ mod bridge_session;
 mod confirmation;
 mod endpoint_state;
 mod group_media;
+#[cfg(feature = "hybrid-pqc")]
+mod hybrid_pqc;
 mod kdf;
 mod key_provider;
 mod machine_token;
@@ -37,6 +39,14 @@ pub use group_media::{
     open_endpoint_group_media_payload, open_endpoint_group_media_wire,
     seal_endpoint_group_media_payload, seal_endpoint_group_media_wire,
 };
+#[cfg(feature = "hybrid-pqc")]
+pub use hybrid_pqc::{
+    HYBRID_CIPHERTEXT_LEN, HYBRID_KEM_COMBINER_DOMAIN, HYBRID_PQC_SUITE_ID, HYBRID_PUBLIC_KEY_LEN,
+    HYBRID_SHARED_SECRET_LEN, HybridCiphertext, HybridKemError, HybridKeyPair, HybridPublicKey,
+    HybridSharedSecret, MLKEM768_CIPHERTEXT_LEN, MLKEM768_ENCAPSULATION_KEY_LEN,
+    X25519_PUBLIC_KEY_LEN, combine_hybrid_secrets, encapsulate_hybrid,
+    encapsulate_hybrid_deterministic,
+};
 pub use kdf::DerivationError;
 pub use key_provider::SigningKeyHandle;
 pub use machine_token::{
@@ -65,6 +75,8 @@ pub use session::{
     SessionHandshakeInput, SessionRole, TrustedSessionError, TrustedSessionHandshakeInput,
     begin_session, begin_session_with_trusted_peer,
 };
+#[cfg(feature = "hybrid-pqc")]
+pub use session::{HybridSessionHandshakeInput, begin_hybrid_pqc_session};
 pub use signing::{
     MESSAGE_SIGNATURE_V1_DOMAIN, SignatureBytes, SignatureError, SigningKeyMaterial,
     VerifyingKeyBytes, verify_group_media_binding_signature, verify_message_binding_signature,

@@ -72,6 +72,42 @@ impl GroupMediaEpochSecret {
     }
 }
 
+#[cfg(feature = "hybrid-pqc")]
+const GROUP_MEDIA_HYBRID_PQC_EPOCH_DOMAIN: &[u8] = b"UCR-GROUP-MEDIA-HYBRID-PQC-EPOCH-V1\0";
+
+#[cfg(feature = "hybrid-pqc")]
+impl GroupMediaEpochSecret {
+    /// Mixes a hybrid `X25519 + ML-KEM-768` shared secret into an MLS epoch
+    /// exporter secret using domain-separated HKDF-SHA256.
+    ///
+    /// Provides defense-in-depth HNDL protection for group media traffic keys
+    /// while keeping 256-bit `XChaCha20-Poly1305` frame AEAD and 64-byte
+    /// per-frame `Ed25519` signatures unchanged.
+    ///
+    /// # Errors
+    /// Returns `DerivationError::ExpandFailed` if HKDF expansion fails.
+    pub fn bind_hybrid_pqc_secret(
+        &self,
+        hybrid_secret: &crate::HybridSharedSecret,
+        context: &[u8],
+    ) -> Result<Self, crate::DerivationError> {
+        let mut ikm = Zeroizing::new([0_u8; 64]);
+        ikm[..32].copy_from_slice(self.0.as_ref());
+        ikm[32..].copy_from_slice(hybrid_secret.as_bytes());
+
+        let hkdf = Hkdf::<Sha256>::new(Some(GROUP_MEDIA_HYBRID_PQC_EPOCH_DOMAIN), ikm.as_ref());
+        let mut info =
+            Vec::with_capacity(GROUP_MEDIA_HYBRID_PQC_EPOCH_DOMAIN.len() + context.len());
+        info.extend_from_slice(GROUP_MEDIA_HYBRID_PQC_EPOCH_DOMAIN);
+        info.extend_from_slice(context);
+
+        let mut output = Zeroizing::new([0_u8; 32]);
+        hkdf.expand(&info, output.as_mut())
+            .map_err(|_| crate::DerivationError::ExpandFailed)?;
+        Ok(Self(output))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupMediaKeyError {
     Protocol(GroupMediaE2eeProtocolError),

@@ -76,3 +76,47 @@ fn expand_key(
     info.zeroize();
     Ok(output)
 }
+
+#[cfg(feature = "hybrid-pqc")]
+const HYBRID_PQC_KDF_DOMAIN: &[u8] = b"UCR-SESSION-KDF-HYBRID-PQC-V1\0";
+
+/// Derives direction-specific traffic and key-confirmation secrets using both
+/// the classical X25519 shared secret and the hybrid `X25519 + ML-KEM-768`
+/// shared secret.
+///
+/// Uses a distinct KDF domain separator (`UCR-SESSION-KDF-HYBRID-PQC-V1\0`) so
+/// hybrid-PQC sessions can never collide with classical `UCR-SESSION-KDF-V1\0`
+/// sessions.
+///
+/// # Errors
+/// Returns an explicit derivation failure if HKDF expansion fails.
+#[cfg(feature = "hybrid-pqc")]
+pub(crate) fn derive_hybrid_pqc_session_secrets(
+    classical_shared_secret: &Zeroizing<[u8; 32]>,
+    hybrid_shared_secret: &crate::HybridSharedSecret,
+    binding: &TranscriptBinding,
+    initiator_public: AgreementPublicKey,
+    responder_public: AgreementPublicKey,
+) -> Result<SessionSecrets, DerivationError> {
+    let mut ikm = Zeroizing::new([0_u8; 64]);
+    ikm[..32].copy_from_slice(classical_shared_secret.as_ref());
+    ikm[32..].copy_from_slice(hybrid_shared_secret.as_bytes());
+
+    let hkdf = Hkdf::<Sha256>::new(Some(binding.as_bytes()), ikm.as_ref());
+    let mut context = Vec::with_capacity(HYBRID_PQC_KDF_DOMAIN.len() + 64);
+    context.extend_from_slice(HYBRID_PQC_KDF_DOMAIN);
+    context.extend_from_slice(&initiator_public.0);
+    context.extend_from_slice(&responder_public.0);
+
+    let i2r = expand_key(&hkdf, &context, b"traffic:i2r")?;
+    let r2i = expand_key(&hkdf, &context, b"traffic:r2i")?;
+    let iconfirm = expand_key(&hkdf, &context, b"confirm:initiator")?;
+    let rconfirm = expand_key(&hkdf, &context, b"confirm:responder")?;
+
+    Ok(SessionSecrets {
+        initiator_to_responder: TrafficKey::from_bytes(i2r),
+        responder_to_initiator: TrafficKey::from_bytes(r2i),
+        initiator_confirmation: ConfirmationKey::from_bytes(iconfirm),
+        responder_confirmation: ConfirmationKey::from_bytes(rconfirm),
+    })
+}
