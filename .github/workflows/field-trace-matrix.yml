@@ -142,6 +142,23 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Observe two preconfigured relay paths in a stock browser
+        if: matrix.shard == 'udp-5-180-2' && github.ref == 'refs/heads/diagnostics/udp-5-180-20270101'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$RUNNER_TEMP/driver"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          python3 -m tools.field_trace.warm_relay_probe --output "$RUNNER_TEMP/warm-relay-capability.json"
+      - name: Upload bounded stock-browser capability only (not UCR media acceptance)
+        if: matrix.shard == 'udp-5-180-2' && github.ref == 'refs/heads/diagnostics/udp-5-180-20270101'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ucr-warm-relay-capability-${{ github.sha }}
+          path: ${{ runner.temp }}/warm-relay-capability.json
+          if-no-files-found: error
+          retention-days: 1
+
   aggregate:
     if: always() && github.ref != 'refs/heads/diagnostics/udp-5-180-20270101'
     needs: trace-shard

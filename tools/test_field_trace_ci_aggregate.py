@@ -59,12 +59,15 @@ class FieldTraceCiAggregateTest(unittest.TestCase):
         self.assertCountEqual(json.loads(expression[len(prefix):-len("') }}")]),SHARDS)
         self.assertEqual(workflow["jobs"]["aggregate"]["if"],"always() && github.ref != 'refs/heads/diagnostics/udp-5-180-20270101'")
         uploads=[s for s in job["steps"] if "actions/upload-artifact@" in s.get("uses","")]
-        self.assertEqual(len(uploads),2)
-        normal,target=uploads
+        self.assertEqual(len(uploads),3)
+        normal,target,warm=uploads
         self.assertEqual(normal["if"],"always() && matrix.shard != 'udp-5-180-2'")
         self.assertEqual(normal["with"]["path"],"${{ runner.temp }}/trace-${{ matrix.shard }}/matrix.json")
         self.assertEqual(target["if"],"always() && matrix.shard == 'udp-5-180-2'")
         self.assertEqual(set(target["with"]["path"].splitlines()),{f"${{{{ runner.temp }}}}/trace-udp-5-180-2/{name}" for name in ("target.json","case/qoe.json","case/observations.json","case/review.json")})
+        self.assertEqual(warm["if"],"matrix.shard == 'udp-5-180-2' && github.ref == 'refs/heads/diagnostics/udp-5-180-20270101'")
+        self.assertEqual(warm["with"]["path"],"${{ runner.temp }}/warm-relay-capability.json")
+        self.assertEqual(warm["with"]["name"],"ucr-warm-relay-capability-${{ github.sha }}")
         self.assertTrue(all(u["with"]["retention-days"]==1 for u in uploads))
 
 

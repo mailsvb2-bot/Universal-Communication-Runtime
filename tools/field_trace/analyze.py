@@ -96,6 +96,10 @@ def summarize_restart_phases(rows, manifest):
             "omittedAttempts": omitted, "orphanObservations": orphan, "mediaGapProven": False}
 
 
+CONTEXT_REASON_BITS = ('notDirectMedia', 'screenSender', 'decisionGap', 'documentHidden', 'qualityProbing', 'smallPicture', 'cameraIntentOff', 'videoCpuLimited', 'audioSenderChanged', 'unknownContextReason')
+CONTINUITY_BITS = ('flowing', 'existing', 'trackOwned', 'localSpeechOk', 'remoteSpeechOk', 'wireOk', 'wireRawOk', 'deliveryOk', 'contextHold', 'narrowGap', 'constrainedSpeech', 'verifiedGap', 'constrainedHold', 'repairCurrent', 'concealmentOk', 'freshPlayout', 'receiveLossPressure', 'queuePressure', 'previousRouteTransition')
+CAMERA_EVIDENCE_MASKS = {"cameraContextReasonMask", "cameraContinuityMask"}
+
 def summarize_camera_transition(rows):
     """Existing typed events only, per fixture marker and endpoint clock.
 
@@ -133,7 +137,12 @@ def summarize_camera_transition(rows):
         relative = round(elapsed - active["start"], 3)
         if event == "cameraDecision":
             if len(active["cameraDecisions"]) < 48:
-                active["cameraDecisions"].append({"atMs": relative, **{k: values.get(k) for k in ("tier", "reason", "action", "mode")}})
+                decision = {"atMs": relative, **{k: values.get(k) for k in ("tier", "reason", "action", "mode", "baseVeto")}}
+                if CAMERA_EVIDENCE_MASKS.issubset(values):
+                    decision["contextReasons"] = [key for bit,key in enumerate(CONTEXT_REASON_BITS) if values["cameraContextReasonMask"] & (1 << bit)]
+                    decision["continuityEvidence"] = {key: bool(values["cameraContinuityMask"] & (1 << bit)) for bit,key in enumerate(CONTINUITY_BITS)}
+                    decision["measurements"] = {key: values.get(key) for key in ("bwe", "wire", "loss", "ratio", "concealment", "buffer")}
+                active["cameraDecisions"].append(decision)
             else:
                 active["omittedDecisions"] += 1
         elif event == "frameRequest":
@@ -236,6 +245,12 @@ def analyze(trace, manifest):
                    isinstance(value, str) and value in SCHEMA["enums"][key])
             if not (numeric or boolean or enum):
                 raise ValueError("unknown or invalid observation field")
+        if CAMERA_EVIDENCE_MASKS.intersection(values):
+            if event != "cameraDecision" or not CAMERA_EVIDENCE_MASKS.issubset(values):
+                raise ValueError("camera evidence not at decision owner")
+            for key, bits in (("cameraContextReasonMask", CONTEXT_REASON_BITS), ("cameraContinuityMask", CONTINUITY_BITS)):
+                if type(values[key]) is not int or not 0 <= values[key] < (1 << len(bits)):
+                    raise ValueError("invalid camera evidence mask")
         if event == "restartProofTick":
             if set(values) != RESTART_TICK_KEYS or any(type(v) is not bool for v in values.values()):
                 raise ValueError("invalid restart proof observation")
