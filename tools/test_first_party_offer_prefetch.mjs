@@ -2,9 +2,8 @@
 // Execute the real canonical browser prefetch & activation owners: early ICE
 // offer allocation is allowed after signed Join, but E2EE media never starts
 // without finished MLS, and cancelled/stale offers must close by their own ID.
-import {browserClientSource} from "./browser_client_source.mjs";
+import {browserClientSource,runWithTransportOwner as runInNewContext} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
-import {runInNewContext} from "node:vm";
 
 const html=browserClientSource();
 const extract=(start,end)=>{
@@ -22,7 +21,7 @@ const offerGate=new Promise(resolve=>{offerResolve=resolve;});
 const ctx={
   sessionActive:true,mediaActive:false,sessionLifecycleGeneration:7,mediaCaptureGeneration:4,
   claims:{call_id:"fp-m-call-7",expires:Date.now()+60_000},
-  token:"signed-original",body:()=>({session:"one",call:"call-7"}),
+  token:"signed-original",body:()=>({session_id:"one",call_id:"call-7"}),
   requireCanonicalMediaHostReady(){},
   api:async (path,body,_signal,_unused,token)=>{
     apiCalls.push({path,body,token});
@@ -50,9 +49,9 @@ assert.ok(prefetch,"accepted first-party Join begins early server ICE offer");
 assert.equal(apiCalls.length,1);
 assert.equal(apiCalls[0].path,"/v1/realtime/webrtc/start");
 assert.equal(apiCalls[0].token,"signed-original");
-assert.equal(apiCalls[0].body.session,"one");
+assert.equal(apiCalls[0].body.session_id,"one");
 ctx.token="signed-replacement";
-ctx.body=()=>({session:"replacement",call:"call-8"});
+ctx.body=()=>({session_id:"replacement",call_id:"call-8"});
 offerResolve();
 const offer=await prefetch.promise;
 assert.equal(offer.ok,true);
@@ -67,7 +66,7 @@ assert.equal(apiCalls.length,1);
 const activationEvents=[];
 let releaseMls;const mlsGate=new Promise(resolve=>{releaseMls=resolve;});
 const accepted={...ctx,claims:{call_id:"fp-m-call-7",expires:Date.now()+60_000},
-  token:"signed-original",body:()=>({session:"one",call:"call-7"}),
+  token:"signed-original",body:()=>({session_id:"one",call_id:"call-7"}),
   sessionLifecycleGeneration:8,mediaActive:false,ensureEndpointMlsReady:async()=>{
     activationEvents.push("mls-start");await mlsGate;activationEvents.push("mls-ready");
   },

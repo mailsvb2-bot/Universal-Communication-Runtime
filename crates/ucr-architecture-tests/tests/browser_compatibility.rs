@@ -418,3 +418,18 @@ fn webcodecs_is_a_pinned_first_party_script_before_session_start() {
         .expect("deferred session owner");
     assert!(scripts.contains(r#"<script src="./webcodecs_pipeline.js" defer integrity="sha256-"#));
 }
+
+#[test]
+fn transport_leg_owner_is_pinned_before_session_and_has_no_competing_call_state() {
+    let gateway = read("crates/ucr-realtime-web/src/main.rs");
+    let page = read("crates/ucr-realtime-web/static/client.html");
+    assert!(gateway.contains(r#"include_str!("../static/transport_leg_owner.js")"#));
+    assert!(gateway.contains(r#""/transport_leg_owner.js" => client_script_response("#));
+    let (scripts, _) = page
+        .split_once(r#"<script src="./webrtc_session.js""#)
+        .expect("deferred session owner");
+    assert!(scripts.contains(r#"<script src="./transport_leg_owner.js" defer integrity="sha256-"#));
+    let owner = read("crates/ucr-realtime-web/static/transport_leg_owner.js");
+    assert!(!owner.contains("new RTCPeerConnection"));
+    assert!(!owner.contains("fetch("));
+}

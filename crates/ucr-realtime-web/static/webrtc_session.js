@@ -8413,10 +8413,7 @@ async function closeServerPeer(keepalive=false,retiredOfferId=null,retiredClaims
   }
   try{
     await api("/v1/realtime/webrtc/close",{...closeClaims,offer_id:offerId},undefined,keepalive,closeToken);
-    if(startWebRtc.offerId===offerId){
-      startWebRtc.offerId=null;
-      if(startWebRtc.offerOwner===owner)startWebRtc.offerOwner=null;
-    }
+    if(!UcrTransportLegOwner.retire(startWebRtc,owner,{offerId,claims:closeClaims,token:closeToken,confirmed:true})&&startWebRtc.offerId)return "superseded";
   }catch(error){
     const message=String(error?.message||error);
     const denied=[401,403].includes(error?.status)||
@@ -8425,13 +8422,13 @@ async function closeServerPeer(keepalive=false,retiredOfferId=null,retiredClaims
     if(denied||missing){
       // The revoked local offer is fenced immediately, but provider closure
       // remains the responsibility of canonical server Leave/cleanup.
+      if(!UcrTransportLegOwner.retire(startWebRtc,owner,{offerId,claims:closeClaims,token:closeToken,confirmed:missing})&&startWebRtc.offerId){
+        ucrRecordDiagnostic("WebRTC close superseded by current transport","webrtc");
+        return "superseded";
+      }
       ucrRecordDiagnostic(denied
         ?"WebRTC close denied; canonical provider cleanup required"
         :"WebRTC offer already retired on close","webrtc");
-      if(startWebRtc.offerId===offerId){
-        startWebRtc.offerId=null;
-        if(startWebRtc.offerOwner===owner)startWebRtc.offerOwner=null;
-      }
       if(denied)return "authorization_denied";
     }else{
       const detail=error?.name==="TimeoutError"||error?.name==="AbortError"?"signal timed out":message;
@@ -8668,10 +8665,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
     // response. Do not install its offer as the current peer owner.
     ensureCurrent();
     startWebRtc.conflict=null;
-    startWebRtc.offerId=offer.offer_id;
-    startWebRtc.offerOwner=Object.freeze({
-      offerId:offer.offer_id,claims:Object.freeze({...startingClaims}),token:startingToken
-    });
+    UcrTransportLegOwner.install(startWebRtc,offer.offer_id,startingClaims,startingToken);
     startingOwner=startWebRtc.offerOwner;
     if(typeof ucrIceServerKinds==="function"){
       ucrOfferedIceKinds=ucrIceServerKinds(offer.ice_servers||[]);
@@ -9007,9 +9001,7 @@ async function restartIce(){
       await closeServerPeer(false,offer.offer_id,owner.claims,owner.token);
       throw error;
     }
-    owner=Object.freeze({offerId:offer.offer_id,claims:owner.claims,token:owner.token});
-    startWebRtc.offerId=offer.offer_id;
-    startWebRtc.offerOwner=owner;
+    owner=UcrTransportLegOwner.rotate(startWebRtc,owner,offer.offer_id);
     pc.__ucrRecoveredPath=null;
     pc.__ucrBeginIceGather?.();
     const mode=ui.joinedPrivacyMode??ui.privacyMode.value;
@@ -9274,6 +9266,7 @@ async function restartWebRtc(forceMedia){
       else await endUnverifiedMedia(generation,"WebRTC authorization rejected; media capture stopped.");
       return;
     }
+    if(closeResult==="superseded")return;
     if(closeResult==="retry")return scheduleWebRtcRetryAfterRestart();
     teardownPeer({keepAdapter:true,recovery:attempt});
     if(typeof ucrCountRecovery==="function")ucrCountRecovery("peerRebuilds",webrtcNeedsPeerRebuild?"rebuild":"restart");

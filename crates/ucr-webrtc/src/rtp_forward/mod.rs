@@ -13,6 +13,7 @@
 //! [`RTP_ROUTE_REFRESH`] and pushes route snapshots here. A missing or stale
 //! (> [`RTP_ROUTE_MAX_AGE`]) snapshot forwards nothing (fail closed).
 
+mod endpoint_registry;
 mod feedback;
 mod history;
 mod twcc;
@@ -54,6 +55,8 @@ use webrtc::{
     },
 };
 
+pub(crate) use endpoint_registry::retire_rtp_peer;
+use endpoint_registry::{HUB, admit_endpoint, endpoint_is_current, invalidate_routes};
 pub(crate) use feedback::AudioDownlinkFeedback;
 use feedback::{
     DownlinkLossMergeBuilder, PublisherNackBuilder, PublisherVideoNackHandle, StreamFeedback,
@@ -755,8 +758,6 @@ struct RtpEndpoint {
 /// SRTP replay window on the RTP path (libwebrtc uses 1024 as well).
 pub(crate) const RTP_SRTP_REPLAY_WINDOW: usize = 1_024;
 
-static HUB: LazyLock<Mutex<HashMap<String, Arc<RtpEndpoint>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn now_ms() -> u64 {
@@ -928,14 +929,9 @@ pub(crate) async fn prepare_rtp_session(
         .map_err(|_| webrtc::Error::ErrConnectionClosed)?;
     let screen_transceiver_ref = Arc::downgrade(&screen_transceiver);
     let own = key(session_id);
-    if let Ok(mut hub) = HUB.lock() {
-        hub.retain(|_, entry| entry.peer.strong_count() > 0);
-        if hub.len() >= RTP_MAX_SESSIONS {
-            return Err(webrtc::Error::ErrConnectionClosed);
-        }
-        hub.insert(own.clone(), Arc::clone(&endpoint));
-    }
+    // Bind all fallible local prerequisites before publishing forwarding authority.
     audio_feedback.bind(own.clone(), &endpoint)?;
+    admit_endpoint(&own, &endpoint)?;
     // Subscriber -> SFU keyframe requests (PLI/FIR) are relayed to the
     // publishers routed to this subscriber. RTCP must also be drained so the
     // NACK responder and report interceptors keep working.
@@ -1004,31 +1000,6 @@ pub(crate) fn note_ice_restart(session: &SessionId, peer: &RTCPeerConnection) {
             .last_ice_restart_ms
             .store(now_ms(), Ordering::Relaxed);
         endpoint.feedback_epoch.fetch_add(1, Ordering::Release);
-    }
-}
-
-// A provider Close or abandoned negotiation is terminal even if draining
-// SCTP or closing DTLS takes time. Revoke this exact peer's routes first.
-pub(crate) fn retire_rtp_peer(id: &str, peer: &RTCPeerConnection) {
-    if let Ok(mut hub) = HUB.lock()
-        && hub
-            .get(id)
-            .is_some_and(|entry| std::ptr::eq(entry.peer.as_ptr(), peer))
-    {
-        hub.remove(id);
-        invalidate_routes(id);
-    }
-}
-
-// Called with HUB locked, in the same lock order as set_rtp_routes.
-fn invalidate_routes(id: &str) {
-    if let Ok(mut routes) = ROUTES.lock() {
-        routes.remove(id);
-        for snapshot in routes.values_mut() {
-            snapshot.audio.retain(|(target, _)| target != id);
-            snapshot.video.retain(|(target, _)| target != id);
-            snapshot.screen.retain(|(target, _)| target != id);
-        }
     }
 }
 
@@ -1210,13 +1181,6 @@ async fn serve_subscriber_rtcp(
             serve_twcc_audio_repair(&subscriber, &endpoint, &candidate).await;
         }
     }
-}
-
-fn endpoint_is_current(id: &str, endpoint: &Arc<RtpEndpoint>) -> bool {
-    HUB.lock().is_ok_and(|hub| {
-        hub.get(id)
-            .is_some_and(|entry| Arc::ptr_eq(entry, endpoint))
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-import {browserClientSource} from "./browser_client_source.mjs";
+import {browserClientSource,runWithTransportOwner} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 import assert from "node:assert/strict";
-import vm from "node:vm";
 
 const html=browserClientSource();
 const lifetimeStart=html.indexOf("function joinedDirectMediaLifetime(){");
@@ -23,7 +22,7 @@ const dom={
  createTextNode(text){return {textContent:text};},
 };
 const ctx={document:dom,ui:{join,state,status}};
-vm.runInNewContext(action+"\nthis.recover=ucrShowFreshFirstPartyAdmission;",ctx);
+runWithTransportOwner(action+"\nthis.recover=ucrShowFreshFirstPartyAdmission;",ctx);
 ctx.recover();
 assert.equal(join.disabled,true,"an already-consumed Join grant must not be retried");
 assert.equal(state.textContent,"Требуется новый допуск");
@@ -62,7 +61,7 @@ async function runEnd(firstParty,terminalOutcome){
   sessionActive:true,sessionLifecycleGeneration:7,signedGrantRetired:false,Date,document:dom,
   ucrRecordDiagnostic:()=>{},leaveModes:[]};
  c.leave=async({retireGrant})=>{c.leaveModes.push(retireGrant);c.sessionActive=false;c.sessionLifecycleGeneration++;if(retireGrant)c.signedGrantRetired=true;return terminalOutcome;};
- vm.runInNewContext(action+endLogic+"\nthis.end=endUnverifiedMedia;",c);
+ runWithTransportOwner(action+endLogic+"\nthis.end=endUnverifiedMedia;",c);
  await c.end(7,"Network unavailable");
  return {ui,c};
 }
@@ -91,7 +90,7 @@ const timingEnd=html.indexOf("function ucrRememberFailure(",timingStart);
 assert.ok(timingStart>=0&&timingEnd>timingStart,"canonical activation clock is missing");
 let tick=100;
 const clock={performance:{now:()=>tick}};
-vm.runInNewContext(html.slice(timingStart,timingEnd)+
+runWithTransportOwner(html.slice(timingStart,timingEnd)+
   "\nthis.advance=ucrSetMediaActivationStage;this.snapshot=ucrActivationTimingSnapshot;",clock);
 clock.advance("PREFLIGHT");
 tick=125;clock.advance("REALTIME_JOIN");
@@ -153,7 +152,7 @@ async function exerciseDeniedClose(firstParty,changeGeneration=false){
     startWebRtc:async()=>events.push("start"),
     retireRejectedFirstPartyMedia:async()=>events.push("retire"),
     endUnverifiedMedia:async()=>events.push("end")};
-  vm.runInNewContext(lifetime+reconnect+"\nthis.run=restartWebRtc;",ctx);
+  runWithTransportOwner(lifetime+reconnect+"\nthis.run=restartWebRtc;",ctx);
   await ctx.run(false);
   assert.equal(ctx.restarting,false);
   return events;
@@ -180,7 +179,7 @@ async function exerciseIceRestart(status,firstParty){
     retireRejectedFirstPartyMedia:async()=>{events.push("retire");},
     endUnverifiedMedia:async()=>{events.push("end");},
     ucrRecordDiagnostic:()=>{},ui:{status:{textContent:""}}};
-  vm.runInNewContext(lifetime+iceRecover+"\nthis.run=recoverWebRtc;",ctx);
+  runWithTransportOwner(lifetime+iceRecover+"\nthis.run=recoverWebRtc;",ctx);
   await ctx.run();return events;
 }
 assert.deepEqual(await exerciseIceRestart(401,true),["retire"]);
@@ -201,7 +200,7 @@ async function exerciseFlowingRecovery({ stale=false, unauthenticated=false, fai
     sessionLifecycleGeneration:9,mediaCaptureGeneration:3,Date,mediaArbiter:recoveryOwner,
     webrtcNeedsPeerRebuild:explicit,restartIce:async()=>{events.push("ice");return false;},
     restartWebRtc:async()=>events.push("rebuild"),ucrRecordDiagnostic:()=>{},ui:{status:{textContent:""}}};
-  vm.runInNewContext(lifetime+iceRecover+"\nthis.run=recoverWebRtc;",ctx);
+  runWithTransportOwner(lifetime+iceRecover+"\nthis.run=recoverWebRtc;",ctx);
   await ctx.run();
   return events;
 }
@@ -237,7 +236,7 @@ async function lateTransportReply(operation,outcome){
     api:deferred,closeServerPeer:(keepalive,id)=>id?events.push("close-"+id[0]):deferred(),
     ucrRecordDiagnostic(){},retireRejectedFirstPartyMedia:async()=>events.push("retire"),
     scheduleWebRtcRetry:()=>events.push("retry")};
-  vm.runInNewContext(transportCode,c);
+  runWithTransportOwner(transportCode,c);
   const first=operation==="restart"?c.recoverWebRtc():c.restartWebRtc(false);
   assert.equal(requests.length,1);
   c.teardownPeer();
@@ -297,7 +296,7 @@ async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code=
       if(!providerOffer)providerStarts++;
       throw Object.assign(new Error("conflict"),{status:codes.shift(),code});
     }};
-  vm.runInNewContext(lifetime+html.slice(html.indexOf("function teardownPeer("),
+  runWithTransportOwner(lifetime+html.slice(html.indexOf("function teardownPeer("),
     html.indexOf("class WebRtcSessionController")),c);
   c.startWebRtc.offerId=old;
   c.startWebRtc.offerOwner={offerId:old,claims:identity,token:grant};
@@ -348,7 +347,7 @@ const rejectedContext={
  ucrShowFreshFirstPartyAdmission:()=>{recoveryCount++},
  hangupFirstPartyDirectCall:()=>{hangupCount++},
 };
-vm.runInNewContext(rejected+"\nthis.retire=retireRejectedFirstPartyMedia;",rejectedContext);
+runWithTransportOwner(rejected+"\nthis.retire=retireRejectedFirstPartyMedia;",rejectedContext);
 await rejectedContext.retire(12);
 assert.equal(stopCount,1);
 assert.equal(hangupCount,0);
@@ -439,7 +438,7 @@ const rosterCtx={
   applyReceiveSubscriptions:async(_sources,_speaker,_generation,_session,_channel,force)=>{subscriptions++;if(force)forcedSubscriptions++;},
   e2eeAdapter:()=>({requestPublishedVideoKeyframes:()=>{refreshes++}}),
 };
-vm.runInNewContext(rosterCode+"\nthis.sync=syncReceiveSubscriptions;",rosterCtx);
+runWithTransportOwner(rosterCode+"\nthis.sync=syncReceiveSubscriptions;",rosterCtx);
 await rosterCtx.sync();
 assert.equal(refreshes,1,"first admitted peer must request a local encoder keyframe");
 assert.equal(subscriptions,1);
@@ -484,7 +483,7 @@ const soundCtx={
   tr:key=>({enableSound:"Включить звук",soundEnabled:"Звук включён"})[key]||key,
   sessionActive:true,setTimeout(){return 1;},
 };
-vm.runInNewContext(html.slice(soundStart,soundEnd)+
+runWithTransportOwner(html.slice(soundStart,soundEnd)+
   "\nthis.activateSound=resumeRoomAudio;",soundCtx);
 soundCtx.activateSound(soundContext);
 assert.equal(soundButton.disabled,true,"running playback must not prompt for sound");
@@ -508,7 +507,7 @@ console.log("PASS: sound control reflects real running/suspended AudioContext wi
 const closeStart=html.indexOf("async function closeServerPeer(");
 const closeEnd=html.indexOf("function scheduleWebRtcRetry(",closeStart);
 assert.ok(closeStart>=0&&closeEnd>closeStart);
-const oldOwner={offerId:"old-offer",claims:{session:"previous"},token:"old-grant"};
+const oldOwner={offerId:"o".repeat(43),claims:{session_id:"previous"},token:"old-grant"};
 const closeEvents=[];
 let closeCalls=0;
 const closeCtx={
@@ -519,7 +518,7 @@ const closeCtx={
 };
 closeCtx.startWebRtc.offerId=oldOwner.offerId;
 closeCtx.startWebRtc.offerOwner=oldOwner;
-vm.runInNewContext(html.slice(closeStart,closeEnd)+"\nthis.close=closeServerPeer;",closeCtx);
+runWithTransportOwner(html.slice(closeStart,closeEnd)+"\nthis.close=closeServerPeer;",closeCtx);
 await closeCtx.close();
 assert.equal(closeCalls,1);
 assert.equal(closeCtx.startWebRtc.offerId,null,"revoked offer cannot be reused");
@@ -545,7 +544,7 @@ console.log("PASS: HTTP 401 close fences stale local offer without claiming serv
       await new Promise(resolve=>{finishRetry=resolve;});
       return {};
     }};
-  vm.runInNewContext(html.slice(closeStart,closeEnd)+"\nthis.close=closeServerPeer;",ctx);
+  runWithTransportOwner(html.slice(closeStart,closeEnd)+"\nthis.close=closeServerPeer;",ctx);
   assert.equal(await ctx.close(),"retry");
   assert.equal(providerCloses,1);
   assert.equal(ctx.startWebRtc.offerId,owner.offerId,"keep original retry coordinates until acknowledged");
@@ -553,12 +552,27 @@ console.log("PASS: HTTP 401 close fences stale local offer without claiming serv
   assert.deepEqual(requests[0],requests[1],"the second close repeats the exact authenticated operation");
   ctx.startWebRtc.offerId=newer.offerId;ctx.startWebRtc.offerOwner=newer;active=newer.offerId;
   finishRetry();
-  assert.equal(await pending,undefined);
+  assert.equal(await pending,"superseded");
   assert.equal(providerCloses,1);
   assert.equal(active,newer.offerId);
   assert.equal(ctx.startWebRtc.offerOwner,newer,"late Close only retires the exact original offer");
 }
 console.log("PASS: lost Close response retries the original offer without clearing its replacement");
+{
+ const initial={offerId:"a".repeat(43),claims:{session_id:"same"},token:"old"};
+ let rejectClose;
+ const c={sessionActive:true,startWebRtc:{offerId:initial.offerId,offerOwner:initial},
+  ucrRecordDiagnostic(){},ucrDiagnosticReason:String,
+  api:()=>new Promise((_,reject)=>{rejectClose=reject;})};
+ runWithTransportOwner(html.slice(closeStart,closeEnd)+"\nthis.close=closeServerPeer;",c);
+ const close=c.close();
+ const renewed=c.UcrTransportLegOwner.renew(c.startWebRtc,initial,"old","new");
+ rejectClose(Object.assign(Error("denied"),{status:401}));
+ assert.equal(await close,"superseded");
+ assert.equal(c.startWebRtc.offerOwner,renewed);
+ assert.equal(c.startWebRtc.offerId,initial.offerId);
+}
+console.log("PASS: old grant close denial cannot retire a renewed transport or trigger rebuild");
 
 // Exercise the existing liveness owner against a stalled, subscribed video.
 {
@@ -570,7 +584,7 @@ console.log("PASS: lost Close response retries the original offer without cleari
     window:{__ucrVideoCounters:{lastRenderedAt:10000},ucrRequestRemoteVideoKeyframe:()=>requests++},
     setInterval:fn=>{tick=fn;return 1;},clearInterval(){},
     syncReceiveSubscriptions:async()=>{retries++;}};
-  vm.runInNewContext("let initialVideoRecoveryTimer=null;"+html.slice(html.indexOf("function stopInitialVideoRecovery(){"),firstFrameRecoveryEnd)+"\nthis.start=startInitialVideoRecovery;",ctx);
+  runWithTransportOwner("let initialVideoRecoveryTimer=null;"+html.slice(html.indexOf("function stopInitialVideoRecovery(){"),firstFrameRecoveryEnd)+"\nthis.start=startInitialVideoRecovery;",ctx);
   ctx.start();now=10350;tick();assert.equal(requests,0);
   now=10700;tick();assert.equal(requests,1);
   now=11050;tick();assert.equal(requests,1);
@@ -617,7 +631,7 @@ console.log("PASS: lost Close response retries the original offer without cleari
     return {ok:true,status:200,json:async()=>({callId:"parent",sessionId:"s",
      sessionSequence:7,joinFragment:"#ucr_join=new"})};
    }};
-  vm.runInNewContext(source+"\nthis.renew=renewLiveDirectGrant;",ctx);
+  runWithTransportOwner(source+"\nthis.renew=renewLiveDirectGrant;",ctx);
   if(mode==="denied")await assert.rejects(ctx.renew("parent",3));
   else await ctx.renew("parent",3);
   assert.equal(ctx.claims,claims,"existing claims identity must survive");
@@ -657,7 +671,7 @@ async function exerciseCanonicalStop(state,terminalOnly,fail=false,wrongDevice=f
     return {callId:input.callId,state:"terminated",revision:state==="terminated"?7:8};
    }
   },window:{}};
- vm.runInNewContext(html.slice(stopStart,stopEnd)+"\nthis.confirm=confirmFirstPartyDirectCallStop;",ctx);
+ runWithTransportOwner(html.slice(stopStart,stopEnd)+"\nthis.confirm=confirmFirstPartyDirectCallStop;",ctx);
  const callId="fp-v-12345678-1234-1234-1234-123456789abc";
  const result=await ctx.confirm(callId,terminalOnly).catch(()=>"rejected");
  return {result,signals};
@@ -689,7 +703,7 @@ console.log("PASS: terminal-only Device reconciliation never hangs up an active 
     closeServerPeer:()=>new Promise(resolve=>{resolveClose=resolve;}),
     applyAdmissionState:async state=>events.push(state),
     endUnverifiedMedia:async()=>events.push("retire")};
-  vm.runInNewContext(lifetime+"\nthis.suspend=suspendDirectNetworkMedia;this.resume=recoverSuspendedDirectMedia;",c);
+  runWithTransportOwner(lifetime+"\nthis.suspend=suspendDirectNetworkMedia;this.resume=recoverSuspendedDirectMedia;",c);
   assert.equal(c.suspend(5),true);
   assert.equal(c.mediaActive,false);
   assert.deepEqual(events,["remember","stop","teardown"]);
@@ -727,7 +741,7 @@ console.log("PASS: terminal-only Device reconciliation never hangs up an active 
     screenStream:null,ucrArchiveDiagnostics(){},teardownPeer(){},stopLocalCapture(){},refreshLocalMediaControls(){},
     ucrRecordDiagnostic(){},ui:{state:{},webrtcState:{},status:{}},
     closeServerPeer:async()=>{closes++;},applyAdmissionState:async state=>{states.push(state);if(state==="admitted"){starts++;c.mediaActive=true;}},endUnverifiedMedia(){}};
-  vm.runInNewContext(lifetime+"\nthis.suspend=suspendDirectNetworkMedia;this.resume=recoverSuspendedDirectMedia;",c);
+  runWithTransportOwner(lifetime+"\nthis.suspend=suspendDirectNetworkMedia;this.resume=recoverSuspendedDirectMedia;",c);
   const admit=()=>c.resume(5,{admission_state:"admitted"},c.heartbeatRequestGeneration);
   c.suspend(5);await admit();assert.equal(starts,1);
   now+=19000;c.suspend(5);await admit();
@@ -755,7 +769,7 @@ console.log("PASS: terminal-only Device reconciliation never hangs up an active 
   const from=html.indexOf("function ucrRecoveryDeviceKey(){");
   const to=html.indexOf("async function capturePermittedMedia(",from);
   assert.ok(from>=0&&to>from);
-  vm.runInNewContext(html.slice(from,to)+"\nthis.save=ucrRememberRecoveryDevices;this.read=ucrReadRecoveryDevices;",c);
+  runWithTransportOwner(html.slice(from,to)+"\nthis.save=ucrRememberRecoveryDevices;this.read=ucrReadRecoveryDevices;",c);
   c.save();
   assert.equal(c.read().mic,false);
   assert.equal(c.read().video,true);
@@ -781,7 +795,7 @@ console.log("PASS: terminal-only Device reconciliation never hangs up an active 
     sessionStorage:{getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)},
     window:{ucrFirstPartyAuthenticatedBinding:binding,addEventListener:(type,fn)=>{online=fn;},removeEventListener(){}},
     setTimeout:fn=>{scheduled=fn;},location:{replace:path=>{assert.equal(path,"/start");navigations++;}}};
-  vm.runInNewContext(action+"\nthis.resume=ucrShowFreshFirstPartyAdmission;",c);
+  runWithTransportOwner(action+"\nthis.resume=ucrShowFreshFirstPartyAdmission;",c);
   c.resume(true);scheduled();assert.equal(navigations,0);
   c.navigator.onLine=true;online();scheduled();assert.equal(navigations,1,"only one automatic canonical navigation");
   c.resume(true);
@@ -812,7 +826,7 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  const from=html.indexOf("function ucrStartNativeRtpHealth(pc){"),to=html.indexOf("function ucrShortHash(",from);
  const ownerHelper=html.slice(html.indexOf("function ucrComparableInboundAudio("),html.indexOf("// Per-window (health tick) receive playout evidence:"));
   c.mediaArbiter=mediaArbiter;
- vm.runInNewContext(ownerHelper+html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
+ runWithTransportOwner(ownerHelper+html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
  c.start(pc);
  for(let i=0;i<9;i++){now+=1000;bytes+=100;c.window.__ucrNativeRtpE2ee.lastOpenAt=now;await tick();await Promise.resolve();}
  assert.equal(requests,1,"authenticated receive stall must recover despite connected ICE");
@@ -830,7 +844,7 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  const data=new Map(),storage={getItem:k=>data.get(k)||null,setItem:(k,v)=>{data.set(k,v);storage[k]=v;},removeItem:k=>{data.delete(k);delete storage[k];}};
  const c={localStorage:storage,Date,ucrDiagnosticReport:()=>({capturedAt:new Date().toISOString(),preDisconnect:{old:true},recentEvents:[]})};
  const from=html.indexOf("const UCR_HISTORY_PREFIX="),to=html.indexOf("function ucrFreezePreLeaveSnapshot()",from);
- vm.runInNewContext(html.slice(from,to)+'\nthis.bind=(id,attempt)=>{ucrHistoryIdentity=id;ucrHistoryAttempt=attempt;};this.archive=ucrArchiveDiagnostics;',c);
+ runWithTransportOwner(html.slice(from,to)+'\nthis.bind=(id,attempt)=>{ucrHistoryIdentity=id;ucrHistoryAttempt=attempt;};this.archive=ucrArchiveDiagnostics;',c);
  const key="ucr.call-diagnostics.v1:scope:call";
  c.bind(key,"a");for(let i=0;i<15;i++)c.archive("sample",true);
  c.bind(key,"b");c.archive("reconnect",true);
@@ -862,7 +876,7 @@ console.log("PASS: native RTP health, audio budget, stale owner fence and persis
     startInitialVideoRecovery(){},syncReceiveSubscriptions:async()=>{},
     ui:{remoteVideo:{classList:{add(){}}},remoteCanvas:{classList:{remove(){}}},state:{},status:{}},
     refreshScreenShareControl(){},ucrMarkConferenceMediaActive(){}};
-  vm.runInNewContext(branch+"\nthis.activate=activateE2eeAdapter;",c);
+  runWithTransportOwner(branch+"\nthis.activate=activateE2eeAdapter;",c);
   const pending=c.activate();
   if(!native){assert.equal(updates,1);assert.equal(c.e2eeAdapterReady,false);release();}
   await pending;

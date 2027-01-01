@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 
 export function browserClientSource(file = process.env.UCR_CLIENT_HTML ||
   fileURLToPath(new URL("../crates/ucr-realtime-web/static/client.html", import.meta.url))) {
@@ -12,4 +13,11 @@ export function browserClientSource(file = process.env.UCR_CLIENT_HTML ||
     sources.push(readFileSync(join(dirname(file), name), "utf8"));
   }
   return sources.join("\n").replace(/\r\n/g, "\n");
+}
+
+// VM fixtures exercise extracted real client functions. Load the same pinned
+// pure transport transition module before running those functions.
+export function runWithTransportOwner(source, context) {
+  const owner = readFileSync(new URL("../crates/ucr-realtime-web/static/transport_leg_owner.js", import.meta.url), "utf8");
+  return runInNewContext(owner + "\n" + source, context);
 }

@@ -255,7 +255,7 @@ async function recoverSuspendedDirectMedia(generation,data,request){
     await endUnverifiedMedia(generation,"Joined media authority rejected.",true);
     return true;
   }
-  if(result==="retry")return true;
+  if(result==="retry"||result==="superseded")return true;
   // Release only this exact verified heartbeat. Capture/negotiation owners
   // have their own generation fences if the network drops again.
   const suspendedSince=suspendDirectNetworkMedia.since;
@@ -2166,9 +2166,9 @@ async function renewLiveDirectGrant(directCallId,generation){
   const owner=startWebRtc.offerOwner;
   if(!owner||owner.token!==oldToken||owner.offerId!==startWebRtc.offerId)
     throw new Error("WebRTC offer changed during grant renewal");
+  UcrTransportLegOwner.renew(startWebRtc,owner,oldToken,next);
   Object.assign(oldClaims,nextClaims);
   token=next;
-  startWebRtc.offerOwner=Object.freeze({...owner,token:next});
   ui.expires.textContent=new Date(claims.expires).toLocaleTimeString();
   ucrRecordDiagnostic("Live media grant renewed without transport restart","lifecycle");
 }

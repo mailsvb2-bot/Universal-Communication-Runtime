@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 // Execute the actual browser functions with deferred HTTP responses. A model
 // server is used only for transport timing: this is NOT a live E2EE A/B call.
-import {browserClientSource} from "./browser_client_source.mjs";
+import {browserClientSource,runWithTransportOwner as runInNewContext} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {runInNewContext} from "node:vm";
 
 const source=browserClientSource();
 // This test is already wired into Windows First-Party UI Contract CI.
@@ -12,6 +11,8 @@ const source=browserClientSource();
 // media frames flood its bounded queue: control must be queued independently
 // and polled BEFORE media. A timed-out Close retains a quarantined peer.
 const engine=readFileSync("crates/ucr-webrtc/src/lib.rs","utf8");
+const transportLeg=readFileSync("crates/ucr-webrtc/src/transport_leg.rs","utf8");
+assert.match(transportLeg,/fn mark_retiring\([\s\S]*?self\.shutdown_pending = true;/);
 const e2ee=readFileSync("crates/ucr-webrtc/src/e2ee_bridge.rs","utf8");
 assert.match(engine,/media_tx: Option<tokio::sync::mpsc::Sender<LiveWebRtcCommand>>/);
 assert.match(engine,/pub fn send_e2ee_fanout_if_offers_match\([\s\S]*?\.try_send\(LiveWebRtcCommand::SendE2ee/);
@@ -25,7 +26,7 @@ assert.match(canonicalWorker,/biased;[\s\S]*?commands\.recv\(\)[\s\S]*?next_live
 assert.match(canonicalWorker,/next_live_media_command\(&mut audio_commands, &mut media_commands\)[\s\S]*?controls\.contains_key\(&session_key\(session_id\)\)[\s\S]*?reject_live_control\(command\)[\s\S]*?handle_live_webrtc_command\(command,/,
   "both media queues must share the existing control-reservation and dispatch gate");
 assert.match(engine,/async fn bounded_peer_close\(/);
-assert.match(engine,/session\.shutdown_pending = true;[\s\S]*?bounded_peer_close\(&session\.peer_connection\)\.await/);
+assert.match(engine,/session\.mark_retiring\(\);[\s\S]*?bounded_peer_close\(&session\.peer_connection\)\.await/);
 assert.match(engine,/close_rx: tokio::sync::broadcast::Receiver<LiveWebRtcCloseSignal>/);
 assert.match(engine,/SendE2ee \{\s*admission: Arc<MediaHandoffAdmission>,\s*session_id: SessionId,\s*offer_id: String/);
 assert.match(engine,/fn handle_live_send_e2ee\([\s\S]*?if command_expired\(deadline\) \|\| !admission\.begin\(\)/);
@@ -38,9 +39,9 @@ assert.match(engine,/pub fn send_e2ee_envelope_if_offer_matches\([\s\S]*?self\.s
   "stale transport offers must be evicted on send rejection");
 // The registry delegates admission to the session-local lane. Verify both
 // rejection predicates before acquisition, and the actual send's use of that lane.
-assert.match(engine,/fn try_begin_media_send\([\s\S]*?if self\.shutdown_pending \|\| self\.offer_id != offer_id \{\s*return Err\(WebRtcProviderError::SessionUnavailable\);\s*\}[\s\S]*?\.try_lock_owned\(\)/);
+assert.match(transportLeg,/fn try_begin_media_send\([\s\S]*?if self\.shutdown_pending \|\| self\.offer_id != offer_id \{\s*return Err\(WebRtcProviderError::SessionUnavailable\);\s*\}[\s\S]*?\.try_lock_owned\(\)/);
 assert.match(engine,/fn handle_live_send_e2ee\([\s\S]*?\.and_then\(\|session\|\s*\{\s*session\.try_begin_media_send\(&offer_id, envelope\.frame\.header\.media_kind\)\s*\}\)[\s\S]*?tokio::spawn\(async move \{[\s\S]*?\.send\(&envelope, deadline, &mut close_rx, &key, &offer_id\)/);
-assert.match(engine,/session\.shutdown_pending = true;[\s\S]*?channel\s*\.lock\(\)\s*\.await\s*\.drain_before_close\((?:drain_)?deadline\)\s*\.await/);
+assert.match(engine,/session\.mark_retiring\(\);[\s\S]*?channel\s*\.lock\(\)\s*\.await\s*\.drain_before_close\((?:drain_)?deadline\)\s*\.await/);
 assert.match(engine,/fn request_close\([\s\S]*?try_send\(LiveWebRtcCommand::Close[\s\S]*?close_tx\.send/);
 assert.match(e2ee,/async fn wait_for_matching_close\(/);
 assert.match(e2ee,/async fn cancellable_transport_operation</);

@@ -4,6 +4,7 @@ mod e2ee_bridge;
 #[cfg(feature = "field-trace")]
 pub mod field_trace;
 mod rtp_forward;
+mod transport_leg;
 pub use e2ee_bridge::{
     LIVE_WEBRTC_E2EE_INGRESS_CAPACITY, MAX_WEBRTC_E2EE_DATA_MESSAGE_BYTES,
     MAX_WEBRTC_E2EE_WIRE_BYTES, WEBRTC_E2EE_DATA_CHANNEL_LABEL, WebRtcE2eeEgressCongestion,
@@ -20,6 +21,7 @@ pub use rtp_forward::{
 };
 #[cfg(feature = "field-trace")]
 pub use rtp_forward::{trace_fixture_link, trace_fixture_phase};
+use transport_leg::{LiveTransportLeg, MediaSendLane};
 
 use core::fmt;
 use std::{
@@ -1136,73 +1138,12 @@ fn validate_live_config(config: &WebRtcSessionConfig) -> Result<(), WebRtcProvid
     Ok(())
 }
 
-enum MediaSendLane {
-    Shared(tokio::sync::OwnedMutexGuard<LiveWebRtcE2eeChannel>),
-    Audio(Arc<LiveAudioChannel>, tokio::sync::OwnedMutexGuard<()>),
-}
-
-struct LiveWebRtcSession {
-    media_transport: WebRtcMediaTransport,
-    offer_id: String,
-    // Only the last successful, exact offer-bound answer may be acknowledged again.
-    acknowledged_answer: Option<WebRtcSessionDescription>,
-    peer_connection: Arc<RTCPeerConnection>,
-    e2ee_channel: Option<Arc<tokio::sync::Mutex<LiveWebRtcE2eeChannel>>>,
-    audio_channel: Option<Arc<LiveAudioChannel>>,
-    // Failed close retains the peer for retry, not for further media/signaling.
-    shutdown_pending: bool,
-}
-
-impl LiveWebRtcSession {
-    fn permits_signaling_and_media(&self) -> bool {
-        !self.shutdown_pending
-    }
-
-    // Only the registry worker admits sends. While it processes a control
-    // command, no new send can acquire this session's lane.
-    async fn wait_for_media_idle(&self) {
-        if let Some(channel) = &self.e2ee_channel {
-            drop(channel.lock().await);
-        }
-        if let Some(audio) = &self.audio_channel {
-            drop(audio.send_lane.lock().await);
-        }
-    }
-
-    fn try_begin_media_send(
-        &self,
-        offer_id: &str,
-        kind: MediaKind,
-    ) -> Result<MediaSendLane, WebRtcProviderError> {
-        if self.shutdown_pending || self.offer_id != offer_id {
-            return Err(WebRtcProviderError::SessionUnavailable);
-        }
-        if kind == MediaKind::Audio
-            && let Some(audio) = &self.audio_channel
-            && audio.negotiated()
-        {
-            let lane = Arc::clone(&audio.send_lane)
-                .try_lock_owned()
-                .map_err(|_| WebRtcProviderError::CapacityExceeded)?;
-            return Ok(MediaSendLane::Audio(Arc::clone(audio), lane));
-        }
-        let channel = self
-            .e2ee_channel
-            .as_ref()
-            .ok_or(WebRtcProviderError::SessionUnavailable)?;
-        Arc::clone(channel)
-            .try_lock_owned()
-            .map(MediaSendLane::Shared)
-            .map_err(|_| WebRtcProviderError::CapacityExceeded)
-    }
-}
-
 // A failed peer setup must not drop the only live transport handle.
 // The worker closes it before reporting failure and retains it quarantined
 // if the provider cannot confirm closure.
 struct LiveWebRtcCreateFailure {
     error: WebRtcProviderError,
-    retained_peer: Option<LiveWebRtcSession>,
+    retained_peer: Option<LiveTransportLeg>,
 }
 
 impl LiveWebRtcCreateFailure {
@@ -1240,10 +1181,10 @@ struct PendingLiveCreate {
 }
 
 type LiveCreateOutcome =
-    Result<(LiveWebRtcSession, WebRtcSessionDescription), LiveWebRtcCreateFailure>;
+    Result<(LiveTransportLeg, WebRtcSessionDescription), LiveWebRtcCreateFailure>;
 
 async fn complete_live_create(
-    sessions: &mut HashMap<String, LiveWebRtcSession>,
+    sessions: &mut HashMap<String, LiveTransportLeg>,
     pending: &mut HashMap<String, PendingLiveCreate>,
     key: String,
     outcome: LiveCreateOutcome,
@@ -1251,11 +1192,13 @@ async fn complete_live_create(
 ) {
     let Some(waiter) = pending.remove(&key) else {
         // Defensive: a completion without its reservation must never publish a peer.
-        if let Ok((session, _)) = outcome {
+        if let Ok((mut session, _)) = outcome {
+            session.mark_retiring(&key);
             let _ = bounded_peer_close(&session.peer_connection).await;
         } else if let Err(failure) = outcome
-            && let Some(session) = failure.retained_peer
+            && let Some(mut session) = failure.retained_peer
         {
+            session.mark_retiring(&key);
             let _ = bounded_peer_close(&session.peer_connection).await;
         }
         return;
@@ -1264,11 +1207,10 @@ async fn complete_live_create(
     let offer_replies = waiter.offer_replies;
     match outcome {
         Ok((mut session, description)) => {
-            session.offer_id = webrtc_offer_id(&description.sdp);
+            session.replace_offer(webrtc_offer_id(&description.sdp));
             if revoked {
                 // Retain the peer while closing so a failed close remains retryable.
-                session.shutdown_pending = true;
-                rtp_forward::retire_rtp_peer(&key, &session.peer_connection);
+                session.mark_retiring(&key);
                 let peer = Arc::clone(&session.peer_connection);
                 sessions.insert(key.clone(), session);
                 let closed = bounded_peer_close(&peer).await;
@@ -1284,15 +1226,19 @@ async fn complete_live_create(
                 if waiter.reply.send(Ok(description)).is_err()
                     && let Some(retained) = sessions.get_mut(&key)
                 {
-                    retained.shutdown_pending = true;
-                    rtp_forward::retire_rtp_peer(&key, &retained.peer_connection);
+                    retained.mark_retiring(&key);
                     let peer = Arc::clone(&retained.peer_connection);
                     let closed = bounded_peer_close(&peer).await;
                     let _ = retire_peer_only_after_confirmed_close(sessions, &key, closed);
                 }
             }
         }
-        Err(failure) => {
+        Err(mut failure) => {
+            // Revocation wins over a concurrent setup failure, regardless of
+            // whether ICE produced an offer. The handle still must be retired.
+            if revoked {
+                failure.error = WebRtcProviderError::SessionUnavailable;
+            }
             retire_failed_live_create(sessions, key.clone(), failure, waiter.reply).await;
             let closed = if sessions.contains_key(&key) {
                 Err(WebRtcProviderError::TemporarilyUnavailable)
@@ -1321,7 +1267,7 @@ async fn complete_live_create(
 
 // A reserved session is absent from the admission map until its control
 // operation completes. The reservation still owns its capacity slot.
-type LiveControlOutcome = (String, Option<LiveWebRtcSession>);
+type LiveControlOutcome = (String, Option<LiveTransportLeg>);
 
 fn live_control_key(command: &LiveWebRtcCommand) -> Option<String> {
     match command {
@@ -1357,7 +1303,7 @@ fn reject_live_control(command: LiveWebRtcCommand) {
 
 fn spawn_live_control(
     key: String,
-    session: LiveWebRtcSession,
+    session: LiveTransportLeg,
     command: LiveWebRtcCommand,
     completed: tokio::sync::mpsc::Sender<LiveControlOutcome>,
 ) {
@@ -1368,8 +1314,9 @@ fn spawn_live_control(
         handle_live_webrtc_command(command, &mut owned, &AtomicBool::new(false), None).await;
         let outcome = (key.clone(), owned.remove(&key));
         if let Err(error) = completed.send(outcome).await
-            && let Some(session) = error.0.1
+            && let Some(mut session) = error.0.1
         {
+            session.mark_retiring(&key);
             session.wait_for_media_idle().await;
             let _ = bounded_peer_close(&session.peer_connection).await;
         }
@@ -1381,7 +1328,7 @@ fn spawn_live_control(
 // until the registry has consumed the completion, then replay in FIFO order.
 fn route_live_control(
     command: LiveWebRtcCommand,
-    sessions: &mut HashMap<String, LiveWebRtcSession>,
+    sessions: &mut HashMap<String, LiveTransportLeg>,
     controls: &mut HashMap<String, std::collections::VecDeque<LiveWebRtcCommand>>,
     control_tx: &tokio::sync::mpsc::Sender<LiveControlOutcome>,
 ) -> Option<LiveWebRtcCommand> {
@@ -1419,7 +1366,7 @@ fn route_live_control(
 }
 
 fn restore_live_control(
-    sessions: &mut HashMap<String, LiveWebRtcSession>,
+    sessions: &mut HashMap<String, LiveTransportLeg>,
     controls: &mut HashMap<String, std::collections::VecDeque<LiveWebRtcCommand>>,
     deferred: &mut std::collections::VecDeque<LiveWebRtcCommand>,
     (key, session): LiveControlOutcome,
@@ -1455,7 +1402,7 @@ async fn run_live_webrtc_worker(
     shutdown_notify: Arc<tokio::sync::Notify>,
     e2ee_ingress: Option<tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>>,
 ) {
-    let mut sessions = HashMap::<String, LiveWebRtcSession>::new();
+    let mut sessions = HashMap::<String, LiveTransportLeg>::new();
     let mut pending = HashMap::<String, PendingLiveCreate>::new();
     let mut controls = HashMap::<String, std::collections::VecDeque<LiveWebRtcCommand>>::new();
     let mut deferred = std::collections::VecDeque::new();
@@ -1540,7 +1487,7 @@ async fn run_live_webrtc_worker(
 }
 
 async fn teardown_live_webrtc_worker(
-    sessions: &mut HashMap<String, LiveWebRtcSession>,
+    sessions: &mut HashMap<String, LiveTransportLeg>,
     pending: &mut HashMap<String, PendingLiveCreate>,
     controls: &mut HashMap<String, std::collections::VecDeque<LiveWebRtcCommand>>,
     deferred: std::collections::VecDeque<LiveWebRtcCommand>,
@@ -1568,7 +1515,8 @@ async fn teardown_live_webrtc_worker(
                 reject_live_control(command);
             }
         }
-        if let Some(session) = session {
+        if let Some(mut session) = session {
+            session.mark_retiring(&key);
             let _ = tokio::time::timeout(wait, session.wait_for_media_idle()).await;
             let _ = bounded_peer_close(&session.peer_connection).await;
         }
@@ -1582,14 +1530,15 @@ async fn teardown_live_webrtc_worker(
         };
         complete_live_create(sessions, pending, key, outcome, true).await;
     }
-    for (_, session) in sessions.drain() {
+    for (key, mut session) in sessions.drain() {
+        session.mark_retiring(&key);
         let _ = tokio::time::timeout(wait, session.wait_for_media_idle()).await;
         let _ = bounded_peer_close(&session.peer_connection).await;
     }
 }
 
 fn pending_live_create_admission(
-    sessions: &HashMap<String, LiveWebRtcSession>,
+    sessions: &HashMap<String, LiveTransportLeg>,
     pending: &HashMap<String, PendingLiveCreate>,
     key: &str,
     deadline: Instant,
@@ -1609,7 +1558,7 @@ fn pending_live_create_admission(
 
 async fn dispatch_live_command(
     command: LiveWebRtcCommand,
-    sessions: &mut HashMap<String, LiveWebRtcSession>,
+    sessions: &mut HashMap<String, LiveTransportLeg>,
     pending: &mut HashMap<String, PendingLiveCreate>,
     completed_tx: &tokio::sync::mpsc::Sender<(String, LiveCreateOutcome)>,
     shutdown: &AtomicBool,
@@ -1642,12 +1591,15 @@ async fn dispatch_live_command(
                 let outcome = create_live_peer_connection(&config, ingress).await;
                 if let Err(error) = completed_tx.send((key, outcome)).await {
                     // Worker teardown must not silently strand a created peer.
-                    match error.0.1 {
-                        Ok((session, _)) => {
+                    let (key, outcome) = error.0;
+                    match outcome {
+                        Ok((mut session, _)) => {
+                            session.mark_retiring(&key);
                             let _ = bounded_peer_close(&session.peer_connection).await;
                         }
                         Err(failure) => {
-                            if let Some(session) = failure.retained_peer {
+                            if let Some(mut session) = failure.retained_peer {
+                                session.mark_retiring(&key);
                                 let _ = bounded_peer_close(&session.peer_connection).await;
                             }
                         }
@@ -1713,7 +1665,7 @@ async fn dispatch_live_command(
 
 async fn handle_live_webrtc_command(
     command: LiveWebRtcCommand,
-    sessions: &mut HashMap<String, LiveWebRtcSession>,
+    sessions: &mut HashMap<String, LiveTransportLeg>,
     _shutdown: &AtomicBool,
     _e2ee_ingress: Option<&tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>>,
 ) {
@@ -1789,7 +1741,7 @@ async fn handle_live_webrtc_command(
 }
 
 async fn retire_failed_live_create(
-    sessions: &mut HashMap<String, LiveWebRtcSession>,
+    sessions: &mut HashMap<String, LiveTransportLeg>,
     key: String,
     failure: LiveWebRtcCreateFailure,
     reply: std_mpsc::Sender<Result<WebRtcSessionDescription, WebRtcProviderError>>,
@@ -1798,7 +1750,8 @@ async fn retire_failed_live_create(
         error,
         retained_peer,
     } = failure;
-    if let Some(session) = retained_peer {
+    if let Some(mut session) = retained_peer {
+        session.mark_retiring(&key);
         let peer = Arc::clone(&session.peer_connection);
         sessions.insert(key.clone(), session);
         let result = bounded_peer_close(&peer).await;
@@ -1810,7 +1763,7 @@ async fn retire_failed_live_create(
 }
 
 async fn handle_live_restart(
-    sessions: &mut HashMap<String, LiveWebRtcSession>,
+    sessions: &mut HashMap<String, LiveTransportLeg>,
     config: WebRtcSessionConfig,
     offer_id: Option<String>,
     deadline: Instant,
@@ -1870,8 +1823,7 @@ async fn handle_live_restart(
     // the handle for the canonical retry path rather than releasing its slot.
     if must_retire {
         if let Some(session) = sessions.get_mut(&key) {
-            session.shutdown_pending = true;
-            rtp_forward::retire_rtp_peer(&key, &session.peer_connection);
+            session.mark_retiring(&key);
             let peer = Arc::clone(&session.peer_connection);
             retire_restart_before_reporting_error(
                 sessions,
@@ -1888,16 +1840,14 @@ async fn handle_live_restart(
     }
     if reply.send(reply_result).is_ok() {
         if let (Some(session), Some(new_offer_id)) = (sessions.get_mut(&key), new_offer_id) {
-            session.offer_id = new_offer_id;
-            session.acknowledged_answer = None;
+            session.replace_offer(new_offer_id);
         }
         return;
     }
     // The successful offer was not delivered: the caller cannot own this
     // mutated peer. Retire it before allowing any subsequent worker command.
     if let Some(session) = sessions.get_mut(&key) {
-        session.shutdown_pending = true;
-        rtp_forward::retire_rtp_peer(&key, &session.peer_connection);
+        session.mark_retiring(&key);
         let closed = bounded_peer_close(&session.peer_connection).await;
         let _ = retire_peer_only_after_confirmed_close(sessions, &key, closed);
     }
@@ -1931,7 +1881,7 @@ fn restart_requires_peer_retirement<T>(
 }
 
 async fn handle_live_remote_description(
-    sessions: &mut HashMap<String, LiveWebRtcSession>,
+    sessions: &mut HashMap<String, LiveTransportLeg>,
     description: WebRtcSessionDescription,
     offer_id: Option<String>,
     deadline: Instant,
@@ -1979,7 +1929,7 @@ async fn handle_live_remote_description(
 }
 
 async fn handle_live_remote_candidate(
-    sessions: &HashMap<String, LiveWebRtcSession>,
+    sessions: &HashMap<String, LiveTransportLeg>,
     candidate: WebRtcIceCandidate,
     offer_id: Option<String>,
     deadline: Instant,
@@ -2015,7 +1965,7 @@ async fn handle_live_remote_candidate(
 }
 
 fn handle_live_send_e2ee(
-    sessions: &HashMap<String, LiveWebRtcSession>,
+    sessions: &HashMap<String, LiveTransportLeg>,
     session_id: &SessionId,
     offer_id: String,
     (envelope, admission): (Arc<SfuForwardEnvelope>, Arc<MediaHandoffAdmission>),
@@ -2068,7 +2018,7 @@ fn handle_live_send_e2ee(
 }
 
 async fn handle_live_close(
-    sessions: &mut HashMap<String, LiveWebRtcSession>,
+    sessions: &mut HashMap<String, LiveTransportLeg>,
     session_id: SessionId,
     offer_id: Option<String>,
     deadline: Instant,
@@ -2094,8 +2044,7 @@ async fn handle_live_close(
     let result = match sessions.get_mut(&key) {
         Some(session) => {
             // Quarantine BEFORE either fallible operation: a retained peer is retry-only.
-            session.shutdown_pending = true;
-            rtp_forward::retire_rtp_peer(&key, &session.peer_connection);
+            session.mark_retiring(&key);
             // The matching Close signal interrupts any in-flight send. Wait
             // for that session's lane before draining accepted ciphertext.
             // No new send can be admitted while the worker handles Close.
@@ -2493,7 +2442,7 @@ async fn prepare_live_peer_media(
 async fn create_live_peer_connection(
     config: &WebRtcSessionConfig,
     e2ee_ingress: Option<tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>>,
-) -> Result<(LiveWebRtcSession, WebRtcSessionDescription), LiveWebRtcCreateFailure> {
+) -> Result<(LiveTransportLeg, WebRtcSessionDescription), LiveWebRtcCreateFailure> {
     let audio_feedback = rtp_forward::AudioDownlinkFeedback::default();
     let peer_connection = create_live_peer_engine(config, audio_feedback.clone()).await?;
     let mut audio_channel = None;
@@ -2511,7 +2460,7 @@ async fn create_live_peer_connection(
                 Err(error) => {
                     return Err(LiveWebRtcCreateFailure {
                         error,
-                        retained_peer: Some(LiveWebRtcSession {
+                        retained_peer: Some(LiveTransportLeg {
                             media_transport: config.media_transport,
                             offer_id: String::new(),
                             acknowledged_answer: None,
@@ -2534,7 +2483,7 @@ async fn create_live_peer_connection(
 
     match result {
         Ok(description) => Ok((
-            LiveWebRtcSession {
+            LiveTransportLeg {
                 media_transport: config.media_transport,
                 offer_id: String::new(),
                 acknowledged_answer: None,
@@ -2547,7 +2496,7 @@ async fn create_live_peer_connection(
         )),
         Err(error) => Err(LiveWebRtcCreateFailure {
             error,
-            retained_peer: Some(LiveWebRtcSession {
+            retained_peer: Some(LiveTransportLeg {
                 media_transport: config.media_transport,
                 offer_id: String::new(),
                 acknowledged_answer: None,
@@ -3089,7 +3038,7 @@ mod tests {
             let offer_id = webrtc_offer_id(&offer);
             sessions.insert(
                 key,
-                LiveWebRtcSession {
+                LiveTransportLeg {
                     media_transport: config.media_transport,
                     offer_id: offer_id.clone(),
                     acknowledged_answer: None,
@@ -3140,6 +3089,83 @@ mod tests {
                 .await
                 .expect("close test peer");
         }
+    }
+
+    #[cfg(feature = "experimental-native-rtp")]
+    #[tokio::test]
+    async fn failed_native_prepare_and_revoke_do_not_leave_rtp_authority() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = WebRtcSessionConfig {
+            session_id: SessionId::from_opaque(OpaqueId::new("native-prepare-revoke").unwrap()),
+            ice_servers: Vec::new(),
+            ice_transport_policy: IceTransportPolicy::All,
+            media_transport: WebRtcMediaTransport::NativeRtp,
+        };
+        let feedback = rtp_forward::AudioDownlinkFeedback::default();
+        let peer = create_live_peer_engine(&config, feedback.clone())
+            .await
+            .unwrap();
+        prepare_live_peer_media(&peer, &config, None, &feedback)
+            .await
+            .unwrap();
+        assert!(rtp_publisher_sessions().contains(&config.session_id));
+        let mut leg = LiveTransportLeg {
+            media_transport: config.media_transport,
+            offer_id: String::new(),
+            acknowledged_answer: None,
+            peer_connection: Arc::clone(&peer),
+            e2ee_channel: None,
+            audio_channel: None,
+            shutdown_pending: false,
+        };
+        leg.mark_retiring(&session_key(&config.session_id));
+        assert!(!leg.permits_signaling_and_media());
+        assert!(!rtp_publisher_sessions().contains(&config.session_id));
+        // Reusing a bound feedback owner simulates a failure before callbacks
+        // are installed. Failed preparation must never publish an RTP owner.
+        let second = create_live_peer_engine(&config, feedback.clone())
+            .await
+            .unwrap();
+        assert!(
+            prepare_live_peer_media(&second, &config, None, &feedback)
+                .await
+                .is_err()
+        );
+        assert!(!rtp_publisher_sessions().contains(&config.session_id));
+        peer.close().await.unwrap();
+        second.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoked_pending_create_failure_reports_terminal_session_unavailable() {
+        let key = "revoked-before-ice-ready".to_owned();
+        let mut sessions = HashMap::new();
+        let (reply, result) = std_mpsc::channel();
+        let (close, closed) = std_mpsc::channel();
+        let (offer, offered) = std_mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut pending = HashMap::from([(
+            key.clone(),
+            PendingLiveCreate {
+                deadline,
+                reply,
+                close_replies: vec![close],
+                offer_replies: vec![(deadline, offer)],
+            },
+        )]);
+        let failure =
+            LiveWebRtcCreateFailure::before_peer(WebRtcProviderError::TemporarilyUnavailable);
+        complete_live_create(&mut sessions, &mut pending, key, Err(failure), false).await;
+        assert_eq!(
+            result.try_recv(),
+            Ok(Err(WebRtcProviderError::SessionUnavailable))
+        );
+        assert_eq!(closed.try_recv(), Ok(Ok(())));
+        assert_eq!(
+            offered.try_recv(),
+            Ok(Err(WebRtcProviderError::SessionUnavailable))
+        );
+        assert!(sessions.is_empty() && pending.is_empty());
     }
 
     #[tokio::test]
@@ -3712,8 +3738,8 @@ mod tests {
         );
         let (mut a, offer_a) = a.expect("peer A");
         let (mut b, offer_b) = b.expect("peer B");
-        a.offer_id = webrtc_offer_id(&offer_a.sdp);
-        b.offer_id = webrtc_offer_id(&offer_b.sdp);
+        a.replace_offer(webrtc_offer_id(&offer_a.sdp));
+        b.replace_offer(webrtc_offer_id(&offer_b.sdp));
         let key_a = session_key(&config_a.session_id);
         let key_b = session_key(&config_b.session_id);
         let held_a = a
@@ -3780,7 +3806,7 @@ mod tests {
             let (mut session, description) = create_live_peer_connection(&config, None)
                 .await
                 .expect("peer");
-            session.shutdown_pending = true;
+            session.mark_retiring(&session_key(&session_id));
             assert!(!session.permits_signaling_and_media());
             let key = session_key(&session_id);
             let mut sessions = HashMap::from([(key.clone(), session)]);
@@ -3852,7 +3878,7 @@ mod tests {
             let (mut session, _) = create_live_peer_connection(&config, None)
                 .await
                 .expect("real peer");
-            session.shutdown_pending = true;
+            session.mark_retiring(&session_key(&session_id));
             let failure = LiveWebRtcCreateFailure {
                 error: WebRtcProviderError::Internal,
                 retained_peer: Some(session),
