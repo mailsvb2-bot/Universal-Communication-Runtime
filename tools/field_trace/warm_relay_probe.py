@@ -193,7 +193,7 @@ def dual_attempt(browser, origin):
 
 
 MEDIA_COUNTS = {"audioSamples","audioPackets","videoPackets","decoded","painted","sealed","opened"}
-MEDIA_FLAGS = {"audioEnergy","audioPlaying","opus","vp8","relaySelected"}
+MEDIA_FLAGS = {"audioEnergy","audioPlaying","decodedAudioSignal","outputMuted","opus","vp8","relaySelected"}
 
 
 def validate_media(sample):
@@ -207,7 +207,7 @@ def validate_media(sample):
 
 
 def media_live(sample):
-    return all(sample[n] for n in MEDIA_FLAGS) and all(sample[n] > 0 for n in MEDIA_COUNTS)
+    return all(sample[n] for n in MEDIA_FLAGS - {"audioEnergy","outputMuted"}) and all(sample[n] > 0 for n in MEDIA_COUNTS)
 
 
 def media_progress(current, previous):
@@ -218,11 +218,13 @@ def classify_media(baselines):
     if set(baselines) != {"primary","standby"}:
         raise ValueError("two media baselines required")
     live = []
-    for row in baselines.values():
+    for name,row in baselines.items():
         if set(row) != {"state","sample"} or row["state"] not in STATES:
             raise ValueError("unknown RTP baseline state")
         sample = validate_media(row["sample"])
-        live.append(row["state"] == "baseline-connected" and media_live(sample))
+        live.append(row["state"] == "baseline-connected" and media_live(sample) and
+                    sample["outputMuted"] == (name == "standby") and
+                    (sample["audioEnergy"] if name == "primary" else True))
     return all(live)
 
 
@@ -231,9 +233,11 @@ def media_cut_report(samples, summary):
         raise ValueError("five two-RTP-route observations required")
     initial,before,closed,drained,after=[[validate_media(row) for row in sample] for sample in samples]
     first,gaps,count=validate_cut_summary(summary)
-    simultaneous=all(media_live(before[i]) and media_progress(before[i],initial[i]) for i in range(2))
+    simultaneous=(all(media_live(before[i]) and media_progress(before[i],initial[i]) for i in range(2))
+                  and before[0]["audioEnergy"] and not before[0]["outputMuted"] and before[1]["outputMuted"])
     retired_stopped=all(after[0][n]==drained[0][n] for n in ("audioPackets","videoPackets"))
-    standby_progress=media_live(after[1]) and media_progress(after[1],closed[1])
+    standby_progress=(media_live(after[1]) and media_progress(after[1],closed[1]) and
+                      after[1]["audioEnergy"] and not after[1]["outputMuted"] and after[0]["outputMuted"])
     selected_observed=simultaneous and retired_stopped and standby_progress and all(x is not None for x in first) and all(x>0 for x in count)
     return {**summary,"channels":["sampled_authenticated_audio_progress","rendered_video_callback"],
             "simultaneousPreflight":simultaneous,"primaryPacketsStoppedAfterDrain":retired_stopped,

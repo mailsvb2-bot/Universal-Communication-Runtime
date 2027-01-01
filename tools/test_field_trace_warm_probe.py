@@ -59,18 +59,25 @@ class WarmRelayProbeTests(unittest.TestCase):
         def row(n, **overrides):
             return dict({"audioSamples":n*480,"audioPackets":n,"videoPackets":n,"decoded":n,
                          "painted":n,"sealed":n*2,"opened":n*2,"audioEnergy":True,
-                         "audioPlaying":True,"opus":True,"vp8":True,"relaySelected":True},**overrides)
+                         "audioPlaying":True,"decodedAudioSignal":True,"outputMuted":False,"opus":True,"vp8":True,"relaySelected":True},**overrides)
         baseline={"primary":{"state":"baseline-connected","sample":row(20)},
-                  "standby":{"state":"baseline-connected","sample":row(20)}}
+                  "standby":{"state":"baseline-connected","sample":row(20,audioEnergy=False,outputMuted=True)}}
         self.assertTrue(classify_media(baseline))
-        baseline["standby"]["sample"]=row(20,vp8=False)
+        baseline["standby"]["sample"]=row(20,vp8=False,audioEnergy=False,outputMuted=True)
         self.assertFalse(classify_media(baseline))
-        states=[[row(20),row(20)],[row(30),row(30)],[row(32),row(35)],
-                [row(32),row(40)],[row(32),row(70)]]
+        states=[[row(20),row(20,audioEnergy=False,outputMuted=True)],
+                [row(30),row(30,audioEnergy=False,outputMuted=True)],
+                [row(32,outputMuted=True),row(35)],
+                [row(32,outputMuted=True),row(40)],[row(32,outputMuted=True),row(70)]]
         report={"cutToSelectionMs":5,"selectionToFirstMs":[20,30],"logicalGapMs":[80,90],"selectedCount":[25,15]}
         proof=media_cut_report(states,report)
         self.assertTrue(proof["under500MsObserved"])
         self.assertEqual(proof["channels"],["sampled_authenticated_audio_progress","rendered_video_callback"])
+        states[1][1]=row(30,audioEnergy=False,outputMuted=True,decodedAudioSignal=False)
+        self.assertFalse(media_cut_report(states,report)["under500MsObserved"])
+        states[1][1]=row(30,audioEnergy=False,outputMuted=True)
+        states[4][1]=row(70,outputMuted=True)
+        self.assertFalse(media_cut_report(states,report)["under500MsObserved"])
         # Absent new rendering must not be treated as recovered video.
         states[4][1]=row(70,painted=35)
         self.assertFalse(media_cut_report(states,report)["under500MsObserved"])

@@ -36,6 +36,10 @@ async (selectorFactory)=>{
     speaker.autoplay=true;speaker.hidden=true;speaker.muted=route!==0;
     document.body.append(video,speaker);
     let stopped=false,opened=0,sealed=0,painted=0,lastAudio=0,pollTimer=null,polling=false;
+    const analyser=ctx.createAnalyser(),silent=ctx.createGain(),pcm=new Float32Array(analyser.fftSize);
+    silent.gain.value=0;analyser.connect(silent);silent.connect(ctx.destination);
+    let source=null;
+    const decodedSignal=()=>{analyser.getFloatTimeDomainData(pcm);return Math.sqrt(pcm.reduce((sum,v)=>sum+v*v,0)/pcm.length)>0.001;};
     // A distinct wire-context wrapper per leg; both delegate to the same
     // bridge and monotonic source sequence counters. No second group or key.
     const endpoint={
@@ -54,12 +58,12 @@ async (selectorFactory)=>{
       const a=inbound.find(r=>r.kind==="audio"),v=inbound.find(r=>r.kind==="video");
       return {audioSamples:a?.totalSamplesReceived??0,audioPackets:a?.packetsReceived??0,videoPackets:v?.packetsReceived??0,
         decoded:v?.framesDecoded??0,painted,sealed,opened,audioEnergy:(a?.totalAudioEnergy??0)>0,
-        audioPlaying:!speaker.paused&&speaker.currentTime>0,
+        audioPlaying:!speaker.paused&&speaker.currentTime>0,decodedAudioSignal:decodedSignal(),outputMuted:speaker.muted,
         opus:rows.get(a?.codecId)?.mimeType?.toLowerCase()==="audio/opus",
         vp8:rows.get(v?.codecId)?.mimeType?.toLowerCase()==="video/vp8",
         relaySelected:await ownedRelay(tx,servers[0])&&await ownedRelay(rx,servers[0])};
     };
-    const handle={sample:stats,speaker,stop(){stopped=true;if(pollTimer!==null)clearInterval(pollTimer);tx.close();rx.close();speaker.srcObject=null;video.srcObject=null;speaker.remove();video.remove();}};
+    const handle={sample:stats,speaker,stop(){stopped=true;if(pollTimer!==null)clearInterval(pollTimer);tx.close();rx.close();source?.disconnect();analyser.disconnect();silent.disconnect();speaker.srcObject=null;video.srcObject=null;speaker.remove();video.remove();}};
     handles.push(handle);globalThis.ucrWarmProbe=handle;
     let stage="setup-failed";
     const negotiate=async(from,to,description)=>{
@@ -77,6 +81,7 @@ async (selectorFactory)=>{
       if(media.installUcrNativeRtpE2ee(rx,()=>active&&!stopped?endpoint:null)!==2)throw Error("receiver transforms");
       const sinks=rx.getReceivers().map(r=>r.track);
       speaker.srcObject=new MediaStream(sinks.filter(t=>t.kind==="audio"));
+      source=ctx.createMediaStreamSource(speaker.srcObject);source.connect(analyser);
       video.srcObject=new MediaStream(sinks.filter(t=>t.kind==="video"));
       const videoFrame=()=>{if(stopped)return;painted++;observe(1,performance.now());video.requestVideoFrameCallback(videoFrame);};
       video.requestVideoFrameCallback(videoFrame);
@@ -92,13 +97,13 @@ async (selectorFactory)=>{
           const rows=await rx.getStats();
           const audio=[...rows.values()].find(r=>r.type==="inbound-rtp"&&r.kind==="audio");
           const samples=audio?.totalSamplesReceived??0;
-          if(!stopped&&opened>0&&samples>lastAudio&&(audio?.totalAudioEnergy??0)>0&&!speaker.paused&&speaker.currentTime>0){
+          if(!stopped&&opened>0&&samples>lastAudio&&decodedSignal()&&!speaker.paused&&speaker.currentTime>0){
             lastAudio=samples;observe(0,performance.now());
           }
         }catch(_){}finally{polling=false;}
       },30);
       stage="no-baseline-progress";
-      if(!await until(async()=>{const s=await stats();return s.relaySelected&&s.opus&&s.vp8&&s.painted>=8&&s.audioSamples>=4800&&s.audioEnergy&&s.audioPlaying&&s.opened>0&&s.sealed>0;},10000))throw Error("media progress");
+      if(!await until(async()=>{const s=await stats();return s.relaySelected&&s.opus&&s.vp8&&s.painted>=8&&s.audioSamples>=4800&&s.decodedAudioSignal&&s.audioPlaying&&s.opened>0&&s.sealed>0;},10000))throw Error("media progress");
       return {state:"baseline-connected",sample:await stats()};
     }catch(_){return {state:stage,sample:await stats()};}
   };
