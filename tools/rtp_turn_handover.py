@@ -1259,6 +1259,8 @@ def run():
                 if trace_directory is not None:
                     mark_fixture(page, scenario, "before", turn, loss_pct, rtt_ms, side in changed)
                 page.evaluate("async turn=>{handover.beginMeasurement(turn);await handover.stats();}", turn)
+            if trace_directory is not None:
+                signal(0, "fixture-phase", {"turn": turn, "phase": 0})
             start = time.monotonic()
             # Extra browser clock reads are opt-in and diagnostic only.
             phase_markers = {} if trace_directory is not None and changed else None
@@ -1341,6 +1343,8 @@ def run():
                     if impairment is not None:
                         evidence.update(loss_pct=loss_pct, udp_at_failure=impairment.snapshot(),
                                         udp_rtp_by_payload_since_start=impairment.effective_loss_by_payload())
+                    if trace_directory is not None:
+                        signal(0, "fixture-phase", {"turn": turn, "phase": 2})
                     write_failure_evidence("media_recovery_timeout=", evidence)
                     observe_failed_call_tail(pages, trace_directory, turn, loss_pct, rtt_ms, changed)
                     summary = [{key: value for key, value in row.items() if key != "samples"}
@@ -1406,6 +1410,8 @@ def run():
             sfu_before = signal(0, "fixture-counters", {}) if impairment is not None else None
             after = [histories[page].poll(page) for page in pages]
             stable_start = [row["samples"][-1]["t"] for row in after]
+            if trace_directory is not None:
+                signal(0, "fixture-phase", {"turn": turn, "phase": 1})
             observed_at = time.monotonic()
             maxima = [{"audio_gap_ms": 0, "camera_gap_ms": 0} for _ in pages]
             while (time.monotonic() - observed_at) * 1000 < observe_ms:
@@ -1413,6 +1419,8 @@ def run():
                 after = [histories[page].poll(page) for page in pages]
                 measured = confirmed(after, turn)
                 if not all_continuous(measured):
+                    if trace_directory is not None:
+                        signal(0, "fixture-phase", {"turn": turn, "phase": 2})
                     # Snapshot browser counters for both transports before peers close.
                     evidence = continuity_failure_evidence(
                         after, turn, measured, switched=changed, transport=transport,

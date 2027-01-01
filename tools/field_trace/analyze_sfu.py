@@ -29,6 +29,7 @@ EVENTS = {
     "RepairWrite": (HISTORY, (2, 1, 1)),
     "PliOutcome": (MOD, (2, 4, 0)),
     "FixtureLink": (MOD, (1, 0, 0)),
+    "FixturePhase": (MOD, (3, 2, 0)),
 }
 HEADER = re.compile(r"# ucr-sfu-test-v4 unix_start_us=(\d+) limit=250000 git_head=([0-9a-f]{40}) source_git_blobs=(\S+)")
 FOOTER = re.compile(r"# end attempted=(\d+) dropped=(\d+) limit=250000")
@@ -52,6 +53,17 @@ def checkout_identity(checkout):
     return head, blobs, source
 
 
+def _packet_cadence(timestamps):
+    """SFU packet intervals on one clock, not a decoded-frame/route proof."""
+    if not timestamps:
+        return {"count": 0, "firstUs": None, "lastUs": None, "maxGapUs": None, "maxGapBoundsUs": None}
+    ordered = sorted(timestamps)
+    gap = max(zip(ordered, ordered[1:]), key=lambda pair: pair[1]-pair[0], default=None)
+    return {"count": len(ordered), "firstUs": ordered[0], "lastUs": ordered[-1],
+            "maxGapUs": None if gap is None else gap[1]-gap[0],
+            "maxGapBoundsUs": None if gap is None else list(gap)}
+
+
 def validate(lines, head, blobs, source):
     header = HEADER.fullmatch(next(lines, "").rstrip("\n"))
     if not header or header.group(2) != head:
@@ -64,8 +76,16 @@ def validate(lines, head, blobs, source):
         raise ValueError("source blob mismatch")
     counts = collections.Counter()
     fixture_links = set()
+    fixture_phases = {}
     observed_egress = collections.Counter()
     v9_receipts = collections.Counter()
+    video_ingress = collections.defaultdict(list)
+    video_egress = collections.defaultdict(list)
+    video_repair = collections.defaultdict(list)
+    video_egress_failures = collections.Counter()
+    video_repair_failures = collections.Counter()
+    video_pli = collections.defaultdict(collections.Counter)
+    video_pacing = collections.defaultdict(lambda: {"count": 0, "maxWaitUs": 0})
     seen = set()
     elapsed_max = 0
     elapsed_last = -1
@@ -110,10 +130,32 @@ def validate(lines, head, blobs, source):
             if route_a == 0 or route_b != 0:
                 raise ValueError("invalid fixture link")
             fixture_links.add((a, route_a))
+        if event == "FixturePhase":
+            if route_a or route_b or (a,b) in fixture_phases:
+                raise ValueError("invalid or duplicate fixture phase")
+            fixture_phases[(a,b)] = elapsed
         if event == "Egress" and b == 1 and route_a > 0 and route_b > 0:
             observed_egress[(route_a, route_b)] += 1
         if event == "ReceiptDispatch" and a == 2 and c == 9 and route_a > 0:
             v9_receipts[route_a] += 1
+        # Exact owner kind 1 is camera; never count probing padding, screen,
+        # old ingress or failed writes as successful camera packets.
+        if a == 1 and route_a > 0:
+            if event == "Ingress" and b > 0 and c == 1:
+                video_ingress[route_a].append(elapsed)
+            elif event in ("Egress", "RepairWrite") and route_b > 0:
+                leg = (route_a, route_b)
+                stream, failures = ((video_egress, video_egress_failures) if event == "Egress" else
+                                    (video_repair, video_repair_failures))
+                if b == 1 and c == 0:
+                    stream[leg].append(elapsed)
+                else:
+                    failures[leg] += 1
+            elif event == "PliOutcome":
+                video_pli[route_a][b] += 1
+            elif event == "Pacing":
+                video_pacing[route_a]["count"] += 1
+                video_pacing[route_a]["maxWaitUs"] = max(video_pacing[route_a]["maxWaitUs"], b)
         # Concurrent producers may enqueue out of sequence/time order. Do not
         # invent ordering or reject legitimate concurrency; report it explicitly.
         if elapsed < elapsed_last:
@@ -130,13 +172,62 @@ def validate(lines, head, blobs, source):
     if not (0 <= attempted <= LIMIT and 0 <= dropped <= attempted and
             len(seen)+dropped == attempted and max(seen, default=0) <= attempted):
         raise ValueError("inconsistent bounded writer accounting")
+    # Map only uniquely labeled synthetic fixture endpoints. Keep anonymous
+    # leg ordinals to avoid blending predecessor/successor routes; no packet,
+    # user, session or frame identifier is retained. Packet cadence ignores
+    # padding and does not establish an end-to-end delay or causal QoE proof.
+    links_by_ordinal = collections.defaultdict(set)
+    for side, ordinal in fixture_links:
+        links_by_ordinal[ordinal].add(side)
+    def fixture_side(ordinal):
+        sides = links_by_ordinal[ordinal]
+        return next(iter(sides)) if len(sides) == 1 else None
+    all_sources = sorted(set(video_ingress) | set(video_pli) | set(video_pacing))
+    all_legs = sorted(set(video_egress) | set(video_repair) | set(video_egress_failures) | set(video_repair_failures))
+    video_sources = [a for a in all_sources if fixture_side(a) is not None][:16]
+    video_legs = [(a,b) for a,b in all_legs if fixture_side(a) is not None and fixture_side(b) is not None][:32]
+    camera_packets = {"clock": "sfu_elapsed_us", "frameProvenance": False,
+        "omittedPublishers": len(all_sources)-len(video_sources), "omittedLegs": len(all_legs)-len(video_legs),
+        "publishers": [{"ordinal": a, "fixtureSide": fixture_side(a), "currentIngress": _packet_cadence(video_ingress[a]),
+                        "pliOutcomes": [{"outcome": k, "count": n} for k,n in sorted(video_pli[a].items())],
+                        "pacing": video_pacing[a]} for a in video_sources],
+        "legs": [{"from": a, "to": b, "publisherSide": fixture_side(a), "receiverSide": fixture_side(b),
+                  "ordinaryEgress": _packet_cadence(video_egress[(a,b)]), "repairEgress": _packet_cadence(video_repair[(a,b)]),
+                  "ordinaryFailed": video_egress_failures[(a,b)], "repairFailed": video_repair_failures[(a,b)]}
+                 for a,b in video_legs]}
+    failures = [(turn,t) for (turn,phase),t in fixture_phases.items() if phase == 2]
+    # Strictly separate a known fixture failure window from the complete call.
+    # The marker is the SFU's local receipt of the diagnostic request, not the
+    # exact browser failure time or evidence of cross-clock synchronization.
+    if len(failures) > 1:
+        raise ValueError("more than one fixture failure phase")
+    for (turn,phase),at in fixture_phases.items():
+        start = fixture_phases.get((turn,0))
+        verified = fixture_phases.get((turn,1))
+        if start is None or start > at or (phase == 2 and verified is not None and verified > at):
+            raise ValueError("out-of-order fixture phase")
+    if failures:
+        turn,at = failures[0]
+        if any(other > turn for other,_ in fixture_phases):
+            raise ValueError("fixture advanced past failure")
+        start = max(fixture_phases[(turn,0)], at-4_500_000)
+        verified = fixture_phases.get((turn,1))
+        def within(values):
+            return _packet_cadence([t for t in values if start <= t <= at])
+        camera_packets["failureWindow"] = {"turn": turn, "phase": "stable-observation" if verified is not None else "unverified-recovery",
+            "markerUs": at, "startUs": start, "verifiedUs": verified, "frameProvenance": False,
+            "publishers": [{"ordinal": a, "fixtureSide": fixture_side(a), "currentIngress": within(video_ingress[a])} for a in video_sources],
+            "legs": [{"from": a, "to": b, "publisherSide": fixture_side(a), "receiverSide": fixture_side(b),
+                      "ordinaryEgress": within(video_egress[(a,b)]), "repairEgress": within(video_repair[(a,b)])} for a,b in video_legs]}
+    else:
+        camera_packets["failureWindow"] = None
     return {"sourceSha": head, "observations": len(seen), "attempted": attempted, "dropped": dropped,
             "full": attempted == LIMIT, "elapsedUs": elapsed_max, "reorderedRows": reordered,
             "eventCounts": dict(sorted(counts.items())),
             "fixtureLinks": [list(row) for row in sorted(fixture_links)],
             "successfulEgress": [{"from":a,"to":b,"count":n} for (a,b),n in sorted(observed_egress.items())],
             "v9AcceptedReceipts": [{"endpoint":a,"count":n} for a,n in sorted(v9_receipts.items())],
-            "qoeProven": False}
+            "cameraPacketCadence": camera_packets, "qoeProven": False}
 
 
 def main():

@@ -744,6 +744,9 @@ struct RtpEndpoint {
     audio_history: Mutex<PacketHistory>,
     video_history: Mutex<PacketHistory>,
     screen_history: Mutex<PacketHistory>,
+    /// Optional proactive copies never block the primary forwarding loop.
+    /// A single in-flight copy per subscriber shares the canonical repair history.
+    proactive_video_slot: Arc<tokio::sync::Semaphore>,
     /// Publisher-leg video NACK generator of this endpoint's own peer
     /// connection, attached once its uplink video SSRC is observed.
     publisher_video_nack: Mutex<Option<PublisherVideoNackHandle>>,
@@ -1482,6 +1485,20 @@ pub fn trace_fixture_link(session: &SessionId, side: u64) {
     }
 }
 
+/// Mark a synthetic fixture phase on the SFU writer's own clock.
+/// No session, media, route or browser timestamp is carried by this marker.
+#[cfg(feature = "field-trace")]
+pub fn trace_fixture_phase(turn: u64, phase: u64) {
+    if turn <= 3 && phase <= 2 {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::FixturePhase,
+            (file!(), line!(), column!()),
+            [turn, phase, 0],
+            [0, 0],
+        );
+    }
+}
+
 fn negotiated_temporal_extension(track: &TrackRemote) -> Option<u8> {
     track
         .params()
@@ -1733,37 +1750,82 @@ async fn forward_subscriber_write(
         && !write.timed_out
         && should_proactively_protect_video(kind, publisher, recipient, &packet.payload, now_ms())
     {
-        let reserved = recipient.1.video_history.lock().is_ok_and(|mut history| {
-            valid_history_leg(&history, publisher, recipient, kind, stamp)
-                && history.reserve_proactive_copy(packet, stamp, now_ms())
-        });
-        if !reserved {
-            return;
-        }
-        // Use the charged repair path so a revoked or rebound leg cannot
-        // receive a copy after the original write yielded.
-        recipient.1.flow[kind.index()]
-            .repair
-            .selected
-            .fetch_add(1, Ordering::Relaxed);
         let deadline = tokio::time::Instant::now() + RTP_VISUAL_REPAIR_BATCH_TIMEOUT;
-        let result = write_subscriber_repair(
-            publisher,
-            recipient,
-            kind,
-            stamp,
-            packet,
-            Some(deadline),
-            None,
-        )
-        .await;
-        if result == Some(true)
-            && let Ok(mut history) = recipient.1.video_history.lock()
-            && valid_history_leg(&history, publisher, recipient, kind, stamp)
-        {
-            history.note_proactive_repair_transmitted(packet, now_ms(), stamp.epoch);
-        }
+        // Optional copy I/O must not serialize the next primary packet or
+        // later subscriber behind up to one visual writer timeout. No waiting
+        // queue: a busy slot simply declines the optional copy; NACK/TWCC and
+        // the ordinary primary path retain their existing priority and scope.
+        try_schedule_proactive_copy(&recipient.1.proactive_video_slot, || {
+            // Clone only after the nonblocking slot has been acquired.
+            let source_id = publisher.0.to_owned();
+            let source = publisher.1.clone();
+            let target_id = recipient.0.to_owned();
+            let target = recipient.1.clone();
+            let packet = packet.clone();
+            async move {
+                let publisher = (source_id.as_str(), &source);
+                let recipient = (target_id.as_str(), &target);
+                // Recheck the existing route/loss owner and age before claiming
+                // history. A NACK can win the same cooldown in the meantime.
+                if tokio::time::Instant::now() >= deadline
+                    || !should_proactively_protect_video(
+                        kind,
+                        publisher,
+                        recipient,
+                        &packet.payload,
+                        now_ms(),
+                    )
+                {
+                    return;
+                }
+                let reserved = target.video_history.lock().is_ok_and(|mut history| {
+                    valid_history_leg(&history, publisher, recipient, kind, stamp)
+                        && history.reserve_proactive_copy(&packet, stamp, now_ms())
+                });
+                if !reserved {
+                    return;
+                }
+                target.flow[kind.index()]
+                    .repair
+                    .selected
+                    .fetch_add(1, Ordering::Relaxed);
+                let result = write_subscriber_repair(
+                    publisher,
+                    recipient,
+                    kind,
+                    stamp,
+                    &packet,
+                    Some(deadline),
+                    None,
+                )
+                .await;
+                if result == Some(true)
+                    && let Ok(mut history) = target.video_history.lock()
+                    && valid_history_leg(&history, publisher, recipient, kind, stamp)
+                {
+                    history.note_proactive_repair_transmitted(&packet, now_ms(), stamp.epoch);
+                }
+            }
+        });
     }
+}
+
+/// Admit at most one optional task per target without awaiting a permit.
+/// The owned permit is released on completion, cancellation or panic.
+fn try_schedule_proactive_copy<F, Fut>(slot: &Arc<tokio::sync::Semaphore>, work: F) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let Ok(permit) = slot.clone().try_acquire_owned() else {
+        return false;
+    };
+    let future = work();
+    tokio::spawn(async move {
+        let _permit = permit;
+        future.await;
+    });
+    true
 }
 
 /// SFU transmission is distinct from valid ingress and from receiver playout.
@@ -1955,6 +2017,7 @@ impl RtpEndpoint {
             audio_history: Mutex::new(PacketHistory::new()),
             video_history: Mutex::new(PacketHistory::new()),
             screen_history: Mutex::new(PacketHistory::new()),
+            proactive_video_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             publisher_video_nack: Mutex::new(None),
         }
     }

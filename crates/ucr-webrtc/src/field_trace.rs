@@ -31,6 +31,7 @@ pub(crate) enum Event {
     RepairWrite,
     PliOutcome,
     FixtureLink,
+    FixturePhase,
 }
 
 #[derive(Clone, Copy)]

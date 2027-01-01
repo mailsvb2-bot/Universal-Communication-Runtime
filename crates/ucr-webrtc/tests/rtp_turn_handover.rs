@@ -75,6 +75,15 @@ fn signal(provider: &LiveWebRtcProvider, request: &Value) -> Result<Value, WebRt
             provider.add_remote_candidate_if_offer_matches(&candidate, offer_id)?;
             Ok(json!({}))
         }
+        // Fixture-only diagnostic marker, on the same clock as SFU packets.
+        #[cfg(feature = "field-trace")]
+        "fixture-phase" => {
+            let turn = payload["turn"].as_u64().unwrap();
+            let phase = payload["phase"].as_u64().unwrap();
+            assert!(turn <= 3 && phase <= 2);
+            ucr_webrtc::trace_fixture_phase(turn, phase);
+            Ok(json!({}))
+        }
         // This is a private test subprocess operation, never an HTTP route.
         "fixture-counters" => Ok(json!({"rtp": format!("{:?}", rtp_forward_counters())})),
         "close" => {

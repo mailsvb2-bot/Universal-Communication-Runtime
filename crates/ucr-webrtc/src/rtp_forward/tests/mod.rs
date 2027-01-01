@@ -2369,6 +2369,55 @@ fn queued_loss_requires_the_same_authorized_subscriber_at_flush() {
 }
 
 #[tokio::test]
+async fn proactive_video_write_cannot_block_primary_or_accumulate_waiting_tasks() {
+    let endpoint = Arc::new(RtpEndpoint::new(Weak::new()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered_task = entered.clone();
+    let release_task = release.clone();
+    assert!(try_schedule_proactive_copy(
+        &endpoint.proactive_video_slot,
+        move || async move {
+            entered_task.notify_one();
+            release_task.notified().await;
+        }
+    ));
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .unwrap();
+    // While an optional transport write deliberately remains stuck, every
+    // later admission returns immediately; it must not queue another copy.
+    for _ in 0..100 {
+        assert!(!try_schedule_proactive_copy(
+            &endpoint.proactive_video_slot,
+            || async {
+                panic!("a busy optional copy must not spawn delayed work");
+            }
+        ));
+    }
+    assert_eq!(endpoint.proactive_video_slot.available_permits(), 0);
+    // Other subscribers retain independent optional capacity.
+    let other = Arc::new(RtpEndpoint::new(Weak::new()));
+    assert!(try_schedule_proactive_copy(
+        &other.proactive_video_slot,
+        || async {}
+    ));
+    release.notify_one();
+    let permit = tokio::time::timeout(
+        Duration::from_secs(1),
+        endpoint.proactive_video_slot.clone().acquire_owned(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(permit);
+    assert!(try_schedule_proactive_copy(
+        &endpoint.proactive_video_slot,
+        || async {}
+    ));
+}
+
+#[tokio::test]
 async fn proactive_video_requires_eligible_vp8_and_recent_restart() {
     let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
     let subscriber = Arc::new(RtpEndpoint::new(Weak::new()));

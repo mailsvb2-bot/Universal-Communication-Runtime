@@ -1,6 +1,6 @@
 import io
 import unittest
-from tools.field_trace.analyze_sfu import validate, FILES, MOD, FEEDBACK
+from tools.field_trace.analyze_sfu import validate, FILES, MOD, FEEDBACK, HISTORY
 
 HEAD = "1" * 40
 BLOBS = {f: format(i+1, "040x") for i, f in enumerate(FILES)}
@@ -25,6 +25,53 @@ class SfuTraceTest(unittest.TestCase):
         self.assertEqual(result["reorderedRows"], 1)
         self.assertEqual(result["eventCounts"]["CongestionEstimate"], 1)
         self.assertFalse(result["qoeProven"])
+
+    def test_camera_packet_cadence_is_directional_sorted_and_excludes_padding(self):
+        source = dict(SRC)
+        mod_events = ["Ingress", "Egress", "EgressPadding", "PliOutcome", "Pacing", "FixtureLink", "FixturePhase"]
+        source[MOD] = [line for event in mod_events for line in ("Event::"+event, "    (file!(), line!(), column!()),")]
+        source[HISTORY] = ["Event::RepairWrite", "    (file!(), line!(), column!()),"]
+        rows = []
+        def add(t, event, a, b, c, ra, rb):
+            file,line = (HISTORY,2) if event == "RepairWrite" else (MOD,2*(mod_events.index(event)+1))
+            rows.append(f"{len(rows)+1}\t{t}\t{event}\tcrates/ucr-webrtc/{file}:{line}:{COL}\t{a}\t{b}\t{c}\t{ra}\t{rb}\n")
+        add(0,"FixtureLink",0,0,0,7,0); add(1,"FixtureLink",1,0,0,9,0)
+        add(50,"FixturePhase",0,0,0,0,0); add(90,"FixturePhase",0,1,0,0,0)
+        add(100,"Ingress",1,200,1,7,0); add(400,"Ingress",1,200,1,7,0)
+        add(200,"Ingress",1,200,1,7,0); add(250,"Ingress",1,0,1,7,0); add(300,"Ingress",1,200,0,7,0)
+        add(110,"Egress",1,1,0,7,9); add(420,"Egress",1,1,0,7,9)
+        add(250,"EgressPadding",1,1,0,7,9); add(260,"Egress",1,0,1,7,9)
+        add(150,"RepairWrite",1,1,0,7,9); add(220,"RepairWrite",1,1,0,7,9)
+        add(230,"RepairWrite",1,0,0,7,9); add(190,"Egress",1,1,0,9,7)
+        add(180,"Egress",0,1,0,7,9); add(310,"PliOutcome",1,2,0,7,0)
+        add(330,"PliOutcome",1,3,0,7,0); add(350,"Pacing",1,40000,0,7,0)
+        add(300,"FixturePhase",0,2,0,0,0)
+        trace = HEADER+"".join(rows)+f"# end attempted={len(rows)} dropped=0 limit=250000\n"
+        summary=validate(iter(io.StringIO(trace)),HEAD,BLOBS,source)["cameraPacketCadence"]
+        self.assertFalse(summary["frameProvenance"])
+        p=summary["publishers"][0]
+        self.assertEqual(p["fixtureSide"],0)
+        self.assertEqual(p["currentIngress"],{"count":3,"firstUs":100,"lastUs":400,"maxGapUs":200,"maxGapBoundsUs":[200,400]})
+        self.assertEqual(p["pacing"],{"count":1,"maxWaitUs":40000})
+        self.assertEqual(p["pliOutcomes"],[{"outcome":2,"count":1},{"outcome":3,"count":1}])
+        leg,reverse=summary["legs"]
+        self.assertEqual((leg["publisherSide"],leg["receiverSide"]),(0,1))
+        self.assertEqual(leg["ordinaryEgress"]["maxGapUs"],310)
+        self.assertEqual(leg["repairEgress"]["maxGapUs"],70)
+        self.assertEqual(leg["ordinaryFailed"],1)
+        self.assertEqual(leg["repairFailed"],1)
+        self.assertEqual(reverse["ordinaryEgress"]["count"],1)
+        self.assertIsNone(reverse["ordinaryEgress"]["maxGapUs"])
+        window=summary["failureWindow"]
+        self.assertEqual(window["phase"],"stable-observation")
+        self.assertEqual(window["markerUs"],300)
+        self.assertEqual(window["publishers"][0]["currentIngress"]["count"],2)
+        self.assertEqual(window["legs"][0]["ordinaryEgress"]["count"],1)
+        self.assertEqual(window["legs"][0]["repairEgress"]["count"],2)
+        bad=trace.replace("\t300\tFixturePhase", "\t40\tFixturePhase")
+        with self.assertRaises(ValueError):
+            validate(iter(io.StringIO(bad)),HEAD,BLOBS,source)
+
 
     def test_provenance_and_payload_fail_closed(self):
         for changed in (
