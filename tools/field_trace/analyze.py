@@ -16,6 +16,67 @@ def load(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+# These events are emitted only in the independently generated test overlay.
+# restartIce is serialized by its existing owner, so no peer/session IDs are
+# needed to scope an attempt. Never pair separate attempts or invent a stage.
+RESTART_STAGES = ("restartRequest", "restartOfferReceived", "restartConfigurationReady", "restartVoiceIdle",
+                  "restartRemoteDescription", "restartLocalDescription", "restartAnswerAcknowledged", "recoveryNegotiated")
+RESTART_TERMINALS = {"restartVerified": "verified", "restartRemoteSilent": "remote-silent", "recoveryTimeout": "timeout"}
+RESTART_REPORT_LIMIT = 64
+
+
+def summarize_restart_phases(rows, manifest):
+    if "restartRequest" not in manifest["sites"]:
+        return None  # earlier diagnostic overlays lacked these observations
+    attempts = []
+    current = None
+    omitted = 0
+    orphan = 0
+
+    def finish(outcome):
+        nonlocal current, omitted
+        if len(attempts) >= RESTART_REPORT_LIMIT:
+            omitted += 1
+        else:
+            times = current["times"]
+            previous = times[0][1]
+            phases = {}
+            for name, elapsed in times[1:]:
+                phases[name] = round(elapsed - previous, 3)
+                previous = elapsed
+            attempts.append({"outcome": outcome, "lastStage": times[-1][0],
+                             "observedElapsedMs": round(previous - times[0][1], 3),
+                             "stageDurationsMs": phases})
+        current = None
+
+    for row in rows:
+        event, elapsed = row["event"], row["elapsedMs"]
+        if event == RESTART_STAGES[0]:
+            if current is not None:
+                finish("incomplete")
+            current = {"times": [(event, elapsed)]}
+        elif event in RESTART_STAGES[1:] or event in RESTART_TERMINALS:
+            if current is None:
+                orphan += 1  # trace recording may begin partway through an attempt
+                continue
+            times = current["times"]
+            expected = RESTART_STAGES[len(times)] if len(times) < len(RESTART_STAGES) else None
+            if event == expected:
+                times.append((event, elapsed))
+            elif event in RESTART_TERMINALS and expected is None:
+                times.append((event, elapsed))
+                finish(RESTART_TERMINALS[event])
+            else:
+                # Unexpected/missing phase must not be presented as complete
+                # latency evidence, including if a hook failed mid-attempt.
+                finish("inconsistent")
+                orphan += 1
+    if current is not None:
+        finish("incomplete")
+    return {"scope": "serialized_existing_restart_owner_test_overlay", "attempts": attempts,
+            "omittedAttempts": omitted, "orphanObservations": orphan, "mediaGapProven": False}
+
+
 def analyze(trace, manifest):
     if set(trace) != {"schema", "clock", "sourceSha", "originalSources", "sites",
                        "limit", "full", "active", "rejected", "hookErrors", "rows", "nativeBundleSha256", "rejectionCounts"}:
@@ -201,6 +262,7 @@ def analyze(trace, manifest):
             "maxCachedGapMs": max_cached_gap, "full": trace["full"],
             "rejectedFields": trace["rejected"], "rejectionCounts": rejection_counts, "hookErrors": trace["hookErrors"],
             "observedTransformOverhead":dict(overhead),"uniqueOutboundVideoHeaderWindows":video_windows, "videoWireAvailability":wire_availability, "videoWireStates":dict(wire_states), "videoWireReportSamples":wire_census, "videoWireDeltaTotals":dict(wire_delta_totals),
+            "restartPhases": summarize_restart_phases(rows, manifest),
             "qoeProven": False}
 
 

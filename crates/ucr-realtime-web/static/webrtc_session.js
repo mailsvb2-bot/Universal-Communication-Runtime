@@ -2388,79 +2388,6 @@ function ucrRtpReceipt(pc,now,reset){
   if(directional||latestDirectional||merge||video||mixed||audioInterval||publisherMotion||downlinkCongestion)return {...row,...publisher,directional,merge,video,motionSample};
   return motionSample?{...row,...publisher,motionSample}:row;
 }
-
-// Private to the existing stats owner: no report/track/SSRC/route IDs
-// are included in health diagnostics or passed to the resource arbiter.
-function ucrCameraRtpSnapshot(pc,stats,context){
-  const {pairId,routeTransition,pair,dtls,ice,epoch,at,path}=context;
-  if(routeTransition||typeof pairId!=="string"||!pairId||pair!=="succeeded"||
-     dtls!=="connected"||!["connected","completed"].includes(ice))return null;
-  const cameras=pc.getSenders().filter(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
-    s.track.enabled&&s.track.readyState==="live");
-  if(cameras.length!==1)return null;
-  const sender=cameras[0],track=sender.track;
-  const transceivers=(pc.getTransceivers?.()??[]).filter(t=>t.sender===sender);
-  const knownId=v=>typeof v==="string"&&v.length>0;
-  const counter=v=>Number.isSafeInteger(v)&&v>=0;
-  const mid=transceivers.length===1&&knownId(transceivers[0].mid)?transceivers[0].mid:null;
-  const rows=new Map(),ssrcs=new Set(),rtxSsrcs=new Set();
-  for(const r of stats.values()){
-    if(r.type!=="outbound-rtp"||r.kind!=="video")continue;
-    const source=knownId(r.mediaSourceId)?stats.get(r.mediaSourceId):null;
-    const byTrack=source?.type==="media-source"&&source.kind==="video"&&knownId(source.trackIdentifier)&&knownId(track.id)
-      ?source.trackIdentifier===track.id:null;
-    const byMid=mid!==null&&knownId(r.mid)?r.mid===mid:null;
-    // A proven different source is not charged to this camera. An unknown
-    // or conflicting encoding is not safe to silently exclude.
-    if(byTrack!==null&&byMid!==null&&byTrack!==byMid)return null;
-    const binding=byTrack??byMid;
-    if(binding===null)return null;
-    if(!binding)continue;
-    const codec=knownId(r.codecId)?stats.get(r.codecId):null;
-    const mime=codec?.type==="codec"&&knownId(codec.mimeType)?codec.mimeType.toLowerCase():null;
-    const fields=[r.packetsSent,r.headerBytesSent,r.framesEncoded];
-    const dormant=fields.every(v=>v===0);
-    if((!mime&&!dormant)||mime&&(!mime.startsWith("video/")||
-       ["video/rtx","video/ulpfec","video/flexfec","video/flexfec-03"].includes(mime)))return null;
-    const transport=knownId(r.transportId)?stats.get(r.transportId):null;
-    if(transport?.type!=="transport"||transport.selectedCandidatePairId!==pairId||
-       !knownId(r.id)||!counter(r.ssrc)||r.ssrc>0xffffffff||rows.has(r.id)||ssrcs.has(r.ssrc)||
-       !fields.every(counter)||!Number.isFinite(r.timestamp)||r.timestamp<0||
-       (r.retransmittedPacketsSent!==undefined&&(!counter(r.retransmittedPacketsSent)||
-        r.retransmittedPacketsSent>r.packetsSent)))return null;
-    rows.set(r.id,{identity:[r.ssrc,r.rtxSsrc??null,r.codecId??null,r.mediaSourceId??null,r.mid??null,r.transportId],
-      at:r.timestamp,fields,rtx:r.retransmittedPacketsSent??null});
-    ssrcs.add(r.ssrc);
-    if(counter(r.rtxSsrc))rtxSsrcs.add(r.rtxSsrc);
-  }
-  if(!rows.size||[...ssrcs].some(ssrc=>rtxSsrcs.has(ssrc)))return null;
-  return {sender,track,pairId,epoch,at,rows,path:[path?.localType,path?.remoteType,path?.protocol,path?.relayProtocol,path?.family,path?.networkType]};
-}
-function ucrCameraRtpObservation(before,after){
-  if(!before||!after||before.sender!==after.sender||before.track!==after.track||
-     before.pairId!==after.pairId||before.epoch!==after.epoch||before.rows.size!==after.rows.size||
-     after.path.some((v,i)=>v!==before.path[i])||
-     after.at-before.at<500||after.at-before.at>3000)return null;
-  let packetsPerSecond=0,headerBytesPerSecond=0,framesPerSecond=0;
-  for(const [id,row] of after.rows){
-    const prior=before.rows.get(id);
-    if(!prior||row.identity.some((v,i)=>v!==prior.identity[i]))return null;
-    const dt=row.at-prior.at,d=row.fields.map((v,i)=>v-prior.fields[i]);
-    const rtx=row.rtx===null||prior.rtx===null?null:row.rtx-prior.rtx;
-    if(dt<0||d.some(v=>v<0)||rtx!==null&&(rtx<0||rtx>d[0])||
-       (d[0]===0&&d[1]!==0)||(d[0]>0&&d[1]<12*d[0]))return null;
-    if(!d.some(v=>v!==0))continue;
-    if(dt<500||dt>3000)return null;
-    packetsPerSecond+=d[0]*1000/dt;
-    headerBytesPerSecond+=d[1]*1000/dt;
-    framesPerSecond+=d[2]*1000/dt;
-  }
-  // Encoded layer frames are not unique rendered frames. This is only
-  // a conservative packet-framing observation, not delivery evidence.
-  if(!(packetsPerSecond>0&&framesPerSecond>0))return null;
-  return {packetsPerSecond,headerBytesPerSecond,framesPerSecond};
-}
-
 function ucrStartNativeRtpHealth(pc){
   // Match an actual SFU-written receiver report to one fresh browser
   // measurement, with conservative RTT uncertainty. A repeated held
@@ -2625,7 +2552,6 @@ function ucrStartNativeRtpHealth(pc){
   // A pair ID can return after a gap, or survive a restart. Invalidate
   // pending writes independently of the longer-lived handover evidence.
   let parameterEpoch=0,slowTransformWindows=0,clearTransformWindows=0;
-  let cameraWirePrior=null;
   const currentGather=()=>typeof ucrIceGather!=="undefined"?ucrIceGather:null;
   let recoveredRoute=null,independentOutage=null;
   // Own-leg liveness (r6 netswitch): consent responses on the selected pair
@@ -2908,11 +2834,6 @@ function ucrStartNativeRtpHealth(pc){
   async function adaptNativeSender(cur,now,outboundLevel,receipt,speechHoldReleased,heldReport){
     let bwe=mediaArbiter.effectivePathBwe(cur.bwe,receipt);
     if(!owned()||qualityBusy||voice.busy||mediaMutation)return;
-    const cameraWireCost=mediaArbiter.cameraFrameWireCost({path:health.path,
-      observation:cur.cameraWireObservation,audioEnvelopeBytes:health.voice.overheadBytes});
-    const motionOverhead=cameraWireCost.overheadPerFrameBps;
-    const cameraBaseFramingBps=mediaArbiter.BASE_CAMERA_FRAMING_BPS+(cameraWireCost.measured?5*motionOverhead:0);
-    const baseCameraCostBps=startupCameraBps+cameraBaseFramingBps;
     if(restarting){
       fastTierSince.fill(0);
       videoReadySince=videoReadyReportAt=voiceFirstSince=voiceFirstReportAt=voiceFirstReports=0;voiceFirstOverlapOwner=null;videoReadyFloorOwner=null;
@@ -3020,8 +2941,8 @@ function ucrStartNativeRtpHealth(pc){
       cur.aRemoteFresh&&health.audio.freshPlayout&&!health.audio.queuePressure&&
       // r14: an optional speech uplift is revoked on this same tick; the
       // measured traffic must still fit.
-      reserve(voiceCap)-upliftNow+baseCameraCostBps<=bwe&&health.voice.measuredWireBps+baseCameraCostBps<=0.95*bwe&&
-      ucrVoiceWireBps(audioTierBps[0],health.voice.overheadBytes??160,packetMs,transportHeaderBytes)+baseCameraCostBps<=0.85*bwe;
+      reserve(voiceCap)-upliftNow+28000<=bwe&&health.voice.measuredWireBps+28000<=0.95*bwe&&
+      ucrVoiceWireBps(audioTierBps[0],health.voice.overheadBytes??160,packetMs,transportHeaderBytes)+28000<=0.85*bwe;
     const flowingPicture=healthyPicture&&(lowerBothCaps||bwe*0.85>=reserve(audioTierBps[0])+24000);
     const established=!qualityProbing&&!smallPicture&&
       ((quality===1&&qualityVideoCap!==null)||flowingPicture);
@@ -3544,6 +3465,7 @@ function ucrStartNativeRtpHealth(pc){
       publisherMotion:receipt?.publisherMotion,motionIngress:receipt?.motionIngress,
       fastIngress:receipt?.fast,fallback:motion,
     });
+    const motionOverhead=2*8*Math.max(160,health.voice.overheadBytes??160);
     const boundedMotionTrack=pc.getSenders().find(s=>!s.__ucrScreen&&s.track?.kind==="video"&&
       configuredTracks.get(s)===s.track&&s.track.enabled&&s.track.readyState==="live")?.track??null;
     // A held, authenticated subscriber observation can be reported twice
@@ -3985,7 +3907,7 @@ function ucrStartNativeRtpHealth(pc){
       Number.isFinite(health.neteq?.last?.concealedPct)&&health.neteq?.last.concealedPct<10;
     const arbiterAudioOk=arbiterPlayoutOk&&((health.neteq?.last?.discarded||0)===0||health.neteq?.last.concealedPct<2);
     const arbiterDirectWireOk=health.voice.measuredWireBps>0&&
-      bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+baseCameraCostBps;
+      bwe*0.8>=reserve(Math.max(voiceCap,audioTierBps[tierFor]))+28000;
     // A constrained path can drop the Opus uplift in the same decision.
     // Only the base-voice step-down may anticipate mandatory wire savings.
     const basePlan=mediaArbiter.selectVoicePacketization({
@@ -4005,7 +3927,7 @@ function ucrStartNativeRtpHealth(pc){
       Number.isFinite(receipt.merge.observedAt)&&now>=receipt.merge.observedAt&&now-receipt.merge.observedAt<=1500;
     const arbiterStepDownVoice=!arbiterDirectWireOk&&health.voice.measuredWireBps>0&&
       bwe>=100000&&!health.audio.lossPressure&&health.neteq?.last?.concealedPct<5&&
-      arbiterBaseVoiceWire+baseCameraCostBps<=bwe*0.85&&arbiterCleanMergeRaw&&arbiterLosslessUplink;
+      arbiterBaseVoiceWire+28000<=bwe*0.85&&arbiterCleanMergeRaw&&arbiterLosslessUplink;
     const arbiterWireOk=arbiterDirectWireOk||arbiterStepDownVoice;
     const arbiterSingleSpeechSpike=remoteSpeechSpike.arbiterSingle;
     const arbiterBriefConsent=arbiterActive24k&&outboundLevel>0&&singleConsentCheck&&vfMeasuredUplink&&
@@ -4153,10 +4075,10 @@ function ucrStartNativeRtpHealth(pc){
     // cannot use the already-admitted camera's unbudgeted 5 fps fallback.
     const cameraVoiceReserve=cap=>Math.max(baseVoiceReserve,reserve(cap),health.voice.measuredWireBps);
     const cameraBudgetForVoice=cap=>mediaArbiter.createCameraWireBudget({bwe,
-      voiceReserveBps:cameraVoiceReserve(cap),overheadPerFrameBps:motionOverhead});
+      voiceReserveBps:cameraVoiceReserve(cap),overheadPerFrameBps:2*8*Math.max(160,health.voice.overheadBytes??160)});
     const baseWireEval=mediaArbiter.evaluateBaseCameraWire({
       bwe:validBwe?bwe:0,voiceReserveBps:baseVoiceReserve,cameraBps:startupCameraBps,
-      framingBps:cameraBaseFramingBps,active:canonicalFlowing,speechHealthy:canonicalSpeechHealthy,
+      active:canonicalFlowing,speechHealthy:canonicalSpeechHealthy,
     });
     const baseWireCost=baseWireEval.requiredWireBps;
     const canonicalWireRawOk=health.voice.measuredWireBps>0&&validBwe&&baseWireEval.ok;
@@ -4625,7 +4547,7 @@ function ucrStartNativeRtpHealth(pc){
       handoverDeliveryCount:handoverPubValid?rawPubMotion.sent:0,
       voiceStarved,directionalRemoteCollapse,remoteCollapse:!!speechHistory?.remoteCollapse,
       speechQuorum,
-      validBwe,bwe,tierFor,baseVoiceReserve,cameraBps:startupCameraBps,baseWireEval,baseCameraFramingBps:cameraBaseFramingBps,
+      validBwe,bwe,tierFor,baseVoiceReserve,cameraBps:startupCameraBps,baseWireEval,
       measuredWireBps:health.voice.measuredWireBps,wireRawOk:canonicalWireRawOk,wireOk:canonicalWireOk,
       wireLowTicks:canonicalWireLowTicks,residual,probeRoom,probeFits,constrainedHold,
       sendQueue:cur.sendQueue,sendQueuePressure:sendPressure,queuePressure:health.audio.queuePressure,
@@ -5929,7 +5851,6 @@ function ucrStartNativeRtpHealth(pc){
     if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed"){stopDeviceGuards();releasePlayout();clearInterval(fastTimer);clearInterval(timer);return;}
     if(sampling)return;
     sampling=true;
-    const cameraWireBefore=cameraWirePrior; cameraWirePrior=null;
     const sampleStartedAt=Date.now(),lp=window.__ucrLoopPauses;
     health.loopPauses=lp.count-pauseBase;
     if(lp.count!==lastPauseCount){health.maxLoopPauseMs=Math.max(health.maxLoopPauseMs,lp.lastMs);lastPauseCount=lp.count;}
@@ -6148,9 +6069,6 @@ function ucrStartNativeRtpHealth(pc){
       Object.assign(health.path,{localType:null,remoteType:null,protocol:null,relayProtocol:null,networkType:null,family:null});
       health.voice.transportHeaderBytes=mediaArbiter.UNKNOWN_TRANSPORT_HEADER_BYTES;
     }
-    cameraWirePrior=ucrCameraRtpSnapshot(pc,stats,{pairId,routeTransition:cur.routeTransition,
-      pair:cur.pair,dtls:cur.dtls,ice:cur.ice,epoch:parameterEpoch,at:now,path:health.path});
-    cur.cameraWireObservation=ucrCameraRtpObservation(cameraWireBefore,cameraWirePrior);
     for(const report of remoteReports.values()){
       // A fresh report for one SSRC must not refresh another SSRC's loss.
       // Keep old timestamps as watermarks even after their values retire.

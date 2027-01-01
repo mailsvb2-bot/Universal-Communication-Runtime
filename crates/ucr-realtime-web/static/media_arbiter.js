@@ -88,27 +88,6 @@ export function computeVoiceWireBps(opusBps, overheadBytes, ptimeMs, transportHe
   return opusBps + ((overheadBytes + headerBytes) * 8000) / ptimeMs;
 }
 
-
-// Convert a current camera RTP observation into its framing reservation.
-// RTP headerBytesSent already includes padding and retransmission packet
-// headers; compute solely the *additional* path transport bytes per packet.
-// Encoded/encrypted RTP payload and RTX payload are not added a second time
-// to the existing payload and repair allowance. The historical estimate
-// remains a minimum reserve (it also covers unmeasured transform costs).
-export function cameraFrameWireCost({path, observation, audioEnvelopeBytes}) {
-  const fallback = 16 * Math.max(160, audioEnvelopeBytes ?? 160);
-  const {packetsPerSecond, headerBytesPerSecond, framesPerSecond} = observation ?? {};
-  if (![packetsPerSecond, headerBytesPerSecond, framesPerSecond].every(v => Number.isFinite(v) && v > 0) ||
-      headerBytesPerSecond < packetsPerSecond * 12) return {overheadPerFrameBps: fallback, measured: false};
-  // Canonical transport estimator includes an RTP header: subtract the
-  // exact supplied 12-byte floor, not the measured padded header.
-  const pathExtra = computeTransportOverheadBytes(path, 12) - 12;
-  const rate = 8 * (headerBytesPerSecond + packetsPerSecond * pathExtra);
-  const measuredCost = Math.ceil(rate / framesPerSecond);
-  if (!Number.isFinite(measuredCost) || measuredCost <= 0) return {overheadPerFrameBps: fallback, measured: false};
-  return {overheadPerFrameBps: Math.max(fallback, measuredCost), measured: true};
-}
-
 export const BASE_CAMERA_FRAMING_BPS = 4000;
 export const WIRE_ADMIT_SHARE = 0.80;
 export const WIRE_HOLD_SHARE = 0.85;
@@ -1902,7 +1881,6 @@ export function buildCameraEvidence(raw = {}) {
     bwe: validBwe ? bwe : 0,
     voiceReserveBps: baseVoiceReserve,
     cameraBps,
-    framingBps: raw.baseCameraFramingBps,
     active: camera.canonicalFlowing,
     speechHealthy: quorum.healthy,
   });
@@ -1910,7 +1888,6 @@ export function buildCameraEvidence(raw = {}) {
     bwe,
     voiceReserveBps: baseVoiceReserve,
     cameraBps,
-    framingBps: raw.baseCameraFramingBps,
     active: false,
     speechHealthy: false,
   }).ok);

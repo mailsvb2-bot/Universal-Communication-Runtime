@@ -81,6 +81,16 @@ p('webrtc_session.js','deviceSwitchCommit','ucrSwitchLocalDevice','slot.count++;
 p('webrtc_session.js','deviceStop','stopLocalCapture','function stopLocalCapture(){','{active:!!localStream}');
 p('webrtc_session.js','peerNegotiationBegin','startWebRtcOnce','const startingClaims=body(),startingToken=token;','{active:mediaActive,ready:sessionActive,wanted:!!prefetchedOffer}');
 p('webrtc_session.js','peerOfferOwned','startWebRtcOnce','startingOwner=startWebRtc.offerOwner;','{active:mediaActive,ready:true}');
+// Restart stage timestamps observe the single existing owner. No SDP, route IDs, tokens, or media.
+p('webrtc_session.js',"restartRequest",'restartIce',"ui.webrtcState.textContent=\"ICE restart\";\n    if(ui.state)ui.state.textContent=\"Reconnecting\";");
+p('webrtc_session.js',"restartOfferReceived",'restartIce',"const offer=await response.json();");
+p('webrtc_session.js',"restartConfigurationReady",'restartIce',"ucrRecordDiagnostic(\"ICE restart refreshed canonical TURN configuration\",\"webrtc\");");
+p('webrtc_session.js',"restartVoiceIdle",'restartIce',"if(pc.__ucrVoiceReneg){try{await pc.__ucrVoiceReneg;}catch(_){}ensureCurrent();}");
+p('webrtc_session.js',"restartRemoteDescription",'restartIce',"await pc.setRemoteDescription({type:offer.sdp_type,sdp:offerSdp});\n    ensureCurrent();");
+p('webrtc_session.js',"restartLocalDescription",'restartIce',"const answer=await pc.createAnswer();\n    ensureCurrent();\n    await pc.setLocalDescription({type:answer.type,sdp:protectOpus(answer.sdp)});\n    ensureCurrent();");
+p('webrtc_session.js',"restartAnswerAcknowledged",'restartIce',"owner.token,ensureCurrent);");
+p('webrtc_session.js',"restartVerified",'restartIce',"ucrRecordDiagnostic(\"ICE restart verified current encrypted media\",\"webrtc\");");
+p('webrtc_session.js',"restartRemoteSilent",'restartIce',"ucrRecordDiagnostic(\"ICE restart: own leg up, remote sender silent - transport kept, no rebuild\",\"webrtc\");");
 p('webrtc_session.js','recoveryNegotiated','restartIce','attempt.phase="verify";','{phase:"verify",iceState:pc.iceConnectionState,gatherComplete:pc.iceGatheringState==="complete"}');
 p('webrtc_session.js','recoveryTimeout','restartIce','ucrRecordDiagnostic("ICE restart media verification timed out","webrtc");','{phase:"timeout",iceState:pc.iceConnectionState,gatherComplete:pc.iceGatheringState==="complete"}');
 p('webrtc_session.js','routeDecision','ucrStartNativeRtpHealth','const fired=recoveryWanted&&!remoteAbsent&&presenceKnown&&scheduleWebRtcRetry(true)!==false;','{wanted:!!recoveryWanted,fired:!!fired,routeAlive:!!ownLegAlive}');
