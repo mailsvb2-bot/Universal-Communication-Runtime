@@ -254,6 +254,43 @@ def _setup_pair(pages, idx_a, idx_b, packages):
     pages[idx_b].evaluate("(k) => window.stress.connect(k)", key_a)
 
 
+def _emit_stress_summary(summary, output_path):
+    if output_path:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"stress_summary": summary}), file=sys.stderr, flush=True)
+
+
+@contextlib.contextmanager
+def _preserve_failure_evidence(pages, summary, started_wall, output_path):
+    """Emit bounded diagnostics on a failed sampler before browser teardown.
+
+    Do not swallow the original error or mark missing evidence as green.
+    """
+    try:
+        yield
+    except Exception as exc:
+        summary["passed"] = False
+        kind = "peer-retired-during-sampling" if "stress peer retired during sampling" in str(exc) else "scenario-exception"
+        summary["violations"].append(kind)
+        summary["duration_s"] = round(time.monotonic() - started_wall, 2)
+        evidence = []
+        for idx, page in enumerate(pages):
+            try:
+                obj = page.evaluate("""() => ({
+                    recovery: window.stress.recoverySummary(),
+                    controls: window.stress.churnCounters(),
+                    trace: window.stress.churnTrace(),
+                })""")
+                evidence.append({"peer": idx, **obj})
+            except Exception:
+                evidence.append({"peer": idx, "available": False})
+        summary["early_failure_evidence"] = evidence
+        _emit_stress_summary(summary, output_path)
+        raise
+
+
 def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers=4, output_path=None):
     if scenario not in SCENARIOS:
         raise ValueError(f"unknown scenario: {scenario}")
@@ -335,6 +372,7 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
         script = (HERE / "rtp_stress_harness.js").read_text(encoding="utf-8")
 
         pages = [browser.new_page() for _ in range(peer_count)]
+        stack.enter_context(_preserve_failure_evidence(pages, summary, started_wall, output_path))
         cdp_sessions = []
         for p in pages:
             cdp = p.context.new_cdp_session(p)
@@ -717,12 +755,7 @@ def run_scenario(scenario, *, soak_minutes=30.0, flap_count=20, conference_peers
             except Exception:
                 pass
 
-    if output_path:
-        out = Path(output_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-
-    print(json.dumps({"stress_summary": summary}), file=sys.stderr, flush=True)
+    _emit_stress_summary(summary, output_path)
     if not summary["passed"]:
         raise SystemExit(1)
     return summary

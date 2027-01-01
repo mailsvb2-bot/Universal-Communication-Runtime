@@ -9174,7 +9174,7 @@ async function recoverWebRtc(){
   if(!current()||!navigator.onLine||peer?.__ucrTunnelHold)return;
   if(typeof mediaArbiter!=="undefined"&&mediaArbiter?.RecoveryController){
     const rc=peer.__ucrRecoveryController||(peer.__ucrRecoveryController=new mediaArbiter.RecoveryController({transport:0,peer_rebuild:1}));
-    const mediaFlowing=Boolean(peer.__ucrHealth?.ownLegAlive&&!webrtcNeedsPeerRebuild);
+    const mediaFlowing=!webrtcNeedsPeerRebuild&&mediaArbiter.hasFreshAuthenticatedMedia(peer);
     const step=rc.planNextStep({
       component:mediaArbiter.RecoveryLayer.TRANSPORT,
       authenticatedMediaFlowing:mediaFlowing,

@@ -128,14 +128,19 @@ assert.ok(CONTROL_CHURN_BOUNDS.adversityKeyframesPerMin < 24, "must stay below 2
   const end = source.indexOf("  const wasm =", start);
   assert.ok(start >= 0 && end > start);
   const marker = "never-serialize-this";
-  let calls = 0;
+  let calls = 0, reads = 0;
   let nativePromise;
   class MockSender {
     track = { kind: "audio", id: marker };
-    getParameters() { return { encodings: [{ maxBitrate: 24000, ssrc: marker }] }; }
+    getParameters() {
+      // Chromium binds setParameters to the latest *actual* get transaction.
+      return {transactionId: ++reads, encodings: [{ maxBitrate: 24000, ssrc: marker }]};
+    }
     setParameters(params) {
       calls++;
-      nativePromise = params.reject ? Promise.reject(new Error("native error")) : Promise.resolve(params);
+      nativePromise = params.transactionId !== reads || params.reject
+        ? Promise.reject(new Error(params.reject ? "native error" : "stale transaction"))
+        : Promise.resolve(params);
       return nativePromise;
     }
   }
@@ -146,22 +151,27 @@ assert.ok(CONTROL_CHURN_BOUNDS.adversityKeyframesPerMin < 24, "must stay below 2
   };
   vm.runInNewContext(source.slice(start, end) + "\nthis.read=()=>({churnTrace,churnTraceDropped});", context);
   const sender = new MockSender();
-  const params = { encodings: [{ maxBitrate: 16000, active: true, rid: marker }], marker };
+  const params = sender.getParameters();
+  params.encodings[0].maxBitrate = 16000;
+  params.marker = marker;
   const actual = sender.setParameters(params);
   assert.equal(actual, nativePromise);
   assert.equal(await actual, params);
+  assert.equal(reads, 1, "observation does not allocate/revoke a WebRTC transactionId");
   assert.equal(context.read().churnTrace[0].before[0].maxBitrate, 24000);
   assert.equal(context.read().churnTrace[0].after[0].maxBitrate, 16000);
   assert.equal(context.read().churnTrace[0].prior_budget.queue, true);
   assert.ok(!JSON.stringify(context.read()).includes(marker));
-  await assert.rejects(sender.setParameters({ ...params, reject: true }), /native error/);
-  sender.getParameters = () => { throw Error("observer error"); };
-  assert.equal(await sender.setParameters(params), params);
-  sender.getParameters = () => ({ encodings: [] });
-  for (let i = 0; i < 256; i++) await sender.setParameters(params);
+  const rejected = sender.getParameters();
+  await assert.rejects(sender.setParameters({...rejected,reject:true}), /native error/);
+  const broken = sender.getParameters();
+  Object.defineProperty(broken,"encodings",{get(){throw Error("observer error");}});
+  assert.equal(await sender.setParameters(broken), broken);
+  for (let i=0;i<256;i++) await sender.setParameters(sender.getParameters());
   assert.equal(context.read().churnTrace.length, 256);
   assert.equal(context.read().churnTraceDropped, 3);
   assert.equal(calls, 259);
+  assert.equal(reads, 259, "only caller-owned getParameters calls reached the browser");
 }
 
 console.log("ALL CONTROL-CHURN GUARD TESTS PASSED");

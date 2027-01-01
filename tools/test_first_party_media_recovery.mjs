@@ -187,6 +187,31 @@ assert.deepEqual(await exerciseIceRestart(401,true),["retire"]);
 assert.deepEqual(await exerciseIceRestart(403,false),["end"]);
 assert.deepEqual(await exerciseIceRestart(503,true),["rebuild"]);
 console.log("PASS: rejected ICE restart never rebuilds a revoked grant; transient retry stays canonical");
+// The real ICE recovery consumer must read the actual peer-scoped native
+// sampler. A nonexistent __ucrHealth property previously made the guard dead.
+const recoveryOwner = await import("../crates/ucr-realtime-web/static/media_arbiter.js");
+async function exerciseFlowingRecovery({ stale=false, unauthenticated=false, failed=false, explicit=false }={}) {
+  const events=[];
+  const now=Date.now();
+  const pc={connectionState:"connected",iceConnectionState:failed?"failed":"connected",
+    __ucrNativeHealth:{audio:{freshPlayout:true,recvStalled:false,playout:{lastPlayoutAt:now-(stale?3000:100)}},
+      last:{dtls:"connected",pair:"succeeded",consentAgeMs:100,openedAudioDelta:unauthenticated?0:4}}};
+  const ctx={restarting:false,sessionActive:true,mediaActive:true,
+    claims:{call_id:"fp-m-test",expires:now+60000},navigator:{onLine:true},peer:pc,
+    sessionLifecycleGeneration:9,mediaCaptureGeneration:3,Date,mediaArbiter:recoveryOwner,
+    webrtcNeedsPeerRebuild:explicit,restartIce:async()=>{events.push("ice");return false;},
+    restartWebRtc:async()=>events.push("rebuild"),ucrRecordDiagnostic:()=>{},ui:{status:{textContent:""}}};
+  vm.runInNewContext(lifetime+iceRecover+"\nthis.run=recoverWebRtc;",ctx);
+  await ctx.run();
+  return events;
+}
+assert.deepEqual(await exerciseFlowingRecovery(),["ice"],"authenticated current playout prohibits opportunistic rebuild");
+for(const scenario of [{stale:true},{unauthenticated:true},{failed:true}]){
+  assert.deepEqual(await exerciseFlowingRecovery(scenario),["ice","rebuild"],"unknown/adverse evidence is not protection");
+}
+assert.deepEqual(await exerciseFlowingRecovery({explicit:true}),["rebuild"],"explicit canonical rebuild remains available");
+console.log("PASS: real recovery reads current authenticated playout, not an absent health owner");
+
 
 // A Direct Call keeps the same Join and bearer across network suspension.
 // Retire one peer with the actual teardown code, install its replacement, then

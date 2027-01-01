@@ -189,6 +189,7 @@ jobs:
           set -euo pipefail
           export PYTHONPATH="$RUNNER_TEMP/driver"
           export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          python3 tools/check_stress_trace_browser.py
           mkdir -p "$RUNNER_TEMP/stress-evidence"
           export UCR_STRESS_OUTPUT="$RUNNER_TEMP/stress-evidence/${{ matrix.scenario }}.json"
           cargo test --locked -p ucr-webrtc --features experimental-native-rtp \

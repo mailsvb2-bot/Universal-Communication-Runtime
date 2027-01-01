@@ -25,6 +25,18 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
     maxFramerate: finite(enc.maxFramerate),
     scale: finite(enc.scaleResolutionDownBy),
   }));
+  // Observe only the getParameters() call the application already makes.
+  // An extra getter between its read and write changes transactionId and
+  // causes the native setter to reject valid parameters. Never call it
+  // from the diagnostic setter; the cache contains numeric copies only.
+  const observedEncodings = new WeakMap();
+  const originalGetParameters = RTCRtpSender.prototype.getParameters;
+  RTCRtpSender.prototype.getParameters = function(...args) {
+    const params = originalGetParameters.apply(this, args);
+    try { observedEncodings.set(this, encodingSnapshot(params)); }
+    catch (_) { observedEncodings.delete(this); }
+    return params;
+  };
   const originalSetParameters = RTCRtpSender.prototype.setParameters;
   RTCRtpSender.prototype.setParameters = function(params) {
     if (churnTrace.length >= churnTraceLimit) churnTraceDropped++;
@@ -33,7 +45,7 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
       const event = {
         t_ms: Math.round(performance.now() - churnTraceStartedAt),
         kind: ["audio", "video"].includes(this.track?.kind) ? this.track.kind : "unknown",
-        before: encodingSnapshot(this.getParameters()),
+        before: observedEncodings.get(this) ?? null,
         after: encodingSnapshot(params),
         prior_budget: {
           tier: finite(health?.quality?.target),
@@ -76,6 +88,7 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
   let lastTransport = null;
   let restartResult = null;
   let recoveryReason = null;
+  const peerTransitions = [];
   let simulatedHidden = false;
 
   // Support deterministic document visibility toggling for weak-device scenario.
@@ -242,6 +255,28 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
       requireCanonicalMediaHostReady = () => {};
       syncReceiveSubscriptions = async () => {};
 
+      const teardown = teardownPeer;
+      teardownPeer = function(options) {
+        if (peer && peerTransitions.length < 32) {
+          const h = peer.__ucrNativeHealth;
+          peerTransitions.push({
+            t_ms: Math.round(performance.now() - churnTraceStartedAt),
+            recovery: Boolean(options?.recovery),
+            failed_negotiation: options?.failedNegotiation === true,
+            keep_adapter: options?.keepAdapter === true,
+            connected: peer.connectionState === "connected",
+            ice_connected: ["connected", "completed"].includes(peer.iceConnectionState),
+            session_active: Boolean(sessionActive),
+            media_active: Boolean(mediaActive),
+            explicit_rebuild: Boolean(webrtcNeedsPeerRebuild),
+            audio_open_delta: finite(h?.last?.openedAudioDelta),
+            fresh_playout: h?.audio?.freshPlayout === true,
+            queue: h?.audio?.queuePressure === true,
+          });
+        }
+        return teardown.apply(this, arguments);
+      };
+
       const count = ucrCountRecovery;
       ucrCountRecovery = (kind, reason) => {
         if (kind === "transportRecoveryRequests" || kind === "peerRebuildRequests") {
@@ -321,6 +356,7 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
       churnTrace = [];
       churnTraceDropped = 0;
       churnTraceStartedAt = performance.now();
+      peerTransitions.length = 0;
       return resetControlChurnCounters();
     },
     churnTrace() {
@@ -330,6 +366,7 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
       const rc = peer?.__ucrRecoveryController;
       return {
         peerRebuilds,
+        peerTransitions: [...peerTransitions],
         peerIdentityIntact: Boolean(peer && original && peer === original),
         recoveryReason,
         restartResult,
@@ -371,10 +408,16 @@ async ({ side, peerSide, relays, expectedRelays, groupId = "fp-mg-stress", callI
         original = peer;
       }
       if (!peer) {
+        if (original) throw Error("stress peer retired during sampling");
         return null;
       }
+      const sampledPeer = peer;
       const attempt = measureAttempt;
-      const stats = await peer.getStats();
+      const stats = await sampledPeer.getStats();
+      // This remains a failed stress run, not a dropped/forgiven window:
+      // capture the exact lifecycle evidence before the Python owner closes
+      // the browser instead of throwing an accidental null dereference.
+      if (peer !== sampledPeer) throw Error("stress peer retired during sampling");
       const statsMs = performance.now() - startedAt;
       if (attempt !== measureAttempt) return null;
 

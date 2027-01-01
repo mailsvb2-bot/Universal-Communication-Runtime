@@ -1554,6 +1554,7 @@ export {
 } from "./video_controller.js";
 export {
   RecoveryController,
+  hasFreshAuthenticatedMedia,
   RecoveryLayer,
   DEFAULT_LAYER_LIMITS,
   ESCALATION_CHAIN,
