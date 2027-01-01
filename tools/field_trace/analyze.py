@@ -97,7 +97,7 @@ def summarize_restart_phases(rows, manifest):
 
 
 CONTEXT_REASON_BITS = ('notDirectMedia', 'screenSender', 'decisionGap', 'documentHidden', 'qualityProbing', 'smallPicture', 'cameraIntentOff', 'videoCpuLimited', 'audioSenderChanged', 'unknownContextReason')
-CONTINUITY_BITS = ('flowing', 'existing', 'trackOwned', 'localSpeechOk', 'remoteSpeechOk', 'wireOk', 'wireRawOk', 'deliveryOk', 'contextHold', 'narrowGap', 'constrainedSpeech', 'verifiedGap', 'constrainedHold', 'repairCurrent', 'concealmentOk', 'freshPlayout', 'receiveLossPressure', 'queuePressure', 'previousRouteTransition')
+CONTINUITY_BITS = ('flowing', 'existing', 'trackOwned', 'localSpeechOk', 'remoteSpeechOk', 'wireOk', 'wireRawOk', 'deliveryOk', 'contextHold', 'narrowGap', 'constrainedSpeech', 'verifiedGap', 'constrainedHold', 'repairCurrent', 'concealmentOk', 'freshPlayout', 'receiveLossPressure', 'queuePressure', 'previousRouteTransition', 'repairMeasurementPause', 'repairPauseOwned', 'constrainedReturn')
 CAMERA_EVIDENCE_MASKS = {"cameraContextReasonMask", "cameraContinuityMask"}
 
 def summarize_camera_transition(rows):

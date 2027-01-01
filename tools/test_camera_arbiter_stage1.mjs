@@ -3017,6 +3017,56 @@ await check("R21 a previously live wire-paused camera can regain a fully priced 
   }
 });
 
+await check("verified ICE measurement gap preserves only the prior camera owner for strict current return", async () => {
+  for(const mode of ["live","stale","deficit","queue","new-sender","publisher-change","off-on","off-on-in-restart","cold","unverified","one-window"]){
+    const s=makeHarness(285000);s.rtt=.181;s.responses=1;let missing=false,stale=false,deficit=false,generation=10n;
+    s.c.ucrRtpReceipt=()=>({version:8,flowing:12,at:s.now,publisherGeneration:generation,publisherEpoch:1n,
+      ...(missing?{}:{publisherMotion:{sent:38,received:deficit?28:37,since:s.now-800,at:s.now-(stale?700:100)}})});
+    let intent=mode!=="cold";s.camera.enabled=intent;s.c.ucrNativeCameraIntent=()=>intent;
+    if(mode!=="cold")await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2,st=>{st.responses++;s.e2ee.openedVideo+=9;});
+    if(mode!=="cold")assert.equal(H(s).quality.videoCapBps,24000,mode+" initial camera");
+    s.c.restarting={ice:true,phase:"verify"};
+    await s.step(2,st=>{st.responses++;s.e2ee.openedVideo+=9;});
+    if(mode==="off-on-in-restart"){
+      intent=false;s.camera.enabled=false;await s.c.window.__ucrApplyNativeCameraIntent();
+      intent=true;s.camera.enabled=true;await s.c.window.__ucrApplyNativeCameraIntent();
+    }
+    s.c.restarting=false;
+    if(mode==="cold"){intent=true;s.camera.enabled=true;await s.c.window.__ucrApplyNativeCameraIntent();}
+    if(mode!=="unverified")s.pc.__ucrRecoveredPath={at:s.now+900,pairId:"p",kind:"handover"};
+    missing=true;
+    await s.step(1,st=>{
+      st.sendPackets=0;st.bwe=140000;st.responses++;s.e2ee.openedVideo+=9;
+      if(st.cameraActive){st.vFrames-=5;st.vOutBytes-=3000;st.vSealed-=5;}
+    });
+    for(let k=0;k<40;k++)await Promise.resolve();
+    assert.equal(H(s).voice.measuredWireBps,null,mode+" missing first current wire evidence");
+    assert.equal(H(s).quality.target,0,mode+" unmeasured period stays audio-only");
+    const fresh=st=>{st.sendPackets=50;st.bwe=248836;st.responses++;s.e2ee.openedVideo+=9;st.remoteLoss=0;st.videoLoss=0;};
+    missing=false;generation=11n;
+    await s.step(1,fresh);
+    for(let k=0;k<40;k++)await Promise.resolve();
+    assert.equal(H(s).quality.target,0,mode+" first current window cannot re-admit");
+    stale=mode==="stale";deficit=mode==="deficit";
+    if(mode==="publisher-change")generation=12n;
+    if(mode==="new-sender"){const stats=s.pc.getStats;s.pc.getStats=async()=>{const r=await stats();r.get("ov").id="replacement";return r;};}
+    if(mode==="off-on"){
+      intent=false;s.camera.enabled=false;await s.c.window.__ucrApplyNativeCameraIntent();intent=true;s.camera.enabled=true;await s.c.window.__ucrApplyNativeCameraIntent();
+    }
+    await s.step(1,st=>{fresh(st);if(mode==="queue")st.jbMsPerTick=350;if(mode==="one-window")st.sendPackets=0;});
+    const q=H(s).quality;
+    if(mode==="live"){
+      assert.equal(q.target,1,mode+JSON.stringify(q.cameraArbiter));
+      assert.equal(q.cadenceProof?.visualPlanMode,"constrained-return");
+      assert.equal(q.cadenceProof.wirePlan.fits,true);
+      assert.equal(q.cadenceProof.wirePlan.share,0.8);
+    }else{
+      assert.notEqual(q.cadenceProof?.visualPlanMode,"constrained-return",mode+JSON.stringify(q.cameraArbiter));
+    }
+  }
+});
+
 await check("R21 a current lossy video RR must not double an earned repair interval on a healthy 180ms path", async () => {
   for(const mode of ["retain","severe-video","publisher-deficit","queue","new-sender","low-rtt"]){
     const s=makeHarness(370587);s.rtt=.181;s.responses=1;

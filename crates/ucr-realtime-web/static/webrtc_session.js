@@ -2853,7 +2853,8 @@ function ucrStartNativeRtpHealth(pc){
       const screen=pc.getSenders().some(s=>s.__ucrScreen&&s.track?.readyState==="live");
       if(direct&&!screen&&camera&&canSendCamera()&&quality!==0&&
          (restartCameraGuard?.attempt!==attempt||restartCameraGuard?.track!==camera.track||!restartCameraGuard.applied)){
-        const guard=restartCameraGuard={attempt,track:camera.track,applied:false};
+        const intentInvalidated=restartCameraGuard?.attempt===attempt&&restartCameraGuard.intentInvalidated===true;
+        const guard=restartCameraGuard={attempt,track:camera.track,applied:false,intentInvalidated};
         guard.applied=await applyCameraIntent(attempt,false,true)===true;
         if(!owned()||restarting!==attempt)return;
       }
@@ -2874,6 +2875,7 @@ function ucrStartNativeRtpHealth(pc){
       }
       return;
     }
+    const completedCameraGuard=restartCameraGuard;
     restartVideoPressure=null;restartCameraGuard=null;
     // A throttled tab or a stalled stats request supplies no sustained
     // capacity evidence. Require consecutive observations again.
@@ -4115,7 +4117,7 @@ function ucrStartNativeRtpHealth(pc){
         canonicalTrack!==floorPause.track||canonicalLiveSender!==floorPause.sender||
         cur.audioSender!==floorPause.audio||selectedPairId!==floorPause.pair||
         repaired!==floorPause.repair||parameterEpoch!==floorPause.parameterEpoch||!canSendCamera()))floorPause=null;
-    const floorReady=!!floorPause&&canonicalSpeechHealthy&&cur.pair==="succeeded"&&
+    const floorReady=!!floorPause&&floorPause.cause!=="repair-measurement"&&canonicalSpeechHealthy&&cur.pair==="succeeded"&&
       health.voice.measuredWireBps>0&&mediaArbiter.evaluateBaseCameraWire({
         bwe,voiceReserveBps:baseVoiceReserve,cameraBps:startupCameraBps,active:true,
       }).ok&&
@@ -4445,12 +4447,16 @@ function ucrStartNativeRtpHealth(pc){
     // only a narrow picture on that same owner. Two independent current
     // observations must pay the stricter admission share; a 40k estimate,
     // stale publisher receipt, changed sender or fresh user enable never can.
+    // A verified repair can retire the entire measurement window without
+    // retiring the actual camera owner. Only a fresh post-pause publisher
+    // interval may bind its new generation; the next window must match it.
+    const repairPauseUnbound=!!floorPause&&floorPause.cause==="repair-measurement"&&floorPause.generation===null&&floorPause.publisherEpoch===null;
     const pausedPublisher=!!floorPause&&canonicalDeliverySample===receipt?.publisherMotion&&canonicalDeliveryOk&&
       typeof receipt?.publisherGeneration==="bigint"&&typeof receipt?.publisherEpoch==="bigint"&&
-      receipt.publisherGeneration===floorPause.generation&&receipt.publisherEpoch===floorPause.publisherEpoch&&
+      (repairPauseUnbound||receipt.publisherGeneration===floorPause.generation&&receipt.publisherEpoch===floorPause.publisherEpoch)&&
       canonicalDeliverySample.sent>=12&&canonicalDeliverySample.since>=floorPause.at&&canonicalDeliverySample.at>prev?.at;
     const pausedWireReady=!!floorPause?.priorBase&&quality===0&&cameraTrackOwned&&canonicalTransportOk&&signals.routeAlive&&cur.pair==="succeeded"&&
-      now>=floorPause.at&&now-floorPause.at<=15000&&cur.videoSender===floorPause.video&&configuredTracks.get(canonicalLiveSender)===canonicalTrack&&
+      now>=floorPause.at&&now-floorPause.at<=(floorPause.cause==="repair-measurement"?4000:15000)&&cur.videoSender===floorPause.video&&configuredTracks.get(canonicalLiveSender)===canonicalTrack&&
       !cameraDirty&&!pc.__ucrTunnelHold&&!cur.rural&&(!cur.sendQueue||cur.sendQueue.state==="normal")&&!health.quality.transformPressure&&!cur.videoCpuLimited&&!document.hidden&&!screenSender&&
       canonicalSpeechHealthy&&cur.aRemoteFresh&&!canonicalEcho&&canonicalLoss!==null&&canonicalLoss<0.08&&canonicalRecv?.exact&&
       canonicalRecv.elapsed>=700&&canonicalRecv.elapsed<=1500&&canonicalRecv.received>=12&&canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08&&playout?.jbMs<300&&
@@ -4458,8 +4464,11 @@ function ucrStartNativeRtpHealth(pc){
       cur.aOut>prev?.aOut&&cur.sealedAudioBytes>prev?.sealedAudioBytes&&cur.vRemoteFresh&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.05&&
       health.voice.measuredWireBps>0&&pausedPublisher;
     const pausedWirePlan=pausedWireReady?mediaArbiter.planConstrainedCamera(cameraBudgetForVoice(Math.max(voiceCap,protectedVoice)),startupCameraBps,true):null;
-    const constrainedReturn=pausedWirePlan&&floorPause.narrowAt===prev?.at&&now-prev.at>=700&&now-prev.at<=1500?pausedWirePlan:null;
-    if(floorPause)floorPause.narrowAt=pausedWirePlan?now:0;
+    const constrainedReturn=pausedWirePlan&&!repairPauseUnbound&&floorPause.narrowAt===prev?.at&&now-prev.at>=700&&now-prev.at<=1500?pausedWirePlan:null;
+    if(floorPause){
+      if(pausedWirePlan&&repairPauseUnbound){floorPause.generation=receipt.publisherGeneration;floorPause.publisherEpoch=receipt.publisherEpoch;}
+      floorPause.narrowAt=pausedWirePlan?now:0;
+    }
     // The verified route may finish before a complete new publisher interval
     // is available. That is not a measured delivery deficit. Keep only the
     // old moving base for the first current decision, with fresh same-leg
@@ -4473,6 +4482,22 @@ function ucrStartNativeRtpHealth(pc){
       Number.isFinite(partialPublisher.at)&&partialPublisher.at>=repaired?.at&&partialPublisher.at<=now&&now-partialPublisher.at<=450&&
       Number.isInteger(partialPublisher.sent)&&partialPublisher.sent>0&&Number.isInteger(partialPublisher.received)&&
       partialPublisher.received<=partialPublisher.sent&&partialPublisher.received/partialPublisher.sent>=0.92;
+    // Do not mistake the missing first measurement after verified ICE repair
+    // for a new camera intent. Keep only the identity of the already applied
+    // base track, never its old wire/loss allowance. The ordinary audio-only
+    // decision still applies until two complete current windows pay the
+    // existing constrained-return ledger on that same owner and route.
+    const repairMeasurementPause=quality===1&&qualityVideoCap===startupCameraBps&&cameraTrackOwned&&
+      !canonicalFlowing&&canonicalOwnerSender===canonicalLiveSender&&canonicalOwnerTrack===canonicalTrack&&
+      !!lastAppliedBudget?.camera?.active&&configuredTracks.get(canonicalLiveSender)===canonicalTrack&&
+      completedCameraGuard?.applied===true&&completedCameraGuard.track===canonicalTrack&&!completedCameraGuard.intentInvalidated&&
+      !qualityProbing&&!smallPicture&&!document.hidden&&!screenSender&&!cur.videoCpuLimited&&!health.quality.transformPressure&&
+      repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=1500&&
+      prev?.routeTransition&&canonicalTransportOk&&cur.pair==="succeeded"&&
+      !!cur.audioSender&&cur.audioSender===prev?.audioSender&&!!cur.videoSender&&cur.videoSender===prev?.videoSender&&
+      canonicalLocalOk&&canonicalRemoteOk&&cur.aRemoteFresh&&!canonicalEcho&&canonicalConcealmentOk&&health.audio.freshPlayout&&
+      !health.audio.queuePressure&&!health.audio.lossUncertain&&!health.audio.lossPressure&&
+      health.voice.measuredWireBps===null&&(!canonicalDeliveryMeasured?missingPublisher&&noCurrentPartialDeficit:canonicalDeliveryOk);
     const verifiedReceiptGap=canonicalFlowing&&quality===1&&qualityVideoCap===startupCameraBps&&canonicalVeto==="motion-sample"&&
       missingPublisher&&noCurrentPartialDeficit&&canonicalTransportOk&&cur.pair==="succeeded"&&
       repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&repaired!==verifiedReceiptHoldRepair&&
@@ -5494,11 +5519,11 @@ function ucrStartNativeRtpHealth(pc){
           baseReturnProof=voiceFirstReports>0&&voiceFirstSince>0?
             {reports:voiceFirstReports,since:voiceFirstSince,reportAt:voiceFirstReportAt}:null;
         }
-        if(enteringAudioOnly&&quality!==null&&quality>=1&&canonicalFlowing&&canonicalVeto==="wire-reserve"&&canonicalSpeechHealthy&&
+        if(enteringAudioOnly&&(repairMeasurementPause||quality!==null&&quality>=1&&canonicalFlowing&&canonicalVeto==="wire-reserve"&&canonicalSpeechHealthy)&&
            videoLossCap===4&&cameraSettled&&!cameraDirty&&canSendCamera()&&canonicalLiveSender.track===canonicalTrack){
-          floorPause={sender:canonicalLiveSender,track:canonicalTrack,audio:cur.audioSender,video:cur.videoSender,
+          floorPause={cause:repairMeasurementPause?"repair-measurement":"wire-reserve",sender:canonicalLiveSender,track:canonicalTrack,audio:cur.audioSender,video:cur.videoSender,
             pair:selectedPairId,repair:repaired,parameterEpoch,at:now,narrowAt:0,since:0,priorBase:quality===1&&qualityVideoCap===startupCameraBps,
-            generation:receipt?.publisherGeneration,publisherEpoch:receipt?.publisherEpoch};
+            generation:repairMeasurementPause?null:receipt?.publisherGeneration,publisherEpoch:repairMeasurementPause?null:receipt?.publisherEpoch};
         }else if(target!==0)floorPause=null;
         if(constrainedHold&&target===1&&videoCap>0&&cameraSettled&&canonicalTrack&&canSendCamera()){
           constrainedFloorOwner={track:canonicalTrack,pair:selectedPairId,repair:repaired,
@@ -5549,6 +5574,11 @@ function ucrStartNativeRtpHealth(pc){
     // picture evidence even if it is switched on again between polls.
     if(!canSendCamera()){
       floorPause=null;constrainedFloorOwner=null;
+      // A user-off transition retires the handover's prior camera identity,
+      // even if the same track is enabled again before the next health poll.
+      if(restarting&&restartCameraGuard?.attempt!==restarting)
+        restartCameraGuard={attempt:restarting,track:null,applied:false,intentInvalidated:true};
+      else if(restartCameraGuard)restartCameraGuard.intentInvalidated=true;
       if(prev)prev.deliveredFloor=null;
     }
     if(primeStartup&&(quality!==null||typeof claims==="undefined"||
