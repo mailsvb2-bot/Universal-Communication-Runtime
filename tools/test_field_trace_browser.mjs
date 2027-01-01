@@ -59,6 +59,14 @@ test('all anchors use exact canonical source SHA and overlay-only SRI',()=>{
     assert.ok(readFileSync(join(output,site.file),'utf8').split('\n').some(line=>line.includes('.point("'+name+'"')));
   }
 });
+test('camera repair trace projects the canonical decision evidence, not a second admission policy',()=>{
+  const canonical=readFileSync(join(input,'webrtc_session.js'),'utf8');
+  const overlay=readFileSync(join(output,'webrtc_session.js'),'utf8');
+  assert.ok(canonical.includes('const repairMeasurementPause=repairAdmissionEvidence.every(Boolean)'));
+  const hook=overlay.split('\n').find(line=>line.includes('.point("cameraDecision"'));
+  assert.ok(hook?.includes('cameraRepairIdentityMask:repairAdmissionEvidence.reduce('));
+  assert.ok(hook?.includes('cameraRepairTransportReady:!!(canonicalTransportOk&&cur.pair==="succeeded")'));
+});
 test('rejects dirty source and mismatched source SHA without mutating canonical static assets',()=>{
   const fixture=join(temp,'dirty');cpSync(input,fixture,{recursive:true});
   execFileSync('git',['init','-q',fixture]);execFileSync('git',['-C',fixture,'add','.']);

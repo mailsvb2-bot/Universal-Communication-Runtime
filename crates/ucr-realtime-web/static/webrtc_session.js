@@ -4487,17 +4487,22 @@ function ucrStartNativeRtpHealth(pc){
     // base track, never its old wire/loss allowance. The ordinary audio-only
     // decision still applies until two complete current windows pay the
     // existing constrained-return ledger on that same owner and route.
-    const repairMeasurementPause=quality===1&&qualityVideoCap===startupCameraBps&&cameraTrackOwned&&
-      !canonicalFlowing&&canonicalOwnerSender===canonicalLiveSender&&canonicalOwnerTrack===canonicalTrack&&
-      !!lastAppliedBudget?.camera?.active&&configuredTracks.get(canonicalLiveSender)===canonicalTrack&&
-      completedCameraGuard?.applied===true&&completedCameraGuard.track===canonicalTrack&&!completedCameraGuard.intentInvalidated&&
-      !qualityProbing&&!smallPicture&&!document.hidden&&!screenSender&&!cur.videoCpuLimited&&!health.quality.transformPressure&&
+    // Keep decision and diagnostic evidence attached to the same owner.
+    // The mask projected by the test sidecar uses this exact ordered vector;
+    // transport readiness for actual sending remains separately observable.
+    const repairAdmissionEvidence=[quality===1,qualityVideoCap===startupCameraBps,cameraTrackOwned,
+      !canonicalFlowing,canonicalOwnerSender===canonicalLiveSender&&canonicalOwnerTrack===canonicalTrack,
+      !!lastAppliedBudget?.camera?.active,configuredTracks.get(canonicalLiveSender)===canonicalTrack,
+      completedCameraGuard?.applied===true,completedCameraGuard?.track===canonicalTrack,!completedCameraGuard?.intentInvalidated,
+      !qualityProbing&&!smallPicture&&!document.hidden&&!screenSender&&!cur.videoCpuLimited&&!health.quality.transformPressure,
+      repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=1500,
       mediaArbiter.canRememberVerifiedRepairCameraOwner({repair:repaired,selectedPairId,now,
-        previousRouteTransition:prev?.routeTransition===true,pair:cur.pair,dtls:cur.dtls,ice:cur.ice})&&
-      !!cur.audioSender&&cur.audioSender===prev?.audioSender&&!!cur.videoSender&&cur.videoSender===prev?.videoSender&&
-      canonicalLocalOk&&canonicalRemoteOk&&cur.aRemoteFresh&&!canonicalEcho&&canonicalConcealmentOk&&health.audio.freshPlayout&&
-      !health.audio.queuePressure&&!health.audio.lossUncertain&&!health.audio.lossPressure&&
-      health.voice.measuredWireBps===null&&(!canonicalDeliveryMeasured?missingPublisher&&noCurrentPartialDeficit:canonicalDeliveryOk);
+        previousRouteTransition:prev?.routeTransition===true,pair:cur.pair,dtls:cur.dtls,ice:cur.ice}),
+      !!cur.audioSender&&cur.audioSender===prev?.audioSender&&!!cur.videoSender&&cur.videoSender===prev?.videoSender,
+      canonicalLocalOk&&canonicalRemoteOk&&cur.aRemoteFresh&&!canonicalEcho&&canonicalConcealmentOk&&health.audio.freshPlayout,
+      !health.audio.queuePressure&&!health.audio.lossUncertain&&!health.audio.lossPressure,
+      health.voice.measuredWireBps===null,(!canonicalDeliveryMeasured?missingPublisher&&noCurrentPartialDeficit:canonicalDeliveryOk)];
+    const repairMeasurementPause=repairAdmissionEvidence.every(Boolean);
     const verifiedReceiptGap=canonicalFlowing&&quality===1&&qualityVideoCap===startupCameraBps&&canonicalVeto==="motion-sample"&&
       missingPublisher&&noCurrentPartialDeficit&&canonicalTransportOk&&cur.pair==="succeeded"&&
       repaired?.kind==="handover"&&repaired.pairId===selectedPairId&&repaired!==verifiedReceiptHoldRepair&&

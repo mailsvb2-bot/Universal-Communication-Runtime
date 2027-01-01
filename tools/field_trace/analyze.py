@@ -103,6 +103,9 @@ REPAIR_ADMISSION_BITS = ('priorBaseTier', 'priorBaseCap', 'trackOwned', 'notFlow
                          'configuredTrack', 'verificationClampApplied', 'verificationTrackMatch', 'intentNotInvalidated',
                          'deviceAndVisualContext', 'currentHandover', 'currentTransport', 'sameStatsSenders', 'currentSpeech',
                          'noSpeechPressure', 'wireUnmeasured', 'noPublisherDeficit')
+# Preserve meaning when reviewing old source-bound traces; the newer identity
+# mask replaces the transport-readiness predicate, not its historical meaning.
+REPAIR_IDENTITY_BITS = tuple('identityContext' if key == 'currentTransport' else key for key in REPAIR_ADMISSION_BITS)
 
 CAMERA_SCENARIOS = {"fixture-baseline", "relay-retire", "silent-uplink", "silent-downlink", "lost-sdp-reply", "https-isolation", "variable-network",
                     "relay-sequence-udp", "relay-sequence-tcp", "relay-sequence-tls"}
@@ -125,7 +128,10 @@ def _camera_window(rows, start, end):
                     decision["contextReasons"] = [key for bit,key in enumerate(CONTEXT_REASON_BITS) if values["cameraContextReasonMask"] & (1 << bit)]
                     decision["continuityEvidence"] = {key: bool(values["cameraContinuityMask"] & (1 << bit)) for bit,key in enumerate(CONTINUITY_BITS)}
                     decision["measurements"] = {key: values.get(key) for key in ("bwe", "wire", "loss", "ratio", "concealment", "buffer")}
-                    if "cameraRepairAdmissionMask" in values:
+                    if "cameraRepairIdentityMask" in values:
+                        decision["repairAdmissionEvidence"] = {key: bool(values["cameraRepairIdentityMask"] & (1 << bit)) for bit,key in enumerate(REPAIR_IDENTITY_BITS)}
+                        decision["repairTransportReady"] = values["cameraRepairTransportReady"]
+                    elif "cameraRepairAdmissionMask" in values:
                         decision["repairAdmissionEvidence"] = {key: bool(values["cameraRepairAdmissionMask"] & (1 << bit)) for bit,key in enumerate(REPAIR_ADMISSION_BITS)}
                 result["cameraDecisions"].append(decision)
             else:
@@ -316,14 +322,21 @@ def analyze(trace, manifest):
             for key, bits in (("cameraContextReasonMask", CONTEXT_REASON_BITS), ("cameraContinuityMask", CONTINUITY_BITS)):
                 if type(values[key]) is not int or not 0 <= values[key] < (1 << len(bits)):
                     raise ValueError("invalid camera evidence mask")
-        if "cameraRepairAdmissionMask" in values:
-            if event != "cameraDecision" or not CAMERA_EVIDENCE_MASKS.issubset(values):
+        repair_fields = {"cameraRepairAdmissionMask", "cameraRepairIdentityMask"}.intersection(values)
+        if "cameraRepairTransportReady" in values and repair_fields != {"cameraRepairIdentityMask"}:
+            raise ValueError("repair transport readiness must accompany the identity mask")
+        if repair_fields:
+            if len(repair_fields) != 1 or event != "cameraDecision" or not CAMERA_EVIDENCE_MASKS.issubset(values):
                 raise ValueError("repair admission evidence not at camera owner")
-            mask = values["cameraRepairAdmissionMask"]
-            if type(mask) is not int or not 0 <= mask < (1 << len(REPAIR_ADMISSION_BITS)):
+            field = next(iter(repair_fields))
+            bits = REPAIR_IDENTITY_BITS if field == "cameraRepairIdentityMask" else REPAIR_ADMISSION_BITS
+            if field == "cameraRepairIdentityMask" and "cameraRepairTransportReady" not in values:
+                raise ValueError("repair identity evidence lacks independent transport readiness")
+            mask = values[field]
+            if type(mask) is not int or not 0 <= mask < (1 << len(bits)):
                 raise ValueError("invalid camera repair admission mask")
             admitted = bool(values["cameraContinuityMask"] & (1 << CONTINUITY_BITS.index("repairMeasurementPause")))
-            if admitted != (mask == (1 << len(REPAIR_ADMISSION_BITS))-1):
+            if admitted != (mask == (1 << len(bits))-1):
                 raise ValueError("repair admission evidence disagrees with actual decision")
         if event == "restartProofTick":
             if set(values) != RESTART_TICK_KEYS or any(type(v) is not bool for v in values.values()):

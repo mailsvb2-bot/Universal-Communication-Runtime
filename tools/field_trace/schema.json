@@ -56,9 +56,11 @@
     "videoSourceUnprovedReports",
     "cameraContextReasonMask",
     "cameraContinuityMask",
-    "cameraRepairAdmissionMask"
+    "cameraRepairAdmissionMask",
+    "cameraRepairIdentityMask"
   ],
   "booleans": [
+    "cameraRepairTransportReady",
     "active",
     "hidden",
     "transient",

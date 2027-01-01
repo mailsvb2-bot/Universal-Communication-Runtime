@@ -1,5 +1,5 @@
 import unittest
-from tools.field_trace.analyze import RESTART_STAGES, RESTART_TICK_KEYS, summarize_restart_phases, summarize_camera_transition, summarize_camera_failure, REPAIR_ADMISSION_BITS, CONTINUITY_BITS, analyze, LIMIT
+from tools.field_trace.analyze import RESTART_STAGES, RESTART_TICK_KEYS, summarize_restart_phases, summarize_camera_transition, summarize_camera_failure, REPAIR_ADMISSION_BITS, REPAIR_IDENTITY_BITS, CONTINUITY_BITS, analyze, LIMIT
 
 
 class RestartPhaseTests(unittest.TestCase):
@@ -144,6 +144,23 @@ class RestartPhaseTests(unittest.TestCase):
                         {"sequence":2,"event":event,"site":event,"elapsedMs":1,"values":{"cameraContextReasonMask":0,"cameraContinuityMask":decision,"cameraRepairAdmissionMask":mask}}]}
         self.assertEqual(analyze(evidence("cameraDecision",full,admitted),manifest)["observations"],2)
         self.assertEqual(analyze(evidence("cameraDecision",full-1,0),manifest)["observations"],2)
+        # Identity retention can be admitted before transport is ready. Both
+        # facts are preserved independently; legacy masks keep their meaning.
+        missing_identity = full - (1 << REPAIR_IDENTITY_BITS.index("identityContext"))
+        for ready in (False, True):
+            doc = evidence("cameraDecision",full,admitted)
+            row = doc["rows"][-1]["values"]
+            del row["cameraRepairAdmissionMask"]
+            row.update(cameraRepairIdentityMask=full, cameraRepairTransportReady=ready)
+            self.assertEqual(analyze(doc,manifest)["observations"],2)
+            row["cameraRepairIdentityMask"] = missing_identity
+            with self.assertRaises(ValueError):
+                analyze(doc,manifest)
+            row["cameraContinuityMask"] = 0
+            self.assertEqual(analyze(doc,manifest)["observations"],2)
+            del row["cameraRepairTransportReady"]
+            with self.assertRaises(ValueError):
+                analyze(doc,manifest)
         for event,mask,decision in [("cameraDecision",full,0),("cameraDecision",full-1,admitted),("cameraDecision",full+1,0),
                                     ("cameraDecision",True,0),("framePresented",full,admitted)]:
             with self.assertRaises(ValueError):
