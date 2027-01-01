@@ -68,9 +68,11 @@ struct TwccAckSample {
 }
 
 /// Physics-based subscriber-leg congestion estimator driven by TWCC arrival
-/// timestamps and loss. When a bottleneck queue builds (`queue_delay_ms >= 60`)
-/// or TWCC loss appears (`>= 5%`), the measured receive rate (`acked_bps`)
-/// directly equals the bottleneck drain capacity.
+/// timestamps and loss. A bottleneck is declared when queue delay builds
+/// (`median queue_delay_ms >= 45`) or when TWCC loss stays at least 10% over a
+/// window long enough that one random drop cannot look like congestion. The
+/// measured receive rate (`acked_bps`) equals the bottleneck drain capacity
+/// only while that queue is non-empty.
 pub(super) type TransportLegKey = ((u64, u64), (u64, u64));
 
 #[derive(Default)]
@@ -81,6 +83,7 @@ pub(super) struct DownlinkCongestionEstimator {
     min_owd_rel_us: Option<i64>,
     min_owd_at_ms: u64,
     samples: VecDeque<TwccAckSample>,
+    loss_samples: VecDeque<(u64, bool)>,
     cap_bps: Option<u32>,
     queue_delay_ms: u16,
     loss_fraction: u8,
@@ -92,6 +95,13 @@ pub(super) struct DownlinkCongestionEstimator {
 
 const TWCC_REF_WRAP_US: i64 = (1_i64 << 24) * 64_000;
 const TWCC_CONGESTION_WINDOW_MS: u64 = 600;
+/// Loss is measured over a longer span than queue delay. A 600 ms / 60 ms
+/// voice window holds about ten packets, so one random drop already exceeds
+/// 5% and the handover 1/3/5% profiles ratchet the cap to the floor.
+const TWCC_LOSS_WINDOW_MS: u64 = 2_500;
+const TWCC_LOSS_MIN_SAMPLES: usize = 40;
+/// ~10.2% of the loss window. The handover matrix tops out at 5% spaced loss.
+const TWCC_LOSS_CONGESTION_U8: u8 = 26;
 const TWCC_MIN_ACK_SPAN_US: i64 = 120_000;
 const TWCC_MIN_CAP_BPS: u32 = 16_000;
 const TWCC_CLEAR_CAP_BPS: u32 = 500_000;
@@ -155,6 +165,7 @@ impl DownlinkCongestionEstimator {
                 queue_delay_ms: 0,
                 at_ms: now,
             });
+            self.loss_samples.push_back((now, false));
             return;
         };
         let rx_us = unwrapped_ref.saturating_add(delta_us);
@@ -199,12 +210,27 @@ impl DownlinkCongestionEstimator {
             queue_delay_ms: q_ms,
             at_ms: now,
         });
+        self.loss_samples.push_back((now, true));
     }
 
     fn update_congestion(&mut self, now: u64) {
-        let total = self.samples.len();
-        let lost = self.samples.iter().filter(|s| !s.received).count();
-        let loss_u8 = if total >= 8 {
+        while self.loss_samples.len() > 128
+            || self
+                .loss_samples
+                .front()
+                .is_some_and(|(at_ms, _)| now.saturating_sub(*at_ms) > TWCC_LOSS_WINDOW_MS)
+        {
+            self.loss_samples.pop_front();
+        }
+        let total = self.loss_samples.len();
+        let lost = self
+            .loss_samples
+            .iter()
+            .filter(|(_, received)| !*received)
+            .count();
+        // Ignore loss until the window is long enough that one random drop
+        // cannot exceed the congestion threshold by itself.
+        let loss_u8 = if total >= TWCC_LOSS_MIN_SAMPLES {
             u8::try_from((lost.saturating_mul(256) / total).min(255)).unwrap_or(255)
         } else {
             0
@@ -227,7 +253,7 @@ impl DownlinkCongestionEstimator {
         self.loss_fraction = loss_u8;
 
         let acked_bps = self.acked_wire_bps();
-        if median_q >= 45 || loss_u8 >= 13 {
+        if median_q >= 45 || loss_u8 >= TWCC_LOSS_CONGESTION_U8 {
             self.last_congested_ms = now;
             // Only when the queue is non-empty (median_q >= 40 ms) does acked_bps
             // equal the physical bottleneck drain rate; when the queue is empty,
@@ -261,12 +287,13 @@ impl DownlinkCongestionEstimator {
             }
         } else if let Some(prev) = self.cap_bps
             && median_q < 30
-            && loss_u8 == 0
+            && loss_u8 < TWCC_LOSS_CONGESTION_U8
         {
             // True AIMD recovery: never abruptly clear cap_bps to unlimited while
-            // a bottleneck may still be active. Ramp +20%/s (or jump to clean
-            // acked_bps if the link is already carrying more cleanly) until
-            // reaching TWCC_CLEAR_CAP_BPS.
+            // a bottleneck may still be active. Residual random loss below the
+            // congestion threshold must not freeze a cap after the queue clears.
+            // Ramp +20%/s (or jump to clean acked_bps if the link is already
+            // carrying more cleanly) until reaching TWCC_CLEAR_CAP_BPS.
             let clean_ms = now.saturating_sub(self.last_congested_ms);
             if prev >= TWCC_CLEAR_CAP_BPS {
                 self.cap_bps = None;
@@ -899,14 +926,11 @@ fn take_report_entries(
     report: &TransportLayerCc,
     events: Vec<Option<i64>>,
     now: u64,
-) -> Vec<(TwccEntry, bool)> {
+) -> Vec<(TwccEntry, bool, Option<i64>)> {
     if !ledger.accept_report(report, now) {
         return Vec::new();
     }
-    let mut congestion_events: Vec<(u64, u16, bool, Option<i64>)> = Vec::new();
-    let mut congestion_leg: Option<TransportLegKey> = None;
-    let mut congestion_source: Option<Weak<RtpEndpoint>> = None;
-    let taken: Vec<_> = events
+    events
         .into_iter()
         .enumerate()
         .filter_map(|(i, event)| {
@@ -918,26 +942,60 @@ fn take_report_entries(
             };
             let received = event.is_some();
             ledger.observe_clean_audio(&entry, received);
-            if entry.nonempty {
-                let entry_leg = (entry.stamp.generations, entry.stamp.epoch);
-                if congestion_leg.is_none() {
-                    congestion_leg = Some(entry_leg);
-                }
-                if congestion_leg == Some(entry_leg) {
-                    if congestion_source.is_none() {
-                        congestion_source = Some(entry.source.clone());
-                    }
-                    congestion_events.push((
-                        entry.tx_us,
-                        entry.wire_bytes,
-                        entry.kind == RtpRouteKind::Audio,
-                        event,
-                    ));
-                }
-            }
-            Some((entry, received))
+            Some((entry, received, event))
         })
-        .collect();
+        .collect()
+}
+
+struct ProvenCongestionSample {
+    source: Weak<RtpEndpoint>,
+    leg: TransportLegKey,
+    tx_us: u64,
+    wire_bytes: u16,
+    is_audio: bool,
+    event: Option<i64>,
+}
+
+fn proven_congestion_sample(entry: &TwccEntry, event: Option<i64>) -> ProvenCongestionSample {
+    ProvenCongestionSample {
+        source: entry.source.clone(),
+        leg: (entry.stamp.generations, entry.stamp.epoch),
+        tx_us: entry.tx_us,
+        wire_bytes: entry.wire_bytes,
+        is_audio: entry.kind == RtpRouteKind::Audio,
+        event,
+    }
+}
+
+/// Feed the downlink estimator only packets whose current history leg could
+/// be proven. A TWCC miss that history marks unproven is not downlink loss:
+/// the handover matrix showed those misses outnumber the relay's real drops
+/// and trip the loss gate while the queue is empty.
+fn observe_proven_congestion(
+    ledger: &mut TwccLedger,
+    report: &TransportLayerCc,
+    proven: &[ProvenCongestionSample],
+    now: u64,
+) {
+    let mut congestion_events: Vec<(u64, u16, bool, Option<i64>)> = Vec::new();
+    let mut congestion_leg: Option<TransportLegKey> = None;
+    let mut congestion_source: Option<Weak<RtpEndpoint>> = None;
+    for sample in proven {
+        if congestion_leg.is_none() {
+            congestion_leg = Some(sample.leg);
+        }
+        if congestion_leg == Some(sample.leg) {
+            if congestion_source.is_none() {
+                congestion_source = Some(sample.source.clone());
+            }
+            congestion_events.push((
+                sample.tx_us,
+                sample.wire_bytes,
+                sample.is_audio,
+                sample.event,
+            ));
+        }
+    }
     if let Some(leg) = congestion_leg
         && !congestion_events.is_empty()
         && ledger
@@ -947,7 +1005,6 @@ fn take_report_entries(
     {
         publisher.audio_report_ready.notify_one();
     }
-    taken
 }
 
 pub(super) fn observe_subscriber_twcc_with_context(
@@ -975,7 +1032,8 @@ pub(super) fn observe_subscriber_twcc_with_context(
         .unwrap_or_default();
     let mut candidate: Option<TwccEntry> = None;
     let mut video_repairs: Vec<TwccEntry> = Vec::new();
-    for (row, received) in entries {
+    let mut proven_congestion: Vec<ProvenCongestionSample> = Vec::new();
+    for (row, received, event) in entries {
         if row.kind == RtpRouteKind::Video && row.nonempty {
             let current = record_current_camera_twcc_timing(
                 subscriber,
@@ -985,6 +1043,9 @@ pub(super) fn observe_subscriber_twcc_with_context(
                 arrived_at,
                 compound_nacks,
             );
+            if current {
+                proven_congestion.push(proven_congestion_sample(&row, event));
+            }
             if current
                 && !received
                 && !compound_nacks.overlaps(row.rtp_seq)
@@ -1015,6 +1076,9 @@ pub(super) fn observe_subscriber_twcc_with_context(
                     )
             })
         });
+        if current {
+            proven_congestion.push(proven_congestion_sample(&row, event));
+        }
         let metric = if !current {
             &RTP_TWCC_STALE
         } else if received {
@@ -1033,6 +1097,11 @@ pub(super) fn observe_subscriber_twcc_with_context(
         {
             candidate = Some(row);
         }
+    }
+    if !proven_congestion.is_empty()
+        && let Ok(mut ledger) = ledger.lock()
+    {
+        observe_proven_congestion(&mut ledger, report, &proven_congestion, now);
     }
     TwccObservation {
         audio_repair: candidate,
@@ -1415,5 +1484,77 @@ mod congestion_tests {
             recovered.is_none() || recovered.unwrap() > 80_000,
             "ALR leg must recover past 80k: {recovered:?}"
         );
+    }
+
+    fn spaced_loss_events(
+        start_tx_us: u64,
+        count: u64,
+        loss_pct: u64,
+        delay_us: i64,
+        seen: &mut u64,
+        dropped: &mut u64,
+    ) -> Vec<(u64, u16, bool, Option<i64>)> {
+        (0..count)
+            .map(|i| {
+                *seen += 1;
+                let wanted = (*seen * loss_pct + 50) / 100;
+                let drop = wanted > *dropped;
+                *dropped += u64::from(drop);
+                let tx = start_tx_us + i * 60_000;
+                let event = if drop {
+                    None
+                } else {
+                    Some(i64::try_from(tx).unwrap() + delay_us)
+                };
+                (tx, 240_u16, true, event)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn handover_random_loss_does_not_collapse_cap_or_pause_video() {
+        let mut est = DownlinkCongestionEstimator::default();
+        let leg = stamp(7);
+        let mut seen = 0_u64;
+        let mut dropped = 0_u64;
+        // 5% spaced loss and a flat 90 ms one-way delay, the udp-5-180 shape.
+        // The delay is present from the first packet, so queue delay stays near 0.
+        for step in 0..40_u64 {
+            let now = 1_000 + step * 300;
+            let events = spaced_loss_events(step * 300_000, 5, 5, 90_000, &mut seen, &mut dropped);
+            est.observe_report(leg, 16, &events, now);
+            assert!(
+                est.snapshot(leg, now).is_none(),
+                "5% random loss collapsed the cap at step {step}: {:?}",
+                est.snapshot(leg, now)
+            );
+            assert!(
+                !est.should_pause_video(leg, now),
+                "5% random loss paused video at step {step}"
+            );
+        }
+        assert!(
+            dropped * 100 / seen >= 4,
+            "loss schedule produced too few drops"
+        );
+    }
+
+    #[test]
+    fn sustained_high_twcc_loss_still_caps_the_leg() {
+        let mut est = DownlinkCongestionEstimator::default();
+        let leg = stamp(8);
+        let mut seen = 0_u64;
+        let mut dropped = 0_u64;
+        let mut capped = false;
+        for step in 0..30_u64 {
+            let now = 1_000 + step * 300;
+            let events = spaced_loss_events(step * 300_000, 5, 20, 10_000, &mut seen, &mut dropped);
+            est.observe_report(leg, 16, &events, now);
+            if est.snapshot(leg, now).is_some() {
+                capped = true;
+                break;
+            }
+        }
+        assert!(capped, "20% TWCC loss never set a downlink cap");
     }
 }
