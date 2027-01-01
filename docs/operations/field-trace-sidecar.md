@@ -343,3 +343,20 @@ visible even when the other peer or SFU trace is unavailable; the trial still
 fails. All other diagnostics branches retain the complete five-shard,
 25-profile aggregate; ordinary browser compatibility and main workflows
 stay unchanged. This branch is diagnostic only and is not a release candidate.
+
+## Targeted diagnostic evidence schema v2
+
+Rejected observation fields still make the isolated matrix fail. The browser
+reports only allowlisted source-event and field names, a fixed rejection
+category and count; unknown field names collapse into `*`. No rejected
+value or raw unknown name is retained. The analyzer verifies the category
+counts sum to the exact rejection total. The version is tied to the source
+checkout; older v1 traces require their original analyzer.
+
+Outbound video header windows use the existing unique active outbound RTP
+report, not the production camera arbiter's unrelated aggregate prime-sender
+identity. A private per-snapshot diagnostic WeakMap fences changes of report,
+SSRC or route without exporting identifiers or changing media state. Missing
+counters, multiple possible owners, and changed routes do not establish a
+measurement. The summary distinguishes unavailable/ambiguous windows from
+measured counters: it is not proof of end-to-end video cost or QoE.

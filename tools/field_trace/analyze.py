@@ -18,9 +18,9 @@ def load(path):
 
 def analyze(trace, manifest):
     if set(trace) != {"schema", "clock", "sourceSha", "originalSources", "sites",
-                       "limit", "full", "active", "rejected", "hookErrors", "rows", "nativeBundleSha256"}:
+                       "limit", "full", "active", "rejected", "hookErrors", "rows", "nativeBundleSha256", "rejectionCounts"}:
         raise ValueError("unknown trace envelope")
-    if (trace["schema"] != "ucr-test-browser-sidecar-v1" or
+    if (trace["schema"] != "ucr-test-browser-sidecar-v2" or
             trace["clock"] != "monotonic-ms" or trace["limit"] != LIMIT or
             trace["sourceSha"] != manifest["sourceSha"] or
             trace["nativeBundleSha256"] != manifest.get("nativeBundleSha256") or
@@ -30,6 +30,28 @@ def analyze(trace, manifest):
             type(trace["rejected"]) is not int or trace["rejected"] < 0 or
             type(trace["hookErrors"]) is not int or trace["hookErrors"] < 0):
         raise ValueError("invalid trace status")
+    rejection_counts = trace["rejectionCounts"]
+    if not isinstance(rejection_counts, list):
+        raise ValueError("invalid rejection categories")
+    allowed_events = set(manifest["sites"]) | {"trace-start", "cached-counters", "operator-mark", "fixture-mark"}
+    seen_rejections = set()
+    for entry in rejection_counts:
+        if not isinstance(entry, dict) or set(entry) != {"event", "field", "reason", "count"}:
+            raise ValueError("invalid rejection category")
+        event, field, reason, count = (entry[key] for key in ("event", "field", "reason", "count"))
+        if not all(isinstance(value, str) for value in (event, field, reason)):
+            raise ValueError("invalid rejection category")
+        expected = ("unknown-field" if field == "*" else
+                    "invalid-number" if field in SCHEMA["numbers"] else
+                    "invalid-boolean" if field in SCHEMA["booleans"] else
+                    "invalid-enum" if field in SCHEMA["enums"] else None)
+        identity = (event, field, reason)
+        if (event not in allowed_events or expected != reason or identity in seen_rejections or
+                type(count) is not int or count <= 0):
+            raise ValueError("invalid rejection category")
+        seen_rejections.add(identity)
+    if sum(entry["count"] for entry in rejection_counts) != trace["rejected"]:
+        raise ValueError("inconsistent rejection counts")
     rows = trace["rows"]
     if not isinstance(rows, list) or not 1 <= len(rows) <= LIMIT:
         raise ValueError("invalid row count")
@@ -41,6 +63,7 @@ def analyze(trace, manifest):
     overhead = collections.defaultdict(lambda: {"frames":0,"totalOverheadBytes":0,"maxOverheadBytes":0})
     previous_video = None
     video_windows = {"comparableWindows":0,"headerBytes":0,"encodedFrames":0,"rtpPackets":0}
+    wire_availability = dict.fromkeys(("observations", "uniqueOwner", "sameOwner", "pairChanged", "completeCounters", "nonIncreasingOrReset"), 0)
     for i, row in enumerate(rows, 1):
         if set(row) != {"sequence", "elapsedMs", "event", "site", "values"}:
             raise ValueError("unknown row field")
@@ -97,6 +120,11 @@ def analyze(trace, manifest):
                 raise ValueError("invalid outbound video counter or relative clock")
             if (not values["uniqueVideoSender"] and (values["sameVideoOwner"] or any(values[k] is not None for k in wire_fields))) or (values["sameVideoOwner"] and values["pairChanged"]):
                 raise ValueError("ambiguous video owner observation")
+            wire_availability["observations"] += 1
+            wire_availability["uniqueOwner"] += int(values["uniqueVideoSender"])
+            wire_availability["sameOwner"] += int(values["sameVideoOwner"])
+            wire_availability["pairChanged"] += int(values["pairChanged"])
+            wire_availability["completeCounters"] += int(all(values[k] is not None for k in wire_fields[:3]))
             current = (values["videoSampleMs"], tuple(values[k] for k in wire_fields[:3])) if values["uniqueVideoSender"] and values["videoSampleMs"] is not None and all(values[k] is not None for k in wire_fields[:3]) else None
             if (current is not None and previous_video is not None and values["sameVideoOwner"] and not values["pairChanged"]
                     and values["previousVideoSampleMs"] == previous_video[0] and current[0] > previous_video[0]):
@@ -106,6 +134,8 @@ def analyze(trace, manifest):
                     video_windows["rtpPackets"] += delta[0]
                     video_windows["headerBytes"] += delta[1]
                     video_windows["encodedFrames"] += delta[2]
+                else:
+                    wire_availability["nonIncreasingOrReset"] += 1
             previous_video = current
         elif wire_keys.intersection(values):
             raise ValueError("video wire fields not at source owner")
@@ -118,8 +148,8 @@ def analyze(trace, manifest):
     return {"sourceSha": manifest["sourceSha"], "observations": len(rows),
             "eventCounts": dict(sorted(counts.items())), "elapsedMs": last,
             "maxCachedGapMs": max_cached_gap, "full": trace["full"],
-            "rejectedFields": trace["rejected"], "hookErrors": trace["hookErrors"],
-            "observedTransformOverhead":dict(overhead),"uniqueOutboundVideoHeaderWindows":video_windows,
+            "rejectedFields": trace["rejected"], "rejectionCounts": rejection_counts, "hookErrors": trace["hookErrors"],
+            "observedTransformOverhead":dict(overhead),"uniqueOutboundVideoHeaderWindows":video_windows, "videoWireAvailability":wire_availability,
             "qoeProven": False}
 
 

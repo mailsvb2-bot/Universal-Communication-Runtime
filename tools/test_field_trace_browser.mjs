@@ -64,12 +64,24 @@ test('sidecar off by default, typed observations only, fractional time, no inven
   assert.equal(trace.rows.length,4);assert.equal(trace.rows[1].elapsedMs,.123);
   assert.equal(trace.rows[3].values.delta,750.123);assert.equal(trace.rows[3].values.rendered,42);
   for(const x of ['private','secret','arbitrary text','deviceId','identity','token'])assert.ok(!encoded.includes('"'+x+'"'),x);
-  assert.equal(trace.rejected,4);trace.rows[1].values.op='mutated';trace.sites.controlBegin.file='private';
+  assert.equal(trace.rejected,4);
+  assert.deepEqual(JSON.parse(JSON.stringify(trace.rejectionCounts)),[
+    {event:'controlBegin',field:'*',reason:'unknown-field',count:2},
+    {event:'controlBegin',field:'reason',reason:'invalid-enum',count:1},
+    {event:'controlBegin',field:'cap',reason:'invalid-number',count:1}
+  ]);
+  trace.rejectionCounts[0].count=99;assert.equal(api.exportTrace().rejectionCounts[0].count,2);
+  trace.rows[1].values.op='mutated';trace.sites.controlBegin.file='private';
   assert.equal(api.exportTrace().rows[1].values.op,'heartbeat');assert.equal(api.exportTrace().sites.controlBegin.file,'media_diagnostics.js');
   const valid=join(temp,'valid.json');writeFileSync(valid,JSON.stringify(api.exportTrace()));
   const analyzer=join(root,'tools/field_trace/analyze.py');
   const result=JSON.parse(execFileSync('python3',[analyzer,valid,join(output,'manifest.json')],{encoding:'utf8'}));
   assert.equal(result.qoeProven,false);assert.equal(result.observations,4);
+  assert.equal(result.rejectionCounts.length,3);
+  for(const change of [t=>t.rejectionCounts[0].count++,t=>t.rejectionCounts[0].field='private-key',t=>t.rejectionCounts.push(t.rejectionCounts[0])]){
+    const invalid=api.exportTrace();change(invalid);writeFileSync(valid,JSON.stringify(invalid));
+    assert.throws(()=>execFileSync('python3',[analyzer,valid,join(output,'manifest.json')],{stdio:'pipe'}));
+  }
   const tampered=api.exportTrace();tampered.rows[1].values.rawMedia='untrusted';writeFileSync(valid,JSON.stringify(tampered));
   assert.throws(()=>execFileSync('python3',[analyzer,valid,join(output,'manifest.json')],{stdio:'pipe'}));
 });
@@ -132,19 +144,35 @@ test('unique video wire owner uses existing stats without exporting its identity
  const hook=source.slice(start,finish);
  assert.ok(hook.includes('videoWireObservation'));
  assert.ok(!hook.includes('getStats('));
- const run=new Function('cur','prev','videoRtp','startedAt',hook);
+ const run=new Function('cur','prev','videoRtp','startedAt','pairId',hook);
  globalThis.__ucrFieldTrace=api;api.start();
  try{
-   const stats={packetsSent:10,headerBytesSent:300,framesEncoded:4,retransmittedPacketsSent:2};
-   run({primeVideoSender:'private-owner-id',routeTransition:false,at:11000},{primeVideoSender:'private-owner-id',at:10000},stats,9000);
-   run({primeVideoSender:'private-owner-id',routeTransition:true,at:12000},{primeVideoSender:'private-owner-id',at:11000},stats,9000);
-   run({primeVideoSender:'private-owner-id',routeTransition:false,at:13000},{primeVideoSender:'other',at:12000},stats,9000);
-   run({primeVideoSender:null,routeTransition:false,at:14000},null,null,9000);
-   run({primeVideoSender:'private-owner-id',routeTransition:false,at:15000},{primeVideoSender:'private-owner-id',at:14000},{...stats,headerBytesSent:-1},9000);
+   const stats={type:'outbound-rtp',kind:'video',active:true,id:'private-owner-id',ssrc:17,
+     packetsSent:10,headerBytesSent:300,framesEncoded:4,retransmittedPacketsSent:2};
+   let prev=null;
+   const emit=(at,report,routeTransition=false,pair='private-pair-id')=>{
+     // Historical inactive encodings may make production's prime sender unknown.
+     const cur={at,routeTransition,primeVideoSender:null};
+     run(cur,prev,report,9000,pair);prev=cur;
+   };
+   emit(10000,stats);
+   emit(11000,{...stats,packetsSent:16,headerBytesSent:480,framesEncoded:7});
+   emit(12000,stats,true,'replacement-pair');
+   emit(13000,stats,false,'replacement-pair');
+   emit(14000,stats,false,'replacement-pair');
+   emit(15000,{...stats,ssrc:18},false,'replacement-pair');
+   emit(16000,null,false,'replacement-pair');
+   emit(17000,{...stats,ssrc:18,headerBytesSent:-1},false,'replacement-pair');
    api.stop();const rows=api.exportTrace().rows.filter(r=>r.event==='videoWireObservation');
-   assert.equal(rows.length,5);
-   assert.equal(JSON.stringify(rows.slice(0,4).map(r=>[r.values.uniqueVideoSender,r.values.sameVideoOwner,r.values.pairChanged])),JSON.stringify([[true,true,false],[true,false,true],[true,false,false],[false,false,false]]));
-   assert.equal(rows[0].values.sentVideoHeaderBytes,300);assert.equal(rows[0].values.videoSampleMs,2000);assert.equal(rows[0].values.previousVideoSampleMs,1000);assert.equal(rows[3].values.sentVideoHeaderBytes,null);assert.equal(rows[4].values.sentVideoHeaderBytes,null);
-   assert.ok(!JSON.stringify(rows).includes('private-owner-id'));
+   assert.deepEqual(JSON.parse(JSON.stringify(rows.map(r=>[r.values.uniqueVideoSender,r.values.sameVideoOwner,r.values.pairChanged]))),
+     [[true,false,false],[true,true,false],[true,false,true],[true,false,false],[true,true,false],[true,false,false],[false,false,false],[true,false,false]]);
+   assert.equal(rows[1].values.sentVideoHeaderBytes,480);assert.equal(rows[1].values.videoSampleMs,2000);
+   assert.equal(rows[1].values.previousVideoSampleMs,1000);assert.equal(rows[6].values.sentVideoHeaderBytes,null);
+   assert.equal(rows[7].values.sentVideoHeaderBytes,null);assert.equal(api.exportTrace().rejected,0);
+   assert.ok(!JSON.stringify(rows).includes('private-owner-id'));assert.ok(!JSON.stringify(rows).includes('private-pair-id'));
+   const valid=join(temp,'actual-wire-projection.json');writeFileSync(valid,JSON.stringify(api.exportTrace()));
+   const report=JSON.parse(execFileSync('python3',[join(root,'tools/field_trace/analyze.py'),valid,join(output,'manifest.json')],{encoding:'utf8'}));
+   assert.deepEqual(report.uniqueOutboundVideoHeaderWindows,{comparableWindows:1,headerBytes:180,encodedFrames:3,rtpPackets:6});
+   assert.deepEqual(report.videoWireAvailability,{observations:8,uniqueOwner:7,sameOwner:2,pairChanged:1,completeCounters:6,nonIncreasingOrReset:1});
  }finally{delete globalThis.__ucrFieldTrace;}
 });

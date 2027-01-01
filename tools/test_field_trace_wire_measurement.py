@@ -6,8 +6,8 @@ from tools.field_trace.analyze import analyze, LIMIT
 def trace_and_manifest():
     sites={key:{"file":"test"} for key in ("nativeFrameSealed","videoWireObservation")}
     manifest={"sourceSha":"a"*40,"files":{},"sites":sites}
-    trace={"schema":"ucr-test-browser-sidecar-v1","clock":"monotonic-ms","sourceSha":"a"*40,"originalSources":{},"sites":sites,
-           "limit":LIMIT,"full":False,"active":False,"rejected":0,"hookErrors":0,"nativeBundleSha256":None,"rows":[]}
+    trace={"schema":"ucr-test-browser-sidecar-v2","clock":"monotonic-ms","sourceSha":"a"*40,"originalSources":{},"sites":sites,
+           "limit":LIMIT,"full":False,"active":False,"rejected":0,"rejectionCounts":[],"hookErrors":0,"nativeBundleSha256":None,"rows":[]}
     def add(event,values):
         rows=trace["rows"]; rows.append({"sequence":len(rows)+1,"elapsedMs":len(rows),"event":event,"site":None if event=="trace-start" else event,"values":values})
     add("trace-start",{})
