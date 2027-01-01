@@ -144,35 +144,37 @@ test('unique video wire owner uses existing stats without exporting its identity
  const hook=source.slice(start,finish);
  assert.ok(hook.includes('videoWireObservation'));
  assert.ok(!hook.includes('getStats('));
- const run=new Function('cur','prev','videoRtp','startedAt','pairId',hook);
+ const run=new Function('cur','prev','stats','startedAt','pairId','pair','pc',hook);
  globalThis.__ucrFieldTrace=api;api.start();
  try{
-   const stats={type:'outbound-rtp',kind:'video',active:true,id:'private-owner-id',ssrc:17,
-     packetsSent:10,headerBytesSent:300,framesEncoded:4,retransmittedPacketsSent:2};
-   let prev=null;
-   const emit=(at,report,routeTransition=false,pair='private-pair-id')=>{
-     // Historical inactive encodings may make production's prime sender unknown.
-     const cur={at,routeTransition,primeVideoSender:null};
-     run(cur,prev,report,9000,pair);prev=cur;
-   };
-   emit(10000,stats);
-   emit(11000,{...stats,packetsSent:16,headerBytesSent:480,framesEncoded:7});
-   emit(12000,stats,true,'replacement-pair');
-   emit(13000,stats,false,'replacement-pair');
-   emit(14000,stats,false,'replacement-pair');
-   emit(15000,{...stats,ssrc:18},false,'replacement-pair');
-   emit(16000,null,false,'replacement-pair');
-   emit(17000,{...stats,ssrc:18,headerBytesSent:-1},false,'replacement-pair');
-   api.stop();const rows=api.exportTrace().rows.filter(r=>r.event==='videoWireObservation');
-   assert.deepEqual(JSON.parse(JSON.stringify(rows.map(r=>[r.values.uniqueVideoSender,r.values.sameVideoOwner,r.values.pairChanged]))),
-     [[true,false,false],[true,true,false],[true,false,true],[true,false,false],[true,true,false],[true,false,false],[false,false,false],[true,false,false]]);
-   assert.equal(rows[1].values.sentVideoHeaderBytes,480);assert.equal(rows[1].values.videoSampleMs,2000);
-   assert.equal(rows[1].values.previousVideoSampleMs,1000);assert.equal(rows[6].values.sentVideoHeaderBytes,null);
-   assert.equal(rows[7].values.sentVideoHeaderBytes,null);assert.equal(api.exportTrace().rejected,0);
-   assert.ok(!JSON.stringify(rows).includes('private-owner-id'));assert.ok(!JSON.stringify(rows).includes('private-pair-id'));
-   const valid=join(temp,'actual-wire-projection.json');writeFileSync(valid,JSON.stringify(api.exportTrace()));
-   const report=JSON.parse(execFileSync('python3',[join(root,'tools/field_trace/analyze.py'),valid,join(output,'manifest.json')],{encoding:'utf8'}));
-   assert.deepEqual(report.uniqueOutboundVideoHeaderWindows,{comparableWindows:1,headerBytes:180,encodedFrames:3,rtpPackets:6});
-   assert.deepEqual(report.videoWireAvailability,{observations:8,uniqueOwner:7,sameOwner:2,pairChanged:1,completeCounters:6,nonIncreasingOrReset:1});
+   const track={kind:'video',readyState:'live',id:'SECRET-TRACK'},sender={track},screen={__ucrScreen:true,track:{kind:'video',readyState:'live',id:'SECRET-SCREEN'}},pc={getSenders:()=>[sender,screen],getTransceivers:()=>[{sender,mid:'SECRET-MID'},{sender:screen,mid:'SCREEN-MID'}]};const base=[{id:'src',type:'media-source',kind:'video',trackIdentifier:'SECRET-TRACK'},{id:'screen-src',type:'media-source',kind:'video',trackIdentifier:'SECRET-SCREEN'},{id:'codec',type:'codec',mimeType:'video/VP8'},{id:'rtx-codec',type:'codec',mimeType:'video/rtx'},{id:'transport',type:'transport',selectedCandidatePairId:'SECRET-PAIR'}];
+   function report(id,ssrc,packets,headers,frames,rtx,t,extra={}){return {id,ssrc,type:'outbound-rtp',kind:'video',active:true,mediaSourceId:'src',mid:'SECRET-MID',codecId:'codec',transportId:'transport',timestamp:t,packetsSent:packets,headerBytesSent:headers,framesEncoded:frames,retransmittedPacketsSent:rtx,...extra};}
+   function layers(t,A,B,options={}){return [report('PRIVATE-A',1,...A,t,{rtxSsrc:101,...options.a}),report('PRIVATE-B',2,...B,t,{rtxSsrc:102,...options.b}),report('PRIVATE-INACTIVE',3,0,0,0,0,t,{active:false}),report('PRIVATE-SCREEN',4,5000+t,150000+t,400+t,10,t,{mediaSourceId:'screen-src',mid:'SCREEN-MID'})];}
+   let prev=null,n=0;
+   function emit(reports,{pair='SECRET-PAIR',pairState='succeeded',route=false,customPc=pc,skipPrev=false}={}){let cur={at:10000+1000*n++,routeTransition:route,primeVideoSender:null};const rows=[...base,...reports],stats=new Map(rows.map(x=>[x.id,x]));run(cur,prev,stats,9000,pair,{state:pairState},customPc);const v=api.exportTrace().rows.at(-1).values;if(!skipPrev)prev=cur;return JSON.parse(JSON.stringify(v));}
+   const a0=[10,200,4,0],b0=[20,400,5,0],a1=[15,320,6,1],b1=[27,596,8,2],a2=[17,368,6,3];
+   let expected=[];
+   for(const [rows,state] of [[layers(1,a0,b0),'baseline'],[layers(2,a1,b1),'progress'],[layers(3,a1,b1),'static-fresh'],[layers(3,a1,b1),'static-cached'],[layers(4,a2,b1),'packets-only'],[layers(5,[17,368,7,3],b1),'frames-only'],[layers(6,[1,24,1,0],[100,2500,40,4]),'counter-reset'],[layers(7,[3,72,2,0],[103,2572,42,4]),'progress']]){let v=emit(rows);assert.equal(v.videoWireState,state);expected.push(state);}
+   let v=emit(layers(8,[3,72,2,0],[103,2572,42,4],{a:{mediaSourceId:undefined,mid:undefined}}));assert.equal(v.videoWireState,'unbound-encoding');
+   v=emit(layers(9,a0,b0,{a:{mediaSourceId:'screen-src'}}));assert.equal(v.videoWireState,'conflicting-source');
+   v=emit([...layers(10,a0,b0),report('PRIVATE-RTX',101,5,100,0,0,10,{codecId:'rtx-codec'})]);assert.equal(v.videoWireState,'auxiliary-encoding');
+   v=emit(layers(11,a0,b0),{pair:'UNKNOWN-PAIR'});assert.equal(v.videoWireState,'route-unproved');
+   v=emit(layers(12,a0,b0),{customPc:{getSenders:()=>[screen]}});assert.equal(v.videoWireState,'no-camera');
+   v=emit(layers(13,a0,b0));assert.equal(v.videoWireState,'baseline');
+   v=emit(layers(14,a0,b0).filter(r=>r.id!=='PRIVATE-B'));assert.equal(v.videoWireState,'encoding-set-change');
+   v=emit(layers(15,a0,b0));assert.equal(v.videoWireState,'encoding-set-change');
+   v=emit(layers(16,a0,b0),{route:true});assert.equal(v.videoWireState,'route-change');
+   v=emit(layers(17,a0,b0));assert.equal(v.videoWireState,'route-change');
+   v=emit(layers(18,a0,b0),{skipPrev:true});assert.equal(v.videoWireState,'static-fresh');
+   v=emit(layers(19,a0,b0));assert.equal(v.videoWireState,'observation-gap');
+   v=emit(layers(20,a0,b0,{a:{mediaSourceId:undefined}}));assert.equal(v.videoWireState,'source-unproved');
+   api.stop();const t=JSON.parse(JSON.stringify(api.exportTrace())),encoded=JSON.stringify(t);assert.equal(t.rejected,0);assert.equal(t.hookErrors,0);for(const id of ['SECRET-TRACK','SECRET-SCREEN','SECRET-MID','SECRET-PAIR','SCREEN-MID','PRIVATE-A','PRIVATE-B','PRIVATE-INACTIVE','PRIVATE-SCREEN','PRIVATE-RTX','UNKNOWN-PAIR'])assert.ok(!encoded.includes(id),id);assert.equal(t.rows[2].values.sentVideoPackets,42);assert.equal(t.rows[2].values.sentVideoHeaderBytes,916);assert.equal(t.rows[2].values.encodedVideoFrames,14);assert.equal(t.rows[2].values.retransmittedVideoPackets,3);assert.equal(t.rows[2].values.videoCameraReports,3);assert.equal(t.rows[2].values.videoOtherReports,1);
+
+   const path=join(temp,'actual-wire-v3.json');writeFileSync(path,JSON.stringify(t));
+   const summary=JSON.parse(execFileSync('python3',[join(root,'tools/field_trace/analyze.py'),path,join(output,'manifest.json')],{encoding:'utf8'}));
+   assert.deepEqual(summary.uniqueOutboundVideoHeaderWindows,{comparableWindows:2,headerBytes:436,encodedFrames:8,rtpPackets:17});
+   assert.equal(summary.videoWireDeltaTotals['packets-only'].retransmittedPackets,2);
+   assert.equal(summary.videoWireStates['counter-reset'],1);
+   assert.equal(summary.videoWireStates['static-cached'],1);
  }finally{delete globalThis.__ucrFieldTrace;}
 });

@@ -360,3 +360,24 @@ SSRC or route without exporting identifiers or changing media state. Missing
 counters, multiple possible owners, and changed routes do not establish a
 measurement. The summary distinguishes unavailable/ambiguous windows from
 measured counters: it is not proof of end-to-end video cost or QoE.
+
+## Camera encoding-set observation v3
+
+The single-active-report projection intentionally abstained on multiple
+encodings and therefore could not measure every real camera. The v3 overlay
+uses the same already collected RTCStatsReport and passive sender/transceiver
+metadata to prove a single live camera source, then accounts for its complete
+outbound video report set. It excludes separately proven other sources (such
+as screen share); unbound, conflicting, auxiliary or incomplete reports
+produce explicit closed status categories instead of an assumed zero cost.
+Nonzero reports must have current capture-track proof, not merely an MID.
+
+Per-report SSRC, report identifiers, codec, source, transport and timestamps
+remain only in the private WeakMap for comparison, never in the trace or CI
+artifact. Every consecutive interval requires an unchanged camera, selected
+route, report set, independently non-regressing counters and fresh or truly
+unchanged stats. Individual resets cannot be hidden by another encoding's
+growth. RTX counters are subsets of the primary RTP report, not added again.
+RTP header counters include RTP headers/padding only, not IP/UDP/TURN costs;
+encoded layer frames are not unique rendered frames. These are diagnostic
+measurements, not changes to camera admission, media decisions or QoE gates.

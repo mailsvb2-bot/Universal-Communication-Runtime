@@ -20,7 +20,7 @@ def analyze(trace, manifest):
     if set(trace) != {"schema", "clock", "sourceSha", "originalSources", "sites",
                        "limit", "full", "active", "rejected", "hookErrors", "rows", "nativeBundleSha256", "rejectionCounts"}:
         raise ValueError("unknown trace envelope")
-    if (trace["schema"] != "ucr-test-browser-sidecar-v2" or
+    if (trace["schema"] != "ucr-test-browser-sidecar-v3" or
             trace["clock"] != "monotonic-ms" or trace["limit"] != LIMIT or
             trace["sourceSha"] != manifest["sourceSha"] or
             trace["nativeBundleSha256"] != manifest.get("nativeBundleSha256") or
@@ -64,6 +64,16 @@ def analyze(trace, manifest):
     previous_video = None
     video_windows = {"comparableWindows":0,"headerBytes":0,"encodedFrames":0,"rtpPackets":0}
     wire_availability = dict.fromkeys(("observations", "uniqueOwner", "sameOwner", "pairChanged", "completeCounters", "nonIncreasingOrReset"), 0)
+    wire_states = collections.Counter()
+    wire_count_fields = ("videoRtpReports","videoActiveReports","videoInactiveReports","videoUnknownActiveReports",
+                         "videoCameraReports","videoOtherReports","videoUnboundReports","videoConflictingReports",
+                         "videoAuxiliaryReports","videoIncompleteReports","videoMissingCodecReports","videoTransportUnboundReports","videoSourceUnprovedReports")
+    wire_census = dict.fromkeys(wire_count_fields, 0)
+    wire_delta_totals = collections.defaultdict(lambda: {"windows":0,"rtpPackets":0,"headerBytes":0,"encodedLayerFrames":0,
+                                                         "retransmittedPacketsKnownWindows":0,"retransmittedPackets":0})
+    wire_progress_states = {"progress","packets-only","frames-only","header-only","static-fresh","static-cached"}
+    wire_baseline_states = {"baseline","route-change","camera-change","encoding-set-change","clock-regressed",
+                            "stats-clock-regressed","counter-reset","stats-clock-conflict","counter-inconsistent","observation-gap"}
     for i, row in enumerate(rows, 1):
         if set(row) != {"sequence", "elapsedMs", "event", "site", "values"}:
             raise ValueError("unknown row field")
@@ -112,31 +122,72 @@ def analyze(trace, manifest):
                 row_overhead["maxOverheadBytes"] = max(row_overhead["maxOverheadBytes"],value)
         wire_fields = ("sentVideoPackets","sentVideoHeaderBytes","encodedVideoFrames","retransmittedVideoPackets")
         clock_fields = ("videoSampleMs","previousVideoSampleMs")
-        wire_keys = {*wire_fields,*clock_fields,"uniqueVideoSender","sameVideoOwner"}
+        wire_keys = {*wire_fields,*clock_fields,*wire_count_fields,"uniqueVideoSender","sameVideoOwner","videoWireState"}
         if event == "videoWireObservation":
             if set(values) != wire_keys | {"pairChanged"} or any(type(values[k]) is not bool for k in ("uniqueVideoSender","sameVideoOwner","pairChanged")):
                 raise ValueError("invalid video wire observation shape")
             if any(values[k] is not None and (type(values[k]) is not int or not 0 <= values[k] <= 1e12) for k in (*wire_fields,*clock_fields)):
                 raise ValueError("invalid outbound video counter or relative clock")
-            if (not values["uniqueVideoSender"] and (values["sameVideoOwner"] or any(values[k] is not None for k in wire_fields))) or (values["sameVideoOwner"] and values["pairChanged"]):
+            if any(type(values[k]) is not int or not 0 <= values[k] <= 1e12 for k in wire_count_fields):
+                raise ValueError("invalid video wire census")
+            if (values["videoRtpReports"] != sum(values[k] for k in ("videoActiveReports","videoInactiveReports","videoUnknownActiveReports")) or
+                    values["videoRtpReports"] != sum(values[k] for k in ("videoCameraReports","videoOtherReports","videoUnboundReports","videoConflictingReports")) or
+                    any(values[k]>values["videoCameraReports"] for k in ("videoAuxiliaryReports","videoIncompleteReports","videoMissingCodecReports","videoTransportUnboundReports","videoSourceUnprovedReports"))):
+                raise ValueError("invalid video wire census partition")
+            state=values["videoWireState"]
+            if state not in SCHEMA["enums"]["videoWireState"]:
+                raise ValueError("invalid wire observation state")
+            unique=state in wire_progress_states|wire_baseline_states
+            matched=state in wire_progress_states
+            if (values["uniqueVideoSender"]!=unique or values["sameVideoOwner"]!=matched or
+                    (matched and values["pairChanged"]) or
+                    (not unique and any(values[k] is not None for k in wire_fields)) or
+                    (unique and (values["videoCameraReports"]==0 or values["videoSampleMs"] is None or
+                                 any(values[k] is None for k in wire_fields[:3]) or
+                                 any(values[k]>0 for k in ("videoUnboundReports","videoConflictingReports","videoAuxiliaryReports",
+                                                          "videoIncompleteReports","videoMissingCodecReports","videoTransportUnboundReports","videoSourceUnprovedReports"))))):
                 raise ValueError("ambiguous video owner observation")
+            if unique and values["retransmittedVideoPackets"] is not None and values["retransmittedVideoPackets"] > values["sentVideoPackets"]:
+                raise ValueError("invalid retransmission subset")
             wire_availability["observations"] += 1
-            wire_availability["uniqueOwner"] += int(values["uniqueVideoSender"])
-            wire_availability["sameOwner"] += int(values["sameVideoOwner"])
+            wire_availability["uniqueOwner"] += int(unique)
+            wire_availability["sameOwner"] += int(matched)
             wire_availability["pairChanged"] += int(values["pairChanged"])
-            wire_availability["completeCounters"] += int(all(values[k] is not None for k in wire_fields[:3]))
-            current = (values["videoSampleMs"], tuple(values[k] for k in wire_fields[:3])) if values["uniqueVideoSender"] and values["videoSampleMs"] is not None and all(values[k] is not None for k in wire_fields[:3]) else None
-            if (current is not None and previous_video is not None and values["sameVideoOwner"] and not values["pairChanged"]
-                    and values["previousVideoSampleMs"] == previous_video[0] and current[0] > previous_video[0]):
-                delta = tuple(a-b for a,b in zip(current[1],previous_video[1],strict=True))
-                if min(delta) >= 0 and delta[0] > 0 and delta[2] > 0:
-                    video_windows["comparableWindows"] += 1
-                    video_windows["rtpPackets"] += delta[0]
-                    video_windows["headerBytes"] += delta[1]
-                    video_windows["encodedFrames"] += delta[2]
+            wire_availability["completeCounters"] += int(unique)
+            wire_states[state]+=1
+            for key in wire_count_fields:
+                wire_census[key]+=values[key]
+            current=(values["videoSampleMs"],tuple(values[k] for k in wire_fields),values["pairChanged"]) if unique else None
+            if matched:
+                if (previous_video is None or previous_video[2] or values["previousVideoSampleMs"]!=previous_video[0] or
+                        current[0]<=previous_video[0]):
+                    raise ValueError("non-consecutive video owner observation")
+                delta=tuple(a-b if a is not None and b is not None else None for a,b in zip(current[1],previous_video[1],strict=True))
+                packets,headers,frames,rtx=delta
+                if min(packets,headers,frames)<0 or (rtx is not None and not 0<=rtx<=packets) or (packets>0 and headers<12*packets):
+                    raise ValueError("invalid matched video counter delta")
+                expected=("progress" if packets>0 and frames>0 else "packets-only" if packets>0 else
+                          "frames-only" if frames>0 else "header-only" if headers>0 else None)
+                if (expected is not None and state!=expected) or (expected is None and state not in {"static-fresh","static-cached"}):
+                    raise ValueError("video wire state does not match observed delta")
+                row=wire_delta_totals[state]
+                row["windows"]+=1
+                row["rtpPackets"]+=packets
+                row["headerBytes"]+=headers
+                row["encodedLayerFrames"]+=frames
+                if rtx is not None:
+                    row["retransmittedPacketsKnownWindows"]+=1
+                    row["retransmittedPackets"]+=rtx
+                if state=="progress":
+                    video_windows["comparableWindows"]+=1
+                    video_windows["rtpPackets"]+=packets
+                    video_windows["headerBytes"]+=headers
+                    video_windows["encodedFrames"]+=frames
                 else:
-                    wire_availability["nonIncreasingOrReset"] += 1
-            previous_video = current
+                    wire_availability["nonIncreasingOrReset"]+=1
+            elif state=="counter-reset":
+                wire_availability["nonIncreasingOrReset"]+=1
+            previous_video=current
         elif wire_keys.intersection(values):
             raise ValueError("video wire fields not at source owner")
         if event == "cached-counters":
@@ -149,7 +200,7 @@ def analyze(trace, manifest):
             "eventCounts": dict(sorted(counts.items())), "elapsedMs": last,
             "maxCachedGapMs": max_cached_gap, "full": trace["full"],
             "rejectedFields": trace["rejected"], "rejectionCounts": rejection_counts, "hookErrors": trace["hookErrors"],
-            "observedTransformOverhead":dict(overhead),"uniqueOutboundVideoHeaderWindows":video_windows, "videoWireAvailability":wire_availability,
+            "observedTransformOverhead":dict(overhead),"uniqueOutboundVideoHeaderWindows":video_windows, "videoWireAvailability":wire_availability, "videoWireStates":dict(wire_states), "videoWireReportSamples":wire_census, "videoWireDeltaTotals":dict(wire_delta_totals),
             "qoeProven": False}
 
 
