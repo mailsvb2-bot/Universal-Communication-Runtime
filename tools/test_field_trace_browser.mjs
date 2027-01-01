@@ -28,7 +28,22 @@ function setup(){
 }
 test('all anchors use exact canonical source SHA and overlay-only SRI',()=>{
   assert.equal(manifest.sourceSha,execFileSync('git',['-C',root,'rev-parse','HEAD'],{encoding:'utf8'}).trim());
-  assert.equal(Object.keys(manifest.sites).length,46);
+  // Keep the entire canonical decision/recovery trace contract, including all ten new restart phase owners.
+  const expectedSites=[
+    "controlBegin","controlResult","rtpSample","suspendRequest","suspendCommit",
+    "restoreAttempt","heartbeatBegin","heartbeatAdmitted","heartbeatFailure","networkHint",
+    "foregroundChange","voiceReanswer","audioBinding","audioLoaderBypass","rtpOwner",
+    "playoutWindow","playoutProof","deviceCaptureRequest","deviceCaptureCommit","deviceSwitchBegin",
+    "deviceSwitchCommit","deviceStop","peerNegotiationBegin","peerOfferOwned","restartRequest",
+    "restartOfferReceived","restartConfigurationReady","restartVoiceIdle","restartRemoteDescription","restartLocalDescription",
+    "restartAnswerAcknowledged","restartVerified","restartRemoteSilent","recoveryNegotiated","restartProofTick",
+    "recoveryTimeout","routeDecision","videoWireObservation","framePresented","visibleVideoResume",
+    "speechQuorum","cameraBudget","cameraHold","effectivePathBwe","publisherDeliveryGate",
+    "parameterApplied","frameRequest","recoveryFallback","effectiveMediaBudget","routeContext",
+    "cameraDecision","peerAnswerAcknowledged","endpointCryptoRebound","endpointCryptoStarted","parameterFallbackApplied",
+    "parameterFallbackFailed",
+  ];
+  assert.deepEqual(Object.keys(manifest.sites).sort(),expectedSites.sort());
   const html=readFileSync(join(output,'client.html'),'utf8');
   for(const [name,info] of Object.entries(manifest.files)){
     assert.equal(info.sha256,sha(readFileSync(join(input,name))));

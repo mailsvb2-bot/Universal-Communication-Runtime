@@ -99,6 +99,10 @@ def summarize_restart_phases(rows, manifest):
 CONTEXT_REASON_BITS = ('notDirectMedia', 'screenSender', 'decisionGap', 'documentHidden', 'qualityProbing', 'smallPicture', 'cameraIntentOff', 'videoCpuLimited', 'audioSenderChanged', 'unknownContextReason')
 CONTINUITY_BITS = ('flowing', 'existing', 'trackOwned', 'localSpeechOk', 'remoteSpeechOk', 'wireOk', 'wireRawOk', 'deliveryOk', 'contextHold', 'narrowGap', 'constrainedSpeech', 'verifiedGap', 'constrainedHold', 'repairCurrent', 'concealmentOk', 'freshPlayout', 'receiveLossPressure', 'queuePressure', 'previousRouteTransition', 'repairMeasurementPause', 'repairPauseOwned', 'constrainedReturn')
 CAMERA_EVIDENCE_MASKS = {"cameraContextReasonMask", "cameraContinuityMask"}
+REPAIR_ADMISSION_BITS = ('priorBaseTier', 'priorBaseCap', 'trackOwned', 'notFlowing', 'canonicalOwner', 'activeAppliedBudget',
+                         'configuredTrack', 'verificationClampApplied', 'verificationTrackMatch', 'intentNotInvalidated',
+                         'deviceAndVisualContext', 'currentHandover', 'currentTransport', 'sameStatsSenders', 'currentSpeech',
+                         'noSpeechPressure', 'wireUnmeasured', 'noPublisherDeficit')
 
 CAMERA_SCENARIOS = {"fixture-baseline", "relay-retire", "silent-uplink", "silent-downlink", "lost-sdp-reply", "https-isolation", "variable-network",
                     "relay-sequence-udp", "relay-sequence-tcp", "relay-sequence-tls"}
@@ -121,6 +125,8 @@ def _camera_window(rows, start, end):
                     decision["contextReasons"] = [key for bit,key in enumerate(CONTEXT_REASON_BITS) if values["cameraContextReasonMask"] & (1 << bit)]
                     decision["continuityEvidence"] = {key: bool(values["cameraContinuityMask"] & (1 << bit)) for bit,key in enumerate(CONTINUITY_BITS)}
                     decision["measurements"] = {key: values.get(key) for key in ("bwe", "wire", "loss", "ratio", "concealment", "buffer")}
+                    if "cameraRepairAdmissionMask" in values:
+                        decision["repairAdmissionEvidence"] = {key: bool(values["cameraRepairAdmissionMask"] & (1 << bit)) for bit,key in enumerate(REPAIR_ADMISSION_BITS)}
                 result["cameraDecisions"].append(decision)
             else:
                 result["omittedDecisions"] += 1
@@ -310,6 +316,15 @@ def analyze(trace, manifest):
             for key, bits in (("cameraContextReasonMask", CONTEXT_REASON_BITS), ("cameraContinuityMask", CONTINUITY_BITS)):
                 if type(values[key]) is not int or not 0 <= values[key] < (1 << len(bits)):
                     raise ValueError("invalid camera evidence mask")
+        if "cameraRepairAdmissionMask" in values:
+            if event != "cameraDecision" or not CAMERA_EVIDENCE_MASKS.issubset(values):
+                raise ValueError("repair admission evidence not at camera owner")
+            mask = values["cameraRepairAdmissionMask"]
+            if type(mask) is not int or not 0 <= mask < (1 << len(REPAIR_ADMISSION_BITS)):
+                raise ValueError("invalid camera repair admission mask")
+            admitted = bool(values["cameraContinuityMask"] & (1 << CONTINUITY_BITS.index("repairMeasurementPause")))
+            if admitted != (mask == (1 << len(REPAIR_ADMISSION_BITS))-1):
+                raise ValueError("repair admission evidence disagrees with actual decision")
         if event == "restartProofTick":
             if set(values) != RESTART_TICK_KEYS or any(type(v) is not bool for v in values.values()):
                 raise ValueError("invalid restart proof observation")

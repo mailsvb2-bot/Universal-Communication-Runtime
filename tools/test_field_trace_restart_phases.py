@@ -1,5 +1,5 @@
 import unittest
-from tools.field_trace.analyze import RESTART_STAGES, RESTART_TICK_KEYS, summarize_restart_phases, summarize_camera_transition, summarize_camera_failure
+from tools.field_trace.analyze import RESTART_STAGES, RESTART_TICK_KEYS, summarize_restart_phases, summarize_camera_transition, summarize_camera_failure, REPAIR_ADMISSION_BITS, CONTINUITY_BITS, analyze, LIMIT
 
 
 class RestartPhaseTests(unittest.TestCase):
@@ -84,7 +84,7 @@ class RestartPhaseTests(unittest.TestCase):
         def media(t, event, **values):
             return {"event":event, "elapsedMs":t, "values":values}
         rows = [mark(0,"fixture-baseline","before"), mark(1600,"fixture-baseline","verified"),
-                media(2000,"cameraDecision",tier=0,reason="route-owner",action="drop",mode="AUDIO_ONLY_LOCKED",baseVeto="camera-owner",cameraContinuityMask=0,cameraContextReasonMask=0),
+                media(2000,"cameraDecision",tier=0,reason="route-owner",action="drop",mode="AUDIO_ONLY_LOCKED",baseVeto="camera-owner",cameraContinuityMask=0,cameraContextReasonMask=0,cameraRepairAdmissionMask=(1<<len(REPAIR_ADMISSION_BITS))-1-(1<<7)),
                 media(2300,"framePresented",rendered=1), media(2881.6,"framePresented",rendered=2),
                 media(2910,"nativeFrameEnqueued",route="video",frameDirection="send"),
                 media(2950,"nativeFrameEnqueued",route="video",frameDirection="receive"),
@@ -96,6 +96,10 @@ class RestartPhaseTests(unittest.TestCase):
         self.assertEqual(result["turn"],0)
         self.assertEqual(result["phase"],"stable-observation")
         self.assertEqual(result["beforeFailure"]["cameraDecisions"][0]["tier"],0)
+        repair=result["beforeFailure"]["cameraDecisions"][0]["repairAdmissionEvidence"]
+        self.assertFalse(repair["verificationClampApplied"])
+        self.assertTrue(repair["priorBaseCap"])
+        self.assertTrue(repair["noPublisherDeficit"])
         self.assertEqual(len(result["beforeFailure"]["cameraDecisions"]),1)
         self.assertEqual(result["afterFailure"]["cameraDecisions"][0]["tier"],1)
         evidence = result["beforeFailure"]["mediaObservations"]
@@ -127,3 +131,20 @@ class RestartPhaseTests(unittest.TestCase):
         self.assertEqual(result["beforeFailure"]["mediaObservations"]["framePresented"]["firstMs"],1)
         self.assertFalse(result["tailMarkerObserved"])
         self.assertEqual(result["afterFailure"]["observedWindowMs"],2500)
+
+    def test_repair_admission_mask_must_match_the_existing_decision_and_owner(self):
+        sites={"cameraDecision":{"file":"test"},"framePresented":{"file":"test"}}
+        manifest={"sourceSha":"a"*40,"files":{},"sites":sites}
+        full=(1<<len(REPAIR_ADMISSION_BITS))-1
+        admitted=1<<CONTINUITY_BITS.index("repairMeasurementPause")
+        def evidence(event, mask, decision):
+            return {"schema":"ucr-test-browser-sidecar-v3","clock":"monotonic-ms","sourceSha":"a"*40,"originalSources":{},"sites":sites,
+                "limit":LIMIT,"full":False,"active":False,"rejected":0,"rejectionCounts":[],"hookErrors":0,"nativeBundleSha256":None,
+                "rows":[{"sequence":1,"event":"trace-start","site":None,"elapsedMs":0,"values":{}},
+                        {"sequence":2,"event":event,"site":event,"elapsedMs":1,"values":{"cameraContextReasonMask":0,"cameraContinuityMask":decision,"cameraRepairAdmissionMask":mask}}]}
+        self.assertEqual(analyze(evidence("cameraDecision",full,admitted),manifest)["observations"],2)
+        self.assertEqual(analyze(evidence("cameraDecision",full-1,0),manifest)["observations"],2)
+        for event,mask,decision in [("cameraDecision",full,0),("cameraDecision",full-1,admitted),("cameraDecision",full+1,0),
+                                    ("cameraDecision",True,0),("framePresented",full,admitted)]:
+            with self.assertRaises(ValueError):
+                analyze(evidence(event,mask,decision),manifest)

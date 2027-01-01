@@ -55,7 +55,8 @@
     "videoTransportUnboundReports",
     "videoSourceUnprovedReports",
     "cameraContextReasonMask",
-    "cameraContinuityMask"
+    "cameraContinuityMask",
+    "cameraRepairAdmissionMask"
   ],
   "booleans": [
     "active",
