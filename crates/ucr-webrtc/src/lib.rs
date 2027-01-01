@@ -21,6 +21,7 @@ pub use rtp_forward::{
 };
 #[cfg(feature = "field-trace")]
 pub use rtp_forward::{trace_fixture_link, trace_fixture_phase};
+pub use transport_leg::TransportIngressAuthority;
 use transport_leg::{LiveTransportLeg, MediaSendLane};
 
 use core::fmt;
@@ -520,6 +521,7 @@ enum LiveWebRtcCommand {
     },
     SendE2ee {
         admission: Arc<MediaHandoffAdmission>,
+        source_authority: Option<TransportIngressAuthority>,
         session_id: SessionId,
         offer_id: String,
         envelope: Arc<SfuForwardEnvelope>,
@@ -922,11 +924,39 @@ impl LiveWebRtcProvider {
         offers: &[(SessionId, String)],
         envelope: &SfuForwardEnvelope,
     ) -> Vec<Result<(), WebRtcProviderError>> {
+        self.send_e2ee_fanout_for_source(offers, envelope, None)
+    }
+
+    /// Submit an ingress frame only while its physical source leg is admitted.
+    /// A queued frame cannot gain authority from a replacement logical session.
+    /// # Errors
+    /// Returns per-destination admission and transport errors in input order.
+    pub fn send_e2ee_fanout_from_transport(
+        &self,
+        offers: &[(SessionId, String)],
+        envelope: &SfuForwardEnvelope,
+        source: &TransportIngressAuthority,
+    ) -> Vec<Result<(), WebRtcProviderError>> {
+        self.send_e2ee_fanout_for_source(offers, envelope, Some(source.clone()))
+    }
+
+    fn send_e2ee_fanout_for_source(
+        &self,
+        offers: &[(SessionId, String)],
+        envelope: &SfuForwardEnvelope,
+        source_authority: Option<TransportIngressAuthority>,
+    ) -> Vec<Result<(), WebRtcProviderError>> {
         let deadline = Instant::now() + media_handoff_budget(envelope.frame.header.media_kind);
         let envelope = Arc::new(envelope.clone());
         let pending: Vec<_> = offers
             .iter()
             .map(|(session_id, offer_id)| {
+                if source_authority
+                    .as_ref()
+                    .is_some_and(|source| !source.is_current())
+                {
+                    return Err(WebRtcProviderError::TemporarilyUnavailable);
+                }
                 if offer_id.is_empty() || offer_id.len() > 64 {
                     return Err(WebRtcProviderError::SessionUnavailable);
                 }
@@ -944,6 +974,7 @@ impl LiveWebRtcProvider {
                 sender
                     .try_send(LiveWebRtcCommand::SendE2ee {
                         admission: Arc::clone(&admission),
+                        source_authority: source_authority.clone(),
                         session_id: session_id.clone(),
                         offer_id: offer_id.clone(),
                         envelope: Arc::clone(&envelope),
@@ -1727,6 +1758,7 @@ async fn handle_live_webrtc_command(
         }
         LiveWebRtcCommand::SendE2ee {
             admission,
+            source_authority,
             session_id,
             offer_id,
             envelope,
@@ -1738,7 +1770,7 @@ async fn handle_live_webrtc_command(
                 sessions,
                 &session_id,
                 offer_id,
-                (envelope, admission),
+                (envelope, admission, source_authority),
                 close_rx,
                 deadline,
                 reply,
@@ -1981,12 +2013,20 @@ fn handle_live_send_e2ee(
     sessions: &HashMap<String, LiveTransportLeg>,
     session_id: &SessionId,
     offer_id: String,
-    (envelope, admission): (Arc<SfuForwardEnvelope>, Arc<MediaHandoffAdmission>),
+    (envelope, admission, source_authority): (
+        Arc<SfuForwardEnvelope>,
+        Arc<MediaHandoffAdmission>,
+        Option<TransportIngressAuthority>,
+    ),
     mut close_rx: tokio::sync::broadcast::Receiver<LiveWebRtcCloseSignal>,
     deadline: Instant,
     reply: std_mpsc::Sender<Result<(), WebRtcProviderError>>,
 ) {
-    if command_expired(deadline) {
+    if command_expired(deadline)
+        || source_authority
+            .as_ref()
+            .is_some_and(|source| !source.is_current())
+    {
         let _ = reply.send(Err(WebRtcProviderError::TemporarilyUnavailable));
         return;
     }
@@ -2008,7 +2048,12 @@ fn handle_live_send_e2ee(
     // remains the sole owner of peer admission and the offer fence. Other
     // sessions can make progress while this transport awaits SCTP.
     tokio::spawn(async move {
-        if command_expired(deadline) || !admission.begin() {
+        if command_expired(deadline)
+            || !source_authority.as_ref().map_or_else(
+                || admission.begin(),
+                |source| source.with_current(|| admission.begin()).unwrap_or(false),
+            )
+        {
             let _ = reply.send(Err(WebRtcProviderError::TemporarilyUnavailable));
             return;
         }
@@ -2463,13 +2508,19 @@ async fn create_live_peer_connection(
     e2ee_ingress: Option<tokio::sync::mpsc::Sender<WebRtcE2eeIngressFrame>>,
 ) -> Result<(LiveTransportLeg, WebRtcSessionDescription), LiveWebRtcCreateFailure> {
     let audio_feedback = rtp_forward::AudioDownlinkFeedback::default();
+    let ingress_authority = TransportIngressAuthority::prepared(&config.session_id);
     let peer_connection = create_live_peer_engine(config, audio_feedback.clone()).await?;
     let mut audio_channel = None;
     let mut audio_receipts = None;
     let e2ee_channel = match e2ee_ingress {
         Some(ingress_tx) => {
-            match create_live_e2ee_data_channel(&peer_connection, &config.session_id, ingress_tx)
-                .await
+            match create_live_e2ee_data_channel(
+                &peer_connection,
+                &config.session_id,
+                ingress_tx,
+                ingress_authority.clone(),
+            )
+            .await
             {
                 Ok(channel) => {
                     audio_channel = Some(Arc::clone(&channel.audio));
@@ -2486,6 +2537,7 @@ async fn create_live_peer_connection(
                             peer_connection,
                             e2ee_channel: None,
                             audio_channel: None,
+                            ingress_authority,
                             pending_rtp: None,
                             shutdown_pending: true,
                         }),
@@ -2513,6 +2565,7 @@ async fn create_live_peer_connection(
                 peer_connection,
                 e2ee_channel,
                 audio_channel,
+                ingress_authority,
                 pending_rtp,
                 shutdown_pending: false,
             },
@@ -2527,6 +2580,7 @@ async fn create_live_peer_connection(
                 peer_connection,
                 e2ee_channel,
                 audio_channel,
+                ingress_authority,
                 pending_rtp: None,
                 shutdown_pending: true,
             }),
@@ -3038,9 +3092,15 @@ mod tests {
             let peer = create_live_peer_engine(&config, feedback.clone())
                 .await
                 .expect("engine");
-            let channel = create_live_e2ee_data_channel(&peer, &config.session_id, ingress.clone())
-                .await
-                .expect("canonical encrypted channel");
+            let ingress_authority = TransportIngressAuthority::prepared(&config.session_id);
+            let channel = create_live_e2ee_data_channel(
+                &peer,
+                &config.session_id,
+                ingress.clone(),
+                ingress_authority.clone(),
+            )
+            .await
+            .expect("canonical encrypted channel");
             let audio_channel = Arc::clone(&channel.audio);
             let pending_rtp =
                 prepare_live_peer_media(&peer, &config, channel.audio_receipts(), &feedback)
@@ -3067,6 +3127,7 @@ mod tests {
                 peer_connection: Arc::clone(&peer),
                 e2ee_channel: Some(Arc::new(tokio::sync::Mutex::new(channel))),
                 audio_channel: Some(audio_channel),
+                ingress_authority,
                 pending_rtp,
                 shutdown_pending: false,
             };
@@ -3145,6 +3206,7 @@ mod tests {
             peer_connection: Arc::clone(&peer),
             e2ee_channel: None,
             audio_channel: None,
+            ingress_authority: TransportIngressAuthority::prepared(&config.session_id),
             pending_rtp,
             shutdown_pending: false,
         };

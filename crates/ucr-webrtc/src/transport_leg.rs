@@ -7,6 +7,9 @@ use std::sync::Arc;
 use ucr_model::{MediaKind, WebRtcSessionDescription};
 use webrtc::peer_connection::RTCPeerConnection;
 
+mod ingress_authority;
+pub use ingress_authority::TransportIngressAuthority;
+
 pub(super) enum MediaSendLane {
     Shared(tokio::sync::OwnedMutexGuard<LiveWebRtcE2eeChannel>),
     Audio(Arc<LiveAudioChannel>, tokio::sync::OwnedMutexGuard<()>),
@@ -20,6 +23,7 @@ pub(super) struct LiveTransportLeg {
     pub(super) peer_connection: Arc<RTCPeerConnection>,
     pub(super) e2ee_channel: Option<Arc<tokio::sync::Mutex<LiveWebRtcE2eeChannel>>>,
     pub(super) audio_channel: Option<Arc<LiveAudioChannel>>,
+    pub(super) ingress_authority: TransportIngressAuthority,
     pub(super) pending_rtp: Option<super::rtp_forward::PreparedRtpEndpoint>,
     // Failed close retains the peer for retry, not for further media/signaling.
     pub(super) shutdown_pending: bool,
@@ -29,6 +33,7 @@ impl LiveTransportLeg {
     /// Revoke this leg's signaling/media admission before fallible retirement.
     pub(super) fn mark_retiring(&mut self, session_key: &str) {
         self.shutdown_pending = true;
+        self.ingress_authority.retire();
         self.pending_rtp = None;
         super::rtp_forward::retire_rtp_peer(session_key, &self.peer_connection);
     }
@@ -50,7 +55,11 @@ impl LiveTransportLeg {
                 Err(WebRtcProviderError::SessionUnavailable)
             }
             None => Ok(()),
+        }?;
+        if !self.ingress_authority.admit(session_key) {
+            return Err(WebRtcProviderError::SessionUnavailable);
         }
+        Ok(())
     }
 
     /// The caller commits this fence only at the existing offer ACK boundary.
@@ -61,7 +70,7 @@ impl LiveTransportLeg {
     }
 
     pub(super) fn permits_signaling_and_media(&self) -> bool {
-        !self.shutdown_pending
+        !self.shutdown_pending && self.ingress_authority.is_current()
     }
 
     // Only the registry worker admits sends. While it processes a control
@@ -80,7 +89,7 @@ impl LiveTransportLeg {
         offer_id: &str,
         kind: MediaKind,
     ) -> Result<MediaSendLane, WebRtcProviderError> {
-        if self.shutdown_pending || self.offer_id != offer_id {
+        if !self.permits_signaling_and_media() || self.offer_id != offer_id {
             return Err(WebRtcProviderError::SessionUnavailable);
         }
         if kind == MediaKind::Audio

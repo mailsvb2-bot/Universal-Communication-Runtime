@@ -84,8 +84,8 @@ use ucr_webhook::{
 };
 use ucr_webrtc::{
     LIVE_WEBRTC_E2EE_INGRESS_CAPACITY, LIVE_WEBRTC_MAX_SESSIONS, LiveWebRtcProvider,
-    TurnRestCredentialIssuer, TurnRestSecret, WebRtcE2eeIngressFrame, WebRtcProvider,
-    WebRtcProviderError, WebRtcSessionConfigFactory,
+    TransportIngressAuthority, TurnRestCredentialIssuer, TurnRestSecret, WebRtcE2eeIngressFrame,
+    WebRtcProvider, WebRtcProviderError, WebRtcSessionConfigFactory,
 };
 
 pub const DEFAULT_RUNTIME_BIND: &str = "127.0.0.1:50051";
@@ -3861,6 +3861,7 @@ impl ProductionRuntime {
             let sink: Arc<dyn SfuForwardSink> = Arc::new(WebRtcE2eeForwardSink {
                 registry: Arc::clone(&registry),
                 provider: Arc::clone(&dependencies.live_provider),
+                source_authority: None,
             });
             GrpcSfuNodeMediaService::new(Arc::clone(&authorization), Arc::clone(&store), sink)
         });
@@ -4427,6 +4428,7 @@ fn realtime_dependencies(
 struct WebRtcE2eeForwardSink {
     registry: Arc<RealtimeSessionRegistry>,
     provider: Arc<LiveWebRtcProvider>,
+    source_authority: Option<TransportIngressAuthority>,
 }
 
 impl SfuForwardSink for WebRtcE2eeForwardSink {
@@ -4445,6 +4447,13 @@ impl SfuForwardSink for WebRtcE2eeForwardSink {
     ) -> ucr_sfu::PreparedSfuForward<'a> {
         // Preparation only obtains immutable offer IDs; it never sends media.
         let prepared = (|| {
+            if self
+                .source_authority
+                .as_ref()
+                .is_some_and(|source| !source.is_current())
+            {
+                return Err(SfuForwardSinkError::Unavailable);
+            }
             let sessions = self.recipient_sessions(target, envelope)?;
             let mut offers = Vec::with_capacity(sessions.len());
             for session_id in sessions {
@@ -4477,10 +4486,16 @@ impl SfuForwardSink for WebRtcE2eeForwardSink {
             // awaited. A congested device cannot delay submission to another.
             // The canonical SFU fence remains held through the shared deadline.
             let mut accepted = false;
-            for result in self
-                .provider
-                .send_e2ee_fanout_if_offers_match(&destinations, envelope)
-            {
+            let results = match &self.source_authority {
+                Some(source) => {
+                    self.provider
+                        .send_e2ee_fanout_from_transport(&destinations, envelope, source)
+                }
+                None => self
+                    .provider
+                    .send_e2ee_fanout_if_offers_match(&destinations, envelope),
+            };
+            for result in results {
                 match result {
                     Ok(()) => accepted = true,
                     Err(WebRtcProviderError::SessionUnavailable) => {}
@@ -5045,6 +5060,14 @@ async fn run_webrtc_e2ee_bridge(
                 continue;
             }
         };
+        if !frame.transport_is_current() {
+            match frame.envelope.frame.header.media_kind {
+                ucr_model::MediaKind::Audio => &WEBRTC_E2EE_LANE_AUDIO_STALE,
+                ucr_model::MediaKind::Video => &WEBRTC_E2EE_LANE_VIDEO_STALE,
+            }
+            .fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         lanes.retain(|_, (audio, video, _)| !audio.is_closed() || !video.is_closed());
         let session_id = frame.session_id.clone();
         if !lanes.contains_key(&session_id) && lanes.len() >= LIVE_WEBRTC_MAX_SESSIONS {
@@ -5239,8 +5262,14 @@ async fn forward_webrtc_e2ee_fresh_batch(
     batch: Vec<WebRtcE2eeIngressFrame>,
     stale: &AtomicU64,
 ) {
+    let before = batch.len();
+    let batch: Vec<_> = batch
+        .into_iter()
+        .filter(WebRtcE2eeIngressFrame::transport_is_current)
+        .collect();
+    let retired = u64::try_from(before - batch.len()).unwrap_or(u64::MAX);
     let (fresh, dropped) = take_fresh_batch(batch);
-    stale.fetch_add(dropped, Ordering::Relaxed);
+    stale.fetch_add(dropped.saturating_add(retired), Ordering::Relaxed);
     for frame in fresh {
         forward_webrtc_e2ee_lane_frame(service, registry, provider, frame).await;
     }
@@ -5380,6 +5409,9 @@ async fn route_webrtc_e2ee_frame_via_configured_route(
     provider: &Arc<LiveWebRtcProvider>,
     frame: &WebRtcE2eeIngressFrame,
 ) -> Result<usize, ()> {
+    if !frame.transport_is_current() {
+        return Err(());
+    }
     let now_unix_ms = runtime_now_unix_ms().map_err(|_| ())?;
     let header = &frame.envelope.frame.header;
     let claims = registry
@@ -5393,6 +5425,7 @@ async fn route_webrtc_e2ee_frame_via_configured_route(
     let sink = WebRtcE2eeForwardSink {
         registry: Arc::clone(registry),
         provider: Arc::clone(provider),
+        source_authority: Some(frame.transport_authority()),
     };
     service
         .forward_authenticated_e2ee_media_via_configured_route(&claims, &frame.envelope, &sink)
@@ -5406,6 +5439,9 @@ fn route_webrtc_e2ee_frame(
     provider: &Arc<LiveWebRtcProvider>,
     frame: &WebRtcE2eeIngressFrame,
 ) -> Result<usize, ()> {
+    if !frame.transport_is_current() {
+        return Err(());
+    }
     let now_unix_ms = runtime_now_unix_ms().map_err(|_| ())?;
     let header = &frame.envelope.frame.header;
     let claims = registry
@@ -5419,6 +5455,7 @@ fn route_webrtc_e2ee_frame(
     let sink = WebRtcE2eeForwardSink {
         registry: Arc::clone(registry),
         provider: Arc::clone(provider),
+        source_authority: Some(frame.transport_authority()),
     };
     service
         .forward_authenticated_e2ee_media(&claims, &frame.envelope, &sink)

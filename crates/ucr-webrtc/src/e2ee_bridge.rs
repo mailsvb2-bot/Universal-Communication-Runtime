@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::TransportIngressAuthority;
 use bytes::Bytes;
 use tokio::sync::{broadcast, mpsc};
 use webrtc::{data_channel::RTCDataChannel, peer_connection::RTCPeerConnection};
@@ -69,6 +70,7 @@ const MAX_PUBLISHER_FEEDBACK_ENTRIES: usize = 4096;
 
 struct PublisherFeedback {
     channel: Weak<RTCDataChannel>,
+    authority: TransportIngressAuthority,
     last_request_ms: AtomicU64,
 }
 
@@ -93,7 +95,11 @@ fn publisher_feedback_key(header: &GroupMediaFrameHeader) -> String {
 /// Remember the v2 channel that delivered a complete video envelope for this
 /// source. Only a hint target: a wrong entry can at worst delay recovery to
 /// the periodic keyframe; it never affects keys, signatures or forwarding.
-fn register_publisher_feedback(header: &GroupMediaFrameHeader, channel: &Arc<RTCDataChannel>) {
+fn register_publisher_feedback(
+    header: &GroupMediaFrameHeader,
+    channel: &Arc<RTCDataChannel>,
+    authority: &TransportIngressAuthority,
+) {
     if header.media_kind != MediaKind::Video {
         return;
     }
@@ -119,6 +125,7 @@ fn register_publisher_feedback(header: &GroupMediaFrameHeader, channel: &Arc<RTC
         key,
         Arc::new(PublisherFeedback {
             channel: Arc::downgrade(channel),
+            authority: authority.clone(),
             last_request_ms: AtomicU64::new(0),
         }),
     );
@@ -127,6 +134,9 @@ fn register_publisher_feedback(header: &GroupMediaFrameHeader, channel: &Arc<RTC
 /// Throttled decision for one publisher; returns the channel to notify.
 fn publisher_feedback_target(key: &str, now_ms: u64) -> Option<Arc<RTCDataChannel>> {
     let entry = PUBLISHER_FEEDBACK.lock().ok()?.get(key).cloned()?;
+    if !entry.authority.is_current() {
+        return None;
+    }
     let channel = entry.channel.upgrade()?;
     claim_feedback_slot(&entry.last_request_ms, now_ms).then_some(channel)
 }
@@ -231,28 +241,50 @@ const WEBRTC_E2EE_CHUNK_PAYLOAD_BYTES: usize =
 pub struct WebRtcE2eeIngressFrame {
     pub session_id: SessionId,
     pub envelope: SfuForwardEnvelope,
+    authority: TransportIngressAuthority,
+}
+
+impl WebRtcE2eeIngressFrame {
+    /// True only while the physical publishing leg that produced this frame is admitted.
+    #[must_use]
+    pub fn transport_is_current(&self) -> bool {
+        self.authority.matches_session(&self.session_id) && self.authority.is_current()
+    }
+    /// Read-only source admission identity for the existing runtime and provider queue.
+    #[must_use]
+    pub fn transport_authority(&self) -> TransportIngressAuthority {
+        self.authority.clone()
+    }
 }
 
 fn enqueue_ingress_with_audio_reserve(
     sender: &mpsc::Sender<WebRtcE2eeIngressFrame>,
     frame: WebRtcE2eeIngressFrame,
 ) {
-    // Sender capacity is the *available* free space. Preserve at least one
-    // slot at small capacities and at most 16 for the normal 128-frame queue.
-    // Audio always remains subject to the actual bounded channel capacity.
-    let capacity = sender.max_capacity();
-    let reserve = if capacity > 1 {
-        (capacity / 4).clamp(1, MAX_E2EE_INGRESS_AUDIO_RESERVE)
-    } else {
-        0
-    };
-    if frame.envelope.frame.header.media_kind == MediaKind::Video && sender.capacity() <= reserve {
-        E2EE_INGRESS_VIDEO_FULL.fetch_add(1, Ordering::Relaxed);
+    let authority = frame.authority.clone();
+    if !authority.matches_session(&frame.session_id) {
         return;
     }
-    if let Err(error) = sender.try_send(frame) {
-        record_ingress_overflow(error);
-    }
+    let _ = authority.with_current(move || {
+        // Sender capacity is the *available* free space. Preserve at least one
+        // slot at small capacities and at most 16 for the normal 128-frame queue.
+        // Audio always remains subject to the actual bounded channel capacity.
+        let capacity = sender.max_capacity();
+        let reserve = if capacity > 1 {
+            (capacity / 4).clamp(1, MAX_E2EE_INGRESS_AUDIO_RESERVE)
+        } else {
+            0
+        };
+        if frame.envelope.frame.header.media_kind == MediaKind::Video
+            && sender.capacity() <= reserve
+        {
+            E2EE_INGRESS_VIDEO_FULL.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if let Err(error) = sender.try_send(frame) {
+            record_ingress_overflow(error);
+        }
+    });
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -500,6 +532,7 @@ async fn create_audio_channel(
     ingress: mpsc::Sender<WebRtcE2eeIngressFrame>,
     receipt_lane: Arc<AtomicBool>,
     receipt_mode: Option<Arc<AtomicU8>>,
+    authority: TransportIngressAuthority,
 ) -> Result<Arc<LiveAudioChannel>, crate::WebRtcProviderError> {
     // Audio has its own DataChannel so video bursts cannot HOL-block speech.
     // It must still retransmit: max_retransmits=0 on a TURN path lost 13-14%
@@ -527,6 +560,7 @@ async fn create_audio_channel(
         let receipt_mode = receipt_mode.clone();
         let feedback = feedback.clone();
         let ingress = ingress.clone();
+        let authority = authority.clone();
         let session_id = session_id.clone();
         Box::pin(async move {
             if message.is_string {
@@ -553,7 +587,8 @@ async fn create_audio_channel(
             }) {
                 return;
             }
-            if !ready.load(Ordering::Acquire)
+            if !authority.is_current()
+                || !ready.load(Ordering::Acquire)
                 || message.data.len() > MAX_WEBRTC_E2EE_DATA_MESSAGE_BYTES
             {
                 return;
@@ -566,6 +601,7 @@ async fn create_audio_channel(
                     WebRtcE2eeIngressFrame {
                         session_id,
                         envelope,
+                        authority,
                     },
                 );
             }
@@ -1370,6 +1406,7 @@ pub(crate) async fn create_live_e2ee_data_channel(
     peer_connection: &Arc<RTCPeerConnection>,
     session_id: &SessionId,
     ingress_tx: mpsc::Sender<WebRtcE2eeIngressFrame>,
+    authority: TransportIngressAuthority,
 ) -> Result<LiveWebRtcE2eeChannel, crate::WebRtcProviderError> {
     let ingress_tx_v2 = ingress_tx.clone();
     let ingress_tx_audio = ingress_tx.clone();
@@ -1380,12 +1417,14 @@ pub(crate) async fn create_live_e2ee_data_channel(
     let reassembler = Arc::new(tokio::sync::Mutex::new(WebRtcE2eeReassembler::new()));
     let callback_reassembler = Arc::clone(&reassembler);
     let callback_session_id = session_id.clone();
+    let callback_authority = authority.clone();
     channel.on_message(Box::new(move |message| {
         let reassembler = Arc::clone(&callback_reassembler);
         let ingress_tx = ingress_tx.clone();
         let session_id = callback_session_id.clone();
+        let authority = callback_authority.clone();
         Box::pin(async move {
-            if message.is_string {
+            if message.is_string || !authority.is_current() {
                 return;
             }
             let decoded = {
@@ -1398,6 +1437,7 @@ pub(crate) async fn create_live_e2ee_data_channel(
                     WebRtcE2eeIngressFrame {
                         session_id,
                         envelope,
+                        authority,
                     },
                 );
             }
@@ -1411,6 +1451,7 @@ pub(crate) async fn create_live_e2ee_data_channel(
                 session_id,
                 ingress_tx_v2,
                 Arc::clone(&receipt_lane),
+                authority.clone(),
             )
             .await?,
         )
@@ -1426,6 +1467,7 @@ pub(crate) async fn create_live_e2ee_data_channel(
         ingress_tx_audio,
         receipt_lane,
         receipt_mode,
+        authority,
     )
     .await?;
     Ok(LiveWebRtcE2eeChannel {
@@ -1559,6 +1601,7 @@ async fn create_unordered_channel(
     session_id: &SessionId,
     ingress_tx: mpsc::Sender<WebRtcE2eeIngressFrame>,
     receipt_lane: Arc<AtomicBool>,
+    authority: TransportIngressAuthority,
 ) -> Result<UnorderedE2eeChannel, crate::WebRtcProviderError> {
     let init = v2_channel_init(media_retransmit_deadline_from_env());
     let channel = peer_connection
@@ -1601,12 +1644,13 @@ async fn create_unordered_channel(
         }
         let reassembler = Arc::clone(&reassembler);
         let ingress_tx = ingress_tx.clone();
+        let authority = authority.clone();
         let session_id = cb_session.clone();
         let feedback = feedback.clone();
         let peer = peer.clone();
         let (peer_speaks_v2, subscriber_wants_keyframe) = (Arc::clone(&cb_v2), Arc::clone(&cb_sub));
         Box::pin(async move {
-            if message.is_string {
+            if message.is_string || !authority.is_current() {
                 return;
             }
             // Exactly the 8-byte hint, never a prefix of a media chunk: a v2
@@ -1627,13 +1671,16 @@ async fn create_unordered_channel(
                 let decoded = reassembler.push_chunk(&message.data);
                 (decoded, reassembler.take_keyframe_request())
             };
-            if wants_keyframe {
+            if wants_keyframe && authority.is_current() {
                 // Ask the publisher for one fresh keyframe. A lost request
                 // still falls back to the periodic encoder interval. Spawned
                 // so this receive callback cannot block on the send lock.
                 let feedback = feedback.clone();
+                let authority = authority.clone();
                 tokio::spawn(async move {
-                    if let Some(channel) = feedback.upgrade() {
+                    if authority.is_current()
+                        && let Some(channel) = feedback.upgrade()
+                    {
                         let _ = channel
                             .send(&Bytes::from_static(WEBRTC_E2EE_KEYFRAME_REQUEST))
                             .await;
@@ -1644,15 +1691,18 @@ async fn create_unordered_channel(
             // can receive an entire v2 envelope. Until a structurally
             // complete message arrives keep the outbound v1 fallback.
             if let Ok(Some(envelope)) = decoded {
-                peer_speaks_v2.store(true, Ordering::SeqCst);
-                if let Some(channel) = feedback.upgrade() {
-                    register_publisher_feedback(&envelope.frame.header, &channel);
-                }
+                let _ = authority.with_current(|| {
+                    peer_speaks_v2.store(true, Ordering::SeqCst);
+                    if let Some(channel) = feedback.upgrade() {
+                        register_publisher_feedback(&envelope.frame.header, &channel, &authority);
+                    }
+                });
                 enqueue_ingress_with_audio_reserve(
                     &ingress_tx,
                     WebRtcE2eeIngressFrame {
                         session_id,
                         envelope,
+                        authority,
                     },
                 );
             }
@@ -2200,6 +2250,46 @@ pub(super) mod tests {
         assert_eq!(task.await.expect("send task"), Ok(()));
     }
 
+    fn admitted_test_authority(session_id: &SessionId) -> TransportIngressAuthority {
+        let authority = TransportIngressAuthority::prepared(session_id);
+        assert!(authority.admit(session_id.as_opaque().as_str()));
+        authority
+    }
+
+    #[tokio::test]
+    async fn a_retired_physical_leg_cannot_enqueue_or_authorize_old_queued_frames() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let session_id = SessionId::from_opaque(id("same-logical-session"));
+        let old = TransportIngressAuthority::prepared(&session_id);
+        let standby = TransportIngressAuthority::prepared(&session_id);
+        let frame = |authority: &TransportIngressAuthority| WebRtcE2eeIngressFrame {
+            session_id: session_id.clone(),
+            envelope: envelope(),
+            authority: authority.clone(),
+        };
+        enqueue_ingress_with_audio_reserve(&sender, frame(&standby));
+        assert!(receiver.try_recv().is_err());
+        assert!(old.admit(session_id.as_opaque().as_str()));
+        enqueue_ingress_with_audio_reserve(&sender, frame(&old));
+        old.retire();
+        enqueue_ingress_with_audio_reserve(&sender, frame(&old));
+        let retired = receiver.try_recv().unwrap();
+        assert!(!retired.transport_is_current());
+        assert!(receiver.try_recv().is_err());
+        assert!(standby.admit(session_id.as_opaque().as_str()));
+        let mut foreign = frame(&standby);
+        foreign.session_id = SessionId::from_opaque(id("different-logical-session"));
+        assert!(!foreign.transport_is_current());
+        enqueue_ingress_with_audio_reserve(&sender, foreign);
+        assert!(receiver.try_recv().is_err());
+        enqueue_ingress_with_audio_reserve(&sender, frame(&standby));
+        let active = receiver.try_recv().unwrap();
+        assert_eq!(active.session_id, retired.session_id);
+        assert!(active.transport_is_current());
+        assert!(!retired.transport_is_current());
+        assert!(!old.admit(session_id.as_opaque().as_str()));
+    }
+
     #[tokio::test]
     async fn video_ingress_burst_preserves_audio_queue_slot() {
         let (sender, mut receiver) = mpsc::channel(4);
@@ -2210,6 +2300,7 @@ pub(super) mod tests {
                 WebRtcE2eeIngressFrame {
                     session_id: session_id.clone(),
                     envelope: envelope(),
+                    authority: admitted_test_authority(&session_id),
                 },
             );
         }
@@ -2220,8 +2311,9 @@ pub(super) mod tests {
         enqueue_ingress_with_audio_reserve(
             &sender,
             WebRtcE2eeIngressFrame {
-                session_id,
+                session_id: session_id.clone(),
                 envelope: audio,
+                authority: admitted_test_authority(&session_id),
             },
         );
         assert_eq!(sender.capacity(), 0);
@@ -2260,6 +2352,7 @@ pub(super) mod tests {
                 WebRtcE2eeIngressFrame {
                     session_id: session_id.clone(),
                     envelope: envelope(),
+                    authority: admitted_test_authority(&session_id),
                 },
             );
         }
@@ -2282,8 +2375,9 @@ pub(super) mod tests {
         enqueue_ingress_with_audio_reserve(
             &sender,
             WebRtcE2eeIngressFrame {
-                session_id,
+                session_id: session_id.clone(),
                 envelope: audio,
+                authority: admitted_test_authority(&session_id),
             },
         );
         assert_eq!(
@@ -2301,11 +2395,13 @@ pub(super) mod tests {
     #[tokio::test]
     async fn single_slot_ingress_does_not_starve_all_video() {
         let (sender, mut receiver) = mpsc::channel(1);
+        let session_id = SessionId::from_opaque(id("test-session"));
         enqueue_ingress_with_audio_reserve(
             &sender,
             WebRtcE2eeIngressFrame {
-                session_id: SessionId::from_opaque(id("test-session")),
+                session_id: session_id.clone(),
                 envelope: envelope(),
+                authority: admitted_test_authority(&session_id),
             },
         );
         assert_eq!(

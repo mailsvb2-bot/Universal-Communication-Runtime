@@ -116,14 +116,25 @@ def _camera_window(rows, start, end):
     """One endpoint's bounded typed observations, never a causal frame proof."""
     result = {"observedWindowMs": round(end-start, 3), "cameraDecisions": [], "omittedDecisions": 0,
               "frameRequests": [], "omittedFrameRequests": 0, "mediaObservations": {}, "routeFrameProvenance": False}
+    route_observation = None
     for row in rows:
         event, values, elapsed = row["event"], row["values"], row["elapsedMs"]
         if not start <= elapsed <= end:
             continue
         relative = round(elapsed - start, 3)
-        if event == "cameraDecision":
+        if event == "routeContext":
+            route_observation = (elapsed, values)
+        elif event == "cameraDecision":
+            # Associate the nearest previous physical-route observation once,
+            # not evidence from an earlier sampling interval or future event.
             if len(result["cameraDecisions"]) < 48:
                 decision = {"atMs": relative, **{k: values.get(k) for k in ("tier", "reason", "action", "mode", "baseVeto")}}
+                if route_observation is not None:
+                    sampled_at, route = route_observation
+                    age = elapsed - sampled_at
+                    if 0 <= age <= 500:
+                        decision["routeContextObservation"] = {"ageMs": round(age, 3), **{k: route.get(k) for k in
+                            ("routeAlive", "physicalConnected", "pairOk", "pairChanged", "iceState", "dtlsState", "pairState", "reason")}}
                 if CAMERA_EVIDENCE_MASKS.issubset(values):
                     decision["contextReasons"] = [key for bit,key in enumerate(CONTEXT_REASON_BITS) if values["cameraContextReasonMask"] & (1 << bit)]
                     decision["continuityEvidence"] = {key: bool(values["cameraContinuityMask"] & (1 << bit)) for bit,key in enumerate(CONTINUITY_BITS)}
@@ -136,6 +147,7 @@ def _camera_window(rows, start, end):
                 result["cameraDecisions"].append(decision)
             else:
                 result["omittedDecisions"] += 1
+            route_observation = None
         elif event == "frameRequest":
             if len(result["frameRequests"]) < 32:
                 result["frameRequests"].append({"atMs": relative, "notified": values.get("notified")})

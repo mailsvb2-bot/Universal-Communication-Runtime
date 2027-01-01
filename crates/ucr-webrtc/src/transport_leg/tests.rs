@@ -32,9 +32,13 @@ async fn prepared_native_endpoint_is_routable_only_after_live_reservation_comple
             peer_connection: peer,
             e2ee_channel: None,
             audio_channel: None,
+            ingress_authority: TransportIngressAuthority::prepared(&config.session_id),
             pending_rtp,
             shutdown_pending: false,
         };
+        let authority = leg.ingress_authority.clone();
+        assert!(!authority.is_current());
+        assert!(!leg.permits_signaling_and_media());
         let description = WebRtcSessionDescription {
             session_id: config.session_id.clone(),
             sdp_type: ucr_model::WebRtcSdpType::Offer,
@@ -71,6 +75,7 @@ async fn prepared_native_endpoint_is_routable_only_after_live_reservation_comple
             assert!(sessions.is_empty());
         } else {
             assert!(result.try_recv().unwrap().is_ok());
+            assert!(authority.is_current());
             assert!(rtp_publisher_sessions().contains(&config.session_id));
             let (close, closed) = std_mpsc::channel();
             handle_live_close(
@@ -85,5 +90,46 @@ async fn prepared_native_endpoint_is_routable_only_after_live_reservation_comple
             assert!(!sessions.contains_key(&key));
         }
         assert!(!rtp_publisher_sessions().contains(&config.session_id));
+        assert!(!authority.is_current());
+    }
+}
+
+#[test]
+fn unadmitted_or_retired_source_never_queues_fanout_or_invalidates_live_destination() {
+    let (media_tx, mut media_rx) = tokio::sync::mpsc::channel(4);
+    let (close_tx, _) = tokio::sync::broadcast::channel(4);
+    let destination = SessionId::from_opaque(OpaqueId::new("live-destination").unwrap());
+    let offer = "current-offer".to_owned();
+    let provider = LiveWebRtcProvider {
+        command_tx: None,
+        media_tx: Some(media_tx.clone()),
+        audio_tx: Some(media_tx),
+        close_tx,
+        worker: None,
+        shutdown: Arc::new(AtomicBool::new(false)),
+        shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+        request_timeout: Duration::from_secs(5),
+        media_offer_cache: Mutex::new(HashMap::from([(session_key(&destination), offer.clone())])),
+    };
+    let source = TransportIngressAuthority::prepared(&SessionId::from_opaque(
+        OpaqueId::new("source-session").unwrap(),
+    ));
+    let envelope = crate::e2ee_bridge::tests::envelope();
+    let targets = [(destination.clone(), offer.clone())];
+    for _ in 0..2 {
+        assert_eq!(
+            provider.send_e2ee_fanout_from_transport(&targets, &envelope, &source),
+            vec![Err(WebRtcProviderError::TemporarilyUnavailable)]
+        );
+        assert!(media_rx.try_recv().is_err());
+        assert_eq!(
+            provider
+                .media_offer_cache
+                .lock()
+                .unwrap()
+                .get(&session_key(&destination)),
+            Some(&offer)
+        );
+        source.retire();
     }
 }
