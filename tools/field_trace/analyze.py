@@ -100,68 +100,127 @@ CONTEXT_REASON_BITS = ('notDirectMedia', 'screenSender', 'decisionGap', 'documen
 CONTINUITY_BITS = ('flowing', 'existing', 'trackOwned', 'localSpeechOk', 'remoteSpeechOk', 'wireOk', 'wireRawOk', 'deliveryOk', 'contextHold', 'narrowGap', 'constrainedSpeech', 'verifiedGap', 'constrainedHold', 'repairCurrent', 'concealmentOk', 'freshPlayout', 'receiveLossPressure', 'queuePressure', 'previousRouteTransition', 'repairMeasurementPause', 'repairPauseOwned', 'constrainedReturn')
 CAMERA_EVIDENCE_MASKS = {"cameraContextReasonMask", "cameraContinuityMask"}
 
-def summarize_camera_transition(rows):
-    """Existing typed events only, per fixture marker and endpoint clock.
+CAMERA_SCENARIOS = {"fixture-baseline", "relay-retire", "silent-uplink", "silent-downlink", "lost-sdp-reply", "https-isolation", "variable-network",
+                    "relay-sequence-udp", "relay-sequence-tcp", "relay-sequence-tls"}
+CAMERA_MEDIA_EVENTS = ("framePresented", "nativeFrameSealed", "nativeFrameOpened", "nativeFrameEnqueued")
 
-    This is not a frame-to-route proof, nor a substitute for the gap oracle.
-    """
-    result = []
-    active = None
-    media_events = ("framePresented", "nativeFrameSealed", "nativeFrameOpened", "nativeFrameEnqueued")
-    scenarios = {"relay-retire", "silent-uplink", "silent-downlink", "lost-sdp-reply", "https-isolation", "variable-network",
-                 "relay-sequence-udp", "relay-sequence-tcp", "relay-sequence-tls"}
 
-    def finish(end, complete):
-        nonlocal active
-        if len(result) < 4:
-            active["observedWindowMs"] = round(end - active.pop("start"), 3)
-            active["verifiedMarkerObserved"] = complete
-            active.pop("lastMedia")
-            result.append(active)
-        active = None
-
+def _camera_window(rows, start, end):
+    """One endpoint's bounded typed observations, never a causal frame proof."""
+    result = {"observedWindowMs": round(end-start, 3), "cameraDecisions": [], "omittedDecisions": 0,
+              "frameRequests": [], "omittedFrameRequests": 0, "mediaObservations": {}, "routeFrameProvenance": False}
     for row in rows:
         event, values, elapsed = row["event"], row["values"], row["elapsedMs"]
-        if event == "fixture-mark" and values["turn"] > 0 and values["scenario"] in scenarios:
-            if values["stage"] == "before":
-                if active is not None:
-                    finish(elapsed, False)
-                active = {"turn": values["turn"], "affectedEndpoint": values["affected"], "start": elapsed,
-                          "cameraDecisions": [], "omittedDecisions": 0, "frameRequests": [], "omittedFrameRequests": 0,
-                          "mediaObservations": {}, "lastMedia": {}, "routeFrameProvenance": False}
-            elif values["stage"] == "verified" and active is not None and active["turn"] == values["turn"]:
-                finish(elapsed, True)
+        if not start <= elapsed <= end:
             continue
-        if active is None:
-            continue
-        relative = round(elapsed - active["start"], 3)
+        relative = round(elapsed - start, 3)
         if event == "cameraDecision":
-            if len(active["cameraDecisions"]) < 48:
+            if len(result["cameraDecisions"]) < 48:
                 decision = {"atMs": relative, **{k: values.get(k) for k in ("tier", "reason", "action", "mode", "baseVeto")}}
                 if CAMERA_EVIDENCE_MASKS.issubset(values):
                     decision["contextReasons"] = [key for bit,key in enumerate(CONTEXT_REASON_BITS) if values["cameraContextReasonMask"] & (1 << bit)]
                     decision["continuityEvidence"] = {key: bool(values["cameraContinuityMask"] & (1 << bit)) for bit,key in enumerate(CONTINUITY_BITS)}
                     decision["measurements"] = {key: values.get(key) for key in ("bwe", "wire", "loss", "ratio", "concealment", "buffer")}
-                active["cameraDecisions"].append(decision)
+                result["cameraDecisions"].append(decision)
             else:
-                active["omittedDecisions"] += 1
+                result["omittedDecisions"] += 1
         elif event == "frameRequest":
-            if len(active["frameRequests"]) < 32:
-                active["frameRequests"].append({"atMs": relative, "notified": values.get("notified")})
+            if len(result["frameRequests"]) < 32:
+                result["frameRequests"].append({"atMs": relative, "notified": values.get("notified")})
             else:
-                active["omittedFrameRequests"] += 1
-        elif event in media_events and (event == "framePresented" or values.get("route") == "video"):
+                result["omittedFrameRequests"] += 1
+        elif event in CAMERA_MEDIA_EVENTS and (event == "framePresented" or values.get("route") == "video"):
             kind = event + ("Key" if values.get("frameType") == "key" else "")
-            data = active["mediaObservations"].setdefault(kind, {"count": 0, "firstMs": relative, "lastMs": relative, "maxObservedIntervalMs": None})
-            prior = active["lastMedia"].get(kind)
-            if prior is not None:
-                data["maxObservedIntervalMs"] = max(data["maxObservedIntervalMs"] or 0, round(relative - prior, 3))
-            active["lastMedia"][kind] = relative
-            data["count"] += 1
-            data["lastMs"] = relative
-    if active is not None:
-        finish(rows[-1]["elapsedMs"], False)
+            # Native enqueues have independent send/receive stalls. Keep the
+            # legacy combined count but also report each direction separately.
+            kinds = [kind]
+            if event == "nativeFrameEnqueued" and values.get("frameDirection") in {"send", "receive"}:
+                kinds.append(kind + ("Send" if values["frameDirection"] == "send" else "Receive"))
+            for k in kinds:
+                data = result["mediaObservations"].setdefault(k, {"count": 0, "firstMs": relative, "lastMs": relative,
+                    "maxObservedIntervalMs": None, "maxObservedIntervalBoundsMs": None})
+                if data["count"]:
+                    gap = round(relative - data["lastMs"], 3)
+                    if data["maxObservedIntervalMs"] is None or gap > data["maxObservedIntervalMs"]:
+                        data["maxObservedIntervalMs"] = gap
+                        data["maxObservedIntervalBoundsMs"] = [data["lastMs"], relative]
+                data["count"] += 1
+                data["lastMs"] = relative
     return result
+
+
+def summarize_camera_transition(rows):
+    """Existing typed events only, per fixture marker and endpoint clock."""
+    result = []
+    active = None
+    def finish(end, end_index, complete):
+        nonlocal active
+        if len(result) < 4:
+            turn, affected, start, start_index = active
+            result.append({"turn": turn, "affectedEndpoint": affected, "verifiedMarkerObserved": complete,
+                           **_camera_window(rows[start_index:end_index], start, end)})
+        active = None
+    for index, row in enumerate(rows):
+        event, values, elapsed = row["event"], row["values"], row["elapsedMs"]
+        if event != "fixture-mark" or values["turn"] == 0 or values["scenario"] not in CAMERA_SCENARIOS:
+            continue
+        if values["stage"] == "before":
+            if active is not None:
+                finish(elapsed, index, False)
+            active = (values["turn"], values["affected"], elapsed, index+1)
+        elif values["stage"] == "verified" and active is not None and active[0] == values["turn"]:
+            finish(elapsed, index, True)
+    if active is not None:
+        finish(rows[-1]["elapsedMs"], len(rows), False)
+    return result
+
+
+def summarize_camera_failure(rows):
+    """Preserve pre-failure context even when baseline continuity fails.
+
+    Use the existing failure marker, not a guessed time or the end of the
+    five-second diagnostic tail. Never join windows across distinct turns.
+    A failure marker is not a timestamp of the last decoded/rendered frame.
+    """
+    current = None
+    failure = None
+    tail_end = None
+    failure_index = None
+    tail_index = len(rows)
+    for index, row in enumerate(rows):
+        if row["event"] != "fixture-mark":
+            continue
+        v, at = row["values"], row["elapsedMs"]
+        if v["scenario"] in CAMERA_SCENARIOS:
+            if failure is not None:
+                return None  # The fixture ends after the failure tail.
+            if v["stage"] == "before":
+                current = {"turn": v["turn"], "scenario": v["scenario"], "start": at, "verified": None,
+                           "affected": v["affected"], "index": index+1}
+            elif v["stage"] == "verified" and current and (current["turn"], current["scenario"]) == (v["turn"], v["scenario"]):
+                current["verified"] = at
+        elif v["scenario"] == "failure-observation":
+            if not current or v["turn"] != current["turn"] or v["affected"] != current["affected"]:
+                return None
+            if v["stage"] == "before" and failure is None:
+                failure = at
+                failure_index = index
+            elif v["stage"] == "after" and failure is not None and tail_end is None:
+                tail_end = at
+                tail_index = index
+            else:
+                return None
+    if failure is None:
+        return None
+    start = max(current["start"], failure-4500)
+    observed_end = min(tail_end if tail_end is not None else rows[-1]["elapsedMs"], failure+5000)
+    return {"scope": "endpoint_clock_failure_marker_not_frame_provenance", "turn": current["turn"],
+            "scenario": current["scenario"], "affectedEndpoint": current["affected"],
+            "phase": "stable-observation" if current["verified"] is not None and current["verified"] <= failure else "unverified-recovery",
+            "failureMarkerAtMs": round(failure, 3), "preWindowStartMs": round(start, 3),
+            "beforeFailure": _camera_window(rows[current["index"]:failure_index], start, failure),
+            "afterFailure": _camera_window(rows[failure_index+1:tail_index], failure, observed_end),
+            "tailMarkerObserved": tail_end is not None, "causalQoeProven": False}
 
 
 def analyze(trace, manifest):
@@ -362,6 +421,7 @@ def analyze(trace, manifest):
             "observedTransformOverhead":dict(overhead),"uniqueOutboundVideoHeaderWindows":video_windows, "videoWireAvailability":wire_availability, "videoWireStates":dict(wire_states), "videoWireReportSamples":wire_census, "videoWireDeltaTotals":dict(wire_delta_totals),
             "restartPhases": summarize_restart_phases(rows, manifest),
             "cameraTransition": summarize_camera_transition(rows),
+            "cameraFailureContext": summarize_camera_failure(rows),
             "qoeProven": False}
 
 

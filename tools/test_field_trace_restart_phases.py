@@ -1,5 +1,5 @@
 import unittest
-from tools.field_trace.analyze import RESTART_STAGES, RESTART_TICK_KEYS, summarize_restart_phases, summarize_camera_transition
+from tools.field_trace.analyze import RESTART_STAGES, RESTART_TICK_KEYS, summarize_restart_phases, summarize_camera_transition, summarize_camera_failure
 
 
 class RestartPhaseTests(unittest.TestCase):
@@ -77,3 +77,53 @@ class RestartPhaseTests(unittest.TestCase):
         self.assertEqual(result["mediaObservations"]["nativeFrameSealedKey"]["firstMs"], 150)
         self.assertFalse(result["routeFrameProvenance"])
         self.assertNotIn("rendered", str(result["mediaObservations"]))
+
+    def test_baseline_failure_keeps_distinct_before_and_after_windows(self):
+        def mark(t, scenario, stage, turn=0):
+            return {"event":"fixture-mark", "elapsedMs":t, "values":{"turn":turn,"scenario":scenario,"stage":stage,"affected":False}}
+        def media(t, event, **values):
+            return {"event":event, "elapsedMs":t, "values":values}
+        rows = [mark(0,"fixture-baseline","before"), mark(1600,"fixture-baseline","verified"),
+                media(2000,"cameraDecision",tier=0,reason="route-owner",action="drop",mode="AUDIO_ONLY_LOCKED",baseVeto="camera-owner",cameraContinuityMask=0,cameraContextReasonMask=0),
+                media(2300,"framePresented",rendered=1), media(2881.6,"framePresented",rendered=2),
+                media(2910,"nativeFrameEnqueued",route="video",frameDirection="send"),
+                media(2950,"nativeFrameEnqueued",route="video",frameDirection="receive"),
+                media(3000,"nativeFrameEnqueued",route="video",frameDirection="send"),
+                mark(3100,"failure-observation","before"), media(3100,"cameraDecision",tier=1,reason="route-owner",action="hold",mode="BASE"),
+                media(3200,"framePresented",rendered=3), mark(8100,"failure-observation","after")]
+        self.assertEqual(summarize_camera_transition(rows),[])
+        result = summarize_camera_failure(rows)
+        self.assertEqual(result["turn"],0)
+        self.assertEqual(result["phase"],"stable-observation")
+        self.assertEqual(result["beforeFailure"]["cameraDecisions"][0]["tier"],0)
+        self.assertEqual(len(result["beforeFailure"]["cameraDecisions"]),1)
+        self.assertEqual(result["afterFailure"]["cameraDecisions"][0]["tier"],1)
+        evidence = result["beforeFailure"]["mediaObservations"]
+        self.assertEqual(evidence["framePresented"]["maxObservedIntervalMs"],581.6)
+        self.assertEqual(evidence["framePresented"]["maxObservedIntervalBoundsMs"],[2300,2881.6])
+        self.assertEqual(evidence["nativeFrameEnqueuedSend"]["maxObservedIntervalMs"],90)
+        self.assertIsNone(evidence["nativeFrameEnqueuedReceive"]["maxObservedIntervalMs"])
+        self.assertTrue(result["tailMarkerObserved"])
+        self.assertFalse(result["causalQoeProven"])
+        self.assertNotIn("rendered",str(result))
+        self.assertIsNone(summarize_camera_failure(rows[:8]))
+        self.assertIsNone(summarize_camera_failure(rows+[mark(8200,"relay-retire","before",1)]))
+        wrong_turn = rows[:8]+[mark(3100,"failure-observation","before",1)]
+        self.assertIsNone(summarize_camera_failure(wrong_turn))
+
+    def test_recovery_failure_pre_window_is_bounded_and_tail_incomplete(self):
+        def mark(t, scenario, stage, turn):
+            return {"event":"fixture-mark","elapsedMs":t,"values":{"turn":turn,"scenario":scenario,"stage":stage,"affected":True}}
+        rows = [mark(0,"fixture-baseline","before",0),mark(1000,"fixture-baseline","verified",0),
+                mark(2000,"relay-retire","before",1),
+                {"event":"framePresented","elapsedMs":3000,"values":{}},
+                {"event":"framePresented","elapsedMs":5501,"values":{}},
+                mark(10000,"failure-observation","before",1),
+                {"event":"framePresented","elapsedMs":12500,"values":{}}]
+        result=summarize_camera_failure(rows)
+        self.assertEqual(result["phase"],"unverified-recovery")
+        self.assertEqual(result["preWindowStartMs"],5500)
+        self.assertEqual(result["beforeFailure"]["mediaObservations"]["framePresented"]["count"],1)
+        self.assertEqual(result["beforeFailure"]["mediaObservations"]["framePresented"]["firstMs"],1)
+        self.assertFalse(result["tailMarkerObserved"])
+        self.assertEqual(result["afterFailure"]["observedWindowMs"],2500)
