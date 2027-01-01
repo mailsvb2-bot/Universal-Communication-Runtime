@@ -23,6 +23,9 @@ from urllib.request import Request, urlopen
 EMBEDDED = {
     "/client.html": "client.html",
     "/media_arbiter.js": "media_arbiter.js",
+    "/media_applier.js": "media_applier.js",
+    "/video_controller.js": "video_controller.js",
+    "/recovery_controller.js": "recovery_controller.js",
     "/webcodecs_pipeline.js": "webcodecs_pipeline.js",
     "/media_diagnostics.js": "media_diagnostics.js",
     "/webrtc_session.js": "webrtc_session.js",

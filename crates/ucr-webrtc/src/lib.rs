@@ -694,6 +694,7 @@ impl LiveWebRtcProvider {
                             worker_shutdown_notify,
                             e2ee_ingress,
                         ));
+                        runtime.shutdown_timeout(Duration::from_secs(2));
                     }
                     Err(_) => {
                         let _ = ready_tx.send(Err(WebRtcProviderError::TemporarilyUnavailable));
@@ -1522,12 +1523,40 @@ async fn run_live_webrtc_worker(
     commands.close();
     media_commands.close();
     audio_commands.close();
+    teardown_live_webrtc_worker(
+        &mut sessions,
+        &mut pending,
+        &mut controls,
+        deferred,
+        &mut control_rx,
+        &mut completed_rx,
+        LIVE_WEBRTC_CLOSE_WAIT,
+    )
+    .await;
+}
+
+async fn teardown_live_webrtc_worker(
+    sessions: &mut HashMap<String, LiveWebRtcSession>,
+    pending: &mut HashMap<String, PendingLiveCreate>,
+    controls: &mut HashMap<String, std::collections::VecDeque<LiveWebRtcCommand>>,
+    deferred: std::collections::VecDeque<LiveWebRtcCommand>,
+    control_rx: &mut tokio::sync::mpsc::Receiver<LiveControlOutcome>,
+    completed_rx: &mut tokio::sync::mpsc::Receiver<(String, LiveCreateOutcome)>,
+    wait: Duration,
+) {
     for command in deferred {
         reject_live_control(command);
     }
-    // Do not drop peers owned by an in-flight control task at runtime teardown.
+    // Do not drop peers owned by an in-flight control task at runtime teardown,
+    // but bound the wait so a wedged third-party control future cannot deadlock
+    // Drop::drop() -> worker.join() indefinitely.
     while !controls.is_empty() {
-        let Some((key, session)) = control_rx.recv().await else {
+        let Ok(Some((key, session))) = tokio::time::timeout(wait, control_rx.recv()).await else {
+            for (_, queue) in controls.drain() {
+                for command in queue {
+                    reject_live_control(command);
+                }
+            }
             break;
         };
         if let Some(queue) = controls.remove(&key) {
@@ -1536,20 +1565,21 @@ async fn run_live_webrtc_worker(
             }
         }
         if let Some(session) = session {
-            session.wait_for_media_idle().await;
+            let _ = tokio::time::timeout(wait, session.wait_for_media_idle()).await;
             let _ = bounded_peer_close(&session.peer_connection).await;
         }
     }
-    // Never abandon in-flight peers while tearing down the worker runtime.
-    // Each ICE gather is bounded; all completions are retired, never admitted.
+    // Never abandon in-flight peers while tearing down the worker runtime,
+    // bounded so a stuck ICE gather cannot hang Drop::drop() forever.
     while !pending.is_empty() {
-        let Some((key, outcome)) = completed_rx.recv().await else {
+        let Ok(Some((key, outcome))) = tokio::time::timeout(wait, completed_rx.recv()).await else {
+            pending.clear();
             break;
         };
-        complete_live_create(&mut sessions, &mut pending, key, outcome, true).await;
+        complete_live_create(sessions, pending, key, outcome, true).await;
     }
-    for (_, session) in sessions {
-        session.wait_for_media_idle().await;
+    for (_, session) in sessions.drain() {
+        let _ = tokio::time::timeout(wait, session.wait_for_media_idle()).await;
         let _ = bounded_peer_close(&session.peer_connection).await;
     }
 }
@@ -1804,7 +1834,12 @@ async fn handle_live_restart(
                 let _ = reply.send(Err(WebRtcProviderError::TemporarilyUnavailable));
                 return;
             }
-            restart_live_peer_connection(&session.peer_connection, &config, deadline).await
+            tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                restart_live_peer_connection(&session.peer_connection, &config, deadline),
+            )
+            .await
+            .unwrap_or(Err(WebRtcProviderError::TemporarilyUnavailable))
         }
         None => Err(WebRtcProviderError::SessionUnavailable),
     };
@@ -1921,8 +1956,12 @@ async fn handle_live_remote_description(
                     Ok(())
                 } else {
                     session.acknowledged_answer = None;
-                    let result =
-                        set_engine_remote_description(&session.peer_connection, &description).await;
+                    let result = tokio::time::timeout(
+                        deadline.saturating_duration_since(Instant::now()),
+                        set_engine_remote_description(&session.peer_connection, &description),
+                    )
+                    .await
+                    .unwrap_or(Err(WebRtcProviderError::TemporarilyUnavailable));
                     if result.is_ok() && scoped_answer {
                         session.acknowledged_answer = Some(description);
                     }
@@ -1958,7 +1997,12 @@ async fn handle_live_remote_candidate(
             if command_expired(deadline) {
                 Err(WebRtcProviderError::TemporarilyUnavailable)
             } else {
-                add_engine_remote_candidate(&session.peer_connection, &candidate).await
+                tokio::time::timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    add_engine_remote_candidate(&session.peer_connection, &candidate),
+                )
+                .await
+                .unwrap_or(Err(WebRtcProviderError::TemporarilyUnavailable))
             }
         }
         None => Err(WebRtcProviderError::SessionUnavailable),
@@ -2051,8 +2095,22 @@ async fn handle_live_close(
             // The matching Close signal interrupts any in-flight send. Wait
             // for that session's lane before draining accepted ciphertext.
             // No new send can be admitted while the worker handles Close.
+            let drain_deadline = deadline
+                .checked_sub(LIVE_WEBRTC_CLOSE_WAIT)
+                .unwrap_or(deadline);
             let drained = match session.e2ee_channel.as_ref() {
-                Some(channel) => channel.lock().await.drain_before_close(deadline).await,
+                Some(channel) => tokio::time::timeout(
+                    drain_deadline.saturating_duration_since(Instant::now()),
+                    async {
+                        channel
+                            .lock()
+                            .await
+                            .drain_before_close(drain_deadline)
+                            .await
+                    },
+                )
+                .await
+                .unwrap_or(Err(WebRtcProviderError::TemporarilyUnavailable)),
                 None => Ok(()),
             };
             let closed = bounded_peer_close(&session.peer_connection).await;
@@ -4262,5 +4320,48 @@ mod tests {
             provider.create_session(&config),
             Err(WebRtcProviderError::TemporarilyUnavailable)
         );
+    }
+    #[test]
+    fn worker_teardown_bounds_stalled_control_and_rejects_queued_commands() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut sessions = HashMap::new();
+            let mut pending = HashMap::new();
+            let mut controls = HashMap::new();
+            let (reply_tx, reply_rx) = std_mpsc::channel();
+            let sid = SessionId::from_opaque(OpaqueId::new("stalled-session").unwrap());
+            let mut queue = std::collections::VecDeque::new();
+            queue.push_back(LiveWebRtcCommand::GetOfferId {
+                session_id: sid,
+                deadline: Instant::now() + Duration::from_secs(5),
+                reply: reply_tx,
+            });
+            controls.insert("stalled-session".to_owned(), queue);
+            let (_control_tx, mut control_rx) = tokio::sync::mpsc::channel(4);
+            let (_completed_tx, mut completed_rx) = tokio::sync::mpsc::channel(4);
+            let started = Instant::now();
+            teardown_live_webrtc_worker(
+                &mut sessions,
+                &mut pending,
+                &mut controls,
+                std::collections::VecDeque::new(),
+                &mut control_rx,
+                &mut completed_rx,
+                Duration::from_millis(50),
+            )
+            .await;
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "stalled control teardown must exit promptly"
+            );
+            assert!(controls.is_empty());
+            assert_eq!(
+                reply_rx.recv().unwrap(),
+                Err(WebRtcProviderError::TemporarilyUnavailable)
+            );
+        });
     }
 }

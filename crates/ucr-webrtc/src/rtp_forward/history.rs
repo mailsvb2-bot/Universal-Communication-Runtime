@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Weak, atomic::Ordering},
+    sync::{Arc, Mutex, Weak, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -17,7 +17,7 @@ use super::{
     RTP_VIDEO_GAP_SEQS, RTP_VIDEO_LATE_PACKETS, RTP_VIDEO_TWCC_REPAIR_MAX_AGE_MS,
     RTP_VISUAL_REPAIR_BATCH_TIMEOUT, RtpEndpoint, RtpRepairCounters, RtpRouteKind, RtpWriteOutcome,
     SubscriberWritePolicy, authorize_packet_egress, charge_route, endpoint_is_current,
-    feedback::{extend_sequence, subscriber_loss_at_least},
+    feedback::{extend_sequence, subscriber_loss_at_least, subscriber_loss_at_least_for_stamp},
     now_ms, request_keyframe, route_allowed,
     twcc::{TWCC_TTL_MS, TwccEntry, write_subscriber_rtp},
 };
@@ -307,6 +307,10 @@ pub(super) struct PacketHistory {
     // alone must never certify a padding interval from a different cycle.
     recorded_highest: Option<u32>,
     last_twcc_audio_repair_at: Option<u64>,
+    live_bytes_window: VecDeque<(u64, usize)>,
+    live_bytes_total: usize,
+    repair_bytes_window: VecDeque<(u64, usize)>,
+    repair_bytes_total: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -334,6 +338,7 @@ pub(super) struct SentPacket {
     pub(super) packet: webrtc::rtp::packet::Packet,
     pub(super) sent_at: u64,
     resent_at: u64,
+    resent_count: u8,
     /// The logical feedback epoch in which these media bytes actually left
     /// the subscriber leg. Merely accepted/unbound writes prove no epoch.
     pub(super) transmitted_epoch: Option<(u64, u64)>,
@@ -544,6 +549,20 @@ const RTP_MISSING_TRACKED: usize = 256;
 pub(super) const RTP_UNRECOVERABLE_AFTER_MS: u64 = 350;
 /// Never resend the same packet more often than this (duplicate NACKs).
 pub(super) const RTP_RESEND_GAP_MS: u64 = 20;
+/// Audio packets older than this are past the receiver playout horizon;
+/// resending them cannot be played out and only starves live speech.
+pub(super) const RTP_AUDIO_REPAIR_MAX_AGE_MS: u64 = 350;
+/// Bound per-packet audio retransmissions to prevent NACK amplification storms
+/// during severe bandwidth collapse while still repairing single-RTT bursts.
+pub(super) const RTP_AUDIO_MAX_RESENDS: u8 = 1;
+/// Rolling window for per-subscriber audio repair byte budgeting.
+pub(super) const RTP_AUDIO_REPAIR_WINDOW_MS: u64 = 1_000;
+/// Subscriber-reported audio loss threshold (38/256 ≈ 14.8%) indicating a
+/// saturated downlink where resending old audio evicts fresh live speech.
+pub(super) const RTP_AUDIO_REPAIR_CONGESTED_LOSS_FRACTION: u8 = 38;
+/// Minimum uncongested audio repair budget so a single dropped packet during
+/// low-rate speech (e.g. 60 ms ptime) remains repairable when not congested.
+pub(super) const RTP_AUDIO_REPAIR_MIN_BUDGET_BYTES: usize = 300;
 
 impl PacketHistory {
     pub(super) fn new() -> Self {
@@ -566,6 +585,10 @@ impl PacketHistory {
             retired_receiver_end: None,
             recorded_highest: None,
             last_twcc_audio_repair_at: None,
+            live_bytes_window: VecDeque::new(),
+            live_bytes_total: 0,
+            repair_bytes_window: VecDeque::new(),
+            repair_bytes_total: 0,
         }
     }
 
@@ -894,10 +917,61 @@ impl PacketHistory {
             packet: packet.clone(),
             sent_at: now,
             resent_at: 0,
+            resent_count: 0,
             transmitted_epoch: transmitted_epoch.or(previous_epoch),
         });
+        if !packet.payload.is_empty() {
+            self.record_live_bytes(now, packet.marshal_size());
+        }
         self.missing.remove(&seq);
         self.escalated_missing.remove(&seq);
+    }
+
+    fn prune_byte_windows(&mut self, now: u64) {
+        while let Some(&(at, bytes)) = self.live_bytes_window.front() {
+            if now.saturating_sub(at) > RTP_AUDIO_REPAIR_WINDOW_MS {
+                self.live_bytes_window.pop_front();
+                self.live_bytes_total = self.live_bytes_total.saturating_sub(bytes);
+            } else {
+                break;
+            }
+        }
+        while let Some(&(at, bytes)) = self.repair_bytes_window.front() {
+            if now.saturating_sub(at) > RTP_AUDIO_REPAIR_WINDOW_MS {
+                self.repair_bytes_window.pop_front();
+                self.repair_bytes_total = self.repair_bytes_total.saturating_sub(bytes);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record_live_bytes(&mut self, now: u64, bytes: usize) {
+        self.prune_byte_windows(now);
+        self.live_bytes_window.push_back((now, bytes));
+        self.live_bytes_total = self.live_bytes_total.saturating_add(bytes);
+    }
+
+    fn audio_repair_budget_allows(
+        &mut self,
+        now: u64,
+        packet_bytes: usize,
+        downlink_congested: bool,
+    ) -> bool {
+        if downlink_congested {
+            return false;
+        }
+        self.prune_byte_windows(now);
+        // Cap audio repair to at most 20% of trailing 1s live audio bytes on
+        // this subscriber leg (with a single-packet floor when uncongested).
+        let cap = (self.live_bytes_total / 5).max(RTP_AUDIO_REPAIR_MIN_BUDGET_BYTES);
+        self.repair_bytes_total.saturating_add(packet_bytes) <= cap
+    }
+
+    fn charge_audio_repair_bytes(&mut self, now: u64, packet_bytes: usize) {
+        self.prune_byte_windows(now);
+        self.repair_bytes_window.push_back((now, packet_bytes));
+        self.repair_bytes_total = self.repair_bytes_total.saturating_add(packet_bytes);
     }
 
     fn proactive_slot(
@@ -1153,6 +1227,7 @@ impl PacketHistory {
         &mut self,
         row: &TwccEntry,
         now: u64,
+        downlink_congested: bool,
     ) -> Option<webrtc::rtp::packet::Packet> {
         if row.kind != RtpRouteKind::Audio
             || !row.nonempty
@@ -1181,9 +1256,18 @@ impl PacketHistory {
         {
             return None;
         }
-        sent.resent_at = now.max(1); // shared ordinary NACK cooldown
+        let wire_bytes = sent.packet.marshal_size();
+        let cloned = sent.packet.clone();
+        if !self.audio_repair_budget_allows(now, wire_bytes, downlink_congested) {
+            return None;
+        }
+        if let Some(sent) = self.slots[usize::from(row.rtp_seq) % RTP_HISTORY_SLOTS].as_mut() {
+            sent.resent_at = now.max(1); // shared ordinary NACK cooldown
+            sent.resent_count = sent.resent_count.saturating_add(1);
+        }
+        self.charge_audio_repair_bytes(now, wire_bytes);
         self.last_twcc_audio_repair_at = Some(now);
-        Some(sent.packet.clone())
+        Some(cloned)
     }
 
     /// Bounded early video repair selected from the exact same history slot and
@@ -1225,17 +1309,53 @@ impl PacketHistory {
     }
 
     /// Packets to resend now, and whether an unrecoverable gap needs a keyframe.
+    #[cfg(test)]
     pub(super) fn answer_nack(
         &mut self,
         seqs: &[u16],
         now: u64,
         subscriber_restart: u64,
     ) -> (Vec<webrtc::rtp::packet::Packet>, bool, RtpRepairCounters) {
+        self.answer_nack_for_kind(RtpRouteKind::Video, seqs, now, subscriber_restart)
+    }
+
+    /// Kind-aware NACK selection. Audio repair is bounded by playout horizon
+    /// and per-packet resend limit so severe bandwidth collapse cannot trigger
+    /// an unbounded audio NACK amplification storm that starves live speech.
+    #[cfg(test)]
+    pub(super) fn answer_nack_for_kind(
+        &mut self,
+        kind: RtpRouteKind,
+        seqs: &[u16],
+        now: u64,
+        subscriber_restart: u64,
+    ) -> (Vec<webrtc::rtp::packet::Packet>, bool, RtpRepairCounters) {
+        self.answer_nack_for_kind_with_congestion(kind, seqs, now, subscriber_restart, false)
+    }
+
+    pub(super) fn answer_nack_for_kind_with_congestion(
+        &mut self,
+        kind: RtpRouteKind,
+        seqs: &[u16],
+        now: u64,
+        subscriber_restart: u64,
+        downlink_congested: bool,
+    ) -> (Vec<webrtc::rtp::packet::Packet>, bool, RtpRepairCounters) {
+        enum Action {
+            Expired,
+            DeferredBudget,
+            Cooldown,
+            ResendAudio(webrtc::rtp::packet::Packet, usize),
+            ResendVideo(webrtc::rtp::packet::Packet),
+            Padding,
+            Missing,
+        }
         let mut resend = Vec::new();
         let mut refresh = false;
         let mut counts = RtpRepairCounters::default();
         for &seq in seqs {
-            match &mut self.slots[usize::from(seq) % RTP_HISTORY_SLOTS] {
+            let slot_idx = usize::from(seq) % RTP_HISTORY_SLOTS;
+            let action = match &mut self.slots[slot_idx] {
                 Some(sent) if sent.packet.header.sequence_number == seq => {
                     // When only the subscriber lost its route, the SFU kept
                     // sending. Do not rewind its SRTP index or flood the new
@@ -1245,24 +1365,63 @@ impl PacketHistory {
                     if sent.sent_at < subscriber_restart
                         && now.saturating_sub(sent.sent_at) >= 1_000
                     {
-                        counts.expired_previous_path += 1;
-                        if self.expired_repair_at != subscriber_restart {
-                            self.expired_repair_at = subscriber_restart;
-                            refresh = true;
-                        }
+                        Action::Expired
+                    } else if kind == RtpRouteKind::Audio
+                        && (now.saturating_sub(sent.sent_at) > RTP_AUDIO_REPAIR_MAX_AGE_MS
+                            || sent.resent_count >= RTP_AUDIO_MAX_RESENDS)
+                    {
+                        Action::DeferredBudget
                     } else if now.saturating_sub(sent.resent_at) >= RTP_RESEND_GAP_MS {
-                        sent.resent_at = now;
-                        resend.push(sent.packet.clone());
-                        counts.selected += 1;
+                        if kind == RtpRouteKind::Audio {
+                            Action::ResendAudio(sent.packet.clone(), sent.packet.marshal_size())
+                        } else {
+                            sent.resent_at = now;
+                            sent.resent_count = sent.resent_count.saturating_add(1);
+                            Action::ResendVideo(sent.packet.clone())
+                        }
                     } else {
-                        counts.cooldown += 1;
+                        Action::Cooldown
                     }
                 }
-                _ if self.padding_gaps[usize::from(seq) % RTP_HISTORY_SLOTS] == Some(seq) => {
+                _ if self.padding_gaps[slot_idx] == Some(seq) => Action::Padding,
+                _ => Action::Missing,
+            };
+            match action {
+                Action::Expired => {
+                    counts.expired_previous_path += 1;
+                    if self.expired_repair_at != subscriber_restart {
+                        self.expired_repair_at = subscriber_restart;
+                        refresh = true;
+                    }
+                }
+                Action::DeferredBudget => {
+                    counts.deferred_budget += 1;
+                }
+                Action::Cooldown => {
+                    counts.cooldown += 1;
+                }
+                Action::ResendAudio(packet, wire_bytes) => {
+                    if self.audio_repair_budget_allows(now, wire_bytes, downlink_congested) {
+                        if let Some(sent) = self.slots[slot_idx].as_mut() {
+                            sent.resent_at = now;
+                            sent.resent_count = sent.resent_count.saturating_add(1);
+                        }
+                        self.charge_audio_repair_bytes(now, wire_bytes);
+                        resend.push(packet);
+                        counts.selected += 1;
+                    } else {
+                        counts.deferred_budget += 1;
+                    }
+                }
+                Action::ResendVideo(packet) => {
+                    resend.push(packet);
+                    counts.selected += 1;
+                }
+                Action::Padding => {
                     // Lost padding probe: nothing to decode, never a keyframe.
                     counts.padding += 1;
                 }
-                _ => {
+                Action::Missing => {
                     counts.history_miss += 1;
                     if self.missing.len() < RTP_MISSING_TRACKED
                         && self
@@ -1312,69 +1471,79 @@ pub(super) async fn receive_with_video_repair<T>(
     }
 }
 
-/// NACK selection, charging and repair stay within one continuous feedback epoch.
-pub(super) async fn serve_subscriber_nack(
+fn audio_downlink_congested(
     kind: RtpRouteKind,
-    nack: &TransportLayerNack,
+    source: (&str, &Arc<RtpEndpoint>),
+    recipient: (&str, &Arc<RtpEndpoint>),
+    stamp: LegStamp,
+    now: u64,
+) -> bool {
+    kind == RtpRouteKind::Audio
+        && subscriber_loss_at_least_for_stamp(
+            source,
+            recipient,
+            kind,
+            stamp,
+            RTP_AUDIO_REPAIR_CONGESTED_LOSS_FRACTION,
+            now,
+        )
+}
+
+type AudioNackLeg = (String, Arc<RtpEndpoint>, LegStamp);
+
+enum AudioNackSnapshot {
+    Poisoned,
+    Leg(Option<AudioNackLeg>),
+}
+
+/// Snapshot the audio publisher and stamp, then drop the history lock before
+/// reading publisher loss. `Poisoned` means the history mutex was poisoned.
+fn snapshot_audio_nack_leg(
+    kind: RtpRouteKind,
+    history: &Mutex<PacketHistory>,
     subscriber: &str,
     endpoint: &Arc<RtpEndpoint>,
-    rtcp_arrived_at: u64,
-) {
-    let seqs: Vec<u16> = nack
-        .nacks
-        .iter()
-        .flat_map(webrtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair::packet_list)
-        .collect();
-    RTP_SUBSCRIBER_NACKED.fetch_add(seqs.len() as u64, Ordering::Relaxed);
-    let (history, _) = endpoint.outbound(kind);
-    let mut uplink_misses: Vec<u16> = Vec::new();
-    let ((resend, unrecoverable, counts), source, stamp) = match history.lock() {
-        Ok(mut history) => {
-            let source = history.publisher(endpoint);
-            if let Some((id, owner)) = source.as_ref()
-                && route_allowed(id, owner, subscriber, endpoint, kind)
-            {
-                let stamp = history.stamp(owner, endpoint);
-                let restart = endpoint.last_ice_restart_ms.load(Ordering::Relaxed);
-                if kind.is_video() {
-                    history.note_nack_epoch(stamp.epoch);
-                }
-                if kind == RtpRouteKind::Video && endpoint.twcc.is_some() {
-                    history.note_video_nack_timing(&seqs, stamp.epoch, rtcp_arrived_at);
-                }
-                let repair = history.answer_nack(&seqs, now_ms(), restart);
-                // Subscriber video NACKs the SFU cannot answer because the
-                // packet never arrived from the publisher: translate the
-                // subscriber-leg sequence back into the current publisher
-                // stream numbering. Padding gaps are excluded.
-                if kind == RtpRouteKind::Video && repair.2.history_miss > 0 {
-                    for &seq in &seqs {
-                        let slot = usize::from(seq) % RTP_HISTORY_SLOTS;
-                        let stored = matches!(&history.slots[slot], Some(sent) if sent.packet.header.sequence_number == seq);
-                        let padding = history.padding_gaps[slot] == Some(seq);
-                        if !stored
-                            && !padding
-                            && let Some(publisher_seq) = history.numbering.unmap_seq(seq)
-                        {
-                            uplink_misses.push(publisher_seq);
-                        }
-                    }
-                }
-                if repair.1 && kind.is_video() {
-                    // Keep this evidence pending if the PLI is
-                    // throttled or fails while the route recovers.
-                    history.reference_pending = true;
-                }
-                (repair, source, stamp)
-            } else {
-                history.reset_keep_numbering();
-                return;
-            }
-        }
-        Err(_) => return,
+) -> AudioNackSnapshot {
+    if kind != RtpRouteKind::Audio {
+        return AudioNackSnapshot::Leg(None);
+    }
+    let Ok(history) = history.lock() else {
+        return AudioNackSnapshot::Poisoned;
     };
-    let flow = &endpoint.flow[kind.index()].repair;
-    flow.record_selection(counts);
+    AudioNackSnapshot::Leg(history.publisher(endpoint).and_then(|(id, owner)| {
+        route_allowed(&id, &owner, subscriber, endpoint, kind).then(|| {
+            let stamp = history.stamp(&owner, endpoint);
+            (id, owner, stamp)
+        })
+    }))
+}
+
+fn collect_uplink_video_nack_misses(history: &PacketHistory, seqs: &[u16]) -> Vec<u16> {
+    let mut uplink_misses = Vec::new();
+    for &seq in seqs {
+        let slot = usize::from(seq) % RTP_HISTORY_SLOTS;
+        let stored =
+            matches!(&history.slots[slot], Some(sent) if sent.packet.header.sequence_number == seq);
+        let padding = history.padding_gaps[slot] == Some(seq);
+        if !stored
+            && !padding
+            && let Some(publisher_seq) = history.numbering.unmap_seq(seq)
+        {
+            uplink_misses.push(publisher_seq);
+        }
+    }
+    uplink_misses
+}
+
+async fn write_selected_nack_repairs(
+    kind: RtpRouteKind,
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    source: Option<&(String, Arc<RtpEndpoint>)>,
+    stamp: LegStamp,
+    resend: Vec<webrtc::rtp::packet::Packet>,
+    flow: &super::RepairFlow,
+) {
     let deadline = kind
         .is_video()
         .then(|| tokio::time::Instant::now() + RTP_VISUAL_REPAIR_BATCH_TIMEOUT);
@@ -1388,7 +1557,7 @@ pub(super) async fn serve_subscriber_nack(
                 .fetch_add(1 + resend.len() as u64, Ordering::Relaxed);
             break;
         }
-        let Some((id, owner)) = source.as_ref() else {
+        let Some((id, owner)) = source else {
             break;
         };
         if write_subscriber_repair(
@@ -1406,6 +1575,110 @@ pub(super) async fn serve_subscriber_nack(
             break;
         }
     }
+}
+
+fn audio_nack_repair_congested(
+    kind: RtpRouteKind,
+    snapshot: Option<&AudioNackLeg>,
+    congested_snapshot: bool,
+    id: &str,
+    owner: &Arc<RtpEndpoint>,
+    stamp: LegStamp,
+) -> bool {
+    kind == RtpRouteKind::Audio
+        && snapshot.is_none_or(|(pid, powner, pstamp)| {
+            pid != id || !Arc::ptr_eq(powner, owner) || *pstamp != stamp || congested_snapshot
+        })
+}
+
+/// NACK selection, charging and repair stay within one continuous feedback epoch.
+pub(super) async fn serve_subscriber_nack(
+    kind: RtpRouteKind,
+    nack: &TransportLayerNack,
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    rtcp_arrived_at: u64,
+) {
+    let seqs: Vec<u16> = nack
+        .nacks
+        .iter()
+        .flat_map(webrtc::rtcp::transport_feedbacks::transport_layer_nack::NackPair::packet_list)
+        .collect();
+    RTP_SUBSCRIBER_NACKED.fetch_add(seqs.len() as u64, Ordering::Relaxed);
+    let (history, _) = endpoint.outbound(kind);
+    // Publisher loss and subscriber history are also taken by
+    // `transmitted_audio_provenance`, in loss-then-history order. Snapshot the
+    // audio leg, drop the history lock, then read congestion so NACK handling
+    // cannot invert that order.
+    let AudioNackSnapshot::Leg(audio_congestion) =
+        snapshot_audio_nack_leg(kind, history, subscriber, endpoint)
+    else {
+        return;
+    };
+    let congested_snapshot = audio_congestion.as_ref().is_some_and(|(id, owner, stamp)| {
+        audio_downlink_congested(kind, (id, owner), (subscriber, endpoint), *stamp, now_ms())
+    });
+    let mut uplink_misses: Vec<u16> = Vec::new();
+    let ((resend, unrecoverable, counts), source, stamp) = match history.lock() {
+        Ok(mut history) => {
+            let source = history.publisher(endpoint);
+            if let Some((id, owner)) = source.as_ref()
+                && route_allowed(id, owner, subscriber, endpoint, kind)
+            {
+                let stamp = history.stamp(owner, endpoint);
+                let restart = endpoint.last_ice_restart_ms.load(Ordering::Relaxed);
+                if kind.is_video() {
+                    history.note_nack_epoch(stamp.epoch);
+                }
+                if kind == RtpRouteKind::Video && endpoint.twcc.is_some() {
+                    history.note_video_nack_timing(&seqs, stamp.epoch, rtcp_arrived_at);
+                }
+                let now = now_ms();
+                // A stamp or publisher change between the snapshot and this
+                // lock means the congestion read is stale. Fail closed so
+                // audio repair cannot outrun a congested subscriber.
+                let congested = audio_nack_repair_congested(
+                    kind,
+                    audio_congestion.as_ref(),
+                    congested_snapshot,
+                    id,
+                    owner,
+                    stamp,
+                );
+                let repair = history
+                    .answer_nack_for_kind_with_congestion(kind, &seqs, now, restart, congested);
+                // Subscriber video NACKs the SFU cannot answer because the
+                // packet never arrived from the publisher: translate the
+                // subscriber-leg sequence back into the current publisher
+                // stream numbering. Padding gaps are excluded.
+                if kind == RtpRouteKind::Video && repair.2.history_miss > 0 {
+                    uplink_misses = collect_uplink_video_nack_misses(&history, &seqs);
+                }
+                if repair.1 && kind.is_video() {
+                    // Keep this evidence pending if the PLI is
+                    // throttled or fails while the route recovers.
+                    history.reference_pending = true;
+                }
+                (repair, source, stamp)
+            } else {
+                history.reset_keep_numbering();
+                return;
+            }
+        }
+        Err(_) => return,
+    };
+    let flow = &endpoint.flow[kind.index()].repair;
+    flow.record_selection(counts);
+    write_selected_nack_repairs(
+        kind,
+        subscriber,
+        endpoint,
+        source.as_ref(),
+        stamp,
+        resend,
+        flow,
+    )
+    .await;
     if !uplink_misses.is_empty()
         && let Some((_, owner)) = source.as_ref()
         && endpoint_is_current(subscriber, endpoint)

@@ -270,9 +270,9 @@ await check("A hidden and visible camera between stats windows must not reuse a 
 });
 
 await check("TCP restart must pay the actual frame and repair ledger, not the former fixed 32k estimate",async()=>{
-  // 106.4k speech + 24k picture + 12.8k frame envelopes + 4k
-  // repair reserve = 147.2k at the existing 80% admission share.
-  for(const [bwe,expected] of [[180000,false],[183999,false],[184000,true],[190000,true],[235000,true],[275000,true],[315000,true]]){
+  // TURN/TCP IPv4 (98 B transport): 126.4k speech + 24k picture + 12.8k frame envelopes + 4k
+  // repair reserve = 167.2k at the existing 80% admission share (exact boundary = 209,000 bps).
+  for(const [bwe,expected] of [[205000,false],[208999,false],[209000,true],[215000,true],[260000,true],[300000,true],[340000,true]]){
     const s=await pausedTcpCamera(),h=H(s),voice=h.quality.audioCapBps;
     s.bwe=bwe;
     await s.step(1);
@@ -291,7 +291,7 @@ await check("TCP restart must pay the actual frame and repair ledger, not the fo
     assert.equal(wire.fits,true,String(bwe));
     assert.equal(wire.requiredBps,wire.voiceBps+wire.payloadBps+wire.framingBps+wire.repairReserveBps);
     assert.ok(wire.headroomBps>=0,String(bwe));
-    if(bwe===184000){assert.equal(proof.visualPlanMode,"verified-tcp-return");assert.equal(wire.headroomBps,0);}
+    if(bwe===209000){assert.equal(proof.visualPlanMode,"verified-tcp-return");assert.equal(wire.headroomBps,0);}
   }
 });
 
@@ -1609,7 +1609,7 @@ await check("a transient BWE dip followed by 160k never enters the 30/60 second 
   const s = await flowingCamera();
   await s.step(1, st => { st.bwe = 97525; });
   for (let second = 1; second <= 110; second++) {
-    await s.step(1, st => { st.bwe = 160000; });
+    await s.step(1, st => { st.bwe = 172000; });
     assert.equal(s.cameraActive, true, 'camera off at second ' + second);
     assert.equal(H(s).quality.videoCapBps, 24000);
     assert.equal(H(s).quality.videoProbe, false);
@@ -1625,7 +1625,7 @@ await check("sustained shortage stops video; only fresh same-path proof restores
     if (mode === "foreign") s.pc.getSenders()[1].track = { ...s.camera };
     if (mode === "stale") s.reportTimestamp = s.now;
     await s.step(3, st => {
-      st.bwe = mode === "too-low" ? 140000 : 160000;
+      st.bwe = mode === "too-low" ? 140000 : 172000;
       if (mode === "queue") st.jbMsPerTick = 400;
       if (mode === "loss") { st.remoteLoss = .2; st.remoteLost += 10; }
     });
@@ -2056,7 +2056,19 @@ await check("R21 mixed publisher suffix may anchor one later direct rounding win
     await s.step(1,tick);
     const q=H(s).quality,keep=mode==="live";
     assert.equal(q.cameraArbiter.pooledDelivery,keep,mode+JSON.stringify(q.cameraArbiter));
-    if(mode==="bad-suffix")assert.equal(q.cameraArbiter.reason,"motion-sample","healthy local playout is not a local speech veto");
+    if(mode==="bad-suffix"){
+      assert.equal(q.cameraArbiter.baseVeto,"motion-sample","healthy local playout is not a local speech veto");
+      assert.equal(q.target,1,"34/38 is within the N=38 2-sigma bound and keeps the flowing base camera");
+      assert.equal(q.videoCapBps,24000,"34/38 keeps the 24k base cap");
+      assert.equal(q.cameraArbiter.reason,"hold-non-congestive-loss","34/38 is held as non-congestive loss");
+      assert.equal(q.cameraArbiter.action,"hold","34/38 hold is reported as hold");
+    }
+    if(mode==="deficit"){
+      assert.equal(q.cameraArbiter.reason,"motion-sample","statistically significant 33/38 deficit drops with motion-sample");
+      assert.equal(q.target,0,"statistically significant 33/38 deficit drops the camera");
+      assert.equal(q.videoCapBps,0,"statistically significant 33/38 deficit clears the camera cap");
+      assert.equal(q.cameraArbiter.action,"drop","statistically significant 33/38 deficit is reported as drop");
+    }
     if(keep){
       assert.equal(q.videoCapBps,24000);
       assert.equal(q.cameraArbiter.speechCarriesBase,false);
@@ -2538,7 +2550,7 @@ await check("ICE consent preserves an earned repair cadence without raising bitr
       st.remoteLoss=phase>=2?10/256:0;
       if(phase>=2)st.remoteLost+=2;
       st.concealed+=700;
-      st.bwe=phase===1&&mode==="low"||phase===2&&mode==="wire"?190000:280792;
+      st.bwe=phase===1&&mode==="low"||phase===2&&mode==="wire"?202000:280792;
       if(phase===2&&mode==="video")st.videoLoss=25/256;
       if(phase===2&&mode==="queue")st.jbMsPerTick=350;
     };
@@ -2930,7 +2942,7 @@ await check("R21 verified restart with narrow measured wire: pay for a smaller e
     const stats=s.pc.getStats;
     s.pc.getStats=async()=>{const r=await stats();if(phase&&mode==="changed-sender")r.get("ov").id="different";return r;};
     const edge=st=>{
-      st.pair="in-progress";st.bwe=mode==="too-narrow"?120000:174000;st.remoteLoss=mode==="remote-harm"?25/256:17/256;
+      st.pair="in-progress";st.bwe=mode==="too-narrow"?120000:186000;st.remoteLoss=mode==="remote-harm"?25/256:17/256;
       st.remoteLost+=3;st.reportTimestamp=st.now;st.localLost=(st.localLost||0)+3;st.aIn-=3;
       st.concealed+=2400;s.e2ee.openedVideo+=8;st.videoLoss=0;
       if(mode==="queue")st.jbMsPerTick=350;
@@ -2974,7 +2986,7 @@ await check("R21 a previously live wire-paused camera can regain a fully priced 
     assert.equal(H(s).quality.target,0,mode+" 40k cannot pay for camera");
     await s.step(3,st=>{lossy(st);st.bwe=59000;st.sendPackets=17;st.plainPacket=180;st.remote={type:"offer",sdp:OFFER.replace("a=fmtp:111", "a=ptime:60\r\na=fmtp:111")};});
     assert.equal(H(s).quality.target,0,mode+" 59k cannot pay for complete camera ledger");
-    await s.step(1,st=>{lossy(st);st.bwe=101000;});
+    await s.step(1,st=>{lossy(st);st.bwe=105000;});
     assert.equal(H(s).quality.target,0,mode+" one current budget window is not a new admission");
     if(mode==="new-sender"){
       const stats=s.pc.getStats;s.pc.getStats=async()=>{const r=await stats();r.get("ov").id="different";return r;};
@@ -2984,7 +2996,7 @@ await check("R21 a previously live wire-paused camera can regain a fully priced 
       await s.c.window.__ucrApplyNativeCameraIntent();intent=true;await s.c.window.__ucrApplyNativeCameraIntent();
     }
     stale=mode==="stale";deficit=mode==="deficit";if(mode==="publisher-change")generation=2n;
-    await s.step(1,st=>{lossy(st);st.bwe=mode==="no-wire"||mode==="one-window"?59000:106000;if(mode==="queue")st.jbMsPerTick=350;});
+    await s.step(1,st=>{lossy(st);st.bwe=mode==="no-wire"||mode==="one-window"?59000:110000;if(mode==="queue")st.jbMsPerTick=350;});
     const q=H(s).quality;
     if(mode==="live"){
       assert.equal(q.target,1,"two verified budget windows restore owned camera: "+JSON.stringify(q.cameraArbiter));
@@ -3042,7 +3054,7 @@ await check("R21 an admitted clean residual picture must not fall through the 24
     publisherMotion:{sent:38,received:38,since:s.now-800,at:s.now-40}});
   await s.c.window.__ucrApplyNativeCameraIntent(null,true);
   await s.step(8,st=>{st.responses++;s.e2ee.openedVideo+=9;});
-  await s.step(3,st=>{st.bwe=210000;st.responses++;s.e2ee.openedVideo+=9;});
+  await s.step(3,st=>{st.bwe=222000;st.responses++;s.e2ee.openedVideo+=9;});
   const q=H(s).quality;
   assert.equal(q.target,1);assert.ok(q.videoCapBps>=24000&&q.videoCapBps<80000,"expected residual cap "+q.videoCapBps);
   assert.ok(q.videoFps>=10,"clean residual camera fell to "+q.videoFps+"fps: "+JSON.stringify(q.cadenceProof));

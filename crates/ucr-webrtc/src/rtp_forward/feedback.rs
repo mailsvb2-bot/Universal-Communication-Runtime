@@ -53,6 +53,29 @@ pub(super) fn unique_publisher_video_nack(ssrc: u32) -> Option<PublisherVideoNac
 
 /// Receiver reports live on the publisher, keyed by subscriber. Reading an
 /// observation here must not consume the regular RTCP relay's one-shot report.
+/// Check subscriber's own fresh RTCP Receiver Report loss against an already
+/// validated leg stamp without locking the subscriber's `PacketHistory`.
+pub(super) fn subscriber_loss_at_least_for_stamp(
+    source: (&str, &Arc<RtpEndpoint>),
+    recipient: (&str, &Arc<RtpEndpoint>),
+    kind: RtpRouteKind,
+    stamp: LegStamp,
+    threshold: u8,
+    now: u64,
+) -> bool {
+    let Ok(loss) = source.1.feedback(kind).loss.lock() else {
+        return false;
+    };
+    let Some(report) = loss.reports.get(recipient.0) else {
+        return false;
+    };
+    report.fraction >= threshold
+        && report.current_egress
+        && report.stamp == stamp
+        && report.owner.ptr_eq(&Arc::downgrade(recipient.1))
+        && matches!(now.checked_sub(report.at), Some(age) if age < RTP_LOSS_REPORT_TTL_MS)
+}
+
 pub(super) fn subscriber_loss_at_least(
     source: (&str, &Arc<RtpEndpoint>),
     recipient: (&str, &Arc<RtpEndpoint>),

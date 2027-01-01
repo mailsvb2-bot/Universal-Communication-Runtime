@@ -1511,6 +1511,87 @@ fn history_survives_late_packets_and_flags_unrecoverable() {
 }
 
 #[test]
+fn audio_nack_respects_playout_horizon_and_single_resend_bound() {
+    let packet = |seq| {
+        let mut p = webrtc::rtp::packet::Packet::default();
+        p.header.sequence_number = seq;
+        p.payload = bytes::Bytes::from_static(&[0x10, 0x11]);
+        p
+    };
+    let mut history = PacketHistory::new();
+    history.record(&packet(10), 1_000, None);
+    history.record(&packet(11), 1_020, None);
+
+    // Within 350 ms playout horizon: first audio NACK repairs once.
+    let (resend, _, counts) = history.answer_nack_for_kind(RtpRouteKind::Audio, &[10], 1_100, 0);
+    assert_eq!(resend.len(), 1);
+    assert_eq!(counts.selected, 1);
+    assert_eq!(counts.deferred_budget, 0);
+
+    // Second NACK for the same audio packet after cooldown is blocked (no NACK storm).
+    let (resend2, _, counts2) = history.answer_nack_for_kind(RtpRouteKind::Audio, &[10], 1_200, 0);
+    assert!(resend2.is_empty());
+    assert_eq!(counts2.deferred_budget, 1);
+
+    // Audio packet older than 350 ms playout horizon is never resent.
+    let (stale, _, stale_counts) =
+        history.answer_nack_for_kind(RtpRouteKind::Audio, &[11], 1_500, 0);
+    assert!(stale.is_empty());
+    assert_eq!(stale_counts.deferred_budget, 1);
+
+    // Video NACK retains normal multi-resend recovery beyond 350 ms.
+    let (vid, _, _) = history.answer_nack_for_kind(RtpRouteKind::Video, &[11], 1_500, 0);
+    assert_eq!(vid.len(), 1);
+}
+
+#[test]
+fn audio_nack_respects_per_subscriber_byte_budget_and_congestion_gate() {
+    let payload = vec![0xAAu8; 200]; // ~212 B RTP packet
+    let packet = |seq| {
+        let mut p = webrtc::rtp::packet::Packet::default();
+        p.header.sequence_number = seq;
+        p.payload = bytes::Bytes::from(payload.clone());
+        p
+    };
+    let mut history = PacketHistory::new();
+    // Record 20 live audio packets (~4,240 B) over 400 ms -> 20% budget is ~848 B (~4 packets).
+    for i in 0..20u16 {
+        history.record(&packet(100 + i), 1_000 + u64::from(i) * 20, None);
+    }
+
+    // Congested subscriber downlink: skip all audio resends so live speech is not evicted.
+    let (congested_resend, _, congested_counts) = history.answer_nack_for_kind_with_congestion(
+        RtpRouteKind::Audio,
+        &[110, 111, 112],
+        1_420,
+        0,
+        true,
+    );
+    assert!(congested_resend.is_empty());
+    assert_eq!(congested_counts.selected, 0);
+    assert_eq!(congested_counts.deferred_budget, 3);
+
+    // Uncongested subscriber downlink: cap audio repair at 20% of trailing 1s live bytes.
+    // Requesting 10 packets (~2,120 B) must select only what fits (~4 packets) and defer the rest.
+    let seqs: Vec<u16> = (110..120).collect();
+    let (resend, _, counts) =
+        history.answer_nack_for_kind_with_congestion(RtpRouteKind::Audio, &seqs, 1_440, 0, false);
+    assert_eq!(resend.len(), 4);
+    assert_eq!(counts.selected, 4);
+    assert_eq!(counts.deferred_budget, 6);
+
+    // Video NACK is never blocked by the audio congestion gate.
+    let (vid, _, _) = history.answer_nack_for_kind_with_congestion(
+        RtpRouteKind::Video,
+        &[115, 116],
+        1_460,
+        0,
+        true,
+    );
+    assert_eq!(vid.len(), 2);
+}
+
+#[test]
 fn current_egress_bracket_spends_existing_video_repair_budget_before_nack() {
     let packet = |seq| {
         let mut p = webrtc::rtp::packet::Packet::default();

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { Mode, normalizeMetrics, activeCameraConsentProof, observeSpeech, stepArbiter, cleanPlayoutForLatency, evaluateBaseCameraWire, evaluateMediaWireBudget,
   createCameraWireBudget, planVisualCadence, planConstrainedCamera, shouldRetainRepairCadence, readPublisherDelivery, readPublisherReport,
-  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard } from
+  publisherIntervalCovers, advancePublisherFloor, stepSpeechBoundary, evaluateCameraObservationContext, applyDeviceThermalAndVisibilityGuard, selectVoicePacketization, computeTransportOverheadBytes, computeVoiceWireBps, UNKNOWN_TRANSPORT_HEADER_BYTES, evaluateLocalAudioHealth, shouldStartAudioOnlyRecoveryProbe, hasCongestionClearedSinceProbeFailure } from
   "../crates/ucr-realtime-web/static/media_arbiter.js";
 
 const raw = Object.freeze({
@@ -377,5 +377,354 @@ for(const patch of [{publisherEpoch:4n},{reportSerial:15},{reportSerial:14},{rep
   assert.equal(advancePublisherFloor({...secondArgs,receipt,report}).pooledDelivery,false,Object.keys(patch)+":"+Object.values(patch));
 }
 assert.equal(readPublisherReport({receipt:second,now:later,routeSince,remoteLoss:15/256,fresh:true,echo:false,routeMatches:false}).currentWrite,false);
+// High-RTT 24k base camera must not fall into a 5 fps cadence where a single
+// lost video packet mathematically exceeds the 500 ms continuity envelope
+// (2 * 200 + 180 = 580 ms > 500 ms), whenever the full 75% wire ledger pays
+// for 8 fps and video loss is not severe (< 20%).
+{
+  const hiRttBudget = createCameraWireBudget({ bwe: 250000, voiceReserveBps: 105000, overheadPerFrameBps: 2560 });
+  const hiRttBase = {
+    budget: hiRttBudget, target: 1, payloadBps: 24000, baseAdmitted: true, boundedPicture: true,
+    appliedFps: 5, primedLimit: 5, rttMs: 180,
+    baseEvidence: { repairing: true, appliedFps: 5, videoLoss: 0.05, speechLoss: 0.04, moderateReceive: false },
+  };
+  const rescued = planVisualCadence(hiRttBase);
+  assert.equal(rescued.lowFps, 8, "180 ms RTT + paid 8 fps wire budget selects 8 fps rtt-repair-floor");
+  assert.equal(rescued.mode, "rtt-repair-floor");
+  assert.equal(rescued.wire.fits, true);
+
+  // 100 ms RTT at 5 fps (2 * 200 + 100 = 500 ms) has zero jitter margin and
+  // also triggers rtt-repair-floor when the 8 fps wire ledger fits.
+  const midRtt = planVisualCadence({ ...hiRttBase, rttMs: 100 });
+  assert.equal(midRtt.lowFps, 8, "100 ms RTT + paid 8 fps wire budget selects 8 fps rtt-repair-floor");
+  assert.equal(midRtt.mode, "rtt-repair-floor");
+
+  // Low RTT (40 ms) stays at 5 fps because 2 * 200 + 40 = 440 ms < 480 ms.
+  const lowRtt = planVisualCadence({ ...hiRttBase, rttMs: 40 });
+  assert.equal(lowRtt.lowFps, 5, "40 ms RTT does not trigger rtt-repair-floor");
+
+  // rttRepairAllowed=false (speech unhealthy / severe receive) must NOT retain 8 fps.
+  const speechBlocked = planVisualCadence({ ...hiRttBase, rttRepairAllowed: false });
+  assert.equal(speechBlocked.lowFps, 5, "rttRepairAllowed=false does not trigger rtt-repair-floor");
+
+  // Startup on a lossy high-RTT link before the first clean (<1%) video RR
+  // arrives (baseEvidence=null, no-encoded-progress) must still engage
+  // rtt-repair-floor via rttLoss when the 8 fps ledger fits and speech is healthy.
+  const startupNoCleanRr = planVisualCadence({
+    ...hiRttBase,
+    baseEvidence: null,
+    rttMs: 181,
+    rttLoss: { videoLoss: 51 / 256, speechLoss: 13 / 256 },
+  });
+  assert.equal(startupNoCleanRr.lowFps, 8, "startup with baseEvidence=null + rttLoss engages 8 fps rtt-repair-floor");
+  assert.equal(startupNoCleanRr.mode, "rtt-repair-floor");
+
+  // Severe video loss (>= 20%) must NOT retain 8 fps.
+  const severeVid = planVisualCadence({
+    ...hiRttBase,
+    baseEvidence: { repairing: true, appliedFps: 5, videoLoss: 0.22, speechLoss: 0.04, moderateReceive: false },
+  });
+  assert.equal(severeVid.lowFps, 5, "severe video loss >= 20% does not trigger rtt-repair-floor");
+
+  // Tight wire budget that cannot pay for 8 fps stays at 5 fps.
+  const tightHiRtt = planVisualCadence({
+    ...hiRttBase,
+    budget: createCameraWireBudget({ bwe: 170000, voiceReserveBps: 105000, overheadPerFrameBps: 2560 }),
+  });
+  assert.equal(tightHiRtt.lowFps, 5, "unpaid 8 fps wire budget stays at 5 fps");
+
+  // Hold-only ceilings (receiveHold) are never bypassed by rtt-repair-floor.
+  const heldHiRtt = planVisualCadence({ ...hiRttBase, receiveHold: true });
+  assert.equal(heldHiRtt.lowFps, 5, "receiveHold is not bypassed by rtt-repair-floor");
+}
+
+// Independent single-window publisher pooling: a single disjoint prior anchor
+// (38/36) without a new merged RR pools with a 34/38 window (70/76 >= 0.92)
+// under healthy remote speech (< 8%) and fresh video, while still rejecting
+// insufficient pooled ratio (< 92%) or severe remote loss (>= 8%).
+{
+  const singlePrev = {
+    scope: Object.freeze({ ...scope }),
+    at: now,
+    serial: 15,
+    observedAt: now - 300,
+    directWrite: false,
+    window: Object.freeze({ since: now - 900, at: now - 150, sent: 38, received: 36 }),
+    mixedAnchor: false,
+    heldSerial: 0,
+    raw: 14,
+    merged: 14,
+    sent: 38,
+    received: 36,
+  };
+  const noMergeReceipt = {
+    version: 8,
+    publisherGeneration: 1n,
+    publisherEpoch: 2n,
+    publisherMotion: { since: now + 100, at: later - 100, sent: 38, received: 34 },
+  };
+  const noMergeReport = readPublisherReport({ receipt: noMergeReceipt, now: later, routeSince, remoteLoss: 14 / 256, fresh: true, echo: false });
+  const noMergeDelivery = readPublisherDelivery({ now: later, routeSince, publisherMotion: noMergeReceipt.publisherMotion });
+  const indArgs = {
+    ...secondArgs,
+    previous: singlePrev,
+    receipt: noMergeReceipt,
+    report: noMergeReport,
+    delivery: noMergeDelivery,
+    remoteLoss: 14 / 256,
+    videoLoss: 0,
+    veto: "motion-sample",
+  };
+  assert.equal(advancePublisherFloor(indArgs).pooledDelivery, true, "single disjoint prior anchor (36/38) pools with 34/38 -> 70/76 >= 0.92");
+  assert.equal(advancePublisherFloor({ ...indArgs, remoteLoss: 21 / 256 }).pooledDelivery, false, "remoteLoss >= 8% blocks independentWindow pooling");
+  const badRatioReceipt = { ...noMergeReceipt, publisherMotion: { since: now + 100, at: later - 100, sent: 38, received: 33 } };
+  const badRatioDelivery = readPublisherDelivery({ now: later, routeSince, publisherMotion: badRatioReceipt.publisherMotion });
+  assert.equal(advancePublisherFloor({ ...indArgs, receipt: badRatioReceipt, delivery: badRatioDelivery }).pooledDelivery, false, "pooled ratio < 92% blocks independentWindow pooling");
+}
+
+// Physically flowing startup camera (active=true) uses WIRE_HEALTHY_HOLD_SHARE (0.88)
+// while a paused camera (active=false) still requires WIRE_ADMIT_SHARE (0.80).
+{
+  const flowingAt166k = evaluateBaseCameraWire({ bwe: 165824, voiceReserveBps: 111600, cameraBps: 24000, active: true, speechHealthy: true });
+  const pausedAt166k = evaluateBaseCameraWire({ bwe: 165824, voiceReserveBps: 111600, cameraBps: 24000, active: false, speechHealthy: true });
+  const lowAt150k = evaluateBaseCameraWire({ bwe: 150000, voiceReserveBps: 111600, cameraBps: 24000, active: true, speechHealthy: true });
+  assert.equal(flowingAt166k.ok, true, "flowing startup camera fits 88% share at 166 kbps");
+  assert.equal(pausedAt166k.ok, false, "paused camera still requires 80% admission share at 166 kbps");
+  assert.equal(lowAt150k.ok, false, "genuinely narrow 150 kbps link still fails 88% share");
+}
+
 console.log("PASS route-scoped publisher evidence lifecycle, immutable observations, provenance and one-shot continuity");
+}
+
+// Proven remote downlink collapse adapts unimpaired sender to 60 ms ptime
+// without oscillating on moderate loss and recovers after 3 clean reports.
+{
+  const base = {pairId: "p", audioSender: "a", fresh: true, echo: false, now: 1000};
+  let s = observeSpeech(null, {...base, loss: 0.40});
+  assert.equal(s.remoteCollapse, false, "single severe spike does not trigger remoteCollapse");
+  s = observeSpeech(s, {...base, now: 2000, loss: 0.05});
+  assert.equal(s.remoteCollapse, false, "5% random loss does not trigger remoteCollapse");
+  s = observeSpeech(s, {...base, now: 3000, loss: 0.35});
+  s = observeSpeech(s, {...base, now: 4000, loss: 0.45});
+  assert.equal(s.remoteCollapse, false, "two reports (brief handover outage) do not trigger remoteCollapse");
+  s = observeSpeech(s, {...base, now: 4500, loss: 0.45});
+  assert.equal(s.remoteCollapse, true, "three >15% fresh reports trigger remoteCollapse");
+  assert.deepEqual(
+    selectVoicePacketization({bwe: 235000, overheadBytes: 121, opusBps: 28000, remoteLoss: 0.45, remoteDownlinkCollapsed: true}),
+    {targetPtime: 60, reason: "remote-downlink-collapse"}
+  );
+  // Moderate loss after stepping down must NOT clear remoteCollapse (prevents oscillation).
+  s = observeSpeech(s, {...base, now: 5000, loss: 0.08});
+  assert.equal(s.remoteCollapse, true, "moderate burst loss holds remoteCollapse");
+  // Three independent zero-loss reports prove recovery.
+  s = observeSpeech(s, {...base, now: 6000, loss: 0});
+  s = observeSpeech(s, {...base, now: 7000, loss: 0});
+  assert.equal(s.remoteCollapse, true, "two zero reports not yet enough");
+  s = observeSpeech(s, {...base, now: 8000, loss: 0});
+  assert.equal(s.remoteCollapse, false, "three independent zero reports clear remoteCollapse");
+  // Pair change resets remoteCollapse.
+  s = observeSpeech(s, {...base, now: 9000, loss: 0.4});
+  s = observeSpeech(s, {...base, now: 9500, loss: 0.4});
+  s = observeSpeech(s, {...base, now: 10000, loss: 0.4});
+  assert.equal(s.remoteCollapse, true);
+  s = observeSpeech(s, {...base, now: 11000, pairId: "q", fresh: false, loss: null});
+  assert.equal(s.remoteCollapse, false, "pair change resets remoteCollapse");
+}
+
+// Unimpaired sender on lossless uplink: advancing directionalSerial proves
+// distinct remote downlink reports even when raw fraction repeats (echo=true).
+{
+  const base = {pairId: "p", audioSender: "a", now: 1000};
+  let s = observeSpeech(null, {...base, fresh: true, echo: false, loss: 51/256, directionalSerial: 10, directionalLoss: 51/256});
+  assert.equal(s.remoteCollapse, false, "single advancing directionalSerial must not trigger collapse");
+  assert.equal(s.directionalCollapse, false);
+  // Same directionalSerial repeated (held echo) must NOT trigger collapse.
+  s = observeSpeech(s, {...base, now: 2000, fresh: false, echo: true, loss: 51/256, directionalSerial: 10, directionalLoss: 51/256});
+  assert.equal(s.remoteCollapse, false, "repeated held directionalSerial must not trigger collapse");
+  // Two advancing directionalSerials with >15% loss trigger remoteCollapse + directionalCollapse on unimpaired sender.
+  s = observeSpeech(s, {...base, now: 3000, fresh: false, echo: true, loss: 51/256, directionalSerial: 11, directionalLoss: 51/256});
+  assert.equal(s.remoteCollapse, true, "two advancing directionalSerials trigger remoteCollapse on unimpaired sender");
+  assert.equal(s.directionalCollapse, true);
+}
+
+// Real-physics transport overhead accounting by selected ICE candidate pair.
+{
+  assert.equal(computeTransportOverheadBytes(null), UNKNOWN_TRANSPORT_HEADER_BYTES);
+  assert.equal(computeTransportOverheadBytes({}), UNKNOWN_TRANSPORT_HEADER_BYTES);
+  assert.equal(computeTransportOverheadBytes({localType: "host", protocol: "udp", family: "ipv4"}), 68);
+  assert.equal(computeTransportOverheadBytes({localType: "host", protocol: "udp", family: "ipv6"}), 88);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "udp", relayProtocol: "udp", family: "ipv4"}), 72);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "udp", relayProtocol: "udp", family: "ipv6"}), 92);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "tcp", relayProtocol: "tcp", family: "ipv4"}), 98);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "tcp", relayProtocol: "tcp", family: "ipv6"}), 118);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "tcp", relayProtocol: "tls", family: "ipv4"}), 120);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", protocol: "tcp", relayProtocol: "tls", family: "ipv6"}), 140);
+  assert.equal(computeTransportOverheadBytes({localType: "relay", relayProtocol: null, family: null}), 140);
+  const udpWire = computeVoiceWireBps(24000, 121, 20, 72);
+  const tlsWire = computeVoiceWireBps(24000, 121, 20, 120);
+  assert.equal(tlsWire - udpWire, (120 - 72) * 8000 / 20);
+}
+
+// Post-bufferbloat monotonic NetEq drain and 64k..80k audio-only recovery probe.
+{
+  assert.equal(evaluateLocalAudioHealth({ playout: true, queuePressure: false, concealedPct: 0, jbMs: 650, drainingJitterBuffer: false }).healthy, false);
+  assert.equal(evaluateLocalAudioHealth({ playout: true, queuePressure: false, concealedPct: 0, jbMs: 650, drainingJitterBuffer: true }).healthy, true);
+  assert.equal(evaluateLocalAudioHealth({ playout: true, queuePressure: true, concealedPct: 0, jbMs: 650, drainingJitterBuffer: true }).healthy, false);
+  const base = {
+    quality: 0, target: 0, pathReady: true, localAudioHealthy: true, held: false,
+    cpuLimited: false, hidden: false, screenOn: false,
+    validBwe: true, bwe: 72000, probeFits: false, now: 10000, nextAt: 35000,
+    probeFailures: 0, lastAudioOnlyAt: 5000, hadVideoOnPair: true,
+  };
+  assert.equal(shouldStartAudioOnlyRecoveryProbe(base), true, "64k..80k speech-only stall starts bounded recovery probe");
+  assert.equal(shouldStartAudioOnlyRecoveryProbe({ ...base, bwe: 80000 }), false, "80k non-fitting path does not bypass wire check");
+  assert.equal(shouldStartAudioOnlyRecoveryProbe({ ...base, probeFailures: 1, now: 36000, nextAt: 35000 }), true, "retries after backoff expires even while still below probeFits");
+}
+
+// Admitted BASE_24K camera with real wire budget >=24k must not be downgraded to SLIDE_1FPS at <=110k BWE,
+// and congestion-cleared probe backoff must release only on physical RTT drop or BWE rise under clean speech.
+{
+  const admitted108 = step(null, { bwe: 108000, availableVideoBudgetBps: 35000, admission: { tier: 1, canSlide: true } });
+  assert.equal(admitted108.mode, Mode.BASE, "admitted 24k camera fitting 108k wire budget stays in BASE_24K");
+  const starved108 = step(null, { bwe: 108000, availableVideoBudgetBps: 18000, admission: { tier: 1, canSlide: true } });
+  assert.equal(starved108.mode, Mode.SLIDE, "admitted camera without 24k wire headroom still falls back to SLIDE_1FPS");
+  assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 60000, failRttMs: 240, bwe: 62000, rttMs: 41, localAudioHealthy: true, cleanReports: 3, outboundLossLevel: 0 }), true, "RTT drop from 240ms to 41ms clears stale congestion backoff");
+  assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 50000, failRttMs: 45, bwe: 70000, rttMs: 42, localAudioHealthy: true, cleanReports: 3, outboundLossLevel: 0 }), true, "BWE rise from 50k to 70k clears stale congestion backoff");
+  assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 60000, failRttMs: 45, bwe: 62000, rttMs: 42, localAudioHealthy: true, cleanReports: 3, outboundLossLevel: 0 }), false, "unchanged constrained link respects probe backoff");
+  assert.equal(hasCongestionClearedSinceProbeFailure({ failBwe: 60000, failRttMs: 240, bwe: 90000, rttMs: 41, localAudioHealthy: false, cleanReports: 3, outboundLossLevel: 0 }), false, "unhealthy speech never clears probe backoff");
+}
+
+// Steady soak oscillation around the 24k base camera (24000/8fps <-> 24000/9fps <-> 56000/5fps).
+{
+  const { stabilizeMediaBudget } = await import("../crates/ucr-realtime-web/static/media_arbiter.js");
+  const budget = (maxBitrate, maxFramerate, scaleResolutionDownBy, active = true) => Object.freeze({
+    audio: Object.freeze({ tier: 0, maxBitrate: 24000 }),
+    camera: Object.freeze({ tier: active ? 1 : 0, active, baseMaxBitrate: maxBitrate, maxBitrate, maxFramerate, scaleResolutionDownBy }),
+    screen: Object.freeze({ tier: 1, active: false, maxBitrate: 0 }),
+    upApplied: false,
+    reasons: Object.freeze(["bounded-camera"]),
+  });
+  const shape = b => [b.camera.maxBitrate, b.camera.maxFramerate, b.camera.scaleResolutionDownBy];
+  const fps8 = budget(24000, 8, 5);
+  const fps9 = budget(24000, 9, 5);
+  const fallback = budget(56000, 5, 4);
+  const stabilityState = { pendingKey: null, pendingTicks: 0 };
+  let applied = fps9;
+  let lastChangeAt = 10000;
+  let changes = 0;
+  const cycle = [fps8, fps9, fallback, fps9];
+  for (let i = 0; i < 40; i++) {
+    const now = 11000 + i * 1000;
+    const candidate = cycle[i % cycle.length];
+    const next = stabilizeMediaBudget(applied, candidate, { now, lastChangeAt, adverse: false, stabilityState });
+    if (JSON.stringify(shape(next)) !== JSON.stringify(shape(applied))) {
+      changes++;
+      lastChangeAt = now;
+    }
+    applied = next;
+  }
+  // 12 setParameters/min is the steady limit; 40 seconds allows at most 8 changes.
+  assert.ok(changes <= 8, "steady oscillation around the 24k base camera must respect the 12/min limit, got " + changes);
+
+  const state = { pendingKey: null, pendingTicks: 0 };
+  const drop = stabilizeMediaBudget(fps9, fps8, { now: 11000, lastChangeAt: 10000, adverse: false, stabilityState: state });
+  assert.deepEqual(shape(drop), shape(fps8), "cadence reduction at the 24k base applies immediately");
+  const rise1 = stabilizeMediaBudget(fps8, fps9, { now: 12000, lastChangeAt: 11000, adverse: false, stabilityState: state });
+  assert.deepEqual(shape(rise1), shape(fps8), "first non-adverse cadence increase at 24k is held");
+  const rise2 = stabilizeMediaBudget(fps8, fps9, { now: 13000, lastChangeAt: 11000, adverse: false, stabilityState: state });
+  assert.deepEqual(shape(rise2), shape(fps8), "cadence increase at 24k waits for the 10s mode dwell");
+  const rise3 = stabilizeMediaBudget(fps8, fps9, { now: 21000, lastChangeAt: 11000, adverse: false, stabilityState: state });
+  assert.deepEqual(shape(rise3), shape(fps9), "persistent cadence increase applies after confirmation and dwell");
+
+  const wider = budget(32000, 9, 5);
+  assert.deepEqual(shape(stabilizeMediaBudget(fps9, wider, { now: 11000, lastChangeAt: 10000, adverse: false })), shape(wider),
+    "bitrate-only promotion out of 24k stays immediate");
+  assert.deepEqual(shape(stabilizeMediaBudget(wider, fps9, { now: 11000, lastChangeAt: 10000, adverse: false })), shape(fps9),
+    "bitrate-only return to 24k stays immediate");
+  assert.deepEqual(shape(stabilizeMediaBudget(fps8, fps9, { now: 11000, lastChangeAt: 10000, adverse: true })), shape(fps9),
+    "adverse state bypasses hysteresis");
+  const off = budget(12000, 3, 4, false);
+  assert.equal(stabilizeMediaBudget(fps9, off, { now: 11000, lastChangeAt: 10000, adverse: false }).camera.active, false,
+    "turning the camera off on collapse stays immediate");
+}
+
+// Canonical tierProbe scheduler: single owner for nextAt / backoffMs / failures / hadVideoPairId.
+{
+  const { createTierProbeState, stepTierProbeSchedule, TIER_PROBE_BASE_BACKOFF_MS } =
+    await import("../crates/ucr-realtime-web/static/media_arbiter.js");
+
+  // 1. Video proven + enter audio-only + probe failure doubles backoff and stores snapshot.
+  let s = createTierProbeState();
+  s = stepTierProbeSchedule(s, { reason: "video-proven", pairId: "pair-A" });
+  assert.equal(s.hadVideoPairId, "pair-A");
+  s = stepTierProbeSchedule(s, { reason: "enter-audio-only", now: 10000 });
+  assert.equal(s.lastAudioOnlyAt, 10000);
+  assert.equal(s.nextAt, 10000 + TIER_PROBE_BASE_BACKOFF_MS);
+  s = stepTierProbeSchedule(s, { reason: "probe-started", now: 20000, durationMs: 8000, recovery: true, rttMs: 180 });
+  assert.equal(s.until, 28000);
+  assert.equal(s.maxRttMs, 180);
+  s = stepTierProbeSchedule(s, { reason: "probe-failed", now: 24000, bwe: 42000, peakRttMs: 240 });
+  assert.equal(s.failures, 1);
+  assert.equal(s.backoffMs, 60000);
+  assert.equal(s.nextAt, 84000);
+  assert.equal(s.failBwe, 42000);
+  assert.equal(s.failRttMs, 240);
+
+  // 2. Congestion-cleared resets nextAt, backoffMs, and failures so a later non-failure stop cannot rearm 60 s lockout.
+  s = stepTierProbeSchedule(s, { reason: "congestion-cleared", now: 26000 });
+  assert.equal(s.nextAt, 26000);
+  assert.equal(s.backoffMs, 30000);
+  assert.equal(s.failures, 0);
+  assert.equal(s.failBwe, null);
+  assert.equal(s.failRttMs, null);
+  s = stepTierProbeSchedule(s, { reason: "enter-audio-only", now: 27000, nonFailureStop: true });
+  assert.equal(s.nextAt, 27000, "non-failure stop after cleared congestion must not rearm a 30/60 s lockout");
+
+  // 3. Pair change after proven video carries hadVideoPairId, clears stale failures, and allows immediate probe.
+  let p = createTierProbeState();
+  p = stepTierProbeSchedule(p, { reason: "video-proven", pairId: "pair-1" });
+  p = stepTierProbeSchedule(p, { reason: "probe-failed", now: 15000, bwe: 45000, peakRttMs: 300 });
+  assert.equal(p.failures, 1);
+  p = stepTierProbeSchedule(p, { reason: "pair-changed", now: 25000, oldPairId: "pair-1", newPairId: "pair-2", quality: 0 });
+  assert.equal(p.hadVideoPairId, "pair-2");
+  assert.equal(p.failures, 0, "stale probe failures from old pair must not leak onto new pair");
+  assert.equal(p.backoffMs, 30000);
+  assert.equal(p.nextAt, 25000, "no 30 s lockout on pair change when video was proven");
+
+  // 4. Pair change without prior proven video still enforces canonical 30 s initial wait when quality===0.
+  let p2 = createTierProbeState();
+  p2 = stepTierProbeSchedule(p2, { reason: "pair-changed", now: 25000, oldPairId: "pair-1", newPairId: "pair-2", quality: 0 });
+  assert.equal(p2.hadVideoPairId, null);
+  assert.equal(p2.nextAt, 55000);
+
+  // 5. Probe succeeded resets failures and backoff.
+  let ok = createTierProbeState();
+  ok = stepTierProbeSchedule(ok, { reason: "probe-failed", now: 10000, bwe: 50000, peakRttMs: 200 });
+  assert.equal(ok.failures, 1);
+  ok = stepTierProbeSchedule(ok, { reason: "probe-succeeded", now: 75000 });
+  assert.equal(ok.failures, 0);
+  assert.equal(ok.backoffMs, 30000);
+  assert.equal(ok.nextAt, 105000);
+
+  // 6. Small probe failure increments failures and doubles backoff; visibility resume clears lockout.
+  let sm = createTierProbeState();
+  sm = stepTierProbeSchedule(sm, { reason: "small-probe-failed", now: 10000, retrySmall: true });
+  assert.equal(sm.failures, 1);
+  assert.equal(sm.backoffMs, 60000);
+  assert.equal(sm.retrySmall, true);
+  sm = stepTierProbeSchedule(sm, { reason: "visibility-resume", now: 12000 });
+  assert.equal(sm.nextAt, 0);
+  assert.equal(sm.lastAudioOnlyAt, 0);
+
+  // 7. Succeeded recovery probe that lifted BWE into probeFits without yet crossing
+  // regular tier-1 admission (graduated: false) must not arm a 30s lockout.
+  let rec = createTierProbeState();
+  rec = stepTierProbeSchedule(rec, { reason: "probe-started", now: 21000, durationMs: 8000, recovery: true });
+  rec = stepTierProbeSchedule(rec, { reason: "probe-succeeded", now: 30000, graduated: false });
+  assert.equal(rec.nextAt, 30000, "non-graduated succeeded recovery probe must not arm 30s lockout");
+  assert.equal(rec.failures, 0);
+  assert.equal(rec.backoffMs, 30000);
+  assert.equal(rec.recovery, false);
+  const recGrad = stepTierProbeSchedule(rec, { reason: "probe-succeeded", now: 30000, graduated: true });
+  assert.equal(recGrad.nextAt, 60000);
 }
