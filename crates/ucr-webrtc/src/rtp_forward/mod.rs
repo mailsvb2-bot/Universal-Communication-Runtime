@@ -55,8 +55,8 @@ use webrtc::{
     },
 };
 
-pub(crate) use endpoint_registry::retire_rtp_peer;
-use endpoint_registry::{HUB, admit_endpoint, endpoint_is_current, invalidate_routes};
+use endpoint_registry::{HUB, endpoint_is_current, invalidate_routes};
+pub(crate) use endpoint_registry::{PreparedRtpEndpoint, retire_rtp_peer};
 pub(crate) use feedback::AudioDownlinkFeedback;
 use feedback::{
     DownlinkLossMergeBuilder, PublisherNackBuilder, PublisherVideoNackHandle, StreamFeedback,
@@ -891,7 +891,7 @@ pub(crate) async fn prepare_rtp_session(
     session_id: &SessionId,
     receipts: Option<crate::e2ee_bridge::AudioReceipts>,
     audio_feedback: &AudioDownlinkFeedback,
-) -> Result<(), webrtc::Error> {
+) -> Result<PreparedRtpEndpoint, webrtc::Error> {
     let endpoint = Arc::new(RtpEndpoint::new(Arc::downgrade(peer)));
     let init = || {
         Some(RTCRtpTransceiverInit {
@@ -931,7 +931,6 @@ pub(crate) async fn prepare_rtp_session(
     let own = key(session_id);
     // Bind all fallible local prerequisites before publishing forwarding authority.
     audio_feedback.bind(own.clone(), &endpoint)?;
-    admit_endpoint(&own, &endpoint)?;
     // Subscriber -> SFU keyframe requests (PLI/FIR) are relayed to the
     // publishers routed to this subscriber. RTCP must also be drained so the
     // NACK responder and report interceptors keep working.
@@ -978,7 +977,7 @@ pub(crate) async fn prepare_rtp_session(
             }
         })
     }));
-    let closing = own;
+    let closing = own.clone();
     let closing_endpoint = Arc::downgrade(&endpoint);
     peer.on_peer_connection_state_change(Box::new(move |state| {
         if let Some(endpoint) = closing_endpoint.upgrade() {
@@ -986,7 +985,7 @@ pub(crate) async fn prepare_rtp_session(
         }
         Box::pin(async {})
     }));
-    Ok(())
+    Ok(PreparedRtpEndpoint::new(own, endpoint))
 }
 
 /// Only the exact peer that completed `restart_ice` can mark a gap. A late

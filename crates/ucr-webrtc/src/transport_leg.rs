@@ -20,6 +20,7 @@ pub(super) struct LiveTransportLeg {
     pub(super) peer_connection: Arc<RTCPeerConnection>,
     pub(super) e2ee_channel: Option<Arc<tokio::sync::Mutex<LiveWebRtcE2eeChannel>>>,
     pub(super) audio_channel: Option<Arc<LiveAudioChannel>>,
+    pub(super) pending_rtp: Option<super::rtp_forward::PreparedRtpEndpoint>,
     // Failed close retains the peer for retry, not for further media/signaling.
     pub(super) shutdown_pending: bool,
 }
@@ -28,7 +29,28 @@ impl LiveTransportLeg {
     /// Revoke this leg's signaling/media admission before fallible retirement.
     pub(super) fn mark_retiring(&mut self, session_key: &str) {
         self.shutdown_pending = true;
+        self.pending_rtp = None;
         super::rtp_forward::retire_rtp_peer(session_key, &self.peer_connection);
+    }
+
+    /// Publish forwarding only once the admitted session's offer is committed.
+    /// A failed or abandoned preparation never becomes a routable endpoint.
+    pub(super) fn activate_prepared_rtp(
+        &mut self,
+        session_key: &str,
+    ) -> Result<(), WebRtcProviderError> {
+        if self.shutdown_pending {
+            return Err(WebRtcProviderError::SessionUnavailable);
+        }
+        match self.pending_rtp.take() {
+            Some(prepared) => prepared
+                .activate(session_key, &self.peer_connection)
+                .map_err(|_| WebRtcProviderError::Internal),
+            None if self.media_transport.is_native_rtp() => {
+                Err(WebRtcProviderError::SessionUnavailable)
+            }
+            None => Ok(()),
+        }
     }
 
     /// The caller commits this fence only at the existing offer ACK boundary.
@@ -80,3 +102,6 @@ impl LiveTransportLeg {
             .map_err(|_| WebRtcProviderError::CapacityExceeded)
     }
 }
+
+#[cfg(all(test, feature = "experimental-native-rtp"))]
+mod tests;

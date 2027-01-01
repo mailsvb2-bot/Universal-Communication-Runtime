@@ -1205,6 +1205,19 @@ async fn complete_live_create(
     };
     let revoked = shutdown || command_expired(waiter.deadline) || !waiter.close_replies.is_empty();
     let offer_replies = waiter.offer_replies;
+    // The creation reservation is the only logical admission owner. Native
+    // RTP preparation attaches media, but cannot publish its route before
+    // that reservation survives cancellation and the exact offer is ready.
+    let outcome = match outcome {
+        Ok((mut session, description)) if !revoked => match session.activate_prepared_rtp(&key) {
+            Ok(()) => Ok((session, description)),
+            Err(error) => Err(LiveWebRtcCreateFailure {
+                error,
+                retained_peer: Some(session),
+            }),
+        },
+        other => other,
+    };
     match outcome {
         Ok((mut session, description)) => {
             session.replace_offer(webrtc_offer_id(&description.sdp));
@@ -2423,11 +2436,17 @@ async fn prepare_live_peer_media(
     config: &WebRtcSessionConfig,
     audio_receipts: Option<crate::e2ee_bridge::AudioReceipts>,
     audio_feedback: &rtp_forward::AudioDownlinkFeedback,
-) -> Result<(), WebRtcProviderError> {
+) -> Result<Option<rtp_forward::PreparedRtpEndpoint>, WebRtcProviderError> {
     if config.media_transport.is_native_rtp() {
-        rtp_forward::prepare_rtp_session(peer, &config.session_id, audio_receipts, audio_feedback)
-            .await
-            .map_err(|_| WebRtcProviderError::Internal)?;
+        return rtp_forward::prepare_rtp_session(
+            peer,
+            &config.session_id,
+            audio_receipts,
+            audio_feedback,
+        )
+        .await
+        .map(Some)
+        .map_err(|_| WebRtcProviderError::Internal);
     } else {
         peer.add_transceiver_from_kind(RTPCodecType::Audio, None)
             .await
@@ -2436,7 +2455,7 @@ async fn prepare_live_peer_media(
             .await
             .map_err(|_| WebRtcProviderError::Internal)?;
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn create_live_peer_connection(
@@ -2467,6 +2486,7 @@ async fn create_live_peer_connection(
                             peer_connection,
                             e2ee_channel: None,
                             audio_channel: None,
+                            pending_rtp: None,
                             shutdown_pending: true,
                         }),
                     });
@@ -2476,13 +2496,16 @@ async fn create_live_peer_connection(
         None => None,
     };
     let result = async {
-        prepare_live_peer_media(&peer_connection, config, audio_receipts, &audio_feedback).await?;
-        create_initial_live_offer(&peer_connection, config).await
+        let pending_rtp =
+            prepare_live_peer_media(&peer_connection, config, audio_receipts, &audio_feedback)
+                .await?;
+        let description = create_initial_live_offer(&peer_connection, config).await?;
+        Ok::<_, WebRtcProviderError>((pending_rtp, description))
     }
     .await;
 
     match result {
-        Ok(description) => Ok((
+        Ok((pending_rtp, description)) => Ok((
             LiveTransportLeg {
                 media_transport: config.media_transport,
                 offer_id: String::new(),
@@ -2490,6 +2513,7 @@ async fn create_live_peer_connection(
                 peer_connection,
                 e2ee_channel,
                 audio_channel,
+                pending_rtp,
                 shutdown_pending: false,
             },
             description,
@@ -2503,6 +2527,7 @@ async fn create_live_peer_connection(
                 peer_connection,
                 e2ee_channel,
                 audio_channel,
+                pending_rtp: None,
                 shutdown_pending: true,
             }),
         }),
@@ -3017,9 +3042,14 @@ mod tests {
                 .await
                 .expect("canonical encrypted channel");
             let audio_channel = Arc::clone(&channel.audio);
-            prepare_live_peer_media(&peer, &config, channel.audio_receipts(), &feedback)
-                .await
-                .expect("canonical media preparation");
+            let pending_rtp =
+                prepare_live_peer_media(&peer, &config, channel.audio_receipts(), &feedback)
+                    .await
+                    .expect("canonical media preparation");
+            assert!(
+                !rtp_publisher_sessions().contains(&config.session_id),
+                "preparation is not route authority"
+            );
             let offer = peer.create_offer(None).await.expect("SDP").sdp;
             assert_eq!(
                 offer
@@ -3028,26 +3058,25 @@ mod tests {
                 direct
             );
             assert!(offer.lines().any(|line| line.starts_with("m=application ")));
-            assert_eq!(
-                rtp_publisher_sessions().contains(&config.session_id),
-                direct,
-                "only direct media belongs to native RTP route ownership"
-            );
-
             let key = session_key(&config.session_id);
             let offer_id = webrtc_offer_id(&offer);
-            sessions.insert(
-                key,
-                LiveTransportLeg {
-                    media_transport: config.media_transport,
-                    offer_id: offer_id.clone(),
-                    acknowledged_answer: None,
-                    peer_connection: Arc::clone(&peer),
-                    e2ee_channel: Some(Arc::new(tokio::sync::Mutex::new(channel))),
-                    audio_channel: Some(audio_channel),
-                    shutdown_pending: false,
-                },
+            let mut leg = LiveTransportLeg {
+                media_transport: config.media_transport,
+                offer_id: offer_id.clone(),
+                acknowledged_answer: None,
+                peer_connection: Arc::clone(&peer),
+                e2ee_channel: Some(Arc::new(tokio::sync::Mutex::new(channel))),
+                audio_channel: Some(audio_channel),
+                pending_rtp,
+                shutdown_pending: false,
+            };
+            leg.activate_prepared_rtp(&key)
+                .expect("exact transport admission");
+            assert_eq!(
+                rtp_publisher_sessions().contains(&config.session_id),
+                direct
             );
+            sessions.insert(key, leg);
             configs.push((direct, config));
         }
 
@@ -3105,10 +3134,10 @@ mod tests {
         let peer = create_live_peer_engine(&config, feedback.clone())
             .await
             .unwrap();
-        prepare_live_peer_media(&peer, &config, None, &feedback)
+        let pending_rtp = prepare_live_peer_media(&peer, &config, None, &feedback)
             .await
             .unwrap();
-        assert!(rtp_publisher_sessions().contains(&config.session_id));
+        assert!(!rtp_publisher_sessions().contains(&config.session_id));
         let mut leg = LiveTransportLeg {
             media_transport: config.media_transport,
             offer_id: String::new(),
@@ -3116,8 +3145,12 @@ mod tests {
             peer_connection: Arc::clone(&peer),
             e2ee_channel: None,
             audio_channel: None,
+            pending_rtp,
             shutdown_pending: false,
         };
+        leg.activate_prepared_rtp(&session_key(&config.session_id))
+            .unwrap();
+        assert!(rtp_publisher_sessions().contains(&config.session_id));
         leg.mark_retiring(&session_key(&config.session_id));
         assert!(!leg.permits_signaling_and_media());
         assert!(!rtp_publisher_sessions().contains(&config.session_id));

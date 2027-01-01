@@ -10,6 +10,34 @@ use webrtc::peer_connection::RTCPeerConnection;
 pub(super) static HUB: LazyLock<Mutex<HashMap<String, Arc<RtpEndpoint>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// A fully configured physical RTP endpoint, not yet admitted to the logical
+/// forwarding registry. Only the provider's existing offer completion owns
+/// activation; this handle may be dropped without publishing a route.
+pub(crate) struct PreparedRtpEndpoint {
+    session_key: String,
+    endpoint: Arc<RtpEndpoint>,
+}
+
+impl PreparedRtpEndpoint {
+    pub(super) fn new(session_key: String, endpoint: Arc<RtpEndpoint>) -> Self {
+        Self {
+            session_key,
+            endpoint,
+        }
+    }
+
+    pub(crate) fn activate(
+        &self,
+        session_key: &str,
+        peer: &RTCPeerConnection,
+    ) -> Result<(), webrtc::Error> {
+        if self.session_key != session_key || !std::ptr::eq(self.endpoint.peer.as_ptr(), peer) {
+            return Err(webrtc::Error::ErrConnectionClosed);
+        }
+        admit_endpoint(session_key, &self.endpoint)
+    }
+}
+
 pub(super) fn admit_endpoint(id: &str, endpoint: &Arc<RtpEndpoint>) -> Result<(), webrtc::Error> {
     let mut hub = HUB.lock().map_err(|_| webrtc::Error::ErrConnectionClosed)?;
     if hub
