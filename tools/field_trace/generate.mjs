@@ -1,0 +1,119 @@
+// Port of #470 browser overlay; actual owner anchors on bfc78, no static edits.
+import {createHash} from 'node:crypto';
+import {readFileSync,writeFileSync,mkdirSync,realpathSync,existsSync,mkdtempSync,renameSync,rmSync} from 'node:fs';
+import {resolve,dirname,join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {fileURLToPath} from 'node:url';
+import {execFileSync} from 'node:child_process';
+const here=dirname(fileURLToPath(import.meta.url));
+if(!process.argv[2]||!process.argv[3])throw Error('require source and separate output');
+const input=realpathSync(process.argv[2]),output=resolve(process.argv[3]);
+if(output===input||output.startsWith(input+'/'))throw Error('output must be separate');
+mkdirSync(output,{recursive:true});
+if(realpathSync(output)!==output||output===input||output.startsWith(input+'/'))throw Error('output path not isolated');
+const sourceNames=['client.html','client.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','media_applier.js','video_controller.js','recovery_controller.js'];
+const git=(...args)=>execFileSync('git',['-C',input,...args],{encoding:'utf8'}).trim();
+const sourceSha=git('rev-parse','HEAD');
+if(!/^[a-f0-9]{40}$/.test(sourceSha)||process.env.UCR_FIELD_TRACE_SOURCE_SHA&&process.env.UCR_FIELD_TRACE_SOURCE_SHA!==sourceSha)throw Error('exact source identity required');
+git('ls-files','--error-unmatch','--',...sourceNames);
+git('diff','--quiet','HEAD','--',...sourceNames);
+const sha=s=>createHash('sha256').update(s).digest('hex');
+const root=git('rev-parse','--show-toplevel');
+const base=Object.fromEntries(sourceNames.map(f=>{
+  const file=join(input,f);
+  const relative=file.slice(root.length+1);
+  if(realpathSync(file)!==file||git('hash-object','--no-filters',file)!==git('rev-parse','HEAD:'+relative))throw Error('tracked source bytes changed: '+f);
+  return [f,readFileSync(file,'utf8')];
+}));
+function writeOverlay(file,content){
+  const dest=join(output,file);
+  if(existsSync(dest)&&realpathSync(dest)!==dest)throw Error('overlay output symlink rejected');
+  const temp=mkdtempSync(join(output,'.trace-'));
+  try{const staging=join(temp,'asset');writeFileSync(staging,content,{flag:'wx',mode:0o600});renameSync(staging,dest);}
+  finally{rmSync(temp,{recursive:true,force:true});}
+}
+const files=Object.fromEntries(Object.entries(base).map(([f,s])=>[f,{sha256:sha(s),lines:s.split('\n').length}]));
+const sites={},edits={};
+let nativeBundleSha256=null;
+if(process.env.UCR_FIELD_TRACE_NATIVE_ESBUILD){
+  const temp=mkdtempSync(join(tmpdir(),'ucr-native-overlay-'));
+  try{
+    const artifact=join(temp,'bundle');
+    execFileSync(process.execPath,[join(here,'build_native_sdk.mjs'),artifact,process.env.UCR_FIELD_TRACE_NATIVE_ESBUILD],{stdio:'inherit'});
+    const native=JSON.parse(readFileSync(join(artifact,'manifest.json'),'utf8'));
+    const bytes=readFileSync(join(artifact,'reference_browser_media_installer.js'));
+    if(native.sourceSha!==sourceSha||native.bundleSha256!==sha(bytes)||native.esbuildVersion!=='0.25.5')throw Error('native SDK source identity mismatch');
+    Object.assign(files,native.files);Object.assign(sites,native.sites);
+    nativeBundleSha256=native.bundleSha256;
+    writeOverlay('reference_browser_media_installer.js',bytes);
+  }finally{rmSync(temp,{recursive:true,force:true});}
+}
+writeOverlay('native-sdk.sha256',nativeBundleSha256??'none');
+writeOverlay('source.sha',sourceSha);
+function p(file,name,fn,anchor,values='{}'){
+  const s=base[file],i=s.indexOf(anchor);
+  if(i<0||s.indexOf(anchor,i+anchor.length)>=0)throw Error(`missing/ambiguous trace anchor ${name} in ${file}`);
+  const pos=i+anchor.length;
+  sites[name]={file,line:s.slice(0,i).split('\n').length,column:i-s.lastIndexOf('\n',i-1),function:fn,anchorSha256:sha(anchor)};
+  (edits[file]??=[]).push({pos,code:`;try{if(globalThis.__ucrFieldTrace?.active())globalThis.__ucrFieldTrace.point(${JSON.stringify(name)},${values});}catch(_){try{globalThis.__ucrFieldTrace?.fault(${JSON.stringify(name)});}catch(_){}}`});
+}
+p('media_diagnostics.js','controlBegin','ucrBeginControlTrace','const row={n:++trace.next,operation,startedMs:Math.round(performance.now()),result:"pending"};','{op:operation}');
+p('media_diagnostics.js','controlResult','ucrFinishControlTrace','row.durationMs=Math.max(0,Math.round(performance.now())-row.startedMs);','{op:row.operation,duration:row.durationMs,status:typeof result==="number"?result:null,phase:typeof result==="number"?null:result?.name==="TimeoutError"?"timeout":result?.name==="AbortError"?"cancelled":"transport-error"}');
+p('media_diagnostics.js','rtpSample','ucrRecordRtpSample','function ucrRecordRtpSample(now,h){','{sample:h?.samples,bwe:h?.last?.bweKbps,rtt:h?.last?.rttMs,cap:h?.quality?.appliedCameraCapBps,fps:h?.quality?.videoFps,ptime:h?.voice?.ptime,loss:h?.voice?.remoteLoss,videoLoss:h?.video?.remoteLoss,concealment:h?.audio?.freshPlayout?h?.neteq?.last?.concealedPct:null,buffer:h?.audio?.freshPlayout?h?.neteq?.last?.jbMs:null,audioGap:h?.audio?.gapMs,network:h?.path?.networkType,relay:h?.path?.relayProtocol,freshPlayout:!!h?.audio?.freshPlayout,state:h?.recovery?.videoState,reason:h?.quality?.cameraArbiter?.reason}');
+p('client.js','suspendRequest','suspendDirectNetworkMedia','function suspendDirectNetworkMedia(generation){','{active:mediaActive,hidden:document.hidden}');
+p('client.js','suspendCommit','suspendDirectNetworkMedia','suspendDirectNetworkMedia.restoreBudget=budget;','{attempts:budget.starts,budget:Math.max(0,budget.nextAt-now),hidden:document.hidden}');
+p('client.js','restoreAttempt','recoverSuspendedDirectMedia','async function recoverSuspendedDirectMedia(generation,data,request){','{phase:data?.admission_state,hidden:document.hidden}');
+p('client.js','heartbeatBegin','heartbeat','ucrHeartbeatDeadlineAt=now+networkBudget;','{budget:networkBudget,hidden:document.hidden}');
+p('client.js','heartbeatAdmitted','heartbeat','ucrLastHeartbeatOkGeneration=generation;','{phase:data.admission_state}');
+p('client.js','heartbeatFailure','ucrHandleHeartbeatFailure','const transient=ucrTransientControlFailure(e);','{transient,status:typeof e?.status==="number"?e.status:null,hidden:document.hidden}');
+p('client.js','networkHint','network change listener','ucrNetworkFingerprint=next;','{network:typeof ucrNetworkType==="function"?ucrNetworkType(next):null,hidden:document.hidden}');
+p('client.js','foregroundChange','visibilitychange listener','document.addEventListener("visibilitychange",()=>{','{hidden:document.hidden}');
+p('webrtc_session.js','voiceReanswer','ucrApplyVoicePtime','async function ucrApplyVoicePtime(pc,ptime){','{ptime,continuousVoice:pc.__ucrContinuousVoice===true}');
+p('webrtc_session.js','audioBinding','ucrBindDenoise','function ucrBindDenoise(pc,sender,input,attempt=0){','{attempts:attempt,active:!!input}');
+p('webrtc_session.js','audioLoaderBypass','ucrBindDenoise','binding.status="bypass";','{attempts:attempt}');
+p('webrtc_session.js','rtpOwner','ucrStartNativeRtpHealth','pc.__ucrNativeHealth=health;','{active:true,continuousVoice:pc.__ucrContinuousVoice===true}');
+p('webrtc_session.js','playoutWindow','recordAudioPlayout','a.gapMs=null;','{baselinePresent:!!prev&&!!w,comparable:ucrComparableInboundAudio(prev,cur),sampledNetEq:a.sampledNetEq}');
+p('webrtc_session.js','playoutProof','recordAudioPlayout','a.freshPlayout=a.sampledNetEq&&emitted>0&&opened>0&&samples>concealed;','{freshPlayout:a.freshPlayout,sampledNetEq:a.sampledNetEq,openedAudio:opened,received:packets,emitted,concealed,concealment:a.sampledNetEq?health.neteq?.last?.concealedPct:null,buffer:a.sampledNetEq?health.neteq?.last?.jbMs:null}');
+p('webrtc_session.js','deviceCaptureRequest','captureLocalMedia','const requestAudio=audioAllowed&&preferred.mic,requestCamera=cameraAllowed&&preferred.video;','{captureAudio:!!requestAudio,captureVideo:!!requestCamera,active:mediaActive}');
+p('webrtc_session.js','deviceCaptureCommit','captureLocalMedia','localStream=captured;ui.localVideo.srcObject=captured;','{captureAudio:captured.getAudioTracks().length>0,captureVideo:captured.getVideoTracks().length>0,audioOnlyFallback:capture.audioOnlyFallback}');
+p('webrtc_session.js','deviceSwitchBegin','ucrSwitchLocalDevice','const started=performance.now(),label=kind==="audio"?"Microphone":"Camera";','{phase:kind==="audio"?"audio":"video",active:!!localStream}');
+p('webrtc_session.js','deviceSwitchCommit','ucrSwitchLocalDevice','slot.count++;slot.lastResult="ok";slot.lastMs=Math.round(performance.now()-started);slot.lastAt=Date.now();','{phase:kind==="audio"?"audio":"video",duration:slot.lastMs}');
+p('webrtc_session.js','deviceStop','stopLocalCapture','function stopLocalCapture(){','{active:!!localStream}');
+p('webrtc_session.js','peerNegotiationBegin','startWebRtcOnce','const startingClaims=body(),startingToken=token;','{active:mediaActive,ready:sessionActive,wanted:!!prefetchedOffer}');
+p('webrtc_session.js','peerOfferOwned','startWebRtcOnce','startingOwner=startWebRtc.offerOwner;','{active:mediaActive,ready:true}');
+p('webrtc_session.js','recoveryNegotiated','restartIce','attempt.phase="verify";','{phase:"verify",iceState:pc.iceConnectionState,gatherComplete:pc.iceGatheringState==="complete"}');
+p('webrtc_session.js','recoveryTimeout','restartIce','ucrRecordDiagnostic("ICE restart media verification timed out","webrtc");','{phase:"timeout",iceState:pc.iceConnectionState,gatherComplete:pc.iceGatheringState==="complete"}');
+p('webrtc_session.js','routeDecision','ucrStartNativeRtpHealth','const fired=recoveryWanted&&!remoteAbsent&&presenceKnown&&scheduleWebRtcRetry(true)!==false;','{wanted:!!recoveryWanted,fired:!!fired,routeAlive:!!ownLegAlive}');
+p('webrtc_session.js','videoWireObservation','ucrStartNativeRtpHealth','cur.routeTransition=health.pairChanged||!!restarting;',`{uniqueVideoSender:!!videoRtp&&!!cur.primeVideoSender,sameVideoOwner:!!videoRtp&&!!cur.primeVideoSender&&cur.primeVideoSender===prev?.primeVideoSender&&!cur.routeTransition,videoSampleMs:Number.isSafeInteger(cur.at-startedAt)&&cur.at>=startedAt?cur.at-startedAt:null,previousVideoSampleMs:Number.isSafeInteger(prev?.at-startedAt)&&prev.at>=startedAt?prev.at-startedAt:null,pairChanged:!!cur.routeTransition,sentVideoPackets:videoRtp&&cur.primeVideoSender?(Number.isSafeInteger(videoRtp.packetsSent)&&videoRtp.packetsSent>=0&&videoRtp.packetsSent<=1e12?videoRtp.packetsSent:null):null,sentVideoHeaderBytes:videoRtp&&cur.primeVideoSender?(Number.isSafeInteger(videoRtp.headerBytesSent)&&videoRtp.headerBytesSent>=0&&videoRtp.headerBytesSent<=1e12?videoRtp.headerBytesSent:null):null,encodedVideoFrames:videoRtp&&cur.primeVideoSender?(Number.isSafeInteger(videoRtp.framesEncoded)&&videoRtp.framesEncoded>=0&&videoRtp.framesEncoded<=1e12?videoRtp.framesEncoded:null):null,retransmittedVideoPackets:videoRtp&&cur.primeVideoSender?(Number.isSafeInteger(videoRtp.retransmittedPacketsSent)&&videoRtp.retransmittedPacketsSent>=0&&videoRtp.retransmittedPacketsSent<=1e12?videoRtp.retransmittedPacketsSent:null):null}`);
+p('webrtc_session.js','framePresented','ucrWatchNativeRtpVideo','events.push({seq:counters.rendered,presentedAt:presented,observedAt:observed});','{rendered:counters.rendered,hidden:document.hidden}');
+p('webrtc_session.js','visibleVideoResume','ucrResumeVisibleNativeVideo','if(resume)video.play().catch(()=>{});','{wanted:resume,active:mediaActive,hidden:document.hidden}');
+p('media_arbiter.js','speechQuorum','evaluateSpeechQuorum','!remoteOk ? "remote-speech" : !deliveryOk ? "motion-sample" : null;','{reason,localHealthy:localOk,remoteHealthy:remoteOk,routeAlive:transportOk,loss:remoteLoss,measured:deliveryMeasured}');
+p('media_arbiter.js','cameraBudget','evaluateBaseCameraWire','voiceReserveBps, videoPayloadBps: cameraBps, framingBps, repairReserveBps: 0});','{bwe,cap:cameraBps,wire:requiredWireBps,wireFits:ok}');
+p('media_arbiter.js','cameraHold','stepArbiter','const cleanSince = clean ? (state?.cleanSince ?? now) : null;','{held,paused:admission?.paused,loss,ratio,routeAlive,localHealthy:localAudioHealthy,bwe,wire:budget}');
+p('media_arbiter.js','effectivePathBwe','effectivePathBwe','const remote = Number.isFinite(cap) && cap > 0 ? cap : null;','{localBwe:local,remoteCap:remote}');
+p('media_arbiter.js','publisherDeliveryGate','readPublisherDelivery','publisherMotion.received <= publisherMotion.sent && publisherMotion.received / publisherMotion.sent >= 0.92;','{deliverySource:source,measured:!!sample,ratio:sample?sample.received/sample.sent:null,publisherCurrent,routeAlive:routeMatches}');
+p('media_applier.js','parameterApplied','applySenderEncoding','recordSetParametersChurn(sender, { usedFallback: false, failed: false });','{active:true}');
+p('video_controller.js','frameRequest','requestFrameRecovery','state.lastReason = reason;','{attempts:state.count,notified:sendersNotified}');
+p('recovery_controller.js','recoveryFallback','planNextStep','this.history.push(fallback);','{phase:"hold",blocked:true}');
+p('webrtc_session.js','effectiveMediaBudget','ucrStartNativeRtpHealth','const mediaBwe=mediaArbiter.effectivePathBwe(cur.bwe,receipt);','{effectiveBwe:mediaBwe,localBwe:cur.bwe}');
+p('webrtc_session.js','routeContext','adaptNativeSender','transportOk:canonicalTransportOk}=routeContext;','{routeAlive:routeContext.liveRoute,physicalConnected:routeContext.physicalConnected,pairOk:routeContext.pairOk,pairChanged:health.pairChanged,iceState:cur.ice,dtlsState:cur.dtls,pairState:cur.pair,reason:routeContext.veto}');
+p('webrtc_session.js','cameraDecision','adaptNativeSender','floorReadyMs:floorReady?now-floorPause.since:0,\n    };','{tier:target,reason:health.quality.cameraArbiter.reason,action:health.quality.cameraArbiter.action,mode:health.quality.cameraArbiter.mode}');
+p('webrtc_session.js','peerAnswerAcknowledged','startWebRtcOnce','startingToken,ensureOwnedPeer);','{active:mediaActive,ready:true}');
+p('webrtc_session.js','endpointCryptoRebound','activateE2eeAdapter','e2eeAdapterReady=true;\n    cancelMediaStartupWatchdog(sessionGeneration,sessionToken);','{ready:true,retained:true}');
+p('webrtc_session.js','endpointCryptoStarted','activateE2eeAdapter','e2eeAdapterReady=true;\n  e2eeAdapterStarted=true;','{ready:true,retained:false}');
+p('media_applier.js','parameterFallbackApplied','applySenderEncoding','recordSetParametersChurn(sender, { usedFallback: true, failed: false });','{active:true,usedFallback:true}');
+p('media_applier.js','parameterFallbackFailed','applySenderEncoding','recordSetParametersChurn(sender, { usedFallback: true, failed: true });','{active:false,usedFallback:true}');
+for(const [file,s] of Object.entries(base)){
+  if(file==='client.html')continue;
+  let content=s;
+  for(const edit of (edits[file]??[]).sort((a,b)=>b.pos-a.pos))content=content.slice(0,edit.pos)+edit.code+content.slice(edit.pos);
+  if(file==='media_diagnostics.js')content+='\n'+readFileSync(join(here,'sidecar.js'),'utf8').replace('__UCR_TRACE_MANIFEST__',JSON.stringify({sourceSha,files,sites,nativeBundleSha256})).replace('__UCR_TRACE_SCHEMA__',readFileSync(join(here,'schema.json'),'utf8'));
+  writeOverlay(file,content);
+}
+const html=base['client.html'].replace(/(src="\.\/([\w-]+\.js)" defer integrity=")sha256-[^"]*/g,(whole,prefix,name)=>{
+  if(!Object.hasOwn(base,name))return whole;
+  return prefix+'sha256-'+createHash('sha256').update(readFileSync(join(output,name))).digest('base64');
+});
+writeOverlay('client.html',html);
+writeOverlay('manifest.json',JSON.stringify({sourceSha,files,sites,nativeBundleSha256}));
+console.log(`UCR browser diagnostic phase ${sourceSha.slice(0,12)}: ${Object.keys(sites).length} source-bound observation points`);

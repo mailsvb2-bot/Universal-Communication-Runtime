@@ -983,6 +983,17 @@ impl AudioLossSnapshot {
             leg_revision: leg.revision,
         });
         drop(loss);
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record_route(
+            crate::field_trace::Event::ReceiverReport,
+            (file!(), line!(), column!()),
+            [
+                u64::from(raw),
+                u64::from(merged),
+                u64::from(matches!(interval, PublisherReportInterval::Current)),
+            ],
+            [self.publisher.trace_ordinal, leg.target.trace_ordinal],
+        );
         // Wake the existing receipt owner only after an actual successful RR write.
         self.publisher.audio_report_ready.notify_one();
     }
@@ -2506,6 +2517,30 @@ pub(super) fn audio_receipt_provenance_with_twcc(
         }),
         downlink,
     );
+    #[cfg(feature = "field-trace")]
+    crate::field_trace::record_route(
+        crate::field_trace::Event::ReceiptEvidence,
+        (file!(), line!(), column!()),
+        [
+            u64::from(mode),
+            u64::from(coherent),
+            u64::from(downlink.is_some()),
+        ],
+        [publisher.trace_ordinal, 0],
+    );
+    #[cfg(feature = "field-trace")]
+    if let Some(estimate) = downlink_congestion.filter(|_| coherent) {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::CongestionEstimate,
+            (file!(), line!(), column!()),
+            [
+                u64::from(estimate.cap_bps),
+                u64::from(estimate.queue_delay_ms),
+                u64::from(estimate.loss_fraction),
+            ],
+            [publisher.trace_ordinal, 0],
+        );
+    }
     crate::e2ee_bridge::AudioReceiptProvenance {
         generation,
         epoch,
@@ -2603,6 +2638,30 @@ pub(super) async fn relay_subscriber_loss(
                                 },
                             )
                             .await;
+                        #[cfg(feature = "field-trace")]
+                        crate::field_trace::record_route(
+                            crate::field_trace::Event::ReceiptDispatch,
+                            (file!(), line!(), column!()),
+                            [
+                                match dispatch {
+                                    crate::e2ee_bridge::ReceiptDispatch::Retired => 0,
+                                    crate::e2ee_bridge::ReceiptDispatch::Backlog => 1,
+                                    crate::e2ee_bridge::ReceiptDispatch::Accepted { .. } => 2,
+                                    crate::e2ee_bridge::ReceiptDispatch::Failed { .. } => 3,
+                                    crate::e2ee_bridge::ReceiptDispatch::TimedOut => 4,
+                                },
+                                u64::from(matches!(
+                                    dispatch,
+                                    crate::e2ee_bridge::ReceiptDispatch::Accepted {
+                                        recovery: true
+                                    } | crate::e2ee_bridge::ReceiptDispatch::Failed {
+                                        recovery: true
+                                    }
+                                )),
+                                u64::from(mode),
+                            ],
+                            [publisher.trace_ordinal, 0],
+                        );
                         record_receipt_dispatch(dispatch);
                     }
                 } else if periodic {

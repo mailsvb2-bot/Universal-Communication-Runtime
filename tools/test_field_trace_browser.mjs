@@ -1,0 +1,150 @@
+import {test,after} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,readFileSync,rmSync,writeFileSync,cpSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {resolve,join} from 'node:path';
+import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+import vm from 'node:vm';
+const root=resolve(fileURLToPath(new URL('../',import.meta.url)));
+const input=join(root,'crates/ucr-realtime-web/static');
+const generator=join(root,'tools/field_trace/generate.mjs');
+const temp=mkdtempSync(join(tmpdir(),'ucr-browser-trace-test-')),output=join(temp,'overlay');
+after(()=>rmSync(temp,{recursive:true,force:true}));
+execFileSync(process.execPath,[generator,input,output]);
+const manifest=JSON.parse(readFileSync(join(output,'manifest.json'),'utf8'));
+const schema=JSON.parse(readFileSync(join(root,'tools/field_trace/schema.json'),'utf8'));
+const sidecar=readFileSync(join(root,'tools/field_trace/sidecar.js'),'utf8')
+  .replace('__UCR_TRACE_MANIFEST__',JSON.stringify(manifest)).replace('__UCR_TRACE_SCHEMA__',JSON.stringify(schema));
+const sha=x=>createHash('sha256').update(x).digest('hex');
+function setup(){
+  let now=0,tick;
+  const c=vm.createContext({document:{hidden:false,getElementById:()=>null},performance:{now:()=>now},
+    setInterval:(fn,delay)=>{assert.equal(delay,100);tick=fn;return 12;},
+    clearInterval:id=>{assert.equal(id,12);tick=null;}});
+  vm.runInContext(sidecar,c);
+  return {c,api:c.__ucrFieldTrace,next:(ms)=>{now+=ms;tick?.();},time:(ms)=>{now+=ms;}};
+}
+test('all anchors use exact canonical source SHA and overlay-only SRI',()=>{
+  assert.equal(manifest.sourceSha,execFileSync('git',['-C',root,'rev-parse','HEAD'],{encoding:'utf8'}).trim());
+  assert.equal(Object.keys(manifest.sites).length,46);
+  const html=readFileSync(join(output,'client.html'),'utf8');
+  for(const [name,info] of Object.entries(manifest.files)){
+    assert.equal(info.sha256,sha(readFileSync(join(input,name))));
+    if(name.endsWith('.js')){
+      const integrity=createHash('sha256').update(readFileSync(join(output,name))).digest('base64');
+      assert.ok(html.includes('src="./'+name+'" defer integrity="sha256-'+integrity+'"'));
+      assert.ok(!readFileSync(join(input,name),'utf8').includes('__ucrFieldTrace'));
+    }
+  }
+  for(const [name,site] of Object.entries(manifest.sites)){
+    assert.ok(site.line>0&&site.line<=manifest.files[site.file].lines,name);
+    assert.ok(site.column>0&&/^[0-9a-f]{64}$/.test(site.anchorSha256));
+    assert.ok(readFileSync(join(output,site.file),'utf8').split('\n').some(line=>line.includes('.point("'+name+'"')));
+  }
+});
+test('rejects dirty source and mismatched source SHA without mutating canonical static assets',()=>{
+  const fixture=join(temp,'dirty');cpSync(input,fixture,{recursive:true});
+  execFileSync('git',['init','-q',fixture]);execFileSync('git',['-C',fixture,'add','.']);
+  execFileSync('git',['-C',fixture,'-c','user.name=Synthetic','-c','user.email=test@example.invalid','commit','-qm','fixture']);
+  writeFileSync(join(fixture,'client.js'),'\n// changed',{flag:'a'});
+  assert.throws(()=>execFileSync(process.execPath,[generator,fixture,join(temp,'dirty-output')],{stdio:'pipe'}));
+  assert.throws(()=>execFileSync(process.execPath,[generator,input,join(temp,'wrong-sha')],{env:{...process.env,UCR_FIELD_TRACE_SOURCE_SHA:'0'.repeat(40)},stdio:'pipe'}));
+});
+test('sidecar off by default, typed observations only, fractional time, no invented background ticks',()=>{
+  const {c,api,next,time}=setup();
+  assert.equal(api.active(),false);assert.equal(api.point('controlBegin',{op:'heartbeat'}),false);
+  api.start();time(.123);
+  assert.equal(api.point('controlBegin',{op:'heartbeat',identity:'private',token:'secret',status:200,reason:'arbitrary text',cap:NaN}),true);
+  assert.equal(api.point('unknown-site',{op:'start'}),false);
+  assert.equal(api.mark('wifi-to-mobile','before'),true);assert.equal(api.mark('custom-private-text','before'),false);
+  c.__ucrVideoCounters={rendered:42,deviceId:'private-id'};next(750);
+  api.stop();const trace=api.exportTrace();const encoded=JSON.stringify(trace);
+  assert.equal(trace.rows.length,4);assert.equal(trace.rows[1].elapsedMs,.123);
+  assert.equal(trace.rows[3].values.delta,750.123);assert.equal(trace.rows[3].values.rendered,42);
+  for(const x of ['private','secret','arbitrary text','deviceId','identity','token'])assert.ok(!encoded.includes('"'+x+'"'),x);
+  assert.equal(trace.rejected,4);trace.rows[1].values.op='mutated';trace.sites.controlBegin.file='private';
+  assert.equal(api.exportTrace().rows[1].values.op,'heartbeat');assert.equal(api.exportTrace().sites.controlBegin.file,'media_diagnostics.js');
+  const valid=join(temp,'valid.json');writeFileSync(valid,JSON.stringify(api.exportTrace()));
+  const analyzer=join(root,'tools/field_trace/analyze.py');
+  const result=JSON.parse(execFileSync('python3',[analyzer,valid,join(output,'manifest.json')],{encoding:'utf8'}));
+  assert.equal(result.qoeProven,false);assert.equal(result.observations,4);
+  const tampered=api.exportTrace();tampered.rows[1].values.rawMedia='untrusted';writeFileSync(valid,JSON.stringify(tampered));
+  assert.throws(()=>execFileSync('python3',[analyzer,valid,join(output,'manifest.json')],{stdio:'pipe'}));
+});
+test('fixture markers are distinct, typed and not operator verification',()=>{
+ const {api}=setup();api.start();
+ assert.equal(api.mark('wifi-to-mobile','verified'),false);
+ assert.equal(api.fixtureMark('variable-network','before',1,3,100,true),true);
+ assert.equal(api.fixtureMark('variable-network','after',1,3,100,true),true);
+ assert.equal(api.fixtureMark('variable-network','verified',1,3,100,true),true);
+ assert.equal(api.fixtureMark('variable-network','verified',4,3,100,true),false);
+ assert.equal(api.fixtureMark('variable-network','verified',1,2,100,true),false);
+ assert.equal(api.fixtureMark('variable-network','verified',1,3,99,true),false);
+ assert.equal(api.fixtureMark('wifi-to-mobile','verified',1,3,100,true),false);
+ api.stop();
+ const trace=api.exportTrace();assert.equal(trace.rows.filter(row=>row.event==='fixture-mark').length,3);
+ const valid=join(temp,'fixture-marker.json');writeFileSync(valid,JSON.stringify(trace));
+ const result=JSON.parse(execFileSync('python3',[join(root,'tools/field_trace/analyze.py'),valid,join(output,'manifest.json')],{encoding:'utf8'}));
+ assert.equal(result.eventCounts['fixture-mark'],3);assert.equal(result.qoeProven,false);
+});
+test('bound stops without eviction or timer continuation',()=>{
+ const {api,next}=setup();api.start();
+ for(let i=1;i<100001;i++)api.point('controlBegin',{op:'heartbeat'});
+ assert.equal(api.active(),false);next(1000);
+ const t=api.exportTrace();assert.equal(t.full,true);assert.equal(t.rows.length,100000);
+ assert.equal(t.rows.at(-1).sequence,100000);assert.equal(t.rows[0].event,'trace-start');
+});
+test('instrumented actual arbiter, applier, video and recovery owners preserve ordinary results',async()=>{
+ const {api}=setup();globalThis.__ucrFieldTrace=api;
+ const module=async (dir,name)=>import(pathToFileURL(join(dir,name)).href);
+ try{
+   api.start();
+   const a=await module(input,'media_arbiter.js'),b=await module(output,'media_arbiter.js');
+   for(const args of [[0,{downlinkCongestion:{capBps:100000}}],[180000,{downlinkCongestion:{capBps:100000}}],[null,null]])assert.equal(b.effectivePathBwe(...args),a.effectivePathBwe(...args));
+   const q={transportOk:true,localHealthy:true,receiveLossRatio:0,receivePressure:false,receiveUncertain:false,concealmentOk:true,remoteLoss:0,deliveryMeasured:true,deliveryRatio:1,deliveryOk:true,quality:1};
+   assert.deepEqual(b.evaluateSpeechQuorum(q),a.evaluateSpeechQuorum(q));
+   const wire={bwe:120000,voiceReserveBps:60000,active:true,speechHealthy:true};assert.deepEqual(b.evaluateBaseCameraWire(wire),a.evaluateBaseCameraWire(wire));
+   const receipt={now:1000,routeSince:0,publisherMotion:{sent:20,received:20,at:990,since:800}};
+   assert.equal(b.readPublisherDelivery(receipt).ratio,a.readPublisherDelivery(receipt).ratio);
+   const v1=await module(input,'video_controller.js'),v2=await module(output,'video_controller.js');
+   assert.deepEqual(v2.requestFrameRecovery({state:{},now:10}),v1.requestFrameRecovery({state:{},now:10}));
+   const apply1=await module(input,'media_applier.js'),apply2=await module(output,'media_applier.js');
+   const sender=()=>({getParameters:()=>({encodings:[{maxBitrate:24000,active:true}]}),setParameters:async()=>{}});
+   const spec={maxBitrate:32000,active:true};
+   assert.deepEqual(await apply2.applySenderEncoding(sender(),spec),await apply1.applySenderEncoding(sender(),spec));
+   const recovery1=await module(input,'recovery_controller.js'),recovery2=await module(output,'recovery_controller.js');
+   assert.deepEqual(new recovery2.RecoveryController().planNextStep({now:123}),new recovery1.RecoveryController().planNextStep({now:123}));
+   const s=new Set(api.exportTrace().rows.map(r=>r.event));
+   for(const name of ['effectivePathBwe','speechQuorum','cameraBudget','publisherDeliveryGate','frameRequest'])assert.ok(s.has(name),name);
+   api.stop();
+ }finally{delete globalThis.__ucrFieldTrace;}
+});
+
+test('unique video wire owner uses existing stats without exporting its identity',()=>{
+ const {api}=setup();
+ const source=readFileSync(join(output,'webrtc_session.js'),'utf8');
+ const anchor='cur.routeTransition=health.pairChanged||!!restarting;';
+ const start=source.indexOf(anchor)+anchor.length;
+ const finish=source.indexOf('\n',start);
+ assert.ok(start>anchor.length&&finish>start);
+ const hook=source.slice(start,finish);
+ assert.ok(hook.includes('videoWireObservation'));
+ assert.ok(!hook.includes('getStats('));
+ const run=new Function('cur','prev','videoRtp','startedAt',hook);
+ globalThis.__ucrFieldTrace=api;api.start();
+ try{
+   const stats={packetsSent:10,headerBytesSent:300,framesEncoded:4,retransmittedPacketsSent:2};
+   run({primeVideoSender:'private-owner-id',routeTransition:false,at:11000},{primeVideoSender:'private-owner-id',at:10000},stats,9000);
+   run({primeVideoSender:'private-owner-id',routeTransition:true,at:12000},{primeVideoSender:'private-owner-id',at:11000},stats,9000);
+   run({primeVideoSender:'private-owner-id',routeTransition:false,at:13000},{primeVideoSender:'other',at:12000},stats,9000);
+   run({primeVideoSender:null,routeTransition:false,at:14000},null,null,9000);
+   run({primeVideoSender:'private-owner-id',routeTransition:false,at:15000},{primeVideoSender:'private-owner-id',at:14000},{...stats,headerBytesSent:-1},9000);
+   api.stop();const rows=api.exportTrace().rows.filter(r=>r.event==='videoWireObservation');
+   assert.equal(rows.length,5);
+   assert.equal(JSON.stringify(rows.slice(0,4).map(r=>[r.values.uniqueVideoSender,r.values.sameVideoOwner,r.values.pairChanged])),JSON.stringify([[true,true,false],[true,false,true],[true,false,false],[false,false,false]]));
+   assert.equal(rows[0].values.sentVideoHeaderBytes,300);assert.equal(rows[0].values.videoSampleMs,2000);assert.equal(rows[0].values.previousVideoSampleMs,1000);assert.equal(rows[3].values.sentVideoHeaderBytes,null);assert.equal(rows[4].values.sentVideoHeaderBytes,null);
+   assert.ok(!JSON.stringify(rows).includes('private-owner-id'));
+ }finally{delete globalThis.__ucrFieldTrace;}
+});

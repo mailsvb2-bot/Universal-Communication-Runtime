@@ -514,6 +514,23 @@ impl StreamFlow {
             RouteDrop::Quota => &self.quota,
         };
         count.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record_route(
+            crate::field_trace::Event::RouteDrop,
+            (file!(), line!(), column!()),
+            [
+                match reason {
+                    RouteDrop::Stale => 1,
+                    RouteDrop::NoRecipient => 2,
+                    RouteDrop::PeerReplaced => 3,
+                    RouteDrop::Denied => 4,
+                    RouteDrop::Quota => 5,
+                },
+                0,
+                0,
+            ],
+            [0, 0],
+        );
     }
 
     fn snapshot(&self) -> RtpStreamFlowCounters {
@@ -695,6 +712,8 @@ pub fn rtp_forward_counters() -> RtpForwardCounters {
 }
 
 struct RtpEndpoint {
+    #[cfg(feature = "field-trace")]
+    trace_ordinal: u64,
     peer: Weak<RTCPeerConnection>,
     send_transceivers: OnceLock<[Weak<RTCRtpTransceiver>; 3]>,
     dtls_ready: AtomicBool,
@@ -1021,6 +1040,25 @@ fn update_endpoint_transport(id: &str, endpoint: &Arc<RtpEndpoint>, state: RTCPe
     {
         return;
     }
+    #[cfg(feature = "field-trace")]
+    crate::field_trace::record_route(
+        crate::field_trace::Event::Transport,
+        (file!(), line!(), column!()),
+        [
+            match state {
+                RTCPeerConnectionState::New => 1,
+                RTCPeerConnectionState::Connecting => 2,
+                RTCPeerConnectionState::Connected => 3,
+                RTCPeerConnectionState::Disconnected => 4,
+                RTCPeerConnectionState::Failed => 5,
+                RTCPeerConnectionState::Closed => 6,
+                RTCPeerConnectionState::Unspecified => 0,
+            },
+            0,
+            0,
+        ],
+        [endpoint.trace_ordinal, 0],
+    );
     match state {
         RTCPeerConnectionState::Closed => {
             hub.remove(id);
@@ -1425,6 +1463,25 @@ fn refresh_track_routes(
     next
 }
 
+/// Associate only synthetic fixture side numbers with test-local ordinals.
+/// No SessionId, address, account or key reaches the trace writer.
+#[cfg(feature = "field-trace")]
+pub fn trace_fixture_link(session: &SessionId, side: u64) {
+    if side > 1 {
+        return;
+    }
+    if let Ok(hub) = HUB.lock()
+        && let Some(endpoint) = hub.get(&key(session))
+    {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::FixtureLink,
+            (file!(), line!(), column!()),
+            [side, 0, 0],
+            [endpoint.trace_ordinal, 0],
+        );
+    }
+}
+
 fn negotiated_temporal_extension(track: &TrackRemote) -> Option<u8> {
     track
         .params()
@@ -1477,6 +1534,17 @@ async fn forward_track(
         ) {
             break;
         }
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record_route(
+            crate::field_trace::Event::Ingress,
+            (file!(), line!(), column!()),
+            [
+                kind.index() as u64,
+                u64::try_from(packet.payload.len()).unwrap_or(u64::MAX),
+                u64::from(current_ingress.is_some()),
+            ],
+            [own.trace_ordinal, 0],
+        );
         let padding_gap = sequence.observe_forwarded_packet(&own, kind, &packet);
         if kind == RtpRouteKind::Video {
             own.attach_publisher_video_nack(track.ssrc());
@@ -1484,6 +1552,17 @@ async fn forward_track(
         if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
             let next = refresh_track_routes(&source, &source_id, &own, kind, &routes);
             routes = next;
+            #[cfg(feature = "field-trace")]
+            crate::field_trace::record_route(
+                crate::field_trace::Event::RouteRefresh,
+                (file!(), line!(), column!()),
+                [
+                    kind.index() as u64,
+                    u64::try_from(routes.len()).unwrap_or(u64::MAX),
+                    0,
+                ],
+                [own.trace_ordinal, 0],
+            );
             if routes.is_empty() {
                 empty_reason = empty_route_reason(&source_id, &own, kind);
             }
@@ -1500,6 +1579,22 @@ async fn forward_track(
             .then(|| temporal_layer(&packet, layer_id))
             .flatten();
         if let Some(deadline) = pacer.deadline(kind, &packet, Instant::now()) {
+            #[cfg(feature = "field-trace")]
+            crate::field_trace::record_route(
+                crate::field_trace::Event::Pacing,
+                (file!(), line!(), column!()),
+                [
+                    kind.index() as u64,
+                    u64::try_from(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_micros(),
+                    )
+                    .unwrap_or(u64::MAX),
+                    0,
+                ],
+                [own.trace_ordinal, 0],
+            );
             tokio::time::sleep_until(deadline.into()).await;
             if feedback.binding_revision.load(Ordering::Acquire) != stream_revision
                 || !endpoint_is_current(&source_id, &own)
@@ -1616,6 +1711,21 @@ async fn forward_subscriber_write(
         stamp,
     )
     .await;
+    #[cfg(feature = "field-trace")]
+    crate::field_trace::record_route(
+        if packet.payload.is_empty() {
+            crate::field_trace::Event::EgressPadding
+        } else {
+            crate::field_trace::Event::Egress
+        },
+        (file!(), line!(), column!()),
+        [
+            kind.index() as u64,
+            u64::from(write.transmitted),
+            u64::from(write.timed_out),
+        ],
+        [source.1.trace_ordinal, recipient.1.trace_ordinal],
+    );
     count_rtp_write(&write, flow);
     record_subscriber_egress((source.0, source.1), recipient, kind, stamp, packet, &write).await;
     let publisher = (source.0, source.1);
@@ -1817,6 +1927,8 @@ impl RtpEndpoint {
             ))
         };
         Self {
+            #[cfg(feature = "field-trace")]
+            trace_ordinal: crate::field_trace::endpoint_ordinal(),
             peer,
             send_transceivers: OnceLock::new(),
             dtls_ready: AtomicBool::new(false),
@@ -2017,10 +2129,24 @@ async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) -> bool {
         ),
     };
     let Some(peer) = publisher.peer.upgrade() else {
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record_route(
+            crate::field_trace::Event::PliOutcome,
+            (file!(), line!(), column!()),
+            [kind.index() as u64, 0, 0],
+            [publisher.trace_ordinal, 0],
+        );
         return false;
     };
     let now = now_ms();
     if ssrc == 0 || !reserve_keyframe(next, now) {
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record_route(
+            crate::field_trace::Event::PliOutcome,
+            (file!(), line!(), column!()),
+            [kind.index() as u64, if ssrc == 0 { 1 } else { 2 }, 0],
+            [publisher.trace_ordinal, 0],
+        );
         return false;
     }
     let pli: Box<dyn rtcp::packet::Packet + Send + Sync> = Box::new(PictureLossIndication {
@@ -2029,8 +2155,22 @@ async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) -> bool {
     });
     if write_keyframe_request(next, now, peer.write_rtcp(&[pli])).await {
         RTP_RELAYED_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record_route(
+            crate::field_trace::Event::PliOutcome,
+            (file!(), line!(), column!()),
+            [kind.index() as u64, 3, 0],
+            [publisher.trace_ordinal, 0],
+        );
         true
     } else {
+        #[cfg(feature = "field-trace")]
+        crate::field_trace::record_route(
+            crate::field_trace::Event::PliOutcome,
+            (file!(), line!(), column!()),
+            [kind.index() as u64, 4, 0],
+            [publisher.trace_ordinal, 0],
+        );
         false
     }
 }

@@ -50,6 +50,8 @@ fn signal(provider: &LiveWebRtcProvider, request: &Value) -> Result<Value, WebRt
             };
             let id = webrtc_offer_id(&offer.sdp);
             assert_eq!(provider.session_offer_id(&session_id)?, id);
+            #[cfg(feature = "field-trace")]
+            ucr_webrtc::trace_fixture_link(&session_id, request["side"].as_u64().unwrap());
             Ok(json!({"offer_id":id, "sdp":offer.sdp, "sdp_type":"offer"}))
         }
         "remote-description" => {
@@ -90,6 +92,17 @@ fn two_chromium_clients_survive_turn_handover() {
         rtp_media_transport_enabled_from_env(),
         "set UCR_MEDIA_TRANSPORT=rtp"
     );
+    // Diagnostic recording is separately opted into on this disposable
+    // fixture; the normal handover tests never start a trace writer.
+    #[cfg(feature = "field-trace")]
+    let trace_guard = std::env::var_os("UCR_FIXTURE_FIELD_TRACE_DIR").map(|_| {
+        ucr_webrtc::field_trace::start_from_env().expect("explicit test-only field trace")
+    });
+    #[cfg(not(feature = "field-trace"))]
+    assert!(
+        std::env::var_os("UCR_FIXTURE_FIELD_TRACE_DIR").is_none(),
+        "trace fixture requires the field-trace feature"
+    );
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
     let provider = LiveWebRtcProvider::with_e2ee_ingress(tx).unwrap();
     // The test fixture substitutes only the two-device admission decision.
@@ -129,7 +142,14 @@ fn two_chromium_clients_survive_turn_handover() {
         // The browser and its TURN server are already gone. In particular
         // no SCTP ACK for outstanding RTP feedback will ever arrive.
         let started = Instant::now();
-        provider.close_session(&session(side)).unwrap();
+        let close = provider.close_session(&session(side));
+        // A browser that failed before session creation cannot be retired.
+        // Preserve the actual fixture error and all successful-call assertions.
+        if !result.success() && close == Err(WebRtcProviderError::SessionUnavailable) {
+            eprintln!("endpoint {side} was not created before fixture failure");
+            continue;
+        }
+        close.unwrap();
         let elapsed = started.elapsed();
         eprintln!("retired endpoint {side} in {elapsed:?}");
         assert!(elapsed < Duration::from_secs(5), "browser close deadline");
@@ -139,6 +159,8 @@ fn two_chromium_clients_survive_turn_handover() {
         );
     }
     eprintln!("{counts:?}");
+    #[cfg(feature = "field-trace")]
+    drop(trace_guard);
     assert!(result.success());
     assert!(counts.audio_packets > 0 && counts.video_frame_starts > 0);
     assert_eq!(counts.audio_packets, counts.audio_packets_sealed);

@@ -36,6 +36,14 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let parsed = parse_args()?;
+    // This special runtime requires a fresh local trace file and explicit
+    // test-only opt-in before opening any serve listener.
+    #[cfg(feature = "field-trace")]
+    let _field_trace = if parsed.command.starts_with("serve") {
+        Some(ucr_webrtc::field_trace::start_from_env()?)
+    } else {
+        None
+    };
     let command = parsed.command;
     let database = parsed.database;
     let bind = parsed.bind;

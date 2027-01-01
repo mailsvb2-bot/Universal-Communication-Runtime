@@ -1779,6 +1779,17 @@ pub(super) async fn write_subscriber_repair(
         flow.write_timeouts.fetch_add(1, Ordering::Relaxed);
     }
     flow.record_write(write.transmitted, bytes);
+    #[cfg(feature = "field-trace")]
+    crate::field_trace::record_route(
+        crate::field_trace::Event::RepairWrite,
+        (file!(), line!(), column!()),
+        [
+            kind.index() as u64,
+            u64::from(write.transmitted),
+            u64::from(write.timed_out),
+        ],
+        [source.1.trace_ordinal, recipient.1.trace_ordinal],
+    );
     if write.transmitted {
         RTP_RESENT_PACKETS.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut history) = history.lock()

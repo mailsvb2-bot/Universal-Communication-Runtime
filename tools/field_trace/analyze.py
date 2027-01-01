@@ -1,0 +1,139 @@
+"""Strict local browser diagnostic phase validation; no network or raw content."""
+import argparse
+import collections
+import json
+import math
+from pathlib import Path
+
+SCHEMA = json.loads(Path(__file__).with_name("schema.json").read_text())
+LIMIT = 100_000
+MAX_BYTES = 64 * 1024 * 1024
+
+
+def load(path):
+    if path.stat().st_size > MAX_BYTES:
+        raise ValueError("trace exceeds file bound")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def analyze(trace, manifest):
+    if set(trace) != {"schema", "clock", "sourceSha", "originalSources", "sites",
+                       "limit", "full", "active", "rejected", "hookErrors", "rows", "nativeBundleSha256"}:
+        raise ValueError("unknown trace envelope")
+    if (trace["schema"] != "ucr-test-browser-sidecar-v1" or
+            trace["clock"] != "monotonic-ms" or trace["limit"] != LIMIT or
+            trace["sourceSha"] != manifest["sourceSha"] or
+            trace["nativeBundleSha256"] != manifest.get("nativeBundleSha256") or
+            trace["originalSources"] != manifest["files"] or trace["sites"] != manifest["sites"]):
+        raise ValueError("source/schema identity mismatch")
+    if (type(trace["active"]) is not bool or type(trace["full"]) is not bool or
+            type(trace["rejected"]) is not int or trace["rejected"] < 0 or
+            type(trace["hookErrors"]) is not int or trace["hookErrors"] < 0):
+        raise ValueError("invalid trace status")
+    rows = trace["rows"]
+    if not isinstance(rows, list) or not 1 <= len(rows) <= LIMIT:
+        raise ValueError("invalid row count")
+    if trace["full"] != (len(rows) == LIMIT) or trace["active"]:
+        raise ValueError("incomplete or inconsistent trace; stop before export")
+    counts = collections.Counter()
+    last = -1
+    max_cached_gap = 0
+    overhead = collections.defaultdict(lambda: {"frames":0,"totalOverheadBytes":0,"maxOverheadBytes":0})
+    previous_video = None
+    video_windows = {"comparableWindows":0,"headerBytes":0,"encodedFrames":0,"rtpPackets":0}
+    for i, row in enumerate(rows, 1):
+        if set(row) != {"sequence", "elapsedMs", "event", "site", "values"}:
+            raise ValueError("unknown row field")
+        elapsed = row["elapsedMs"]
+        if (type(row["sequence"]) is not int or row["sequence"] != i or
+                type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0 or elapsed < last):
+            raise ValueError("invalid sequence or clock")
+        last = elapsed
+        event, site, values = row["event"], row["site"], row["values"]
+        if (not isinstance(event, str) or not isinstance(values, dict) or
+                not ((event in manifest["sites"] and site == event) or
+                     (event in {"trace-start", "cached-counters", "operator-mark", "fixture-mark"} and site is None))):
+            raise ValueError("unknown source site")
+        if (i == 1) != (event == "trace-start"):
+            raise ValueError("trace start must occur exactly once")
+        for key, value in values.items():
+            numeric = key in SCHEMA["numbers"] and (value is None or
+                       type(value) in (int, float) and math.isfinite(value) and abs(value) <= 1e12)
+            boolean = key in SCHEMA["booleans"] and type(value) is bool
+            enum = key in SCHEMA["enums"] and (value is None or
+                   isinstance(value, str) and value in SCHEMA["enums"][key])
+            if not (numeric or boolean or enum):
+                raise ValueError("unknown or invalid observation field")
+        if event == "operator-mark" and (set(values) != {"scenario", "stage"} or
+                                         None in values.values() or values["stage"] not in {"before", "after"}):
+            raise ValueError("invalid scenario mark")
+        if event == "fixture-mark":
+            if (set(values) != {"scenario", "stage", "turn", "configuredLossPct", "configuredRttMs", "affected"}
+                    or values["scenario"] not in {"fixture-baseline","relay-retire","silent-uplink","silent-downlink","lost-sdp-reply","https-isolation","variable-network","https-down","https-up","quiet-source","relay-sequence-udp","relay-sequence-tcp","relay-sequence-tls","failure-observation"}
+                    or values["stage"] not in {"before","after","verified"} or type(values["turn"]) is not int
+                    or not 0 <= values["turn"] <= 3 or type(values["configuredLossPct"]) is not int
+                    or values["configuredLossPct"] not in {0,1,3,5} or type(values["configuredRttMs"]) is not int
+                    or values["configuredRttMs"] not in {0,40,100,140,180} or type(values["affected"]) is not bool):
+                raise ValueError("invalid fixture mark")
+        # Lengths are restricted to cryptographic overhead and RTP header
+        # counters; no media payload length, stream ID or packet identifier.
+        if "e2eeOverheadBytes" in values:
+            value = values["e2eeOverheadBytes"]
+            route = values.get("route")
+            if event != "nativeFrameSealed" or route not in {"audio","video","screen"} or (value is not None and (type(value) is not int or not 0 <= value <= 1e12)):
+                raise ValueError("invalid transform overhead observation")
+            if value is not None:
+                row_overhead = overhead[route]
+                row_overhead["frames"] += 1
+                row_overhead["totalOverheadBytes"] += value
+                row_overhead["maxOverheadBytes"] = max(row_overhead["maxOverheadBytes"],value)
+        wire_fields = ("sentVideoPackets","sentVideoHeaderBytes","encodedVideoFrames","retransmittedVideoPackets")
+        clock_fields = ("videoSampleMs","previousVideoSampleMs")
+        wire_keys = {*wire_fields,*clock_fields,"uniqueVideoSender","sameVideoOwner"}
+        if event == "videoWireObservation":
+            if set(values) != wire_keys | {"pairChanged"} or any(type(values[k]) is not bool for k in ("uniqueVideoSender","sameVideoOwner","pairChanged")):
+                raise ValueError("invalid video wire observation shape")
+            if any(values[k] is not None and (type(values[k]) is not int or not 0 <= values[k] <= 1e12) for k in (*wire_fields,*clock_fields)):
+                raise ValueError("invalid outbound video counter or relative clock")
+            if (not values["uniqueVideoSender"] and (values["sameVideoOwner"] or any(values[k] is not None for k in wire_fields))) or (values["sameVideoOwner"] and values["pairChanged"]):
+                raise ValueError("ambiguous video owner observation")
+            current = (values["videoSampleMs"], tuple(values[k] for k in wire_fields[:3])) if values["uniqueVideoSender"] and values["videoSampleMs"] is not None and all(values[k] is not None for k in wire_fields[:3]) else None
+            if (current is not None and previous_video is not None and values["sameVideoOwner"] and not values["pairChanged"]
+                    and values["previousVideoSampleMs"] == previous_video[0] and current[0] > previous_video[0]):
+                delta = tuple(a-b for a,b in zip(current[1],previous_video[1],strict=True))
+                if min(delta) >= 0 and delta[0] > 0 and delta[2] > 0:
+                    video_windows["comparableWindows"] += 1
+                    video_windows["rtpPackets"] += delta[0]
+                    video_windows["headerBytes"] += delta[1]
+                    video_windows["encodedFrames"] += delta[2]
+            previous_video = current
+        elif wire_keys.intersection(values):
+            raise ValueError("video wire fields not at source owner")
+        if event == "cached-counters":
+            gap = values.get("delta")
+            if type(gap) not in (float, int) or gap < 0:
+                raise ValueError("invalid cached sample interval")
+            max_cached_gap = max(max_cached_gap, gap)
+        counts[event] += 1
+    return {"sourceSha": manifest["sourceSha"], "observations": len(rows),
+            "eventCounts": dict(sorted(counts.items())), "elapsedMs": last,
+            "maxCachedGapMs": max_cached_gap, "full": trace["full"],
+            "rejectedFields": trace["rejected"], "hookErrors": trace["hookErrors"],
+            "observedTransformOverhead":dict(overhead),"uniqueOutboundVideoHeaderWindows":video_windows,
+            "qoeProven": False}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("trace", type=Path)
+    parser.add_argument("manifest", type=Path, help="trusted generated overlay manifest")
+    args = parser.parse_args()
+    try:
+        summary = analyze(load(args.trace), load(args.manifest))
+    except (ValueError, KeyError, TypeError, OSError, OverflowError):
+        parser.exit(1, "invalid field-trace evidence\n")
+    print(json.dumps(summary, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

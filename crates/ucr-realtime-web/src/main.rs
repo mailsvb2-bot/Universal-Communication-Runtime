@@ -47,15 +47,49 @@ const MAX_SIGNALING_ICE_MID_BYTES: usize = 256;
 const DENOISE_JS: &str = include_str!("../static/audio_denoise.js");
 const DENOISE_WORKLET_JS: &str = include_str!("../static/audio_denoise_worklet.js");
 const RNNOISE_WASM: &[u8] = include_bytes!("../static/rnnoise.wasm");
+#[cfg(not(feature = "field-trace"))]
 const MEDIA_ARBITER_JS: &str = include_str!("../static/media_arbiter.js");
+#[cfg(feature = "field-trace")]
+const MEDIA_ARBITER_JS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/field-trace/media_arbiter.js"));
+#[cfg(not(feature = "field-trace"))]
 const MEDIA_APPLIER_JS: &str = include_str!("../static/media_applier.js");
+#[cfg(feature = "field-trace")]
+const MEDIA_APPLIER_JS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/field-trace/media_applier.js"));
+#[cfg(not(feature = "field-trace"))]
 const VIDEO_CONTROLLER_JS: &str = include_str!("../static/video_controller.js");
+#[cfg(feature = "field-trace")]
+const VIDEO_CONTROLLER_JS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/field-trace/video_controller.js"));
+#[cfg(not(feature = "field-trace"))]
 const RECOVERY_CONTROLLER_JS: &str = include_str!("../static/recovery_controller.js");
+#[cfg(feature = "field-trace")]
+const RECOVERY_CONTROLLER_JS: &str = include_str!(concat!(
+    env!("OUT_DIR"),
+    "/field-trace/recovery_controller.js"
+));
 const WEBCODECS_PIPELINE_JS: &str = include_str!("../static/webcodecs_pipeline.js");
+#[cfg(not(feature = "field-trace"))]
 const MEDIA_DIAGNOSTICS_JS: &str = include_str!("../static/media_diagnostics.js");
+#[cfg(feature = "field-trace")]
+const MEDIA_DIAGNOSTICS_JS: &str = include_str!(concat!(
+    env!("OUT_DIR"),
+    "/field-trace/media_diagnostics.js"
+));
+#[cfg(not(feature = "field-trace"))]
 const WEBRTC_SESSION_JS: &str = include_str!("../static/webrtc_session.js");
+#[cfg(feature = "field-trace")]
+const WEBRTC_SESSION_JS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/field-trace/webrtc_session.js"));
+#[cfg(not(feature = "field-trace"))]
 const CLIENT_JS: &str = include_str!("../static/client.js");
+#[cfg(feature = "field-trace")]
+const CLIENT_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/field-trace/client.js"));
+#[cfg(not(feature = "field-trace"))]
 const CLIENT_HTML: &str = include_str!("../static/client.html");
+#[cfg(feature = "field-trace")]
+const CLIENT_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/field-trace/client.html"));
 const FIRST_PARTY_START_HTML: &str = include_str!("../static/start.html");
 const FIRST_PARTY_START_JS: &str = include_str!("../static/start.js");
 const FIRST_PARTY_PHONEBOOK_JS: &str = include_str!("../static/phonebook.js");
@@ -477,6 +511,25 @@ async fn main() {
 }
 
 async fn run() -> Result<(), String> {
+    // Diagnostic assets are opt-in, never a default production artifact.
+    #[cfg(feature = "field-trace")]
+    if std::env::var("UCR_ENABLE_FIELD_TRACE_TEST").as_deref() != Ok("1") {
+        return Err(
+            "test-only field-trace build requires UCR_ENABLE_FIELD_TRACE_TEST=1".to_owned(),
+        );
+    }
+    #[cfg(feature = "field-trace")]
+    if FIELD_TRACE_NATIVE_BUNDLE_SHA != "none"
+        && (std::env::var_os("UCR_REALTIME_WEB_ASSET_DIR").is_none()
+            || std::env::var_os("UCR_REALTIME_WEB_RELEASE_MANIFEST").is_none()
+            || std::env::var_os("UCR_REALTIME_WEB_EXPECTED_SOURCE_SHA").is_none()
+            || !browser_media_assets_present())
+    {
+        return Err(
+            "native field-trace requires exact isolated SDK/WASM assets and test manifest"
+                .to_owned(),
+        );
+    }
     let bind: SocketAddr = std::env::var("UCR_REALTIME_WEB_BIND")
         .unwrap_or_else(|_| DEFAULT_BIND.to_owned())
         .parse()
@@ -2946,12 +2999,25 @@ fn browser_media_assets_present() -> bool {
     }
 }
 
+#[cfg(feature = "field-trace")]
+const FIELD_TRACE_NATIVE_BUNDLE_SHA: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/field-trace/native-sdk.sha256"));
+#[cfg(feature = "field-trace")]
+const FIELD_TRACE_BROWSER_SOURCE_SHA: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/field-trace/source.sha"));
+
 fn browser_media_assets_match_manifest(
     root: &std::path::Path,
     manifest: &std::path::Path,
     expected_sha: &str,
 ) -> bool {
     use sha2::{Digest as _, Sha256};
+    #[cfg(feature = "field-trace")]
+    let field_native_expected = FIELD_TRACE_NATIVE_BUNDLE_SHA;
+    #[cfg(feature = "field-trace")]
+    if field_native_expected != "none" && expected_sha != FIELD_TRACE_BROWSER_SOURCE_SHA {
+        return false;
+    }
     if expected_sha.len() != 40 || !expected_sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return false;
     }
@@ -2997,6 +3063,13 @@ fn browser_media_assets_match_manifest(
         };
         let expected_length = known.get("size").and_then(serde_json::Value::as_u64);
         let expected_hash = known.get("sha256").and_then(serde_json::Value::as_str);
+        #[cfg(feature = "field-trace")]
+        if field_native_expected != "none"
+            && *filename == "endpoint-media/reference_browser_media_installer.js"
+            && expected_hash != Some(field_native_expected)
+        {
+            return false;
+        }
         let mut actual_hash = String::with_capacity(64);
         for byte in Sha256::digest(&bytes) {
             use std::fmt::Write as _;
@@ -3046,6 +3119,18 @@ fn serve_reference_media_asset(path: &str) -> HttpResponse {
         std::path::PathBuf::from,
     );
     match std::fs::read(directory.join(file)) {
+        #[cfg(feature = "field-trace")]
+        Ok(ref bytes)
+            if FIELD_TRACE_NATIVE_BUNDLE_SHA != "none"
+                && file == "endpoint-media/reference_browser_media_installer.js"
+                && sha256_hex(bytes) != FIELD_TRACE_NATIVE_BUNDLE_SHA =>
+        {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "endpoint_media_integrity_mismatch",
+                "Native diagnostics SDK does not match the compiled source-bound overlay",
+            )
+        }
         Ok(bytes) if !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024 => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, mime)

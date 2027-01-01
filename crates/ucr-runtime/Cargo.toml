@@ -62,3 +62,4 @@ workspace = true
 
 [features]
 experimental-native-rtp = ["ucr-webrtc/experimental-native-rtp"]
+field-trace = ["ucr-webrtc/field-trace"]
