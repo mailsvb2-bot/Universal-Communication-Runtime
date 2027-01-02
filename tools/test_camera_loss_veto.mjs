@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {installPeerStatsReader} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { browserClientSource, mockNativeRtpProgress } from "./browser_client_source.mjs";
@@ -175,6 +176,7 @@ function makeHarness(bwe = 240000) {
     clearInterval() {},
     mediaArbiter,
   };
+  installPeerStatsReader(c);
   vm.runInNewContext(helpers + "\n" + healthSrc + "\nthis.start=ucrStartNativeRtpHealth;", c);
   c.start(pc);
 

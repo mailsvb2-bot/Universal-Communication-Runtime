@@ -743,7 +743,7 @@ async function ucrCaptureIceStats(pc,verifyOnly=false){
   if(!pc||typeof pc.getStats!=="function")return;
   const gather=ucrIceGather,prior=window.__ucrIceSnapshot,at=Date.now();
   try{
-    const stats=await UcrPeerStats.read(pc,500);
+    const stats=await UcrPeerStats.read(pc,500,verifyOnly);
     if(!stats)return;
     if((typeof peer!=="undefined"&&peer!==pc)||gather!==ucrIceGather||prior!==window.__ucrIceSnapshot)return;
     if(!ucrUpdateIceSnapshot(pc,stats,ucrSelectedIceTransport(stats),at)||verifyOnly)return;

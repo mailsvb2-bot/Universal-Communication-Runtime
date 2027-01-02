@@ -1,32 +1,43 @@
 // One outstanding browser stats request per physical PeerConnection.
 // A timed-out read is unknown, never a zero-valued or reusable sample.
-// Keep its slot until the browser operation actually settles: racing a
-// deadline must not create an unbounded queue of orphaned getStats calls.
+// Keep its slot until the browser operation actually settles. An essential
+// sampler may reserve the next fresh read, so a phase-aligned fast timer
+// cannot starve the canonical one-second measurements indefinitely.
 (() => {
   "use strict";
-  const pending = new WeakMap();
-  async function read(pc, timeoutMs = 2500) {
+  const owners = new WeakMap();
+  async function read(pc, timeoutMs = 2500, essential = false) {
     if (!pc || pc.connectionState === "closed" || typeof pc.getStats !== "function" ||
-        pending.has(pc) || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return null;
-    const slot = {};
-    pending.set(pc, slot);
-    let timer;
+        !Number.isFinite(timeoutMs) || timeoutMs <= 0) return null;
+    let state = owners.get(pc);
+    if (!state) { state = { operation: null, waiter: null }; owners.set(pc, state); }
+    // Only one next-read reservation, no accumulating queue and no report
+    // captured before this caller's own observation boundary is returned.
+    if (state.waiter || state.operation && !essential) return null;
+    let timer, ticket;
+    const deadline = new Promise(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); });
     try {
+      if (state.operation) {
+        ticket = {};
+        state.waiter = ticket;
+        const available = await Promise.race([state.operation.then(() => true), deadline]);
+        if (!available || state.operation || pc.connectionState === "closed") return null;
+        state.waiter = null;
+      }
       let raw;
       try { raw = pc.getStats(); }
-      catch (_) { pending.delete(pc); return null; }
+      catch (_) { return null; }
       const operation = Promise.resolve(raw).then(
         report => pc.connectionState === "closed" ? null : report,
         () => null,
       ).finally(() => {
-        if (pending.get(pc) === slot) pending.delete(pc);
+        if (state.operation === operation) state.operation = null;
       });
-      return await Promise.race([
-        operation,
-        new Promise(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); }),
-      ]);
+      state.operation = operation;
+      return await Promise.race([operation, deadline]);
     } finally {
       clearTimeout(timer);
+      if (ticket && state.waiter === ticket) state.waiter = null;
     }
   }
   globalThis.UcrPeerStats = Object.freeze({ read });

@@ -6199,7 +6199,7 @@ function ucrStartNativeRtpHealth(pc){
     let stats;
     const sampledGather=typeof ucrIceGather!=="undefined"?ucrIceGather:null;
     const sampledSnapshot=window.__ucrIceSnapshot;
-    try{stats=await UcrPeerStats.read(pc);}
+    try{stats=await UcrPeerStats.read(pc,2500,true);}
     catch{return;}finally{sampling=false;}
     if(!stats)return;
     if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed"||
@@ -9410,7 +9410,7 @@ async function restartIce(){
     // Audio RTP counters right after negotiation tell "remote sender silent"
     // (offline / suspended peer: nothing to verify, a rebuild cannot help)
     // from "packets arrive but never authenticate" (rebuild as before).
-    const rtpAudio=async()=>{let aIn=0,aOut=0;try{const stats=await UcrPeerStats.read(pc,500);if(!stats)return null;stats.forEach(r=>{
+    const rtpAudio=async()=>{let aIn=0,aOut=0;try{const stats=await UcrPeerStats.read(pc,500,true);if(!stats)return null;stats.forEach(r=>{
       if(r.kind==="audio"&&r.type==="inbound-rtp")aIn+=r.packetsReceived||0;
       if(r.kind==="audio"&&r.type==="outbound-rtp")aOut+=r.packetsSent||0;});}catch(_){return null;}return {aIn,aOut};};
     const rtp0=native&&expectAudio?await rtpAudio():null;

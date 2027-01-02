@@ -38,7 +38,9 @@ const ctx={
  ucrDiagnosticReason:message=>/replayed/.test(String(message||""))?"MEDIA_REPLAY_REJECTED":"OTHER",
  ucrRecordDiagnostic(){},scheduleWebRtcRetry(){},endUnverifiedMedia(){throw new Error("replay must not end call");}
 };
-runInNewContext(attachSnippet+"\nthis.attach = attachE2eeDataChannel;",ctx);
+const activation=browser.slice(browser.indexOf("let e2eeActivationTail=Promise.resolve();"),browser.indexOf("// Activation races are transport-lifecycle conditions"));
+assert.ok(activation.includes("function activateE2eeAdapterSerialized()"));
+runInNewContext(activation+"\n"+attachSnippet+"\nthis.attach = attachE2eeDataChannel;",ctx);
 ctx.attach(channel);
 assert.equal(detached,0,"first v1 binding must preserve early optional v2");
 channel.onmessage({data:new Uint8Array([1])});
