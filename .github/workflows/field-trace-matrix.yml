@@ -65,8 +65,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Exact owner-approved troubleshooting branch runs one profile only.
-        # Every other diagnostics branch still requires the complete matrix.
+        # Targeted troubleshooting is isolated. The standby branch exercises
+        # three fixed network levels in one compiled fixture job; all other
+        # diagnostics branches retain the complete matrix.
         shard: ${{ fromJSON(github.ref == 'refs/heads/diagnostics/udp-5-180-20270101' && '["udp-5-180-2"]' || github.ref == 'refs/heads/diagnostics/standby-recovery-20270102' && '["standby"]' || '["tcp","relay","udp-low","udp-high","variable"]') }}
     env:
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -117,7 +118,7 @@ jobs:
           command -v certutil
           ESBUILD="$RUNNER_TEMP/trace-deps/node_modules/.bin/esbuild"
           if [[ "$TRACE_SHARD" == standby ]]; then
-            python3 -m tools.field_trace.standby_probe --directory "$RUNNER_TEMP/trace-standby" --sha "$GITHUB_SHA" --esbuild "$ESBUILD"
+            python3 -m tools.field_trace.standby_probe --directory "$RUNNER_TEMP/trace-standby" --sha "$GITHUB_SHA" --esbuild "$ESBUILD" --suite
           elif [[ "$TRACE_SHARD" == udp-5-180-2 ]]; then
             python3 -m tools.field_trace.matrix --directory "$RUNNER_TEMP/trace-$TRACE_SHARD" --profile "$TRACE_SHARD" --sha "$GITHUB_SHA" --esbuild "$ESBUILD"
           else
@@ -151,10 +152,19 @@ jobs:
         with:
           name: ucr-standby-diagnostic-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/trace-standby/standby.json
-            ${{ runner.temp }}/trace-standby/case/qoe.json
-            ${{ runner.temp }}/trace-standby/case/observations.json
-            ${{ runner.temp }}/trace-standby/case/review.json
+            ${{ runner.temp }}/trace-standby/standby-suite.json
+            ${{ runner.temp }}/trace-standby/udp-default/standby.json
+            ${{ runner.temp }}/trace-standby/udp-default/case/qoe.json
+            ${{ runner.temp }}/trace-standby/udp-default/case/observations.json
+            ${{ runner.temp }}/trace-standby/udp-default/case/review.json
+            ${{ runner.temp }}/trace-standby/udp-3-100-1/standby.json
+            ${{ runner.temp }}/trace-standby/udp-3-100-1/case/qoe.json
+            ${{ runner.temp }}/trace-standby/udp-3-100-1/case/observations.json
+            ${{ runner.temp }}/trace-standby/udp-3-100-1/case/review.json
+            ${{ runner.temp }}/trace-standby/udp-5-180-1/standby.json
+            ${{ runner.temp }}/trace-standby/udp-5-180-1/case/qoe.json
+            ${{ runner.temp }}/trace-standby/udp-5-180-1/case/observations.json
+            ${{ runner.temp }}/trace-standby/udp-5-180-1/case/review.json
           if-no-files-found: error
           retention-days: 1
 

@@ -1,4 +1,5 @@
 import socket
+import contextlib
 import os
 import json
 import threading
@@ -10,7 +11,7 @@ from tools.rtp_turn_handover import (
     SampleHistory, transition_stages, all_continuous, browser_relay_protocols, browser_turn_url, confirmed, continuity,
     handover_changes, observed_transition_gaps, assert_media_during_https_fault,
     assert_media_blocked_while_https_live, assert_https_code, _turn_rtp_payload,
-    receive_concealment, stable_frame_intervals, stable_audio_progress_intervals, observe_verified_route_recovery, verified_route_recovery_result, UdpMediaImpairment, udp_test_link, camera_stage_trace, camera_admission_trace,
+    receive_concealment, stable_frame_intervals, stable_audio_progress_intervals, observe_verified_route_recovery, verified_route_recovery_result, UdpMediaImpairment, udp_test_link, standby_udp_links, camera_stage_trace, camera_admission_trace,
     continuity_failure_evidence, recovery_timeout_evidence, write_failure_evidence, assert_current_receipt_dispatch, quiet_media_continuity,
 )
 
@@ -459,6 +460,57 @@ class UdpMediaImpairmentTests(unittest.TestCase):
         for bad in ((0, 40), (1, 1), (6, 40), (3, 181)):
             with self.assertRaises(ValueError):
                 UdpMediaImpairment(*bad)
+
+    def test_standby_links_do_not_inherit_active_route_loss_or_packet_counts(self):
+        self.assertEqual(standby_udp_links(0, 0), {})
+        for loss, rtt in ((3, 100), (5, 180)):
+            with self.subTest(loss=loss, rtt=rtt):
+                links = standby_udp_links(loss, rtt)
+                active, waiting = links[0], links[1]
+                self.assertIsNot(active, waiting)
+                for _ in range(100):
+                    for direction in (0, 1):
+                        active.drop(direction, channel_data(self.RTP))
+                self.assertEqual(active.evidence()["rtp_dropped"], [loss, loss])
+                self.assertEqual(waiting.snapshot(), ((0, 0), (0, 0)))
+                with self.assertRaises(AssertionError):
+                    waiting.evidence()
+                for _ in range(200):
+                    for direction in (0, 1):
+                        waiting.drop(direction, channel_data(self.RTP))
+                self.assertEqual(waiting.evidence()["rtp_dropped"], [loss * 2, loss * 2])
+                self.assertEqual(active.snapshot(), ((100, 100), (loss, loss)))
+                self.assertEqual(waiting.evidence()["added_rtt_ms"], rtt)
+        for invalid in ((0, 100), (5, 0), (7, 180)):
+            with self.assertRaises(ValueError):
+                standby_udp_links(*invalid)
+
+    def test_two_live_udp_allocations_have_separate_bidirectional_loss_evidence(self):
+        packet = channel_data(self.RTP)
+        for loss, rtt in ((3, 100), (5, 180)):
+            with self.subTest(loss=loss, rtt=rtt), contextlib.ExitStack() as stack:
+                profiles = standby_udp_links(loss, rtt)
+                endpoints = []
+                for n in (0, 1):
+                    relay = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                    client = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                    for endpoint in (relay, client):
+                        endpoint.bind(("127.0.0.1", 0))
+                        endpoint.settimeout(2)
+                    port = stack.enter_context(udp_test_link(relay.getsockname()[1], profiles[n]))
+                    endpoints.append((relay, client, port))
+                for n, (relay, client, port) in enumerate(endpoints):
+                    other = profiles[1 - n].snapshot()
+                    for _ in range(100):
+                        client.sendto(packet, ("127.0.0.1", port))
+                    peers = [relay.recvfrom(1024) for _ in range(100 - loss)]
+                    self.assertTrue(all(body == packet and peer == peers[0][1] for body, peer in peers))
+                    for _ in range(100):
+                        relay.sendto(packet, peers[0][1])
+                    replies = [client.recvfrom(1024) for _ in range(100 - loss)]
+                    self.assertTrue(all(body == packet and peer[1] == port for body, peer in replies))
+                    self.assertEqual(profiles[n].snapshot(), ((100, 100), (loss, loss)))
+                    self.assertEqual(profiles[1 - n].snapshot(), other)
 
     def test_payload_accounting_exposes_loss_aliasing_without_changing_loss_schedule(self):
         link = UdpMediaImpairment(5, 180)

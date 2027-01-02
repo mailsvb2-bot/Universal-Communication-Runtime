@@ -232,7 +232,7 @@ def _parse_links(log,label):
                 safe={k:row[k] for k in ("rtp_seen","rtp_dropped","configured_loss_pct","added_rtt_ms")}
                 safe["turn"]=row.get("turn",1)
                 safe["endpoint"]=row.get("endpoint",0)
-                if not _valid_link(safe):
+                if not valid_link_evidence(safe):
                     return None
                 rows.append(safe)
             except (ValueError,KeyError,TypeError):
@@ -240,13 +240,13 @@ def _parse_links(log,label):
     return rows
 
 
-def _valid_link(row):
+def valid_link_evidence(row, *, allowed_turns=(1, 2, 3)):
     if not isinstance(row,dict) or set(row)!={"rtp_seen","rtp_dropped","configured_loss_pct","added_rtt_ms","turn","endpoint"}:
         return False
     seen,dropped=row["rtp_seen"],row["rtp_dropped"]
     return (isinstance(seen,list) and isinstance(dropped,list) and len(seen)==len(dropped)==2
             and all(type(n) is int and type(d) is int and 0<d<=n<=100_000_000 for n,d in zip(seen,dropped,strict=True))
-            and type(row["turn"]) is int and row["turn"] in (1,2,3) and type(row["endpoint"]) is int and row["endpoint"] in (0,1)
+            and type(row["turn"]) is int and row["turn"] in allowed_turns and type(row["endpoint"]) is int and row["endpoint"] in (0,1)
             and type(row["configured_loss_pct"]) is int and row["configured_loss_pct"] in (1,3,5)
             and type(row["added_rtt_ms"]) is int and row["added_rtt_ms"] in (40,100,180))
 
@@ -262,7 +262,7 @@ def _links_complete(rows,label):
         env=profiles()[label]
         if "UCR_TEST_RTP_LOSS_PCT" in env:
             expected=[(1,0,int(env["UCR_TEST_RTP_LOSS_PCT"]),int(env["UCR_TEST_RTT_MS"]))]
-    if not isinstance(rows,list) or not all(_valid_link(row) for row in rows):
+    if not isinstance(rows,list) or not all(valid_link_evidence(row) for row in rows):
         return False
     actual=[(row["turn"],row["endpoint"],row["configured_loss_pct"],row["added_rtt_ms"]) for row in rows]
     return actual==expected

@@ -351,6 +351,13 @@ class UdpMediaImpairment:
                     configured_loss_pct=self.loss_pct, added_rtt_ms=self.rtt_ms)
 
 
+def standby_udp_links(loss_pct, rtt_ms):
+    """Independent physical allocations; no impairment observation can transfer between them."""
+    if loss_pct == 0 and rtt_ms == 0:
+        return {}
+    return {n: UdpMediaImpairment(loss_pct, rtt_ms) for n in (0, 1)}
+
+
 @contextlib.contextmanager
 def udp_test_link(port, profile):
     """Loopback datagram link, retaining the browser's TURN allocation identity."""
@@ -1171,9 +1178,14 @@ def run():
                           for side in changes[0] for index, profile in enumerate(sequence_profiles) if profile is not None}
     standby_mode = os.getenv("UCR_TEST_STANDBY_HANDOVER") == "1"
     standby_gap_failure = None
-    if standby_mode and (transport != "udp" or isolate_https or lose_sdp or hold or silent or passive
-                         or repeat or impairment or rtt_ms or sequence):
-        raise ValueError("standby probe requires the clean isolated active UDP profile")
+    if standby_mode and (os.getenv("UCR_ENABLE_FIELD_TRACE_TEST") != "1" or not os.getenv("UCR_FIXTURE_FIELD_TRACE_DIR")
+                         or transport != "udp" or isolate_https or lose_sdp or hold or silent or passive
+                         or repeat or sequence or (rtt_ms and not impairment)):
+        raise ValueError("standby probe requires an isolated opt-in active UDP profile")
+    # A standby and its active predecessor coexist. Their deterministic loss
+    # counters must never be pooled: a healthy replacement could otherwise
+    # inherit the old path's loss evidence (or vice versa).
+    standby_links = standby_udp_links(loss_pct, rtt_ms) if standby_mode else {}
     relay_sequence = os.getenv("UCR_TEST_TRACE_RELAY_SEQUENCE", "")
     relay_protocol_sequence = ("udp", "tcp", "tls", "udp")
     if relay_sequence:
@@ -1230,6 +1242,8 @@ def run():
                 port, password = allocation.enter_context(relay(1 + 4 * side + n, tls if protocol == "tls" else None))
                 if (side, n) in sequence_links:
                     port = allocation.enter_context(udp_test_link(port, sequence_links[(side, n)]))
+                elif side == 0 and standby_links:
+                    port = allocation.enter_context(udp_test_link(port, standby_links[n]))
                 elif side == 0 and impairment is not None:
                     port = allocation.enter_context(udp_test_link(port, impairment))
                 elif side == 0 and (rtt_ms or (silent and n < len(changes))):
@@ -1259,6 +1273,8 @@ def run():
             if sequence:
                 loss_pct, rtt_ms = sequence_profiles[turn] or (0, 0)
                 impairment = active_links[0] if active_links else None
+            if standby_links:
+                impairment = standby_links[turn]
             scenario = ("relay-sequence-" + relay_protocol_sequence[turn] if relay_sequence else
                         "variable-network" if sequence else "fixture-baseline" if not changed else
                         "silent-downlink" if downlink else "silent-uplink" if uplink else
@@ -1490,6 +1506,9 @@ def run():
             if impairment is not None:
                 print(f"udp_rtp_by_payload trial={turn} " + json.dumps(
                     impairment.effective_loss_by_payload(impairment_payloads)), file=sys.stderr)
+            if standby_links:
+                print("standby_link_evidence=" + json.dumps(dict(
+                    turn=turn, endpoint=0, **impairment.evidence(impairment_counts))), file=sys.stderr)
             if impairment is not None and changed:
                 print(f"udp_link_evidence={json.dumps(impairment.evidence(impairment_counts))}", file=sys.stderr)
             if sequence:

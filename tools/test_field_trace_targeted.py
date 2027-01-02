@@ -77,3 +77,110 @@ class TargetedTraceTests(unittest.TestCase):
             self.assertIsNone(parse_gaps("standby_transition=" + json.dumps(mutated)))
         self.assertIsNone(parse_gaps("standby_transition=" + json.dumps([
             dict(gaps[0], extra="not admitted"), gaps[1]])))
+
+    def test_standby_profiles_require_both_independent_link_observations(self):
+        from tools.field_trace.standby_probe import STANDBY_PROFILES, parse_standby_links, standby_values
+
+        self.assertEqual(STANDBY_PROFILES, ("udp-default", "udp-3-100-1", "udp-5-180-1"))
+        self.assertEqual(parse_standby_links("", "udp-default"), [])
+        for invalid in ("tcp-default", "udp-variable-a", "udp-5-180-2"):
+            with self.assertRaises(ValueError):
+                standby_values(invalid)
+        for label, loss, rtt in (("udp-3-100-1", 3, 100), ("udp-5-180-1", 5, 180)):
+            self.assertEqual(standby_values(label), {**profiles()[label], "UCR_TEST_STANDBY_HANDOVER": "1"})
+            rows = [dict(turn=turn, endpoint=0, rtp_seen=[100, 100], rtp_dropped=[loss, loss],
+                         configured_loss_pct=loss, added_rtt_ms=rtt) for turn in (0, 1)]
+            def log(values):
+                return "\n".join("standby_link_evidence=" + json.dumps(x) for x in values)
+            self.assertEqual(parse_standby_links(log(rows), label), rows)
+            for broken in ([], rows[:1], rows[1:], rows[::-1], rows + rows[-1:],
+                           [rows[0], dict(rows[1], rtp_dropped=[0, loss])],
+                           [rows[0], dict(rows[1], endpoint=1)],
+                           [rows[0], dict(rows[1], configured_loss_pct=1)],
+                           [rows[0], dict(rows[1], turn=True)]):
+                self.assertIsNone(parse_standby_links(log(broken), label))
+            self.assertIsNone(parse_standby_links(log(rows), "udp-default"))
+
+    def test_standby_suite_has_one_job_and_only_bounded_typed_artifacts(self):
+        text = (Path(__file__).resolve().parents[1] / ".github/workflows/field-trace-matrix.yml").read_text()
+        self.assertIn('["standby"]', text)
+        branch = text.split('if [[ "$TRACE_SHARD" == standby ]]; then', 1)[1].split('elif', 1)[0]
+        self.assertIn('--suite', branch)
+        upload = text.split('name: Upload validated standby-only typed evidence', 1)[1].split('name: Observe two', 1)[0]
+        self.assertIn("standby-suite.json", upload)
+        for profile in ('udp-default', 'udp-3-100-1', 'udp-5-180-1'):
+            for path in ('standby.json', 'case/qoe.json', 'case/observations.json', 'case/review.json'):
+                self.assertIn(profile + '/' + path, upload)
+        self.assertNotIn("trace-standby/*", upload)
+        for unsafe in ('browser-0.json', 'sfu.tsv', 'manifest.json'):
+            self.assertNotIn(unsafe, upload)
+
+    def test_standby_success_never_substitutes_for_missing_gate_or_exceeds_bound(self):
+        from tools.field_trace.standby_probe import accepted
+
+        gaps = [dict(observed_audio_gap_ms=400, observed_camera_gap_ms=250),
+                dict(observed_audio_gap_ms=199, observed_camera_gap_ms=334)]
+        result = dict(profile="udp-default", fixture_exit=0, qoe_outcome="passed", physical_acceptance=False,
+                      reason_code=None, passed=True, trace_complete=True, exact_switch_sequence=True,
+                      v9_receipt_proved=True, relay_sequence_proved=True, impairment_proved=True, supplemental=gaps)
+        self.assertTrue(accepted(result, "udp-default", True, []))
+        for gate in ("passed", "trace_complete", "exact_switch_sequence", "v9_receipt_proved",
+                     "relay_sequence_proved", "impairment_proved"):
+            self.assertFalse(accepted(dict(result, **{gate: False}), "udp-default", True, []))
+        for wrong in (dict(result, fixture_exit=False), dict(result, fixture_exit=1),
+                      dict(result, physical_acceptance=True), dict(result, profile="udp-3-100-1"),
+                      dict(result, supplemental=[gaps[0], dict(gaps[1], observed_camera_gap_ms=500)])):
+            self.assertFalse(accepted(wrong, "udp-default", True, []))
+        self.assertFalse(accepted(result, "udp-default", False, []))
+        self.assertFalse(accepted(result, "udp-default", True, None))
+        impaired = dict(result, profile="udp-3-100-1")
+        self.assertFalse(accepted(impaired, "udp-3-100-1", True, []))
+        rows = [dict(turn=turn, endpoint=0, rtp_seen=[100, 100], rtp_dropped=[3, 3],
+                     configured_loss_pct=3, added_rtt_ms=100) for turn in (0, 1)]
+        self.assertTrue(accepted(impaired, "udp-3-100-1", True, rows))
+
+    def test_suite_runs_every_network_level_once_even_when_one_fails(self):
+        from tools.field_trace.standby_probe import STANDBY_PROFILES, run_suite, standby_values
+
+        sha = "a" * 40
+        calls = []
+        def run(directory, profile):
+            calls.append((directory.name, profile))
+            if profile == "udp-3-100-1":
+                raise ValueError("synthetic failure")
+            gaps = [dict(observed_audio_gap_ms=200, observed_camera_gap_ms=250)] * 2
+            values = standby_values(profile)
+            loss, rtt = int(values.get("UCR_TEST_RTP_LOSS_PCT", "0")), int(values.get("UCR_TEST_RTT_MS", "0"))
+            links = [dict(turn=turn, endpoint=0, rtp_seen=[100, 100], rtp_dropped=[loss, loss],
+                          configured_loss_pct=loss, added_rtt_ms=rtt) for turn in (0, 1)] if loss else []
+            fixture = dict(profile=profile, fixture_exit=0, qoe_outcome="passed", physical_acceptance=False,
+                           reason_code=None, passed=True, trace_complete=True, exact_switch_sequence=True,
+                           v9_receipt_proved=True, relay_sequence_proved=True, impairment_proved=True, supplemental=gaps)
+            return dict(network_profile=profile, source_sha=sha, physical_acceptance=False,
+                        passed=True, fixture=fixture, exact_standby_stages=True, independent_link_evidence=links,
+                        transition_observed=gaps)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "suite"
+            summary = run_suite(path, sha, run)
+            self.assertEqual(calls, [(profile, profile) for profile in STANDBY_PROFILES])
+            self.assertEqual([row["passed"] for row in summary["results"]], [True, False, True])
+            self.assertFalse(summary["passed"])
+            self.assertFalse(summary["physical_acceptance"])
+            self.assertFalse(summary["full_matrix_acceptance"])
+            self.assertEqual(json.loads((path / "standby-suite.json").read_text()), summary)
+
+    def test_preflight_failure_reports_no_trials_or_acceptance(self):
+        from tools.field_trace.standby_probe import main
+        import sys
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "suite"
+            args = ["standby_probe", "--directory", str(root), "--sha", "a" * 40, "--esbuild", "/unused", "--suite"]
+            with patch.object(sys, "argv", args), patch("tools.field_trace.matrix.preflight", side_effect=ValueError("rejected")):
+                self.assertEqual(main(), 1)
+            row = json.loads((root / "standby-suite.json").read_text())
+            self.assertEqual(row["phase"], "preflight")
+            self.assertEqual(row["results"], [])
+            self.assertFalse(row["passed"])
+            self.assertFalse(row["full_matrix_acceptance"])
+            self.assertFalse(row["physical_acceptance"])

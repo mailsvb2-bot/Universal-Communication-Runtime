@@ -66,7 +66,11 @@ class FieldTraceCiAggregateTest(unittest.TestCase):
         self.assertEqual(target["if"],"always() && matrix.shard == 'udp-5-180-2'")
         self.assertEqual(set(target["with"]["path"].splitlines()),{f"${{{{ runner.temp }}}}/trace-udp-5-180-2/{name}" for name in ("target.json","case/qoe.json","case/observations.json","case/review.json")})
         self.assertEqual(standby["if"],"always() && matrix.shard == 'standby'")
-        self.assertEqual(set(standby["with"]["path"].splitlines()),{f"${{{{ runner.temp }}}}/trace-standby/{name}" for name in ("standby.json","case/qoe.json","case/observations.json","case/review.json")})
+        expected_standby = {f"${{{{ runner.temp }}}}/trace-standby/standby-suite.json"}
+        expected_standby.update(f"${{{{ runner.temp }}}}/trace-standby/{profile}/{name}"
+                                for profile in ("udp-default", "udp-3-100-1", "udp-5-180-1")
+                                for name in ("standby.json", "case/qoe.json", "case/observations.json", "case/review.json"))
+        self.assertEqual(set(standby["with"]["path"].splitlines()), expected_standby)
         self.assertEqual(warm["if"],"always() && !cancelled() && steps.warm_probe.outcome == 'success' && matrix.shard == 'udp-5-180-2' && github.ref == 'refs/heads/diagnostics/udp-5-180-20270101'")
         probe=next(s for s in job["steps"] if s.get("id")=="warm_probe")
         self.assertIn("steps.prepare_local_probe.outcome == 'success'",probe["if"])
