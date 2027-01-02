@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import {browserClientSource} from "./browser_client_source.mjs";
+import {browserClientSource,mockNativeRtpProgress} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // r6 network-switch regression (field dump 2026-12-10, Windows Chrome PC +
 // Android Chrome phone, both behind VPNs, phone switched Wi-Fi -> mobile):
@@ -55,6 +55,7 @@ function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
       ["lc",{type:"local-candidate",...st.local}],["rc",{type:"remote-candidate",...st.remoteCand}]])};
   const e2ee={get sealedAudio(){return st.sealed;},get sealedAudioBytes(){return st.sealedBytes;},get plainAudioBytes(){return st.plainBytes;},
     audioSealWindowMaxMs:1,audioOpenWindowMaxMs:1,audioRecvGapWindowMaxMs:0,lastAuthenticatedOpenAt:0,openedAudio:0,openedVideo:0};
+  mockNativeRtpProgress(pc,e2ee);
   const c={peer:pc,mediaCaptureGeneration:1,sessionActive:true,mediaActive:true,restarting:false,webrtcNeedsPeerRebuild:false,
     navigator:{onLine:true},document:{hidden:false,getElementById:()=>null},claims,
     receiveSubscriptionFingerprint:null,ucrRemoteAbsentSince:0,localStream:null,setTimeout,clearTimeout,ucrIceGather:{turnHasUrls:true},
@@ -662,7 +663,7 @@ await check("R15 canonical publisher ingress is distinct from browser receipt-bo
       publisherEpoch:mode==="wrong-epoch"?modern.publisherEpoch+1n:modern.publisherEpoch};
     const context=vm.createContext({floorPause:pause,fastSpeechScope:()=>true,qualityBusy:false,voice:{},mediaMutation:false,
       currentAudioObserver:{current:()=>mode==="no-current-proof"?null:{windows:2,spanMs:200,ageMs:0}},
-      pc:{},ucrSelectedIceTransport:()=>stats.get("transport"),ucrRtpReceipt:()=>mode==="retired-schema"?{...modern,version:6}:c.ucrRtpReceipt(c.peer,now,false),
+      pc:{__ucrReadNativeRtpProgress:()=>({sealedAudioBytes:4000})},ucrSelectedIceTransport:()=>stats.get("transport"),ucrRtpReceipt:()=>mode==="retired-schema"?{...modern,version:6}:c.ucrRtpReceipt(c.peer,now,false),
       window:{__ucrNativeRtpE2ee:{sealedAudioBytes:4000}},mediaArbiter,videoLossCap:4,prev:null,Date:{now:()=>now},
       health:{path:{},audio:{lossPressure:true,queuePressure:mode==="queue",lossUncertain:mode==="uncertain",outboundLossPressure:mode==="outbound"},
         quality:{audioCapBps:48000},voice:{measuredWireBps:120000,encoderBps:48000,overheadBytes:160,transportHeaderBytes:40,ptime:20}},

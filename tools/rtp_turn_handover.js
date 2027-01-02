@@ -15,6 +15,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps,standbyMode=
   let lastTransport=null, restartResult=null, recoveryReason=null;
   let droppedAnswer=null,answerRetries=0,releaseRtp=null,rtpGate=null;
   let standbyPeer=null,standbyOffer=null,standbyCapture=null,standbyAdapter=null,standbyPromotions=0;
+  let acceptedAudioOffset=0,acceptedCameraOffset=0;
   const productionApi=api;
 
 
@@ -217,6 +218,9 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps,standbyMode=
       if(peer!==original&&standbyMode&&side===0&&relay===1&&peer===standbyPeer&&
          startWebRtc.offerId===standbyOffer&&localStream===standbyCapture&&e2eeAdapter()===standbyAdapter&&
          original.connectionState==="closed"&&standbyPromotions===0){
+        const retired=original.__ucrReadNativeRtpProgress?.();
+        if(!retired)throw Error("retired physical peer progress missing");
+        acceptedAudioOffset+=retired.openedAudio;acceptedCameraOffset+=retired.openedCamera;
         standbyPromotions++;original=peer;
       }
       if(!peer||peer!==original)throw Error("peer was rebuilt "+JSON.stringify({
@@ -251,6 +255,8 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps,standbyMode=
         local.usernameFragment===ufrag()&&verified===relay&&(!relay||fragment!==ufrag());
       if(counters.clearPrefixMismatch)throw Error("transform prefix mismatch");
       const authenticated=window.__ucrMediaStageMetrics;
+      const accepted=samplePeer.__ucrReadNativeRtpProgress?.();
+      if(!accepted)throw Error("current physical peer progress missing");
       const health=window.__ucrNativeRtpHealth;
       const key=JSON.stringify([standbyPromotions,pair?.id??transport?.selectedCandidatePairId??null]);
       if(key!==measureKey){measureKey=key;measurePath++;}
@@ -275,7 +281,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps,standbyMode=
         audioSilentSamples:audio?.silentConcealedSamples??null,
         decoded:video?.framesDecoded||0,painted:window.__ucrVideoCounters.rendered,
         audio:authenticated.audioAuthenticatedFrames,video:authenticated.videoAuthenticatedFrames,
-        openedAudio:counters.openedAudio,openedVideo:counters.openedVideo,verified,uplinkRequests,answerRetries,
+        openedAudio:acceptedAudioOffset+accepted.openedAudio,openedVideo:acceptedCameraOffset+accepted.openedCamera,verified,uplinkRequests,answerRetries,
         checks:pair?.consentRequestsSent,answers:pair?.responsesReceived,pair:pair?.state,
         gathering:peer.iceGatheringState,signaling:peer.signalingState,
         relayCandidates:reports.filter(r=>r.type==="local-candidate"&&r.candidateType==="relay").length,

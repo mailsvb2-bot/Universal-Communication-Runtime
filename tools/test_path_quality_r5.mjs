@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import {browserClientSource} from "./browser_client_source.mjs";
+import {browserClientSource,mockNativeRtpProgress} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Connection-quality regression for the r5 field dumps (2026-12-09, Windows
 // Chrome PC + Android Chrome phone, native E2EE RTP):
@@ -56,6 +56,7 @@ function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
       ["lc",{type:"local-candidate",...st.local}],["rc",{type:"remote-candidate",...st.remoteCand}]])};
   const e2ee={get sealedAudio(){return st.sealed;},get sealedAudioBytes(){return st.sealedBytes;},get plainAudioBytes(){return st.plainBytes;},
     audioSealWindowMaxMs:1,audioOpenWindowMaxMs:1,audioRecvGapWindowMaxMs:0,lastAuthenticatedOpenAt:0,openedAudio:0,openedVideo:0};
+  mockNativeRtpProgress(pc,e2ee);
   const c={peer:pc,mediaCaptureGeneration:1,sessionActive:true,mediaActive:true,restarting:false,webrtcNeedsPeerRebuild:false,
     navigator:{onLine:true},document:{hidden:false,getElementById:()=>null},claims,
     receiveSubscriptionFingerprint:null,ucrRemoteAbsentSince:0,localStream:null,setTimeout,clearTimeout,ucrIceGather:{turnHasUrls:true},

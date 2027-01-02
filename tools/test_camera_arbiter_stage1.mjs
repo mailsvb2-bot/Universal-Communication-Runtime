@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import {browserClientSource} from "./browser_client_source.mjs";
+import {browserClientSource,mockNativeRtpProgress} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Stage 1 canonical camera arbiter invariant tests (PR #450):
 // 1. Return invariant: paused camera returns to 24k on clean link with outboundLevel===0
@@ -99,6 +99,7 @@ function makeHarness(bwe = 260000, fastObserverFixture = false) {
     audioSealWindowMaxMs: 1, audioOpenWindowMaxMs: 1, audioRecvGapWindowMaxMs: 0,
     lastAuthenticatedOpenAt: 0, openedAudio: 0, openedVideo: 0,
   };
+  mockNativeRtpProgress(pc,e2ee);
   const c = {
     peer: pc, mediaCaptureGeneration: 1, sessionActive: true, mediaActive: true,
     restarting: false, webrtcNeedsPeerRebuild: false,
@@ -3503,4 +3504,14 @@ await check("Pressure-vetoed standby prime is stopped but preserves exact constr
  assert.equal(s.cameraActive,false,"one post-pause observation never grants return");
 });
 
+await check("Standby first baseline cannot treat absent loss or concealment as measured zero",async()=>{
+  for(const field of ["packetsLost","concealedSamples"]){
+    const s=makeHarness(260000,true);s.keepGeometry=true;s.pc.__ucrStandbyFirstPicture={};
+    const current=s.pc.getStats;
+    s.pc.getStats=async()=>{const rows=await current();delete rows.get("ia")[field];return rows;};
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(1,st=>{st.remoteLoss=.04;st.remoteLost=2;st.localLost=2;st.concealed=1700;});
+    assert.notEqual(H(s).quality.cameraArbiter?.reason,"hold-standby-first-baseline",field);
+  }
+});
 assert.equal(failures.length, 0, failures.join("\n"));

@@ -15,10 +15,7 @@ const point=(name,values)=>`;try{const trace=(globalThis as unknown as {__ucrFie
 const frameType='frame.type === "key" ? "key" : frame.type === "delta" ? "delta" : "unknown"';
 replace('ucrNativeRtpE2eeCounters.sealedBytes += out.length;','ucrNativeRtpE2eeCounters.sealedBytes += out.length;'+point('nativeFrameSealed',`{route,frameType:${frameType},e2eeOverheadBytes:out.length>=data.length?out.length-data.length:null}`),'nativeFrameSealed','ucrSealNativeRtpFrame');
 replace('ucrNativeRtpE2eeCounters.lastAuthenticatedOpenAt = Date.now();','ucrNativeRtpE2eeCounters.lastAuthenticatedOpenAt = Date.now();'+point('nativeFrameOpened',`{route,frameType:${frameType}}`),'nativeFrameOpened','ucrOpenNativeRtpFrame');
-replace('step: (frame: EncodedFrameLike) => Promise<ArrayBuffer | null>,','step: (frame: EncodedFrameLike) => Promise<ArrayBuffer | null>, traceDirection: "send" | "receive",');
-replace('controller.enqueue(frame);','controller.enqueue(frame);'+point('nativeFrameEnqueued',`{route:kind,frameType:${frameType},frameDirection:traceDirection}`),'nativeFrameEnqueued','pipe');
-replace('return owner && endpoint() === owner ? result : null;\n    });\n    pipe(receiver.createEncodedStreams()', 'return owner && endpoint() === owner ? result : null;\n    }, "send");\n    pipe(receiver.createEncodedStreams()');
-replace('return owner && endpoint() === owner ? result : null;\n    });\n    installed++;','return owner && endpoint() === owner ? result : null;\n    }, "receive");\n    installed++;');
+replace('controller.enqueue(frame);','controller.enqueue(frame);'+point('nativeFrameEnqueued',`{route:kind,frameType:${frameType},frameDirection:send?"send":"receive"}`),'nativeFrameEnqueued','pipe');
 let result=source;for(const e of edits.sort((a,b)=>b.i-a.i)){result=result.slice(0,e.i)+e.replacement+result.slice(e.i+e.anchor.length);}
 if(result.split('\n').length!==source.split('\n').length)throw Error('line count changed');
 writeFileSync(output,result,{flag:'wx'});

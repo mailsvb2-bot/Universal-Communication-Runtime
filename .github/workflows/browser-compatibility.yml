@@ -121,7 +121,7 @@ jobs:
       - name: Verify authenticated short-window playout and camera arbiter ownership
         if: matrix.browser == 'chrome'
         run: |
-          node --test tools/test_current_audio_playout.mjs
+          node --test tools/test_current_audio_playout.mjs tools/test_native_media_owner.mjs
           node tools/test_camera_arbiter_stage1.mjs
       - name: Probe reference browser contract
         shell: bash

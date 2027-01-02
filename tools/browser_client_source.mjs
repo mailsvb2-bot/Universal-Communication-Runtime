@@ -21,3 +21,13 @@ export function runWithTransportOwner(source, context) {
   const owner = readFileSync(new URL("../crates/ucr-realtime-web/static/transport_leg_owner.js", import.meta.url), "utf8");
   return runInNewContext(owner + "\n" + source, context);
 }
+
+// Fixture adapter only: runtime progress is supplied by the actual installed
+// physical transform. Historical synthetic stats use aggregate video counters.
+export function mockNativeRtpProgress(peer, counters) {
+  peer.__ucrReadNativeRtpProgress=()=>({
+    ...counters,openedCamera:Math.max(0,(counters.openedVideo||0)-(counters.openedScreen||0)),
+    sealedCamera:Math.max(0,(counters.sealedVideo||0)-(counters.sealedScreen||0)),
+    lastAuthenticatedAudioOpenAt:counters.lastAuthenticatedAudioOpenAt??counters.lastAuthenticatedOpenAt,
+  });
+}

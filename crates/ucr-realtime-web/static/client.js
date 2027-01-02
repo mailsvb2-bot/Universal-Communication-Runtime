@@ -1200,8 +1200,8 @@ function ucrComputeCallState(now){
   const o=ucrCallStateOwner;
   if(o.ended)return {state:"ended",reason:o.peerEnded?"Собеседник завершил звонок":""};
   if(!sessionActive||!ucrNativeRtpMode)return {state:null,reason:""};
-  const n=window.__ucrNativeRtpE2ee||{};
-  const audio=Number(n.openedAudio)||0,video=Math.max(0,(Number(n.openedVideo)||0)-(Number(n.openedScreen)||0));
+  const n=peer?.__ucrReadNativeRtpProgress?.()||{};
+  const audio=Number(n.openedAudio)||0,video=Number(n.openedCamera)||0;
   const screenFrames=Number(n.openedScreen)||0;
   const h=window.__ucrNativeRtpHealth;
   const currentPeer=typeof peer==="undefined"?null:peer;

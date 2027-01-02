@@ -1,6 +1,6 @@
 // r11: canonical call-state owner (4 states from authenticated media only),
 // server call_ended is terminal, screen m-line detection.
-import {browserClientSource} from "./browser_client_source.mjs";
+import {browserClientSource,mockNativeRtpProgress} from "./browser_client_source.mjs";
 import fs from "node:fs";
 import vm from "node:vm";
 import assert from "node:assert/strict";
@@ -16,6 +16,7 @@ await check("call state comes from authenticated media, at most four states",asy
   const c={window:{__ucrNativeRtpE2ee:n,__ucrNativeRtpHealth:{quality:{target:4},recovery:{videoState:"flowing"}}},
     sessionActive:true,ucrNativeRtpMode:true,claims:{},sessionLifecycleGeneration:1,suspendDirectNetworkMedia:{generation:null},
     ucrNativeCameraIntent:()=>true,ucrLocalTrackFor:()=>({})};
+  mockNativeRtpProgress(c.peer??=( {} ),c.window.__ucrNativeRtpE2ee);
   vm.runInNewContext(src+"\nthis.f=ucrComputeCallState;this.o=ucrCallStateOwner;this.T=UCR_CALL_STATE_TEXT;",c);
   assert.equal(Object.keys(c.T).length,4);
   assert.equal(c.f(1000).state,null,"no state before the first authenticated frame (ICE alone is not 'connected')");
@@ -42,6 +43,7 @@ await check("video stays available while a subscribed audio stream fails to open
     sessionActive:true,ucrNativeRtpMode:true,claims:{},peer:{},sessionLifecycleGeneration:1,
     suspendDirectNetworkMedia:{generation:null},receiveSubscriptionFingerprint:'[{"media_kind":1}]',
     ucrNativeCameraIntent:()=>true,ucrLocalTrackFor:()=>({})};
+  mockNativeRtpProgress(c.peer??=( {} ),c.window.__ucrNativeRtpE2ee);
   vm.runInNewContext(src+"\nthis.f=ucrComputeCallState;",c);
   c.f(1000);
   audio.inPackets=50;frames.openedAudio=50;frames.openedVideo=10;
@@ -79,6 +81,7 @@ await check("a paused audio output cannot be mistaken for healthy speech during 
     receiveSubscriptionFingerprint:'[{"media_kind":1}]',ucrNativeRtpAudio:sink,
     ucrNativeCameraIntent:()=>true,ucrLocalTrackFor:()=>({}),ui:{soundUnlock:{disabled:false}},
     tr:key=>key==="enableSound"?"Включить звук":key};
+  mockNativeRtpProgress(c.peer??=( {} ),c.window.__ucrNativeRtpE2ee);
   vm.runInNewContext(src+"\nthis.f=ucrComputeCallState;",c);
   c.f(1000);
   function tick(now,{sample=true,video=true}={}){
@@ -109,6 +112,7 @@ await check("a muted or zero-volume output never claims healthy sound even as pl
     receiveSubscriptionFingerprint:'[{"media_kind":1}]',ucrNativeRtpAudio:sink,
     ucrNativeCameraIntent:()=>true,ucrLocalTrackFor:()=>({}),ui:{soundUnlock:{disabled:false}},
     tr:key=>key==="enableSound"?"Включить звук":key};
+  mockNativeRtpProgress(c.peer??=( {} ),c.window.__ucrNativeRtpE2ee);
   vm.runInNewContext(src+"\nthis.f=ucrComputeCallState;this.o=ucrCallStateOwner;",c);
   c.f(1000);
   function tick(now){

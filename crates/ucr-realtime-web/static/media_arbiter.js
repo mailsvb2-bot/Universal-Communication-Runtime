@@ -1696,6 +1696,7 @@ export {
   encodingsMatch,
 } from "./media_applier.js";
 export {
+  cameraStatsScope,
   buildCameraEncodingSpec,
   buildScreenEncodingSpec,
   requestFrameRecovery,

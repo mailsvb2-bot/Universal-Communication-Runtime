@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import {browserClientSource} from "./browser_client_source.mjs";
+import {browserClientSource,mockNativeRtpProgress} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Audio-quality regression (user report 2026-12-09: the PC voice sounds
 // "quacking" on the phone). Measured root cause on the harness: every sealed
@@ -107,6 +107,7 @@ function harness({bwe=2000000}={}){
       ["p",{state:"succeeded",availableOutgoingBitrate:st.bwe,currentRoundTripTime:.05}]])};
   const e2ee={get sealedAudio(){return st.sealed;},get sealedAudioBytes(){return st.sealedBytes;},get plainAudioBytes(){return st.plainBytes;},
     audioSealWindowMaxMs:3,audioOpenWindowMaxMs:45,audioRecvGapWindowMaxMs:130,lastAuthenticatedOpenAt:0,openedAudio:0,openedVideo:0};
+  mockNativeRtpProgress(pc,e2ee);
   const c={peer:pc,mediaCaptureGeneration:1,sessionActive:true,mediaActive:true,restarting:false,webrtcNeedsPeerRebuild:false,
     navigator:{onLine:true},document:{hidden:false,getElementById:()=>null},claims:{call_id:"fp-m-test"},
     receiveSubscriptionFingerprint:null,ucrRemoteAbsentSince:0,localStream:null,setTimeout,clearTimeout,ucrIceGather:{turnHasUrls:false},

@@ -89,7 +89,8 @@ const done=arguments[arguments.length-1];
     await speaker.play();
     await until(async()=>{
       const v=await received();
-      return painted>=6&&!v.paused&&v.audioSamples>0&&(v.energy>0||v.rms>0.001);
+      const progress=rx.__ucrReadNativeRtpProgress?.();
+      return painted>=6&&progress?.openedCamera>=6&&progress?.openedAudio>0&&!v.paused&&v.audioSamples>0&&(v.energy>0||v.rms>0.001);
     },"initial decode");
     const before=await received();
     const setVideo=async enabled=>{

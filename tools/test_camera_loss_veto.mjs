@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { browserClientSource } from "./browser_client_source.mjs";
+import { browserClientSource, mockNativeRtpProgress } from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 
 const { randomLossUpperBound, evaluateAudioLossCameraVeto } = mediaArbiter;
@@ -149,6 +149,7 @@ function makeHarness(bwe = 240000) {
     audioSealWindowMaxMs: 1, audioOpenWindowMaxMs: 1, audioRecvGapWindowMaxMs: 0,
     lastAuthenticatedOpenAt: 0, openedAudio: 0, openedVideo: 0,
   };
+  mockNativeRtpProgress(pc,e2ee);
   const c = {
     peer: pc, mediaCaptureGeneration: 1, sessionActive: true, mediaActive: true,
     restarting: false, webrtcNeedsPeerRebuild: false,

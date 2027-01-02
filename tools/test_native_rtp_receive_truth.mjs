@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import {browserClientSource} from "./browser_client_source.mjs";
+import {browserClientSource,mockNativeRtpProgress} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Executes the ACTUAL native-RTP health owner (ucrStartNativeRtpHealth) and
 // endpoint gate against mocks. Regressions for audit findings P1-3/4/5/6/8
@@ -44,6 +44,7 @@ function harness({fingerprint=videoSelection,absentSince=0,cameraEnabled=true}={
       ["t",{type:"transport",selectedCandidatePairId:"p",dtlsState:"connected"}],
       ["p",{state:"succeeded",availableOutgoingBitrate:st.bwe,currentRoundTripTime:.05}]])};
   const e2ee={get lastAuthenticatedOpenAt(){return st.lastAuth||0;},get openedVideo(){return st.openedVideo;},get openedAudio(){return st.openedAudio;}};
+  mockNativeRtpProgress(pc,e2ee);
   const c={peer:pc,mediaCaptureGeneration:1,sessionActive:true,mediaActive:true,restarting:false,webrtcNeedsPeerRebuild:false,
     navigator:{onLine:true},document:{hidden:false,getElementById:id=>id==="ucr-remote-video-note"?st.note:null},
     claims:{call_id:"fp-m-test"},receiveSubscriptionFingerprint:fingerprint,ucrRemoteAbsentSince:absentSince,
@@ -221,6 +222,7 @@ await check("R16 foreground repair only resumes the current muted remote element
     remoteStream:stream,Date:{now:()=>4000},window:{
       __ucrVideoCounters:{lastRenderedAt:1000},__ucrNativeRtpE2ee:{openedVideo:50},
       __ucrNativeRtpHealth:{last:{openedVideoDelta:3}},ucrRequestRemoteVideoKeyframe:()=>events.push("hint")}};
+  mockNativeRtpProgress(c.peer,c.window.__ucrNativeRtpE2ee);
   vm.runInNewContext(section("function ucrResumeVisibleNativeVideo(","function policyAllows("),c);
   for(const [obj,key,value] of [[c.document,"hidden",true],[c,"sessionActive",false],[c,"mediaActive",false],
     [c,"e2eeAdapterReady",false],[c,"restarting",true],[c.window.__ucrNativeRtpE2ee,"openedVideo",0],

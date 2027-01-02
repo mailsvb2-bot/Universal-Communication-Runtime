@@ -421,22 +421,73 @@ export async function ucrOpenNativeRtpFrame(
     ? plain.buffer as ArrayBuffer : plain.slice().buffer;
 }
 
+// Cryptographic completion above is diagnostic, not proof that the current
+// physical PeerConnection accepted a frame. Only its installed pipe records
+// the following counters after the exact endpoint check and successful enqueue.
+type NativeRtpPeerProgress = {
+  openedAudio: number; openedCamera: number; openedScreen: number;
+  sealedAudio: number; sealedCamera: number; sealedScreen: number;
+  sealedAudioBytes: number; plainAudioBytes: number;
+  lastAuthenticatedAudioOpenAt: number; lastAuthenticatedCameraOpenAt: number;
+  lastAuthenticatedOpenAt: number;
+};
+function newPeerProgress(): NativeRtpPeerProgress {
+  return {openedAudio:0,openedCamera:0,openedScreen:0,sealedAudio:0,sealedCamera:0,sealedScreen:0,
+    sealedAudioBytes:0,plainAudioBytes:0,lastAuthenticatedAudioOpenAt:0,lastAuthenticatedCameraOpenAt:0,
+    lastAuthenticatedOpenAt:0};
+}
 function pipe(
   streams: EncodedStreamsLike, kind: UcrNativeRtpRoute,
-  step: (frame: EncodedFrameLike) => Promise<ArrayBuffer | null>,
+  send: boolean, endpoint: () => UcrNativeRtpE2eeEndpoint | null,
+  lastFrameAt: Map<string, number>, progress: NativeRtpPeerProgress,
+  onCamera?: (type: "key" | "delta" | "unknown") => void,
+  observationScope?: () => unknown,
 ): void {
   void streams.readable.pipeThrough(new TransformStream<EncodedFrameLike, EncodedFrameLike>({
     async transform(frame, controller) {
+      const owner = endpoint();
+      const scope=observationScope?.();
+      const plainBytes = frame.data.byteLength;
       let payload: ArrayBuffer | null = null;
-      try { payload = await step(frame); } catch { payload = null; }
-      if (!payload) return;
+      try {
+        payload = await ucrTimedNativeRtpStep(send, kind, () => send
+          ? ucrSealNativeRtpFrame(owner, kind, frame)
+          : ucrOpenNativeRtpFrame(owner, kind, frame), lastFrameAt);
+      } catch { payload = null; }
+      // The ownership check must be at the final synchronous enqueue boundary,
+      // not inside an earlier awaited step. Old physical legs cannot report
+      // current progress even when their cryptographic operation completed.
+      if (!payload || !owner || endpoint() !== owner) return;
       frame.data = payload;
       controller.enqueue(frame);
+      // A same-peer ICE renegotiation may have advanced while this transform
+      // was pending. The authenticated frame is allowed to play, but is not
+      // evidence for the fresh route's recovery.
+      if(observationScope&&observationScope()!==scope)return;
+      if (send) {
+        if (kind === "audio") {
+          progress.sealedAudio++;
+          progress.sealedAudioBytes += payload.byteLength;
+          progress.plainAudioBytes += plainBytes;
+        } else if (kind === "screen") progress.sealedScreen++;
+        else progress.sealedCamera++;
+      } else {
+        const at = Date.now();
+        progress.lastAuthenticatedOpenAt = at;
+        if (kind === "audio") {
+          progress.openedAudio++;
+          progress.lastAuthenticatedAudioOpenAt = at;
+        } else if (kind === "screen") progress.openedScreen++;
+        else {
+          progress.openedCamera++;
+          progress.lastAuthenticatedCameraOpenAt = at;
+          try { onCamera?.(frame.type === "key" ? "key" : frame.type === "delta" ? "delta" : "unknown"); }
+          catch { /* an observation must never drop an accepted frame */ }
+        }
+      }
     },
   })).pipeTo(streams.writable).catch(() => { /* peer closed */ });
-  void kind;
 }
-
 /**
  * Install sender AND receiver transforms on every audio/video transceiver of
  * a peer created with `{encodedInsertableStreams: true}` BEFORE any track is
@@ -448,10 +499,14 @@ export function installUcrNativeRtpE2ee(
   endpoint: () => UcrNativeRtpE2eeEndpoint | null,
   // r11: the m-line (mid) the server offered for the separate screen-share
   // sender; that transceiver uses the "screen" route, never the camera's.
-  options: {screenMid?: string | null; onAuthenticatedCameraFrame?: (type: "key" | "delta" | "unknown") => void} = {},
+  options: {screenMid?: string | null; onAuthenticatedCameraFrame?: (type: "key" | "delta" | "unknown") => void; observationScope?: () => unknown} = {},
 ): number {
   let installed = 0;
   const lastFrameAt = new Map<string, number>();
+  const progress = newPeerProgress();
+  Object.defineProperty(peer,"__ucrReadNativeRtpProgress",{
+    value:()=>Object.freeze({...progress}),configurable:false,writable:false,
+  });
   for (const transceiver of peer.getTransceivers()) {
     const trackKind = transceiver.receiver.track?.kind;
     if (trackKind !== "audio" && trackKind !== "video") continue;
@@ -463,23 +518,8 @@ export function installUcrNativeRtpE2ee(
         typeof receiver.createEncodedStreams !== "function") {
       throw new Error("native E2EE RTP requires encoded transforms; refusing plaintext RTP");
     }
-    pipe(sender.createEncodedStreams(), kind, async (frame) => {
-      const owner = endpoint();
-      const result = await ucrTimedNativeRtpStep(true, kind, () => ucrSealNativeRtpFrame(owner, kind, frame), lastFrameAt);
-      return owner && endpoint() === owner ? result : null;
-    });
-    pipe(receiver.createEncodedStreams(), kind, async (frame) => {
-      const owner = endpoint();
-      const result = await ucrTimedNativeRtpStep(false, kind, () => ucrOpenNativeRtpFrame(owner, kind, frame), lastFrameAt);
-      // Only a fully opened camera frame on the exact current endpoint may
-      // notify the receiver's first-picture owner. No payload, IDs, stream
-      // handles or cryptographic data cross this optional observation hook.
-      if (kind === "video" && owner && endpoint() === owner && result && result.byteLength > 0) {
-        try { options.onAuthenticatedCameraFrame?.(frame.type === "key" ? "key" : frame.type === "delta" ? "delta" : "unknown"); }
-        catch { /* an observation must never drop an authenticated frame */ }
-      }
-      return owner && endpoint() === owner ? result : null;
-    });
+    pipe(sender.createEncodedStreams(), kind, true, endpoint, lastFrameAt, progress, undefined, options.observationScope);
+    pipe(receiver.createEncodedStreams(), kind, false, endpoint, lastFrameAt, progress, options.onAuthenticatedCameraFrame, options.observationScope);
     installed++;
   }
   return installed;

@@ -7,6 +7,35 @@
 // - Never decides bandwidth budgets, tiers, caps or vetoes on its own.
 // - Never calls RTCRtpSender.setParameters directly (delegates to MediaApplier).
 
+// Only rows belonging to the configured camera transceiver can drive camera
+// policy. A screen-share RTP row is not a camera measurement. An engine that
+// lacks a MID may supply an exact current track identifier (or linked local
+// sender report); ambiguous or conflicting evidence stays unknown.
+export function cameraStatsScope(pc, stats) {
+  const screenMid=pc?.__ucrScreenMid;
+  // No negotiated separate screen m-line: the extant native single visual
+  // transceiver is the camera. This preserves legacy one-video-track engines.
+  if(screenMid==null)return row=>row?.kind==="video";
+  const cameras=(pc.getTransceivers?.()??[]).filter(t=>t.receiver?.track?.kind==="video"&&
+    t.mid!=null&&t.mid!==screenMid&&!t.sender?.__ucrScreen);
+  if(cameras.length!==1)return ()=>false;
+  const camera=cameras[0],mid=camera.mid,inTrack=camera.receiver?.track?.id,outTrack=camera.sender?.track?.id;
+  return function matches(row) {
+    if(row?.kind!=="video")return false;
+    if(row.type==="remote-inbound-rtp"){
+      const local=typeof row.localId==="string"?stats.get(row.localId):null;
+      return !!local&&local.type==="outbound-rtp"&&matches(local);
+    }
+    if(!["inbound-rtp","outbound-rtp"].includes(row.type))return false;
+    const trackId=row.type==="inbound-rtp"?inTrack:outTrack;
+    const mediaSource=typeof row.mediaSourceId==="string"?stats.get(row.mediaSourceId):null;
+    const rowTrack=row.trackIdentifier??mediaSource?.trackIdentifier;
+    if(row.mid!=null&&row.mid!==mid)return false;
+    if(rowTrack!=null&&trackId!=null&&rowTrack!==trackId)return false;
+    return row.mid===mid||!!trackId&&rowTrack===trackId;
+  };
+}
+
 export function buildCameraEncodingSpec(cameraVerdict, {
   track = null,
   hidden = false,
@@ -72,31 +101,52 @@ export function requestFrameRecovery({
   minIntervalMs = 2500,
   reason = "frame-recovery",
 } = {}) {
-  if (state && Number.isFinite(state.lastAt) && now - state.lastAt < minIntervalMs) {
+  if (state && (Number.isFinite(state.lastAt) && now - state.lastAt < minIntervalMs||
+      state.pendingFrameRequest && now>=state.pendingFrameRequest.at && now-state.pendingFrameRequest.at<minIntervalMs)) {
     if (globalThis.__ucrControlChurnGuardEnabled === true && globalThis.__ucrControlChurnCounters) {
       globalThis.__ucrControlChurnCounters.keyframeRequestsThrottled++;
       globalThis.__ucrControlChurnCounters.lastEventAt = Date.now();
     }
     return { requested: false, reason: "throttled", sendersNotified: 0 };
   }
-  let sendersNotified = 0;
-  if (hwPipeline && typeof hwPipeline.isActive === "function" && hwPipeline.isActive()) {
-    try { hwPipeline.requestKeyFrame(); sendersNotified++; } catch (_) {}
+  let sendersNotified = 0, accepted = false;
+  const pending=[];
+  // Expired pending requests cannot write a newer recovery episode's state.
+  const ticket={at:now};
+  if(state)state.pendingFrameRequest=null;
+  const invoke=fn=>{
+    try{
+      const result=fn();
+      // A call is only an attempt; a synchronous return (including void)
+      // or a fulfilled browser promise is acceptance, never render proof.
+      if(result===false)return;
+      sendersNotified++;
+      if(result&&typeof result.then==="function")pending.push(Promise.resolve(result).then(v=>v!==false,()=>false));
+      else accepted=true;
+    }catch(_){}
+  };
+  if(hwPipeline && typeof hwPipeline.isActive==="function" && hwPipeline.isActive())
+    invoke(()=>hwPipeline.requestKeyFrame());
+  for(const sender of senders){
+    const track=sender?.track;
+    if(!track||track.kind!=="video"||!track.enabled||track.readyState==="ended")continue;
+    if(typeof sender.transform?.generateKeyFrame==="function")invoke(()=>sender.transform.generateKeyFrame());
   }
-  for (const sender of senders) {
-    const track = sender?.track;
-    if (!track || track.kind !== "video" || !track.enabled || track.readyState === "ended") continue;
-    if (typeof sender.transform?.generateKeyFrame === "function") {
-      try {
-        Promise.resolve(sender.transform.generateKeyFrame()).catch(() => {});
-        sendersNotified++;
-      } catch (_) {}
-    }
-  }
-  if (state) {
-    state.lastAt = now;
-    state.count = (state.count || 0) + 1;
-    state.lastReason = reason;
+  const commit=()=>{
+    if(!state)return;
+    state.lastAt=now;state.count=(state.count||0)+1;state.lastReason=reason;
+  };
+  if(accepted)commit();
+  else if(state&&pending.length){
+    state.pendingFrameRequest=ticket;
+    // The first actual success accepts the episode. All-rejected requests
+    // release their reservation immediately; a hung one expires by cadence.
+    let remaining=pending.length;
+    for(const result of pending)void result.then(ok=>{
+      if(state.pendingFrameRequest!==ticket)return;
+      if(ok){state.pendingFrameRequest=null;commit();}
+      else if(--remaining===0)state.pendingFrameRequest=null;
+    });
   }
   if (sendersNotified > 0 && globalThis.__ucrControlChurnGuardEnabled === true) {
     if (!globalThis.__ucrControlChurnCounters) {
@@ -116,7 +166,8 @@ export function requestFrameRecovery({
     globalThis.__ucrControlChurnCounters.keyframeSendersNotified += sendersNotified;
     globalThis.__ucrControlChurnCounters.lastEventAt = Date.now();
   }
-  return { requested: sendersNotified > 0, reason, sendersNotified };
+  const result={requested:sendersNotified>0,reason,sendersNotified};
+  return result;
 }
 
 export async function syncHardwareEncoderBudget({ hwPipeline, track, cameraVerdict } = {}) {

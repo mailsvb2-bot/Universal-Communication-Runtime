@@ -118,7 +118,7 @@ p('media_arbiter.js','cameraHold','stepArbiter','const cleanSince = clean ? (sta
 p('media_arbiter.js','effectivePathBwe','effectivePathBwe','const remote = Number.isFinite(cap) && cap > 0 ? cap : null;','{localBwe:local,remoteCap:remote}');
 p('media_arbiter.js','publisherDeliveryGate','readPublisherDelivery','publisherMotion.received <= publisherMotion.sent && publisherMotion.received / publisherMotion.sent >= 0.92;','{deliverySource:source,measured:!!sample,ratio:sample?sample.received/sample.sent:null,publisherCurrent,routeAlive:routeMatches}');
 p('media_applier.js','parameterApplied','applySenderEncoding','recordSetParametersChurn(sender, { usedFallback: false, failed: false });','{active:true}');
-p('video_controller.js','frameRequest','requestFrameRecovery','state.lastReason = reason;','{attempts:state.count,notified:sendersNotified}');
+p('video_controller.js','frameRequest','requestFrameRecovery','const result={requested:sendersNotified>0,reason,sendersNotified};','{attempts:state?.count??null,notified:result.sendersNotified}');
 p('recovery_controller.js','recoveryFallback','planNextStep','this.history.push(fallback);','{phase:"hold",blocked:true}');
 p('webrtc_session.js','effectiveMediaBudget','ucrStartNativeRtpHealth','const mediaBwe=mediaArbiter.effectivePathBwe(cur.bwe,receipt);','{effectiveBwe:mediaBwe,localBwe:cur.bwe}');
 p('webrtc_session.js','routeContext','adaptNativeSender','transportOk:canonicalTransportOk}=routeContext;','{routeAlive:routeContext.liveRoute,physicalConnected:routeContext.physicalConnected,pairOk:routeContext.pairOk,pairChanged:health.pairChanged,iceState:cur.ice,dtlsState:cur.dtls,pairState:cur.pair,reason:routeContext.veto}');

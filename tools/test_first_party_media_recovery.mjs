@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import {browserClientSource,runWithTransportOwner} from "./browser_client_source.mjs";
+import {browserClientSource,runWithTransportOwner,mockNativeRtpProgress} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 import assert from "node:assert/strict";
 
@@ -826,6 +826,7 @@ console.log("PASS: repeated outage, exact heartbeat fence, device preferences an
  const from=html.indexOf("function ucrStartNativeRtpHealth(pc){"),to=html.indexOf("function ucrShortHash(",from);
  const ownerHelper=html.slice(html.indexOf("function ucrComparableInboundAudio("),html.indexOf("// Per-window (health tick) receive playout evidence:"));
   c.mediaArbiter=mediaArbiter;
+ mockNativeRtpProgress(pc,c.window.__ucrNativeRtpE2ee);
  runWithTransportOwner(ownerHelper+html.slice(from,to)+"\nthis.start=ucrStartNativeRtpHealth;",c);
  c.start(pc);
  for(let i=0;i<9;i++){now+=1000;bytes+=100;c.window.__ucrNativeRtpE2ee.lastOpenAt=now;await tick();await Promise.resolve();}

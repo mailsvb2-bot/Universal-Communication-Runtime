@@ -296,7 +296,7 @@ function ucrPreflightTransportHint(){
         throw Error("Invalid standby screen transceiver");
       if(transceivers.length<2||module.installUcrNativeRtpE2ee(pc,
         ()=>peer===pc&&generation===mediaCaptureGeneration?ucrNativeRtpEndpoint():null,
-        {screenMid:pc.__ucrScreenMid,onAuthenticatedCameraFrame:type=>pc.__ucrStandbyFirstPicture?.observe(type)})!==transceivers.length)
+        {screenMid:pc.__ucrScreenMid,observationScope:()=>pc.__ucrRtpObservationEpoch??0,onAuthenticatedCameraFrame:type=>pc.__ucrStandbyFirstPicture?.observe(type)})!==transceivers.length)
         throw Error("Standby native E2EE transforms incomplete");
       pc.__ucrNativeRtpTransforms=true;
       for(const transceiver of transceivers){
