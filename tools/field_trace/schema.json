@@ -106,6 +106,7 @@
     "restartExpectVideo"
   ],
   "enums": {
+    "recoveryBlock": ["scope", "playout", "remote-speech", "uplink-progress", "pressure", "paused-budget", "publisher-missing", "publisher-time", "publisher-delivery", "wire", "ready"],
     "op": [
       "heartbeat",
       "start",

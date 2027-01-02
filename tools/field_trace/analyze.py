@@ -112,7 +112,7 @@ CAMERA_SCENARIOS = {"fixture-baseline", "relay-retire", "silent-uplink", "silent
 CAMERA_MEDIA_EVENTS = ("framePresented", "nativeFrameSealed", "nativeFrameOpened", "nativeFrameEnqueued")
 
 
-STANDBY_AUDIO_PHASES = {"standbyPromotionRequest", "standbyPromotionAcknowledged", "standbyActivePeerCommitted", "standbyMediaVerified"}
+STANDBY_AUDIO_PHASES = {"standbyPromotionRequest", "standbyPromotionAcknowledged", "standbyActivePeerCommitted", "standbyMediaVerified", "standbyFirstPictureHint", "nativeAudioSinkBound"}
 ACTIVE_TRACK_PHASES = {"activeTrackBindingBegin", "activeTrackBindingCommit"}
 
 
@@ -187,7 +187,7 @@ def _camera_window(rows, start, end):
                 result["fastSpeechRecoveryEvidence"].append({"atMs": relative, **{key: values.get(key) for key in
                     ("ready", "measured", "duration", "delta", "attempts", "routeAlive", "publisherCurrent",
                      "ratio", "remoteHealthy", "wireFits", "blocked", "active", "cap", "publisherIntervalPresent",
-                     "publisherScopeCurrent", "receiptVersion", "receiveLossHold")}})
+                     "publisherScopeCurrent", "receiptVersion", "receiveLossHold", "recoveryBlock")}})
             else:
                 result["omittedFastSpeechRecovery"] += 1
         elif event == "frameRequest":
@@ -198,7 +198,7 @@ def _camera_window(rows, start, end):
         elif event in STANDBY_AUDIO_PHASES or event in ACTIVE_TRACK_PHASES and values.get("ready") is True:
             if len(result["standbyPhaseTiming"]) < 24:
                 result["standbyPhaseTiming"].append({"atMs": relative, "event": event,
-                    **{key: values.get(key) for key in ("route", "active", "ready", "attempts")}})
+                    **{key: values.get(key) for key in ("route", "active", "ready", "attempts", "retained")}})
             else:
                 result["omittedStandbyPhases"] += 1
         elif event == "playoutProof":

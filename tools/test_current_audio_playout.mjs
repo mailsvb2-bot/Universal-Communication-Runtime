@@ -2,7 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import {readFileSync} from "node:fs";
-import {retainBaseAfterCurrentPlayoutRecovery,canArmOwnedSpeechRecovery,canRetainStandbyPrimeBaseline,planOwnedSpeechRecovery,computeMediaBudget,stepArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
+import {retainBaseAfterCurrentPlayoutRecovery,canArmOwnedSpeechRecovery,canRetainStandbyPrimeBaseline,planOwnedSpeechRecovery,evaluateOwnedSpeechRecovery,computeMediaBudget,stepArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
 const c=vm.createContext({});
 vm.runInContext(readFileSync(new URL("../crates/ucr-realtime-web/static/audio_playout_observer.js",import.meta.url),"utf8"),c);
 function fixture(){
@@ -73,6 +73,10 @@ test("fast speech recovery only reopens the prior owned camera at paid 24k and p
    remoteCurrent:true,uplinkProgress:true,queueOrLossPressure:false,videoHealthy:true,
    bwe:337306,voiceReserveBps:140000,overheadPerFrameBps:2560,pausedBudget};
  const plan=planOwnedSpeechRecovery(args);
+ assert.equal(evaluateOwnedSpeechRecovery(args).reason,"ready");
+ assert.equal(evaluateOwnedSpeechRecovery({...args,publisher:{...args.publisher,at:1100}}).reason,"publisher-time");
+ assert.equal(evaluateOwnedSpeechRecovery({...args,proof:null}).reason,"playout");
+ assert.equal(evaluateOwnedSpeechRecovery({...args,bwe:120000}).reason,"wire");
  assert.equal(plan.budget.camera.active,true);assert.equal(plan.budget.camera.maxBitrate,24000);
  assert.equal(plan.budget.camera.maxFramerate,5);assert.equal(plan.budget.audio,pausedBudget.audio);
  assert.equal(plan.budget.screen,pausedBudget.screen);assert.equal(plan.wire.share,0.8);

@@ -19,21 +19,28 @@
   // first-picture episode, not another polling or bandwidth owner.
   const FIRST_PICTURE_PLI_MS=250;
   function createFirstPictureRecovery({now,current,rendered,request,diagnostic=()=>{}}){
-    const started=now();let attempts=0,lastAttempt=null,lastKey=null;
+    const started=now();let attempts=0,lastAttempt=null,lastKey=null,begun=false;
     function active(){const age=now()-started;return current()&&!rendered()&&age>=0&&
       age<FIRST_PICTURE_PLI_MS*4&&attempts<3;}
-    function observe(type){
-      if(!active())return false;
-      const at=now();
-      if(type==="key"){lastKey=at;return false;}
-      if(type!=="delta"||lastKey!==null&&at-lastKey<FIRST_PICTURE_PLI_MS||
-         lastAttempt!==null&&at-lastAttempt<FIRST_PICTURE_PLI_MS)return false;
+    function ask(at){
+      if(!active()||lastAttempt!==null&&at-lastAttempt<FIRST_PICTURE_PLI_MS)return false;
       lastAttempt=at;
       const sent=request();attempts++;
       if(sent)diagnostic("standby-first-picture-hint");
       return sent;
     }
-    return Object.freeze({active,observe,intervalMs:FIRST_PICTURE_PLI_MS});
+    // The exact promoted subscriber can request its first reference before
+    // receiving a delta; the SFU's same publisher-side throttle still owns
+    // admission. Retry only on fresh authenticated delta evidence.
+    function begin(){if(begun||!active())return false;begun=true;return ask(now());}
+    function observe(type){
+      if(!active())return false;
+      const at=now();
+      if(type==="key"){lastKey=at;return false;}
+      if(type!=="delta"||lastKey!==null&&at-lastKey<FIRST_PICTURE_PLI_MS)return false;
+      return ask(at);
+    }
+    return Object.freeze({active,begin,observe,intervalMs:FIRST_PICTURE_PLI_MS});
   }
   function create(options){
     const {state,lease,current,request,buildPeer,installTransforms,prepareSdp,prepareAnswer,checkLocalDescription,
@@ -335,17 +342,19 @@ async function ucrCommitStandbyPeer(old,prepared,{generation,sessionGeneration,m
      !sessionActive||!mediaActive||startWebRtc.offerOwner?.offerId!==successor.offerId){
     pc.close();await closeServerPeer(false,successor.offerId,successor.claims,successor.token);return;
   }
+  const audioSinkHandoff=ucrPrepareNativeAudioSinkHandoff(old,tracks);
   clearTimeout(old.__ucrStandbyExpiry);old.__ucrStandbyFlight=null;
   old.__ucrIceVerifyWake?.();old.__ucrStopDeviceGuards?.();
   ucrStopDenoise();stopAdaptiveMediaMonitoring();resetReceiveRoster();detachE2eeChannel();
   old.onicecandidate=old.ontrack=old.ondatachannel=old.onconnectionstatechange=null;
   if(old.__ucrSession)old.__ucrSession.close();else old.close();
   ucrNativeRtpFrameLoop++;
-  if(ucrNativeRtpAudio)ucrNativeRtpAudio.srcObject=null;
+  if(ucrNativeRtpAudio&&!audioSinkHandoff)ucrNativeRtpAudio.srcObject=null;
   if(typeof ucrNativeAudioPlayAttempt!=="undefined")ucrNativeAudioPlayAttempt=null;
   // Only here the exact new lease becomes the active UI and E2EE owner.
   // Existing captured tracks, signer and MLS exporter remain installed.
   peer=pc;pc.__ucrStandbyAwaitingMedia=true;remoteStream=new MediaStream();ui.remoteVideo.srcObject=remoteStream;
+  pc.__ucrNativeAudioSinkHandoff=audioSinkHandoff;
   pc.__ucrStandbyReceiptResume=receiptResume;
   const renderBaseline=Number(window.__ucrVideoCounters?.rendered)||0;
   const picture=UcrStandbyTransport.createFirstPictureRecovery({now:()=>performance.now(),
@@ -368,14 +377,19 @@ async function ucrCommitStandbyPeer(old,prepared,{generation,sessionGeneration,m
       if(channel)attachE2eeDataChannel(channel);
     }
     for(const event of tracks)pc.ontrack(event);
-    // Route publication requests the fresh reference at the SFU. A browser
-    // fallback is admitted only by a newly authenticated delta on this peer.
+    // Join the existing publisher keyframe owner immediately on the exact
+    // promoted path; no preflight hint and no separate retry cadence.
+    picture.begin();
     await ucrAttachActiveNativeTracks(pc,ensure);ensure();
     await window.__ucrApplyNativeCameraIntent?.(null,true);ensure();
     await ucrDrainIceCandidates(queued,ensure,candidate=>pc.__ucrSendActiveCandidate(candidate,successor.offerId));
     pc.onconnectionstatechange?.();
     ucrRecordDiagnostic("Standby transport promoted; waiting for fresh authenticated media","webrtc");
   }catch(error){
+    if(pc.__ucrNativeAudioSinkHandoff){
+      pc.__ucrNativeAudioSinkHandoff=null;
+      if(ucrNativeRtpAudio?.srcObject===audioSinkHandoff?.stream)ucrNativeRtpAudio.srcObject=null;
+    }
     if(peer===pc&&sessionActive&&mediaActive){webrtcNeedsPeerRebuild=true;scheduleWebRtcRetry(true);}
     throw error;
   }

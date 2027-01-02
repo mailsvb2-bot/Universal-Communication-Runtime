@@ -2051,6 +2051,33 @@ function ucrUpdateSoundControl(){
   ui.soundUnlock.textContent=tr(running?"soundEnabled":"enableSound");
   ui.soundUnlock.disabled=running;
 }
+// Only the acknowledged replacement of this exact peer may reuse the
+// existing playback stream. Keep the element and its browser playback
+// context; do not retain or mix the retired remote audio track.
+function ucrPrepareNativeAudioSinkHandoff(old,tracks){
+  const binding=old?.__ucrNativeAudioSink,audio=ucrNativeRtpAudio;
+  const incoming=tracks.filter(event=>event.track?.kind==="audio"&&event.track.readyState==="live"&&
+    event.transceiver?.receiver?.track===event.track);
+  if(!binding||binding.audio!==audio||audio?.srcObject!==binding.stream||incoming.length!==1||
+     binding.stream?.getAudioTracks?.().length!==1||binding.stream.getAudioTracks()[0]!==binding.track||
+     incoming[0].track===binding.track)return null;
+  return Object.freeze({...binding,nextTrack:incoming[0].track});
+}
+function ucrBindNativeAudioOutputTrack(pc,track){
+  const audio=ucrNativeRtpAudio;
+  if(!audio||peer!==pc||track?.kind!=="audio"||track.readyState!=="live")return false;
+  const handoff=pc.__ucrNativeAudioSinkHandoff;pc.__ucrNativeAudioSinkHandoff=null;
+  const reused=!!handoff&&handoff.audio===audio&&audio.srcObject===handoff.stream&&handoff.nextTrack===track&&
+     handoff.stream.getAudioTracks().length===1&&handoff.stream.getAudioTracks()[0]===handoff.track;
+  if(reused){
+    // The old physical peer has already been closed. Swap within one JS
+    // turn; the browser's element/source object and gesture state stay put.
+    handoff.stream.addTrack(track);handoff.stream.removeTrack(handoff.track);handoff.track.stop();
+  }else{if(handoff)handoff.track.stop();audio.srcObject=new MediaStream([track]);}
+  pc.__ucrNativeAudioSink={audio,stream:audio.srcObject,track};
+  ucrNativeAudioPlayAttempt=null;
+  return true;
+}
 // Keep browser playback attempts tied to the current native audio stream.
 let ucrNativeAudioPlayAttempt=null;
 function ucrPlayRemoteAudio(gesture){

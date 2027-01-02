@@ -649,7 +649,7 @@ await check("R15 canonical publisher ingress is distinct from browser receipt-bo
   // Drive the real fast return consumer from the real parsed receipt, not
   // a fixture that injects a version field missing from the production view.
   const source=section("async function tryFastSpeechReturn(stats,now){","function fastWireOverflowGuard(");
-  assert.ok(source.includes("planOwnedSpeechRecovery"));
+  assert.ok(source.includes("evaluateOwnedSpeechRecovery"));
   const now=s.now, sender={getParameters:()=>({encodings:[{active:false}]})};
   const stats=new Map([["in",{id:"in",ssrc:10,type:"inbound-rtp",kind:"audio",timestamp:now}],
     ["out",{id:"out",ssrc:11,type:"outbound-rtp",kind:"audio",packetsSent:25,totalPacketSendDelay:.01,timestamp:now}],

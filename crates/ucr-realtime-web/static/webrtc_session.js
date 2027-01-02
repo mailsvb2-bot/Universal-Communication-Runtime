@@ -5982,10 +5982,11 @@ function ucrStartNativeRtpHealth(pc){
       Number.isFinite(overheadBytes)&&overheadBytes>=0&&[20,40,60].includes(cadence)?
       Math.max(currentWire,measuredWire,ucrVoiceWireBps(Math.max(audioCap,health.voice.encoderBps||0),overheadBytes,cadence,transportBytes)):null;
     const bwe=mediaArbiter.effectivePathBwe(pair?.availableOutgoingBitrate??null,receipt);
-    const plan=mediaArbiter.planOwnedSpeechRecovery({armed:true,scopeCurrent:routeCurrent,attempted:f.attempted,
+    const decision=mediaArbiter.evaluateOwnedSpeechRecovery({armed:true,scopeCurrent:routeCurrent,attempted:f.attempted,
       pausedAt:pause.at,now,proof,publisher,remoteCurrent:remoteProof===true,uplinkProgress,
       queueOrLossPressure:!!pressure,videoHealthy,bwe,voiceReserveBps,
       overheadPerFrameBps:2*8*Math.max(160,overheadBytes??160),pausedBudget:lastAppliedBudget});
+    const plan=decision.plan;
     if(!plan)return;
     const current=()=>fastSpeechScope(pause)&&Date.now()>=now&&Date.now()-now<=125&&floorPause.fastSpeech===f;
     if(!current())return;
@@ -8885,8 +8886,7 @@ function ucrBindActivePeerHandlers(pc,{generation,mode,rtcConfig,startingClaims,
         ucrNativeRtpAudio.onvolumechange=ucrUpdateSoundControl;
         ucrNativeRtpAudio.onended=ucrUpdateSoundControl;
         ucrNativeRtpAudio.onerror=ucrUpdateSoundControl;
-        ucrNativeRtpAudio.srcObject=new MediaStream([event.track]);
-        ucrPlayRemoteAudio(false);
+        if(ucrBindNativeAudioOutputTrack(pc,event.track))ucrPlayRemoteAudio(false);
       }
       return;
     }

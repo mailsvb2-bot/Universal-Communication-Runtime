@@ -65,7 +65,7 @@ class RestartPhaseTests(unittest.TestCase):
             "concealment": 22.71, "routeAlive": True, "publisherCurrent": True, "wireFits": True, "secret": "not exported"})
         add("fastSpeechRecoveryDecision", 195, {"ready": True, "measured": True, "attempts": 2, "duration": 200,
             "routeAlive": True, "publisherCurrent": True, "wireFits": True, "receiptVersion": 9,
-            "publisherIntervalPresent": True, "publisherScopeCurrent": True, "receiveLossHold": True, "secret": "not exported"})
+            "publisherIntervalPresent": True, "publisherScopeCurrent": True, "receiveLossHold": True, "recoveryBlock": "ready", "secret": "not exported"})
         add("frameRequest", 200, {"notified": 1})
         add("cameraDecision", 210, {"tier": 0, "reason":"route-owner"})
         add("standbyPromotionRequest", 211, {"active": True, "attempts": 1})
@@ -86,6 +86,7 @@ class RestartPhaseTests(unittest.TestCase):
         self.assertTrue(result["verifiedMarkerObserved"])
         self.assertEqual(result["observedWindowMs"], 400)
         self.assertEqual(result["fastSpeechRecoveryEvidence"][0]["receiptVersion"], 9)
+        self.assertEqual(result["fastSpeechRecoveryEvidence"][0]["recoveryBlock"], "ready")
         self.assertTrue(result["fastSpeechRecoveryEvidence"][0]["receiveLossHold"])
         prime = result["standbyPrimeEvidence"][0]
         self.assertTrue(prime["ready"])

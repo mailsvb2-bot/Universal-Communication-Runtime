@@ -737,30 +737,36 @@ export function canRetainStandbyPrimeBaseline({firstBaseline,ownedPrime,routeOk,
 // local-speech-only pause. No camera admission credit comes from the
 // historical interval or the peer's video. Current receive, publisher,
 // downstream report and strict wire observations all have to agree.
-export function planOwnedSpeechRecovery({armed,scopeCurrent,attempted,pausedAt,now,proof,
+export function evaluateOwnedSpeechRecovery({armed,scopeCurrent,attempted,pausedAt,now,proof,
     publisher,remoteCurrent,uplinkProgress,queueOrLossPressure,videoHealthy,
     bwe,voiceReserveBps,overheadPerFrameBps,pausedBudget}){
+  const no=(reason,wire=null)=>Object.freeze({plan:null,reason,wire});
   if(armed!==true||scopeCurrent!==true||attempted||!Number.isFinite(pausedAt)||
-     !Number.isFinite(now)||now<pausedAt||now-pausedAt>1500||!currentShortPlayout(proof)||
-     remoteCurrent!==true||uplinkProgress!==true||queueOrLossPressure||videoHealthy!==true||
-     !pausedBudget?.audio||pausedBudget.camera?.active!==false||pausedBudget.screen?.active!==false)return null;
-  if(!publisher||!Number.isFinite(publisher.at)||!Number.isFinite(publisher.since)||
+     !Number.isFinite(now)||now<pausedAt||now-pausedAt>1500)return no("scope");
+  if(!currentShortPlayout(proof))return no("playout");
+  if(remoteCurrent!==true)return no("remote-speech");
+  if(uplinkProgress!==true)return no("uplink-progress");
+  if(queueOrLossPressure||videoHealthy!==true)return no("pressure");
+  if(!pausedBudget?.audio||pausedBudget.camera?.active!==false||pausedBudget.screen?.active!==false)return no("paused-budget");
+  if(!publisher)return no("publisher-missing");
+  if(!Number.isFinite(publisher.at)||!Number.isFinite(publisher.since)||
      publisher.at<pausedAt+120||publisher.at>now||now-publisher.at>250||
-     publisher.at-publisher.since<400||publisher.at-publisher.since>750||
-     !Number.isSafeInteger(publisher.sent)||publisher.sent<12||
+     publisher.at-publisher.since<400||publisher.at-publisher.since>750)return no("publisher-time");
+  if(!Number.isSafeInteger(publisher.sent)||publisher.sent<12||
      !Number.isSafeInteger(publisher.received)||publisher.received>publisher.sent||
-     publisher.received/publisher.sent<0.98)return null;
+     publisher.received/publisher.sent<0.98)return no("publisher-delivery");
   const wire=createCameraWireBudget({bwe,voiceReserveBps,overheadPerFrameBps})
     .ledger(WIRE_ADMIT_SHARE,STARTUP_CAMERA_BPS,STARTUP_CAMERA_FPS);
-  if(!wire.fits)return null;
+  if(!wire.fits)return no("wire",wire);
   const intent=computeCameraIntentBudget({restore:true,currentQuality:0});
   // Audio and screen stay the already committed decisions; only the
   // exact camera owner receives the existing bounded restore geometry.
   const budget=Object.freeze({...pausedBudget,
     camera:Object.freeze({...pausedBudget.camera,...intent.camera,tier:1,baseMaxBitrate:STARTUP_CAMERA_BPS}),
     upApplied:false,reasons:Object.freeze(["resume-current-speech"])});
-  return Object.freeze({wire,intent,budget});
+  return Object.freeze({plan:Object.freeze({wire,intent,budget}),reason:"ready",wire});
 }
+export function planOwnedSpeechRecovery(input){return evaluateOwnedSpeechRecovery(input).plan;}
 
 // Release an owned, optional buffer floor promptly when independent measured
 // windows show the network has recovered. Unknown counters are not clean.

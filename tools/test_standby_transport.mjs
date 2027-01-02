@@ -175,6 +175,40 @@ test("first-picture recovery uses fresh authenticated deltas, exact owner and bo
   current=true;now+=1000;assert.equal(q.observe("delta"),false);assert.equal(requests,3);
 });
 
+test("acknowledged first-picture request shares the bounded delta retry episode",()=>{
+  const sandbox={TextEncoder,TextDecoder,ArrayBuffer,Uint8Array,setInterval:()=>1,clearInterval:()=>{}};
+  runInNewContext(script("standby_transport.js"),sandbox);
+  let now=10000,current=false,rendered=false,requests=0;
+  const p=sandbox.UcrStandbyTransport.createFirstPictureRecovery({now:()=>now,current:()=>current,rendered:()=>rendered,request:()=>{requests++;return true;}});
+  assert.equal(p.begin(),false,"no hint before exact promotion");current=true;
+  assert.equal(p.begin(),true);assert.equal(p.begin(),false);assert.equal(p.observe("delta"),false);
+  now+=250;assert.equal(p.observe("delta"),true);now+=250;assert.equal(p.observe("delta"),true);
+  now+=250;assert.equal(p.observe("delta"),false);assert.equal(requests,3);
+  const q=sandbox.UcrStandbyTransport.createFirstPictureRecovery({now:()=>now,current:()=>current,rendered:()=>rendered,request:()=>{requests++;return true;}});
+  rendered=true;assert.equal(q.begin(),false);assert.equal(requests,3);
+});
+
+test("same call audio sink swaps only the exact promoted track and never carries an old track",()=>{
+  const source=script("client.js"),start=source.indexOf("function ucrPrepareNativeAudioSinkHandoff("),end=source.indexOf("// Keep browser playback attempts tied",start);
+  assert.ok(start>=0&&end>start);
+  const track=()=>({kind:"audio",readyState:"live",stopped:0,stop(){this.stopped++;this.readyState="ended";}});
+  class Stream{constructor(tracks){this.tracks=[...tracks];}getAudioTracks(){return [...this.tracks];}addTrack(t){this.tracks.push(t);}removeTrack(t){this.tracks=this.tracks.filter(x=>x!==t);}}
+  const oldTrack=track(),nextTrack=track(),oldStream=new Stream([oldTrack]),audio={srcObject:oldStream};
+  const old={__ucrNativeAudioSink:{audio,stream:oldStream,track:oldTrack}},pc={},event={track:nextTrack,transceiver:{receiver:{track:nextTrack}}};
+  const c={ucrNativeRtpAudio:audio,ucrNativeAudioPlayAttempt:{pending:true},peer:old,MediaStream:Stream};
+  runInNewContext(source.slice(start,end),c);
+  assert.equal(c.ucrPrepareNativeAudioSinkHandoff(old,[{...event,transceiver:{receiver:{track:track()}}}]),null);
+  assert.equal(c.ucrPrepareNativeAudioSinkHandoff(old,[event,event]),null);
+  const handoff=c.ucrPrepareNativeAudioSinkHandoff(old,[event]);assert.ok(handoff);assert.equal(oldTrack.stopped,0);
+  pc.__ucrNativeAudioSinkHandoff=handoff;
+  assert.equal(c.ucrBindNativeAudioOutputTrack(pc,nextTrack),false);assert.equal(audio.srcObject,oldStream);
+  c.peer=pc;assert.equal(c.ucrBindNativeAudioOutputTrack(pc,nextTrack),true);
+  assert.equal(audio.srcObject,oldStream);assert.deepEqual(oldStream.getAudioTracks(),[nextTrack]);assert.equal(oldTrack.stopped,1);
+  assert.equal(c.ucrNativeAudioPlayAttempt,null);assert.equal(pc.__ucrNativeAudioSinkHandoff,null);
+  const foreign=track();assert.equal(c.ucrBindNativeAudioOutputTrack(old,foreign),false);assert.deepEqual(oldStream.getAudioTracks(),[nextTrack]);
+  const normal=track();assert.equal(c.ucrBindNativeAudioOutputTrack(pc,normal),true);assert.notEqual(audio.srcObject,oldStream);assert.deepEqual(audio.srcObject.getAudioTracks(),[normal]);
+});
+
 test("standby first-picture hint can use fast cadence only with the current physical episode",()=>{
   const source=script("webrtc_session.js");const start=source.indexOf('const E2EE_KEYFRAME_REQUEST_BYTES=');const end=source.indexOf('function receiveE2eeChunkV2(',start);
   assert.ok(start>=0&&end>start);

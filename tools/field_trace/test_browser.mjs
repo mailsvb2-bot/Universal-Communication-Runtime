@@ -8,6 +8,9 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {execFileSync} from 'node:child_process';
 const root=resolve(fileURLToPath(new URL('../../',import.meta.url)));
 const original=join(root,'crates/ucr-realtime-web/static');
+const audioSource=readFileSync(join(original,'client.js'),'utf8');
+const audioHelpers=audioSource.slice(audioSource.indexOf('function ucrPrepareNativeAudioSinkHandoff('),audioSource.indexOf('// Keep browser playback attempts tied'));
+assert.ok(audioHelpers.includes('ucrBindNativeAudioOutputTrack'));
 const temporary=mkdtempSync(join(tmpdir(),'ucr-trace-real-browser-')),overlay=join(temporary,'overlay');
 const modulePath=process.env.UCR_TRACE_PLAYWRIGHT_MODULE;
 if(!modulePath||!process.env.UCR_TRACE_CHROMIUM)throw Error('explicit local Playwright and Chromium paths required');
@@ -33,6 +36,20 @@ try{
    const errors=[];page.on('pageerror',err=>errors.push(err.message));
    await page.route('**/*',route=>route.request().url().startsWith(url+'/')?route.continue():route.abort());
    await page.goto(url);await page.getByText('ТЕСТОВАЯ СБОРКА: трасса выключена.').waitFor();
+   const sink=await page.evaluate(async code=>{
+     const ac=new AudioContext(),prior=ac.createMediaStreamDestination().stream,next=ac.createMediaStreamDestination().stream;
+     const oldTrack=prior.getAudioTracks()[0],newTrack=next.getAudioTracks()[0],audio=document.createElement('audio');
+     audio.srcObject=prior;document.body.appendChild(audio);
+     const old={__ucrNativeAudioSink:{audio,stream:prior,track:oldTrack}},pc={};
+     const owner=new Function('ucrNativeRtpAudio','peer','ucrNativeAudioPlayAttempt',code+';return {prepare:ucrPrepareNativeAudioSinkHandoff,bind:ucrBindNativeAudioOutputTrack,setPeer:value=>{peer=value;}};')(audio,old,{pending:true});
+     try{
+       const proof=owner.prepare(old,[{track:newTrack,transceiver:{receiver:{track:newTrack}}}]);
+       if(!proof||oldTrack.readyState!=='live')return false;
+       pc.__ucrNativeAudioSinkHandoff=proof;if(owner.bind(pc,newTrack))return false;
+       owner.setPeer(pc);return owner.bind(pc,newTrack)&&audio.srcObject===prior&&prior.getAudioTracks().length===1&&prior.getAudioTracks()[0]===newTrack&&oldTrack.readyState==='ended'&&newTrack.readyState==='live';
+     }finally{audio.srcObject=null;audio.remove();oldTrack.stop();newTrack.stop();await ac.close();}
+   },audioHelpers);
+   assert.equal(sink,true,'same exact promoted owner retains real DOM playback stream with only the new track');
    assert.equal(await page.evaluate(()=>globalThis.__ucrFieldTrace.active()),false);
    await page.getByRole('button',{name:'Начать подробную трассу'}).click();
    await page.getByRole('combobox',{name:'Тестовое событие'}).selectOption('wifi-to-mobile');
