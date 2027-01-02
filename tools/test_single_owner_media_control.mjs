@@ -368,6 +368,17 @@ function stripComments(source) {
   });
   assert.equal(explicit.action, RecoveryLayer.PEER_REBUILD);
   assert.equal(explicit.reason, "transport-closed");
+  for (let i=0;i<100;i++) {
+    const held=rcFlowing.planNextStep({explicitPeerRebuildRequired:true});
+    assert.equal(held.reason,"peer-rebuild-budget-exhausted");
+    assert.equal(held.blocked,true);
+  }
+  assert.equal(rcFlowing.attempts[RecoveryLayer.PEER_REBUILD],1);
+  assert.equal(rcFlowing.history.length,64);
+  assert.equal(rc.planNextStep({component:RecoveryLayer.RECEIVE}).reason,"peer-rebuild-budget-exhausted");
+  rcFlowing.markHealthy();
+  assert.equal(rcFlowing.planNextStep({explicitPeerRebuildRequired:true}).action,RecoveryLayer.PEER_REBUILD);
+
 
   // markHealthy resets the layer attempt counter
   const rcReset = new RecoveryController();

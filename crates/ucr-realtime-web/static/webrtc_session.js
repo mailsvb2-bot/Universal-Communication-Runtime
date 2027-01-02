@@ -42,11 +42,11 @@ function ucrBindDenoise(pc,sender,input){
     binding.lifecycle===sessionLifecycleGeneration&&input.readyState==="live"&&ucrLocalTrackFor("audio")===input;
   const publish=async()=>{
     if(!current())return;
-    const owner=binding.pc,target=binding.sender,output=ucrNativeMicrophoneTrack(input);
-    if(!owner||owner!==peer||!target||output===input||target.track!==input)return;
-    try{await target.replaceTrack(output);}catch(_){
+    const owner=binding.pc,boundSender=binding.sender,output=ucrNativeMicrophoneTrack(input);
+    if(!owner||owner!==peer||!boundSender||output===input||boundSender.track!==input)return;
+    try{await boundSender.replaceTrack(output);}catch(_){
       // A graph that cannot be published never replaces the live raw source.
-      if(current()&&binding.pc===owner&&binding.sender===target&&target.track===input){
+      if(current()&&binding.pc===owner&&binding.sender===boundSender&&boundSender.track===input){
         binding.graph?.stop();binding.graph=null;
       }
     }
@@ -7390,6 +7390,12 @@ function ucrStartNativeRtpHealth(pc){
       encodedVideoDelta:cur.hasEncodedCounter&&prev?.hasEncodedCounter?delta("framesEncoded"):null,
       sealedVideoDelta:delta("sealedVideo"),openedAudioDelta:delta("oA"),openedVideoDelta:delta("oV"),
       pair:cur.pair,rttMs:cur.rtt==null?null:Math.round(cur.rtt*1000),bweKbps:cur.bwe==null?null:Math.round(cur.bwe/1000),ice:cur.ice,dtls:cur.dtls};
+    const episode=typeof recoverWebRtc==="function"?recoverWebRtc.budget:null;
+    if(episode&&episode.generation===sessionLifecycleGeneration){
+      const verified=!webrtcNeedsPeerRebuild&&!restarting&&mediaArbiter.hasFreshAuthenticatedMedia(pc,now);
+      episode.healthyWindows=verified?Math.min(2,episode.healthyWindows+1):0;
+      if(episode.healthyWindows===2)episode.controller.markHealthy();
+    }
     prev=cur;
     if(typeof ucrRecordRtpSample==="function"){
       // Report read-back caps, not the tier ceiling or measured wire rate.
@@ -9536,12 +9542,48 @@ async function recoverWebRtc(){
     expectedPeer===peer&&sessionActive&&mediaActive;
   if(typeof ucrTryStandbyRecovery==="function"&&await ucrTryStandbyRecovery(expectedPeer))return;
   if(!current())return;
-  if(!peer?.__ucrTunnelHold){
-    if(webrtcNeedsPeerRebuild){await restartWebRtc(false);return;}
+  // The rebuild budget belongs to the joined session, never to the
+  // disposable PeerConnection. Missing peer still uses the existing
+  // bounded offer-admission/close reconciliation (not a peer rebuild).
+  let rc=null;
+  if(peer&&(typeof ucrNativeRtpMode==="undefined"||ucrNativeRtpMode)&&
+     typeof mediaArbiter!=="undefined"&&mediaArbiter?.RecoveryController){
+    const previous=recoverWebRtc.budget;
+    if(previous?.generation!==generation)
+      recoverWebRtc.budget={generation,controller:new mediaArbiter.RecoveryController({transport:1,peer_rebuild:1}),healthyWindows:0};
+    recoverWebRtc.budget.healthyWindows=0;
+    rc=recoverWebRtc.budget.controller;
   }
-  if(peer){
+  const plan=explicit=>rc?.planNextStep({
+    component:mediaArbiter.RecoveryLayer.TRANSPORT,
+    authenticatedMediaFlowing:!explicit&&mediaArbiter.hasFreshAuthenticatedMedia(peer),
+    explicitPeerRebuildRequired:explicit,
+    peerRebuildReason:explicit?"explicit-peer-rebuild":"ice-restart-exhausted",
+  });
+  const held=step=>{
+    if(!step?.blocked)return false;
+    ucrRecordDiagnostic("Peer recovery deferred: "+step.reason,"webrtc");
+    return true;
+  };
+  const rebuild=async()=>{
+    await restartWebRtc(false);
+    // Exact close/start reconciliation can defer a rebuild before the old
+    // physical peer is retired. That is not another physical rebuild; keep
+    // the existing retry owner able to finish the same fenced close.
+    if(rc&&current()&&peer===expectedPeer)rc.markHealthy(mediaArbiter.RecoveryLayer.PEER_REBUILD);
+  };
+  if(!peer?.__ucrTunnelHold&&webrtcNeedsPeerRebuild){
+    if(held(plan(true)))return;
+    await rebuild();return;
+  }
+  const step=peer&&!peer.__ucrTunnelHold?plan(false):null;
+  if(held(step))return;
+  if(peer&&(!step||step.action==="transport")){
     try{
-      if(await restartIce())return;
+      if(await restartIce()){
+        if(current())rc?.markHealthy(mediaArbiter.RecoveryLayer.TRANSPORT);
+        return;
+      }
     }catch(e){
       if(!current())return;
       // Rejected Join/Device authority is not transient ICE loss.
@@ -9557,21 +9599,8 @@ async function recoverWebRtc(){
     }
   }
   if(!current()||!navigator.onLine||peer?.__ucrTunnelHold)return;
-  if(typeof mediaArbiter!=="undefined"&&mediaArbiter?.RecoveryController){
-    const rc=peer.__ucrRecoveryController||(peer.__ucrRecoveryController=new mediaArbiter.RecoveryController({transport:0,peer_rebuild:1}));
-    const mediaFlowing=!webrtcNeedsPeerRebuild&&mediaArbiter.hasFreshAuthenticatedMedia(peer);
-    const step=rc.planNextStep({
-      component:mediaArbiter.RecoveryLayer.TRANSPORT,
-      authenticatedMediaFlowing:mediaFlowing,
-      explicitPeerRebuildRequired:Boolean(webrtcNeedsPeerRebuild),
-      peerRebuildReason:"ice-restart-exhausted",
-    });
-    if(step.blocked){
-      ucrRecordDiagnostic("Peer rebuild deferred: authenticated media flowing","webrtc");
-      return;
-    }
-  }
-  await restartWebRtc(false);
+  if(step?.action!=="peer_rebuild"&&held(plan(Boolean(webrtcNeedsPeerRebuild))))return;
+  await rebuild();
 }
 async function restartWebRtc(forceMedia){
   if(typeof peer!=="undefined"&&(peer?.__ucrStandbyRecoveryBusy||peer?.__ucrStandbyFlight?.phase()==="promoting")){

@@ -3257,6 +3257,8 @@ ucrNetworkConnection?.addEventListener?.("change",()=>{
 window.addEventListener("offline",()=>{
   if(!sessionActive)return;
   ucrRecordDiagnostic("Browser network offline","webrtc");
+  if(typeof recoverWebRtc==="function"&&recoverWebRtc.budget?.generation===sessionLifecycleGeneration)
+    recoverWebRtc.budget.offline=true;
   const generation=sessionLifecycleGeneration;
   ui.webrtcState.textContent="Offline";
   if(suspendDirectNetworkMedia(generation))return;
@@ -3270,6 +3272,8 @@ window.addEventListener("online",()=>{
   if(!sessionActive)return;
   cancelSoftNetworkGrace();
   ucrRecordDiagnostic("Browser network online","webrtc");
+  if(typeof recoverWebRtc==="function"&&recoverWebRtc.budget?.generation===sessionLifecycleGeneration&&recoverWebRtc.budget.offline)
+    recoverWebRtc.budget=null;
   resumeRoomAudio(window.ucrLocalRoomAudioContext);
   ui.status.textContent="Network restored. Reconnecting media…";
   const generation=sessionLifecycleGeneration;

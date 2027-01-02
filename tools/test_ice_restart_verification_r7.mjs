@@ -23,7 +23,7 @@ assert.ok(from>0&&to>from,"verification loop not found");
 const loop=html.slice(from,to);
 assert.match(html,/bundlePolicy:"max-bundle"/,"premise: one bundled transport");
 
-async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,hidden=false,priorPackets=0,proof,previousPairId,stallAt,previousPlayoutKnown=false}){
+async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,hidden=false,priorPackets=0,proof,previousPairId,stallAt,previousPlayoutKnown=false,retiredOnly=false}){
   let clock=1_000_000,polls=0;
   const m={audioAuthenticatedFrames:100,videoAuthenticatedFrames:50};
   const c={
@@ -38,6 +38,10 @@ async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,
     receiveSubscriptionFingerprint:JSON.stringify(subscribe.map(k=>({media_kind:k}))),
     ui:{state:{},webrtcState:{},status:{}},ucrConnectedLabel:()=>"Connected",events:[],
     ensureCurrent(){},ucrRecordDiagnostic(msg){c.events.push(msg);}};
+  c.pc.__ucrReadNativeRtpProgress=()=>{
+    const sample=c.window.__ucrMediaStageMetrics;
+    return retiredOnly?{openedAudio:100,openedCamera:50}:{openedAudio:sample.audioAuthenticatedFrames,openedCamera:sample.videoAuthenticatedFrames};
+  };
   vm.runInNewContext("this.run=async()=>{\n"+loop+"\nreturn false;};",c);
   const ok=await c.run();
   if(ok)assert.match(c.ui.status.textContent,/Encrypted media transport connected/);
@@ -74,6 +78,9 @@ await check("audio + video both flowing -> verified",async()=>{
 
 await check("native restart requires a current pair, new authenticated audio and advancing playout",async()=>{
   const live=(at,step)=>({at,pairId:"selected",emitted:step*960});
+  assert.equal((await verify({audioSteps:50,proof:live,retiredOnly:true})).ok,false,
+    "the old peer's global crypto progress cannot certify the current peer");
+
   for(const proof of [
     ()=>null,
     (_,step)=>live(999_999,step),
@@ -98,7 +105,7 @@ await check("same selected ICE pair rebaselines a replaced or rolled-back playou
   }
   const larger=(at,step)=>({...restarted(at,step),emitted:step<=3?900000:1900000+step*960});
   assert.equal((await verify({audioSteps:2,proof:larger})).ok,false,"larger counter of a different owner cannot combine with old authenticated media");
-  const missing=(at,step)=>({...restarted(at,step),emitted:step<=3?900000:null});
+  const missing=(at,step)=>({...restarted(at,step),emitted:step<=5?900000:null});
   assert.equal((await verify({audioSteps:50,proof:missing})).ok,false,"once available playout disappears, do not downgrade to auth-only verification");
   assert.equal((await verify({audioSteps:50,proof:at=>({at,pairId:"selected",emitted:null}),previousPlayoutKnown:true})).ok,false,"previously supported counters cannot be downgraded after the restart");
   const frozen=(at,step)=>({...restarted(at,step),emitted:step<=3?900000:0});
@@ -143,6 +150,7 @@ async function eventVerify({progress=true,notify=true,cancel=false,auth=true,han
   // Native audio uses getStats for its initial silent-path sample; do not make
   // a fake timeout drive the actual verification clock before negotiation.
   pc.getStats=async()=>new Map();
+  pc.__ucrReadNativeRtpProgress=()=>({openedAudio:media.audioAuthenticatedFrames,openedCamera:media.videoAuthenticatedFrames});
   vm.runInNewContext("this.run=async()=>{\n"+loop+"\nreturn false;};",c);
   if(progress)for(const [ms,emitted,frames] of [[10,0,0],[30,960,1],[55,1920,2]])schedule(()=>{
     pc.__ucrIceProof={at:clock,pairId:"new",emittedKey:"new",emitted};

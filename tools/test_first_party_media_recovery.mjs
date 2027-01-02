@@ -210,6 +210,30 @@ for(const scenario of [{stale:true},{unauthenticated:true},{failed:true}]){
 }
 assert.deepEqual(await exerciseFlowingRecovery({explicit:true}),["rebuild"],"explicit canonical rebuild remains available");
 console.log("PASS: real recovery reads current authenticated playout, not an absent health owner");
+{
+  const events=[];
+  const ctx={restarting:false,sessionActive:true,mediaActive:true,
+    claims:{call_id:"fp-m-test",expires:Date.now()+60000},navigator:{onLine:true},peer:{},
+    sessionLifecycleGeneration:9,mediaCaptureGeneration:3,Date,mediaArbiter:recoveryOwner,
+    webrtcNeedsPeerRebuild:true,restartIce:async()=>{events.push("ice");return false;},
+    restartWebRtc:async()=>{events.push("rebuild");ctx.peer={};},
+    ucrRecordDiagnostic:()=>{},ui:{status:{textContent:""}}};
+  runWithTransportOwner(lifetime+iceRecover+"\nthis.run=recoverWebRtc;",ctx);
+  await ctx.run(); await ctx.run(); await ctx.run();
+  assert.deepEqual(events,["rebuild"],"new physical peers cannot rearm the same recovery episode");
+  ctx.sessionLifecycleGeneration++;
+  await ctx.run();
+  assert.deepEqual(events,["rebuild","rebuild"],"a new joined session receives its own budget");
+  ctx.sessionLifecycleGeneration++;
+  ctx.restartWebRtc=async()=>events.push("close-deferred");
+  await ctx.run();
+  ctx.restartWebRtc=async()=>{events.push("close-confirmed");ctx.peer={};};
+  await ctx.run(); await ctx.run();
+  assert.deepEqual(events.slice(-2),["close-deferred","close-confirmed"],
+    "a fenced close retry before physical retirement does not consume rebuild budget");
+
+}
+
 
 
 // A Direct Call keeps the same Join and bearer across network suspension.

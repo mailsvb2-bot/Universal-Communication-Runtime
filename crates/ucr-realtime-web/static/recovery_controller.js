@@ -95,6 +95,12 @@ export class RecoveryController {
     }
   }
 
+  record(step) {
+    this.history.push(step);
+    if (this.history.length > 64) this.history.shift();
+    return step;
+  }
+
   planNextStep({
     component = RecoveryLayer.TRANSPORT,
     authenticatedMediaFlowing = false,
@@ -102,70 +108,31 @@ export class RecoveryController {
     peerRebuildReason = null,
     now = Date.now(),
   } = {}) {
-    if (explicitPeerRebuildRequired) {
-      const step = Object.freeze({
-        action: RecoveryLayer.PEER_REBUILD,
-        attempt: ++this.attempts[RecoveryLayer.PEER_REBUILD],
-        maxAttempts: this.limits[RecoveryLayer.PEER_REBUILD],
-        reason: peerRebuildReason || "explicit-peer-rebuild",
-        blocked: false,
-        at: now,
-      });
-      this.history.push(step);
-      return step;
-    }
+    const hold = reason => this.record(Object.freeze({
+      action: "hold", attempt: 0, maxAttempts: 0, reason, blocked: true, at: now,
+    }));
+    const attempt = (layer, reason) => {
+      if (this.attempts[layer] >= this.limits[layer]) return null;
+      return this.record(Object.freeze({
+        action: layer, attempt: ++this.attempts[layer],
+        maxAttempts: this.limits[layer], reason, blocked: false, at: now,
+      }));
+    };
+    const rebuild = () => attempt(RecoveryLayer.PEER_REBUILD,
+      peerRebuildReason || (explicitPeerRebuildRequired ? "explicit-peer-rebuild" : `${component}-recovery-exhausted`))
+      || hold("peer-rebuild-budget-exhausted");
 
+    if (explicitPeerRebuildRequired) return rebuild();
     const chain = ESCALATION_CHAIN[component] || ESCALATION_CHAIN[RecoveryLayer.TRANSPORT];
     for (const layer of chain) {
       if (layer === RecoveryLayer.PEER_REBUILD) {
-        if (authenticatedMediaFlowing) {
-          const step = Object.freeze({
-            action: "hold",
-            attempt: 0,
-            maxAttempts: 0,
-            reason: "authenticated-media-flowing",
-            blocked: true,
-            at: now,
-          });
-          this.history.push(step);
-          return step;
-        }
-        const step = Object.freeze({
-          action: RecoveryLayer.PEER_REBUILD,
-          attempt: ++this.attempts[RecoveryLayer.PEER_REBUILD],
-          maxAttempts: this.limits[RecoveryLayer.PEER_REBUILD],
-          reason: peerRebuildReason || `${component}-recovery-exhausted`,
-          blocked: false,
-          at: now,
-        });
-        this.history.push(step);
-        return step;
+        if (authenticatedMediaFlowing) return hold("authenticated-media-flowing");
+        return rebuild();
       }
-
-      if (this.attempts[layer] < this.limits[layer]) {
-        const step = Object.freeze({
-          action: layer,
-          attempt: ++this.attempts[layer],
-          maxAttempts: this.limits[layer],
-          reason: `${component}-layer-${layer}`,
-          blocked: false,
-          at: now,
-        });
-        this.history.push(step);
-        return step;
-      }
+      const step = attempt(layer, `${component}-layer-${layer}`);
+      if (step) return step;
     }
-
-    const fallback = Object.freeze({
-      action: "hold",
-      attempt: 0,
-      maxAttempts: 0,
-      reason: "no-recovery-layer",
-      blocked: true,
-      at: now,
-    });
-    this.history.push(fallback);
-    return fallback;
+    return hold("no-recovery-layer");
   }
 
   async execute(plan, handlers = {}) {
