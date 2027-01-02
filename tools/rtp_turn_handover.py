@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
 
 HERE = Path(__file__).resolve().parent
 WEB = HERE.parent / "crates/ucr-realtime-web/static"
@@ -1288,8 +1288,14 @@ def run():
                 probe = pages[0]
                 # Actual independent ICE/DTLS/SCTP with current protected
                 # capture still rendering through the old physical leg.
-                probe.wait_for_function("()=>handover.prepareStandby()", timeout=8000)
-                probe.wait_for_function("()=>handover.standbyReady()", timeout=12000)
+                try:
+                    probe.wait_for_function("()=>handover.prepareStandby()", timeout=8000)
+                    probe.wait_for_function("()=>handover.standbyReady()", timeout=12000)
+                except BrowserTimeout:
+                    # No candidate, identifier, exception string, or media in
+                    # the only failure record admitted by the outer harness.
+                    write_failure_evidence("standby_admission_failure=", probe.evaluate("()=>handover.standbyAdmission()"))
+                    raise
                 print("standby_preflight_ready=true old_capture_retained=true", file=sys.stderr)
             for side, page in enumerate(pages):
                 if trace_directory is not None:

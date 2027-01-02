@@ -251,16 +251,27 @@
 // Browser integration. Opt-in until the complete signed two-browser handover
 // has measured real authenticated playout. Network/ICE owners still decide
 // when recovery is needed; no second recovery policy or capture owner.
+// One admission policy, with a content-free reason usable by isolated tests.
+// A rejection explains which existing owner must furnish proof; it does not
+// admit a second transport or make a missing measurement positive.
+function ucrStandbyPreflightBlocker(old,now=Date.now()){
+  if(window.ucrStandbyTransportEnabled!==true)return "disabled";
+  if(!old||old.connectionState!=="connected")return "transport";
+  if(!sessionActive||!mediaActive||!navigator.onLine||!ucrNativeRtpMode||!e2eeAdapterReady||
+     !claims?.call_id?.startsWith("fp-m-"))return "session";
+  if(restarting||startWebRtc.negotiation||!startWebRtc.offerOwner||startWebRtc.standbyOwner||old.__ucrStandbyFlight)return "lease";
+  if(screenStream?.getVideoTracks().some(track=>track.readyState==="live"))return "screen";
+  const mediaBlocker=mediaArbiter?.authenticatedMediaBlocker(old,now)??null;
+  if(!mediaArbiter)return "media-owner";
+  if(mediaBlocker)return mediaBlocker;
+  if(old.__ucrReceipts?.version!==9)return "receipt-version";
+  if(!e2eeAudioChannel||old.__ucrReceipts.channel!==e2eeAudioChannel)return "receipt-lane";
+  if(!old.__ucrReceipts.last||now<old.__ucrReceipts.last.at||now-old.__ucrReceipts.last.at>1500)return "receipt-age";
+  return null;
+}
 function ucrPreflightTransportHint(){
   const old=peer;
-  if(window.ucrStandbyTransportEnabled!==true||!old||old.connectionState!=="connected"||
-     !sessionActive||!mediaActive||!navigator.onLine||!ucrNativeRtpMode||!e2eeAdapterReady||
-     !claims?.call_id?.startsWith("fp-m-")||restarting||startWebRtc.negotiation||
-     !startWebRtc.offerOwner||startWebRtc.standbyOwner||old.__ucrStandbyFlight||
-     screenStream?.getVideoTracks().some(track=>track.readyState==="live")||
-     !mediaArbiter?.hasFreshAuthenticatedMedia(old)||old.__ucrReceipts?.version!==9||
-     !e2eeAudioChannel||old.__ucrReceipts.channel!==e2eeAudioChannel||
-     !old.__ucrReceipts.last||Date.now()<old.__ucrReceipts.last.at||Date.now()-old.__ucrReceipts.last.at>1500)return false;
+  if(ucrStandbyPreflightBlocker(old)!==null)return false;
   const generation=mediaCaptureGeneration,sessionGeneration=sessionLifecycleGeneration;
   const mode=ui.joinedPrivacyMode??ui.privacyMode.value;
   const samePolicy=["audio","camera","screen"].map(kind=>[kind,policyAllows(kind)]);

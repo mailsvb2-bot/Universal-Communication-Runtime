@@ -36,6 +36,30 @@ def parse_standby_links(log, profile):
         return None
 
 
+# Explicit enum allowlist; never retain arbitrary browser exception text.
+ADMISSION_BLOCKERS = frozenset({"disabled", "transport", "session", "lease", "screen",
+    "media-owner", "playout", "selected-pair", "consent", "authenticated-audio",
+    "receipt-version", "receipt-lane", "receipt-age"})
+
+
+def parse_admission_failure(log):
+    lines = [line.partition("=")[2] for line in log.splitlines()
+             if line.startswith("standby_admission_failure=")]
+    if len(lines) != 1:
+        return None
+    try:
+        value = json.loads(lines[0])
+        if not isinstance(value, dict) or set(value) != {"blocker", "phase"}:
+            return None
+        if value["blocker"] is not None and value["blocker"] not in ADMISSION_BLOCKERS:
+            return None
+        if value["phase"] is not None and value["phase"] not in {"preparing", "ready", "promoting", "promoted", "retiring", "retired"}:
+            return None
+        return value
+    except (ValueError, TypeError):
+        return None
+
+
 STAGES = ("standbyPrepare", "standbyNegotiated", "standbyPromotionAcknowledged",
           "standbyActivePeerCommitted", "standbyMediaVerified")
 
@@ -91,10 +115,11 @@ def run_one(directory, profile, sha, esbuild, manifest, assets, identity):
                "passed": False}
     try:
         case = directory / "case"
-        independent_links = None
+        independent_links = admission_failure = None
 
         def observe(log):
-            nonlocal independent_links
+            nonlocal independent_links, admission_failure
+            admission_failure = parse_admission_failure(log)
             independent_links = parse_standby_links(log, profile)
             return parse_gaps(log)
 
@@ -102,6 +127,7 @@ def run_one(directory, profile, sha, esbuild, manifest, assets, identity):
             profile, case, standby_values(profile), sha, esbuild, manifest, assets, identity,
             supplemental_observer=observe)
         summary["independent_link_evidence"] = independent_links
+        summary["admission_failure"] = admission_failure
         summary["fixture"] = result
         summary["transition_observed"] = result.get("supplemental")
         trace = matrix.load_browser(case / "browser-0.json")

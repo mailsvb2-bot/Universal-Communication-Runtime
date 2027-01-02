@@ -78,6 +78,18 @@ class TargetedTraceTests(unittest.TestCase):
         self.assertIsNone(parse_gaps("standby_transition=" + json.dumps([
             dict(gaps[0], extra="not admitted"), gaps[1]])))
 
+    def test_failed_standby_admission_preserves_only_exact_owner_enum(self):
+        from tools.field_trace.standby_probe import parse_admission_failure
+        def line(value):
+            return "standby_admission_failure=" + json.dumps(value)
+        for valid in ({"blocker": "consent", "phase": None}, {"blocker": "lease", "phase": "ready"}):
+            self.assertEqual(parse_admission_failure(line(valid)), valid)
+        for invalid in ({"blocker": "consent", "phase": "private detail"}, {"blocker": [], "phase": None},
+                        {"blocker": "playout", "phase": None, "address": "private"},
+                        {"blocker": "playout"}):
+            self.assertIsNone(parse_admission_failure(line(invalid)))
+        self.assertIsNone(parse_admission_failure(line(valid) + "\n" + line(valid)))
+
     def test_standby_profiles_require_both_independent_link_observations(self):
         from tools.field_trace.standby_probe import STANDBY_PROFILES, parse_standby_links, standby_values
 

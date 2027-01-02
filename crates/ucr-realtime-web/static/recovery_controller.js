@@ -54,18 +54,22 @@ export const ESCALATION_CHAIN = Object.freeze({
 // playout* on a connected/consented transport protect a live call from an
 // opportunistic full rebuild. An explicit rebuild/authorization failure
 // remains governed by its existing owner, and absent/stale evidence is false.
-export function hasFreshAuthenticatedMedia(pc, now = Date.now()) {
+export function authenticatedMediaBlocker(pc, now = Date.now()) {
   if (!pc || pc.connectionState !== "connected" ||
-      !["connected", "completed"].includes(pc.iceConnectionState)) return false;
+      !["connected", "completed"].includes(pc.iceConnectionState)) return "transport";
   const h = pc.__ucrNativeHealth, a = h?.audio, last = h?.last;
   const at = a?.playout?.lastPlayoutAt;
   if (!a?.freshPlayout || a.recvStalled || !Number.isFinite(at) ||
-      !Number.isFinite(now) || now < at || now - at > 2500 ||
-      last?.dtls !== "connected" || last.pair !== "succeeded" ||
-      !Number.isFinite(last.consentAgeMs) || last.consentAgeMs < 0 ||
-      last.consentAgeMs + now - at > 6000 ||
-      !(last.openedAudioDelta > 0)) return false;
-  return true;
+      !Number.isFinite(now) || now < at || now - at > 2500) return "playout";
+  if (last?.dtls !== "connected" || last.pair !== "succeeded") return "selected-pair";
+  if (!Number.isFinite(last.consentAgeMs) || last.consentAgeMs < 0 ||
+      last.consentAgeMs + now - at > 6000) return "consent";
+  if (!(last.openedAudioDelta > 0)) return "authenticated-audio";
+  return null;
+}
+
+export function hasFreshAuthenticatedMedia(pc, now = Date.now()) {
+  return authenticatedMediaBlocker(pc, now) === null;
 }
 
 export class RecoveryController {

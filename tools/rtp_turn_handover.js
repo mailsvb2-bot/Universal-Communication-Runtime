@@ -179,6 +179,10 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps,standbyMode=
       window.ucrStandbyTransportEnabled=true;
       return peer?.__ucrStandbyFlight?true:ucrPreflightTransportHint();
     },
+    standbyAdmission(){
+      const flight=peer?.__ucrStandbyFlight;
+      return {blocker:ucrStandbyPreflightBlocker(peer),phase:flight?.phase()??null};
+    },
     standbyReady(){
       const flight=peer?.__ucrStandbyFlight;
       if(!flight?.ready())return false;

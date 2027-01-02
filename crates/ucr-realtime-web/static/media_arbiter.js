@@ -1707,6 +1707,7 @@ export {
 export {
   RecoveryController,
   hasFreshAuthenticatedMedia,
+  authenticatedMediaBlocker,
   RecoveryLayer,
   DEFAULT_LAYER_LIMITS,
   ESCALATION_CHAIN,

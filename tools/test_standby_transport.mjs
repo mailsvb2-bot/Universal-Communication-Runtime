@@ -270,3 +270,27 @@ test("native transform notifies only current authenticated camera frames, never 
     if(valid)assert.deepEqual(new Uint8Array(delivered[0].data),new Uint8Array(frame.data),"observer cannot change accepted plaintext");
   }
 });
+
+test("preflight uses the canonical current media proof and exposes the exact denied owner",async()=>{
+  const mediaArbiter=await import(new URL("media_arbiter.js",root));
+  const now=10000,channel={readyState:"open"};
+  const pc={connectionState:"connected",iceConnectionState:"connected",__ucrReceipts:{version:9,channel,last:{at:now}},
+    __ucrNativeHealth:{audio:{freshPlayout:true,recvStalled:false,playout:{lastPlayoutAt:now}},
+      last:{dtls:"connected",pair:"succeeded",consentAgeMs:100,openedAudioDelta:1}}};
+  const context={window:{ucrStandbyTransportEnabled:true},peer:pc,sessionActive:true,mediaActive:true,navigator:{onLine:true},
+    ucrNativeRtpMode:true,e2eeAdapterReady:true,claims:{call_id:"fp-m-test"},restarting:false,
+    startWebRtc:{offerOwner:{}},screenStream:null,mediaArbiter,e2eeAudioChannel:channel};
+  runInNewContext(script("standby_transport.js"),context);
+  const blocked=()=>context.ucrStandbyPreflightBlocker(pc,now);
+  assert.equal(blocked(),null);
+  assert.equal(mediaArbiter.hasFreshAuthenticatedMedia(pc,now),true);
+  const last=pc.__ucrNativeHealth.last,audio=pc.__ucrNativeHealth.audio;
+  for(const [object,key,value,reason] of [[audio,"freshPlayout",false,"playout"],[last,"pair","in-progress","selected-pair"],
+      [last,"consentAgeMs",null,"consent"],[last,"openedAudioDelta",0,"authenticated-audio"]]){
+    const old=object[key];object[key]=value;
+    assert.equal(blocked(),reason);assert.equal(mediaArbiter.hasFreshAuthenticatedMedia(pc,now),false);object[key]=old;
+  }
+  pc.__ucrReceipts.version=8;assert.equal(blocked(),"receipt-version");pc.__ucrReceipts.version=9;
+  pc.__ucrReceipts.last.at=now-1501;assert.equal(blocked(),"receipt-age");pc.__ucrReceipts.last.at=now;
+  context.startWebRtc.standbyOwner={};assert.equal(blocked(),"lease");
+});
