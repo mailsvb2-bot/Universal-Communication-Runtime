@@ -1175,16 +1175,23 @@ export function planVisualCadence({budget, payloadBps, target, baseAdmitted, bou
     // On routes where 5 fps leaves no margin to recover a single lost packet
     // within the 500 ms continuity envelope (2 * 1000 / fps + rttMs >= 480,
     // allowing one ~20 ms decode/vsync frame of jitter), keep an admitted 24k
-    // base camera at 8 fps whenever the full wire ledger pays for it.
+    // base camera at a paid cadence up to 8 fps when it meets the budget.
     const lossObs = rttLoss ?? baseEvidence;
     const rttLossPresent = !!lossObs &&
       ((Number.isFinite(lossObs.videoLoss) && lossObs.videoLoss >= 0.01 && lossObs.videoLoss < 0.20) ||
-       (Number.isFinite(lossObs.speechLoss) && lossObs.speechLoss >= 0.01 && lossObs.speechLoss < 0.08 &&
+       ((Number.isFinite(lossObs.speechLoss) && lossObs.speechLoss >= 0.01 && lossObs.speechLoss < 0.08 ||
+         Number.isFinite(lossObs.publisherLoss) && lossObs.publisherLoss >= 0.01 && lossObs.publisherLoss <= 0.08 &&
+           Number.isFinite(lossObs.speechLoss) && lossObs.speechLoss >= 0 && lossObs.speechLoss < 0.08) &&
          (!Number.isFinite(lossObs.videoLoss) || lossObs.videoLoss < 0.20)));
     if (!holdOnly && baseEligible && rttRepairAllowed && rttLossPresent && Number.isFinite(rttMs) && rttMs >= 0 &&
-        selected.fps < 8 && 2 * 1000 / selected.fps + rttMs >= 480 &&
-        budget.ledger(0.75, payload, 8).fits) {
-      selected = higher(selected, request("rtt-repair-floor", 0.75, 8));
+        selected.fps < 8 && 2 * 1000 / selected.fps + rttMs >= 480) {
+      // Price the best available cadence up to the existing ceiling. A
+      // paid seven-fps plan can meet the same repair estimate when eight
+      // cannot; neither an unpaid cadence nor a relaxed payload is admitted.
+      const repair = request("rtt-repair-floor", 0.75, 8);
+      if (budget.ledger(repair.share, payload, repair.fps).fits &&
+          (repair.fps === 8 || 2 * 1000 / repair.fps + rttMs < 480))
+        selected = higher(selected, repair);
     }
     // A receive interruption is a final ceiling, not a vote that any
     // independent promotion may override. The wide path is not a bypass.

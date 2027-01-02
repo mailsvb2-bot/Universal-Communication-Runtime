@@ -3551,4 +3551,18 @@ await check("Native maplike report object re-materialization cannot erase authen
   assert.equal(mediaArbiter.hasFreshAuthenticatedMedia(s.pc,s.now),true,"healthy call remains admissible for standby");
   assert.ok(H(s).last.openedAudioDelta>0);
 });
+await check("Actual cadence owner receives only current V9 publisher loss, not stale or unproved ingress",async()=>{
+ for(const mode of ["current","stale","legacy","speech-harm"]){
+  const s=makeHarness(260000,true);s.rtt=.181;s.responses=1;const seen=[];
+  const old=s.c.mediaArbiter;
+  s.c.mediaArbiter={...old,planVisualCadence(args){seen.push(args.rttLoss?.publisherLoss);return old.planVisualCadence(args);}};
+  s.c.ucrRtpReceipt=()=>({version:mode==="legacy"?8:9,flowing:12,at:s.now,publisherGeneration:1n,publisherEpoch:1n,
+    publisherMotion:{sent:38,received:37,since:s.now-800,at:s.now-(mode==="stale"?600:10)}});
+  await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+  await s.step(5,st=>{st.responses++;st.e2ee.openedVideo+=9;if(mode==="speech-harm")st.concealed+=12000;});
+  assert.ok(seen.length>0,mode);
+  if(mode==="current")assert.ok(seen.some(v=>Math.abs(v-1/38)<1e-10),JSON.stringify(seen));
+  else assert.ok(seen.every(v=>v==null),mode+JSON.stringify(seen));
+ }
+});
 assert.equal(failures.length, 0, failures.join("\n"));

@@ -5573,7 +5573,16 @@ function ucrStartNativeRtpHealth(pc){
       verifiedTcpReturn:cur.tcpFloorReturn===true,
       receiveHold:receiveInterruption||boundaryLossHold&&(shortProgress||pooledDelivery||newerDelivery),
       wideAdmitted:wideCadenceMode&&(higherCadenceProof||retainedHighCadence),wideFallbackCap:tierFloors[1],
-      rttMs:Number.isFinite(cur.rtt)?cur.rtt*1000:null,rttRepairAllowed:canonicalSpeechHealthy&&!canonicalSevereReceive,rttLoss:{videoLoss:cur.vRemoteLoss,speechLoss:cur.aRemoteLoss},constrainedHold:!!constrainedHold&&target===1,constrainedReturn:!!constrainedReturn&&target===1});
+      rttMs:Number.isFinite(cur.rtt)?cur.rtt*1000:null,rttRepairAllowed:canonicalSpeechHealthy&&!canonicalSevereReceive,
+      rttLoss:{videoLoss:cur.vRemoteLoss,speechLoss:cur.aRemoteLoss,
+        // Current, exact V9 publisher delivery precedes delayed RTCP RR.
+        // It can price the already active movement floor but cannot grant
+        // camera admission or override present local speech damage.
+        publisherLoss:canonicalFlowing&&canonicalWireRawOk&&health.audio.freshPlayout&&canonicalConcealmentOk&&
+          !health.audio.queuePressure&&!health.audio.lossUncertain&&receipt?.version===9&&arbiterPubMotion&&
+          canonicalDeliverySample===currentPublisherMotion&&Number.isFinite(canonicalDeliveryRatio)&&
+          canonicalDeliveryRatio>=0.92&&canonicalDeliveryRatio<=1?1-canonicalDeliveryRatio:null},
+      constrainedHold:!!constrainedHold&&target===1,constrainedReturn:!!constrainedReturn&&target===1});
     const finalDecision=mediaArbiter.finalizeCameraDecisionWithCadence(cameraDecision,visualPlan,{
       constrainedHold:!!constrainedHold,
       managed:directMedia&&!screenSender&&quality!==null,

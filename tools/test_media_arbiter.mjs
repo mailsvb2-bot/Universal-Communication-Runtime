@@ -419,6 +419,21 @@ assert.equal(readPublisherReport({receipt:second,now:later,routeSince,remoteLoss
   assert.equal(startupNoCleanRr.lowFps, 8, "startup with baseEvidence=null + rttLoss engages 8 fps rtt-repair-floor");
   assert.equal(startupNoCleanRr.mode, "rtt-repair-floor");
 
+  // The actual receiver can lose a frame before an RTCP RR advertises it.
+  // Current V9 publisher delivery evidence is an independent loss signal;
+  // never wait for the lagging report when a fully priced cadence can help.
+  const publisherEvidence={...hiRttBase,baseEvidence:null,rttLoss:{videoLoss:null,speechLoss:0,publisherLoss:1/38}};
+  assert.equal(planVisualCadence(publisherEvidence).lowFps,8);
+  assert.equal(planVisualCadence({...publisherEvidence,rttLoss:{videoLoss:null,speechLoss:0,publisherLoss:null}}).lowFps,5);
+  assert.equal(planVisualCadence({...publisherEvidence,rttLoss:{videoLoss:.22,speechLoss:0,publisherLoss:1/38}}).lowFps,5);
+  assert.equal(planVisualCadence({...publisherEvidence,rttLoss:{videoLoss:null,speechLoss:0,publisherLoss:.09}}).lowFps,5);
+  assert.equal(planVisualCadence({...publisherEvidence,rttRepairAllowed:false}).lowFps,5);
+  const partial=planVisualCadence({...publisherEvidence,budget:createCameraWireBudget({bwe:203000,voiceReserveBps:105000,overheadPerFrameBps:2560})});
+  assert.equal(partial.lowFps,7,"pay the sufficient repair cadence when eight does not fit");
+  assert.equal(partial.wire.fits,true);
+  assert.equal(partial.payloadBps,24000);
+  assert.equal(planVisualCadence({...hiRttBase,rttMs:300}).lowFps,8,"preserve a fully paid repair ceiling even when latency itself exceeds the estimate");
+
   // Severe video loss (>= 20%) must NOT retain 8 fps.
   const severeVid = planVisualCadence({
     ...hiRttBase,
