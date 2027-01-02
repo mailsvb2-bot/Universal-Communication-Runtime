@@ -20,9 +20,11 @@ async fn prepared_native_endpoint_is_routable_only_after_live_reservation_comple
         let peer = create_live_peer_engine(&config, feedback.clone())
             .await
             .unwrap();
-        let pending_rtp = prepare_live_peer_media(&peer, &config, None, &feedback)
-            .await
-            .unwrap();
+        let ingress_authority = TransportIngressAuthority::prepared(&config.session_id);
+        let pending_rtp =
+            prepare_live_peer_media(&peer, &config, None, &feedback, &ingress_authority)
+                .await
+                .unwrap();
         let offer = peer.create_offer(None).await.unwrap();
         assert!(!rtp_publisher_sessions().contains(&config.session_id));
         let leg = LiveTransportLeg {
@@ -32,7 +34,7 @@ async fn prepared_native_endpoint_is_routable_only_after_live_reservation_comple
             peer_connection: peer,
             e2ee_channel: None,
             audio_channel: None,
-            ingress_authority: TransportIngressAuthority::prepared(&config.session_id),
+            ingress_authority,
             pending_rtp,
             shutdown_pending: false,
         };
@@ -92,6 +94,49 @@ async fn prepared_native_endpoint_is_routable_only_after_live_reservation_comple
         assert!(!rtp_publisher_sessions().contains(&config.session_id));
         assert!(!authority.is_current());
     }
+}
+
+#[tokio::test]
+async fn closed_prepared_native_leg_never_publishes_even_before_callback_delivery() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let config = WebRtcSessionConfig {
+        session_id: SessionId::from_opaque(OpaqueId::new("closed-prepared-native").unwrap()),
+        ice_servers: Vec::new(),
+        ice_transport_policy: IceTransportPolicy::All,
+        media_transport: WebRtcMediaTransport::NativeRtp,
+    };
+    let key = session_key(&config.session_id);
+    let feedback = rtp_forward::AudioDownlinkFeedback::default();
+    let authority = TransportIngressAuthority::prepared(&config.session_id);
+    let peer = create_live_peer_engine(&config, feedback.clone())
+        .await
+        .unwrap();
+    let pending_rtp = prepare_live_peer_media(&peer, &config, None, &feedback, &authority)
+        .await
+        .unwrap();
+    let mut leg = LiveTransportLeg {
+        media_transport: config.media_transport,
+        offer_id: String::new(),
+        acknowledged_answer: None,
+        peer_connection: Arc::clone(&peer),
+        e2ee_channel: None,
+        audio_channel: None,
+        ingress_authority: authority.clone(),
+        pending_rtp,
+        shutdown_pending: false,
+    };
+    peer.close().await.unwrap();
+    assert_eq!(
+        peer.connection_state(),
+        webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Closed
+    );
+    assert_eq!(
+        leg.activate_prepared_rtp(&key),
+        Err(WebRtcProviderError::SessionUnavailable)
+    );
+    assert!(!leg.permits_signaling_and_media());
+    assert!(!authority.admit(&key));
+    assert!(!rtp_publisher_sessions().contains(&config.session_id));
 }
 
 #[test]

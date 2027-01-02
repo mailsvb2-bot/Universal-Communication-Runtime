@@ -5,10 +5,11 @@
 use super::{LiveAudioChannel, LiveWebRtcE2eeChannel, WebRtcMediaTransport, WebRtcProviderError};
 use std::sync::Arc;
 use ucr_model::{MediaKind, WebRtcSessionDescription};
-use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::peer_connection::{RTCPeerConnection, peer_connection_state::RTCPeerConnectionState};
 
 mod ingress_authority;
 pub use ingress_authority::TransportIngressAuthority;
+pub(crate) use ingress_authority::TransportIngressPhase;
 
 pub(super) enum MediaSendLane {
     Shared(tokio::sync::OwnedMutexGuard<LiveWebRtcE2eeChannel>),
@@ -47,19 +48,25 @@ impl LiveTransportLeg {
         if self.shutdown_pending {
             return Err(WebRtcProviderError::SessionUnavailable);
         }
+        // Observe the actual peer state rather than relying on the timing
+        // of an asynchronous Closed/Failed callback from a prepared leg.
+        if matches!(
+            self.peer_connection.connection_state(),
+            RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
+        ) {
+            self.mark_retiring(session_key);
+            return Err(WebRtcProviderError::SessionUnavailable);
+        }
         match self.pending_rtp.take() {
             Some(prepared) => prepared
-                .activate(session_key, &self.peer_connection)
+                .activate(session_key, &self.peer_connection, &self.ingress_authority)
                 .map_err(|_| WebRtcProviderError::Internal),
             None if self.media_transport.is_native_rtp() => {
                 Err(WebRtcProviderError::SessionUnavailable)
             }
-            None => Ok(()),
-        }?;
-        if !self.ingress_authority.admit(session_key) {
-            return Err(WebRtcProviderError::SessionUnavailable);
+            None if self.ingress_authority.admit(session_key) => Ok(()),
+            None => Err(WebRtcProviderError::SessionUnavailable),
         }
-        Ok(())
     }
 
     /// The caller commits this fence only at the existing offer ACK boundary.

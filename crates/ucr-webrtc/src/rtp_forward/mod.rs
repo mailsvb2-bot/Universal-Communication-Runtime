@@ -55,7 +55,11 @@ use webrtc::{
     },
 };
 
-use endpoint_registry::{HUB, endpoint_is_current, invalidate_routes};
+use crate::transport_leg::TransportIngressAuthority;
+use endpoint_registry::{
+    CallbackAdmission, HUB, callback_admission, endpoint_admitted, endpoint_is_current,
+    invalidate_routes,
+};
 pub(crate) use endpoint_registry::{PreparedRtpEndpoint, retire_rtp_peer};
 pub(crate) use feedback::AudioDownlinkFeedback;
 use feedback::{
@@ -189,7 +193,11 @@ pub fn rtp_publisher_sessions() -> Vec<SessionId> {
         return Vec::new();
     };
     hub.iter()
-        .filter(|(_, entry)| entry.peer.strong_count() > 0 && !entry.failed.load(Ordering::Relaxed))
+        .filter(|(_, entry)| {
+            endpoint_admitted(entry)
+                && entry.peer.strong_count() > 0
+                && !entry.failed.load(Ordering::Relaxed)
+        })
         .filter_map(|(id, _)| ucr_model::OpaqueId::new(id.clone()).ok())
         .map(SessionId::from_opaque)
         .collect()
@@ -208,7 +216,7 @@ pub fn set_rtp_routes(
     let Ok(hub) = HUB.lock() else { return };
     let Some(owner) = hub
         .get(&publisher_key)
-        .filter(|p| !p.failed.load(Ordering::Relaxed))
+        .filter(|p| endpoint_admitted(p) && !p.failed.load(Ordering::Relaxed))
     else {
         return;
     };
@@ -220,7 +228,7 @@ pub fn set_rtp_routes(
             .map(|id| key(&id))
             .filter_map(|id| {
                 hub.get(&id)
-                    .filter(|p| !p.failed.load(Ordering::Relaxed))
+                    .filter(|p| endpoint_admitted(p) && !p.failed.load(Ordering::Relaxed))
                     .map(|target| (id, Arc::downgrade(target)))
             })
             .collect::<Vec<_>>()
@@ -718,6 +726,9 @@ struct RtpEndpoint {
     #[cfg(feature = "field-trace")]
     trace_ordinal: u64,
     peer: Weak<RTCPeerConnection>,
+    // The same exact physical leg authority as the encrypted DataChannel.
+    // All real endpoints bind it before installing any callbacks.
+    ingress_authority: OnceLock<TransportIngressAuthority>,
     send_transceivers: OnceLock<[Weak<RTCRtpTransceiver>; 3]>,
     dtls_ready: AtomicBool,
     audio_direction_ready: AtomicBool,
@@ -891,8 +902,16 @@ pub(crate) async fn prepare_rtp_session(
     session_id: &SessionId,
     receipts: Option<crate::e2ee_bridge::AudioReceipts>,
     audio_feedback: &AudioDownlinkFeedback,
+    authority: &TransportIngressAuthority,
 ) -> Result<PreparedRtpEndpoint, webrtc::Error> {
+    if !authority.matches_session(session_id) {
+        return Err(webrtc::Error::ErrConnectionClosed);
+    }
     let endpoint = Arc::new(RtpEndpoint::new(Arc::downgrade(peer)));
+    endpoint
+        .ingress_authority
+        .set(authority.clone())
+        .map_err(|_| webrtc::Error::ErrConnectionClosed)?;
     let init = || {
         Some(RTCRtpTransceiverInit {
             direction: RTCRtpTransceiverDirection::Sendrecv,
@@ -1007,6 +1026,11 @@ pub(crate) fn note_ice_restart(session: &SessionId, peer: &RTCPeerConnection) {
 // Invalidate both directions atomically and require fresh canonical routes.
 fn update_endpoint_transport(id: &str, endpoint: &Arc<RtpEndpoint>, state: RTCPeerConnectionState) {
     let Ok(mut hub) = HUB.lock() else { return };
+    if state == RTCPeerConnectionState::Closed
+        && let Some(authority) = endpoint.ingress_authority.get()
+    {
+        authority.retire();
+    }
     if !hub
         .get(id)
         .is_some_and(|current| Arc::ptr_eq(current, endpoint))
@@ -1080,6 +1104,14 @@ async fn serve_subscriber_rtcp(
 ) {
     let mut leg_ssrc = None;
     loop {
+        let Some(endpoint) = weak.upgrade() else {
+            break;
+        };
+        let before = callback_admission(&subscriber, &endpoint);
+        drop(endpoint);
+        if before == CallbackAdmission::Retired {
+            break;
+        }
         let Some(Ok((packets, _))) =
             receive_with_video_repair(sender.read_rtcp(), &subscriber, &weak, kind).await
         else {
@@ -1098,8 +1130,10 @@ async fn serve_subscriber_rtcp(
         let Some(endpoint) = weak.upgrade() else {
             break;
         };
-        if !endpoint_is_current(&subscriber, &endpoint) {
-            break;
+        match callback_admission(&subscriber, &endpoint) {
+            CallbackAdmission::Retired => break,
+            CallbackAdmission::Drain => continue,
+            CallbackAdmission::Current => {}
         }
         // The SRTP library demuxes RTCP by destination SSRC. Standalone
         // media_ssrc=0 might never reach this reader; diagnostics must report
@@ -1202,7 +1236,9 @@ fn route_meter_result(
     if source == target {
         return Err(RouteDrop::Denied);
     }
-    if owner.failed.load(Ordering::Relaxed)
+    if !endpoint_admitted(owner)
+        || !endpoint_admitted(recipient)
+        || owner.failed.load(Ordering::Relaxed)
         || recipient.failed.load(Ordering::Relaxed)
         || !hub
             .get(source)
@@ -1489,20 +1525,29 @@ async fn forward_track(
     let layer_id = negotiated_temporal_extension(&track);
     let mut empty_reason = RouteDrop::NoRecipient;
     loop {
+        let before = callback_admission(&source_id, &own);
+        if before == CallbackAdmission::Retired {
+            break;
+        }
         let ingress_epoch = own.ingress_epoch();
         let Ok((mut packet, _)) = track.read_rtp().await else {
             break;
         };
-        observe_sealed_payload(kind, &packet.payload);
         if feedback.ssrc.load(Ordering::Relaxed) != track.ssrc()
             || feedback.binding_revision.load(Ordering::Acquire) != stream_revision
         {
             break;
         }
-        // A replaced peer must never inherit the replacement session routes.
-        if !endpoint_is_current(&source_id, &own) {
-            break;
+        // A completed read is processed only while this exact leg is
+        // current. Prepared traffic never contributes to the active stream.
+        // Do not discard the first post-admission RTCP/RTP simply because
+        // a normal cold-start reader began waiting before the offer ACK.
+        match callback_admission(&source_id, &own) {
+            CallbackAdmission::Retired => break,
+            CallbackAdmission::Drain => continue,
+            CallbackAdmission::Current => {}
         }
+        observe_sealed_payload(kind, &packet.payload);
         let current_ingress = (ingress_epoch == own.ingress_epoch()
             && sequence.advances(packet.header.sequence_number))
         .then_some(ingress_epoch);
@@ -1955,6 +2000,7 @@ impl RtpEndpoint {
             #[cfg(feature = "field-trace")]
             trace_ordinal: crate::field_trace::endpoint_ordinal(),
             peer,
+            ingress_authority: OnceLock::new(),
             send_transceivers: OnceLock::new(),
             dtls_ready: AtomicBool::new(false),
             audio_direction_ready: AtomicBool::new(false),

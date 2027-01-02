@@ -6,7 +6,7 @@ use std::{
 use ucr_model::SessionId;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Phase {
+pub(crate) enum TransportIngressPhase {
     #[default]
     Prepared,
     Admitted,
@@ -18,7 +18,7 @@ enum Phase {
 #[derive(Clone)]
 pub struct TransportIngressAuthority {
     session_id: SessionId,
-    phase: Arc<Mutex<Phase>>,
+    phase: Arc<Mutex<TransportIngressPhase>>,
 }
 
 impl fmt::Debug for TransportIngressAuthority {
@@ -41,7 +41,7 @@ impl TransportIngressAuthority {
     pub(crate) fn prepared(session_id: &SessionId) -> Self {
         Self {
             session_id: session_id.clone(),
-            phase: Arc::new(Mutex::new(Phase::Prepared)),
+            phase: Arc::new(Mutex::new(TransportIngressPhase::Prepared)),
         }
     }
 
@@ -56,17 +56,25 @@ impl TransportIngressAuthority {
         let Ok(mut phase) = self.phase.lock() else {
             return false;
         };
-        if *phase != Phase::Prepared {
+        if *phase != TransportIngressPhase::Prepared {
             return false;
         }
-        *phase = Phase::Admitted;
+        *phase = TransportIngressPhase::Admitted;
         true
     }
 
     pub(crate) fn retire(&self) {
         if let Ok(mut phase) = self.phase.lock() {
-            *phase = Phase::Retired;
+            *phase = TransportIngressPhase::Retired;
         }
+    }
+
+    // A poisoned gate is terminal; a prepared leg may keep protocol readers
+    // alive but is never admitted to media forwarding.
+    pub(crate) fn phase(&self) -> TransportIngressPhase {
+        self.phase
+            .lock()
+            .map_or(TransportIngressPhase::Retired, |phase| *phase)
     }
 
     /// An admitted frame remains usable only while its exact physical leg is current.
@@ -74,14 +82,14 @@ impl TransportIngressAuthority {
     pub fn is_current(&self) -> bool {
         self.phase
             .lock()
-            .is_ok_and(|phase| *phase == Phase::Admitted)
+            .is_ok_and(|phase| *phase == TransportIngressPhase::Admitted)
     }
 
     // Synchronize only bounded queue/acceptance actions with revocation.
     // Never hold the gate across an asynchronous transport write.
     pub(crate) fn with_current<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
         let phase = self.phase.lock().ok()?;
-        (*phase == Phase::Admitted).then(action)
+        (*phase == TransportIngressPhase::Admitted).then(action)
     }
 }
 

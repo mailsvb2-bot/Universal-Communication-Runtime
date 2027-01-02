@@ -2481,6 +2481,7 @@ async fn prepare_live_peer_media(
     config: &WebRtcSessionConfig,
     audio_receipts: Option<crate::e2ee_bridge::AudioReceipts>,
     audio_feedback: &rtp_forward::AudioDownlinkFeedback,
+    authority: &TransportIngressAuthority,
 ) -> Result<Option<rtp_forward::PreparedRtpEndpoint>, WebRtcProviderError> {
     if config.media_transport.is_native_rtp() {
         return rtp_forward::prepare_rtp_session(
@@ -2488,6 +2489,7 @@ async fn prepare_live_peer_media(
             &config.session_id,
             audio_receipts,
             audio_feedback,
+            authority,
         )
         .await
         .map(Some)
@@ -2548,9 +2550,14 @@ async fn create_live_peer_connection(
         None => None,
     };
     let result = async {
-        let pending_rtp =
-            prepare_live_peer_media(&peer_connection, config, audio_receipts, &audio_feedback)
-                .await?;
+        let pending_rtp = prepare_live_peer_media(
+            &peer_connection,
+            config,
+            audio_receipts,
+            &audio_feedback,
+            &ingress_authority,
+        )
+        .await?;
         let description = create_initial_live_offer(&peer_connection, config).await?;
         Ok::<_, WebRtcProviderError>((pending_rtp, description))
     }
@@ -3102,10 +3109,15 @@ mod tests {
             .await
             .expect("canonical encrypted channel");
             let audio_channel = Arc::clone(&channel.audio);
-            let pending_rtp =
-                prepare_live_peer_media(&peer, &config, channel.audio_receipts(), &feedback)
-                    .await
-                    .expect("canonical media preparation");
+            let pending_rtp = prepare_live_peer_media(
+                &peer,
+                &config,
+                channel.audio_receipts(),
+                &feedback,
+                &ingress_authority,
+            )
+            .await
+            .expect("canonical media preparation");
             assert!(
                 !rtp_publisher_sessions().contains(&config.session_id),
                 "preparation is not route authority"
@@ -3195,9 +3207,11 @@ mod tests {
         let peer = create_live_peer_engine(&config, feedback.clone())
             .await
             .unwrap();
-        let pending_rtp = prepare_live_peer_media(&peer, &config, None, &feedback)
-            .await
-            .unwrap();
+        let ingress_authority = TransportIngressAuthority::prepared(&config.session_id);
+        let pending_rtp =
+            prepare_live_peer_media(&peer, &config, None, &feedback, &ingress_authority)
+                .await
+                .unwrap();
         assert!(!rtp_publisher_sessions().contains(&config.session_id));
         let mut leg = LiveTransportLeg {
             media_transport: config.media_transport,
@@ -3206,7 +3220,7 @@ mod tests {
             peer_connection: Arc::clone(&peer),
             e2ee_channel: None,
             audio_channel: None,
-            ingress_authority: TransportIngressAuthority::prepared(&config.session_id),
+            ingress_authority,
             pending_rtp,
             shutdown_pending: false,
         };
@@ -3222,9 +3236,15 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            prepare_live_peer_media(&second, &config, None, &feedback)
-                .await
-                .is_err()
+            prepare_live_peer_media(
+                &second,
+                &config,
+                None,
+                &feedback,
+                &TransportIngressAuthority::prepared(&config.session_id)
+            )
+            .await
+            .is_err()
         );
         assert!(!rtp_publisher_sessions().contains(&config.session_id));
         peer.close().await.unwrap();
