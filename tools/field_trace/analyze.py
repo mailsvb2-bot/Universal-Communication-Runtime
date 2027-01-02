@@ -112,12 +112,30 @@ CAMERA_SCENARIOS = {"fixture-baseline", "relay-retire", "silent-uplink", "silent
 CAMERA_MEDIA_EVENTS = ("framePresented", "nativeFrameSealed", "nativeFrameOpened", "nativeFrameEnqueued")
 
 
+STANDBY_AUDIO_PHASES = {"standbyPromotionRequest", "standbyPromotionAcknowledged", "standbyActivePeerCommitted", "standbyMediaVerified"}
+ACTIVE_TRACK_PHASES = {"activeTrackBindingBegin", "activeTrackBindingCommit"}
+
+
+def _record_media_interval(observations, kind, relative):
+    data = observations.setdefault(kind, {"count": 0, "firstMs": relative, "lastMs": relative,
+        "maxObservedIntervalMs": None, "maxObservedIntervalBoundsMs": None})
+    if data["count"]:
+        gap = round(relative - data["lastMs"], 3)
+        if data["maxObservedIntervalMs"] is None or gap > data["maxObservedIntervalMs"]:
+            data["maxObservedIntervalMs"] = gap
+            data["maxObservedIntervalBoundsMs"] = [data["lastMs"], relative]
+    data["count"] += 1
+    data["lastMs"] = relative
+
+
 def _camera_window(rows, start, end):
     """One endpoint's bounded typed observations, never a causal frame proof."""
     result = {"observedWindowMs": round(end-start, 3), "cameraDecisions": [], "omittedDecisions": 0,
               "frameRequests": [], "omittedFrameRequests": 0, "playoutRetentionEvidence": [],
               "omittedPlayoutRetention": 0, "fastSpeechRecoveryEvidence": [],
-              "omittedFastSpeechRecovery": 0, "standbyPrimeEvidence": [], "omittedStandbyPrime": 0, "mediaObservations": {}, "routeFrameProvenance": False}
+              "omittedFastSpeechRecovery": 0, "standbyPrimeEvidence": [], "omittedStandbyPrime": 0, "mediaObservations": {}, "audioMediaObservations": {},
+              "standbyPhaseTiming": [], "omittedStandbyPhases": 0, "audioPlayoutEvidence": [],
+              "omittedAudioPlayout": 0, "routeFrameProvenance": False}
     route_observation = None
     for row in rows:
         event, values, elapsed = row["event"], row["values"], row["elapsedMs"]
@@ -161,14 +179,15 @@ def _camera_window(rows, start, end):
             if len(result["playoutRetentionEvidence"]) < 32:
                 result["playoutRetentionEvidence"].append({"atMs": relative, **{key: values.get(key) for key in
                     ("ready", "measured", "duration", "delta", "attempts", "concealment", "active", "routeAlive",
-                     "freshPlayout", "loss", "ratio", "publisherCurrent", "wireFits", "blocked", "remoteHealthy", "cap", "tier")}})
+                     "freshPlayout", "loss", "ratio", "publisherCurrent", "wireFits", "blocked", "receiveLossHold", "remoteHealthy", "cap", "tier")}})
             else:
                 result["omittedPlayoutRetention"] += 1
         elif event == "fastSpeechRecoveryDecision":
             if len(result["fastSpeechRecoveryEvidence"]) < 32:
                 result["fastSpeechRecoveryEvidence"].append({"atMs": relative, **{key: values.get(key) for key in
                     ("ready", "measured", "duration", "delta", "attempts", "routeAlive", "publisherCurrent",
-                     "ratio", "remoteHealthy", "wireFits", "blocked", "active", "cap")}})
+                     "ratio", "remoteHealthy", "wireFits", "blocked", "active", "cap", "publisherIntervalPresent",
+                     "publisherScopeCurrent", "receiptVersion", "receiveLossHold")}})
             else:
                 result["omittedFastSpeechRecovery"] += 1
         elif event == "frameRequest":
@@ -176,23 +195,28 @@ def _camera_window(rows, start, end):
                 result["frameRequests"].append({"atMs": relative, "notified": values.get("notified")})
             else:
                 result["omittedFrameRequests"] += 1
-        elif event in CAMERA_MEDIA_EVENTS and (event == "framePresented" or values.get("route") == "video"):
+        elif event in STANDBY_AUDIO_PHASES or event in ACTIVE_TRACK_PHASES and values.get("ready") is True:
+            if len(result["standbyPhaseTiming"]) < 24:
+                result["standbyPhaseTiming"].append({"atMs": relative, "event": event,
+                    **{key: values.get(key) for key in ("route", "active", "ready", "attempts")}})
+            else:
+                result["omittedStandbyPhases"] += 1
+        elif event == "playoutProof":
+            if len(result["audioPlayoutEvidence"]) < 32:
+                result["audioPlayoutEvidence"].append({"atMs": relative, **{key: values.get(key) for key in
+                    ("freshPlayout", "sampledNetEq", "openedAudio", "received", "emitted", "concealed", "concealment", "buffer")}})
+            else:
+                result["omittedAudioPlayout"] += 1
+        elif event in CAMERA_MEDIA_EVENTS and (event == "framePresented" or values.get("route") in {"video", "audio"}):
             kind = event + ("Key" if values.get("frameType") == "key" else "")
             # Native enqueues have independent send/receive stalls. Keep the
             # legacy combined count but also report each direction separately.
             kinds = [kind]
             if event == "nativeFrameEnqueued" and values.get("frameDirection") in {"send", "receive"}:
                 kinds.append(kind + ("Send" if values["frameDirection"] == "send" else "Receive"))
+            observations = result["audioMediaObservations"] if event != "framePresented" and values.get("route") == "audio" else result["mediaObservations"]
             for k in kinds:
-                data = result["mediaObservations"].setdefault(k, {"count": 0, "firstMs": relative, "lastMs": relative,
-                    "maxObservedIntervalMs": None, "maxObservedIntervalBoundsMs": None})
-                if data["count"]:
-                    gap = round(relative - data["lastMs"], 3)
-                    if data["maxObservedIntervalMs"] is None or gap > data["maxObservedIntervalMs"]:
-                        data["maxObservedIntervalMs"] = gap
-                        data["maxObservedIntervalBoundsMs"] = [data["lastMs"], relative]
-                data["count"] += 1
-                data["lastMs"] = relative
+                _record_media_interval(observations, k, relative)
     return result
 
 

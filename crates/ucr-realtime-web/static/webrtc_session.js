@@ -2402,14 +2402,17 @@ function ucrRtpReceipt(pc,now,reset){
     {...recovery,since:recovery.observedAt-recovery.duration}:null;
   const dc=state.downlinkCongestion;
   const downlinkCongestion=state.version>=9&&dc&&now>=dc.at&&now-dc.at<=1500?dc:null;
-  const publisher={publisherGeneration:state.publisherGeneration,publisherEpoch:state.publisherEpoch,
+  // Expose the negotiated schema on every numeric view. The raw cadence row
+  // intentionally has no schema field; consumers must not silently lose V7+
+  // evidence when the independently validated publisher interval is present.
+  const publisher={version:state.version,publisherGeneration:state.publisherGeneration,publisherEpoch:state.publisherEpoch,
     ...(publisherMotion?{publisherMotion}:{}),...(mixed?{mixed}:{}),...(audioInterval?{audioInterval}:{}),...(heldDirection?{heldDirection}:{}),...(downlinkRecovery?{downlinkRecovery}:{}),...(downlinkCongestion?{downlinkCongestion}:{}),...(latestDirectional?{latestDirectional}:{})};
   if(strict&&strict.sent>=8&&Math.abs(strict.received-strict.sent)<=1)
     return {...row,...publisher,directional,merge,video,fast:strict,motionIngress,retainedMotionIngress,motionSample};
   if(motionIngress||retainedMotionIngress)
     return {...row,...publisher,directional,merge,video,motionIngress,retainedMotionIngress,motionSample};
   if(directional||latestDirectional||merge||video||mixed||audioInterval||publisherMotion||downlinkCongestion)return {...row,...publisher,directional,merge,video,motionSample};
-  return motionSample?{...row,...publisher,motionSample}:row;
+  return motionSample?{...row,...publisher,motionSample}:{...row,...publisher};
 }
 function ucrStartNativeRtpHealth(pc){
   // Match an actual SFU-written receiver report to one fresh browser
@@ -4553,7 +4556,11 @@ function ucrStartNativeRtpHealth(pc){
       remoteLoss:canonicalLoss,remoteFresh:Number.isFinite(cur.aRemoteAgeMs)&&cur.aRemoteAgeMs<=1500,remoteEcho:canonicalEcho,deliveryMeasured:canonicalDeliveryMeasured,
       deliveryRatio:canonicalDeliveryRatio,strictWireOk:health.voice.measuredWireBps>0&&validBwe&&
         mediaArbiter.evaluateBaseCameraWire({bwe,voiceReserveBps:cameraVoiceReserve(voiceCap),cameraBps:startupCameraBps,active:false}).ok,
-      queueOrLossPressure:health.audio.queuePressure||health.audio.lossPressure||health.audio.lossUncertain||
+      // A completed or measured receive-only loss episode must not prevent
+      // arming the observation of a paused camera. Retention still rejects
+      // this hold, and actual return requires new zero-loss playout windows.
+      receiveLossHold:health.audio.lossPressure,
+      queueOrLossPressure:health.audio.queuePressure||health.audio.lossUncertain||
         health.audio.outboundLossPressure||health.quality.transformPressure||cur.sendQueue&&cur.sendQueue.state!=="normal"||outboundLevel!==0,
       videoHealthy:videoLossCap===4&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.05,
       uplinkProgress:!!prev&&cur.aOut>prev.aOut&&cur.sealedAudioBytes>prev.sealedAudioBytes,
@@ -5959,7 +5966,11 @@ function ucrStartNativeRtpHealth(pc){
     const videoRows=[...stats.values()].filter(row=>row.type==="remote-inbound-rtp"&&row.kind==="video");
     const videoHealthy=videoLossCap===4&&videoRows.every(row=>Number.isFinite(row.fractionLost)&&
       row.fractionLost>=0&&row.fractionLost<0.05);
-    const pressure=health.audio.queuePressure||health.audio.lossPressure||health.audio.lossUncertain||
+    // The slow receive hold is intentionally not an active outgoing queue
+    // signal here. The arbiter requires two wholly post-pause, zero-loss,
+    // authenticated playout windows before this exact camera can return.
+    // Unknown receive loss, outbound loss, congestion and wire still veto.
+    const pressure=health.audio.queuePressure||health.audio.lossUncertain||
       health.audio.outboundLossPressure||health.quality.transformPressure||prev?.sendQueue&&prev.sendQueue.state!=="normal"||
       delayPressure||dc&&(dc.queueDelayMs>=40||dc.lossFraction/256>=0.01);
     const transportBytes=health.voice.transportHeaderBytes??mediaArbiter.computeTransportOverheadBytes(health.path,health.voice.rtpHeaderBytes);

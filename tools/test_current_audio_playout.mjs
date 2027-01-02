@@ -41,6 +41,9 @@ test("historical impairment is a narrowly retained existing base, never a new ad
   deliveryMeasured:true,deliveryRatio:1,strictWireOk:true,queueOrLossPressure:false,videoHealthy:true,uplinkProgress:true};
  assert.equal(retainBaseAfterCurrentPlayoutRecovery(args),true);
  assert.equal(canArmOwnedSpeechRecovery({...args,receiveLoss:2/56}),true,"moderate local loss can arm a later measurement, never hold");
+ assert.equal(canArmOwnedSpeechRecovery({...args,receiveLoss:1/39,receiveLossHold:true}),true,"measured receive-only loss can arm observation, not return");
+ assert.equal(retainBaseAfterCurrentPlayoutRecovery({...args,receiveLossHold:true}),false,"old receive hold grants no retention");
+ assert.equal(canArmOwnedSpeechRecovery({...args,receiveLossHold:true,queueOrLossPressure:true}),false,"real queue or uncertain loss never arms");
  assert.equal(canArmOwnedSpeechRecovery({...args,receiveLoss:0.08}),false);
  assert.equal(retainBaseAfterCurrentPlayoutRecovery({...args,receiveLoss:2/56}),false);
  for(const patch of [{ownedBase:false},{localVeto:false},{routeOk:false},{currentPlayout:false},{receiveExact:false},

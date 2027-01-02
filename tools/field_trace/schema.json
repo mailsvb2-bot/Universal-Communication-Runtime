@@ -57,7 +57,8 @@
     "cameraContextReasonMask",
     "cameraContinuityMask",
     "cameraRepairAdmissionMask",
-    "cameraRepairIdentityMask"
+    "cameraRepairIdentityMask",
+    "receiptVersion"
   ],
   "booleans": [
     "cameraRepairTransportReady",
@@ -84,6 +85,9 @@
     "held",
     "paused",
     "publisherCurrent",
+    "publisherIntervalPresent",
+    "publisherScopeCurrent",
+    "receiveLossHold",
     "blocked",
     "physicalConnected",
     "pairOk",

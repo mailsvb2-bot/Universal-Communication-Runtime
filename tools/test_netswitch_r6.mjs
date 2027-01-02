@@ -641,10 +641,38 @@ await check("R15 canonical publisher ingress is distinct from browser receipt-bo
   s.now+=250;s.sealed+=13;
   assert.equal(inject(7,5,152),true,"V7 negotiated packet must be recognized");
   const modern=c.ucrRtpReceipt(c.peer,s.now,false);
+  assert.equal(modern.version,7,"real parsed receipt carries negotiated schema into its consumers");
   assert.equal(modern.publisherMotion.sent,38);assert.equal(modern.publisherMotion.received,38);
   assert.equal(modern.publisherMotion.at,s.now-20);assert.equal(modern.publisherMotion.at-modern.publisherMotion.since,700);
   assert.equal(modern.motionIngress??null,null,"not the legacy admission owner");
   assert.equal(modern.fast,undefined,"not strict speech evidence");
+  // Drive the real fast return consumer from the real parsed receipt, not
+  // a fixture that injects a version field missing from the production view.
+  const source=section("async function tryFastSpeechReturn(stats,now){","function fastWireOverflowGuard(");
+  assert.ok(source.includes("planOwnedSpeechRecovery"));
+  const now=s.now, sender={getParameters:()=>({encodings:[{active:false}]})};
+  const stats=new Map([["in",{id:"in",ssrc:10,type:"inbound-rtp",kind:"audio",timestamp:now}],
+    ["out",{id:"out",ssrc:11,type:"outbound-rtp",kind:"audio",packetsSent:25,totalPacketSendDelay:.01,timestamp:now}],
+    ["rr",{type:"remote-inbound-rtp",kind:"audio",localId:"out",fractionLost:0,timestamp:now}],
+    ["pair",{id:"pair",state:"succeeded",availableOutgoingBitrate:350962}],
+    ["transport",{type:"transport",selectedCandidatePairId:"pair",dtlsState:"connected"}]]);
+  for(const mode of ["recovered-receive-hold","queue","uncertain","outbound","no-current-proof","wrong-epoch","retired-schema"]){
+    const calls=[],f={attempted:false,packets:10,sealedBytes:1000,audioDelay:0},pause={sender,fastSpeech:f,
+      at:now-300,pair:"pair",audio:"out:11",parameterEpoch:2,generation:modern.publisherGeneration,
+      publisherEpoch:mode==="wrong-epoch"?modern.publisherEpoch+1n:modern.publisherEpoch};
+    const context=vm.createContext({floorPause:pause,fastSpeechScope:()=>true,qualityBusy:false,voice:{},mediaMutation:false,
+      currentAudioObserver:{current:()=>mode==="no-current-proof"?null:{windows:2,spanMs:200,ageMs:0}},
+      pc:{},ucrSelectedIceTransport:()=>stats.get("transport"),ucrRtpReceipt:()=>mode==="retired-schema"?{...modern,version:6}:c.ucrRtpReceipt(c.peer,now,false),
+      window:{__ucrNativeRtpE2ee:{sealedAudioBytes:4000}},mediaArbiter,videoLossCap:4,prev:null,Date:{now:()=>now},
+      health:{path:{},audio:{lossPressure:true,queuePressure:mode==="queue",lossUncertain:mode==="uncertain",outboundLossPressure:mode==="outbound"},
+        quality:{audioCapBps:48000},voice:{measuredWireBps:120000,encoderBps:48000,overheadBytes:160,transportHeaderBytes:40,ptime:20}},
+      ucrVoiceWireBps:(opus,overhead,ptime,transport)=>mediaArbiter.computeVoiceWireBps(opus,overhead,ptime,transport),
+      lastAppliedBudget:mediaArbiter.computeMediaBudget({target:0,audioTier:2,audioCap:48000,ptime:20}),
+      applyCameraIntent:async(...args)=>calls.push(args)});
+    vm.runInContext(source,context);await context.tryFastSpeechReturn(stats,now);
+    assert.equal(calls.length,mode==="recovered-receive-hold"?1:0,mode);
+    if(calls.length){assert.equal(calls[0][3].plan.budget.camera.maxBitrate,24000);assert.equal(calls[0][3].plan.budget.audio,context.lastAppliedBudget.audio);}
+  }
 });
 
 await check("R15 canonical ingress V7 is opt-in and never proof-only or reusable across gaps",async()=>{

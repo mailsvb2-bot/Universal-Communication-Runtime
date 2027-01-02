@@ -64,10 +64,20 @@ class RestartPhaseTests(unittest.TestCase):
         add("currentPlayoutRetention", 190, {"ready": True, "measured": True, "attempts": 2, "duration": 200,
             "concealment": 22.71, "routeAlive": True, "publisherCurrent": True, "wireFits": True, "secret": "not exported"})
         add("fastSpeechRecoveryDecision", 195, {"ready": True, "measured": True, "attempts": 2, "duration": 200,
-            "routeAlive": True, "publisherCurrent": True, "wireFits": True, "secret": "not exported"})
+            "routeAlive": True, "publisherCurrent": True, "wireFits": True, "receiptVersion": 9,
+            "publisherIntervalPresent": True, "publisherScopeCurrent": True, "receiveLossHold": True, "secret": "not exported"})
         add("frameRequest", 200, {"notified": 1})
         add("cameraDecision", 210, {"tier": 0, "reason":"route-owner"})
+        add("standbyPromotionRequest", 211, {"active": True, "attempts": 1})
+        add("standbyPromotionAcknowledged", 212, {"active": True})
+        add("standbyActivePeerCommitted", 213, {"active": True})
+        add("activeTrackBindingBegin", 214, {"route": "audio", "active": True, "ready": True})
+        add("activeTrackBindingCommit", 215, {"route": "audio", "active": True, "ready": True, "secret": "not exported"})
         add("nativeFrameSealed", 220, {"route": "audio", "frameType": "unknown"})
+        add("nativeFrameSealed", 240, {"route": "audio", "frameType": "unknown"})
+        add("nativeFrameEnqueued", 241, {"route": "audio", "frameDirection": "send"})
+        add("nativeFrameOpened", 245, {"route": "audio", "frameType": "unknown"})
+        add("playoutProof", 246, {"freshPlayout": True, "openedAudio": 1, "emitted": 960, "secret": "not exported"})
         add("nativeFrameSealed", 250, {"route": "video", "frameType": "key"})
         add("framePresented", 300, {"rendered": 4})
         add("framePresented", 450, {"rendered": 5})
@@ -75,9 +85,17 @@ class RestartPhaseTests(unittest.TestCase):
         result = summarize_camera_transition(rows)[0]
         self.assertTrue(result["verifiedMarkerObserved"])
         self.assertEqual(result["observedWindowMs"], 400)
+        self.assertEqual(result["fastSpeechRecoveryEvidence"][0]["receiptVersion"], 9)
+        self.assertTrue(result["fastSpeechRecoveryEvidence"][0]["receiveLossHold"])
         prime = result["standbyPrimeEvidence"][0]
         self.assertTrue(prime["ready"])
         self.assertEqual(prime["cap"], 24000)
+        self.assertEqual([r["event"] for r in result["standbyPhaseTiming"]], ["standbyPromotionRequest", "standbyPromotionAcknowledged", "standbyActivePeerCommitted", "activeTrackBindingBegin", "activeTrackBindingCommit"])
+        self.assertNotIn("secret", result["standbyPhaseTiming"][-1])
+        self.assertEqual(result["audioMediaObservations"]["nativeFrameSealed"]["maxObservedIntervalMs"], 20)
+        self.assertEqual(result["audioMediaObservations"]["nativeFrameEnqueuedSend"]["count"], 1)
+        self.assertTrue(result["audioPlayoutEvidence"][0]["freshPlayout"])
+        self.assertNotIn("secret", result["audioPlayoutEvidence"][0])
         self.assertNotIn("secret", prime)
         retained = result["playoutRetentionEvidence"][0]
         self.assertEqual(retained["atMs"], 90)

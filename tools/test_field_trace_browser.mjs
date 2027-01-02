@@ -32,7 +32,7 @@ test('all anchors use exact canonical source SHA and overlay-only SRI',()=>{
   const expectedSites=[
     "controlBegin","controlResult","rtpSample","suspendRequest","suspendCommit",
     "restoreAttempt","heartbeatBegin","heartbeatAdmitted","heartbeatFailure","networkHint",
-    "foregroundChange","voiceReanswer","audioBinding","audioLoaderBypass","rtpOwner",
+    "foregroundChange","voiceReanswer","activeTrackBindingBegin","activeTrackBindingCommit","audioBinding","audioLoaderBypass","rtpOwner",
     "playoutWindow","playoutProof","standbyPrimeMeasurement","currentPlayoutRetention","fastSpeechRecoveryDecision","deviceCaptureRequest","deviceCaptureCommit","deviceSwitchBegin",
     "deviceSwitchCommit","deviceStop","peerNegotiationBegin","peerOfferOwned","restartRequest",
     "restartOfferReceived","restartConfigurationReady","restartVoiceIdle","restartRemoteDescription","restartLocalDescription",
@@ -41,7 +41,7 @@ test('all anchors use exact canonical source SHA and overlay-only SRI',()=>{
     "speechQuorum","cameraBudget","cameraHold","effectivePathBwe","publisherDeliveryGate",
     "parameterApplied","frameRequest","recoveryFallback","effectiveMediaBudget","routeContext",
     "cameraDecision","peerAnswerAcknowledged","endpointCryptoRebound","endpointCryptoStarted","parameterFallbackApplied",
-    "parameterFallbackFailed","standbyPrepare","standbyNegotiated","standbyPromotionAcknowledged",
+    "parameterFallbackFailed","standbyPrepare","standbyNegotiated","standbyPromotionRequest","standbyPromotionAcknowledged",
     "standbyActivePeerCommitted","standbyMediaVerified","standbyRetired","standbyFirstPictureHint",
   ];
   assert.deepEqual(Object.keys(manifest.sites).sort(),expectedSites.sort());

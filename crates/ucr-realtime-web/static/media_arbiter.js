@@ -710,7 +710,7 @@ function currentShortPlayout(proof){
     Number.isFinite(proof.spanMs)&&proof.spanMs>=120&&Number.isFinite(proof.ageMs)&&proof.ageMs>=0&&proof.ageMs<=125;
 }
 export function retainBaseAfterCurrentPlayoutRecovery(gate){
-  return gate.receiveLoss===0&&currentShortPlayout(gate.proof)&&canArmOwnedSpeechRecovery(gate);
+  return gate.receiveLoss===0&&!gate.receiveLossHold&&currentShortPlayout(gate.proof)&&canArmOwnedSpeechRecovery(gate);
 }
 
 // A physically promoted standby has no comparable previous browser sample.
