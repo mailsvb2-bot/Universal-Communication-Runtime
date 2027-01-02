@@ -1695,7 +1695,7 @@ export {
   computeLayerDesired,
   encodingsMatch,
 } from "./media_applier.js";
-export { audioStatsScope } from "./rtp_stats_scope.js";
+export { audioStatsScope, audioRecoveryEvidence } from "./rtp_stats_scope.js";
 export {
   cameraStatsScope,
   buildCameraEncodingSpec,

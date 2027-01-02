@@ -2,6 +2,7 @@ import {readFileSync} from "node:fs";
 import {TextEncoder, TextDecoder} from "node:util";
 import {browserClientSource,installPeerStatsReader} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
+import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 import vm from "node:vm";
 
 const diagnosticsModuleSource=readFileSync(
@@ -277,6 +278,18 @@ stats.set("incomplete-audio",{type:"inbound-rtp",kind:"audio",id:"other",ssrc:19
 await c.ucrCaptureIceStats(pc);
 assert.equal(pc.__ucrIceProof.emitted,null,"partial aggregate cannot certify playout");
 stats.delete("incomplete-audio");
+// Actual direct proof must use the live negotiated audio receiver, not an
+// independently advancing but retired report from the same physical pair.
+c.claims={call_id:"fp-m-current"};c.mediaArbiter=mediaArbiter;pc.__ucrNativeRtpTransforms=true;
+pc.getTransceivers=()=>[{mid:"0",receiver:{track:{kind:"audio",id:"current-rx"}},sender:{track:{kind:"audio",id:"current-tx"}}}];
+Object.assign(stats.get("playout"),{mid:"0",trackIdentifier:"current-rx",jitterBufferEmittedCount:0});
+stats.set("retired-audio",{type:"inbound-rtp",kind:"audio",id:"retired",ssrc:99,mid:"0",trackIdentifier:"retired-rx",jitterBufferEmittedCount:90000});
+await c.ucrCaptureIceStats(pc);
+assert.equal(pc.__ucrIceProof.emitted,0,"retired playout must not verify direct recovery");
+stats.get("retired-audio").trackIdentifier="current-rx";
+await c.ucrCaptureIceStats(pc);
+assert.equal(pc.__ucrIceProof.emitted,null);assert.equal(pc.__ucrIceProof.emittedUncertain,true,"ambiguous evidence is not unsupported");
+stats.delete("retired-audio");delete pc.__ucrNativeRtpTransforms;delete c.claims;
 assert.equal(snap().relayEvidence,"relay");
 assert.doesNotMatch(JSON.stringify(snap()),/current-generation|retired-generation|new-remote|old-remote|ice-ufrag/);
 const direct=structuredClone(stats);

@@ -96,6 +96,11 @@ await check("native restart requires a current pair, new authenticated audio and
     "engines without NetEq counters still require consecutive authenticated audio");
 });
 
+await check("ambiguous current direct receiver is not an unsupported playout capability",async()=>{
+  const proof=at=>({at,pairId:"selected",emitted:null,emittedUncertain:true});
+  assert.equal((await verify({audioSteps:50,proof})).ok,false,"native auth alone cannot cover ambiguous receiver evidence");
+});
+
 await check("same selected ICE pair rebaselines a replaced or rolled-back playout counter without reusing old audio",async()=>{
   const restarted=(at,step)=>({at,pairId:"selected",emittedKey:step<=3?"old":"new",emitted:step<=3?900000:(step-4)*960});
   const rolled=(at,step)=>({...restarted(at,step),emittedKey:"same"});

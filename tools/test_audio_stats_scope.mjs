@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {audioStatsScope} from "../crates/ucr-realtime-web/static/rtp_stats_scope.js";
+import {audioStatsScope,audioRecoveryEvidence} from "../crates/ucr-realtime-web/static/rtp_stats_scope.js";
 
 const map=(...rows)=>new Map(rows.map(r=>[r.id,r]));
 const row=(id,type,extra={})=>({id,type,kind:"audio",...extra});
@@ -40,4 +40,20 @@ test("legacy unique rows are available but ambiguous rows do not become proof",(
   assert.equal(legacy.inbound,a);assert.equal(legacy.outbound,b);assert.equal(legacy.remote,f);
   const ambiguous=audioStatsScope({},map(a,b,f,row("extra","inbound-rtp")));
   assert.equal(ambiguous.inbound,null);assert.equal(ambiguous.inboundUncertain,true);
+});
+
+test("recovery readback distinguishes current playout, missing capability and ambiguous scope",()=>{
+  const incoming=row("rx","inbound-rtp",{mid:"0",trackIdentifier:"current-rx",ssrc:10,packetsReceived:40,jitterBufferEmittedCount:960});
+  const outgoing=row("tx","outbound-rtp",{mid:"0",ssrc:20,packetsSent:42});
+  const old=row("old","inbound-rtp",{mid:"0",trackIdentifier:"retired-rx",ssrc:30,packetsReceived:900,jitterBufferEmittedCount:90000});
+  const evidence=audioRecoveryEvidence(peer,map(incoming,outgoing,old));
+  assert.equal(evidence.emitted,960);assert.equal(evidence.aIn,40);assert.equal(evidence.aOut,42);assert.equal(evidence.emittedUncertain,false);
+  assert.ok(evidence.inboundKey&&!evidence.inboundKey.includes("old"));
+  const unsupported={...incoming};delete unsupported.jitterBufferEmittedCount;
+  const legacy=audioRecoveryEvidence(peer,map(unsupported,outgoing));
+  assert.equal(legacy.emitted,null);assert.equal(legacy.emittedUncertain,false,"only a known current source may use auth fallback");
+  for(const stats of [map(outgoing),map(outgoing,{...old,trackIdentifier:"current-rx"},incoming),map(outgoing,{...incoming,jitterBufferEmittedCount:-1})]){
+    const unknown=audioRecoveryEvidence(peer,stats);assert.equal(unknown.emitted,null);assert.equal(unknown.emittedUncertain,true);
+  }
+  assert.equal(audioRecoveryEvidence(peer,map(incoming)).aOut,null,"missing sending observation is not measured zero");
 });

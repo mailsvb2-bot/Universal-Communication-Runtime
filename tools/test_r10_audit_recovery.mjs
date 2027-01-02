@@ -17,11 +17,11 @@ async function check(name,fn){try{await fn();console.log("ok   "+name);}catch(e)
 function slice(begin,end){const a=html.indexOf(begin),b=html.indexOf(end,a);assert.ok(a>0&&b>a,"not found: "+begin.slice(0,50));return html.slice(a,b);}
 
 const silent=slice("    const proofNow=pc.__ucrIceProof;","    ucrRecordDiagnostic(\"ICE restart media verification timed out\",\"webrtc\");");
-async function afterTimeout({inGrows,outGrows,connected=true,native=true,proofFresh=true,rebuild=false,iceConnected=true,changePair=false,rebuildDuringStats=false}){
+async function afterTimeout({inGrows,outGrows,connected=true,native=true,proofFresh=true,rebuild=false,iceConnected=true,changePair=false,rebuildDuringStats=false,changeReceiver=false,changeSender=false}){
   const now=2_000_000,c={events:[],Date:{now:()=>now},Promise,setTimeout:(f)=>f(),
     pc:{connectionState:connected?"connected":"connecting",iceConnectionState:iceConnected?"connected":"disconnected",__ucrIceProof:{at:proofFresh?now-200:now-5000,pairId:"selected"}},
     e2eeAdapterReady:true,native,after:now-5200,webrtcNeedsPeerRebuild:rebuild,
-    rtp0:{aIn:500,aOut:900},rtpAudio:async()=>{if(changePair)c.pc.__ucrIceProof={at:now,pairId:"different"};if(rebuildDuringStats)c.webrtcNeedsPeerRebuild=true;return {aIn:500+(inGrows?250:0),aOut:900+(outGrows?250:0)};},
+    rtp0:{aIn:500,aOut:900,inboundKey:"rx",outboundKey:"tx"},rtpAudio:async()=>{if(changePair)c.pc.__ucrIceProof={at:now,pairId:"different"};if(rebuildDuringStats)c.webrtcNeedsPeerRebuild=true;return {aIn:500+(inGrows?250:0),aOut:900+(outGrows?250:0),inboundKey:changeReceiver?"new-rx":"rx",outboundKey:changeSender?"new-tx":"tx"};},
     ui:{state:{},webrtcState:{},status:{}},ucrConnectedLabel:()=>"Connected",ucrCountRecovery(){},
     ensureCurrent(){},ucrRecordDiagnostic(m){c.events.push(m);}};
   vm.runInNewContext("this.run=async()=>{\n"+silent+"\nreturn false;};",c);
@@ -48,7 +48,7 @@ await check("pending peer rebuild is never overridden",async()=>{
 });
 
 await check("silent remote cannot certify a disconnected, replaced, or non-native route",async()=>{
-  for(const options of [{iceConnected:false},{changePair:true},{rebuildDuringStats:true},{native:false}]){
+  for(const options of [{iceConnected:false},{changePair:true},{rebuildDuringStats:true},{native:false},{changeReceiver:true},{changeSender:true}]){
     assert.equal((await afterTimeout({inGrows:false,outGrows:true,...options})).ok,false);
   }
 });

@@ -39,3 +39,20 @@ export function audioStatsScope(pc, stats) {
   return Object.freeze({inbound,outbound,remote,source,
     inboundUncertain:!inbound&&rows.some(r=>r.type==="inbound-rtp")});
 }
+
+// The transport verifier and media sampler share the same direct audio
+// owner selection. A retired SSRC, absent row or ambiguous report is not
+// playout; only a known current row with an unsupported NetEq field may use
+// the existing auth-only compatibility fallback.
+export function audioRecoveryEvidence(pc,stats) {
+  const {inbound,outbound,inboundUncertain}=audioStatsScope(pc,stats);
+  const key=row=>typeof row?.id==="string"&&Number.isInteger(row.ssrc)?JSON.stringify([[row.id,row.ssrc]]):null;
+  const count=value=>Number.isSafeInteger(value)&&value>=0?value:null;
+  const inboundKey=key(inbound),outboundKey=key(outbound);
+  const reported=inbound?.jitterBufferEmittedCount;
+  const emitted=inboundKey?count(reported):null;
+  const emittedUncertain=inboundUncertain||!inbound||reported!=null&&emitted===null;
+  return Object.freeze({emitted,emittedKey:emitted===null?null:inboundKey,emittedUncertain,
+    inboundKey,outboundKey,aIn:inboundKey?count(inbound.packetsReceived):null,
+    aOut:outboundKey?count(outbound.packetsSent):null});
+}

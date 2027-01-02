@@ -653,10 +653,12 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
   const relayProtocol=["udp","tcp","tls"].includes(local?.relayProtocol)?local.relayProtocol:null;
   const gathered={host:0,srflx:0,prflx:0,relay:0};
   let emitted=null,emittedKeyKnown=true,emittedComplete=true;
+  const directNative=pc.__ucrNativeRtpTransforms===true&&typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-");
+  const directEvidence=directNative&&typeof mediaArbiter!=="undefined"?mediaArbiter?.audioRecoveryEvidence(pc,stats):null;
   const emittedOwners=[];
   stats.forEach(c=>{
     if(c.type==="local-candidate"&&UCR_CANDIDATE_TYPES.has(c.candidateType))gathered[c.candidateType]++;
-    if(c.type==="inbound-rtp"&&c.kind==="audio"){
+    if(!directNative&&c.type==="inbound-rtp"&&c.kind==="audio"){
       // An aggregate counter needs the same set of underlying receivers.
       // Keep these opaque stats identities only on this peer, never in the
       // public diagnostics or ICE signaling.
@@ -668,7 +670,10 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
     }
   });
   if(!emittedComplete)emitted=null;
-  const emittedKey=emittedKeyKnown&&emittedOwners.length?JSON.stringify(emittedOwners.sort((a,b)=>a[0].localeCompare(b[0])||a[1]-b[1])):null;
+  const emittedKey=directNative?directEvidence?.emittedKey??null:
+    emittedKeyKnown&&emittedOwners.length?JSON.stringify(emittedOwners.sort((a,b)=>a[0].localeCompare(b[0])||a[1]-b[1])):null;
+  if(directNative)emitted=directEvidence?.emitted??null;
+  const emittedUncertain=directNative&&(!directEvidence||directEvidence.emittedUncertain);
   const elevated=ucrIceGather.privacyMode==="private"||(typeof ui!=="undefined"&&ui.joinedPrivacyMode==="private");
   const live=pc.connectionState==="connected"&&transport?.dtlsState==="connected"&&pair?.state==="succeeded";
   // During an ICE restart getStats can still select the previous allocation.
@@ -705,7 +710,7 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
     localType==="relay"?"relay":localType==="prflx"&&relayProtocol?"turn-reported":"unverified";
   const priorProof=pc.__ucrIceProof;
   pc.__ucrIceProof=live&&current&&(!elevated||route==="relay"||route==="turn-reported")
-    ?{at,pairId:transport.selectedCandidatePairId,emitted,emittedKey}:null;
+    ?{at,pairId:transport.selectedCandidatePairId,emitted,emittedKey,emittedUncertain}:null;
   window.__ucrIceSnapshot={
     connectionState:pc.connectionState||null,iceConnectionState:pc.iceConnectionState||null,
     iceGatheringState:pc.iceGatheringState||null,sdpComplete:!!(pc.localDescription&&pc.remoteDescription),
@@ -735,7 +740,7 @@ function ucrUpdateIceSnapshot(pc,stats,transport,at){
   // receiver identity and new playout. A fresh timestamp alone is not progress.
   const proof=pc.__ucrIceProof;
   if((!!proof!==!!priorProof)||proof&&(proof.pairId!==priorProof?.pairId||
-      proof.emittedKey!==priorProof?.emittedKey||proof.emitted!==priorProof?.emitted))
+      proof.emittedKey!==priorProof?.emittedKey||proof.emitted!==priorProof?.emitted||proof.emittedUncertain!==priorProof?.emittedUncertain))
     pc.__ucrIceVerifyWake?.();
   return true;
 }

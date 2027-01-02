@@ -9334,7 +9334,7 @@ async function restartIce(){
   if(restarting||!sessionActive||!mediaActive||!navigator.onLine||!peer)return false;
   const generation=mediaCaptureGeneration,pc=peer;
   const previousPairId=pc.__ucrIceProof?.pairId;
-  const previousPlayoutKnown=Number.isFinite(pc.__ucrIceProof?.emitted);
+  const previousPlayoutKnown=Number.isFinite(pc.__ucrIceProof?.emitted)||pc.__ucrIceProof?.emittedUncertain===true;
   let owner=startWebRtc.offerOwner;
   // An ICE restart is not a new Call or Join. It must retain the exact
   // authenticated owner of the original server-side WebRTC offer.
@@ -9435,9 +9435,23 @@ async function restartIce(){
     // Audio RTP counters right after negotiation tell "remote sender silent"
     // (offline / suspended peer: nothing to verify, a rebuild cannot help)
     // from "packets arrive but never authenticate" (rebuild as before).
-    const rtpAudio=async()=>{let aIn=0,aOut=0;try{const stats=await UcrPeerStats.read(pc,500,true);if(!stats)return null;stats.forEach(r=>{
-      if(r.kind==="audio"&&r.type==="inbound-rtp")aIn+=r.packetsReceived||0;
-      if(r.kind==="audio"&&r.type==="outbound-rtp")aOut+=r.packetsSent||0;});}catch(_){return null;}return {aIn,aOut};};
+    const rtpAudio=async()=>{
+      let aIn=0,aOut=0;
+      try{
+        const stats=await UcrPeerStats.read(pc,500,true);if(!stats)return null;
+        if(typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")){
+          const evidence=mediaArbiter?.audioRecoveryEvidence(pc,stats);
+          return evidence&&evidence.aIn!==null&&evidence.aOut!==null?evidence:null;
+        }
+        // Non-direct conference transport can have multiple independent
+        // audio receivers; retain its existing aggregate behavior.
+        stats.forEach(r=>{
+          if(r.kind==="audio"&&r.type==="inbound-rtp")aIn+=r.packetsReceived||0;
+          if(r.kind==="audio"&&r.type==="outbound-rtp")aOut+=r.packetsSent||0;
+        });
+      }catch(_){return null;}
+      return {aIn,aOut};
+    };
     const rtp0=native&&expectAudio?await rtpAudio():null;
     ensureCurrent();
     const after=Date.now(),deadline=after+5000;
@@ -9495,9 +9509,9 @@ async function restartIce(){
         // baselines at this exact boundary; only later authenticated media
         // and actual new playout on the same receiver can verify the route.
         const hasPlayout=connected&&Number.isFinite(proof.emitted);
-        if(hasPlayout)requiresPlayout=true;
+        if(hasPlayout||connected&&proof.emittedUncertain===true)requiresPlayout=true;
         const counterBoundary=connected&&lastProof&&lastProof.pairId===proof.pairId&&
-          (lastProof.emittedKey!==proof.emittedKey||
+          (lastProof.emittedKey!==proof.emittedKey||lastProof.emittedUncertain!==proof.emittedUncertain||
            Number.isFinite(lastProof.emitted)!==Number.isFinite(proof.emitted)||
            hasPlayout&&proof.emitted<lastProof.emitted);
         if(!connected||path?.pairId!==proof.pairId||counterBoundary){
@@ -9569,7 +9583,8 @@ async function restartIce(){
       // Stats collection is asynchronous: do not certify a changed route or
       // override a rebuild requested while the counters were being read.
       if(routeUp(latest)&&latest.pairId===proofNow.pairId&&
-         rtp1&&rtp1.aOut>rtp0.aOut&&rtp1.aIn===rtp0.aIn){
+         rtp1&&rtp1.inboundKey===rtp0.inboundKey&&rtp1.outboundKey===rtp0.outboundKey&&
+         rtp1.aOut>rtp0.aOut&&rtp1.aIn===rtp0.aIn){
         // Field 2026-12-11 14:54:23Z: the PC rebuilt its peer while the phone
         // was offline. Our leg is verified (consent on the selected pair) and
         // sending; keep it. The receive-stall owner keeps watching the remote.
