@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {installPeerStatsReader} from "./browser_client_source.mjs";
 import {browserClientSource,mockNativeRtpProgress} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Executes the ACTUAL native-RTP health owner (ucrStartNativeRtpHealth) and
@@ -60,6 +61,7 @@ function harness({fingerprint=videoSelection,absentSince=0,cameraEnabled=true}={
       get __ucrVideoCounters(){return {lastRenderedAt:st.rendered};},ucrRequestRemoteVideoKeyframe:()=>st.hints++},
     Date:{now:()=>st.now},setInterval:fn=>{st.tick=fn;return 1;},clearInterval(){}};
   c.mediaArbiter=mediaArbiter;
+  installPeerStatsReader(c);
   vm.runInNewContext(cameraIntentSrc+healthSrc+"\nthis.start=ucrStartNativeRtpHealth;",c);
   c.start(pc);
   st.c=c;

@@ -1,6 +1,6 @@
 import {readFileSync} from "node:fs";
 import {TextEncoder, TextDecoder} from "node:util";
-import {browserClientSource} from "./browser_client_source.mjs";
+import {browserClientSource,installPeerStatsReader} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 
@@ -13,12 +13,13 @@ const part=(start,end)=>{
   return html.slice(i,j);
 };
 const storage=new Map(),events=[];
-const c={document:{hidden:false},window:{},Date,
+const c={setTimeout,clearTimeout,document:{hidden:false},window:{},Date,
   localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
   ucrDiagnosticReport:()=>({capturedAt:new Date().toISOString()}),
   ucrIceGather:{errors:[],servers:[]},ucrRecordDiagnostic:e=>events.push(e),
   ucrOfferedIceKinds:"both",ucrPrivacyRouteSnapshot:()=>({}),
   ucrPersistMediaDiagnostics(){}};
+installPeerStatsReader(c);
 vm.runInNewContext(part("const UCR_HISTORY_PREFIX=","function ucrFreezePreLeaveSnapshot()")+
   part("function ucrSanitizeIceUrl(","function ucrTurnCredentialMeta(")+
   part("function ucrNoteIceCandidateError(","function ucrAttachIceGatherDiagnostics(")+

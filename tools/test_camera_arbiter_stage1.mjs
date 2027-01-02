@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {installPeerStatsReader} from "./browser_client_source.mjs";
 import {browserClientSource,mockNativeRtpProgress} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Stage 1 canonical camera arbiter invariant tests (PR #450):
@@ -137,6 +138,7 @@ function makeHarness(bwe = 260000, fastObserverFixture = false) {
     c.mediaArbiter={...mediaArbiter,retainBaseAfterCurrentPlayoutRecovery(value){st.fastGate=value;return mediaArbiter.retainBaseAfterCurrentPlayoutRecovery(value)}};
     c.UcrAudioPlayoutObserver={create:()=>({observe(){},current(){return st.fastProof??null}})};
   }
+  installPeerStatsReader(c);
   vm.runInNewContext(helpers + healthSrc + "\nthis.start=ucrStartNativeRtpHealth;", c);
   st.c = c; st.e2ee = e2ee; st.pc = pc;
   c.start(pc);

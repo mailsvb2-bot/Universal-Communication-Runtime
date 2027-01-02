@@ -6149,7 +6149,8 @@ function ucrStartNativeRtpHealth(pc){
     const observationEpoch=parameterEpoch,observationGather=currentGather(),observationPair=selectedPairId;
     fastSampling=true;
     try{
-      const stats=await pc.getStats();
+      const stats=await UcrPeerStats.read(pc,250);
+      if(!stats)return;
       if(!owned()||restarting||mediaMutation||observationEpoch!==parameterEpoch||observationGather!==currentGather()||
         observationPair!==selectedPairId)return;
       const observedAt=Date.now();
@@ -6175,11 +6176,12 @@ function ucrStartNativeRtpHealth(pc){
     const sampleStartedAt=Date.now(),lp=window.__ucrLoopPauses;
     health.loopPauses=lp.count-pauseBase;
     if(lp.count!==lastPauseCount){health.maxLoopPauseMs=Math.max(health.maxLoopPauseMs,lp.lastMs);lastPauseCount=lp.count;}
-    let stats,statsTimeout;
+    let stats;
     const sampledGather=typeof ucrIceGather!=="undefined"?ucrIceGather:null;
     const sampledSnapshot=window.__ucrIceSnapshot;
-    try{stats=await Promise.race([pc.getStats(),new Promise((_,reject)=>{statsTimeout=setTimeout(()=>reject(new Error("RTP stats deadline")),2500);})]);}
-    catch{return;}finally{clearTimeout(statsTimeout);sampling=false;}
+    try{stats=await UcrPeerStats.read(pc);}
+    catch{return;}finally{sampling=false;}
+    if(!stats)return;
     if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed"||
        (sampledGather&&sampledGather!==ucrIceGather)||
        (sampledSnapshot!==window.__ucrIceSnapshot&&window.__ucrIceSnapshot?.selectedAt>=sampleStartedAt))return;
@@ -9379,10 +9381,10 @@ async function restartIce(){
     // Audio RTP counters right after negotiation tell "remote sender silent"
     // (offline / suspended peer: nothing to verify, a rebuild cannot help)
     // from "packets arrive but never authenticate" (rebuild as before).
-    const rtpAudio=async()=>{let aIn=0,aOut=0;try{(await pc.getStats()).forEach(r=>{
+    const rtpAudio=async()=>{let aIn=0,aOut=0;try{const stats=await UcrPeerStats.read(pc,500);if(!stats)return null;stats.forEach(r=>{
       if(r.kind==="audio"&&r.type==="inbound-rtp")aIn+=r.packetsReceived||0;
       if(r.kind==="audio"&&r.type==="outbound-rtp")aOut+=r.packetsSent||0;});}catch(_){return null;}return {aIn,aOut};};
-    const rtp0=native&&expectAudio?await Promise.race([rtpAudio(),new Promise(r=>setTimeout(()=>r(null),500))]):null;
+    const rtp0=native&&expectAudio?await rtpAudio():null;
     ensureCurrent();
     const after=Date.now(),deadline=after+5000;
     let path=null,lastProof=null,probing=false,requiresPlayout=previousPlayoutKnown;
@@ -9507,7 +9509,7 @@ async function restartIce(){
       proof&&proof.at>=after&&Date.now()-proof.at>=0&&Date.now()-proof.at<=1250&&
       !(typeof webrtcNeedsPeerRebuild!=="undefined"&&webrtcNeedsPeerRebuild);
     if(rtp0&&routeUp(proofNow)){
-      const rtp1=await Promise.race([rtpAudio(),new Promise(r=>setTimeout(()=>r(null),500))]);
+      const rtp1=await rtpAudio();
       ensureCurrent();
       const latest=pc.__ucrIceProof;
       // Stats collection is asynchronous: do not certify a changed route or
@@ -9704,8 +9706,8 @@ class WebRtcSessionController {
       if (busy) return;
       busy = true;
       try {
-        const report = await pc.getStats();
-        if (pc === this.pc && this.statsTimer === timer) this.collect(report);
+        const report = await UcrPeerStats.read(pc);
+        if (report && pc === this.pc && this.statsTimer === timer) this.collect(report);
       } catch {
         // Closing a peer can reject getStats.
       } finally { busy = false; }

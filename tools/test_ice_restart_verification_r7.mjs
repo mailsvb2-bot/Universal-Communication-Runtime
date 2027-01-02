@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {installPeerStatsReader} from "./browser_client_source.mjs";
 // r7 field dump 2026-12-10 20:31 MSK (phone, Android Chrome): an ICE restart
 // at 17:31:40Z had remote audio back at 17:31:41 but the PC sender was on
 // bandwidth tier 0 (sealedVideo 340 -> 340 over 11 s, no video), the
@@ -42,6 +43,7 @@ async function verify({audioSteps=0,videoSteps=0,subscribe=[1,2],connected=true,
     const sample=c.window.__ucrMediaStageMetrics;
     return retiredOnly?{openedAudio:100,openedCamera:50}:{openedAudio:sample.audioAuthenticatedFrames,openedCamera:sample.videoAuthenticatedFrames};
   };
+  installPeerStatsReader(c);
   vm.runInNewContext("this.run=async()=>{\n"+loop+"\nreturn false;};",c);
   const ok=await c.run();
   if(ok)assert.match(c.ui.status.textContent,/Encrypted media transport connected/);
@@ -151,6 +153,7 @@ async function eventVerify({progress=true,notify=true,cancel=false,auth=true,han
   // a fake timeout drive the actual verification clock before negotiation.
   pc.getStats=async()=>new Map();
   pc.__ucrReadNativeRtpProgress=()=>({openedAudio:media.audioAuthenticatedFrames,openedCamera:media.videoAuthenticatedFrames});
+  installPeerStatsReader(c);
   vm.runInNewContext("this.run=async()=>{\n"+loop+"\nreturn false;};",c);
   if(progress)for(const [ms,emitted,frames] of [[10,0,0],[30,960,1],[55,1920,2]])schedule(()=>{
     pc.__ucrIceProof={at:clock,pairId:"new",emittedKey:"new",emitted};

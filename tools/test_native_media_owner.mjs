@@ -1,4 +1,5 @@
 import {test} from "node:test";
+import {installPeerStatsReader} from "./browser_client_source.mjs";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import {readFileSync} from "node:fs";
@@ -16,7 +17,8 @@ test("fast wire guard consumes selected transport only, never retired pair",asyn
   const c={pc,peer:pc,generation:1,mediaCaptureGeneration:1,sampling:false,voice:{busy:false},mediaMutation:false,restarting:false,
     health:{voice:{ptime:20}},quality:1,watchCurrentSpeech:()=>false,Date:{now:()=>1000},lastFastWireAt:0,parameterEpoch:1,
     currentGather:()=>1,selectedPairId:"current",owned:()=>true,fastWireOverflowGuard:cap=>caps.push(cap),
-    setInterval:fn=>{tick=fn;return 1},clearInterval(){},ucrSelectedIceTransport:()=>stats.get("transport")};
+    setInterval:fn=>{tick=fn;return 1},clearInterval(){},setTimeout,clearTimeout,ucrSelectedIceTransport:()=>stats.get("transport")};
+  installPeerStatsReader(c);
   vm.runInNewContext(src.slice(begin,end),c);await tick();
   assert.deepEqual(caps,selected==="current"?[500000]:[],selected);
  }

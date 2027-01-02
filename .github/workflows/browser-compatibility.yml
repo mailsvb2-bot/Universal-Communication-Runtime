@@ -117,7 +117,7 @@ jobs:
         run: node --experimental-strip-types sdk/typescript/native_rtp_e2ee_conformance.ts
       - name: Verify RNNoise worklet and asynchronous microphone ownership
         if: matrix.browser == 'chrome'
-        run: node --test tools/test_audio_denoise.mjs tools/test_native_mic_owner.mjs
+        run: node --test tools/test_audio_denoise.mjs tools/test_native_mic_owner.mjs tools/test_peer_stats_reader.mjs
       - name: Verify authenticated short-window playout and camera arbiter ownership
         if: matrix.browser == 'chrome'
         run: |

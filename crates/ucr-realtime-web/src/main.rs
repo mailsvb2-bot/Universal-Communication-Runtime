@@ -71,6 +71,7 @@ const RECOVERY_CONTROLLER_JS: &str = include_str!(concat!(
     env!("OUT_DIR"),
     "/field-trace/recovery_controller.js"
 ));
+const PEER_STATS_READER_JS: &str = include_str!("../static/peer_stats_reader.js");
 const AUDIO_PLAYOUT_OBSERVER_JS: &str = include_str!("../static/audio_playout_observer.js");
 const TRANSPORT_LEG_OWNER_JS: &str = include_str!("../static/transport_leg_owner.js");
 #[cfg(not(feature = "field-trace"))]
@@ -842,6 +843,7 @@ fn first_party_static_response(path: &str) -> Option<HttpResponse> {
             .header("X-Content-Type-Options", "nosniff")
             .body(full_body(Bytes::from_static(RNNOISE_WASM)))
             .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR)),
+        "/peer_stats_reader.js" => client_script_response(PEER_STATS_READER_JS),
         "/media_diagnostics.js" => client_script_response(MEDIA_DIAGNOSTICS_JS),
         "/transport_leg_owner.js" => client_script_response(TRANSPORT_LEG_OWNER_JS),
         "/standby_transport.js" => client_script_response(STANDBY_TRANSPORT_JS),
@@ -3393,6 +3395,7 @@ fn asset_revision_head(revision: &AssetRevision) -> String {
     }
     // Shipped in the web binary alongside client.html.
     for (path, source) in [
+        ("/peer_stats_reader.js", PEER_STATS_READER_JS),
         ("/media_diagnostics.js", MEDIA_DIAGNOSTICS_JS),
         ("/transport_leg_owner.js", TRANSPORT_LEG_OWNER_JS),
         ("/standby_transport.js", STANDBY_TRANSPORT_JS),
@@ -4559,6 +4562,7 @@ mod tests {
         use sha2::{Digest as _, Sha256};
 
         for path in [
+            "/peer_stats_reader.js",
             "/media_diagnostics.js",
             "/transport_leg_owner.js",
             "/standby_transport.js",
@@ -4578,6 +4582,7 @@ mod tests {
             let mime = match path {
                 "/rnnoise.wasm" => "application/wasm",
                 "/client.js"
+                | "/peer_stats_reader.js"
                 | "/media_diagnostics.js"
                 | "/transport_leg_owner.js"
                 | "/standby_transport.js"

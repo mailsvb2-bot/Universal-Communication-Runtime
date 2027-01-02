@@ -19,7 +19,8 @@ export function browserClientSource(file = process.env.UCR_CLIENT_HTML ||
 // pure transport transition module before running those functions.
 export function runWithTransportOwner(source, context) {
   const owner = readFileSync(new URL("../crates/ucr-realtime-web/static/transport_leg_owner.js", import.meta.url), "utf8");
-  return runInNewContext(owner + "\n" + source, context);
+  const stats = readFileSync(new URL("../crates/ucr-realtime-web/static/peer_stats_reader.js", import.meta.url), "utf8");
+  return runInNewContext(owner + "\n" + stats + "\n" + source, context);
 }
 
 // Fixture adapter only: runtime progress is supplied by the actual installed
@@ -30,4 +31,9 @@ export function mockNativeRtpProgress(peer, counters) {
     sealedCamera:Math.max(0,(counters.sealedVideo||0)-(counters.sealedScreen||0)),
     lastAuthenticatedAudioOpenAt:counters.lastAuthenticatedAudioOpenAt??counters.lastAuthenticatedOpenAt,
   });
+}
+
+export function installPeerStatsReader(context) {
+  const stats = readFileSync(new URL("../crates/ucr-realtime-web/static/peer_stats_reader.js", import.meta.url), "utf8");
+  runInNewContext(stats, context);
 }

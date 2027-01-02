@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {installPeerStatsReader} from "./browser_client_source.mjs";
 import {browserClientSource,mockNativeRtpProgress} from "./browser_client_source.mjs";
 import * as mediaArbiter from "../crates/ucr-realtime-web/static/media_arbiter.js";
 // Connection-quality regression for the r5 field dumps (2026-12-09, Windows
@@ -66,6 +67,7 @@ function harness({bwe=2000000,claims={call_id:"fp-m-test"}}={}){
     Date:{now:()=>st.now},setInterval:fn=>{st.tick=fn;return 1;},clearInterval(){}};
   st.requestAt=[];
   c.mediaArbiter=mediaArbiter;
+  installPeerStatsReader(c);
   vm.runInNewContext(helpers+healthSrc+"\nthis.start=ucrStartNativeRtpHealth;",c);
   st.c=c;st.e2ee=e2ee;st.start=()=>c.start(pc);st.start();
   st.step=async(n,mutate)=>{for(let i=0;i<n;i++){st.now+=1000;

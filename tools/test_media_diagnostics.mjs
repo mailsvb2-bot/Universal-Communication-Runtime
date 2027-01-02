@@ -6,10 +6,11 @@ let now = 1000;
 let tick;
 const context = {
   TextEncoder, TextDecoder, URL, Date:class extends Date { static now() { return now; } },
+  setTimeout,clearTimeout,
   setInterval:cb => (tick = cb), clearInterval:id => { if (tick === id) tick = null; },
 };
 context.window = context;
-for (const name of ["media_diagnostics", "webrtc_session"]) {
+for (const name of ["peer_stats_reader", "media_diagnostics", "webrtc_session"]) {
   const script = readFileSync(new URL("../crates/ucr-realtime-web/static/" + name + ".js", import.meta.url), "utf8");
   runInNewContext(script, context, {filename:name});
 }
