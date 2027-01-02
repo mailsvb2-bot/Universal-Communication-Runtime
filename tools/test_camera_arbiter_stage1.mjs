@@ -56,9 +56,9 @@ function makeHarness(bwe = 260000, fastObserverFixture = false) {
   st.camera = track("video");
   const sender = t => ({
     track: t,
-    getParameters: () => ({ encodings: [{ active: t.kind === "audio" || st.cameraActive }] }),
+    getParameters: () => ({ encodings: [{ ...(t.kind === "video" && st.keepGeometry ? st.appliedGeometry : {}), active: t.kind === "audio" || st.cameraActive }] }),
     setParameters: async p => {
-      if (t.kind === "video") st.cameraActive = p.encodings[0]?.active !== false;
+      if (t.kind === "video") {st.cameraActive = p.encodings[0]?.active !== false;if(st.keepGeometry)st.appliedGeometry={...p.encodings[0]};}
       st.changes.push({ at: st.now, kind: t.kind, ...p.encodings[0] });
     },
   });
@@ -3428,14 +3428,14 @@ await check("Current authenticated short playout preserves only active 24k throu
 });
 
 await check("An actually paused owner reopens only a bounded camera after independent new short speech proof",async()=>{
-  for(const mode of ["live","no-proof","loss","route-changed","intent-off-on"]){
+  for(const mode of ["live","moderate-local-loss","no-proof","loss","route-changed","intent-off-on"]){
     const s=makeHarness(337306,true);
     s.c.ucrRtpReceipt=()=>({version:9,publisherGeneration:1n,publisherEpoch:1n,
       publisherMotion:{sent:38,received:38,since:s.now-750,at:s.now-10}});
     await s.c.window.__ucrApplyNativeCameraIntent(null,true);
     await s.step(6);
     assert.ok(H(s).quality.target>=1,mode+" prior active camera");
-    await s.step(1,st=>{st.concealed+=10900;});
+    await s.step(1,st=>{st.concealed+=10900;if(mode==="moderate-local-loss")st.localLost=2;});
     assert.equal(H(s).quality.target,0,mode+" genuine coarse concealment pauses the camera");
     assert.equal(s.cameraActive,false);
     if(mode==="route-changed")s.c.ucrIceGather={turnHasUrls:true};
@@ -3447,13 +3447,43 @@ await check("An actually paused owner reopens only a bounded camera after indepe
     s.fastProof=mode==="no-proof"?null:{windows:2,spanMs:200,ageMs:0};
     await s.fastStep(st=>{if(mode==="loss")st.remoteLoss=.15;});
     await s.fastStep();
-    assert.equal(s.cameraActive,mode==="live",mode+" "+JSON.stringify(H(s).quality.cameraArbiter));
-    if(mode==="live"){
+    assert.equal(s.cameraActive,["live","moderate-local-loss"].includes(mode),mode+" "+JSON.stringify(H(s).quality.cameraArbiter));
+    if(["live","moderate-local-loss"].includes(mode)){
       assert.equal(H(s).quality.videoCapBps,24000);
       assert.equal(H(s).quality.cameraArbiter.reason,"resume-current-speech");
       assert.ok(H(s).neteq.last.concealedPct>=20);
     }
   }
+});
+
+await check("Physical standby retains its bounded authenticated camera only through the incomparable first sample",async()=>{
+ for(const mode of ["safe","remote-severe","receive-severe","unopened","thin-wire","publisher-deficit","gather-changed","no-standby","intent-off-on"]){
+  const s=makeHarness(mode==="thin-wire"?80000:260000,true);
+  s.keepGeometry=true;
+  if(mode!=="no-standby")s.pc.__ucrStandbyFirstPicture={};
+  s.c.mediaArbiter={...s.c.mediaArbiter,canRetainStandbyPrimeBaseline(value){s.baselineGate=value;return mediaArbiter.canRetainStandbyPrimeBaseline(value)}};
+  await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+  if(mode==="gather-changed")s.c.ucrIceGather={turnHasUrls:true};
+  if(mode==="publisher-deficit"){
+   s.c.ucrRtpReceipt=()=>({version:9,publisherGeneration:1n,publisherEpoch:1n,
+    publisherMotion:{sent:38,received:20,since:s.now-750,at:s.now-10}});
+  }
+  if(mode==="intent-off-on"){
+   s.camera.enabled=false;await s.c.window.__ucrApplyNativeCameraIntent();s.camera.enabled=true;await s.c.window.__ucrApplyNativeCameraIntent();
+  }
+  await s.step(1,st=>{
+   st.remoteLoss=mode==="remote-severe"?.15:.04;st.remoteLost=2;
+   st.localLost=mode==="receive-severe"?9:2;st.concealed=1700;
+   if(mode==="unopened")s.e2ee.openedAudio=-50;
+  });
+  const reason=H(s).quality.cameraArbiter?.reason;
+  assert.equal(reason==="hold-standby-first-baseline",mode==="safe",mode+":"+JSON.stringify(s.baselineGate)+" "+JSON.stringify(H(s).quality));
+  if(mode==="safe"){
+   assert.equal(s.cameraActive,true);assert.equal(s.appliedGeometry.maxBitrate,24000);
+   await s.step(1,st=>{st.remoteLoss=.03;st.localLost+=1;st.concealed+=1000;});
+   assert.notEqual(H(s).quality.cameraArbiter?.reason,"hold-standby-first-baseline");
+  }
+ }
 });
 
 assert.equal(failures.length, 0, failures.join("\n"));

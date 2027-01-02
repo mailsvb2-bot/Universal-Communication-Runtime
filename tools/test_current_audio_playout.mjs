@@ -2,7 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import {readFileSync} from "node:fs";
-import {retainBaseAfterCurrentPlayoutRecovery,canArmOwnedSpeechRecovery,planOwnedSpeechRecovery,computeMediaBudget,stepArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
+import {retainBaseAfterCurrentPlayoutRecovery,canArmOwnedSpeechRecovery,canRetainStandbyPrimeBaseline,planOwnedSpeechRecovery,computeMediaBudget,stepArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
 const c=vm.createContext({});
 vm.runInContext(readFileSync(new URL("../crates/ucr-realtime-web/static/audio_playout_observer.js",import.meta.url),"utf8"),c);
 function fixture(){
@@ -40,6 +40,9 @@ test("historical impairment is a narrowly retained existing base, never a new ad
   currentPlayout:true,receiveExact:true,receiveLoss:0,remoteLoss:0,remoteFresh:true,remoteEcho:false,
   deliveryMeasured:true,deliveryRatio:1,strictWireOk:true,queueOrLossPressure:false,videoHealthy:true,uplinkProgress:true};
  assert.equal(retainBaseAfterCurrentPlayoutRecovery(args),true);
+ assert.equal(canArmOwnedSpeechRecovery({...args,receiveLoss:2/56}),true,"moderate local loss can arm a later measurement, never hold");
+ assert.equal(canArmOwnedSpeechRecovery({...args,receiveLoss:0.08}),false);
+ assert.equal(retainBaseAfterCurrentPlayoutRecovery({...args,receiveLoss:2/56}),false);
  for(const patch of [{ownedBase:false},{localVeto:false},{routeOk:false},{currentPlayout:false},{receiveExact:false},
   {receiveLoss:0.01},{remoteLoss:0.01},{remoteFresh:false},{remoteEcho:true},{deliveryMeasured:false},
   {deliveryRatio:0.97},{strictWireOk:false},{queueOrLossPressure:true},{videoHealthy:false},{uplinkProgress:false},
@@ -78,4 +81,16 @@ test("fast speech recovery only reopens the prior owned camera at paid 24k and p
   {remoteCurrent:false},{uplinkProgress:false},{queueOrLossPressure:true},{videoHealthy:false},
   {bwe:120000},{voiceReserveBps:null},{pausedBudget:computeMediaBudget({target:1})}])
    assert.equal(planOwnedSpeechRecovery({...args,...patch}),null,JSON.stringify(patch));
+});
+
+
+test("standby prime baseline cannot borrow retired measurements or create a camera",()=>{
+ const args={firstBaseline:true,ownedPrime:true,routeOk:true,elapsed:1000,authenticated:true,audioCounters:true,
+  receiveLoss:0.04,concealedRatio:0.035,remoteFresh:true,remoteLoss:0.04,blocked:false,
+  bwe:260000,voiceReserveBps:110000,overheadPerFrameBps:2560,cap:24000,fps:12};
+ assert.equal(canRetainStandbyPrimeBaseline(args),true);
+ for(const patch of [{firstBaseline:false},{ownedPrime:false},{routeOk:false},{elapsed:1501},{elapsed:119},
+  {authenticated:false},{audioCounters:false},{receiveLoss:null},{receiveLoss:.08},{concealedRatio:.10},
+  {remoteFresh:false},{remoteLoss:.08},{blocked:true},{bwe:120000},{voiceReserveBps:null},{voiceReserveBps:0},
+  {cap:88000},{fps:13},{cap:0},{fps:0}])assert.equal(canRetainStandbyPrimeBaseline({...args,...patch}),false,JSON.stringify(patch));
 });

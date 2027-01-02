@@ -694,11 +694,13 @@ export function evaluateLocalAudioHealth({
 // congestion, loss, user/device/route boundaries or the strict wire ledger.
 // A local concealment-only veto may be transient even when it interrupts
 // a more detailed, previously owned picture. Its eligibility is independent
-// of the rate that was applied, but any fast hold/return is strictly 24k.
+// of the rate that was applied. A moderate receive loss can arm an already
+// paused episode, but retention still requires zero current receive loss,
+// and any actual return requires two new clean windows and the wire ledger.
 export function canArmOwnedSpeechRecovery({ownedBase,localVeto,routeOk,
   currentPlayout,receiveExact,receiveLoss,remoteLoss,remoteFresh,remoteEcho,
   deliveryMeasured,deliveryRatio,strictWireOk,queueOrLossPressure,videoHealthy,uplinkProgress}){
-  return ownedBase===true&&localVeto===true&&routeOk===true&&currentPlayout===true&&receiveExact===true&&receiveLoss===0&&
+  return ownedBase===true&&localVeto===true&&routeOk===true&&currentPlayout===true&&receiveExact===true&&Number.isFinite(receiveLoss)&&receiveLoss>=0&&receiveLoss<0.08&&
     Number.isFinite(remoteLoss)&&remoteLoss>=0&&remoteLoss<0.01&&remoteFresh===true&&!remoteEcho&&
     deliveryMeasured===true&&Number.isFinite(deliveryRatio)&&deliveryRatio>=0.98&&strictWireOk===true&&
     !queueOrLossPressure&&videoHealthy===true&&uplinkProgress===true;
@@ -708,7 +710,27 @@ function currentShortPlayout(proof){
     Number.isFinite(proof.spanMs)&&proof.spanMs>=120&&Number.isFinite(proof.ageMs)&&proof.ageMs>=0&&proof.ageMs<=125;
 }
 export function retainBaseAfterCurrentPlayoutRecovery(gate){
-  return currentShortPlayout(gate.proof)&&canArmOwnedSpeechRecovery(gate);
+  return gate.receiveLoss===0&&currentShortPlayout(gate.proof)&&canArmOwnedSpeechRecovery(gate);
+}
+
+// A physically promoted standby has no comparable previous browser sample.
+// Only preserve its already applied, bounded prime through that first
+// baseline. Current authenticated progress and conservative voice wire
+// reservation are mandatory; no old-route measurement, new admission,
+// promotion or unknown/severe current speech is granted credit.
+export function canRetainStandbyPrimeBaseline({firstBaseline,ownedPrime,routeOk,elapsed,authenticated,
+    audioCounters,receiveLoss,concealedRatio,remoteFresh,remoteLoss,blocked,
+    bwe,voiceReserveBps,overheadPerFrameBps,cap,fps}){
+  if(firstBaseline!==true||ownedPrime!==true||routeOk!==true||authenticated!==true||audioCounters!==true||blocked||
+     !Number.isFinite(elapsed)||elapsed<120||elapsed>1500||
+     !Number.isFinite(receiveLoss)||receiveLoss<0||receiveLoss>=0.08||
+     !Number.isFinite(concealedRatio)||concealedRatio<0||concealedRatio>=0.10||
+     remoteFresh!==true||!Number.isFinite(remoteLoss)||remoteLoss<0||remoteLoss>=0.08||
+     !Number.isFinite(voiceReserveBps)||voiceReserveBps<=0||
+     !Number.isFinite(cap)||cap<=0||cap>STARTUP_CAMERA_BPS||
+     !Number.isFinite(fps)||fps<=0||fps>STARTUP_MOTION_FPS)return false;
+  return createCameraWireBudget({bwe,voiceReserveBps,overheadPerFrameBps})
+    .ledger(WIRE_ADMIT_SHARE,cap,fps).fits;
 }
 
 // Re-enter only the explicitly fenced previous sender after a proved

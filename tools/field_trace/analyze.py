@@ -117,7 +117,7 @@ def _camera_window(rows, start, end):
     result = {"observedWindowMs": round(end-start, 3), "cameraDecisions": [], "omittedDecisions": 0,
               "frameRequests": [], "omittedFrameRequests": 0, "playoutRetentionEvidence": [],
               "omittedPlayoutRetention": 0, "fastSpeechRecoveryEvidence": [],
-              "omittedFastSpeechRecovery": 0, "mediaObservations": {}, "routeFrameProvenance": False}
+              "omittedFastSpeechRecovery": 0, "standbyPrimeEvidence": [], "omittedStandbyPrime": 0, "mediaObservations": {}, "routeFrameProvenance": False}
     route_observation = None
     for row in rows:
         event, values, elapsed = row["event"], row["values"], row["elapsedMs"]
@@ -150,6 +150,13 @@ def _camera_window(rows, start, end):
             else:
                 result["omittedDecisions"] += 1
             route_observation = None
+        elif event == "standbyPrimeMeasurement":
+            if len(result["standbyPrimeEvidence"]) < 4:
+                result["standbyPrimeEvidence"].append({"atMs": relative, **{key: values.get(key) for key in
+                    ("ready", "active", "routeAlive", "duration", "measured", "loss", "ratio", "concealment",
+                     "blocked", "bwe", "wire", "cap", "fps", "remoteHealthy")}})
+            else:
+                result["omittedStandbyPrime"] += 1
         elif event == "currentPlayoutRetention":
             if len(result["playoutRetentionEvidence"]) < 32:
                 result["playoutRetentionEvidence"].append({"atMs": relative, **{key: values.get(key) for key in

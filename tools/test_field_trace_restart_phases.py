@@ -59,6 +59,8 @@ class RestartPhaseTests(unittest.TestCase):
         add("fixture-mark", 100, dict(mark, stage="before"))
         add("routeContext", 150, {"routeAlive":False,"physicalConnected":True,"pairOk":False,"pairChanged":False,"iceState":"connected","dtlsState":"connected","pairState":"in-progress","reason":"route-owner"})
         add("cameraDecision", 160, {"tier": 0, "reason": "route-owner", "action": "drop", "mode": "TUNNEL_HOLD", "baseVeto":"decision-context", "cameraContextReasonMask": 4, "cameraContinuityMask": 9, "bwe": 120000})
+        add("standbyPrimeMeasurement", 185, {"ready": True, "active": True, "routeAlive": True,
+            "duration": 1000, "ratio": 0.03, "loss": 0.04, "cap": 24000, "fps": 12, "secret": "not exported"})
         add("currentPlayoutRetention", 190, {"ready": True, "measured": True, "attempts": 2, "duration": 200,
             "concealment": 22.71, "routeAlive": True, "publisherCurrent": True, "wireFits": True, "secret": "not exported"})
         add("fastSpeechRecoveryDecision", 195, {"ready": True, "measured": True, "attempts": 2, "duration": 200,
@@ -73,6 +75,10 @@ class RestartPhaseTests(unittest.TestCase):
         result = summarize_camera_transition(rows)[0]
         self.assertTrue(result["verifiedMarkerObserved"])
         self.assertEqual(result["observedWindowMs"], 400)
+        prime = result["standbyPrimeEvidence"][0]
+        self.assertTrue(prime["ready"])
+        self.assertEqual(prime["cap"], 24000)
+        self.assertNotIn("secret", prime)
         retained = result["playoutRetentionEvidence"][0]
         self.assertEqual(retained["atMs"], 90)
         self.assertTrue(retained["ready"])

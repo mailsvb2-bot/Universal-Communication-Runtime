@@ -2665,6 +2665,7 @@ function ucrStartNativeRtpHealth(pc){
   let tcpPause=null;
   let floorPause=null,constrainedFloorOwner=null,verifiedReceiptHoldRepair=null,canonicalReturnSince=0,canonicalWireLowSince=0,canonicalWireLowTicks=0,verificationBoundActive=false,canonicalOwnerSender=null,canonicalOwnerTrack=null,canonicalLastVeto=null,lowDeliveryTicks=0,highReceiveLossTicks=0;
   let startupPrimeAt=0,startupPrimeSealed=0,startupPrimeObserved=false;
+  let standbyPrimeBaseline=null;
   const mediaApplier=new mediaArbiter.MediaApplier();
   const frameRecoveryState={lastAt:0,count:0,lastReason:null};
   const boundedCamera=mediaArbiter.BOUNDED_CAMERA_GEOMETRY;
@@ -4557,6 +4558,46 @@ function ucrStartNativeRtpHealth(pc){
       videoHealthy:videoLossCap===4&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.05,
       uplinkProgress:!!prev&&cur.aOut>prev.aOut&&cur.sealedAudioBytes>prev.sealedAudioBytes,
     };
+    // The first comparison after a physical peer promotion has no prior
+    // sender/counter window by construction. Do not equate that absence with
+    // a changed active sender. Retain the exact already applied new-leg prime
+    // only when the current authenticated baseline pays its actual wire cost.
+    if(standbyPrimeBaseline&&prev===null&&quality===null){
+      const baseline=standbyPrimeBaseline;standbyPrimeBaseline=null;
+      const encodings=canonicalLiveSender?.getParameters()?.encodings;
+      const encoding=encodings?.length===1?encodings[0]:null;
+      const elapsed=now-baseline.at,bytes=cur.sealedAudioBytes-baseline.audioBytes;
+      const measured=elapsed>0&&Number.isSafeInteger(cur.aOut)&&cur.aOut>0&&bytes>0?
+        Math.ceil((bytes+cur.aOut*transportHeaderBytes)*8000/elapsed):null;
+      const observedLoss=cur.aIn>0&&Number.isInteger(cur.aLost)&&cur.aLost>=0?cur.aLost/(cur.aIn+cur.aLost):null;
+      const observedConcealment=cur.neteq.samples>0&&Number.isFinite(cur.aConcealed)?cur.aConcealed/cur.neteq.samples:null;
+      // Selecting the first pair initializes the parameter epoch once. A
+      // real subsequent route change, gather or intent change cannot qualify.
+      const firstPairBound=baseline.pair===null?selectedPairId!==null&&!health.pairChanged&&parameterEpoch===baseline.epoch+1:
+        baseline.pair===selectedPairId&&baseline.epoch===parameterEpoch;
+      const baselineGate={firstBaseline:true,ownedPrime:cameraTrackOwned&&canonicalFlowing&&
+        startupPrimeObserved&&canonicalLiveSender===baseline.sender&&canonicalTrack===baseline.track&&
+        baseline.gather===currentGather()&&firstPairBound&&startupPrimeAt===baseline.at&&
+        encoding?.active!==false&&!!encoding&&directMedia&&!screenSender&&!document.hidden&&!cameraDirty,
+        routeOk:routeContext.physicalConnected&&cur.pair==="succeeded"&&!pc.__ucrTunnelHold,
+        elapsed,authenticated:cur.oA>baseline.openedAudio&&bytes>0&&cur.sealedVideo>startupPrimeSealed,
+        audioCounters:!!cur.audioSender&&!!cur.audioReceiver&&cur.neteq.outputAvailable===true&&cur.neteq.jbEmitted>0,
+        receiveLoss:observedLoss,concealedRatio:observedConcealment,
+        remoteFresh:cur.aRemoteFresh&&Number.isFinite(cur.aRemoteAgeMs)&&cur.aRemoteAgeMs<=1500&&!canonicalEcho,
+        remoteLoss:canonicalLoss,blocked:health.audio.queuePressure||health.audio.lossPressure||health.quality.transformPressure||
+          cur.videoCpuLimited||videoLossCap<1||outboundLevel>=4||cur.sendQueue&&cur.sendQueue.state!=="normal"||
+          canonicalDeliveryMeasured&&canonicalDeliveryRatio<0.92||
+          receipt?.latestDirectional&&receipt.latestDirectional.fraction/256>=0.08||
+          receipt?.downlinkCongestion&&(receipt.downlinkCongestion.queueDelayMs>=40||receipt.downlinkCongestion.lossFraction/256>=0.08),
+        bwe,voiceReserveBps:measured>0?Math.max(measured,cameraVoiceReserve(voiceCap)):null,
+        overheadPerFrameBps:2*8*Math.max(160,health.voice.overheadBytes??160),cap:encoding?.maxBitrate,fps:encoding?.maxFramerate};
+      const standbyBaselineHold=mediaArbiter.canRetainStandbyPrimeBaseline(baselineGate);
+      if(standbyBaselineHold){
+        health.quality.cameraArbiter={mode:mediaArbiter.Mode.BASE,reason:"hold-standby-first-baseline"};
+        health.quality.videoCapBps=encoding.maxBitrate;health.quality.videoFps=encoding.maxFramerate;
+        return;
+      }
+    }
     const fastPlayoutHold=mediaArbiter.retainBaseAfterCurrentPlayoutRecovery(currentPlayoutGate);
     const existingBasePicture=fastPlayoutHold||mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBase||startupConcealmentBase||decisionContextHold;
     const sendPressure=!!cur.sendQueue&&cur.sendQueue.state!=="normal";
@@ -5636,7 +5677,7 @@ function ucrStartNativeRtpHealth(pc){
     // An explicit camera-off intent invalidates the previously retained
     // picture evidence even if it is switched on again between polls.
     if(!canSendCamera()){
-      floorPause=null;constrainedFloorOwner=null;
+      floorPause=null;constrainedFloorOwner=null;standbyPrimeBaseline=null;
       // A user-off transition retires the handover's prior camera identity,
       // even if the same track is enabled again before the next health poll.
       if(restarting&&restartCameraGuard?.attempt!==restarting)
@@ -5654,7 +5695,7 @@ function ucrStartNativeRtpHealth(pc){
     const paused=document.hidden||!!pc.__ucrTunnelHold;
     const restore=(resumeCamera||!!fastReturn)&&!paused&&!pauseFor;
     if(!paused&&!pauseFor)resumeCamera=false;
-    if(primeStartup){startupBorderlineHold=null;startupPrimedTrack=startupPrimedSender=null;health.quality.latePrimedMotion=false;startupVideoReports=startupVideoReportAt=startupVideoProgressAt=startupPrimeAt=startupPrimeSealed=0;startupPrimeObserved=false;}
+    if(primeStartup){startupBorderlineHold=null;startupPrimedTrack=startupPrimedSender=null;health.quality.latePrimedMotion=false;startupVideoReports=startupVideoReportAt=startupVideoProgressAt=startupPrimeAt=startupPrimeSealed=0;startupPrimeObserved=false;standbyPrimeBaseline=null;}
     const run=(async()=>{
       let bounded=false;
       for(const sender of pc.getSenders()){
@@ -5721,6 +5762,8 @@ function ucrStartNativeRtpHealth(pc){
           if(primeStartup&&on&&owned()&&sender.track===track){
             startupPrimedTrack=track;startupPrimedSender=sender;startupPrimeAt=Date.now();
             startupPrimeSealed=Number(window.__ucrNativeRtpE2ee?.sealedVideo)||0;
+            if(pc.__ucrStandbyFirstPicture)standbyPrimeBaseline={sender,track,gather:currentGather(),epoch:parameterEpoch,pair:selectedPairId,at:startupPrimeAt,
+              audioBytes:Number(window.__ucrNativeRtpE2ee?.sealedAudioBytes)||0,openedAudio:Number(window.__ucrNativeRtpE2ee?.openedAudio)||0};
           }
         }catch(_){if(owned()){health.quality.failures++;if(fastReturn)cameraDirty=true;}}
       }
