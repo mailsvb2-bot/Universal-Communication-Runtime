@@ -61,3 +61,36 @@ test("rejected async actuator releases pending recovery reservation without cool
  await Promise.resolve();await Promise.resolve();
  assert.equal(state.lastAt,1200);
 });
+
+test("camera resume falls back to the existing publisher PLI owner only without a local actuator",()=>{
+ const track={kind:"video",enabled:true,readyState:"live"},state={};let requests=0;
+ const sender={track};const requestPublisher=()=>{requests++;return true;};
+ assert.equal(requestFrameRecovery({state,now:1000,senders:[sender],requestPublisher,minIntervalMs:250}).requested,true);
+ assert.equal(state.lastAt,1000);assert.equal(requests,1);
+ assert.equal(requestFrameRecovery({state,now:1249,senders:[sender],requestPublisher,minIntervalMs:250}).requested,false);
+ const local={track,transform:{generateKeyFrame(){}}};
+ assert.equal(requestFrameRecovery({state,now:1250,senders:[local],requestPublisher,minIntervalMs:250}).requested,true);
+ assert.equal(requests,1,"native generation and server fallback are not duplicated");
+ const absent={};assert.equal(requestFrameRecovery({state:absent,now:2000,senders:[sender],requestPublisher:()=>false}).requested,false);
+ assert.equal(absent.lastAt,undefined);
+});
+
+test("publisher camera PLI hint is fenced to an active encrypted exact sender and current channel",()=>{
+ const begin=src.indexOf('const E2EE_OWN_CAMERA_KEYFRAME_BYTES='),end=src.indexOf('window.ucrRequestRemoteVideoKeyframe=',begin);
+ assert.ok(begin>=0&&end>begin);
+ const sent=[],track={kind:"video",enabled:true,readyState:"live"};
+ const channel={readyState:"open",send(bytes){sent.push(new TextDecoder().decode(bytes));}};
+ const sender={track,getParameters:()=>({encodings:[{active:true}]})};
+ const pc={connectionState:"connected",__ucrUnorderedChannel:channel,getSenders:()=>[sender]};
+ const c={TextEncoder,peer:pc,sessionActive:true,mediaActive:true,e2eeAdapterReady:true,ucrNativeRtpMode:true,e2eeChannelV2:channel,pc,sender};
+ vm.runInNewContext(src.slice(begin,end),c);
+ assert.equal(c.ucrRequestOwnCameraKeyframe(pc,sender),true);assert.deepEqual(sent,["UCRKFOWN"]);
+ for(const key of ["sessionActive","mediaActive","e2eeAdapterReady","ucrNativeRtpMode"]){
+  c[key]=false;assert.equal(c.ucrRequestOwnCameraKeyframe(pc,sender),false,key);c[key]=true;
+ }
+ c.peer={};assert.equal(c.ucrRequestOwnCameraKeyframe(pc,sender),false);c.peer=pc;
+ c.e2eeChannelV2={...channel};assert.equal(c.ucrRequestOwnCameraKeyframe(pc,sender),false);c.e2eeChannelV2=channel;
+ sender.__ucrScreen=true;assert.equal(c.ucrRequestOwnCameraKeyframe(pc,sender),false);sender.__ucrScreen=false;
+ sender.getParameters=()=>({encodings:[{active:false}]});assert.equal(c.ucrRequestOwnCameraKeyframe(pc,sender),false);
+ assert.equal(sent.length,1);
+});

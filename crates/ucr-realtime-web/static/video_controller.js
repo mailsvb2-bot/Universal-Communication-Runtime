@@ -96,6 +96,7 @@ export function buildScreenEncodingSpec(screenVerdict, { pauseFor = false } = {}
 export function requestFrameRecovery({
   senders = [],
   hwPipeline = null,
+  requestPublisher = null,
   now = Date.now(),
   state = null,
   minIntervalMs = 2500,
@@ -132,6 +133,11 @@ export function requestFrameRecovery({
     if(!track||track.kind!=="video"||!track.enabled||track.readyState==="ended")continue;
     if(typeof sender.transform?.generateKeyFrame==="function")invoke(()=>sender.transform.generateKeyFrame());
   }
+  // Chromium's createEncodedStreams() exposes no generateKeyFrame method.
+  // A committed camera resume can use the existing server PLI owner instead
+  // of waiting for the periodic encoder reference. Never duplicate a local
+  // actuator attempt; the callback must verify the exact active camera.
+  if(sendersNotified===0 && typeof requestPublisher==="function")invoke(requestPublisher);
   const commit=()=>{
     if(!state)return;
     state.lastAt=now;state.count=(state.count||0)+1;state.lastReason=reason;

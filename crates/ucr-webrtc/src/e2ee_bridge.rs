@@ -1686,6 +1686,12 @@ async fn create_unordered_channel(
             }
             // Exactly the 8-byte hint, never a prefix of a media chunk: a v2
             // chunk is always longer than its 25-byte header.
+            if message.data.as_ref() == WEBRTC_E2EE_OWN_CAMERA_KEYFRAME.as_slice() {
+                if let Some(peer) = peer.upgrade() {
+                    crate::rtp_forward::request_own_camera_keyframe(&session_id, &peer).await;
+                }
+                return;
+            }
             if message.data.as_ref() == WEBRTC_E2EE_KEYFRAME_REQUEST.as_slice() {
                 E2EE_RECEIVER_KEYFRAME_REQUESTS.fetch_add(1, Ordering::Relaxed);
                 subscriber_wants_keyframe.store(true, Ordering::SeqCst);
@@ -1827,6 +1833,7 @@ pub const WEBRTC_E2EE_UNORDERED_DATA_CHANNEL_LABEL: &str = "ucr.e2ee.media.v2";
 /// so reassembly rejects it instead of treating it as ciphertext. The
 /// publisher's browser turns it into the existing local encoder keyframe bit.
 pub const WEBRTC_E2EE_KEYFRAME_REQUEST: &[u8; 8] = b"UCRKFRQ1";
+const WEBRTC_E2EE_OWN_CAMERA_KEYFRAME: &[u8; 8] = b"UCRKFOWN";
 const WEBRTC_E2EE_CHUNK_MAGIC_V2: &[u8; 8] = b"UCRCHK02";
 const WEBRTC_E2EE_CHUNK_HEADER_BYTES_V2: usize = 25;
 const WEBRTC_E2EE_CHUNK_PAYLOAD_BYTES_V2: usize =

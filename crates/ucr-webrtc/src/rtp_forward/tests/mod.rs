@@ -2116,10 +2116,25 @@ async fn stale_subscriber_keyframe_requests_do_not_follow_replacement_routes() {
     assert_ne!(stamp(&screen_publisher.next_screen_pli_ms), 0);
     assert_eq!(stamp(&screen_publisher.next_pli_ms), 0);
 
+    // A camera publisher uses only its own current peer and route, never
+    // another session or a screen lane. The same PLI throttle is shared.
+    camera_publisher.next_pli_ms.store(0, Ordering::Relaxed);
+    request_own_camera_keyframe(&camera, &old_peer).await;
+    assert_eq!(stamp(&camera_publisher.next_pli_ms), 0);
+    request_own_camera_keyframe(&screen, &source_peer).await;
+    assert_eq!(stamp(&screen_publisher.next_pli_ms), 0);
+    request_own_camera_keyframe(&camera, &source_peer).await;
+    let own_stamp = stamp(&camera_publisher.next_pli_ms);
+    assert_ne!(own_stamp, 0);
+    request_subscriber_keyframe(&viewer, &new_peer).await;
+    assert_eq!(stamp(&camera_publisher.next_pli_ms), own_stamp);
+
     // A live peer cannot act on a revoked camera route either.
     set_rtp_routes(&camera, None, None, None, Some(charge));
     camera_publisher.next_pli_ms.store(0, Ordering::Relaxed);
     request_subscriber_keyframe(&viewer, &new_peer).await;
+    assert_eq!(stamp(&camera_publisher.next_pli_ms), 0);
+    request_own_camera_keyframe(&camera, &source_peer).await;
     assert_eq!(stamp(&camera_publisher.next_pli_ms), 0);
     {
         let mut hub = HUB.lock().unwrap();

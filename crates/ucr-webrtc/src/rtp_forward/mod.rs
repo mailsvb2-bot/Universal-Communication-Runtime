@@ -2389,6 +2389,27 @@ async fn request_keyframe(publisher: &RtpEndpoint, kind: RtpRouteKind) -> bool {
     }
 }
 
+// A publisher can request a reference only for its own currently admitted
+// camera. Reuse the exact canonical route and the existing per-publisher PLI
+// reservation; this is neither media admission nor a subscriber request.
+pub(crate) async fn request_own_camera_keyframe(session: &SessionId, peer: &RTCPeerConnection) {
+    let source = key(session);
+    let owner = HUB.lock().ok().and_then(|hub| {
+        hub.get(&source)
+            .filter(|endpoint| std::ptr::eq(endpoint.peer.as_ptr(), peer))
+            .cloned()
+    });
+    let Some(owner) = owner else {
+        return;
+    };
+    if resolve_routes(session, RtpRouteKind::Video)
+        .iter()
+        .any(|(id, recipient)| route_allowed(&source, &owner, id, recipient, RtpRouteKind::Video))
+    {
+        request_keyframe(&owner, RtpRouteKind::Video).await;
+    }
+}
+
 pub(crate) async fn request_subscriber_keyframe(session: &SessionId, peer: &RTCPeerConnection) {
     let subscriber = key(session);
     let recipient = HUB.lock().ok().and_then(|hub| {

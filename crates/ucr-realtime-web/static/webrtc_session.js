@@ -1378,6 +1378,17 @@ function noteE2eeKeyframeRequest(){
 // of freezing until its periodic keyframe. 8 public bytes, no keys or ids;
 // at most one per 250 ms, matching the server's per-publisher throttle.
 const E2EE_KEYFRAME_REQUEST_BYTES=new TextEncoder().encode("UCRKFRQ1");
+const E2EE_OWN_CAMERA_KEYFRAME_BYTES=new TextEncoder().encode("UCRKFOWN");
+function ucrRequestOwnCameraKeyframe(pc,sender){
+  const channel=pc?.__ucrUnorderedChannel,track=sender?.track;
+  if(!ucrNativeRtpMode||peer!==pc||!sessionActive||!mediaActive||!e2eeAdapterReady||
+     pc.connectionState!=="connected"||channel!==e2eeChannelV2||channel?.readyState!=="open"||
+     !track||track.kind!=="video"||!track.enabled||track.readyState!=="live"||sender.__ucrScreen||
+     !pc.getSenders().includes(sender)||!sender.getParameters()?.encodings?.some(e=>e.active!==false))return false;
+  try{channel.send(E2EE_OWN_CAMERA_KEYFRAME_BYTES);return true;}
+  catch(_){return false;}
+}
+
 window.ucrRequestRemoteVideoKeyframe=(reason,pictureProof)=>{
   const channel=e2eeChannelV2;
   if(!channel||channel.readyState!=="open")return false;
@@ -1473,6 +1484,7 @@ function attachUnorderedE2eeDataChannel(channel){
     channel.close();return;
   }
   e2eeChannelV2=channel;
+  if(peer)peer.__ucrUnorderedChannel=channel;
   channel.binaryType="arraybuffer";
   channel.onopen=()=>{
     if(e2eeChannelV2!==channel)return;
@@ -5772,7 +5784,8 @@ function ucrStartNativeRtpHealth(pc){
         if(rural)requestRuralKey(now);
         if(quality===0&&target>=1&&budget.camera.active&&canonicalLiveSender){
           mediaArbiter.requestFrameRecovery({
-            senders:[canonicalLiveSender],hwPipeline,now,state:frameRecoveryState,minIntervalMs:2500,reason:"camera-resume"
+            senders:[canonicalLiveSender],hwPipeline,requestPublisher:()=>ucrRequestOwnCameraKeyframe(pc,canonicalLiveSender),
+            now,state:frameRecoveryState,minIntervalMs:2500,reason:"camera-resume"
           });
         }
         const prevSlideMode=Boolean(health.quality.slideMode);
@@ -5882,7 +5895,8 @@ function ucrStartNativeRtpHealth(pc){
               }
               const hwPipeline=window.UcrWebCodecs?.HardwareVideoPipeline?.forCamera?.(track);
               mediaArbiter.requestFrameRecovery({
-                senders:[sender],hwPipeline,now:Date.now(),state:frameRecoveryState,minIntervalMs:fastReturn?250:2500,reason:"camera-resume"
+                senders:[sender],hwPipeline,requestPublisher:()=>ucrRequestOwnCameraKeyframe(pc,sender),
+                now:Date.now(),state:frameRecoveryState,minIntervalMs:fastReturn?250:2500,reason:"camera-resume"
               });
             }
           }

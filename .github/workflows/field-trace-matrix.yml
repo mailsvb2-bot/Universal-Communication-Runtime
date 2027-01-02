@@ -120,6 +120,7 @@ jobs:
           command -v certutil
           ESBUILD="$RUNNER_TEMP/trace-deps/node_modules/.bin/esbuild"
           if [[ "$TRACE_SHARD" == standby ]]; then
+            UCR_FIELD_TRACE_SOURCE_SHA="$GITHUB_SHA" UCR_FIELD_TRACE_NATIVE_ESBUILD="$ESBUILD" cargo test --locked -p ucr-webrtc --features experimental-native-rtp,field-trace --lib stale_subscriber_keyframe_requests_do_not_follow_replacement_routes -- --nocapture
             python3 -m tools.field_trace.standby_probe --directory "$RUNNER_TEMP/trace-standby" --sha "$GITHUB_SHA" --esbuild "$ESBUILD" --suite
           elif [[ "$TRACE_SHARD" == udp-5-180-2 ]]; then
             python3 -m tools.field_trace.matrix --directory "$RUNNER_TEMP/trace-$TRACE_SHARD" --profile "$TRACE_SHARD" --sha "$GITHUB_SHA" --esbuild "$ESBUILD"
