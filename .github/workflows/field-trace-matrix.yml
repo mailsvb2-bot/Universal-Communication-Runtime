@@ -113,7 +113,7 @@ jobs:
         run: |
           set -euo pipefail
           export PYTHONPATH="$RUNNER_TEMP/driver"
-          node --experimental-strip-types --test tools/test_native_media_owner.mjs tools/test_native_mic_owner.mjs tools/test_peer_stats_reader.mjs tools/test_single_owner_media_control.mjs tools/test_first_party_media_recovery.mjs tools/test_ice_restart_verification_r7.mjs tools/test_standby_transport.mjs tools/test_camera_arbiter_stage1.mjs
+          node --experimental-strip-types --test tools/test_native_media_owner.mjs tools/test_native_mic_owner.mjs tools/test_peer_stats_reader.mjs tools/test_voice_packetization.mjs tools/test_single_owner_media_control.mjs tools/test_first_party_media_recovery.mjs tools/test_ice_restart_verification_r7.mjs tools/test_standby_transport.mjs tools/test_camera_arbiter_stage1.mjs
           python3 -m unittest tools.test_field_trace_recovery_gate tools.test_field_trace_matrix tools.test_rtp_turn_handover
           export LD_LIBRARY_PATH="$RUNNER_TEMP/turn/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           command -v turnserver

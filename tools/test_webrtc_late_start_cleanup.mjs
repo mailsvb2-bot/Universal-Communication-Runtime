@@ -66,6 +66,7 @@ function section(begin,end){
   return source.slice(from,to);
 }
 const functions=[
+  section("let microphoneBinding=null;","let token="),
   section("function ucrVoiceAudioSection(","function ucrVoicePtimeSdp("),
   "let ucrNativeRtpMode=false;",
   section("function ucrOfferUsesNativeRtp(","function ucrNativeRtpEndpoint("),
@@ -184,7 +185,7 @@ async function exerciseNegotiation({failAt=null,replace=false,rotateToken=false,
       context.mediaCaptureGeneration++;
     },
     RTCPeerConnection:class {
-      constructor(config){this.config=config;this.connectionState="connecting";createdPeer=this;}
+      constructor(config){this.config=config;this.connectionState="connecting";this.signalingState="stable";createdPeer=this;}
       getConfiguration(){return this.config;}
       async setRemoteDescription(){
         if(replace){
@@ -364,7 +365,7 @@ async function exerciseIceOwnership({replace=false,rotatedOffer=false,missingMed
   const pendingRestart=new Promise(resolve=>{resolveRestart=resolve;});
   const calls=[];
   const pc={
-    connectionState:"connected",localDescription:null,
+    connectionState:"connected",signalingState:"stable",localDescription:null,
     setConfiguration(config){this.config=config;configured++;},
     getConfiguration(){return this.config;},
     async setRemoteDescription(){remoteDescriptions++;},

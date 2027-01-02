@@ -50,7 +50,7 @@ await check("Opus FEC and DTX follow the negotiated payload and preserve video",
 });
 
 await check("Field: direct native RTP negotiates continuous Opus cadence without disabling FEC",async()=>{
-  const c={mediaArbiter};vm.runInNewContext(voiceSrc+"\nthis.p=ucrOpusProtection;this.apply=ucrApplyVoicePtime;",c);
+  const c={mediaArbiter,setTimeout,clearTimeout};vm.runInNewContext(voiceSrc+"\nthis.p=ucrOpusProtection;this.apply=ucrApplyVoicePtime;",c);
   const remote=c.p(OFFER,true);
   assert.match(remote,/a=fmtp:111 .*useinbandfec=1;usedtx=0/);
   assert.equal(remote.split("m=video")[1],OFFER.split("m=video")[1]);
@@ -183,6 +183,42 @@ await check("failed re-answer rolls back and keeps the previous duration",async(
   assert.equal(st.ptime(),20);
   assert.ok(health(st).voice.failures>=1);
 });
+await check("hung local SDP releases policy wait but keeps physical ownership and blocks server restart",async()=>{
+  const timers=new Map();let seq=0,finish,remoteWrites=0,serverCalls=0;
+  const pc={connectionState:"connected",signalingState:"stable",remoteDescription:{type:"offer",sdp:OFFER},
+    localDescription:{type:"answer",sdp:OFFER},
+    setRemoteDescription(d){remoteWrites++;return new Promise(resolve=>{finish=()=>{
+      this.remoteDescription=d;this.signalingState="have-remote-offer";resolve();
+    };});},
+    async createAnswer(){return {type:"answer",sdp:OFFER};},
+    async setLocalDescription(){this.signalingState="stable";}
+  };
+  const ctx={mediaArbiter,peer:pc,sessionActive:true,mediaActive:true,navigator:{onLine:true},
+    mediaCaptureGeneration:1,restarting:false,webrtcRetryTimer:null,
+    startWebRtc:{offerId:"A".repeat(43),offerOwner:{offerId:"A".repeat(43),claims:{},token:"fixture"}},
+    ui:{webrtcState:{},state:{}},api:async()=>{serverCalls++;throw Error("unexpected server request");},
+    setTimeout(fn){const id=++seq;timers.set(id,fn);return id;},clearTimeout:id=>timers.delete(id)};
+  const restart=section("async function restartIce(){","async function recoverWebRtc(){");
+  vm.runInNewContext(voiceSrc+restart+"\nthis.apply=ucrApplyVoicePtime;this.restart=restartIce;",ctx);
+  const local=ctx.apply(pc,60);
+  assert.equal(remoteWrites,1);
+  assert.ok(pc.__ucrVoiceReneg);
+  for(const fire of [...timers.values()])fire();
+  assert.equal(await local,false);
+  assert.ok(pc.__ucrVoiceReneg,"deadline never releases a pending browser SDP mutation");
+  assert.equal(await ctx.apply(pc,40),false);
+  assert.equal(remoteWrites,1);
+  const ice=ctx.restart();
+  for(const fire of [...timers.values()])fire();
+  await assert.rejects(ice,/Local voice SDP operation has not settled/);
+  assert.equal(serverCalls,0,"server offer must not change before local SDP lease is settled");
+  assert.equal(ctx.restarting,false);
+  const lease=pc.__ucrVoiceReneg;
+  finish();
+  await lease;
+  assert.equal(pc.__ucrVoiceReneg,null);
+  assert.equal(pc.signalingState,"stable");
+});
 await check("NetEq and transform windows in diagnostics",async()=>{
   const st=harness();
   await st.step(3,s=>{s.concealed+=4800;s.removed+=960;});
@@ -212,8 +248,9 @@ await check("receiver telemetry distinguishes synthetic silence, flat output and
   assert.equal(st.ptime(),20,"receive-side loss and stale windows alone cannot change outgoing packetization");
 });
 await check("ICE restart and peer rebuild keep the chosen duration",async()=>{
-  const restart=section("ICE restart refreshed canonical TURN configuration","const answer=await pc.createAnswer();");
-  assert.match(restart,/await pc\.__ucrVoiceReneg/,"restart awaits an in-flight local re-answer");
+  const restart=section("async function restartIce(){","const answer=await pc.createAnswer();");
+  assert.match(restart,/await ucrAwaitVoiceRenegotiation\(pc\)/,"restart awaits an in-flight local re-answer");
+  assert.ok(restart.indexOf("await ucrAwaitVoiceRenegotiation(pc)")<restart.indexOf('api("/v1/realtime/webrtc/restart"'),"wait before server offer rotates");
   assert.match(restart,/ucrVoicePtimeSdp\(offer\.sdp,voicePtime\)/);
   const start=section('ucrSetMediaActivationStage("SDP_ICE_NEGOTIATION");','ensureOwnedPeer();');
   assert.match(start,/ucrVoiceCarriedPtime\(\)/,"a rebuilt peer of the same session starts with the carried duration");

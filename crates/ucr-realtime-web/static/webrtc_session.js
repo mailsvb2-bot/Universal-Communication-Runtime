@@ -1836,9 +1836,23 @@ function ucrPathRecoveryState(){
     ucrPathRecoveryCarry={session,lastAt:0,backoffMs:45000,healthySince:0,requests:0,earlyAt:0};
   return ucrPathRecoveryCarry;
 }
+// A browser SDP operation cannot be cancelled by racing its Promise. Keep
+// its exact peer lease until it really settles, but release dependent policy
+// timers on deadline. Never send a new server offer while it remains pending.
+async function ucrAwaitVoiceRenegotiation(pc,deadlineMs=500){
+  const operation=pc.__ucrVoiceReneg;
+  if(!operation)return {settled:true,ok:true};
+  let timer;
+  try{
+    return await Promise.race([
+      operation.then(()=>({settled:true,ok:true}),error=>({settled:true,ok:false,error})),
+      new Promise(resolve=>{timer=setTimeout(()=>resolve({settled:false,ok:false}),deadlineMs);}),
+    ]);
+  }finally{clearTimeout(timer);}
+}
 // Local re-answer of the CURRENT remote offer with another a=ptime. Single
-// in-flight operation per peer; an ICE restart awaits it before applying a
-// server offer. Failure rolls back and keeps the previous duration.
+// in-flight operation per peer. Failure rolls back; a deadline does not
+// authorize a second SDP operation on this physical peer.
 async function ucrApplyVoicePtime(pc,ptime){
   if(pc.signalingState!=="stable"||pc.remoteDescription?.type!=="offer"||!pc.localDescription||pc.__ucrVoiceReneg)return false;
   const current=pc.remoteDescription.sdp,sdp=ucrVoicePtimeSdp(current,ptime);
@@ -1854,9 +1868,11 @@ async function ucrApplyVoicePtime(pc,ptime){
     }
   })();
   pc.__ucrVoiceReneg=run;
-  try{await run;}
-  finally{if(pc.__ucrVoiceReneg===run)pc.__ucrVoiceReneg=null;}
-  return ucrVoicePtimeOf(pc.remoteDescription?.sdp)===ptime;
+  const release=()=>{if(pc.__ucrVoiceReneg===run)pc.__ucrVoiceReneg=null;};
+  void run.then(release,release);
+  const completed=await ucrAwaitVoiceRenegotiation(pc);
+  if(completed.settled&&!completed.ok)throw completed.error;
+  return completed.settled&&completed.ok&&ucrVoicePtimeOf(pc.remoteDescription?.sdp)===ptime;
 }
 // A cumulative inbound RTP counter is meaningful only across the same
 // explicitly identified stats generation. Old engines that do not identify
@@ -5968,6 +5984,10 @@ function ucrStartNativeRtpHealth(pc){
     ucrApplyVoicePtime(pc,target).then(applied=>{
       if(!applied||!owned()){
         if(!applied){
+          if(owned()&&pc.__ucrVoiceReneg){
+            health.voice.failures++;
+            ucrRecordDiagnostic("Voice SDP deadline; pending operation retains peer ownership","media");
+          }
           if(reason==="shared-video-budget")voice.shareUnsupported=true;
           voice.retryAt=now+30000;
         }
@@ -9308,6 +9328,17 @@ async function restartIce(){
     if(webrtcRetryTimer){clearTimeout(webrtcRetryTimer);webrtcRetryTimer=null;}
     ui.webrtcState.textContent="ICE restart";
     if(ui.state)ui.state.textContent="Reconnecting";
+    // Drain the local offer BEFORE mutating the server's canonical SDP fence.
+    // On a hung browser operation the recovery controller must decide whether
+    // to retain live media or retire the physical peer; never overlap offers.
+    if(pc.__ucrVoiceReneg){
+      const voice=await ucrAwaitVoiceRenegotiation(pc);
+      ensureCurrent();
+      if(!voice.settled)
+        throw new Error("Local voice SDP operation has not settled");
+    }
+    if(pc.signalingState!=="stable")
+      throw new Error("Local SDP signaling is not stable");
     const response=await api("/v1/realtime/webrtc/restart",
       {...owner.claims,offer_id:owner.offerId},undefined,false,owner.token);
     const offer=await response.json();
@@ -9339,8 +9370,6 @@ async function restartIce(){
     pc.setConfiguration(typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode?{...config,encodedInsertableStreams:true}:config);
     if(mode==="private")ucrRequireRelay(pc);
     ucrRecordDiagnostic("ICE restart refreshed canonical TURN configuration","webrtc");
-    // Never interleave with a local voice re-answer; keep its packet duration.
-    if(pc.__ucrVoiceReneg){try{await pc.__ucrVoiceReneg;}catch(_){}ensureCurrent();}
     const voicePtime=typeof ucrVoicePtimeOf==="function"&&typeof ucrNativeRtpMode!=="undefined"&&ucrNativeRtpMode&&offer.sdp_type==="offer"?ucrVoicePtimeOf(pc.remoteDescription?.sdp):20;
     const protectOpus=typeof ucrOpusProtection==="function"?sdp=>ucrOpusProtection(sdp,pc.__ucrContinuousVoice===true):sdp=>sdp;
     const offerSdp=pc.__ucrSession?pc.__ucrSession.prepareRemoteSdp(offer.sdp,voicePtime):

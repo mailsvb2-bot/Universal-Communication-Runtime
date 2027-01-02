@@ -99,7 +99,7 @@ p('webrtc_session.js','peerOfferOwned','startWebRtcOnce','startingOwner=startWeb
 p('webrtc_session.js',"restartRequest",'restartIce',"ui.webrtcState.textContent=\"ICE restart\";\n    if(ui.state)ui.state.textContent=\"Reconnecting\";");
 p('webrtc_session.js',"restartOfferReceived",'restartIce',"const offer=await response.json();");
 p('webrtc_session.js',"restartConfigurationReady",'restartIce',"ucrRecordDiagnostic(\"ICE restart refreshed canonical TURN configuration\",\"webrtc\");");
-p('webrtc_session.js',"restartVoiceIdle",'restartIce',"if(pc.__ucrVoiceReneg){try{await pc.__ucrVoiceReneg;}catch(_){}ensureCurrent();}");
+p('webrtc_session.js',"restartVoiceIdle",'restartIce',"const voice=await ucrAwaitVoiceRenegotiation(pc);",'{ready:voice.settled,active:voice.ok}');
 p('webrtc_session.js',"restartRemoteDescription",'restartIce',"await pc.setRemoteDescription({type:offer.sdp_type,sdp:offerSdp});\n    ensureCurrent();");
 p('webrtc_session.js',"restartLocalDescription",'restartIce',"const answer=await pc.createAnswer();\n    ensureCurrent();\n    await pc.setLocalDescription({type:answer.type,sdp:protectOpus(answer.sdp)});\n    ensureCurrent();");
 p('webrtc_session.js',"restartAnswerAcknowledged",'restartIce',"owner.token,ensureCurrent);");

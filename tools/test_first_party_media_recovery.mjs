@@ -248,7 +248,7 @@ async function lateTransportReply(operation,outcome){
   const install=offerId=>{
     startWebRtc.offerId=offerId;
     startWebRtc.offerOwner={offerId,claims:{session_id:"same-session"},token:"same-grant"};
-    return {connectionState:"connected",close(){this.connectionState="closed";}};
+    return {connectionState:"connected",signalingState:"stable",close(){this.connectionState="closed";}};
   };
   const old=install("a".repeat(43));
   const deferred=()=>new Promise((resolve,reject)=>requests.push({resolve,reject}));
@@ -296,7 +296,7 @@ async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code=
     sessionLifecycleGeneration:8,mediaCaptureGeneration:4,token:grant,body:()=>identity,
     claims:{call_id:direct?"fp-m-joined":"room",expires:Date.now()+60_000},
     ui:{privacyMode:{value:"private"},webrtcState:{},state:{},status:{},remoteVideo:{}},
-    peer:{connectionState:"disconnected",close(){}},remoteStream:{},
+    peer:{connectionState:"disconnected",signalingState:"stable",close(){}},remoteStream:{},
     webrtcRetryTimer:null,webrtcNeedsPeerRebuild:false,e2eeAdapterStarted:true,
     WEBRTC_RETRY_DELAYS_MS:[250,500,1000,2000],webrtcRecoveryAttempt:0,
     ucrNativeRtpFrameLoop:0,ucrNativeRtpAudio:null,resetReceiveRoster(){},detachE2eeChannel(){},
