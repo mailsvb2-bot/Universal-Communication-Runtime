@@ -153,6 +153,7 @@ fn unadmitted_or_retired_source_never_queues_fanout_or_invalidates_live_destinat
         worker: None,
         shutdown: Arc::new(AtomicBool::new(false)),
         shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+        route_refresh_notify: Arc::new(tokio::sync::Notify::new()),
         request_timeout: Duration::from_secs(5),
         media_offer_cache: Mutex::new(HashMap::from([(session_key(&destination), offer.clone())])),
     };

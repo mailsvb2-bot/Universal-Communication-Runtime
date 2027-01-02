@@ -1345,7 +1345,10 @@ window.ucrRequestRemoteVideoKeyframe=(reason)=>{
   // before the general 5 s reconnect hint cools down. The receiver owner
   // admits it once per rendered-picture episode; SFU still enforces 250 ms.
   const interval=native?(reason==="authenticated-decoder-stall"?1000:5000):250;
-  if(now-(window.ucrRequestRemoteVideoKeyframe.at||0)<interval)return false;
+  const owner=typeof peer==="undefined"?null:peer;
+  if(window.ucrRequestRemoteVideoKeyframe.peer===owner&&
+     now-(window.ucrRequestRemoteVideoKeyframe.at||0)<interval)return false;
+  window.ucrRequestRemoteVideoKeyframe.peer=owner;
   window.ucrRequestRemoteVideoKeyframe.at=now;
   try{channel.send(E2EE_KEYFRAME_REQUEST_BYTES);e2eeV2LossCounters.keyframeRequestsSent++;return true;}
   catch(_){return false;/* a hint; recovery falls back to the periodic keyframe */}
@@ -7773,6 +7776,7 @@ function attachE2eeDataChannel(channel){
       scheduleWebRtcRetry();
     }
   };
+  if(channel.readyState==="open")channel.onopen();
 }
 function scheduleStreamRetry(){
   if(!sessionActive||!mediaActive||(!joinedDirectMediaLifetime()&&Date.now()>=claims.expires))return;
@@ -8386,6 +8390,7 @@ function stopLocalCapture(){
   ui.localVideo.srcObject=null;
 }
 function teardownPeer(options){
+  if(typeof ucrRetireStandbyForTeardown==="function")ucrRetireStandbyForTeardown(peer);
   peer?.__ucrIceVerifyWake?.();
   peer?.__ucrStopDeviceGuards?.();
   if(typeof ucrStopDenoise==="function")ucrStopDenoise();
@@ -8619,113 +8624,10 @@ async function ucrPostRemoteAnswer(payload,bearer,ensureCurrent){
   }
   ensureCurrent();
 }
-async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
-  if(!sessionActive||!mediaActive||!navigator.onLine){
-    if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);
-    return;
-  }
-  if(startWebRtc.retireEndpointMls){
-    startWebRtc.retireEndpointMls=false;
-    retireEndpointMlsState();
-  }
-  const mode=ui.joinedPrivacyMode??ui.privacyMode.value;
-  if(mode==="maximum")throw new Error("Independent privacy relay is not configured");
-  // Reject missing canonical trust before reading a grant or allocating an offer.
-  // The preflight must remain earlier than body() even in isolated SDK tests.
-  requireCanonicalMediaHostReady();
-  const generation=mediaCaptureGeneration;
-  // Bind cleanup to the exact grant that allocated this WebRTC offer. A late
-  // start response after Leave must not inherit a replacement grant/token.
-  const startingClaims=body(),startingToken=token;
-  const ensureCurrent=()=>{
-    if(generation!==mediaCaptureGeneration||!sessionActive||!mediaActive||!navigator.onLine){
-      throw new Error("WebRTC start cancelled by conference media teardown");
-    }
-  };
-  // Network/privacy validation precedes browser device permissions.
-  let offer,rtcConfig,serverPeerOpened=false,startingOwner=null;
-  try{
-    ucrSetMediaActivationStage("WEBRTC_OFFER");
-    if(prefetchedOffer){
-      const result=await prefetchedOffer.promise;
-      const original=prefetchedOffer.owner;
-      const matches=original.generation===sessionLifecycleGeneration&&
-        original.token===startingToken&&
-        JSON.stringify(original.claims)===JSON.stringify(startingClaims);
-      if(!result.ok&&matches&&[401,403].includes(result.error?.status))throw result.error;
-      if(result.ok&&matches){
-        serverPeerOpened=true;
-        offer=result.offer;
-      }else if(result.ok){
-        // Never let a stale prefetch allocate an unowned peer. Close it using
-        // its own original signed claims, not the replacement session.
-        await retirePrefetchedWebRtcOffer(prefetchedOffer);
-      }
-    }
-    if(!serverPeerOpened){
-      const response=await api("/v1/realtime/webrtc/start",startingClaims,
-        undefined,false,startingToken);
-      serverPeerOpened=true;
-      offer=await response.json();
-      if(generation===mediaCaptureGeneration&&sessionActive&&
-         typeof ucrRecordDiagnostic==="function")
-        ucrRecordDiagnostic("WebRTC server offer received","webrtc");
-    }
-    if(!offer||typeof offer.offer_id!=="string"||!/^[A-Za-z0-9_-]{43}$/.test(offer.offer_id)){
-      throw new Error("Canonical WebRTC offer is missing its transport attempt identity");
-    }
-    // A revoked or replaced grant may receive a successful, delayed start
-    // response. Do not install its offer as the current peer owner.
-    ensureCurrent();
-    startWebRtc.conflict=null;
-    UcrTransportLegOwner.install(startWebRtc,offer.offer_id,startingClaims,startingToken);
-    startingOwner=startWebRtc.offerOwner;
-    if(typeof ucrIceServerKinds==="function"){
-      ucrOfferedIceKinds=ucrIceServerKinds(offer.ice_servers||[]);
-      if(ucrOfferedIceKinds==="none"&&typeof ucrRecordDiagnostic==="function"){
-        ucrRecordDiagnostic("WebRTC start returned no STUN/TURN; only same-LAN host candidates","webrtc");
-      }
-    }
-    rtcConfig=rtcNetworkConfiguration(offer.ice_servers||[],mode);
-    await ensureLocalMedia(forceMedia);
-    ensureCurrent();
-    if(typeof ucrRecordDiagnostic==="function")
-      ucrRecordDiagnostic("Local capture ready for WebRTC","webrtc");
-  }catch(error){
-    // Admission withdrawal invalidates physical capture, not the authenticated
-    // realtime session. Close the server peer even if mediaActive was revoked.
-    // Never send a stale close after a different client peer has taken ownership.
-    if(serverPeerOpened&&offer&&typeof offer.offer_id==="string"&&
-       /^[A-Za-z0-9_-]{43}$/.test(offer.offer_id)){
-      // Offer-scoped close is safe even after Leave or a replacement Join.
-      // Without it, a late /start response can orphan the remote provider.
-      await closeServerPeer(false,offer.offer_id,startingClaims,startingToken);
-    }
-    throw error;
-  }
-  let pc;
-  try{
-    ucrNativeRtpMode=ucrOfferUsesNativeRtp(offer.sdp);
-    // Chrome's encoded-transform API must be enabled at construction.
-    pc=new RTCPeerConnection(ucrNativeRtpMode?{...rtcConfig,encodedInsertableStreams:true}:rtcConfig);
-    pc.__ucrContinuousVoice=ucrNativeRtpMode&&startingClaims?.call_id?.startsWith("fp-m-")===true;
-    if(mode==="private")ucrRequireRelay(pc);
-    if(typeof ucrAttachIceGatherDiagnostics==="function")
-      ucrAttachIceGatherDiagnostics(pc,rtcConfig,mode);
-    if(typeof ucrInstallPathStats==="function")ucrInstallPathStats(pc);
-  }catch(error){
-    pc?.close();
-    // The server allocated an offer, but the browser rejected peer creation.
-    // No local peer owns that offer; release the server session for retry.
-    await closeServerPeer(false,offer.offer_id,startingClaims,startingToken);
-    throw error;
-  }
-  peer=pc;remoteStream=new MediaStream();ui.remoteVideo.srcObject=remoteStream;
-  const ensureOwnedPeer=()=>{
-    ensureCurrent();
-    if(peer!==pc||pc.connectionState==="closed")throw new Error("WebRTC peer retired during negotiation");
-  };
-  let remoteDescriptionAccepted=false,pendingCandidates=[];
+// Only the active physical peer may bind UI, media, control and ICE. A
+// pre-negotiated standby enters this same boundary after exact promotion ACK.
+function ucrBindActivePeerHandlers(pc,{generation,mode,rtcConfig,startingClaims,startingToken,startingOwner,acknowledged=false}){
+  let remoteDescriptionAccepted=acknowledged,pendingCandidates=[];
   const sendCandidate=async(candidate,offerId)=>{
     // ICE belongs to the grant and offer that allocated this peer, never to
     // a replacement session that happened to become current while awaiting SDP.
@@ -8745,6 +8647,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
   };
   // The initial negotiation and every restart share one SDP acknowledgement
   // boundary. A candidate from an older batch cannot borrow a later offer.
+  pc.__ucrSendActiveCandidate=sendCandidate;
   pc.__ucrBeginIceGather=()=>{
     remoteDescriptionAccepted=false;
     pendingCandidates=[];
@@ -8883,6 +8786,137 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       else scheduleWebRtcRetry(state==="failed");
     }
   };
+}
+async function ucrAttachActiveNativeTracks(pc,ensureOwnedPeer){
+  for(const transceiver of pc.getTransceivers()){
+    const kind=transceiver.receiver.track?.kind;
+    if(kind!=="audio"&&kind!=="video")continue;
+    if(pc.__ucrScreenMid!=null&&transceiver.mid===pc.__ucrScreenMid){
+      // Separate screen sender: sendrecv only when policy allows it; an
+      // active share (e.g. across a peer rebuild) is re-attached here.
+      transceiver.sender.__ucrScreen=true;
+      const screenAllowed=policyAllows("screen");
+      const screen=screenAllowed?(screenStream?.getVideoTracks()[0]||null):null;
+      transceiver.direction=screenAllowed?"sendrecv":"recvonly";
+      if(screen){try{screen.contentHint="detail";}catch(_){}await transceiver.sender.replaceTrack(screen);ensureOwnedPeer();}
+      continue;
+    }
+    const track=ucrLocalTrackFor(kind);
+    // A permitted kind stays sendrecv even without a track (sender with
+    // a null track sends nothing). A later microphone/camera start or
+    // device switch is then one replaceTrack, never a renegotiation.
+    transceiver.direction=track||policyAllows(kind==="audio"?"audio":"camera")?"sendrecv":"recvonly";
+    if(track){await transceiver.sender.replaceTrack(track);ensureOwnedPeer();}
+    if(kind==="audio"&&typeof ucrBindDenoise==="function")ucrBindDenoise(pc,transceiver.sender,track);
+  }
+}
+async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
+  if(!sessionActive||!mediaActive||!navigator.onLine){
+    if(prefetchedOffer)await retirePrefetchedWebRtcOffer(prefetchedOffer);
+    return;
+  }
+  if(startWebRtc.retireEndpointMls){
+    startWebRtc.retireEndpointMls=false;
+    retireEndpointMlsState();
+  }
+  const mode=ui.joinedPrivacyMode??ui.privacyMode.value;
+  if(mode==="maximum")throw new Error("Independent privacy relay is not configured");
+  // Reject missing canonical trust before reading a grant or allocating an offer.
+  // The preflight must remain earlier than body() even in isolated SDK tests.
+  requireCanonicalMediaHostReady();
+  const generation=mediaCaptureGeneration;
+  // Bind cleanup to the exact grant that allocated this WebRTC offer. A late
+  // start response after Leave must not inherit a replacement grant/token.
+  const startingClaims=body(),startingToken=token;
+  const ensureCurrent=()=>{
+    if(generation!==mediaCaptureGeneration||!sessionActive||!mediaActive||!navigator.onLine){
+      throw new Error("WebRTC start cancelled by conference media teardown");
+    }
+  };
+  // Network/privacy validation precedes browser device permissions.
+  let offer,rtcConfig,serverPeerOpened=false,startingOwner=null;
+  try{
+    ucrSetMediaActivationStage("WEBRTC_OFFER");
+    if(prefetchedOffer){
+      const result=await prefetchedOffer.promise;
+      const original=prefetchedOffer.owner;
+      const matches=original.generation===sessionLifecycleGeneration&&
+        original.token===startingToken&&
+        JSON.stringify(original.claims)===JSON.stringify(startingClaims);
+      if(!result.ok&&matches&&[401,403].includes(result.error?.status))throw result.error;
+      if(result.ok&&matches){
+        serverPeerOpened=true;
+        offer=result.offer;
+      }else if(result.ok){
+        // Never let a stale prefetch allocate an unowned peer. Close it using
+        // its own original signed claims, not the replacement session.
+        await retirePrefetchedWebRtcOffer(prefetchedOffer);
+      }
+    }
+    if(!serverPeerOpened){
+      const response=await api("/v1/realtime/webrtc/start",startingClaims,
+        undefined,false,startingToken);
+      serverPeerOpened=true;
+      offer=await response.json();
+      if(generation===mediaCaptureGeneration&&sessionActive&&
+         typeof ucrRecordDiagnostic==="function")
+        ucrRecordDiagnostic("WebRTC server offer received","webrtc");
+    }
+    if(!offer||typeof offer.offer_id!=="string"||!/^[A-Za-z0-9_-]{43}$/.test(offer.offer_id)){
+      throw new Error("Canonical WebRTC offer is missing its transport attempt identity");
+    }
+    // A revoked or replaced grant may receive a successful, delayed start
+    // response. Do not install its offer as the current peer owner.
+    ensureCurrent();
+    startWebRtc.conflict=null;
+    UcrTransportLegOwner.install(startWebRtc,offer.offer_id,startingClaims,startingToken);
+    startingOwner=startWebRtc.offerOwner;
+    if(typeof ucrIceServerKinds==="function"){
+      ucrOfferedIceKinds=ucrIceServerKinds(offer.ice_servers||[]);
+      if(ucrOfferedIceKinds==="none"&&typeof ucrRecordDiagnostic==="function"){
+        ucrRecordDiagnostic("WebRTC start returned no STUN/TURN; only same-LAN host candidates","webrtc");
+      }
+    }
+    rtcConfig=rtcNetworkConfiguration(offer.ice_servers||[],mode);
+    await ensureLocalMedia(forceMedia);
+    ensureCurrent();
+    if(typeof ucrRecordDiagnostic==="function")
+      ucrRecordDiagnostic("Local capture ready for WebRTC","webrtc");
+  }catch(error){
+    // Admission withdrawal invalidates physical capture, not the authenticated
+    // realtime session. Close the server peer even if mediaActive was revoked.
+    // Never send a stale close after a different client peer has taken ownership.
+    if(serverPeerOpened&&offer&&typeof offer.offer_id==="string"&&
+       /^[A-Za-z0-9_-]{43}$/.test(offer.offer_id)){
+      // Offer-scoped close is safe even after Leave or a replacement Join.
+      // Without it, a late /start response can orphan the remote provider.
+      await closeServerPeer(false,offer.offer_id,startingClaims,startingToken);
+    }
+    throw error;
+  }
+  let pc;
+  try{
+    ucrNativeRtpMode=ucrOfferUsesNativeRtp(offer.sdp);
+    // Chrome's encoded-transform API must be enabled at construction.
+    pc=new RTCPeerConnection(ucrNativeRtpMode?{...rtcConfig,encodedInsertableStreams:true}:rtcConfig);
+    pc.__ucrContinuousVoice=ucrNativeRtpMode&&startingClaims?.call_id?.startsWith("fp-m-")===true;
+    if(mode==="private")ucrRequireRelay(pc);
+    if(typeof ucrAttachIceGatherDiagnostics==="function")
+      ucrAttachIceGatherDiagnostics(pc,rtcConfig,mode);
+    if(typeof ucrInstallPathStats==="function")ucrInstallPathStats(pc);
+  }catch(error){
+    pc?.close();
+    // The server allocated an offer, but the browser rejected peer creation.
+    // No local peer owns that offer; release the server session for retry.
+    await closeServerPeer(false,offer.offer_id,startingClaims,startingToken);
+    throw error;
+  }
+  peer=pc;remoteStream=new MediaStream();ui.remoteVideo.srcObject=remoteStream;
+  const ensureOwnedPeer=()=>{
+    ensureCurrent();
+    if(peer!==pc||pc.connectionState==="closed")throw new Error("WebRTC peer retired during negotiation");
+  };
+  ucrBindActivePeerHandlers(pc,{generation,mode,rtcConfig,startingClaims,startingToken,startingOwner});
   try{
     ucrSetMediaActivationStage("SDP_ICE_NEGOTIATION");
     // A rebuilt peer of the same joined session starts with the voice packet
@@ -8907,27 +8941,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
       mediaArbiter=await import("./media_arbiter.js");
       ensureOwnedPeer();
       ucrStartNativeRtpHealth(pc);
-      for(const transceiver of pc.getTransceivers()){
-        const kind=transceiver.receiver.track?.kind;
-        if(kind!=="audio"&&kind!=="video")continue;
-        if(pc.__ucrScreenMid!=null&&transceiver.mid===pc.__ucrScreenMid){
-          // Separate screen sender: sendrecv only when policy allows it; an
-          // active share (e.g. across a peer rebuild) is re-attached here.
-          transceiver.sender.__ucrScreen=true;
-          const screenAllowed=policyAllows("screen");
-          const screen=screenAllowed?(screenStream?.getVideoTracks()[0]||null):null;
-          transceiver.direction=screenAllowed?"sendrecv":"recvonly";
-          if(screen){try{screen.contentHint="detail";}catch(_){}await transceiver.sender.replaceTrack(screen);ensureOwnedPeer();}
-          continue;
-        }
-        const track=ucrLocalTrackFor(kind);
-        // A permitted kind stays sendrecv even without a track (sender with
-        // a null track sends nothing). A later microphone/camera start or
-        // device switch is then one replaceTrack, never a renegotiation.
-        transceiver.direction=track||policyAllows(kind==="audio"?"audio":"camera")?"sendrecv":"recvonly";
-        if(track){await transceiver.sender.replaceTrack(track);ensureOwnedPeer();}
-        if(kind==="audio"&&typeof ucrBindDenoise==="function")ucrBindDenoise(pc,transceiver.sender,track);
-      }
+      await ucrAttachActiveNativeTracks(pc,ensureOwnedPeer);
       ucrRecordDiagnostic("Native E2EE RTP transforms installed","webrtc");
     }
     const answer=await pc.createAnswer();
@@ -8974,6 +8988,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
   }
 }
 async function restartIce(){
+  if(typeof peer!=="undefined"&&(peer?.__ucrStandbyRecoveryBusy||peer?.__ucrStandbyFlight?.phase()==="promoting"))return false;
   if(restarting||!sessionActive||!mediaActive||!navigator.onLine||!peer)return false;
   const generation=mediaCaptureGeneration,pc=peer;
   const previousPairId=pc.__ucrIceProof?.pairId;
@@ -9227,6 +9242,8 @@ async function recoverWebRtc(){
   const generation=sessionLifecycleGeneration,capture=mediaCaptureGeneration,expectedPeer=peer;
   const current=()=>generation===sessionLifecycleGeneration&&capture===mediaCaptureGeneration&&
     expectedPeer===peer&&sessionActive&&mediaActive;
+  if(typeof ucrTryStandbyRecovery==="function"&&await ucrTryStandbyRecovery(expectedPeer))return;
+  if(!current())return;
   if(!peer?.__ucrTunnelHold){
     if(webrtcNeedsPeerRebuild){await restartWebRtc(false);return;}
   }
@@ -9265,6 +9282,9 @@ async function recoverWebRtc(){
   await restartWebRtc(false);
 }
 async function restartWebRtc(forceMedia){
+  if(typeof peer!=="undefined"&&(peer?.__ucrStandbyRecoveryBusy||peer?.__ucrStandbyFlight?.phase()==="promoting")){
+    scheduleWebRtcRetry(false,Boolean(peer?.__ucrTunnelHold));return;
+  }
   if(restarting||!sessionActive||!mediaActive||(!joinedDirectMediaLifetime()&&Date.now()>=claims.expires))return;
   if(typeof renewLocalRoomGrant!=="undefined"&&renewLocalRoomGrant.busy){scheduleWebRtcRetry();return;}
   const generation=sessionLifecycleGeneration,attempt={};

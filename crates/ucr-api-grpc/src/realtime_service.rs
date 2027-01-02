@@ -63,6 +63,8 @@ use super::{
     pb_crypto_suite, pb_error, pb_opaque, pb_principal_ref, pb_scope,
 };
 
+mod standby;
+
 // One provider-close execution path for terminal Leave and retry sweeps.
 // A timeout bounds the caller's wait, NOT physical provider shutdown. The
 // canonical pending-close queue is acknowledged only after a confirmed close.
@@ -2447,6 +2449,18 @@ where
                 Ok(offer) => pb::realtime_restart_web_rtc_response::Result::Offer(offer),
                 Err(error) => pb::realtime_restart_web_rtc_response::Result::Error(pb_error(error)),
             }),
+        }))
+    }
+
+    async fn standby_web_rtc(
+        &self,
+        request: Request<pb::RealtimeStandbyWebRtcRequest>,
+    ) -> Result<Response<pb::RealtimeStandbyWebRtcResponse>, Status> {
+        let result = self.run_standby_operation(request).await;
+        Ok(Response::new(pb::RealtimeStandbyWebRtcResponse {
+            result: Some(result.unwrap_or_else(|error| {
+                pb::realtime_standby_web_rtc_response::Result::Error(pb_error(error))
+            })),
         }))
     }
 

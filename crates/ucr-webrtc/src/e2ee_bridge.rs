@@ -626,6 +626,27 @@ struct UnorderedE2eeChannel {
 }
 
 impl LiveWebRtcE2eeChannel {
+    // A native media leg also carries the existing reliable control and
+    // optional low-latency audio/receipt capability. Open DTLS alone does
+    // not prove those SCTP lanes survived preflight.
+    pub(crate) fn reliable_transport_open(&self) -> bool {
+        self.channel.ready_state()
+            == webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+    }
+
+    pub(crate) fn preserves_preflight_control_from(&self, active: &Self) -> bool {
+        self.reliable_transport_open()
+            && (!active.audio.negotiated() || self.audio.negotiated())
+            && active.audio_receipts().is_none_or(|old| {
+                let (old_mode, old_audio_lane) = old.selection();
+                old_mode == 0
+                    || self.audio_receipts().is_some_and(|new| {
+                        let (new_mode, new_audio_lane) = new.selection();
+                        new_mode >= old_mode && (!old_audio_lane || new_audio_lane)
+                    })
+            })
+    }
+
     pub(crate) fn audio_receipts(&self) -> Option<AudioReceipts> {
         self.unordered.as_ref().map(|u| AudioReceipts {
             channel: Arc::downgrade(&u.channel),

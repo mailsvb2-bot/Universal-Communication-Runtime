@@ -433,3 +433,21 @@ fn transport_leg_owner_is_pinned_before_session_and_has_no_competing_call_state(
     assert!(!owner.contains("new RTCPeerConnection"));
     assert!(!owner.contains("fetch("));
 }
+
+#[test]
+fn standby_transport_is_integrity_pinned_and_opt_in_at_existing_recovery_boundary() {
+    let gateway = read("crates/ucr-realtime-web/src/main.rs");
+    let page = read("crates/ucr-realtime-web/static/client.html");
+    assert!(gateway.contains(r#"include_str!("../static/standby_transport.js")"#));
+    assert!(gateway.contains(r#""/standby_transport.js" => client_script_response("#));
+    let (scripts, _) = page
+        .split_once(r#"<script src="./webrtc_session.js""#)
+        .expect("deferred session owner");
+    assert!(scripts.contains(r#"<script src="./standby_transport.js" defer integrity="sha256-"#));
+    let standby = read("crates/ucr-realtime-web/static/standby_transport.js");
+    assert!(standby.contains("window.ucrStandbyTransportEnabled!==true"));
+    assert!(standby.contains("lease.promoteStandby(state,attempt,offer.offer_id)"));
+    assert!(standby.contains(r#"await rpc("promote").then(ack)"#));
+    assert!(!standby.contains("getUserMedia("));
+    assert!(standby.contains("if(transceiver.sender.track)throw Error"));
+}

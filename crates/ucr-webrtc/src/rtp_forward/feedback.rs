@@ -2427,6 +2427,62 @@ fn maybe_upgrade_mixed_twcc(
     }
 }
 
+#[cfg(feature = "field-trace")]
+fn trace_audio_receipt_evidence(
+    publisher: &RtpEndpoint,
+    mode: u8,
+    coherent: bool,
+    has_downlink: bool,
+    downlink_congestion: Option<crate::e2ee_bridge::DownlinkCongestionEstimate>,
+) {
+    crate::field_trace::record_route(
+        crate::field_trace::Event::ReceiptEvidence,
+        (file!(), line!(), column!()),
+        [
+            u64::from(mode),
+            u64::from(coherent),
+            u64::from(has_downlink),
+        ],
+        [publisher.trace_ordinal, 0],
+    );
+    if let Some(estimate) = downlink_congestion.filter(|_| coherent) {
+        crate::field_trace::record_route(
+            crate::field_trace::Event::CongestionEstimate,
+            (file!(), line!(), column!()),
+            [
+                u64::from(estimate.cap_bps),
+                u64::from(estimate.queue_delay_ms),
+                u64::from(estimate.loss_fraction),
+            ],
+            [publisher.trace_ordinal, 0],
+        );
+    }
+}
+
+fn receipt_merge_sections(
+    mode: u8,
+    transmitted: Option<&AudioReportObservation>,
+) -> (
+    Option<crate::e2ee_bridge::AudioMergeProvenance>,
+    Option<crate::e2ee_bridge::MixedAudioReport>,
+) {
+    match transmitted {
+        Some(actual) => match actual.interval {
+            PublisherReportInterval::Current => (Some(actual.report), None),
+            PublisherReportInterval::Mixed { expected, received } if mode >= 6 => (
+                None,
+                Some(crate::e2ee_bridge::MixedAudioReport {
+                    report: actual.report,
+                    expected_current: expected,
+                    received_current: received,
+                }),
+            ),
+            _ => (None, None),
+        },
+        None => (None, None),
+    }
+}
+
 pub(super) fn audio_receipt_provenance_with_twcc(
     id: &str,
     publisher: &Arc<RtpEndpoint>,
@@ -2460,21 +2516,7 @@ pub(super) fn audio_receipt_provenance_with_twcc(
         .as_ref()
         .zip(downlink)
         .is_some_and(|(actual, downstream)| actual.same_downlink(downstream));
-    let (merge, mixed) = match transmitted.as_ref() {
-        Some(actual) => match actual.interval {
-            PublisherReportInterval::Current => (Some(actual.report), None),
-            PublisherReportInterval::Mixed { expected, received } if mode >= 6 => (
-                None,
-                Some(crate::e2ee_bridge::MixedAudioReport {
-                    report: actual.report,
-                    expected_current: expected,
-                    received_current: received,
-                }),
-            ),
-            _ => (None, None),
-        },
-        None => (None, None),
-    };
+    let (merge, mixed) = receipt_merge_sections(mode, transmitted.as_ref());
     if mixed.is_some() {
         record_mixed_downlink_diagnostics(&downstream, same_leg);
     }
@@ -2518,29 +2560,13 @@ pub(super) fn audio_receipt_provenance_with_twcc(
         downlink,
     );
     #[cfg(feature = "field-trace")]
-    crate::field_trace::record_route(
-        crate::field_trace::Event::ReceiptEvidence,
-        (file!(), line!(), column!()),
-        [
-            u64::from(mode),
-            u64::from(coherent),
-            u64::from(downlink.is_some()),
-        ],
-        [publisher.trace_ordinal, 0],
+    trace_audio_receipt_evidence(
+        publisher,
+        mode,
+        coherent,
+        downlink.is_some(),
+        downlink_congestion,
     );
-    #[cfg(feature = "field-trace")]
-    if let Some(estimate) = downlink_congestion.filter(|_| coherent) {
-        crate::field_trace::record_route(
-            crate::field_trace::Event::CongestionEstimate,
-            (file!(), line!(), column!()),
-            [
-                u64::from(estimate.cap_bps),
-                u64::from(estimate.queue_delay_ms),
-                u64::from(estimate.loss_fraction),
-            ],
-            [publisher.trace_ordinal, 0],
-        );
-    }
     crate::e2ee_bridge::AudioReceiptProvenance {
         generation,
         epoch,
@@ -2560,6 +2586,34 @@ pub(super) fn audio_receipt_provenance_with_twcc(
         downlink_congestion: coherent.then_some(downlink_congestion).flatten(),
         video: coherent.then_some(video).flatten(),
     }
+}
+
+#[cfg(feature = "field-trace")]
+fn trace_receipt_dispatch(
+    publisher: &RtpEndpoint,
+    mode: u8,
+    dispatch: crate::e2ee_bridge::ReceiptDispatch,
+) {
+    crate::field_trace::record_route(
+        crate::field_trace::Event::ReceiptDispatch,
+        (file!(), line!(), column!()),
+        [
+            match dispatch {
+                crate::e2ee_bridge::ReceiptDispatch::Retired => 0,
+                crate::e2ee_bridge::ReceiptDispatch::Backlog => 1,
+                crate::e2ee_bridge::ReceiptDispatch::Accepted { .. } => 2,
+                crate::e2ee_bridge::ReceiptDispatch::Failed { .. } => 3,
+                crate::e2ee_bridge::ReceiptDispatch::TimedOut => 4,
+            },
+            u64::from(matches!(
+                dispatch,
+                crate::e2ee_bridge::ReceiptDispatch::Accepted { recovery: true }
+                    | crate::e2ee_bridge::ReceiptDispatch::Failed { recovery: true }
+            )),
+            u64::from(mode),
+        ],
+        [publisher.trace_ordinal, 0],
+    );
 }
 
 pub(super) async fn relay_subscriber_loss(
@@ -2639,29 +2693,7 @@ pub(super) async fn relay_subscriber_loss(
                             )
                             .await;
                         #[cfg(feature = "field-trace")]
-                        crate::field_trace::record_route(
-                            crate::field_trace::Event::ReceiptDispatch,
-                            (file!(), line!(), column!()),
-                            [
-                                match dispatch {
-                                    crate::e2ee_bridge::ReceiptDispatch::Retired => 0,
-                                    crate::e2ee_bridge::ReceiptDispatch::Backlog => 1,
-                                    crate::e2ee_bridge::ReceiptDispatch::Accepted { .. } => 2,
-                                    crate::e2ee_bridge::ReceiptDispatch::Failed { .. } => 3,
-                                    crate::e2ee_bridge::ReceiptDispatch::TimedOut => 4,
-                                },
-                                u64::from(matches!(
-                                    dispatch,
-                                    crate::e2ee_bridge::ReceiptDispatch::Accepted {
-                                        recovery: true
-                                    } | crate::e2ee_bridge::ReceiptDispatch::Failed {
-                                        recovery: true
-                                    }
-                                )),
-                                u64::from(mode),
-                            ],
-                            [publisher.trace_ordinal, 0],
-                        );
+                        trace_receipt_dispatch(&publisher, mode, dispatch);
                         record_receipt_dispatch(dispatch);
                     }
                 } else if periodic {

@@ -3849,7 +3849,11 @@ impl ProductionRuntime {
         )?;
         let cleanup_task = spawn_realtime_cleanup_worker(&realtime_service);
         if ucr_webrtc::rtp_media_transport_enabled_from_env() {
-            install_encrypted_rtp_route_authority(&registry, &realtime_service);
+            install_encrypted_rtp_route_authority(
+                &registry,
+                &realtime_service,
+                dependencies.live_provider.route_refresh_signal(),
+            );
         }
         let bridge_task = spawn_webrtc_e2ee_bridge(
             dependencies.e2ee_ingress,
@@ -4739,6 +4743,7 @@ pub fn webrtc_e2ee_routing_counters() -> WebRtcE2eeRoutingCounters {
 fn install_encrypted_rtp_route_authority(
     registry: &Arc<RealtimeSessionRegistry>,
     service: &GrpcRealtimeService<SystemServiceQuotaClock, SqliteLocalStore, SqliteLocalStore>,
+    physical_route_changed: Arc<tokio::sync::Notify>,
 ) {
     let registry = Arc::clone(registry);
     let service = service.clone();
@@ -4749,7 +4754,14 @@ fn install_encrypted_rtp_route_authority(
         let mut ticks = 0_u32;
         let mut last_tick = std::time::Instant::now();
         loop {
-            tick.tick().await;
+            // The one coalesced wake is only an optimization: never grant
+            // transport routes here or skip the periodic fail-closed refresh.
+            // A wake during computation leaves one permit for the next
+            // iteration; no parallel route evaluator can be started.
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = physical_route_changed.notified() => {}
+            }
             ticks = ticks.wrapping_add(1);
             // A 250 ms tick that arrives seconds late means this process (or
             // the whole host/VM) did not run: routes expired fail-closed and

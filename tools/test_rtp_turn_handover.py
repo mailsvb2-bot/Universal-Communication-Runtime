@@ -762,6 +762,17 @@ class HandoverContinuityTests(unittest.TestCase):
         self.assertEqual(measured["observed_camera_gap_ms"], 1200)
         self.assertIsNone(observed_transition_gaps({"samples": rows[:3] + rows[6:]}, 1))
 
+    def test_physical_audio_generation_change_cannot_fake_playout_progress(self):
+        rows = [dict(row, audioGeneration=1) for row in samples()]
+        # A new receiver starts with independently larger counters; that
+        # discontinuity is not a real playout interval on either receiver.
+        for row in rows[3:9]:
+            row.update(audioGeneration=2, played=1000000, energy=100.0)
+        for row in rows[9:]:
+            row.update(audioGeneration=2, played=1000000+48*row["t"], energy=100+row["t"]/1000)
+        measured = observed_transition_gaps({"samples": rows}, 1)
+        self.assertEqual(measured["observed_audio_gap_ms"], 700)
+
     def test_late_catch_up_does_not_hide_a_gap(self):
         rows = samples()
         for row in rows[3:9]:

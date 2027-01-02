@@ -1,6 +1,6 @@
 // Evaluated by the opt-in Playwright test on a disposable loopback origin.
 // Each page has an independent OpenMLS store, device key and synthetic tracks.
-async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
+async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps,standbyMode=false})=>{
   if(expectedRelays.length!==relays.length||expectedRelays.some(p=>!["tcp","udp","tls"].includes(p)))
     throw Error("unsupported TURN fixture transport");
   const {createHandoverSampler}=await import("/__ucr_handover_sampler.mjs");
@@ -14,6 +14,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
   let collected=0;
   let lastTransport=null, restartResult=null, recoveryReason=null;
   let droppedAnswer=null,answerRetries=0,releaseRtp=null,rtpGate=null;
+  let standbyPeer=null,standbyOffer=null,standbyCapture=null,standbyAdapter=null,standbyPromotions=0;
   const productionApi=api;
 
 
@@ -112,7 +113,8 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
       };
       const record=ucrRecordDiagnostic;
       ucrRecordDiagnostic=(m,c)=>{
-        if(m==="ICE restart verified current encrypted media")verified++;
+        if(m==="ICE restart verified current encrypted media"||
+           standbyMode&&m==="Standby transport verified by current call media")verified++;
         if(m.startsWith("RTP uplink stalled"))uplinkRequests++;
         record(m,c);
       };
@@ -124,6 +126,17 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         if(op==="restart"&&rtpGate)await rtpGate;
 
         if(op==="ice"&&(!accepted||!ucrRelayCandidate(payload.candidate)))throw Error("ICE ownership violation");
+        if(op==="standby"){
+          if(!standbyMode)throw Error("unexpected standby signalling");
+          if(payload.operation==="ice"&&!ucrRelayCandidate(payload.candidate))throw Error("standby ICE privacy violation");
+          const response=await signalLocal(side,op,payload);
+          if(response.error)throw Error("local provider rejected standby "+payload.operation);
+          if(payload.operation==="prepare"){
+            if(!ucrOfferUsesNativeRtp(response.sdp)||relay+1>=relays.length)throw Error("invalid standby native offer");
+            response.ice_servers=[relays[relay+1]];
+          }
+          return {ok:true,json:async()=>response};
+        }
         const response=await signalLocal(side,op,payload);
         if(response.error)throw Error("local provider rejected "+op);
         if(op==="remote-description"){
@@ -160,6 +173,22 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         return (await productionApi("/v1/realtime/heartbeat",{})).status;
       }catch(error){return error?.status??0;}
     },
+    prepareStandby(){
+      if(!standbyMode||side!==0)return false;
+      window.ucrStandbyTransportEnabled=true;
+      return peer?.__ucrStandbyFlight?true:ucrPreflightTransportHint();
+    },
+    standbyReady(){
+      const flight=peer?.__ucrStandbyFlight;
+      if(!flight?.ready())return false;
+      standbyPeer=flight.peer();standbyOffer=startWebRtc.standbyOwner?.offerId;
+      standbyCapture=localStream;standbyAdapter=e2eeAdapter();
+      if(peer!==original||!standbyOffer||standbyPeer===peer||
+         standbyPeer.getSenders().some(sender=>sender.track))
+        throw Error("standby preflight changed active capture or sent media");
+      return true;
+    },
+    standbyPromotionCount(){return standbyPromotions;},
     switchRelay(){
       fragment=ufrag();relay++;
       if(isolateHttps)rtpGate=new Promise(resolve=>releaseRtp=resolve);
@@ -172,7 +201,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
     notify(){
       // Some engines report failed immediately, others need the same
       // network-change hint as the application receives from the browser.
-      if(!restarting&&fragment===ufrag())scheduleWebRtcRetry(true);
+      if(!restarting&&fragment===ufrag())scheduleWebRtcRetry(true,standbyMode&&Boolean(peer?.__ucrTunnelHold));
     },
     async stats(cursor=null){
       if(cursor!==null&&(!Number.isSafeInteger(cursor)||cursor<0||cursor>collected))throw Error("handover sample history lost");
@@ -185,14 +214,18 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
       return {...row,samples:samples.slice(cursor-first,row.cursor-first)};
     },
     async collect({startedAt,scheduledAt}){
+      if(peer!==original&&standbyMode&&side===0&&relay===1&&peer===standbyPeer&&
+         startWebRtc.offerId===standbyOffer&&localStream===standbyCapture&&e2eeAdapter()===standbyAdapter&&
+         original.connectionState==="closed"&&standbyPromotions===0){
+        standbyPromotions++;original=peer;
+      }
       if(!peer||peer!==original)throw Error("peer was rebuilt "+JSON.stringify({
         side,relay,attempt:measureAttempt,recoveryReason,restartResult,lastTransport
       }));
-      const attempt=measureAttempt;
-
-      const stats=await peer.getStats();
+      const attempt=measureAttempt,samplePeer=peer;
+      const stats=await samplePeer.getStats();
       const statsMs=performance.now()-startedAt;
-      if(attempt!==measureAttempt)return null;
+      if(attempt!==measureAttempt||samplePeer!==peer)return null;
       const transport=ucrSelectedIceTransport(stats);
       const pair=stats.get(transport?.selectedCandidatePairId),local=stats.get(pair?.localCandidateId);
       const reports=[...stats.values()];
@@ -203,7 +236,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
         outbound:reports.some(r=>r.type==="outbound-rtp"&&r.packetsSent>0)};
       const rows=reports.filter(r=>r.type==="inbound-rtp");
       const audio=rows.find(r=>r.kind==="audio"),video=rows.find(r=>r.kind==="video");
-      const audioCounterKey=audio ? JSON.stringify([audio.id,audio.ssrc]) : null;
+      const audioCounterKey=audio ? JSON.stringify([standbyPromotions,audio.id,audio.ssrc]) : null;
       if(audioCounterKey!==this.audioCounterKey){
         this.audioCounterKey=audioCounterKey;
         this.audioCounterGeneration=(this.audioCounterGeneration??0)+1;
@@ -219,7 +252,7 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps})=>{
       if(counters.clearPrefixMismatch)throw Error("transform prefix mismatch");
       const authenticated=window.__ucrMediaStageMetrics;
       const health=window.__ucrNativeRtpHealth;
-      const key=pair?.id??transport?.selectedCandidatePairId??null;
+      const key=JSON.stringify([standbyPromotions,pair?.id??transport?.selectedCandidatePairId??null]);
       if(key!==measureKey){measureKey=key;measurePath++;}
       const row={ready:current&&pair.state==="succeeded",checking:current&&pair.state==="in-progress",
         played:audio?.jitterBufferEmittedCount||0,energy:audio?.totalAudioEnergy||0,

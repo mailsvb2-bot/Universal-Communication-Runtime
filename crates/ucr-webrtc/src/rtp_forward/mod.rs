@@ -1094,6 +1094,55 @@ fn repair_for_stream(
         && packet.destination_ssrc().contains(&ssrc)
 }
 
+fn subscriber_twcc_repairs(
+    subscriber: &str,
+    endpoint: &Arc<RtpEndpoint>,
+    packets: &[Box<dyn rtcp::packet::Packet + Send + Sync>],
+    rtcp_arrived_at: u64,
+) -> (Option<TwccEntry>, Vec<TwccEntry>) {
+    // The SRTP library demuxes RTCP by destination SSRC. Standalone
+    // media_ssrc=0 might never reach this reader; diagnostics must report
+    // that absence, not infer successful reception.
+    // A BUNDLE compound can reach different stream readers a few
+    // milliseconds apart. Never label co-delivered NACK sequences as
+    // earlier TWCC evidence; a truncated set is conservatively overlap.
+    let compound_nacks = if endpoint.twcc.is_some()
+        && packets
+            .iter()
+            .any(|packet| packet.as_any().is::<TransportLayerCc>())
+    {
+        CompoundNackEvidence::from_packets(packets)
+    } else {
+        CompoundNackEvidence::default()
+    };
+    let mut twcc_candidate: Option<TwccEntry> = None;
+    let mut twcc_video_repairs: Vec<TwccEntry> = Vec::new();
+    for packet in packets {
+        if let Some(report) = packet.as_any().downcast_ref::<TransportLayerCc>() {
+            let obs = observe_subscriber_twcc(
+                subscriber,
+                endpoint,
+                report,
+                rtcp_arrived_at,
+                &compound_nacks,
+            );
+            if let Some(candidate) = obs.audio_repair
+                && twcc_candidate
+                    .as_ref()
+                    .is_none_or(|prior| candidate.at >= prior.at)
+            {
+                twcc_candidate = Some(candidate);
+            }
+            for row in obs.video_repairs {
+                if twcc_video_repairs.len() < RTP_VIDEO_TWCC_REPAIR_MAX_PER_REPORT {
+                    twcc_video_repairs.push(row);
+                }
+            }
+        }
+    }
+    (twcc_candidate, twcc_video_repairs)
+}
+
 /// Subscriber -> SFU RTCP: answers NACKs from the SFU-owned packet history
 /// and relays keyframe requests (PLI/FIR, unrecoverable gaps) to publishers.
 async fn serve_subscriber_rtcp(
@@ -1135,46 +1184,8 @@ async fn serve_subscriber_rtcp(
             CallbackAdmission::Drain => continue,
             CallbackAdmission::Current => {}
         }
-        // The SRTP library demuxes RTCP by destination SSRC. Standalone
-        // media_ssrc=0 might never reach this reader; diagnostics must report
-        // that absence, not infer successful reception.
-        // A BUNDLE compound can reach different stream readers a few
-        // milliseconds apart. Never label co-delivered NACK sequences as
-        // earlier TWCC evidence; a truncated set is conservatively overlap.
-        let compound_nacks = if endpoint.twcc.is_some()
-            && packets
-                .iter()
-                .any(|packet| packet.as_any().is::<TransportLayerCc>())
-        {
-            CompoundNackEvidence::from_packets(&packets)
-        } else {
-            CompoundNackEvidence::default()
-        };
-        let mut twcc_candidate: Option<TwccEntry> = None;
-        let mut twcc_video_repairs: Vec<TwccEntry> = Vec::new();
-        for packet in &packets {
-            if let Some(report) = packet.as_any().downcast_ref::<TransportLayerCc>() {
-                let obs = observe_subscriber_twcc(
-                    &subscriber,
-                    &endpoint,
-                    report,
-                    rtcp_arrived_at,
-                    &compound_nacks,
-                );
-                if let Some(candidate) = obs.audio_repair
-                    && twcc_candidate
-                        .as_ref()
-                        .is_none_or(|prior| candidate.at >= prior.at)
-                {
-                    twcc_candidate = Some(candidate);
-                }
-                for row in obs.video_repairs {
-                    if twcc_video_repairs.len() < RTP_VIDEO_TWCC_REPAIR_MAX_PER_REPORT {
-                        twcc_video_repairs.push(row);
-                    }
-                }
-            }
-        }
+        let (twcc_candidate, twcc_video_repairs) =
+            subscriber_twcc_repairs(&subscriber, &endpoint, &packets, rtcp_arrived_at);
         let Some(ssrc) = leg_ssrc else { continue };
         // BUNDLE can deliver a compound RR/SR with both audio and video
         // blocks. Match the subscriber leg's SSRC, never the publisher SSRC.
@@ -1466,7 +1477,7 @@ fn refresh_track_routes(
 }
 
 /// Associate only synthetic fixture side numbers with test-local ordinals.
-/// No SessionId, address, account or key reaches the trace writer.
+/// No `SessionId`, address, account or key reaches the trace writer.
 #[cfg(feature = "field-trace")]
 pub fn trace_fixture_link(session: &SessionId, side: u64) {
     if side > 1 {
@@ -1506,6 +1517,86 @@ fn negotiated_temporal_extension(track: &TrackRemote) -> Option<u8> {
         .find(|ext| ext.uri == TEMPORAL_LAYER_URI)
         .and_then(|ext| u8::try_from(ext.id).ok())
         .filter(|id| *id != 0)
+}
+
+#[cfg(feature = "field-trace")]
+fn trace_rtp_ingress(
+    kind: RtpRouteKind,
+    own: &RtpEndpoint,
+    payload_len: usize,
+    current_ingress: bool,
+) {
+    crate::field_trace::record_route(
+        crate::field_trace::Event::Ingress,
+        (file!(), line!(), column!()),
+        [
+            kind.index() as u64,
+            u64::try_from(payload_len).unwrap_or(u64::MAX),
+            u64::from(current_ingress),
+        ],
+        [own.trace_ordinal, 0],
+    );
+}
+
+#[cfg(feature = "field-trace")]
+fn trace_rtp_route_refresh(kind: RtpRouteKind, own: &RtpEndpoint, route_count: usize) {
+    crate::field_trace::record_route(
+        crate::field_trace::Event::RouteRefresh,
+        (file!(), line!(), column!()),
+        [
+            kind.index() as u64,
+            u64::try_from(route_count).unwrap_or(u64::MAX),
+            0,
+        ],
+        [own.trace_ordinal, 0],
+    );
+}
+
+#[cfg(feature = "field-trace")]
+fn trace_rtp_pacing(kind: RtpRouteKind, own: &RtpEndpoint, deadline: Instant) {
+    crate::field_trace::record_route(
+        crate::field_trace::Event::Pacing,
+        (file!(), line!(), column!()),
+        [
+            kind.index() as u64,
+            u64::try_from(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_micros(),
+            )
+            .unwrap_or(u64::MAX),
+            0,
+        ],
+        [own.trace_ordinal, 0],
+    );
+}
+
+async fn forward_bound_packet(
+    source: (&str, &Arc<RtpEndpoint>, Option<(u64, u64)>, u64),
+    kind: RtpRouteKind,
+    packet: &mut webrtc::rtp::packet::Packet,
+    tid: Option<u8>,
+    padding_gap: Option<(u16, u16)>,
+    routes: &[(String, Arc<RtpEndpoint>)],
+    flow: &StreamFlow,
+) {
+    let ingress_bytes = packet.marshal_size();
+    clear_hop_extensions(&mut packet.header);
+    for (target_id, target) in routes {
+        let Some((out, stamp)) = prepare_subscriber_packet(
+            (source.0, source.1),
+            (target_id, target),
+            kind,
+            packet,
+            tid,
+            padding_gap,
+            ingress_bytes,
+        ) else {
+            continue;
+        };
+        let (_, local) = target.outbound(kind);
+        forward_subscriber_write(source, (target_id, target), kind, stamp, &out, local, flow).await;
+    }
 }
 
 async fn forward_track(
@@ -1560,16 +1651,7 @@ async fn forward_track(
             break;
         }
         #[cfg(feature = "field-trace")]
-        crate::field_trace::record_route(
-            crate::field_trace::Event::Ingress,
-            (file!(), line!(), column!()),
-            [
-                kind.index() as u64,
-                u64::try_from(packet.payload.len()).unwrap_or(u64::MAX),
-                u64::from(current_ingress.is_some()),
-            ],
-            [own.trace_ordinal, 0],
-        );
+        trace_rtp_ingress(kind, &own, packet.payload.len(), current_ingress.is_some());
         let padding_gap = sequence.observe_forwarded_packet(&own, kind, &packet);
         if kind == RtpRouteKind::Video {
             own.attach_publisher_video_nack(track.ssrc());
@@ -1578,16 +1660,7 @@ async fn forward_track(
             let next = refresh_track_routes(&source, &source_id, &own, kind, &routes);
             routes = next;
             #[cfg(feature = "field-trace")]
-            crate::field_trace::record_route(
-                crate::field_trace::Event::RouteRefresh,
-                (file!(), line!(), column!()),
-                [
-                    kind.index() as u64,
-                    u64::try_from(routes.len()).unwrap_or(u64::MAX),
-                    0,
-                ],
-                [own.trace_ordinal, 0],
-            );
+            trace_rtp_route_refresh(kind, &own, routes.len());
             if routes.is_empty() {
                 empty_reason = empty_route_reason(&source_id, &own, kind);
             }
@@ -1605,21 +1678,7 @@ async fn forward_track(
             .flatten();
         if let Some(deadline) = pacer.deadline(kind, &packet, Instant::now()) {
             #[cfg(feature = "field-trace")]
-            crate::field_trace::record_route(
-                crate::field_trace::Event::Pacing,
-                (file!(), line!(), column!()),
-                [
-                    kind.index() as u64,
-                    u64::try_from(
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_micros(),
-                    )
-                    .unwrap_or(u64::MAX),
-                    0,
-                ],
-                [own.trace_ordinal, 0],
-            );
+            trace_rtp_pacing(kind, &own, deadline);
             tokio::time::sleep_until(deadline.into()).await;
             if feedback.binding_revision.load(Ordering::Acquire) != stream_revision
                 || !endpoint_is_current(&source_id, &own)
@@ -1630,32 +1689,16 @@ async fn forward_track(
                 continue;
             }
         }
-        let ingress_bytes = packet.marshal_size();
-        clear_hop_extensions(&mut packet.header);
-        for (target_id, target) in &routes {
-            let Some((out, stamp)) = prepare_subscriber_packet(
-                (&source_id, &own),
-                (target_id, target),
-                kind,
-                &packet,
-                tid,
-                padding_gap,
-                ingress_bytes,
-            ) else {
-                continue;
-            };
-            let (_, local) = target.outbound(kind);
-            forward_subscriber_write(
-                (&source_id, &own, current_ingress, stream_revision),
-                (target_id, target),
-                kind,
-                stamp,
-                &out,
-                local,
-                flow,
-            )
-            .await;
-        }
+        forward_bound_packet(
+            (&source_id, &own, current_ingress, stream_revision),
+            kind,
+            &mut packet,
+            tid,
+            padding_gap,
+            &routes,
+            flow,
+        )
+        .await;
     }
 }
 

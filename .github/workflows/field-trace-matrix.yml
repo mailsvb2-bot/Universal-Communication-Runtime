@@ -67,7 +67,7 @@ jobs:
       matrix:
         # Exact owner-approved troubleshooting branch runs one profile only.
         # Every other diagnostics branch still requires the complete matrix.
-        shard: ${{ fromJSON(github.ref == 'refs/heads/diagnostics/udp-5-180-20270101' && '["udp-5-180-2"]' || '["tcp","relay","udp-low","udp-high","variable"]') }}
+        shard: ${{ fromJSON(github.ref == 'refs/heads/diagnostics/udp-5-180-20270101' && '["udp-5-180-2"]' || github.ref == 'refs/heads/diagnostics/standby-recovery-20270102' && '["standby"]' || '["tcp","relay","udp-low","udp-high","variable"]') }}
     env:
       CARGO_PROFILE_TEST_DEBUG: '0'
       UCR_MEDIA_TRANSPORT: rtp
@@ -116,13 +116,15 @@ jobs:
           command -v turnserver
           command -v certutil
           ESBUILD="$RUNNER_TEMP/trace-deps/node_modules/.bin/esbuild"
-          if [[ "$TRACE_SHARD" == udp-5-180-2 ]]; then
+          if [[ "$TRACE_SHARD" == standby ]]; then
+            python3 -m tools.field_trace.standby_probe --directory "$RUNNER_TEMP/trace-standby" --sha "$GITHUB_SHA" --esbuild "$ESBUILD"
+          elif [[ "$TRACE_SHARD" == udp-5-180-2 ]]; then
             python3 -m tools.field_trace.matrix --directory "$RUNNER_TEMP/trace-$TRACE_SHARD" --profile "$TRACE_SHARD" --sha "$GITHUB_SHA" --esbuild "$ESBUILD"
           else
             python3 -m tools.field_trace.matrix --directory "$RUNNER_TEMP/trace-$TRACE_SHARD" --shard "$TRACE_SHARD" --sha "$GITHUB_SHA" --esbuild "$ESBUILD"
           fi
       - name: Upload validated typed summary only; no raw traces or signalling
-        if: always() && matrix.shard != 'udp-5-180-2'
+        if: always() && matrix.shard != 'udp-5-180-2' && matrix.shard != 'standby'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ucr-field-summary-${{ github.sha }}-${{ matrix.shard }}
@@ -140,6 +142,19 @@ jobs:
             ${{ runner.temp }}/trace-udp-5-180-2/case/qoe.json
             ${{ runner.temp }}/trace-udp-5-180-2/case/observations.json
             ${{ runner.temp }}/trace-udp-5-180-2/case/review.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload validated standby-only typed evidence
+        if: always() && matrix.shard == 'standby'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ucr-standby-diagnostic-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/trace-standby/standby.json
+            ${{ runner.temp }}/trace-standby/case/qoe.json
+            ${{ runner.temp }}/trace-standby/case/observations.json
+            ${{ runner.temp }}/trace-standby/case/review.json
           if-no-files-found: error
           retention-days: 1
 
@@ -162,7 +177,7 @@ jobs:
           retention-days: 1
 
   aggregate:
-    if: always() && github.ref != 'refs/heads/diagnostics/udp-5-180-20270101'
+    if: always() && github.ref != 'refs/heads/diagnostics/udp-5-180-20270101' && github.ref != 'refs/heads/diagnostics/standby-recovery-20270102'
     needs: trace-shard
     runs-on: ubuntu-24.04
     timeout-minutes: 5

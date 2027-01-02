@@ -41,7 +41,8 @@ test('all anchors use exact canonical source SHA and overlay-only SRI',()=>{
     "speechQuorum","cameraBudget","cameraHold","effectivePathBwe","publisherDeliveryGate",
     "parameterApplied","frameRequest","recoveryFallback","effectiveMediaBudget","routeContext",
     "cameraDecision","peerAnswerAcknowledged","endpointCryptoRebound","endpointCryptoStarted","parameterFallbackApplied",
-    "parameterFallbackFailed",
+    "parameterFallbackFailed","standbyPrepare","standbyNegotiated","standbyPromotionAcknowledged",
+    "standbyActivePeerCommitted","standbyMediaVerified","standbyRetired",
   ];
   assert.deepEqual(Object.keys(manifest.sites).sort(),expectedSites.sort());
   const html=readFileSync(join(output,'client.html'),'utf8');

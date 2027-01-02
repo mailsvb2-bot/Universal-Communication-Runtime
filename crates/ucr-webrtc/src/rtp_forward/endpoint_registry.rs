@@ -6,7 +6,10 @@ use std::{
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
 };
-use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::{
+    dtls_transport::dtls_transport_state::RTCDtlsTransportState,
+    peer_connection::{RTCPeerConnection, peer_connection_state::RTCPeerConnectionState},
+};
 
 pub(super) static HUB: LazyLock<Mutex<HashMap<String, Arc<RtpEndpoint>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -40,6 +43,33 @@ impl PreparedRtpEndpoint {
             return Err(webrtc::Error::ErrConnectionClosed);
         }
         admit_endpoint(session_key, &self.endpoint)
+    }
+
+    /// Promote a preflighted physical peer only against the exact currently
+    /// selected RTP endpoint. This does not independently authorize a Call.
+    pub(crate) fn promote_from(
+        &self,
+        id: &str,
+        standby_peer: &RTCPeerConnection,
+        standby_authority: &TransportIngressAuthority,
+        active_peer: &RTCPeerConnection,
+        active_authority: &TransportIngressAuthority,
+    ) -> Result<(), webrtc::Error> {
+        if self.session_key != id
+            || !std::ptr::eq(self.endpoint.peer.as_ptr(), standby_peer)
+            || self.endpoint.ingress_authority.get() != Some(standby_authority)
+            || standby_peer.connection_state() != RTCPeerConnectionState::Connected
+            || standby_peer.dtls_transport().state() != RTCDtlsTransportState::Connected
+        {
+            return Err(webrtc::Error::ErrConnectionClosed);
+        }
+        replace_admitted_endpoint(
+            id,
+            active_peer,
+            active_authority,
+            &self.endpoint,
+            standby_authority,
+        )
     }
 }
 
@@ -87,6 +117,47 @@ pub(super) fn admit_endpoint(id: &str, endpoint: &Arc<RtpEndpoint>) -> Result<()
         return Err(webrtc::Error::ErrConnectionClosed);
     }
     hub.insert(id.to_owned(), Arc::clone(endpoint));
+    Ok(())
+}
+
+// The exact physical owner and both publication gates change under the
+// existing native routing registry lock. Old route snapshots are revoked;
+// the canonical runtime must publish fresh routes for the new endpoint.
+fn replace_admitted_endpoint(
+    id: &str,
+    active_peer: &RTCPeerConnection,
+    active_authority: &TransportIngressAuthority,
+    replacement: &Arc<RtpEndpoint>,
+    standby_authority: &TransportIngressAuthority,
+) -> Result<(), webrtc::Error> {
+    let mut hub = HUB.lock().map_err(|_| webrtc::Error::ErrConnectionClosed)?;
+    if replacement.ingress_authority.get() != Some(standby_authority) {
+        return Err(webrtc::Error::ErrConnectionClosed);
+    }
+    let admitted = match hub.get(id) {
+        Some(active)
+            if std::ptr::eq(active.peer.as_ptr(), active_peer)
+                && active.ingress_authority.get() == Some(active_authority)
+                && !Arc::ptr_eq(active, replacement) =>
+        {
+            standby_authority.promote_from(active_authority, id)
+        }
+        // A physical Close callback removes the previous HUB endpoint before
+        // the logical worker chooses a successor. Only that worker-selected
+        // exact, already retired peer can be replaced; an occupied HUB entry
+        // is never overwritten via the absent-endpoint path.
+        None if active_peer.connection_state() == RTCPeerConnectionState::Closed
+            && hub.len() < RTP_MAX_SESSIONS =>
+        {
+            standby_authority.promote_from_closed(active_authority, id)
+        }
+        _ => false,
+    };
+    if !admitted {
+        return Err(webrtc::Error::ErrConnectionClosed);
+    }
+    invalidate_routes(id);
+    hub.insert(id.to_owned(), Arc::clone(replacement));
     Ok(())
 }
 
@@ -163,6 +234,97 @@ mod tests {
     use crate::rtp_forward::{RtpRouteKind, key, resolve_routes, set_rtp_routes};
     use ucr_model::{OpaqueId, SessionId};
     use webrtc::{api::APIBuilder, peer_connection::configuration::RTCConfiguration};
+
+    #[tokio::test]
+    async fn replacement_revokes_old_publisher_and_recipient_snapshots_atomically() {
+        let api = APIBuilder::new().build();
+        let old = Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let standby = Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let other = Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        let session = SessionId::from_opaque(OpaqueId::new("rtp-promotion-source").unwrap());
+        let recipient = SessionId::from_opaque(OpaqueId::new("rtp-promotion-recipient").unwrap());
+        let id = key(&session);
+        let other_id = key(&recipient);
+        let active_auth = TransportIngressAuthority::prepared(&session);
+        let standby_auth = TransportIngressAuthority::prepared(&session);
+        let old_endpoint = Arc::new(RtpEndpoint::new(Arc::downgrade(&old)));
+        old_endpoint
+            .ingress_authority
+            .set(active_auth.clone())
+            .unwrap();
+        let standby_endpoint = Arc::new(RtpEndpoint::new(Arc::downgrade(&standby)));
+        standby_endpoint
+            .ingress_authority
+            .set(standby_auth.clone())
+            .unwrap();
+        let other_endpoint = Arc::new(RtpEndpoint::new(Arc::downgrade(&other)));
+        admit_endpoint(&id, &old_endpoint).unwrap();
+        admit_endpoint(&other_id, &other_endpoint).unwrap();
+        let publish = |from: &SessionId, to: &SessionId| {
+            set_rtp_routes(
+                from,
+                Some(vec![to.clone()]),
+                None,
+                None,
+                Some(Arc::new(|_| true)),
+            )
+        };
+        publish(&session, &recipient);
+        publish(&recipient, &session);
+        assert_eq!(resolve_routes(&session, RtpRouteKind::Audio).len(), 1);
+        assert_eq!(resolve_routes(&recipient, RtpRouteKind::Audio).len(), 1);
+        let prepared = PreparedRtpEndpoint::new(id.clone(), Arc::clone(&standby_endpoint));
+        // Real peer handles but no negotiated DTLS: never mistake preparation
+        // for a warm connected leg, and preserve the original source routes.
+        assert!(
+            prepared
+                .promote_from(&id, &standby, &standby_auth, &old, &active_auth)
+                .is_err()
+        );
+        assert!(active_auth.is_current());
+        assert_eq!(resolve_routes(&recipient, RtpRouteKind::Audio).len(), 1);
+        // Exercise the registry transaction alone, after a caller's physical
+        // readiness proof. Actual connected-peer acceptance is a separate test.
+        assert!(
+            replace_admitted_endpoint(&id, &other, &active_auth, &standby_endpoint, &standby_auth)
+                .is_err()
+        );
+        replace_admitted_endpoint(&id, &old, &active_auth, &standby_endpoint, &standby_auth)
+            .unwrap();
+        assert!(!active_auth.is_current());
+        assert!(standby_auth.is_current());
+        assert!(!endpoint_is_current(&id, &old_endpoint));
+        assert!(endpoint_is_current(&id, &standby_endpoint));
+        assert!(resolve_routes(&session, RtpRouteKind::Audio).is_empty());
+        assert!(resolve_routes(&recipient, RtpRouteKind::Audio).is_empty());
+        publish(&session, &recipient);
+        publish(&recipient, &session);
+        assert_eq!(resolve_routes(&session, RtpRouteKind::Audio).len(), 1);
+        assert!(Arc::ptr_eq(
+            &resolve_routes(&recipient, RtpRouteKind::Audio)[0].1,
+            &standby_endpoint
+        ));
+        retire_rtp_peer(&id, &old);
+        assert!(endpoint_is_current(&id, &standby_endpoint));
+        standby_auth.retire();
+        retire_rtp_peer(&id, &standby);
+        retire_rtp_peer(&other_id, &other);
+        old.close().await.unwrap();
+        standby.close().await.unwrap();
+        other.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn prepared_callback_drains_until_exact_physical_admission_and_retires_terminally() {

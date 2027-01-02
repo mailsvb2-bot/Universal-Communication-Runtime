@@ -23,13 +23,17 @@ assert.match(prioritySelector,/biased;[\s\S]*?audio\.recv\(\)[\s\S]*?video\.recv
   "audio must be selected before video");
 assert.match(canonicalWorker,/biased;[\s\S]*?commands\.recv\(\)[\s\S]*?next_live_media_command\(&mut audio_commands, &mut media_commands\)/,
   "control must be selected before either media queue");
-assert.match(canonicalWorker,/next_live_media_command\(&mut audio_commands, &mut media_commands\)[\s\S]*?controls\.contains_key\(&session_key\(session_id\)\)[\s\S]*?reject_live_control\(command\)[\s\S]*?handle_live_webrtc_command\(command,/,
+assert.match(canonicalWorker,/next_live_media_command\(&mut audio_commands, &mut media_commands\)[\s\S]*?dispatch_worker_media\(command,&mut sessions,&controls,&shutdown,e2ee_ingress\.as_ref\(\)\)\.await/,
   "both media queues must share the existing control-reservation and dispatch gate");
+const mediaDispatch=engine.slice(engine.indexOf("async fn dispatch_worker_media("),engine.indexOf("async fn run_live_webrtc_worker("));
+assert.match(mediaDispatch,/controls\.contains_key\(&session_key\(session_id\)\)[\s\S]*?reject_live_control\(command\)[\s\S]*?handle_live_webrtc_command\(command,/,
+  "the extracted dispatch gate must still reject reserved sessions before admission");
 assert.match(engine,/async fn bounded_peer_close\(/);
-assert.match(engine,/session\.mark_retiring\(\);[\s\S]*?bounded_peer_close\(&session\.peer_connection\)\.await/);
+assert.match(engine,/session\.mark_retiring\(&key\);[\s\S]*?bounded_peer_close\(&session\.peer_connection\)\.await/);
 assert.match(engine,/close_rx: tokio::sync::broadcast::Receiver<LiveWebRtcCloseSignal>/);
-assert.match(engine,/SendE2ee \{\s*admission: Arc<MediaHandoffAdmission>,\s*session_id: SessionId,\s*offer_id: String/);
-assert.match(engine,/fn handle_live_send_e2ee\([\s\S]*?if command_expired\(deadline\) \|\| !admission\.begin\(\)/);
+assert.match(engine,/SendE2ee \{\s*admission: Arc<MediaHandoffAdmission>,\s*source_authority: Option<TransportIngressAuthority>,\s*session_id: SessionId,\s*offer_id: String/);
+assert.match(engine,/fn handle_live_send_e2ee\([\s\S]*?if command_expired\(deadline\)\s*\|\| source_authority\s*\.as_ref\(\)\s*\.is_some_and\(\|source\| !source\.is_current\(\)\)/);
+assert.match(engine,/tokio::spawn\(async move \{\s*if command_expired\(deadline\)\s*\|\| !source_authority\.as_ref\(\)\.map_or_else\(\s*\|\| admission\.begin\(\),\s*\|source\| source\.with_current\(\|\| admission\.begin\(\)\)\.unwrap_or\(false\)/);
 assert.match(engine,/fn await_receipt\([\s\S]*?if self\.cancel_before_start\(\)[\s\S]*?receipt\s*\.recv\(\)/);
 assert.match(engine,/fn media_offer_id\([\s\S]*?cached_media_offer\(&self\.media_offer_cache,[\s\S]*?self\.request_on_with_timeout\([\s\S]*?LiveWebRtcCommand::GetOfferId[\s\S]*?false,\s*Duration::from_millis\(LIVE_WEBRTC_MEDIA_REQUEST_TIMEOUT_MILLIS\)/,
   "media offer caching must read the original worker-owned offer fence");
@@ -39,9 +43,10 @@ assert.match(engine,/pub fn send_e2ee_envelope_if_offer_matches\([\s\S]*?self\.s
   "stale transport offers must be evicted on send rejection");
 // The registry delegates admission to the session-local lane. Verify both
 // rejection predicates before acquisition, and the actual send's use of that lane.
-assert.match(transportLeg,/fn try_begin_media_send\([\s\S]*?if self\.shutdown_pending \|\| self\.offer_id != offer_id \{\s*return Err\(WebRtcProviderError::SessionUnavailable\);\s*\}[\s\S]*?\.try_lock_owned\(\)/);
+assert.match(transportLeg,/fn permits_signaling_and_media\(&self\) -> bool \{\s*!self\.shutdown_pending && self\.ingress_authority\.is_current\(\)/);
+assert.match(transportLeg,/fn try_begin_media_send\([\s\S]*?if !self\.permits_signaling_and_media\(\) \|\| self\.offer_id != offer_id \{\s*return Err\(WebRtcProviderError::SessionUnavailable\);\s*\}[\s\S]*?\.try_lock_owned\(\)/);
 assert.match(engine,/fn handle_live_send_e2ee\([\s\S]*?\.and_then\(\|session\|\s*\{\s*session\.try_begin_media_send\(&offer_id, envelope\.frame\.header\.media_kind\)\s*\}\)[\s\S]*?tokio::spawn\(async move \{[\s\S]*?\.send\(&envelope, deadline, &mut close_rx, &key, &offer_id\)/);
-assert.match(engine,/session\.mark_retiring\(\);[\s\S]*?channel\s*\.lock\(\)\s*\.await\s*\.drain_before_close\((?:drain_)?deadline\)\s*\.await/);
+assert.match(engine,/session\.mark_retiring\(&key\);[\s\S]*?channel\s*\.lock\(\)\s*\.await\s*\.drain_before_close\((?:drain_)?deadline\)\s*\.await/);
 assert.match(engine,/fn request_close\([\s\S]*?try_send\(LiveWebRtcCommand::Close[\s\S]*?close_tx\.send/);
 assert.match(e2ee,/async fn wait_for_matching_close\(/);
 assert.match(e2ee,/async fn cancellable_transport_operation</);

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
-    sync::{Arc, mpsc},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use ucr_model::{
@@ -30,7 +30,7 @@ fn signal(provider: &LiveWebRtcProvider, request: &Value) -> Result<Value, WebRt
     let offer_id = payload["offer_id"].as_str().unwrap_or_default();
     let op = request["op"].as_str().unwrap();
     match op {
-        "start" | "restart" => {
+        "start" | "restart" | "standby" if op != "standby" || payload["operation"] == "prepare" => {
             let port = u16::try_from(request["port"].as_u64().unwrap()).unwrap();
             let config = WebRtcSessionConfig {
                 session_id: session_id.clone(),
@@ -43,12 +43,22 @@ fn signal(provider: &LiveWebRtcProvider, request: &Value) -> Result<Value, WebRt
                 ice_transport_policy: IceTransportPolicy::RelayOnly,
                 media_transport: ucr_webrtc::WebRtcMediaTransport::NativeRtp,
             };
-            let offer = if op == "start" {
-                provider.create_session(&config)?
-            } else {
-                provider.restart_session_if_offer_matches(&config, offer_id)?
+            let offer = match op {
+                "start" => provider.create_session(&config)?,
+                "restart" => provider.restart_session_if_offer_matches(&config, offer_id)?,
+                "standby" => provider.prepare_standby_session(
+                    &config,
+                    payload["active_offer_id"].as_str().unwrap(),
+                )?,
+                _ => unreachable!(),
             };
             let id = webrtc_offer_id(&offer.sdp);
+            if op == "standby" {
+                assert_ne!(provider.session_offer_id(&session_id)?, id);
+                return Ok(
+                    json!({"ok":true,"code":"webrtc_standby_prepared","offer_id":id,"sdp":offer.sdp,"sdp_type":"offer"}),
+                );
+            }
             assert_eq!(provider.session_offer_id(&session_id)?, id);
             #[cfg(feature = "field-trace")]
             ucr_webrtc::trace_fixture_link(&session_id, request["side"].as_u64().unwrap());
@@ -74,6 +84,42 @@ fn signal(provider: &LiveWebRtcProvider, request: &Value) -> Result<Value, WebRt
             };
             provider.add_remote_candidate_if_offer_matches(&candidate, offer_id)?;
             Ok(json!({}))
+        }
+        "standby" => {
+            let active = payload["active_offer_id"].as_str().unwrap();
+            let standby = payload["standby_offer_id"].as_str().unwrap();
+            match payload["operation"].as_str().unwrap() {
+                "answer" => provider.answer_standby_session(
+                    &WebRtcSessionDescription {
+                        session_id,
+                        sdp_type: WebRtcSdpType::Answer,
+                        sdp: payload["sdp"].as_str().unwrap().to_owned(),
+                    },
+                    active,
+                    standby,
+                )?,
+                "ice" => provider.add_standby_candidate(
+                    &WebRtcIceCandidate {
+                        session_id,
+                        candidate: payload["candidate"].as_str().unwrap().to_owned(),
+                        sdp_mid: payload["sdp_mid"].as_str().map(str::to_owned),
+                        sdp_mline_index: payload["sdp_mline_index"]
+                            .as_u64()
+                            .map(|n| u16::try_from(n).unwrap()),
+                    },
+                    active,
+                    standby,
+                )?,
+                "promote" => {
+                    provider.promote_standby_session(&session_id, active, standby)?;
+                    assert_eq!(provider.session_offer_id(&session_id)?, standby);
+                    #[cfg(feature = "field-trace")]
+                    ucr_webrtc::trace_fixture_link(&session_id, request["side"].as_u64().unwrap());
+                }
+                "abort" => provider.abort_standby_session(&session_id, active, standby)?,
+                _ => panic!("unexpected standby fixture operation"),
+            }
+            Ok(json!({"ok":true,"code":"webrtc_standby_acknowledged"}))
         }
         // Fixture-only diagnostic marker, on the same clock as SFU packets.
         #[cfg(feature = "field-trace")]
@@ -116,20 +162,34 @@ fn two_chromium_clients_survive_turn_handover() {
     let provider = LiveWebRtcProvider::with_e2ee_ingress(tx).unwrap();
     // The test fixture substitutes only the two-device admission decision.
     // Production expiry, route binding, metering and forwarding still run.
-    let (stop, done) = mpsc::channel::<()>();
+    let (stop, mut done) = tokio::sync::oneshot::channel::<()>();
+    let route_refresh = provider.route_refresh_signal();
     let routes = std::thread::spawn(move || {
-        while done.recv_timeout(RTP_ROUTE_REFRESH) == Err(mpsc::RecvTimeoutError::Timeout) {
-            for side in 0..=1 {
-                let recipients = Some(vec![session(1 - side)]);
-                set_rtp_routes(
-                    &session(side),
-                    recipients.clone(),
-                    recipients,
-                    None,
-                    Some(Arc::new(|_| true)),
-                );
-            }
-        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut tick = tokio::time::interval(RTP_ROUTE_REFRESH);
+                tick.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = &mut done => break,
+                        _ = tick.tick() => {},
+                        _ = route_refresh.notified() => {},
+                    }
+                    for side in 0..=1 {
+                        let recipients = Some(vec![session(1 - side)]);
+                        set_rtp_routes(
+                            &session(side),
+                            recipients.clone(),
+                            recipients,
+                            None,
+                            Some(Arc::new(|_| true)),
+                        );
+                    }
+                }
+            });
     });
     let mut child = Command::new("python3")
         .arg("../../tools/rtp_turn_handover.py")

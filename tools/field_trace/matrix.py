@@ -391,7 +391,7 @@ def write_json(path,value):
         file.write("\n")
 
 
-def run_case(label,directory,values,sha,esbuild,expected_manifest,expected_assets,identity):
+def run_case(label,directory,values,sha,esbuild,expected_manifest,expected_assets,identity, *, supplemental_observer=None):
     directory.mkdir(mode=0o700)
     env=environment(os.environ,directory,values,sha,esbuild)
     print(f"trace_trial={label} started",flush=True)
@@ -418,6 +418,8 @@ def run_case(label,directory,values,sha,esbuild,expected_manifest,expected_asset
             "exact_switch_sequence":numeric,"v9_receipt_proved":receipt,"relay_sequence_proved":relays,"impairment_proved":links,
             "reason_code":qoe["reason_code"],"physical_acceptance":False,
             "passed":rc==0 and qoe_complete(qoe,label,sha) and numeric and receipt and relays and links and trace["complete"]}
+    if supplemental_observer is not None:
+        result["supplemental"] = supplemental_observer(log)
     print(json.dumps(result),flush=True)
     return result
 

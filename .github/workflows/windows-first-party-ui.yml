@@ -10,6 +10,7 @@ on:
       - 'tools/test_first_party_mls_coordinator.mjs'
       - 'tools/test_webrtc_late_start_cleanup.mjs'
       - 'tools/test_transport_leg_owner.mjs'
+      - 'tools/test_standby_transport.mjs'
       - 'tools/browser_client_source.mjs'
       - 'tools/test_first_party_offer_prefetch.mjs'
       - 'crates/ucr-webrtc/src/lib.rs'
@@ -78,7 +79,7 @@ jobs:
         run: node tools/test_first_party_mls_coordinator.mjs
       - name: Verify the canonical browser transport leg lease
         shell: pwsh
-        run: node --test tools/test_transport_leg_owner.mjs
+        run: node --test tools/test_transport_leg_owner.mjs tools/test_standby_transport.mjs
       - name: Exercise signed offer prefetch and activation ownership
         shell: pwsh
         run: node tools/test_first_party_offer_prefetch.mjs

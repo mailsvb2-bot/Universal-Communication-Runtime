@@ -57,3 +57,23 @@ class TargetedTraceTests(unittest.TestCase):
             self.assertIn(path,upload)
         self.assertNotIn('browser-0.json',upload)
         self.assertNotIn('sfu.tsv',upload)
+
+    def test_standby_summary_requires_exact_phase_order_and_two_typed_gaps(self):
+        from tools.field_trace.standby_probe import STAGES, ordered_stages, parse_gaps
+
+        rows = [{"event": name} for name in STAGES]
+        self.assertTrue(ordered_stages(rows))
+        self.assertFalse(ordered_stages(rows[:-1]))
+        self.assertFalse(ordered_stages(rows + rows[-1:]))
+        self.assertFalse(ordered_stages(rows[::-1]))
+        gaps = [{"observed_audio_gap_ms": 120.5, "observed_camera_gap_ms": 410},
+                {"observed_audio_gap_ms": 0, "observed_camera_gap_ms": 499.9}]
+        line = "standby_transition=" + json.dumps(gaps)
+        self.assertEqual(parse_gaps("unrelated log\n" + line), gaps)
+        self.assertIsNone(parse_gaps(line + "\n" + line))
+        self.assertIsNone(parse_gaps("standby_transition=" + json.dumps(gaps[:1])))
+        for bad in (True, -1, float("nan"), float("inf"), 60001, "100"):
+            mutated = [dict(gaps[0], observed_camera_gap_ms=bad), gaps[1]]
+            self.assertIsNone(parse_gaps("standby_transition=" + json.dumps(mutated)))
+        self.assertIsNone(parse_gaps("standby_transition=" + json.dumps([
+            dict(gaps[0], extra="not admitted"), gaps[1]])))

@@ -494,7 +494,8 @@ def bounded_gaps(rows, *, clocks=None, frame_intervals=None):
     last_observed_event = None
     a_gap = v_gap = 0
     for before, after in zip(rows, rows[1:]):
-        if after["played"] > before["played"] and after["energy"] > before["energy"]:
+        if (after.get("audioGeneration") == before.get("audioGeneration")
+                and after["played"] > before["played"] and after["energy"] > before["energy"]):
             a_gap = max(a_gap, after["t"] - last_audio)
             last_audio = after["t"]
         if exact:
@@ -1168,9 +1169,15 @@ def run():
         changes, sequence_profiles = trace_network_sequence_plan(sequence)
         sequence_links = {(side, index): UdpMediaImpairment(*profile)
                           for side in changes[0] for index, profile in enumerate(sequence_profiles) if profile is not None}
+    standby_mode = os.getenv("UCR_TEST_STANDBY_HANDOVER") == "1"
+    if standby_mode and (transport != "udp" or isolate_https or lose_sdp or hold or silent or passive
+                         or repeat or impairment or rtt_ms or sequence):
+        raise ValueError("standby probe requires the clean isolated active UDP profile")
     relay_sequence = os.getenv("UCR_TEST_TRACE_RELAY_SEQUENCE", "")
     relay_protocol_sequence = ("udp", "tcp", "tls", "udp")
     if relay_sequence:
+        if standby_mode:
+            raise ValueError("standby probe uses exactly one planned relay retirement")
         if (os.getenv("UCR_ENABLE_FIELD_TRACE_TEST") != "1" or not os.getenv("UCR_FIXTURE_FIELD_TRACE_DIR")
                 or transport != "udp" or isolate_https or lose_sdp or hold or silent or passive or repeat
                 or impairment or rtt_ms or sequence):
@@ -1239,7 +1246,7 @@ def run():
                 # does so before the browser and its temporary overlay close.
                 register_fixture_export(stack, page, trace_directory, side)
             page.expose_function("signalLocal", signal)
-            package = page.evaluate(script, dict(side=side, relays=urls, holdMs=hold, expectedRelays=protocols, loseSdpReply=lose_sdp, isolateHttps=isolate_https))
+            package = page.evaluate(script, dict(side=side, relays=urls, holdMs=hold, expectedRelays=protocols, loseSdpReply=lose_sdp, isolateHttps=isolate_https, standbyMode=standby_mode))
         welcome = pages[0].evaluate("pack=>handover.invite(pack)", package)
         keys = [page.evaluate("w=>handover.bind(w)", welcome) for page in pages]
         for side, page in enumerate(pages):
@@ -1255,6 +1262,13 @@ def run():
                         "variable-network" if sequence else "fixture-baseline" if not changed else
                         "silent-downlink" if downlink else "silent-uplink" if uplink else
                         "lost-sdp-reply" if lose_sdp else "https-isolation" if isolate_https else "relay-retire")
+            if standby_mode and changed:
+                probe = pages[0]
+                # Actual independent ICE/DTLS/SCTP with current protected
+                # capture still rendering through the old physical leg.
+                probe.wait_for_function("()=>handover.prepareStandby()", timeout=8000)
+                probe.wait_for_function("()=>handover.standbyReady()", timeout=12000)
+                print("standby_preflight_ready=true old_capture_retained=true", file=sys.stderr)
             for side, page in enumerate(pages):
                 if trace_directory is not None:
                     mark_fixture(page, scenario, "before", turn, loss_pct, rtt_ms, side in changed)
@@ -1375,6 +1389,14 @@ def run():
                           f"direction_proof={json.dumps(continuity_proof)} "
                           f"transition_observed={json.dumps([observed_transition_gaps(row, turn) for row in stats])}",
                           file=sys.stderr)
+                    if standby_mode and changed:
+                        if pages[0].evaluate("handover.standbyPromotionCount()") != 1:
+                            raise AssertionError("exact browser standby was not promoted")
+                        gaps = [observed_transition_gaps(row, turn) for row in stats]
+                        print("standby_transition="+json.dumps(gaps),file=sys.stderr)
+                        if any(gap is None or gap["observed_audio_gap_ms"] >= 500 or
+                               gap["observed_camera_gap_ms"] >= 500 for gap in gaps):
+                            raise AssertionError(f"standby did not meet <500ms actual media gap: {gaps}")
                     if changed:
                         print("verified_route_recovery="+json.dumps(verified_route_recovery_result(verified_route_recovery)),
                               file=sys.stderr)

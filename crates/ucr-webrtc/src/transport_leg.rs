@@ -8,6 +8,7 @@ use ucr_model::{MediaKind, WebRtcSessionDescription};
 use webrtc::peer_connection::{RTCPeerConnection, peer_connection_state::RTCPeerConnectionState};
 
 mod ingress_authority;
+pub(super) mod standby;
 pub use ingress_authority::TransportIngressAuthority;
 pub(crate) use ingress_authority::TransportIngressPhase;
 
@@ -78,6 +79,32 @@ impl LiveTransportLeg {
 
     pub(super) fn permits_signaling_and_media(&self) -> bool {
         !self.shutdown_pending && self.ingress_authority.is_current()
+    }
+
+    // Both legs belong to the same authenticated logical session. Neither
+    // the negotiated control hints nor this readiness check admit ciphertext.
+    pub(super) fn preserves_preflight_control_from(&self, active: &Self) -> bool {
+        // The worker is the sole send admission owner. Checking both old
+        // send lanes before a non-awaiting promotion means an already
+        // selected ciphertext send cannot race the physical swap.
+        if active
+            .audio_channel
+            .as_ref()
+            .is_some_and(|audio| audio.send_lane.try_lock().is_err())
+        {
+            return false;
+        }
+        match (&self.e2ee_channel, &active.e2ee_channel) {
+            (None, None) => true, // native-only isolated providers
+            (Some(candidate), Some(current)) if !Arc::ptr_eq(candidate, current) => {
+                let (Ok(candidate), Ok(current)) = (candidate.try_lock(), current.try_lock())
+                else {
+                    return false;
+                };
+                candidate.preserves_preflight_control_from(&current)
+            }
+            _ => false,
+        }
     }
 
     // Only the registry worker admits sends. While it processes a control

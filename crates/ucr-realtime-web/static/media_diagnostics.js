@@ -11,7 +11,7 @@ let ucrTimeline=null;
 // diagnosis can distinguish a failed HTTPS request from stopped media output.
 const ucrControlRoutes=new Map([
   ["/v1/realtime/heartbeat","heartbeat"],["/v1/realtime/webrtc/start","start"],
-  ["/v1/realtime/webrtc/restart","restart"],["/v1/realtime/webrtc/remote-description","answer"],
+  ["/v1/realtime/webrtc/restart","restart"],["/v1/realtime/webrtc/standby","standby"],["/v1/realtime/webrtc/remote-description","answer"],
   ["/v1/realtime/webrtc/close","close"],["/v1/realtime/receive-roster","roster"],
   ["/v1/realtime/subscriptions","subscriptions"]
 ]);
@@ -177,7 +177,7 @@ const ucrDiagnosticAllowedPaths=new Set([
  "/v1/realtime/chat/send","/v1/realtime/chat/get","/v1/realtime/chat/list",
  "/v1/realtime/reactions/publish","/v1/realtime/reactions/list",
  "/v1/realtime/webrtc/start","/v1/realtime/webrtc/remote-description",
- "/v1/realtime/webrtc/ice","/v1/realtime/webrtc/restart",
+ "/v1/realtime/webrtc/ice","/v1/realtime/webrtc/restart","/v1/realtime/webrtc/standby",
  "/v1/realtime/webrtc/close"
 ]);
 function ucrRecordDiagnostic(event,category="runtime"){

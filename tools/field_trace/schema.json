@@ -106,6 +106,7 @@
       "heartbeat",
       "start",
       "restart",
+      "standby",
       "answer",
       "close",
       "roster",

@@ -1279,6 +1279,13 @@ function ucrCallStateTick(){
   const o=ucrCallStateOwner,now=Date.now();
   if(o.ended&&sessionActive&&sessionLifecycleGeneration!==o.endedLifecycle){o.ended=false;o.peerEnded=false;o.session=null;}
   const {state,reason}=ucrComputeCallState(now);
+  // A standby ACK proves transport ownership, not rendered/heard media.
+  // The existing call-state owner alone clears this presentation fence.
+  if(typeof peer!=="undefined"&&peer?.__ucrStandbyAwaitingMedia&&(state==="connected"||state==="videoLimited")){
+    peer.__ucrStandbyAwaitingMedia=false;
+    ui.state.textContent=ucrConnectedLabel();
+    ucrRecordDiagnostic("Standby transport verified by current call media","webrtc");
+  }
   window.__ucrNativeCallState=state?{state,reason,audioEvidence:o.audioEvidence}:null;
   // Shown only while frames are actually being authenticated end to end.
   const e2ee=(state==="connected"||state==="videoLimited")&&now-Math.max(o.lastAudioAt,o.lastVideoAt,o.lastScreenAt)<3000;
@@ -1312,6 +1319,7 @@ function ucrStartCallStateOwner(){
 let ucrRemoteAbsentSince=0,ucrRemoteAbsentSession=null;
 const UCR_REMOTE_ABSENT_STATE="Ожидание собеседника";
 function ucrConnectedLabel(){
+  if(typeof peer!=="undefined"&&peer?.__ucrStandbyAwaitingMedia)return "Reconnecting";
   return ucrRemoteAbsentSince&&ucrRemoteAbsentSession===claims&&joinedDirectMediaLifetime()
     ?UCR_REMOTE_ABSENT_STATE:"Connected";
 }
@@ -1336,7 +1344,7 @@ function ucrReflectRemotePresence(present){
   ucrRecordDiagnostic("Remote participant present after "+Math.round((Date.now()-ucrRemoteAbsentSince)/1000)+" s","lifecycle");
   ucrRemoteAbsentSince=0;
   if(ui.state.textContent===UCR_REMOTE_ABSENT_STATE){
-    ui.state.textContent="Connected";
+    ui.state.textContent=ucrConnectedLabel();
     ui.status.textContent="Encrypted media transport connected.";
   }
 }
@@ -3222,6 +3230,11 @@ ucrNetworkConnection?.addEventListener?.("change",()=>{
       peer.__ucrVerifiedHandover=null;
       ucrRecordDiagnostic("Network change already verified by encrypted audio and consent","webrtc");
       return;
+    }
+    // Keep an authenticated, still-flowing old route during a bounded
+    // opt-in standby preflight. Existing failure recovery can preempt it.
+    if(typeof ucrPreflightTransportHint==="function"&&ucrPreflightTransportHint()){
+      ucrRetainRouteCheck({routeHint:hint});return;
     }
     scheduleWebRtcRetry(true);
   }

@@ -53,3 +53,56 @@ test('browser writers delegate all actual offer transitions to this one module',
     assert.ok(s.includes('UcrTransportLegOwner.'));
   }
 });
+
+
+test('standby owns one supplemental offer without replacing the active lease until exact promotion',()=>{
+  const state={},old=owner.install(state,a,claims,'original');
+  const attempt=owner.reserveStandby(state,old);
+  assert.equal(state.offerOwner,old);
+  assert.throws(()=>owner.reserveStandby(state,old),/slot unavailable/);
+  assert.throws(()=>owner.bindStandbyOffer(state,attempt,a),/superseded/);
+  assert.throws(()=>owner.promoteStandby(state,attempt,b),/superseded/);
+  const prepared=owner.bindStandbyOffer(state,attempt,b);
+  assert.equal(prepared.activeOwner,old);
+  assert.equal(state.offerId,a);
+  assert.throws(()=>owner.promoteStandby(state,{},b),/superseded/);
+  const next=owner.promoteStandby(state,attempt,b);
+  assert.equal(state.offerId,b);
+  assert.equal(next.claims,old.claims);
+  assert.equal(next.token,'original');
+  assert.equal(state.standbyOwner,null);
+  assert.equal(owner.retire(state,old,{offerId:a,claims:old.claims,token:old.token,confirmed:true}),false);
+});
+test('cancelled prepare retains its slot until exact physical close receipt even with a late offer',()=>{
+  const state={},old=owner.install(state,a,claims,'original');
+  const attempt=owner.reserveStandby(state,old);
+  owner.beginStandbyRetirement(state,attempt);
+  const late=owner.bindStandbyOffer(state,attempt,b);
+  assert.equal(late.phase,'retiring');
+  assert.throws(()=>owner.promoteStandby(state,attempt,b),/superseded/);
+  assert.throws(()=>owner.reserveStandby(state,old),/slot unavailable/);
+  assert.equal(owner.confirmStandbyRetirement(state,attempt,a,true),false);
+  assert.equal(owner.confirmStandbyRetirement(state,attempt,b,false),false);
+  assert.equal(owner.confirmStandbyRetirement(state,attempt,b,true),true);
+  assert.equal(state.offerOwner,old);
+  assert.ok(owner.reserveStandby(state,old));
+});
+test('same-session bearer rotation rebases standby but stale denial cannot retire current transport',()=>{
+  const state={},old=owner.install(state,a,claims,'original');
+  const attempt=owner.reserveStandby(state,old);
+  const renewed=owner.renew(state,old,'original','renewed');
+  const ready=owner.bindStandbyOffer(state,attempt,b);
+  assert.equal(ready.activeOwner,renewed);
+  assert.equal(owner.retire(state,old,{offerId:a,claims:old.claims,token:old.token,confirmed:false}),false);
+  assert.equal(owner.promoteStandby(state,attempt,b).token,'renewed');
+});
+test('active ICE rotation or replacement Join fences every old standby callback',()=>{
+  const state={},old=owner.install(state,a,claims,'original');
+  const attempt=owner.reserveStandby(state,old);
+  owner.rotate(state,old,b);
+  assert.equal(owner.standbyCurrent(state,attempt),null);
+  assert.throws(()=>owner.bindStandbyOffer(state,attempt,'c'.repeat(43)),/superseded/);
+  const next=owner.install(state,a,{...claims,session_id:'other'},'other-token');
+  assert.equal(owner.confirmStandbyRetirement(state,attempt,b,true),false);
+  assert.equal(state.offerOwner,next);
+});
