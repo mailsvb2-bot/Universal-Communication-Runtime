@@ -336,6 +336,19 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps,standbyMode=
       if(samples.length>800)samples.shift();
       return {...row,attempt,path:measurePath,t:sample.t,cursor:collected};
     },
+    async diagnoseAudioOutputAfterFailure(){
+      const owner=peer,sink=ucrNativeRtpAudio,binding=owner?.__ucrNativeAudioSink,track=binding?.track;
+      if(!standbyMode||!owner||!sink||!track||track.readyState!=="live"||
+         binding.audio!==sink||sink.srcObject!==binding.stream||
+         binding.stream.getAudioTracks().length!==1||binding.stream.getAudioTracks()[0]!==track)return null;
+      const current=()=>peer===owner&&sessionActive&&mediaActive&&track.readyState==="live"&&
+        sink.srcObject?.getAudioTracks()?.[0]===track;
+      const {probeSyntheticAudioBinding}=await import("/__ucr_audio_output_probe.mjs");
+      return await probeSyntheticAudioBinding({owner,track,audio:sink,current,rebind:()=>{
+        if(!current()||!ucrBindNativeAudioOutputTrack(owner,track))return false;
+        ucrPlayRemoteAudio(false);return true;
+      }});
+    },
     async close(){
       clearInterval(timer);sampler?.stop();sessionActive=mediaActive=false;
       peer?.close();peer=null;

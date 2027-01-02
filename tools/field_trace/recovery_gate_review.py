@@ -24,6 +24,21 @@ def _fields(row, keys, convert):
     return {key: convert(row.get(key)) for key in keys}
 
 
+def _output_probe(row):
+    if not isinstance(row, dict):
+        return None
+    result = {}
+    for key in ("retained", "fresh"):
+        sample = row.get(key)
+        result[key] = (None if not isinstance(sample, dict) else {
+            "receiverMatched": _boolean(sample.get("receiverMatched")),
+            "energyDelta": _number(sample.get("energyDelta")),
+            "emittedDelta": _number(sample.get("emittedDelta")),
+            "capturedTone": _boolean(sample.get("capturedTone")),
+        })
+    return result
+
+
 def review_recovery_failure(log):
     unavailable = {"available": False, "directions": []}
     lines = [line for line in log.splitlines() if MARKER.search(line)]
@@ -47,7 +62,7 @@ def review_recovery_failure(log):
                            "media_advanced": _boolean(d.get("media_advanced")),
                            "recovery_gates": _fields(d.get("recovery_gates"), GATES, _boolean),
                            "media_progress": _fields(d.get("media_progress"), PROGRESS, _number),
-                           "continuity": continuity})
+                           "continuity": continuity, "audio_output_probe": _output_probe(d.get("audio_output_probe"))})
         return {"available": True, "turn": turn, "directions": result,
                 "scope": "synthetic_fixture_diagnostic_only"}
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):

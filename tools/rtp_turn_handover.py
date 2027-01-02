@@ -162,9 +162,10 @@ def relay(index, tls=None):
 
 class QuietFiles(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/__ucr_handover_sampler.mjs":
+        if self.path in ("/__ucr_handover_sampler.mjs", "/__ucr_audio_output_probe.mjs"):
             # Exact test-only module on the disposable loopback origin.
-            body = (HERE / "rtp_turn_sampler.mjs").read_bytes()
+            body = (HERE / ("rtp_turn_sampler.mjs" if self.path == "/__ucr_handover_sampler.mjs"
+                            else "field_trace/audio_output_probe.mjs")).read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/javascript")
             self.send_header("Content-Length", str(len(body)))
@@ -1380,8 +1381,26 @@ def run():
                                         udp_rtp_by_payload_since_start=impairment.effective_loss_by_payload())
                     if trace_directory is not None:
                         signal(0, "fixture-phase", {"turn": turn, "phase": 2})
-                    write_failure_evidence("media_recovery_timeout=", evidence)
-                    observe_failed_call_tail(pages, trace_directory, turn, loss_pct, rtt_ms, changed)
+                    # First preserve the unchanged failure-tail trace. Stop
+                    # its clocks before the separate A/B playback experiment,
+                    # so a diagnostic rebind cannot contaminate the QoE trace.
+                    if trace_directory is not None and standby_links:
+                        observe_failed_call_tail(pages, trace_directory, turn, loss_pct, rtt_ms, changed)
+                        for page in pages:
+                            try:
+                                page.evaluate("globalThis.__ucrFieldTrace.stop()")
+                            except Exception:
+                                pass
+                        for endpoint, page in enumerate(pages):
+                            try:
+                                evidence["directions"][endpoint]["audio_output_probe"] = page.evaluate(
+                                    "handover.diagnoseAudioOutputAfterFailure()")
+                            except Exception:
+                                evidence["directions"][endpoint]["audio_output_probe"] = None
+                        write_failure_evidence("media_recovery_timeout=", evidence)
+                    else:
+                        write_failure_evidence("media_recovery_timeout=", evidence)
+                        observe_failed_call_tail(pages, trace_directory, turn, loss_pct, rtt_ms, changed)
                     summary = [{key: value for key, value in row.items() if key != "samples"}
                                for row in stats]
                     raise TimeoutError(

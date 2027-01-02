@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {execFileSync} from 'node:child_process';
+import {inspectSyntheticAudio} from './audio_output_probe.mjs';
 const root=resolve(fileURLToPath(new URL('../../',import.meta.url)));
 const original=join(root,'crates/ucr-realtime-web/static');
 const audioSource=readFileSync(join(original,'client.js'),'utf8');
@@ -30,7 +31,7 @@ let browser;
 try{
  await new Promise((ok,fail)=>{server.once('error',fail);server.listen(0,'127.0.0.1',ok);});
  const url='http://127.0.0.1:'+server.address().port;
- browser=await chromium.launch({executablePath:process.env.UCR_TRACE_CHROMIUM,headless:true,args:['--no-sandbox']});
+ browser=await chromium.launch({executablePath:process.env.UCR_TRACE_CHROMIUM,headless:true,args:['--no-sandbox','--autoplay-policy=no-user-gesture-required']});
  for(const width of [390,1440]){
    const page=await browser.newPage({viewport:{width,height:900},acceptDownloads:true});
    const errors=[];page.on('pageerror',err=>errors.push(err.message));
@@ -50,6 +51,44 @@ try{
      }finally{audio.srcObject=null;audio.remove();oldTrack.stop();newTrack.stop();await ac.close();}
    },audioHelpers);
    assert.equal(sink,true,'same exact promoted owner retains real DOM playback stream with only the new track');
+   // Compare observed element output across TWO consecutive track changes,
+   // using the actual owner. This is DOM evidence, not a network call.
+   const output=await page.evaluate(async ({code,probe})=>{
+     const inspect=new Function("return ("+probe+")")();
+     const ctx=new AudioContext(),audio=document.createElement("audio"),devices=[];
+     audio.autoplay=true;document.body.appendChild(audio);
+     const make=freq=>{
+       const dest=ctx.createMediaStreamDestination(),osc=ctx.createOscillator();
+       osc.frequency.value=freq;osc.connect(dest);osc.start();
+       const track=dest.stream.getAudioTracks()[0];devices.push({osc,track});
+       return {pc:{},track,event:{track,transceiver:{receiver:{track}}}};
+     };
+     const results={};
+     try{
+       await ctx.resume();
+       for(const mode of ["retained","fresh"]){
+         let old=make(330);
+         const owner=new Function("ucrNativeRtpAudio","peer","ucrNativeAudioPlayAttempt",
+           code+";return {prepare:ucrPrepareNativeAudioSinkHandoff,bind:ucrBindNativeAudioOutputTrack,setPeer:value=>{peer=value;}};")(audio,old.pc,null);
+         owner.bind(old.pc,old.track);await audio.play();
+         const observed=[await inspect(audio)];
+         for(const hz of [440,550]){
+           const next=make(hz);
+           if(mode==="retained")next.pc.__ucrNativeAudioSinkHandoff=owner.prepare(old.pc,[next.event]);
+           old.track.stop();owner.setPeer(next.pc);
+           if(!owner.bind(next.pc,next.track))throw Error("binding failed");
+           await audio.play();observed.push(await inspect(audio));old=next;
+         }
+         results[mode]=observed;
+       }
+       return results;
+     }finally{
+       audio.srcObject=null;audio.remove();for(const d of devices){d.osc.stop();d.track.stop();}
+       await ctx.close();
+     }
+   },{code:audioHelpers,probe:inspectSyntheticAudio.toString()});
+   assert.deepEqual(output,{retained:[true,true,true],fresh:[true,true,true]});
+
    assert.equal(await page.evaluate(()=>globalThis.__ucrFieldTrace.active()),false);
    await page.getByRole('button',{name:'Начать подробную трассу'}).click();
    await page.getByRole('combobox',{name:'Тестовое событие'}).selectOption('wifi-to-mobile');
