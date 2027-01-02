@@ -2,7 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import {readFileSync} from "node:fs";
-import {retainBaseAfterCurrentPlayoutRecovery,canArmOwnedSpeechRecovery,canRetainStandbyPrimeBaseline,standbyPrimeRouteReady,planOwnedSpeechRecovery,evaluateOwnedSpeechRecovery,computeMediaBudget,stepArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
+import {retainBaseAfterCurrentPlayoutRecovery,canArmOwnedSpeechRecovery,canObserveOwnedSpeechRecovery,canRetainStandbyPrimeBaseline,standbyPrimeRouteReady,planOwnedSpeechRecovery,evaluateOwnedSpeechRecovery,computeMediaBudget,stepArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
 const c=vm.createContext({});
 vm.runInContext(readFileSync(new URL("../crates/ucr-realtime-web/static/audio_playout_observer.js",import.meta.url),"utf8"),c);
 function fixture(){
@@ -59,6 +59,15 @@ test("historical impairment is a narrowly retained existing base, never a new ad
  assert.equal(stepArbiter(null,{...signals,admission:{tier:1,protectedInterval:true,voiceStarved:true}}).tier,0);
 });
 
+test("a real speech veto may observe recovery without authorizing any media",()=>{
+ const gate={ownedBase:true,localVeto:true,routeOk:true,receiveExact:true,receiveLoss:3/55,
+   queueOrLossPressure:true,currentPlayout:true,remoteLoss:0,deliveryRatio:1,proof:null};
+ assert.equal(canObserveOwnedSpeechRecovery(gate),true);
+ assert.equal(canArmOwnedSpeechRecovery(gate),false);
+ assert.equal(retainBaseAfterCurrentPlayoutRecovery(gate),false);
+ for(const key of ["ownedBase","localVeto","routeOk"])
+   assert.equal(canObserveOwnedSpeechRecovery({...gate,[key]:false}),false);
+});
 test("a paused camera must earn two clean windows wholly after the local speech veto",()=>{
  const f=fixture();f.next();f.next();
  assert.equal(f.current(1101),null);

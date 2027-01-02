@@ -79,6 +79,9 @@ def validate(lines, head, blobs, source):
     fixture_phases = {}
     observed_egress = collections.Counter()
     v9_receipts = collections.Counter()
+    audio_ingress = collections.defaultdict(list)
+    audio_egress = collections.defaultdict(list)
+    audio_repair = collections.defaultdict(list)
     video_ingress = collections.defaultdict(list)
     video_egress = collections.defaultdict(list)
     video_repair = collections.defaultdict(list)
@@ -139,6 +142,13 @@ def validate(lines, head, blobs, source):
             observed_egress[(route_a, route_b)] += 1
         if event == "ReceiptDispatch" and a == 2 and c == 9 and route_a > 0:
             v9_receipts[route_a] += 1
+        # Audio boundaries are distinct from camera and repair. Keep exact
+        # physical generations separate even when they share a fixture side.
+        if a == 0 and route_a > 0:
+            if event == "Ingress" and b > 0 and c == 1:
+                audio_ingress[route_a].append(elapsed)
+            elif event in ("Egress", "RepairWrite") and route_b > 0 and b == 1 and c == 0:
+                (audio_egress if event == "Egress" else audio_repair)[(route_a, route_b)].append(elapsed)
         # Exact owner kind 1 is camera; never count probing padding, screen,
         # old ingress or failed writes as successful camera packets.
         if a == 1 and route_a > 0:
@@ -197,6 +207,13 @@ def validate(lines, head, blobs, source):
                   "ordinaryEgress": _packet_cadence(video_egress[(a,b)]), "repairEgress": _packet_cadence(video_repair[(a,b)]),
                   "ordinaryFailed": video_egress_failures[(a,b)], "repairFailed": video_repair_failures[(a,b)]}
                  for a,b in video_legs]}
+    all_audio_sources = sorted(audio_ingress)
+    all_audio_legs = sorted(set(audio_egress) | set(audio_repair))
+    audio_sources = [a for a in all_audio_sources if fixture_side(a) is not None][:16]
+    audio_legs = [(a,b) for a,b in all_audio_legs if fixture_side(a) is not None and fixture_side(b) is not None][:32]
+    audio_packets = {"clock": "sfu_elapsed_us", "sampleProvenance": False,
+        "omittedPublishers": len(all_audio_sources)-len(audio_sources),
+        "omittedLegs": len(all_audio_legs)-len(audio_legs), "transitionWindows": []}
     failures = [(turn,t) for (turn,phase),t in fixture_phases.items() if phase == 2]
     # Strictly separate a known fixture failure window from the complete call.
     # The marker is the SFU's local receipt of the diagnostic request, not the
@@ -223,6 +240,18 @@ def validate(lines, head, blobs, source):
             rows=sorted((t,reason) for t,reason in video_pli_at[ordinal] if start <= t <= end)
             return {"count":len(rows),"omitted":max(0,len(rows)-16),
                     "events":[{"offsetUs":t-start,"outcome":reason} for t,reason in rows[:16]]}
+        # Include the 500ms lead-in to expose the actual predecessor /
+        # successor boundary. Ordinal-level timing, never payload or identity.
+        audio_start = max(0, start-500_000)
+        def within_audio(values):
+            return _packet_cadence([t for t in values if audio_start <= t <= end])
+        audio_packets["transitionWindows"].append({"turn":turn, "startUs":audio_start,
+            "switchUs":start, "endUs":end, "sampleProvenance":False,
+            "publishers":[{"ordinal":a,"fixtureSide":fixture_side(a),
+                           "currentIngress":within_audio(audio_ingress[a])} for a in audio_sources],
+            "legs":[{"from":a,"to":b,"publisherSide":fixture_side(a),"receiverSide":fixture_side(b),
+                     "ordinaryEgress":within_audio(audio_egress[(a,b)]),
+                     "repairEgress":within_audio(audio_repair[(a,b)])} for a,b in audio_legs]})
         transition_windows.append({"turn":turn,"startUs":start,"endUs":end,
             "verifiedUs":fixture_phases.get((turn,1)),"frameProvenance":False,
             "publishers":[{"ordinal":a,"fixtureSide":fixture_side(a),"currentIngress":within_switch(video_ingress[a]),
@@ -252,7 +281,7 @@ def validate(lines, head, blobs, source):
             "fixtureLinks": [list(row) for row in sorted(fixture_links)],
             "successfulEgress": [{"from":a,"to":b,"count":n} for (a,b),n in sorted(observed_egress.items())],
             "v9AcceptedReceipts": [{"endpoint":a,"count":n} for a,n in sorted(v9_receipts.items())],
-            "cameraPacketCadence": camera_packets, "qoeProven": False}
+            "cameraPacketCadence": camera_packets, "audioPacketCadence": audio_packets, "qoeProven": False}
 
 
 def main():

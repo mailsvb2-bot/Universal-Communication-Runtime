@@ -697,6 +697,14 @@ export function evaluateLocalAudioHealth({
 // of the rate that was applied. A moderate receive loss can arm an already
 // paused episode, but retention still requires zero current receive loss,
 // and any actual return requires two new clean windows and the wire ledger.
+// Observation owns no bitrate or admission. A genuine local speech veto
+// may have *active* pressure at the instant video is stopped. Preserve the
+// exact prior owner for bounded observation, not its stale network state.
+// Every actual resume still requires evaluateOwnedSpeechRecovery's fresh
+// post-pause playout, publisher, downstream and wire proof.
+export function canObserveOwnedSpeechRecovery({ownedBase,localVeto,routeOk}){
+  return ownedBase===true&&localVeto===true&&routeOk===true;
+}
 export function canArmOwnedSpeechRecovery({ownedBase,localVeto,routeOk,
   currentPlayout,receiveExact,receiveLoss,remoteLoss,remoteFresh,remoteEcho,
   deliveryMeasured,deliveryRatio,strictWireOk,queueOrLossPressure,videoHealthy,uplinkProgress}){

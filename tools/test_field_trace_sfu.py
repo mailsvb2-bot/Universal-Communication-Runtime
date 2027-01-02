@@ -43,11 +43,22 @@ class SfuTraceTest(unittest.TestCase):
         add(250,"EgressPadding",1,1,0,7,9); add(260,"Egress",1,0,1,7,9)
         add(150,"RepairWrite",1,1,0,7,9); add(220,"RepairWrite",1,1,0,7,9)
         add(230,"RepairWrite",1,0,0,7,9); add(190,"Egress",1,1,0,9,7)
-        add(180,"Egress",0,1,0,7,9); add(310,"PliOutcome",1,2,0,7,0)
+        add(15,"Ingress",0,90,1,7,0); add(130,"Ingress",0,90,1,7,0)
+        add(150,"Ingress",0,90,0,7,0); add(160,"Ingress",0,0,1,7,0)
+        add(180,"Egress",0,1,0,7,9); add(200,"Egress",0,0,1,7,9)
+        add(250,"EgressPadding",0,1,0,7,9); add(245,"RepairWrite",0,1,0,7,9)
+        add(310,"Egress",0,1,0,7,9); add(310,"PliOutcome",1,2,0,7,0)
         add(330,"PliOutcome",1,3,0,7,0); add(350,"Pacing",1,40000,0,7,0)
         add(300,"FixturePhase",1,2,0,0,0)
         trace = HEADER+"".join(rows)+f"# end attempted={len(rows)} dropped=0 limit=250000\n"
-        summary=validate(iter(io.StringIO(trace)),HEAD,BLOBS,source)["cameraPacketCadence"]
+        result=validate(iter(io.StringIO(trace)),HEAD,BLOBS,source)
+        audio,=result["audioPacketCadence"]["transitionWindows"]
+        self.assertEqual(audio["switchUs"],50)
+        self.assertEqual(audio["publishers"][0]["currentIngress"]["maxGapUs"],115)
+        self.assertEqual(audio["legs"][0]["ordinaryEgress"]["maxGapUs"],130)
+        self.assertEqual(audio["legs"][0]["repairEgress"]["count"],1)
+        self.assertFalse(audio["sampleProvenance"])
+        summary=result["cameraPacketCadence"]
         self.assertFalse(summary["frameProvenance"])
         p=summary["publishers"][0]
         self.assertEqual(p["fixtureSide"],0)

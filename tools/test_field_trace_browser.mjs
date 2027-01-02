@@ -109,6 +109,20 @@ test('sidecar off by default, typed observations only, fractional time, no inven
   const tampered=api.exportTrace();tampered.rows[1].values.rawMedia='untrusted';writeFileSync(valid,JSON.stringify(tampered));
   assert.throws(()=>execFileSync('python3',[analyzer,valid,join(output,'manifest.json')],{stdio:'pipe'}));
 });
+test('actual fast recovery hook preserves unknown wire as absent, never a rejected boolean',()=>{
+ const {api,c}=setup();
+ const generated=readFileSync(join(output,'webrtc_session.js'),'utf8');
+ const hook=generated.match(/;try\{if\(globalThis\.__ucrFieldTrace\?\.active\(\)\)globalThis\.__ucrFieldTrace\.point\("fastSpeechRecoveryDecision",[^\n]*?catch\(_\)\{\}\}/);
+ assert.ok(hook);
+ Object.assign(c,{plan:null,decision:{plan:null,reason:"playout",wire:null},proof:null,routeCurrent:true,
+   publisher:null,receipt:null,pause:{},health:{audio:{}},remoteProof:false,pressure:false,uplinkProgress:false,bwe:300000});
+ api.start();vm.runInContext(hook[0],c);
+ c.decision={plan:null,reason:"wire",wire:{fits:false}};vm.runInContext(hook[0],c);
+ api.stop();const trace=api.exportTrace();const rows=trace.rows.filter(row=>row.event==="fastSpeechRecoveryDecision");
+ assert.equal(rows.length,2);assert.equal(trace.rejected,0);assert.equal(trace.hookErrors,0);
+ assert.equal(Object.hasOwn(rows[0].values,"wireFits"),false);
+ assert.equal(rows[1].values.wireFits,false);
+});
 test('fixture markers are distinct, typed and not operator verification',()=>{
  const {api}=setup();api.start();
  assert.equal(api.mark('wifi-to-mobile','verified'),false);

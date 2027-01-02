@@ -5653,7 +5653,7 @@ function ucrStartNativeRtpHealth(pc){
         // Preserve the same existing floor identity even when the previous
         // paid camera was more detailed. The explicit local-speech-only
         // episode is short, one-shot, and never carries an old audio window.
-        const armFastSpeech=localSpeechPause&&mediaArbiter.canArmOwnedSpeechRecovery(currentPlayoutGate)&&
+        const armFastSpeech=localSpeechPause&&mediaArbiter.canObserveOwnedSpeechRecovery(currentPlayoutGate)&&
           speechSender?.track?.readyState==="live"&&typeof receipt?.publisherGeneration==="bigint"&&
           typeof receipt?.publisherEpoch==="bigint"&&Number.isSafeInteger(cur.aOut)&&Number.isSafeInteger(cur.sealedAudioBytes);
         if(enteringAudioOnly&&(repairMeasurementPause||localSpeechPause||quality!==null&&quality>=1&&canonicalFlowing&&canonicalVeto==="wire-reserve"&&canonicalSpeechHealthy)&&
