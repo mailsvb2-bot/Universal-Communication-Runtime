@@ -2,7 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import {readFileSync} from "node:fs";
-import {retainBaseAfterCurrentPlayoutRecovery,stepArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
+import {retainBaseAfterCurrentPlayoutRecovery,canArmOwnedSpeechRecovery,planOwnedSpeechRecovery,computeMediaBudget,stepArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
 const c=vm.createContext({});
 vm.runInContext(readFileSync(new URL("../crates/ucr-realtime-web/static/audio_playout_observer.js",import.meta.url),"utf8"),c);
 function fixture(){
@@ -16,7 +16,7 @@ function fixture(){
  const next=(patch={},at=100)=>{state.at+=at;state.opened+=5;report.timestamp+=at;report.packetsReceived+=5;
    report.totalSamplesReceived+=4800;report.jitterBufferEmittedCount+=4800;report.jitterBufferDelay+=96;
    Object.assign(report,patch);observe();};
- const current=()=>observer.current({pairId:state.pairId,epoch:state.epoch,at:state.at,receiver:report.id+":"+report.ssrc,reportAt:report.timestamp});
+ const current=(afterAt=null)=>observer.current({pairId:state.pairId,epoch:state.epoch,at:state.at,receiver:report.id+":"+report.ssrc,reportAt:report.timestamp,afterAt});
  observe();return {observer,state,report,observe,next,current,stats};
 }
 test("two distinct short clean authenticated output windows prove current rather than historical receive health",()=>{
@@ -51,4 +51,31 @@ test("historical impairment is a narrowly retained existing base, never a new ad
  assert.equal(stepArbiter(null,{...signals,admission:{tier:1,protectedInterval:false}}).tier,0);
  assert.equal(stepArbiter(null,{...signals,admission:{tier:0,protectedInterval:true}}).tier,0);
  assert.equal(stepArbiter(null,{...signals,admission:{tier:1,protectedInterval:true,voiceStarved:true}}).tier,0);
+});
+
+test("a paused camera must earn two clean windows wholly after the local speech veto",()=>{
+ const f=fixture();f.next();f.next();
+ assert.equal(f.current(1101),null);
+ f.next();assert.equal(f.current(1101),null);
+ f.next();assert.equal(f.current(1101).windows,2);
+ assert.equal(f.current(1301),null);
+});
+test("fast speech recovery only reopens the prior owned camera at paid 24k and preserves audio",()=>{
+ const pausedBudget=computeMediaBudget({target:0,audioTier:2,audioCap:48000,ptime:20});
+ const args={armed:true,scopeCurrent:true,attempted:false,pausedAt:1000,now:1300,
+   proof:{windows:2,spanMs:200,ageMs:0},publisher:{sent:25,received:25,since:780,at:1280},
+   remoteCurrent:true,uplinkProgress:true,queueOrLossPressure:false,videoHealthy:true,
+   bwe:337306,voiceReserveBps:140000,overheadPerFrameBps:2560,pausedBudget};
+ const plan=planOwnedSpeechRecovery(args);
+ assert.equal(plan.budget.camera.active,true);assert.equal(plan.budget.camera.maxBitrate,24000);
+ assert.equal(plan.budget.camera.maxFramerate,5);assert.equal(plan.budget.audio,pausedBudget.audio);
+ assert.equal(plan.budget.screen,pausedBudget.screen);assert.equal(plan.wire.share,0.8);
+ for(const patch of [{armed:false},{scopeCurrent:false},{attempted:true},{now:2600},
+  {proof:null},{proof:{windows:1,spanMs:200,ageMs:0}},{publisher:null},
+  {publisher:{sent:25,received:24,since:780,at:1280}},
+  {publisher:{sent:25,received:25,since:550,at:1050}},
+  {publisher:{sent:25,received:25,since:600,at:1000}},
+  {remoteCurrent:false},{uplinkProgress:false},{queueOrLossPressure:true},{videoHealthy:false},
+  {bwe:120000},{voiceReserveBps:null},{pausedBudget:computeMediaBudget({target:1})}])
+   assert.equal(planOwnedSpeechRecovery({...args,...patch}),null,JSON.stringify(patch));
 });

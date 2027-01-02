@@ -126,7 +126,7 @@ function makeHarness(bwe = 260000, fastObserverFixture = false) {
       ucrRequestRemoteVideoKeyframe() {},
     },
     Date: { now: () => st.now },
-    setInterval: fn => { st.tick = fn; return 1; },
+    setInterval: (fn,delay) => { if(delay===100)st.fastTick=fn;else st.tick=fn; return 1; },
     clearInterval() {},
   };
   c.mediaArbiter=mediaArbiter;
@@ -155,6 +155,13 @@ function makeHarness(bwe = 260000, fastObserverFixture = false) {
       await st.tick();
       for (let k = 0; k < 8; k++) await Promise.resolve();
     }
+  };
+  st.fastStep=async(mutate)=>{
+    st.now+=100;mutate?.(st);
+    st.aIn+=5;st.samples+=4800;st.jbEmitted+=4800;st.jbDelay+=120;
+    st.aOut+=5;st.sealed+=5;st.sealedBytes+=1090;st.plainBytes+=300;st.outBytes+=1000;
+    e2ee.openedAudio+=5;await st.fastTick();
+    for(let i=0;i<8;i++)await Promise.resolve();
   };
   return st;
 }
@@ -3389,15 +3396,17 @@ await check("R21 recovered decision gap retains exact mixed publisher anchor for
 });
 
 await check("Current authenticated short playout preserves only active 24k through a historical coarse NetEq interruption", async()=>{
-  for(const mode of ["current","missing","loss","remote-loss"]){
-    const s=makeHarness(242128,true);
+  for(const mode of ["current","higher-current","missing","loss","remote-loss"]){
+    const higher=mode==="higher-current";
+    const s=makeHarness(higher?337306:242128,true);
     s.c.ucrRtpReceipt=()=>({version:9,publisherGeneration:1n,publisherEpoch:1n,
       publisherMotion:{sent:38,received:38,since:s.now-750,at:s.now-10}});
     await s.c.window.__ucrApplyNativeCameraIntent(null,true);
     await s.c.window.__ucrApplyNativeCameraIntent(null,true);
-    await s.step(2);
+    await s.step(higher?6:2);
     assert.equal(H(s).quality.target,1,mode+" established base");
-    assert.equal(H(s).quality.videoCapBps,24000,mode+" established cap "+H(s).quality.videoCapBps);
+    if(higher)assert.ok(H(s).quality.videoCapBps>24000,mode+" actual previously detailed cap");
+    else assert.equal(H(s).quality.videoCapBps,24000,mode+" established cap "+H(s).quality.videoCapBps);
     s.fastProof=mode==="missing"?null:{windows:2,spanMs:200,ageMs:0};
     await s.step(1,st=>{
       st.concealed+=10900;
@@ -3405,8 +3414,8 @@ await check("Current authenticated short playout preserves only active 24k throu
       if(mode==="remote-loss"){st.remoteLoss=0.15;st.remoteLost=4;}
     });
     const q=H(s).quality;
-    assert.equal(q.target,mode==="current"?1:0,mode+" "+JSON.stringify(s.fastGate)+" "+JSON.stringify(q.cameraArbiter));
-    if(mode==="current"){
+    assert.equal(q.target,["current","higher-current"].includes(mode)?1:0,mode+" "+JSON.stringify(s.fastGate)+" "+JSON.stringify(q.cameraArbiter));
+    if(["current","higher-current"].includes(mode)){
       assert.equal(q.videoCapBps,24000);
       assert.equal(q.cameraArbiter.reason,"hold-current-playout");
       assert.ok(H(s).neteq.last.concealedPct>=20);
@@ -3414,6 +3423,35 @@ await check("Current authenticated short playout preserves only active 24k throu
       s.fastProof=null;
       await s.step(1,st=>{st.concealed+=10900;});
       assert.equal(H(s).quality.target,0,"fresh independent proof is required at every coarse decision");
+    }
+  }
+});
+
+await check("An actually paused owner reopens only a bounded camera after independent new short speech proof",async()=>{
+  for(const mode of ["live","no-proof","loss","route-changed","intent-off-on"]){
+    const s=makeHarness(337306,true);
+    s.c.ucrRtpReceipt=()=>({version:9,publisherGeneration:1n,publisherEpoch:1n,
+      publisherMotion:{sent:38,received:38,since:s.now-750,at:s.now-10}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(6);
+    assert.ok(H(s).quality.target>=1,mode+" prior active camera");
+    await s.step(1,st=>{st.concealed+=10900;});
+    assert.equal(H(s).quality.target,0,mode+" genuine coarse concealment pauses the camera");
+    assert.equal(s.cameraActive,false);
+    if(mode==="route-changed")s.c.ucrIceGather={turnHasUrls:true};
+    if(mode==="intent-off-on"){
+      s.camera.enabled=false;await s.c.window.__ucrApplyNativeCameraIntent();
+      s.camera.enabled=true;await s.c.window.__ucrApplyNativeCameraIntent();
+    }
+    await s.fastStep();assert.equal(s.cameraActive,false,mode+" no instant restore");
+    s.fastProof=mode==="no-proof"?null:{windows:2,spanMs:200,ageMs:0};
+    await s.fastStep(st=>{if(mode==="loss")st.remoteLoss=.15;});
+    await s.fastStep();
+    assert.equal(s.cameraActive,mode==="live",mode+" "+JSON.stringify(H(s).quality.cameraArbiter));
+    if(mode==="live"){
+      assert.equal(H(s).quality.videoCapBps,24000);
+      assert.equal(H(s).quality.cameraArbiter.reason,"resume-current-speech");
+      assert.ok(H(s).neteq.last.concealedPct>=20);
     }
   }
 });

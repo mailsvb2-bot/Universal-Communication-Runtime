@@ -61,6 +61,8 @@ class RestartPhaseTests(unittest.TestCase):
         add("cameraDecision", 160, {"tier": 0, "reason": "route-owner", "action": "drop", "mode": "TUNNEL_HOLD", "baseVeto":"decision-context", "cameraContextReasonMask": 4, "cameraContinuityMask": 9, "bwe": 120000})
         add("currentPlayoutRetention", 190, {"ready": True, "measured": True, "attempts": 2, "duration": 200,
             "concealment": 22.71, "routeAlive": True, "publisherCurrent": True, "wireFits": True, "secret": "not exported"})
+        add("fastSpeechRecoveryDecision", 195, {"ready": True, "measured": True, "attempts": 2, "duration": 200,
+            "routeAlive": True, "publisherCurrent": True, "wireFits": True, "secret": "not exported"})
         add("frameRequest", 200, {"notified": 1})
         add("cameraDecision", 210, {"tier": 0, "reason":"route-owner"})
         add("nativeFrameSealed", 220, {"route": "audio", "frameType": "unknown"})
@@ -76,6 +78,10 @@ class RestartPhaseTests(unittest.TestCase):
         self.assertTrue(retained["ready"])
         self.assertEqual(retained["concealment"],22.71)
         self.assertNotIn("secret", retained)
+        recovery = result["fastSpeechRecoveryEvidence"][0]
+        self.assertEqual(recovery["atMs"],95)
+        self.assertTrue(recovery["ready"])
+        self.assertNotIn("secret", recovery)
         self.assertEqual(result["cameraDecisions"][0]["reason"], "route-owner")
         route = result["cameraDecisions"][0]["routeContextObservation"]
         self.assertEqual(route["ageMs"], 10)

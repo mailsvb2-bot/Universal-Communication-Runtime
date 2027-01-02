@@ -33,7 +33,7 @@ test('all anchors use exact canonical source SHA and overlay-only SRI',()=>{
     "controlBegin","controlResult","rtpSample","suspendRequest","suspendCommit",
     "restoreAttempt","heartbeatBegin","heartbeatAdmitted","heartbeatFailure","networkHint",
     "foregroundChange","voiceReanswer","audioBinding","audioLoaderBypass","rtpOwner",
-    "playoutWindow","playoutProof","currentPlayoutRetention","deviceCaptureRequest","deviceCaptureCommit","deviceSwitchBegin",
+    "playoutWindow","playoutProof","currentPlayoutRetention","fastSpeechRecoveryDecision","deviceCaptureRequest","deviceCaptureCommit","deviceSwitchBegin",
     "deviceSwitchCommit","deviceStop","peerNegotiationBegin","peerOfferOwned","restartRequest",
     "restartOfferReceived","restartConfigurationReady","restartVoiceIdle","restartRemoteDescription","restartLocalDescription",
     "restartAnswerAcknowledged","restartVerified","restartRemoteSilent","recoveryNegotiated","restartProofTick",

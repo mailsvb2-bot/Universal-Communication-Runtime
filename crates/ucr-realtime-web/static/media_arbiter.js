@@ -692,15 +692,52 @@ export function evaluateLocalAudioHealth({
 // A recovered short-window receive proof is retention-only. It cannot
 // erase coarse speech impairment, authorize a new camera or bypass current
 // congestion, loss, user/device/route boundaries or the strict wire ledger.
-export function retainBaseAfterCurrentPlayoutRecovery({proof,ownedBase,localVeto,routeOk,
+// A local concealment-only veto may be transient even when it interrupts
+// a more detailed, previously owned picture. Its eligibility is independent
+// of the rate that was applied, but any fast hold/return is strictly 24k.
+export function canArmOwnedSpeechRecovery({ownedBase,localVeto,routeOk,
   currentPlayout,receiveExact,receiveLoss,remoteLoss,remoteFresh,remoteEcho,
   deliveryMeasured,deliveryRatio,strictWireOk,queueOrLossPressure,videoHealthy,uplinkProgress}){
-  return !!proof&&Number.isInteger(proof.windows)&&proof.windows>=2&&
-    Number.isFinite(proof.spanMs)&&proof.spanMs>=120&&Number.isFinite(proof.ageMs)&&proof.ageMs>=0&&proof.ageMs<=125&&
-    ownedBase===true&&localVeto===true&&routeOk===true&&currentPlayout===true&&receiveExact===true&&receiveLoss===0&&
+  return ownedBase===true&&localVeto===true&&routeOk===true&&currentPlayout===true&&receiveExact===true&&receiveLoss===0&&
     Number.isFinite(remoteLoss)&&remoteLoss>=0&&remoteLoss<0.01&&remoteFresh===true&&!remoteEcho&&
     deliveryMeasured===true&&Number.isFinite(deliveryRatio)&&deliveryRatio>=0.98&&strictWireOk===true&&
     !queueOrLossPressure&&videoHealthy===true&&uplinkProgress===true;
+}
+function currentShortPlayout(proof){
+  return !!proof&&Number.isInteger(proof.windows)&&proof.windows>=2&&
+    Number.isFinite(proof.spanMs)&&proof.spanMs>=120&&Number.isFinite(proof.ageMs)&&proof.ageMs>=0&&proof.ageMs<=125;
+}
+export function retainBaseAfterCurrentPlayoutRecovery(gate){
+  return currentShortPlayout(gate.proof)&&canArmOwnedSpeechRecovery(gate);
+}
+
+// Re-enter only the explicitly fenced previous sender after a proved
+// local-speech-only pause. No camera admission credit comes from the
+// historical interval or the peer's video. Current receive, publisher,
+// downstream report and strict wire observations all have to agree.
+export function planOwnedSpeechRecovery({armed,scopeCurrent,attempted,pausedAt,now,proof,
+    publisher,remoteCurrent,uplinkProgress,queueOrLossPressure,videoHealthy,
+    bwe,voiceReserveBps,overheadPerFrameBps,pausedBudget}){
+  if(armed!==true||scopeCurrent!==true||attempted||!Number.isFinite(pausedAt)||
+     !Number.isFinite(now)||now<pausedAt||now-pausedAt>1500||!currentShortPlayout(proof)||
+     remoteCurrent!==true||uplinkProgress!==true||queueOrLossPressure||videoHealthy!==true||
+     !pausedBudget?.audio||pausedBudget.camera?.active!==false||pausedBudget.screen?.active!==false)return null;
+  if(!publisher||!Number.isFinite(publisher.at)||!Number.isFinite(publisher.since)||
+     publisher.at<pausedAt+120||publisher.at>now||now-publisher.at>250||
+     publisher.at-publisher.since<400||publisher.at-publisher.since>750||
+     !Number.isSafeInteger(publisher.sent)||publisher.sent<12||
+     !Number.isSafeInteger(publisher.received)||publisher.received>publisher.sent||
+     publisher.received/publisher.sent<0.98)return null;
+  const wire=createCameraWireBudget({bwe,voiceReserveBps,overheadPerFrameBps})
+    .ledger(WIRE_ADMIT_SHARE,STARTUP_CAMERA_BPS,STARTUP_CAMERA_FPS);
+  if(!wire.fits)return null;
+  const intent=computeCameraIntentBudget({restore:true,currentQuality:0});
+  // Audio and screen stay the already committed decisions; only the
+  // exact camera owner receives the existing bounded restore geometry.
+  const budget=Object.freeze({...pausedBudget,
+    camera:Object.freeze({...pausedBudget.camera,...intent.camera,tier:1,baseMaxBitrate:STARTUP_CAMERA_BPS}),
+    upApplied:false,reasons:Object.freeze(["resume-current-speech"])});
+  return Object.freeze({wire,intent,budget});
 }
 
 // Release an owned, optional buffer floor promptly when independent measured

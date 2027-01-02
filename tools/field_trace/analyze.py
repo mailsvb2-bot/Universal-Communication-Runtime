@@ -116,7 +116,8 @@ def _camera_window(rows, start, end):
     """One endpoint's bounded typed observations, never a causal frame proof."""
     result = {"observedWindowMs": round(end-start, 3), "cameraDecisions": [], "omittedDecisions": 0,
               "frameRequests": [], "omittedFrameRequests": 0, "playoutRetentionEvidence": [],
-              "omittedPlayoutRetention": 0, "mediaObservations": {}, "routeFrameProvenance": False}
+              "omittedPlayoutRetention": 0, "fastSpeechRecoveryEvidence": [],
+              "omittedFastSpeechRecovery": 0, "mediaObservations": {}, "routeFrameProvenance": False}
     route_observation = None
     for row in rows:
         event, values, elapsed = row["event"], row["values"], row["elapsedMs"]
@@ -153,9 +154,16 @@ def _camera_window(rows, start, end):
             if len(result["playoutRetentionEvidence"]) < 32:
                 result["playoutRetentionEvidence"].append({"atMs": relative, **{key: values.get(key) for key in
                     ("ready", "measured", "duration", "delta", "attempts", "concealment", "active", "routeAlive",
-                     "freshPlayout", "loss", "ratio", "publisherCurrent", "wireFits", "blocked", "remoteHealthy")}})
+                     "freshPlayout", "loss", "ratio", "publisherCurrent", "wireFits", "blocked", "remoteHealthy", "cap", "tier")}})
             else:
                 result["omittedPlayoutRetention"] += 1
+        elif event == "fastSpeechRecoveryDecision":
+            if len(result["fastSpeechRecoveryEvidence"]) < 32:
+                result["fastSpeechRecoveryEvidence"].append({"atMs": relative, **{key: values.get(key) for key in
+                    ("ready", "measured", "duration", "delta", "attempts", "routeAlive", "publisherCurrent",
+                     "ratio", "remoteHealthy", "wireFits", "blocked", "active", "cap")}})
+            else:
+                result["omittedFastSpeechRecovery"] += 1
         elif event == "frameRequest":
             if len(result["frameRequests"]) < 32:
                 result["frameRequests"].append({"atMs": relative, "notified": values.get("notified")})

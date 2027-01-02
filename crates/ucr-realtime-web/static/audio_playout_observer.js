@@ -8,8 +8,8 @@
   const keys=["packetsReceived","packetsLost","totalSamplesReceived","concealedSamples",
     "jitterBufferEmittedCount","packetsDiscarded","jitterBufferDelay"];
   function create(){
-    let last=null,cleanSince=null,windows=0;
-    function reset(){last=null;cleanSince=null;windows=0;}
+    let last=null,cleanWindows=[];
+    function reset(){last=null;cleanWindows=[];}
     function observe(stats,{pairId,epoch,at,opened,valid}){
       if(!valid||!pairId||!Number.isSafeInteger(epoch)||!finite(at)||!count(opened)){reset();return;}
       const rows=[...stats.values()].filter(r=>r.type==="inbound-rtp"&&r.kind==="audio");
@@ -34,17 +34,18 @@
           row.totalSamplesReceived-prev.totalSamplesReceived<960||row.concealedSamples!==prev.concealedSamples||
           row.packetsDiscarded!==prev.packetsDiscarded||row.jitterBufferEmittedCount<=prev.jitterBufferEmittedCount||
           1000*(row.jitterBufferDelay-prev.jitterBufferDelay)/(row.jitterBufferEmittedCount-prev.jitterBufferEmittedCount)>=100){
-        cleanSince=null;windows=0;return;
+        cleanWindows=[];return;
       }
-      if(cleanSince===null)cleanSince=prev.at;
-      windows=Math.min(3,windows+1);
+      cleanWindows.push({since:prev.at,at:row.at});
+      if(cleanWindows.length>3)cleanWindows.shift();
     }
-    function current({pairId,epoch,at,receiver,reportAt}){
+    function current({pairId,epoch,at,receiver,reportAt,afterAt=null}){
       if(!last||last.pairId!==pairId||last.epoch!==epoch||last.receiver!==receiver||
-          last.reportAt!==reportAt||!finite(at)||at<last.at||at-last.at>125||cleanSince===null||
-          windows<2||last.at-cleanSince<120)return null;
+          last.reportAt!==reportAt||!finite(at)||at<last.at||at-last.at>125)return null;
+      const windows=cleanWindows.filter(w=>afterAt===null||finite(afterAt)&&w.since>=afterAt);
+      if(windows.length<2||last.at-windows[0].since<120)return null;
       // Only typed timing/count evidence leaves this owner, not identifiers.
-      return Object.freeze({windows,spanMs:last.at-cleanSince,ageMs:at-last.at});
+      return Object.freeze({windows:windows.length,spanMs:last.at-windows[0].since,ageMs:at-last.at});
     }
     return Object.freeze({observe,current,reset});
   }
