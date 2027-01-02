@@ -6036,9 +6036,8 @@ function ucrStartNativeRtpHealth(pc){
        now<pause.at||now-pause.at>1500)return;
     const encoding=pause.sender.getParameters()?.encodings;
     if(!encoding?.length||!encoding.every(row=>row.active===false))return;
-    const inbound=[...stats.values()].filter(r=>r.type==="inbound-rtp"&&r.kind==="audio");
-    const outgoing=[...stats.values()].filter(r=>r.type==="outbound-rtp"&&r.kind==="audio");
-    const r=inbound.length===1?inbound[0]:null,o=outgoing.length===1?outgoing[0]:null;
+    const audioStats=mediaArbiter.audioStatsScope(pc,stats);
+    const r=audioStats.inbound,o=audioStats.outbound;
     const proof=r&&currentAudioObserver?.current({pairId:pause.pair,epoch:pause.parameterEpoch,at:now,
       receiver:r.id+":"+r.ssrc,reportAt:r.timestamp,afterAt:pause.at});
     const transport=ucrSelectedIceTransport(stats),pair=stats.get(pause.pair);
@@ -6047,8 +6046,7 @@ function ucrStartNativeRtpHealth(pc){
     const sealed=Number(pc.__ucrReadNativeRtpProgress?.()?.sealedAudioBytes);
     const packets=exactAudio&&Number.isSafeInteger(o.packetsSent)?o.packetsSent-f.packets:0,elapsed=now-pause.at;
     const uplinkProgress=!!exactAudio&&packets>=3&&elapsed>=120&&Number.isSafeInteger(sealed)&&sealed>f.sealedBytes;
-    const reports=[...stats.values()].filter(row=>row.type==="remote-inbound-rtp"&&row.kind==="audio");
-    const rr=reports.length===1?reports[0]:null;
+    const rr=audioStats.remote;
     const remoteCurrent=!!(rr&&o&&r&&(rr.localId!==undefined?rr.localId===o.id:rr.ssrc===o.ssrc)&&
       Number.isFinite(rr.fractionLost)&&rr.fractionLost>=0&&rr.fractionLost<0.01&&
       Number.isFinite(r.timestamp)&&Number.isFinite(rr.timestamp)&&r.timestamp>=rr.timestamp&&r.timestamp-rr.timestamp<=1500);
@@ -6225,10 +6223,11 @@ function ucrStartNativeRtpHealth(pc){
     cur.vRemoteLoss=null;cur.vRemoteFresh=false;cur.vFreshReports=0;cur.vSinglePacketLoss=false;cur.pli=null;cur.videoSender=null;
     const seenReports=new Set();
     const cameraStats=mediaArbiter.cameraStatsScope(pc,stats);
+    const audioStats=mediaArbiter.audioStatsScope(pc,stats);
     let bestDelta=-1,hasRelayCandidate=false,videoRtp;
     stats.forEach(r=>{
       if(r.type==="local-candidate"&&r.candidateType==="relay")hasRelayCandidate=true;
-      if(r.type==="remote-inbound-rtp"&&(r.kind==="audio"||cameraStats(r))&&
+      if(r.type==="remote-inbound-rtp"&&(r===audioStats.remote||cameraStats(r))&&
          Number.isFinite(r.fractionLost)&&Number.isFinite(r.timestamp)){
         const id=r.kind+":"+(r.id??r.localId??r.ssrc??"default"),prior=remoteReports.get(id);
         seenReports.add(id);
@@ -6263,15 +6262,15 @@ function ucrStartNativeRtpHealth(pc){
         }
       }
       if(r.kind==="audio"){
-        if(r.type==="outbound-rtp"){
+        if(r===audioStats.outbound){
           // A second sender makes the aggregate cadence ambiguous.
           cur.audioSender=cur.audioSender===undefined&&r.id&&Number.isInteger(r.ssrc)?r.id+":"+r.ssrc:null;
           cur.audioSendDelay=Number.isFinite(r.totalPacketSendDelay)&&r.totalPacketSendDelay>=0?r.totalPacketSendDelay:null;
           cur.aOut+=r.packetsSent||0;cur.aHeaderBytes=(cur.aHeaderBytes||0)+(r.headerBytesSent||0);
           if(Number.isFinite(r.targetBitrate))cur.aTarget=r.targetBitrate;
         }
-        else if(r.type==="media-source"){cur.aSrcEnergy=r.totalAudioEnergy??null;cur.aSrcLevel=r.audioLevel??null;}
-        else if(r.type==="inbound-rtp"){
+        else if(r===audioStats.source){cur.aSrcEnergy=r.totalAudioEnergy??null;cur.aSrcLevel=r.audioLevel??null;}
+        else if(r===audioStats.inbound){
           // A single, known receive stream and its own distinct getStats
           // observation anchor any early release of incoming speech pressure.
           cur.audioReceiver=cur.audioReceiver===undefined&&r.id&&Number.isInteger(r.ssrc)&&
@@ -6478,7 +6477,7 @@ function ucrStartNativeRtpHealth(pc){
     // interval or extend a six-second hold on every stale report. Once
     // a trustworthy current observation returns, the actual hold clock
     // (if any) alone determines continued protection.
-    const uncertainReceiveLoss=!cur.inboundPacketInterval&&prev&&!health.pairChanged&&
+    const uncertainReceiveLoss=audioStats.inboundUncertain||!cur.inboundPacketInterval&&prev&&!health.pairChanged&&
       adverseReceive({received:cur.aIn-prev.aIn,lost:cur.aLost-prev.aLost});
     // Remote inbound RTCP reports describe our outgoing audio, not the
     // audio we receive. Keep probes suppressed for a short quiet window.

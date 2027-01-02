@@ -17,7 +17,7 @@ const modulePath=process.env.UCR_TRACE_PLAYWRIGHT_MODULE;
 if(!modulePath||!process.env.UCR_TRACE_CHROMIUM)throw Error('explicit local Playwright and Chromium paths required');
 const {chromium}=await import(pathToFileURL(modulePath).href);
 execFileSync(process.execPath,[join(root,'tools/field_trace/generate.mjs'),original,overlay]);
-const names=new Set(['media_arbiter.js','media_applier.js','video_controller.js','recovery_controller.js','media_diagnostics.js']);
+const names=new Set(['rtp_stats_scope.js','media_arbiter.js','media_applier.js','video_controller.js','recovery_controller.js','media_diagnostics.js']);
 const server=createServer((req,res)=>{
  const match=/^\/(overlay|original)\/([a-z_-]+\.js)$/.exec(req.url);
  if(match&&names.has(match[2])){

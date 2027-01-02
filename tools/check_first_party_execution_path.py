@@ -27,6 +27,7 @@ EMBEDDED = {
     "/video_controller.js": "video_controller.js",
     "/recovery_controller.js": "recovery_controller.js",
     "/webcodecs_pipeline.js": "webcodecs_pipeline.js",
+    "/rtp_stats_scope.js": "rtp_stats_scope.js",
     "/peer_stats_reader.js": "peer_stats_reader.js",
     "/media_diagnostics.js": "media_diagnostics.js",
     "/transport_leg_owner.js": "transport_leg_owner.js",

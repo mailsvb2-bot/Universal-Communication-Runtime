@@ -11,7 +11,7 @@ const input=realpathSync(process.argv[2]),output=resolve(process.argv[3]);
 if(output===input||output.startsWith(input+'/'))throw Error('output must be separate');
 mkdirSync(output,{recursive:true});
 if(realpathSync(output)!==output||output===input||output.startsWith(input+'/'))throw Error('output path not isolated');
-const sourceNames=['client.html','client.js','peer_stats_reader.js','transport_leg_owner.js','standby_transport.js','audio_playout_observer.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','media_applier.js','video_controller.js','recovery_controller.js'];
+const sourceNames=['client.html','client.js','peer_stats_reader.js','rtp_stats_scope.js','transport_leg_owner.js','standby_transport.js','audio_playout_observer.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','media_applier.js','video_controller.js','recovery_controller.js'];
 const git=(...args)=>execFileSync('git',['-C',input,...args],{encoding:'utf8'}).trim();
 const sourceSha=git('rev-parse','HEAD');
 if(!/^[a-f0-9]{40}$/.test(sourceSha)||process.env.UCR_FIELD_TRACE_SOURCE_SHA&&process.env.UCR_FIELD_TRACE_SOURCE_SHA!==sourceSha)throw Error('exact source identity required');

@@ -71,6 +71,7 @@ const RECOVERY_CONTROLLER_JS: &str = include_str!(concat!(
     env!("OUT_DIR"),
     "/field-trace/recovery_controller.js"
 ));
+const RTP_STATS_SCOPE_JS: &str = include_str!("../static/rtp_stats_scope.js");
 const PEER_STATS_READER_JS: &str = include_str!("../static/peer_stats_reader.js");
 const AUDIO_PLAYOUT_OBSERVER_JS: &str = include_str!("../static/audio_playout_observer.js");
 const TRANSPORT_LEG_OWNER_JS: &str = include_str!("../static/transport_leg_owner.js");
@@ -850,6 +851,7 @@ fn first_party_static_response(path: &str) -> Option<HttpResponse> {
         "/audio_playout_observer.js" => client_script_response(AUDIO_PLAYOUT_OBSERVER_JS),
         "/webrtc_session.js" => client_script_response(WEBRTC_SESSION_JS),
         "/client.js" => client_script_response(CLIENT_JS),
+        "/rtp_stats_scope.js" => static_script_response(RTP_STATS_SCOPE_JS),
         "/media_arbiter.js" => static_script_response(MEDIA_ARBITER_JS),
         "/media_applier.js" => static_script_response(MEDIA_APPLIER_JS),
         "/video_controller.js" => static_script_response(VIDEO_CONTROLLER_JS),
@@ -3402,6 +3404,7 @@ fn asset_revision_head(revision: &AssetRevision) -> String {
         ("/audio_playout_observer.js", AUDIO_PLAYOUT_OBSERVER_JS),
         ("/webrtc_session.js", WEBRTC_SESSION_JS),
         ("/client.js", CLIENT_JS),
+        ("/rtp_stats_scope.js", RTP_STATS_SCOPE_JS),
         ("/media_arbiter.js", MEDIA_ARBITER_JS),
         ("/media_applier.js", MEDIA_APPLIER_JS),
         ("/video_controller.js", VIDEO_CONTROLLER_JS),
@@ -4569,6 +4572,7 @@ mod tests {
             "/audio_playout_observer.js",
             "/webrtc_session.js",
             "/client.js",
+            "/rtp_stats_scope.js",
             "/media_arbiter.js",
             "/media_applier.js",
             "/video_controller.js",
