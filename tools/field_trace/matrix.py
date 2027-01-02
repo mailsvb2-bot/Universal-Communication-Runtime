@@ -17,6 +17,7 @@ import threading
 
 from tools.field_trace.analyze import analyze, load as load_browser
 from tools.field_trace.camera_budget_review import review_camera_failure
+from tools.field_trace.recovery_gate_review import review_recovery_failure
 from tools.field_trace.analyze_sfu import checkout_identity, validate as validate_sfu, MAX_BYTES as MAX_SFU_BYTES
 from tools.rtp_qoe_evidence import fixture_trial
 from tools.summarize_handover_slo import expected_profiles
@@ -406,8 +407,11 @@ def run_case(label,directory,values,sha,esbuild,expected_manifest,expected_asset
     # Retain only validated numeric QoE and diagnostic gate summaries.
     write_json(directory/"qoe.json",qoe)
     camera_review = review_camera_failure(log) if rc != 0 else None
+    recovery_review = review_recovery_failure(log) if rc != 0 else None
     write_json(directory/"observations.json",{"fixtureExit":rc,"receipts":receipts,"selectedRelays":relay_rows,"links":link_rows,
-                                               "cameraBudgetReview":camera_review})
+                                               "cameraBudgetReview":camera_review,"recoveryGateReview":recovery_review})
+    if recovery_review and recovery_review["available"]:
+        print("recovery_gate_review="+json.dumps(recovery_review,allow_nan=False),flush=True)
     if camera_review and camera_review["available"]:
         print("camera_budget_review="+json.dumps(camera_review,allow_nan=False),flush=True)
     try:

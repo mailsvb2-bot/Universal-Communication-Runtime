@@ -5068,12 +5068,13 @@ await check("R15 mixedHandoverActive tolerates moderate <=8% receive loss and <8
     phase=1;
     await s.step(1,st=>{
       recvPkts+=48;
-      if(mode==="moderate-5pct")recvLost+=2;
+      if(mode==="moderate-5pct")recvLost+=3;
       if(mode==="severe-receive")recvLost+=10;
       st.remoteLoss=154/256;st.remoteLost+=20;
       st.videoLoss=mode==="severe-video"?0.12:0.043;
       if(mode==="severe-video")st.videoLost+=3;else st.videoLost+=1;
     });
+    if(mode==="moderate-5pct")assert.equal(h.audio.lossPressure,true,"real 3/51 receive loss crosses the pressure boundary");
     assert.equal(h.quality.target,mode==="moderate-5pct"?1:0,mode);
   }
 });

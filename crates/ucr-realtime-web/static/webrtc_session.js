@@ -1916,6 +1916,25 @@ function ucrObserveAudioInterval(state,interval,now){
     state.audioInterval=ageMs<=1500?{...interval,ageMs,at:now}:null;
   }else state.audioInterval=null;
 }
+// Event-only V9 congestion has no numeric observation serial of its own.
+// Bind it to the last accepted numeric path sample and only tighten. It may
+// trigger immediate protection, never create/renew positive BWE evidence.
+function ucrObserveDownlinkCongestionHint(state,row,now){
+  const at=state.raw?.at;
+  if(!row||!Number.isFinite(at)||now<at||now-at>450||state.serial==null)return;
+  const numeric=state.downlinkCongestion;
+  const previous=state.downlinkCongestionHint;
+  const prior=previous?.serial===state.serial?previous:null;
+  const capBps=Math.min(row.capBps,numeric?.capBps??Infinity,prior?.capBps??Infinity);
+  const queueDelayMs=Math.max(row.queueDelayMs,numeric?.queueDelayMs??0,prior?.queueDelayMs??0);
+  const lossFraction=Math.max(row.lossFraction,numeric?.lossFraction??0,prior?.lossFraction??0);
+  if(prior&&prior.capBps===capBps&&prior.queueDelayMs===queueDelayMs&&prior.lossFraction===lossFraction)return;
+  state.downlinkCongestionHint={serial:state.serial,capBps,queueDelayMs,lossFraction};
+  // Without a numeric remote ceiling, the hint must not become one: the
+  // main arbiter otherwise interprets remote-only capacity as admission.
+  if(numeric)state.downlinkCongestion={capBps,queueDelayMs,lossFraction,at:numeric.at};
+  peer?.__ucrOnDownlinkCongestion?.(capBps,queueDelayMs,now);
+}
 // SFU ingress feedback on the existing DTLS channel. This is path evidence
 // only. It never authenticates a media frame or grants a subscription.
 function ucrReceiveRtpReceipt(channel,data){
@@ -1942,7 +1961,7 @@ function ucrReceiveRtpReceipt(channel,data){
   if(version>=7&&(!resumedV9&&(state.version<version-1||!state.requests?.[version])||
      typeof claims==="undefined"||!claims?.call_id?.startsWith("fp-m-")))return true;
   const wire=new DataView(data),serial=wire.getUint32(8),received=wire.getUint32(12);
-  let generation=null,epoch=null,direction=null,merge=null,video=null,mixed=null,audioInterval=null,publisherMotion=null,downlinkRecovery=null,downlinkCongestion=null,proofOnly=false;
+  let generation=null,epoch=null,direction=null,merge=null,video=null,mixed=null,audioInterval=null,publisherMotion=null,downlinkRecovery=null,downlinkCongestion=null,proofOnly=false,congestionProofOnly=false;
   if(version>=3){
     generation=wire.getBigUint64(18);epoch=wire.getBigUint64(26);
     const flag=wire.getUint8(34),fraction=wire.getUint8(35),ageMs=wire.getUint16(36);
@@ -2003,11 +2022,12 @@ function ucrReceiveRtpReceipt(channel,data){
   }
   if(version>=9){
     const flag=wire.getUint8(109),capBps=wire.getUint32(110),queueDelayMs=wire.getUint16(114),lossFraction=wire.getUint8(116);
-    if(flag>2||(!flag&&(capBps||queueDelayMs||lossFraction))||(flag&&capBps===0))return true;
-    if(flag){downlinkCongestion={capBps,queueDelayMs,lossFraction};if(flag===2)proofOnly=true;}
+    if(flag>2||(!flag&&(capBps||queueDelayMs||lossFraction))||(flag&&capBps===0)||
+       flag===1&&proofOnly||flag===2&&(publisherMotion||downlinkRecovery))return true;
+    if(flag){downlinkCongestion={capBps,queueDelayMs,lossFraction};congestionProofOnly=flag===2;}
   }
   if(adoptingAudio){
-    if(proofOnly)return true;
+    if(proofOnly||congestionProofOnly)return true;
     // DataChannel delivery may reorder the last old-lane sample. Never
     // use its cadence, RR watermark or receipt age as evidence on this lane.
     // The new sample becomes a baseline; future receipts must advance it.
@@ -2021,12 +2041,16 @@ function ucrReceiveRtpReceipt(channel,data){
     state.directional=null;state.directionWatermark=null;state.merge=null;state.mergeWatermark=null;state.eventProof=null;state.video=null;state.videoWatermark=videoWatermark;
     state.mixed=null;state.audioInterval=null;state.audioIntervalWatermark=null;state.publisherMotion=null;state.downlinkRecovery=null;state.downlinkRecoveryWatermark=null;
   }
-  if(proofOnly){
+  if(proofOnly||congestionProofOnly){
     // Same-channel, same-epoch proof of an RR that has actually gone out,
     // never an extra cadence sample or readiness/transport signal.
     const now=Date.now();
     if(state.version!==version||generation!==state.publisherGeneration||epoch!==state.publisherEpoch||
        serial||received||wire.getUint16(16)||!state.last||now<state.last.at||now-state.last.at>1500)return true;
+    if(congestionProofOnly)ucrObserveDownlinkCongestionHint(state,downlinkCongestion,now);
+    // The congestion-only event carries no RR-write proof. A periodic
+    // merge field in the same event cannot silently become an RR event.
+    if(!proofOnly)return true;
     // During startup the first numeric V4 receipt may arrive before the
     // first actual RR has been written. Accept that first timely write
     // event on this already-established epoch immediately: requiring a
@@ -2082,6 +2106,7 @@ function ucrReceiveRtpReceipt(channel,data){
   if(state.serial!==null&&(!step||step>=0x80000000))return true;
   state.serial=serial;state.resumeVersion=null;
   const now=Date.now(),prev=state.last;
+  state.downlinkCongestionHint=null;
   if(version>=9){
     state.downlinkCongestion=downlinkCongestion?{...downlinkCongestion,at:now}:null;
     if(downlinkCongestion&&downlinkCongestion.capBps>0)peer?.__ucrOnDownlinkCongestion?.(downlinkCongestion.capBps,downlinkCongestion.queueDelayMs,now);
@@ -2321,7 +2346,7 @@ function ucrRtpReceipt(pc,now,reset){
   if(state.audioCandidate!==audio){
     state.audioCandidate=audio;state.audioRequests=0;state.audioFailures=0;state.audioNextHintAt=0;
   }
-  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];state.motionHold=null;state.directional=null;state.merge=null;state.eventProof=null;state.mergeWatermark=null;state.video=null;state.mixed=null;state.audioInterval=null;state.audioIntervalWatermark=null;state.publisherMotion=null;state.downlinkRecovery=null;state.downlinkRecoveryWatermark=null;return null;}
+  if(reset||restarting){state.last=null;state.raw=null;state.fastWindows=[];state.motionWindows=[];state.motionHold=null;state.directional=null;state.merge=null;state.eventProof=null;state.mergeWatermark=null;state.video=null;state.mixed=null;state.audioInterval=null;state.audioIntervalWatermark=null;state.publisherMotion=null;state.downlinkRecovery=null;state.downlinkRecoveryWatermark=null;state.downlinkCongestion=null;state.downlinkCongestionHint=null;return null;}
   // Negotiate on the already working control channel even if the optional
   // audio media HELLO was delayed. The peer's unordered channel must be open;
   // only an actual fresh V4+ sample can adopt it. This is not a media HELLO.
@@ -3123,10 +3148,22 @@ function ucrStartNativeRtpHealth(pc){
       Number.isFinite(mixed.observedAt)&&mixed.observedAt>=repaired.at&&now>=mixed.observedAt&&now-mixed.observedAt<=1500&&
       Number.isInteger(mixed.expected)&&mixed.expected>=12&&mixed.expected<=512&&Number.isInteger(mixed.received)&&
       mixed.received<=mixed.expected&&mixed.received/mixed.expected>=0.92;
+    // All receive-pressure decisions use the same exact current packet
+    // interval. The historical health.audio.lossRate was never published
+    // by the stats owner; that dead field silently disabled this branch.
+    const moderateRecvEval=mediaArbiter.evaluateModerateReceiveLoss({
+      receivePressure:health.audio.lossPressure,
+      inboundPacketInterval:cur.inboundPacketInterval,
+      freshPlayout:health.audio.freshPlayout,
+      queuePressure:health.audio.queuePressure,
+      jbMs:health.neteq?.last?.jbMs,
+      concealedPct:health.neteq?.last?.concealedPct,
+      concealedTotalPct:health.neteq?.last?.concealedTotalPct,
+    });
     const mixedHandoverActive=mixedHandoverSpan&&directMedia&&!screenSender&&repaired?.kind==="handover"&&
       repaired.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=2500&&!health.pairChanged&&
       cur.audioSender&&cur.audioSender===prev?.audioSender&&health.audio.freshPlayout&&!health.audio.queuePressure&&
-      (!health.audio.lossPressure||(Number.isFinite(health.audio.lossRate)&&health.audio.lossRate<=0.08&&(health.neteq?.last?.discarded||0)===0))&&Number.isFinite(health.neteq?.last?.concealedPct)&&health.neteq?.last.concealedPct<10&&Number.isFinite(health.neteq?.last?.jbMs)&&
+      (!health.audio.lossPressure||!health.audio.lossUncertain&&moderateRecvEval.moderateOk&&health.neteq?.last?.discarded===0)&&Number.isFinite(health.neteq?.last?.concealedPct)&&health.neteq?.last.concealedPct<10&&Number.isFinite(health.neteq?.last?.jbMs)&&
       health.neteq?.last.jbMs<300&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.08;
     if(cur.aRemoteFresh&&firstAdverseReport&&
        ((currentUplink&&!downstreamAdverse&&(cur.aRemoteLoss>0.20||directionalFloor)&&
@@ -3677,15 +3714,6 @@ function ucrStartNativeRtpHealth(pc){
     // receiver supplies a fresh moderate (<=8%) observed packet interval,
     // intact authenticated output, and independent current outgoing motion.
     const receivedSpeech=cur.inboundPacketInterval?.received,missingSpeech=cur.inboundPacketInterval?.lost;
-    const moderateRecvEval=mediaArbiter.evaluateModerateReceiveLoss({
-      receivePressure:health.audio.lossPressure,
-      inboundPacketInterval:cur.inboundPacketInterval,
-      freshPlayout:health.audio.freshPlayout,
-      queuePressure:health.audio.queuePressure,
-      jbMs:health.neteq?.last?.jbMs,
-      concealedPct:health.neteq?.last?.concealedPct,
-      concealedTotalPct:health.neteq?.last?.concealedTotalPct,
-    });
     const receiveSpeechFloor=!!existingMotion&&independentMotion&&moderateRecvEval.moderateOk&&
       cur.oA>prev.oA&&health.neteq?.last?.discarded===0;
     const publisherDelivered=deliveryEvidence.publisherCurrent;

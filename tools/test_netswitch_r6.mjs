@@ -1573,6 +1573,27 @@ await check("standby V9 capability resumes only exact acknowledged physical audi
   assert.equal(c.peer.__ucrReceipts.version,9);assert.equal(c.peer.__ucrReceipts.serial,1);assert.equal(c.peer.__ucrReceipts.resumeVersion,null);assert.equal(c.peer.__ucrStandbyReceiptResume,null);
   assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.fast,undefined,"no inherited cadence or loss proof");
   s.now+=250;c.ucrReceiveRtpReceipt(audio,wire(2));assert.equal(c.peer.__ucrReceipts.serial,2);
+  const hints=[];c.peer.__ucrOnDownlinkCongestion=(...args)=>hints.push(args);
+  const congestion=(serial,flag,cap,queue,loss,epoch=1n)=>{
+    const b=wire(serial,flag),v=new DataView(b);v.setUint32(110,cap);v.setUint16(114,queue);v.setUint8(116,loss);v.setBigUint64(26,epoch);
+    if(flag===2){v.setUint32(8,0);v.setUint32(12,0);v.setUint16(16,0);}return b;
+  };
+  // The actual V9 server can emit congestion-only events with no RR merge.
+  // They may tighten the current path immediately, not establish new BWE,
+  // fabricate a numeric window, or renew any proof.
+  s.now+=25;assert.equal(c.ucrReceiveRtpReceipt(audio,congestion(0,2,90000,70,3)),true);
+  assert.equal(hints.length,1);assert.equal(c.peer.__ucrReceipts.serial,2);
+  assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.downlinkCongestion??null,null);
+  s.now+=225;c.ucrReceiveRtpReceipt(audio,congestion(3,1,200000,10,0));
+  const numeric=c.peer.__ucrReceipts.downlinkCongestion.at;
+  s.now+=20;assert.equal(c.ucrReceiveRtpReceipt(audio,congestion(0,2,100000,90,4)),true);
+  let row=c.ucrRtpReceipt(c.peer,s.now,false);assert.equal(row.downlinkCongestion.capBps,100000);assert.equal(row.downlinkCongestion.queueDelayMs,90);
+  assert.equal(row.downlinkCongestion.at,numeric);assert.equal(c.peer.__ucrReceipts.serial,3);
+  const count=hints.length;s.now+=30;c.ucrReceiveRtpReceipt(audio,congestion(0,2,300000,0,0));
+  assert.equal(hints.length,count);assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).downlinkCongestion.at,numeric);
+  c.ucrReceiveRtpReceipt(audio,congestion(0,2,40000,120,5,2n));assert.equal(hints.length,count,"wrong epoch cannot tighten this path");
+  s.now+=410;c.ucrReceiveRtpReceipt(audio,congestion(0,2,40000,120,5));assert.equal(hints.length,count,"event cannot renew an obsolete numeric sample");
+  c.ucrReceiveRtpReceipt(audio,congestion(4,1,250000,5,0));assert.equal(c.ucrRtpReceipt(c.peer,s.now,false).downlinkCongestion.capBps,250000,"next numeric sample owns recovery");
   audio.readyState="closed";c.ucrRtpReceipt(c.peer,s.now,false);const replacement={...audio,readyState:"open"};c.e2eeAudioChannel=replacement;c.ucrRtpReceipt(c.peer,s.now,false);c.ucrReceiveRtpReceipt(replacement,wire());assert.notEqual(c.peer.__ucrReceipts.version,9,"replacement cannot reuse the capability");
  }
 });

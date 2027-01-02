@@ -960,6 +960,10 @@ def recovery_timeout_evidence(rows, baseline, attempt, results, *, elapsed_ms, l
             ready=row["ready"],
             media_advanced=flowing(baseline[i], row) if baseline else None,
             answer_retries=row.get("answerRetries"),
+            recovery_gates=row.get("recoveryGates"),
+            media_progress={key: row[key]-baseline[i][key] for key in
+                            ("played","energy","decoded","painted","video","openedVideo","audio","openedAudio")}
+                           if baseline else None,
         )
     return evidence
 

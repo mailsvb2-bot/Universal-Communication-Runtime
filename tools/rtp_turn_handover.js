@@ -254,7 +254,21 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps,standbyMode=
       const health=window.__ucrNativeRtpHealth;
       const key=JSON.stringify([standbyPromotions,pair?.id??transport?.selectedCandidatePairId??null]);
       if(key!==measureKey){measureKey=key;measurePath++;}
+      // Failure-only export of the exact readiness components; no route IDs,
+      // SDP, addresses, media content, or additional getStats calls.
+      const recoveryGates={
+        peerConnected:peer.connectionState==="connected",
+        encryptedChannelReady:e2eeChannel?.readyState==="open"&&e2eeAdapterReady===true,
+        iceReady:["connected","completed"].includes(peer.iceConnectionState),
+        dtlsReady:transport?.dtlsState==="connected",
+        selectedRelay:local?.candidateType==="relay"&&local.relayProtocol===expectedRelays[relay],
+        currentFragment:local?.usernameFragment===ufrag()&&(!relay||fragment!==ufrag()),
+        recoveryConfirmed:verified===relay,
+        pairSucceeded:pair?.state==="succeeded",
+        audioSinkRunning:!!ucrNativeRtpAudio?.srcObject&&ucrNativeOutputRunning(ucrNativeRtpAudio)
+      };
       const row={ready:current&&pair.state==="succeeded",checking:current&&pair.state==="in-progress",
+        recoveryGates,
         played:audio?.jitterBufferEmittedCount||0,energy:audio?.totalAudioEnergy||0,
         audioCounterGeneration:this.audioCounterGeneration??null,
         audioTotalSamples:audio?.totalSamplesReceived??null,audioConcealedSamples:audio?.concealedSamples??null,
