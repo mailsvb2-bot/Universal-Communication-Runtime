@@ -2,7 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import {readFileSync} from "node:fs";
-import {retainBaseAfterCurrentPlayoutRecovery,canArmOwnedSpeechRecovery,canObserveOwnedSpeechRecovery,canRetainStandbyPrimeBaseline,standbyPrimeRouteReady,planOwnedSpeechRecovery,evaluateOwnedSpeechRecovery,computeMediaBudget,stepArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
+import {retainBaseAfterCurrentPlayoutRecovery,canArmOwnedSpeechRecovery,canObserveOwnedSpeechRecovery,canRememberStandbyPrimeOwner,canRetainStandbyPrimeBaseline,standbyPrimeRouteReady,planOwnedSpeechRecovery,evaluateOwnedSpeechRecovery,computeMediaBudget,stepArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
 const c=vm.createContext({});
 vm.runInContext(readFileSync(new URL("../crates/ucr-realtime-web/static/audio_playout_observer.js",import.meta.url),"utf8"),c);
 function fixture(){
@@ -111,6 +111,16 @@ test("standby prime baseline cannot borrow retired measurements or create a came
   {cap:88000},{fps:13},{cap:0},{fps:0}])assert.equal(canRetainStandbyPrimeBaseline({...args,...patch}),false,JSON.stringify(patch));
 });
 
+test("a pressure-vetoed committed standby prime retains identity but no admission credit",()=>{
+ const value={firstBaseline:true,ownedPrime:true,routeOk:true,elapsed:980,authenticated:true,audioCounters:true,
+   receiveLoss:0,concealedRatio:.0627,remoteFresh:true,remoteLoss:.0625,blocked:true,bwe:1800000,
+   voiceReserveBps:124000,overheadPerFrameBps:2560,cap:24000,fps:12};
+ assert.equal(canRetainStandbyPrimeBaseline(value),false);
+ assert.equal(canRememberStandbyPrimeOwner(value),true);
+ for(const patch of [{firstBaseline:false},{ownedPrime:false},{routeOk:false},{authenticated:false},
+  {audioCounters:false},{cap:88000},{fps:13},{elapsed:1501}])
+   assert.equal(canRememberStandbyPrimeOwner({...value,...patch}),false,JSON.stringify(patch));
+});
 test("first standby baseline accepts only current nominated consent response",()=>{
  const value={physicalConnected:true,pair:"in-progress",pairId:"current",pairNominated:true,consentResponses:12,tunnelHold:false};
  assert.equal(standbyPrimeRouteReady(value),true);

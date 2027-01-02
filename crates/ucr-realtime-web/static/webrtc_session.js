@@ -4597,6 +4597,7 @@ function ucrStartNativeRtpHealth(pc){
     // sender/counter window by construction. Do not equate that absence with
     // a changed active sender. Retain the exact already applied new-leg prime
     // only when the current authenticated baseline pays its actual wire cost.
+    let standbyPrimePause=false;
     if(standbyPrimeBaseline&&prev===null&&quality===null){
       const baseline=standbyPrimeBaseline;standbyPrimeBaseline=null;
       const encodings=canonicalLiveSender?.getParameters()?.encodings;
@@ -4628,6 +4629,11 @@ function ucrStartNativeRtpHealth(pc){
         bwe,voiceReserveBps:measured>0?Math.max(measured,cameraVoiceReserve(voiceCap)):null,
         overheadPerFrameBps:2*8*Math.max(160,health.voice.overheadBytes??160),cap:encoding?.maxBitrate,fps:encoding?.maxFramerate};
       const standbyBaselineHold=mediaArbiter.canRetainStandbyPrimeBaseline(baselineGate);
+      // A real pressure veto still stops video. The acknowledged prime is
+      // not a cold camera, though: preserve the exact physical owner for the
+      // existing two-window recovery, never a previous-route receipt.
+      standbyPrimePause=!standbyBaselineHold&&cur.pair==="succeeded"&&
+        mediaArbiter.canRememberStandbyPrimeOwner(baselineGate);
       if(standbyBaselineHold){
         health.quality.cameraArbiter={mode:mediaArbiter.Mode.BASE,reason:"hold-standby-first-baseline"};
         health.quality.videoCapBps=encoding.maxBitrate;health.quality.videoFps=encoding.maxFramerate;
@@ -5656,11 +5662,11 @@ function ucrStartNativeRtpHealth(pc){
         const armFastSpeech=localSpeechPause&&mediaArbiter.canObserveOwnedSpeechRecovery(currentPlayoutGate)&&
           speechSender?.track?.readyState==="live"&&typeof receipt?.publisherGeneration==="bigint"&&
           typeof receipt?.publisherEpoch==="bigint"&&Number.isSafeInteger(cur.aOut)&&Number.isSafeInteger(cur.sealedAudioBytes);
-        if(enteringAudioOnly&&(repairMeasurementPause||localSpeechPause||quality!==null&&quality>=1&&canonicalFlowing&&canonicalVeto==="wire-reserve"&&canonicalSpeechHealthy)&&
+        if(enteringAudioOnly&&(repairMeasurementPause||standbyPrimePause||localSpeechPause||quality!==null&&quality>=1&&canonicalFlowing&&canonicalVeto==="wire-reserve"&&canonicalSpeechHealthy)&&
            videoLossCap===4&&cameraSettled&&!cameraDirty&&canSendCamera()&&canonicalLiveSender.track===canonicalTrack){
-          floorPause={cause:repairMeasurementPause?"repair-measurement":localSpeechPause?"speech-recovery":"wire-reserve",sender:canonicalLiveSender,track:canonicalTrack,audio:cur.audioSender,video:cur.videoSender,
-            pair:selectedPairId,repair:repaired,parameterEpoch,at:now,narrowAt:0,narrowThrough:null,since:0,priorBase:quality===1&&qualityVideoCap===startupCameraBps,
-            generation:repairMeasurementPause?null:receipt?.publisherGeneration,publisherEpoch:repairMeasurementPause?null:receipt?.publisherEpoch,
+          floorPause={cause:repairMeasurementPause||standbyPrimePause?"repair-measurement":localSpeechPause?"speech-recovery":"wire-reserve",sender:canonicalLiveSender,track:canonicalTrack,audio:cur.audioSender,video:cur.videoSender,
+            pair:selectedPairId,repair:repaired,parameterEpoch,at:now,narrowAt:0,narrowThrough:null,since:0,priorBase:standbyPrimePause||quality===1&&qualityVideoCap===startupCameraBps,
+            generation:repairMeasurementPause||standbyPrimePause?null:receipt?.publisherGeneration,publisherEpoch:repairMeasurementPause||standbyPrimePause?null:receipt?.publisherEpoch,
             fastSpeech:armFastSpeech&&!repairMeasurementPause?{gather:currentGather(),audioSender:speechSender,audioTrack:speechSender.track,
               packets:cur.aOut,sealedBytes:cur.sealedAudioBytes,audioDelay:cur.audioSendDelay,attempted:false}:null};
         }else if(target!==0)floorPause=null;

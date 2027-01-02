@@ -58,7 +58,9 @@
     "cameraContinuityMask",
     "cameraRepairAdmissionMask",
     "cameraRepairIdentityMask",
-    "receiptVersion"
+    "receiptVersion",
+    "outboundLevel",
+    "videoLossCap"
   ],
   "booleans": [
     "cameraRepairTransportReady",

@@ -3487,4 +3487,20 @@ await check("Physical standby retains its bounded authenticated camera only thro
  }
 });
 
+await check("Pressure-vetoed standby prime is stopped but preserves exact constrained-recovery owner",async()=>{
+ const s=makeHarness(1800000,true);s.keepGeometry=true;s.pc.__ucrStandbyFirstPicture={};
+ const current=s.c.mediaArbiter;
+ s.c.mediaArbiter={...current,advancePausedCameraReturn(pause,evidence){
+   if(pause)s.observedPause={...pause};return current.advancePausedCameraReturn(pause,evidence);
+ }};
+ await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+ await s.step(1,st=>{st.remoteLoss=.0625;st.remoteLost=3;st.localLost=0;st.concealed=3000;});
+ assert.equal(s.cameraActive,false,"real speech pressure must stop the prime");
+ await s.step(1,st=>{st.remoteLoss=.0390625;st.remoteLost=5;st.concealed+=500;});
+ assert.equal(s.observedPause?.cause,"repair-measurement");
+ assert.equal(s.observedPause?.priorBase,true);
+ assert.equal(s.observedPause?.generation,null,"old publisher measurements cannot be borrowed");
+ assert.equal(s.cameraActive,false,"one post-pause observation never grants return");
+});
+
 assert.equal(failures.length, 0, failures.join("\n"));

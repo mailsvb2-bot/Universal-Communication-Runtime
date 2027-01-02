@@ -172,7 +172,7 @@ def _camera_window(rows, start, end):
             if len(result["standbyPrimeEvidence"]) < 4:
                 result["standbyPrimeEvidence"].append({"atMs": relative, **{key: values.get(key) for key in
                     ("ready", "active", "routeAlive", "duration", "measured", "loss", "ratio", "concealment",
-                     "blocked", "bwe", "wire", "cap", "fps", "remoteHealthy")}})
+                     "blocked", "outboundLevel", "videoLossCap", "bwe", "wire", "cap", "fps", "remoteHealthy")}})
             else:
                 result["omittedStandbyPrime"] += 1
         elif event == "currentPlayoutRetention":

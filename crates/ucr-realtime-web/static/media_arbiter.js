@@ -736,6 +736,17 @@ export function standbyPrimeRouteReady({physicalConnected,pair,pairId,pairNomina
     Number.isSafeInteger(consentResponses)&&consentResponses>0);
 }
 
+// An acknowledged new physical peer can own a bounded prime before its
+// first comparable statistics window. If pressure vetoes that prime, retain
+// only its identity for the same paused-camera recovery owner. No budget or
+// network evidence is carried over; the post-pause admission rules still run.
+export function canRememberStandbyPrimeOwner({firstBaseline,ownedPrime,routeOk,elapsed,authenticated,
+    audioCounters,cap,fps}){
+  return firstBaseline===true&&ownedPrime===true&&routeOk===true&&authenticated===true&&audioCounters===true&&
+    Number.isFinite(elapsed)&&elapsed>=120&&elapsed<=1500&&cap===STARTUP_CAMERA_BPS&&
+    Number.isFinite(fps)&&fps>0&&fps<=STARTUP_MOTION_FPS;
+}
+
 export function canRetainStandbyPrimeBaseline({firstBaseline,ownedPrime,routeOk,elapsed,authenticated,
     audioCounters,receiveLoss,concealedRatio,remoteFresh,remoteLoss,blocked,
     bwe,voiceReserveBps,overheadPerFrameBps,cap,fps}){
