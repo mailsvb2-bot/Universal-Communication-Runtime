@@ -86,7 +86,7 @@ function makeHarness(bwe = 260000, fastObserverFixture = false) {
         removedSamplesForAcceleration: 0, insertedSamplesForDeceleration: 0,
         jitterBufferDelay: st.jbDelay, jitterBufferEmittedCount: st.jbEmitted, timestamp: st.now }],
       ["t", { type: "transport", selectedCandidatePairId: "p", dtlsState: st.dtls }],
-      ["p", { state: st.pair, responsesReceived: st.responses, availableOutgoingBitrate: st.bwe, currentRoundTripTime: st.rtt, localCandidateId: "lc", remoteCandidateId: "rc" }],
+      ["p", { state: st.pair, nominated:st.nominated, responsesReceived: st.responses, availableOutgoingBitrate: st.bwe, currentRoundTripTime: st.rtt, localCandidateId: "lc", remoteCandidateId: "rc" }],
       ["lc", { type: "local-candidate", ...st.local }],
       ["rc", { type: "remote-candidate", ...st.remoteCand }],
     ]),
@@ -3457,7 +3457,7 @@ await check("An actually paused owner reopens only a bounded camera after indepe
 });
 
 await check("Physical standby retains its bounded authenticated camera only through the incomparable first sample",async()=>{
- for(const mode of ["safe","remote-severe","receive-severe","unopened","thin-wire","publisher-deficit","gather-changed","no-standby","intent-off-on"]){
+ for(const mode of ["safe","consent-current","consent-unproven","consent-no-responses","consent-remote-severe","remote-severe","receive-severe","unopened","thin-wire","publisher-deficit","gather-changed","no-standby","intent-off-on"]){
   const s=makeHarness(mode==="thin-wire"?80000:260000,true);
   s.keepGeometry=true;
   if(mode!=="no-standby")s.pc.__ucrStandbyFirstPicture={};
@@ -3472,13 +3472,14 @@ await check("Physical standby retains its bounded authenticated camera only thro
    s.camera.enabled=false;await s.c.window.__ucrApplyNativeCameraIntent();s.camera.enabled=true;await s.c.window.__ucrApplyNativeCameraIntent();
   }
   await s.step(1,st=>{
-   st.remoteLoss=mode==="remote-severe"?.15:.04;st.remoteLost=2;
+   st.remoteLoss=mode==="remote-severe"||mode==="consent-remote-severe"?.15:.04;st.remoteLost=2;
    st.localLost=mode==="receive-severe"?9:2;st.concealed=1700;
+   if(mode.startsWith("consent-")){st.pair="in-progress";st.nominated=mode!=="consent-unproven";st.responses=mode==="consent-no-responses"?0:12;}
    if(mode==="unopened")s.e2ee.openedAudio=-50;
   });
   const reason=H(s).quality.cameraArbiter?.reason;
-  assert.equal(reason==="hold-standby-first-baseline",mode==="safe",mode+":"+JSON.stringify(s.baselineGate)+" "+JSON.stringify(H(s).quality));
-  if(mode==="safe"){
+  assert.equal(reason==="hold-standby-first-baseline",["safe","consent-current"].includes(mode),mode+":"+JSON.stringify(s.baselineGate)+" "+JSON.stringify(H(s).quality));
+  if(["safe","consent-current"].includes(mode)){
    assert.equal(s.cameraActive,true);assert.equal(s.appliedGeometry.maxBitrate,24000);
    await s.step(1,st=>{st.remoteLoss=.03;st.localLost+=1;st.concealed+=1000;});
    assert.notEqual(H(s).quality.cameraArbiter?.reason,"hold-standby-first-baseline");

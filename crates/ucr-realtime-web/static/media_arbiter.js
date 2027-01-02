@@ -718,6 +718,16 @@ export function retainBaseAfterCurrentPlayoutRecovery(gate){
 // baseline. Current authenticated progress and conservative voice wire
 // reservation are mandatory; no old-route measurement, new admission,
 // promotion or unknown/severe current speech is granted credit.
+// Only the first new-leg baseline may use a nominated selected pair's
+// completed consent evidence without a previous active-peer sample. This is
+// NOT admission or consent for a failed/unselected pair; the caller also
+// requires exact acknowledged standby ownership and fresh authenticated media.
+export function standbyPrimeRouteReady({physicalConnected,pair,pairId,pairNominated,consentResponses,tunnelHold}){
+  if(physicalConnected!==true||tunnelHold||typeof pairId!=="string"||!pairId)return false;
+  return pair==="succeeded"||(pair==="in-progress"&&pairNominated===true&&
+    Number.isSafeInteger(consentResponses)&&consentResponses>0);
+}
+
 export function canRetainStandbyPrimeBaseline({firstBaseline,ownedPrime,routeOk,elapsed,authenticated,
     audioCounters,receiveLoss,concealedRatio,remoteFresh,remoteLoss,blocked,
     bwe,voiceReserveBps,overheadPerFrameBps,cap,fps}){

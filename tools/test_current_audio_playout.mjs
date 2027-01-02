@@ -2,7 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import {readFileSync} from "node:fs";
-import {retainBaseAfterCurrentPlayoutRecovery,canArmOwnedSpeechRecovery,canRetainStandbyPrimeBaseline,planOwnedSpeechRecovery,evaluateOwnedSpeechRecovery,computeMediaBudget,stepArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
+import {retainBaseAfterCurrentPlayoutRecovery,canArmOwnedSpeechRecovery,canRetainStandbyPrimeBaseline,standbyPrimeRouteReady,planOwnedSpeechRecovery,evaluateOwnedSpeechRecovery,computeMediaBudget,stepArbiter} from "../crates/ucr-realtime-web/static/media_arbiter.js";
 const c=vm.createContext({});
 vm.runInContext(readFileSync(new URL("../crates/ucr-realtime-web/static/audio_playout_observer.js",import.meta.url),"utf8"),c);
 function fixture(){
@@ -100,4 +100,13 @@ test("standby prime baseline cannot borrow retired measurements or create a came
   {authenticated:false},{audioCounters:false},{receiveLoss:null},{receiveLoss:.08},{concealedRatio:.10},
   {remoteFresh:false},{remoteLoss:.08},{blocked:true},{bwe:120000},{voiceReserveBps:null},{voiceReserveBps:0},
   {cap:88000},{fps:13},{cap:0},{fps:0}])assert.equal(canRetainStandbyPrimeBaseline({...args,...patch}),false,JSON.stringify(patch));
+});
+
+test("first standby baseline accepts only current nominated consent response",()=>{
+ const value={physicalConnected:true,pair:"in-progress",pairId:"current",pairNominated:true,consentResponses:12,tunnelHold:false};
+ assert.equal(standbyPrimeRouteReady(value),true);
+ assert.equal(standbyPrimeRouteReady({...value,pair:"succeeded"}),true);
+ for(const patch of [{physicalConnected:false},{pair:"failed"},{pair:"waiting"},{pairId:null},
+  {pairNominated:false},{consentResponses:0},{consentResponses:null},{tunnelHold:true}])
+  assert.equal(standbyPrimeRouteReady({...value,...patch}),false,JSON.stringify(patch));
 });

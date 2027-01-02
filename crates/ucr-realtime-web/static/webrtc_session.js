@@ -4614,7 +4614,8 @@ function ucrStartNativeRtpHealth(pc){
         startupPrimeObserved&&canonicalLiveSender===baseline.sender&&canonicalTrack===baseline.track&&
         baseline.gather===currentGather()&&firstPairBound&&startupPrimeAt===baseline.at&&
         encoding?.active!==false&&!!encoding&&directMedia&&!screenSender&&!document.hidden&&!cameraDirty,
-        routeOk:routeContext.physicalConnected&&cur.pair==="succeeded"&&!pc.__ucrTunnelHold,
+        routeOk:mediaArbiter.standbyPrimeRouteReady({physicalConnected:routeContext.physicalConnected,pair:cur.pair,
+          pairId:selectedPairId,pairNominated:cur.pairNominated,consentResponses:cur.resp,tunnelHold:!!pc.__ucrTunnelHold}),
         elapsed,authenticated:cur.oA>baseline.openedAudio&&bytes>0&&cur.sealedVideo>startupPrimeSealed,
         audioCounters:!!cur.audioSender&&!!cur.audioReceiver&&cur.neteq.outputAvailable===true&&cur.neteq.jbEmitted>0,
         receiveLoss:observedLoss,concealedRatio:observedConcealment,
@@ -6285,7 +6286,7 @@ function ucrStartNativeRtpHealth(pc){
     if(pair){
       cur.pair=["frozen","waiting","in-progress","failed","succeeded"].includes(pair.state)?pair.state:null;
       cur.rtt=pair.currentRoundTripTime??null;
-      cur.bwe=pair.availableOutgoingBitrate??null;cur.resp=pair.responsesReceived??null;
+      cur.bwe=pair.availableOutgoingBitrate??null;cur.resp=pair.responsesReceived??null;cur.pairNominated=pair.nominated===true;
       cur.checks=pair.consentRequestsSent??pair.requestsSent??null;
     }
     for(const [id,report] of remoteReports){
