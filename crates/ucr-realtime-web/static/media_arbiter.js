@@ -150,6 +150,36 @@ export function planConstrainedCamera(budget, upperPayload = 24000, returning = 
   return wire.fits ? {payloadBps, fps, wire} : null;
 }
 
+// A stopped outgoing picture cannot be required to furnish current video
+// reports, nor depend on the other endpoint's picture being active. Use
+// authenticated speech progress in both directions and independent current
+// publisher delivery. A genuinely fresh adverse video report still vetoes
+// the narrow return; absent/stale feedback is not a measured deficit.
+export function pausedCameraSpeechRecovery({speechHealthy,remoteFresh,remoteEcho,remoteLoss,
+    receive,receiveRatio,bufferMs,freshPlayout,queuePressure,lossUncertain,
+    authenticatedAudioProgress,encryptedAudioProgress,wireMeasured,videoLossCap,videoFresh,videoLoss}) {
+  return !!speechHealthy&&!!remoteFresh&&!remoteEcho&&Number.isFinite(remoteLoss)&&remoteLoss>=0&&remoteLoss<0.08&&
+    receive?.exact===true&&Number.isFinite(receive.elapsed)&&receive.elapsed>=700&&receive.elapsed<=1500&&Number.isSafeInteger(receive.received)&&receive.received>=12&&
+    Number.isFinite(receiveRatio)&&receiveRatio>=0&&receiveRatio<=0.08&&Number.isFinite(bufferMs)&&bufferMs>=0&&bufferMs<300&&
+    !!freshPlayout&&!queuePressure&&!lossUncertain&&authenticatedAudioProgress&&encryptedAudioProgress&&
+    wireMeasured&&videoLossCap>=1&&(!videoFresh||(Number.isFinite(videoLoss)&&videoLoss>=0&&videoLoss<0.05));
+}
+
+// A return is admitted only by two distinct, non-overlapping current
+// publisher windows with a complete stricter wire ledger. The first is
+// retained as evidence, not an allowance; invalid or stale data clears it.
+export function advancePausedCameraReturn(pause,{plan,generation,epoch,sample,unbound,now,previousAt}) {
+  if(!pause)return {pause:null,plan:null};
+  const valid=plan?.wire?.fits===true&&plan.wire.share===WIRE_ADMIT_SHARE&&Number.isFinite(now)&&
+    Number.isFinite(sample?.since)&&Number.isFinite(sample?.at)&&sample.since>=pause.at&&sample.since<=sample.at&&sample.at<=now&&
+    (!unbound||pause.cause==="repair-measurement"&&typeof generation==="bigint"&&typeof epoch==="bigint");
+  const ready=valid&&!unbound&&pause.narrowAt===previousAt&&Number.isFinite(pause.narrowThrough)&&
+    sample.since>=pause.narrowThrough&&sample.at>pause.narrowThrough&&now-previousAt>=700&&now-previousAt<=1500;
+  return {pause:{...pause,
+    ...(valid&&unbound?{generation,publisherEpoch:epoch}:{}),
+    narrowAt:valid?now:0,narrowThrough:valid?sample.at:null},plan:ready?plan:null};
+}
+
 // Single budget contract: admitting a stopped camera needs more headroom
 // than retaining an active one, with all wire costs accounted for.
 export function evaluateBaseCameraWire({

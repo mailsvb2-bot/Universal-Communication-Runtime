@@ -4117,7 +4117,7 @@ function ucrStartNativeRtpHealth(pc){
         canonicalTrack!==floorPause.track||canonicalLiveSender!==floorPause.sender||
         cur.audioSender!==floorPause.audio||selectedPairId!==floorPause.pair||
         repaired!==floorPause.repair||parameterEpoch!==floorPause.parameterEpoch||!canSendCamera()))floorPause=null;
-    const floorReady=!!floorPause&&floorPause.cause!=="repair-measurement"&&canonicalSpeechHealthy&&cur.pair==="succeeded"&&
+    const floorReady=!!floorPause&&floorPause.cause==="wire-reserve"&&canonicalSpeechHealthy&&cur.pair==="succeeded"&&
       health.voice.measuredWireBps>0&&mediaArbiter.evaluateBaseCameraWire({
         bwe,voiceReserveBps:baseVoiceReserve,cameraBps:startupCameraBps,active:true,
       }).ok&&
@@ -4455,20 +4455,22 @@ function ucrStartNativeRtpHealth(pc){
       typeof receipt?.publisherGeneration==="bigint"&&typeof receipt?.publisherEpoch==="bigint"&&
       (repairPauseUnbound||receipt.publisherGeneration===floorPause.generation&&receipt.publisherEpoch===floorPause.publisherEpoch)&&
       canonicalDeliverySample.sent>=12&&canonicalDeliverySample.since>=floorPause.at&&canonicalDeliverySample.at>prev?.at;
+    const pausedSpeechReady=mediaArbiter.pausedCameraSpeechRecovery({
+      speechHealthy:canonicalSpeechHealthy,remoteFresh:cur.aRemoteFresh,remoteEcho:canonicalEcho,remoteLoss:canonicalLoss,
+      receive:canonicalRecv,receiveRatio:canonicalRecvRatio,bufferMs:playout?.jbMs,freshPlayout:health.audio.freshPlayout,
+      queuePressure:health.audio.queuePressure,lossUncertain:health.audio.lossUncertain,
+      authenticatedAudioProgress:cur.oA>prev?.oA,encryptedAudioProgress:cur.aOut>prev?.aOut&&cur.sealedAudioBytes>prev?.sealedAudioBytes,
+      wireMeasured:health.voice.measuredWireBps>0,videoLossCap,videoFresh:cur.vRemoteFresh,videoLoss:cur.vRemoteLoss,
+    });
     const pausedWireReady=!!floorPause?.priorBase&&quality===0&&cameraTrackOwned&&canonicalTransportOk&&signals.routeAlive&&cur.pair==="succeeded"&&
       now>=floorPause.at&&now-floorPause.at<=(floorPause.cause==="repair-measurement"?4000:15000)&&cur.videoSender===floorPause.video&&configuredTracks.get(canonicalLiveSender)===canonicalTrack&&
       !cameraDirty&&!pc.__ucrTunnelHold&&!cur.rural&&(!cur.sendQueue||cur.sendQueue.state==="normal")&&!health.quality.transformPressure&&!cur.videoCpuLimited&&!document.hidden&&!screenSender&&
-      canonicalSpeechHealthy&&cur.aRemoteFresh&&!canonicalEcho&&canonicalLoss!==null&&canonicalLoss<0.08&&canonicalRecv?.exact&&
-      canonicalRecv.elapsed>=700&&canonicalRecv.elapsed<=1500&&canonicalRecv.received>=12&&canonicalRecvRatio!==null&&canonicalRecvRatio<=0.08&&playout?.jbMs<300&&
-      health.audio.freshPlayout&&!health.audio.queuePressure&&!health.audio.lossUncertain&&cur.oA>prev?.oA&&cur.oV>prev?.oV&&
-      cur.aOut>prev?.aOut&&cur.sealedAudioBytes>prev?.sealedAudioBytes&&cur.vRemoteFresh&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.05&&
-      health.voice.measuredWireBps>0&&pausedPublisher;
+      pausedSpeechReady&&pausedPublisher;
     const pausedWirePlan=pausedWireReady?mediaArbiter.planConstrainedCamera(cameraBudgetForVoice(Math.max(voiceCap,protectedVoice)),startupCameraBps,true):null;
-    const constrainedReturn=pausedWirePlan&&!repairPauseUnbound&&floorPause.narrowAt===prev?.at&&now-prev.at>=700&&now-prev.at<=1500?pausedWirePlan:null;
-    if(floorPause){
-      if(pausedWirePlan&&repairPauseUnbound){floorPause.generation=receipt.publisherGeneration;floorPause.publisherEpoch=receipt.publisherEpoch;}
-      floorPause.narrowAt=pausedWirePlan?now:0;
-    }
+    const pausedRecovery=mediaArbiter.advancePausedCameraReturn(floorPause,{plan:pausedWirePlan,generation:receipt?.publisherGeneration,
+      epoch:receipt?.publisherEpoch,sample:canonicalDeliverySample,unbound:repairPauseUnbound,now,previousAt:prev?.at});
+    floorPause=pausedRecovery.pause;
+    const constrainedReturn=pausedRecovery.plan;
     // The verified route may finish before a complete new publisher interval
     // is available. That is not a measured delivery deficit. Keep only the
     // old moving base for the first current decision, with fresh same-leg
@@ -5524,10 +5526,16 @@ function ucrStartNativeRtpHealth(pc){
           baseReturnProof=voiceFirstReports>0&&voiceFirstSince>0?
             {reports:voiceFirstReports,since:voiceFirstSince,reportAt:voiceFirstReportAt}:null;
         }
-        if(enteringAudioOnly&&(repairMeasurementPause||quality!==null&&quality>=1&&canonicalFlowing&&canonicalVeto==="wire-reserve"&&canonicalSpeechHealthy)&&
+        // A genuine receive-speech veto stops video immediately. Preserve
+        // only the identity of an already applied base camera on the same
+        // route, so its recovery cannot depend on the peer's paused video.
+        const localSpeechPause=quality===1&&qualityVideoCap===startupCameraBps&&canonicalFlowing&&canonicalVeto==="local-speech"&&
+          canonicalTransportOk&&canonicalOwnerSender===canonicalLiveSender&&canonicalOwnerTrack===canonicalTrack&&!!lastAppliedBudget?.camera?.active&&
+          !!cur.audioSender&&!!cur.videoSender&&configuredTracks.get(canonicalLiveSender)===canonicalTrack;
+        if(enteringAudioOnly&&(repairMeasurementPause||localSpeechPause||quality!==null&&quality>=1&&canonicalFlowing&&canonicalVeto==="wire-reserve"&&canonicalSpeechHealthy)&&
            videoLossCap===4&&cameraSettled&&!cameraDirty&&canSendCamera()&&canonicalLiveSender.track===canonicalTrack){
-          floorPause={cause:repairMeasurementPause?"repair-measurement":"wire-reserve",sender:canonicalLiveSender,track:canonicalTrack,audio:cur.audioSender,video:cur.videoSender,
-            pair:selectedPairId,repair:repaired,parameterEpoch,at:now,narrowAt:0,since:0,priorBase:quality===1&&qualityVideoCap===startupCameraBps,
+          floorPause={cause:repairMeasurementPause?"repair-measurement":localSpeechPause?"speech-recovery":"wire-reserve",sender:canonicalLiveSender,track:canonicalTrack,audio:cur.audioSender,video:cur.videoSender,
+            pair:selectedPairId,repair:repaired,parameterEpoch,at:now,narrowAt:0,narrowThrough:null,since:0,priorBase:quality===1&&qualityVideoCap===startupCameraBps,
             generation:repairMeasurementPause?null:receipt?.publisherGeneration,publisherEpoch:repairMeasurementPause?null:receipt?.publisherEpoch};
         }else if(target!==0)floorPause=null;
         if(constrainedHold&&target===1&&videoCap>0&&cameraSettled&&canonicalTrack&&canSendCamera()){
