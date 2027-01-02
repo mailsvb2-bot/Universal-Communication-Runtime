@@ -28,7 +28,16 @@
       try { raw = pc.getStats(); }
       catch (_) { return null; }
       const operation = Promise.resolve(raw).then(
-        report => pc.connectionState === "closed" ? null : report,
+        report => {
+          if (pc.connectionState === "closed" || !report || typeof report.entries !== "function") return null;
+          // RTCStatsReport is a WebIDL maplike, not a JS Map. Engines may
+          // materialize a fresh stats object on each access. Capture one
+          // stable, ephemeral snapshot at the physical read boundary so
+          // scope selection, iteration and reference joins consume the
+          // exact same rows. Never carry the snapshot into a later read.
+          try { return new Map(report.entries()); }
+          catch (_) { return null; }
+        },
         () => null,
       ).finally(() => {
         if (state.operation === operation) state.operation = null;

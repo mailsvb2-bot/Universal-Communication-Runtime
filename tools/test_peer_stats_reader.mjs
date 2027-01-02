@@ -66,3 +66,25 @@ test("an essential waiter cannot outlive its deadline or start another hung requ
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(calls,1,"expired waiter cannot start a second request after settlement");
 });
+
+test("one immutable native observation has stable rows across every consumer",async()=>{
+  const context={setTimeout,clearTimeout};installPeerStatsReader(context);
+  const read=context.UcrPeerStats.read;
+  let calls=0,enumerations=0;
+  const pc={connectionState:"connected",getStats:async()=>{
+    const generation=++calls;
+    return {entries(){enumerations++;return [["rtp",{id:"rtp",generation}],["rr",{id:"rr",localId:"rtp"}]][Symbol.iterator]();}};
+  }};
+  const first=await read(pc),selected=first.get("rtp");
+  assert.equal(first.get("rtp"),selected);
+  assert.equal([...first.values()][0],selected);
+  first.forEach((value,key)=>{if(key==="rtp")assert.equal(value,selected);});
+  assert.equal(first.get(first.get("rr").localId),selected);
+  const next=await read(pc);
+  assert.notEqual(next.get("rtp"),selected);assert.equal(next.get("rtp").generation,2);
+  assert.equal(calls,2);assert.equal(enumerations,2);
+  pc.getStats=async()=>({entries(){throw Error("unreadable native observation");}});
+  assert.equal(await read(pc),null);
+  pc.getStats=async()=>new Map([["rtp",{id:"rtp"}]]);
+  assert.equal((await read(pc)).get("rtp").id,"rtp","invalid snapshot retires only its own read slot");
+});

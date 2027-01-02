@@ -3531,4 +3531,24 @@ await check("Standby first baseline cannot treat absent loss or concealment as m
     assert.notEqual(H(s).quality.cameraArbiter?.reason,"hold-standby-first-baseline",field);
   }
 });
+// Native WebIDL maplike implementations may materialize a new object for
+// each iterator/get/forEach access to the same immutable RTCStatsReport.
+// A JS Map-only fixture accidentally masks that boundary.
+await check("Native maplike report object re-materialization cannot erase authenticated playout",async()=>{
+  const s=makeHarness(1800000);const get=s.pc.getStats;
+  s.pc.getStats=async()=>{
+    const rows=await get();
+    const copy=([k,v])=>[k,{...v}];
+    const entries=()=>Array.from(rows,copy)[Symbol.iterator]();
+    const report={entries,[Symbol.iterator]:entries,get:k=>rows.has(k)?{...rows.get(k)}:undefined,
+      values:()=>Array.from(rows.values(),r=>({...r}))[Symbol.iterator](),
+      forEach:cb=>{for(const [k,v] of entries())cb(v,k,report);}};
+    assert.notEqual(report.get("ia"),report.get("ia"));
+    return report;
+  };
+  await s.step(5,st=>{st.responses=(st.responses??0)+1;});
+  assert.equal(H(s).audio.freshPlayout,true,"current receive stats reach actual playout owner");
+  assert.equal(mediaArbiter.hasFreshAuthenticatedMedia(s.pc,s.now),true,"healthy call remains admissible for standby");
+  assert.ok(H(s).last.openedAudioDelta>0);
+});
 assert.equal(failures.length, 0, failures.join("\n"));
