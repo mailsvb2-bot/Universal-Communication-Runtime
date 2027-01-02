@@ -1,30 +1,72 @@
 "use strict";
 let mediaArbiter;
+// The physical microphone (not an ICE/DTLS leg) owns the DSP graph and its
+// stable output. Transport replacement only rebinds that output. The shared
+// capture graph owns RNNoise readiness/bypass/retry and browser NS ordering.
 let microphoneBinding=null;
-function ucrStopDenoise(){
-  if(microphoneBinding){microphoneBinding.pc.__ucrMicBinding=null;clearTimeout(microphoneBinding.retryTimer);}
-  microphoneBinding?.controller.abort();
-  microphoneBinding=null;
+function ucrLoadNativeDenoise(){return import("./audio_denoise.js");}
+function ucrDetachDenoiseSender(){
+  const binding=microphoneBinding;
+  if(!binding)return;
+  if(binding.pc?.__ucrMicBinding===binding)binding.pc.__ucrMicBinding=null;
+  binding.pc=null;binding.sender=null;
 }
-function ucrBindDenoise(pc,sender,input,attempt=0){
-  ucrStopDenoise();
-  if(!input||$("denoise").value==="off"||typeof AudioWorkletNode==="undefined")return;
-  const controller=new AbortController();
-  const binding=pc.__ucrMicBinding=microphoneBinding={pc,controller,signal:controller.signal,input,sender,status:"loading",
-    current:()=>microphoneBinding===binding&&pc===peer&&input.readyState==="live"&&
-      ucrLocalTrackFor("audio")===input,
-    shouldRestore:()=>input.readyState==="live"&&ucrLocalTrackFor("audio")===input,
-    noiseRequested:()=>$("denoise").value!=="off",
-    retryTimer:null,retryAttempt:attempt,
-    onBypass:delay=>{
-      if(!binding.current()||!binding.noiseRequested()||sender.track!==input)return;
-      binding.retryTimer=setTimeout(()=>{
-        if(binding.current()&&binding.noiseRequested()&&sender.track===input)ucrBindDenoise(pc,sender,input,attempt+1);
-      },delay);
-    }};
-  input.addEventListener("ended",()=>{if(microphoneBinding===binding)ucrStopDenoise();},
-    {once:true,signal:controller.signal});
-  import("./audio_denoise.js").then(m=>m.connectDenoise(binding)).catch(()=>{binding.status="bypass";});
+function ucrStopDenoise(){
+  const binding=microphoneBinding;
+  ucrDetachDenoiseSender();microphoneBinding=null;
+  binding?.graph?.stop();
+}
+function ucrNativeMicrophoneTrack(input){
+  const binding=microphoneBinding;
+  const output=binding?.input===input&&binding.lifecycle===sessionLifecycleGeneration?binding.graph?.track:null;
+  if(output?.readyState==="live"){output.enabled=input.enabled;return output;}
+  return input;
+}
+function ucrBindDenoise(pc,sender,input){
+  if(pc!==peer||input!==ucrLocalTrackFor("audio"))return;
+  if(!input||input.readyState!=="live"){ucrStopDenoise();return;}
+  if(typeof AudioWorkletNode==="undefined")return;
+  if(microphoneBinding?.input!==input||microphoneBinding.lifecycle!==sessionLifecycleGeneration){
+    // Called after the new raw/processed device has actually been bound.
+    // The old DSP graph must not be retired while its track is still in use.
+    ucrStopDenoise();
+    const lifecycle=sessionLifecycleGeneration;
+    microphoneBinding={input,lifecycle,graph:null,loading:false,pc:null,sender:null,
+      get output(){return this.graph?.track??null;},
+      get status(){return this.graph?.status??"browser";}};
+  }
+  const binding=microphoneBinding;
+  if(binding.pc!==pc)ucrDetachDenoiseSender();
+  binding.pc=pc;binding.sender=sender;pc.__ucrMicBinding=binding;
+  const current=()=>microphoneBinding===binding&&sessionActive&&mediaActive&&
+    binding.lifecycle===sessionLifecycleGeneration&&input.readyState==="live"&&ucrLocalTrackFor("audio")===input;
+  const publish=async()=>{
+    if(!current())return;
+    const owner=binding.pc,target=binding.sender,output=ucrNativeMicrophoneTrack(input);
+    if(!owner||owner!==peer||!target||output===input||target.track!==input)return;
+    try{await target.replaceTrack(output);}catch(_){
+      // A graph that cannot be published never replaces the live raw source.
+      if(current()&&binding.pc===owner&&binding.sender===target&&target.track===input){
+        binding.graph?.stop();binding.graph=null;
+      }
+    }
+  };
+  if(binding.graph){void publish();return;}
+  if(binding.loading)return;
+  binding.loading=true;
+  ucrLoadNativeDenoise().then(module=>{
+    if(!current())return;
+    binding.graph=module.createDenoiseCapture(input,window.ucrLocalRoomAudioContext,
+      ()=>$("denoise").value!=="off",()=>{
+        if(!current())return;
+        binding.graph=null;
+        // A failed/suspended graph uses the existing exact publication owner,
+        // never a new capture or a retry on a retired peer.
+        if(binding.pc===peer&&binding.sender)void ucrPublishLocalTracks("audio").catch(()=>{});
+      });
+    if(!binding.graph){return;}
+    void publish();
+  }).catch(()=>{}).finally(()=>{binding.loading=false;});
 }
 let token="",claims=null,heartbeatTimer=null,waitTimer=null,entryRetryTimer=null,streamAbort=null,streamRetryTimer=null,reactionTimer=null,reactionPollInFlight=false,chatTimer=null,chatPollInFlight=false,audioLevelTimer=null,activeSpeakerTimer=null,audioLevelReportInFlight=false,activeSpeakerPollInFlight=false,adaptiveMediaTimer=null,adaptiveMediaReportInFlight=false,adaptiveMediaGeneration=0;
 let packetCount=0,sessionActive=false,mediaActive=false,peer=null,localStream=null,screenStream=null,remoteStream=null,webrtcRetryTimer=null,restarting=false,screenShareBusy=false,mediaPolicy=null;
@@ -8298,7 +8340,7 @@ async function ensureLocalMedia(force=false){
   try{return await run;}finally{if(localMediaPromise===run)localMediaPromise=null;}
 }
 async function captureLocalMedia(force){
-  if(force&&localStream){localStream.getTracks().forEach(track=>track.stop());localStream=null;}
+  if(force&&localStream){ucrStopDenoise();localStream.getTracks().forEach(track=>track.stop());localStream=null;}
   const audioAllowed=policyAllows("audio"),cameraAllowed=policyAllows("camera");
   const recovery=typeof ucrReadRecoveryDevices==="function"?ucrReadRecoveryDevices():null;
   const choices=plConsumerPrefs();
@@ -8446,8 +8488,9 @@ async function ucrPublishLocalTracks(kind){
     // Also queue a raw replacement when the previous worklet is still
     // attaching and sender.track has not yet changed.
     const attaching=owner?.__ucrMicBinding;
-    if(transceiver.sender.track!==track||attaching?.output&&attaching.sender===transceiver.sender)
-      await transceiver.sender.replaceTrack(track);
+    const published=rtpKind==="audio"?ucrNativeMicrophoneTrack(track):track;
+    if(transceiver.sender.track!==published||attaching?.input!==track&&attaching?.sender===transceiver.sender)
+      await transceiver.sender.replaceTrack(published);
     if(rtpKind==="audio"&&typeof ucrBindDenoise==="function"&&owner===peer&&track===ucrLocalTrackFor("audio"))
       ucrBindDenoise(owner,transceiver.sender,track);
     rtpSenders++;
@@ -8637,7 +8680,8 @@ function teardownPeer(options){
   if(typeof ucrRetireStandbyForTeardown==="function")ucrRetireStandbyForTeardown(peer);
   peer?.__ucrIceVerifyWake?.();
   peer?.__ucrStopDeviceGuards?.();
-  if(typeof ucrStopDenoise==="function")ucrStopDenoise();
+  if(sessionActive&&mediaActive&&localStream)ucrDetachDenoiseSender();
+  else if(typeof ucrStopDenoise==="function")ucrStopDenoise();
   // An SDP failure retires only that unready peer. Its admission owner must
   // still observe the rejection, including 401/403, after concurrent MLS work.
   if(!options?.failedNegotiation){
@@ -9050,7 +9094,7 @@ async function ucrAttachActiveNativeTracks(pc,ensureOwnedPeer){
     // a null track sends nothing). A later microphone/camera start or
     // device switch is then one replaceTrack, never a renegotiation.
     transceiver.direction=track||policyAllows(kind==="audio"?"audio":"camera")?"sendrecv":"recvonly";
-    if(track){await transceiver.sender.replaceTrack(track);ensureOwnedPeer();}
+    if(track){await transceiver.sender.replaceTrack(kind==="audio"?ucrNativeMicrophoneTrack(track):track);ensureOwnedPeer();}
     if(kind==="audio"&&typeof ucrBindDenoise==="function")ucrBindDenoise(pc,transceiver.sender,track);
   }
 }
@@ -9141,6 +9185,7 @@ async function startWebRtcOnce(forceMedia=false,prefetchedOffer=null){
   let pc;
   try{
     ucrNativeRtpMode=ucrOfferUsesNativeRtp(offer.sdp);
+    if(!ucrNativeRtpMode)ucrStopDenoise();
     // Chrome's encoded-transform API must be enabled at construction.
     pc=new RTCPeerConnection(ucrNativeRtpMode?{...rtcConfig,encodedInsertableStreams:true}:rtcConfig);
     pc.__ucrContinuousVoice=ucrNativeRtpMode&&startingClaims?.call_id?.startsWith("fp-m-")===true;

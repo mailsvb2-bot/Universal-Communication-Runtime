@@ -15,6 +15,7 @@ function section(begin,end){
   return source.slice(from,to);
 }
 const code=[
+  section("let microphoneBinding=null;","let token="),
   section("function ucrShortHash(","const ucrInputLevelState="),
   section("async function ensureLocalTrack(kind){","const ucrDeviceSwitch="),
   section("function stopLocalCapture(){","function teardownPeer("),
@@ -24,8 +25,10 @@ const code=[
 
 // Static contracts that need a real browser to execute.
 const install=section("if(ucrNativeRtpMode){\n      // Sender AND receiver E2EE transforms first","ucrRecordDiagnostic(\"Native E2EE RTP transforms installed\"");
-assert.match(install,/const track=ucrLocalTrackFor\(kind\);/,"RTP install must use the canonical local track owner");
-assert.match(install,/transceiver\.direction=track\|\|policyAllows\(/,"a permitted kind stays sendrecv without a track (later start = replaceTrack, no renegotiation)");
+const attach=section("async function ucrAttachActiveNativeTracks(","async function startWebRtcOnce(");
+assert.match(install,/await ucrAttachActiveNativeTracks\(pc,ensureOwnedPeer\)/,"native transform owner must bind using canonical publication path");
+assert.match(attach,/const track=ucrLocalTrackFor\(kind\);/,"RTP install must use the canonical local track owner");
+assert.match(attach,/transceiver\.direction=track\|\|policyAllows\(/,"a permitted kind stays sendrecv without a track (later start = replaceTrack, no renegotiation)");
 const meter=section("// UI-only audio evidence","// Transport-independent suspension detector");
 assert.match(meter,/ucrLocalInputLevel\(\)/,"input meter must read the actual local track level on every transport");
 assert.match(meter,/ucrRemoteRtpAudioLevel\(\)/,"output meter must read the decoded RTP level in native RTP mode");

@@ -1935,7 +1935,11 @@ $("denoise").addEventListener("change",async()=>{
     await setBrowserNoiseSuppression(input,$("denoise").value==="auto");
     if(input===ucrLocalTrackFor("audio"))void refreshDenoiseCapture(input);
   }catch(_){}
-  if(input===ucrLocalTrackFor("audio")&&peer?.__ucrNativeRtpTransforms){
+  // An existing stable graph switches in place; only an absent graph may
+  // need initial publication. Never swap a live processed sender to raw
+  // solely because the user's noise preference changed.
+  if(input===ucrLocalTrackFor("audio")&&peer?.__ucrNativeRtpTransforms&&
+     ucrNativeMicrophoneTrack(input)===input){
     try{await ucrPublishLocalTracks("audio");}
     catch(_){ucrRecordDiagnostic("Microphone processing switch failed","media");}
   }

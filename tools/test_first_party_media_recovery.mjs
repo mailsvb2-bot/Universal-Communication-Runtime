@@ -215,7 +215,8 @@ console.log("PASS: real recovery reads current authenticated playout, not an abs
 // A Direct Call keeps the same Join and bearer across network suspension.
 // Retire one peer with the actual teardown code, install its replacement, then
 // deliver the old HTTP reply while ANOTHER ICE recovery owns the new peer.
-const transportCode=html.slice(html.indexOf("function teardownPeer("),html.indexOf("async function closeServerPeer("))+
+const nativeMicCode=html.slice(html.indexOf("let microphoneBinding=null;"),html.indexOf("let token="));
+const transportCode=nativeMicCode+html.slice(html.indexOf("function teardownPeer("),html.indexOf("async function closeServerPeer("))+
   html.slice(html.indexOf("async function restartIce("),html.indexOf("class WebRtcSessionController"));
 async function lateTransportReply(operation,outcome){
   const events=[],requests=[];
@@ -227,7 +228,7 @@ async function lateTransportReply(operation,outcome){
   };
   const old=install("a".repeat(43));
   const deferred=()=>new Promise((resolve,reject)=>requests.push({resolve,reject}));
-  const c={sessionActive:true,mediaActive:true,restarting:false,navigator:{onLine:true},Date,
+  const c={localStream:null,sessionActive:true,mediaActive:true,restarting:false,navigator:{onLine:true},Date,
     sessionLifecycleGeneration:8,mediaCaptureGeneration:4,peer:old,claims:{call_id:"fp-m-joined"},
     ui:{webrtcState:{},state:{},status:{},remoteVideo:{}},remoteStream:{},
     webrtcRetryTimer:null,webrtcNeedsPeerRebuild:false,e2eeAdapterStarted:true,
@@ -267,7 +268,7 @@ async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code=
   const calls=[],admissions=[],delays=[];
   const grant="joined",old="a".repeat(43),rotated="b".repeat(43),identity={session_id:"same-session"};
   let providerOffer=old,providerStarts=0;
-  const c={sessionActive:true,mediaActive:true,navigator:{onLine:true},restarting:false,
+  const c={localStream:null,sessionActive:true,mediaActive:true,navigator:{onLine:true},restarting:false,
     sessionLifecycleGeneration:8,mediaCaptureGeneration:4,token:grant,body:()=>identity,
     claims:{call_id:direct?"fp-m-joined":"room",expires:Date.now()+60_000},
     ui:{privacyMode:{value:"private"},webrtcState:{},state:{},status:{},remoteVideo:{}},
@@ -296,7 +297,7 @@ async function lostOffer({direct=true,codes=[409,409,409,409],newJoinAt=-1,code=
       if(!providerOffer)providerStarts++;
       throw Object.assign(new Error("conflict"),{status:codes.shift(),code});
     }};
-  runWithTransportOwner(lifetime+html.slice(html.indexOf("function teardownPeer("),
+  runWithTransportOwner(nativeMicCode+lifetime+html.slice(html.indexOf("function teardownPeer("),
     html.indexOf("class WebRtcSessionController")),c);
   c.startWebRtc.offerId=old;
   c.startWebRtc.offerOwner={offerId:old,claims:identity,token:grant};

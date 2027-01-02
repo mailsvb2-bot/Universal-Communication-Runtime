@@ -109,7 +109,7 @@ async function negotiate(stage,status){
     ui:{...ctx.ui,webrtcState:{},remoteVideo:{}},token:"current",
     ensureEndpointMlsReady:()=>mls,ucrSetMediaActivationStage(){},ucrCaptureIceStats(){},
     e2eeAdapterStarted:false,e2eeAdapterReady:false,closeE2eeTransport(){},
-    ucrNativeRtpFrameLoop:0,ucrNativeRtpAudio:null,ucrOfferUsesNativeRtp:()=>false,remoteStream:null,
+    ucrNativeRtpFrameLoop:0,ucrNativeRtpAudio:null,ucrOfferUsesNativeRtp:()=>false,remoteStream:null,localStream:null,
     webrtcRetryTimer:null,webrtcNeedsPeerRebuild:false,webrtcRecoveryAttempt:0,restarting:false,
     WEBRTC_RETRY_DELAYS_MS:[500,1000],joinedDirectMediaLifetime:()=>true,
     setTimeout(fn,ms){timers.push(ms);return timers.length;},
@@ -133,7 +133,7 @@ async function negotiate(stage,status){
       }
       return {json:async()=>({offer_id:offerId,sdp_type:"offer",sdp:"test"})};
     }};
-  runInNewContext(extract("function ucrVoiceAudioSection(","function ucrVoicePtimeSdp(")+extract("function teardownPeer(","async function restartIce(")+activateCode,c);
+  runInNewContext(extract("let microphoneBinding=null;","let token=")+extract("function ucrVoiceAudioSection(","function ucrVoicePtimeSdp(")+extract("function teardownPeer(","async function restartIce(")+activateCode,c);
   const activation=c.activateAdmittedMedia();
   await signal;
   await c.startWebRtc.pending;

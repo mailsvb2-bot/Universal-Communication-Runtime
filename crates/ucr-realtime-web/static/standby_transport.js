@@ -344,7 +344,7 @@ async function ucrCommitStandbyPeer(old,prepared,{generation,sessionGeneration,m
   }
   clearTimeout(old.__ucrStandbyExpiry);old.__ucrStandbyFlight=null;
   old.__ucrIceVerifyWake?.();old.__ucrStopDeviceGuards?.();
-  ucrStopDenoise();stopAdaptiveMediaMonitoring();resetReceiveRoster();detachE2eeChannel();
+  ucrDetachDenoiseSender();stopAdaptiveMediaMonitoring();resetReceiveRoster();detachE2eeChannel();
   old.onicecandidate=old.ontrack=old.ondatachannel=old.onconnectionstatechange=null;
   if(old.__ucrSession)old.__ucrSession.close();else old.close();
   ucrNativeRtpFrameLoop++;
