@@ -10,7 +10,7 @@ import {inspectSyntheticAudio} from './audio_output_probe.mjs';
 const root=resolve(fileURLToPath(new URL('../../',import.meta.url)));
 const original=join(root,'crates/ucr-realtime-web/static');
 const audioSource=readFileSync(join(original,'client.js'),'utf8');
-const audioHelpers=audioSource.slice(audioSource.indexOf('function ucrPrepareNativeAudioSinkHandoff('),audioSource.indexOf('// Keep browser playback attempts tied'));
+const audioHelpers=audioSource.slice(audioSource.indexOf('function ucrBindNativeAudioOutputTrack('),audioSource.indexOf('// Keep browser playback attempts tied'));
 assert.ok(audioHelpers.includes('ucrBindNativeAudioOutputTrack'));
 const temporary=mkdtempSync(join(tmpdir(),'ucr-trace-real-browser-')),overlay=join(temporary,'overlay');
 const modulePath=process.env.UCR_TRACE_PLAYWRIGHT_MODULE;
@@ -37,57 +37,40 @@ try{
    const errors=[];page.on('pageerror',err=>errors.push(err.message));
    await page.route('**/*',route=>route.request().url().startsWith(url+'/')?route.continue():route.abort());
    await page.goto(url);await page.getByText('ТЕСТОВАЯ СБОРКА: трасса выключена.').waitFor();
-   const sink=await page.evaluate(async code=>{
-     const ac=new AudioContext(),prior=ac.createMediaStreamDestination().stream,next=ac.createMediaStreamDestination().stream;
-     const oldTrack=prior.getAudioTracks()[0],newTrack=next.getAudioTracks()[0],audio=document.createElement('audio');
-     audio.srcObject=prior;document.body.appendChild(audio);
-     const old={__ucrNativeAudioSink:{audio,stream:prior,track:oldTrack}},pc={};
-     const owner=new Function('ucrNativeRtpAudio','peer','ucrNativeAudioPlayAttempt',code+';return {prepare:ucrPrepareNativeAudioSinkHandoff,bind:ucrBindNativeAudioOutputTrack,setPeer:value=>{peer=value;}};')(audio,old,{pending:true});
-     try{
-       const proof=owner.prepare(old,[{track:newTrack,transceiver:{receiver:{track:newTrack}}}]);
-       if(!proof||oldTrack.readyState!=='live')return false;
-       pc.__ucrNativeAudioSinkHandoff=proof;if(owner.bind(pc,newTrack))return false;
-       owner.setPeer(pc);return owner.bind(pc,newTrack)&&audio.srcObject===prior&&prior.getAudioTracks().length===1&&prior.getAudioTracks()[0]===newTrack&&oldTrack.readyState==='ended'&&newTrack.readyState==='live';
-     }finally{audio.srcObject=null;audio.remove();oldTrack.stop();newTrack.stop();await ac.close();}
-   },audioHelpers);
-   assert.equal(sink,true,'same exact promoted owner retains real DOM playback stream with only the new track');
-   // Compare observed element output across TWO consecutive track changes,
-   // using the actual owner. This is DOM evidence, not a network call.
+   // Two actual synthetic tone changes on fresh source objects, retaining
+   // element settings. This is DOM evidence, not a network call.
    const output=await page.evaluate(async ({code,probe})=>{
      const inspect=new Function("return ("+probe+")")();
      const ctx=new AudioContext(),audio=document.createElement("audio"),devices=[];
-     audio.autoplay=true;document.body.appendChild(audio);
+     audio.autoplay=true;audio.volume=.6;document.body.appendChild(audio);
      const make=freq=>{
        const dest=ctx.createMediaStreamDestination(),osc=ctx.createOscillator();
        osc.frequency.value=freq;osc.connect(dest);osc.start();
        const track=dest.stream.getAudioTracks()[0];devices.push({osc,track});
-       return {pc:{},track,event:{track,transceiver:{receiver:{track}}}};
+       return {pc:{getReceivers:()=>[{track}]},track};
      };
-     const results={};
      try{
-       await ctx.resume();
-       for(const mode of ["retained","fresh"]){
-         let old=make(330);
-         const owner=new Function("ucrNativeRtpAudio","peer","ucrNativeAudioPlayAttempt",
-           code+";return {prepare:ucrPrepareNativeAudioSinkHandoff,bind:ucrBindNativeAudioOutputTrack,setPeer:value=>{peer=value;}};")(audio,old.pc,null);
-         owner.bind(old.pc,old.track);await audio.play();
-         const observed=[await inspect(audio)];
-         for(const hz of [440,550]){
-           const next=make(hz);
-           if(mode==="retained")next.pc.__ucrNativeAudioSinkHandoff=owner.prepare(old.pc,[next.event]);
-           old.track.stop();owner.setPeer(next.pc);
-           if(!owner.bind(next.pc,next.track))throw Error("binding failed");
-           await audio.play();observed.push(await inspect(audio));old=next;
-         }
-         results[mode]=observed;
+       await ctx.resume();let old=make(330);
+       const owner=new Function("ucrNativeRtpAudio","peer","ucrNativeAudioPlayAttempt",
+         code+";return {bind:ucrBindNativeAudioOutputTrack,setPeer:value=>{peer=value;}};")(audio,old.pc,null);
+       if(!owner.bind(old.pc,old.track))throw Error("initial binding failed");
+       await audio.play();const observed=[await inspect(audio)];
+       for(const hz of [440,550]){
+         const next=make(hz),previous=audio.srcObject;
+         if(owner.bind(next.pc,next.track))throw Error("foreign peer accepted");
+         old.track.stop();owner.setPeer(next.pc);
+         if(!owner.bind(next.pc,next.track)||audio.srcObject===previous||
+            audio.srcObject.getAudioTracks()[0]!==next.track||audio.volume!==.6)
+           throw Error("binding failed");
+         await audio.play();observed.push(await inspect(audio));old=next;
        }
-       return results;
+       return observed;
      }finally{
        audio.srcObject=null;audio.remove();for(const d of devices){d.osc.stop();d.track.stop();}
        await ctx.close();
      }
    },{code:audioHelpers,probe:inspectSyntheticAudio.toString()});
-   assert.deepEqual(output,{retained:[true,true,true],fresh:[true,true,true]});
+   assert.deepEqual(output,[true,true,true]);
 
    assert.equal(await page.evaluate(()=>globalThis.__ucrFieldTrace.active()),false);
    await page.getByRole('button',{name:'Начать подробную трассу'}).click();

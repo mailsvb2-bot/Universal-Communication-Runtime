@@ -34,7 +34,7 @@ async function currentAudioSample(owner,track){
   return {receiverMatched:true,energy:number(row?.totalAudioEnergy),emitted:number(row?.jitterBufferEmittedCount)};
 }
 export async function probeSyntheticAudioBinding({owner,track,audio,current,rebind}){
-  if(!current())return null;
+  if(!current())return {status:"scope_retired"};
   async function observe(){
     if(!current())return null;
     const before=await currentAudioSample(owner,track);
@@ -48,9 +48,9 @@ export async function probeSyntheticAudioBinding({owner,track,audio,current,rebi
       capturedTone:await inspectSyntheticAudio(audio)};
   }
   const retained=await observe();
-  if(!current()||!retained)return {retained,fresh:null};
+  if(!current()||!retained)return {status:"scope_retired",retained,fresh:null};
   // This executes only AFTER the strict test verdict already failed.
   // Rebind the identical current receiver track; do not change transport.
-  if(!rebind()||!current())return {retained,fresh:null};
-  return {retained,fresh:await observe()};
+  if(!rebind()||!current())return {status:"rebind_unavailable",retained,fresh:null};
+  return {status:"observed",retained,fresh:await observe()};
 }

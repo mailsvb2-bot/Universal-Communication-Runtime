@@ -27,7 +27,9 @@ def _fields(row, keys, convert):
 def _output_probe(row):
     if not isinstance(row, dict):
         return None
-    result = {}
+    status = row.get("status")
+    result = {"status": status if status in ("not_standby", "binding_missing", "track_not_live", "binding_changed",
+                                             "scope_retired", "probe_exception", "rebind_unavailable", "observed") else None}
     for key in ("retained", "fresh"):
         sample = row.get(key)
         result[key] = (None if not isinstance(sample, dict) else {

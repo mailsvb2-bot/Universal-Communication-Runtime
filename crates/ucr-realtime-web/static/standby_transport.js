@@ -342,19 +342,17 @@ async function ucrCommitStandbyPeer(old,prepared,{generation,sessionGeneration,m
      !sessionActive||!mediaActive||startWebRtc.offerOwner?.offerId!==successor.offerId){
     pc.close();await closeServerPeer(false,successor.offerId,successor.claims,successor.token);return;
   }
-  const audioSinkHandoff=ucrPrepareNativeAudioSinkHandoff(old,tracks);
   clearTimeout(old.__ucrStandbyExpiry);old.__ucrStandbyFlight=null;
   old.__ucrIceVerifyWake?.();old.__ucrStopDeviceGuards?.();
   ucrStopDenoise();stopAdaptiveMediaMonitoring();resetReceiveRoster();detachE2eeChannel();
   old.onicecandidate=old.ontrack=old.ondatachannel=old.onconnectionstatechange=null;
   if(old.__ucrSession)old.__ucrSession.close();else old.close();
   ucrNativeRtpFrameLoop++;
-  if(ucrNativeRtpAudio&&!audioSinkHandoff)ucrNativeRtpAudio.srcObject=null;
+  if(ucrNativeRtpAudio)ucrNativeRtpAudio.srcObject=null;
   if(typeof ucrNativeAudioPlayAttempt!=="undefined")ucrNativeAudioPlayAttempt=null;
   // Only here the exact new lease becomes the active UI and E2EE owner.
   // Existing captured tracks, signer and MLS exporter remain installed.
   peer=pc;pc.__ucrStandbyAwaitingMedia=true;remoteStream=new MediaStream();ui.remoteVideo.srcObject=remoteStream;
-  pc.__ucrNativeAudioSinkHandoff=audioSinkHandoff;
   pc.__ucrStandbyReceiptResume=receiptResume;
   const renderBaseline=Number(window.__ucrVideoCounters?.rendered)||0;
   const picture=UcrStandbyTransport.createFirstPictureRecovery({now:()=>performance.now(),
@@ -386,10 +384,6 @@ async function ucrCommitStandbyPeer(old,prepared,{generation,sessionGeneration,m
     pc.onconnectionstatechange?.();
     ucrRecordDiagnostic("Standby transport promoted; waiting for fresh authenticated media","webrtc");
   }catch(error){
-    if(pc.__ucrNativeAudioSinkHandoff){
-      pc.__ucrNativeAudioSinkHandoff=null;
-      if(ucrNativeRtpAudio?.srcObject===audioSinkHandoff?.stream)ucrNativeRtpAudio.srcObject=null;
-    }
     if(peer===pc&&sessionActive&&mediaActive){webrtcNeedsPeerRebuild=true;scheduleWebRtcRetry(true);}
     throw error;
   }

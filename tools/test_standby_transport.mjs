@@ -188,25 +188,25 @@ test("acknowledged first-picture request shares the bounded delta retry episode"
   rendered=true;assert.equal(q.begin(),false);assert.equal(requests,3);
 });
 
-test("same call audio sink swaps only the exact promoted track and never carries an old track",()=>{
-  const source=script("client.js"),start=source.indexOf("function ucrPrepareNativeAudioSinkHandoff("),end=source.indexOf("// Keep browser playback attempts tied",start);
+test("active audio receiver gets a fresh stream without reusing retired receiver state",()=>{
+  const source=script("client.js"),start=source.indexOf("function ucrBindNativeAudioOutputTrack("),end=source.indexOf("// Keep browser playback attempts tied",start);
   assert.ok(start>=0&&end>start);
-  const track=()=>({kind:"audio",readyState:"live",stopped:0,stop(){this.stopped++;this.readyState="ended";}});
-  class Stream{constructor(tracks){this.tracks=[...tracks];}getAudioTracks(){return [...this.tracks];}addTrack(t){this.tracks.push(t);}removeTrack(t){this.tracks=this.tracks.filter(x=>x!==t);}}
-  const oldTrack=track(),nextTrack=track(),oldStream=new Stream([oldTrack]),audio={srcObject:oldStream};
-  const old={__ucrNativeAudioSink:{audio,stream:oldStream,track:oldTrack}},pc={},event={track:nextTrack,transceiver:{receiver:{track:nextTrack}}};
+  const track=()=>({kind:"audio",readyState:"live"});
+  class Stream{constructor(tracks){this.tracks=Array.from(tracks);}getAudioTracks(){return [...this.tracks];}}
+  const oldTrack=track(),nextTrack=track(),oldStream=new Stream([oldTrack]),audio={srcObject:oldStream,volume:.6,muted:false};
+  const old={getReceivers:()=>[{track:oldTrack}]},pc={getReceivers:()=>[{track:nextTrack}]};
   const c={ucrNativeRtpAudio:audio,ucrNativeAudioPlayAttempt:{pending:true},peer:old,MediaStream:Stream};
   runInNewContext(source.slice(start,end),c);
-  assert.equal(c.ucrPrepareNativeAudioSinkHandoff(old,[{...event,transceiver:{receiver:{track:track()}}}]),null);
-  assert.equal(c.ucrPrepareNativeAudioSinkHandoff(old,[event,event]),null);
-  const handoff=c.ucrPrepareNativeAudioSinkHandoff(old,[event]);assert.ok(handoff);assert.equal(oldTrack.stopped,0);
-  pc.__ucrNativeAudioSinkHandoff=handoff;
-  assert.equal(c.ucrBindNativeAudioOutputTrack(pc,nextTrack),false);assert.equal(audio.srcObject,oldStream);
-  c.peer=pc;assert.equal(c.ucrBindNativeAudioOutputTrack(pc,nextTrack),true);
-  assert.equal(audio.srcObject,oldStream);assert.deepEqual(oldStream.getAudioTracks(),[nextTrack]);assert.equal(oldTrack.stopped,1);
-  assert.equal(c.ucrNativeAudioPlayAttempt,null);assert.equal(pc.__ucrNativeAudioSinkHandoff,null);
-  const foreign=track();assert.equal(c.ucrBindNativeAudioOutputTrack(old,foreign),false);assert.deepEqual(oldStream.getAudioTracks(),[nextTrack]);
-  const normal=track();assert.equal(c.ucrBindNativeAudioOutputTrack(pc,normal),true);assert.notEqual(audio.srcObject,oldStream);assert.deepEqual(audio.srcObject.getAudioTracks(),[normal]);
+  assert.equal(c.ucrBindNativeAudioOutputTrack(pc,nextTrack),false);
+  assert.equal(audio.srcObject,oldStream);c.peer=pc;
+  assert.equal(c.ucrBindNativeAudioOutputTrack(pc,oldTrack),false);
+  assert.equal(c.ucrBindNativeAudioOutputTrack(pc,nextTrack),true);
+  assert.notEqual(audio.srcObject,oldStream);assert.equal(audio.srcObject.getAudioTracks()[0],nextTrack);
+  assert.equal(oldStream.getAudioTracks()[0],oldTrack);assert.equal(audio.volume,.6);assert.equal(audio.muted,false);
+  assert.equal(pc.__ucrNativeAudioSink.stream,audio.srcObject);assert.equal(c.ucrNativeAudioPlayAttempt,null);
+  assert.equal(c.ucrBindNativeAudioOutputTrack(old,oldTrack),false);
+  const ambiguous={getReceivers:()=>[{track:nextTrack},{track:nextTrack}]};c.peer=ambiguous;
+  assert.equal(c.ucrBindNativeAudioOutputTrack(ambiguous,nextTrack),false);
 });
 
 test("standby first-picture hint can use fast cadence only with the current physical episode",()=>{

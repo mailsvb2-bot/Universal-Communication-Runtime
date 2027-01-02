@@ -338,16 +338,19 @@ async ({side,relays,holdMs,expectedRelays,loseSdpReply,isolateHttps,standbyMode=
     },
     async diagnoseAudioOutputAfterFailure(){
       const owner=peer,sink=ucrNativeRtpAudio,binding=owner?.__ucrNativeAudioSink,track=binding?.track;
-      if(!standbyMode||!owner||!sink||!track||track.readyState!=="live"||
-         binding.audio!==sink||sink.srcObject!==binding.stream||
-         binding.stream.getAudioTracks().length!==1||binding.stream.getAudioTracks()[0]!==track)return null;
+      if(!standbyMode)return {status:"not_standby"};
+      if(!owner||!sink||!binding||!track)return {status:"binding_missing"};
+      if(track.readyState!=="live")return {status:"track_not_live"};
+      if(binding.audio!==sink||sink.srcObject!==binding.stream||
+         binding.stream.getAudioTracks().length!==1||binding.stream.getAudioTracks()[0]!==track)
+        return {status:"binding_changed"};
       const current=()=>peer===owner&&sessionActive&&mediaActive&&track.readyState==="live"&&
         sink.srcObject?.getAudioTracks()?.[0]===track;
       const {probeSyntheticAudioBinding}=await import("/__ucr_audio_output_probe.mjs");
-      return await probeSyntheticAudioBinding({owner,track,audio:sink,current,rebind:()=>{
+      try{return await probeSyntheticAudioBinding({owner,track,audio:sink,current,rebind:()=>{
         if(!current()||!ucrBindNativeAudioOutputTrack(owner,track))return false;
         ucrPlayRemoteAudio(false);return true;
-      }});
+      }});}catch{return {status:"probe_exception"};}
     },
     async close(){
       clearInterval(timer);sampler?.stop();sessionActive=mediaActive=false;

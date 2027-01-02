@@ -75,7 +75,7 @@ p('standby_transport.js','standbyPromotionRequest','promoteOnce','promotionAttem
 p('standby_transport.js','standbyPromotionAcknowledged','promoteOnce','await rpc("promote").then(ack);','{active:owned()}');
 p('standby_transport.js','standbyActivePeerCommitted','ucrCommitStandbyPeer','peer=pc;pc.__ucrStandbyAwaitingMedia=true;','{active:true}');
 p('standby_transport.js','standbyRetired','retire','await rpc("abort",{},true).then(ack);','{active:false}');
-p('client.js','nativeAudioSinkBound','ucrBindNativeAudioOutputTrack','pc.__ucrNativeAudioSink={audio,stream:audio.srcObject,track};','{retained:reused,active:true}');
+p('client.js','nativeAudioSinkBound','ucrBindNativeAudioOutputTrack','pc.__ucrNativeAudioSink={audio,stream:audio.srcObject,track};','{retained:false,active:true}');
 p('client.js','standbyMediaVerified','ucrCallStateTick','peer.__ucrStandbyAwaitingMedia=false;','{ready:true}');
 p('webrtc_session.js','voiceReanswer','ucrApplyVoicePtime','async function ucrApplyVoicePtime(pc,ptime){','{ptime,continuousVoice:pc.__ucrContinuousVoice===true}');
 p('webrtc_session.js','activeTrackBindingBegin','ucrAttachActiveNativeTracks','const track=ucrLocalTrackFor(kind);','{route:kind,active:!!track,ready:!!pc.__ucrStandbyFirstPicture}');
