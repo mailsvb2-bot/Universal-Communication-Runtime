@@ -1999,8 +1999,20 @@ function ucrReceiveRtpReceipt(channel,data){
   if(![18,38,55,67,89,98,109,117].includes(data?.byteLength))return false;
   const magic=readAscii(new Uint8Array(data),0,8),version=magic==="UCRRTP01"?1:magic==="UCRRTP02"?2:magic==="UCRRTP03"?3:magic==="UCRRTP04"?4:magic==="UCRRTP05"?5:magic==="UCRRTP06"?6:magic==="UCRRTP07"?7:magic==="UCRRTP08"?8:magic==="UCRRTP09"?9:0;
   if(!version||data.byteLength!==(version===9?117:version===8?109:version===7?98:version===6?89:version===5?67:version===4?55:version===3?38:18))return false;
-  const state=peer?.__ucrReceipts;
   const audio=typeof e2eeAudioChannel!=="undefined"?e2eeAudioChannel:null;
+  const active=peer;
+  const resume=active?.__ucrStandbyReceiptResume;
+  // The actual authenticated V9 lane is ready before the slow sampler's
+  // first tick. Initialize the existing receipt owner on that first
+  // post-promotion event, not on a one-second polling boundary. No
+  // preflight sample or unnegotiated receipt can establish authority.
+  if(!active?.__ucrReceipts&&version===9&&resume?.version===9&&resume.channel===channel&&channel===audio&&
+     audio?.ordered===false&&audio.readyState==="open"&&
+     typeof startWebRtc!=="undefined"&&startWebRtc.offerId===resume.offerId&&
+     typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")&&
+     sessionActive&&mediaActive&&ucrNativeRtpMode&&e2eeAdapterReady&&!restarting)
+    ucrRtpReceipt(active,Date.now(),false);
+  const state=active?.__ucrReceipts;
   // Only an explicitly attempted unordered lane may replace the existing
   // receipt stream, and only with a valid numeric V4 receipt. An early
   // event proof or a delayed legacy message cannot select the lane.
@@ -2375,16 +2387,16 @@ function ucrRtpReceipt(pc,now,reset){
   const direct=typeof claims!=="undefined"&&claims?.call_id?.startsWith("fp-m-")===true;
   const audio=direct&&typeof e2eeAudioChannel!=="undefined"&&e2eeAudioChannel?.readyState==="open"&&
     e2eeAudioChannel.ordered===false?e2eeAudioChannel:null;
-  if((!legacy&&(!audio||pc.__ucrReceipts?.channel!==audio))||
+  const resume=pc.__ucrStandbyReceiptResume;
+  const resumeV9=resume?.version===9&&audio&&resume.channel===audio&&pc===peer&&
+    typeof startWebRtc!=="undefined"&&startWebRtc.offerId===resume.offerId&&direct;
+  if((!legacy&&(!audio||pc.__ucrReceipts?.channel!==audio&&!resumeV9))||
      typeof ucrNativeRtpMode==="undefined"||!ucrNativeRtpMode||!e2eeAdapterReady||!sessionActive||!mediaActive){
     pc.__ucrReceipts=null;return null;
   }
   // Old servers and not-yet-negotiated peers keep the v2 path. Select
-  // audio ONLY after actual V4+ delivery; return to legacy only if that
-  // channel closed, not merely because the proof is momentarily absent.
-  const resume=pc.__ucrStandbyReceiptResume;
-  const resumeV9=resume?.version===9&&audio&&resume.channel===audio&&pc===peer&&
-    typeof startWebRtc!=="undefined"&&startWebRtc.offerId===resume.offerId&&direct;
+  // audio ONLY after actual V4+ delivery or the exact acknowledged V9
+  // successor capability; return to legacy only if the channel closed.
   const channel=(pc.__ucrReceipts?.channel===audio&&audio||resumeV9)?audio:legacy;
   if(pc.__ucrReceipts?.channel!==channel){
     pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],motionWindows:[],motionHold:null,
@@ -2429,7 +2441,7 @@ function ucrRtpReceipt(pc,now,reset){
   // A modern direct endpoint can opt into V6 immediately. Waiting for a
   // V4 roundtrip first deprives the first real video RR of its interval proof.
   // Older SFUs still receive each compatible fallback on bounded later ticks.
-  const desired=direct?(state.version>=8?[9]:state.version>=7?[8]:state.version>=6?[7]:[6,5,4,3,2,1]):[1];
+  const desired=direct?(state.resumeVersion===9||state.version>=8?[9]:state.version>=7?[8]:state.version>=6?[7]:[6,5,4,3,2,1]):[1];
   const hint=desired.filter(v=>state.version<v&&state.requests[v]<3&&now>=state.nextHintAt[v])
     .reduce((best,v)=>!best||state.requests[v]<state.requests[best]?v:best,0);
   ucrRequestReceiptVersion(state,legacy,hint,now);
@@ -4669,6 +4681,21 @@ function ucrStartNativeRtpHealth(pc){
       // real subsequent route change, gather or intent change cannot qualify.
       const firstPairBound=baseline.pair===null?selectedPairId!==null&&!health.pairChanged&&parameterEpoch===baseline.epoch+1:
         baseline.pair===selectedPairId&&baseline.epoch===parameterEpoch;
+      // The first acknowledged prime has its own new physical baseline.
+      // A prior loss-level classification is for optional video/detail, not
+      // an independent speech veto when the *current* canonical quorum is
+      // complete. Require a wholly post-prime publisher interval; absence,
+      // stale delivery, severe loss, or real local damage keeps the veto.
+      const primeDelivery=mediaArbiter.readPublisherDelivery({now,routeSince:baseline.at,
+        publisherMotion:receipt?.version>=7&&typeof receipt.publisherGeneration==="bigint"&&
+          typeof receipt.publisherEpoch==="bigint"?receipt.publisherMotion:null});
+      const primeSpeech=mediaArbiter.evaluateSpeechQuorum({
+        transportOk:routeContext.physicalConnected,localHealthy:observedLoss!==null&&observedLoss<0.08,
+        receiveLossRatio:observedLoss,receivePressure:health.audio.lossPressure,receiveUncertain:health.audio.lossUncertain,
+        concealmentOk:observedConcealment!==null&&observedConcealment<0.10,startupConcealmentHold:false,
+        remoteLoss:canonicalLoss,remoteEcho:canonicalEcho,severeLossTicks,
+        deliveryMeasured:primeDelivery.publisherCurrent,deliveryRatio:primeDelivery.ratio,
+        deliveryOk:primeDelivery.publisherCurrent,quality:null,provedSpeechSpike:false});
       const baselineGate={firstBaseline:true,ownedPrime:cameraTrackOwned&&canonicalFlowing&&
         startupPrimeObserved&&canonicalLiveSender===baseline.sender&&canonicalTrack===baseline.track&&
         baseline.gather===currentGather()&&firstPairBound&&startupPrimeAt===baseline.at&&
@@ -4680,7 +4707,8 @@ function ucrStartNativeRtpHealth(pc){
         receiveLoss:observedLoss,concealedRatio:observedConcealment,
         remoteFresh:cur.aRemoteFresh&&Number.isFinite(cur.aRemoteAgeMs)&&cur.aRemoteAgeMs<=1500&&!canonicalEcho,
         remoteLoss:canonicalLoss,blocked:health.audio.queuePressure||health.audio.lossPressure||health.quality.transformPressure||
-          cur.videoCpuLimited||videoLossCap<1||outboundLevel>=4||cur.sendQueue&&cur.sendQueue.state!=="normal"||
+          cur.videoCpuLimited||videoLossCap<1||outboundLevel>=4&&!primeSpeech.healthy||
+          cur.sendQueue&&cur.sendQueue.state!=="normal"||
           canonicalDeliveryMeasured&&canonicalDeliveryRatio<0.92||
           receipt?.latestDirectional&&receipt.latestDirectional.fraction/256>=0.08||
           receipt?.downlinkCongestion&&(receipt.downlinkCongestion.queueDelayMs>=40||receipt.downlinkCongestion.lossFraction/256>=0.08),

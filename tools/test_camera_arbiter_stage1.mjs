@@ -3506,6 +3506,21 @@ await check("Pressure-vetoed standby prime is stopped but preserves exact constr
  assert.equal(s.cameraActive,false,"one post-pause observation never grants return");
 });
 
+await check("A first standby baseline uses the canonical current speech quorum, not an independent old pressure tier",async()=>{
+ for(const mode of ["current","missing","stale","deficit","severe","concealment"]){
+  const s=makeHarness(1800000,true);s.keepGeometry=true;s.pc.__ucrStandbyFirstPicture={};
+  if(mode!=="missing")s.c.ucrRtpReceipt=()=>({version:9,publisherGeneration:1n,publisherEpoch:1n,
+    publisherMotion:{sent:38,received:mode==="deficit"?33:36,since:s.now-(mode==="stale"?1500:750),at:s.now-10}});
+  await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+  await s.step(1,st=>{
+    st.remoteLoss=mode==="severe"?.1:.0625;st.remoteLost=3;st.localLost=0;
+    st.concealed=mode==="concealment"?8000:1700;
+  });
+  assert.equal(H(s).quality.cameraArbiter?.reason==="hold-standby-first-baseline",mode==="current",mode);
+  assert.equal(s.cameraActive,mode==="current",mode);
+  if(mode==="current")assert.equal(s.appliedGeometry.maxBitrate,24000);
+ }
+});
 await check("Standby first baseline cannot treat absent loss or concealment as measured zero",async()=>{
   for(const field of ["packetsLost","concealedSamples"]){
     const s=makeHarness(260000,true);s.keepGeometry=true;s.pc.__ucrStandbyFirstPicture={};

@@ -22,6 +22,7 @@
     "rendered",
     "wire",
     "ratio",
+    "publisherDeliveryRatio",
     "localBwe",
     "remoteCap",
     "effectiveBwe",
