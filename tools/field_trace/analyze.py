@@ -115,7 +115,8 @@ CAMERA_MEDIA_EVENTS = ("framePresented", "nativeFrameSealed", "nativeFrameOpened
 def _camera_window(rows, start, end):
     """One endpoint's bounded typed observations, never a causal frame proof."""
     result = {"observedWindowMs": round(end-start, 3), "cameraDecisions": [], "omittedDecisions": 0,
-              "frameRequests": [], "omittedFrameRequests": 0, "mediaObservations": {}, "routeFrameProvenance": False}
+              "frameRequests": [], "omittedFrameRequests": 0, "playoutRetentionEvidence": [],
+              "omittedPlayoutRetention": 0, "mediaObservations": {}, "routeFrameProvenance": False}
     route_observation = None
     for row in rows:
         event, values, elapsed = row["event"], row["values"], row["elapsedMs"]
@@ -148,6 +149,13 @@ def _camera_window(rows, start, end):
             else:
                 result["omittedDecisions"] += 1
             route_observation = None
+        elif event == "currentPlayoutRetention":
+            if len(result["playoutRetentionEvidence"]) < 32:
+                result["playoutRetentionEvidence"].append({"atMs": relative, **{key: values.get(key) for key in
+                    ("ready", "measured", "duration", "delta", "attempts", "concealment", "active", "routeAlive",
+                     "freshPlayout", "loss", "ratio", "publisherCurrent", "wireFits", "blocked", "remoteHealthy")}})
+            else:
+                result["omittedPlayoutRetention"] += 1
         elif event == "frameRequest":
             if len(result["frameRequests"]) < 32:
                 result["frameRequests"].append({"atMs": relative, "notified": values.get("notified")})

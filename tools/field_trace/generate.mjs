@@ -11,7 +11,7 @@ const input=realpathSync(process.argv[2]),output=resolve(process.argv[3]);
 if(output===input||output.startsWith(input+'/'))throw Error('output must be separate');
 mkdirSync(output,{recursive:true});
 if(realpathSync(output)!==output||output===input||output.startsWith(input+'/'))throw Error('output path not isolated');
-const sourceNames=['client.html','client.js','transport_leg_owner.js','standby_transport.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','media_applier.js','video_controller.js','recovery_controller.js'];
+const sourceNames=['client.html','client.js','transport_leg_owner.js','standby_transport.js','audio_playout_observer.js','webrtc_session.js','media_diagnostics.js','media_arbiter.js','media_applier.js','video_controller.js','recovery_controller.js'];
 const git=(...args)=>execFileSync('git',['-C',input,...args],{encoding:'utf8'}).trim();
 const sourceSha=git('rev-parse','HEAD');
 if(!/^[a-f0-9]{40}$/.test(sourceSha)||process.env.UCR_FIELD_TRACE_SOURCE_SHA&&process.env.UCR_FIELD_TRACE_SOURCE_SHA!==sourceSha)throw Error('exact source identity required');
@@ -79,6 +79,7 @@ p('webrtc_session.js','voiceReanswer','ucrApplyVoicePtime','async function ucrAp
 p('webrtc_session.js','audioBinding','ucrBindDenoise','function ucrBindDenoise(pc,sender,input,attempt=0){','{attempts:attempt,active:!!input}');
 p('webrtc_session.js','audioLoaderBypass','ucrBindDenoise','binding.status="bypass";','{attempts:attempt}');
 p('webrtc_session.js','rtpOwner','ucrStartNativeRtpHealth','pc.__ucrNativeHealth=health;','{active:true,continuousVoice:pc.__ucrContinuousVoice===true}');
+p('webrtc_session.js','currentPlayoutRetention','adaptNativeSender','const fastPlayoutHold=mediaArbiter.retainBaseAfterCurrentPlayoutRecovery(currentPlayoutGate);','{ready:fastPlayoutHold,measured:!!cur.fastPlayoutProof,duration:cur.fastPlayoutProof?.spanMs??null,delta:cur.fastPlayoutProof?.ageMs??null,attempts:cur.fastPlayoutProof?.windows??null,concealment:health.neteq?.last?.concealedPct??null,active:currentPlayoutGate.ownedBase,routeAlive:currentPlayoutGate.routeOk,freshPlayout:currentPlayoutGate.currentPlayout,loss:currentPlayoutGate.receiveLoss,ratio:currentPlayoutGate.deliveryRatio,publisherCurrent:currentPlayoutGate.deliveryMeasured,wireFits:currentPlayoutGate.strictWireOk,blocked:!!currentPlayoutGate.queueOrLossPressure,remoteHealthy:currentPlayoutGate.remoteFresh&&!currentPlayoutGate.remoteEcho&&currentPlayoutGate.remoteLoss!==null&&currentPlayoutGate.remoteLoss<0.01}');
 p('webrtc_session.js','playoutWindow','recordAudioPlayout','a.gapMs=null;','{baselinePresent:!!prev&&!!w,comparable:ucrComparableInboundAudio(prev,cur),sampledNetEq:a.sampledNetEq}');
 p('webrtc_session.js','playoutProof','recordAudioPlayout','a.freshPlayout=a.sampledNetEq&&emitted>0&&opened>0&&samples>concealed;','{freshPlayout:a.freshPlayout,sampledNetEq:a.sampledNetEq,openedAudio:opened,received:packets,emitted,concealed,concealment:a.sampledNetEq?health.neteq?.last?.concealedPct:null,buffer:a.sampledNetEq?health.neteq?.last?.jbMs:null}');
 p('webrtc_session.js','deviceCaptureRequest','captureLocalMedia','const requestAudio=audioAllowed&&preferred.mic,requestCamera=cameraAllowed&&preferred.video;','{captureAudio:!!requestAudio,captureVideo:!!requestCamera,active:mediaActive}');

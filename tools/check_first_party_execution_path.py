@@ -30,6 +30,7 @@ EMBEDDED = {
     "/media_diagnostics.js": "media_diagnostics.js",
     "/transport_leg_owner.js": "transport_leg_owner.js",
     "/standby_transport.js": "standby_transport.js",
+    "/audio_playout_observer.js": "audio_playout_observer.js",
     "/webrtc_session.js": "webrtc_session.js",
     "/client.js": "client.js",
     "/start.html": "start.html",

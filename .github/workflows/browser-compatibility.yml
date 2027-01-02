@@ -118,6 +118,11 @@ jobs:
       - name: Verify RNNoise worklet and asynchronous microphone ownership
         if: matrix.browser == 'chrome'
         run: node tools/test_audio_denoise.mjs
+      - name: Verify authenticated short-window playout and camera arbiter ownership
+        if: matrix.browser == 'chrome'
+        run: |
+          node --test tools/test_current_audio_playout.mjs
+          node tools/test_camera_arbiter_stage1.mjs
       - name: Probe reference browser contract
         shell: bash
         run: |

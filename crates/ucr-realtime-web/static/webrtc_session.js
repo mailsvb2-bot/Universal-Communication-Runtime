@@ -4542,7 +4542,21 @@ function ucrStartNativeRtpHealth(pc){
     if(verifiedReceiptGap&&constrainedKeep)verifiedReceiptHoldRepair=repaired;
     const constrainedHold=constrainedReturn||constrainedKeep;
     const canonicalBase=verifiedGap||receiveInterruption||boundaryLossHold||canonicalBaseHold||resumeFloor||!!constrainedHold||(canonicalReturn&&outboundLevel>0);
-    const existingBasePicture=mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBase||startupConcealmentBase||decisionContextHold;
+    const currentPlayoutGate={
+      proof:cur.fastPlayoutProof,ownedBase:canonicalFlowing&&quality===1&&qualityVideoCap===startupCameraBps&&
+        canonicalOwnerSender===canonicalLiveSender&&canonicalOwnerTrack===canonicalTrack&&!!lastAppliedBudget?.camera?.active,
+      localVeto:canonicalVeto==="local-speech"&&!canonicalConcealmentOk,routeOk:canonicalTransportOk&&cur.pair==="succeeded",
+      currentPlayout:health.audio.freshPlayout,receiveExact:canonicalRecv?.exact===true,receiveLoss:canonicalRecvRatio,
+      remoteLoss:canonicalLoss,remoteFresh:Number.isFinite(cur.aRemoteAgeMs)&&cur.aRemoteAgeMs<=1500,remoteEcho:canonicalEcho,deliveryMeasured:canonicalDeliveryMeasured,
+      deliveryRatio:canonicalDeliveryRatio,strictWireOk:health.voice.measuredWireBps>0&&validBwe&&
+        mediaArbiter.evaluateBaseCameraWire({bwe,voiceReserveBps:cameraVoiceReserve(voiceCap),cameraBps:startupCameraBps,active:false}).ok,
+      queueOrLossPressure:health.audio.queuePressure||health.audio.lossPressure||health.audio.lossUncertain||
+        health.audio.outboundLossPressure||health.quality.transformPressure||cur.sendQueue&&cur.sendQueue.state!=="normal"||outboundLevel!==0,
+      videoHealthy:videoLossCap===4&&cur.vRemoteLoss!==null&&cur.vRemoteLoss<0.05,
+      uplinkProgress:!!prev&&cur.aOut>prev.aOut&&cur.sealedAudioBytes>prev.sealedAudioBytes,
+    };
+    const fastPlayoutHold=mediaArbiter.retainBaseAfterCurrentPlayoutRecovery(currentPlayoutGate);
+    const existingBasePicture=fastPlayoutHold||mixedBase||heldHandoverUplink||startupBase||startupReceiptPicture||resumeBase||retainRepairedBase||retainBorrowedBase||retainMeasuredMotion||sparseVideoRetained||startupVideoHold||arbiterHoldBase||canonicalBase||startupConcealmentBase||decisionContextHold;
     const sendPressure=!!cur.sendQueue&&cur.sendQueue.state!=="normal";
     const canonicalHandoverWindow=!!repaired&&repaired.pairId===selectedPairId&&now>=repaired.at&&now-repaired.at<=1000;
     const rawPubMotion=receipt?.publisherMotion;
@@ -4612,7 +4626,7 @@ function ucrStartNativeRtpHealth(pc){
       cpuLimited:Boolean(cur.videoCpuLimited),hasEncodeTiming:Boolean(cur.hasEncodeTiming),
       avgEncodeTimeMs:cur.avgEncodeTimeMs,thermalStep,promotionBlock,
       existingBasePicture,canonicalReturn,voiceFirstPicture,retainLow,
-      canonicalBaseHold,resumeFloor,constrainedReturn,arbiterHoldBase,arbiterHoldReason,
+      canonicalBaseHold,resumeFloor,constrainedReturn,arbiterHoldBase:arbiterHoldBase||fastPlayoutHold,arbiterHoldReason:fastPlayoutHold?"hold-current-playout":arbiterHoldReason,
       boundaryLossHold,receiveInterruption,verifiedGap,verifiedReceiptGap,matchedReportGap,
       startupConcealmentBase,decisionContextHold,motionFloorBlock,
     });
@@ -4835,7 +4849,7 @@ function ucrStartNativeRtpHealth(pc){
           return null;
         },
         admissionExtra:{
-          protectedInterval:boundaryLossHold||receiveInterruption||verifiedGap||!!constrainedHold||startupConcealmentBase||singleConsentCheck||
+          protectedInterval:fastPlayoutHold||boundaryLossHold||receiveInterruption||verifiedGap||!!constrainedHold||startupConcealmentBase||singleConsentCheck||
             (cur.routeTransition&&cur.pair==="in-progress"&&cur.dtls==="connected"&&quality===1),
           partial:!cur.audioSender||!cur.videoSender||!prev?.audioSender||!prev?.videoSender||
             !health.neteq?.last||!cur.dtls||!cur.ice||!cur.pair,
@@ -5827,6 +5841,8 @@ function ucrStartNativeRtpHealth(pc){
   document.addEventListener?.("visibilitychange",onVisibility);
   onVisibility();
   let fastVideoPausing=false;
+  const currentAudioObserver=globalThis.UcrAudioPlayoutObserver?.create();
+  let lastFastWireAt=0;
   function fastWireOverflowGuard(capBps,now){
     if(!owned()||mediaMutation||restarting||pc.connectionState!=="connected")return;
     if(!Number.isFinite(capBps)||capBps<=0||typeof ucrVoicePtimeOf!=="function")return;
@@ -5898,9 +5914,21 @@ function ucrStartNativeRtpHealth(pc){
     if(peer!==pc||generation!==mediaCaptureGeneration||pc.connectionState==="closed"){clearInterval(fastTimer);return;}
     if(fastSampling||sampling||voice.busy||mediaMutation||restarting||pc.connectionState!=="connected")return;
     if((health.voice.ptime??20)>=60&&quality===0)return;
+    const watchBase=quality===1&&qualityVideoCap===startupCameraBps&&canSendCamera()&&!document.hidden&&!prev?.videoCpuLimited&&!health.quality.transformPressure;
+    const sampleAt=Date.now();
+    if(!watchBase&&sampleAt>=lastFastWireAt&&sampleAt-lastFastWireAt<200)return;
+    const observationEpoch=parameterEpoch,observationGather=currentGather(),observationPair=selectedPairId;
     fastSampling=true;
     try{
       const stats=await pc.getStats();
+      if(!owned()||restarting||mediaMutation||observationEpoch!==parameterEpoch||observationGather!==currentGather()||
+        observationPair!==selectedPairId)return;
+      const observedAt=Date.now();
+      if(watchBase)currentAudioObserver?.observe(stats,{pairId:observationPair,epoch:observationEpoch,at:observedAt,
+        opened:Number(window.__ucrNativeRtpE2ee?.openedAudio),valid:quality===1&&qualityVideoCap===startupCameraBps&&
+          canSendCamera()&&!document.hidden&&e2eeAdapterReady});
+      if(observedAt>=lastFastWireAt&&observedAt-lastFastWireAt<200)return;
+      lastFastWireAt=observedAt;
       let localBwe=null;
       for(const r of stats.values()){
         if(r.type==="candidate-pair"&&r.state==="succeeded"&&Number.isFinite(r.availableOutgoingBitrate)){
@@ -5910,7 +5938,7 @@ function ucrStartNativeRtpHealth(pc){
       if(localBwe!==null)fastWireOverflowGuard(localBwe,Date.now());
     }catch(_){}
     finally{fastSampling=false;}
-  },250);
+  },100);
   const pauseBase=window.__ucrLoopPauses.count;
   let lastPauseCount=pauseBase;
   const timer=setInterval(async()=>{
@@ -6565,6 +6593,11 @@ function ucrStartNativeRtpHealth(pc){
       drainingJitterBuffer
     });
     cur.playoutFresh=health.audio.freshPlayout;
+    currentAudioObserver?.observe(stats,{pairId:selectedPairId,epoch:parameterEpoch,at:now,opened:cur.oA,
+      valid:quality===1&&qualityVideoCap===startupCameraBps&&canSendCamera()&&!document.hidden&&
+        !health.pairChanged&&!restarting&&e2eeAdapterReady});
+    cur.fastPlayoutProof=currentAudioObserver?.current({pairId:selectedPairId,epoch:parameterEpoch,at:now,
+      receiver:cur.audioReceiver,reportAt:cur.audioReceiveReportAt})??null;
     cur.avgEncodeTimeMs=health.quality.avgEncodeTimeMs=snapshot?.avgEncodeTimeMs??0;
     cur.transportReceived=pair?.bytesReceived;
     const reply=prev&&(cur.aIn>prev.aIn||cur.vIn>prev.vIn||cur.transportReceived>prev.transportReceived||

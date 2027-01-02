@@ -689,6 +689,20 @@ export function evaluateLocalAudioHealth({
   return { healthy: prevBadPlayoutTicks === 0, badTicks: prevBadPlayoutTicks + 1 };
 }
 
+// A recovered short-window receive proof is retention-only. It cannot
+// erase coarse speech impairment, authorize a new camera or bypass current
+// congestion, loss, user/device/route boundaries or the strict wire ledger.
+export function retainBaseAfterCurrentPlayoutRecovery({proof,ownedBase,localVeto,routeOk,
+  currentPlayout,receiveExact,receiveLoss,remoteLoss,remoteFresh,remoteEcho,
+  deliveryMeasured,deliveryRatio,strictWireOk,queueOrLossPressure,videoHealthy,uplinkProgress}){
+  return !!proof&&Number.isInteger(proof.windows)&&proof.windows>=2&&
+    Number.isFinite(proof.spanMs)&&proof.spanMs>=120&&Number.isFinite(proof.ageMs)&&proof.ageMs>=0&&proof.ageMs<=125&&
+    ownedBase===true&&localVeto===true&&routeOk===true&&currentPlayout===true&&receiveExact===true&&receiveLoss===0&&
+    Number.isFinite(remoteLoss)&&remoteLoss>=0&&remoteLoss<0.01&&remoteFresh===true&&!remoteEcho&&
+    deliveryMeasured===true&&Number.isFinite(deliveryRatio)&&deliveryRatio>=0.98&&strictWireOk===true&&
+    !queueOrLossPressure&&videoHealthy===true&&uplinkProgress===true;
+}
+
 // Release an owned, optional buffer floor promptly when independent measured
 // windows show the network has recovered. Unknown counters are not clean.
 export function cleanPlayoutForLatency(w, {lossPressure, queuePressure}) {

@@ -24,7 +24,7 @@ function build(name){
 try{
  const out=build('bundle-one'),second=build('bundle-two');
  const manifest=JSON.parse(readFileSync(join(out,'manifest.json'),'utf8'));
- assert.equal(Object.keys(manifest.sites).length,66);
+ assert.equal(Object.keys(manifest.sites).length,67);
  assert.equal(sha(readFileSync(join(out,'reference_browser_media_installer.js'))),manifest.nativeBundleSha256);
  assert.deepEqual(readFileSync(join(out,'reference_browser_media_installer.js')),readFileSync(join(second,'reference_browser_media_installer.js')));
  assert.equal(manifest.files['sdk/typescript/src/native_rtp_e2ee.ts'].sha256,sourceHash);

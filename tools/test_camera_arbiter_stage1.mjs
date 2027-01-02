@@ -37,7 +37,7 @@ const OFFER = [
   "a=rtpmap:96 VP8/90000", ""
 ].join("\r\n");
 
-function makeHarness(bwe = 260000) {
+function makeHarness(bwe = 260000, fastObserverFixture = false) {
   const st = {
     now: 100000, tick: null, events: [], bwe,
     remoteLoss: 0, remoteLost: 0, videoLoss: 0, videoLost: 0,
@@ -130,6 +130,12 @@ function makeHarness(bwe = 260000) {
     clearInterval() {},
   };
   c.mediaArbiter=mediaArbiter;
+  if(fastObserverFixture){
+    // Isolate integration with the already separately tested receive observer.
+    c.e2eeAdapterReady=true;
+    c.mediaArbiter={...mediaArbiter,retainBaseAfterCurrentPlayoutRecovery(value){st.fastGate=value;return mediaArbiter.retainBaseAfterCurrentPlayoutRecovery(value)}};
+    c.UcrAudioPlayoutObserver={create:()=>({observe(){},current(){return st.fastProof??null}})};
+  }
   vm.runInNewContext(helpers + healthSrc + "\nthis.start=ucrStartNativeRtpHealth;", c);
   st.c = c; st.e2ee = e2ee; st.pc = pc;
   c.start(pc);
@@ -3378,6 +3384,36 @@ await check("R21 recovered decision gap retains exact mixed publisher anchor for
       assert.equal(q.cameraArbiter.speechCarriesBase,false);
       await s.step(1,tick);
       assert.equal(q.target,0,"a second unproved low interval must not borrow again");
+    }
+  }
+});
+
+await check("Current authenticated short playout preserves only active 24k through a historical coarse NetEq interruption", async()=>{
+  for(const mode of ["current","missing","loss","remote-loss"]){
+    const s=makeHarness(242128,true);
+    s.c.ucrRtpReceipt=()=>({version:9,publisherGeneration:1n,publisherEpoch:1n,
+      publisherMotion:{sent:38,received:38,since:s.now-750,at:s.now-10}});
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.c.window.__ucrApplyNativeCameraIntent(null,true);
+    await s.step(2);
+    assert.equal(H(s).quality.target,1,mode+" established base");
+    assert.equal(H(s).quality.videoCapBps,24000,mode+" established cap "+H(s).quality.videoCapBps);
+    s.fastProof=mode==="missing"?null:{windows:2,spanMs:200,ageMs:0};
+    await s.step(1,st=>{
+      st.concealed+=10900;
+      if(mode==="loss")st.localLost=8;
+      if(mode==="remote-loss"){st.remoteLoss=0.15;st.remoteLost=4;}
+    });
+    const q=H(s).quality;
+    assert.equal(q.target,mode==="current"?1:0,mode+" "+JSON.stringify(s.fastGate)+" "+JSON.stringify(q.cameraArbiter));
+    if(mode==="current"){
+      assert.equal(q.videoCapBps,24000);
+      assert.equal(q.cameraArbiter.reason,"hold-current-playout");
+      assert.ok(H(s).neteq.last.concealedPct>=20);
+      assert.equal(q.cameraArbiter.speechCarriesBase,false);
+      s.fastProof=null;
+      await s.step(1,st=>{st.concealed+=10900;});
+      assert.equal(H(s).quality.target,0,"fresh independent proof is required at every coarse decision");
     }
   }
 });
