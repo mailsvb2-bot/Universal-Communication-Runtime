@@ -1,10 +1,13 @@
 //! Canonical forwarding endpoint admission and revocation for the RTP hub.
 //! No second transport may replace an admitted peer by implicit insertion.
-use super::{ROUTES, RTP_MAX_SESSIONS, RtpEndpoint};
+use super::{
+    ROUTES, RTP_MAX_SESSIONS, RouteSnapshot, RtpEndpoint, RtpRouteKind, request_keyframe,
+    route_allowed,
+};
 use crate::transport_leg::{TransportIngressAuthority, TransportIngressPhase};
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, Weak, atomic::Ordering},
 };
 use webrtc::{
     dtls_transport::dtls_transport_state::RTCDtlsTransportState,
@@ -157,8 +160,105 @@ fn replace_admitted_endpoint(
         return Err(webrtc::Error::ErrConnectionClosed);
     }
     invalidate_routes(id);
+    replacement.promoted_standby.store(true, Ordering::Relaxed);
     hub.insert(id.to_owned(), Arc::clone(replacement));
     Ok(())
+}
+
+/// The physical decoder or encoder has changed, but neither a preflight nor
+/// a route-refresh notification is proof of authorization. Only the exact
+/// first newly published visual route containing a promoted endpoint is
+/// eligible for this early reference hint. Ordinary unchanged refreshes and
+/// all non-standby paths retain their existing keyframe behavior.
+#[derive(Debug)]
+pub(super) struct PromotedVisualRoute {
+    kind: RtpRouteKind,
+    target_id: String,
+    target: Weak<RtpEndpoint>,
+}
+
+pub(super) fn promoted_visual_routes(
+    old: Option<&RouteSnapshot>,
+    next: &RouteSnapshot,
+) -> Vec<PromotedVisualRoute> {
+    if next.charge.is_none() {
+        return Vec::new();
+    }
+    let Some(publisher) = next.publisher.upgrade() else {
+        return Vec::new();
+    };
+    let promoted_publisher = publisher.promoted_standby.load(Ordering::Relaxed);
+    let previous = old.filter(|old| old.publisher.ptr_eq(&next.publisher) && old.charge.is_some());
+    let mut references = Vec::new();
+    for (kind, targets) in [
+        (RtpRouteKind::Video, &next.video),
+        (RtpRouteKind::Screen, &next.screen),
+    ] {
+        if next.denied[kind.index()] {
+            continue;
+        }
+        let old_targets = previous.filter(|old| !old.denied[kind.index()]).map(|old| {
+            if kind == RtpRouteKind::Video {
+                &old.video
+            } else {
+                &old.screen
+            }
+        });
+        for (target_id, target) in targets {
+            let Some(recipient) = target.upgrade() else {
+                continue;
+            };
+            if !promoted_publisher && !recipient.promoted_standby.load(Ordering::Relaxed) {
+                continue;
+            }
+            if old_targets.is_some_and(|targets| {
+                targets
+                    .iter()
+                    .any(|(id, endpoint)| id == target_id && endpoint.ptr_eq(target))
+            }) {
+                continue;
+            }
+            references.push(PromotedVisualRoute {
+                kind,
+                target_id: target_id.clone(),
+                target: target.clone(),
+            });
+        }
+    }
+    references
+}
+
+/// No locks are held across I/O. Recheck exact live authorization immediately
+/// before invoking the existing publisher PLI owner and its shared 250ms
+/// throttle. If a hint cannot be sent, ordinary egress/RTCP repair remains.
+pub(super) fn request_promoted_visual_references(
+    source: String,
+    publisher: Weak<RtpEndpoint>,
+    references: Vec<PromotedVisualRoute>,
+) {
+    if references.is_empty() {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        for reference in references {
+            let (Some(owner), Some(recipient)) = (publisher.upgrade(), reference.target.upgrade())
+            else {
+                continue;
+            };
+            if route_allowed(
+                &source,
+                &owner,
+                &reference.target_id,
+                &recipient,
+                reference.kind,
+            ) {
+                request_keyframe(&owner, reference.kind).await;
+            }
+        }
+    });
 }
 
 // A provider Close or abandoned negotiation is terminal even if draining
@@ -234,6 +334,65 @@ mod tests {
     use crate::rtp_forward::{RtpRouteKind, key, resolve_routes, set_rtp_routes};
     use ucr_model::{OpaqueId, SessionId};
     use webrtc::{api::APIBuilder, peer_connection::configuration::RTCConfiguration};
+
+    #[test]
+    fn first_reference_is_requested_only_for_new_authorized_promoted_visual_route() {
+        let source = Arc::new(RtpEndpoint::new(Weak::new()));
+        let target = Arc::new(RtpEndpoint::new(Weak::new()));
+        let replacement = Arc::new(RtpEndpoint::new(Weak::new()));
+        let publish = |publisher: &Arc<RtpEndpoint>,
+                       recipient: &Arc<RtpEndpoint>,
+                       video: bool,
+                       screen: bool,
+                       charge: bool| {
+            RouteSnapshot {
+                at: std::time::Instant::now(),
+                publisher: Arc::downgrade(publisher),
+                charge: if charge {
+                    Some(Arc::new(|_| true))
+                } else {
+                    None
+                },
+                denied: [false, !video, !screen],
+                audio: vec![("target".into(), Arc::downgrade(recipient))],
+                video: if video {
+                    vec![("target".into(), Arc::downgrade(recipient))]
+                } else {
+                    Vec::new()
+                },
+                screen: if screen {
+                    vec![("target".into(), Arc::downgrade(recipient))]
+                } else {
+                    Vec::new()
+                },
+            }
+        };
+        let original = publish(&source, &target, true, false, true);
+        assert!(
+            promoted_visual_routes(None, &original).is_empty(),
+            "ordinary initial route unchanged"
+        );
+        replacement.promoted_standby.store(true, Ordering::Relaxed);
+        let next = publish(&source, &replacement, true, false, true);
+        let hints = promoted_visual_routes(Some(&original), &next);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].kind, RtpRouteKind::Video);
+        assert!(hints[0].target.ptr_eq(&Arc::downgrade(&replacement)));
+        assert!(
+            promoted_visual_routes(Some(&next), &next).is_empty(),
+            "refresh must not request again"
+        );
+        let denied = publish(&source, &replacement, false, false, true);
+        assert!(promoted_visual_routes(Some(&next), &denied).is_empty());
+        let no_quota = publish(&source, &replacement, true, true, false);
+        assert!(promoted_visual_routes(None, &no_quota).is_empty());
+        let outbound = publish(&replacement, &target, true, true, true);
+        let hints = promoted_visual_routes(Some(&original), &outbound);
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].kind, RtpRouteKind::Video);
+        assert_eq!(hints[1].kind, RtpRouteKind::Screen);
+        assert!(promoted_visual_routes(Some(&outbound), &outbound).is_empty());
+    }
 
     #[tokio::test]
     async fn replacement_revokes_old_publisher_and_recipient_snapshots_atomically() {

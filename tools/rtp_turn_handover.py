@@ -1170,6 +1170,7 @@ def run():
         sequence_links = {(side, index): UdpMediaImpairment(*profile)
                           for side in changes[0] for index, profile in enumerate(sequence_profiles) if profile is not None}
     standby_mode = os.getenv("UCR_TEST_STANDBY_HANDOVER") == "1"
+    standby_gap_failure = None
     if standby_mode and (transport != "udp" or isolate_https or lose_sdp or hold or silent or passive
                          or repeat or impairment or rtt_ms or sequence):
         raise ValueError("standby probe requires the clean isolated active UDP profile")
@@ -1396,7 +1397,10 @@ def run():
                         print("standby_transition="+json.dumps(gaps),file=sys.stderr)
                         if any(gap is None or gap["observed_audio_gap_ms"] >= 500 or
                                gap["observed_camera_gap_ms"] >= 500 for gap in gaps):
-                            raise AssertionError(f"standby did not meet <500ms actual media gap: {gaps}")
+                            # Keep collecting current receipt, steady playout and quiet-source
+                            # proof after a missed transition target. The gap remains a hard
+                            # failure at fixture exit, never hidden by later continuity.
+                            standby_gap_failure = gaps
                     if changed:
                         print("verified_route_recovery="+json.dumps(verified_route_recovery_result(verified_route_recovery)),
                               file=sys.stderr)
@@ -1526,6 +1530,8 @@ def run():
             if trace_directory is not None:
                 page.evaluate("globalThis.__ucrFieldTrace.stop()")
             page.evaluate("handover.close()")
+        if standby_gap_failure is not None:
+            raise AssertionError(f"standby did not meet <500ms actual media gap: {standby_gap_failure}")
 
 
 if __name__ == "__main__":

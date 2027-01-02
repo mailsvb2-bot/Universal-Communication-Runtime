@@ -14,6 +14,27 @@
     pc.onicecandidate=pc.ondatachannel=pc.ontrack=pc.onconnectionstatechange=null;
     try{pc.close();}catch(_){}
   }
+  // The SFU's canonical per-publisher PLI owner already limits requests to
+  // 250ms. A newly admitted physical decoder gets a bounded, event-driven
+  // first-picture episode, not another polling or bandwidth owner.
+  const FIRST_PICTURE_PLI_MS=250;
+  function createFirstPictureRecovery({now,current,rendered,request,diagnostic=()=>{}}){
+    const started=now();let attempts=0,lastAttempt=null,lastKey=null;
+    function active(){const age=now()-started;return current()&&!rendered()&&age>=0&&
+      age<FIRST_PICTURE_PLI_MS*4&&attempts<3;}
+    function observe(type){
+      if(!active())return false;
+      const at=now();
+      if(type==="key"){lastKey=at;return false;}
+      if(type!=="delta"||lastKey!==null&&at-lastKey<FIRST_PICTURE_PLI_MS||
+         lastAttempt!==null&&at-lastAttempt<FIRST_PICTURE_PLI_MS)return false;
+      lastAttempt=at;
+      const sent=request();attempts++;
+      if(sent)diagnostic("standby-first-picture-hint");
+      return sent;
+    }
+    return Object.freeze({active,observe,intervalMs:FIRST_PICTURE_PLI_MS});
+  }
   function create(options){
     const {state,lease,current,request,buildPeer,installTransforms,prepareSdp,prepareAnswer,checkLocalDescription,
       candidateAllowed,drainCandidates,labels,requiredAudio,requiredReceipts,
@@ -217,7 +238,7 @@
     return Object.freeze({prepare,ready,announce,promote,retire,
       current:owned,phase:()=>phase,peer:()=>pc});
   }
-  globalThis.UcrStandbyTransport=Object.freeze({create});
+  globalThis.UcrStandbyTransport=Object.freeze({create,createFirstPictureRecovery});
 })();
 
 // Browser integration. Opt-in until the complete signed two-browser handover
@@ -268,7 +289,7 @@ function ucrPreflightTransportHint(){
         throw Error("Invalid standby screen transceiver");
       if(transceivers.length<2||module.installUcrNativeRtpE2ee(pc,
         ()=>peer===pc&&generation===mediaCaptureGeneration?ucrNativeRtpEndpoint():null,
-        {screenMid:pc.__ucrScreenMid})!==transceivers.length)
+        {screenMid:pc.__ucrScreenMid,onAuthenticatedCameraFrame:type=>pc.__ucrStandbyFirstPicture?.observe(type)})!==transceivers.length)
         throw Error("Standby native E2EE transforms incomplete");
       pc.__ucrNativeRtpTransforms=true;
       for(const transceiver of transceivers){
@@ -326,6 +347,15 @@ async function ucrCommitStandbyPeer(old,prepared,{generation,sessionGeneration,m
   // Existing captured tracks, signer and MLS exporter remain installed.
   peer=pc;pc.__ucrStandbyAwaitingMedia=true;remoteStream=new MediaStream();ui.remoteVideo.srcObject=remoteStream;
   pc.__ucrStandbyReceiptResume=receiptResume;
+  const renderBaseline=Number(window.__ucrVideoCounters?.rendered)||0;
+  const picture=UcrStandbyTransport.createFirstPictureRecovery({now:()=>performance.now(),
+    current:()=>peer===pc&&generation===mediaCaptureGeneration&&sessionGeneration===sessionLifecycleGeneration&&
+      sessionActive&&mediaActive&&(e2eeAdapterReady||e2eeAdapterStarted)&&!document.hidden&&firstPartyAcceptedMediaKind==="video"&&
+      startWebRtc.offerOwner?.offerId===successor.offerId,
+    rendered:()=>Number(window.__ucrVideoCounters?.rendered)>renderBaseline,
+    request:()=>window.ucrRequestRemoteVideoKeyframe?.("standby-first-picture",picture)===true,
+    diagnostic:event=>ucrRecordDiagnostic(event,"webrtc")});
+  pc.__ucrStandbyFirstPicture=picture;
   try{
     ucrAttachIceGatherDiagnostics(pc,config,mode);ucrInstallPathStats(pc);
     ucrBindActivePeerHandlers(pc,{generation,mode,rtcConfig:config,startingClaims:successor.claims,
@@ -338,7 +368,8 @@ async function ucrCommitStandbyPeer(old,prepared,{generation,sessionGeneration,m
       if(channel)attachE2eeDataChannel(channel);
     }
     for(const event of tracks)pc.ontrack(event);
-    window.ucrRequestRemoteVideoKeyframe?.("standby-promotion");
+    // Route publication requests the fresh reference at the SFU. A browser
+    // fallback is admitted only by a newly authenticated delta on this peer.
     await ucrAttachActiveNativeTracks(pc,ensure);ensure();
     await window.__ucrApplyNativeCameraIntent?.(null,true);ensure();
     await ucrDrainIceCandidates(queued,ensure,candidate=>pc.__ucrSendActiveCandidate(candidate,successor.offerId));

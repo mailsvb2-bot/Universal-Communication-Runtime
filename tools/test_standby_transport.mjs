@@ -157,3 +157,64 @@ test("authorization rejection of current grant fails closed without promoting or
   assert.equal(await f.flight.promote(),"authorization-denied");
   assert.equal(f.pc.closed,true);assert.equal(f.state.offerId,first);assert.equal(f.promoted.length,0);
 });
+
+test("first-picture recovery uses fresh authenticated deltas, exact owner and bounded publisher cadence",()=>{
+  const sandbox={TextEncoder,TextDecoder,ArrayBuffer,Uint8Array,setInterval:()=>1,clearInterval:()=>{}};
+  runInNewContext(script("standby_transport.js"),sandbox);
+  let now=10000,current=true,rendered=false,requests=0;
+  const p=sandbox.UcrStandbyTransport.createFirstPictureRecovery({now:()=>now,current:()=>current,rendered:()=>rendered,request:()=>{requests++;return true;}});
+  assert.equal(p.observe("unknown"),false);assert.equal(p.observe("delta"),true);assert.equal(requests,1);
+  now+=100;assert.equal(p.observe("key"),false);
+  now+=149;assert.equal(p.observe("delta"),false);
+  now+=100;assert.equal(p.observe("delta"),false,"allow the authenticated keyframe time to render");
+  now+=1;assert.equal(p.observe("delta"),true);assert.equal(requests,2);
+  now+=250;assert.equal(p.observe("delta"),true);assert.equal(requests,3);
+  now+=250;assert.equal(p.observe("delta"),false);assert.equal(requests,3);
+  const q=sandbox.UcrStandbyTransport.createFirstPictureRecovery({now:()=>now,current:()=>current,rendered:()=>rendered,request:()=>{requests++;return true;}});
+  rendered=true;assert.equal(q.observe("delta"),false);rendered=false;current=false;assert.equal(q.observe("delta"),false);
+  current=true;now+=1000;assert.equal(q.observe("delta"),false);assert.equal(requests,3);
+});
+
+test("standby first-picture hint can use fast cadence only with the current physical episode",()=>{
+  const source=script("webrtc_session.js");const start=source.indexOf('const E2EE_KEYFRAME_REQUEST_BYTES=');const end=source.indexOf('function receiveE2eeChunkV2(',start);
+  assert.ok(start>=0&&end>start);
+  let now=10000,sent=0,active=true;
+  const proof={active:()=>active,intervalMs:250};
+  const sandbox={window:{},peer:{__ucrStandbyFirstPicture:proof},TextEncoder,Date:{now:()=>now},ucrNativeRtpMode:true,e2eeChannelV2:{readyState:"open",send(){sent++;}},e2eeV2LossCounters:{keyframeRequestsSent:0}};
+  runInNewContext(source.slice(start,end),sandbox);
+  const request=sandbox.window.ucrRequestRemoteVideoKeyframe;
+  assert.equal(request("standby-first-picture"),false);assert.equal(request("standby-first-picture",{...proof}),false);
+  assert.equal(request("standby-first-picture",proof),true);now+=249;assert.equal(request("standby-first-picture",proof),false);
+  now+=1;assert.equal(request("standby-first-picture",proof),true);assert.equal(sent,2);
+  active=false;now+=250;assert.equal(request("standby-first-picture",proof),false);
+  assert.equal(request(),false,"ordinary recovery keeps its existing 5s bound");
+});
+
+test("native transform notifies only current authenticated camera frames, never content or stale endpoint",async()=>{
+  const {installUcrNativeRtpE2ee,ucrSealNativeRtpFrame}=await import("../sdk/typescript/src/native_rtp_e2ee.ts");
+  const {encodeSfuForwardEnvelopeWire}=await import("../sdk/typescript/src/sfu_forward_wire.ts");
+  function fixtureEndpoint(openHook){let plain;return {
+    async sealForNativeRtp(frame){plain=frame.bytes.slice();return encodeSfuForwardEnvelopeWire({frame:{header:{
+      tenantId:"fixture-tenant",namespaceId:"fixture-namespace",callId:"fixture-call",groupId:"fixture-group",streamId:frame.streamId,
+      source:{principalId:"fixture-principal",kind:"person"},sourceDeviceId:"fixture-device",negotiationRef:"fixture-negotiation",
+      negotiationGeneration:1n,cryptoEpoch:1n,cryptoStateRef:"fixture-state",cryptoSuite:"ucr.v1",headerVersion:frame.videoSourceKind==="screen_share"?2:1,mediaKind:frame.mediaKind,videoSourceKind:frame.videoSourceKind??null,sequence:1n,mediaTimestamp:1n,keyframe:frame.keyframe},
+      nonce:new Uint8Array(24).fill(3),ciphertext:Uint8Array.of(7,8,9),sourceSignature:{keyId:"fixture-key",algorithmId:"ed25519",algorithmVersion:1,signature:new Uint8Array(64).fill(5)}}});},
+    async openFromNativeRtp(){await openHook?.();return plain;}};}
+  for(const mode of ["key","delta","observer-failure","screen","rejected","retired"]){
+    let owner;const endpoint=fixtureEndpoint(mode==="retired"?()=>{owner=null;}:null);owner=endpoint;
+    const type=mode==="delta"?"delta":"key",route=mode==="screen"?"screen":"video";
+    const frame={data:new Uint8Array(16).fill(42).buffer,type,timestamp:2};
+    const sealed=await ucrSealNativeRtpFrame(endpoint,route,frame);assert.ok(sealed);
+    const input={...frame,data:mode==="rejected"?new Uint8Array(1).buffer:sealed};
+    const observed=[],delivered=[],closed=deferred();
+    const sender={createEncodedStreams:()=>({readable:new ReadableStream({start(c){c.close();}}),writable:new WritableStream()})};
+    const receiver={track:{kind:"video"},createEncodedStreams:()=>({readable:new ReadableStream({start(c){c.enqueue(input);c.close();}}),writable:new WritableStream({write(value){delivered.push(value);},close(){closed.resolve();}})})};
+    const mid=mode==="screen"?"screen":"camera";
+    assert.equal(installUcrNativeRtpE2ee({getTransceivers:()=>[{sender,receiver,mid}]},()=>owner,{screenMid:"screen",onAuthenticatedCameraFrame(...args){observed.push(args);if(mode==="observer-failure")throw Error("test observer failure");}}),1);
+    await Promise.race([closed.promise,new Promise((_,reject)=>setTimeout(()=>reject(Error("native hook did not finish")),2000))]);
+    const valid=!["rejected","retired"].includes(mode);
+    assert.equal(delivered.length,valid?1:0,mode);
+    assert.deepEqual(observed,valid&&mode!=="screen"?[[type]]:[],mode);
+    if(valid)assert.deepEqual(new Uint8Array(delivered[0].data),new Uint8Array(frame.data),"observer cannot change accepted plaintext");
+  }
+});

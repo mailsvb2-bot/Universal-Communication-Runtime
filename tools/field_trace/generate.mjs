@@ -69,6 +69,7 @@ p('client.js','heartbeatFailure','ucrHandleHeartbeatFailure','const transient=uc
 p('client.js','networkHint','network change listener','ucrNetworkFingerprint=next;','{network:typeof ucrNetworkType==="function"?ucrNetworkType(next):null,hidden:document.hidden}');
 p('client.js','foregroundChange','visibilitychange listener','document.addEventListener("visibilitychange",()=>{','{hidden:document.hidden}');
 p('standby_transport.js','standbyPrepare','prepare','async function prepare(){','{active:owned()}');
+p('standby_transport.js','standbyFirstPictureHint','observe','if(sent)diagnostic("standby-first-picture-hint");','{ready:sent,attempts,duration:Math.round(at-started)}');
 p('standby_transport.js','standbyNegotiated','prepare','diagnostic("standby-negotiated");','{active:owned(),ready:ready()}');
 p('standby_transport.js','standbyPromotionAcknowledged','promoteOnce','await rpc("promote").then(ack);','{active:owned()}');
 p('standby_transport.js','standbyActivePeerCommitted','ucrCommitStandbyPeer','peer=pc;pc.__ucrStandbyAwaitingMedia=true;','{active:true}');

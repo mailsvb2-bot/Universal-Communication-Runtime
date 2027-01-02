@@ -1336,7 +1336,7 @@ function noteE2eeKeyframeRequest(){
 // of freezing until its periodic keyframe. 8 public bytes, no keys or ids;
 // at most one per 250 ms, matching the server's per-publisher throttle.
 const E2EE_KEYFRAME_REQUEST_BYTES=new TextEncoder().encode("UCRKFRQ1");
-window.ucrRequestRemoteVideoKeyframe=(reason)=>{
+window.ucrRequestRemoteVideoKeyframe=(reason,pictureProof)=>{
   const channel=e2eeChannelV2;
   if(!channel||channel.readyState!=="open")return false;
   const now=Date.now();
@@ -1344,8 +1344,10 @@ window.ucrRequestRemoteVideoKeyframe=(reason)=>{
   // Independent authenticated decode-stall evidence may need a new picture
   // before the general 5 s reconnect hint cools down. The receiver owner
   // admits it once per rendered-picture episode; SFU still enforces 250 ms.
-  const interval=native?(reason==="authenticated-decoder-stall"?1000:5000):250;
   const owner=typeof peer==="undefined"?null:peer;
+  const firstPicture=reason==="standby-first-picture";
+  if(firstPicture&&(!native||!pictureProof||owner?.__ucrStandbyFirstPicture!==pictureProof||!pictureProof.active()))return false;
+  const interval=native?(firstPicture?pictureProof.intervalMs:reason==="authenticated-decoder-stall"?1000:5000):250;
   if(window.ucrRequestRemoteVideoKeyframe.peer===owner&&
      now-(window.ucrRequestRemoteVideoKeyframe.at||0)<interval)return false;
   window.ucrRequestRemoteVideoKeyframe.peer=owner;

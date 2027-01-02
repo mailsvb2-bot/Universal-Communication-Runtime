@@ -448,7 +448,7 @@ export function installUcrNativeRtpE2ee(
   endpoint: () => UcrNativeRtpE2eeEndpoint | null,
   // r11: the m-line (mid) the server offered for the separate screen-share
   // sender; that transceiver uses the "screen" route, never the camera's.
-  options: {screenMid?: string | null} = {},
+  options: {screenMid?: string | null; onAuthenticatedCameraFrame?: (type: "key" | "delta" | "unknown") => void} = {},
 ): number {
   let installed = 0;
   const lastFrameAt = new Map<string, number>();
@@ -471,6 +471,13 @@ export function installUcrNativeRtpE2ee(
     pipe(receiver.createEncodedStreams(), kind, async (frame) => {
       const owner = endpoint();
       const result = await ucrTimedNativeRtpStep(false, kind, () => ucrOpenNativeRtpFrame(owner, kind, frame), lastFrameAt);
+      // Only a fully opened camera frame on the exact current endpoint may
+      // notify the receiver's first-picture owner. No payload, IDs, stream
+      // handles or cryptographic data cross this optional observation hook.
+      if (kind === "video" && owner && endpoint() === owner && result && result.byteLength > 0) {
+        try { options.onAuthenticatedCameraFrame?.(frame.type === "key" ? "key" : frame.type === "delta" ? "delta" : "unknown"); }
+        catch { /* an observation must never drop an authenticated frame */ }
+      }
       return owner && endpoint() === owner ? result : null;
     });
     installed++;

@@ -58,7 +58,7 @@ use webrtc::{
 use crate::transport_leg::TransportIngressAuthority;
 use endpoint_registry::{
     CallbackAdmission, HUB, callback_admission, endpoint_admitted, endpoint_is_current,
-    invalidate_routes,
+    invalidate_routes, promoted_visual_routes, request_promoted_visual_references,
 };
 pub(crate) use endpoint_registry::{PreparedRtpEndpoint, retire_rtp_peer};
 pub(crate) use feedback::AudioDownlinkFeedback;
@@ -242,6 +242,8 @@ pub fn set_rtp_routes(
         video: convert(video),
         screen: convert(screen),
     };
+    let mut references = Vec::new();
+    let publisher = snapshot.publisher.clone();
     if let Ok(mut routes) = ROUTES.lock() {
         if routes.len() >= RTP_MAX_SESSIONS {
             routes.retain(|_, snapshot| snapshot.at.elapsed() < RTP_ROUTE_MAX_AGE);
@@ -260,9 +262,15 @@ pub fn set_rtp_routes(
                     RTP_ROUTE_PUBLISH_EXPIRED.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            routes.insert(publisher_key, snapshot);
+            references = promoted_visual_routes(routes.get(&publisher_key), &snapshot);
+            routes.insert(publisher_key.clone(), snapshot);
         }
     }
+    drop(hub);
+    // Route publication, not promotion itself, establishes the new physical
+    // recipient's exact canonical authorization. The keyframe hint never
+    // carries an old route, ciphertext, or a new media authority.
+    request_promoted_visual_references(publisher_key, publisher, references);
 }
 
 /// `UCR_MEDIA_TRANSPORT=rtp` opts in. Anything else (including unset) keeps
@@ -734,6 +742,8 @@ struct RtpEndpoint {
     audio_direction_ready: AtomicBool,
     // Accessed under HUB alongside the identity and current route snapshot.
     failed: AtomicBool,
+    // Only the exact standby registry swap sets this quality hint, not admission.
+    promoted_standby: AtomicBool,
     transport_generation: AtomicU64,
     last_ice_restart_ms: AtomicU64,
     // Feedback evidence expires on every successful ICE restart, even if
@@ -2048,6 +2058,7 @@ impl RtpEndpoint {
             dtls_ready: AtomicBool::new(false),
             audio_direction_ready: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            promoted_standby: AtomicBool::new(false),
             transport_generation: AtomicU64::new(0),
             last_ice_restart_ms: AtomicU64::new(0),
             feedback_epoch: AtomicU64::new(0),
