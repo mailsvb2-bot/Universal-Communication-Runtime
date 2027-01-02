@@ -638,7 +638,7 @@ impl LiveWebRtcE2eeChannel {
         self.reliable_transport_open()
             && (!active.audio.negotiated() || self.audio.negotiated())
             && active.audio_receipts().is_none_or(|old| {
-                let (old_mode, old_audio_lane) = old.selection();
+                let (old_mode, old_audio_lane) = old.required_selection();
                 old_mode == 0
                     || self.audio_receipts().is_some_and(|new| {
                         let (new_mode, new_audio_lane) = new.selection();
@@ -838,6 +838,16 @@ impl AudioReceipts {
             self.audio_channel
                 .upgrade()
                 .is_some_and(|channel| channel.ready_state() == RTCDataChannelState::Open),
+        )
+    }
+
+    // A failed old SCTP lane must not lower the capability required from its
+    // successor. Dispatch selection still checks actual current open state.
+    fn required_selection(&self) -> (u8, bool) {
+        receipt_transport(
+            self.mode.load(Ordering::Acquire),
+            self.audio_lane.load(Ordering::Acquire),
+            true,
         )
     }
 
@@ -2599,6 +2609,29 @@ pub(super) mod tests {
         assert_eq!(
             receipt_transport(4, opted_in.load(Ordering::Acquire), true),
             (4, true)
+        );
+    }
+
+    #[test]
+    fn retired_audio_lane_keeps_its_negotiated_standby_requirement() {
+        let old = AudioReceipts {
+            channel: Weak::new(),
+            mode: Arc::new(AtomicU8::new(9)),
+            audio_channel: Weak::new(),
+            audio_lane: Arc::new(AtomicBool::new(true)),
+            recovery: ReceiptRecoveryBudget::default(),
+        };
+        assert_eq!(old.selection(), (9, false), "no active audio dispatch");
+        assert_eq!(
+            old.required_selection(),
+            (9, true),
+            "no capability downgrade at swap"
+        );
+        old.audio_lane.store(false, Ordering::Release);
+        assert_eq!(
+            old.required_selection(),
+            (9, false),
+            "ordinary legacy selection unchanged"
         );
     }
 

@@ -168,10 +168,11 @@ def _parse_receipts(log):
         # negotiation fields or other arbitrary data from browser logs.
         safe=[]
         for row in rows:
-            if (not isinstance(row,dict) or type(row.get("version")) is not int or
-                    row["version"] not in (6,7,8,9) or row.get("lane") not in ("audio","control") or
-                    type(row.get("age_ms")) not in (int,float) or not math.isfinite(row["age_ms"]) or
-                    not 0<=row["age_ms"]<=1e9):
+            if (not isinstance(row,dict) or not {"version","lane","age_ms"}<=row.keys() or
+                    not (row["version"] is None or type(row["version"]) is int and 0<=row["version"]<=9) or
+                    row["lane"] not in (None,"audio","control","legacy") or
+                    not (row["age_ms"] is None or type(row["age_ms"]) in (int,float) and
+                         math.isfinite(row["age_ms"]) and 0<=row["age_ms"]<=1e9)):
                 return None
             safe.append({k:row[k] for k in ("version","lane","age_ms")})
         return safe

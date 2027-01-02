@@ -1528,5 +1528,26 @@ await check("R20 V8 exact downstream recovery is opt-in and cannot overwrite the
   }
 });
 
+await check("standby V9 capability resumes only exact acknowledged physical audio lane with new numeric baseline",async()=>{
+ for(const mode of ["exact","missing","stale-offer","wrong-lane"]){
+  const s=privateEndpoint("wifi"),c=s.c;
+  const legacy={readyState:"open",bufferedAmount:0,send(){}},audio={readyState:"open",ordered:false,bufferedAmount:0,send(){}},retired={...audio};
+  Object.assign(c,{TextEncoder,e2eeChannelV2:legacy,e2eeAudioChannel:audio,e2eeAudioSelected:true,e2eeAdapterReady:true,ucrNativeRtpMode:true,startWebRtc:{offerId:"new-offer"}});
+  if(mode!=="missing")c.peer.__ucrStandbyReceiptResume={version:9,offerId:mode==="stale-offer"?"old-offer":"new-offer",channel:mode==="wrong-lane"?retired:audio};
+  vm.runInNewContext(section("function readAscii(","function receiveE2eeChunk("),c);
+  c.ucrRtpReceipt(c.peer,s.now,false);
+  assert.equal(c.peer.__ucrReceipts.version,0,mode);assert.equal(c.peer.__ucrReceipts.last,null,mode);
+  function wire(serial=1,flag=0){const bytes=new Uint8Array(117);bytes.set(new TextEncoder().encode("UCRRTP09"));const v=new DataView(bytes.buffer);v.setUint32(8,serial);v.setUint32(12,100);v.setUint16(16,60);v.setBigUint64(18,1n);v.setBigUint64(26,1n);v.setUint8(109,flag);return bytes.buffer;}
+  c.ucrReceiveRtpReceipt(retired,wire());assert.equal(c.peer.__ucrReceipts.version,0,"retired lane");
+  c.ucrReceiveRtpReceipt(audio,wire(1,1));assert.equal(c.peer.__ucrReceipts.version,0,"malformed V9");
+  c.ucrReceiveRtpReceipt(audio,wire());
+  if(mode!=="exact"){assert.equal(c.peer.__ucrReceipts.version,0,mode);continue;}
+  assert.equal(c.peer.__ucrReceipts.version,9);assert.equal(c.peer.__ucrReceipts.serial,1);assert.equal(c.peer.__ucrReceipts.resumeVersion,null);assert.equal(c.peer.__ucrStandbyReceiptResume,null);
+  assert.equal(c.ucrRtpReceipt(c.peer,s.now,false)?.fast,undefined,"no inherited cadence or loss proof");
+  s.now+=250;c.ucrReceiveRtpReceipt(audio,wire(2));assert.equal(c.peer.__ucrReceipts.serial,2);
+  audio.readyState="closed";c.ucrRtpReceipt(c.peer,s.now,false);const replacement={...audio,readyState:"open"};c.e2eeAudioChannel=replacement;c.ucrRtpReceipt(c.peer,s.now,false);c.ucrReceiveRtpReceipt(replacement,wire());assert.notEqual(c.peer.__ucrReceipts.version,9,"replacement cannot reuse the capability");
+ }
+});
+
 if(failures.length){console.log("FAILED: "+failures.join(", "));process.exit(1);}
 console.log("netswitch r6 regression: all checks passed");

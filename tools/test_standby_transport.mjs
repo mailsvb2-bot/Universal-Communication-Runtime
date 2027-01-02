@@ -13,7 +13,7 @@ const good={ok:true,code:"webrtc_standby_acknowledged"};
 const offer={ok:true,code:"webrtc_standby_prepared",offer_id:second,sdp_type:"offer",sdp:"canonical offer",ice_servers:[]};
 const claims={tenant_id:"t",namespace_id:"n",call_id:"c",participant_kind:"HUMAN",participant_id:"p",device_id:"d",session_id:"s"};
 function fakeChannel(label){
-  return {label,readyState:"open",bufferedAmount:0,sent:[],close(){this.closed=true;},send(bytes){this.sent.push(new TextDecoder().decode(bytes));}};
+  return {label,ordered:label!==labels.audio,readyState:"open",bufferedAmount:0,sent:[],close(){this.closed=true;},send(bytes){this.sent.push(new TextDecoder().decode(bytes));}};
 }
 function fixture({requestHook,transformHook,requireAudio=true,requireReceipts=true}={}){
   const sandbox={TextEncoder,TextDecoder,ArrayBuffer,Uint8Array,setInterval:()=>1,clearInterval:()=>{}};
@@ -76,6 +76,10 @@ test("standby SDP, trickle and control preflight never replace old lease or expo
   assert.equal(await firstAttempt,"promoted");
   assert.equal(f.state.offerId,second);assert.equal(f.promoted.length,1);
   assert.equal(f.promoted[0].tracks[0].track,track);
+  assert.equal(f.promoted[0].receiptResume.version,9);
+  assert.equal(f.promoted[0].receiptResume.offerId,second);
+  assert.equal(f.promoted[0].receiptResume.channel,f.channels.audio);
+  assert.equal(Object.keys(f.promoted[0].receiptResume).length,3,"no old receipt observation crosses the swap");
   assert.equal(f.channels.audio.onmessage,null);
   assert.equal(f.pc.closed,undefined);
 });

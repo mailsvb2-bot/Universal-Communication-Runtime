@@ -1931,7 +1931,14 @@ function ucrReceiveRtpReceipt(channel,data){
   if(!state||(!adoptingAudio&&state.channel!==channel)||(channel!==e2eeChannelV2&&channel!==audio)||
      !sessionActive||!mediaActive||!ucrNativeRtpMode||!e2eeAdapterReady||restarting)return true;
   if(state.version>version)return true; // delayed fallback cannot downgrade negotiated evidence
-  if(version>=7&&(state.version<version-1||!state.requests?.[version]||typeof claims==="undefined"||!claims?.call_id?.startsWith("fp-m-")))return true; // explicit direct-call V7 opt-in only
+  // Ordinary peers still require every explicit schema upgrade. Only the
+  // exact acknowledged standby physical lease may resume the already proved
+  // V9 capability on its fresh audio lane; the first numeric sample must
+  // independently pass every wire check and establishes a new baseline.
+  const resumedV9=version===9&&state.resumeVersion===9&&state.version===0&&state.serial===null&&
+    channel===audio&&state.channel===audio&&audio?.ordered===false&&audio.readyState==="open";
+  if(version>=7&&(!resumedV9&&(state.version<version-1||!state.requests?.[version])||
+     typeof claims==="undefined"||!claims?.call_id?.startsWith("fp-m-")))return true;
   const wire=new DataView(data),serial=wire.getUint32(8),received=wire.getUint32(12);
   let generation=null,epoch=null,direction=null,merge=null,video=null,mixed=null,audioInterval=null,publisherMotion=null,downlinkRecovery=null,downlinkCongestion=null,proofOnly=false;
   if(version>=3){
@@ -2071,7 +2078,7 @@ function ucrReceiveRtpReceipt(channel,data){
   }
   const step=(serial-state.serial)>>>0;
   if(state.serial!==null&&(!step||step>=0x80000000))return true;
-  state.serial=serial;
+  state.serial=serial;state.resumeVersion=null;
   const now=Date.now(),prev=state.last;
   if(version>=9){
     state.downlinkCongestion=downlinkCongestion?{...downlinkCongestion,at:now}:null;
@@ -2290,13 +2297,24 @@ function ucrRtpReceipt(pc,now,reset){
   // Old servers and not-yet-negotiated peers keep the v2 path. Select
   // audio ONLY after actual V4+ delivery; return to legacy only if that
   // channel closed, not merely because the proof is momentarily absent.
-  const channel=pc.__ucrReceipts?.channel===audio&&audio?audio:legacy;
-  if(pc.__ucrReceipts?.channel!==channel)
+  const resume=pc.__ucrStandbyReceiptResume;
+  const resumeV9=resume?.version===9&&audio&&resume.channel===audio&&pc===peer&&
+    typeof startWebRtc!=="undefined"&&startWebRtc.offerId===resume.offerId&&direct;
+  const channel=(pc.__ucrReceipts?.channel===audio&&audio||resumeV9)?audio:legacy;
+  if(pc.__ucrReceipts?.channel!==channel){
     pc.__ucrReceipts={channel,version:0,serial:null,last:null,raw:null,fastWindows:[],motionWindows:[],motionHold:null,
+      resumeVersion:resumeV9?9:null,
       publisherGeneration:null,publisherEpoch:null,directional:null,directionWatermark:null,merge:null,mergeWatermark:null,eventProof:null,video:null,videoWatermark:null,
       audioCandidate:null,audioRequests:0,audioFailures:0,audioNextHintAt:0,
       mixed:null,audioInterval:null,audioIntervalWatermark:null,publisherMotion:null,downlinkRecovery:null,downlinkRecoveryWatermark:null,downlinkCongestion:null,
       requests:[0,0,0,0,0,0,0,0,0,0],nextHintAt:[0,0,0,0,0,0,0,0,0,0],sendFailures:0,nextRequestAt:0};
+    // Capability-only handoff is one-shot. A closed/replaced lane cannot
+    // subsequently reuse it or inherit the previous physical observations.
+    // The preflight actually sent UCRMON09; preserve that explicit request
+    // marker for subsequent V9 samples as well as the first baseline.
+    if(resumeV9)pc.__ucrReceipts.requests[9]=1;
+    if(resumeV9||resume&&audio)pc.__ucrStandbyReceiptResume=null;
+  }
   const state=pc.__ucrReceipts;
   if(state.audioCandidate!==audio){
     state.audioCandidate=audio;state.audioRequests=0;state.audioFailures=0;state.audioNextHintAt=0;

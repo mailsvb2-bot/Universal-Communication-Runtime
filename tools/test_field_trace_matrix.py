@@ -98,6 +98,11 @@ class MatrixContract(unittest.TestCase):
     def test_real_log_gate_parsers_have_strict_v9_and_impairment_shape(self):
         proof="receipt_dispatch_proof="+json.dumps([{"version":9,"lane":"audio","age_ms":100}]*2)
         self.assertTrue(numeric_receipt_v9(proof))
+        from tools.field_trace.matrix import _parse_receipts
+        failed=[{"version":0,"lane":"legacy","age_ms":None},{"version":9,"lane":"audio","age_ms":120}]
+        diagnostic="receipt_dispatch_proof="+json.dumps(failed)
+        self.assertEqual(_parse_receipts(diagnostic),failed)
+        self.assertFalse(numeric_receipt_v9(diagnostic))
         for bad in (proof+"\n"+proof,proof.replace('"version": 9','"version": 8'),proof.replace('"age_ms": 100','"age_ms": 1501'),""):
             self.assertFalse(numeric_receipt_v9(bad))
         lines="\n".join(f"switched={turn} selected_relay={pair}" for turn,pair in zip(expected_switches("relay-variable-a"),[["udp","udp"],["tcp","udp"],["tls","udp"],["udp","udp"]],strict=True))

@@ -87,7 +87,8 @@
         ["connected","completed"].includes(pc.iceConnectionState)&&
         channels.get(labels.control)?.readyState==="open"&&
         (!requiredAudio||audioConfirmed&&channels.get(labels.audio)?.readyState==="open")&&
-        (!requiredReceipts||receiptHintSent&&channels.get(labels.unordered)?.readyState==="open");
+        (!requiredReceipts||receiptHintSent&&channels.get(labels.unordered)?.readyState==="open"&&
+          channels.get(labels.audio)?.readyState==="open"&&channels.get(labels.audio)?.ordered===false);
     }
     async function prepare(){
       try{
@@ -198,7 +199,12 @@
       // channel or track callback may run against the new global owner.
       for(const channel of channels.values())channel.onopen=channel.onmessage=null;
       pc.onicecandidate=pc.ondatachannel=pc.ontrack=pc.onconnectionstatechange=null;
-      await onPromoted({pc,config,offer,successor,channels,tracks:[...tracks.values()],queued});
+      // The exact server ACK guarantees that the negotiated V9 capability
+      // and the unordered audio receipt lane survived this physical swap.
+      // This carries no numeric observation or preflight message forward.
+      const receiptResume=requiredReceipts&&receiptHintSent?Object.freeze({version:9,
+        offerId:offer.offer_id,channel:channels.get(labels.audio)}):null;
+      await onPromoted({pc,config,offer,successor,channels,tracks:[...tracks.values()],queued,receiptResume});
       diagnostic("standby-promoted");
       return "promoted";
     }
@@ -224,7 +230,9 @@ function ucrPreflightTransportHint(){
      !claims?.call_id?.startsWith("fp-m-")||restarting||startWebRtc.negotiation||
      !startWebRtc.offerOwner||startWebRtc.standbyOwner||old.__ucrStandbyFlight||
      screenStream?.getVideoTracks().some(track=>track.readyState==="live")||
-     !mediaArbiter?.hasFreshAuthenticatedMedia(old))return false;
+     !mediaArbiter?.hasFreshAuthenticatedMedia(old)||old.__ucrReceipts?.version!==9||
+     !e2eeAudioChannel||old.__ucrReceipts.channel!==e2eeAudioChannel||
+     !old.__ucrReceipts.last||Date.now()<old.__ucrReceipts.last.at||Date.now()-old.__ucrReceipts.last.at>1500)return false;
   const generation=mediaCaptureGeneration,sessionGeneration=sessionLifecycleGeneration;
   const mode=ui.joinedPrivacyMode??ui.privacyMode.value;
   const samePolicy=["audio","camera","screen"].map(kind=>[kind,policyAllows(kind)]);
@@ -236,7 +244,7 @@ function ucrPreflightTransportHint(){
     state:startWebRtc,lease:UcrTransportLegOwner,current,
     request:async(payload,bearer)=>(await api("/v1/realtime/webrtc/standby",payload,undefined,false,bearer)).json(),
     labels:{control:E2EE_CHANNEL_LABEL,audio:E2EE_AUDIO_CHANNEL_LABEL,unordered:E2EE_UNORDERED_CHANNEL_LABEL},
-    requiredAudio:!!e2eeAudioSelected,requiredReceipts:!!old.__ucrReceipts?.version,
+    requiredAudio:!!e2eeAudioSelected,requiredReceipts:true,
     buildPeer:async offer=>{
       if(!ucrOfferUsesNativeRtp(offer.sdp))throw Error("Standby requires native encrypted RTP");
       const config=rtcNetworkConfiguration(offer.ice_servers||[],mode);
@@ -296,7 +304,7 @@ function ucrPreflightTransportHint(){
 }
 
 async function ucrCommitStandbyPeer(old,prepared,{generation,sessionGeneration,mode}){
-  const {pc,config,offer,successor,channels,tracks,queued}=prepared;
+  const {pc,config,offer,successor,channels,tracks,queued,receiptResume}=prepared;
   const ensure=()=>{
     if(peer!==pc||generation!==mediaCaptureGeneration||sessionGeneration!==sessionLifecycleGeneration||
        !sessionActive||!mediaActive||startWebRtc.offerOwner?.offerId!==successor.offerId)
@@ -317,6 +325,7 @@ async function ucrCommitStandbyPeer(old,prepared,{generation,sessionGeneration,m
   // Only here the exact new lease becomes the active UI and E2EE owner.
   // Existing captured tracks, signer and MLS exporter remain installed.
   peer=pc;pc.__ucrStandbyAwaitingMedia=true;remoteStream=new MediaStream();ui.remoteVideo.srcObject=remoteStream;
+  pc.__ucrStandbyReceiptResume=receiptResume;
   try{
     ucrAttachIceGatherDiagnostics(pc,config,mode);ucrInstallPathStats(pc);
     ucrBindActivePeerHandlers(pc,{generation,mode,rtcConfig:config,startingClaims:successor.claims,

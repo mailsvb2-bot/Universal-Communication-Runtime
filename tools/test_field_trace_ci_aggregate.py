@@ -51,20 +51,22 @@ class FieldTraceCiAggregateTest(unittest.TestCase):
         self.assertEqual(triggers["push"]["branches"],["diagnostics/**"])
         job=workflow["jobs"]["trace-shard"]
         expression=job["strategy"]["matrix"]["shard"]
-        # Exactly one named troubleshooting branch gets one profile. The
-        # complete SHARDS inventory and aggregate remain mandatory elsewhere.
-        prefix="${{ fromJSON(github.ref == 'refs/heads/diagnostics/udp-5-180-20270101' && '[\"udp-5-180-2\"]' || '"
+        # Only the two exact named troubleshooting branches get one profile.
+        # The complete SHARDS inventory and aggregate remain mandatory elsewhere.
+        prefix="${{ fromJSON(github.ref == 'refs/heads/diagnostics/udp-5-180-20270101' && '[\"udp-5-180-2\"]' || github.ref == 'refs/heads/diagnostics/standby-recovery-20270102' && '[\"standby\"]' || '"
         self.assertTrue(expression.startswith(prefix))
         self.assertTrue(expression.endswith("') }}"))
         self.assertCountEqual(json.loads(expression[len(prefix):-len("') }}")]),SHARDS)
-        self.assertEqual(workflow["jobs"]["aggregate"]["if"],"always() && github.ref != 'refs/heads/diagnostics/udp-5-180-20270101'")
+        self.assertEqual(workflow["jobs"]["aggregate"]["if"],"always() && github.ref != 'refs/heads/diagnostics/udp-5-180-20270101' && github.ref != 'refs/heads/diagnostics/standby-recovery-20270102'")
         uploads=[s for s in job["steps"] if "actions/upload-artifact@" in s.get("uses","")]
-        self.assertEqual(len(uploads),3)
-        normal,target,warm=uploads
-        self.assertEqual(normal["if"],"always() && matrix.shard != 'udp-5-180-2'")
+        self.assertEqual(len(uploads),4)
+        normal,target,standby,warm=uploads
+        self.assertEqual(normal["if"],"always() && matrix.shard != 'udp-5-180-2' && matrix.shard != 'standby'")
         self.assertEqual(normal["with"]["path"],"${{ runner.temp }}/trace-${{ matrix.shard }}/matrix.json")
         self.assertEqual(target["if"],"always() && matrix.shard == 'udp-5-180-2'")
         self.assertEqual(set(target["with"]["path"].splitlines()),{f"${{{{ runner.temp }}}}/trace-udp-5-180-2/{name}" for name in ("target.json","case/qoe.json","case/observations.json","case/review.json")})
+        self.assertEqual(standby["if"],"always() && matrix.shard == 'standby'")
+        self.assertEqual(set(standby["with"]["path"].splitlines()),{f"${{{{ runner.temp }}}}/trace-standby/{name}" for name in ("standby.json","case/qoe.json","case/observations.json","case/review.json")})
         self.assertEqual(warm["if"],"always() && !cancelled() && steps.warm_probe.outcome == 'success' && matrix.shard == 'udp-5-180-2' && github.ref == 'refs/heads/diagnostics/udp-5-180-20270101'")
         probe=next(s for s in job["steps"] if s.get("id")=="warm_probe")
         self.assertIn("steps.prepare_local_probe.outcome == 'success'",probe["if"])
