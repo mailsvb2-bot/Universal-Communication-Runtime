@@ -522,7 +522,8 @@ def fixture_trial(label, log, exit_code, sha):
         error = "incomplete_numeric_evidence"
     status = "failed" if exit_code != 0 else "incomplete" if error else "passed"
     cause = ("recovery_timeout" if "media_recovery_timeout=" in log else
-             "continuity_failure" if re.search(r"(?:udp_camera_failure|media_continuity_failure)=", log) else "fixture_failed")
+             "continuity_failure" if re.search(r"(?:udp_camera_failure|media_continuity_failure)=", log) else
+             "standby_transition_limit" if "standby_transition_limit=" in log else "fixture_failed")
     return {"schema": "r15-fixture-trial-v1", "sha": _sha(sha), "profile": label,
             "source": "synthetic_loopback_chromium", "outcome": status,
             "quality_profile":fixture_profile(label),

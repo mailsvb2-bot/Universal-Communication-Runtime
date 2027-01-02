@@ -2434,6 +2434,27 @@ async fn proactive_video_requires_eligible_vp8_and_recent_restart() {
     let mut frame = vec![1; 951];
     frame[0] = 0x10;
     assert!(!protect(video, &frame[..750], 1000));
+    // Fresh exact standby promotion is the same bounded receiver recovery
+    // episode for OPTIONAL video copies, not a synthetic ICE restart.
+    subscriber
+        .promoted_standby_at_ms
+        .store(1000, Ordering::Relaxed);
+    assert!(!protect(video, &frame[..750], 999));
+    assert!(protect(video, &frame[..750], 1000));
+    assert!(protect(video, &frame[..750], 7000));
+    assert!(!protect(video, &frame[..750], 7001));
+    assert!(!protect(RtpRouteKind::Audio, &frame[..750], 1000));
+    assert!(!protect(RtpRouteKind::Screen, &frame[..750], 1000));
+    assert_eq!(subscriber.last_ice_restart_ms.load(Ordering::Relaxed), 0);
+    subscriber
+        .promoted_standby_at_ms
+        .store(0, Ordering::Relaxed);
+    // Promotion of the publisher alone does not duplicate downlink video
+    // toward an otherwise healthy unchanged recipient.
+    publisher
+        .promoted_standby_at_ms
+        .store(1000, Ordering::Relaxed);
+    assert!(!protect(video, &frame[..750], 1000));
     subscriber
         .last_ice_restart_ms
         .store(1000, Ordering::Relaxed);
@@ -5383,4 +5404,96 @@ fn unrouted_without_or_with_revoked_snapshot() {
     set_rtp_routes(&id, None, None, None, None);
     assert!(resolve_routes(&id, RtpRouteKind::Audio).is_empty());
     assert!(resolve_routes(&id, RtpRouteKind::Video).is_empty());
+}
+
+#[tokio::test]
+async fn canonical_membership_revision_refreshes_current_replacement_without_waiting_for_poll() {
+    let source = SessionId::from_opaque(ucr_model::OpaqueId::new("revision-source").unwrap());
+    let target = SessionId::from_opaque(ucr_model::OpaqueId::new("revision-target").unwrap());
+    let src = key(&source);
+    let dst = key(&target);
+    let publisher = Arc::new(RtpEndpoint::new(Weak::new()));
+    let old = Arc::new(RtpEndpoint::new(Weak::new()));
+    let replacement = Arc::new(RtpEndpoint::new(Weak::new()));
+    let unrelated = Arc::new(RtpEndpoint::new(Weak::new()));
+    {
+        let mut hub = HUB.lock().unwrap();
+        hub.insert(src.clone(), publisher.clone());
+        hub.insert(dst.clone(), old.clone());
+        hub.insert("revision-unrelated".into(), unrelated.clone());
+    }
+    let publish = || {
+        set_rtp_routes(
+            &source,
+            Some(vec![target.clone()]),
+            Some(vec![target.clone()]),
+            None,
+            Some(Arc::new(|_| true)),
+        )
+    };
+    publish();
+    let revision = publisher.route_revision.load(Ordering::Acquire);
+    assert!(revision > 0);
+    let refreshed = Some(Instant::now());
+    let cached = resolve_routes(&source, RtpRouteKind::Audio);
+    assert_eq!(cached.len(), 1);
+    assert!(Arc::ptr_eq(&cached[0].1, &old));
+    publish();
+    assert_eq!(
+        publisher.route_revision.load(Ordering::Acquire),
+        revision,
+        "an unchanged authority heartbeat must not churn cached routes"
+    );
+    assert!(!route_cache_refresh_due(refreshed, revision, revision));
+    {
+        let mut hub = HUB.lock().unwrap();
+        invalidate_routes(&dst);
+        hub.insert(dst.clone(), replacement.clone());
+    }
+    let revoked = publisher.route_revision.load(Ordering::Acquire);
+    assert!(revoked > revision);
+    assert!(route_cache_refresh_due(refreshed, revision, revoked));
+    assert!(!route_allowed(
+        &src,
+        &publisher,
+        &dst,
+        &old,
+        RtpRouteKind::Audio
+    ));
+    assert!(!route_allowed(
+        &src,
+        &publisher,
+        &dst,
+        &replacement,
+        RtpRouteKind::Audio
+    ));
+    publish();
+    let current = publisher.route_revision.load(Ordering::Acquire);
+    assert!(current > revoked);
+    assert!(route_cache_refresh_due(refreshed, revision, current));
+    let fresh = refresh_track_routes(&source, &src, &publisher, RtpRouteKind::Audio, &cached);
+    assert_eq!(fresh.len(), 1);
+    assert!(Arc::ptr_eq(&fresh[0].1, &replacement));
+    assert!(route_allowed(
+        &src,
+        &publisher,
+        &dst,
+        &replacement,
+        RtpRouteKind::Audio
+    ));
+    assert!(!route_allowed(
+        &src,
+        &publisher,
+        &dst,
+        &old,
+        RtpRouteKind::Audio
+    ));
+    assert_eq!(unrelated.route_revision.load(Ordering::Acquire), 0);
+    {
+        let mut hub = HUB.lock().unwrap();
+        invalidate_routes(&src);
+        hub.remove(&src);
+        hub.remove(&dst);
+        hub.remove("revision-unrelated");
+    }
 }

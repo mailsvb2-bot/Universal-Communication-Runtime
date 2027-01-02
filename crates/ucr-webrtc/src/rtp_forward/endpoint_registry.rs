@@ -1,7 +1,7 @@
 //! Canonical forwarding endpoint admission and revocation for the RTP hub.
 //! No second transport may replace an admitted peer by implicit insertion.
 use super::{
-    ROUTES, RTP_MAX_SESSIONS, RouteSnapshot, RtpEndpoint, RtpRouteKind, request_keyframe,
+    ROUTES, RTP_MAX_SESSIONS, RouteSnapshot, RtpEndpoint, RtpRouteKind, now_ms, request_keyframe,
     route_allowed,
 };
 use crate::transport_leg::{TransportIngressAuthority, TransportIngressPhase};
@@ -160,7 +160,9 @@ fn replace_admitted_endpoint(
         return Err(webrtc::Error::ErrConnectionClosed);
     }
     invalidate_routes(id);
-    replacement.promoted_standby.store(true, Ordering::Relaxed);
+    replacement
+        .promoted_standby_at_ms
+        .store(now_ms().max(1), Ordering::Relaxed);
     hub.insert(id.to_owned(), Arc::clone(replacement));
     Ok(())
 }
@@ -187,7 +189,7 @@ pub(super) fn promoted_visual_routes(
     let Some(publisher) = next.publisher.upgrade() else {
         return Vec::new();
     };
-    let promoted_publisher = publisher.promoted_standby.load(Ordering::Relaxed);
+    let promoted_publisher = publisher.promoted_standby_at_ms.load(Ordering::Relaxed) != 0;
     let previous = old.filter(|old| old.publisher.ptr_eq(&next.publisher) && old.charge.is_some());
     let mut references = Vec::new();
     for (kind, targets) in [
@@ -208,7 +210,8 @@ pub(super) fn promoted_visual_routes(
             let Some(recipient) = target.upgrade() else {
                 continue;
             };
-            if !promoted_publisher && !recipient.promoted_standby.load(Ordering::Relaxed) {
+            if !promoted_publisher && recipient.promoted_standby_at_ms.load(Ordering::Relaxed) == 0
+            {
                 continue;
             }
             if old_targets.is_some_and(|targets| {
@@ -277,11 +280,11 @@ pub(crate) fn retire_rtp_peer(id: &str, peer: &RTCPeerConnection) {
 // Called with HUB locked, in the same lock order as set_rtp_routes.
 pub(super) fn invalidate_routes(id: &str) {
     if let Ok(mut routes) = ROUTES.lock() {
-        routes.remove(id);
+        if let Some(snapshot) = routes.remove(id) {
+            snapshot.announce_membership_change();
+        }
         for snapshot in routes.values_mut() {
-            snapshot.audio.retain(|(target, _)| target != id);
-            snapshot.video.retain(|(target, _)| target != id);
-            snapshot.screen.retain(|(target, _)| target != id);
+            snapshot.invalidate_target(id);
         }
     }
 }
@@ -372,7 +375,9 @@ mod tests {
             promoted_visual_routes(None, &original).is_empty(),
             "ordinary initial route unchanged"
         );
-        replacement.promoted_standby.store(true, Ordering::Relaxed);
+        replacement
+            .promoted_standby_at_ms
+            .store(1, Ordering::Relaxed);
         let next = publish(&source, &replacement, true, false, true);
         let hints = promoted_visual_routes(Some(&original), &next);
         assert_eq!(hints.len(), 1);

@@ -36,7 +36,7 @@ class SfuTraceTest(unittest.TestCase):
             file,line = (HISTORY,2) if event == "RepairWrite" else (MOD,2*(mod_events.index(event)+1))
             rows.append(f"{len(rows)+1}\t{t}\t{event}\tcrates/ucr-webrtc/{file}:{line}:{COL}\t{a}\t{b}\t{c}\t{ra}\t{rb}\n")
         add(0,"FixtureLink",0,0,0,7,0); add(1,"FixtureLink",1,0,0,9,0)
-        add(50,"FixturePhase",0,0,0,0,0); add(90,"FixturePhase",0,1,0,0,0)
+        add(50,"FixturePhase",1,0,0,0,0); add(90,"FixturePhase",1,1,0,0,0)
         add(100,"Ingress",1,200,1,7,0); add(400,"Ingress",1,200,1,7,0)
         add(200,"Ingress",1,200,1,7,0); add(250,"Ingress",1,0,1,7,0); add(300,"Ingress",1,200,0,7,0)
         add(110,"Egress",1,1,0,7,9); add(420,"Egress",1,1,0,7,9)
@@ -45,7 +45,7 @@ class SfuTraceTest(unittest.TestCase):
         add(230,"RepairWrite",1,0,0,7,9); add(190,"Egress",1,1,0,9,7)
         add(180,"Egress",0,1,0,7,9); add(310,"PliOutcome",1,2,0,7,0)
         add(330,"PliOutcome",1,3,0,7,0); add(350,"Pacing",1,40000,0,7,0)
-        add(300,"FixturePhase",0,2,0,0,0)
+        add(300,"FixturePhase",1,2,0,0,0)
         trace = HEADER+"".join(rows)+f"# end attempted={len(rows)} dropped=0 limit=250000\n"
         summary=validate(iter(io.StringIO(trace)),HEAD,BLOBS,source)["cameraPacketCadence"]
         self.assertFalse(summary["frameProvenance"])
@@ -62,6 +62,10 @@ class SfuTraceTest(unittest.TestCase):
         self.assertEqual(leg["repairFailed"],1)
         self.assertEqual(reverse["ordinaryEgress"]["count"],1)
         self.assertIsNone(reverse["ordinaryEgress"]["maxGapUs"])
+        (switch,)=summary["transitionWindows"]
+        self.assertEqual((switch["turn"],switch["startUs"],switch["endUs"]),(1,50,420))
+        self.assertEqual(switch["publishers"][0]["pli"]["events"],[{"offsetUs":260,"outcome":2},{"offsetUs":280,"outcome":3}])
+        self.assertFalse(switch["frameProvenance"])
         window=summary["failureWindow"]
         self.assertEqual(window["phase"],"stable-observation")
         self.assertEqual(window["markerUs"],300)

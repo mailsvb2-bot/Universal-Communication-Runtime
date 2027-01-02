@@ -1573,6 +1573,7 @@ def run():
                 page.evaluate("globalThis.__ucrFieldTrace.stop()")
             page.evaluate("handover.close()")
         if standby_gap_failure is not None:
+            write_failure_evidence("standby_transition_limit=", {"limit_ms_exclusive": 500, "directions": standby_gap_failure})
             raise AssertionError(f"standby did not meet <500ms actual media gap: {standby_gap_failure}")
 
 

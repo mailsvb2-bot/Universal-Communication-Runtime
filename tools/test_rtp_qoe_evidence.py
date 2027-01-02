@@ -174,6 +174,13 @@ class FixtureEvidence(unittest.TestCase):
             log = fixture_log().replace("3900", bad)
             self.assertEqual(fixture_trial("udp-default", log, 0, CANDIDATE)["outcome"], "incomplete")
 
+    def test_standby_transition_limit_survives_successful_steady_observation(self):
+        log = fixture_log()+"\nstandby_transition_limit="+json.dumps({"limit_ms_exclusive":500,"directions":[{"observed_camera_gap_ms":501}]})
+        result=fixture_trial("udp-default",log,1,CANDIDATE)
+        self.assertEqual(result["reason_code"],"standby_transition_limit")
+        self.assertEqual(result["outcome"],"failed")
+        self.assertEqual(len(result["completed_turns"]),2)
+
     def test_failed_or_incomplete_browser_trial_not_a_pass(self):
         self.assertEqual(fixture_trial("udp-default", fixture_log(), 1, CANDIDATE)["outcome"], "failed")
         self.assertEqual(fixture_trial("udp-default", fixture_log(1), 0, CANDIDATE)["outcome"], "incomplete")

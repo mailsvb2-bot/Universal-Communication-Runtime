@@ -100,6 +100,9 @@ const RTP_LOSS_RELAY_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 const RTP_SPEECH_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const RTP_VISUAL_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 const RTP_VISUAL_REPAIR_BATCH_TIMEOUT: Duration = Duration::from_millis(100);
+// The existing optional visual recovery window, shared by physical route
+// replacement and same-peer ICE restart.
+const RTP_VISUAL_RECOVERY_PROTECTION_MS: u64 = 6_000;
 /// A trial TWCC repair is optional traffic. At most five packets/s and
 /// one 20ms local write; never spend on voice already 200ms old.
 const RTP_SPEECH_REPAIR_MAX_AGE_MS: u64 = 200;
@@ -180,6 +183,43 @@ struct RouteSnapshot {
     screen: Vec<(String, Weak<RtpEndpoint>)>,
 }
 
+impl RouteSnapshot {
+    fn same_forwarding_membership(&self, other: &Self) -> bool {
+        let same_targets = |old: &[(String, Weak<RtpEndpoint>)],
+                            new: &[(String, Weak<RtpEndpoint>)]| {
+            old.len() == new.len()
+                && old
+                    .iter()
+                    .zip(new)
+                    .all(|((old_id, old_peer), (new_id, new_peer))| {
+                        old_id == new_id && old_peer.ptr_eq(new_peer)
+                    })
+        };
+        self.publisher.ptr_eq(&other.publisher)
+            && self.denied == other.denied
+            && self.charge.is_some() == other.charge.is_some()
+            && same_targets(&self.audio, &other.audio)
+            && same_targets(&self.video, &other.video)
+            && same_targets(&self.screen, &other.screen)
+    }
+
+    fn announce_membership_change(&self) {
+        if let Some(owner) = self.publisher.upgrade() {
+            owner.route_revision.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn invalidate_target(&mut self, id: &str) {
+        let previous = [self.audio.len(), self.video.len(), self.screen.len()];
+        self.audio.retain(|(target, _)| target != id);
+        self.video.retain(|(target, _)| target != id);
+        self.screen.retain(|(target, _)| target != id);
+        if previous != [self.audio.len(), self.video.len(), self.screen.len()] {
+            self.announce_membership_change();
+        }
+    }
+}
+
 /// Canonical routing decisions pushed by the runtime authority task. The
 /// media path never calls back into Call/Device/store code (no lock or
 /// blocking database access on the peer-engine runtime).
@@ -246,7 +286,13 @@ pub fn set_rtp_routes(
     let publisher = snapshot.publisher.clone();
     if let Ok(mut routes) = ROUTES.lock() {
         if routes.len() >= RTP_MAX_SESSIONS {
-            routes.retain(|_, snapshot| snapshot.at.elapsed() < RTP_ROUTE_MAX_AGE);
+            routes.retain(|_, snapshot| {
+                let current = !route_snapshot_expired(snapshot.at.elapsed());
+                if !current {
+                    snapshot.announce_membership_change();
+                }
+                current
+            });
         }
         if routes.len() < RTP_MAX_SESSIONS || routes.contains_key(&publisher_key) {
             if let Some(previous) = routes.get(&publisher_key)
@@ -262,8 +308,18 @@ pub fn set_rtp_routes(
                     RTP_ROUTE_PUBLISH_EXPIRED.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            let changed = routes.get(&publisher_key).is_none_or(|previous| {
+                route_snapshot_expired(previous.at.elapsed())
+                    || !previous.same_forwarding_membership(&snapshot)
+            });
             references = promoted_visual_routes(routes.get(&publisher_key), &snapshot);
             routes.insert(publisher_key.clone(), snapshot);
+            // Publish the exact canonical membership first, then wake only
+            // this publisher's cached media readers. No global invalidation
+            // or per-packet policy lookup is introduced.
+            if changed {
+                owner.route_revision.fetch_add(1, Ordering::Release);
+            }
         }
     }
     drop(hub);
@@ -742,8 +798,11 @@ struct RtpEndpoint {
     audio_direction_ready: AtomicBool,
     // Accessed under HUB alongside the identity and current route snapshot.
     failed: AtomicBool,
+    // Canonical route publication wakes this exact publisher's cached
+    // audio/video/screen readers; it conveys no forwarding permission.
+    route_revision: AtomicU64,
     // Only the exact standby registry swap sets this quality hint, not admission.
-    promoted_standby: AtomicBool,
+    promoted_standby_at_ms: AtomicU64,
     transport_generation: AtomicU64,
     last_ice_restart_ms: AtomicU64,
     // Feedback evidence expires on every successful ICE restart, even if
@@ -1609,6 +1668,14 @@ async fn forward_bound_packet(
     }
 }
 
+fn route_cache_refresh_due(
+    last: Option<Instant>,
+    sampled_revision: u64,
+    current_revision: u64,
+) -> bool {
+    sampled_revision != current_revision || last.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH)
+}
+
 async fn forward_track(
     track: Arc<TrackRemote>,
     kind: RtpRouteKind,
@@ -1621,6 +1688,7 @@ async fn forward_track(
     let stream_revision = feedback.bind(track.ssrc());
     let mut routes: Vec<(String, Arc<RtpEndpoint>)> = Vec::new();
     let mut refreshed: Option<Instant> = None;
+    let mut refreshed_revision = 0;
     let mut sequence = PublisherSequence::default();
     let mut pacer = KeyframePacer::default();
     let layer_id = negotiated_temporal_extension(&track);
@@ -1666,7 +1734,12 @@ async fn forward_track(
         if kind == RtpRouteKind::Video {
             own.attach_publisher_video_nack(track.ssrc());
         }
-        if refreshed.is_none_or(|at| at.elapsed() >= RTP_ROUTE_REFRESH) {
+        // A newly authorized receiver must not wait for the periodic
+        // refresh. Observe the revision BEFORE reading membership: if a
+        // publication races this snapshot, the next packet refreshes again.
+        // Every packet still checks the exact route and current quota.
+        let route_revision = own.route_revision.load(Ordering::Acquire);
+        if route_cache_refresh_due(refreshed, refreshed_revision, route_revision) {
             let next = refresh_track_routes(&source, &source_id, &own, kind, &routes);
             routes = next;
             #[cfg(feature = "field-trace")]
@@ -1675,6 +1748,7 @@ async fn forward_track(
                 empty_reason = empty_route_reason(&source_id, &own, kind);
             }
             refreshed = Some(Instant::now());
+            refreshed_revision = route_revision;
         }
         if routes.is_empty() {
             flow.record_drop(empty_reason);
@@ -1761,8 +1835,21 @@ fn should_proactively_protect_video(
     {
         return false;
     }
-    let last = recipient.1.last_ice_restart_ms.load(Ordering::Relaxed);
-    (last > 0 && now.checked_sub(last).is_some_and(|age| age <= 6_000))
+    // A promoted receiver is a fresh physical decoder, not an ICE
+    // restart. Share the existing bounded protection owner, without
+    // manufacturing old restart/numbering/feedback-epoch evidence.
+    let recent_recovery = [
+        recipient.1.last_ice_restart_ms.load(Ordering::Relaxed),
+        recipient.1.promoted_standby_at_ms.load(Ordering::Relaxed),
+    ]
+    .into_iter()
+    .any(|at| {
+        at > 0
+            && now
+                .checked_sub(at)
+                .is_some_and(|age| age <= RTP_VISUAL_RECOVERY_PROTECTION_MS)
+    });
+    recent_recovery
         || subscriber_loss_at_least(source, recipient, RtpRouteKind::Video, 5, now)
         || subscriber_loss_at_least(source, recipient, RtpRouteKind::Audio, 8, now)
 }
@@ -2058,7 +2145,8 @@ impl RtpEndpoint {
             dtls_ready: AtomicBool::new(false),
             audio_direction_ready: AtomicBool::new(false),
             failed: AtomicBool::new(false),
-            promoted_standby: AtomicBool::new(false),
+            route_revision: AtomicU64::new(0),
+            promoted_standby_at_ms: AtomicU64::new(0),
             transport_generation: AtomicU64::new(0),
             last_ice_restart_ms: AtomicU64::new(0),
             feedback_epoch: AtomicU64::new(0),

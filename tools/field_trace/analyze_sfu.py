@@ -85,6 +85,7 @@ def validate(lines, head, blobs, source):
     video_egress_failures = collections.Counter()
     video_repair_failures = collections.Counter()
     video_pli = collections.defaultdict(collections.Counter)
+    video_pli_at = collections.defaultdict(list)
     video_pacing = collections.defaultdict(lambda: {"count": 0, "maxWaitUs": 0})
     seen = set()
     elapsed_max = 0
@@ -153,6 +154,7 @@ def validate(lines, head, blobs, source):
                     failures[leg] += 1
             elif event == "PliOutcome":
                 video_pli[route_a][b] += 1
+                video_pli_at[route_a].append((elapsed,b))
             elif event == "Pacing":
                 video_pacing[route_a]["count"] += 1
                 video_pacing[route_a]["maxWaitUs"] = max(video_pacing[route_a]["maxWaitUs"], b)
@@ -206,6 +208,29 @@ def validate(lines, head, blobs, source):
         verified = fixture_phases.get((turn,1))
         if start is None or start > at or (phase == 2 and verified is not None and verified > at):
             raise ValueError("out-of-order fixture phase")
+    # Report the first two seconds of every actual switch on the SFU clock,
+    # including when the steady window later succeeds. This reuses the
+    # already recorded anonymous observations; no new packet/frame IDs.
+    transition_windows = []
+    for (turn,phase),start in sorted(fixture_phases.items()):
+        if turn == 0 or phase != 0:
+            continue
+        next_start = min((value for (other,p),value in fixture_phases.items() if p == 0 and other > turn),default=elapsed_max)
+        end = min(start+2_000_000,next_start,elapsed_max)
+        def within_switch(values):
+            return _packet_cadence([t for t in values if start <= t <= end])
+        def pli_timeline(ordinal):
+            rows=sorted((t,reason) for t,reason in video_pli_at[ordinal] if start <= t <= end)
+            return {"count":len(rows),"omitted":max(0,len(rows)-16),
+                    "events":[{"offsetUs":t-start,"outcome":reason} for t,reason in rows[:16]]}
+        transition_windows.append({"turn":turn,"startUs":start,"endUs":end,
+            "verifiedUs":fixture_phases.get((turn,1)),"frameProvenance":False,
+            "publishers":[{"ordinal":a,"fixtureSide":fixture_side(a),"currentIngress":within_switch(video_ingress[a]),
+                           "pli":pli_timeline(a)} for a in video_sources],
+            "legs":[{"from":a,"to":b,"publisherSide":fixture_side(a),"receiverSide":fixture_side(b),
+                     "ordinaryEgress":within_switch(video_egress[(a,b)]),"repairEgress":within_switch(video_repair[(a,b)])}
+                    for a,b in video_legs]})
+    camera_packets["transitionWindows"] = transition_windows
     if failures:
         turn,at = failures[0]
         if any(other > turn for other,_ in fixture_phases):
