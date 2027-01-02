@@ -234,31 +234,39 @@ test("native transform notifies only current authenticated camera frames, never 
       negotiationGeneration:1n,cryptoEpoch:1n,cryptoStateRef:"fixture-state",cryptoSuite:"ucr.v1",headerVersion:frame.videoSourceKind==="screen_share"?2:1,mediaKind:frame.mediaKind,videoSourceKind:frame.videoSourceKind??null,sequence:1n,mediaTimestamp:1n,keyframe:frame.keyframe},
       nonce:new Uint8Array(24).fill(3),ciphertext:Uint8Array.of(7,8,9),sourceSignature:{keyId:"fixture-key",algorithmId:"ed25519",algorithmVersion:1,signature:new Uint8Array(64).fill(5)}}});},
     async openFromNativeRtp(){await openHook?.();return plain;}};}
-  for(const mode of ["key","delta","observer-failure","screen","rejected","retired","route-change"]){
-    let owner,scope=0;const endpoint=fixtureEndpoint(mode==="retired"?()=>{owner=null;}:mode==="route-change"?()=>{scope++;}:null);owner=endpoint;
-    const type=mode==="delta"?"delta":"key",route=mode==="screen"?"screen":"video";
+  for(const mode of ["key","delta","observer-failure","screen","rejected","retired","route-change","audio","audio-retired","audio-route-change"]){
+    let owner,scope=0;const endpoint=fixtureEndpoint(mode.endsWith("retired")?()=>{owner=null;}:mode.endsWith("route-change")?()=>{scope++;}:null);owner=endpoint;
+    const audio=mode.startsWith("audio");
+    const type=mode==="delta"||audio?"delta":"key",route=audio?"audio":mode==="screen"?"screen":"video";
     const frame={data:new Uint8Array(16).fill(42).buffer,type,timestamp:2};
     const sealed=await ucrSealNativeRtpFrame(endpoint,route,frame);assert.ok(sealed);
     const input={...frame,data:mode==="rejected"?new Uint8Array(1).buffer:sealed};
     const observed=[],delivered=[],closed=deferred();
     const sender={createEncodedStreams:()=>({readable:new ReadableStream({start(c){c.close();}}),writable:new WritableStream()})};
-    const receiver={track:{kind:"video"},createEncodedStreams:()=>({readable:new ReadableStream({start(c){c.enqueue(input);c.close();}}),writable:new WritableStream({write(value){delivered.push(value);},close(){closed.resolve();}})})};
+    const receiver={track:{kind:audio?"audio":"video"},createEncodedStreams:()=>({readable:new ReadableStream({start(c){c.enqueue(input);c.close();}}),writable:new WritableStream({write(value){delivered.push(value);},close(){closed.resolve();}})})};
     const mid=mode==="screen"?"screen":"camera";
     const physical={getTransceivers:()=>[{sender,receiver,mid}]};
     assert.equal(installUcrNativeRtpE2ee(physical,()=>owner,{screenMid:"screen",observationScope:()=>scope,onAuthenticatedCameraFrame(...args){observed.push(args);if(mode==="observer-failure")throw Error("test observer failure");}}),1);
     await Promise.race([closed.promise,new Promise((_,reject)=>setTimeout(()=>reject(Error("native hook did not finish")),2000))]);
-    const valid=!["rejected","retired"].includes(mode);
+    const valid=mode!=="rejected"&&!mode.endsWith("retired");
     assert.equal(delivered.length,valid?1:0,mode);
     const progress=physical.__ucrReadNativeRtpProgress();
-    const current=valid&&mode!=="route-change";
-    assert.equal(progress.openedCamera,current&&mode!=="screen"?1:0,mode);
+    const current=valid&&!mode.endsWith("route-change");
+    assert.equal(progress.openedCamera,current&&mode!=="screen"&&!audio?1:0,mode);
     assert.equal(progress.openedScreen,valid&&mode==="screen"?1:0,mode);
-    assert.equal(progress.openedAudio,0,mode);
-    assert.equal(progress.lastAuthenticatedAudioOpenAt,0,mode);
-    assert.equal(progress.lastAuthenticatedCameraOpenAt>0,current&&mode!=="screen",mode);
+    assert.equal(progress.openedAudio,current&&audio?1:0,mode);
+    assert.equal(progress.lastAuthenticatedAudioOpenAt>0,current&&audio,mode);
+    assert.equal(progress.lastAuthenticatedCameraOpenAt>0,current&&mode!=="screen"&&!audio,mode);
+    const timing=physical.__ucrTakeNativeRtpTiming();
+    if(current&&audio){
+      assert.ok(timing&&Number.isFinite(timing.openMaxMs));
+      assert.ok(Object.isFrozen(timing));
+    }else assert.equal(timing,null,"retired/changed scope cannot contribute current timing");
+    assert.equal(physical.__ucrTakeNativeRtpTiming(),null,"window consumed once");
+
     assert.ok(Object.isFrozen(progress));
 
-    assert.deepEqual(observed,current&&mode!=="screen"?[[type]]:[],mode);
+    assert.deepEqual(observed,current&&mode!=="screen"&&!audio?[[type]]:[],mode);
     if(valid)assert.deepEqual(new Uint8Array(delivered[0].data),new Uint8Array(frame.data),"observer cannot change accepted plaintext");
   }
 });

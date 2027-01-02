@@ -26,6 +26,13 @@ export function runWithTransportOwner(source, context) {
 // Fixture adapter only: runtime progress is supplied by the actual installed
 // physical transform. Historical synthetic stats use aggregate video counters.
 export function mockNativeRtpProgress(peer, counters) {
+  peer.__ucrTakeNativeRtpTiming=()=>{
+    if(!("audioOpenWindowMaxMs" in counters))return null;
+    const w={sealMaxMs:counters.audioSealWindowMaxMs,openMaxMs:counters.audioOpenWindowMaxMs,
+      recvGapMaxMs:counters.audioRecvGapWindowMaxMs};
+    counters.audioSealWindowMaxMs=counters.audioOpenWindowMaxMs=counters.audioRecvGapWindowMaxMs=0;
+    return w;
+  };
   peer.__ucrReadNativeRtpProgress=()=>({
     ...counters,openedCamera:Math.max(0,(counters.openedVideo||0)-(counters.openedScreen||0)),
     sealedCamera:Math.max(0,(counters.sealedVideo||0)-(counters.sealedScreen||0)),

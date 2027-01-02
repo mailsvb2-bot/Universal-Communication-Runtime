@@ -436,10 +436,51 @@ function newPeerProgress(): NativeRtpPeerProgress {
     sealedAudioBytes:0,plainAudioBytes:0,lastAuthenticatedAudioOpenAt:0,lastAuthenticatedCameraOpenAt:0,
     lastAuthenticatedOpenAt:0};
 }
+// Per-physical-peer, per-route observation window. Aggregate crypto timing
+// is diagnostic only: a retired transform or a previous ICE epoch cannot
+// veto the current camera or write into its controller's timing window.
+function createPeerAudioTiming(endpoint:()=>UcrNativeRtpE2eeEndpoint|null, observationScope?:()=>unknown) {
+  let owner: UcrNativeRtpE2eeEndpoint|null = null, scope: unknown;
+  let lastReceiveAt: number|null = null;
+  let samples=0, sealMaxMs=0, openMaxMs=0, recvGapMaxMs=0;
+  function resetWindow(){samples=sealMaxMs=openMaxMs=recvGapMaxMs=0;}
+  function sync(){
+    const active=endpoint(), currentScope=observationScope?.();
+    if(active!==owner||currentScope!==scope){
+      owner=active;scope=currentScope;lastReceiveAt=null;resetWindow();
+    }
+  }
+  return {
+    begin(send:boolean, captured:UcrNativeRtpE2eeEndpoint|null, capturedScope:unknown, at:number){
+      sync();
+      if(!captured||captured!==owner||capturedScope!==scope)return;
+      if(!send){
+        if(lastReceiveAt!==null)recvGapMaxMs=Math.max(recvGapMaxMs,Math.round(at-lastReceiveAt));
+        lastReceiveAt=at;
+      }
+    },
+    complete(send:boolean,captured:UcrNativeRtpE2eeEndpoint|null,capturedScope:unknown,started:number){
+      sync();
+      if(!captured||captured!==owner||capturedScope!==scope)return;
+      const duration=Math.max(0,Math.round(performance.now()-started));
+      samples++;
+      if(send)sealMaxMs=Math.max(sealMaxMs,duration);
+      else openMaxMs=Math.max(openMaxMs,duration);
+    },
+    take(){
+      sync();
+      if(!owner||!samples)return null;
+      const window=Object.freeze({sealMaxMs,openMaxMs,recvGapMaxMs});
+      resetWindow();
+      return window;
+    },
+  };
+}
 function pipe(
   streams: EncodedStreamsLike, kind: UcrNativeRtpRoute,
   send: boolean, endpoint: () => UcrNativeRtpE2eeEndpoint | null,
   lastFrameAt: Map<string, number>, progress: NativeRtpPeerProgress,
+  audioTiming: ReturnType<typeof createPeerAudioTiming>,
   onCamera?: (type: "key" | "delta" | "unknown") => void,
   observationScope?: () => unknown,
 ): void {
@@ -447,6 +488,8 @@ function pipe(
     async transform(frame, controller) {
       const owner = endpoint();
       const scope=observationScope?.();
+      const started=performance.now();
+      if(kind==="audio")audioTiming.begin(send,owner,scope,started);
       const plainBytes = frame.data.byteLength;
       let payload: ArrayBuffer | null = null;
       try {
@@ -454,6 +497,7 @@ function pipe(
           ? ucrSealNativeRtpFrame(owner, kind, frame)
           : ucrOpenNativeRtpFrame(owner, kind, frame), lastFrameAt);
       } catch { payload = null; }
+      if(kind==="audio")audioTiming.complete(send,owner,scope,started);
       // The ownership check must be at the final synchronous enqueue boundary,
       // not inside an earlier awaited step. Old physical legs cannot report
       // current progress even when their cryptographic operation completed.
@@ -504,6 +548,10 @@ export function installUcrNativeRtpE2ee(
   let installed = 0;
   const lastFrameAt = new Map<string, number>();
   const progress = newPeerProgress();
+  const audioTiming=createPeerAudioTiming(endpoint,options.observationScope);
+  Object.defineProperty(peer,"__ucrTakeNativeRtpTiming",{
+    value:()=>audioTiming.take(),configurable:false,writable:false,
+  });
   Object.defineProperty(peer,"__ucrReadNativeRtpProgress",{
     value:()=>Object.freeze({...progress}),configurable:false,writable:false,
   });
@@ -518,8 +566,8 @@ export function installUcrNativeRtpE2ee(
         typeof receiver.createEncodedStreams !== "function") {
       throw new Error("native E2EE RTP requires encoded transforms; refusing plaintext RTP");
     }
-    pipe(sender.createEncodedStreams(), kind, true, endpoint, lastFrameAt, progress, undefined, options.observationScope);
-    pipe(receiver.createEncodedStreams(), kind, false, endpoint, lastFrameAt, progress, options.onAuthenticatedCameraFrame, options.observationScope);
+    pipe(sender.createEncodedStreams(), kind, true, endpoint, lastFrameAt, progress, audioTiming, undefined, options.observationScope);
+    pipe(receiver.createEncodedStreams(), kind, false, endpoint, lastFrameAt, progress, audioTiming, options.onAuthenticatedCameraFrame, options.observationScope);
     installed++;
   }
   return installed;

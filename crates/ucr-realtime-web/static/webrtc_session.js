@@ -6814,15 +6814,13 @@ function ucrStartNativeRtpHealth(pc){
     if(speechHoldReleased&&releaseScope)deferredSpeechRelease={sender:cur.audioSender,repair:releaseRepair,pairId:selectedPairId,at:now};
     const currentSpeechRelease=speechHoldReleased||!!deferredSpeechRelease&&!!releaseScope&&cur.aRemoteFresh;
     {// Per-window transform timing (reset each window by this owner only).
-      const n=window.__ucrNativeRtpE2ee;
-      const measured=n&&"audioOpenWindowMaxMs" in n;
+      const w=pc.__ucrTakeNativeRtpTiming?.();
+      const measured=!!w;
       if(!measured||health.pairChanged||restarting||elapsed<=0||elapsed>3000){
         slowTransformWindows=clearTransformWindows=0;
         health.quality.transformPressure=false;
       }
       if(measured){
-        const w={sealMaxMs:n.audioSealWindowMaxMs,openMaxMs:n.audioOpenWindowMaxMs,recvGapMaxMs:n.audioRecvGapWindowMaxMs};
-        n.audioSealWindowMaxMs=0;n.audioOpenWindowMaxMs=0;n.audioRecvGapWindowMaxMs=0;
         const t=health.audioTransform||(health.audioTransform={windows:0,last:null,worst:null,slowWindows:0,remotePtime:null});
         if(observedAudioPtime!==null)t.remotePtime=observedAudioPtime;
         t.windows++;t.last=w;
